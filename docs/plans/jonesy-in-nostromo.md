@@ -1,0 +1,137 @@
+# Jonesy in Nostromo
+
+**Written:** 2026-11-28. **Status:** step 1 of the migration is in thehammer/nostromo#555.
+
+[Jonesy](https://github.com/thehammer/jonesy) is an event plane for agents: sources say what
+happened, claims say which actor hears it, and a delivery engine decides when. Its own repository
+holds the general vision and design (`docs/vision.md`, `docs/design.md`, `docs/prior-art.md`). This
+file is the Nostromo half: why Nostromo wants it, how its ideas map onto ours, where it runs on our
+hosts, and the order of the migration.
+
+For installing the first step on a host, see `docs/plans/jonesy-switch-handoff.md`.
+
+## Why
+
+The operator is the integration bus today. An agent hears that CI failed, a PR merged or production
+is alerting only when the operator notices and says so. Nostromo already removed two of those
+relays: a focus can follow a terminal, and a focus is told when a Mother job it queued moves. Jonesy
+is the general form of the second one, so the same machinery can carry everything else that reaches
+the operator.
+
+The target is a Nostromo where anything that can flow to the operator can also be seen and handled
+by an agent, and the operator's queue holds decisions, each with its evidence, rather than
+notifications.
+
+## How Jonesy's ideas map onto Nostromo
+
+| Jonesy | Nostromo |
+| --- | --- |
+| Actor | A focus (its tag) |
+| Session | The `claude` CLI the daemon hosts for a focus |
+| Presence | The session manager's state: idle, mid-turn, stopped, no session |
+| Subject | `mother://job/<id>`, `github://owner/repo/pull/N`, later a terminal, a ticket, a thread |
+| Claim | "This focus queued this job" (the verified origin), and its PR about the job |
+| Source | The job feed (`src/mother/notices/source.rs`); Jonesy's GitHub source, fed by the relay and the `gh` poll |
+| Sink | `SessionManager::inject_notice`: written now to an idle session, queued behind a turn otherwise |
+| Level | `NotifyLevel`: wake, quiet, off, per focus and per job |
+| Host | The notice engine's `state.rs`: job records, notice text, audit lines |
+
+Nostromo keeps its own vocabulary on the wire and in the audit log. The mapping happens at one edge
+(`state.rs`).
+
+## What moves, and what does not
+
+| Today | With Jonesy | State |
+| --- | --- | --- |
+| Batch windows, holds, the hourly cap, the loop guard | `jonesy-core`'s delivery engine | Done (#555) |
+| Reading the job feed, change detection, the restart check | A Jonesy source, in this repo | Done (#555) |
+| PR merged / closed | Jonesy's GitHub source, routed by the focus's claim on the PR | Done (#555) |
+| The notice text `<nostromo-mother-job …/>` | Unchanged: Nostromo renders a job's item | Kept |
+| `mother-notices.json` | Moves into Jonesy's log and stored claims | Next |
+| `TurnAuthor` / `TurnOrigin` for notices | One general `event` origin | Next |
+| The relay client and the `gh` poller deciding what to probe | Driven by claims on PR subjects | Next |
+| The tracker's CI poller, authored-PR list | GitHub source events (checks, reviews) | Later |
+| Terminal follow | Stays as it is: a byte stream with its own truncation and redaction, not discrete events. Its deliveries may route through the hub later | Not planned yet |
+| Peer messages between sessions | Claude Code's own transport stays; Jonesy observes them so caps and loop guards cover agent-to-agent traffic | Later |
+| Mother's `awaiting` pushes, approvals, decisions | The operator as an actor with a push sink | Later |
+
+## Where it runs
+
+**In `nostromd`, as a library.** Delivery needs presence, and the session manager owns presence.
+The engine's lock discipline (compute under one leaf lock, release, then call the session manager)
+depends on calling it directly.
+
+**One hub per host, no routing between hosts yet.** The backplane settles this:
+
+- Sessions live on the satellites (Sendai, Kobe); the primary (Tokyo) hosts none. Delivery therefore
+  happens on the satellite that holds the session and the claim.
+- Kobe only dials out and its egress profile is `work`: metadata only. Work sources (the GitHub
+  relay, Sentry, Jira, Slack) are ingested on Kobe and never leave it.
+- Today's notices are host-local, so parity needs no federation.
+
+The rule: an event is ingested on a host allowed to hold its data class, and delivered on the host
+that holds the claim. Between hosts only what the egress profile (B9) allows may travel.
+
+Kept open so federation is additive later:
+
+- The envelope carries `host`, and actor ids are host-qualified.
+- Jonesy's data classes map onto the egress profiles: `personal`, `work`, and the PHI override.
+- Events get their own backplane topic, so W12's sequence numbers and resume carry them. Jonesy's
+  log stays the durable copy, because the replay rings are in memory.
+- B10 extends unchanged: a forwarded event can inform a session on another host. It never answers
+  an approval, a decision or a Mother hold.
+
+The likely first cross-host step: Tokyo, always on, receives personal-class webhooks while the
+laptops sleep and forwards them to the satellite holding the claim.
+
+## Sources, in the order we want them
+
+Each step adds one new kind of difficulty. The existing agents are where an unclaimed event goes.
+
+1. **Mother jobs** (done), then terminal follow and peer messages observed.
+2. **The PR loop:** checks, reviews, mergeability. Claimed by the focus that opened the PR; review
+   requests go to Perri. Review comments are the first untrusted text.
+3. **After it ships:** deploys (ECS), Sentry, Datadog monitors. Claims pass from a PR to the release
+   it rode in. The first rule that starts a triage session.
+4. **Tickets and time:** Jira (new assignments to Archie), timers, and silence (no review in two
+   days). Huey's morning report reads the night's event log.
+5. **People:** Slack, mail and calendar (Fred), meeting transcripts. Most untrusted text, so last,
+   with "prepare, then the operator approves" as the default.
+6. **The workstation:** working tree, local services, operator presence, Bishop's posture.
+
+PHI: Sentry payloads and mail from the Carefeed side are classed sensitive by default. They stay on
+Kobe and out of every log.
+
+## What the Mac app becomes
+
+- **One decision queue:** everything that needs the operator, from every source and agent, ranked,
+  each with evidence and a recommended action. It absorbs Mother's attention list, the approval
+  cards and the "Waiting on you" strip.
+- **An activity rail:** what agents handled without asking, one line each.
+- **Event cards:** the envelope the agent got, drawn for a person, with untrusted text marked.
+- **Claims per focus:** what each focus is waiting on, and until when.
+- **Presence as a source:** which focus is on screen, typing, in a meeting, away. It sets what may
+  interrupt.
+
+The measure to watch is **relays per day**: operator messages that tell an agent something a source
+already knew. Each one names a missing source.
+
+## Decisions taken
+
+- **Rust, in-process.** Parity was the constraint: the notice engine's code and its 148 tests moved
+  rather than being rewritten.
+- **A separate, public repository** (Apache-2.0), consumed as git dependencies pinned by revision.
+  The crate boundary keeps Nostromo's vocabulary out of Jonesy. A Jonesy change reaches Nostromo only
+  when the two `rev` values in `Cargo.toml` move.
+- **Sources in-process first.** The out-of-process plugin protocol waits until someone wants a
+  source that is not Rust.
+
+## Known gaps after step 1
+
+- Claims are in memory, rebuilt from job records at startup and on each feed pass.
+- PR outcomes are deduplicated twice: Jonesy's staged events, and the older per-job `pr_final`
+  guard kept in front for parity.
+- Job titles travel as facts. They are agent-written text and belong in the content lane; they stay
+  facts for now so the notice is byte-identical.
+- The windows and caps are constants in `jonesy-core`.
+- Nothing has run on a real host yet (see the hand-off doc).

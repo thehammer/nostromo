@@ -1215,6 +1215,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
+name = "jonesy-core"
+version = "0.1.0"
+source = "git+https://github.com/thehammer/jonesy?rev=e6099ef95e8cd0384b0a4fcd5bcc1da70da3e497#e6099ef95e8cd0384b0a4fcd5bcc1da70da3e497"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "jonesy-github"
+version = "0.1.0"
+source = "git+https://github.com/thehammer/jonesy?rev=e6099ef95e8cd0384b0a4fcd5bcc1da70da3e497#e6099ef95e8cd0384b0a4fcd5bcc1da70da3e497"
+dependencies = [
+ "jonesy-core",
+ "serde_json",
+]
+
+[[package]]
 name = "js-sys"
 version = "0.3.98"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1438,6 +1457,8 @@ dependencies = [
  "futures",
  "hostname",
  "hudson-core",
+ "jonesy-core",
+ "jonesy-github",
  "libc",
  "mdns-sd",
  "nostromo",
