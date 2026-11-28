@@ -50,9 +50,14 @@ pub const ORIGIN_TEXT_CAP: usize = 2 * 1024;
 /// output does not cost the redactor its whole length. It is far above every
 /// cap, and the cut backs up to a line end.
 const PRE_TRIM: usize = 1024 * 1024;
-/// The redactor is run again on its own output until it stops changing, at
-/// most this many times in all.
-const REDACT_PASSES: usize = 3;
+/// Hide an existing `[redacted: …]` marker while the redactor runs (private-use
+/// characters, which no text means anything by).
+const STAND_IN_OPEN: char = '\u{E000}';
+const STAND_IN_CLOSE: char = '\u{E001}';
+/// The most redaction passes (see [`redact`]).
+const REDACT_PASSES: usize = 4;
+/// How an existing redaction marker begins (see [`redact`]).
+const MARKER_OPEN: &str = "[redacted: ";
 
 /// Where a cut string says what was left out.
 #[derive(Clone, Copy)]
@@ -126,20 +131,92 @@ pub fn is_chat_safe(msg: &ServerMsg, host: &str) -> bool {
 
 // ── redaction and caps ────────────────────────────────────────────────────────
 
-/// Redact secrets, run again until the output stops changing (a
-/// `[redacted: …]` marker re-matching would otherwise make a second pass
-/// differ), at most [`REDACT_PASSES`] runs.
+/// Redact secrets, to a fixed point.
+///
+/// The redactor is not idempotent on its own output: given
+/// `Bearer [redacted: bearer-token]` or `password=[redacted: secret-assignment]`
+/// it takes the marker for the value and replaces it again, with another
+/// marker or a nested one. So every pass after the first hides the existing
+/// markers behind stand-ins while the redactor runs, and the pass is repeated
+/// until its output stops changing (a marker may change kind once, never
+/// again). The result is a fixed point, so a second `redact` over it changes
+/// nothing: the primary re-runs this to check the satellite's work.
 fn redact(text: &str) -> String {
-    let text = pre_trim(text);
-    let mut current = Redactor::new().redact(text).0;
-    for _ in 1..REDACT_PASSES {
-        let next = Redactor::new().redact(&current).0;
+    let mut current = pre_trim(text).replace([STAND_IN_OPEN, STAND_IN_CLOSE], "");
+    for _ in 0..REDACT_PASSES {
+        let next = redact_once(&current);
         if next == current {
             break;
         }
         current = next;
     }
     current
+}
+
+/// One run of the redactor over `text` with its markers hidden.
+fn redact_once(text: &str) -> String {
+    let (lifted, markers) = lift_markers(text);
+    let redacted = Redactor::new().redact(&lifted).0;
+    put_markers_back(&redacted, &markers)
+}
+
+/// `text` with each `[redacted: …]` marker (one that closes on its own line)
+/// replaced by a numbered stand-in, and the markers in order.
+fn lift_markers(text: &str) -> (String, Vec<&str>) {
+    let mut out = String::with_capacity(text.len());
+    let mut markers = Vec::new();
+    let mut rest = text;
+    let mut from = 0;
+    loop {
+        let Some(found) = rest[from..].find(MARKER_OPEN) else {
+            break;
+        };
+        let at = from + found;
+        let line_end = rest[at..].find('\n').map_or(rest.len(), |n| at + n);
+        match rest[at..line_end].find(']') {
+            Some(close) => {
+                let end = at + close + 1;
+                out.push_str(&rest[..at]);
+                out.push(STAND_IN_OPEN);
+                out.push_str(&markers.len().to_string());
+                out.push(STAND_IN_CLOSE);
+                markers.push(&rest[at..end]);
+                rest = &rest[end..];
+                from = 0;
+            }
+            None => from = at + MARKER_OPEN.len(),
+        }
+    }
+    out.push_str(rest);
+    (out, markers)
+}
+
+/// Undo [`lift_markers`]. A stand-in the redactor consumed is already a fresh
+/// marker in the text.
+fn put_markers_back(text: &str, markers: &[&str]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find(STAND_IN_OPEN) {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + STAND_IN_OPEN.len_utf8()..];
+        let restored = after.find(STAND_IN_CLOSE).and_then(|close| {
+            let marker = after[..close]
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| markers.get(n))?;
+            Some((*marker, close + STAND_IN_CLOSE.len_utf8()))
+        });
+        match restored {
+            Some((marker, used)) => {
+                out.push_str(marker);
+                rest = &after[used..];
+            }
+            // Damaged by the redactor: not a stand-in any more.
+            None => rest = after,
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `text`, cut to [`PRE_TRIM`] at a line end when it is longer.
@@ -212,7 +289,7 @@ fn block_safe(block: TurnBlock, host: &str) -> TurnBlock {
             ts,
             parent_tool_use_id,
         } => TurnBlock::ToolCall {
-            tool_name: cap(tool_name, TOOL_NAME_CAP, Marker::Ellipsis, host),
+            tool_name: tidy(tool_name, TOOL_NAME_CAP, Marker::Ellipsis, host),
             input_summary: tidy(input_summary, SUMMARY_CAP, Marker::Ellipsis, host),
             input_full: tidy(input_full, TOOL_INPUT_CAP, Marker::Tool, host),
             tool_use_id,
@@ -287,8 +364,7 @@ fn origin_safe(origin: TurnOrigin, host: &str) -> TurnOrigin {
             items: items
                 .into_iter()
                 .map(|mut item| {
-                    let (body, cut) =
-                        tidy_flagged(item.body, ORIGIN_TEXT_CAP, Marker::Rest, host);
+                    let (body, cut) = tidy_flagged(item.body, ORIGIN_TEXT_CAP, Marker::Rest, host);
                     item.body = body;
                     item.truncated |= cut;
                     item
@@ -506,5 +582,576 @@ fn delta_safe(delta: TurnDelta, host: &str) -> TurnDelta {
             block: block_safe(block, host),
         },
         completed @ TurnDelta::TurnCompleted { .. } => completed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::stream_json::{PeerMessageItem, TaskWakeItem};
+
+    const HOST: &str = "studio";
+    const GH: &str = "ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
+    const AWS: &str = "AKIAQ3EGRKDZW4XVNP5T";
+
+    fn turn(id: &str, input: &str, blocks: Vec<TurnBlock>) -> Turn {
+        Turn {
+            id: id.into(),
+            user_input: input.into(),
+            timestamp: None,
+            blocks,
+            is_complete: true,
+            origin: None,
+            user_parts: Vec::new(),
+        }
+    }
+
+    fn call(name: &str, summary: &str, full: &str) -> TurnBlock {
+        TurnBlock::ToolCall {
+            tool_name: name.into(),
+            input_summary: summary.into(),
+            input_full: full.into(),
+            tool_use_id: Some("toolu_1".into()),
+            target: None,
+            ts: None,
+            parent_tool_use_id: None,
+        }
+    }
+
+    fn result(content: &str, is_error: bool) -> TurnBlock {
+        TurnBlock::ToolResult {
+            content: content.into(),
+            is_error,
+            tool_use_id: Some("toolu_1".into()),
+            ts: None,
+            parent_tool_use_id: None,
+        }
+    }
+
+    fn turns_msg(turns: Vec<Turn>) -> ServerMsg {
+        ServerMsg::SessionTurns {
+            tag: "cody-1".into(),
+            turns,
+            host: None,
+        }
+    }
+
+    fn safe_turns(msg: ServerMsg) -> Vec<Turn> {
+        match chat_safe(msg, HOST) {
+            ServerMsg::SessionTurns { turns, .. } => turns,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn one_block(block: TurnBlock) -> TurnBlock {
+        let mut turns = safe_turns(turns_msg(vec![turn("t0", "hi", vec![block])]));
+        turns.remove(0).blocks.remove(0)
+    }
+
+    fn json(msg: &ServerMsg) -> String {
+        serde_json::to_string(msg).unwrap()
+    }
+
+    #[test]
+    fn a_frame_that_is_not_a_transcript_passes_unchanged() {
+        let msg = ServerMsg::SessionState {
+            tag: "cody-1".into(),
+            state: crate::ipc::stream_json::SessionState::Idle,
+            host: None,
+        };
+        assert_eq!(json(&chat_safe(msg.clone(), HOST)), json(&msg));
+    }
+
+    #[test]
+    fn text_is_redacted_and_capped_with_a_marker() {
+        let TurnBlock::Text { text, .. } = one_block(TurnBlock::text(format!("token {GH} ok")))
+        else {
+            panic!()
+        };
+        assert!(!text.contains(GH), "{text}");
+        assert!(text.contains("ok"));
+
+        let TurnBlock::Text { text, .. } = one_block(TurnBlock::text("x".repeat(TEXT_CAP * 2)))
+        else {
+            panic!()
+        };
+        assert!(text.len() <= TEXT_CAP, "{}", text.len());
+        assert!(
+            text.ends_with("[truncated: the rest is on studio]"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn user_input_is_redacted_and_capped() {
+        let turns = safe_turns(turns_msg(vec![turn(
+            "t0",
+            &format!("{GH} {}", "y".repeat(USER_INPUT_CAP * 2)),
+            vec![],
+        )]));
+        assert!(!turns[0].user_input.contains(GH));
+        assert!(turns[0].user_input.len() <= USER_INPUT_CAP);
+        assert!(turns[0].user_input.ends_with("on studio]"));
+    }
+
+    #[test]
+    fn a_tool_calls_input_is_redacted_and_capped_and_its_target_kept() {
+        let block = TurnBlock::ToolCall {
+            tool_name: "Bash".into(),
+            input_summary: "deploy --password hunter2".into(),
+            input_full: format!(
+                "{{\"command\": \"deploy --password hunter2\", \"pad\": \"{}\"}}",
+                "z".repeat(TOOL_INPUT_CAP * 2)
+            ),
+            tool_use_id: Some("toolu_1".into()),
+            target: Some("/Users/x/code/blog/src/a.rs".into()),
+            ts: None,
+            parent_tool_use_id: None,
+        };
+        let TurnBlock::ToolCall {
+            input_summary,
+            input_full,
+            target,
+            ..
+        } = one_block(block)
+        else {
+            panic!()
+        };
+        assert!(!input_summary.contains("hunter2"), "{input_summary}");
+        assert!(!input_full.contains("hunter2"));
+        assert!(input_full.len() <= TOOL_INPUT_CAP);
+        assert!(input_full.ends_with("[truncated, full output on studio]"));
+        assert_eq!(target.as_deref(), Some("/Users/x/code/blog/src/a.rs"));
+    }
+
+    #[test]
+    fn a_long_summary_and_tool_name_are_cut_with_an_ellipsis() {
+        let TurnBlock::ToolCall {
+            tool_name,
+            input_summary,
+            ..
+        } = one_block(call(&"n".repeat(200), &"s".repeat(500), "{}"))
+        else {
+            panic!()
+        };
+        assert!(tool_name.len() <= TOOL_NAME_CAP && tool_name.ends_with('…'));
+        assert!(input_summary.len() <= SUMMARY_CAP && input_summary.ends_with('…'));
+    }
+
+    #[test]
+    fn a_tool_result_is_redacted_and_capped_but_a_short_one_arrives_whole() {
+        let body = format!(
+            "key {AWS}\npassword=hunter2xyz\n{}\nTAIL-MARKER",
+            "p".repeat(300 * 1024)
+        );
+        let TurnBlock::ToolResult {
+            content, is_error, ..
+        } = one_block(result(&body, true))
+        else {
+            panic!()
+        };
+        assert!(is_error);
+        assert!(!content.contains(AWS), "{content}");
+        assert!(!content.contains("hunter2xyz"));
+        assert!(content.len() <= TOOL_OUTPUT_CAP);
+        assert!(content.ends_with("[truncated, full output on studio]"));
+        assert!(!content.contains("TAIL-MARKER"));
+
+        let TurnBlock::ToolResult { content, .. } = one_block(result("HEAD-MARKER ok", false))
+        else {
+            panic!()
+        };
+        assert_eq!(content, "HEAD-MARKER ok");
+        let TurnBlock::ToolResult { content, .. } = one_block(result("", false)) else {
+            panic!()
+        };
+        assert_eq!(content, "", "a quiet success stays empty");
+    }
+
+    #[test]
+    fn errors_questions_options_and_notes_are_redacted_and_bounded() {
+        let TurnBlock::ErrorMessage { message } = one_block(TurnBlock::ErrorMessage {
+            message: format!("{GH}{}", "e".repeat(5000)),
+        }) else {
+            panic!()
+        };
+        assert!(!message.contains(GH) && message.len() <= SHORT_CAP);
+
+        let options = (0..30)
+            .map(|i| AskOption {
+                label: format!("opt {i} {GH}"),
+                description: "d".repeat(5000),
+                recommended: i == 1,
+            })
+            .collect();
+        let TurnBlock::AskQuestion {
+            question,
+            options,
+            multi_select,
+            ..
+        } = one_block(TurnBlock::AskQuestion {
+            question: "q".repeat(5000),
+            header: "h".into(),
+            options,
+            multi_select: true,
+            tool_use_id: None,
+        })
+        else {
+            panic!()
+        };
+        assert!(multi_select);
+        assert!(question.len() <= SHORT_CAP);
+        assert_eq!(options.len(), MAX_OPTIONS);
+        assert!(options.iter().all(|o| !o.label.contains(GH)));
+        assert!(options.iter().all(|o| o.description.len() <= SHORT_CAP));
+        assert!(options[1].recommended, "the recommendation survives");
+    }
+
+    #[test]
+    fn a_result_summary_is_unchanged() {
+        let summary = TurnBlock::ResultSummary {
+            duration_ms: 5,
+            cost_usd: 0.5,
+            is_error: false,
+            interrupted: true,
+        };
+        assert_eq!(one_block(summary.clone()), summary);
+    }
+
+    #[test]
+    fn origins_lose_their_bulk_and_their_secrets() {
+        let mut t = turn("t0", "hi", vec![]);
+        t.origin = Some(TurnOrigin::InjectedContext {
+            kind: "skill".into(),
+            title: "my skill".into(),
+            text: format!("a whole skill {GH}"),
+            truncated: false,
+        });
+        let turns = safe_turns(turns_msg(vec![t]));
+        let Some(TurnOrigin::InjectedContext {
+            kind, title, text, ..
+        }) = &turns[0].origin
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (kind.as_str(), title.as_str(), text.as_str()),
+            ("skill", "my skill", "")
+        );
+
+        let origin = TurnOrigin::PeerMessage {
+            items: vec![PeerMessageItem {
+                from_name: Some("claudia".into()),
+                from_mode: None,
+                from_socket: None,
+                body: format!("{GH} {}", "b".repeat(ORIGIN_TEXT_CAP * 2)),
+                truncated: false,
+            }],
+            omitted: 0,
+        };
+        let msg = ServerMsg::SessionTurnOrigin {
+            tag: "cody-1".into(),
+            turn_id: "t0".into(),
+            origin,
+            host: None,
+        };
+        let ServerMsg::SessionTurnOrigin {
+            origin: TurnOrigin::PeerMessage { items, .. },
+            ..
+        } = chat_safe(msg, HOST)
+        else {
+            panic!()
+        };
+        assert!(!items[0].body.contains(GH));
+        assert!(items[0].body.len() <= ORIGIN_TEXT_CAP);
+        assert!(items[0].truncated);
+
+        let local = TurnOrigin::LocalCommand {
+            command: "/context".into(),
+            args: String::new(),
+            output: format!("out {GH}"),
+            stream: "stdout".into(),
+            truncated: false,
+            compact: None,
+        };
+        let TurnOrigin::LocalCommand {
+            output, truncated, ..
+        } = origin_safe(local, HOST)
+        else {
+            panic!()
+        };
+        assert!(!output.contains(GH) && !truncated);
+
+        let wake = TurnOrigin::TaskWake {
+            items: vec![TaskWakeItem {
+                task_id: None,
+                tool_use_id: None,
+                kind: "shell".into(),
+                outcome: "completed".into(),
+                description: format!("ran with {GH}"),
+            }],
+            omitted: 0,
+        };
+        let TurnOrigin::TaskWake { items, .. } = origin_safe(wake, HOST) else {
+            panic!()
+        };
+        assert!(!items[0].description.contains(GH));
+    }
+
+    #[test]
+    fn deltas_are_trimmed_like_snapshots() {
+        let appended = |block| ServerMsg::SessionTurnDelta {
+            tag: "cody-1".into(),
+            delta: TurnDelta::BlockAppended {
+                turn_id: "t0".into(),
+                block,
+            },
+            host: None,
+        };
+        let ServerMsg::SessionTurnDelta {
+            delta: TurnDelta::BlockAppended { block, .. },
+            ..
+        } = chat_safe(
+            appended(result(&format!("{AWS} {}", "r".repeat(40_000)), false)),
+            HOST,
+        )
+        else {
+            panic!()
+        };
+        let TurnBlock::ToolResult { content, .. } = block else {
+            panic!()
+        };
+        assert!(!content.contains(AWS) && content.len() <= TOOL_OUTPUT_CAP);
+
+        let started = ServerMsg::SessionTurnDelta {
+            tag: "cody-1".into(),
+            delta: TurnDelta::TurnStarted {
+                turn: turn("t1", &format!("{GH}"), vec![]),
+            },
+            host: None,
+        };
+        assert!(!json(&chat_safe(started, HOST)).contains(GH));
+        let errored = ServerMsg::SessionTurnDelta {
+            tag: "cody-1".into(),
+            delta: TurnDelta::TurnErrored {
+                turn_id: "t1".into(),
+                message: format!("{GH}"),
+                discarded: false,
+            },
+            host: None,
+        };
+        assert!(!json(&chat_safe(errored, HOST)).contains(GH));
+        let completed = ServerMsg::SessionTurnDelta {
+            tag: "cody-1".into(),
+            delta: TurnDelta::TurnCompleted {
+                turn_id: "t1".into(),
+                summary: crate::ipc::stream_json::ResultSummary {
+                    duration_ms: 1,
+                    cost_usd: 0.0,
+                    is_error: false,
+                    interrupted: false,
+                },
+                context_tokens: Some(3),
+            },
+            host: None,
+        };
+        assert_eq!(json(&chat_safe(completed.clone(), HOST)), json(&completed));
+    }
+
+    #[test]
+    fn is_chat_safe_says_no_to_a_frame_the_trimming_would_change() {
+        let dirty = turns_msg(vec![turn(
+            "t0",
+            "hi",
+            vec![result(&format!("k {AWS}"), false)],
+        )]);
+        assert!(!is_chat_safe(&dirty, HOST));
+        let big = turns_msg(vec![turn(
+            "t0",
+            "hi",
+            vec![result(&"b".repeat(100 * 1024), false)],
+        )]);
+        assert!(!is_chat_safe(&big, HOST));
+        assert!(is_chat_safe(&chat_safe(dirty, HOST), HOST));
+        assert!(is_chat_safe(&chat_safe(big, HOST), HOST));
+    }
+
+    #[test]
+    fn a_cap_cuts_on_a_char_boundary_at_every_offset() {
+        for pad in 0..4 {
+            // A multibyte char straddles the cut for some `pad`.
+            let text = format!("{}{}", "a".repeat(SUMMARY_CAP - 3 - pad), "é".repeat(100));
+            let TurnBlock::ToolCall { input_summary, .. } = one_block(call("Bash", &text, "{}"))
+            else {
+                panic!()
+            };
+            assert!(input_summary.len() <= SUMMARY_CAP, "{pad}");
+            assert!(input_summary.ends_with('…'), "{pad}");
+            let text = format!(
+                "{}{}",
+                "a".repeat(TEXT_CAP - 40 - pad),
+                "日本語".repeat(500)
+            );
+            let TurnBlock::Text { text, .. } = one_block(TurnBlock::text(text)) else {
+                panic!()
+            };
+            assert!(text.len() <= TEXT_CAP, "{pad}");
+            assert!(text.ends_with("on studio]"), "{pad}");
+        }
+    }
+
+    #[test]
+    fn a_thirty_turn_five_mib_snapshot_is_cut_to_the_snapshot_budget() {
+        let turns: Vec<Turn> = (0..30)
+            .map(|i| {
+                turn(
+                    &format!("t{i}"),
+                    "go",
+                    vec![
+                        call("Bash", "ls", &"i".repeat(80 * 1024)),
+                        result(&"o".repeat(80 * 1024), false),
+                        TurnBlock::text("t".repeat(50 * 1024)),
+                    ],
+                )
+            })
+            .collect();
+        let msg = turns_msg(turns);
+        assert!(json(&msg).len() > 5 * 1024 * 1024);
+        let safe = chat_safe(msg, HOST);
+        let ServerMsg::SessionTurns { turns, .. } = &safe else {
+            panic!()
+        };
+        assert!(turns.len() <= CHAT_MAX_TURNS && !turns.is_empty());
+        assert_eq!(turns.last().unwrap().id, "t29", "the newest turns are kept");
+        assert!(
+            json(&safe).len() <= CHAT_SNAPSHOT_BYTES,
+            "{}",
+            json(&safe).len()
+        );
+        assert_eq!(
+            json(&chat_safe(safe.clone(), HOST)),
+            json(&safe),
+            "idempotent"
+        );
+    }
+
+    #[test]
+    fn one_enormous_turn_folds_its_oldest_steps_to_pointers() {
+        let mut blocks = Vec::new();
+        for i in 0..40 {
+            blocks.push(call("Bash", &format!("cmd {i}"), &"i".repeat(10 * 1024)));
+            blocks.push(result(&"o".repeat(15 * 1024), false));
+        }
+        let msg = turns_msg(vec![turn("t0", "go", blocks)]);
+        let safe = chat_safe(msg, HOST);
+        let ServerMsg::SessionTurns { turns, .. } = &safe else {
+            panic!()
+        };
+        let text = json(&safe);
+        assert!(text.len() <= CHAT_SNAPSHOT_BYTES);
+        assert!(serde_json::to_vec(&turns[0]).unwrap().len() <= CHAT_TURN_BYTES);
+        assert!(
+            text.contains("[output on studio]"),
+            "oldest outputs are pointers"
+        );
+        // The newest step is intact.
+        let TurnBlock::ToolResult { content, .. } = turns[0].blocks.last().unwrap() else {
+            panic!()
+        };
+        assert_eq!(content.len(), 15 * 1024);
+        assert_eq!(json(&chat_safe(safe.clone(), HOST)), text, "idempotent");
+    }
+
+    #[test]
+    fn a_turn_too_big_even_with_pointers_keeps_its_newest_blocks_behind_a_note() {
+        let blocks: Vec<TurnBlock> = (0..400)
+            .map(|i| TurnBlock::text(format!("{i}-{}", "w".repeat(TEXT_CAP - 10)))) // 400 x 16 KiB
+            .collect();
+        let msg = turns_msg(vec![turn("t0", "go", blocks)]);
+        let safe = chat_safe(msg, HOST);
+        let ServerMsg::SessionTurns { turns, .. } = &safe else {
+            panic!()
+        };
+        let TurnBlock::Text { text, .. } = &turns[0].blocks[0] else {
+            panic!()
+        };
+        assert!(
+            text.starts_with('[') && text.ends_with("earlier steps are on studio]"),
+            "{text}"
+        );
+        let TurnBlock::Text { text, .. } = turns[0].blocks.last().unwrap() else {
+            panic!()
+        };
+        assert!(text.starts_with("399-"), "the newest block is kept");
+        assert!(serde_json::to_vec(&turns[0]).unwrap().len() <= CHAT_TURN_BYTES);
+        assert_eq!(
+            json(&chat_safe(safe.clone(), HOST)),
+            json(&safe),
+            "idempotent"
+        );
+    }
+
+    /// Every positive line of the two corpora, secrets in the shapes the
+    /// redactor knows.
+    fn corpus() -> Vec<String> {
+        let mut lines = Vec::new();
+        let positives = include_str!("../../tests/fixtures/sensitive_text/positives.txt");
+        for line in positives.lines() {
+            if line.starts_with('#') || line.trim().is_empty() {
+                continue;
+            }
+            if let Some((_, text)) = line.split_once('\t') {
+                // The fixture masks keys with U+00A6; the loaders remove it.
+                lines.push(text.replace('\u{00A6}', ""));
+            }
+        }
+        let terminal = include_str!("../../tests/fixtures/terminal_text/positive_corpus.txt");
+        lines.extend(terminal.lines().map(str::to_owned));
+        lines.push(terminal.to_owned());
+        assert!(lines.len() > 50, "the corpora loaded");
+        lines
+    }
+
+    #[test]
+    fn chat_safe_is_idempotent_over_the_redaction_corpora() {
+        let mut lines = corpus();
+        lines.push(lines.join("\n"));
+        for line in &lines {
+            let msg = turns_msg(vec![turn(
+                "t0",
+                line,
+                vec![
+                    TurnBlock::text(line.clone()),
+                    call("Bash", line, line),
+                    result(line, false),
+                ],
+            )]);
+            let once = chat_safe(msg, HOST);
+            let twice = chat_safe(once.clone(), HOST);
+            assert_eq!(json(&once), json(&twice), "not idempotent on: {line}");
+            assert!(is_chat_safe(&once, HOST));
+        }
+    }
+
+    #[test]
+    fn a_secret_in_every_free_text_field_never_survives() {
+        let secret = format!("password=hunter2xyz {GH} {AWS}");
+        let mut t = turn(
+            "t0",
+            &secret,
+            vec![
+                TurnBlock::text(secret.clone()),
+                call(&secret, &secret, &secret),
+                result(&secret, false),
+                TurnBlock::ErrorMessage {
+                    message: secret.clone(),
+                },
+            ],
+        );
+        t.user_parts = vec![secret.clone(), secret.clone()];
+        let out = json(&chat_safe(turns_msg(vec![t]), HOST));
+        for leak in ["hunter2xyz", GH, AWS] {
+            assert!(!out.contains(leak), "{leak} leaked: {out}");
+        }
     }
 }

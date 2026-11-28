@@ -760,9 +760,12 @@ impl Router {
         // An attach is a subscription: how often one connection may start them
         // is bounded. Over the limit is "busy", never a closed connection.
         if verb == Verb::SessionAttach {
-            let bucket = inner.attach_rate.entry(conn_key.to_string()).or_insert_with(|| {
-                Bucket::new(ATTACH_RATE, ATTACH_BURST, Duration::from_secs(30), now)
-            });
+            let bucket = inner
+                .attach_rate
+                .entry(conn_key.to_string())
+                .or_insert_with(|| {
+                    Bucket::new(ATTACH_RATE, ATTACH_BURST, Duration::from_secs(30), now)
+                });
             if bucket.take(now) != Verdict::Allow {
                 return Routed::Unavailable(HostUnavailableReason::Busy);
             }
@@ -1847,8 +1850,10 @@ mod tests {
             router.accept_routed_reply(
                 &sendai,
                 &id,
-                decoded(serde_json::json!({"type": "session_turns", "tag": "cody-1", "turns": [],
-                    "host": "sendai"})),
+                decoded(
+                    serde_json::json!({"type": "session_turns", "tag": "cody-1", "turns": [],
+                    "host": "sendai"})
+                ),
                 &tags,
                 Instant::now()
             ),
@@ -1888,5 +1893,408 @@ mod tests {
             );
         }
         assert!(rx.try_recv().is_err(), "a pane reached the requester");
+    }
+
+    const GH: &str = "ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
+
+    fn turns_with(content: &str, host: Option<&str>) -> ServerMsg {
+        ServerMsg::SessionTurns {
+            tag: "cody-1".into(),
+            turns: vec![crate::ipc::stream_json::Turn {
+                id: "t0".into(),
+                user_input: "hi".into(),
+                timestamp: None,
+                blocks: vec![crate::ipc::stream_json::TurnBlock::ToolResult {
+                    content: content.into(),
+                    is_error: false,
+                    tool_use_id: None,
+                    ts: None,
+                    parent_tool_use_id: None,
+                }],
+                is_complete: true,
+                origin: None,
+                user_parts: Vec::new(),
+            }],
+            host: host.map(String::from),
+        }
+    }
+
+    #[test]
+    fn a_transcript_the_trimming_would_change_is_dropped_and_the_trimmed_one_accepted() {
+        let router = Router::new();
+        let (host_tx, _host_rx) = unbounded_channel();
+        router.register("sendai", Egress::Personal, host_tx);
+        let tags = SensitiveTags::in_memory();
+        let (id, _tx, mut rx) = issue(&router, attach("cody-1", "sendai"), "sendai");
+        let sendai = rec("sendai", Egress::Personal);
+        // An unredacted secret in tool output.
+        let leaky = turns_with(&format!("token {GH}"), Some("sendai"));
+        assert_eq!(
+            router.accept_routed_reply(&sendai, &id, leaky.clone(), &tags, Instant::now()),
+            Err(ReplyDrop::NotChatSafe)
+        );
+        // A 100 KiB tool result.
+        let big = turns_with(&"b".repeat(100 * 1024), Some("sendai"));
+        assert_eq!(
+            router.accept_routed_reply(&sendai, &id, big.clone(), &tags, Instant::now()),
+            Err(ReplyDrop::NotChatSafe)
+        );
+        assert!(rx.try_recv().is_err(), "nothing reached the requester");
+        // The same frames, trimmed, get through (and the id is still live).
+        for frame in [leaky, big] {
+            let trimmed = chat_safe::chat_safe(frame, "sendai");
+            assert_eq!(
+                router.accept_routed_reply(&sendai, &id, trimmed, &tags, Instant::now()),
+                Ok(())
+            );
+            assert!(matches!(rx.try_recv(), Ok(ServerMsg::SessionTurns { .. })));
+        }
+    }
+
+    #[test]
+    fn every_transcript_variant_is_held_to_the_trimming_and_to_the_host_field() {
+        let router = Router::new();
+        let (host_tx, _host_rx) = unbounded_channel();
+        router.register("sendai", Egress::Personal, host_tx);
+        let tags = SensitiveTags::in_memory();
+        let (id, _tx, _rx) = issue(&router, attach("cody-1", "sendai"), "sendai");
+        let sendai = rec("sendai", Egress::Personal);
+        // No host: the transcript frames now carry one, and it must be the record's.
+        assert_eq!(
+            router.accept_routed_reply(&sendai, &id, turns_with("ok", None), &tags, Instant::now()),
+            Err(ReplyDrop::WrongHostField)
+        );
+        let long = "x".repeat(40 * 1024);
+        let delta = ServerMsg::SessionTurnDelta {
+            tag: "cody-1".into(),
+            delta: crate::ipc::stream_json::TurnDelta::BlockAppended {
+                turn_id: "t0".into(),
+                block: crate::ipc::stream_json::TurnBlock::text(long),
+            },
+            host: Some("sendai".into()),
+        };
+        assert_eq!(
+            router.accept_routed_reply(&sendai, &id, delta, &tags, Instant::now()),
+            Err(ReplyDrop::NotChatSafe)
+        );
+        let origin = ServerMsg::SessionTurnOrigin {
+            tag: "cody-1".into(),
+            turn_id: "t0".into(),
+            origin: crate::ipc::stream_json::TurnOrigin::LocalCommand {
+                command: "/x".into(),
+                args: String::new(),
+                output: format!("out {GH}"),
+                stream: "stdout".into(),
+                truncated: false,
+                compact: None,
+            },
+            host: Some("sendai".into()),
+        };
+        assert_eq!(
+            router.accept_routed_reply(&sendai, &id, origin, &tags, Instant::now()),
+            Err(ReplyDrop::NotChatSafe)
+        );
+    }
+
+    #[test]
+    fn a_work_hosts_transcript_reply_is_dropped_as_a_work_host() {
+        let router = Router::new();
+        let (host_tx, _host_rx) = unbounded_channel();
+        router.register("sendai", Egress::Personal, host_tx);
+        let tags = SensitiveTags::in_memory();
+        let (id, _tx, mut rx) = issue(&router, attach("cody-1", "sendai"), "sendai");
+        let frame = chat_safe::chat_safe(turns_with("ok", Some("sendai")), "sendai");
+        assert_eq!(
+            router.accept_routed_reply(
+                &rec("sendai", Egress::Work),
+                &id,
+                frame,
+                &tags,
+                Instant::now()
+            ),
+            Err(ReplyDrop::WorkHost)
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_attach_refusal_is_delivered_and_retires_the_id() {
+        let router = Router::new();
+        let (host_tx, _host_rx) = unbounded_channel();
+        router.register("sendai", Egress::Personal, host_tx);
+        let tags = SensitiveTags::in_memory();
+        let (id, _tx, mut rx) = issue(&router, attach("cody-1", "sendai"), "sendai");
+        let sendai = rec("sendai", Egress::Personal);
+        let refusal = |tag: &str, host: Option<&str>| ServerMsg::SessionAttachRefused {
+            tag: tag.into(),
+            host: host.map(String::from),
+            reason: AttachRefusal::Resync,
+        };
+        // Held to the request's focus and the record's host like any reply.
+        assert_eq!(
+            router.accept_routed_reply(
+                &sendai,
+                &id,
+                refusal("cody-2", Some("sendai")),
+                &tags,
+                Instant::now()
+            ),
+            Err(ReplyDrop::WrongTag)
+        );
+        assert_eq!(
+            router.accept_routed_reply(
+                &sendai,
+                &id,
+                refusal("cody-1", Some("kobe")),
+                &tags,
+                Instant::now()
+            ),
+            Err(ReplyDrop::WrongHostField)
+        );
+        assert_eq!(
+            router.accept_routed_reply(
+                &sendai,
+                &id,
+                refusal("cody-1", Some("sendai")),
+                &tags,
+                Instant::now()
+            ),
+            Ok(())
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ServerMsg::SessionAttachRefused {
+                reason: AttachRefusal::Resync,
+                ..
+            })
+        ));
+        assert_eq!(router.outstanding(), 0, "the refusal retired the attach id");
+    }
+
+    #[test]
+    fn an_attach_for_a_tag_the_host_never_published_is_refused_by_the_primary() {
+        let router = Router::new();
+        let (host_tx, mut host_rx) = unbounded_channel();
+        router.register("sendai", Egress::Personal, host_tx);
+        let (req_tx, mut req_rx) = unbounded_channel();
+        let now = Instant::now();
+        // Nothing published yet.
+        assert_eq!(
+            router.route("sendai", attach("cody-1", "sendai"), &req_tx, "c1", now),
+            Routed::Refused
+        );
+        match req_rx.try_recv() {
+            Ok(ServerMsg::SessionAttachRefused { tag, host, reason }) => {
+                assert_eq!(
+                    (tag.as_str(), host.as_deref(), reason),
+                    ("cody-1", Some("sendai"), AttachRefusal::StaysOnHost)
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(host_rx.try_recv().is_err(), "nothing went down to the host");
+        assert_eq!(router.outstanding(), 0);
+        // Another focus is published; this one still is not.
+        publish(&router, "sendai", "cody-2");
+        assert_eq!(
+            router.route("sendai", attach("cody-1", "sendai"), &req_tx, "c1", now),
+            Routed::Refused
+        );
+        assert_eq!(
+            router.route("sendai", attach("cody-2", "sendai"), &req_tx, "c1", now),
+            Routed::Sent
+        );
+    }
+
+    #[test]
+    fn what_a_host_publishes_is_replaced_by_its_registry_and_forgotten_when_it_leaves() {
+        let router = Router::new();
+        let (host_tx, _host_rx) = unbounded_channel();
+        let conn = router.register("sendai", Egress::Personal, host_tx);
+        let (req_tx, _req_rx) = unbounded_channel();
+        let now = Instant::now();
+        let registry = |tags: &[&str]| ServerMsg::FocusRegistryUpdated {
+            focuses: tags
+                .iter()
+                .map(|t| {
+                    serde_json::from_value(serde_json::json!({
+                        "tag": t, "display_name": "d", "agent_name": "cody", "is_built_in": false,
+                    }))
+                    .unwrap()
+                })
+                .collect(),
+            host: Some("sendai".into()),
+        };
+        router.observe_published("sendai", &registry(&["a", "b"]));
+        let at = |tag: &str, i: u64| {
+            router.route(
+                "sendai",
+                attach(tag, "sendai"),
+                &req_tx,
+                &format!("c{i}"),
+                now,
+            )
+        };
+        assert_eq!(at("a", 1), Routed::Sent);
+        // A newer registry replaces the set: `a` is gone.
+        router.observe_published("sendai", &registry(&["b"]));
+        assert_eq!(at("a", 2), Routed::Refused);
+        assert_eq!(at("b", 3), Routed::Sent);
+        // Frames that are not focus lists change nothing.
+        router.observe_published("sendai", &ServerMsg::Pong);
+        assert_eq!(at("b", 4), Routed::Sent);
+        // A host that is not connected has no set to learn.
+        router.observe_published("kobe", &registry(&["a"]));
+        // The uplink ending forgets it all.
+        router.unregister("sendai", conn);
+        let (host_tx, _host_rx) = unbounded_channel();
+        router.register("sendai", Egress::Personal, host_tx);
+        assert_eq!(at("b", 5), Routed::Refused);
+    }
+
+    #[test]
+    fn a_focus_list_the_host_answered_with_also_tells_the_router_what_it_publishes() {
+        let router = Router::new();
+        let (host_tx, _host_rx) = unbounded_channel();
+        router.register("sendai", Egress::Personal, host_tx);
+        let tags = SensitiveTags::in_memory();
+        let (id, _tx, _rx) = issue(
+            &router,
+            ClientMsg::FocusList {
+                host: Some("sendai".into()),
+            },
+            "sendai",
+        );
+        let meta: crate::ipc::protocol::FocusMeta = serde_json::from_value(serde_json::json!({
+            "tag": "cody-9", "display_name": "d", "agent_name": "cody", "is_built_in": false,
+        }))
+        .unwrap();
+        let list = ServerMsg::FocusListResp {
+            focuses: vec![meta],
+            host: Some("sendai".into()),
+        };
+        assert_eq!(
+            router.accept_routed_reply(
+                &rec("sendai", Egress::Personal),
+                &id,
+                list,
+                &tags,
+                Instant::now()
+            ),
+            Ok(())
+        );
+        let (req_tx, _req_rx) = unbounded_channel();
+        assert_eq!(
+            router.route(
+                "sendai",
+                attach("cody-9", "sendai"),
+                &req_tx,
+                "c9",
+                Instant::now()
+            ),
+            Routed::Sent
+        );
+    }
+
+    #[test]
+    fn attaches_over_the_rate_are_busy_and_the_bucket_refills_and_is_forgotten() {
+        let router = Router::new();
+        let (host_tx, _host_rx) = unbounded_channel();
+        router.register("sendai", Egress::Personal, host_tx);
+        let (req_tx, _req_rx) = unbounded_channel();
+        let t0 = Instant::now();
+        for i in 0..8 {
+            publish(&router, "sendai", &format!("t{i}"));
+        }
+        let go = |i: usize, at: Instant| {
+            router.route(
+                "sendai",
+                attach(&format!("t{i}"), "sendai"),
+                &req_tx,
+                "c1",
+                at,
+            )
+        };
+        let results: Vec<Routed> = (0..8).map(|i| go(i, t0)).collect();
+        assert_eq!(
+            results.iter().filter(|r| **r == Routed::Sent).count(),
+            ATTACH_BURST as usize,
+            "{results:?}"
+        );
+        assert!(results[ATTACH_BURST as usize..]
+            .iter()
+            .all(|r| *r == Routed::Unavailable(HostUnavailableReason::Busy)));
+        // Another connection has its own bucket.
+        assert_eq!(
+            router.route("sendai", attach("t6", "sendai"), &req_tx, "c2", t0),
+            Routed::Sent
+        );
+        // Two seconds earn one more attach at 0.5 a second.
+        assert_eq!(go(5, t0 + Duration::from_secs(2)), Routed::Sent);
+        assert_eq!(
+            go(6, t0 + Duration::from_secs(2)),
+            Routed::Unavailable(HostUnavailableReason::Busy)
+        );
+        // A connection that goes away starts over.
+        router.drop_requester("c1");
+        assert_eq!(go(7, t0 + Duration::from_secs(2)), Routed::Sent);
+    }
+
+    #[test]
+    fn a_satellite_cannot_publish_a_transcript_or_an_attach_refusal() {
+        let tags = SensitiveTags::in_memory();
+        let frames = [
+            turns_with("ok", Some("kobe")),
+            ServerMsg::SessionTurnDelta {
+                tag: "cody-1".into(),
+                delta: crate::ipc::stream_json::TurnDelta::TurnCompleted {
+                    turn_id: "t0".into(),
+                    summary: crate::ipc::stream_json::ResultSummary {
+                        duration_ms: 1,
+                        cost_usd: 0.0,
+                        is_error: false,
+                        interrupted: false,
+                    },
+                    context_tokens: None,
+                },
+                host: Some("kobe".into()),
+            },
+            ServerMsg::SessionTurnOrigin {
+                tag: "cody-1".into(),
+                turn_id: "t0".into(),
+                origin: crate::ipc::stream_json::TurnOrigin::Unknown,
+                host: Some("kobe".into()),
+            },
+            ServerMsg::SessionAttachRefused {
+                tag: "cody-1".into(),
+                host: Some("kobe".into()),
+                reason: AttachRefusal::StaysOnHost,
+            },
+        ];
+        for egress in [Egress::Work, Egress::Personal] {
+            for frame in &frames {
+                assert_eq!(
+                    ingest_from_satellite(&rec("kobe", egress), frame.clone(), &tags).unwrap_err(),
+                    IngestDrop::NeverFromSatellite,
+                    "{frame:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_transcript_variants_and_the_refusal_name_their_host_and_focus() {
+        for frame in [
+            turns_with("ok", Some("sendai")),
+            ServerMsg::SessionAttachRefused {
+                tag: "cody-1".into(),
+                host: Some("sendai".into()),
+                reason: AttachRefusal::Busy,
+            },
+        ] {
+            assert_eq!(server_msg_host(&frame), Some(Some("sendai")));
+            assert_eq!(server_msg_tag(&frame), MsgTag::Tag("cody-1"));
+        }
+        assert_eq!(server_msg_host(&turns_with("ok", None)), Some(None));
     }
 }

@@ -537,9 +537,7 @@ impl Forwarder {
     /// not share transcripts, and not for an unknown or PHI-scoped focus or a
     /// sensitive one.
     pub fn attach_allowed(&self, tag: &str) -> bool {
-        self.share_transcripts
-            && self.phi.tag_is_shareable(tag)
-            && !self.tags.tag_is_sensitive(tag)
+        self.share_transcripts && self.phi.tag_is_shareable(tag) && !self.tags.tag_is_sensitive(tag)
     }
 
     /// Re-read the daemon's focus registry (the authority on which tag is
@@ -1459,11 +1457,7 @@ fn handle_request(
         _ => None,
     };
     let refuse_attach = |shared: &Arc<Mutex<Shared>>, tag: &str, reason: AttachRefusal| {
-        shared
-            .lock()
-            .unwrap()
-            .forwarder
-            .attach_refusal(tag, reason)
+        shared.lock().unwrap().forwarder.attach_refusal(tag, reason)
     };
     if routed.live.len() >= MAX_ROUTED && !routed.live.contains_key(&id) {
         let frame = match &attach_tag {
@@ -1505,8 +1499,7 @@ fn handle_request(
             return;
         }
     }
-    let attach = attach_tag.is_some();
-    let (tx, mut rx) = mpsc::unbounded_channel::<ServerMsg>();
+    let (tx, rx) = mpsc::unbounded_channel::<ServerMsg>();
     if refused {
         let _ = tx.send(withheld_msg());
     } else if !routed.live.contains_key(&id) {
@@ -1515,114 +1508,153 @@ fn handle_request(
     let dispatch = env.dispatch.clone();
     let shared = Arc::clone(shared);
     let out = out.clone();
-    let reply_id = id.clone();
     let key_for_task = key.clone();
-    let is_refused = refused;
     if !refused {
         env.dispatch.run_routed(msg, &key, &tx);
     }
-    let task = tokio::spawn(async move {
-        let started = Instant::now();
-        // An attach is checked on a timer too, so a focus that turns sensitive
-        // while its session is idle stops being served within a tick.
-        let mut recheck = tokio::time::interval_at(
-            tokio::time::Instant::now() + ATTACH_RECHECK,
-            ATTACH_RECHECK,
-        );
-        recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Set when a reply of this attach could not be queued: the phone's
-        // copy has a gap, so the attach ends with `resync` instead.
-        let mut gap_since: Option<Instant> = None;
-        loop {
-            let frame: Option<ServerMsg> = if attach {
-                tokio::select! {
-                    m = rx.recv() => match m {
-                        Some(m) => Some(m),
-                        None => break,
-                    },
-                    _ = recheck.tick() => None,
-                }
-            } else {
-                let left = ROUTED_TTL.saturating_sub(started.elapsed());
-                match tokio::time::timeout(left, rx.recv())
-                    .await
-                    .unwrap_or_default()
-                {
-                    Some(m) => Some(m),
-                    None => break,
-                }
-            };
-            if let Some(tag) = attach_tag.as_deref() {
-                // Still shareable? (Every frame and every tick.)
-                let registry = dispatch.focus_registry();
-                let withdrawn = {
-                    let mut sh = shared.lock().unwrap();
-                    sh.forwarder.refresh_registry(&registry);
-                    (!sh.forwarder.attach_allowed(tag))
-                        .then(|| sh.forwarder.attach_refusal(tag, AttachRefusal::StaysOnHost))
-                };
-                if let Some(refusal) = withdrawn {
-                    if let Some(msg) = refusal {
-                        let _ = out.try_send(UplinkFrame::Reply {
-                            id: reply_id.clone(),
-                            msg,
-                        });
-                    }
-                    break;
-                }
-                // A gap: say so once there is room, and end the read. With no
-                // room for `ROUTED_TTL`, end it without a frame.
-                if let Some(since) = gap_since {
-                    let sent = {
-                        let sh = shared.lock().unwrap();
-                        sh.forwarder.attach_refusal(tag, AttachRefusal::Resync)
-                    }
-                    .is_none_or(|msg| {
-                        out.try_send(UplinkFrame::Reply {
-                            id: reply_id.clone(),
-                            msg,
-                        })
-                        .is_ok()
-                    });
-                    if sent || since.elapsed() >= ROUTED_TTL {
-                        break;
-                    }
-                    continue;
-                }
-            }
-            let Some(m) = frame else { continue };
-            let is_refusal = matches!(m, ServerMsg::Error { .. } | ServerMsg::Withheld { .. });
-            let registry = dispatch.focus_registry();
-            let filtered = {
-                let mut sh = shared.lock().unwrap();
-                sh.forwarder.refresh_registry(&registry);
-                sh.forwarder.reply(m)
-            };
-            if let Some(m) = filtered {
-                if out
-                    .try_send(UplinkFrame::Reply {
-                        id: reply_id.clone(),
-                        msg: m,
-                    })
-                    .is_err()
-                {
-                    note_dropped("a routed reply (the uplink's queue is full)");
-                    if attach {
-                        gap_since = Some(Instant::now());
-                    }
-                }
-            }
-            // A refusal ends the read: nothing more will be asked of it.
-            if is_refusal || is_refused {
-                break;
-            }
-        }
-        dispatch.close_routed(&key_for_task);
-    });
+    let task = tokio::spawn(serve_routed(RoutedRead {
+        rx,
+        attach_tag,
+        is_refused: refused,
+        reply_id: id.clone(),
+        out,
+        shared,
+        dispatch,
+        key: key_for_task,
+    }));
     if let Some(old) = routed.live.insert(id, task) {
         old.abort();
     }
     drop(tx);
+}
+
+/// What one routed read's task needs.
+struct RoutedRead {
+    /// The local connection's frames: what the read produced.
+    rx: mpsc::UnboundedReceiver<ServerMsg>,
+    /// The tag of an attach (a live subscription); `None` for a single answer.
+    attach_tag: Option<String>,
+    /// The request was refused up front: the one frame in `rx` is the refusal.
+    is_refused: bool,
+    reply_id: String,
+    out: mpsc::Sender<UplinkFrame>,
+    shared: Arc<Mutex<Shared>>,
+    dispatch: LocalDispatch,
+    key: String,
+}
+
+/// Carry one routed read's frames up the uplink, each through the forwarder,
+/// until it ends. A single answer ends at its first refusal or after
+/// [`ROUTED_TTL`]; an attach lives until the primary detaches it, and ends
+/// itself when its focus stops being shareable (checked on every frame and
+/// every [`ATTACH_RECHECK`], so an idle session is covered) or when a frame
+/// of it could not be queued (`resync`).
+async fn serve_routed(read: RoutedRead) {
+    let RoutedRead {
+        mut rx,
+        attach_tag,
+        is_refused,
+        reply_id,
+        out,
+        shared,
+        dispatch,
+        key,
+    } = read;
+    let attach = attach_tag.is_some();
+    let started = tokio::time::Instant::now();
+    // An attach is checked on a timer too, so a focus that turns sensitive
+    // while its session is idle stops being served within a tick.
+    let mut recheck =
+        tokio::time::interval_at(tokio::time::Instant::now() + ATTACH_RECHECK, ATTACH_RECHECK);
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Set when a reply of this attach could not be queued: the phone's copy has
+    // a gap, so the attach ends with `resync` instead.
+    let mut gap_since: Option<tokio::time::Instant> = None;
+    loop {
+        let frame: Option<ServerMsg> = if attach {
+            tokio::select! {
+                m = rx.recv() => match m {
+                    Some(m) => Some(m),
+                    None => break,
+                },
+                _ = recheck.tick() => None,
+            }
+        } else {
+            let left = ROUTED_TTL.saturating_sub(started.elapsed());
+            match tokio::time::timeout(left, rx.recv())
+                .await
+                .unwrap_or_default()
+            {
+                Some(m) => Some(m),
+                None => break,
+            }
+        };
+        if let Some(tag) = attach_tag.as_deref() {
+            // Still shareable? (Every frame and every tick.)
+            let registry = dispatch.focus_registry();
+            let withdrawn = {
+                let mut sh = shared.lock().unwrap();
+                sh.forwarder.refresh_registry(&registry);
+                (!sh.forwarder.attach_allowed(tag))
+                    .then(|| sh.forwarder.attach_refusal(tag, AttachRefusal::StaysOnHost))
+            };
+            if let Some(refusal) = withdrawn {
+                if let Some(msg) = refusal {
+                    let _ = out.try_send(UplinkFrame::Reply {
+                        id: reply_id.clone(),
+                        msg,
+                    });
+                }
+                break;
+            }
+            // A gap: say so once there is room, and end the read. With no room
+            // for `ROUTED_TTL`, end it without a frame.
+            if let Some(since) = gap_since {
+                let sent = {
+                    let sh = shared.lock().unwrap();
+                    sh.forwarder.attach_refusal(tag, AttachRefusal::Resync)
+                }
+                .is_none_or(|msg| {
+                    out.try_send(UplinkFrame::Reply {
+                        id: reply_id.clone(),
+                        msg,
+                    })
+                    .is_ok()
+                });
+                if sent || since.elapsed() >= ROUTED_TTL {
+                    break;
+                }
+                continue;
+            }
+        }
+        let Some(m) = frame else { continue };
+        let is_refusal = matches!(m, ServerMsg::Error { .. } | ServerMsg::Withheld { .. });
+        let registry = dispatch.focus_registry();
+        let filtered = {
+            let mut sh = shared.lock().unwrap();
+            sh.forwarder.refresh_registry(&registry);
+            sh.forwarder.reply(m)
+        };
+        if let Some(m) = filtered {
+            if out
+                .try_send(UplinkFrame::Reply {
+                    id: reply_id.clone(),
+                    msg: m,
+                })
+                .is_err()
+            {
+                note_dropped("a routed reply (the uplink's queue is full)");
+                if attach {
+                    gap_since = Some(tokio::time::Instant::now());
+                }
+            }
+        }
+        // A refusal ends the read: nothing more will be asked of it.
+        if is_refusal || is_refused {
+            break;
+        }
+    }
+    dispatch.close_routed(&key);
 }
 
 #[cfg(test)]
@@ -2133,6 +2165,128 @@ mod tests {
             }),
             "an unknown tag is refused"
         );
+    }
+
+    const GH: &str = "ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
+
+    fn turns_frame(tag: &str, content: &str) -> ServerMsg {
+        ServerMsg::SessionTurns {
+            tag: tag.into(),
+            turns: vec![crate::ipc::stream_json::Turn {
+                id: "t0".into(),
+                user_input: "hi".into(),
+                timestamp: None,
+                blocks: vec![crate::ipc::stream_json::TurnBlock::ToolResult {
+                    content: content.into(),
+                    is_error: false,
+                    tool_use_id: None,
+                    ts: None,
+                    parent_tool_use_id: None,
+                }],
+                is_complete: true,
+                origin: None,
+                user_parts: Vec::new(),
+            }],
+            host: None,
+        }
+    }
+
+    #[test]
+    fn a_transcript_reply_is_stamped_and_chat_safe() {
+        let mut f = forwarder(Egress::Personal);
+        f.refresh_registry(&[focus("cody-b", "/code/blog")]);
+        let out = f
+            .reply(turns_frame(
+                "cody-b",
+                &format!("key {GH} {}", "p".repeat(40_000)),
+            ))
+            .expect("a transcript of a shareable focus is answered");
+        let json = serde_json::to_string(&out).unwrap();
+        assert!(!json.contains(GH), "{json}");
+        assert_eq!(server_msg_host(&out), Some(Some("kobe")));
+        let ServerMsg::SessionTurns { turns, .. } = &out else {
+            panic!("{out:?}")
+        };
+        let crate::ipc::stream_json::TurnBlock::ToolResult { content, .. } = &turns[0].blocks[0]
+        else {
+            panic!()
+        };
+        assert!(content.len() <= crate::ipc::chat_safe::TOOL_OUTPUT_CAP);
+        assert!(content.ends_with("[truncated, full output on kobe]"));
+        // What the primary will check, it accepts.
+        assert!(crate::ipc::chat_safe::is_chat_safe(&out, "kobe"));
+        // A transcript of an unknown focus is not answered.
+        assert!(f.reply(turns_frame("cody-unknown", "x")).is_none());
+    }
+
+    #[test]
+    fn a_routed_attach_carries_no_pane_content() {
+        let mut f = forwarder(Egress::Personal);
+        f.refresh_registry(&[focus("cody-b", "/code/blog")]);
+        let pane = ServerMsg::PaneContent {
+            tag: "cody-b".into(),
+            pane_id: "p".into(),
+            content: crate::ipc::protocol::PaneContentWire::Text { text: "hi".into() },
+            freshness: None,
+            address: None,
+        };
+        assert!(f.reply(pane).is_none());
+    }
+
+    #[test]
+    fn a_transcript_or_an_attach_refusal_is_never_published() {
+        let mut f = forwarder(Egress::Personal);
+        f.refresh_registry(&[focus("cody-b", "/code/blog")]);
+        let frames = [
+            f.reply(turns_frame("cody-b", "ok")).unwrap(),
+            f.attach_refusal("cody-b", AttachRefusal::Busy).unwrap(),
+        ];
+        for frame in frames {
+            assert!(f.publish(frame).is_none());
+        }
+    }
+
+    #[test]
+    fn a_transcript_is_served_only_for_a_known_shareable_focus_on_a_sharing_host() {
+        let tags = SensitiveTags::in_memory();
+        let make = |egress, share| {
+            let mut f = Forwarder::new(
+                "kobe".into(),
+                egress,
+                key(),
+                tags.clone(),
+                vec!["admin-portal".into()],
+                None,
+            )
+            .with_share_transcripts(share);
+            f.refresh_registry(&[
+                focus("cody-phi", "/code/admin-portal"),
+                focus("cody-b", "/code/blog"),
+                focus("cody-s", "/code/blog"),
+            ]);
+            f
+        };
+        tags.mark_tag("cody-s");
+        let f = make(Egress::Personal, true);
+        assert!(f.attach_allowed("cody-b"));
+        assert!(!f.attach_allowed("cody-phi"), "a PHI repo");
+        assert!(!f.attach_allowed("cody-s"), "a sensitive focus");
+        assert!(!f.attach_allowed("cody-unknown"), "an unknown focus");
+        assert!(
+            !make(Egress::Personal, false).attach_allowed("cody-b"),
+            "share_transcripts = false"
+        );
+        // The refusal names the host and focus; a work host answers nothing.
+        match f.attach_refusal("cody-b", AttachRefusal::StaysOnHost) {
+            Some(ServerMsg::SessionAttachRefused { tag, host, reason }) => assert_eq!(
+                (tag.as_str(), host.as_deref(), reason),
+                ("cody-b", Some("kobe"), AttachRefusal::StaysOnHost)
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert!(make(Egress::Work, true)
+            .attach_refusal("cody-b", AttachRefusal::StaysOnHost)
+            .is_none());
     }
 
     #[test]
@@ -2667,6 +2821,46 @@ mod tests {
             );
         }
 
+        /// The daemon's focus registry, as `handle_request` re-reads it.
+        fn set_registry(&self, focuses: Vec<crate::ipc::protocol::FocusMeta>) {
+            self.mgr.lock().unwrap().set_focus_registry(focuses);
+        }
+
+        /// The primary routes a `SessionAttach` of `tag` under `id`.
+        fn attach(&mut self, id: &str, tag: &str) {
+            handle_request(
+                &self.env,
+                &self.shared,
+                &mut self.routed,
+                &self.out,
+                true,
+                id.to_string(),
+                ClientMsg::SessionAttach {
+                    tag: tag.to_string(),
+                    host: None,
+                },
+            );
+        }
+
+        /// The next reply must be this refusal of `tag`.
+        async fn expect_refusal(&mut self, id: &str, tag: &str, want: AttachRefusal) {
+            let (answered, msg) = self.next_reply().await;
+            assert_eq!(answered, id);
+            match msg {
+                ServerMsg::SessionAttachRefused {
+                    tag: t,
+                    host,
+                    reason,
+                } => {
+                    assert_eq!(
+                        (t.as_str(), host.as_deref(), reason),
+                        (tag, Some("kobe"), want)
+                    );
+                }
+                other => panic!("expected a typed refusal, got {other:?}"),
+            }
+        }
+
         /// Is a local connection standing in for the requester `id` open?
         fn opened(&self, id: &str) -> bool {
             self.mgr
@@ -2766,6 +2960,193 @@ mod tests {
         rig.request("");
         assert!(!rig.opened(""), "no read was opened");
         rig.assert_silent().await;
+    }
+
+    // ── a routed attach: typed refusals, the re-check, resync ─────────────────
+
+    #[tokio::test]
+    async fn an_attach_for_an_unknown_phi_or_sensitive_focus_is_refused_typed_and_opens_nothing() {
+        let mut rig = RoutedRig::new();
+        rig.set_registry(vec![
+            focus("cody-phi", "/code/admin-portal-feat-x"),
+            focus("cody-s", "/code/blog"),
+            focus("cody-b", "/code/blog"),
+        ]);
+        rig.env.sensitive.mark_tag("cody-s");
+        for (id, tag) in [("a1", "cody-unknown"), ("a2", "cody-phi"), ("a3", "cody-s")] {
+            rig.attach(id, tag);
+            rig.expect_refusal(id, tag, AttachRefusal::StaysOnHost)
+                .await;
+            assert!(!rig.opened(id), "{tag}: no peer was opened");
+        }
+        rig.assert_silent().await;
+    }
+
+    #[tokio::test]
+    async fn a_host_that_shares_no_transcripts_refuses_every_attach_but_answers_other_reads() {
+        let mut rig = RoutedRig::new();
+        rig.set_registry(vec![focus("cody-b", "/code/blog")]);
+        {
+            let mut sh = shared_for(Egress::Personal, &rig.env.sensitive);
+            sh.forwarder = sh.forwarder.with_share_transcripts(false);
+            *rig.shared.lock().unwrap() = sh;
+        }
+        rig.attach("a1", "cody-b");
+        rig.expect_refusal("a1", "cody-b", AttachRefusal::StaysOnHost)
+            .await;
+        assert!(!rig.opened("a1"));
+        rig.request("r1");
+        let (_, msg) = rig.next_reply().await;
+        assert!(matches!(msg, ServerMsg::SessionListResp { .. }), "{msg:?}");
+    }
+
+    #[tokio::test]
+    async fn an_attach_beyond_the_cap_is_answered_busy() {
+        let mut rig = RoutedRig::new();
+        rig.set_registry(vec![focus("cody-b", "/code/blog")]);
+        rig.fill_to_the_cap().await;
+        rig.attach("one-too-many", "cody-b");
+        rig.expect_refusal("one-too-many", "cody-b", AttachRefusal::Busy)
+            .await;
+        assert!(!rig.opened("one-too-many"));
+    }
+
+    /// The frames of an attach, fed by hand, through `serve_routed`.
+    struct AttachTask {
+        feed: mpsc::UnboundedSender<ServerMsg>,
+        out_rx: mpsc::Receiver<UplinkFrame>,
+        out: mpsc::Sender<UplinkFrame>,
+        task: tokio::task::JoinHandle<()>,
+        rig: RoutedRig,
+    }
+
+    fn start_attach_task(out_capacity: usize) -> AttachTask {
+        let rig = RoutedRig::new();
+        rig.set_registry(vec![focus("cody-b", "/code/blog")]);
+        let (feed, rx) = mpsc::unbounded_channel();
+        let (out, out_rx) = mpsc::channel(out_capacity);
+        let task = tokio::spawn(serve_routed(RoutedRead {
+            rx,
+            attach_tag: Some("cody-b".into()),
+            is_refused: false,
+            reply_id: "a1".into(),
+            out: out.clone(),
+            shared: Arc::clone(&rig.shared),
+            dispatch: rig.env.dispatch.clone(),
+            key: "uplink:a1".into(),
+        }));
+        AttachTask {
+            feed,
+            out_rx,
+            out,
+            task,
+            rig,
+        }
+    }
+
+    fn state_frame() -> ServerMsg {
+        ServerMsg::SessionState {
+            tag: "cody-b".into(),
+            state: crate::ipc::stream_json::SessionState::Idle,
+            host: None,
+        }
+    }
+
+    fn reply_msg(frame: UplinkFrame) -> ServerMsg {
+        match frame {
+            UplinkFrame::Reply { msg, .. } => msg,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_focus_that_turns_sensitive_while_idle_is_refused_within_two_seconds() {
+        let mut t = start_attach_task(8);
+        t.feed.send(state_frame()).unwrap();
+        assert!(matches!(
+            reply_msg(t.out_rx.recv().await.unwrap()),
+            ServerMsg::SessionState { .. }
+        ));
+        // The session is idle: no frame arrives. The focus becomes sensitive.
+        t.rig.env.sensitive.mark_tag("cody-b");
+        tokio::time::sleep(Duration::from_millis(1900)).await;
+        match reply_msg(t.out_rx.try_recv().expect("refused within 2 s")) {
+            ServerMsg::SessionAttachRefused { reason, .. } => {
+                assert_eq!(reason, AttachRefusal::StaysOnHost)
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(t.task.await.is_ok(), "the read ended");
+        // And nothing more is sent for it.
+        let _ = t.feed.send(state_frame());
+        assert!(t.out_rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_focus_that_turns_phi_scoped_is_refused_on_its_next_frame() {
+        let mut t = start_attach_task(8);
+        t.rig
+            .set_registry(vec![focus("cody-b", "/code/admin-portal-feat-x")]);
+        t.feed.send(state_frame()).unwrap();
+        match reply_msg(t.out_rx.recv().await.unwrap()) {
+            ServerMsg::SessionAttachRefused { reason, .. } => {
+                assert_eq!(reason, AttachRefusal::StaysOnHost)
+            }
+            other => panic!("the frame must not be sent: {other:?}"),
+        }
+        assert!(t.out_rx.try_recv().is_err(), "no transcript frame follows");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_reply_ends_the_attach_with_resync_once_there_is_room() {
+        let mut t = start_attach_task(1);
+        // The uplink queue is full of something else.
+        t.out
+            .try_send(UplinkFrame::Reply {
+                id: "other".into(),
+                msg: ServerMsg::Pong,
+            })
+            .unwrap();
+        t.feed.send(state_frame()).unwrap(); // dropped: the gap
+        t.feed.send(state_frame()).unwrap(); // no room for the refusal yet
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!t.task.is_finished(), "waiting for room");
+        // Room again: the refusal goes out (on the next tick) and the read ends.
+        assert!(matches!(
+            reply_msg(t.out_rx.recv().await.unwrap()),
+            ServerMsg::Pong
+        ));
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        match reply_msg(t.out_rx.try_recv().expect("the resync refusal")) {
+            ServerMsg::SessionAttachRefused { reason, tag, .. } => {
+                assert_eq!((reason, tag.as_str()), (AttachRefusal::Resync, "cody-b"))
+            }
+            other => panic!("{other:?}"),
+        }
+        t.task.await.unwrap();
+        assert!(t.out_rx.try_recv().is_err(), "nothing after the resync");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_attach_that_finds_no_room_for_the_resync_ends_silently_after_the_ttl() {
+        let mut t = start_attach_task(1);
+        t.out
+            .try_send(UplinkFrame::Reply {
+                id: "other".into(),
+                msg: ServerMsg::Pong,
+            })
+            .unwrap();
+        t.feed.send(state_frame()).unwrap();
+        tokio::time::sleep(ROUTED_TTL + Duration::from_secs(2)).await;
+        assert!(t.task.is_finished(), "gave up");
+        // Only the filler is in the queue: no refusal was ever sent.
+        assert!(matches!(
+            reply_msg(t.out_rx.try_recv().unwrap()),
+            ServerMsg::Pong
+        ));
+        assert!(t.out_rx.try_recv().is_err());
     }
 
     // ── a pairing cancel is not lost to a full queue ──────────────────────────
