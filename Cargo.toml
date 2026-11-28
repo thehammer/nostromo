@@ -88,8 +88,8 @@ chrono = { version = "0.4", features = ["serde"] }
 
 # Jonesy: the event plane. Its hub and delivery engine run the Mother job
 # notices (src/mother/notices); jonesy-github is its GitHub source.
-jonesy-core = { git = "https://github.com/thehammer/jonesy", rev = "db9e6b9f3044134924ff267856519d3967830723" }
-jonesy-github = { git = "https://github.com/thehammer/jonesy", rev = "db9e6b9f3044134924ff267856519d3967830723" }
+jonesy-core = { git = "https://github.com/thehammer/jonesy", rev = "13147184f83bcd34d3e87dddf788bdc32a3d06f4" }
+jonesy-github = { git = "https://github.com/thehammer/jonesy", rev = "13147184f83bcd34d3e87dddf788bdc32a3d06f4" }
 chrono-tz = "0.10"
 notify = "6"
 clap = { version = "4", features = ["derive"] }
