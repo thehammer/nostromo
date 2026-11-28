@@ -35,12 +35,14 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  # Decides whether the Swift jobs below can be skipped. They are skipped only
-  # on a pull request whose every changed path is provably irrelevant to Swift
-  # (see scripts/ci_changes.py: default-run, short allow-list). Push and
-  # dispatch events always run them. The job always succeeds, so it never
-  # blocks a merge by itself; if the classification fails for any reason the
-  # output is `true` and the Swift jobs run.
+  # Decides which job groups below can be skipped, with two outputs:
+  #   swift: the Swift jobs (Mac tests, NostromoKit, iOS build);
+  #   code:  the Rust jobs (fmt, clippy, tests) and `Python tooling tests`.
+  # A group is skipped only on a pull request whose every changed path is
+  # provably irrelevant to it (see scripts/ci_changes.py: default-run, short
+  # allow-lists). Push and dispatch events always run everything. The job
+  # always succeeds, so it never blocks a merge by itself; if the classification
+  # fails for any reason both outputs are `true` and everything runs.
   changes:
     name: ${{ github.event_name == 'workflow_dispatch' && 'Detect changed paths (dispatch)' || 'Detect changed paths' }}
     # Pinned, not ubuntu-latest: a moving image broke the PTY tests on 2026-11-16; bump on purpose, after the tests tolerate it.
@@ -48,6 +50,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       swift: ${{ steps.classify.outputs.swift }}
+      code: ${{ steps.classify.outputs.code }}
 
     steps:
       # The pull_request checkout is the merge commit of the PR head into the
@@ -63,15 +66,20 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           swift=true
+          code=true
           if [ "$EVENT_NAME" = pull_request ] && git rev-parse --verify --quiet 'HEAD^2' >/dev/null; then
             # --no-renames lists both sides of a rename; -z keeps odd filenames unquoted.
-            if out=$(git diff -z --no-renames --name-only 'HEAD^1' HEAD | python3 scripts/ci_changes.py) \
-               && [ "$out" = "swift=false" ]; then
-              swift=false
+            # Each output is taken only from an exact `<name>=false` line, so any other
+            # result (an error, a missing line, unexpected text) leaves it `true`.
+            if out=$(git diff -z --no-renames --name-only 'HEAD^1' HEAD | python3 scripts/ci_changes.py); then
+              printf '%s\n' "$out" | grep -qx 'swift=false' && swift=false
+              printf '%s\n' "$out" | grep -qx 'code=false' && code=false
             fi
           fi
           echo "swift=$swift" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
           echo "Swift jobs needed: $swift"
+          echo "Rust and Python jobs needed: $code"
           git diff --no-renames --name-only 'HEAD^1' HEAD 2>/dev/null | head -50 || true
 
   # ---------------------------------------------------------------------------
@@ -90,8 +98,18 @@ jobs:
   # `cargo build --all-targets` is gone: `clippy --all-targets` type-checks
   # every target (lib, bins, tests; the repo has no examples or benches) and
   # `cargo nextest run` compiles and links the lib, the bins and every test binary.
+  #
+  # Docs-only gate. The three parts and `Python tooling tests` are gated by the
+  # `code` output of the `changes` job exactly the way the Swift jobs are gated by
+  # `swift` (see "Shared decisions" below): step-level `if:`, no job-level `if:`,
+  # `runs-on` switched to Linux when every step is skipped, check names unchanged.
+  # `code` is `false` only when EVERY changed path is under `docs/` or `.claude/`
+  # (minus the two docs the Rust tests read: scripts/ci_changes.py). Skipped parts
+  # still conclude `success`, so `Build & Lint` below needs no change: it still
+  # fails when any part failed, was cancelled or was skipped by something else.
   # ---------------------------------------------------------------------------
   rust-fmt:
+    needs: changes
     if: github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","rust"]'), inputs.only)
     name: ${{ github.event_name == 'workflow_dispatch' && 'Rust format (dispatch)' || 'Rust format' }}
     # Pinned, not ubuntu-latest: a moving image broke the PTY tests on 2026-11-16; bump on purpose, after the tests tolerate it.
@@ -102,15 +120,18 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust toolchain
+        if: needs.changes.outputs.code == 'true'
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15 (no release tags)
         with:
           toolchain: 1.100.0
           components: rustfmt
 
       - name: Format
+        if: needs.changes.outputs.code == 'true'
         run: cargo fmt --check
 
   rust-clippy:
+    needs: changes
     if: github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","rust"]'), inputs.only)
     name: ${{ github.event_name == 'workflow_dispatch' && 'Rust clippy (dispatch)' || 'Rust clippy' }}
     # Pinned, not ubuntu-latest: a moving image broke the PTY tests on 2026-11-16; bump on purpose, after the tests tolerate it.
@@ -121,17 +142,20 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust toolchain
+        if: needs.changes.outputs.code == 'true'
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15 (no release tags)
         with:
           toolchain: 1.100.0
           components: clippy
 
       - name: Clippy
+        if: needs.changes.outputs.code == 'true'
         run: cargo clippy --all-targets -- -D warnings
 
       # The Linux primary's systemd user unit (dist/systemd). Render the template the way
       # `make install-daemon-linux` does, against a stub binary so ExecStart resolves.
       - name: Verify systemd unit
+        if: needs.changes.outputs.code == 'true'
         run: |
           prefix="$(mktemp -d)"
           mkdir -p "$prefix/bin"
@@ -142,6 +166,7 @@ jobs:
           systemd-analyze verify "$prefix/nostromd.service"
 
   rust-test:
+    needs: changes
     if: github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","rust"]'), inputs.only)
     name: ${{ github.event_name == 'workflow_dispatch' && 'Rust tests (dispatch)' || 'Rust tests' }}
     # Pinned, not ubuntu-latest: a moving image broke the PTY tests on 2026-11-16; bump on purpose, after the tests tolerate it.
@@ -152,6 +177,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust toolchain
+        if: needs.changes.outputs.code == 'true'
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15 (no release tags)
         with:
           toolchain: 1.100.0
@@ -160,6 +186,7 @@ jobs:
       # version, so a new release changes nothing until someone bumps both here.
       # `tests/ci_policy/test_nextest_pin.py` holds the pin.
       - name: Install cargo-nextest
+        if: needs.changes.outputs.code == 'true'
         uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-nextest@0.9.152
@@ -174,6 +201,7 @@ jobs:
       # No retries (`.config/nextest.toml`): a retry would hide a flake.
       # `Build & Lint` still needs this job to succeed: a step timeout fails the job.
       - name: Test
+        if: needs.changes.outputs.code == 'true'
         id: test
         shell: bash
         timeout-minutes: 35
@@ -187,13 +215,14 @@ jobs:
 
       # nextest does not run doc tests.
       - name: Doc tests
+        if: needs.changes.outputs.code == 'true'
         run: cargo test --doc
 
       # nextest prints `SLOW [> 60.000s] <binary> <test>` for a slow test and a
       # `PASS`/`FAIL`/... line with the same `<binary> <test>` when it ends: what
       # is left over is what was running when the step ended.
       - name: Name the tests still running
-        if: ${{ always() && steps.test.outcome != 'success' }}
+        if: ${{ needs.changes.outputs.code == 'true' && always() && steps.test.outcome != 'success' }}
         shell: bash
         run: |
           log="$RUNNER_TEMP/nextest.log"
@@ -229,6 +258,7 @@ jobs:
           [ "$FMT" = success ] && [ "$CLIPPY" = success ] && [ "$TEST" = success ]
 
   python-tooling:
+    needs: changes
     if: github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","python"]'), inputs.only)
     name: ${{ github.event_name == 'workflow_dispatch' && 'Python tooling tests (dispatch)' || 'Python tooling tests' }}
     # macOS, not ubuntu. The suite includes `ShellScriptSyntaxTests` (needs bash
@@ -240,12 +270,13 @@ jobs:
     # exists to catch.
     # Pinned to macos-26 like the Swift jobs, not macos-latest: a runner-image rollover
     # shows up as a diff here, not as an unexplained red.
-    runs-on: macos-26
+    runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-26' || 'ubuntu-24.04' }}
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install shellcheck
+        if: needs.changes.outputs.code == 'true'
         run: brew install shellcheck
 
       # Every dependency the suite needs is installed above, so a skip here means
@@ -262,6 +293,7 @@ jobs:
       # useless as a criterion that cannot fail, which is the defect this whole
       # PR is about; grepping for the report, not the word, is the fix.
       - name: Python tooling tests
+        if: needs.changes.outputs.code == 'true'
         run: |
           set -o pipefail
           make python-test 2>&1 | tee /tmp/pytests.txt
@@ -307,7 +339,8 @@ jobs:
   #     these jobs ("not acquired by Runner of type hosted") and then failed.
   #     Check names and step gates are unchanged; still no job-level `if:` on
   #     the classifier. tests/ci_policy/test_swift_runner_choice.py guards this.
-  #     `Build & Lint` and `Python tooling tests` are never gated.
+  #     `Python tooling tests` (macos-26) uses the same switch on `outputs.code`,
+  #     the Rust parts keep ubuntu-24.04. `Build & Lint` is never gated.
   #   * `macos-26` + an explicitly selected Xcode, same pins as
   #     macos-launch-smoke.yml, so a runner-image rollover shows up as a diff
   #     here rather than as an unexplained red.
