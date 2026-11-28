@@ -203,6 +203,193 @@ fn only_a_github_https_pull_url_is_a_pr() {
     }
 }
 
+// ── the plane's observers ────────────────────────────────────────────────────
+
+/// Everything waiting in an observer's channel, as debug text (a relay event
+/// has no `PartialEq`).
+fn drain(rx: &mut tokio::sync::mpsc::UnboundedReceiver<QueueSignal>) -> Vec<String> {
+    let mut seen = Vec::new();
+    while let Ok(signal) = rx.try_recv() {
+        seen.push(format!("{signal:?}"));
+    }
+    seen
+}
+
+fn review_event() -> RelayEvent {
+    RelayEvent {
+        event_type: "pr.review_submitted".to_owned(),
+        event_id: Some("evt-9".to_owned()),
+        delivered_at: chrono::DateTime::from_timestamp_millis(T0 + 5),
+        repo: Some("Carefeed/app".to_owned()),
+        number: Some(7),
+        head_sha: Some("abc123".to_owned()),
+        reviewer: Some("rev".to_owned()),
+        review_state: Some("changes_requested".to_owned()),
+        state: Some("open".to_owned()),
+        merged: Some(false),
+        draft: Some(false),
+        author: Some("someone".to_owned()),
+        is_bot: Some(false),
+        ci_state: Some("failure".to_owned()),
+        title: Some("Fix the export".to_owned()),
+        url: Some(COVERED.to_owned()),
+        name: None,
+    }
+}
+
+#[test]
+fn every_observer_of_the_plane_gets_each_relay_event_exactly_as_the_relay_sent_it() {
+    let r = Rig::new();
+    let t = tracker_for(&r);
+    let mut queue = r.engine.github_events();
+    let mut authored = r.engine.github_events();
+
+    let sent = [
+        QueueSignal::Event(review_event()),
+        // A CI result names no PR; an unknown type is still passed on.
+        QueueSignal::Event(RelayEvent {
+            event_type: "ci.completed".to_owned(),
+            repo: Some("Carefeed/app".to_owned()),
+            head_sha: Some("abc123".to_owned()),
+            ci_state: Some("failure".to_owned()),
+            name: Some("build".to_owned()),
+            ..Default::default()
+        }),
+        event("pr.some_new_type", None, None, None),
+        merged_event("Carefeed/app", 7),
+    ];
+    for signal in &sent {
+        t.tracker.on_signal(signal);
+    }
+    let expected: Vec<String> = sent.iter().map(|s| format!("{s:?}")).collect();
+    assert_eq!(drain(&mut queue), expected, "in order, field for field");
+    assert_eq!(
+        drain(&mut authored),
+        expected,
+        "each observer gets them all"
+    );
+}
+
+#[test]
+fn a_relay_reconnect_tells_every_observer_to_reconcile() {
+    let r = Rig::new();
+    let t = tracker_for(&r);
+    let mut queue = r.engine.github_events();
+    t.tracker.on_signal(&QueueSignal::Reconnected);
+    assert_eq!(drain(&mut queue), ["Reconnected"]);
+}
+
+#[test]
+fn an_observer_is_shown_events_whether_or_not_notices_are_on_or_any_job_has_the_pr() {
+    let r = Rig::new();
+    r.engine
+        .apply_settings(NoticeScope::Global, None, None, Some(false))
+        .unwrap();
+    let t = tracker_for(&r);
+    let mut queue = r.engine.github_events();
+    t.tracker.on_signal(&merged_event("Carefeed/other", 99));
+    assert_eq!(drain(&mut queue).len(), 1);
+    assert!(r.deliveries().is_empty());
+}
+
+#[test]
+fn only_a_prs_end_is_told_to_the_focus_nothing_else_the_relay_reports_is() {
+    let r = Rig::new();
+    r.jobs(&[pr_job("j1", COVERED)]);
+    settle(&r);
+    let t = tracker_for(&r);
+    let mut queue = r.engine.github_events();
+
+    // F claimed this PR (about its job), and the relay reports a review, new
+    // commits and a CI result on it: the queue sees them, F hears nothing.
+    t.tracker.on_signal(&QueueSignal::Event(review_event()));
+    t.tracker.on_signal(&event(
+        "pr.synchronize",
+        Some("Carefeed/app"),
+        Some(7),
+        None,
+    ));
+    t.tracker
+        .on_signal(&event("ci.completed", Some("Carefeed/app"), Some(7), None));
+    r.after(30 * SEC);
+    r.after(HOUR);
+    assert_eq!(drain(&mut queue).len(), 3);
+    assert_eq!(r.deliveries().len(), 1, "nothing new for F");
+    assert_eq!(r.status("j1"), (NoticeStatus::Told, None));
+    assert_eq!(
+        r.notice("j1").last_state,
+        Some(JobEvent::Succeeded),
+        "the job's record is untouched"
+    );
+
+    t.tracker.on_signal(&merged_event("Carefeed/app", 7));
+    r.after(30 * SEC);
+    assert_eq!(r.deliveries().len(), 2, "the merge is");
+}
+
+#[test]
+fn an_observer_that_went_away_is_forgotten_and_the_others_still_hear() {
+    let r = Rig::new();
+    let t = tracker_for(&r);
+    let gone = r.engine.github_events();
+    let mut queue = r.engine.github_events();
+    drop(gone);
+    t.tracker.on_signal(&merged_event("Carefeed/app", 7));
+    t.tracker.on_signal(&merged_event("Carefeed/app", 8));
+    assert_eq!(drain(&mut queue).len(), 2);
+}
+
+/// A probe that is asked and never answers (a `gh` that hangs).
+#[derive(Default)]
+struct StuckProbe {
+    asked: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl PrStateProbe for StuckProbe {
+    async fn state(&self, _pr: &PrRef) -> Result<PrState, ProbeError> {
+        self.asked.store(true, std::sync::atomic::Ordering::SeqCst);
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn relay_events_reach_observers_while_a_poll_cycle_is_stuck_waiting_on_gh() {
+    let r = Rig::new();
+    r.jobs(&[pr_job("j1", FOREIGN)]);
+    settle(&r);
+    let probe = Arc::new(StuckProbe::default());
+    let status = Arc::new(RelayStatus::new());
+    status.set_connected(true);
+    let clock: Arc<dyn Clock> = Arc::new(r.clock.clone());
+    let tracker = PrTracker::new(r.engine.clone(), probe.clone(), status, clock);
+    let mut queue = r.engine.github_events();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = tracker.spawn(rx);
+
+    // The first cycle starts at once and hangs on the probe.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !probe.asked.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the poll cycle asked the probe");
+
+    tx.send(QueueSignal::Reconnected).unwrap();
+    tx.send(merged_event("Carefeed/app", 7)).unwrap();
+    let seen = tokio::time::timeout(Duration::from_secs(10), async {
+        let first = queue.recv().await.map(|s| format!("{s:?}"));
+        let second = queue.recv().await.map(|s| format!("{s:?}"));
+        (first, second)
+    })
+    .await
+    .expect("observers are not kept waiting by the poll");
+    assert_eq!(seen.0.as_deref(), Some("Reconnected"));
+    assert!(seen.1.is_some_and(|s| s.contains("pr.merged")));
+    task.abort();
+}
+
 // ── relay -> engine ──────────────────────────────────────────────────────────
 
 #[test]
