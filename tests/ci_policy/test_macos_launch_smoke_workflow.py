@@ -419,16 +419,31 @@ def check_ci_yml_core_jobs_present(text):
     (on `ubuntu-24.04`) and `python-tooling` (on `macos-26`) are both
     still defined. Guards against someone "fixing" this feature by editing
     the wrong workflow file.
+
+    `python-tooling`'s `runs-on` may be the classifier switch
+    (`${{ needs.changes.outputs.code == 'true' && 'macos-26' || 'ubuntu-24.04' }}`),
+    so what is required is that `macos-26` appears in its `runs-on` (and
+    `macos-latest` does not), not that the line is the bare literal.
+    tests/ci_policy/test_swift_runner_choice.py holds the exact expression.
     """
     violations = []
     if not re.search(r'^\s*build:\s*$', text, re.MULTILINE):
         violations.append("no `build:` job found")
-    if not re.search(r'^\s*python-tooling:\s*$', text, re.MULTILINE):
+    python_job = re.search(
+        r'^  python-tooling:\s*\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\s*$|\Z)',
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
+    if python_job is None:
         violations.append("no `python-tooling:` job found")
     if "runs-on: ubuntu-24.04" not in text:
         violations.append("no job runs on `ubuntu-24.04` (expected for `build`)")
-    if "runs-on: macos-26" not in text:
-        violations.append("no job runs on `macos-26` (expected for `python-tooling`)")
+    if python_job is not None:
+        runs_on = re.search(r'^\s*runs-on:[ \t]*(.*?)[ \t]*$', python_job.group("body"), re.MULTILINE)
+        if runs_on is None or "macos-26" not in runs_on.group(1):
+            violations.append("`python-tooling` does not run on `macos-26` (its `runs-on` must contain it)")
+        elif "macos-latest" in runs_on.group(1):
+            violations.append("`python-tooling` floats on `macos-latest`; pin `macos-26`")
     return violations
 
 
@@ -742,6 +757,53 @@ class CiYmlCoreJobsPresentTests(unittest.TestCase):
             "    runs-on: macos-26\n"
         )
         self.assertEqual(check_ci_yml_core_jobs_present(text), [])
+
+    def test_passes_when_python_tooling_picks_macos_26_with_the_classifier_switch(self):
+        text = (
+            "jobs:\n"
+            "  build:\n"
+            "    runs-on: ubuntu-24.04\n"
+            "  python-tooling:\n"
+            "    needs: changes\n"
+            "    runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-26' || 'ubuntu-24.04' }}\n"
+        )
+        self.assertEqual(check_ci_yml_core_jobs_present(text), [])
+
+    def test_bites_when_python_tooling_switch_no_longer_names_macos_26(self):
+        text = (
+            "jobs:\n"
+            "  build:\n"
+            "    runs-on: ubuntu-24.04\n"
+            "  python-tooling:\n"
+            "    runs-on: ${{ needs.changes.outputs.code == 'true' && 'ubuntu-24.04' || 'ubuntu-24.04' }}\n"
+        )
+        violations = check_ci_yml_core_jobs_present(text)
+        self.assertTrue(any("macos-26" in v for v in violations), violations)
+
+    def test_bites_when_python_tooling_switch_floats_on_macos_latest(self):
+        text = (
+            "jobs:\n"
+            "  build:\n"
+            "    runs-on: ubuntu-24.04\n"
+            "  python-tooling:\n"
+            "    runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-24.04' }}\n"
+        )
+        violations = check_ci_yml_core_jobs_present(text)
+        self.assertTrue(any("macos-26" in v for v in violations), violations)
+
+    def test_bites_when_macos_26_is_only_used_by_some_other_job(self):
+        # The old check accepted a macos-26 anywhere in the file; it must be python-tooling's.
+        text = (
+            "jobs:\n"
+            "  build:\n"
+            "    runs-on: ubuntu-24.04\n"
+            "  swift:\n"
+            "    runs-on: macos-26\n"
+            "  python-tooling:\n"
+            "    runs-on: ubuntu-24.04\n"
+        )
+        violations = check_ci_yml_core_jobs_present(text)
+        self.assertTrue(any("python-tooling" in v and "macos-26" in v for v in violations), violations)
 
 
 # ---------------------------------------------------------------------------

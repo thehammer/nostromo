@@ -1,38 +1,56 @@
 """Behavioural tests for `scripts/ci_changes.py`, the path classifier the CI
-`changes` job uses to decide whether the Swift jobs (Mac app tests + compile
-gate, NostromoKit tests, iOS simulator build) can be skipped on a pull request.
+`changes` job uses to decide which job groups can be skipped on a pull request.
 
-Skipping a Swift job that should have run lets a broken build merge, so the
-classifier is DEFAULT-RUN: `swift_jobs_needed` returns False only when EVERY
-changed path is provably irrelevant to Swift. A path is skippable only if it is:
+It prints two independent verdicts, `swift=` and `code=`, and each is
+DEFAULT-RUN: `swift_jobs_needed` / `code_jobs_needed` return False only when
+EVERY changed path is provably irrelevant to that group. Skipping a job that
+should have run lets a broken build merge, so anything unknown runs.
 
-  1. under `docs/` or `.claude/`
+`swift_jobs_needed` (Mac app tests + compile gate, NostromoKit tests, iOS
+simulator build). A path is skippable only if it is:
+
+  1. under `docs/`, `.claude/` or `src/` (every file under `src/`, not only
+     `.rs`: no Swift test may read the Rust sources any more)
   2. a `.rs` file under `tests/` that is NOT under `tests/fixtures/`
      (Swift tests read tests/fixtures/**)
-  3. exactly `Cargo.toml`, `Cargo.lock` or `rust-toolchain.toml`
+  3. exactly `build.rs`, `Cargo.toml`, `Cargo.lock` or `rust-toolchain.toml`
 
-`src/**` is NOT skippable, at all: Swift Mac tests read the Rust sources
-(ActivityStreamModelTests reads src/activity/store.rs, and
-StatusBarPostureWindowsTests walks every `.rs` file under `src/`), so any
-change under `src/` can change a Swift test's verdict.
+`code_jobs_needed` (Rust fmt / clippy / tests and `Python tooling tests`). A
+path is skippable only if it is under `docs/` or `.claude/`, except the exact
+paths `docs/terminal.md` and `docs/mcp/tools.md`, which Rust tests read
+(tests/terminal_agent_guide_docs.rs, tests/terminal_staging_tools.rs).
+Everything else runs the Rust and Python jobs: README.md, scripts/, the
+Makefile, every test, fixtures, workflows, src/.
 
-Anything else, an empty list, or any odd-looking path (`..` segment, leading
-`/` or `./`, backslash, empty string) means the Swift jobs run.
+For both: an empty list, or any odd-looking path (`..` segment, leading `/` or
+`./`, backslash, empty string or empty segment) means the jobs run.
 
 The module is loaded lazily via importlib so a load failure fails each test
 clearly rather than as one collection error.
 
-`SwiftSourcesDoNotReadSkippablePathsTests` is a drift guard: it scans the Swift
-sources for repo-relative reads that point into the skippable set (string
-literals passed to appendingPathComponent / URL(fileURLWithPath:), plus bare
-"docs" / "tests" / ".claude" literals in `for x in [...]` directory walks). It
-must pass against the real tree, and companion "bites" tests prove the scanner
-can fail.
+Drift guards (each "bites" tests prove the scanner can fail, and a vacuity
+check proves it finds the reads that exist today):
+
+  * `SwiftSourcesDoNotReadSkippablePathsTests` scans the Swift sources for
+    repo-relative reads that point into the Swift-skippable set: string
+    literals passed to appendingPathComponent / URL(fileURLWithPath:), bare
+    "docs" / "tests" / ".claude" literals in `for x in [...]` walks, and, in any
+    file that derives the repo root from `#filePath`, every literal that names
+    `src`, `src/...`, `build.rs`, `Cargo.toml`, `Cargo.lock` or
+    `rust-toolchain.toml`.
+  * `RustAndPythonTestsDoNotReadSkippableDocsTests` scans Rust (`tests/`,
+    `src/`) and Python (`tests/**`, `scripts/**/tests/**`) tests for reads of
+    repo docs (`docs/**`, `.claude/**`) and asserts the `code` classifier does
+    not skip each one. Known limit: Rust reads through a variable bound
+    elsewhere (`let root = Path::new(env!("CARGO_MANIFEST_DIR"));` then
+    `root.join("docs/x.md")`) are not seen; only reads whose path is spelled in
+    one expression are.
 
 Run with:
-    python3 -m unittest discover -s tests/ci_policy -p 'test_ci_changes.py' -v
+    python3 -I -m unittest discover -s tests/ci_policy -p 'test_ci_changes.py' -v
 """
 
+import ast
 import importlib.util
 import os
 import re
@@ -63,6 +81,10 @@ def _mod():
 
 def swift_needed(paths):
     return _mod().swift_jobs_needed(list(paths))
+
+
+def code_needed(paths):
+    return _mod().code_jobs_needed(list(paths))
 
 
 def run_cli(stdin_bytes):
@@ -214,39 +236,566 @@ class DefaultRunTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# src/** is never skippable: Swift tests read the Rust sources.
+# src/** and build.rs skip Swift: no Swift test reads the Rust sources any more
+# (the source-text guards live in tests/swift_rust_source_guards.rs). The drift
+# guard further down fails if a Swift file starts reading them again.
 # ---------------------------------------------------------------------------
-class SrcIsNotSkippableTests(unittest.TestCase):
-    def test_every_path_under_src_runs_swift(self):
+class SrcAndBuildRsSkipSwiftTests(unittest.TestCase):
+    def test_every_path_under_src_skips_swift(self):
         for path in [
             "src/activity/store.rs",
             "src/activity/mod.rs",
             "src/activity/store.rs.bak",
             "src/store.rs",
             "src/lib.rs",
+            "src/main.rs",
+            "src/bin/nostromd.rs",
             "src/ipc/protocol.rs",
             "src/schema/queries.sql",
+            "src/data/fixtures/sample.json",
             "src/anything",
+            "src/.hidden",
             "src/ünï/mod.rs",
+            "src/with space/日本語.rs",
         ]:
+            with self.subTest(path=path):
+                self.assertIs(swift_needed([path]), False)
+
+    def test_src_only_change_skips_swift(self):
+        self.assertIs(swift_needed(["src/lib.rs"]), False)
+
+    def test_rust_pull_request_shape_skips_swift(self):
+        self.assertIs(
+            swift_needed(["src/ipc/router.rs", "tests/ws_heartbeat.rs", "Cargo.lock"]),
+            False,
+        )
+
+    def test_src_among_other_skippable_paths_skips_swift(self):
+        self.assertIs(swift_needed(["docs/a.md", "src/lib.rs", "Cargo.lock"]), False)
+
+    def test_build_rs_skips_swift(self):
+        self.assertIs(swift_needed(["build.rs"]), False)
+        self.assertIs(swift_needed(["build.rs", "src/lib.rs", "Cargo.toml"]), False)
+
+    def test_lookalikes_of_src_still_run_swift(self):
+        for path in ["srcs/x.rs", "src-old/lib.rs", "src.rs", "Src/lib.rs", "SRC/lib.rs", "src"]:
             with self.subTest(path=path):
                 self.assertIs(swift_needed([path]), True)
 
-    def test_src_only_change_runs_swift(self):
-        self.assertIs(swift_needed(["src/lib.rs"]), True)
+    def test_lookalikes_of_build_rs_still_run_swift(self):
+        for path in ["build.rs.bak", "sub/build.rs", "Build.rs", "build.rs/x", "build.rsx", "build"]:
+            with self.subTest(path=path):
+                self.assertIs(swift_needed([path]), True)
 
-    def test_src_among_otherwise_skippable_paths_runs_swift(self):
+    def test_src_with_an_odd_segment_runs_swift(self):
+        for path in ["src/../Makefile", "src//lib.rs", "src/./lib.rs", "src\\lib.rs", "/src/lib.rs", "./src/lib.rs"]:
+            with self.subTest(path=path):
+                self.assertIs(swift_needed([path]), True)
+
+    def test_fixtures_still_run_swift_even_alongside_src(self):
+        self.assertIs(swift_needed(["src/lib.rs", "tests/fixtures/x.json"]), True)
         self.assertIs(
-            swift_needed(["docs/a.md", "src/lib.rs", "Cargo.lock"]), True
+            swift_needed(["tests/fixtures/mother-v2/mother-jobs-annotated.json", "src/lib.rs"]),
+            True,
         )
 
-    def test_rust_change_under_src_runs_swift_because_status_bar_test_walks_src(self):
-        # Regression: macOS/NostromoTests/StatusBarPostureWindowsTests.swift
-        # (testNoSourceReferencesTheTmuxRateLimitsFile, ~line 105) walks EVERY
-        # `.rs` file under `src/` and fails if one mentions the tmux
-        # rate-limits file. A PR touching only `src/foo.rs` can therefore flip
-        # that Mac test, so the Mac test job must run.
-        self.assertIs(swift_needed(["src/foo.rs"]), True)
+    def test_a_swift_path_next_to_src_runs_swift(self):
+        self.assertIs(swift_needed(["src/lib.rs", "macOS/Nostromo/Data/AppStore.swift"]), True)
+        self.assertIs(swift_needed(["macOS/Nostromo/Data/AppStore.swift", "src/lib.rs"]), True)
+
+    def test_rename_between_src_and_macos_runs_swift(self):
+        # `--no-renames` lists both sides.
+        self.assertIs(swift_needed(["src/a.rs", "macOS/Nostromo/a.swift"]), True)
+
+    def test_five_thousand_src_paths_skip_swift(self):
+        paths = [f"src/generated/mod_{i}.rs" for i in range(5000)]
+        self.assertIs(swift_needed(paths), False)
+        self.assertIs(swift_needed(paths + ["Shared/NostromoKit/Package.swift"]), True)
+
+
+# ---------------------------------------------------------------------------
+# The `code` gate: Rust fmt/clippy/tests and Python tooling tests. Skippable
+# ONLY under docs/ and .claude/, minus the two docs Rust tests read.
+# ---------------------------------------------------------------------------
+CARVED_OUT_DOCS = ("docs/terminal.md", "docs/mcp/tools.md")
+
+
+class CodeGateSkipsDocsOnlyTests(unittest.TestCase):
+    def test_docs_only_change_skips_code_jobs(self):
+        self.assertIs(code_needed(["docs/architecture.md"]), False)
+
+    def test_nested_and_unicode_docs_skip_code_jobs(self):
+        for path in [
+            "docs/plans/2026/q4/ci.md",
+            "docs/résumé 日本語.md",
+            "docs/with space/a b.md",
+            "docs/mcp/tracker.md",
+            "docs/mcp/other.md",
+            "docs/.hidden/x.md",
+        ]:
+            with self.subTest(path=path):
+                self.assertIs(code_needed([path]), False)
+
+    def test_claude_dir_only_change_skips_code_jobs(self):
+        self.assertIs(code_needed([".claude/prds/ci-speedup.md"]), False)
+        self.assertIs(code_needed([".claude/wip/topic/index.md", ".claude/notes/n.md"]), False)
+
+    def test_docs_and_claude_together_skip_code_jobs(self):
+        self.assertIs(code_needed(["docs/a.md", ".claude/b.md"]), False)
+
+    def test_docs_rename_within_docs_skips_both_gates(self):
+        paths = ["docs/old.md", "docs/new.md"]
+        self.assertIs(swift_needed(paths), False)
+        self.assertIs(code_needed(paths), False)
+
+    def test_five_thousand_docs_paths_skip_code_jobs(self):
+        self.assertIs(code_needed([f"docs/generated/page-{i}.md" for i in range(5000)]), False)
+
+    def test_five_thousand_docs_paths_plus_one_code_path_run_code_jobs(self):
+        paths = [f"docs/generated/page-{i}.md" for i in range(5000)] + ["src/lib.rs"]
+        self.assertIs(code_needed(paths), True)
+        self.assertIs(code_needed(["Makefile"] + paths), True)
+
+    def test_five_thousand_docs_paths_including_a_carve_out_run_code_jobs(self):
+        paths = [f"docs/generated/page-{i}.md" for i in range(2500)]
+        paths.append("docs/terminal.md")
+        paths += [f"docs/generated/more-{i}.md" for i in range(2500)]
+        self.assertIs(code_needed(paths), True)
+
+    def test_input_list_is_not_mutated(self):
+        paths = ["docs/a.md", "docs/terminal.md"]
+        code_needed(paths)
+        self.assertEqual(paths, ["docs/a.md", "docs/terminal.md"])
+
+
+class CodeGateCarveOutTests(unittest.TestCase):
+    """Rust tests read these two docs, so a change to either must run them."""
+
+    def test_each_carved_out_doc_alone_runs_code_jobs(self):
+        for path in CARVED_OUT_DOCS:
+            with self.subTest(path=path):
+                self.assertIs(code_needed([path]), True)
+
+    def test_carved_out_doc_mixed_with_other_docs_runs_code_jobs(self):
+        for path in CARVED_OUT_DOCS:
+            for others in (["docs/a.md"], [".claude/x.md", "docs/b.md"]):
+                with self.subTest(path=path, others=others):
+                    self.assertIs(code_needed(others + [path]), True)
+                    self.assertIs(code_needed([path] + others), True)
+                    self.assertIs(code_needed(others + [path] + others), True)
+
+    def test_both_carved_out_docs_together_run_code_jobs(self):
+        self.assertIs(code_needed(list(CARVED_OUT_DOCS)), True)
+
+    def test_a_carved_out_doc_still_skips_swift(self):
+        # The Swift gate does not read these docs; only the code gate carves them out.
+        for path in CARVED_OUT_DOCS:
+            with self.subTest(path=path):
+                self.assertIs(swift_needed([path]), False)
+
+    def test_lookalikes_of_the_carved_out_docs_are_ordinary_docs(self):
+        for path in [
+            "docs/terminal.md.bak",
+            "docs/terminal.mdx",
+            "docs/mcp/tools.md/x",
+            "docs/Terminal.md",
+            "docs/mcp/tools.txt",
+            "docs/mcp/terminal.md",
+            "docs/mcp/Tools.md",
+            "docs/terminal.md/index.md",
+            "docs/other/terminal.md",
+            "docs/mcp/other/tools.md",
+            "docs/tools.md",
+            "docs/mcp/tools.md.orig",
+        ]:
+            with self.subTest(path=path):
+                self.assertIs(code_needed([path]), False)
+
+    def test_carve_outs_are_exact_not_prefix_matches(self):
+        self.assertIs(code_needed(["docs/terminal.md.bak", "docs/mcp/tools.txt"]), False)
+
+    def test_carve_out_spelled_with_an_odd_segment_runs_code_jobs(self):
+        # Odd paths run everything: not because they match the carve-out, but because
+        # they are not plain repo-relative names.
+        for path in ["docs//terminal.md", "./docs/terminal.md", "docs/./terminal.md", "docs/../docs/terminal.md"]:
+            with self.subTest(path=path):
+                self.assertIs(code_needed([path]), True)
+
+
+class CodeGateRunsEverythingElseTests(unittest.TestCase):
+    def test_ordinary_repo_paths_run_code_jobs(self):
+        for path in [
+            "README.md",
+            "Makefile",
+            "scripts/ci_changes.py",
+            "scripts/qa/appctl.py",
+            "tests/terminal_pane.rs",
+            "tests/support/helpers/mod.rs",
+            "tests/fixtures/work_query_cases.json",
+            "tests/fixtures/sample.rs",
+            "tests/ci_policy/test_ci_dispatch.py",
+            "tests/cases.json",
+            ".github/workflows/ci.yml",
+            ".github/dependabot.yml",
+            "src/lib.rs",
+            "src/schema/queries.sql",
+            "build.rs",
+            "Cargo.toml",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+            "macOS/Nostromo/Data/AppStore.swift",
+            "iOS/Nostromo/App.swift",
+            "Shared/NostromoKit/Package.swift",
+            "bin/nostromo-dev",
+            "dist/systemd/nostromd.service",
+            "infra/push-relay/README.md",
+            ".mother/crew.yml",
+            ".swiftlint.yml",
+            "something-new-nobody-classified",
+        ]:
+            with self.subTest(path=path):
+                self.assertIs(code_needed([path]), True)
+
+    def test_docs_lookalikes_run_code_jobs(self):
+        for path in ["docs-old/x", "docs.md", "docsx/a.md", ".claude-old/x", ".claudex/y.md", ".claude", "docs", "docs/"]:
+            with self.subTest(path=path):
+                self.assertIs(code_needed([path]), True)
+
+    def test_matching_is_case_sensitive(self):
+        for path in ["Docs/readme.md", "DOCS/a.md", ".Claude/x.md", ".CLAUDE/x.md"]:
+            with self.subTest(path=path):
+                self.assertIs(code_needed([path]), True)
+
+    def test_odd_paths_run_code_jobs(self):
+        for path in [
+            "docs/../macOS/App.swift",
+            "../docs/x",
+            "docs/x/..",
+            "docs/..",
+            "..",
+            "/docs/x",
+            "./docs/x",
+            "docs\\x.md",
+            "docs\\..\\macOS",
+            "docs/a\\b.md",
+            "",
+            "docs//x",
+            "docs/./x.md",
+            ".claude//x",
+            ".claude/../Makefile",
+        ]:
+            with self.subTest(path=path):
+                self.assertIs(code_needed([path]), True)
+
+    def test_empty_change_list_runs_code_jobs(self):
+        self.assertIs(code_needed([]), True)
+
+    def test_a_malformed_path_among_docs_runs_code_jobs(self):
+        self.assertIs(code_needed(["docs/a.md", ""]), True)
+        self.assertIs(code_needed(["docs/a.md", "docs//b.md"]), True)
+
+    def test_any_single_non_skippable_path_wins_in_any_position(self):
+        docs = ["docs/a.md", ".claude/b.md", "docs/c/d.md"]
+        for odd in ["README.md", "src/lib.rs", "tests/foo.rs", "macOS/x.swift", "docs/terminal.md", ""]:
+            for pos in range(len(docs) + 1):
+                paths = docs[:pos] + [odd] + docs[pos:]
+                with self.subTest(odd=odd, pos=pos):
+                    self.assertIs(code_needed(paths), True)
+
+    def test_rename_out_of_macos_into_docs_runs_both_gates(self):
+        # `git diff --no-renames` lists the old and the new path.
+        paths = ["macOS/Nostromo/A.swift", "docs/A.swift"]
+        self.assertIs(swift_needed(paths), True)
+        self.assertIs(code_needed(paths), True)
+        self.assertIs(swift_needed(list(reversed(paths))), True)
+        self.assertIs(code_needed(list(reversed(paths))), True)
+
+    def test_rename_out_of_src_into_docs_runs_code_jobs_but_not_swift(self):
+        paths = ["src/old.rs", "docs/old.rs.md"]
+        self.assertIs(swift_needed(paths), False)
+        self.assertIs(code_needed(paths), True)
+
+    def test_rename_out_of_docs_carve_out_runs_code_jobs(self):
+        self.assertIs(code_needed(["docs/terminal.md", "docs/terminal-guide.md"]), True)
+        self.assertIs(code_needed(["docs/mcp/tools.md", "docs/mcp/tool-list.md"]), True)
+
+
+class GateTableTests(unittest.TestCase):
+    """One row per change shape: (name, changed paths, swift needed, code needed)."""
+
+    CASES = [
+        ("rust only: src, rust tests, lockfile",
+         ["src/ipc/router.rs", "tests/ws_heartbeat.rs", "Cargo.lock"], False, True),
+        ("rust only plus build.rs and manifest",
+         ["build.rs", "Cargo.toml", "src/lib.rs"], False, True),
+        ("rust plus fixtures",
+         ["src/lib.rs", "tests/foo.rs", "tests/fixtures/mother-v2/jobs.json"], True, True),
+        ("rust plus swift",
+         ["src/ipc/router.rs", "macOS/Nostromo/Data/AppStore.swift"], True, True),
+        ("rust plus docs",
+         ["src/lib.rs", "docs/ci.md"], False, True),
+        ("docs only",
+         ["docs/ci.md", "docs/plans/x.md"], False, False),
+        ("docs and .claude only",
+         ["docs/ci.md", ".claude/notes/n.md"], False, False),
+        ("docs only with a carved-out doc",
+         ["docs/a.md", "docs/mcp/tools.md"], False, True),
+        ("rename out of macOS/ into docs/",
+         ["macOS/Nostromo/A.swift", "docs/A.swift"], True, True),
+        ("rename within docs/",
+         ["docs/old.md", "docs/new.md"], False, False),
+        ("python script only",
+         ["scripts/ci_changes.py"], True, True),
+        ("workflow only",
+         [".github/workflows/ci.yml"], True, True),
+        ("readme only",
+         ["README.md"], True, True),
+        ("empty change list",
+         [], True, True),
+        ("malformed: parent traversal",
+         ["docs/../macOS/A.swift"], True, True),
+        ("malformed: empty path",
+         [""], True, True),
+        ("malformed: absolute path",
+         ["/docs/a.md"], True, True),
+        ("malformed: backslash",
+         ["docs\\a.md"], True, True),
+        ("malformed: empty segment",
+         ["docs//a.md"], True, True),
+        ("malformed one among skippable docs",
+         ["docs/a.md", "./docs/b.md"], True, True),
+    ]
+
+    def test_every_change_shape_gets_the_expected_verdicts(self):
+        for name, paths, swift, code in self.CASES:
+            with self.subTest(name=name):
+                self.assertIs(swift_needed(paths), swift, "swift")
+                self.assertIs(code_needed(paths), code, "code")
+
+
+class RealPullRequestShapeTests(unittest.TestCase):
+    """Changed-path lists lifted from this repository's merged history (hardcoded:
+    the test never reads git). Each comment names the commit the list came from."""
+
+    # Rust-only: src, Rust integration tests, a test support file.
+    # 1b74f962 fix(authored-prs): consistent GitHub rate-limit handling on merge, enqueue and repeated secondary limits (#545)
+    RUST_ONLY_AUTHORED_PRS = [
+        "src/data/authored_prs/engine.rs",
+        "src/data/authored_prs/github.rs",
+        "src/data/authored_prs/merge.rs",
+        "tests/authored_prs_budget.rs",
+        "tests/authored_prs_merge.rs",
+        "tests/authored_prs_verdicts.rs",
+        "tests/support/authored_prs_rig.rs",
+    ]
+    # 6688eb10 fix(model-switch): leave Applying before answering the requester (#537)
+    RUST_ONLY_MODEL_SWITCH = [
+        "src/ipc/session_manager/mod.rs",
+        "src/ipc/session_manager/model_switch.rs",
+    ]
+    # 1a685509 Root-cause two Rust test flakes: huey run gate probe race and claude_login baseline races (#530)
+    RUST_ONLY_FLAKES = ["src/huey/mod.rs", "tests/claude_login.rs"]
+    # 5eac868a Review leftovers sweep 2 (Rust): Jira identity, 403 body check, ticket client redirects, spawn wire test (#510)
+    RUST_ONLY_SWEEP = [
+        "src/bin/nostromd.rs",
+        "src/data/authored_prs/github.rs",
+        "src/data/authored_prs/merge.rs",
+        "src/data/authored_prs/safe_read.rs",
+        "src/data/tickets/jira.rs",
+        "src/data/tickets/jira_projects.rs",
+        "src/data/work/jira.rs",
+        "src/ipc/server.rs",
+        "tests/approvals_wire.rs",
+        "tests/authored_prs_budget.rs",
+        "tests/authored_prs_merge.rs",
+        "tests/authored_prs_verdicts.rs",
+        "tests/support/authored_prs_rig.rs",
+        "tests/work_jira.rs",
+    ]
+    # 02415e16 Tracker hardening: pin mutation proofs, undo-guard gap test, docs wording (#546)
+    RUST_PLUS_ORDINARY_DOC = [
+        "docs/mcp/tracker.md",
+        "tests/tracker_concurrency.rs",
+        "tests/tracker_two_way.rs",
+    ]
+    # 03a72458 perri.record_verdict: verify an approval against GitHub's live head, not the poller's snapshot (#493)
+    RUST_PLUS_CARVED_OUT_DOC = [
+        "docs/authored-prs.md",
+        "docs/mcp/tools.md",
+        "src/data/authored_prs/actions.rs",
+        "src/data/authored_prs/merge.rs",
+        "src/mcp/tools/perri_verdict.rs",
+        "tests/authored_prs_merge.rs",
+        "tests/authored_prs_verdicts.rs",
+        "tests/mcp_perri_record_verdict.rs",
+    ]
+    # f06ba51f docs: test time and value audit (read-only, nothing changed) (#523)
+    DOCS_ONLY_SINGLE = ["docs/test-time-audit.md"]
+    # 4cafd5e8 docs(prds): operator answers to open questions 3 and 5 (Fred on Sendai reads Google; calendar stays home) (#527)
+    DOCS_ONLY_PLANS = [
+        "docs/plans/backplane-sequencing.md",
+        "docs/plans/backplane/W10-satellite-uplink.md",
+        "docs/prds/daemon-pairing-flow.md",
+        "docs/prds/push-relay.md",
+        "docs/visions/ipad.md",
+        "docs/visions/iphone.md",
+    ]
+    # bfb58f02 docs(backplane): refresh W9-W16 plans against main 8f0328b9 (readiness, B11 merge gate, wire at 98 verbs) (#520)
+    DOCS_ONLY_REFRESH = [
+        "docs/plans/backplane-sequencing.md",
+        "docs/plans/backplane/W10-satellite-uplink.md",
+        "docs/plans/backplane/W11-ios-ws-client.md",
+        "docs/plans/backplane/W12-seq-resume.md",
+        "docs/plans/backplane/W13-push-relay.md",
+        "docs/plans/backplane/W14-linux-primary.md",
+        "docs/plans/backplane/W15-mac-device-admin.md",
+        "docs/plans/backplane/W16-ios-push-enrichment.md",
+        "docs/plans/backplane/W9-ws-transport.md",
+        "docs/plans/platform-evolution-sequencing.md",
+        "docs/prds/daemon-pairing-flow.md",
+        "docs/prds/push-relay.md",
+    ]
+    # b0add1a4 Backplane leftovers: Hello deadline, guard tests, uplink gaps, push status (#550)
+    MIXED_RUST_AND_SWIFT = [
+        "docs/plans/backplane/W12-seq-resume.md",
+        "docs/push-enrichment.md",
+        "macOS/NostromoTests/DeviceAdminModelTests.swift",
+        "macOS/NostromoTests/DeviceWireDecodingTests.swift",
+        "src/ipc/router.rs",
+        "src/ipc/server.rs",
+        "src/ipc/uplink.rs",
+        "src/ipc/ws.rs",
+        "src/push/mod.rs",
+        "src/push/wire.rs",
+        "tests/push_engine.rs",
+        "tests/push_wire.rs",
+        "tests/seq_resume.rs",
+        "tests/support/ws_rig.rs",
+        "tests/uplink_roundtrip.rs",
+        "tests/ws_heartbeat.rs",
+    ]
+    # 8f223b1b W11 slice 2: hosted focuses, Perri and decisions on the phone, with an All / Work / Personal / per-host filter (#554)
+    SWIFT_PLUS_FIXTURES = [
+        "Shared/NostromoKit/Sources/NostromoKit/NeedsYou/ReasonPhrases.swift",
+        "Shared/NostromoKit/Sources/NostromoKit/Store/DaemonStore.swift",
+        "Shared/NostromoKit/Tests/NostromoKitTests/HostScopeTests.swift",
+        "iOS/Nostromo.xcodeproj/project.pbxproj",
+        "iOS/Nostromo/Views/FocusListView.swift",
+        "tests/fixtures/hosts/approval_pending.personal.json",
+        "tests/fixtures/hosts/approval_pending.work.json",
+        "tests/ios_policy/test_ios_backplane_policy.py",
+    ]
+    # 1d30909a Review leftovers sweep 2 (Mac): command end states, deterministic copy-timer test, wire/wiring/404 tests (#518)
+    MAC_ONLY = [
+        "macOS/Nostromo.xcodeproj/project.pbxproj",
+        "macOS/Nostromo/Data/ChatModels.swift",
+        "macOS/Nostromo/Data/ChatSession.swift",
+        "macOS/Nostromo/UI/Views/MarkdownCardView.swift",
+        "macOS/NostromoTests/CodeCopyButtonTests.swift",
+    ]
+    # aa44b92a chore: refresh vendored Mother contract fixtures (0a38549) (#463): Rust-only on its face, the Kit tests read these
+    FIXTURES_ONLY = [
+        "tests/fixtures/mother-contract/MANIFEST.json",
+        "tests/fixtures/mother-contract/gate_hold_answered.ndjson",
+        "tests/fixtures/mother-contract/ipc_mother_jobs.golden.json",
+        "tests/fixtures/mother-contract/limiter_block.json",
+    ]
+    # 9515c089 ci: run skipped Swift jobs on Linux so docs-only PRs need no macOS runner (#524)
+    CI_WORKFLOW_CHANGE = [
+        ".github/workflows/ci.yml",
+        "docs/ci.md",
+        "tests/ci_policy/test_ci_dispatch.py",
+        "tests/ci_policy/test_linux_runner_pin.py",
+        "tests/ci_policy/test_swift_runner_choice.py",
+    ]
+    # 4e256e47 feat(daemon): package nostromd as a Linux primary (systemd user unit) [W14] (#525)
+    BUILD_FILES_AND_RUST = [
+        ".github/workflows/ci.yml",
+        "Makefile",
+        "README.md",
+        "dist/systemd/nostromd.service",
+        "docs/ci.md",
+        "src/bin/nostromd.rs",
+        "src/mother/mod.rs",
+        "tests/linux_startup.rs",
+        "tests/restart_guard/test_restart_guard.py",
+    ]
+    # a8338c6e Rust flake leftovers: lib log capture, ... nostromo-app --since (#551): a bin/ script and a Python test ride along
+    RUST_PLUS_BIN_AND_PYTHON = [
+        "bin/nostromo-app",
+        "src/approvals/broker.rs",
+        "src/lib.rs",
+        "src/test_log.rs",
+        "tests/app_control/test_nostromo_app_cli.py",
+        "tests/approvals_session_rules.rs",
+        "tests/support/authored_prs_rig.rs",
+    ]
+    # d191dd4d chore(mother): raise python-test and swift-ci gate timeouts (#519)
+    UNKNOWN_ROOT_DIR = [".mother/crew.yml", "docs/ci.md", "docs/mother-crew.md", "tests/gates/test_crew_config.py"]
+    # b2cb5415 docs(push-relay): correct Lambda concurrency quota advice (100-unit floor) (#543): a README outside docs/
+    README_OUTSIDE_DOCS = ["infra/push-relay/README.md"]
+
+    def verdicts(self, paths):
+        return swift_needed(paths), code_needed(paths)
+
+    def test_rust_only_pull_requests_skip_swift_and_run_rust(self):
+        for name in [
+            "RUST_ONLY_AUTHORED_PRS",
+            "RUST_ONLY_MODEL_SWITCH",
+            "RUST_ONLY_FLAKES",
+            "RUST_ONLY_SWEEP",
+            "RUST_PLUS_ORDINARY_DOC",
+            "RUST_PLUS_CARVED_OUT_DOC",
+        ]:
+            with self.subTest(shape=name):
+                self.assertEqual(self.verdicts(getattr(self, name)), (False, True))
+
+    def test_docs_only_pull_requests_skip_both_gates(self):
+        for name in ["DOCS_ONLY_SINGLE", "DOCS_ONLY_PLANS", "DOCS_ONLY_REFRESH"]:
+            with self.subTest(shape=name):
+                self.assertEqual(self.verdicts(getattr(self, name)), (False, False))
+
+    def test_a_docs_only_change_that_includes_a_carved_out_doc_runs_code_jobs(self):
+        # The real change (03a72458) also touched Rust; this is the docs-only slice of it.
+        paths = ["docs/authored-prs.md", "docs/mcp/tools.md"]
+        self.assertEqual(self.verdicts(paths), (False, True))
+
+    def test_mixed_rust_and_swift_runs_both_gates(self):
+        self.assertEqual(self.verdicts(self.MIXED_RUST_AND_SWIFT), (True, True))
+
+    def test_swift_trees_and_fixtures_run_swift(self):
+        for name in ["MAC_ONLY", "SWIFT_PLUS_FIXTURES", "FIXTURES_ONLY"]:
+            with self.subTest(shape=name):
+                swift, code = self.verdicts(getattr(self, name))
+                self.assertTrue(swift)
+                self.assertTrue(code)
+
+    def test_ci_scripts_makefile_readme_and_unknown_roots_run_both_gates(self):
+        for name in [
+            "CI_WORKFLOW_CHANGE",
+            "BUILD_FILES_AND_RUST",
+            "RUST_PLUS_BIN_AND_PYTHON",
+            "UNKNOWN_ROOT_DIR",
+            "README_OUTSIDE_DOCS",
+        ]:
+            with self.subTest(shape=name):
+                self.assertEqual(self.verdicts(getattr(self, name)), (True, True))
+
+    def test_each_gate_trigger_alone_is_enough_inside_a_real_shape(self):
+        # Add one path to a Rust-only change: the Swift verdict flips, the Rust one stays.
+        base = list(self.RUST_ONLY_MODEL_SWITCH)
+        self.assertEqual(self.verdicts(base), (False, True))
+        for extra in [
+            "macOS/Nostromo/Data/ChatModels.swift",
+            "Shared/NostromoKit/Package.swift",
+            "iOS/Nostromo/App.swift",
+            ".github/workflows/ci.yml",
+            "scripts/ci_changes.py",
+            "Makefile",
+            "tests/fixtures/hosts/decision_request.work.json",
+        ]:
+            with self.subTest(extra=extra):
+                self.assertEqual(self.verdicts(base + [extra]), (True, True))
 
 
 # ---------------------------------------------------------------------------
@@ -423,43 +972,104 @@ class ParseNulSeparatedTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# CLI: stdin NUL-separated paths -> exactly one `swift=...` line, exit 0.
+# CLI: stdin NUL-separated paths -> exactly two lines, `swift=...` then
+# `code=...`, exit 0.
 # ---------------------------------------------------------------------------
 class CliTests(unittest.TestCase):
-    def assert_cli(self, stdin_bytes, expected_line):
+    def assert_cli(self, stdin_bytes, swift, code):
         result = run_cli(stdin_bytes)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
-        self.assertEqual(result.stdout, (expected_line + "\n").encode("ascii"))
+        self.assertEqual(
+            result.stdout,
+            ("swift=%s\ncode=%s\n" % (swift, code)).encode("ascii"),
+        )
 
-    def test_docs_only_input_prints_swift_false(self):
-        self.assert_cli(nul("docs/a.md"), "swift=false")
+    def test_docs_only_input_prints_both_false(self):
+        self.assert_cli(nul("docs/a.md"), "false", "false")
 
-    def test_skippable_mix_without_trailing_nul_prints_swift_false(self):
-        self.assert_cli(b"docs/a.md\0tests/foo.rs\0Cargo.lock", "swift=false")
+    def test_docs_and_claude_input_prints_both_false(self):
+        self.assert_cli(nul("docs/a.md", ".claude/notes/n.md"), "false", "false")
 
-    def test_src_input_prints_swift_true(self):
-        self.assert_cli(nul("docs/a.md", "src/lib.rs"), "swift=true")
+    def test_skippable_mix_without_trailing_nul_prints_swift_false_code_true(self):
+        # tests/foo.rs and Cargo.lock are not Swift inputs, but they are Rust inputs.
+        self.assert_cli(b"docs/a.md\0tests/foo.rs\0Cargo.lock", "false", "true")
 
-    def test_mac_app_input_prints_swift_true(self):
-        self.assert_cli(nul("macOS/Nostromo/Data/AppStore.swift"), "swift=true")
+    def test_rust_only_input_prints_swift_false_code_true(self):
+        self.assert_cli(nul("src/lib.rs", "tests/foo.rs", "Cargo.lock"), "false", "true")
 
-    def test_mixed_input_prints_swift_true(self):
-        self.assert_cli(nul("docs/a.md", "tests/fixtures/x.json"), "swift=true")
+    def test_docs_plus_src_input_prints_swift_false_code_true(self):
+        self.assert_cli(nul("docs/a.md", "src/lib.rs"), "false", "true")
 
-    def test_empty_stdin_prints_swift_true(self):
-        self.assert_cli(b"", "swift=true")
+    def test_carved_out_doc_input_prints_swift_false_code_true(self):
+        self.assert_cli(nul("docs/terminal.md"), "false", "true")
+        self.assert_cli(nul("docs/mcp/tools.md", "docs/a.md"), "false", "true")
 
-    def test_garbage_bytes_print_swift_true_and_exit_zero(self):
-        self.assert_cli(b"\xff\xfe\x00\x01\x80garbage\xc3\x28\x00\x00", "swift=true")
+    def test_mac_app_input_prints_both_true(self):
+        self.assert_cli(nul("macOS/Nostromo/Data/AppStore.swift"), "true", "true")
+
+    def test_docs_plus_fixture_input_prints_both_true(self):
+        self.assert_cli(nul("docs/a.md", "tests/fixtures/x.json"), "true", "true")
+
+    def test_mixed_rust_and_swift_input_prints_both_true(self):
+        self.assert_cli(nul("src/lib.rs", "macOS/Nostromo/Data/AppStore.swift"), "true", "true")
+
+    def test_rename_out_of_macos_into_docs_prints_both_true(self):
+        self.assert_cli(nul("macOS/Nostromo/A.swift", "docs/A.swift"), "true", "true")
+
+    def test_empty_stdin_prints_both_true(self):
+        self.assert_cli(b"", "true", "true")
+
+    def test_only_nul_bytes_print_both_true(self):
+        self.assert_cli(b"\0\0\0", "true", "true")
+
+    def test_malformed_path_prints_both_true(self):
+        self.assert_cli(nul("docs/a.md", "docs/../macOS/A.swift"), "true", "true")
+        self.assert_cli(nul("/docs/a.md"), "true", "true")
+
+    def test_garbage_bytes_print_both_true_and_exit_zero(self):
+        self.assert_cli(b"\xff\xfe\x00\x01\x80garbage\xc3\x28\x00\x00", "true", "true")
+
+    def test_invalid_utf8_under_docs_still_skips(self):
+        # Undecodable bytes in a docs path are just a docs path: nothing odd about it.
+        self.assert_cli(b"docs/\xff\xfe.md\0", "false", "false")
+
+    def test_output_is_exactly_two_lines_in_a_fixed_order(self):
+        for stdin_bytes in (nul("docs/a.md"), nul("src/lib.rs"), b"", nul("Makefile")):
+            with self.subTest(stdin=stdin_bytes):
+                lines = run_cli(stdin_bytes).stdout.decode("ascii").splitlines()
+                self.assertEqual(len(lines), 2, lines)
+                self.assertRegex(lines[0], r"^swift=(true|false)$")
+                self.assertRegex(lines[1], r"^code=(true|false)$")
+
+    def test_five_thousand_docs_paths_on_stdin(self):
+        data = nul(*[f"docs/generated/page-{i}.md" for i in range(5000)])
+        self.assert_cli(data, "false", "false")
+        self.assert_cli(data + nul("README.md"), "true", "true")
 
 
 # ---------------------------------------------------------------------------
-# Drift guard: Swift sources must not read repo files the classifier skips.
+# Drift guard, Swift side: Swift sources must not read repo files the Swift
+# gate skips.
 #
-# If a Swift test starts reading e.g. `docs/x.md` or `tests/helper.rs`, a
-# change to that file would be classified skippable and the Swift job that reads
-# it would silently not run. (`src/` reads are fine: src/** is not skippable.) This scans the Swift sources for repo-relative
-# reads and asserts the classifier treats each one as NOT skippable.
+# If a Swift test starts reading e.g. `docs/x.md`, `tests/helper.rs` or the Rust
+# sources under `src/`, a change to that file would be classified skippable and
+# the Swift job that reads it would silently not run. This scans the Swift
+# sources for repo-relative reads and asserts the classifier treats each one as
+# NOT skippable.
+#
+# Three kinds of read are recognised (comments and multi-line strings are blanked
+# first, so prose and JSON test data never count):
+#   1. a literal passed straight to appendingPathComponent( / URL(fileURLWithPath:
+#   2. a bare "docs" / "tests" / ".claude" literal in a `for x in [...]` walk
+#   3. in a file that derives the repo root from `#filePath` through
+#      `URL(fileURLWithPath: #filePath` or `URL(fileURLWithPath: "\(#filePath)"`
+#      (the `file: StaticString = #filePath` default-argument idiom is not that),
+#      ANY string literal that names `src`, `src/...`, `build.rs`, `Cargo.toml`,
+#      `Cargo.lock` or `rust-toolchain.toml`: that catches the helper-call shapes
+#      `sources(under: "src/mcp", ...)`, `("src/ipc", ["rs"])`,
+#      `try source("src/ipc/protocol.rs")` and `for dir in [..., "src"]`.
+#      The same literal in a file with no such derivation (`path: "src/main.rs"`
+#      wire test data) is not a read of the repo.
 # ---------------------------------------------------------------------------
 SWIFT_ROOTS = ["macOS", "iOS", "Shared"]
 SKIP_DIR_NAMES = {"build", ".build"}
@@ -471,9 +1081,6 @@ READ_LITERAL_RE = re.compile(
     re.DOTALL,
 )
 
-# `src` is listed so the scanner still sees src reads (and the vacuity guard can
-# prove it scans), but the classifier treats every src path as needing Swift, so
-# they never become violations.
 # `.claude` is deliberately absent here: Swift legitimately reads `.claude/...`
 # under the user's home directory (not the repo), so only the narrower
 # `for x in [...]` walk heuristic below treats a bare ".claude" as a repo read.
@@ -481,13 +1088,139 @@ SKIPPABLE_DIR_NAMES = ("src", "tests", "docs")
 # Bare directory names that, inside `for x in [...]`, mean a directory walk.
 WALKED_DIR_NAMES = ("docs", "tests", ".claude")
 STRING_LITERAL_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
-SKIPPABLE_FILE_NAMES = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
+SKIPPABLE_FILE_NAMES = ("build.rs", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
+# The repo root derived from the test file's own location.
+FILE_PATH_ROOT_RE = re.compile(
+    r'URL\(\s*fileURLWithPath:\s*(?:#filePath\b|"\\\(#filePath\)")'
+)
+
+
+def _blank(chunk):
+    return "".join(c if c == "\n" else " " for c in chunk)
+
+
+_SWIFT_TOKEN_RE = re.compile(r'//|/\*|#*"')
+_SWIFT_NESTED_TOKEN_RE = re.compile(r'//|/\*|#*"|[()]')  # inside `\(...)`: parentheses count too
+_BLOCK_COMMENT_TOKEN_RE = re.compile(r"/\*|\*/")
+
+
+def _end_of_block_comment(text, i):
+    """Index just past the (nestable) block comment that starts at `i`."""
+    level = 0
+    for m in _BLOCK_COMMENT_TOKEN_RE.finditer(text, i):
+        level += 1 if m.group() == "/*" else -1
+        if level == 0:
+            return m.end()
+    return len(text)
+
+
+def scan_swift(text):
+    """`(code, literals)` for Swift source `text`.
+
+    `code` is `text` with comments and multi-line (triple-quoted) strings blanked
+    (same length, newlines kept); single-line string literals stay. `literals` is
+    the raw text between the quotes of every single-line string literal, in
+    order (escapes and `\\(...)` interpolations intact). String-aware, so `//`
+    inside a literal (a URL) is not a comment and a quote inside a comment does
+    not open a string.
+    """
+    n = len(text)
+    out = []
+    literals = []
+
+    def string(i, hashes):
+        start = i
+        quote = i + hashes
+        multiline = text.startswith('"""', quote)
+        closer = ('"""' if multiline else '"') + "#" * hashes
+        esc = "\\" + "#" * hashes
+        j = quote + (3 if multiline else 1)
+        if multiline:
+            while j < n:
+                if text.startswith(esc, j):
+                    j += len(esc) + 1
+                elif text.startswith(closer, j):
+                    j += len(closer)
+                    break
+                else:
+                    j += 1
+            j = min(j, n)
+            out.append(_blank(text[start:j]))
+            return j
+        content = j
+        out.append(text[start:j])
+        while j < n:
+            if text.startswith(esc + "(", j):
+                out.append(text[j : j + len(esc) + 1])
+                j = code(j + len(esc) + 1, True)
+                if j < n:
+                    out.append(")")
+                    j += 1
+            elif text.startswith(esc, j):
+                out.append(text[j : j + len(esc) + 1])
+                j += len(esc) + 1
+            elif text.startswith(closer, j):
+                literals.append(text[content:j])
+                out.append(closer)
+                return j + len(closer)
+            elif text[j] == "\n":
+                break  # unterminated: do not swallow the rest of the file
+            else:
+                out.append(text[j])
+                j += 1
+        return j
+
+    def code(i, nested):
+        depth = 0
+        while i < n:
+            m = (_SWIFT_NESTED_TOKEN_RE if nested else _SWIFT_TOKEN_RE).search(text, i)
+            if m is None:
+                out.append(text[i:])
+                return n
+            if m.start() > i:
+                out.append(text[i : m.start()])
+            i = m.start()
+            token = m.group()
+            if token == "//":
+                j = text.find("\n", i)
+                j = n if j < 0 else j
+                out.append(_blank(text[i:j]))
+                i = j
+            elif token == "/*":
+                j = _end_of_block_comment(text, i)
+                out.append(_blank(text[i:j]))
+                i = j
+            elif token.endswith('"'):
+                i = string(i, len(token) - 1)
+            else:
+                if nested and token == ")":
+                    if depth == 0:
+                        return i
+                    depth -= 1
+                elif nested:
+                    depth += 1
+                out.append(token)
+                i += 1
+        return i
+
+    code(0, False)
+    return "".join(out), literals
 
 
 def _literal_targets_skippable_area(value):
     if value in SKIPPABLE_DIR_NAMES or value in SKIPPABLE_FILE_NAMES:
         return True
     return any(value.startswith(d + "/") for d in SKIPPABLE_DIR_NAMES)
+
+
+def _names_a_rust_source(value):
+    """The literals that read the Rust side when the root comes from `#filePath`."""
+    return value == "src" or value.startswith("src/") or value in SKIPPABLE_FILE_NAMES
+
+
+def _cut_at_interpolation(value):
+    cut = value.find("\\(")
+    return value if cut == -1 else value[:cut]
 
 
 def _candidates(value):
@@ -500,12 +1233,16 @@ def _candidates(value):
     return [value]
 
 
-def find_directory_walk_literals(swift_text):
+def derives_repo_root_from_file_path(code):
+    return FILE_PATH_ROOT_RE.search(code) is not None
+
+
+def find_directory_walk_literals(code):
     """Bare "docs" / "tests" / ".claude" literals inside an array literal on a
     `for ... in [` line: the shape of a directory walk such as
-    `for dir in ["macOS/Nostromo", "src"]`."""
+    `for dir in ["macOS/Nostromo", "docs"]`."""
     found = []
-    for line in swift_text.splitlines():
+    for line in code.splitlines():
         if "for " not in line or " in [" not in line:
             continue
         array_part = line[line.index(" in [") + len(" in ["):]
@@ -517,24 +1254,32 @@ def find_directory_walk_literals(swift_text):
 
 def find_repo_relative_reads(swift_text):
     """Literals in `swift_text` that point into src/, tests/, docs/, .claude/ or
-    the Cargo / toolchain files, plus bare directory names in `for ... in [`
-    walks. Interpolations are cut at the first `\\(`."""
+    the Cargo / build / toolchain files (see the block comment above for what
+    counts as a read). Interpolations are cut at the first `\\(`. Each value is
+    reported once, in order of first appearance."""
+    code, literals = scan_swift(swift_text)
     reads = []
-    for match in READ_LITERAL_RE.finditer(swift_text):
-        value = match.group(1)
-        cut = value.find("\\(")
-        if cut != -1:
-            value = value[:cut]
+    for match in READ_LITERAL_RE.finditer(code):
+        value = _cut_at_interpolation(match.group(1))
         if _literal_targets_skippable_area(value):
             reads.append(value)
-    reads.extend(find_directory_walk_literals(swift_text))
-    return reads
+    reads.extend(find_directory_walk_literals(code))
+    if derives_repo_root_from_file_path(code):
+        for raw in literals:
+            value = _cut_at_interpolation(raw)
+            if _names_a_rust_source(value):
+                reads.append(value)
+    return list(dict.fromkeys(reads))
 
 
 def find_violations(swift_text, needed, label="<snippet>"):
     """Reads that the classifier would consider skippable (a drift bug)."""
+    return _violations_for_reads(find_repo_relative_reads(swift_text), needed, label)
+
+
+def _violations_for_reads(reads, needed, label):
     violations = []
-    for value in find_repo_relative_reads(swift_text):
+    for value in reads:
         for candidate in _candidates(value):
             if needed([candidate]) is not True:
                 violations.append(
@@ -558,13 +1303,26 @@ def _read(path):
         return handle.read()
 
 
+_SWIFT_READS_BY_FILE = None
+
+
+def _real_swift_reads_by_file():
+    """`{relative path: reads}` over the real Swift tree (scanned once)."""
+    global _SWIFT_READS_BY_FILE
+    if _SWIFT_READS_BY_FILE is None:
+        _SWIFT_READS_BY_FILE = {
+            os.path.relpath(path, REPO_ROOT): find_repo_relative_reads(_read(path))
+            for path in iter_swift_files()
+        }
+    return _SWIFT_READS_BY_FILE
+
+
 class SwiftSourcesDoNotReadSkippablePathsTests(unittest.TestCase):
     def test_no_swift_source_reads_a_path_the_classifier_would_skip(self):
         needed = _mod().swift_jobs_needed
         violations = []
-        for path in iter_swift_files():
-            rel = os.path.relpath(path, REPO_ROOT)
-            violations.extend(find_violations(_read(path), needed, label=rel))
+        for rel, reads in _real_swift_reads_by_file().items():
+            violations.extend(_violations_for_reads(reads, needed, label=rel))
         self.assertEqual(
             violations,
             [],
@@ -575,22 +1333,49 @@ class SwiftSourcesDoNotReadSkippablePathsTests(unittest.TestCase):
 
     def test_scanner_finds_the_known_repo_reads(self):
         # Vacuity guard: if the scan silently finds nothing, the test above
-        # proves nothing. These reads exist today.
+        # proves nothing. These reads exist today (the tests/fixtures ones are
+        # permanent: the classifier never skips them).
         found = set()
-        for path in iter_swift_files():
-            found.update(find_repo_relative_reads(_read(path)))
+        for reads in _real_swift_reads_by_file().values():
+            found.update(reads)
         for expected in [
             "tests/fixtures/work_query_cases.json",
-            "src/activity/store.rs",
             "tests/fixtures/mother-contract",
         ]:
             self.assertIn(expected, found)
         self.assertTrue(any(v.startswith("tests/fixtures/tracker/") for v in found), found)
         self.assertTrue(any(v.startswith("tests/fixtures/approvals/") for v in found), found)
 
+    def test_scanner_finds_the_read_shapes_in_self_contained_snippets(self):
+        # Vacuity guard that does not depend on what the tree reads today: one
+        # snippet per shape, each must be found.
+        root = "let root = URL(fileURLWithPath: #filePath)\n"
+        shapes = {
+            'sources(under: "src/mcp", extensions: ["rs"])': "src/mcp",
+            'let dirs = [("src/ipc", ["rs"])]': "src/ipc",
+            'let text = try source("src/ipc/protocol.rs")': "src/ipc/protocol.rs",
+            'for dir in ["macOS/Nostromo", "src"] {': "src",
+            'let u = base.appendingPathComponent("src")': "src",
+            'let b = base.appendingPathComponent("build.rs")': "build.rs",
+            'let m = base.appendingPathComponent("Cargo.toml")': "Cargo.toml",
+            'let t = try source("rust-toolchain.toml")': "rust-toolchain.toml",
+        }
+        for line, expected in shapes.items():
+            with self.subTest(line=line):
+                self.assertIn(expected, find_repo_relative_reads(root + line + "\n"))
+
+    def test_scanner_finds_the_read_shapes_when_the_root_is_an_interpolated_file_path(self):
+        snippet = (
+            'var root = URL(fileURLWithPath: "\\(#filePath)")\n'
+            'let text = try source("src/ipc/protocol.rs")\n'
+        )
+        self.assertEqual(find_repo_relative_reads(snippet), ["src/ipc/protocol.rs"])
+
 
 class SwiftReadScannerBitesTests(unittest.TestCase):
     """The scanner must be able to fail, or the guard above proves nothing."""
+
+    ROOT = "let root = URL(fileURLWithPath: #filePath)\n"
 
     def violations(self, snippet):
         return find_violations(snippet, _mod().swift_jobs_needed)
@@ -634,9 +1419,95 @@ class SwiftReadScannerBitesTests(unittest.TestCase):
                 snippet = f'for dir in ["macOS/Nostromo", "{name}"] {{\n'
                 self.assertEqual(len(self.violations(snippet)), 1)
 
-    def test_does_not_report_src_in_for_in_array_walk(self):
-        # The StatusBarPostureWindowsTests pattern: src/** is not skippable.
-        snippet = '        for dir in ["macOS/Nostromo", "src"] {\n'
+    def test_reports_src_in_for_in_array_walk_when_the_root_is_from_file_path(self):
+        # The StatusBarPostureWindowsTests shape: src/** is skippable now.
+        snippet = self.ROOT + '        for dir in ["macOS/Nostromo", "src"] {\n'
+        self.assertEqual(len(self.violations(snippet)), 1)
+
+    def test_reports_src_passed_to_a_helper_with_an_extensions_argument(self):
+        snippet = self.ROOT + 'let files = try sources(under: "src/mcp", extensions: ["rs"])\n'
+        self.assertEqual(len(self.violations(snippet)), 1)
+
+    def test_reports_src_in_a_tuple_of_directory_and_extensions(self):
+        snippet = self.ROOT + 'let scans: [(String, [String])] = [\n    ("src/ipc", ["rs"]),\n]\n'
+        self.assertEqual(len(self.violations(snippet)), 1)
+
+    def test_reports_src_file_passed_to_a_source_helper(self):
+        snippet = self.ROOT + 'let rust = try source("src/ipc/protocol.rs")\n'
+        self.assertEqual(len(self.violations(snippet)), 1)
+
+    def test_reports_src_directory_appended_to_the_root(self):
+        snippet = self.ROOT + 'let src = repoRoot().appendingPathComponent("src")\n'
+        self.assertEqual(len(self.violations(snippet)), 1)
+
+    def test_reports_src_read_when_the_root_is_an_interpolated_file_path(self):
+        snippet = 'var root = URL(fileURLWithPath: "\\(#filePath)")\nlet r = try source("src/ipc/protocol.rs")\n'
+        self.assertEqual(len(self.violations(snippet)), 1)
+
+    def test_reports_src_read_with_an_interpolated_tail(self):
+        snippet = self.ROOT + 'let r = try source("src/\\(name).rs")\n'
+        self.assertEqual(len(self.violations(snippet)), 1)
+
+    def test_reports_build_script_and_toolchain_files_from_the_root(self):
+        for name in ["build.rs", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"]:
+            with self.subTest(name=name):
+                snippet = self.ROOT + f'let r = try source("{name}")\n'
+                self.assertEqual(len(self.violations(snippet)), 1)
+
+    def test_reports_each_distinct_src_literal_once_per_value(self):
+        snippet = self.ROOT + 'a("src/a.rs")\nb("src/b.rs")\nc("src/a.rs")\n'
+        self.assertEqual(len(self.violations(snippet)), 2)
+
+    def test_a_read_that_survives_a_trailing_comment_is_still_reported(self):
+        snippet = self.ROOT + 'let r = try source("src/ipc/protocol.rs")  // the wire enum\n'
+        self.assertEqual(len(self.violations(snippet)), 1)
+
+    def test_does_not_report_src_literals_in_a_file_without_a_file_path_root(self):
+        snippet = (
+            'let payload = CodePayload(path: "src/main.rs", revision: "deadbeef")\n'
+            'XCTAssertEqual(doc.path, "src/main.rs")\n'
+            'let names = ["src", "build.rs", "Cargo.toml"]\n'
+            'for dir in ["macOS/Nostromo", "src"] {\n'
+            'let r = try source("src/ipc/protocol.rs")\n'
+        )
+        self.assertEqual(self.violations(snippet), [])
+
+    def test_does_not_treat_the_static_string_default_argument_as_a_repo_root(self):
+        snippet = (
+            "func fail(_ message: String, file: StaticString = #filePath, line: UInt = #line) {}\n"
+            'let r = try source("src/ipc/protocol.rs")\n'
+            'for dir in ["macOS/Nostromo", "src"] {\n'
+        )
+        self.assertEqual(self.violations(snippet), [])
+
+    def test_does_not_report_src_literals_that_only_appear_in_comments(self):
+        snippet = (
+            self.ROOT
+            + '// the wire enum lives in "src/ipc/protocol.rs" and ("src/ipc", ["rs"])\n'
+            + '/* try source("src/ipc/protocol.rs")\n   for dir in ["macOS", "src"] */\n'
+            + '/// `appendingPathComponent("src")` would be a read\n'
+            + 'let ok = 1 // source("src/lib.rs")\n'
+        )
+        self.assertEqual(self.violations(snippet), [])
+
+    def test_does_not_report_src_text_inside_a_multi_line_string(self):
+        snippet = (
+            self.ROOT
+            + 'let json = """\n{"path": "src/main.rs", "old": "build.rs"}\n"""\n'
+            + 'let raw = #"{"path": "x"}"#\n'
+        )
+        self.assertEqual(self.violations(snippet), [])
+
+    def test_a_slash_slash_inside_a_string_is_not_a_comment(self):
+        # If it were, the read after it on the same line would be blanked and missed.
+        snippet = self.ROOT + 'let r = f("https://example.com", try source("src/ipc/protocol.rs"))\n'
+        self.assertEqual(len(self.violations(snippet)), 1)
+
+    def test_lookalike_literals_from_the_root_are_not_reads(self):
+        snippet = (
+            self.ROOT
+            + 'a("srcs/x.rs")\nb("source")\nc("mysrc")\nd("src.rs")\ne("macOS/src/x")\nf("build.rs.bak")\ng("sub/Cargo.toml")\n'
+        )
         self.assertEqual(self.violations(snippet), [])
 
     def test_does_not_report_bare_directory_literal_outside_a_for_in_walk(self):
@@ -647,20 +1518,692 @@ class SwiftReadScannerBitesTests(unittest.TestCase):
         snippet = 'let u = root.appendingPathComponent("macOS/Nostromo/Data/AppStore.swift")\n'
         self.assertEqual(self.violations(snippet), [])
 
-    def test_does_not_report_src_reads(self):
-        snippet = (
-            'a.appendingPathComponent("src/activity/store.rs")\n'
-            'b.appendingPathComponent("src/ipc/protocol.rs")\n'
-            'c.appendingPathComponent("src/")\n'
-        )
-        self.assertEqual(self.violations(snippet), [])
-
     def test_does_not_report_known_carved_out_reads(self):
         snippet = (
             'b.appendingPathComponent("tests/fixtures/tracker/\\(name)")\n'
             'c.appendingPathComponent("tests/fixtures/mother-contract")\n'
         )
         self.assertEqual(self.violations(snippet), [])
+
+    def test_the_verdict_follows_the_classifier_not_a_hardcoded_list(self):
+        # With a classifier that still treats src/ as Swift-relevant (the old
+        # behaviour) the same snippet is fine: the guard defers to it.
+        def old_classifier(paths):
+            return any(p.startswith("src/") or p == "src" or p == "build.rs" for p in paths) or _mod().swift_jobs_needed(paths)
+
+        snippet = (
+            self.ROOT
+            + 'let r = try source("src/ipc/protocol.rs")\n'
+            + 'let s = repoRoot().appendingPathComponent("src")\n'
+            + 'let b = try source("build.rs")\n'
+        )
+        self.assertEqual(find_violations(snippet, old_classifier), [])
+        self.assertEqual(len(find_violations(snippet, _mod().swift_jobs_needed)), 3)
+
+
+class SwiftScannerLexingTests(unittest.TestCase):
+    """The comment and string stripper the scanner stands on."""
+
+    def test_line_comment_is_blanked_and_newlines_are_kept(self):
+        code, literals = scan_swift('let a = 1 // "x"\nlet b = "y"\n')
+        self.assertEqual(code.count("\n"), 2)
+        self.assertNotIn('"x"', code)
+        self.assertEqual(literals, ["y"])
+
+    def test_nested_block_comment_is_blanked(self):
+        code, literals = scan_swift('/* a /* "x" */ "y" */ let z = "w"\n')
+        self.assertEqual(literals, ["w"])
+        self.assertNotIn("x", code.replace("let", "").replace("w", ""))
+
+    def test_url_in_a_string_is_not_a_comment(self):
+        _, literals = scan_swift('let u = "https://x.test/a"  // tail\nlet v = "after"\n')
+        self.assertEqual(literals, ["https://x.test/a", "after"])
+
+    def test_escaped_quote_does_not_end_the_string(self):
+        _, literals = scan_swift('let s = "a \\" // not a comment"\nlet t = "b"\n')
+        self.assertEqual(literals, ['a \\" // not a comment', "b"])
+
+    def test_interpolation_keeps_the_raw_text_and_finds_nested_literals(self):
+        _, literals = scan_swift('let s = "x/\\(name + "src")/y"\n')
+        self.assertIn("x/\\(name + \"src\")/y", literals)
+        self.assertIn("src", literals)
+
+    def test_raw_string_with_hashes(self):
+        _, literals = scan_swift('let r = #"a "quoted" \\(b)"#\nlet t = "c"\n')
+        self.assertEqual(literals, ['a "quoted" \\(b)', "c"])
+
+    def test_pound_directives_are_not_strings(self):
+        _, literals = scan_swift('#if DEBUG\nlet a = "x"\n#endif\nlet f = #filePath\n')
+        self.assertEqual(literals, ["x"])
+
+    def test_multi_line_string_is_blanked_not_listed(self):
+        code, literals = scan_swift('let j = """\n  "src/a.rs"\n"""\nlet k = "z"\n')
+        self.assertEqual(literals, ["z"])
+        self.assertNotIn("src/a.rs", code)
+
+    def test_unterminated_string_does_not_swallow_the_next_line(self):
+        _, literals = scan_swift('let broken = "abc\nlet fine = "def"\n')
+        self.assertEqual(literals, ["def"])
+
+    def test_output_has_the_same_length_as_the_input(self):
+        text = 'a /* b */ "c \\(d) e" // f\n#"g"# """\nh\n""" i\n'
+        code, _ = scan_swift(text)
+        self.assertEqual(len(code), len(text))
+
+
+# ---------------------------------------------------------------------------
+# Drift guard, Rust and Python side: tests that read repo docs.
+#
+# The `code` gate skips docs/** and .claude/** except two carved-out docs. If a
+# Rust or Python test starts reading another doc, a change to that doc would skip
+# the very job that reads it. This scans for such reads and asserts the `code`
+# classifier does not skip any.
+#
+# Rust (tests/ and src/, comments blanked, string contents masked so a macro
+# spelled inside a string is not code). A repo doc read is one of:
+#   (a) include_str!/include_bytes! whose argument names a docs/.claude path
+#   (b) an `env!("CARGO_MANIFEST_DIR")` expression: the macro's enclosing
+#       `concat!(...)` / `format!(...)` / `Path::new(...)` argument list plus any
+#       `.join(...)` calls chained right after it, when the path they spell starts
+#       at docs/ or .claude/
+#   (c) a relative read: read_to_string / read_dir / File::open / fs::read /
+#       Path::new / PathBuf::from of a literal starting `docs/` or `.claude/`
+# "Starts at" means the first path segment after dropping `..`, `.`, empty and
+# `{}` placeholder segments, so `tests/fixtures/docs/a.md` is not a docs read and
+# `home.join(".claude")` (no CARGO_MANIFEST_DIR, no relative read) is not seen.
+#
+# Python (ast): os.path.join / Path(...) / `/` / .joinpath / f-string over a
+# repo-root name (REPO_ROOT, ROOT, REPO, ROOT_DIR, repo_root) whose first path
+# component is docs or .claude.
+# ---------------------------------------------------------------------------
+DOC_ROOT_SEGMENTS = ("docs", ".claude")
+RUST_SCAN_ROOTS = ("tests", "src")
+PYTHON_ROOT_NAMES = ("REPO_ROOT", "ROOT", "REPO", "ROOT_DIR", "repo_root")
+SCAN_SKIP_DIRS = {"target", ".git", "node_modules", "__pycache__", ".build", "build"}
+_RUST_RAW_STRING_RE = re.compile(r'b?r(#*)"')
+# The only places the lexer has to stop: comments, quotes, brackets, a string
+# prefix at the start of a word (`b"`, `r"`, `r#"`, `br#"`) and any plain quote.
+_RUST_TOKEN_RE = re.compile(r'//|/\*|[()\[\]{}\']|(?<![A-Za-z0-9_])b?r#*"|(?<![A-Za-z0-9_])b"|"')
+_RUST_INCLUDE_RE = re.compile(r"\binclude_(?:str|bytes)!\s*\(")
+_RUST_ENV_RE = re.compile(r'\benv!\s*\(\s*"')
+_RUST_JOIN_RE = re.compile(r"\s*\.\s*(?:join|joinpath|push)\s*\(")
+_RUST_RELATIVE_READ_RE = re.compile(
+    r'(?:\bread_to_string|\bread_dir|\bFile::open|\bfs::read|\bPath::new|\bPathBuf::from)\s*\(\s*(?:&\s*)?"'
+)
+
+
+class RustSource:
+    """One Rust file lexed: `masked` is the text with comments blanked and string
+    contents blanked (same length); `strings` is `[(start, end, value)]`; `pairs`
+    maps each open bracket to its close; `parent` maps each open bracket to the
+    open bracket enclosing it (or None)."""
+
+    def __init__(self, text):
+        n = len(text)
+        masked, strings, pairs, parent, stack = [], [], {}, {}, []
+        i = 0
+        while i < n:
+            m = _RUST_TOKEN_RE.search(text, i)
+            if m is None:
+                masked.append(text[i:])
+                break
+            if m.start() > i:
+                masked.append(text[i : m.start()])
+            i = m.start()
+            token = m.group()
+            if token == "//":
+                j = text.find("\n", i)
+                j = n if j < 0 else j
+                masked.append(_blank(text[i:j]))
+                i = j
+            elif token == "/*":
+                j = _end_of_block_comment(text, i)
+                masked.append(_blank(text[i:j]))
+                i = j
+            elif token == "'":
+                if text.startswith("\\", i + 1):
+                    j = text.find("'", i + 3)
+                    end = n if j < 0 else j + 1
+                    masked.append(_blank(text[i:end]))
+                    i = end
+                elif text.startswith("'", i + 2):
+                    masked.append(_blank(text[i : i + 3]))
+                    i += 3
+                else:  # a lifetime
+                    masked.append("'")
+                    i += 1
+            elif token in "([{":
+                parent[i] = stack[-1] if stack else None
+                stack.append(i)
+                masked.append(token)
+                i += 1
+            elif token in ")]}":
+                if stack:
+                    pairs[stack.pop()] = i
+                masked.append(token)
+                i += 1
+            elif "r" in token:  # a raw string: r"..", r#".."#, br#".."#
+                raw = _RUST_RAW_STRING_RE.match(text, i)
+                closer = '"' + raw.group(1)
+                j = text.find(closer, raw.end())
+                content_end = n if j < 0 else j
+                end = n if j < 0 else j + len(closer)
+                value = text[raw.end() : content_end]
+                strings.append((i, end, value))
+                masked.append(text[i : raw.end()] + _blank(value) + text[content_end:end])
+                i = end
+            else:  # a (byte) string with escapes
+                q = i + len(token)
+                j = q
+                while j < n and text[j] != '"':
+                    j += 2 if text[j] == "\\" else 1
+                j = min(j, n)
+                end = min(j + 1, n)
+                value = text[q:j]
+                strings.append((i, end, value))
+                masked.append(text[i:q] + _blank(value) + text[j:end])
+                i = end
+        self.masked = "".join(masked)
+        self.strings = strings
+        self.by_start = {s: (e, v) for s, e, v in strings}
+        self.pairs = pairs
+        self.parent = parent
+
+    def literals_between(self, lo, hi, exclude=None):
+        """Concatenated values of the string literals inside (lo, hi), skipping any
+        inside the (lo2, hi2) span `exclude`."""
+        values = []
+        for start, _end, value in self.strings:
+            if lo < start < hi and not (exclude and exclude[0] < start < exclude[1]):
+                values.append(value)
+        return "".join(values)
+
+
+def repo_doc_path(path_text):
+    """`docs/...` or `.claude/...` when `path_text` starts at one of them (after
+    dropping `..`, `.`, empty and `{}` placeholder segments), else None."""
+    segments = [s for s in path_text.split("/") if s not in ("", ".", "..")]
+    while segments and re.fullmatch(r"\{[^}]*\}", segments[0]):
+        segments.pop(0)
+    if segments and segments[0] in DOC_ROOT_SEGMENTS:
+        return "/".join(segments)
+    return None
+
+
+def find_rust_doc_reads(rust_text):
+    """Repo-relative docs paths a Rust source reads (see the block comment above)."""
+    if "docs" not in rust_text and ".claude" not in rust_text:
+        return set()  # every read shape needs one of these in a literal: skip the slow lexing
+    src = RustSource(rust_text)
+    reads = set()
+
+    for m in _RUST_INCLUDE_RE.finditer(src.masked):
+        open_paren = m.end() - 1
+        close = src.pairs.get(open_paren)
+        if close is None:
+            continue
+        spelled = "".join(
+            v for s, _e, v in src.strings if open_paren < s < close and v != "CARGO_MANIFEST_DIR"
+        )
+        path = repo_doc_path(spelled)
+        if path:
+            reads.add(path)
+
+    for m in _RUST_ENV_RE.finditer(src.masked):
+        if src.by_start.get(m.end() - 1, (0, ""))[1] != "CARGO_MANIFEST_DIR":
+            continue
+        env_open = src.masked.index("(", m.start())
+        env_close = src.pairs.get(env_open)
+        if env_close is None:
+            continue
+        outer = src.parent.get(env_open)
+        components = [""]
+        after = env_close + 1
+        if outer is not None and src.masked[outer] == "(" and outer in src.pairs:
+            components = [src.literals_between(outer, src.pairs[outer], exclude=(env_open, env_close))]
+            after = src.pairs[outer] + 1
+        while True:
+            join = _RUST_JOIN_RE.match(src.masked, after)
+            if join is None:
+                break
+            open_paren = join.end() - 1
+            close = src.pairs.get(open_paren)
+            if close is None:
+                break
+            components.append(src.literals_between(open_paren, close))
+            after = close + 1
+        path = repo_doc_path("/".join(components))
+        if path:
+            reads.add(path)
+
+    for m in _RUST_RELATIVE_READ_RE.finditer(src.masked):
+        value = src.by_start.get(m.end() - 1, (0, ""))[1]
+        if not value.startswith("/"):
+            path = repo_doc_path(value)
+            if path:
+                reads.add(path)
+    return reads
+
+
+def _repo_root_name(node):
+    return (isinstance(node, ast.Name) and node.id in PYTHON_ROOT_NAMES) or (
+        isinstance(node, ast.Attribute) and node.attr in PYTHON_ROOT_NAMES
+    )
+
+
+def _string_constants(nodes):
+    return [n.value for n in nodes if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+
+
+def _rooted_components(node):
+    """`[components]` when `node` spells a path under a repo-root name
+    (`ROOT / "a" / "b"`, `os.path.join(ROOT, "a")`, `Path(ROOT, "a")`,
+    `ROOT.joinpath("a")`, `f"{ROOT}/a"`), else None."""
+    if _repo_root_name(node):
+        return []
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        left = _rooted_components(node.left)
+        if left is None:
+            return None
+        return left + _string_constants([node.right])
+    if isinstance(node, ast.Call):
+        func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+        if name == "joinpath" and isinstance(func, ast.Attribute):
+            base = _rooted_components(func.value)
+            return None if base is None else base + _string_constants(node.args)
+        if name in ("join", "Path", "PurePath") and node.args:
+            base = _rooted_components(node.args[0])
+            return None if base is None else base + _string_constants(node.args[1:])
+        return None
+    if isinstance(node, ast.JoinedStr):
+        parts = node.values
+        for index, part in enumerate(parts):
+            if isinstance(part, ast.FormattedValue) and _rooted_components(part.value) is not None:
+                tail = _string_constants(parts[index + 1 :])
+                return ["".join(tail)]
+    return None
+
+
+def _chain_links(node):
+    """The sub-expression of a rooted path expression that is itself a rooted path."""
+    if isinstance(node, ast.BinOp):
+        return [node.left]
+    if isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "joinpath":
+            return [node.func.value]
+        return node.args[:1]
+    return []
+
+
+def find_python_doc_reads(python_text):
+    """Repo-relative docs paths a Python source builds from a repo-root name."""
+    reads = set()
+    inner = set()  # the shorter chains inside a longer one: `ROOT / "docs"` in `ROOT / "docs" / "x"`
+    for node in ast.walk(ast.parse(python_text)):  # parents are visited before their children
+        if id(node) in inner:
+            inner.update(id(child) for child in _chain_links(node))
+            continue
+        components = _rooted_components(node)
+        if components:
+            for child in _chain_links(node):
+                inner.add(id(child))
+            path = repo_doc_path("/".join(components))
+            if path:
+                reads.add(path)
+    return reads
+
+
+def _doc_read_candidates(path):
+    """Concrete repo paths to ask the classifier about for one docs read. A
+    directory read (`docs`, `.claude`, `docs/mcp`) stands for every file under it."""
+    path = path.rstrip("/")
+    last = path.rsplit("/", 1)[-1]
+    if path in DOC_ROOT_SEGMENTS or "." not in last.lstrip("."):
+        return [path, path + "/x", path + "/x.md"]
+    return [path]
+
+
+def find_doc_read_violations(reads, needed, label="<snippet>"):
+    """Reads that the `code` classifier would consider skippable (a drift bug)."""
+    violations = []
+    for path in sorted(reads):
+        for candidate in _doc_read_candidates(path):
+            if needed([candidate]) is not True:
+                violations.append(
+                    f"{label}: reads {path!r} but the code gate treats {candidate!r} as skippable"
+                )
+                break
+    return violations
+
+
+def _iter_files(roots, suffix, root=REPO_ROOT):
+    for top in roots:
+        for dirpath, dirnames, filenames in os.walk(os.path.join(root, top)):
+            dirnames[:] = sorted(d for d in dirnames if d not in SCAN_SKIP_DIRS)
+            for name in sorted(filenames):
+                if name.endswith(suffix):
+                    yield os.path.join(dirpath, name)
+
+
+def iter_rust_files(root=REPO_ROOT):
+    return _iter_files(RUST_SCAN_ROOTS, ".rs", root)
+
+
+def iter_python_test_files(root=REPO_ROOT):
+    for path in _iter_files(["tests"], ".py", root):
+        yield path
+    for dirpath, dirnames, filenames in os.walk(os.path.join(root, "scripts")):
+        dirnames[:] = sorted(d for d in dirnames if d not in SCAN_SKIP_DIRS)
+        rel = os.path.relpath(dirpath, os.path.join(root, "scripts")).split(os.sep)
+        if "tests" in rel:
+            for name in sorted(filenames):
+                if name.endswith(".py"):
+                    yield os.path.join(dirpath, name)
+
+
+_RUST_READS_BY_FILE = None
+
+
+def _real_rust_doc_reads_by_file():
+    """`{relative path: set of docs read}` over the real tree (scanned once: the
+    lexer is the slow part of this module)."""
+    global _RUST_READS_BY_FILE
+    if _RUST_READS_BY_FILE is None:
+        _RUST_READS_BY_FILE = {
+            os.path.relpath(path, REPO_ROOT): find_rust_doc_reads(_read(path))
+            for path in iter_rust_files()
+        }
+    return _RUST_READS_BY_FILE
+
+
+def _all_rust_doc_reads():
+    """`{doc: [files that read it]}` over the real tree."""
+    found = {}
+    for rel, docs in _real_rust_doc_reads_by_file().items():
+        for doc in docs:
+            found.setdefault(doc, []).append(rel)
+    return found
+
+
+class RustAndPythonTestsDoNotReadSkippableDocsTests(unittest.TestCase):
+    def test_no_rust_test_reads_a_doc_the_code_gate_skips(self):
+        needed = _mod().code_jobs_needed
+        violations = []
+        for rel, docs in _real_rust_doc_reads_by_file().items():
+            violations.extend(find_doc_read_violations(docs, needed, rel))
+        self.assertEqual(
+            violations,
+            [],
+            "Rust sources read docs that ci_changes.py would let CI skip. Either carve "
+            "the doc out of the skippable set in scripts/ci_changes.py (code_jobs_needed) "
+            "or stop reading it from Rust:\n" + "\n".join(violations),
+        )
+
+    def test_no_python_test_reads_a_doc_the_code_gate_skips(self):
+        needed = _mod().code_jobs_needed
+        violations = []
+        for path in iter_python_test_files():
+            rel = os.path.relpath(path, REPO_ROOT)
+            try:
+                reads = find_python_doc_reads(_read(path))
+            except SyntaxError as error:
+                violations.append(f"{rel}: cannot be parsed to scan for doc reads: {error}")
+                continue
+            violations.extend(find_doc_read_violations(reads, needed, rel))
+        self.assertEqual(
+            violations,
+            [],
+            "Python tests read docs that ci_changes.py would let CI skip:\n" + "\n".join(violations),
+        )
+
+    def test_rust_scanner_finds_the_known_docs_reads(self):
+        # Vacuity guard: the two docs the code gate carves out are read by these
+        # tests today; a scan that finds nothing would prove nothing.
+        found = _all_rust_doc_reads()
+        self.assertIn("tests/terminal_agent_guide_docs.rs", found.get("docs/terminal.md", []))
+        self.assertIn("tests/terminal_staging_tools.rs", found.get("docs/terminal.md", []))
+        self.assertIn("tests/terminal_staging_tools.rs", found.get("docs/mcp/tools.md", []))
+
+    def test_every_doc_read_by_rust_today_is_a_carved_out_doc(self):
+        # What makes the guard pass: the classifier's carve-out list is exactly the
+        # set of docs Rust reads. A new read must be added there, or the guard above fails.
+        self.assertEqual(sorted(_all_rust_doc_reads()), sorted(CARVED_OUT_DOCS))
+
+    def test_the_carve_out_list_is_what_makes_the_real_reads_pass(self):
+        def skips_all_docs(paths):
+            return not all(p.startswith(("docs/", ".claude/")) for p in paths)
+
+        violations = []
+        for rel, docs in _real_rust_doc_reads_by_file().items():
+            violations.extend(find_doc_read_violations(docs, skips_all_docs, rel))
+        joined = "\n".join(violations)
+        self.assertIn("'docs/terminal.md'", joined)
+        self.assertIn("'docs/mcp/tools.md'", joined)
+        self.assertIn("tests/terminal_staging_tools.rs", joined)
+        self.assertIn("tests/terminal_agent_guide_docs.rs", joined)
+
+    def test_the_classifier_stays_the_judge_for_python_reads_too(self):
+        def skips_all_docs(paths):
+            return not all(p.startswith(("docs/", ".claude/")) for p in paths)
+
+        reads = find_python_doc_reads('x = os.path.join(REPO_ROOT, "docs", "terminal.md")\n')
+        self.assertEqual(find_doc_read_violations(reads, _mod().code_jobs_needed), [])
+        self.assertEqual(len(find_doc_read_violations(reads, skips_all_docs)), 1)
+
+    def test_every_python_test_file_in_the_tree_parses(self):
+        files = list(iter_python_test_files())
+        self.assertGreater(len(files), 20)
+        for path in files:
+            with self.subTest(path=os.path.relpath(path, REPO_ROOT)):
+                ast.parse(_read(path))
+
+
+class RustDocReadScannerBitesTests(unittest.TestCase):
+    """The Rust scanner must be able to fail, and must stay quiet on what is not a repo doc read."""
+
+    def reads(self, snippet):
+        return find_rust_doc_reads(snippet)
+
+    def violations(self, snippet):
+        return find_doc_read_violations(self.reads(snippet), _mod().code_jobs_needed)
+
+    def test_finds_every_read_shape_in_self_contained_snippets(self):
+        shapes = {
+            'std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/other.md")).unwrap();': "docs/other.md",
+            'let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/other.md");': "docs/other.md",
+            'let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs").join("other.md");': "docs/other.md",
+            'let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".claude/prds/x.md");': ".claude/prds/x.md",
+            'let p = format!("{}/docs/other.md", env!("CARGO_MANIFEST_DIR"));': "docs/other.md",
+            'let t = include_str!("../docs/other.md");': "docs/other.md",
+            'let t = include_str!("../../../.claude/prds/x.md");': ".claude/prds/x.md",
+            'let t = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/other.md"));': "docs/other.md",
+            'let t = std::fs::read_to_string("docs/other.md").unwrap();': "docs/other.md",
+            'let f = File::open("docs/other.md")?;': "docs/other.md",
+            'let b = fs::read("docs/other.md")?;': "docs/other.md",
+            'let p = Path::new("docs/other.md");': "docs/other.md",
+            'let p = PathBuf::from(".claude/notes/n.md");': ".claude/notes/n.md",
+            'for e in std::fs::read_dir("docs")? {}': "docs",
+            'let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");': "docs",
+        }
+        for snippet, expected in shapes.items():
+            with self.subTest(snippet=snippet):
+                self.assertEqual(self.reads(snippet), {expected})
+
+    def test_finds_a_read_spread_over_several_lines(self):
+        snippet = (
+            "let guide =\n"
+            "    std::fs::read_to_string(\n"
+            "        std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))\n"
+            "            .join(\"docs\")\n"
+            "            .join(\"other.md\"),\n"
+            "    )\n"
+            "    .unwrap();\n"
+        )
+        self.assertEqual(self.reads(snippet), {"docs/other.md"})
+
+    def test_a_read_of_an_ordinary_doc_is_a_violation(self):
+        snippet = 'let doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/other.md")).unwrap();\n'
+        self.assertEqual(len(self.violations(snippet)), 1)
+
+    def test_a_read_of_a_claude_file_is_a_violation(self):
+        snippet = 'let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".claude").join("prds").join("x.md");\n'
+        self.assertEqual(len(self.violations(snippet)), 1)
+
+    def test_a_directory_walk_of_docs_is_a_violation(self):
+        snippet = 'let d = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/docs")).unwrap();\n'
+        self.assertEqual(len(self.violations(snippet)), 1)
+
+    def test_mutating_a_carved_out_read_to_another_doc_turns_it_into_a_violation(self):
+        real = 'let doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/terminal.md")).unwrap();\n'
+        self.assertEqual(self.reads(real), {"docs/terminal.md"})
+        self.assertEqual(self.violations(real), [])
+        mutated = real.replace("terminal.md", "other.md")
+        self.assertEqual(self.reads(mutated), {"docs/other.md"})
+        self.assertEqual(len(self.violations(mutated)), 1)
+        tools = 'let doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/mcp/tools.md")).unwrap();\n'
+        self.assertEqual(self.violations(tools), [])
+        self.assertEqual(len(self.violations(tools.replace("tools.md", "tracker.md"))), 1)
+
+    def test_carved_out_reads_are_found_but_not_violations(self):
+        for doc in CARVED_OUT_DOCS:
+            snippet = f'let t = include_str!("../{doc}");\n'
+            with self.subTest(doc=doc):
+                self.assertEqual(self.reads(snippet), {doc})
+                self.assertEqual(self.violations(snippet), [])
+
+    def test_home_directory_claude_reads_are_not_repo_reads(self):
+        snippet = (
+            'let a = home.join(".claude");\n'
+            'let b = home().join(".claude").join("projects");\n'
+            'let c = home.join(".claude/settings.json");\n'
+            'let d = dir.path().join(".claude/settings.json");\n'
+            'let e = dirs_next::home_dir().map(|h| h.join(".claude").join("agents"));\n'
+            'std::fs::create_dir_all(root.join(".claude/ideas")).unwrap();\n'
+            'let f = tmp.path().join("docs").join("a.md");\n'
+            'for name in [".claude/settings.json", ".claude/settings.local.json"] {}\n'
+        )
+        self.assertEqual(self.reads(snippet), set())
+
+    def test_docs_and_claude_literals_that_are_test_data_are_not_reads(self):
+        snippet = (
+            'let args = json!({ "path": "docs/a.md", "repo": "Carefeed/x", "revision": "abc" });\n'
+            'let files = vec!["docs/a.md", ".claude/wip/topic/index.md"];\n'
+            'assert!(board.ends_with(".claude/wip/work/index.md"));\n'
+            'assert!(!src.contains(".claude"));\n'
+        )
+        self.assertEqual(self.reads(snippet), set())
+
+    def test_fixture_and_source_reads_under_the_manifest_dir_are_not_docs_reads(self):
+        snippet = (
+            'let a = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/docs/a.md");\n'
+            'let b = concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs");\n'
+            'let c = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src").join("docs");\n'
+            'let d = include_str!("../tests/fixtures/docs/a.md");\n'
+            'let e = std::fs::read_to_string("tests/fixtures/docs/a.md");\n'
+            'let f = format!("{}/scripts/docs/x", env!("CARGO_MANIFEST_DIR"));\n'
+        )
+        self.assertEqual(self.reads(snippet), set())
+
+    def test_comments_are_not_reads(self):
+        snippet = (
+            '// reads concat!(env!("CARGO_MANIFEST_DIR"), "/docs/other.md")\n'
+            '/// see include_str!("../docs/other.md")\n'
+            '/* let x = std::fs::read_to_string("docs/other.md");\n'
+            '   File::open(".claude/x.md") */\n'
+            'let ok = 1; // Path::new("docs/other.md")\n'
+        )
+        self.assertEqual(self.reads(snippet), set())
+
+    def test_macro_text_inside_a_string_is_not_a_read(self):
+        snippet = (
+            'let sample = "include_str!(\\"../docs/other.md\\")";\n'
+            'let sample2 = r#"concat!(env!("CARGO_MANIFEST_DIR"), "/docs/other.md")"#;\n'
+            'let sample3 = "std::fs::read_to_string(\\"docs/other.md\\")";\n'
+        )
+        self.assertEqual(self.reads(snippet), set())
+
+    def test_a_comment_marker_inside_a_string_does_not_hide_a_later_read(self):
+        snippet = (
+            'let u = "https://example.test/a"; let t = include_str!("../docs/other.md");\n'
+        )
+        self.assertEqual(self.reads(snippet), {"docs/other.md"})
+
+    def test_char_literals_and_lifetimes_do_not_derail_the_lexer(self):
+        snippet = (
+            "fn f<'a>(s: &'a str) -> char { let q = '\"'; let b = '\\''; s.chars().next().unwrap_or(q) }\n"
+            'let t = include_str!("../docs/other.md");\n'
+        )
+        self.assertEqual(self.reads(snippet), {"docs/other.md"})
+
+    def test_lexer_keeps_the_source_length(self):
+        text = 'a /* b */ "c" r#"d"# \'x\' // e\n'
+        self.assertEqual(len(RustSource(text).masked), len(text))
+
+
+class PythonDocReadScannerBitesTests(unittest.TestCase):
+    def reads(self, snippet):
+        return find_python_doc_reads(snippet)
+
+    def violations(self, snippet):
+        return find_doc_read_violations(self.reads(snippet), _mod().code_jobs_needed)
+
+    def test_finds_every_read_shape_in_self_contained_snippets(self):
+        shapes = {
+            'text = open(os.path.join(REPO_ROOT, "docs", "other.md")).read()': "docs/other.md",
+            'text = open(os.path.join(ROOT, "docs/other.md")).read()': "docs/other.md",
+            'text = (REPO_ROOT / "docs" / "other.md").read_text()': "docs/other.md",
+            'text = Path(REPO_ROOT, ".claude", "prds", "x.md").read_text()': ".claude/prds/x.md",
+            'text = (Path(ROOT) / ".claude/prds/x.md").read_text()': ".claude/prds/x.md",
+            'text = REPO.joinpath("docs", "other.md").read_text()': "docs/other.md",
+            'text = open(os.path.join(ROOT_DIR, "docs", "other.md"))': "docs/other.md",
+            'text = (repo_root / "docs/other.md").read_text(encoding="utf-8")': "docs/other.md",
+            'text = open(f"{REPO_ROOT}/docs/other.md").read()': "docs/other.md",
+            'text = d.REPO_ROOT.joinpath("docs", "other.md").read_text()': "docs/other.md",
+            'listing = os.listdir(os.path.join(REPO_ROOT, "docs"))': "docs",
+        }
+        for snippet, expected in shapes.items():
+            with self.subTest(snippet=snippet):
+                self.assertEqual(self.reads(snippet + "\n"), {expected})
+
+    def test_a_read_of_an_ordinary_doc_is_a_violation(self):
+        self.assertEqual(len(self.violations('open(os.path.join(REPO_ROOT, "docs", "other.md"))\n')), 1)
+
+    def test_a_read_of_a_claude_file_is_a_violation(self):
+        self.assertEqual(len(self.violations('(REPO_ROOT / ".claude" / "plans" / "x.md").read_text()\n')), 1)
+
+    def test_mutating_a_carved_out_read_to_another_doc_turns_it_into_a_violation(self):
+        real = 'open(os.path.join(REPO_ROOT, "docs", "mcp", "tools.md")).read()\n'
+        self.assertEqual(self.reads(real), {"docs/mcp/tools.md"})
+        self.assertEqual(self.violations(real), [])
+        self.assertEqual(len(self.violations(real.replace("tools.md", "tracker.md"))), 1)
+
+    def test_other_roots_and_other_directories_are_not_doc_reads(self):
+        snippet = (
+            'a = os.path.join(REPO_ROOT, "scripts", "ci_changes.py")\n'
+            'b = REPO_ROOT / "tests" / "docs" / "a.md"\n'
+            'c = os.path.join(home, ".claude", "settings.json")\n'
+            'd = Path(__file__).parent / "docs"\n'
+            'e = Path.home() / ".claude" / "projects"\n'
+            'f = os.path.join(REPO_ROOT, "tests", "fixtures", ".claude")\n'
+            'g = os.path.join(tmp, "docs", "a.md")\n'
+            'h = open(os.path.join(HOME, ".claude/settings.json"))\n'
+        )
+        self.assertEqual(self.reads(snippet), set())
+
+    def test_comments_docstrings_and_plain_strings_are_not_reads(self):
+        snippet = (
+            '"""Reads os.path.join(REPO_ROOT, "docs", "other.md") in the docstring."""\n'
+            '# open(os.path.join(REPO_ROOT, "docs", "other.md"))\n'
+            'message = \'REPO_ROOT / "docs" / "other.md"\'\n'
+            'path = "docs/other.md"\n'
+            'ok = ["docs/a.md", ".claude/b.md"]\n'
+        )
+        self.assertEqual(self.reads(snippet), set())
+
+    def test_a_syntax_error_is_not_swallowed(self):
+        with self.assertRaises(SyntaxError):
+            find_python_doc_reads("def broken(:\n")
 
 
 if __name__ == "__main__":
