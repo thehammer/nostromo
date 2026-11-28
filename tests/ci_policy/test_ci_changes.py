@@ -1095,9 +1095,10 @@ class CliTests(unittest.TestCase):
 # first, so prose and JSON test data never count):
 #   1. a literal passed straight to appendingPathComponent( / URL(fileURLWithPath:
 #   2. a bare "docs" / "tests" / ".claude" literal in a `for x in [...]` walk
-#   3. in a file that derives the repo root from `#filePath` through
-#      `URL(fileURLWithPath: #filePath` or `URL(fileURLWithPath: "\(#filePath)"`
-#      (the `file: StaticString = #filePath` default-argument idiom is not that),
+#   3. in a file that derives the repo root from its own location or a repo-root
+#      helper (any `#filePath` / `#file` / `#fileID`, including the `file: StaticString =
+#      #filePath` default-argument idiom that `fv4RepoRoot(file:)` and others use, or a
+#      call to something named `...RepoRoot`/`repoRoot`),
 #      ANY string literal that names `src`, `src/...`, `build.rs`, `Cargo.toml`,
 #      `Cargo.lock` or `rust-toolchain.toml`: that catches the helper-call shapes
 #      `sources(under: "src/mcp", ...)`, `("src/ipc", ["rs"])`,
@@ -1247,8 +1248,17 @@ def _literal_targets_skippable_area(value):
     return any(value.startswith(d + "/") for d in SKIPPABLE_DIR_NAMES)
 
 
+def _without_dot_segments(value):
+    """`value` without leading `./` and `../` segments (`"../src/mcp"` from a nested directory is
+    still `src/mcp`)."""
+    while value.startswith(("./", "../")):
+        value = value[2:] if value.startswith("./") else value[3:]
+    return value
+
+
 def _names_a_rust_source(value):
     """The literals that read the Rust side when the root comes from `#filePath`."""
+    value = _without_dot_segments(value)
     return value == "src" or value.startswith("src/") or value in SKIPPABLE_FILE_NAMES
 
 
@@ -1267,8 +1277,17 @@ def _candidates(value):
     return [value]
 
 
+# Any use of the file's own location, or a call to a repo-root helper (`fv4RepoRoot()`, `Self.repoRoot()`,
+# `repoRoot` properties): ten Swift test files get the root through `file: StaticString = #filePath` and
+# `URL(fileURLWithPath: "\(file)")`, and others call a shared helper, so matching only the literal
+# `URL(fileURLWithPath: #filePath` form would miss every read they make. Over-matching is cheap: the
+# only effect is that the file's `src`-ish literals count as reads, and no file in the real tree
+# has such a literal as plain data.
+REPO_ROOT_HINT_RE = re.compile(r"#file(?:Path|ID)?\b|\b(?:[A-Za-z0-9_]*[Rr]epoRoot)\b")
+
+
 def derives_repo_root_from_file_path(code):
-    return FILE_PATH_ROOT_RE.search(code) is not None
+    return FILE_PATH_ROOT_RE.search(code) is not None or REPO_ROOT_HINT_RE.search(code) is not None
 
 
 def find_directory_walk_literals(code):
@@ -1302,7 +1321,7 @@ def find_repo_relative_reads(swift_text):
         for raw in literals:
             value = _cut_at_interpolation(raw)
             if _names_a_rust_source(value):
-                reads.append(value)
+                reads.append(_without_dot_segments(value))
     return list(dict.fromkeys(reads))
 
 
@@ -1414,6 +1433,48 @@ class SwiftReadScannerBitesTests(unittest.TestCase):
     def violations(self, snippet):
         return find_violations(snippet, _mod().swift_jobs_needed)
 
+    def test_reports_a_src_read_in_a_file_whose_root_comes_from_the_file_default_argument_idiom(self):
+        # `fv4RepoRoot(file: StaticString = #filePath)` + `URL(fileURLWithPath: "\(file)")`: ten
+        # Swift test files get their root this way, not through `URL(fileURLWithPath: #filePath`.
+        snippet = (
+            "func fv4RepoRoot(file: StaticString = #filePath) -> URL {\n"
+            '    var url = URL(fileURLWithPath: "\\(file)")\n'
+            "    return url\n"
+            "}\n"
+            'func probe() throws { _ = try source("src/mcp/mod.rs") }\n'
+        )
+        self.assertEqual(len(self.violations(snippet)), 1)
+
+    def test_reports_a_src_read_in_a_file_that_only_calls_a_shared_repo_root_helper(self):
+        for helper in ("fv4RepoRoot()", "Self.repoRoot()", "TestPaths.repoRoot"):
+            with self.subTest(helper=helper):
+                snippet = 'let u = %s.appendingPathComponent(rel)\nlet p = "src/ipc/protocol.rs"\n' % helper
+                self.assertEqual(len(self.violations(snippet)), 1)
+
+    def test_reports_a_src_path_held_in_a_variable_before_it_is_used(self):
+        snippet = (
+            "let root = URL(fileURLWithPath: #filePath)\n"
+            'let rustFile = "src/activity/store.rs"\n'
+            "let u = root.appendingPathComponent(rustFile)\n"
+        )
+        self.assertEqual(len(self.violations(snippet)), 1)
+
+    def test_reports_dot_and_dot_dot_prefixed_src_paths(self):
+        for literal in ("../src/mcp", "./src/lib.rs", "../../src/ipc/protocol.rs"):
+            with self.subTest(literal=literal):
+                snippet = 'let r = URL(fileURLWithPath: #filePath)\nlet p = "%s"\n' % literal
+                self.assertEqual(len(self.violations(snippet)), 1)
+
+    def test_reports_a_src_read_in_a_file_using_file_id_or_file(self):
+        for token in ("#file", "#fileID"):
+            with self.subTest(token=token):
+                snippet = 'let r = URL(fileURLWithPath: %s)\nlet p = "src/lib.rs"\n' % token
+                self.assertEqual(len(self.violations(snippet)), 1)
+
+    def test_does_not_report_src_literals_in_a_file_with_no_root_derivation(self):
+        snippet = 'let diff = FileDiff(path: "src/main.rs")\nlet other = "src/auth.rs"\n'
+        self.assertEqual(self.violations(snippet), [])
+
     def test_reports_read_of_skippable_docs_file(self):
         snippet = 'let u = root.appendingPathComponent("docs/ci.md")\n'
         self.assertEqual(len(self.violations(snippet)), 1)
@@ -1506,13 +1567,16 @@ class SwiftReadScannerBitesTests(unittest.TestCase):
         )
         self.assertEqual(self.violations(snippet), [])
 
-    def test_does_not_treat_the_static_string_default_argument_as_a_repo_root(self):
+    def test_the_static_string_default_argument_counts_as_a_possible_repo_root(self):
+        # `file: StaticString = #filePath` is how `fv4RepoRoot(file:)` and nine other files get the
+        # repo root, and from the text alone it cannot be told apart from an assert helper's
+        # default argument. The guard errs toward reporting: a `src` literal next to it is a read
+        # until proven otherwise (no file in the real tree has one as plain data).
         snippet = (
             "func fail(_ message: String, file: StaticString = #filePath, line: UInt = #line) {}\n"
             'let r = try source("src/ipc/protocol.rs")\n'
-            'for dir in ["macOS/Nostromo", "src"] {\n'
         )
-        self.assertEqual(self.violations(snippet), [])
+        self.assertEqual(len(self.violations(snippet)), 1)
 
     def test_does_not_report_src_literals_that_only_appear_in_comments(self):
         snippet = (

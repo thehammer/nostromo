@@ -399,6 +399,21 @@ fn kit_topic_table(root: &Path) -> Result<BTreeMap<String, String>, String> {
             table.len()
         ));
     }
+    // The Swift test called the compiled function; this one reads its text, so the text must be
+    // nothing but the table: a `switch` of `case ...: return "..."` arms and `default: return nil`.
+    // An early `if type == "x" { return "y" }` or a computed arm would change behaviour without
+    // changing the parsed table.
+    let residue: String = case_re
+        .replace_all(&code, "")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if residue != "switchtype{default:returnnil}" {
+        return Err(format!(
+            "SeqWire.topic(ofFrameType:) is more than a table of `case \"...\": return \"...\"` arms \
+             (left over after the arms: `{residue}`): update this test's parser"
+        ));
+    }
     Ok(table)
 }
 
@@ -717,6 +732,19 @@ fn bites_a_frame_type_only_one_side_knows_is_reported() {
         violations.iter().any(|v| v.contains("perri_state")),
         "{violations:?}"
     );
+}
+
+#[test]
+fn bites_behaviour_hidden_outside_the_kits_case_table_is_an_error_not_a_pass() {
+    // An early return before the switch changes what the function answers without changing any `case` arm.
+    let tree = minimal_tree();
+    edit(
+        tree.path(),
+        SEQ_WIRE_SWIFT,
+        "static func topic(ofFrameType type: String) -> String? {\n",
+        "static func topic(ofFrameType type: String) -> String? {\n        if type == \"perri_state\" { return \"fred\" }\n",
+    );
+    assert!(topic_table_violations(tree.path()).is_err());
 }
 
 #[test]

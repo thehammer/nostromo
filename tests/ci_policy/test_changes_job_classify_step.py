@@ -25,6 +25,7 @@ Run with (from the repo root):
 """
 
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -391,6 +392,48 @@ class ClassifyStepOnPullRequestsTests(unittest.TestCase):
             self.assert_verdicts(docs_only.run(classifier=EXITS_NON_ZERO, shell=shell), "true", "true")
         with Scenario(src()) as rust_only:
             self.assert_verdicts(rust_only.run(shell=shell), "false", "true")
+
+
+class ClassifyStepGitFailureTests(unittest.TestCase):
+    """`git diff | classifier` runs in a pipeline: the step sets pipefail so that a `git diff` which dies
+    after printing only SOME paths (the classifier would see a partial, docs-only list and say `false`)
+    leaves both groups running. Without pipefail the classifier's exit status alone decides."""
+
+    def run_with_dying_git_diff(self):
+        with Scenario(doc()) as s, tempfile.TemporaryDirectory() as shim:
+            real_git = shutil.which("git")
+            fake = Path(shim) / "git"
+            fake.write_text(
+                "#!/bin/bash\n"
+                'if [ "$1" = diff ]; then printf \'docs/a.md\\0\'; exit 128; fi\n'
+                'exec "%s" "$@"\n' % real_git
+            )
+            fake.chmod(0o755)
+            s.env["PATH"] = shim + os.pathsep + s.env["PATH"]
+            return s.run()
+
+    def test_a_git_diff_that_dies_after_printing_some_paths_runs_both_groups(self):
+        run = self.run_with_dying_git_diff()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.verdicts, ("true", "true"), run.stdout + run.stderr)
+
+    def test_without_pipefail_the_same_failure_would_have_skipped_both_groups(self):
+        # Proves the test above bites: take pipefail out of the real script and the partial
+        # list "docs/a.md" is classified docs-only.
+        script = step_script()
+        self.assertIn("set -o pipefail", script)
+        weakened = script.replace("set -o pipefail", "true")
+        with Scenario(doc()) as s, tempfile.TemporaryDirectory() as shim:
+            real_git = shutil.which("git")
+            fake = Path(shim) / "git"
+            fake.write_text(
+                "#!/bin/bash\n"
+                'if [ "$1" = diff ]; then printf \'docs/a.md\\0\'; exit 128; fi\n'
+                'exec "%s" "$@"\n' % real_git
+            )
+            fake.chmod(0o755)
+            s.env["PATH"] = shim + os.pathsep + s.env["PATH"]
+            self.assertEqual(s.run(script=weakened).verdicts, ("false", "false"))
 
 
 class ClassifyStepRunsEverythingByDefaultTests(unittest.TestCase):

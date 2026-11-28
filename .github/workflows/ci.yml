@@ -65,6 +65,9 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
+          # pipefail: a `git diff` that dies after printing some paths must not hand the classifier
+          # a partial list (it would say `false`); the failed pipeline leaves both outputs `true`.
+          set -o pipefail
           swift=true
           code=true
           if [ "$EVENT_NAME" = pull_request ] && git rev-parse --verify --quiet 'HEAD^2' >/dev/null; then
