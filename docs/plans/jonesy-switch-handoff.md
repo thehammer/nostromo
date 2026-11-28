@@ -51,10 +51,17 @@ Session, before the install:
    `grep -n jonesy Cargo.toml` shows both crates pinned to a commit on Jonesy's `main`.
 2. Confirm the host can fetch the dependency: `cargo fetch` (it clones
    `https://github.com/thehammer/jonesy`; the repository is public). If the host's network policy
-   blocks it, stop and tell the operator.
+   blocks it, stop and tell the operator. These are Nostromo's first git dependencies, and a
+   global `url.git@github.com:.insteadOf https://github.com/` rewrite makes cargo's built-in fetcher
+   use SSH, which can fail with "no authentication methods succeeded". If so, set
+   `CARGO_NET_GIT_FETCH_WITH_CLI=true` (or `net.git-fetch-with-cli = true` in
+   `~/.cargo/config.toml`) and retry. A failed build stops `make install-daemon` before the restart
+   guard, so nothing restarts.
 3. Build without installing: `make daemon`. Report any failure verbatim.
 4. Back up the notice store: copy `~/.nostromo/mother-notices.json` to
-   `~/.nostromo/mother-notices.json.pre-jonesy`. This is the rollback file (see "Rollback").
+   `~/.nostromo/mother-notices.json.pre-jonesy`. This is the rollback file (see "Rollback"). Do not
+   install without it. Take it as late as you can, right before the operator installs: the daemon
+   is still running, and any switch or job change after the backup is lost on rollback.
 5. Note what is in flight: any Mother job in `awaiting`, and any focus with held notices (the Mother
    pane shows both). Tell the operator, so a notice that arrives during the restart is not a
    surprise.
@@ -79,8 +86,10 @@ checked:
    confirm the focus gets one `<nostromo-mother-job …/>` message when it succeeds, about 30 seconds
    after the change, and that the job's notice record says `told`.
 5. A PR outcome works: when a job's PR merges, its focus gets one `pr_merged` notice, once.
-6. `~/.nostromo/mother-notices.json` parses as JSON. A waiting item, if any, now has `subject`
-   (`mother://job/<id>`), `states` and `facts`, not `job_id`.
+6. `~/.nostromo/mother-notices.json` parses as JSON. A waiting item, if any, has `subject`
+   (`mother://job/<id>`), `states` and `facts`, not `job_id`, **after the next store write**.
+   Loading an old-shape file does not mark the store dirty, so until something writes it an old
+   `job_id` item is still on disk and still reads fine. That is not a failed migration.
 
 ## The one intended behaviour change
 
@@ -97,8 +106,9 @@ a `.bak`, start silent, and lose the focus switches. So, with the daemon stopped
 1. Restore `~/.nostromo/mother-notices.json.pre-jonesy` over `~/.nostromo/mother-notices.json`.
 2. Check out the commit before #555, then `make install-daemon` (operator, plain terminal).
 
-Jobs that changed between the backup and the rollback are then announced once by the old build's
-restart check, which is the correct behaviour, not a duplicate.
+The old build's restart check compares each job against the backup. Jobs that changed after the
+backup are announced once. That includes jobs the new build had already told: for those it is a
+duplicate. It is harmless and happens once, and it is why a late backup is better than an early one.
 
 ## What was and was not tested
 
