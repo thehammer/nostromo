@@ -357,11 +357,7 @@ pub fn default_native_tree(tag: &str) -> Option<PaneTree> {
 /// only, i.e. NOT inside a `Tabs` node, so it is on screen by default rather
 /// than behind another tab.
 pub fn is_top_level_leaf(tree: &PaneTree, pane_id: &str) -> bool {
-    match tree {
-        PaneTree::Leaf { pane_id: id } => id == pane_id,
-        PaneTree::Split { children, .. } => children.iter().any(|c| is_top_level_leaf(c, pane_id)),
-        PaneTree::Tabs { .. } => false,
-    }
+    tree.is_top_level_leaf(pane_id)
 }
 
 /// True when `tree` holds a pane named `queue` that is NOT a tab — the old
@@ -452,26 +448,6 @@ fn replace_bare_queue(node: &mut PaneTree) -> bool {
 /// Every pane id live in `tree`, as a set.
 pub fn taken_pane_ids(tree: &PaneTree) -> std::collections::BTreeSet<String> {
     tree.pane_ids().into_iter().collect()
-}
-
-/// The direction / ordering helpers `insert_beside` needs from a
-/// [`SplitPosition`], which `PaneRegistry` keeps private to itself.
-trait SplitPositionExt {
-    fn direction(self) -> SplitDirection;
-    fn new_pane_first(self) -> bool;
-}
-
-impl SplitPositionExt for SplitPosition {
-    fn direction(self) -> SplitDirection {
-        match self {
-            SplitPosition::Left | SplitPosition::Right => SplitDirection::Horizontal,
-            SplitPosition::Above | SplitPosition::Below => SplitDirection::Vertical,
-        }
-    }
-
-    fn new_pane_first(self) -> bool {
-        matches!(self, SplitPosition::Left | SplitPosition::Above)
-    }
 }
 
 // ── tests ────────────────────────────────────────────────────────────────────

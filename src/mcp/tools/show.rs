@@ -38,8 +38,9 @@ use serde_json::{json, Value};
 
 use crate::data::file_source::FileSourceError;
 use crate::data::perri_current_pr::BUILTIN_PERRI_TAG;
-use crate::ipc::pane_registry::{PaneError, SplitPosition};
+use crate::ipc::pane_registry::{parse_split_position, PaneError};
 use crate::ipc::peer::is_perri_agent;
+use crate::ipc::protocol::ReplLeaf;
 use crate::ipc::protocol::{Anchor, Emphasis, PaneContentWire, ServerMsg};
 use crate::mcp::pane_sources::{broadcast_pane_content, broadcast_pane_content_with_address};
 use crate::mcp::state::{DaemonMcpBackend, McpSharedState};
@@ -855,7 +856,7 @@ fn apply_to_tree(
 
     match &placement.create_region {
         Some(creation) => {
-            let position = SplitPosition::parse(&creation.position).map_err(|_| {
+            let position = parse_split_position(&creation.position).map_err(|_| {
                 PlacementError::InvalidConfig(format!(
                     "`{}` is not a split position",
                     creation.position

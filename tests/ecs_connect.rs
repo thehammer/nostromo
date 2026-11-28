@@ -25,6 +25,7 @@
 
 mod remote_shell_support;
 
+use nostromo::ipc::protocol::ReplLeaf;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

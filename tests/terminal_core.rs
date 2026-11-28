@@ -32,6 +32,7 @@
 //! Hermetic: the socket, audit log, terminal store and every shell's working
 //! directory live in temp dirs; the only network is loopback.
 
+use nostromo::ipc::protocol::ReplLeaf;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

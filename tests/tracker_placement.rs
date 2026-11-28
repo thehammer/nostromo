@@ -11,6 +11,7 @@
 //! home, a `git init` repo whose `core.excludesFile` is a temp file. No wall
 //! clock, no real `~/.nostromo`, no running app.
 
+use nostromo::ipc::protocol::ReplLeaf;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};

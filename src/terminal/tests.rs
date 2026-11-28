@@ -8,6 +8,7 @@
 //! the pieces that are easier to pin directly. Every shell these tests start
 //! runs in a temp directory and is killed before the test ends.
 
+use crate::ipc::protocol::ReplLeaf;
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

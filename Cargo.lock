@@ -890,6 +890,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
+name = "hudson-core"
+version = "0.1.0"
+source = "git+https://github.com/thehammer/hudson?rev=7cdcb9808fed131268ff9087afaf51d55b584d32#7cdcb9808fed131268ff9087afaf51d55b584d32"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hyper"
 version = "0.14.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1428,6 +1437,7 @@ dependencies = [
  "feed-rs",
  "futures",
  "hostname",
+ "hudson-core",
  "libc",
  "mdns-sd",
  "nostromo",

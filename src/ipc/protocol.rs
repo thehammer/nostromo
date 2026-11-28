@@ -559,22 +559,19 @@ pub struct FocusMeta {
 
 // ── agent-authored pane layout (Phase 1: agent-driven-pane-layout) ───────────
 
-/// Direction a split node lays its children out in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SplitDirection {
-    /// Children laid out left → right (a vertical divider between columns).
-    Horizontal,
-    /// Children laid out top → bottom (a horizontal divider between rows).
-    Vertical,
-}
+/// Direction a split node lays its children out in: Hudson's
+/// [`hudson_core::Direction`], spelled `horizontal` / `vertical` on the wire.
+pub use hudson_core::Direction as SplitDirection;
 
-/// A node in a focus's agent-authored pane layout tree.
+/// A node in a focus's agent-authored pane layout tree: Hudson's
+/// [`hudson_core::Tree`].
 ///
 /// The tree is the canonical description of how a focus's workspace is split.
 /// Leaves are panes addressable by `pane_id`; interior `Split` nodes carry a
 /// direction, ordered children, and per-child ratios (parallel to `children`,
-/// conventionally summing to ~1.0).
+/// conventionally summing to ~1.0); a `Tabs` node hosts several panes with
+/// exactly one frontmost, and may carry the name of the placement-engine
+/// `region` it is.
 ///
 /// Invariants enforced by the daemon's pane registry (not by this type):
 /// - exactly one leaf has `pane_id == "repl"` (B2 — the REPL is a pane, not a
@@ -582,161 +579,24 @@ pub enum SplitDirection {
 /// - pane ids are unique within a focus,
 /// - every `Split` has `children.len() == ratios.len()` and `children.len() >= 2`.
 ///
-/// `#[serde(tag = "kind")]` gives a self-describing wire shape the Swift/iOS
-/// clients decode directly:
+/// The wire shape is self-describing and the Swift/iOS clients decode it
+/// directly:
 /// `{"kind":"leaf","pane_id":"repl"}` /
 /// `{"kind":"split","direction":"horizontal","children":[…],"ratios":[0.5,0.5]}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PaneTree {
-    /// A leaf pane.
-    Leaf { pane_id: String },
-    /// An interior split with ordered children and parallel ratios.
-    Split {
-        direction: SplitDirection,
-        children: Vec<PaneTree>,
-        ratios: Vec<f32>,
-    },
-    /// A region that hosts several panes with exactly one frontmost (W1 —
-    /// curated-agent-views). Every tab is a real pane with a real `pane_id`;
-    /// content still arrives via the ordinary `ServerMsg::PaneContent`
-    /// broadcast for that pane id. `labels` is parallel to `children`,
-    /// mirroring `Split`'s `children`/`ratios` shape rather than introducing
-    /// a wrapper struct the rest of the tree doesn't use. `active` is the
-    /// daemon's authoritative frontmost index; `FocusLayout.focused_pane`, when
-    /// it names a child of this node, overrides it for "bring to front now."
-    Tabs {
-        /// Ordered tabs, left to right. In v1 every child is a `Leaf`.
-        children: Vec<PaneTree>,
-        /// Per-tab display labels, parallel to `children`.
-        labels: Vec<String>,
-        /// Index into `children` of the frontmost tab.
-        active: usize,
-        /// The placement-engine region this node *is* (W5 —
-        /// curated-agent-views). `views.yaml` names regions rather than pane
-        /// ids, so the engine needs a way to find "the detail region" in a
-        /// tree whose tab membership it is itself about to change; a name on
-        /// the node is that way, and it survives a daemon restart because the
-        /// tree is persisted.
-        ///
-        /// `None` — the default, and every tabs node written before W5 — means
-        /// "not a curated region": the placement engine ignores it entirely
-        /// and an agent's hand-built `apply_layout` tabs node keeps behaving
-        /// exactly as it does today. Skipped when absent, so the wire and the
-        /// on-disk store stay byte-identical for those.
-        #[serde(skip_serializing_if = "Option::is_none", default)]
-        region: Option<String>,
-    },
-}
+/// `pane_tree_wire_shape_is_unchanged` pins it against the Hudson type.
+pub use hudson_core::Tree as PaneTree;
 
-impl PaneTree {
+/// `PaneTree::repl_leaf()`: Nostromo's own constructor on Hudson's tree, which
+/// knows no pane by name. Bring the trait into scope to call it.
+pub trait ReplLeaf {
     /// A fresh focus: a single REPL leaf.
-    pub fn repl_leaf() -> Self {
-        PaneTree::Leaf {
-            pane_id: "repl".to_string(),
-        }
-    }
-
-    /// Collect every pane id in left-to-right, depth-first tree order.
-    pub fn pane_ids(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        self.collect_pane_ids(&mut out);
-        out
-    }
-
-    fn collect_pane_ids(&self, out: &mut Vec<String>) {
-        match self {
-            PaneTree::Leaf { pane_id } => out.push(pane_id.clone()),
-            PaneTree::Split { children, .. } | PaneTree::Tabs { children, .. } => {
-                for c in children {
-                    c.collect_pane_ids(out);
-                }
-            }
-        }
-    }
-
-    /// Close the tab `pane_id`: remove it from the tabs node that holds it.
-    /// Returns `false` — and changes nothing — when `pane_id` is not a tab (a
-    /// plain leaf such as `repl`, or an unknown id), or when it is the ONLY tab
-    /// of a tabs node that is the whole tree (there would be nothing left to
-    /// show).
-    ///
-    /// Keeps the node valid: `labels` stay parallel to `children`; `active`
-    /// keeps pointing at the same tab when a tab before it closes, moves to the
-    /// tab that slides into place (the next one, else the previous) when the
-    /// ACTIVE tab closes, and is untouched when a later tab closes. Closing a
-    /// tabs node's last tab removes the whole node, and a split left with one
-    /// child collapses into it (the registry's `children.len() >= 2` invariant),
-    /// with the remaining ratios renormalised.
-    pub fn remove_tab(&mut self, pane_id: &str) -> bool {
-        matches!(self.remove_tab_inner(pane_id), TabRemoval::Removed)
-    }
-
-    fn remove_tab_inner(&mut self, pane_id: &str) -> TabRemoval {
-        match self {
-            PaneTree::Tabs {
-                children,
-                labels,
-                active,
-                ..
-            } => {
-                let Some(index) = children
-                    .iter()
-                    .position(|c| matches!(c, PaneTree::Leaf { pane_id: p } if p == pane_id))
-                else {
-                    return TabRemoval::NotFound;
-                };
-                if children.len() == 1 {
-                    return TabRemoval::NodeEmptied;
-                }
-                children.remove(index);
-                if index < labels.len() {
-                    labels.remove(index);
-                }
-                if index < *active {
-                    *active -= 1;
-                } else if index == *active {
-                    *active = (*active).min(children.len() - 1);
-                }
-                TabRemoval::Removed
-            }
-            PaneTree::Split {
-                children, ratios, ..
-            } => {
-                for i in 0..children.len() {
-                    match children[i].remove_tab_inner(pane_id) {
-                        TabRemoval::NotFound => continue,
-                        TabRemoval::Removed => return TabRemoval::Removed,
-                        TabRemoval::NodeEmptied => {
-                            children.remove(i);
-                            if i < ratios.len() {
-                                ratios.remove(i);
-                            }
-                            let sum: f32 = ratios.iter().sum();
-                            if sum > 0.0 {
-                                ratios.iter_mut().for_each(|r| *r /= sum);
-                            }
-                            if children.len() == 1 {
-                                let only = children.remove(0);
-                                *self = only;
-                            }
-                            return TabRemoval::Removed;
-                        }
-                    }
-                }
-                TabRemoval::NotFound
-            }
-            PaneTree::Leaf { .. } => TabRemoval::NotFound,
-        }
-    }
+    fn repl_leaf() -> Self;
 }
 
-/// What [`PaneTree::remove_tab_inner`] found.
-enum TabRemoval {
-    NotFound,
-    Removed,
-    /// The pane was the last tab of its tabs node: the parent removes the node.
-    NodeEmptied,
+impl ReplLeaf for PaneTree {
+    fn repl_leaf() -> Self {
+        PaneTree::leaf("repl")
+    }
 }
 
 /// One item in a `pr_list` pane payload.
@@ -5282,6 +5142,42 @@ mod tests {
             }
             other => panic!("expected PaneContent, got {other:?}"),
         }
+    }
+
+    /// The tree is Hudson's type now; what the clients decode and the pane
+    /// store holds must not have moved with it.
+    #[test]
+    fn pane_tree_wire_shape_is_unchanged() {
+        let tree = PaneTree::Split {
+            direction: SplitDirection::Vertical,
+            children: vec![
+                PaneTree::Tabs {
+                    children: vec![PaneTree::leaf("queue"), PaneTree::leaf("diff")],
+                    labels: vec!["Queue".to_string(), "Diff".to_string()],
+                    active: 1,
+                    region: Some("detail".to_string()),
+                },
+                PaneTree::Tabs {
+                    children: vec![PaneTree::leaf("notes")],
+                    labels: vec!["Notes".to_string()],
+                    active: 0,
+                    region: None,
+                },
+                PaneTree::repl_leaf(),
+            ],
+            ratios: vec![0.5, 0.25, 0.25],
+        };
+        let wire = concat!(
+            r#"{"kind":"split","direction":"vertical","children":["#,
+            r#"{"kind":"tabs","children":[{"kind":"leaf","pane_id":"queue"},"#,
+            r#"{"kind":"leaf","pane_id":"diff"}],"labels":["Queue","Diff"],"#,
+            r#""active":1,"region":"detail"},"#,
+            r#"{"kind":"tabs","children":[{"kind":"leaf","pane_id":"notes"}],"#,
+            r#""labels":["Notes"],"active":0},"#,
+            r#"{"kind":"leaf","pane_id":"repl"}],"ratios":[0.5,0.25,0.25]}"#,
+        );
+        assert_eq!(serde_json::to_string(&tree).unwrap(), wire);
+        assert_eq!(serde_json::from_str::<PaneTree>(wire).unwrap(), tree);
     }
 
     #[test]
