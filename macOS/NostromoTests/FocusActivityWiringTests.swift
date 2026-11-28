@@ -484,29 +484,8 @@ final class FocusActivityWiringTests: XCTestCase {
         }
     }
 
-    func testNoMcpToolIsAboutTheSeenMarks() throws {
-        let tools = Self.repoRoot().appendingPathComponent("src/mcp")
-        let rustFiles = try files(under: tools, withExtension: "rs")
-        XCTAssertGreaterThan(rustFiles.count, 20, "the scan found the MCP tool sources")
-        for url in rustFiles {
-            let name = url.lastPathComponent
-            XCTAssertFalse(name.contains("seen") || name.contains("unread"), "\(name): a tool about the seen marks")
-            let text = try String(contentsOf: url, encoding: .utf8)
-            for word in [FocusSeenStore.defaultsKey, "FocusSeenStore", "focus.activity.seen"] {
-                XCTAssertFalse(text.contains(word), "\(name) mentions \(word)")
-            }
-        }
-    }
-
-    func testTheRustSourcesNeverMentionTheDefaultsKey() throws {
-        let src = Self.repoRoot().appendingPathComponent("src")
-        let rustFiles = try files(under: src, withExtension: "rs")
-        XCTAssertGreaterThan(rustFiles.count, 20, "the scan found the daemon's sources")
-        for url in rustFiles {
-            let text = try String(contentsOf: url, encoding: .utf8)
-            XCTAssertFalse(text.contains(FocusSeenStore.defaultsKey),
-                           "\(url.lastPathComponent) names the Mac's seen-marks defaults key: an agent or MCP tool must not "
-                           + "be able to read or set it")
-        }
-    }
+    // The Rust side of this surface (no MCP tool is about the seen marks; no Rust source names the
+    // defaults key) is `no_mcp_tool_is_about_the_seen_marks` and
+    // `the_rust_sources_never_mention_the_seen_marks_defaults_key` in `tests/swift_rust_source_guards.rs`.
+    // They read the key from FocusSeenStore.swift, so a renamed key is followed, not left stale.
 }

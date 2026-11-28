@@ -766,67 +766,9 @@ final class ActivityStreamModelTests: XCTestCase {
     }
 }
 
-// MARK: - ActivityStreamModelDriftGuardTests
-
-/// A fitness function, not a behavioural test — same spirit as
-/// `ActivityTickerWiringTests`. `src/activity/store.rs` is the daemon's Rust
-/// retention policy; `ActivityStreamModel`'s bounds must never silently
-/// drift from it: a client cap BELOW the daemon's would silently discard
-/// part of a snapshot the daemon still considers current; a cap ABOVE it
-/// could never actually bind, since the daemon already trimmed first.
-/// Whoever trips this test must change both constants together, or
-/// knowingly diverge with a comment explaining why.
-final class ActivityStreamModelDriftGuardTests: XCTestCase {
-
-    func testClientRetentionCapsMatchTheDaemonsRustConstantsExactly() throws {
-        let source = try Self.storeRsSource()
-
-        let perStream = try Self.extractIntLiteral(name: "MAX_EVENTS_PER_STREAM", from: source)
-        let total = try Self.extractIntLiteral(name: "MAX_TOTAL_EVENTS", from: source)
-
-        XCTAssertEqual(perStream, ActivityStreamModel.maxEventsPerStream, """
-            ActivityStreamModel.maxEventsPerStream (\(ActivityStreamModel.maxEventsPerStream)) must equal \
-            src/activity/store.rs's MAX_EVENTS_PER_STREAM (\(perStream)). A client cap below the daemon's \
-            would silently discard part of a snapshot the daemon still considers current; a cap above it \
-            could never bind, since the daemon already trimmed first. Change both constants together, or \
-            diverge deliberately with a comment explaining why.
-            """)
-        XCTAssertEqual(total, ActivityStreamModel.maxTotalEvents, """
-            ActivityStreamModel.maxTotalEvents (\(ActivityStreamModel.maxTotalEvents)) must equal \
-            src/activity/store.rs's MAX_TOTAL_EVENTS (\(total)). A client cap below the daemon's would \
-            silently discard part of a snapshot the daemon still considers current; a cap above it could \
-            never bind, since the daemon already trimmed first. Change both constants together, or diverge \
-            deliberately with a comment explaining why.
-            """)
-    }
-
-    // MARK: - Helpers
-
-    /// `src/activity/store.rs` is not compiled into this target, so it has
-    /// to be read as text — same idiom as
-    /// `ActivityTickerWiringTests.tickerViewSource()`.
-    private static func storeRsSource() throws -> String {
-        let url = URL(fileURLWithPath: #filePath)     // …/macOS/NostromoTests/ActivityStreamModelTests.swift
-            .deletingLastPathComponent()                // …/macOS/NostromoTests
-            .deletingLastPathComponent()                // …/macOS
-            .deletingLastPathComponent()                // repo root
-            .appendingPathComponent("src/activity/store.rs")
-        return try String(contentsOf: url, encoding: .utf8)
-    }
-
-    /// Textual heuristic, not a semantic proof — same caveat the other
-    /// fitness functions in this file carry. Extracts the integer literal
-    /// from a line shaped like `pub const NAME: usize = 200;`.
-    private static func extractIntLiteral(name: String, from source: String) throws -> Int {
-        let pattern = "pub const \(name): usize = (\\d+);"
-        let regex = try NSRegularExpression(pattern: pattern)
-        let range = NSRange(source.startIndex..., in: source)
-        let match = try XCTUnwrap(regex.firstMatch(in: source, range: range),
-                                   "could not find `pub const \(name): usize = <N>;` in store.rs — did it get renamed or reshaped?")
-        let literalRange = try XCTUnwrap(Range(match.range(at: 1), in: source))
-        return try XCTUnwrap(Int(source[literalRange]))
-    }
-}
+// The drift guard between `ActivityStreamModel`'s retention caps and the daemon's
+// `src/activity/store.rs` constants is `client_retention_caps_match_the_daemons_constants_exactly`
+// in `tests/swift_rust_source_guards.rs` (a Rust test, so this target never reads `src/`).
 
 // MARK: - ActivityStreamStoreTests
 

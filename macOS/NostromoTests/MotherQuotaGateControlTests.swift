@@ -1500,9 +1500,8 @@ final class MotherQuotaGateFitnessTests: MouseQueueTestCase {
     func testNoAgentFacingSurfaceMentionsTheQuotaGate() throws {
         let surfaces: [(path: String, extensions: Set<String>)] = [
             ("macOS/Nostromo/AppControl", ["swift"]),        // the app-control socket (`bin/nostromo-app`)
-            ("src/mcp", ["rs"]),                              // the MCP server's tools
-            ("src/bin/nostromo_mcp_bridge.rs", ["rs"]),
-            ("src/ipc", ["rs"]),                              // the daemon's IPC to the app
+            // The Rust surfaces (src/mcp, src/bin/nostromo_mcp_bridge.rs, src/ipc) are checked by
+            // `no_agent_facing_rust_surface_mentions_the_quota_gate` in tests/swift_rust_source_guards.rs.
             ("bin/nostromo-app", ["", "py", "sh"]),
         ]
         let pattern = #"quota[-_ ]?gate"#
