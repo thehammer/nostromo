@@ -174,7 +174,7 @@ fn validate(cfg: &ViewPlacementConfig) -> Result<(), PlacementError> {
                     "region `{name}`: a create rule needs exactly two ratios"
                 )));
             }
-            if crate::ipc::pane_registry::SplitPosition::parse(&rule.position).is_err() {
+            if crate::ipc::pane_registry::parse_split_position(&rule.position).is_err() {
                 return Err(PlacementError::InvalidConfig(format!(
                     "region `{name}`: `{}` is not a split position",
                     rule.position

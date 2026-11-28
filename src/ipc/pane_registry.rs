@@ -29,7 +29,19 @@
 //!    rather than accumulates — and every binding's pane id is always a live
 //!    leaf of that tag's tree; any mutation that removes a pane (or the whole
 //!    tag) drops its binding too. `"repl"` can never be bound.
+//!
+//! ## Hudson
+//!
+//! The tree, its mutations and the structural rules (1–3 above, and the
+//! terminal and native-pane guards) are [`hudson_core`]'s; this file is the
+//! edge. It maps Nostromo's words onto Hudson's ([`PaneRegistry::rules_for`]:
+//! `repl` is the anchor, a focus's live terminals are its protected panes,
+//! `terminal-` is the reserved prefix, Teri's and Fred's native pane is the
+//! pinned one), turns Hudson's errors into the wire codes ([`PaneError`]),
+//! and keeps what Hudson has no part in: which focus has which tree, the
+//! source bindings, the default layouts, the store on disk and the hook.
 
+use crate::ipc::protocol::ReplLeaf;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -251,40 +263,34 @@ impl PaneError {
     }
 }
 
-// ── split position ──────────────────────────────────────────────────────────
-
-/// Where a new pane lands relative to the leaf it splits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SplitPosition {
-    Left,
-    Right,
-    Above,
-    Below,
+impl From<hudson_core::Error> for PaneError {
+    /// Hudson's rule names as Nostromo's: its protected panes are our live
+    /// terminals, its pinned pane our native pane.
+    fn from(e: hudson_core::Error) -> Self {
+        match e {
+            hudson_core::Error::UnknownPane => PaneError::UnknownPane,
+            hudson_core::Error::DuplicatePane => PaneError::DuplicatePane,
+            hudson_core::Error::InvalidPosition => PaneError::InvalidPosition,
+            hudson_core::Error::InvalidLayout => PaneError::InvalidLayout,
+            hudson_core::Error::ReservedPaneId => PaneError::ReservedPaneId,
+            hudson_core::Error::ProtectedRemoved => PaneError::TerminalProtected,
+            hudson_core::Error::ProtectedHidden => PaneError::TerminalHidden,
+            hudson_core::Error::ProtectedTooSmall => PaneError::TerminalTooSmall,
+            hudson_core::Error::PinnedRequired => PaneError::NativePaneRequired,
+        }
+    }
 }
 
-impl SplitPosition {
-    /// Parse the `position` enum string from the `create_pane` tool schema.
-    pub fn parse(s: &str) -> Result<Self, PaneError> {
-        match s {
-            "split_left" => Ok(SplitPosition::Left),
-            "split_right" => Ok(SplitPosition::Right),
-            "split_above" => Ok(SplitPosition::Above),
-            "split_below" => Ok(SplitPosition::Below),
-            _ => Err(PaneError::InvalidPosition),
-        }
-    }
+// ── split position ──────────────────────────────────────────────────────────
 
-    fn direction(self) -> SplitDirection {
-        match self {
-            SplitPosition::Left | SplitPosition::Right => SplitDirection::Horizontal,
-            SplitPosition::Above | SplitPosition::Below => SplitDirection::Vertical,
-        }
-    }
+/// Where a new pane lands relative to the leaf it splits: Hudson's
+/// [`hudson_core::Position`].
+pub use hudson_core::Position as SplitPosition;
 
-    /// True when the new pane is placed *before* the existing leaf in child order.
-    fn new_pane_first(self) -> bool {
-        matches!(self, SplitPosition::Left | SplitPosition::Above)
-    }
+/// Parse the `position` enum string from the `create_pane` tool schema
+/// (`split_left`, `split_right`, `split_above`, `split_below`).
+pub fn parse_split_position(s: &str) -> Result<SplitPosition, PaneError> {
+    SplitPosition::parse(s).ok_or(PaneError::InvalidPosition)
 }
 
 // ── registry ────────────────────────────────────────────────────────────────
@@ -970,18 +976,9 @@ impl PaneRegistry {
         let before = self.pane_ids(tag);
         let tree = self.trees.get_mut(tag).ok_or(PaneError::UnknownView)?;
 
-        // Reject duplicate ids before mutating anything.
-        if tree.pane_ids().iter().any(|id| id == pane_id) {
-            return Err(PaneError::DuplicatePane);
-        }
-
-        let new_leaf = PaneTree::Leaf {
-            pane_id: pane_id.to_string(),
-        };
-        let replaced = split_leaf(tree, relative_to, position, new_leaf);
-        if !replaced {
-            return Err(PaneError::UnknownPane);
-        }
+        // A duplicate id or an unknown `relative_to` is refused before
+        // anything changes.
+        tree.create_pane(pane_id, position, relative_to)?;
         let result = tree.clone();
         self.notify_pane_set(tag, &before);
         // create_pane only ever adds panes, so this can't drop a binding — but
@@ -1071,57 +1068,39 @@ impl PaneRegistry {
         payload: &Value,
         keep_terminals_visible: bool,
     ) -> Result<PaneTree, PaneError> {
-        if !self.trees.contains_key(tag) {
-            return Err(PaneError::UnknownView);
-        }
-
-        // Shape 1: a full tree (possibly wrapped in { "tree": ... }).
-        let tree_value = payload.get("tree").unwrap_or(payload);
-        if tree_value.get("kind").is_some() {
-            let new_tree: PaneTree =
-                serde_json::from_value(tree_value.clone()).map_err(|_| PaneError::InvalidLayout)?;
-            validate_tree(&new_tree)?;
-            self.ensure_no_reserved_ids(tag, &new_tree)?;
-            self.ensure_terminals_kept(tag, &new_tree)?;
-            if keep_terminals_visible {
-                self.ensure_terminals_visible(tag, &new_tree)?;
-            }
-            if let Some(native) = crate::mcp::views::tree::native_pane_for(tag)
-                .filter(|_| Self::is_teri_focus(tag) || Self::is_fred_focus(tag))
-            {
-                if !crate::mcp::views::tree::is_top_level_leaf(&new_tree, native) {
-                    return Err(PaneError::NativePaneRequired);
-                }
-            }
-            self.replace_tree(tag, new_tree.clone());
-            self.prune_to_tree(tag);
-            self.persist();
-            return Ok(new_tree);
-        }
-
-        // Shape 2: a flat ratio map.
-        let map = payload.as_object().ok_or(PaneError::InvalidLayout)?;
-        let ratios: HashMap<String, f32> = map
-            .iter()
-            .filter_map(|(k, v)| v.as_f64().map(|f| (k.clone(), f as f32)))
-            .collect();
-        if ratios.is_empty() {
-            return Err(PaneError::InvalidLayout);
-        }
-        // Applied to a copy first: a ratio map that squeezes a terminal out
-        // changes nothing.
-        let mut result = self.trees.get(tag).cloned().ok_or(PaneError::UnknownView)?;
-        apply_ratio_map(&mut result, &ratios);
-        if keep_terminals_visible {
-            self.ensure_terminals_visible(tag, &result)?;
-        }
-        self.trees.insert(tag.to_string(), result.clone());
-        // A ratio map never touches structure, so this is a no-op — but going
-        // through the same choke point as the full-tree shape means a future
-        // change to pruning logic can't be applied to only one shape by accident.
+        let current = self.trees.get(tag).ok_or(PaneError::UnknownView)?;
+        let author = if keep_terminals_visible {
+            hudson_core::Author::Agent
+        } else {
+            hudson_core::Author::Host
+        };
+        // Either shape (a full tree, or a flat ratio map) is checked against
+        // the focus's rules on a copy: a refused layout changes nothing.
+        let new_tree = self.rules_for(tag).apply(current, payload, author)?;
+        // A ratio map never touches structure, so for it the hook and the
+        // pruning are no-ops; going through the same choke point as the
+        // full-tree shape means a future change to either can't be applied to
+        // only one shape by accident.
+        self.replace_tree(tag, new_tree.clone());
         self.prune_to_tree(tag);
         self.persist();
-        Ok(result)
+        Ok(new_tree)
+    }
+
+    /// What Hudson must keep true of `tag`'s layout: the REPL is the anchor,
+    /// `terminal-` ids are reserved, the focus's live terminals are protected
+    /// (kept by every layout, and kept visible by an agent's), and Teri's and
+    /// Fred's native pane is pinned (Mother's keeps its pre-existing
+    /// behaviour).
+    fn rules_for(&self, tag: &str) -> hudson_core::Rules<'_> {
+        hudson_core::Rules {
+            anchor: REPL_PANE_ID,
+            reserved_prefix: Some(crate::terminal::PANE_PREFIX),
+            protected: self.terminal_leaves.get(tag),
+            min_protected_share: MIN_TERMINAL_RATIO,
+            pinned: crate::mcp::views::tree::native_pane_for(tag)
+                .filter(|_| Self::is_teri_focus(tag) || Self::is_fred_focus(tag)),
+        }
     }
 
     /// Installs the [`PaneSetHook`] (the daemon wires one: the tracker follows
@@ -1144,19 +1123,9 @@ impl PaneRegistry {
         let Some(hook) = &self.pane_set_hook else {
             return;
         };
-        let after = self.pane_ids(tag);
-        let removed: Vec<String> = before
-            .iter()
-            .filter(|id| !after.contains(id))
-            .cloned()
-            .collect();
-        let added: Vec<String> = after
-            .iter()
-            .filter(|id| !before.contains(id))
-            .cloned()
-            .collect();
-        if !removed.is_empty() || !added.is_empty() {
-            hook(tag, &removed, &added);
+        let diff = hudson_core::PaneDiff::between(before, &self.pane_ids(tag));
+        if !diff.is_empty() {
+            hook(tag, &diff.removed, &diff.added);
         }
     }
 
@@ -1195,51 +1164,6 @@ impl PaneRegistry {
             .is_some_and(|leaves| leaves.contains(pane_id))
     }
 
-    /// `new_tree` must still contain every registered terminal leaf of `tag`.
-    fn ensure_terminals_kept(&self, tag: &str, new_tree: &PaneTree) -> Result<(), PaneError> {
-        let Some(leaves) = self.terminal_leaves.get(tag) else {
-            return Ok(());
-        };
-        let kept: HashSet<String> = new_tree.pane_ids().into_iter().collect();
-        if leaves.iter().all(|leaf| kept.contains(leaf)) {
-            Ok(())
-        } else {
-            Err(PaneError::TerminalProtected)
-        }
-    }
-
-    /// `new_tree` must leave every registered terminal leaf of `tag` visible:
-    /// not an inactive tab, and with at least [`MIN_TERMINAL_RATIO`] of the
-    /// whole layout (its ratios multiplied down the tree). (Presence alone is [`Self::ensure_terminals_kept`].)
-    fn ensure_terminals_visible(&self, tag: &str, new_tree: &PaneTree) -> Result<(), PaneError> {
-        let Some(leaves) = self.terminal_leaves.get(tag) else {
-            return Ok(());
-        };
-        let holds_terminal = |node: &PaneTree| node.pane_ids().iter().any(|id| leaves.contains(id));
-        if tree_hides_terminal(new_tree, &holds_terminal) {
-            return Err(PaneError::TerminalHidden);
-        }
-        if tree_squeezes_terminal(new_tree, 1.0, &holds_terminal) {
-            return Err(PaneError::TerminalTooSmall);
-        }
-        Ok(())
-    }
-
-    /// `new_tree` must not introduce a `terminal-` pane that is not a registered
-    /// terminal leaf of `tag`: an agent cannot mint one. A leftover one already
-    /// in the layout (from before the prefix was reserved) may stay.
-    fn ensure_no_reserved_ids(&self, tag: &str, new_tree: &PaneTree) -> Result<(), PaneError> {
-        let current = self.pane_ids(tag);
-        let forged = new_tree.pane_ids().iter().any(|id| {
-            is_reserved_pane_id(id) && !self.is_terminal_leaf(tag, id) && !current.contains(id)
-        });
-        if forged {
-            Err(PaneError::ReservedPaneId)
-        } else {
-            Ok(())
-        }
-    }
-
     /// Split `relative_to` in `tag` to add the terminal leaf `pane_id`
     /// (creating the focus's default tree first if it has none). Returns the
     /// new tree. Does not register the leaf.
@@ -1274,7 +1198,7 @@ impl PaneRegistry {
     /// `None` if there was no such leaf. Does not unregister the leaf.
     pub fn remove_terminal_leaf(&mut self, tag: &str, pane_id: &str) -> Option<PaneTree> {
         let mut tree = self.trees.get(tag)?.clone();
-        if !matches!(remove_leaf(&mut tree, pane_id), LeafRemoval::Removed) {
+        if !tree.remove_leaf(pane_id) {
             return None;
         }
         self.replace_tree(tag, tree.clone());
@@ -1351,271 +1275,9 @@ impl PaneRegistry {
     }
 }
 
-// ── tree algorithms ──────────────────────────────────────────────────────────
-
-/// Find the leaf named `relative_to` and replace it with a 2-child split of the
-/// original leaf and `new_leaf`. Returns true if the leaf was found.
-fn split_leaf(
-    node: &mut PaneTree,
-    relative_to: &str,
-    position: SplitPosition,
-    new_leaf: PaneTree,
-) -> bool {
-    match node {
-        PaneTree::Leaf { pane_id } => {
-            if pane_id != relative_to {
-                return false;
-            }
-            let original = PaneTree::Leaf {
-                pane_id: pane_id.clone(),
-            };
-            let children = if position.new_pane_first() {
-                vec![new_leaf, original]
-            } else {
-                vec![original, new_leaf]
-            };
-            *node = PaneTree::Split {
-                direction: position.direction(),
-                children,
-                ratios: vec![0.5, 0.5],
-            };
-            true
-        }
-        PaneTree::Split { children, .. } | PaneTree::Tabs { children, .. } => {
-            for child in children.iter_mut() {
-                // Move-out workaround: split_leaf needs `new_leaf` by value, but
-                // we may recurse into multiple children. Clone is cheap (a leaf).
-                if split_leaf(child, relative_to, position, new_leaf.clone()) {
-                    return true;
-                }
-            }
-            false
-        }
-    }
-}
-
-enum LeafRemoval {
-    NotFound,
-    Removed,
-    /// The node itself is the leaf: the parent must drop it.
-    IsLeaf,
-}
-
-/// Remove the leaf `pane_id` below `node`. A split left with one child is
-/// replaced by that child (ratios renormalised); a tabs node loses the tab, or
-/// goes entirely when it was its last.
-fn remove_leaf(node: &mut PaneTree, pane_id: &str) -> LeafRemoval {
-    match node {
-        PaneTree::Leaf { pane_id: id } => {
-            if id == pane_id {
-                LeafRemoval::IsLeaf
-            } else {
-                LeafRemoval::NotFound
-            }
-        }
-        PaneTree::Split {
-            children, ratios, ..
-        } => {
-            for i in 0..children.len() {
-                match remove_leaf(&mut children[i], pane_id) {
-                    LeafRemoval::NotFound => continue,
-                    LeafRemoval::Removed => return LeafRemoval::Removed,
-                    LeafRemoval::IsLeaf => {
-                        children.remove(i);
-                        if i < ratios.len() {
-                            ratios.remove(i);
-                        }
-                        let sum: f32 = ratios.iter().sum();
-                        if sum > 0.0 {
-                            ratios.iter_mut().for_each(|r| *r /= sum);
-                        }
-                        if children.len() == 1 {
-                            *node = children.remove(0);
-                        }
-                        return LeafRemoval::Removed;
-                    }
-                }
-            }
-            LeafRemoval::NotFound
-        }
-        PaneTree::Tabs {
-            children,
-            labels,
-            active,
-            ..
-        } => {
-            for i in 0..children.len() {
-                match remove_leaf(&mut children[i], pane_id) {
-                    LeafRemoval::NotFound => continue,
-                    LeafRemoval::Removed => return LeafRemoval::Removed,
-                    // Its last tab: the whole tabs node goes, like `remove_tab`.
-                    LeafRemoval::IsLeaf if children.len() == 1 => return LeafRemoval::IsLeaf,
-                    LeafRemoval::IsLeaf => {
-                        children.remove(i);
-                        if i < labels.len() {
-                            labels.remove(i);
-                        }
-                        if i < *active || *active >= children.len() {
-                            *active = active.saturating_sub(1);
-                        }
-                        return LeafRemoval::Removed;
-                    }
-                }
-            }
-            LeafRemoval::NotFound
-        }
-    }
-}
-
-/// Apply a flat `pane_id -> ratio` map to every split whose direct children are
-/// all leaves named in the map. Ratios are normalised to sum to 1.0. A `Tabs`
-/// node has no ratios of its own — recurse into its children (in case one of
-/// them is itself a split), but otherwise leave it untouched.
-fn apply_ratio_map(node: &mut PaneTree, ratios: &HashMap<String, f32>) {
-    match node {
-        PaneTree::Split {
-            children,
-            ratios: r,
-            ..
-        } => {
-            let direct: Option<Vec<f32>> = children
-                .iter()
-                .map(|c| match c {
-                    PaneTree::Leaf { pane_id } => ratios.get(pane_id).copied(),
-                    _ => None,
-                })
-                .collect();
-            if let Some(values) = direct {
-                let sum: f32 = values.iter().sum();
-                if sum > 0.0 {
-                    *r = values.iter().map(|v| v / sum).collect();
-                }
-            }
-            for child in children.iter_mut() {
-                apply_ratio_map(child, ratios);
-            }
-        }
-        PaneTree::Tabs { children, .. } => {
-            for child in children.iter_mut() {
-                apply_ratio_map(child, ratios);
-            }
-        }
-        PaneTree::Leaf { .. } => {}
-    }
-}
-
-/// Is a node holding a terminal a non-frontmost tab of some tabs node?
-fn tree_hides_terminal(node: &PaneTree, holds_terminal: &dyn Fn(&PaneTree) -> bool) -> bool {
-    match node {
-        PaneTree::Leaf { .. } => false,
-        PaneTree::Split { children, .. } => children
-            .iter()
-            .any(|c| tree_hides_terminal(c, holds_terminal)),
-        PaneTree::Tabs {
-            children, active, ..
-        } => children.iter().enumerate().any(|(i, c)| {
-            (i != *active && holds_terminal(c)) || tree_hides_terminal(c, holds_terminal)
-        }),
-    }
-}
-
-/// Does the tree leave a node holding a terminal under [`MIN_TERMINAL_RATIO`]
-/// of the whole layout? `share` is `node`'s own share of it: the product of the
-/// normalised ratios on the way down (two 0.3 splits leave 0.09). A split that
-/// holds a terminal and carries a zero, negative or non-finite ratio is
-/// refused outright.
-fn tree_squeezes_terminal(
-    node: &PaneTree,
-    share: f32,
-    holds_terminal: &dyn Fn(&PaneTree) -> bool,
-) -> bool {
-    match node {
-        PaneTree::Leaf { .. } => false,
-        PaneTree::Split {
-            children, ratios, ..
-        } => {
-            if holds_terminal(node) && ratios.iter().any(|r| !r.is_finite() || *r <= 0.0) {
-                return true;
-            }
-            let total: f32 = ratios.iter().sum();
-            children.iter().zip(ratios).any(|(child, ratio)| {
-                let child_share = share * ratio / total;
-                (holds_terminal(child) && child_share < MIN_TERMINAL_RATIO)
-                    || tree_squeezes_terminal(child, child_share, holds_terminal)
-            })
-        }
-        // A tabs node's tabs each fill its whole region.
-        PaneTree::Tabs { children, .. } => children
-            .iter()
-            .any(|c| tree_squeezes_terminal(c, share, holds_terminal)),
-    }
-}
-
 /// Does `pane_id` start with the prefix only the terminal manager may use?
 fn is_reserved_pane_id(pane_id: &str) -> bool {
     pane_id.starts_with(crate::terminal::PANE_PREFIX)
-}
-
-/// Validate the structural invariants of a tree supplied by an agent.
-fn validate_tree(tree: &PaneTree) -> Result<(), PaneError> {
-    // Exactly one repl leaf.
-    let ids = tree.pane_ids();
-    let repl_count = ids.iter().filter(|id| *id == REPL_PANE_ID).count();
-    if repl_count != 1 {
-        return Err(PaneError::InvalidLayout);
-    }
-    // Unique ids.
-    let mut seen = std::collections::HashSet::new();
-    for id in &ids {
-        if !seen.insert(id) {
-            return Err(PaneError::InvalidLayout);
-        }
-    }
-    // Well-formed splits and tabs nodes.
-    validate_node(tree)
-}
-
-/// Recursively validate every interior node's shape: a `Split` must have
-/// `children.len() == ratios.len() >= 2`; a `Tabs` node must have at least one
-/// child, `labels.len() == children.len()`, `active < children.len()`, and no
-/// `repl` leaf among its (possibly nested) descendants — hiding the REPL
-/// behind a tab is never what an agent means, since the REPL is where the
-/// operator's hands are.
-fn validate_node(node: &PaneTree) -> Result<(), PaneError> {
-    match node {
-        PaneTree::Leaf { .. } => Ok(()),
-        PaneTree::Split {
-            children, ratios, ..
-        } => {
-            if children.len() < 2 || children.len() != ratios.len() {
-                return Err(PaneError::InvalidLayout);
-            }
-            for child in children {
-                validate_node(child)?;
-            }
-            Ok(())
-        }
-        PaneTree::Tabs {
-            children,
-            labels,
-            active,
-            ..
-        } => {
-            if children.is_empty() || labels.len() != children.len() || *active >= children.len() {
-                return Err(PaneError::InvalidLayout);
-            }
-            if children
-                .iter()
-                .any(|c| c.pane_ids().iter().any(|id| id == REPL_PANE_ID))
-            {
-                return Err(PaneError::InvalidLayout);
-            }
-            for child in children {
-                validate_node(child)?;
-            }
-            Ok(())
-        }
-    }
 }
 
 // ── persistence helpers ──────────────────────────────────────────────────────
@@ -2705,11 +2367,11 @@ mod tests {
 
     #[test]
     fn split_position_parse_returns_invalid_position_for_garbage() {
-        let err = SplitPosition::parse("sideways").unwrap_err();
+        let err = parse_split_position("sideways").unwrap_err();
         assert_eq!(err, PaneError::InvalidPosition);
-        let err = SplitPosition::parse("").unwrap_err();
+        let err = parse_split_position("").unwrap_err();
         assert_eq!(err, PaneError::InvalidPosition);
-        let err = SplitPosition::parse("Left").unwrap_err();
+        let err = parse_split_position("Left").unwrap_err();
         assert_eq!(err, PaneError::InvalidPosition);
     }
 
