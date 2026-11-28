@@ -258,41 +258,19 @@ impl PrTracker {
         })
     }
 
-    /// One relay signal: a `pr.merged` / `pr.closed` event for a tracked PR
-    /// goes to the engine; `Reconnected` schedules a one-off sweep (run by the
-    /// next [`poll_cycle`](Self::poll_cycle)).
+    /// One relay signal. An event goes into the daemon's event plane (the
+    /// engine's hub): everything observing the plane is shown it, and a
+    /// `pr.merged` / `pr.closed` for a tracked PR is told to the focus that
+    /// queued the job. `Reconnected` tells observers the relay may have missed
+    /// events, and schedules a one-off sweep (run by the next
+    /// [`poll_cycle`](Self::poll_cycle)).
     pub fn on_signal(&self, signal: &QueueSignal) {
-        let event = match signal {
+        match signal {
             QueueSignal::Reconnected => {
                 self.book().sweep_requested = true;
-                return;
+                self.engine.relay_reconnected();
             }
-            QueueSignal::Event(event) => event,
-        };
-        let merged = match event.event_type.as_str() {
-            "pr.merged" => true,
-            "pr.closed" => event.merged == Some(true),
-            _ => return,
-        };
-        let (Some(repo), Some(number)) = (event.repo.as_deref(), event.number) else {
-            return;
-        };
-        let Some((owner, name)) = repo.split_once('/') else {
-            return;
-        };
-        let Some(candidates) = self.engine.pr_candidates() else {
-            return;
-        };
-        for candidate in candidates {
-            let Some(pr) = PrRef::parse(&candidate.pr_url) else {
-                continue;
-            };
-            if pr.number == number
-                && pr.owner.eq_ignore_ascii_case(owner)
-                && pr.name.eq_ignore_ascii_case(name)
-            {
-                self.engine.pr_event(&candidate.job_id, merged);
-            }
+            QueueSignal::Event(event) => self.engine.ingest_relay(event),
         }
     }
 
@@ -349,31 +327,39 @@ impl PrTracker {
         );
     }
 
-    /// Feed `signals` to [`on_signal`](Self::on_signal) and run a cycle every
-    /// [`POLL_CYCLE`] and right after a `Reconnected`. When `signals` closes
-    /// (no relay was started) the polling goes on alone.
+    /// Feed `signals` to [`on_signal`](Self::on_signal) as they arrive, and
+    /// run a poll cycle every [`POLL_CYCLE`] and right after a `Reconnected`.
+    /// When `signals` closes (no relay was started) the polling goes on alone.
+    ///
+    /// Signals never wait for a poll cycle: every observer of the plane (the
+    /// PR queue, the authored-PR list) gets its relay events through here, and
+    /// a cycle can spend a long time waiting on `gh`.
     pub fn spawn(
         self: Arc<Self>,
         mut signals: mpsc::UnboundedReceiver<QueueSignal>,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            let mut cycle = tokio::time::interval(POLL_CYCLE);
-            cycle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut open = true;
-            loop {
-                tokio::select! {
-                    signal = signals.recv(), if open => match signal {
-                        None => open = false,
-                        Some(signal) => {
-                            self.on_signal(&signal);
-                            if matches!(signal, QueueSignal::Reconnected) {
-                                self.poll_cycle().await;
-                            }
-                        }
-                    },
-                    _ = cycle.tick() => self.poll_cycle().await,
+            let sweep = tokio::sync::Notify::new();
+            let take_signals = async {
+                while let Some(signal) = signals.recv().await {
+                    self.on_signal(&signal);
+                    if matches!(signal, QueueSignal::Reconnected) {
+                        sweep.notify_one();
+                    }
                 }
-            }
+            };
+            let poll = async {
+                let mut cycle = tokio::time::interval(POLL_CYCLE);
+                cycle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = cycle.tick() => {}
+                        _ = sweep.notified() => {}
+                    }
+                    self.poll_cycle().await;
+                }
+            };
+            tokio::join!(take_signals, poll);
         })
     }
 

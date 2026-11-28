@@ -71,11 +71,13 @@ mod state;
 pub mod store;
 mod wiring;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
+use jonesy_core::{Observed, ObserverId};
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use self::batch::HoldReason;
 use self::detect::JobEvent;
@@ -85,6 +87,8 @@ use self::store::Store;
 use super::audit::{MotherAudit, MotherAuditEvent};
 use super::origin::NotifyLevel;
 use super::MotherJob;
+use crate::data::relay_client::{QueueSignal, RelayEvent};
+use crate::data::relay_source::relay_event_of;
 use crate::ipc::protocol::ServerMsg;
 use crate::ipc::session_manager::{NoticeDelivery, TurnEvent, MOTHER_NOTICE_KEY_PREFIX};
 
@@ -273,6 +277,9 @@ pub struct NoticeEngine {
     /// held while writing. Taken only with the engine lock released.
     written: Mutex<u64>,
     port: RwLock<Option<Arc<dyn SessionPort>>>,
+    /// Where each observer of the plane is shown what it watches. A leaf
+    /// lock: taken only with the engine lock released.
+    observers: Mutex<HashMap<ObserverId, mpsc::UnboundedSender<QueueSignal>>>,
     changes: watch::Sender<u64>,
     /// Runs just before the store is written (tests hold the write here).
     #[cfg(test)]
@@ -294,6 +301,7 @@ impl NoticeEngine {
             store_path: config.store_path,
             written: Mutex::new(0),
             port: RwLock::new(None),
+            observers: Mutex::new(HashMap::new()),
             changes: watch::channel(0).0,
             #[cfg(test)]
             before_write: Mutex::new(None),
@@ -339,6 +347,68 @@ impl NoticeEngine {
         let mut st = self.lock();
         st.pr_event(job_id, merged, now);
         self.finish(st, Vec::new());
+    }
+
+    /// Show `tx` every GitHub event the relay reports, and a `Reconnected`
+    /// whenever the relay may have missed some: exactly what a subscriber of
+    /// the relay itself would get. The plane is the relay's one consumer;
+    /// Perri's queue and the authored-PR list observe it.
+    pub fn observe_github(&self, tx: mpsc::UnboundedSender<QueueSignal>) {
+        let id = self.lock().observe_github();
+        self.observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, tx);
+    }
+
+    /// [`observe_github`](Self::observe_github), returning the receiving end.
+    pub fn github_events(&self) -> mpsc::UnboundedReceiver<QueueSignal> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.observe_github(tx);
+        rx
+    }
+
+    /// One event from the github-relay: observers are shown it, and a PR's
+    /// end is told to the focus of each job on that PR (see
+    /// `State::ingest_relay`).
+    pub fn ingest_relay(&self, event: &RelayEvent) {
+        let now = self.now();
+        let mut st = self.lock();
+        let shown = st.ingest_relay(event, now);
+        self.finish(st, Vec::new());
+        self.show(shown);
+    }
+
+    /// The relay reconnected: it may have missed events, and observers are
+    /// told to reconcile.
+    pub fn relay_reconnected(&self) {
+        let now = self.now();
+        let shown = self.lock().relay_gap(now);
+        self.show(shown);
+    }
+
+    /// Hand each observer what it is shown. An observer whose receiver is
+    /// gone is forgotten.
+    fn show(&self, shown: Vec<(ObserverId, Observed)>) {
+        if shown.is_empty() {
+            return;
+        }
+        let mut observers = self.observers.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, seen) in shown {
+            let signal = match seen {
+                Observed::Gap { .. } => QueueSignal::Reconnected,
+                Observed::Event(event) => match relay_event_of(&event) {
+                    Some(ev) => QueueSignal::Event(ev),
+                    None => continue,
+                },
+            };
+            if observers
+                .get(&id)
+                .is_some_and(|tx| tx.send(signal).is_err())
+            {
+                observers.remove(&id);
+            }
+        }
     }
 
     /// The jobs whose PRs are worth asking about: a verified origin, an open

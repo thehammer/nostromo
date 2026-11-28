@@ -23,8 +23,8 @@
 use std::collections::BTreeMap;
 
 use jonesy_core::{
-    Audit, Author, DropWhy, EventItem, Host, Hub, Level, Outcome, Reason, Record, Signal, Source,
-    Status, Turn,
+    Audit, Author, DropWhy, Event, EventItem, Host, Hub, Level, Observed, ObserverId, Outcome,
+    Reason, Record, Signal, Source, Status, Turn,
 };
 use jonesy_github::{PullOutcome, Pulls};
 
@@ -37,6 +37,8 @@ use super::{
     gen_of, FocusNoticeState, HeldSummary, NoticeHistoryEntry, NoticeReason, NoticeScope,
     NoticeStatus, SettingsError, HISTORY_MAX,
 };
+use crate::data::relay_client::RelayEvent;
+use crate::data::relay_source::{self, RelaySource};
 use crate::ipc::session_manager::{NoticeDelivery, TurnAuthor, TurnEvent};
 use crate::mother::audit::MotherAuditEvent;
 use crate::mother::origin::{is_tag_like, NotifyLevel};
@@ -337,7 +339,8 @@ impl State {
         self.hub.delivery_mut().note_origin(tag, created_ms);
     }
 
-    /// Apply what a source reported.
+    /// Apply what a source reported. (What observers would be shown is
+    /// dropped: nothing observes the job feed's events.)
     fn apply(&mut self, signals: Vec<Signal>, now: i64) {
         self.hub
             .apply(&mut Jobs(&mut self.mother.jobs), signals, now);
@@ -386,37 +389,58 @@ impl State {
         Some(candidates)
     }
 
-    /// `job_id`'s PR was merged or closed: the GitHub source reports it on the
-    /// PR's subject, and the job's focus hears it through its claim on the PR
-    /// (about the job), as does the focus of any other job on the same PR.
+    /// `job_id`'s PR was merged or closed (the tracker's poll found it): the
+    /// GitHub source reports it on the PR's subject.
     pub(super) fn pr_event(&mut self, job_id: &str, merged: bool, now: i64) {
-        let Some(rec) = self.mother.jobs.get_mut(job_id) else {
+        let Some(rec) = self.mother.jobs.get(job_id) else {
             return;
         };
-        // Once merged, nothing more is said; once closed, only a merge is news.
-        if rec.pr_final == Some(true) || rec.pr_final == Some(merged) {
-            return;
-        }
-        // The claims as they stood before this outcome (what the PR claim has
-        // heard comes from `pr_final`), with the job's snapshot as of now.
-        let mut signals = source::claims_of(job_id, rec);
-        rec.pr_final = Some(merged);
-        self.mother.dirty = true;
-        if rec.focus.is_none() {
-            return;
-        }
         let subject = source::pr_subject(job_id, rec);
-        signals.extend(Pulls.ingest(
+        let signals = Pulls.ingest(
             PullOutcome {
                 subject: &subject,
                 merged,
             },
             now,
-        ));
-        self.apply(signals, now);
+        );
+        for signal in signals {
+            if let Signal::Event(event) = signal {
+                self.pr_outcome(&[job_id.to_owned()], &event, now);
+            }
+        }
+    }
+
+    /// A PR outcome (`event`, staged, on the PR's subject) reported for
+    /// `job_ids`' PR. Each job's focus hears it through its claim on the PR
+    /// (about the job), as does the focus of any other job on the same PR.
+    fn pr_outcome(&mut self, job_ids: &[String], event: &Event, now: i64) {
+        let merged = event.stage >= Some(jonesy_github::STAGE_MERGED);
+        let mut claims = Vec::new();
+        let mut heard_by_a_focus = false;
+        for job_id in job_ids {
+            let Some(rec) = self.mother.jobs.get_mut(job_id) else {
+                continue;
+            };
+            // Once merged, nothing more is said; once closed, only a merge is news.
+            if rec.pr_final == Some(true) || rec.pr_final == Some(merged) {
+                continue;
+            }
+            // The claims as they stood before this outcome (what the PR claim
+            // has heard comes from `pr_final`), with the job's snapshot as of now.
+            claims.extend(source::claims_of(job_id, rec));
+            rec.pr_final = Some(merged);
+            self.mother.dirty = true;
+            heard_by_a_focus |= rec.focus.is_some();
+        }
+        if !heard_by_a_focus {
+            return;
+        }
+        self.apply(claims, now);
+        self.hub
+            .publish(&mut Jobs(&mut self.mother.jobs), event, now);
         // Another job on the same PR heard it too: its record says so, so a
         // report for that job (or a restart) does not announce it again.
-        for claim in self.hub.claims().matching(&subject) {
+        for claim in self.hub.claims().matching(&event.subject) {
             let job = claim.about.as_ref().and_then(|a| job_id_of(&a.subject));
             let Some(rec) = job.and_then(|id| self.mother.jobs.get_mut(id)) else {
                 continue;
@@ -427,6 +451,57 @@ impl State {
                 self.mother.dirty = true;
             }
         }
+    }
+
+    /// Watch every GitHub event the relay reports.
+    pub(super) fn observe_github(&mut self) -> ObserverId {
+        self.hub.observe(relay_source::SUBJECT_PREFIX)
+    }
+
+    /// One event from the github-relay. Every observer of the plane is shown
+    /// it. A PR's end is also routed to the focuses that claimed the PR, for
+    /// the jobs whose PRs the tracker follows ([`State::pr_candidates`]).
+    /// Nothing else the relay reports is routed to a focus yet.
+    pub(super) fn ingest_relay(
+        &mut self,
+        ev: &RelayEvent,
+        now: i64,
+    ) -> Vec<(ObserverId, Observed)> {
+        let mut shown = Vec::new();
+        for signal in RelaySource.ingest(ev, now) {
+            let Signal::Event(event) = signal else {
+                continue;
+            };
+            shown.extend(self.hub.observed(&event));
+            if event.stage.is_none() {
+                continue;
+            }
+            let job_ids: Vec<String> = self
+                .pr_candidates(now)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|c| {
+                    self.mother
+                        .jobs
+                        .get(&c.job_id)
+                        .is_some_and(|rec| source::pr_subject(&c.job_id, rec) == event.subject)
+                })
+                .map(|c| c.job_id)
+                .collect();
+            if !job_ids.is_empty() {
+                self.pr_outcome(&job_ids, &event, now);
+            }
+        }
+        shown
+    }
+
+    /// The relay reconnected: it buffers nothing, so it may have missed events.
+    pub(super) fn relay_gap(&mut self, now: i64) -> Vec<(ObserverId, Observed)> {
+        let gap = Signal::Gap {
+            source: jonesy_github::SOURCE.to_owned(),
+        };
+        self.hub
+            .apply(&mut Jobs(&mut self.mother.jobs), vec![gap], now)
     }
 }
 
