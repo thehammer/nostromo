@@ -1,3 +1,4 @@
+// throwaway probe for #562
 //! Library crate: the daemon, bridge and hook library behind `nostromd`,
 //! `nostromo-mcp-bridge`, `nostromo-activity-hook` and `nostromo-guard`.
 
