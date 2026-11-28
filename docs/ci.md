@@ -472,6 +472,14 @@ for each (same break the Swift test caught, run against the real files in the RW
 that moved them. `tests/fixtures/**` stays non-skippable: Swift tests read it, and `tests/mother_origin.rs`
 regenerates a golden that the Kit tests read.
 
+The Rust ports read Swift *text*; the Swift tests ran compiled code. They are equivalent only where the
+text is unambiguous, so the two that compare Swift values fail loudly instead of guessing: the activity-cap
+check accepts only a plain integer literal (`2000`, optionally followed by a `//` comment; `2000 + 1` is an
+error), and the topic-table check errors when a frame type appears in more than one `case`, or when
+`SeqWire.topic(ofFrameType:)` holds anything but the table. The `src` drift guard in
+`tests/ci_policy/test_ci_changes.py` likewise catches repo paths built with `"\(root.path)/src/..."` or
+`root.path + "/src/..."`.
+
 **Why two docs are carved out of `code`.** `tests/terminal_agent_guide_docs.rs` and
 `tests/terminal_staging_tools.rs` read `docs/terminal.md` and `docs/mcp/tools.md` and assert on them, so a
 docs-only edit to either one can break a Rust test. The carve-out is the exact two paths. No Python test

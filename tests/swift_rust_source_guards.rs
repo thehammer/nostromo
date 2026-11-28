@@ -108,15 +108,25 @@ fn body_of_function_starting_with<'a>(needle: &str, text: &'a str) -> Option<&'a
 const ACTIVITY_MODEL_SWIFT: &str = "macOS/Nostromo/UI/ActivityStreamModel.swift";
 
 fn swift_int_constant(swift: &str, name: &str) -> Result<usize, String> {
-    let re = Regex::new(&format!(
-        r"static let {}\s*(?::\s*Int)?\s*=\s*(\d+)\b",
+    let decl = Regex::new(&format!(
+        r"(?m)static let {}\s*(?::\s*Int)?\s*=([^\n]*)$",
         regex::escape(name)
     ))
     .unwrap();
-    let caps = re.captures(swift).ok_or_else(|| {
+    let caps = decl.captures(swift).ok_or_else(|| {
         format!("could not find `static let {name} = <N>` in {ACTIVITY_MODEL_SWIFT}: did it get renamed or reshaped?")
     })?;
-    Ok(caps[1].parse().unwrap())
+    // The Swift test compared the compiled value; this reads text, so the value must be a plain
+    // decimal literal and nothing else (`2000 + 1`, `2000_0`, `2000 * 1` all change the value).
+    let value = Regex::new(r"^\s*(\d+)\s*(?://.*)?$").unwrap();
+    let rhs = &caps[1];
+    let num = value.captures(rhs).ok_or_else(|| {
+        format!(
+            "`static let {name} =` in {ACTIVITY_MODEL_SWIFT} is not a plain integer literal \
+             (found `={rhs}`): this test reads text and cannot evaluate it; update this test's parser"
+        )
+    })?;
+    Ok(num[1].parse().unwrap())
 }
 
 /// Violations: the Swift client caps that differ from `(per_stream, total)`, the daemon's constants.
@@ -365,7 +375,15 @@ fn daemon_topic_table(root: &Path) -> Result<BTreeMap<String, String>, String> {
     let mut table = BTreeMap::new();
     for arm in arm_re.captures_iter(&code) {
         for variant in variant_re.captures_iter(&arm[1]) {
-            table.insert(snake_case(&variant[1]), snake_case(&arm[2]));
+            if table
+                .insert(snake_case(&variant[1]), snake_case(&arm[2]))
+                .is_some()
+            {
+                return Err(format!(
+                    "ServerMsg::{} appears in more than one arm of ServerMsg::topic()",
+                    &variant[1]
+                ));
+            }
         }
     }
     if table.len() < 20 {
@@ -390,7 +408,13 @@ fn kit_topic_table(root: &Path) -> Result<BTreeMap<String, String>, String> {
     let mut table = BTreeMap::new();
     for case in case_re.captures_iter(&code) {
         for ty in literal_re.captures_iter(&case[1]) {
-            table.insert(ty[1].to_string(), case[2].to_string());
+            // A Swift `switch` takes the first matching arm; a map keeps the last. Refuse the ambiguity.
+            if table.insert(ty[1].to_string(), case[2].to_string()).is_some() {
+                return Err(format!(
+                    "frame type {} appears in more than one case of SeqWire.topic(ofFrameType:)",
+                    &ty[1]
+                ));
+            }
         }
     }
     if table.len() < 20 {
@@ -532,6 +556,56 @@ fn bites_a_diverging_activity_cap_is_reported_for_each_constant() {
         assert_eq!(violations.len(), 1, "{name}: {violations:?}");
         assert!(violations[0].contains(name));
     }
+}
+
+#[test]
+fn bites_a_computed_activity_cap_is_an_error_not_a_pass() {
+    for value in ["2000 + 1", "2000_0", "2000 * 1", "2001"] {
+        let tree = minimal_tree();
+        edit(
+            tree.path(),
+            ACTIVITY_MODEL_SWIFT,
+            "static let maxTotalEvents = 2000",
+            &format!("static let maxTotalEvents = {value}"),
+        );
+        let result = activity_cap_violations(tree.path(), 200, 2000);
+        assert!(
+            result.is_err() || !result.unwrap().is_empty(),
+            "{value} passed"
+        );
+    }
+    // A trailing comment after a plain literal is fine.
+    let tree = minimal_tree();
+    edit(
+        tree.path(),
+        ACTIVITY_MODEL_SWIFT,
+        "static let maxTotalEvents = 2000",
+        "static let maxTotalEvents = 2000 // keep in sync",
+    );
+    assert!(activity_cap_violations(tree.path(), 200, 2000)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn bites_a_duplicate_topic_arm_is_an_error_not_a_pass() {
+    let tree = minimal_tree();
+    edit(
+        tree.path(),
+        SEQ_WIRE_SWIFT,
+        "case \"perri_state\":         return \"perri\"",
+        "case \"perri_state\":         return \"fred\"\n        case \"perri_state\":         return \"perri\"",
+    );
+    assert!(topic_table_violations(tree.path()).is_err());
+    // And with the duplicate above the real arm, as in a first-match-wins `switch`.
+    let tree = minimal_tree();
+    edit(
+        tree.path(),
+        SEQ_WIRE_SWIFT,
+        "case \"perri_state\":         return \"perri\"",
+        "case \"perri_state\": return \"fred\"\n        case \"perri_state\":         return \"perri\"",
+    );
+    assert!(topic_table_violations(tree.path()).is_err());
 }
 
 #[test]

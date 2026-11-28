@@ -1262,9 +1262,29 @@ def _names_a_rust_source(value):
     return value == "src" or value.startswith("src/") or value in SKIPPABLE_FILE_NAMES
 
 
-def _cut_at_interpolation(value):
+def _text_after_first_interpolation(value):
+    """The literal text after the first `\\(...)` closes (nesting-aware), or "" if there is none."""
+    start = value.find("\\(")
+    if start == -1:
+        return ""
+    depth = 0
+    for i in range(start + 1, len(value)):
+        if value[i] == "(":
+            depth += 1
+        elif value[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return value[i + 1 :]
+    return ""
+
+
+def _literal_pieces(value):
+    """The path-like pieces of one literal: the text before its first interpolation, and (for
+    `"\\(root.path)/src/x.rs"`, where the first piece is empty) the text after it with the joining
+    `/` stripped. `root.path + "/src/x.rs"` is the same shape: a leading `/` never names a repo path."""
     cut = value.find("\\(")
-    return value if cut == -1 else value[:cut]
+    pieces = [value if cut == -1 else value[:cut], _text_after_first_interpolation(value)]
+    return [p.lstrip("/") for p in pieces if p.lstrip("/")]
 
 
 def _candidates(value):
@@ -1313,15 +1333,15 @@ def find_repo_relative_reads(swift_text):
     code, literals = scan_swift(swift_text)
     reads = []
     for match in READ_LITERAL_RE.finditer(code):
-        value = _cut_at_interpolation(match.group(1))
-        if _literal_targets_skippable_area(value):
-            reads.append(value)
+        for value in _literal_pieces(match.group(1)):
+            if _literal_targets_skippable_area(value):
+                reads.append(value)
     reads.extend(find_directory_walk_literals(code))
     if derives_repo_root_from_file_path(code):
         for raw in literals:
-            value = _cut_at_interpolation(raw)
-            if _names_a_rust_source(value):
-                reads.append(_without_dot_segments(value))
+            for value in _literal_pieces(raw):
+                if _names_a_rust_source(value):
+                    reads.append(_without_dot_segments(value))
     return list(dict.fromkeys(reads))
 
 
@@ -1458,6 +1478,21 @@ class SwiftReadScannerBitesTests(unittest.TestCase):
             "let u = root.appendingPathComponent(rustFile)\n"
         )
         self.assertEqual(len(self.violations(snippet)), 1)
+
+    def test_reports_every_spelling_that_builds_a_repo_path_from_the_file_path_root(self):
+        root = "let root = URL(fileURLWithPath: #filePath)\n"
+        spellings = [
+            'let p = "src/activity/store.rs"\n',
+            'let p = "\\(root.path)/src/activity/store.rs"\n',
+            'let p = root.path + "/src/activity/store.rs"\n',
+            'let p = "\\(root.path)/Cargo.toml"\n',
+            'let p = root.path + "/Cargo.toml"\n',
+            'let u = URL(fileURLWithPath: "\\(root.path)/src/ipc/protocol.rs")\n',
+            'let p = "/src/activity/store.rs"\n',
+        ]
+        for spelling in spellings:
+            with self.subTest(spelling=spelling):
+                self.assertEqual(len(self.violations(root + spelling)), 1)
 
     def test_reports_dot_and_dot_dot_prefixed_src_paths(self):
         for literal in ("../src/mcp", "./src/lib.rs", "../../src/ipc/protocol.rs"):
