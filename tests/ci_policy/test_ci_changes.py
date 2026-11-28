@@ -975,6 +975,40 @@ class ParseNulSeparatedTests(unittest.TestCase):
 # CLI: stdin NUL-separated paths -> exactly two lines, `swift=...` then
 # `code=...`, exit 0.
 # ---------------------------------------------------------------------------
+class InternalErrorFailSafeTests(unittest.TestCase):
+    """Any exception inside the classifier must print BOTH gates `true` (run everything), never
+    `false`. Nothing on the CLI path raises for ordinary bytes, so the failure is injected."""
+
+    def run_main_with_failing(self, name):
+        import contextlib
+        import io
+        from unittest import mock
+
+        module = _mod()
+
+        class FakeStdin:
+            buffer = io.BytesIO(nul("docs/a.md"))
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("injected")
+
+        out = io.StringIO()
+        with mock.patch.object(module, name, boom), mock.patch.object(sys, "stdin", FakeStdin()):
+            with contextlib.redirect_stdout(out):
+                status = module.main()
+        return status, out.getvalue()
+
+    def test_an_error_while_parsing_prints_both_true(self):
+        self.assertEqual(self.run_main_with_failing("parse_nul_separated"), (0, "swift=true\ncode=true\n"))
+
+    def test_an_error_in_the_swift_gate_prints_both_true(self):
+        self.assertEqual(self.run_main_with_failing("swift_jobs_needed"), (0, "swift=true\ncode=true\n"))
+
+    def test_an_error_in_the_code_gate_prints_both_true_not_a_half_answer(self):
+        # The swift gate already said `false` for a docs-only change: the error must still turn it back.
+        self.assertEqual(self.run_main_with_failing("code_jobs_needed"), (0, "swift=true\ncode=true\n"))
+
+
 class CliTests(unittest.TestCase):
     def assert_cli(self, stdin_bytes, swift, code):
         result = run_cli(stdin_bytes)
