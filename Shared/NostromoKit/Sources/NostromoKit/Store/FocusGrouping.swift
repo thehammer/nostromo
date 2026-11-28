@@ -49,10 +49,11 @@ public enum FocusRow: Equatable, Identifiable {
 /// - Repo groups follow, sorted alphabetically by `projectName`.
 /// - A repo with exactly one focus emits a single `.focus` row (no repo header);
 ///   a repo with ≥2 focuses emits `.repoHeader` + indented `.focus` rows.
+/// - Primary label: `label` (normalised as the Mac does) wins over the default name.
 /// - Disambiguation (`secondary`): the PR under review (via `prFor`) always wins
 ///   when present (W8, D5 — identity beats narration); otherwise use `sessionSummary`
-///   when non-nil/non-empty; else use the tag's prefix only when two focuses in the
-///   same repo share an `agentName`; otherwise an explicit "no PR" string
+///   (collapsed to one line); else the tag's prefix only when two focuses in the
+///   same repo share an `agentName` and `label` and neither has a summary; otherwise an explicit "no PR" string
 ///   (`FocusPRLabel.noPR`) — never `nil` (W8, D6: a row's height must not change when
 ///   a PR loads or clears, so every row always has a secondary line).
 ///
@@ -72,6 +73,11 @@ public func buildFocusRows(
         return FocusPRLabel.secondary(repo: repo, number: number, fallback: fallback)
     }
 
+    /// The user's label when set, else `defaultLabel` (the Mac's `focusRow`).
+    func primary(_ f: FocusMeta, default defaultLabel: String) -> String {
+        FocusLabel.normalized(f.label) ?? defaultLabel
+    }
+
     // 1. Bucket by effectiveOrg
     let byOrg = Dictionary(grouping: focuses) { $0.effectiveOrg }
 
@@ -88,8 +94,9 @@ public func buildFocusRows(
         // a. Pathless (built-in / org-level) focuses — canonical order, then alpha
         let pathless = orgFocuses.filter { $0.projectName == nil }
         for f in sortedPathlessFocusMetas(pathless) {
-            rows.append(.focus(f, label: f.agentName.capitalized,
-                               secondary: secondary(forTag: f.tag, fallback: nil), indented: false))
+            rows.append(.focus(f, label: primary(f, default: f.agentName.capitalized),
+                               secondary: secondary(forTag: f.tag, fallback: FocusLabel.oneLine(f.sessionSummary)),
+                               indented: false))
         }
 
         // b. Repo groups — alphabetical by projectName
@@ -107,24 +114,27 @@ public func buildFocusRows(
                 let label = f.agentName.lowercased() == "claudia"
                     ? repoName
                     : "\(f.agentName.capitalized) in \(repoName)"
-                rows.append(.focus(f, label: label,
-                                   secondary: secondary(forTag: f.tag, fallback: nil), indented: false))
+                rows.append(.focus(f, label: primary(f, default: label),
+                                   secondary: secondary(forTag: f.tag, fallback: FocusLabel.oneLine(f.sessionSummary)),
+                                   indented: false))
             } else {
                 rows.append(.repoHeader(repoName))
 
-                var agentCount: [String: Int] = [:]
-                for f in group { agentCount[f.agentName, default: 0] += 1 }
+                // Same-agent focuses that look identical (label, no summary) get the
+                // short id as a last resort, like the Mac.
+                var lookAlikes: [String: Int] = [:]
+                func key(_ f: FocusMeta) -> String? {
+                    guard FocusLabel.oneLine(f.sessionSummary) == nil else { return nil }
+                    return f.agentName + "\u{1F}" + (FocusLabel.normalized(f.label) ?? "")
+                }
+                for f in group { if let k = key(f) { lookAlikes[k, default: 0] += 1 } }
 
                 for f in group {
-                    let fallback: String?
-                    if let summary = f.sessionSummary, !summary.isEmpty {
-                        fallback = summary
-                    } else if (agentCount[f.agentName] ?? 0) > 1 {
+                    var fallback = FocusLabel.oneLine(f.sessionSummary)
+                    if fallback == nil, let k = key(f), (lookAlikes[k] ?? 0) > 1 {
                         fallback = String(f.tag.prefix(8))
-                    } else {
-                        fallback = nil
                     }
-                    rows.append(.focus(f, label: f.agentName.capitalized,
+                    rows.append(.focus(f, label: primary(f, default: f.agentName.capitalized),
                                        secondary: secondary(forTag: f.tag, fallback: fallback), indented: true))
                 }
             }
@@ -161,4 +171,39 @@ private func sortedPathlessFocusMetas(_ focuses: [FocusMeta]) -> [FocusMeta] {
     }
     rest.sort { $0.agentName < $1.agentName }
     return canonicals + rest
+}
+
+// MARK: - FocusLabel
+
+/// Label and summary text rules shared with the Mac sidebar.
+///
+/// `normalized` copies `Focus.normalizedLabel` (macOS/Nostromo/Data/Models.swift);
+/// `FocusLabelTests` pins the two to the same cases.
+public enum FocusLabel {
+    public static let maxLength = 60
+
+    public static func normalized(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        var cleaned = String.UnicodeScalarView()
+        for scalar in raw.unicodeScalars {
+            switch scalar.value {
+            case 0x0A, 0x0D, 0x09, 0x2028, 0x2029: cleaned.append(" ")
+            case 0x00...0x1F, 0x7F...0x9F, 0x200B...0x200F, 0x202A...0x202E, 0x2060...0x206F, 0xFEFF: continue
+            default: cleaned.append(scalar)
+            }
+        }
+        let trimmed = String(cleaned).trimmingCharacters(in: .whitespacesAndNewlines)
+        let capped = String(trimmed.prefix(maxLength)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return capped.isEmpty ? nil : capped
+    }
+
+    /// One line, never wrapping: newlines in a summary become spaces; blank is nil.
+    public static func oneLine(_ summary: String?) -> String? {
+        guard let summary else { return nil }
+        let line = summary.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return line.isEmpty ? nil : line
+    }
 }
