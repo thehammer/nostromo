@@ -2,7 +2,8 @@
 
 **Written:** 2026-11-28, by the session that built it (a cloud container, not a Mac).
 **For:** a Nostromo session on the host being switched (first: Kobe), and the operator.
-**Status:** both PRs open and green in CI. Nothing is merged or installed yet.
+**Status:** Jonesy is merged. The Nostromo PR is pinned to Jonesy's `main` and waits on CI and a
+merge. Nothing is installed yet.
 
 ## What this is
 
@@ -21,24 +22,21 @@ Apache-2.0), an event plane this engine is the first piece of:
 
 ## Where things stand
 
-| | PR | CI | Notes |
+| | PR | State | Notes |
 |---|---|---|---|
-| Jonesy | thehammer/jonesy#1 | green | 36 tests |
-| Nostromo | thehammer/nostromo#555 (draft) | green, all 14 checks | 148 existing notice tests unchanged, 2 added |
+| Jonesy | thehammer/jonesy#1 | merged (`e6099ef`) | 36 tests |
+| Nostromo | thehammer/nostromo#555 | open | 148 existing notice tests unchanged, 2 added |
 
-The Nostromo PR pins `jonesy-core` and `jonesy-github` by git revision to the **head of the Jonesy
-PR's branch**, not to Jonesy's `main`.
+The Nostromo PR pins `jonesy-core` and `jonesy-github` by git revision to `e6099ef`, the merge
+commit on Jonesy's `main`.
 
-## Step 1: land the two PRs (operator, or a session the operator asks)
+## Step 1: land the Nostromo PR (operator)
 
-1. Merge thehammer/jonesy#1.
-2. In Nostromo's `Cargo.toml`, set `rev` on both `jonesy-core` and `jonesy-github` to the commit now
-   on Jonesy's `main`. Run `cargo check --lib` so `Cargo.lock` follows, and push to the PR branch
-   (`claude/dazzling-edison-re6sm3`).
-3. Wait for CI, mark thehammer/nostromo#555 ready, merge it.
+Done so far: thehammer/jonesy#1 is merged, and this PR's pin points at the merge commit on Jonesy's
+`main`. Left: wait for CI on thehammer/nostromo#555, then merge it.
 
-Why the order: if the Jonesy PR is squash-merged, the pinned branch commit ends up on no branch and
-can be garbage-collected, and the Nostromo build would then fail to fetch it.
+A later change to Jonesy reaches Nostromo only when the two `rev` values in `Cargo.toml` are moved
+(then `cargo check --lib`, so `Cargo.lock` follows).
 
 ## Step 2: install on the host
 
