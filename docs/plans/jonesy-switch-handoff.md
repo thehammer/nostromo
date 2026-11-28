@@ -2,8 +2,10 @@
 
 **Written:** 2026-11-28, by the session that built it (a cloud container, not a Mac).
 **For:** a Nostromo session on the host being switched (first: Kobe), and the operator.
-**Status:** Jonesy is merged. The Nostromo PR is pinned to Jonesy's `main` and waits on CI and a
-merge. Nothing is installed yet.
+**Status:** step 1 (#555) is merged and was installed and verified on Kobe on 2026-11-28. Step 2
+(#559, the relay as a source) is merged and was installed on Kobe the same day; its two consumers
+(the Perri queue and the authored-PR list) are still being verified. This document is the
+procedure for any later step and for the next host: Sendai, then Tokyo if it needs it.
 
 ## What this is
 
@@ -25,18 +27,18 @@ Apache-2.0), an event plane this engine is the first piece of:
 | | PR | State | Notes |
 |---|---|---|---|
 | Jonesy | thehammer/jonesy#1 | merged (`e6099ef`) | 36 tests |
-| Nostromo | thehammer/nostromo#555 | open | 148 existing notice tests unchanged, 2 added |
+| Nostromo | thehammer/nostromo#555 | merged; installed on Kobe | 148 existing notice tests unchanged, 2 added |
+| Jonesy | thehammer/jonesy#3 | merged (`1314718`) | the relay's event vocabulary |
+| Nostromo | thehammer/nostromo#559 | merged; installed on Kobe | the relay as a source |
 
-The Nostromo PR pins `jonesy-core` and `jonesy-github` by git revision to `e6099ef`, the merge
-commit on Jonesy's `main`.
+Nostromo pins `jonesy-core` and `jonesy-github` by git revision. Read the current pin from
+`Cargo.toml` (`grep -n jonesy Cargo.toml`); it is the merge commit of a Jonesy PR on Jonesy's `main`.
 
 ## Step 1: land the Nostromo PR (operator)
 
-Done so far: thehammer/jonesy#1 is merged, and this PR's pin points at the merge commit on Jonesy's
-`main`. Left: wait for CI on thehammer/nostromo#555, then merge it.
-
-A later change to Jonesy reaches Nostromo only when the two `rev` values in `Cargo.toml` are moved
-(then `cargo check --lib`, so `Cargo.lock` follows).
+Merge the Jonesy PR first, then re-pin Nostromo to the resulting commit on Jonesy's `main`. A later
+change to Jonesy reaches Nostromo only when the two `rev` values in `Cargo.toml` are moved (then
+`cargo check --lib`, so `Cargo.lock` follows). Wait for CI on the Nostromo PR, then merge it.
 
 ## Step 2: install on the host
 
@@ -53,10 +55,13 @@ Session, before the install:
    `https://github.com/thehammer/jonesy`; the repository is public). If the host's network policy
    blocks it, stop and tell the operator. These are Nostromo's first git dependencies, and a
    global `url.git@github.com:.insteadOf https://github.com/` rewrite makes cargo's built-in fetcher
-   use SSH, which can fail with "no authentication methods succeeded". If so, set
-   `CARGO_NET_GIT_FETCH_WITH_CLI=true` (or `net.git-fetch-with-cli = true` in
-   `~/.cargo/config.toml`) and retry. A failed build stops `make install-daemon` before the restart
-   guard, so nothing restarts.
+   use SSH, which can fail with "no authentication methods succeeded" (it did on Kobe). If so, run
+   `CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked` once. That puts the dependency in the
+   cargo cache, and after that `make daemon` and `make install-daemon` work offline with the default
+   fetcher. An environment variable set in this session is not set in the operator's terminal, so
+   do not rely on it for the install; warm the cache, or set `net.git-fetch-with-cli = true` in
+   `~/.cargo/config.toml`. A failed build stops `make install-daemon` before the restart guard, so
+   nothing restarts.
 3. Build without installing: `make daemon`. Report any failure verbatim.
 4. Back up the notice store: copy `~/.nostromo/mother-notices.json` to
    `~/.nostromo/mother-notices.json.pre-jonesy`. This is the rollback file (see "Rollback"). Do not
