@@ -12,7 +12,10 @@
 
 import Foundation
 
-public struct SharedPushState {
+// `@unchecked Sendable`: the only stored state is a `UserDefaults`, which Apple documents as safe to
+// use from multiple threads; every other member is a constant or computed from it. The Notification
+// Service Extension holds this inside `NotificationEnricher` (itself `Sendable`).
+public struct SharedPushState: @unchecked Sendable {
     /// The App Group both targets list in their entitlements: `group.<the app's bundle id>`.
     public static let defaultAppGroup = "group.com.hammer.nostromo.ios"
 
