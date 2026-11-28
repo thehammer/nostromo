@@ -1659,7 +1659,14 @@ mod phi_exemption_tests {
     #[test]
     fn resolving_the_list_with_additions_and_exemptions() {
         // (case, added, exempt, repos, exempted)
-        let cases: Vec<(&str, Vec<String>, Vec<String>, Vec<String>, Vec<String>)> = vec![
+        type Case = (
+            &'static str,
+            Vec<String>,
+            Vec<String>,
+            Vec<String>,
+            Vec<String>,
+        );
+        let cases: Vec<Case> = vec![
             ("no exemption", v(&[]), v(&[]), v(&[AP, RM]), v(&[])),
             ("exempt one", v(&[]), v(&[AP]), v(&[RM]), v(&[AP])),
             ("exempt the other", v(&[]), v(&[RM]), v(&[AP]), v(&[RM])),
