@@ -25,6 +25,7 @@ use jonesy_core::{About, Claim, Event, Signal, Source};
 use super::detect::{self, JobEvent, Seen};
 use super::element::{self, facts_of, job_subject};
 use super::limits::HOUR_MS;
+use super::pr_state::PrRef;
 use super::store::{JobRecord, Snapshot};
 use super::{NoticeReason, NoticeStatus, NoticeView, JOB_ABSENT_MAX_MS};
 use crate::mother::origin::OriginKind;
@@ -34,13 +35,15 @@ use crate::mother::MotherJob;
 pub(super) const SOURCE: &str = "mother";
 
 /// The subject of `job_id`'s PR: the pull request's own when its URL is one
-/// the GitHub source knows, else one under the job (a PR that is not on
-/// GitHub, or none yet).
+/// the tracker follows (`PrRef::parse`, so a `/files` sub-page or a query
+/// names the same PR), else one under the job (a PR that is not on GitHub, or
+/// none yet).
 pub(super) fn pr_subject(job_id: &str, rec: &JobRecord) -> String {
     rec.snapshot
         .pr_url
         .as_deref()
-        .and_then(jonesy_github::pull_subject_from_url)
+        .and_then(PrRef::parse)
+        .map(|pr| jonesy_github::pull_subject(&pr.owner, &pr.name, pr.number))
         .unwrap_or_else(|| format!("{}/pr", job_subject(job_id)))
 }
 

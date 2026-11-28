@@ -862,10 +862,14 @@ async fn main() -> Result<()> {
     {
         use nostromo::data::relay_client::{relay_wanted, RelayHub};
         use nostromo::mother::notices::pr_state::{GhProbe, PrTracker, TokioRunner};
+        // The event plane (the notice engine's hub) is the relay's one
+        // consumer: the tracker feeds it every relay signal. Perri's queue and
+        // the authored-PR list observe the plane, and get exactly what a
+        // subscriber of the relay itself would.
         let mut hub = RelayHub::new();
         let perri_wants_relay = perri_queue_relay_tx.is_some();
         if let Some(relay_tx) = perri_queue_relay_tx {
-            hub.subscribe(relay_tx);
+            notice_engine.observe_github(relay_tx);
         }
         let signals = hub.channel();
         let tracker = PrTracker::new(
@@ -878,8 +882,9 @@ async fn main() -> Result<()> {
             Arc::new(nostromo::mother::notices::SystemClock),
         );
         tracker.spawn(signals);
-        // The author's PR list registers its relay channel before the relay spawns.
-        let authored_relay_rx = config.authored_prs_enabled.then(|| hub.channel());
+        let authored_relay_rx = config
+            .authored_prs_enabled
+            .then(|| notice_engine.github_events());
         let relay_status = hub.status();
         if relay_wanted(
             perri_wants_relay,

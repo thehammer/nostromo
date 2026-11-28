@@ -1,11 +1,14 @@
 //! github-relay WebSocket subscriber.
 //!
-//! Connects to the github-relay service and forwards every GitHub event it
-//! receives to each subscriber of a [`RelayHub`]: the Perri queue, and Mother's
-//! PR tracker (`mother::notices::pr_state`). The relay delivers events within
-//! ~3 seconds of the GitHub webhook firing, replacing the queue's poll-cycle
-//! lag with near-real-time updates. The hub also carries a [`RelayStatus`]
-//! (connected or not, and the organisation the relay covers).
+//! Connects to the github-relay service and publishes every GitHub event it
+//! receives to the subscribers of a [`RelayHub`]. In the daemon there is one:
+//! the event plane (`mother::notices::pr_state` feeds each signal to the
+//! notice engine's hub, through `relay_source`). The Perri queue and the
+//! authored-PR list observe the plane, and get these same signals from it.
+//! The relay delivers events within ~3 seconds of the GitHub webhook firing,
+//! replacing the queue's poll-cycle lag with near-real-time updates. The hub
+//! also carries a [`RelayStatus`] (connected or not, and the organisation the
+//! relay covers).
 //!
 //! # The queue signal
 //!

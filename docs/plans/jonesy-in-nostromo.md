@@ -31,7 +31,8 @@ notifications.
 | Presence | The session manager's state: idle, mid-turn, stopped, no session |
 | Subject | `mother://job/<id>`, `github://owner/repo/pull/N`, later a terminal, a ticket, a thread |
 | Claim | "This focus queued this job" (the verified origin), and its PR about the job |
-| Source | The job feed (`src/mother/notices/source.rs`); Jonesy's GitHub source, fed by the relay and the `gh` poll |
+| Source | The job feed (`src/mother/notices/source.rs`); the github-relay (`src/data/relay_source.rs`); the `gh` poll, through Jonesy's GitHub source |
+| Observer | A view that wants every event under a prefix, with no batching or caps: Perri's PR queue, the authored-PR list |
 | Sink | `SessionManager::inject_notice`: written now to an idle session, queued behind a turn otherwise |
 | Level | `NotifyLevel`: wake, quiet, off, per focus and per job |
 | Host | The notice engine's `state.rs`: job records, notice text, audit lines |
@@ -49,7 +50,9 @@ Nostromo keeps its own vocabulary on the wire and in the audit log. The mapping 
 | The notice text `<nostromo-mother-job …/>` | Unchanged: Nostromo renders a job's item | Kept |
 | `mother-notices.json` | Moves into Jonesy's log and stored claims | Next |
 | `TurnAuthor` / `TurnOrigin` for notices | One general `event` origin | Next |
-| The relay client and the `gh` poller deciding what to probe | Driven by claims on PR subjects | Next |
+| The github-relay | A Jonesy source (`src/data/relay_source.rs`). The plane is its one consumer; Perri's queue and the authored-PR list observe the plane | Done |
+| Relay events other than a PR's end (reviews, new commits, CI) | Reported and observed, but not routed to a focus yet | Next |
+| The `gh` poller deciding what to probe | Driven by claims on PR subjects | Later |
 | The tracker's CI poller, authored-PR list | GitHub source events (checks, reviews) | Later |
 | Terminal follow | Stays as it is: a byte stream with its own truncation and redaction, not discrete events. Its deliveries may route through the hub later | Not planned yet |
 | Peer messages between sessions | Claude Code's own transport stays; Jonesy observes them so caps and loop guards cover agent-to-agent traffic | Later |
