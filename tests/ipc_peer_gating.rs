@@ -23,6 +23,7 @@
 //! sensitive ones: the broadcast channel is ordered, so once the control frame
 //! shows up any earlier frame that was going to be delivered already has been.
 
+use nostromo::ipc::protocol::ReplLeaf;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

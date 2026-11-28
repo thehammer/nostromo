@@ -9,6 +9,7 @@
 //! label, when it is a tab, is the literal [`TRACKER_LABEL`], never the board's
 //! title: the tree reaches TCP peers.
 
+use crate::ipc::protocol::ReplLeaf;
 use crate::ipc::protocol::{PaneTree, SplitDirection};
 
 /// The reserved pane id of the tracker leaf.

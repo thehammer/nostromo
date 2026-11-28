@@ -1,6 +1,6 @@
 # Jonesy in Nostromo
 
-**Written:** 2026-11-28. **Status:** step 1 of the migration is in thehammer/nostromo#555.
+**Written:** 2026-11-28. **Status:** step 1 of the migration is merged (thehammer/nostromo#555) and installed on Kobe as of 2026-11-28.
 
 [Jonesy](https://github.com/thehammer/jonesy) is an event plane for agents: sources say what
 happened, claims say which actor hears it, and a delivery engine decides when. Its own repository
