@@ -911,6 +911,11 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         | ServerMsg::SessionListResp { .. }
         | ServerMsg::MotherJobs { .. } => ServerClass::Open,
 
+        // A refused or ended routed attach: it carries only the tag the
+        // requester itself sent and a fixed reason, and is written only to the
+        // requesting connection (never broadcast, never published).
+        ServerMsg::SessionAttachRefused { .. } => ServerClass::Open,
+
         // No Teri/Fred-derived content: handshake, liveness, counters, health
         // booleans, the withheld notice, and the knowingly-open families
         // listed above.
@@ -1791,6 +1796,7 @@ mod tests {
                 }],
                 omitted: 0,
             },
+            host: None,
         }
     }
 

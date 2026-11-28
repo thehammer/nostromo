@@ -30,11 +30,14 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, error, info, warn};
 
 use crate::config::SatelliteSetup;
+use crate::ipc::chat_safe::chat_safe;
 use crate::ipc::devices::{Egress, SatelliteAdmin};
 use crate::ipc::peer::{
     outbound, redact_for_uplink_metadata, withheld_msg, PeerTrust, SensitiveTags,
 };
-use crate::ipc::protocol::{ClientMsg, HelloRole, ServerMsg, Topic, PROTOCOL_VERSION};
+use crate::ipc::protocol::{
+    AttachRefusal, ClientMsg, HelloRole, ServerMsg, Topic, PROTOCOL_VERSION,
+};
 use crate::ipc::router::{
     ingest_from_satellite, server_msg_host, server_msg_tag, MsgTag, SatelliteRecord,
 };
@@ -55,6 +58,9 @@ const WELCOME_TIMEOUT: Duration = Duration::from_secs(15);
 const PUBLISH_SPACING: Duration = Duration::from_millis(25);
 /// A single-answer routed read's local connection is dropped after this long.
 const ROUTED_TTL: Duration = Duration::from_secs(10);
+/// How often a live routed attach is checked again against the registry and
+/// the sensitive tags, even when the session is idle.
+const ATTACH_RECHECK: Duration = Duration::from_secs(1);
 /// A pending `DeviceList` waits this long for its answer.
 const LIST_TTL: Duration = Duration::from_secs(10);
 /// Most frames kept to replay on reconnect.
@@ -405,6 +411,8 @@ pub struct Forwarder {
     tags: SensitiveTags,
     phi: PhiScope,
     publish_topics: Option<Vec<Topic>>,
+    /// Answer routed transcript reads (`[uplink] share_transcripts`).
+    share_transcripts: bool,
 }
 
 impl Forwarder {
@@ -423,11 +431,26 @@ impl Forwarder {
             tags,
             phi: PhiScope::new(phi_repos),
             publish_topics,
+            share_transcripts: true,
         }
+    }
+
+    /// Set `[uplink] share_transcripts` (the default is open).
+    pub fn with_share_transcripts(mut self, share: bool) -> Self {
+        self.share_transcripts = share;
+        self
     }
 
     pub fn phi(&self) -> &PhiScope {
         &self.phi
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn tags(&self) -> &SensitiveTags {
+        &self.tags
     }
 
     /// The frame to publish for a broadcast, or `None` to keep it home.
@@ -481,7 +504,13 @@ impl Forwarder {
             return None;
         }
         let msg = self.phi.strip(msg)?;
+        // A routed attach is a chat: no pane content.
+        if matches!(msg, ServerMsg::PaneContent { .. }) {
+            return None;
+        }
         let msg = outbound(PeerTrust::Routed, msg, &self.tags)?;
+        // Transcripts: redacted, capped and bounded (what the primary checks).
+        let msg = chat_safe(msg, &self.host);
         let msg = if server_msg_host(&msg).is_some() {
             stamp_host(msg, &self.host)?
         } else {
@@ -490,6 +519,27 @@ impl Forwarder {
         // What the primary will accept: unchanged by the network filter.
         let after = outbound(PeerTrust::Tcp, msg.clone(), &self.tags)?;
         (serde_json::to_value(&after).ok()? == serde_json::to_value(&msg).ok()?).then_some(msg)
+    }
+
+    /// The refusal a routed attach is answered with. It carries only the tag
+    /// the requester sent and a fixed reason, so it needs no PHI or sensitive
+    /// filtering (and could not pass it: the focus it names is the one being
+    /// refused). `None` on a host that answers no routed reads.
+    pub fn attach_refusal(&self, tag: &str, reason: AttachRefusal) -> Option<ServerMsg> {
+        (self.egress == Egress::Personal).then(|| ServerMsg::SessionAttachRefused {
+            tag: tag.to_string(),
+            host: Some(self.host.clone()),
+            reason,
+        })
+    }
+
+    /// May a transcript of `tag` be served right now? Not when this host does
+    /// not share transcripts, and not for an unknown or PHI-scoped focus or a
+    /// sensitive one.
+    pub fn attach_allowed(&self, tag: &str) -> bool {
+        self.share_transcripts
+            && self.phi.tag_is_shareable(tag)
+            && !self.tags.tag_is_sensitive(tag)
     }
 
     /// Re-read the daemon's focus registry (the authority on which tag is
@@ -1029,7 +1079,8 @@ pub(super) fn spawn(env: Env) {
         env.sensitive.clone(),
         env.setup.phi_repos.clone(),
         env.setup.uplink.publish_topics.clone(),
-    );
+    )
+    .with_share_transcripts(env.setup.uplink.share_transcripts);
     let shared = Arc::new(Mutex::new(Shared {
         forwarder,
         cache: BTreeMap::new(),
@@ -1402,11 +1453,26 @@ fn handle_request(
         note_dropped("a routed request with an unusable id");
         return;
     }
+    // The tag of an attach: its refusals are typed and name the tag.
+    let attach_tag = match &msg {
+        ClientMsg::SessionAttach { tag, .. } => Some(tag.clone()),
+        _ => None,
+    };
+    let refuse_attach = |shared: &Arc<Mutex<Shared>>, tag: &str, reason: AttachRefusal| {
+        shared
+            .lock()
+            .unwrap()
+            .forwarder
+            .attach_refusal(tag, reason)
+    };
     if routed.live.len() >= MAX_ROUTED && !routed.live.contains_key(&id) {
-        let _ = out.try_send(UplinkFrame::Reply {
-            id,
-            msg: withheld_msg(),
-        });
+        let frame = match &attach_tag {
+            Some(tag) => refuse_attach(shared, tag, AttachRefusal::Busy),
+            None => Some(withheld_msg()),
+        };
+        if let Some(msg) = frame {
+            let _ = out.try_send(UplinkFrame::Reply { id, msg });
+        }
         return;
     }
     let key = format!("uplink:{id}");
@@ -1420,9 +1486,26 @@ fn handle_request(
         let registry = env.dispatch.focus_registry();
         let mut sh = shared.lock().unwrap();
         sh.forwarder.refresh_registry(&registry);
-        !sh.forwarder.request_allowed(&msg)
+        match &attach_tag {
+            // An attach is refused up front for an unknown, PHI-scoped or
+            // sensitive focus, and on a host that shares no transcripts.
+            Some(tag) => !sh.forwarder.attach_allowed(tag),
+            None => !sh.forwarder.request_allowed(&msg),
+        }
     };
-    let attach = matches!(msg, ClientMsg::SessionAttach { .. });
+    if refused {
+        if let Some(tag) = &attach_tag {
+            // Typed, and no peer is opened: nothing of the focus is read.
+            if routed.live.contains_key(&id) {
+                routed.close(&env.dispatch, &id);
+            }
+            if let Some(msg) = refuse_attach(shared, tag, AttachRefusal::StaysOnHost) {
+                let _ = out.try_send(UplinkFrame::Reply { id, msg });
+            }
+            return;
+        }
+    }
+    let attach = attach_tag.is_some();
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMsg>();
     if refused {
         let _ = tx.send(withheld_msg());
@@ -1440,16 +1523,74 @@ fn handle_request(
     }
     let task = tokio::spawn(async move {
         let started = Instant::now();
+        // An attach is checked on a timer too, so a focus that turns sensitive
+        // while its session is idle stops being served within a tick.
+        let mut recheck = tokio::time::interval_at(
+            tokio::time::Instant::now() + ATTACH_RECHECK,
+            ATTACH_RECHECK,
+        );
+        recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Set when a reply of this attach could not be queued: the phone's
+        // copy has a gap, so the attach ends with `resync` instead.
+        let mut gap_since: Option<Instant> = None;
         loop {
-            let next = if attach {
-                rx.recv().await
+            let frame: Option<ServerMsg> = if attach {
+                tokio::select! {
+                    m = rx.recv() => match m {
+                        Some(m) => Some(m),
+                        None => break,
+                    },
+                    _ = recheck.tick() => None,
+                }
             } else {
                 let left = ROUTED_TTL.saturating_sub(started.elapsed());
-                tokio::time::timeout(left, rx.recv())
+                match tokio::time::timeout(left, rx.recv())
                     .await
                     .unwrap_or_default()
+                {
+                    Some(m) => Some(m),
+                    None => break,
+                }
             };
-            let Some(m) = next else { break };
+            if let Some(tag) = attach_tag.as_deref() {
+                // Still shareable? (Every frame and every tick.)
+                let registry = dispatch.focus_registry();
+                let withdrawn = {
+                    let mut sh = shared.lock().unwrap();
+                    sh.forwarder.refresh_registry(&registry);
+                    (!sh.forwarder.attach_allowed(tag))
+                        .then(|| sh.forwarder.attach_refusal(tag, AttachRefusal::StaysOnHost))
+                };
+                if let Some(refusal) = withdrawn {
+                    if let Some(msg) = refusal {
+                        let _ = out.try_send(UplinkFrame::Reply {
+                            id: reply_id.clone(),
+                            msg,
+                        });
+                    }
+                    break;
+                }
+                // A gap: say so once there is room, and end the read. With no
+                // room for `ROUTED_TTL`, end it without a frame.
+                if let Some(since) = gap_since {
+                    let sent = {
+                        let sh = shared.lock().unwrap();
+                        sh.forwarder.attach_refusal(tag, AttachRefusal::Resync)
+                    }
+                    .is_none_or(|msg| {
+                        out.try_send(UplinkFrame::Reply {
+                            id: reply_id.clone(),
+                            msg,
+                        })
+                        .is_ok()
+                    });
+                    if sent || since.elapsed() >= ROUTED_TTL {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            let Some(m) = frame else { continue };
             let is_refusal = matches!(m, ServerMsg::Error { .. } | ServerMsg::Withheld { .. });
             let registry = dispatch.focus_registry();
             let filtered = {
@@ -1466,6 +1607,9 @@ fn handle_request(
                     .is_err()
                 {
                     note_dropped("a routed reply (the uplink's queue is full)");
+                    if attach {
+                        gap_since = Some(Instant::now());
+                    }
                 }
             }
             // A refusal ends the read: nothing more will be asked of it.

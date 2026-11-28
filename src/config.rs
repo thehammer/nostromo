@@ -87,6 +87,14 @@ pub struct UplinkConfig {
     pub publish_topics: Option<Vec<crate::ipc::protocol::Topic>>,
     /// A local narrowing of the device-admin level the primary grants.
     pub device_admin: crate::ipc::devices::SatelliteAdmin,
+    /// Answer routed transcript reads (`session_attach`) from the primary.
+    /// Default true. False refuses every attach with `stays_on_host`.
+    #[serde(default = "default_true")]
+    pub share_transcripts: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for UplinkConfig {
@@ -99,6 +107,7 @@ impl Default for UplinkConfig {
             publish_topics: None,
             // A local narrowing: `full` narrows nothing.
             device_admin: crate::ipc::devices::SatelliteAdmin::Full,
+            share_transcripts: true,
         }
     }
 }
@@ -1442,5 +1451,27 @@ sendai = "personal"
                 resolved.iter().map(|o| o.to_ascii_lowercase()).collect();
             assert_eq!(lower.len(), resolved.len(), "no repeats: {resolved:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod share_transcripts_tests {
+    use super::*;
+
+    fn uplink(s: &str) -> UplinkConfig {
+        toml::from_str::<Config>(s).unwrap().uplink.unwrap()
+    }
+
+    #[test]
+    fn an_absent_share_transcripts_key_means_open() {
+        let up = uplink("[uplink]\nurl = \"ws://primary:47101\"\negress = \"personal\"\n");
+        assert!(up.share_transcripts);
+        assert!(UplinkConfig::default().share_transcripts);
+    }
+
+    #[test]
+    fn share_transcripts_false_parses() {
+        let up = uplink("[uplink]\nurl = \"ws://primary:47101\"\nshare_transcripts = false\n");
+        assert!(!up.share_transcripts);
     }
 }

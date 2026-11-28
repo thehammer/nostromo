@@ -17,7 +17,7 @@
 //!
 //! Nothing here logs frame content.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -29,11 +29,12 @@ use rand::RngCore;
 use tokio::sync::{broadcast, mpsc::UnboundedSender};
 use tracing::{debug, warn};
 
+use super::chat_safe;
 use super::devices::Egress;
 use super::peer::{
     classify_server_msg, is_uplink_metadata_shape, outbound, PeerTrust, SensitiveTags, ServerClass,
 };
-use super::protocol::{ClientMsg, HostInfo, HostUnavailableReason, ServerMsg};
+use super::protocol::{AttachRefusal, ClientMsg, HostInfo, HostUnavailableReason, ServerMsg};
 use super::uplink_wire::UplinkFrame;
 
 /// Outstanding routed requests one requesting connection may hold. Smaller than
@@ -43,6 +44,12 @@ pub const MAX_OUTSTANDING_PER_REQUESTER: usize = 8;
 pub const MAX_OUTSTANDING_PER_HOST: usize = 32;
 /// How long a single-answer request waits for its reply.
 const SINGLE_ANSWER_TTL: Duration = Duration::from_secs(10);
+/// Routed attaches one requesting connection may start per second, sustained.
+/// An attach opens a live subscription on a satellite and costs it a snapshot,
+/// so a phone that loops on attach is slowed rather than served.
+pub const ATTACH_RATE: f64 = 0.5;
+/// The most attaches one connection may start at once before the rate bites.
+pub const ATTACH_BURST: f64 = 5.0;
 
 // ── what a satellite is, as the primary knows it ──────────────────────────────
 
@@ -121,10 +128,15 @@ fn tag_of(msg: &ClientMsg) -> Option<&str> {
 
 /// `Some(host)` when the variant carries a `host` field (the inner `Option` is
 /// that field's value), `None` when it has none. The variants that have one
-/// are exactly the ones a satellite may publish.
+/// are exactly the ones a satellite may publish or answer a routed read with;
+/// the reply-only ones are listed in `NEVER_FROM_SATELLITE`.
 pub fn server_msg_host(msg: &ServerMsg) -> Option<Option<&str>> {
     Some(match msg {
         ServerMsg::MotherJobs { host, .. }
+        | ServerMsg::SessionTurns { host, .. }
+        | ServerMsg::SessionTurnDelta { host, .. }
+        | ServerMsg::SessionTurnOrigin { host, .. }
+        | ServerMsg::SessionAttachRefused { host, .. }
         | ServerMsg::PerriState { host, .. }
         | ServerMsg::SessionState { host, .. }
         | ServerMsg::SessionBridge { host, .. }
@@ -170,6 +182,7 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::SessionTurns { tag, .. }
         | ServerMsg::SessionTurnDelta { tag, .. }
         | ServerMsg::SessionTurnOrigin { tag, .. }
+        | ServerMsg::SessionAttachRefused { tag, .. }
         | ServerMsg::SessionState { tag, .. }
         | ServerMsg::SessionBridge { tag, .. }
         | ServerMsg::SessionExited { tag, .. }
@@ -304,6 +317,12 @@ const NEVER_FROM_SATELLITE: &[&str] = &[
     "pair_refused",
     "unauthorized",
     "device_unpaired",
+    // Transcripts and attach refusals answer a routed read; they are never
+    // state a satellite publishes.
+    "session_turns",
+    "session_turn_delta",
+    "session_turn_origin",
+    "session_attach_refused",
 ];
 
 /// The administrative classes and the named list. Applied to what a satellite
@@ -394,6 +413,7 @@ pub fn reply_allowed(verb: Verb, msg: &ServerMsg) -> bool {
         Verb::FocusList => matches!(msg, ServerMsg::FocusListResp { .. }),
         Verb::SessionModelGet => matches!(msg, ServerMsg::SessionModelState(_)),
         Verb::ActivitySnapshot => matches!(msg, ServerMsg::ActivitySnapshot { .. }),
+        // A routed attach is a chat: no pane content.
         Verb::SessionAttach => matches!(
             msg,
             ServerMsg::SessionTurns { .. }
@@ -401,7 +421,7 @@ pub fn reply_allowed(verb: Verb, msg: &ServerMsg) -> bool {
                 | ServerMsg::SessionTurnOrigin { .. }
                 | ServerMsg::SessionState { .. }
                 | ServerMsg::SessionBridge { .. }
-                | ServerMsg::PaneContent { .. }
+                | ServerMsg::SessionAttachRefused { .. }
         ),
         Verb::SessionDetach => false,
     }
@@ -421,6 +441,9 @@ pub enum ReplyDrop {
     /// The reply is about a different focus than the request.
     WrongTag,
     Egress,
+    /// A transcript frame the chat-safe trimming would change: unredacted,
+    /// over a cap, or too large.
+    NotChatSafe,
 }
 
 // ── flood control ─────────────────────────────────────────────────────────────
@@ -545,6 +568,11 @@ struct Outstanding {
 struct Inner {
     hosts: HashMap<String, Uplink>,
     out: HashMap<String, Outstanding>,
+    /// The focus tags each host last published (or listed), by host. A routed
+    /// attach is routed only for one of these.
+    published: HashMap<String, HashSet<String>>,
+    /// Attach rate per requesting connection.
+    attach_rate: HashMap<String, Bucket>,
 }
 
 /// What the router did with a read that names a host.
@@ -552,6 +580,9 @@ struct Inner {
 pub enum Routed {
     Sent,
     Unavailable(HostUnavailableReason),
+    /// An attach for a focus the host has not published: refused here, and the
+    /// requester was sent `session_attach_refused` already.
+    Refused,
     /// Not one of the six verbs: not the router's to handle.
     NotRoutable,
 }
@@ -596,6 +627,7 @@ impl Router {
         {
             let mut inner = self.inner.lock().unwrap();
             inner.out.retain(|_, o| o.host != name);
+            inner.published.remove(name);
             inner.hosts.insert(
                 name.to_string(),
                 Uplink {
@@ -621,6 +653,7 @@ impl Router {
             if inner.hosts.get(name).is_some_and(|u| u.conn_id == conn_id) {
                 inner.hosts.remove(name);
                 inner.out.retain(|_, o| o.host != name);
+                inner.published.remove(name);
                 true
             } else {
                 false
@@ -670,6 +703,33 @@ impl Router {
         self.inner.lock().unwrap().out.len()
     }
 
+    /// Learn which focus tags `host` publishes from an admitted
+    /// `FocusRegistryUpdated` or `FocusListResp` (replaces the set) or
+    /// `FocusCreated` (adds one). Anything else changes nothing.
+    pub fn observe_published(&self, host: &str, msg: &ServerMsg) {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.hosts.contains_key(host) {
+            return;
+        }
+        match msg {
+            ServerMsg::FocusRegistryUpdated { focuses, .. }
+            | ServerMsg::FocusListResp { focuses, .. } => {
+                inner.published.insert(
+                    host.to_string(),
+                    focuses.iter().map(|f| f.tag.clone()).collect(),
+                );
+            }
+            ServerMsg::FocusCreated { meta, .. } => {
+                inner
+                    .published
+                    .entry(host.to_string())
+                    .or_default()
+                    .insert(meta.tag.clone());
+            }
+            _ => {}
+        }
+    }
+
     /// Route a read that names `host`. `requester` is the targeted sender of
     /// the connection that asked; the answer goes there and nowhere else.
     pub fn route(
@@ -697,6 +757,36 @@ impl Router {
             return Routed::Unavailable(HostUnavailableReason::EgressMetadata);
         }
         let host_tx = uplink.tx.clone();
+        // An attach is a subscription: how often one connection may start them
+        // is bounded. Over the limit is "busy", never a closed connection.
+        if verb == Verb::SessionAttach {
+            let bucket = inner.attach_rate.entry(conn_key.to_string()).or_insert_with(|| {
+                Bucket::new(ATTACH_RATE, ATTACH_BURST, Duration::from_secs(30), now)
+            });
+            if bucket.take(now) != Verdict::Allow {
+                return Routed::Unavailable(HostUnavailableReason::Busy);
+            }
+        }
+        // An attach is routed only for a focus the host published. PHI focuses
+        // are stripped from what a satellite publishes and sensitive ones are
+        // published under an opaque tag, so neither can be attached here even
+        // by a satellite that forgot to check.
+        if verb == Verb::SessionAttach {
+            let known = tag.as_deref().is_some_and(|t| {
+                inner
+                    .published
+                    .get(host)
+                    .is_some_and(|tags| tags.contains(t))
+            });
+            if !known {
+                let _ = requester.send(ServerMsg::SessionAttachRefused {
+                    tag: tag.unwrap_or_default(),
+                    host: Some(host.to_string()),
+                    reason: AttachRefusal::StaysOnHost,
+                });
+                return Routed::Refused;
+            }
+        }
         let find_attach = |inner: &Inner| {
             inner
                 .out
@@ -768,6 +858,7 @@ impl Router {
     /// each satellite it held an attach on to detach.
     pub fn drop_requester(&self, conn_key: &str) {
         let mut inner = self.inner.lock().unwrap();
+        inner.attach_rate.remove(conn_key);
         let ids: Vec<String> = inner
             .out
             .iter()
@@ -799,7 +890,20 @@ impl Router {
         tags: &SensitiveTags,
         now: Instant,
     ) -> Result<(), ReplyDrop> {
-        let (requester, retire) = {
+        // The chat-safe check redacts and measures the whole frame, so it runs
+        // before the lock is taken, and only for a frame that could be
+        // delivered (a personal host's reply to a live attach).
+        let is_transcript = matches!(
+            msg,
+            ServerMsg::SessionTurns { .. }
+                | ServerMsg::SessionTurnDelta { .. }
+                | ServerMsg::SessionTurnOrigin { .. }
+        );
+        let chat_safe_ok = (is_transcript
+            && record.egress == Egress::Personal
+            && self.holds_attach(id, &record.name))
+        .then(|| chat_safe::is_chat_safe(&msg, &record.name));
+        let (requester, retire, verb) = {
             let mut inner = self.inner.lock().unwrap();
             let Some(entry) = inner.out.get(id) else {
                 return Err(ReplyDrop::UnknownId);
@@ -826,6 +930,11 @@ impl Router {
                     return Err(ReplyDrop::WrongHostField);
                 }
             }
+            // A transcript is held to the same trimming the satellite applies:
+            // the primary does not relay what that trimming would change.
+            if entry.verb == Verb::SessionAttach && is_transcript && chat_safe_ok != Some(true) {
+                return Err(ReplyDrop::NotChatSafe);
+            }
             // A reply that names a focus names the one the request asked about.
             if let Some(asked) = entry.tag.as_deref() {
                 match server_msg_tag(&msg) {
@@ -837,15 +946,36 @@ impl Router {
             if !unchanged_by_tcp_outbound(&msg, tags) {
                 return Err(ReplyDrop::Egress);
             }
-            let refusal = matches!(msg, ServerMsg::Error { .. } | ServerMsg::Withheld { .. });
+            let refusal = matches!(
+                msg,
+                ServerMsg::Error { .. }
+                    | ServerMsg::Withheld { .. }
+                    | ServerMsg::SessionAttachRefused { .. }
+            );
             let single = entry.verb != Verb::SessionAttach;
-            (entry.requester.clone(), refusal || single)
+            (entry.requester.clone(), refusal || single, entry.verb)
         };
+        // A focus list the host answered with is as good a record of what it
+        // publishes as its registry frames (it is what the requester will pick
+        // an attach from).
+        if verb == Verb::FocusList {
+            self.observe_published(&record.name, &msg);
+        }
         let delivered = requester.send(msg).is_ok();
         if retire || !delivered {
             self.inner.lock().unwrap().out.remove(id);
         }
         Ok(())
+    }
+
+    /// Is `id` an outstanding attach on `host`?
+    fn holds_attach(&self, id: &str, host: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .out
+            .get(id)
+            .is_some_and(|o| o.host == host && o.verb == Verb::SessionAttach)
     }
 
     /// Count a drop and warn once per (host, variant) per hour.
@@ -894,6 +1024,21 @@ mod tests {
             tag: tag.into(),
             host: Some(host.into()),
         }
+    }
+
+    /// `host` has published a focus named `tag`.
+    fn publish(router: &Router, host: &str, tag: &str) {
+        let meta: crate::ipc::protocol::FocusMeta = serde_json::from_value(serde_json::json!({
+            "tag": tag, "display_name": "d", "agent_name": "cody", "is_built_in": false,
+        }))
+        .unwrap();
+        router.observe_published(
+            host,
+            &ServerMsg::FocusCreated {
+                meta,
+                host: Some(host.into()),
+            },
+        );
     }
 
     #[test]
@@ -1027,6 +1172,7 @@ mod tests {
         let (pers_tx, mut pers_rx) = unbounded_channel();
         router.register("kobe", Egress::Work, work_tx);
         router.register("sendai", Egress::Personal, pers_tx);
+        publish(&router, "sendai", "t");
         assert_eq!(
             router.route("kobe", attach("t", "kobe"), &req_tx, "c1", now),
             Routed::Unavailable(HostUnavailableReason::EgressMetadata)
@@ -1050,16 +1196,38 @@ mod tests {
         let router = Router::new();
         let (host_tx, mut host_rx) = unbounded_channel();
         router.register("sendai", Egress::Personal, host_tx);
+        for tag in ["one-more", "late"] {
+            publish(&router, "sendai", tag);
+        }
+        for i in 0..MAX_OUTSTANDING_PER_REQUESTER {
+            publish(&router, "sendai", &format!("t{i}"));
+            publish(&router, "sendai", &format!("u{i}"));
+        }
+        // The attach rate limit is not what this test is about: space the
+        // attaches out so it never bites.
         let now = Instant::now();
+        let spaced = |i: usize| now + Duration::from_secs(2 * i as u64);
         let (r1, _r1rx) = unbounded_channel();
         for i in 0..MAX_OUTSTANDING_PER_REQUESTER {
             assert_eq!(
-                router.route("sendai", attach(&format!("t{i}"), "sendai"), &r1, "c1", now),
+                router.route(
+                    "sendai",
+                    attach(&format!("t{i}"), "sendai"),
+                    &r1,
+                    "c1",
+                    spaced(i)
+                ),
                 Routed::Sent
             );
         }
         assert_eq!(
-            router.route("sendai", attach("one-more", "sendai"), &r1, "c1", now),
+            router.route(
+                "sendai",
+                attach("one-more", "sendai"),
+                &r1,
+                "c1",
+                spaced(MAX_OUTSTANDING_PER_REQUESTER)
+            ),
             Routed::Unavailable(HostUnavailableReason::Busy)
         );
         // Other requesters still have room, until the host's 32 are used.
@@ -1077,7 +1245,7 @@ mod tests {
                         attach(&format!("u{i}"), "sendai"),
                         &r,
                         &format!("c-other-{n}"),
-                        now
+                        spaced(i)
                     ),
                     Routed::Sent
                 );
@@ -1087,7 +1255,7 @@ mod tests {
         }
         let (r, _rx) = unbounded_channel();
         assert_eq!(
-            router.route("sendai", attach("late", "sendai"), &r, "c-late", now),
+            router.route("sendai", attach("late", "sendai"), &r, "c-late", spaced(0)),
             Routed::Unavailable(HostUnavailableReason::Busy),
             "the 33rd outstanding id for the host"
         );
@@ -1116,6 +1284,9 @@ mod tests {
         tokio::sync::mpsc::UnboundedReceiver<ServerMsg>,
     ) {
         let (tx, rx) = unbounded_channel();
+        if let ClientMsg::SessionAttach { tag, .. } = &verb_msg {
+            publish(router, host, tag);
+        }
         assert_eq!(
             router.route(host, verb_msg, &tx, "c1", Instant::now()),
             Routed::Sent
@@ -1345,9 +1516,9 @@ mod tests {
                 serde_json::json!({"type": "session_bridge", "tag": "t", "connected": true}),
             ),
             (
-                "PaneContent",
-                serde_json::json!({"type": "pane_content", "tag": "t", "pane_id": "p",
-                "content": {"kind": "text", "text": "x"}}),
+                "SessionAttachRefused",
+                serde_json::json!({"type": "session_attach_refused", "tag": "t",
+                "reason": "stays_on_host"}),
             ),
         ]
         .into_iter()
@@ -1676,7 +1847,8 @@ mod tests {
             router.accept_routed_reply(
                 &sendai,
                 &id,
-                decoded(serde_json::json!({"type": "session_turns", "tag": "cody-1", "turns": []})),
+                decoded(serde_json::json!({"type": "session_turns", "tag": "cody-1", "turns": [],
+                    "host": "sendai"})),
                 &tags,
                 Instant::now()
             ),
@@ -1686,7 +1858,7 @@ mod tests {
     }
 
     #[test]
-    fn a_document_pane_cannot_be_carried_back_on_an_attach_id() {
+    fn no_pane_content_can_be_carried_back_on_an_attach_id() {
         use crate::ipc::protocol::PaneContentWire;
         let router = Router::new();
         let (host_tx, _host_rx) = unbounded_channel();
@@ -1701,29 +1873,20 @@ mod tests {
             freshness: None,
             address: None,
         };
-        // An attach does produce pane content, so the verb table admits the
-        // variant; a document pane is local-only and must not get through.
+        // A routed attach is a chat: neither a document pane (local-only) nor
+        // plain text pane content is carried.
         let document = PaneContentWire::Document {
             title: "Huey".into(),
             banner: None,
             blocks: vec![],
             actions: vec![],
         };
-        assert!(router
-            .accept_routed_reply(&sendai, &id, pane(document), &tags, Instant::now())
-            .is_err());
-        assert!(rx.try_recv().is_err(), "the document reached the requester");
-        // Control: plain text pane content is carried.
-        assert_eq!(
-            router.accept_routed_reply(
-                &sendai,
-                &id,
-                pane(PaneContentWire::Text { text: "hi".into() }),
-                &tags,
-                Instant::now()
-            ),
-            Ok(())
-        );
-        assert!(matches!(rx.try_recv(), Ok(ServerMsg::PaneContent { .. })));
+        for content in [document, PaneContentWire::Text { text: "hi".into() }] {
+            assert_eq!(
+                router.accept_routed_reply(&sendai, &id, pane(content), &tags, Instant::now()),
+                Err(ReplyDrop::WrongVariant)
+            );
+        }
+        assert!(rx.try_recv().is_err(), "a pane reached the requester");
     }
 }

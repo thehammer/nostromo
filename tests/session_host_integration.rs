@@ -157,7 +157,7 @@ async fn session_round_trip_drives_real_claude() {
         let msg = recv(&mut stream).await;
         eprintln!("[it] recv #{i}: {}", serde_json::to_string(&msg).unwrap());
         match msg {
-            ServerMsg::SessionTurnDelta { tag, delta } => {
+            ServerMsg::SessionTurnDelta { tag, delta, .. } => {
                 assert_eq!(tag, "it");
                 let json = serde_json::to_value(&delta).unwrap();
                 match json.get("delta").and_then(|d| d.as_str()) {

@@ -5062,9 +5062,13 @@ fn without_notes_unless_model(
     };
     let strip = |turn: &mut Turn| turn.blocks.retain(|b| !dropped(b));
     match msg {
-        ServerMsg::SessionTurns { tag, mut turns } => {
+        ServerMsg::SessionTurns {
+            tag,
+            mut turns,
+            host,
+        } => {
             turns.iter_mut().for_each(strip);
-            Some(ServerMsg::SessionTurns { tag, turns })
+            Some(ServerMsg::SessionTurns { tag, turns, host })
         }
         ServerMsg::SessionTurnDelta {
             delta: TurnDelta::Note { block, .. },
@@ -5073,11 +5077,13 @@ fn without_notes_unless_model(
         ServerMsg::SessionTurnDelta {
             tag,
             delta: TurnDelta::TurnStarted { mut turn },
+            host,
         } => {
             strip(&mut turn);
             Some(ServerMsg::SessionTurnDelta {
                 tag,
                 delta: TurnDelta::TurnStarted { turn },
+                host,
             })
         }
         other => Some(other),
@@ -6834,6 +6840,7 @@ mod tests {
         let turns = ServerMsg::SessionTurns {
             tag: "cody-1".into(),
             turns: vec![turn_with_note()],
+            host: None,
         };
         match without_notes_unless_model(turns.clone(), &[Topic::Activity], PeerTrust::OperatorApp)
         {
@@ -6851,6 +6858,7 @@ mod tests {
                 turn_id: Some("t0".into()),
                 block: note_block(),
             },
+            host: None,
         };
         assert!(without_notes_unless_model(note.clone(), &[], PeerTrust::OperatorApp).is_none());
         // A client that names the topic gets both untouched.
@@ -6881,6 +6889,7 @@ mod tests {
                 blocks: vec![moved_here_block(), other_note.clone()],
                 ..turn_with_note()
             }],
+            host: None,
         };
         let delta = ServerMsg::SessionTurnDelta {
             tag: "cody-1".into(),
@@ -6888,6 +6897,7 @@ mod tests {
                 turn_id: Some("t0".into()),
                 block: moved_here_block(),
             },
+            host: None,
         };
         let started = ServerMsg::SessionTurnDelta {
             tag: "cody-1".into(),
@@ -6897,6 +6907,7 @@ mod tests {
                     ..turn_with_note()
                 },
             },
+            host: None,
         };
         let model = [Topic::Model];
         // The network peer keeps the other notes, and loses only this one.

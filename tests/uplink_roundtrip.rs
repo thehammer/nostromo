@@ -71,6 +71,7 @@ fn setup_for(
             phi_repos: vec![],
             publish_topics: None,
             device_admin: local,
+            share_transcripts: true,
         },
         phi_repos: vec!["admin-portal".into(), "referral-monitor".into()],
     }

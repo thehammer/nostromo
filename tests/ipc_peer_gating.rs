@@ -2165,10 +2165,12 @@ async fn session_transcript_frames_for_a_sensitive_tag_are_never_broadcast_to_a_
         h.broadcast(ServerMsg::SessionTurns {
             tag: tag.into(),
             turns: vec![turn()],
+            host: None,
         });
         h.broadcast(ServerMsg::SessionTurnDelta {
             tag: tag.into(),
             delta: TurnDelta::TurnStarted { turn: turn() },
+            host: None,
         });
         h.broadcast(ServerMsg::SessionState {
             tag: tag.into(),

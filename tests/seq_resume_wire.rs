@@ -251,6 +251,7 @@ fn frames_that_belong_to_no_topic_are_not_numbered() {
         ServerMsg::SessionTurns {
             tag: "t".into(),
             turns: vec![turn(vec!["one".into(), "two".into()])],
+            host: None,
         },
         // A Gap is about a number, so it has none.
         ServerMsg::Gap {

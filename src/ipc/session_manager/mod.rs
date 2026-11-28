@@ -2001,6 +2001,7 @@ impl SessionManager {
             ServerMsg::SessionTurns {
                 tag: tag.to_string(),
                 turns,
+                host: None,
             },
         );
         self.send_to_client(

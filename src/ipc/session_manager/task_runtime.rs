@@ -590,11 +590,13 @@ pub(super) async fn forward_session_events_with(
                     SessionEvent::Delta(delta) => ServerMsg::SessionTurnDelta {
                         tag: tag.clone(),
                         delta,
+                        host: None,
                     },
                     SessionEvent::TurnOrigin { turn_id, origin } => ServerMsg::SessionTurnOrigin {
                         tag: tag.clone(),
                         turn_id,
                         origin,
+                        host: None,
                     },
                     SessionEvent::State(state) => ServerMsg::SessionState {
                         tag: tag.clone(),
