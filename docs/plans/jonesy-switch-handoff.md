@@ -2,8 +2,8 @@
 
 **Written:** 2026-11-28, by the session that built it (a cloud container, not a Mac).
 **For:** a Nostromo session on the host being switched (first: Kobe), and the operator.
-**Status:** step 1 (#555) is merged and was installed and verified on Kobe on 2026-11-28. Step 2
-(#559, the relay as a source) is merged and was installed on Kobe the same day; its two consumers
+**Status:** the first change (#555) is merged and was installed and checked on Kobe on 2026-11-28.
+The second (#559, the relay as a source) is merged and was installed on Kobe the same day; its two consumers
 (the Perri queue and the authored-PR list) are still being verified. This document is the
 procedure for any later step and for the next host: Sendai, then Tokyo if it needs it.
 
@@ -108,8 +108,16 @@ Reinstalling the previous build is not enough by itself. The new build writes wa
 shape the old build cannot read; the old build would treat the whole file as unreadable, keep it as
 a `.bak`, start silent, and lose the focus switches. So, with the daemon stopped:
 
-1. Restore `~/.nostromo/mother-notices.json.pre-jonesy` over `~/.nostromo/mother-notices.json`.
-2. Check out the commit before #555, then `make install-daemon` (operator, plain terminal).
+1. Restore the backup you took before the install being undone over
+   `~/.nostromo/mother-notices.json`.
+2. Check out the commit before the change being undone, then `make install-daemon` (operator, plain
+   terminal).
+
+Which backup and which commit depend on what is being undone. To undo only the second change
+(#559, the relay as a source), reinstall the build before it; its description says the store format
+did not change, so the restore is a precaution, with `mother-notices.json.pre-559`. To undo the first
+change (#555), restore `mother-notices.json.pre-jonesy` and check out the commit before #555. That
+also undoes #559, which sits on top of it.
 
 The old build's restart check compares each job against the backup. Jobs that changed after the
 backup are announced once. That includes jobs the new build had already told: for those it is a
@@ -119,10 +127,17 @@ duplicate. It is harmless and happens once, and it is why a late backup is bette
 
 - Tested: the notice engine's 150 tests (CI and locally), and the whole Rust, Swift, Mac and Python
   suites in CI on the PR head.
-- **Not tested: anything on a real Mac with a real daemon.** No install, no restart, no live
-  session, no real Mother feed, no relay. Step 3 is the first time this runs for real.
+- **Kobe, 2026-11-28: installed and checked on a real host.** For the first change (#555): daemon up
+  with no errors, nothing re-announced, switches and store intact, and live notices for a job's
+  queued-to-succeeded run, a cancel, a PR opening and a PR merge, each told once. For the second
+  (#559): daemon up with no errors and the relay connected and subscribed; its two consumers were
+  still being checked with a live event. Only Kobe has run it. **Sendai and Tokyo have not.**
 - Reading a store written by the previous build is covered by a test that rewrites the file by hand,
-  not by a file from a real host. The backup in step 2 is there for that reason.
+  and on Kobe by a store that carried over untouched (it had no waiting items). A store with waiting
+  items from a real host has not been loaded by the new build, which is why the backup in step 2 is
+  still there.
+- A merge reached the focus about 2.5 minutes after it happened on Kobe. Whether that is the
+  relay or the `gh` poll, and whether it changed with the second change, has not been measured.
 
 ## Known limits (not bugs to fix during the switch)
 
