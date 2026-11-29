@@ -8,7 +8,7 @@ and on every push to `main`. They are defined in `.github/workflows/ci.yml`
 has no workflow-level `paths:` filter, on purpose: a workflow that a path filter
 stops from starting never reports its checks, so a required check from it stays
 "Expected" and blocks the PR. The Swift jobs are skipped by a *step-level* gate
-instead; see "Skipping the Swift jobs" below.
+instead; see "Skipping jobs by path" below.
 
 | Check name | Runner | What it runs | Local equivalent | Typical runtime |
 |---|---|---|---|---|
@@ -17,7 +17,7 @@ instead; see "Skipping the Swift jobs" below.
 | `Rust clippy` | ubuntu-24.04 | `cargo clippy --all-targets -- -D warnings`, then `systemd-analyze verify` on the rendered `dist/systemd/nostromd.service` (the Linux primary's unit) | same; the verify step needs a Linux host with systemd | ~2.5 min |
 | `Rust tests` | ubuntu-24.04 | `cargo nextest run --no-fail-fast` (compiles and links the lib, the bins and every test binary; cargo-nextest pinned, no retries), then `cargo test --doc` as its own step because nextest skips doc tests | same (see `docs/rwx-sandbox.md` for the install) | see "Where the time goes" |
 | `Detect changed paths` | ubuntu-24.04 | `scripts/ci_changes.py` over the PR's changed paths | n/a | ~10 s |
-| `Python tooling tests` | macos-26 | `make python-test` (fails on any skip) | `make python-test` | ~4 min |
+| `Python tooling tests` | macos-26 (ubuntu-24.04 on a docs-only PR, where every step is skipped) | `make python-test` (fails on any skip) | `make python-test` | ~4 min |
 | `Mac tests shard 1/3`, `2/3`, `3/3` | macos-26 (x3, parallel) | `make mac-test SHARD=<n>`: one third of the `NostromoTests` classes (~10,450 tests in all, serial inside a shard); shard 1 also runs the compile gate | `make mac-test` (all classes) or `make mac-test SHARD=<n>` | see "Where the time goes" |
 | `Swift tests (Mac app)` | ubuntu-24.04 | **the aggregate of the three Mac shards** (`scripts/ci_mac_aggregate.py`): green only if every shard ran, passed and reported tests, and the total reaches the floor in `macOS/ci/mac-shards.json`. Takes no macOS slot. | n/a | seconds after the last shard |
 | `Swift tests (NostromoKit)` | macos-26 | `make kit-test` — `swift test` over `Shared/NostromoKit`, ~570 tests | `make kit-test` | ~2.5 min |
@@ -289,9 +289,10 @@ ref, so changes apply only to jobs added after they merge.
   `tests/ci_policy/test_nextest_pin.py` enforces it) and `.config/nextest.toml` sets
   `retries = 0`. Doc tests are the separate `Doc tests` step. Measured on this change's own
   CI run: `Test` step 11 min 50 s, whole job 12 min 12 s.
-- **Path gate:** docs, `.claude`, `tests/*.rs` and Cargo-file-only changes skip the
-  Swift jobs. `src/` is **not** skippable because `StatusBarPostureWindowsTests`
-  scans `src/**/*.rs`. Verified on throwaway PRs #370-#372 (closed).
+- **Path gate:** see "Skipping jobs by path". First shipped for docs, `.claude`, `tests/*.rs` and
+  Cargo-file-only changes (verified on throwaway PRs #370-#372, closed); `src/**` joined the Swift
+  skip list once the Mac and Kit tests that read Rust sources moved to a Rust test, and a docs-only
+  gate for the Rust and Python jobs was added.
 - **Compile-gate proof:** a throwaway commit that breaks an app-only file
   (`TerminalPaneHostView.swift`) made the compile gate fail while all 5,836
   `NostromoTests` passed (run 40745683225). The revert is in the history; the
@@ -403,70 +404,105 @@ enforce, and a rename of a part would then block every PR. If the owner later
 makes the Swift checks required, nothing changes for them either: the gated
 Swift jobs always start and report success under their real names (next section).
 
-### Skipping the Swift jobs
+### Skipping jobs by path
 
 A `changes` job (`Detect changed paths`) runs `scripts/ci_changes.py` on the
 paths a pull request changes (`git diff -z --no-renames --name-only HEAD^1 HEAD`
-on the merge commit; both sides of a rename are listed). Every step of the three
-Swift jobs after checkout is gated on its `swift` output, so a PR that cannot
-affect Swift does none of their work: the jobs start, report **success** in
-seconds under their real names, and skip the rest.
+on the merge commit; both sides of a rename are listed) and publishes two
+outputs. Every step after checkout of the gated jobs is conditioned on one of
+them, so a PR that cannot affect a job does none of its work: the job starts,
+reports **success** in seconds under its real name, and skips the rest.
 
-**Runner choice.** Those jobs (`Mac tests shard N/3`, `Swift tests (NostromoKit)`,
-`iOS simulator build`) pick their runner from the same output:
-`runs-on: ${{ needs.changes.outputs.swift == 'true' && 'macos-26' || 'ubuntu-24.04' }}`.
-A skipped PR therefore runs them on Linux and never waits for a macOS slot to do
-nothing. Measured 2026-11-23, during a GitHub macOS capacity shortage: docs-only
-PRs #521 and #522 queued 40-49 minutes on those jobs ("The job was not acquired
-by Runner of type hosted even after multiple attempts") and failed. Pushes to
-`main`, dispatches and any PR touching non-allow-listed paths still get `macos-26`.
-There is still no job-level `if:` (the PR #370 problem above).
-`Python tooling tests` is unchanged: it needs macOS for `codesign`/`lipo` and is
-never gated, so it still takes a macOS slot. That includes a docs-only PR (the #524 path
-above only moves the three Swift jobs to Linux): during a macOS capacity shortage a
-docs-only PR can still queue on this one job. Moving it to Linux would first mean reworking
-the BSD-`ps`, `codesign`/`lipo` and Swift-tree-scanning tests, so it is not done.
+| Output | Gates | `false` (skip) only when EVERY changed path is |
+|---|---|---|
+| `swift` | `Mac tests shard 1/3`, `2/3`, `3/3`, `Swift tests (NostromoKit)`, `iOS simulator build` | `docs/**`, `.claude/**`, `src/**`, `build.rs`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, or `tests/**/*.rs` outside `tests/fixtures/` |
+| `code` | `Rust format`, `Rust clippy`, `Rust tests`, `Python tooling tests` | under `docs/` or `.claude/`, except `docs/terminal.md` and `docs/mcp/tools.md` |
 
-It is default-run, not default-skip. The Swift jobs are skipped **only if every
-changed path** is on a short allow-list:
+What each PR shape runs:
 
-- `docs/**` and `.claude/**`
-- `tests/**/*.rs` outside `tests/fixtures/` (Swift tests read the fixtures)
-- `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`
+| PR changes only | Swift jobs | Rust jobs (`Build & Lint`) | `Python tooling tests` | Long pole |
+|---|---|---|---|---|
+| `docs/**`, `.claude/**` (not the two docs below) | skipped | skipped | skipped | seconds |
+| `docs/terminal.md` or `docs/mcp/tools.md` | skipped | runs (Rust tests read them) | runs | Rust |
+| `src/**`, `tests/*.rs`, `Cargo.*`, `rust-toolchain.toml`, `build.rs` (with or without docs) | skipped | runs | runs | Rust (~17 min) |
+| the same plus `tests/fixtures/**` | runs | runs | runs | Mac shards (~22 min) |
+| anything under `macOS/`, `iOS/`, `Shared/`, `.github/`, `scripts/`, `bin/`, `Makefile`, `README.md`, an unknown path, or a mix of Rust and any of those | runs | runs | runs | Mac shards (~22 min) |
+| a push to `main`, or a dispatch | runs | runs | runs | n/a |
 
-**`src/**` (the Rust daemon) is deliberately not on the list.** Two Mac tests
-read the Rust sources: `ActivityStreamModelTests` reads
-`src/activity/store.rs`, and `StatusBarPostureWindowsTests`
-(`testNoSourceReferencesTheTmuxRateLimitsFile`) walks every `.rs` file under
-`src/` looking for a forbidden string, so any Rust source change can change a
-Swift test's verdict. A Rust PR that touches `src/` therefore still runs the
-Swift jobs. Moving that one scan into a Rust test would let `src/**` join the
-allow-list; that is a follow-up, not part of this change.
+Not skipped by anything, ever: `Detect changed paths` itself, the `Build & Lint` and
+`Swift tests (Mac app)` aggregates (they always run, on Linux, and fail if a part failed), and
+`macos-launch-smoke` (its own path filter, advisory).
 
-Everything else runs the Swift jobs: anything under `macOS/`, `iOS/`,
-`Shared/` (including `NostromoKit`), `project.pbxproj`, the `Makefile`,
-`.github/` (so any change to this workflow), `scripts/`, `bin/`, every unknown
-or new path, an empty or unreadable diff, a path with `..`, a leading `/` or
-`./`, or a backslash, and any non-PR event (pushes to `main`, dispatches). The
-Mac compile gate therefore runs whenever the app could have changed. Any
-classifier error prints `swift=true`.
+**Measurement behind it** (last 60 merged PRs, by files touched): 32% touched only Rust (`src/`,
+Rust tests, Cargo files) and yet ran every Swift job (three Mac shards of about 22 minutes each on
+macOS, NostromoKit, iOS about 12 minutes); 10% were docs-only and yet ran the Rust jobs (about 17
+minutes) and the Python tooling tests (macOS, about 6 minutes).
+
+**Rust is now the long pole for a Rust-only PR.** `Rust tests` takes about 17 minutes and the Mac
+shards about 22, so a PR that skips the Swift jobs finishes when Rust does, about 5 minutes sooner,
+and frees three macOS runners for that long. For a PR that still runs everything (any Swift, CI,
+script or fixture change) the Mac shards stay the long pole; shortening Rust further does nothing for
+those until the shards get shorter.
+
+**Runner choice.** `Mac tests shard N/3`, `Swift tests (NostromoKit)` and `iOS simulator build` pick their
+runner from `swift`: `runs-on: ${{ needs.changes.outputs.swift == 'true' && 'macos-26' || 'ubuntu-24.04' }}`.
+`Python tooling tests` (macOS: it needs BSD `ps`, `codesign`/`lipo` and the Swift-tree scanning tests) uses
+the same switch on `code`. A skipped job therefore runs on Linux and never waits for a macOS slot to do
+nothing. Measured 2026-11-23, during a GitHub macOS capacity shortage: docs-only PRs #521 and #522 queued 40-49
+minutes on those jobs ("The job was not acquired by Runner of type hosted even after multiple attempts") and
+failed. Pushes to `main`, dispatches and any PR touching a path that is not on the lists still get `macos-26`.
+The Rust parts were already on `ubuntu-24.04`. There is no job-level `if:` (the PR #370 problem below).
+
+It is default-run, not default-skip. A gate skips its jobs **only if every changed path** is on its allow-list.
+Everything else runs them: any unknown or new path, an empty or unreadable diff, a path with `..`, an empty
+segment, a leading `/` or `./`, or a backslash, and any non-PR event (pushes to `main`, dispatches). Any
+classifier error prints `swift=true` and `code=true`, and the workflow step takes a gate as `false` only from an
+exact `swift=false` / `code=false` line, so a missing or garbled line also means "run".
+
+**Why `src/**` is skippable for Swift.** Six Swift tests used to read Rust sources, which is why
+`src/**` was not skippable: `ActivityStreamModelDriftGuardTests` (`src/activity/store.rs`),
+`StatusBarPostureWindowsTests.testNoSourceReferencesTheTmuxRateLimitsFile` (every `.rs` under `src/`),
+two `FocusActivityWiringTests` (`src/mcp`, `src/`), `MotherQuotaGateFitnessTests` (the `src/mcp`,
+`src/bin/nostromo_mcp_bridge.rs` and `src/ipc` surfaces) and `SeqWireTests.testTheTopicTableMatchesTheDaemons`
+(`src/ipc/protocol.rs`). They moved to `tests/swift_rust_source_guards.rs`, which also reads the Swift
+side it compares with (`ActivityStreamModel.swift`, `FocusSeenStore.swift`, `SeqWire.swift`,
+`macOS/Nostromo`) and has "bites" tests that break each invariant in a temp copy of the tree. A Swift-only
+change still runs them, because the Rust jobs run on every PR except a docs-only one. The mutation proof
+for each (same break the Swift test caught, run against the real files in the RWX sandbox) is in the PR
+that moved them. `tests/fixtures/**` stays non-skippable: Swift tests read it, and `tests/mother_origin.rs`
+regenerates a golden that the Kit tests read.
+
+The Rust ports read Swift *text*; the Swift tests ran compiled code. They are equivalent only where the
+text is unambiguous, so the two that compare Swift values fail loudly instead of guessing: the activity-cap
+check accepts only a plain integer literal (`2000`, optionally followed by a `//` comment; `2000 + 1` is an
+error), and the topic-table check errors when a frame type appears in more than one `case`, or when
+`SeqWire.topic(ofFrameType:)` holds anything but the table. The `src` drift guard in
+`tests/ci_policy/test_ci_changes.py` likewise catches repo paths built with `"\(root.path)/src/..."` or
+`root.path + "/src/..."`.
+
+**Why two docs are carved out of `code`.** `tests/terminal_agent_guide_docs.rs` and
+`tests/terminal_staging_tools.rs` read `docs/terminal.md` and `docs/mcp/tools.md` and assert on them, so a
+docs-only edit to either one can break a Rust test. The carve-out is the exact two paths. No Python test
+reads `docs/` or `.claude/`.
 
 Why steps and not the job: a job skipped by a job-level `if:` posts its check
 under the unevaluated `name:` expression text (measured on a throwaway PR), so
-a required `Swift tests (Mac app)` would stay "Expected" and block the PR.
+a required check would stay "Expected" and block the PR.
 Merge tooling (`merge-when-green.sh`) treats SUCCESS, SKIPPED and NEUTRAL as
 green, so either would pass it; the step gate is the one that is also correct
-for branch protection. The cost is a macOS runner started for a few seconds.
-If `Detect changed paths` itself fails, the three Swift jobs are skipped at job
-level (they `need` it) and `Detect changed paths` is red: if the Swift checks
-are ever required, they stay "Expected" and block the PR, which is the safe
-direction.
+for branch protection. The cost is a runner started for a few seconds.
+`Build & Lint` needs the three Rust parts to be exactly `success`, and a gated part concludes
+`success`, so the aggregate is green on a docs-only PR and still red if any part failed or was
+cancelled. If `Detect changed paths` itself fails, every gated job is skipped at job level (they `need` it),
+`Build & Lint` fails (a part is not `success`) and `Detect changed paths` is red: if the Swift checks are ever
+required they stay "Expected" and block the PR, which is the safe direction.
 
-Drift guard: `tests/ci_policy/test_ci_changes.py` scans every Swift source for
-repo-relative reads (`appendingPathComponent("src/...")`, `tests/...`, `docs/...`)
-and fails if one falls under the skip list. If a Swift test starts reading a
-new Rust or docs file, that test fails until the file is added to the
-exclusions in `scripts/ci_changes.py`.
+Drift guards, all in `tests/ci_policy/test_ci_changes.py`: the Swift sources are scanned for repo-relative
+reads (`appendingPathComponent("src/...")`, `tests/...`, `docs/...`, a `"src"` in a directory walk, a
+`sources(under: "src/mcp")` helper) and the test fails if one falls under the `swift` skip list; the Rust
+tests and `src/` are scanned for reads of `docs/` and `.claude/` (`include_str!`, `CARGO_MANIFEST_DIR`
+joins, relative reads) and the test fails if one falls under the `code` skip list. If a test starts
+reading a new file, that test fails until the file is carved out in `scripts/ci_changes.py`.
 
 ## Running CI on a branch (dispatch)
 

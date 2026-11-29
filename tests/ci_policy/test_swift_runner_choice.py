@@ -6,6 +6,11 @@ steps, then failed. The shard, NostromoKit and iOS jobs therefore pick `runs-on`
 `needs.changes.outputs.swift`. A job-level `if:` on the classifier is NOT the fix: a skipped job
 posts its check under the raw `name:` expression, so a required check stays "Expected" (PR #370).
 
+`Python tooling tests` follows the same pattern on the classifier's `code` output: its `runs-on` is
+`needs.changes.outputs.code == 'true' && 'macos-26' || 'ubuntu-24.04'` (macOS, pinned, whenever its
+steps run; Linux when every step is skipped) and every step but checkout is gated on `code`. The Rust
+parts stay on ubuntu-24.04. Nothing but the Swift jobs may be gated on `swift`.
+
 Each rule is a check function over the workflow text; the "bites" tests mutate the real file in
 memory and require the check to fail. Stdlib only.
 
@@ -20,9 +25,15 @@ import test_ci_dispatch as d
 
 CI_YML = Path(d.CI_YML_PATH)
 RUNNER_JOBS = (d.SHARD_JOB, "swift-tests-kit", "ios-simulator-build")
-# Check names GitHub branch protection requires on main -> job key whose `name:` yields them.
+# Check names GitHub branch protection requires on main -> job key whose `name:` yields them
+# (on a non-dispatch event). Gating the Rust parts and Python tooling on `code` must not rename any.
 REQUIRED = {
     "Build & Lint": "build",
+    "Rust format": "rust-fmt",
+    "Rust clippy": "rust-clippy",
+    "Rust tests": "rust-test",
+    "Python tooling tests": "python-tooling",
+    "Detect changed paths": "changes",
     "Swift tests (Mac app)": "swift-tests-mac",
     "Swift tests (NostromoKit)": "swift-tests-kit",
     "iOS simulator build": "ios-simulator-build",
@@ -110,14 +121,57 @@ def check_macos_label_when_swift_true(text):
     return [] if re.search(r"== 'true' && 'macos-26' \|\|", expr) else ["swift=true no longer selects macos-26"]
 
 
-def check_python_tooling_stays_on_macos_ungated(text):
-    # Python tooling tests stays on macOS, ungated (needs codesign/lipo).
+def check_python_tooling_runner_follows_the_code_gate(text):
+    """`Python tooling tests` needs macOS (shellcheck, BSD `ps`, Swift-tree policy scans) when its
+    steps run, so `runs-on` is exactly the `code` switch: macos-26 (pinned, not macos-latest) when
+    `code` is true, Linux when the classifier skipped every step. It is gated per step on `code`,
+    never at job level, and never on `swift`."""
     block = d._job_blocks(text).get("python-tooling", "")
+    if not block:
+        return ["job `python-tooling` is missing"]
     out = []
-    if d._job_level(block, "runs-on") != "macos-26":
-        out.append("python-tooling must stay on macos-26 (pinned, not macos-latest)")
-    if "needs.changes" in block:
-        out.append("python-tooling must stay ungated")
+    got = d._job_level(block, "runs-on")
+    if got != d.CODE_RUNS_ON:
+        out.append("python-tooling runs-on is %r, expected %r" % (got, d.CODE_RUNS_ON))
+    if "macos-latest" in block:
+        out.append("python-tooling must stay pinned to macos-26, not macos-latest")
+    if "outputs.swift" in block:
+        out.append("python-tooling must not be gated on the `swift` output")
+    cond = d._job_level(block, "if") or ""
+    if "needs.changes" in cond:
+        out.append("python-tooling has a job-level `if:` on the classifier: %r" % cond)
+    steps = [s for s in d._steps_of(block) if "actions/checkout" not in s.splitlines()[0]]
+    if not steps:
+        out.append("python-tooling has no steps to gate")
+    for step in steps:
+        m = re.search(r"(?m)^        if:[ \t]*(.*?)[ \t]*$", step)
+        if (m.group(1) if m else "") != d.CODE_GATE:
+            out.append(
+                "python-tooling step %r is not gated on exactly `%s`"
+                % (step.splitlines()[0].strip(), d.CODE_GATE)
+            )
+    return out
+
+
+def check_rust_parts_stay_on_ubuntu(text):
+    blocks = d._job_blocks(text)
+    return [
+        "job `%s` runs-on is %r, expected ubuntu-24.04" % (key, d._job_level(blocks.get(key, ""), "runs-on"))
+        for key in d.RUST_PARTS
+        if d._job_level(blocks.get(key, ""), "runs-on") != "ubuntu-24.04"
+    ]
+
+
+def check_no_job_is_gated_on_the_wrong_output(text):
+    """Swift jobs read only `swift`; the Rust parts and Python tooling read only `code`."""
+    blocks = d._job_blocks(text)
+    out = []
+    for key in RUNNER_JOBS:
+        if "outputs.code" in blocks.get(key, ""):
+            out.append("Swift job `%s` reads the `code` output" % key)
+    for key in d.CODE_JOBS:
+        if "outputs.swift" in blocks.get(key, ""):
+            out.append("code job `%s` reads the `swift` output" % key)
     return out
 
 
@@ -126,7 +180,9 @@ CHECKS = (
     check_no_job_level_if_on_the_classifier,
     check_required_names_are_produced,
     check_macos_label_when_swift_true,
-    check_python_tooling_stays_on_macos_ungated,
+    check_python_tooling_runner_follows_the_code_gate,
+    check_rust_parts_stay_on_ubuntu,
+    check_no_job_is_gated_on_the_wrong_output,
 )
 
 
@@ -180,15 +236,125 @@ class BitesTests(unittest.TestCase):
             with self.subTest(check=check):
                 self.assertTrue(check_required_names_are_produced(mutated))
 
-    def test_moving_python_tooling_off_macos_fails(self):
+    def test_python_tooling_always_linux_fails(self):
         mutated = mutate_job(
-            self.text, "python-tooling", lambda b: b.replace("macos-26", "ubuntu-24.04"))
-        self.assertTrue(check_python_tooling_stays_on_macos_ungated(mutated))
+            self.text, "python-tooling", lambda b: b.replace(d.CODE_RUNS_ON, "ubuntu-24.04"))
+        self.assertTrue(check_python_tooling_runner_follows_the_code_gate(mutated))
+
+    def test_python_tooling_always_macos_fails(self):
+        # The switch is the point: a docs-only PR must not wait for a macOS runner to run zero steps.
+        mutated = mutate_job(
+            self.text, "python-tooling", lambda b: b.replace(d.CODE_RUNS_ON, "macos-26"))
+        self.assertTrue(check_python_tooling_runner_follows_the_code_gate(mutated))
 
     def test_unpinning_python_tooling_fails(self):
         mutated = mutate_job(
-            self.text, "python-tooling", lambda b: b.replace("macos-26", "macos-latest"))
-        self.assertTrue(check_python_tooling_stays_on_macos_ungated(mutated))
+            self.text, "python-tooling", lambda b: b.replace("'macos-26'", "'macos-latest'"))
+        self.assertTrue(check_python_tooling_runner_follows_the_code_gate(mutated))
+
+    def test_python_tooling_switch_on_the_swift_output_fails(self):
+        mutated = mutate_job(
+            self.text, "python-tooling",
+            lambda b: b.replace("outputs.code == 'true' && 'macos-26'", "outputs.swift == 'true' && 'macos-26'"))
+        self.assertTrue(check_python_tooling_runner_follows_the_code_gate(mutated))
+        self.assertTrue(check_no_job_is_gated_on_the_wrong_output(mutated))
+
+    def test_python_tooling_switch_with_the_labels_swapped_fails(self):
+        mutated = mutate_job(
+            self.text, "python-tooling",
+            lambda b: b.replace("&& 'macos-26' || 'ubuntu-24.04'", "&& 'ubuntu-24.04' || 'macos-26'"))
+        self.assertTrue(check_python_tooling_runner_follows_the_code_gate(mutated))
+
+    def test_python_tooling_switch_compared_loosely_fails(self):
+        mutated = mutate_job(
+            self.text, "python-tooling", lambda b: b.replace("code == 'true' &&", "code != 'false' &&", 1))
+        self.assertTrue(check_python_tooling_runner_follows_the_code_gate(mutated))
+
+    def test_python_tooling_steps_gated_on_swift_fail(self):
+        mutated = mutate_job(
+            self.text, "python-tooling",
+            lambda b: b.replace("        if: needs.changes.outputs.code == 'true'\n",
+                                "        if: needs.changes.outputs.swift == 'true'\n"))
+        self.assertTrue(check_python_tooling_runner_follows_the_code_gate(mutated))
+        self.assertTrue(check_no_job_is_gated_on_the_wrong_output(mutated))
+
+    def test_python_tooling_job_level_if_on_the_classifier_fails(self):
+        mutated = mutate_job(
+            self.text, "python-tooling",
+            lambda b: b.replace("\n    if: ", "\n    if: needs.changes.outputs.code == 'true' && ", 1))
+        self.assertTrue(check_python_tooling_runner_follows_the_code_gate(mutated))
+
+    def test_every_python_tooling_step_gate_is_load_bearing(self):
+        gate = "        if: needs.changes.outputs.code == 'true'\n"
+        count = d._raw_job(self.text, "python-tooling").count(gate)
+        self.assertGreaterEqual(count, 2)
+        for nth in range(count):
+            def drop(block, nth=nth):
+                parts = block.split(gate)
+                return "".join(p + ("" if i == nth else gate) for i, p in enumerate(parts[:-1])) + parts[-1]
+            with self.subTest(nth=nth):
+                mutated = mutate_job(self.text, "python-tooling", drop)
+                self.assertTrue(check_python_tooling_runner_follows_the_code_gate(mutated))
+
+    def test_python_tooling_without_needs_changes_is_caught(self):
+        # The runs-on expression reads `needs`, so dropping it must not go unnoticed.
+        mutated = mutate_job(self.text, "python-tooling", lambda b: b.replace("    needs: changes\n", "", 1))
+        self.assertTrue(d.check_code_jobs_wait_for_the_path_classifier(mutated))
+
+    def test_a_rust_part_on_the_code_switch_fails(self):
+        for key in d.RUST_PARTS:
+            mutated = mutate_job(
+                self.text, key,
+                lambda b: b.replace("runs-on: ubuntu-24.04", "runs-on: " + d.CODE_RUNS_ON, 1))
+            with self.subTest(job=key):
+                self.assertTrue(check_rust_parts_stay_on_ubuntu(mutated))
+
+    def test_a_swift_job_on_the_code_output_fails(self):
+        for key in RUNNER_JOBS:
+            mutated = mutate_job(
+                self.text, key,
+                lambda b: b.replace("outputs.swift == 'true' && 'macos-26'", "outputs.code == 'true' && 'macos-26'", 1))
+            with self.subTest(job=key):
+                self.assertTrue(check_no_job_is_gated_on_the_wrong_output(mutated))
+
+    def test_the_real_python_tooling_runner_is_the_pinned_code_switch(self):
+        runs_on = d._job_level(d._job_blocks(self.text)["python-tooling"], "runs-on")
+        self.assertEqual(
+            runs_on, "${{ needs.changes.outputs.code == 'true' && 'macos-26' || 'ubuntu-24.04' }}")
+
+
+class RequiredCheckNamesTests(unittest.TestCase):
+    """Gating jobs on the classifier must not rename a check: a required check that stops
+    reporting under its name stays "Expected" and blocks every PR."""
+
+    NAMES = [
+        "Build & Lint",
+        "Rust format",
+        "Rust clippy",
+        "Rust tests",
+        "Python tooling tests",
+        "Detect changed paths",
+        "Swift tests (Mac app)",
+        "Swift tests (NostromoKit)",
+        "iOS simulator build",
+    ]
+
+    def test_every_required_check_name_comes_out_of_the_real_name_expressions(self):
+        self.assertEqual(sorted(REQUIRED), sorted(self.NAMES))
+        blocks = d._job_blocks(CI_YML.read_text())
+        for check, key in REQUIRED.items():
+            with self.subTest(check=check):
+                self.assertEqual(final_name(d._job_level(blocks[key], "name")), check)
+
+    def test_the_dispatch_branch_of_each_name_is_suffixed_so_it_never_matches_a_required_check(self):
+        blocks = d._job_blocks(CI_YML.read_text())
+        for check, key in REQUIRED.items():
+            with self.subTest(check=check):
+                self.assertIn("'%s (dispatch)'" % check, d._job_level(blocks[key], "name"))
+
+    def test_the_mac_shard_names_are_unchanged(self):
+        name = d._job_level(d._job_blocks(CI_YML.read_text())[d.SHARD_JOB], "name")
+        self.assertRegex(d._unquote(name), d.SHARD_NAME_RE)
 
 
 class FinalNameParserTests(unittest.TestCase):
