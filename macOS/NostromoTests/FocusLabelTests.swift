@@ -404,6 +404,81 @@ final class FocusLabelTests: XCTestCase {
         XCTAssertEqual(wireName(), "Claudia in Admin Portal")
     }
 
+    // MARK: - The label is published to the daemon (phone/iPad show it)
+
+    private func wire(_ store: FocusStore, _ f: Focus) -> NostromodClient.FocusMetaWire? {
+        store.wireProjection().first { $0.tag == f.sessionTag }
+    }
+
+    private func json(_ w: NostromodClient.FocusMetaWire) throws -> [String: Any] {
+        let data = try JSONEncoder().encode(w)
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    /// Guards: dropping `label:` from `wireProjection()` (the phone then shows the agent name).
+    func testWireProjectionCarriesTheLabelNormalised() throws {
+        let store = FocusStore(storageURL: try makeStorageURL())
+        let f = makeFocus(id: "1A2B3C4D-8B3D-4A76-9C21-0D5E6F7A8B90")
+        store.add(f)
+        XCTAssertNil(wire(store, f)?.label, "no label: nil")
+
+        store.rename(id: f.id, label: "  PROJ-123  ")
+        XCTAssertEqual(wire(store, f)?.label, "PROJ-123", "trimmed, as the sidebar shows it")
+
+        store.rename(id: f.id, label: "   ")
+        XCTAssertNil(wire(store, f)?.label, "blank label is nil")
+    }
+
+    /// A blank label stored directly (not through `rename`) still projects as nil.
+    /// Guards: passing `f.label` raw instead of `Focus.normalizedLabel(f.label)`.
+    func testWireProjectionNormalisesABlankStoredLabel() throws {
+        let store = FocusStore(storageURL: try makeStorageURL())
+        var f = makeFocus(id: "2A2B3C4D-8B3D-4A76-9C21-0D5E6F7A8B90")
+        f.label = "   "
+        store.add(f)
+        XCTAssertNil(wire(store, f)?.label)
+    }
+
+    func testBuiltInFocusProjectsNoLabel() throws {
+        let store = FocusStore(storageURL: try makeStorageURL())
+        for w in store.wireProjection() where w.is_built_in {
+            XCTAssertNil(w.label, w.tag)
+        }
+    }
+
+    /// Guards: encoding `label: null` (or dropping the key) instead of omitting only when nil.
+    func testWireJSONHasLabelKeyOnlyWhenSet() throws {
+        let store = FocusStore(storageURL: try makeStorageURL())
+        let f = makeFocus(id: "3A2B3C4D-8B3D-4A76-9C21-0D5E6F7A8B90")
+        store.add(f)
+        XCTAssertNil(try json(try XCTUnwrap(wire(store, f)))["label"], "absent when nil")
+
+        store.rename(id: f.id, label: "Mike's questions")
+        XCTAssertEqual(try json(try XCTUnwrap(wire(store, f)))["label"] as? String, "Mike's questions")
+    }
+
+    /// `AppStore` pushes the registry from a debounced `$focuses` sink; a rename and a cleared
+    /// label must each emit on `$focuses` with the new label in the projection.
+    /// Guards: a rename path that stops mutating `focuses` (e.g. a side table for labels).
+    func testRenameAndClearEachEmitOnFocusesWithTheNewWireLabel() throws {
+        let store = FocusStore(storageURL: try makeStorageURL())
+        let f = makeFocus(id: "4A2B3C4D-8B3D-4A76-9C21-0D5E6F7A8B90")
+        store.add(f)
+
+        var pushedLabels: [String?] = []
+        let cancellable = store.$focuses.dropFirst().sink { [self] focuses in
+            pushedLabels.append(focuses.first { $0.id == f.id }.flatMap { Focus.normalizedLabel($0.label) })
+            _ = wire(store, f)
+        }
+        defer { cancellable.cancel() }
+
+        store.rename(id: f.id, label: "Hotfix")
+        XCTAssertEqual(pushedLabels, ["Hotfix"])
+        store.rename(id: f.id, label: nil)
+        XCTAssertEqual(pushedLabels, ["Hotfix", nil])
+        XCTAssertNil(wire(store, f)?.label)
+    }
+
     // MARK: - Many sessions per agent + repo
 
     func testAddingTwoFocusesForTheSameAgentAndRepoKeepsBoth() throws {

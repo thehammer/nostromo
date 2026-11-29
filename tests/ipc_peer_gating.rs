@@ -14763,3 +14763,48 @@ async fn an_unauthenticated_tcp_peer_claiming_the_satellite_role_gets_no_satelli
         "{frames:?}"
     );
 }
+
+// ── a focus label the Mac app publishes, end to end ──────────────────────────
+
+/// The `focus_registry_push` the Mac app sends is JSON built by Swift
+/// (`FocusMetaWire`), not a `ClientMsg`: send those exact keys, label included.
+/// The daemon stores the label and forwards it to a paired device, but not to an
+/// unauthenticated TCP peer. Guards: the daemon dropping `label` on the way in
+/// (the phone then shows the agent name for every focus).
+#[tokio::test]
+async fn a_label_in_the_apps_registry_push_is_forwarded_to_a_paired_device_but_not_to_tcp() {
+    let h = spawn_paired_server().await;
+    let (mut ws, _) = h.paired(vec![]).await;
+    let (mut tcp, _) = h.tcp(vec![]).await;
+    let (mut app, _) = h.unix(vec![]).await;
+    let push = serde_json::json!({
+        "type": "focus_registry_push",
+        "focuses": [{
+            "tag": "cody-label-e2e",
+            "display_name": "Jira access",
+            "agent_name": "cody",
+            "is_built_in": false,
+            "label": "PROJ-123",
+        }],
+    });
+    write_frame(&mut app, &serde_json::to_vec(&push).unwrap())
+        .await
+        .expect("write push");
+
+    let is_update = |m: &ServerMsg| matches!(m, ServerMsg::FocusRegistryUpdated { .. });
+    let via_ws = recv_until(&mut ws, is_update).await;
+    let via_tcp = recv_until(&mut tcp, is_update).await;
+    let label_of = |frames: &[ServerMsg]| match frames.last() {
+        Some(ServerMsg::FocusRegistryUpdated { focuses, .. }) => focuses
+            .iter()
+            .find(|f| f.display_name == "Jira access" || f.agent_name == "cody")
+            .map(|f| f.label.clone()),
+        other => panic!("expected FocusRegistryUpdated, got {other:?}"),
+    };
+    assert_eq!(
+        label_of(&via_ws),
+        Some(Some("PROJ-123".to_owned())),
+        "paired device"
+    );
+    assert_eq!(label_of(&via_tcp), Some(None), "unauthenticated TCP peer");
+}
