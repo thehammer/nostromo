@@ -338,7 +338,12 @@ async fn world(share_transcripts: bool, focuses: Vec<nostromo::ipc::protocol::Fo
 }
 
 async fn default_world() -> World {
-    world(true, vec![focus_json("cody-1", "/code/blog")]).await
+    // `share_transcripts` as `[uplink]` has it when the key is absent.
+    world(
+        UplinkConfig::default().share_transcripts,
+        vec![focus_json("cody-1", "/code/blog")],
+    )
+    .await
 }
 
 fn cue(file: &Path, rest: &str) -> ClientMsg {
