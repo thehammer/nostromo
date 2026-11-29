@@ -22,8 +22,18 @@
 //!   no-op or a second delivery to the original waiter.
 //! - **A request id is never reused.** [`DecisionRegistry::submit`] mints a
 //!   fresh [`Uuid::new_v4`] every call.
+//!
+//! ## Hudson
+//!
+//! The first two invariants, and the rule that only an offered choice is an
+//! answer, are [`hudson_core::ask`]'s: it holds which request is open on each
+//! tag, what waits behind it and what has already resolved. This file is the
+//! edge. It mints the id, builds and stamps the `ServerMsg` each request is
+//! shown as, keeps the `oneshot` each asker waits on, announces every
+//! resolution, and holds what Hudson has no part in: which connections are
+//! operators, and their presence.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use tokio::sync::{broadcast, oneshot};
 use uuid::Uuid;
@@ -47,19 +57,15 @@ pub struct DecisionMeta {
 
 // ── outcomes ──────────────────────────────────────────────────────────────────
 
-/// How a decision request was ultimately resolved. Delivered exactly once
-/// through the `oneshot::Receiver` [`DecisionRegistry::submit`] hands back.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DecisionOutcome {
-    /// The operator picked this choice id.
-    Answered(String),
-    /// The operator dismissed the modal without choosing.
-    Dismissed,
-    /// Nobody answered within the caller's timeout.
-    TimedOut,
-    /// The owning session died while this request was outstanding.
-    Cancelled,
-}
+/// How a decision request was ultimately resolved: Hudson's
+/// [`hudson_core::ask::Outcome`]. Delivered exactly once through the
+/// `oneshot::Receiver` [`DecisionRegistry::submit`] hands back.
+///
+/// `Answered(id)`: the operator picked this choice id. `Dismissed`: the
+/// operator dismissed the modal without choosing. `TimedOut`: nobody answered
+/// within the caller's timeout. `Cancelled`: the owning session died while
+/// the request was outstanding.
+pub use hudson_core::ask::Outcome as DecisionOutcome;
 
 /// Result of [`DecisionRegistry::answer`].
 #[derive(Debug)]
@@ -79,35 +85,7 @@ pub enum AnswerOutcome {
     UnknownChoice,
 }
 
-/// Outcome of [`DecisionRegistry::resolve_active`], the shared internal path
-/// every termination route (`answer`, `timeout_request`, `cancel_tag`) funnels
-/// through.
-enum ResolveResult {
-    Resolved { promoted: Option<Box<ServerMsg>> },
-    AlreadyAnswered,
-    UnknownRequest,
-}
-
 // ── registry ──────────────────────────────────────────────────────────────────
-
-/// One outstanding (on-the-wire) decision request for a tag.
-struct ActiveEntry {
-    tag: String,
-    /// The request as broadcast, kept so a change of presence can re-send it.
-    msg: ServerMsg,
-    /// The ids of the choices the request offered; the only ids an answer may name.
-    choice_ids: Vec<String>,
-    reply: oneshot::Sender<DecisionOutcome>,
-}
-
-/// A decision request that arrived while its tag already had an active
-/// request. Holds the full broadcast payload so it can be sent verbatim once
-/// promoted — the tag's queue is FIFO, so this is what preserves arrival
-/// order (D3).
-struct QueuedEntry {
-    msg: ServerMsg,
-    reply: oneshot::Sender<DecisionOutcome>,
-}
 
 /// Shared decision-modal registry. See the module doc for the invariants
 /// every method here upholds.
@@ -117,21 +95,15 @@ struct QueuedEntry {
 /// both `Server::bind` and `DaemonMcpBackend`.
 #[derive(Default)]
 pub struct DecisionRegistry {
-    /// The single active (broadcast) request per tag, keyed by `request_id`.
-    active: HashMap<String, ActiveEntry>,
-    /// `tag` → its active request's id, for O(1) "is this tag busy" checks
-    /// and for `active_request_id`.
-    active_by_tag: HashMap<String, String>,
-    /// FIFO queue of not-yet-broadcast requests, keyed by tag.
-    queues: HashMap<String, VecDeque<QueuedEntry>>,
-    /// Ids of every request this registry has ever resolved (answered,
-    /// dismissed, timed out, or cancelled) — kept so a second resolution
-    /// attempt is recognisably `AlreadyAnswered` rather than indistinguishable
-    /// from an id that was never issued. Not bounded: decisions are rare,
-    /// operator-paced events (not a firehose like activity events), so this
-    /// does not grow the way an unbounded log of a high-frequency stream
-    /// would.
-    resolved: HashSet<String>,
+    /// Which request is active (broadcast) on each tag, which wait FIFO behind
+    /// it, and the ids of every request ever resolved: Hudson's bookkeeping.
+    /// Each request holds the `ServerMsg::DecisionRequest` it is shown as; an
+    /// active one's is kept as broadcast, so a change of presence can re-send
+    /// it. The set of resolved ids is not bounded: decisions are rare,
+    /// operator-paced events (not a firehose like activity events).
+    asks: hudson_core::ask::Asks<ServerMsg>,
+    /// The asker waiting on each unresolved request, by `request_id`.
+    replies: HashMap<String, oneshot::Sender<DecisionOutcome>>,
     /// Connection keys of the verified Nostromo Mac app (the only peer whose
     /// answer is accepted) that declared themselves operators — either by
     /// naming `Topic::Decision` explicitly in their `Subscribe` topics, or by
@@ -174,7 +146,7 @@ impl DecisionRegistry {
     /// waiting until its own timeout). False for later refusals and for ids
     /// that are not active, so the daemon can log the reason once per decision.
     pub fn first_refusal(&mut self, request_id: &str) -> bool {
-        self.active.contains_key(request_id) && self.refusals_logged.insert(request_id.to_string())
+        self.asks.is_open(request_id) && self.refusals_logged.insert(request_id.to_string())
     }
 
     // ── submission ────────────────────────────────────────────────────────────
@@ -240,26 +212,13 @@ impl DecisionRegistry {
             repo_owner: meta.repo_owner,
         };
 
-        if self.active_by_tag.contains_key(&tag) {
-            self.queues
-                .entry(tag)
-                .or_default()
-                .push_back(QueuedEntry { msg, reply });
-            (request_id, rx, None)
-        } else {
-            self.active_by_tag.insert(tag.clone(), request_id.clone());
-            let msg = self.stamped(msg);
-            self.active.insert(
-                request_id.clone(),
-                ActiveEntry {
-                    tag,
-                    msg: msg.clone(),
-                    choice_ids,
-                    reply,
-                },
-            );
-            (request_id, rx, Some(msg))
-        }
+        // A request that waits is held as built and stamped when it is
+        // promoted; one that is active at once is stamped now.
+        let active_now = self.asks.open_id(&tag).is_none();
+        let msg = if active_now { self.stamped(msg) } else { msg };
+        self.replies.insert(request_id.clone(), reply);
+        self.asks.submit(&request_id, &tag, choice_ids, msg.clone());
+        (request_id, rx, active_now.then_some(msg))
     }
 
     // ── resolution ────────────────────────────────────────────────────────────
@@ -270,19 +229,17 @@ impl DecisionRegistry {
     /// handed to the agent as a trusted tool result, so an unknown one is
     /// rejected with [`AnswerOutcome::UnknownChoice`] and the request stays open.
     pub fn answer(&mut self, request_id: &str, choice_id: Option<String>) -> AnswerOutcome {
-        if let (Some(id), Some(entry)) = (&choice_id, self.active.get(request_id)) {
-            if !entry.choice_ids.iter().any(|offered| offered == id) {
-                return AnswerOutcome::UnknownChoice;
+        use hudson_core::ask::Answered;
+        match self.asks.answer(request_id, choice_id.as_deref()) {
+            Answered::Resolved { resolution, next } => {
+                self.deliver(resolution);
+                AnswerOutcome::Answered {
+                    promoted: self.promoted(next).map(Box::new),
+                }
             }
-        }
-        let outcome = match choice_id {
-            Some(id) => DecisionOutcome::Answered(id),
-            None => DecisionOutcome::Dismissed,
-        };
-        match self.resolve_active(request_id, outcome) {
-            ResolveResult::Resolved { promoted } => AnswerOutcome::Answered { promoted },
-            ResolveResult::AlreadyAnswered => AnswerOutcome::AlreadyAnswered,
-            ResolveResult::UnknownRequest => AnswerOutcome::UnknownRequest,
+            Answered::AlreadyResolved => AnswerOutcome::AlreadyAnswered,
+            Answered::Unknown => AnswerOutcome::UnknownRequest,
+            Answered::UnknownChoice => AnswerOutcome::UnknownChoice,
         }
     }
 
@@ -293,10 +250,9 @@ impl DecisionRegistry {
     /// A no-op (`None`) if `request_id` is no longer active — the real answer
     /// arrived in the small window between the timeout firing and this call.
     pub fn timeout_request(&mut self, request_id: &str) -> Option<ServerMsg> {
-        match self.resolve_active(request_id, DecisionOutcome::TimedOut) {
-            ResolveResult::Resolved { promoted } => promoted.map(|b| *b),
-            ResolveResult::AlreadyAnswered | ResolveResult::UnknownRequest => None,
-        }
+        let (resolution, next) = self.asks.time_out(request_id)?;
+        self.deliver(resolution);
+        self.promoted(next)
     }
 
     /// Withdraw `request_id` because nobody is waiting for it any more (its
@@ -306,26 +262,9 @@ impl DecisionRegistry {
     /// request for the same tag, promoted to active, if any — the caller must
     /// broadcast it. A no-op (`None`) if `request_id` is already resolved.
     pub fn withdraw(&mut self, request_id: &str) -> Option<ServerMsg> {
-        if self.active.contains_key(request_id) {
-            return self.timeout_request(request_id);
-        }
-        let (tag, at) = self.queues.iter().find_map(|(tag, queue)| {
-            queue
-                .iter()
-                .position(|q| {
-                    matches!(&q.msg, ServerMsg::DecisionRequest { request_id: id, .. } if id == request_id)
-                })
-                .map(|at| (tag.clone(), at))
-        })?;
-        let queue = self.queues.get_mut(&tag)?;
-        let queued = queue.remove(at)?;
-        if queue.is_empty() {
-            self.queues.remove(&tag);
-        }
-        self.resolved.insert(request_id.to_string());
-        self.notify_resolved(&tag, request_id, &DecisionOutcome::TimedOut);
-        let _ = queued.reply.send(DecisionOutcome::TimedOut);
-        None
+        let (resolution, next) = self.asks.withdraw(request_id)?;
+        self.deliver(resolution);
+        self.promoted(next)
     }
 
     /// The owning session for `tag` died. Every request for that tag — the
@@ -333,45 +272,30 @@ impl DecisionRegistry {
     /// [`DecisionOutcome::Cancelled`]. No promotion/broadcast happens: the
     /// tag's queue is drained entirely, not advanced.
     pub fn cancel_tag(&mut self, tag: &str) {
-        if let Some(request_id) = self.active_by_tag.remove(tag) {
-            if let Some(entry) = self.active.remove(&request_id) {
-                self.resolved.insert(request_id.clone());
-                self.notify_resolved(tag, &request_id, &DecisionOutcome::Cancelled);
-                let _ = entry.reply.send(DecisionOutcome::Cancelled);
-            }
-        }
-        if let Some(queue) = self.queues.remove(tag) {
-            for queued in queue {
-                if let ServerMsg::DecisionRequest { request_id, .. } = &queued.msg {
-                    self.resolved.insert(request_id.clone());
-                    self.notify_resolved(tag, request_id, &DecisionOutcome::Cancelled);
-                }
-                let _ = queued.reply.send(DecisionOutcome::Cancelled);
-            }
+        for resolution in self.asks.cancel_surface(tag) {
+            self.deliver(resolution);
         }
     }
 
-    /// The shared resolution path for `answer`/`timeout_request`: remove the
-    /// active entry (if any), record its id as resolved, fire its oneshot,
-    /// then promote the next queued request for the same tag (if any) to
-    /// active — returning it so the caller can broadcast it.
-    fn resolve_active(&mut self, request_id: &str, outcome: DecisionOutcome) -> ResolveResult {
-        let Some(entry) = self.active.remove(request_id) else {
-            return if self.resolved.contains(request_id) {
-                ResolveResult::AlreadyAnswered
-            } else {
-                ResolveResult::UnknownRequest
-            };
-        };
-        self.active_by_tag.remove(&entry.tag);
-        self.resolved.insert(request_id.to_string());
-        self.notify_resolved(&entry.tag, request_id, &outcome);
-        let _ = entry.reply.send(outcome);
-
-        let promoted = self.promote_next(&entry.tag);
-        ResolveResult::Resolved {
-            promoted: promoted.map(Box::new),
+    /// One request's end: announce it, then tell whoever was waiting. The
+    /// announcement goes first so a client never learns the answer after the
+    /// agent has already acted on it.
+    fn deliver(&mut self, resolution: hudson_core::ask::Resolution) {
+        self.notify_resolved(&resolution.surface, &resolution.id, &resolution.outcome);
+        if let Some(reply) = self.replies.remove(&resolution.id) {
+            let _ = reply.send(resolution.outcome);
         }
+    }
+
+    /// A request Hudson just promoted to active: stamp it with the presence
+    /// as it stands, keep it as broadcast, and hand it to the caller to send.
+    fn promoted(&mut self, next: Option<hudson_core::ask::Opened<ServerMsg>>) -> Option<ServerMsg> {
+        let next = next?;
+        let msg = self.stamped(next.request);
+        if let Some(held) = self.asks.open_request_mut(&next.id) {
+            *held = msg.clone();
+        }
+        Some(msg)
     }
 
     /// Broadcast a `ServerMsg::DecisionResolved` for `request_id`, if a
@@ -396,40 +320,6 @@ impl DecisionRegistry {
             choice_id,
             host: None,
         });
-    }
-
-    /// Pop the next queued request for `tag` (if any), install it as the new
-    /// active request, and return its `ServerMsg` for the caller to broadcast.
-    fn promote_next(&mut self, tag: &str) -> Option<ServerMsg> {
-        let queue = self.queues.get_mut(tag)?;
-        let next = queue.pop_front()?;
-        if queue.is_empty() {
-            self.queues.remove(tag);
-        }
-        let (request_id, choice_ids) = match &next.msg {
-            ServerMsg::DecisionRequest {
-                request_id,
-                choices,
-                ..
-            } => (
-                request_id.clone(),
-                choices.iter().map(|c| c.id.clone()).collect(),
-            ),
-            _ => unreachable!("QueuedEntry::msg is always a DecisionRequest"),
-        };
-        self.active_by_tag
-            .insert(tag.to_string(), request_id.clone());
-        let msg = self.stamped(next.msg);
-        self.active.insert(
-            request_id,
-            ActiveEntry {
-                tag: tag.to_string(),
-                msg: msg.clone(),
-                choice_ids,
-                reply: next.reply,
-            },
-        );
-        Some(msg)
     }
 
     // ── operator subscription ──────────────────────────────────────────────
@@ -503,11 +393,11 @@ impl DecisionRegistry {
         if now != Some(Presence::Away) || was == now {
             return Vec::new();
         }
-        self.active
-            .values_mut()
-            .map(|entry| {
-                entry.msg = stamp_presence(entry.msg.clone(), now);
-                entry.msg.clone()
+        self.asks
+            .open_requests_mut()
+            .map(|msg| {
+                *msg = stamp_presence(msg.clone(), now);
+                msg.clone()
             })
             .collect()
     }
@@ -521,17 +411,17 @@ impl DecisionRegistry {
 
     /// The focus tag an active request belongs to, if `request_id` is active.
     pub fn tag_of_active(&self, request_id: &str) -> Option<String> {
-        self.active.get(request_id).map(|e| e.tag.clone())
+        self.asks.surface_of_open(request_id).map(str::to_string)
     }
 
     /// The active request id for `tag`, if any.
     pub fn active_request_id(&self, tag: &str) -> Option<String> {
-        self.active_by_tag.get(tag).cloned()
+        self.asks.open_id(tag).map(str::to_string)
     }
 
     /// How many requests are currently queued (not yet broadcast) for `tag`.
     pub fn queued_count(&self, tag: &str) -> usize {
-        self.queues.get(tag).map(VecDeque::len).unwrap_or(0)
+        self.asks.waiting_count(tag)
     }
 }
 
