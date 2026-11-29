@@ -1502,6 +1502,9 @@ pub const FOCUS_LABEL_MAX_CHARS: usize = 80;
 /// Longest `session_summary` a network peer is sent, in characters: one line.
 pub const FOCUS_SUMMARY_MAX_CHARS: usize = 240;
 
+/// Stands in for a focus text the redactor cannot settle on; see [`disclosable_text`].
+const UNSTABLE_TEXT_MARKER: &str = "[redacted: unstable-text]";
+
 /// What a disclosed focus text becomes: the secret redactor (the one used for
 /// followed-terminal and transcript text) over the whole text, then one line
 /// (runs of whitespace become a space), then at most `max` characters (the
@@ -1509,8 +1512,12 @@ pub const FOCUS_SUMMARY_MAX_CHARS: usize = 240;
 /// primary's ingest check (unchanged by the network filter) relies on: the cut
 /// can create a secret the first pass did not match (a 20-character key cut
 /// at 19 plus `…` now ends a pattern), so the pass is repeated until nothing
-/// changes. It converges in two passes in practice; if it somehow does not
-/// within the bound the text is withheld rather than sent unstable.
+/// changes. If it does not settle within the bound (the redactor is not
+/// idempotent on every input of its own: `Authorization: Bearer <token>`
+/// redacts to `Authorization: Bearer [redacted: bearer-token]`, whose marker
+/// it then redacts again, growing each pass) the text is replaced by
+/// [`UNSTABLE_TEXT_MARKER`], a fixed point, rather than sent in a form the
+/// primary would refuse; the frame carrying it then survives.
 fn disclosable_text(text: &str, max: usize) -> Option<String> {
     const MAX_PASSES: usize = 6;
     let mut current = text.to_owned();
@@ -1521,7 +1528,7 @@ fn disclosable_text(text: &str, max: usize) -> Option<String> {
         }
         current = next;
     }
-    None
+    Some(UNSTABLE_TEXT_MARKER.to_owned())
 }
 
 fn disclosable_pass(text: &str, max: usize) -> Option<String> {
@@ -2209,6 +2216,17 @@ mod tests {
             assert_eq!(label_twice, label_once, "label of {text:.30?}");
             assert_eq!(summary_twice, summary_once, "summary of {text:.30?}");
         }
+    }
+
+    #[test]
+    fn a_text_the_redactor_cannot_settle_on_becomes_a_stable_marker() {
+        let text = format!("curl -H 'Authorization: {FAKE_BEARER}' https://x.invalid");
+        let once = disclosable_text(&text, FOCUS_SUMMARY_MAX_CHARS).unwrap();
+        assert_eq!(once, UNSTABLE_TEXT_MARKER);
+        assert_eq!(
+            disclosable_text(&once, FOCUS_SUMMARY_MAX_CHARS).as_deref(),
+            Some(UNSTABLE_TEXT_MARKER)
+        );
     }
 
     #[test]
