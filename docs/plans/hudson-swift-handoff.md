@@ -1,7 +1,12 @@
 # Hudson, the Swift half: hand-off
 
-**Status:** hand-off, 2026-11-29. Written at the end of a Linux session that
-could not build Swift, for a session on a Mac to pick up.
+**Status:** step 3 is done on both sides once the Nostromo PR
+(`hudson-swift-adopt`) merges. Hudson's Swift package is merged
+(`abec8e0d495c5d6ee0481ebcf878246a494c0e9e`, a merge commit on its `main`);
+NostromoKit depends on it by URL pinned to that revision. This file began as a
+hand-off written on a Linux box without a Swift compiler; the tables below
+have been corrected against what the compiler and the code actually showed,
+and are the record for whoever does step 4.
 
 This is step 3 of Hudson's roadmap (`docs/design.md` in
 [thehammer/hudson](https://github.com/thehammer/hudson)). The generic side of
@@ -21,6 +26,7 @@ merged:
 | Hand-written layouts (`layouts/*.yaml`) | `hudson-core::layout` | #570 |
 | Rendered-shape reports (`get_render_state`) | `hudson-core::observe` | #575 |
 | Shared fixtures | `fixtures/` | (the Swift work is their first reader) |
+| Swift tree and layout decisions | Hudson's Swift package (`Tree`, `layoutPlan`, `TabPlan`, ...) | `hudson-swift-adopt` |
 
 The pattern each step followed, which this one should too:
 
@@ -34,7 +40,38 @@ The pattern each step followed, which this one should too:
    Nostromo PR, squash-merged as usual.
 4. **Generalise second,** in its own commit, with any behaviour change named.
 
-## What moves
+## What moved (as built)
+
+- **Commit 1, the tree.** `Wire/PaneLayout.swift` now has
+  `typealias PaneTree = Hudson.Tree`, `typealias SplitDirection =
+  Hudson.Direction` and `extension PaneTree { static let replLeaf }`. The
+  local enum, `paneIds` and decoder are gone; `wireLog` and all pane content
+  stayed. Not `@_exported import Hudson`: it would clash with the wrappers.
+- **Commit 2, the decisions.** `RegionPath`, `WidthClass`,
+  `LayoutChangeClassifier` (files deleted) and the types of `LayoutPlan.swift`
+  are type-aliases of Hudson's. `layoutPlan(tree:width:content:)` and
+  `TabPlan.build(tree:content:)` remain as wrappers passing `anchor: "repl"`
+  and a caption closure over `TabPlan.fallbackLabel`, which stays because it
+  is the host's knowledge of its own content kinds. `FocusRegionState.swift`
+  stays whole: unread marks and scroll-restore keys are content state. Inside
+  NostromoKit the local `TabPlan` shadows Hudson's; Hudson's is
+  `Hudson.TabPlan`.
+- **`.tabs(` reality.** The case gained `region:`. Sites that changed: the
+  patterns in `Layout/` and `PaneLayout.swift`, 4 test helpers and 8
+  constructions in `DaemonStoreTests`, and the iOS `RegionContainerView`
+  preview. The macOS module's OWN `PaneTree` (`Data/Models.swift`) shadows
+  the Kit's, so the macOS sources and tests that match `.tabs(`
+  (`PaneRenderPlan`, `DynamicFocusView`, its classifier and tests) are on that
+  type and did not change; the "38 uses in 18 files" figure counted them.
+  They change when that type is removed.
+- **Unknown `kind`** is Hudson's now: first child, else leaf `unknown`.
+  Hudson decodes only the FIRST child, so a malformed sibling no longer loses
+  it (a tiny widening). `Decodable` only, as before.
+- **Resolution.** The macOS project's `Package.resolved` gained the `hudson`
+  pin. The iOS project has none; NostromoKit's own `Package.resolved` is not
+  committed (it never was).
+
+## What moves (original plan, kept for reference)
 
 Everything below is in `Shared/NostromoKit/Sources/NostromoKit/`.
 
