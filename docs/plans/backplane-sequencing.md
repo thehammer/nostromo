@@ -759,7 +759,7 @@ Composer history (#509, #511) has **no wire form**: it is a Mac-local store
 | `Session*`, `FocusLayout`, `PaneContent`, `Notification`, `ActivitySnapshot`, `SessionSummaryUpdate`, `SessionModelState`, `SessionTasks` (transcripts, TF/FV, BA0, M1) | yes | `Focus` class as today (non-sensitive tags only) | never; `SessionState` reduced to `{pseudonymous tag, state}` |
 | `SessionTaskDetail`, approval frames, future `terminal_*` | yes | never (`LocalOnly`) | never |
 | `Activity` | tool and file names | `Activity` class as today | never |
-| `FocusListResp`, `SessionListResp`, `FocusCreated`, `FocusRegistryUpdated` | titles, labels | redacted as today (`redact_for_network`) | pseudonymous tag, agent name from the fixed set, state |
+| `FocusListResp`, `SessionListResp`, `FocusCreated`, `FocusRegistryUpdated` | titles, labels | redacted (`redact_for_network_as`): project path always removed; `label` and `session_summary` (2026-11-28 operator decision: his paired devices and personal satellites may see them) survive for a paired device and a personal satellite's uplink, run through the secret redactor, one line, capped at 80 / 240 chars; blanked for an unauthenticated peer and for a sensitive focus (which is withheld as today) | pseudonymous tag, agent name from the fixed set, state; never a label or summary |
 | `ApprovalPending` | count | yes (non-sensitive tags) | yes, pseudonymous tag |
 | `DecisionRequest` / `DecisionResolved` | prompt, choices | `Focus` class as today | `{request_id, pseudonymous tag, deadline, choice count, agent from fixed set, operator_presence}` / `{request_id, outcome}` |
 | `PerriState` | PR titles, repos | `Focus` class as today | `{requested count, per PR: number, changed_lines}`; no repo, title or author |
