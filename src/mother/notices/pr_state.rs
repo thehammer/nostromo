@@ -26,6 +26,14 @@ use crate::data::relay_client::{QueueSignal, RelayStatus};
 
 /// A job's PR is probed at most this often.
 pub const PROBE_GAP_MS: i64 = 5 * 60_000;
+/// While a job's PR is likely about to be merged (for `FAST_WINDOW_MS` after
+/// the job finished), it is probed this often. Just under `POLL_CYCLE`, so
+/// that every cycle probes it: a gap of a full cycle would be missed by a
+/// few milliseconds and probe every other cycle.
+pub const FAST_PROBE_GAP_MS: i64 = 50_000;
+/// How long after a job finished its open PR is probed at `FAST_PROBE_GAP_MS`.
+/// A job whose finish time is unknown is never fast.
+pub const FAST_WINDOW_MS: i64 = 2 * 60 * 60_000;
 /// How often the poll loop runs a cycle.
 pub const POLL_CYCLE: Duration = Duration::from_secs(60);
 /// Probes started per cycle, at most.
@@ -95,6 +103,8 @@ fn safe_segment(s: &str) -> bool {
 pub struct PrCandidate {
     pub job_id: String,
     pub pr_url: String,
+    /// When the job finished, if it has: a PR is probed faster for a while after.
+    pub finished_ms: Option<i64>,
 }
 
 /// What GitHub says about a PR.
@@ -226,6 +236,9 @@ struct Schedule {
 #[derive(Default)]
 struct Book {
     schedules: HashMap<String, Schedule>,
+    /// When each tracked job finished, as of the last cycle (jobs still
+    /// running, or with no known finish time, are absent).
+    finished: HashMap<String, i64>,
     /// A relay (re)connect asked for a sweep of the covered jobs.
     sweep_requested: bool,
     /// Jobs a sweep still has to probe (probed whatever their schedule).
@@ -371,11 +384,16 @@ impl PrTracker {
     fn due(&self, candidates: Vec<PrCandidate>, now: i64) -> Vec<(String, PrRef)> {
         let org = self.status.org();
         let connected = self.status.connected();
+        let finished: HashMap<String, i64> = candidates
+            .iter()
+            .filter_map(|c| Some((c.job_id.clone(), c.finished_ms?)))
+            .collect();
         let tracked: Vec<(String, PrRef)> = candidates
             .into_iter()
             .filter_map(|c| Some((c.job_id, PrRef::parse(&c.pr_url)?)))
             .collect();
         let mut book = self.book();
+        book.finished = finished;
         // Jobs that are no longer tracked are forgotten.
         let ids: HashSet<&str> = tracked.iter().map(|(id, _)| id.as_str()).collect();
         book.schedules.retain(|id, _| ids.contains(id.as_str()));
@@ -395,7 +413,23 @@ impl PrTracker {
                 continue;
             }
             let schedule = book.schedules.get(&id);
-            if !swept && schedule.is_some_and(|s| now < s.next_ok_ms) {
+            // A schedule is set when a probe settles, from what is known then.
+            // A job often opens its PR while still running (no finish time, so
+            // the slow gap) and finishes soon after; its PR is probed fast
+            // from then on, without waiting out the slow gap it was given.
+            // A failed probe's backoff is never shortened.
+            let in_fast_window = book
+                .finished
+                .get(&id)
+                .is_some_and(|f| now - f < FAST_WINDOW_MS);
+            let next_ok = schedule.map(|s| {
+                if s.failures == 0 && in_fast_window {
+                    s.next_ok_ms.min(s.last_checked_ms + FAST_PROBE_GAP_MS)
+                } else {
+                    s.next_ok_ms
+                }
+            });
+            if !swept && next_ok.is_some_and(|ok| now < ok) {
                 continue;
             }
             due.push((schedule.map(|s| s.last_checked_ms), id, pr));
@@ -419,7 +453,15 @@ impl PrTracker {
             Err(_) => book.schedules.get(id).map_or(0, |s| s.failures) + 1,
         };
         let gap = if failures == 0 {
-            PROBE_GAP_MS
+            let fast = book
+                .finished
+                .get(id)
+                .is_some_and(|f| now - f < FAST_WINDOW_MS);
+            if fast {
+                FAST_PROBE_GAP_MS
+            } else {
+                PROBE_GAP_MS
+            }
         } else {
             BACKOFF_START_MS
                 .saturating_mul(1 << (failures - 1).min(16))

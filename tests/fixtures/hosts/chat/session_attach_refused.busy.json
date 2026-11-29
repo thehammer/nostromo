@@ -1,0 +1,6 @@
+{
+  "type": "session_attach_refused",
+  "tag": "cody-1",
+  "host": "studio",
+  "reason": "busy"
+}

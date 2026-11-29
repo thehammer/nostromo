@@ -1071,6 +1071,21 @@ pub fn config_from_file(startup: PushConfig) -> ConfigSource {
     })
 }
 
+/// A reload can start or stop a PHI exemption after startup: say so, names only.
+fn log_phi_exemption_change(old: &PushConfig, new: &PushConfig) {
+    let (before, after) = (old.exempted_phi_repos(), new.exempted_phi_repos());
+    if before != after {
+        let config_file = crate::config::default_config_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "(unknown)".to_string());
+        info!(
+            config = %config_file,
+            "PHI repository exemption changed on reload (phi_repos_exempt): now {}",
+            if after.is_empty() { "none".to_string() } else { after.join(", ") }
+        );
+    }
+}
+
 /// [`config_from_file`] over any loader, so the reload rules can be tested: the
 /// table is re-read at most every `every`; a loader error (a file that does not
 /// parse) is logged at warn and the last good table is kept; an absent table
@@ -1085,7 +1100,10 @@ fn config_reloading(
         let mut memo = memo.lock().unwrap();
         if memo.0.elapsed() >= every {
             match load() {
-                Ok(Some(push)) => memo.1 = push,
+                Ok(Some(push)) => {
+                    log_phi_exemption_change(&memo.1, &push);
+                    memo.1 = push;
+                }
                 Ok(None) => {}
                 Err(e) => warn!("push config not reloaded, keeping the last good one: {e:#}"),
             }

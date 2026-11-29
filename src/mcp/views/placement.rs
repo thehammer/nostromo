@@ -38,71 +38,27 @@
 //!   identity differing from the live ones, and [`reset_for_pr_change`] when
 //!   `perri.load_pr` / `perri.clear_current_pr` move the PR under review.
 
+//!
+//! ## Hudson
+//!
+//! The engine itself is [`hudson_core::placement`]'s; this file is the edge.
+//! A Nostromo view is a [`super::LiveViewKind`] (`impl View` in `super`): its
+//! kind is the view type, its sort key the identity's key, and its scope is
+//! R8 — a PR view is *of* its PR, `file` and `ticket` follow the review that
+//! is current, the queue stands apart.
+
 use std::collections::BTreeSet;
 
-use super::config::{EvictPolicy, RegionCreateRule, RegionRule, ViewPlacementConfig};
-use super::{label_for, LiveView, PlacementError, ShowRequest, ViewState};
+use super::config::ViewPlacementConfig;
+use super::{LiveViewKind, PlacementError, ShowRequest, ViewState};
+// What the tests below build states from.
+#[cfg(test)]
+use super::LiveView;
 
-/// How a region that doesn't exist yet gets brought into being (D5): split
-/// `relative_to` and put the region on the side `position` names.
-///
-/// Carried on the [`Placement`] rather than performed here, for the same
-/// reason everything else is: the engine describes, the applier mutates.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RegionCreation {
-    /// The pane id to split.
-    pub relative_to: String,
-    /// One of `split_left` / `split_right` / `split_above` / `split_below`.
-    pub position: String,
-    /// Ratios for the resulting split, in child order.
-    pub ratios: Vec<f32>,
-}
-
-/// Where a show lands, and everything that has to change for it to land there.
-///
-/// Deliberately describes the region's *whole* resulting state rather than a
-/// diff: `tab_order` plus `labels` plus `active` is exactly what a
-/// `PaneTree::Tabs` node needs, so the applier is a transcription rather than
-/// a second implementation of the rules — and a determinism test can assert
-/// the entire outcome in one comparison.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Placement {
-    /// The region the view landed in.
-    pub region: String,
-    /// The pane the view landed on — reused or newly named.
-    pub pane_id: String,
-    /// R2: true when an existing tab was re-anchored rather than a new one
-    /// opened.
-    pub reused: bool,
-    /// R4: the pane id evicted to make room, if any.
-    pub evicted: Option<String>,
-    /// D5: how to create the region first, when it doesn't exist yet.
-    pub create_region: Option<RegionCreation>,
-    /// The region's resulting left-to-right tab order.
-    pub tab_order: Vec<String>,
-    /// Display labels, parallel to `tab_order`.
-    pub labels: Vec<String>,
-    /// Index of [`Placement::pane_id`] within `tab_order`. R5 makes this the
-    /// frontmost tab unconditionally.
-    pub tab_index: usize,
-    /// R8: pane ids closed because the review context moved to another PR.
-    /// Disjoint from [`Placement::evicted`], which is R4's cap pressure.
-    pub reset_closed: Vec<String>,
-    /// Whether the region is tabbed. A non-tabbed region is rendered as a
-    /// plain leaf, not a one-tab tabs node.
-    pub tabbed: bool,
-}
-
-impl Placement {
-    /// Every pane the applier must unbind and drop from the tree — R4's
-    /// victim and R8's reset, together, since both are "this pane is going
-    /// away".
-    pub fn closed_panes(&self) -> Vec<String> {
-        let mut out = self.reset_closed.clone();
-        out.extend(self.evicted.clone());
-        out
-    }
-}
+/// How a region that doesn't exist yet gets brought into being (D5), and
+/// where a show lands with everything that has to change for it to land
+/// there. Both are Hudson's; the applier is [`Placement::apply`].
+pub use hudson_core::placement::{Placement, RegionCreation};
 
 // ── the engine ───────────────────────────────────────────────────────────────
 
@@ -115,186 +71,11 @@ pub fn place(
     state: &ViewState,
     req: &ShowRequest,
 ) -> Result<Placement, PlacementError> {
-    let view_rule = cfg.view(req.view_type.as_str())?;
-    let region_name = view_rule.region.clone();
-    let region_rule = cfg.region(&region_name)?;
-
-    let existing = state.region(&region_name);
-    let create_region = match existing {
-        Some(_) => None,
-        None => Some(creation_for(region_rule, state, &region_name)?),
+    let view = LiveViewKind {
+        view_type: req.view_type,
+        identity: req.identity.clone(),
     };
-
-    if !region_rule.tabbed {
-        return place_untabbed(
-            state,
-            req,
-            region_name,
-            region_rule,
-            view_rule.pane.as_deref(),
-            create_region,
-        );
-    }
-
-    // ── R8 — a show naming a different PR resets the review context ─────────
-    //
-    // The detail region exists to hold "what we are looking at about *this*
-    // PR". A show that names another one is the moment that changes, so the
-    // previous PR's conversation/diff and every `file`/`ticket` tab that
-    // belonged to that review close. Keyed on the identity shape, not on a
-    // list of view-type names — which is what keeps this a rule rather than a
-    // per-view-type special case.
-    let mut tabs: Vec<LiveView> = existing.map(|r| r.tabs.clone()).unwrap_or_default();
-    let previously_active_pane = existing
-        .and_then(|r| r.active.and_then(|i| r.tabs.get(i)))
-        .map(|t| t.pane_id.clone());
-
-    let mut reset_closed = Vec::new();
-    if let Some(requested_pr) = req.identity.pr() {
-        let displaced = tabs.iter().any(|t| {
-            t.view
-                .as_ref()
-                .and_then(|v| v.identity.pr())
-                .is_some_and(|pr| pr != requested_pr)
-        });
-        if displaced {
-            let (kept, closed): (Vec<LiveView>, Vec<LiveView>) =
-                tabs.into_iter()
-                    .partition(|t| match t.view.as_ref().map(|v| &v.identity) {
-                        // The queue is a singleton that belongs to no PR: it
-                        // survives every review-context change (it is the way
-                        // BACK to the queue).
-                        Some(id) => {
-                            id.pr() == Some(requested_pr)
-                                || matches!(id, super::ViewIdentity::Singleton)
-                        }
-                        // A tab the curated layer doesn't recognise is not part of
-                        // any review context, so a PR change leaves it alone.
-                        None => true,
-                    });
-            reset_closed = closed.into_iter().map(|t| t.pane_id).collect();
-            tabs = kept;
-        }
-    }
-
-    // ── R2 — identity reuse ─────────────────────────────────────────────────
-    let matched = tabs.iter().position(|t| {
-        t.view
-            .as_ref()
-            .is_some_and(|v| v.view_type == req.view_type && v.identity == req.identity)
-    });
-
-    let label = label_for(req.view_type, &req.identity);
-
-    let mut evicted = None;
-    let pane_id;
-
-    if let Some(matched_index) = matched {
-        pane_id = tabs[matched_index].pane_id.clone();
-    } else {
-        pane_id = new_pane_id(region_rule, view_rule.pane.as_deref(), state, &region_name)?;
-        // ── R4 — cap and eviction ───────────────────────────────────────────
-        //
-        // Evaluated *before* the insert, against the tabs that were already
-        // there, so "the frontmost tab" means the one the operator was reading
-        // rather than the one about to steal focus.
-        if let (Some(cap), Some(policy)) = (region_rule.tab_cap, region_rule.evict) {
-            if tabs.len() + 1 > cap {
-                evicted = pick_victim(&tabs, previously_active_pane.as_deref(), policy);
-            }
-        }
-        // The victim leaves before the new tab's position is decided. Ordering
-        // against the pre-eviction list instead would land the new tab one
-        // place too far right whenever the evicted tab sat to its left.
-        if let Some(victim) = &evicted {
-            tabs.retain(|t| &t.pane_id != victim);
-        }
-    }
-
-    let mut order: Vec<(String, String)> = tabs
-        .iter()
-        .map(|t| (t.pane_id.clone(), t.label()))
-        .collect();
-    let final_index = if matched.is_some() {
-        order
-            .iter()
-            .position(|(id, _)| id == &pane_id)
-            .expect("a reused tab is still in the order")
-    } else {
-        // ── R3 — new identity, new tab, at its type's position ──────────────
-        let at = insertion_index(cfg, &tabs, req);
-        order.insert(at, (pane_id.clone(), label.clone()));
-        at
-    };
-    if matched.is_some() {
-        // A reused tab's label follows its identity, not the label it was
-        // created with — a file renamed on disk should not keep a stale
-        // caption forever.
-        order[final_index].1 = label;
-    }
-
-    Ok(Placement {
-        region: region_name,
-        pane_id,
-        reused: matched.is_some(),
-        evicted,
-        create_region,
-        tab_order: order.iter().map(|(id, _)| id.clone()).collect(),
-        labels: order.into_iter().map(|(_, l)| l).collect(),
-        tab_index: final_index,
-        reset_closed,
-        tabbed: region_rule.tabbed,
-    })
-}
-
-/// R1 for a region that is not tabbed: it holds exactly one view, forever.
-///
-/// The queue region is the only one the compiled-in rules put here, and the
-/// criterion it has to satisfy is "the queue region never becomes tabbed and
-/// never hosts a non-queue view". Both fall out of one rule: a show for a
-/// *different view type* than the one already there is refused, and everything
-/// else takes the region's single pane over. Nothing here can grow a second
-/// tab, because there is nowhere to put one.
-fn place_untabbed(
-    state: &ViewState,
-    req: &ShowRequest,
-    region_name: String,
-    region_rule: &RegionRule,
-    view_rule_pane: Option<&str>,
-    create_region: Option<RegionCreation>,
-) -> Result<Placement, PlacementError> {
-    let occupant = state.region(&region_name).and_then(|r| r.tabs.first());
-
-    let (pane_id, reused) = match occupant {
-        Some(tab) => match tab.view.as_ref() {
-            Some(v) if v.view_type != req.view_type => {
-                return Err(PlacementError::RegionNotTabbed(region_name))
-            }
-            // Same type (a re-show, possibly re-anchored), or a pane the
-            // curated layer doesn't recognise: either way this pane *is* the
-            // region, so the view takes it over rather than opening beside it.
-            Some(v) => (tab.pane_id.clone(), v.identity == req.identity),
-            None => (tab.pane_id.clone(), false),
-        },
-        None => (
-            new_pane_id(region_rule, view_rule_pane, state, &region_name)?,
-            false,
-        ),
-    };
-
-    let label = label_for(req.view_type, &req.identity);
-    Ok(Placement {
-        region: region_name,
-        pane_id: pane_id.clone(),
-        reused,
-        evicted: None,
-        create_region,
-        tab_order: vec![pane_id],
-        labels: vec![label],
-        tab_index: 0,
-        reset_closed: Vec::new(),
-        tabbed: false,
-    })
+    Ok(hudson_core::placement::place(cfg, state, &view)?)
 }
 
 /// R8's other trigger: the PR under review moved, so close every tab whose
@@ -310,156 +91,11 @@ pub fn reset_for_pr_change(
     state: &ViewState,
     new_pr: Option<(&str, u64)>,
 ) -> Vec<String> {
-    let mut closed = Vec::new();
-    for region_name in cfg.regions.keys() {
-        let Some(region) = state.region(region_name) else {
-            continue;
-        };
-        for tab in &region.tabs {
-            let Some(view) = &tab.view else {
-                // Not a curated view — not part of any review context.
-                continue;
-            };
-            let stale = match view.identity.pr() {
-                // A PR tab survives only while it names the PR under review.
-                Some(pr) => new_pr != Some(pr),
-                // `file` / `ticket` / the queue: the queue is a singleton that
-                // belongs to no PR, everything else belonged to the review
-                // that just ended.
-                None => matches!(
-                    view.identity,
-                    super::ViewIdentity::File { .. } | super::ViewIdentity::Ticket { .. }
-                ),
-            };
-            if stale {
-                closed.push(tab.pane_id.clone());
-            }
-        }
-    }
-    closed
+    let subject = new_pr.map(|(repo, number)| (repo.to_string(), number));
+    hudson_core::placement::reset_for_subject_change(cfg, state, subject.as_ref())
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
-
-/// R3's insertion point: `(order, identity key)` ascending, so a tab's
-/// position is decided by what it holds rather than by when it arrived.
-fn insertion_index(cfg: &ViewPlacementConfig, tabs: &[LiveView], req: &ShowRequest) -> usize {
-    let key_of = |view: Option<&super::LiveViewKind>| -> (u32, String) {
-        match view {
-            Some(v) => (
-                cfg.views
-                    .get(v.view_type.as_str())
-                    .map(|r| r.order)
-                    // A live view whose type the *current* rules no longer
-                    // place (an override that dropped it) sorts last rather
-                    // than crashing or jumping to the front.
-                    .unwrap_or(u32::MAX),
-                v.identity.key(),
-            ),
-            // An unrecognised tab has no content-derived key; sort it last, on
-            // its pane id, so it still has a stable position.
-            None => (u32::MAX, String::new()),
-        }
-    };
-    let mine = (
-        cfg.views
-            .get(req.view_type.as_str())
-            .map(|r| r.order)
-            .unwrap_or(u32::MAX),
-        req.identity.key(),
-    );
-    tabs.iter()
-        .position(|t| key_of(t.view.as_ref()) > mine)
-        .unwrap_or(tabs.len())
-}
-
-/// R4's victim: the least-recently-focused tab that is neither frontmost nor
-/// pinned. Ties break on tab position (leftmost first) so the choice is
-/// reproducible rather than merely plausible.
-///
-/// `None` when every tab is pinned or frontmost — a cap must never turn a show
-/// into a failure, so the region is simply allowed to run one over.
-fn pick_victim(tabs: &[LiveView], frontmost: Option<&str>, policy: EvictPolicy) -> Option<String> {
-    let EvictPolicy::LeastRecentlyFocusedUnpinned = policy;
-    tabs.iter()
-        .enumerate()
-        .filter(|(_, t)| !t.pinned && Some(t.pane_id.as_str()) != frontmost)
-        .min_by_key(|(i, t)| (t.lru_rank, *i))
-        .map(|(_, t)| t.pane_id.clone())
-}
-
-/// The pane id a new tab gets: `<prefix>.<n>` for the smallest `n` no pane in
-/// the focus already holds. A pure function of state, so replaying a show
-/// sequence reproduces the same ids.
-fn new_pane_id(
-    rule: &RegionRule,
-    fixed_pane: Option<&str>,
-    state: &ViewState,
-    region_name: &str,
-) -> Result<String, PlacementError> {
-    // A view with its own fixed pane id (the review queue is `queue`) takes
-    // exactly that, tabbed region or not. `place` reuses a live tab with the
-    // same identity before it gets here, so the id being taken means something
-    // else holds it.
-    if let Some(pane) = fixed_pane {
-        if state.taken_pane_ids.contains(pane) {
-            return Err(PlacementError::PaneIdTaken(pane.to_string()));
-        }
-        return Ok(pane.to_string());
-    }
-    if !rule.tabbed {
-        let pane = rule
-            .pane
-            .clone()
-            .ok_or_else(|| PlacementError::UnknownRegion(region_name.to_string()))?;
-        // The region is empty (we would have reused otherwise), so its one
-        // pane id being taken means something outside the region holds it.
-        if state.taken_pane_ids.contains(&pane) && state.region(region_name).is_none() {
-            return Err(PlacementError::PaneIdTaken(pane));
-        }
-        return Ok(pane);
-    }
-    let prefix = rule
-        .pane_prefix
-        .as_deref()
-        .ok_or_else(|| PlacementError::UnknownRegion(region_name.to_string()))?;
-    for n in 0.. {
-        let candidate = format!("{prefix}.{n}");
-        if !state.taken_pane_ids.contains(&candidate) {
-            return Ok(candidate);
-        }
-    }
-    unreachable!("0.. is unbounded")
-}
-
-/// D5: the first creation candidate whose `relative_to` names a live pane.
-fn creation_for(
-    rule: &RegionRule,
-    state: &ViewState,
-    region_name: &str,
-) -> Result<RegionCreation, PlacementError> {
-    rule.create
-        .iter()
-        .find(|c| state.taken_pane_ids.contains(&c.relative_to))
-        .map(|c: &RegionCreateRule| RegionCreation {
-            relative_to: c.relative_to.clone(),
-            position: c.position.clone(),
-            ratios: c.ratios.clone(),
-        })
-        .ok_or_else(|| PlacementError::RegionNotCreatable(region_name.to_string()))
-}
-
-// ── LiveView convenience ─────────────────────────────────────────────────────
-
-impl LiveView {
-    /// This tab's caption, derived from its identity when it has one.
-    fn label(&self) -> String {
-        match &self.view {
-            Some(v) => label_for(v.view_type, &v.identity),
-            None => super::pane_label(&self.pane_id),
-        }
-    }
-}
 
 /// The set of pane ids a [`ViewState`] considers live. Small helper so tests
 /// can build a state without spelling the set out twice.

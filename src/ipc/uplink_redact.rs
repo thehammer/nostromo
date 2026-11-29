@@ -648,6 +648,7 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::SessionTurns { .. }
         | ServerMsg::SessionTurnDelta { .. }
         | ServerMsg::SessionTurnOrigin { .. }
+        | ServerMsg::SessionAttachRefused { .. }
         | ServerMsg::SessionPermissionRequest { .. }
         | ServerMsg::SessionExited { .. }
         | ServerMsg::SessionDown { .. }

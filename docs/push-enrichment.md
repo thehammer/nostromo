@@ -33,8 +33,10 @@ Enrichment is **default-deny**. The primary returns text for an item only if **a
    tokyo = "personal"
    kobe = "work"
    ```
-2. **The item is not in a PHI repository.** `admin-portal` and `referral-monitor` are always PHI and cannot
-   be removed. Add more with `push.phi_repos` (it can only grow; names are compared ignoring case). The
+2. **The item is not in a PHI repository.** `admin-portal` and `referral-monitor` are PHI by default. Add more
+   with `push.phi_repos` (it can only grow; names are compared ignoring case). The only way to take a built-in
+   name off the list is the explicit `push.phi_repos_exempt` (see
+   [Exempting built-in PHI repositories](#exempting-built-in-phi-repositories)). The
    check looks at the item's repository, plan path, PR URL and the focus that queued it.
 3. **The item's repository owner is known and is not a work owner.** `Carefeed` is always a work owner and
    cannot be removed; add others with `nostromo push work-owner add <owner>` or `push.work_owners` (case
@@ -48,6 +50,34 @@ relay_url = "https://<function-url>"
 work_owners = ["my-employer-org"]   # added to Carefeed
 phi_repos = ["billing"]             # added to admin-portal and referral-monitor
 ```
+
+### Exempting built-in PHI repositories
+
+For an operator whose repositories contain no PHI, the built-in list can be loosened, and only explicitly:
+
+```toml
+[push]
+phi_repos_exempt = ["admin-portal", "referral-monitor"]   # off unless set
+```
+
+- Exact repository names, compared ignoring case. No wildcards (`*`, `?`, `[`, `{`) and no empty entries: the
+  config refuses to load. A name that is not on the built-in list does nothing and logs a warning.
+- A name also in `push.phi_repos` stays protected (a warning is logged): what the operator added always wins.
+- Off by default. With it unset the list is exactly the built-in two plus `phi_repos`.
+- Audited: one INFO line at startup names the exempted repositories and the config file (names only), a
+  reload that changes it logs again, and `nostromo push status` lists them.
+- One function (`config::resolve_phi_repos`) builds the list for every layer, but each layer reads its own
+  config file, so the key goes where that layer runs:
+
+  | Layer | Reads | Set it in |
+  |---|---|---|
+  | Satellite filter (before anything leaves the satellite) | `[uplink] phi_repos` / `phi_repos_exempt` | the satellite's config (e.g. Kobe) |
+  | Primary ingest re-check of satellite frames | no repository list: the satellite's profile and the sensitive tags | n/a |
+  | Primary per-device forward | no repository list: the network filter and the sensitive tags | n/a |
+  | Primary push detail (this document) | `[push] phi_repos` / `phi_repos_exempt` | the primary's config (e.g. Tokyo) |
+
+  For a satellite's repository to become visible end to end, the satellite must stop withholding it
+  (`[uplink]`), and, for phone notification detail, the primary must too (`[push]`).
 
 The phone enforces the other side. The notification settings list each **personal** host with a **Show full
 details** switch (**on by default**, per the PRD); a work host's row reads "Details stay on kobe" and has no

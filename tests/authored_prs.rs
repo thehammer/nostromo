@@ -460,6 +460,23 @@ async fn rows_are_ordered_needs_you_ready_waiting_drafts_then_newest_first() {
     assert_eq!(r7.unresolved_threads, 2);
 }
 
+/// The rig's own promise, which every test here leans on: `settle` does not
+/// move the clock across a read that is still on the wire. The fake answers
+/// from another thread in real time, so on a loaded machine a reply can take
+/// longer than any fixed number of quiet polls; the list then looked empty to
+/// a test that had "settled" (the intermittent failure of the next test).
+#[tokio::test]
+async fn a_slow_github_is_waited_for_before_the_clock_moves() {
+    let fake = one_pr_fake();
+    fake.delay_reads(Some(Duration::from_millis(40)));
+    let mut rig = Rig::start(fake, RigOpts::default()).await;
+    rig.visible_and_settled().await;
+    assert!(
+        rig.row("Carefeed/app", 1).is_some(),
+        "the list is there once the rig says the engine has settled"
+    );
+}
+
 #[tokio::test]
 async fn a_base_branch_is_published_only_when_it_is_not_main_or_the_repos_default() {
     let fake = Fake::new();

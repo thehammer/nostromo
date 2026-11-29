@@ -286,13 +286,18 @@ already announced silences a later close.
   from its `pr_url` (`https://github.com/<owner>/<name>/pull/<n>`, a trailing `/files`, query or
   fragment tolerated); anything else is not tracked.
 - **Coverage.** The relay covers the organisation its ack names (`Carefeed` by default): everything else,
-  such as `thehammer/nostromo` and `thehammer/mother`, is polled about every 5 minutes. A covered job is
+  such as `thehammer/nostromo` and `thehammer/mother`, is polled about every minute for the first two
+  hours after its job finished (when it is likely about to be merged), then about every 5 minutes. A covered job is
   polled too while the relay is disconnected (or disabled after a 401 or close code 4001), and once
   after every relay (re)connect, because relay delivery is at-most-once.
 - **The poll.** `gh pr view <url> --json state,mergedAt` (no shell, 20 s timeout, stderr discarded),
-  `MERGED`, `CLOSED` or `OPEN`. Rate limits: a job is probed at most once every 5 minutes; a cycle
-  (every 60 s) starts at most 20 probes, the oldest-checked first; after a failed probe the job backs
-  off 5, 10, 20, 40 and at most 60 minutes. Tracking ends on a merge, a close, 14 days after the job
+  `MERGED`, `CLOSED` or `OPEN`. Rate limits: a job is probed at most once every 50 seconds (so, in
+  practice, once per cycle) while it finished under two hours ago, and at most once every 5 minutes
+  after that or while it is still running. A PR first probed while its job was still running (the usual
+  case: the job opens the PR, then finishes) moves to the fast gap as soon as the job finishes, without
+  waiting out the five minutes it was given. A cycle (every 60 s) starts at most 20 probes, the
+  oldest-checked first; after a failed probe the job backs off 5, 10, 20, 40 and at most 60 minutes,
+  however recently the job finished. Tracking ends on a merge, a close, 14 days after the job
   finished, or when the job leaves the feed.
 - **Running.** The subscriber starts when `relay_url` and `relay_token` are set and Perri is enabled or
   Mother notices are on at daemon start; the poll runs either way. Switching notices on later does not

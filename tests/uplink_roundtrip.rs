@@ -69,8 +69,10 @@ fn setup_for(
             token_path,
             egress,
             phi_repos: vec![],
+            phi_repos_exempt: vec![],
             publish_topics: None,
             device_admin: local,
+            share_transcripts: true,
         },
         phi_repos: vec!["admin-portal".into(), "referral-monitor".into()],
     }
@@ -1336,6 +1338,18 @@ async fn a_routed_attach_is_a_network_peer_so_it_can_never_close_a_merge_gate() 
             .expect("a stand-in session");
     }
     let mut asker = primary.unix(vec![], false).await;
+    // The primary only routes an attach for a focus the host has published:
+    // list the host's focuses first, as a phone does.
+    asker
+        .send(&ClientMsg::FocusList {
+            host: Some("sat".into()),
+        })
+        .await;
+    asker
+        .next_matching("the focus list", |m| {
+            matches!(m, ServerMsg::FocusListResp { .. })
+        })
+        .await;
     asker
         .send(&ClientMsg::SessionAttach {
             tag: "cody-x".into(),
@@ -1468,6 +1482,18 @@ async fn frames_after_two_queued_messages(routed_attach: bool) -> Vec<Value> {
 
     let mut asker = primary.unix(vec![], false).await;
     if routed_attach {
+        // The primary only routes an attach for a focus the host has
+        // published: list the host's focuses first, as a phone does.
+        asker
+            .send(&ClientMsg::FocusList {
+                host: Some("sat".into()),
+            })
+            .await;
+        asker
+            .next_matching("the focus list", |m| {
+                matches!(m, ServerMsg::FocusListResp { .. })
+            })
+            .await;
         asker
             .send(&ClientMsg::SessionAttach {
                 tag: "cody-1".into(),

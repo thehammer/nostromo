@@ -1,0 +1,5 @@
+{
+  "type": "host_unavailable",
+  "host": "kobe",
+  "reason": "egress_metadata"
+}

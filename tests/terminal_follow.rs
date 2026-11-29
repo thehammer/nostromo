@@ -2014,10 +2014,11 @@ follow_test! {
             .log
             .iter()
             .flat_map(|m| match m {
-                ServerMsg::SessionTurns { tag, turns } if tag == "cody-a" => turns.clone(),
+                ServerMsg::SessionTurns { tag, turns, .. } if tag == "cody-a" => turns.clone(),
                 ServerMsg::SessionTurnDelta {
                     tag,
                     delta: TurnDelta::TurnStarted { turn },
+                    ..
                 } if tag == "cody-a" => vec![turn.clone()],
                 _ => vec![],
             })
@@ -2036,7 +2037,7 @@ follow_test! {
         assert_eq!(origin.redactions, 0);
         assert!(
             tcp.log.iter().any(|m| matches!(m, ServerMsg::SessionTurnDelta {
-                tag, delta: TurnDelta::TurnStarted { turn }
+                tag, delta: TurnDelta::TurnStarted { turn }, ..
             } if tag == "cody-a" && turn.origin.is_some())),
             "the live turn start carried its origin too"
         );

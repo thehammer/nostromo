@@ -1593,6 +1593,23 @@ pub enum HostUnavailableReason {
     Unavailable,
 }
 
+/// Why a routed `session_attach` was refused or ended. A client must treat a
+/// reason it does not know as "stays on host" (`Unknown` is the decode
+/// fallback).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachRefusal {
+    /// The focus (or this whole host) keeps its transcript at home: PHI,
+    /// sensitive, unknown tag, or `share_transcripts = false`.
+    StaysOnHost,
+    /// The satellite has no room for another routed read.
+    Busy,
+    /// A reply for this attach was dropped: attach again for a fresh snapshot.
+    Resync,
+    #[serde(other)]
+    Unknown,
+}
+
 /// One connected satellite, as `Hosts` lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostInfo {
@@ -3276,12 +3293,20 @@ pub enum ServerMsg {
     SessionTurns {
         tag: String,
         turns: Vec<Turn>,
+        /// The satellite this frame came from on a routed attach; `None` is
+        /// the daemon's own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
     },
 
     /// Incremental turn update.
     SessionTurnDelta {
         tag: String,
         delta: TurnDelta,
+        /// The satellite this frame came from on a routed attach; `None` is
+        /// the daemon's own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
     },
 
     /// A turn's origin changed without the turn changing otherwise: a second
@@ -3293,6 +3318,22 @@ pub enum ServerMsg {
         tag: String,
         turn_id: String,
         origin: TurnOrigin,
+        /// The satellite this frame came from on a routed attach; `None` is
+        /// the daemon's own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+    },
+
+    /// A routed `session_attach` was refused, or ended by the satellite. It
+    /// carries only the tag the requester itself asked for and a fixed reason,
+    /// and is only ever written to the requesting connection (never
+    /// broadcast, never published by a satellite).
+    SessionAttachRefused {
+        tag: String,
+        /// The satellite that refused; `None` is the daemon's own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        reason: AttachRefusal,
     },
 
     /// Session lifecycle state changed.
@@ -4336,6 +4377,91 @@ mod tests {
     }
 
     #[test]
+    fn local_transcript_frames_carry_no_host_key_and_routed_ones_do() {
+        let turns = |host: Option<&str>| ServerMsg::SessionTurns {
+            tag: "fred".into(),
+            turns: vec![],
+            host: host.map(String::from),
+        };
+        let delta = |host: Option<&str>| ServerMsg::SessionTurnDelta {
+            tag: "fred".into(),
+            delta: TurnDelta::TurnErrored {
+                turn_id: "t0".into(),
+                message: "x".into(),
+                discarded: false,
+            },
+            host: host.map(String::from),
+        };
+        let origin = |host: Option<&str>| ServerMsg::SessionTurnOrigin {
+            tag: "fred".into(),
+            turn_id: "t0".into(),
+            origin: TurnOrigin::Unknown,
+            host: host.map(String::from),
+        };
+        for local in [turns(None), delta(None), origin(None)] {
+            let v = serde_json::to_value(&local).unwrap();
+            assert!(
+                v.get("host").is_none(),
+                "the Mac app's wire is unchanged: {v}"
+            );
+        }
+        for routed in [
+            turns(Some("sendai")),
+            delta(Some("sendai")),
+            origin(Some("sendai")),
+        ] {
+            let v = serde_json::to_value(&routed).unwrap();
+            assert_eq!(v["host"], "sendai");
+            round_trip_server(routed);
+        }
+        // A frame from an older daemon (no `host`) still decodes.
+        let old: ServerMsg =
+            serde_json::from_str(r#"{"type":"session_turns","tag":"t","turns":[]}"#).unwrap();
+        assert!(matches!(old, ServerMsg::SessionTurns { host: None, .. }));
+    }
+
+    #[test]
+    fn a_session_attach_refused_frame_has_the_pinned_wire_shape_and_unknown_reasons_decode() {
+        let msg = ServerMsg::SessionAttachRefused {
+            tag: "cody-1".into(),
+            host: Some("sendai".into()),
+            reason: AttachRefusal::StaysOnHost,
+        };
+        let v = serde_json::to_value(&msg).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"type": "session_attach_refused", "tag": "cody-1",
+                "host": "sendai", "reason": "stays_on_host"})
+        );
+        for (reason, wire) in [
+            (AttachRefusal::StaysOnHost, "stays_on_host"),
+            (AttachRefusal::Busy, "busy"),
+            (AttachRefusal::Resync, "resync"),
+        ] {
+            let json =
+                format!(r#"{{"type":"session_attach_refused","tag":"t","reason":"{wire}"}}"#);
+            match serde_json::from_str::<ServerMsg>(&json).unwrap() {
+                ServerMsg::SessionAttachRefused {
+                    reason: got, host, ..
+                } => assert_eq!((got, host), (reason, None)),
+                other => panic!("{other:?}"),
+            }
+        }
+        let future: ServerMsg = serde_json::from_str(
+            r#"{"type":"session_attach_refused","tag":"t","reason":"a_newer_reason"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            future,
+            ServerMsg::SessionAttachRefused {
+                reason: AttachRefusal::Unknown,
+                ..
+            }
+        ));
+        round_trip_server(msg);
+    }
+
+    #[test]
     fn a_session_turn_origin_frame_has_the_pinned_wire_shape_and_decodes_back() {
         let msg = ServerMsg::SessionTurnOrigin {
             tag: "claudia-ABCD1234".into(),
@@ -4350,6 +4476,7 @@ mod tests {
                 }],
                 omitted: 0,
             },
+            host: None,
         };
         let v = serde_json::to_value(&msg).unwrap();
         assert_eq!(v["type"], "session_turn_origin");
@@ -4366,6 +4493,7 @@ mod tests {
             tag,
             turn_id,
             origin: TurnOrigin::TaskWake { items, omitted },
+            ..
         } = serde_json::from_value(v).unwrap()
         else {
             panic!("decodes back to the same frame");
@@ -4455,6 +4583,7 @@ mod tests {
                 user_parts: Vec::new(),
                 origin: None,
             }],
+            host: None,
         });
         round_trip_server(ServerMsg::SessionTurnDelta {
             tag: "fred".into(),
@@ -4469,6 +4598,7 @@ mod tests {
                     origin: None,
                 },
             },
+            host: None,
         });
         round_trip_server(ServerMsg::SessionTurnOrigin {
             tag: "fred".into(),
@@ -4483,6 +4613,7 @@ mod tests {
                 }],
                 omitted: 2,
             },
+            host: None,
         });
         round_trip_server(ServerMsg::SessionState {
             tag: "fred".into(),
@@ -10416,6 +10547,7 @@ mod slash_commands_wire_tests {
         let msg = ServerMsg::SessionTurnDelta {
             tag: "cody-1".into(),
             delta: TurnDelta::TurnStarted { turn: turn.clone() },
+            host: None,
         };
 
         let back: ServerMsg = serde_json::from_value(value_of(&msg)).unwrap();
@@ -11042,6 +11174,7 @@ mod merged_turns_wire_tests {
                     ],
                 },
             },
+            host: None,
         }
     }
 

@@ -364,6 +364,35 @@ async fn main() -> Result<()> {
         ),
     };
 
+    // ── PHI repository exemption audit ────────────────────────────────────────
+    // The built-in PHI list can only be loosened by an explicit, named
+    // `phi_repos_exempt`. When one is in effect, say so, naming the repos and
+    // the config file (names only, never content). A satellite reads its
+    // `[uplink]` table; a primary reads `[push]`.
+    {
+        let table = if satellite.is_some() {
+            "uplink"
+        } else {
+            "push"
+        };
+        let config_file = nostromo::config::default_config_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "(unknown)".to_string());
+        for ex in config.phi_exemptions().context("phi_repos_exempt")? {
+            for w in &ex.warnings {
+                warn!(table = ex.table, "{w}");
+            }
+            if ex.table == table && !ex.exempted.is_empty() {
+                info!(
+                    table,
+                    config = %config_file,
+                    "PHI repository exemption active: {} are no longer withheld (phi_repos_exempt)",
+                    ex.exempted.join(", ")
+                );
+            }
+        }
+    }
+
     // ── IPC server (TCP — iOS / LAN clients) ──────────────────────────────────
     let mut tcp_addr = config.tcp_listen_addr();
     if satellite.is_some() && !tcp_addr.ip().is_loopback() {

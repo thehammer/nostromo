@@ -647,6 +647,7 @@ fn nothing_of_a_notifications_body_path_or_tail_reaches_a_turn_or_a_delta() {
                 tag: "claudia-ABCD1234".into(),
                 turn_id: id,
                 origin,
+                host: None,
             };
             sink.push_str(&serde_json::to_string(&msg).unwrap());
             sink.push('\n');
@@ -1940,6 +1941,7 @@ fn canonical_update() -> crate::ipc::protocol::ServerMsg {
         tag: "claudia-ABCD1234".into(),
         turn_id,
         origin,
+        host: None,
     }
 }
 

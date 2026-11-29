@@ -36,6 +36,14 @@ real CLI 2.1.296 spike captures) and models the permission-prompt flow:
                          Safety nets so a forgotten hold cannot leak a process:
                          it gives up after 120 s (and then ends the turn), and
                          it exits at once when its parent process is gone;
+        TRANSCRIPT:<abs path>
+                         the message is echoed as usual, then every line of that
+                         file is written to stdout as it is (each line one
+                         stream-json frame the test built: assistant text,
+                         tool_use, tool_result, further `isReplay` user prompts),
+                         and a `result` ends the turn. The file is only read.
+                         A relative or unreadable path gives a short "ok" turn
+                         that says `transcript cue refused`;
         WAKE:basic:<abs dir>
                          a scripted background-wake scenario for the QA scripts
                          (scripts/qa/background-wake.sh). Turn 1 runs a background
@@ -145,6 +153,7 @@ AUTH_MIDTURN_CUE = "AUTH_MIDTURN"
 DIE_MIDTURN_CUE = "DIE_MIDTURN"
 HANG_MIDTURN_CUE = "HANG_MIDTURN"
 HOLD_RE = re.compile(r"\bHOLD:(/\S+)")
+TRANSCRIPT_RE = re.compile(r"\bTRANSCRIPT:(/\S+)")
 WAKE_RE = re.compile(r"\bWAKE:([a-z]+):(.+?)\s*$")
 WAKE_GROUPS = 5
 HOLD_POLL_SECONDS = 0.02
@@ -481,6 +490,10 @@ class FakeClaude:
             self.emit_text("ok")
             self.emit_result()
             return
+        transcript = TRANSCRIPT_RE.search(text)
+        if transcript:
+            self.run_transcript(transcript.group(1))
+            return
         wake = WAKE_RE.search(text)
         if wake:
             self.run_wake(wake.group(1), wake.group(2))
@@ -508,6 +521,20 @@ class FakeClaude:
                 return False
             time.sleep(HOLD_POLL_SECONDS)
         return True
+
+    def run_transcript(self, path):
+        """TRANSCRIPT cue: replay the file's lines to stdout verbatim, then end the turn."""
+        try:
+            with open(path, "rb") as f:
+                lines = [ln for ln in f.read().splitlines() if ln.strip()]
+        except OSError:
+            self.emit_text("transcript cue refused")
+            self.emit_result()
+            return
+        for line in lines:
+            self.out.write(line + b"\n")
+        self.out.flush()
+        self.emit_result()
 
     # ---- background wake scenario (WAKE cue) ---------------------------------
 

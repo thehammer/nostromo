@@ -30,11 +30,15 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, error, info, warn};
 
 use crate::config::SatelliteSetup;
+use crate::ipc::chat_safe::{chat_safe, is_chat_safe};
 use crate::ipc::devices::{Egress, SatelliteAdmin};
 use crate::ipc::peer::{
-    outbound, redact_for_uplink_metadata, withheld_msg, PeerTrust, SensitiveTags,
+    outbound, outbound_for_personal_host, redact_for_uplink_metadata, withheld_msg, PeerTrust,
+    SensitiveTags,
 };
-use crate::ipc::protocol::{ClientMsg, HelloRole, ServerMsg, Topic, PROTOCOL_VERSION};
+use crate::ipc::protocol::{
+    AttachRefusal, ClientMsg, HelloRole, ServerMsg, Topic, PROTOCOL_VERSION,
+};
 use crate::ipc::router::{
     ingest_from_satellite, server_msg_host, server_msg_tag, MsgTag, SatelliteRecord,
 };
@@ -55,6 +59,9 @@ const WELCOME_TIMEOUT: Duration = Duration::from_secs(15);
 const PUBLISH_SPACING: Duration = Duration::from_millis(25);
 /// A single-answer routed read's local connection is dropped after this long.
 const ROUTED_TTL: Duration = Duration::from_secs(10);
+/// How often a live routed attach is checked again against the registry and
+/// the sensitive tags, even when the session is idle.
+const ATTACH_RECHECK: Duration = Duration::from_secs(1);
 /// A pending `DeviceList` waits this long for its answer.
 const LIST_TTL: Duration = Duration::from_secs(10);
 /// Most frames kept to replay on reconnect.
@@ -98,16 +105,9 @@ pub struct PhiScope {
     phi: HashSet<String>,
 }
 
-/// A repo or project name in comparable form: lower-case, `-` for spaces and
-/// underscores, no `.git` suffix.
+/// A repo or project name in comparable form (see [`crate::config::normalize_repo_name`]).
 fn norm(name: &str) -> String {
-    let n: String = name
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .map(|c| if c == ' ' || c == '_' { '-' } else { c })
-        .collect();
-    n.strip_suffix(".git").unwrap_or(&n).to_string()
+    crate::config::normalize_repo_name(name)
 }
 
 impl PhiScope {
@@ -405,6 +405,8 @@ pub struct Forwarder {
     tags: SensitiveTags,
     phi: PhiScope,
     publish_topics: Option<Vec<Topic>>,
+    /// Answer routed transcript reads (`[uplink] share_transcripts`).
+    share_transcripts: bool,
 }
 
 impl Forwarder {
@@ -423,11 +425,26 @@ impl Forwarder {
             tags,
             phi: PhiScope::new(phi_repos),
             publish_topics,
+            share_transcripts: true,
         }
+    }
+
+    /// Set `[uplink] share_transcripts` (the default is open).
+    pub fn with_share_transcripts(mut self, share: bool) -> Self {
+        self.share_transcripts = share;
+        self
     }
 
     pub fn phi(&self) -> &PhiScope {
         &self.phi
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn tags(&self) -> &SensitiveTags {
+        &self.tags
     }
 
     /// The frame to publish for a broadcast, or `None` to keep it home.
@@ -463,7 +480,7 @@ impl Forwarder {
             Egress::Work => redact_for_uplink_metadata(msg, &self.host_key, &self.tags)?,
             Egress::Personal => {
                 let msg = self.phi.strip(msg)?;
-                outbound(PeerTrust::Tcp, msg, &self.tags)?
+                outbound_for_personal_host(msg, &self.tags)?
             }
         };
         let stamped = stamp_host(shaped, &self.host)?;
@@ -481,15 +498,53 @@ impl Forwarder {
             return None;
         }
         let msg = self.phi.strip(msg)?;
+        // A routed attach is a chat: no pane content.
+        if matches!(msg, ServerMsg::PaneContent { .. }) {
+            return None;
+        }
         let msg = outbound(PeerTrust::Routed, msg, &self.tags)?;
+        // Transcripts: redacted, capped and bounded (what the primary checks).
+        let transcript_tag = match &msg {
+            ServerMsg::SessionTurns { tag, .. }
+            | ServerMsg::SessionTurnDelta { tag, .. }
+            | ServerMsg::SessionTurnOrigin { tag, .. } => Some(tag.clone()),
+            _ => None,
+        };
+        let msg = chat_safe(msg, &self.host);
         let msg = if server_msg_host(&msg).is_some() {
             stamp_host(msg, &self.host)?
         } else {
             msg
         };
+        // The primary drops a transcript frame `chat_safe` would still change.
+        // Never send one: say the phone's copy must start over instead.
+        if let Some(tag) = transcript_tag {
+            if !is_chat_safe(&msg, &self.host) {
+                return self.attach_refusal(&tag, AttachRefusal::Resync);
+            }
+        }
         // What the primary will accept: unchanged by the network filter.
-        let after = outbound(PeerTrust::Tcp, msg.clone(), &self.tags)?;
+        let after = outbound_for_personal_host(msg.clone(), &self.tags)?;
         (serde_json::to_value(&after).ok()? == serde_json::to_value(&msg).ok()?).then_some(msg)
+    }
+
+    /// The refusal a routed attach is answered with. It carries only the tag
+    /// the requester sent and a fixed reason, so it needs no PHI or sensitive
+    /// filtering (and could not pass it: the focus it names is the one being
+    /// refused). `None` on a host that answers no routed reads.
+    pub fn attach_refusal(&self, tag: &str, reason: AttachRefusal) -> Option<ServerMsg> {
+        (self.egress == Egress::Personal).then(|| ServerMsg::SessionAttachRefused {
+            tag: tag.to_string(),
+            host: Some(self.host.clone()),
+            reason,
+        })
+    }
+
+    /// May a transcript of `tag` be served right now? Not when this host does
+    /// not share transcripts, and not for an unknown or PHI-scoped focus or a
+    /// sensitive one.
+    pub fn attach_allowed(&self, tag: &str) -> bool {
+        self.share_transcripts && self.phi.tag_is_shareable(tag) && !self.tags.tag_is_sensitive(tag)
     }
 
     /// Re-read the daemon's focus registry (the authority on which tag is
@@ -1029,7 +1084,8 @@ pub(super) fn spawn(env: Env) {
         env.sensitive.clone(),
         env.setup.phi_repos.clone(),
         env.setup.uplink.publish_topics.clone(),
-    );
+    )
+    .with_share_transcripts(env.setup.uplink.share_transcripts);
     let shared = Arc::new(Mutex::new(Shared {
         forwarder,
         cache: BTreeMap::new(),
@@ -1402,11 +1458,22 @@ fn handle_request(
         note_dropped("a routed request with an unusable id");
         return;
     }
+    // The tag of an attach: its refusals are typed and name the tag.
+    let attach_tag = match &msg {
+        ClientMsg::SessionAttach { tag, .. } => Some(tag.clone()),
+        _ => None,
+    };
+    let refuse_attach = |shared: &Arc<Mutex<Shared>>, tag: &str, reason: AttachRefusal| {
+        shared.lock().unwrap().forwarder.attach_refusal(tag, reason)
+    };
     if routed.live.len() >= MAX_ROUTED && !routed.live.contains_key(&id) {
-        let _ = out.try_send(UplinkFrame::Reply {
-            id,
-            msg: withheld_msg(),
-        });
+        let frame = match &attach_tag {
+            Some(tag) => refuse_attach(shared, tag, AttachRefusal::Busy),
+            None => Some(withheld_msg()),
+        };
+        if let Some(msg) = frame {
+            let _ = out.try_send(UplinkFrame::Reply { id, msg });
+        }
         return;
     }
     let key = format!("uplink:{id}");
@@ -1420,10 +1487,26 @@ fn handle_request(
         let registry = env.dispatch.focus_registry();
         let mut sh = shared.lock().unwrap();
         sh.forwarder.refresh_registry(&registry);
-        !sh.forwarder.request_allowed(&msg)
+        match &attach_tag {
+            // An attach is refused up front for an unknown, PHI-scoped or
+            // sensitive focus, and on a host that shares no transcripts.
+            Some(tag) => !sh.forwarder.attach_allowed(tag),
+            None => !sh.forwarder.request_allowed(&msg),
+        }
     };
-    let attach = matches!(msg, ClientMsg::SessionAttach { .. });
-    let (tx, mut rx) = mpsc::unbounded_channel::<ServerMsg>();
+    if refused {
+        if let Some(tag) = &attach_tag {
+            // Typed, and no peer is opened: nothing of the focus is read.
+            if routed.live.contains_key(&id) {
+                routed.close(&env.dispatch, &id);
+            }
+            if let Some(msg) = refuse_attach(shared, tag, AttachRefusal::StaysOnHost) {
+                let _ = out.try_send(UplinkFrame::Reply { id, msg });
+            }
+            return;
+        }
+    }
+    let (tx, rx) = mpsc::unbounded_channel::<ServerMsg>();
     if refused {
         let _ = tx.send(withheld_msg());
     } else if !routed.live.contains_key(&id) {
@@ -1432,53 +1515,157 @@ fn handle_request(
     let dispatch = env.dispatch.clone();
     let shared = Arc::clone(shared);
     let out = out.clone();
-    let reply_id = id.clone();
     let key_for_task = key.clone();
-    let is_refused = refused;
     if !refused {
         env.dispatch.run_routed(msg, &key, &tx);
     }
-    let task = tokio::spawn(async move {
-        let started = Instant::now();
-        loop {
-            let next = if attach {
-                rx.recv().await
-            } else {
-                let left = ROUTED_TTL.saturating_sub(started.elapsed());
-                tokio::time::timeout(left, rx.recv())
-                    .await
-                    .unwrap_or_default()
-            };
-            let Some(m) = next else { break };
-            let is_refusal = matches!(m, ServerMsg::Error { .. } | ServerMsg::Withheld { .. });
-            let registry = dispatch.focus_registry();
-            let filtered = {
-                let mut sh = shared.lock().unwrap();
-                sh.forwarder.refresh_registry(&registry);
-                sh.forwarder.reply(m)
-            };
-            if let Some(m) = filtered {
-                if out
-                    .try_send(UplinkFrame::Reply {
-                        id: reply_id.clone(),
-                        msg: m,
-                    })
-                    .is_err()
-                {
-                    note_dropped("a routed reply (the uplink's queue is full)");
-                }
-            }
-            // A refusal ends the read: nothing more will be asked of it.
-            if is_refusal || is_refused {
-                break;
-            }
-        }
-        dispatch.close_routed(&key_for_task);
-    });
+    let task = tokio::spawn(serve_routed(RoutedRead {
+        rx,
+        attach_tag,
+        is_refused: refused,
+        reply_id: id.clone(),
+        out,
+        shared,
+        dispatch,
+        key: key_for_task,
+    }));
     if let Some(old) = routed.live.insert(id, task) {
         old.abort();
     }
     drop(tx);
+}
+
+/// What one routed read's task needs.
+struct RoutedRead {
+    /// The local connection's frames: what the read produced.
+    rx: mpsc::UnboundedReceiver<ServerMsg>,
+    /// The tag of an attach (a live subscription); `None` for a single answer.
+    attach_tag: Option<String>,
+    /// The request was refused up front: the one frame in `rx` is the refusal.
+    is_refused: bool,
+    reply_id: String,
+    out: mpsc::Sender<UplinkFrame>,
+    shared: Arc<Mutex<Shared>>,
+    dispatch: LocalDispatch,
+    key: String,
+}
+
+/// Carry one routed read's frames up the uplink, each through the forwarder,
+/// until it ends. A single answer ends at its first refusal or after
+/// [`ROUTED_TTL`]; an attach lives until the primary detaches it, and ends
+/// itself when its focus stops being shareable (checked on every frame and
+/// every [`ATTACH_RECHECK`], so an idle session is covered) or when a frame
+/// of it could not be queued (`resync`).
+async fn serve_routed(read: RoutedRead) {
+    let RoutedRead {
+        mut rx,
+        attach_tag,
+        is_refused,
+        reply_id,
+        out,
+        shared,
+        dispatch,
+        key,
+    } = read;
+    let attach = attach_tag.is_some();
+    let started = tokio::time::Instant::now();
+    // An attach is checked on a timer too, so a focus that turns sensitive
+    // while its session is idle stops being served within a tick.
+    let mut recheck =
+        tokio::time::interval_at(tokio::time::Instant::now() + ATTACH_RECHECK, ATTACH_RECHECK);
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Set when a reply of this attach could not be queued: the phone's copy has
+    // a gap, so the attach ends with `resync` instead.
+    let mut gap_since: Option<tokio::time::Instant> = None;
+    loop {
+        let frame: Option<ServerMsg> = if attach {
+            tokio::select! {
+                m = rx.recv() => match m {
+                    Some(m) => Some(m),
+                    None => break,
+                },
+                _ = recheck.tick() => None,
+            }
+        } else {
+            let left = ROUTED_TTL.saturating_sub(started.elapsed());
+            match tokio::time::timeout(left, rx.recv())
+                .await
+                .unwrap_or_default()
+            {
+                Some(m) => Some(m),
+                None => break,
+            }
+        };
+        if let Some(tag) = attach_tag.as_deref() {
+            // Still shareable? (Every frame and every tick.)
+            let registry = dispatch.focus_registry();
+            let withdrawn = {
+                let mut sh = shared.lock().unwrap();
+                sh.forwarder.refresh_registry(&registry);
+                (!sh.forwarder.attach_allowed(tag))
+                    .then(|| sh.forwarder.attach_refusal(tag, AttachRefusal::StaysOnHost))
+            };
+            if let Some(refusal) = withdrawn {
+                if let Some(msg) = refusal {
+                    let _ = out.try_send(UplinkFrame::Reply {
+                        id: reply_id.clone(),
+                        msg,
+                    });
+                }
+                break;
+            }
+            // A gap: say so once there is room, and end the read. With no room
+            // for `ROUTED_TTL`, end it without a frame.
+            if let Some(since) = gap_since {
+                let sent = {
+                    let sh = shared.lock().unwrap();
+                    sh.forwarder.attach_refusal(tag, AttachRefusal::Resync)
+                }
+                .is_none_or(|msg| {
+                    out.try_send(UplinkFrame::Reply {
+                        id: reply_id.clone(),
+                        msg,
+                    })
+                    .is_ok()
+                });
+                if sent || since.elapsed() >= ROUTED_TTL {
+                    break;
+                }
+                continue;
+            }
+        }
+        let Some(m) = frame else { continue };
+        let is_refusal = matches!(m, ServerMsg::Error { .. } | ServerMsg::Withheld { .. });
+        let registry = dispatch.focus_registry();
+        let filtered = {
+            let mut sh = shared.lock().unwrap();
+            sh.forwarder.refresh_registry(&registry);
+            sh.forwarder.reply(m)
+        };
+        if let Some(m) = filtered {
+            // A refusal in place of a frame (`resync`) ends the attach.
+            let ends_attach = attach && matches!(m, ServerMsg::SessionAttachRefused { .. });
+            if out
+                .try_send(UplinkFrame::Reply {
+                    id: reply_id.clone(),
+                    msg: m,
+                })
+                .is_err()
+            {
+                note_dropped("a routed reply (the uplink's queue is full)");
+                if attach {
+                    gap_since = Some(tokio::time::Instant::now());
+                }
+            } else if ends_attach {
+                break;
+            }
+        }
+        // A refusal ends the read: nothing more will be asked of it.
+        if is_refusal || is_refused {
+            break;
+        }
+    }
+    dispatch.close_routed(&key);
 }
 
 #[cfg(test)]
@@ -1936,6 +2123,452 @@ mod tests {
         }
     }
 
+    // ── a focus's label and summary on the satellite's way out ───────────────
+
+    const FAKE_GH_TOKEN: &str = "ghp_FAKEfakeFAKEfake0123456789abcd";
+
+    fn focus_text(
+        tag: &str,
+        path: &str,
+        label: &str,
+        summary: &str,
+    ) -> crate::ipc::protocol::FocusMeta {
+        serde_json::from_value(serde_json::json!({
+            "tag": tag, "display_name": "Cody", "agent_name": "cody",
+            "is_built_in": false, "project_path": path,
+            "label": label, "session_summary": summary,
+        }))
+        .unwrap()
+    }
+
+    fn focus_frames_of(meta: &crate::ipc::protocol::FocusMeta) -> Vec<(&'static str, ServerMsg)> {
+        vec![
+            (
+                "FocusCreated",
+                ServerMsg::FocusCreated {
+                    meta: meta.clone(),
+                    host: None,
+                },
+            ),
+            (
+                "FocusRegistryUpdated",
+                ServerMsg::FocusRegistryUpdated {
+                    focuses: vec![meta.clone()],
+                    host: None,
+                },
+            ),
+            (
+                "FocusListResp",
+                ServerMsg::FocusListResp {
+                    focuses: vec![meta.clone()],
+                    host: None,
+                },
+            ),
+        ]
+    }
+
+    fn focuses_of(msg: &ServerMsg) -> Vec<crate::ipc::protocol::FocusMeta> {
+        match msg {
+            ServerMsg::FocusCreated { meta, .. } => vec![meta.clone()],
+            ServerMsg::FocusRegistryUpdated { focuses, .. }
+            | ServerMsg::FocusListResp { focuses, .. } => focuses.clone(),
+            other => panic!("not a focus frame: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_personal_satellite_publishes_a_focus_label_and_summary_redacted_and_bounded() {
+        let long_summary = format!("{} and then some", "s".repeat(300));
+        let meta = focus_text(
+            "cody-b",
+            "/code/blog",
+            &format!("PROJ-9 {FAKE_GH_TOKEN}"),
+            &format!("Line one\nline two {long_summary}"),
+        );
+        for (frame, msg) in focus_frames_of(&meta) {
+            let mut f = forwarder(Egress::Personal);
+            let out = f
+                .publish(msg)
+                .unwrap_or_else(|| panic!("{frame}: not published"));
+            assert_eq!(server_msg_host(&out), Some(Some("kobe")), "{frame}");
+            let json = serde_json::to_string(&out).unwrap();
+            assert!(!json.contains("FAKEfake"), "{frame}: secret leaked: {json}");
+            assert!(!json.contains("/code/blog"), "{frame}: path leaked: {json}");
+            let m = focuses_of(&out).remove(0);
+            let label = m.label.expect("the label is published");
+            assert!(label.starts_with("PROJ-9 [redacted"), "{frame}: {label}");
+            let summary = m.session_summary.expect("the summary is published");
+            assert!(
+                summary.starts_with("Line one line two "),
+                "{frame}: {summary}"
+            );
+            assert!(!summary.contains('\n'));
+            assert_eq!(
+                summary.chars().count(),
+                crate::ipc::peer::FOCUS_SUMMARY_MAX_CHARS,
+                "{frame}"
+            );
+            assert!(summary.ends_with('…'), "{frame}");
+            assert_eq!(m.tag, "cody-b", "{frame}: an ordinary focus keeps its tag");
+        }
+    }
+
+    #[test]
+    fn a_personal_satellite_publishes_a_short_clean_label_and_summary_unchanged() {
+        let meta = focus_text("cody-b", "/code/blog", "PROJ-9", "Refactor the router");
+        for (frame, msg) in focus_frames_of(&meta) {
+            let out = forwarder(Egress::Personal)
+                .publish(msg)
+                .unwrap_or_else(|| panic!("{frame}: not published"));
+            let m = focuses_of(&out).remove(0);
+            assert_eq!(m.label.as_deref(), Some("PROJ-9"), "{frame}");
+            assert_eq!(
+                m.session_summary.as_deref(),
+                Some("Refactor the router"),
+                "{frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_work_satellite_publishes_a_focus_with_no_label_and_no_summary() {
+        let meta = focus_text(
+            "cody-b",
+            "/code/blog",
+            "MARKER-label PROJ-9",
+            "MARKER-summary",
+        );
+        let record = SatelliteRecord {
+            name: "kobe".into(),
+            egress: Egress::Work,
+        };
+        for (frame, msg) in focus_frames_of(&meta) {
+            let out = forwarder(Egress::Work)
+                .publish(msg)
+                .unwrap_or_else(|| panic!("{frame}: not published"));
+            let json = serde_json::to_string(&out).unwrap();
+            assert!(!json.contains("MARKER"), "{frame}: {json}");
+            assert!(!json.contains("PROJ-9"), "{frame}: {json}");
+            assert!(!json.contains("/code/blog"), "{frame}: {json}");
+            let m = focuses_of(&out).remove(0);
+            assert!(m.label.is_none() && m.session_summary.is_none(), "{frame}");
+            assert!(
+                ingest_from_satellite(&record, out, &SensitiveTags::default()).is_ok(),
+                "{frame}: the primary takes what the work satellite sends"
+            );
+        }
+    }
+
+    #[test]
+    fn a_personal_satellite_sends_no_label_or_summary_for_a_sensitive_focus() {
+        let tags = SensitiveTags::default();
+        tags.mark_tag("cody-secret-title");
+        let meta = focus_text(
+            "cody-secret-title",
+            "/code/blog",
+            "LABEL-SECRET",
+            "SUMMARY-SECRET",
+        );
+        for (frame, msg) in focus_frames_of(&meta) {
+            let mut f = Forwarder::new(
+                "kobe".into(),
+                Egress::Personal,
+                key(),
+                tags.clone(),
+                vec![],
+                None,
+            );
+            let out = f
+                .publish(msg)
+                .unwrap_or_else(|| panic!("{frame}: not published"));
+            let json = serde_json::to_string(&out).unwrap();
+            assert!(!json.contains("SECRET"), "{frame}: {json}");
+            let m = focuses_of(&out).remove(0);
+            assert!(m.label.is_none() && m.session_summary.is_none(), "{frame}");
+            assert_eq!(m.tag, tags.opaque_tag("cody-secret-title"), "{frame}");
+            assert_eq!(m.display_name, "cody", "{frame}");
+        }
+    }
+
+    #[test]
+    fn a_phi_scoped_focus_is_not_published_with_or_without_its_text() {
+        let phi = focus_text(
+            "cody-a",
+            "/code/admin-portal",
+            "PHI-LABEL",
+            "PHI-SUMMARY secret patient context",
+        );
+        let ok = focus_text("cody-b", "/code/blog", "PROJ-9", "Refactor the router");
+        // Alone: no focus goes out (a list may go out empty).
+        for (frame, msg) in focus_frames_of(&phi) {
+            let mut f = forwarder(Egress::Personal);
+            if let Some(out) = f.publish(msg) {
+                assert!(
+                    focuses_of(&out).is_empty(),
+                    "{frame}: a PHI focus was published: {out:?}"
+                );
+            }
+        }
+        // In a list with an ordinary focus: only the ordinary one, with its text.
+        for msg in [
+            ServerMsg::FocusListResp {
+                focuses: vec![phi.clone(), ok.clone()],
+                host: None,
+            },
+            ServerMsg::FocusRegistryUpdated {
+                focuses: vec![phi.clone(), ok.clone()],
+                host: None,
+            },
+        ] {
+            let mut f = forwarder(Egress::Personal);
+            let out = f.publish(msg).expect("the ordinary focus is published");
+            let json = serde_json::to_string(&out).unwrap();
+            assert!(!json.contains("PHI-"), "{json}");
+            let metas = focuses_of(&out);
+            assert_eq!(metas.len(), 1);
+            assert_eq!(metas[0].tag, "cody-b");
+            assert_eq!(metas[0].label.as_deref(), Some("PROJ-9"));
+            assert_eq!(
+                metas[0].session_summary.as_deref(),
+                Some("Refactor the router")
+            );
+        }
+        // A focus replayed after the registry learned it is PHI stays home.
+        let mut f = forwarder(Egress::Personal);
+        f.refresh_registry(std::slice::from_ref(&phi));
+        let created = ServerMsg::FocusCreated {
+            meta: phi,
+            host: None,
+        };
+        assert!(f.republish(created).is_none());
+    }
+
+    #[test]
+    fn a_personal_satellites_routed_focus_list_reply_carries_redacted_bounded_text() {
+        let meta = focus_text(
+            "cody-b",
+            "/code/blog",
+            &format!("PROJ-9 {FAKE_GH_TOKEN}"),
+            &format!("Line one\nline two {}", "s".repeat(300)),
+        );
+        let list = ServerMsg::FocusListResp {
+            focuses: vec![meta],
+            host: None,
+        };
+        let out = forwarder(Egress::Personal)
+            .reply(list)
+            .expect("a personal host answers a routed focus list");
+        assert_eq!(server_msg_host(&out), Some(Some("kobe")));
+        let json = serde_json::to_string(&out).unwrap();
+        assert!(!json.contains("FAKEfake"), "{json}");
+        assert!(!json.contains("/code/blog"), "{json}");
+        let m = focuses_of(&out).remove(0);
+        assert!(m.label.as_deref().unwrap().starts_with("PROJ-9 [redacted"));
+        let summary = m.session_summary.unwrap();
+        assert!(summary.starts_with("Line one line two "), "{summary}");
+        assert_eq!(
+            summary.chars().count(),
+            crate::ipc::peer::FOCUS_SUMMARY_MAX_CHARS
+        );
+        assert!(summary.ends_with('…'));
+    }
+
+    #[test]
+    fn a_personal_satellites_routed_focus_list_reply_keeps_clean_text_unchanged() {
+        let list = ServerMsg::FocusListResp {
+            focuses: vec![focus_text(
+                "cody-b",
+                "/code/blog",
+                "PROJ-9",
+                "Refactor the router",
+            )],
+            host: None,
+        };
+        let out = forwarder(Egress::Personal).reply(list).unwrap();
+        let m = focuses_of(&out).remove(0);
+        assert_eq!(m.label.as_deref(), Some("PROJ-9"));
+        assert_eq!(m.session_summary.as_deref(), Some("Refactor the router"));
+    }
+
+    #[test]
+    fn a_routed_focus_list_reply_withholds_sensitive_and_phi_focus_text() {
+        let tags = SensitiveTags::default();
+        tags.mark_tag("cody-secret-title");
+        let f = Forwarder::new(
+            "kobe".into(),
+            Egress::Personal,
+            key(),
+            tags.clone(),
+            vec!["admin-portal".into()],
+            None,
+        );
+        let list = ServerMsg::FocusListResp {
+            focuses: vec![
+                focus_text("cody-a", "/code/admin-portal", "PHI-LABEL", "PHI-SUMMARY"),
+                focus_text(
+                    "cody-secret-title",
+                    "/code/blog",
+                    "LABEL-SECRET",
+                    "SUMMARY-SECRET",
+                ),
+                focus_text("cody-b", "/code/blog", "PROJ-9", "Refactor the router"),
+            ],
+            host: None,
+        };
+        let out = f.reply(list).expect("answered");
+        let json = serde_json::to_string(&out).unwrap();
+        assert!(!json.contains("PHI-"), "{json}");
+        assert!(!json.contains("SECRET"), "{json}");
+        let metas = focuses_of(&out);
+        assert_eq!(metas.len(), 2, "the PHI focus is gone: {json}");
+        assert_eq!(metas[1].label.as_deref(), Some("PROJ-9"));
+    }
+
+    #[test]
+    fn a_work_satellite_answers_no_routed_focus_list_even_with_text() {
+        let list = ServerMsg::FocusListResp {
+            focuses: vec![focus_text("cody-b", "/code/blog", "PROJ-9", "summary")],
+            host: None,
+        };
+        assert!(forwarder(Egress::Work).reply(list).is_none());
+    }
+
+    // ── the PHI exemption, at the satellite's filter ─────────────────────────
+
+    /// A personal satellite's forwarder, built the way the daemon builds it: its
+    /// PHI list comes from the `[uplink]` table through `satellite_setup`.
+    fn forwarder_from_uplink_table(extra_keys: &str) -> Forwarder {
+        let cfg: crate::config::Config = toml::from_str(&format!(
+            "host_name = \"kobe\"\n[uplink]\nurl = \"ws://primary.example:47101\"\negress = \"personal\"\n{extra_keys}\n"
+        ))
+        .unwrap();
+        let setup = cfg.satellite_setup().unwrap();
+        Forwarder::new(
+            setup.host.clone(),
+            setup.uplink.egress,
+            key(),
+            SensitiveTags::default(),
+            setup.phi_repos,
+            None,
+        )
+    }
+
+    /// The registry every exemption test publishes: one focus per repository.
+    fn four_focuses() -> Vec<crate::ipc::protocol::FocusMeta> {
+        vec![
+            focus("cody-ap", "/code/admin-portal"),
+            focus("cody-rm", "/code/referral-monitor"),
+            focus("cody-ledger", "/code/ledger"),
+            focus("cody-blog", "/code/blog"),
+        ]
+    }
+
+    /// The focus tags that survive publishing the four-focus registry.
+    fn published_focus_tags(f: &mut Forwarder) -> Vec<String> {
+        let list = ServerMsg::FocusListResp {
+            focuses: four_focuses(),
+            host: None,
+        };
+        match f.publish(list).expect("the ordinary focus is published") {
+            ServerMsg::FocusListResp { focuses, .. } => {
+                focuses.into_iter().map(|m| m.tag).collect()
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn count_is_published(f: &mut Forwarder, tag: &str) -> bool {
+        f.publish(ServerMsg::ApprovalPending {
+            tag: tag.into(),
+            count: 1,
+            host: None,
+        })
+        .is_some()
+    }
+
+    fn published_job_ids(f: &mut Forwarder) -> Vec<String> {
+        let out = f
+            .publish(jobs_msg(vec![
+                job("aaaaaaaa", "/code/admin-portal"),
+                job("bbbbbbbb", "/code/referral-monitor"),
+                job("cccccccc", "/code/ledger"),
+                job("dddddddd", "/code/blog"),
+            ]))
+            .expect("the ordinary job is published");
+        match out {
+            ServerMsg::MotherJobs { jobs, .. } => jobs.into_iter().map(|j| j.id).collect(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn without_an_exemption_both_built_in_phi_repos_are_withheld() {
+        let mut f = forwarder_from_uplink_table("phi_repos = [\"ledger\"]");
+        assert_eq!(published_focus_tags(&mut f), ["cody-blog"]);
+        assert!(!count_is_published(&mut f, "cody-ap"));
+        assert!(!count_is_published(&mut f, "cody-rm"));
+        assert!(!count_is_published(&mut f, "cody-ledger"));
+        assert!(count_is_published(&mut f, "cody-blog"));
+        assert_eq!(published_job_ids(&mut f), ["dddddddd"]);
+    }
+
+    #[test]
+    fn an_exempted_repo_goes_through_while_an_added_phi_repo_and_the_other_built_in_stay_home() {
+        let mut f = forwarder_from_uplink_table(
+            "phi_repos = [\"ledger\"]\nphi_repos_exempt = [\"admin-portal\"]",
+        );
+        // The focus list: admin-portal is now ordinary; ledger and referral-monitor are not.
+        assert_eq!(published_focus_tags(&mut f), ["cody-ap", "cody-blog"]);
+        // Frames about each focus.
+        assert!(count_is_published(&mut f, "cody-ap"));
+        assert!(count_is_published(&mut f, "cody-blog"));
+        assert!(!count_is_published(&mut f, "cody-rm"));
+        assert!(!count_is_published(&mut f, "cody-ledger"));
+        // Mother jobs, in full text, by repository.
+        assert_eq!(published_job_ids(&mut f), ["aaaaaaaa", "dddddddd"]);
+        // Routed reads follow the same scope.
+        f.refresh_registry(&four_focuses());
+        let attach = |tag: &str| ClientMsg::SessionAttach {
+            tag: tag.into(),
+            host: None,
+        };
+        assert!(f.request_allowed(&attach("cody-ap")));
+        assert!(!f.request_allowed(&attach("cody-rm")));
+        assert!(!f.request_allowed(&attach("cody-ledger")));
+        // And so does the name matching, worktrees included.
+        assert!(!f.phi().name_is_phi("admin-portal"));
+        assert!(!f.phi().name_is_phi("admin-portal-feat-x"));
+        assert!(!f.phi().path_is_phi("/code/admin-portal/src"));
+        assert!(f.phi().name_is_phi("referral-monitor-feat-x"));
+        assert!(f.phi().name_is_phi("ledger"));
+    }
+
+    #[test]
+    fn exempting_both_built_ins_leaves_only_the_added_repos_withheld() {
+        let mut f = forwarder_from_uplink_table(
+            "phi_repos = [\"ledger\"]\nphi_repos_exempt = [\"Admin-Portal\", \"referral-monitor\"]",
+        );
+        assert_eq!(
+            published_focus_tags(&mut f),
+            ["cody-ap", "cody-rm", "cody-blog"]
+        );
+        assert_eq!(
+            published_job_ids(&mut f),
+            ["aaaaaaaa", "bbbbbbbb", "dddddddd"]
+        );
+        assert!(!count_is_published(&mut f, "cody-ledger"));
+    }
+
+    #[test]
+    fn a_name_in_both_phi_repos_and_phi_repos_exempt_is_still_withheld_by_the_satellite() {
+        let mut f = forwarder_from_uplink_table(
+            "phi_repos = [\"admin-portal\"]\nphi_repos_exempt = [\"admin-portal\"]",
+        );
+        assert_eq!(published_focus_tags(&mut f), ["cody-ledger", "cody-blog"]);
+        assert!(!count_is_published(&mut f, "cody-ap"));
+        assert_eq!(published_job_ids(&mut f), ["cccccccc", "dddddddd"]);
+    }
+
     #[test]
     fn publish_topics_narrow_what_is_sent() {
         let mut f = Forwarder::new(
@@ -1989,6 +2622,128 @@ mod tests {
             }),
             "an unknown tag is refused"
         );
+    }
+
+    const GH: &str = "ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
+
+    fn turns_frame(tag: &str, content: &str) -> ServerMsg {
+        ServerMsg::SessionTurns {
+            tag: tag.into(),
+            turns: vec![crate::ipc::stream_json::Turn {
+                id: "t0".into(),
+                user_input: "hi".into(),
+                timestamp: None,
+                blocks: vec![crate::ipc::stream_json::TurnBlock::ToolResult {
+                    content: content.into(),
+                    is_error: false,
+                    tool_use_id: None,
+                    ts: None,
+                    parent_tool_use_id: None,
+                }],
+                is_complete: true,
+                origin: None,
+                user_parts: Vec::new(),
+            }],
+            host: None,
+        }
+    }
+
+    #[test]
+    fn a_transcript_reply_is_stamped_and_chat_safe() {
+        let mut f = forwarder(Egress::Personal);
+        f.refresh_registry(&[focus("cody-b", "/code/blog")]);
+        let out = f
+            .reply(turns_frame(
+                "cody-b",
+                &format!("key {GH} {}", "p".repeat(40_000)),
+            ))
+            .expect("a transcript of a shareable focus is answered");
+        let json = serde_json::to_string(&out).unwrap();
+        assert!(!json.contains(GH), "{json}");
+        assert_eq!(server_msg_host(&out), Some(Some("kobe")));
+        let ServerMsg::SessionTurns { turns, .. } = &out else {
+            panic!("{out:?}")
+        };
+        let crate::ipc::stream_json::TurnBlock::ToolResult { content, .. } = &turns[0].blocks[0]
+        else {
+            panic!()
+        };
+        assert!(content.len() <= crate::ipc::chat_safe::TOOL_OUTPUT_CAP);
+        assert!(content.ends_with("[truncated, full output on kobe]"));
+        // What the primary will check, it accepts.
+        assert!(crate::ipc::chat_safe::is_chat_safe(&out, "kobe"));
+        // A transcript of an unknown focus is not answered.
+        assert!(f.reply(turns_frame("cody-unknown", "x")).is_none());
+    }
+
+    #[test]
+    fn a_routed_attach_carries_no_pane_content() {
+        let mut f = forwarder(Egress::Personal);
+        f.refresh_registry(&[focus("cody-b", "/code/blog")]);
+        let pane = ServerMsg::PaneContent {
+            tag: "cody-b".into(),
+            pane_id: "p".into(),
+            content: crate::ipc::protocol::PaneContentWire::Text { text: "hi".into() },
+            freshness: None,
+            address: None,
+        };
+        assert!(f.reply(pane).is_none());
+    }
+
+    #[test]
+    fn a_transcript_or_an_attach_refusal_is_never_published() {
+        let mut f = forwarder(Egress::Personal);
+        f.refresh_registry(&[focus("cody-b", "/code/blog")]);
+        let frames = [
+            f.reply(turns_frame("cody-b", "ok")).unwrap(),
+            f.attach_refusal("cody-b", AttachRefusal::Busy).unwrap(),
+        ];
+        for frame in frames {
+            assert!(f.publish(frame).is_none());
+        }
+    }
+
+    #[test]
+    fn a_transcript_is_served_only_for_a_known_shareable_focus_on_a_sharing_host() {
+        let tags = SensitiveTags::in_memory();
+        let make = |egress, share| {
+            let mut f = Forwarder::new(
+                "kobe".into(),
+                egress,
+                key(),
+                tags.clone(),
+                vec!["admin-portal".into()],
+                None,
+            )
+            .with_share_transcripts(share);
+            f.refresh_registry(&[
+                focus("cody-phi", "/code/admin-portal"),
+                focus("cody-b", "/code/blog"),
+                focus("cody-s", "/code/blog"),
+            ]);
+            f
+        };
+        tags.mark_tag("cody-s");
+        let f = make(Egress::Personal, true);
+        assert!(f.attach_allowed("cody-b"));
+        assert!(!f.attach_allowed("cody-phi"), "a PHI repo");
+        assert!(!f.attach_allowed("cody-s"), "a sensitive focus");
+        assert!(!f.attach_allowed("cody-unknown"), "an unknown focus");
+        assert!(
+            !make(Egress::Personal, false).attach_allowed("cody-b"),
+            "share_transcripts = false"
+        );
+        // The refusal names the host and focus; a work host answers nothing.
+        match f.attach_refusal("cody-b", AttachRefusal::StaysOnHost) {
+            Some(ServerMsg::SessionAttachRefused { tag, host, reason }) => assert_eq!(
+                (tag.as_str(), host.as_deref(), reason),
+                ("cody-b", Some("kobe"), AttachRefusal::StaysOnHost)
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert!(make(Egress::Work, true)
+            .attach_refusal("cody-b", AttachRefusal::StaysOnHost)
+            .is_none());
     }
 
     #[test]
@@ -2523,6 +3278,46 @@ mod tests {
             );
         }
 
+        /// The daemon's focus registry, as `handle_request` re-reads it.
+        fn set_registry(&self, focuses: Vec<crate::ipc::protocol::FocusMeta>) {
+            self.mgr.lock().unwrap().set_focus_registry(focuses);
+        }
+
+        /// The primary routes a `SessionAttach` of `tag` under `id`.
+        fn attach(&mut self, id: &str, tag: &str) {
+            handle_request(
+                &self.env,
+                &self.shared,
+                &mut self.routed,
+                &self.out,
+                true,
+                id.to_string(),
+                ClientMsg::SessionAttach {
+                    tag: tag.to_string(),
+                    host: None,
+                },
+            );
+        }
+
+        /// The next reply must be this refusal of `tag`.
+        async fn expect_refusal(&mut self, id: &str, tag: &str, want: AttachRefusal) {
+            let (answered, msg) = self.next_reply().await;
+            assert_eq!(answered, id);
+            match msg {
+                ServerMsg::SessionAttachRefused {
+                    tag: t,
+                    host,
+                    reason,
+                } => {
+                    assert_eq!(
+                        (t.as_str(), host.as_deref(), reason),
+                        (tag, Some("kobe"), want)
+                    );
+                }
+                other => panic!("expected a typed refusal, got {other:?}"),
+            }
+        }
+
         /// Is a local connection standing in for the requester `id` open?
         fn opened(&self, id: &str) -> bool {
             self.mgr
@@ -2622,6 +3417,222 @@ mod tests {
         rig.request("");
         assert!(!rig.opened(""), "no read was opened");
         rig.assert_silent().await;
+    }
+
+    // ── a routed attach: typed refusals, the re-check, resync ─────────────────
+
+    #[tokio::test]
+    async fn an_attach_for_an_unknown_phi_or_sensitive_focus_is_refused_typed_and_opens_nothing() {
+        let mut rig = RoutedRig::new();
+        rig.set_registry(vec![
+            focus("cody-phi", "/code/admin-portal-feat-x"),
+            focus("cody-s", "/code/blog"),
+            focus("cody-b", "/code/blog"),
+        ]);
+        rig.env.sensitive.mark_tag("cody-s");
+        for (id, tag) in [("a1", "cody-unknown"), ("a2", "cody-phi"), ("a3", "cody-s")] {
+            rig.attach(id, tag);
+            rig.expect_refusal(id, tag, AttachRefusal::StaysOnHost)
+                .await;
+            assert!(!rig.opened(id), "{tag}: no peer was opened");
+        }
+        rig.assert_silent().await;
+    }
+
+    #[tokio::test]
+    async fn a_host_that_shares_no_transcripts_refuses_every_attach_but_answers_other_reads() {
+        let mut rig = RoutedRig::new();
+        rig.set_registry(vec![focus("cody-b", "/code/blog")]);
+        {
+            let mut sh = shared_for(Egress::Personal, &rig.env.sensitive);
+            sh.forwarder = sh.forwarder.with_share_transcripts(false);
+            *rig.shared.lock().unwrap() = sh;
+        }
+        rig.attach("a1", "cody-b");
+        rig.expect_refusal("a1", "cody-b", AttachRefusal::StaysOnHost)
+            .await;
+        assert!(!rig.opened("a1"));
+        rig.request("r1");
+        let (_, msg) = rig.next_reply().await;
+        assert!(matches!(msg, ServerMsg::SessionListResp { .. }), "{msg:?}");
+    }
+
+    #[tokio::test]
+    async fn an_attach_beyond_the_cap_is_answered_busy() {
+        let mut rig = RoutedRig::new();
+        rig.set_registry(vec![focus("cody-b", "/code/blog")]);
+        rig.fill_to_the_cap().await;
+        rig.attach("one-too-many", "cody-b");
+        rig.expect_refusal("one-too-many", "cody-b", AttachRefusal::Busy)
+            .await;
+        assert!(!rig.opened("one-too-many"));
+    }
+
+    #[tokio::test]
+    async fn a_work_satellite_answers_no_routed_read_and_opens_no_peer() {
+        let mut rig = RoutedRig::new();
+        rig.set_registry(vec![focus("cody-b", "/code/blog")]);
+        // A crafted primary asks anyway: `personal` is false for a work host.
+        for (id, msg) in [
+            ("r1", ClientMsg::SessionList { host: None }),
+            (
+                "a1",
+                ClientMsg::SessionAttach {
+                    tag: "cody-b".into(),
+                    host: None,
+                },
+            ),
+        ] {
+            handle_request(
+                &rig.env,
+                &rig.shared,
+                &mut rig.routed,
+                &rig.out,
+                false,
+                id.to_string(),
+                msg,
+            );
+            assert!(!rig.opened(id), "{id}: a work host opens no routed peer");
+        }
+        rig.assert_silent().await;
+    }
+
+    /// The frames of an attach, fed by hand, through `serve_routed`.
+    struct AttachTask {
+        feed: mpsc::UnboundedSender<ServerMsg>,
+        out_rx: mpsc::Receiver<UplinkFrame>,
+        out: mpsc::Sender<UplinkFrame>,
+        task: tokio::task::JoinHandle<()>,
+        rig: RoutedRig,
+    }
+
+    fn start_attach_task(out_capacity: usize) -> AttachTask {
+        let rig = RoutedRig::new();
+        rig.set_registry(vec![focus("cody-b", "/code/blog")]);
+        let (feed, rx) = mpsc::unbounded_channel();
+        let (out, out_rx) = mpsc::channel(out_capacity);
+        let task = tokio::spawn(serve_routed(RoutedRead {
+            rx,
+            attach_tag: Some("cody-b".into()),
+            is_refused: false,
+            reply_id: "a1".into(),
+            out: out.clone(),
+            shared: Arc::clone(&rig.shared),
+            dispatch: rig.env.dispatch.clone(),
+            key: "uplink:a1".into(),
+        }));
+        AttachTask {
+            feed,
+            out_rx,
+            out,
+            task,
+            rig,
+        }
+    }
+
+    fn state_frame() -> ServerMsg {
+        ServerMsg::SessionState {
+            tag: "cody-b".into(),
+            state: crate::ipc::stream_json::SessionState::Idle,
+            host: None,
+        }
+    }
+
+    fn reply_msg(frame: UplinkFrame) -> ServerMsg {
+        match frame {
+            UplinkFrame::Reply { msg, .. } => msg,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_focus_that_turns_sensitive_while_idle_is_refused_within_two_seconds() {
+        let mut t = start_attach_task(8);
+        t.feed.send(state_frame()).unwrap();
+        assert!(matches!(
+            reply_msg(t.out_rx.recv().await.unwrap()),
+            ServerMsg::SessionState { .. }
+        ));
+        // The session is idle: no frame arrives. The focus becomes sensitive.
+        t.rig.env.sensitive.mark_tag("cody-b");
+        tokio::time::sleep(Duration::from_millis(1900)).await;
+        match reply_msg(t.out_rx.try_recv().expect("refused within 2 s")) {
+            ServerMsg::SessionAttachRefused { reason, .. } => {
+                assert_eq!(reason, AttachRefusal::StaysOnHost)
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(t.task.await.is_ok(), "the read ended");
+        // And nothing more is sent for it.
+        let _ = t.feed.send(state_frame());
+        assert!(t.out_rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_focus_that_turns_phi_scoped_is_refused_on_its_next_frame() {
+        let mut t = start_attach_task(8);
+        t.rig
+            .set_registry(vec![focus("cody-b", "/code/admin-portal-feat-x")]);
+        t.feed.send(state_frame()).unwrap();
+        match reply_msg(t.out_rx.recv().await.unwrap()) {
+            ServerMsg::SessionAttachRefused { reason, .. } => {
+                assert_eq!(reason, AttachRefusal::StaysOnHost)
+            }
+            other => panic!("the frame must not be sent: {other:?}"),
+        }
+        assert!(t.out_rx.try_recv().is_err(), "no transcript frame follows");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_reply_ends_the_attach_with_resync_once_there_is_room() {
+        let mut t = start_attach_task(1);
+        // The uplink queue is full of something else.
+        t.out
+            .try_send(UplinkFrame::Reply {
+                id: "other".into(),
+                msg: ServerMsg::Pong,
+            })
+            .unwrap();
+        t.feed.send(state_frame()).unwrap(); // dropped: the gap
+        t.feed.send(state_frame()).unwrap(); // no room for the refusal yet
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!t.task.is_finished(), "waiting for room");
+        // Room again: the refusal goes out (on the next tick) and the read ends.
+        assert!(matches!(
+            reply_msg(t.out_rx.recv().await.unwrap()),
+            ServerMsg::Pong
+        ));
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        match reply_msg(t.out_rx.try_recv().expect("the resync refusal")) {
+            ServerMsg::SessionAttachRefused { reason, tag, .. } => {
+                assert_eq!((reason, tag.as_str()), (AttachRefusal::Resync, "cody-b"))
+            }
+            other => panic!("{other:?}"),
+        }
+        t.task.await.unwrap();
+        assert!(t.out_rx.try_recv().is_err(), "nothing after the resync");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_attach_that_finds_no_room_for_the_resync_ends_silently_after_the_ttl() {
+        let mut t = start_attach_task(1);
+        t.out
+            .try_send(UplinkFrame::Reply {
+                id: "other".into(),
+                msg: ServerMsg::Pong,
+            })
+            .unwrap();
+        t.feed.send(state_frame()).unwrap();
+        tokio::time::sleep(ROUTED_TTL + Duration::from_secs(2)).await;
+        assert!(t.task.is_finished(), "gave up");
+        // Only the filler is in the queue: no refusal was ever sent.
+        assert!(matches!(
+            reply_msg(t.out_rx.try_recv().unwrap()),
+            ServerMsg::Pong
+        ));
+        assert!(t.out_rx.try_recv().is_err());
     }
 
     // ── a pairing cancel is not lost to a full queue ──────────────────────────

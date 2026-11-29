@@ -1,0 +1,15 @@
+{
+  "type": "session_turn_delta",
+  "tag": "cody-1",
+  "delta": {
+    "delta": "turn_started",
+    "turn": {
+      "id": "t4",
+      "user_input": "Rotate the key [redacted: api-token] now.",
+      "timestamp": "2026-11-28T12:00:00.000Z",
+      "blocks": [],
+      "is_complete": false
+    }
+  },
+  "host": "studio"
+}

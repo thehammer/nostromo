@@ -325,7 +325,7 @@ pub struct PaneRegistry {
     /// is process-lifetime observability about what a *client* did, not part
     /// of what a pane *is*. A report surviving a daemon restart would claim a
     /// client-side fact the daemon has no way to still vouch for.
-    rendered_shapes: HashMap<(String, String), RenderedShapeReport>,
+    rendered_shapes: hudson_core::observe::Reports<chrono::DateTime<chrono::Utc>>,
     /// Told when a mutation changes a focus's pane ids. Not persisted.
     pane_set_hook: Option<PaneSetHook>,
     /// tag → the terminal leaves (`terminal-<8 hex>`) the `TerminalManager`
@@ -347,22 +347,17 @@ pub struct PaneRegistry {
 const MIGRATION_TERI_CHAT_AT_BOTTOM: &str = "teri-chat-at-bottom";
 
 /// A client's report of what it actually rendered for one `(window_id, tag)`
-/// pair, as recorded by [`PaneRegistry::record_rendered_shape`].
-#[derive(Debug, Clone)]
-pub struct RenderedShapeReport {
-    /// Pane ids the reporting window's view hierarchy held for this tag, as
-    /// of `reported_at`.
-    pub pane_ids: Vec<String>,
-    /// The client's own wall-clock timestamp for this shape (not the
-    /// daemon's receipt time) — the basis for the age a caller sees back.
-    pub reported_at: chrono::DateTime<chrono::Utc>,
-    /// The connection this report arrived on. Never surfaced to a tool
-    /// caller — it exists solely so [`PaneRegistry::prune_rendered_shapes_for_conn`]
-    /// can remove exactly the entries a dropped connection contributed,
-    /// without clobbering a fresher report a reconnect already sent under a
-    /// new connection for the same window id.
-    conn_key: String,
-}
+/// pair, as recorded by [`PaneRegistry::record_rendered_shape`]: Hudson's
+/// [`hudson_core::observe::Report`], stamped with the client's own wall clock.
+///
+/// `pane_ids` are the pane ids the reporting window's view hierarchy held for
+/// the tag as of `reported_at`, which is the client's timestamp for the shape
+/// (not the daemon's receipt time) and the basis for the age a caller sees
+/// back. The connection a report arrived on is kept inside Hudson and never
+/// surfaced to a tool caller: it exists so that
+/// [`PaneRegistry::prune_rendered_shapes_for_conn`] removes exactly the
+/// entries a dropped connection contributed.
+pub type RenderedShapeReport = hudson_core::observe::Report<chrono::DateTime<chrono::Utc>>;
 
 impl Default for PaneRegistry {
     fn default() -> Self {
@@ -385,7 +380,7 @@ impl PaneRegistry {
             bindings,
             painted: HashMap::new(),
             view_focus_lru: HashMap::new(),
-            rendered_shapes: HashMap::new(),
+            rendered_shapes: hudson_core::observe::Reports::new(),
             pane_set_hook: None,
             terminal_leaves: HashMap::new(),
             migrations,
@@ -403,7 +398,7 @@ impl PaneRegistry {
             bindings: HashMap::new(),
             painted: HashMap::new(),
             view_focus_lru: HashMap::new(),
-            rendered_shapes: HashMap::new(),
+            rendered_shapes: hudson_core::observe::Reports::new(),
             pane_set_hook: None,
             terminal_leaves: HashMap::new(),
             migrations: BTreeSet::new(),
@@ -792,14 +787,8 @@ impl PaneRegistry {
         pane_ids: Vec<String>,
         reported_at: chrono::DateTime<chrono::Utc>,
     ) {
-        self.rendered_shapes.insert(
-            (window_id.to_string(), tag.to_string()),
-            RenderedShapeReport {
-                pane_ids,
-                reported_at,
-                conn_key: conn_key.to_string(),
-            },
-        );
+        self.rendered_shapes
+            .record(conn_key, window_id, tag, pane_ids, reported_at);
     }
 
     /// Every window's rendered-shape report for `tag`, as `(window_id,
@@ -808,14 +797,7 @@ impl PaneRegistry {
     /// that as "unknown", never as "agrees" (see the `nostromo.get_render_state`
     /// handler).
     pub fn rendered_shapes_for_tag(&self, tag: &str) -> Vec<(String, &RenderedShapeReport)> {
-        let mut out: Vec<(String, &RenderedShapeReport)> = self
-            .rendered_shapes
-            .iter()
-            .filter(|((_, t), _)| t == tag)
-            .map(|((window_id, _), report)| (window_id.clone(), report))
-            .collect();
-        out.sort_by(|a, b| a.0.cmp(&b.0));
-        out
+        self.rendered_shapes.for_surface(tag)
     }
 
     /// Whether `pane_id` is in `tag`'s tree and at least one window's latest
@@ -825,10 +807,7 @@ impl PaneRegistry {
         self.trees
             .get(tag)
             .is_some_and(|t| t.pane_ids().iter().any(|id| id == pane_id))
-            && self
-                .rendered_shapes_for_tag(tag)
-                .iter()
-                .any(|(_, report)| report.pane_ids.iter().any(|id| id == pane_id))
+            && self.rendered_shapes.is_rendered(tag, pane_id)
     }
 
     /// Drop every rendered-shape report that arrived on `conn_key` — called
@@ -838,8 +817,7 @@ impl PaneRegistry {
     /// pruning an old connection can never clobber a fresher report a
     /// reconnect already sent under a new connection for the same window id.
     pub fn prune_rendered_shapes_for_conn(&mut self, conn_key: &str) {
-        self.rendered_shapes
-            .retain(|_, report| report.conn_key != conn_key);
+        self.rendered_shapes.drop_connection(conn_key);
     }
 
     // ── mutations ──────────────────────────────────────────────────────────────

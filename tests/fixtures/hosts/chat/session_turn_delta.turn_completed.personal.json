@@ -1,0 +1,16 @@
+{
+  "type": "session_turn_delta",
+  "tag": "cody-1",
+  "delta": {
+    "delta": "turn_completed",
+    "turn_id": "t4",
+    "summary": {
+      "duration_ms": 12345,
+      "cost_usd": 0.0421,
+      "is_error": false,
+      "interrupted": false
+    },
+    "context_tokens": 48210
+  },
+  "host": "studio"
+}
