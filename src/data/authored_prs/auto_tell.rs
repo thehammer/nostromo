@@ -4,22 +4,25 @@
 //! The list already works out which focus owns each PR and when a PR needs
 //! attention its owner has not been told about (the row's `pill`). "Tell
 //! <focus>" turns that into a message on one explicit click. This does the
-//! same thing for the case that needs no judgement, with no click: a PR a
-//! Mother job opened, whose owner is the focus that queued the job.
+//! same thing with no click, for a PR with one known owner: the focus that
+//! queued the Mother job that opened it, the focus the user linked it to, or
+//! the one focus on its branch.
 //!
 //! It does not send a message of its own. It hands the notice engine a reason
-//! ([`Teller::tell`]), and the engine tells the focus as one more change to the
-//! job (`state="pr_needs_attention"`), under the focus's own notify switch,
-//! batch window, hourly cap and loop guard. So it is attributed to the daemon,
-//! never to the operator, and it can be held or dropped like any notice.
+//! and the engine tells the focus, under the focus's own notify switch, batch
+//! window, hourly cap and loop guard. So it is attributed to the daemon, never
+//! to the operator, and it can be held or dropped like any notice. A PR a job
+//! opened is told as one more change to that job
+//! (`state="pr_needs_attention"`, [`Teller::tell`]); a PR the focus opened
+//! itself has no job to be about and is told as a PR notice
+//! ([`Teller::tell_pr`], `mother::notices::pr_notice`).
 //!
 //! When the engine has told the focus, the PR's "told" record is written, so
 //! the pill goes and "Tell <focus>" does not repeat it. A notice the engine
 //! dropped leaves the pill up: the click still works.
 //!
-//! PRs owned by a link or by a focus on the branch are left to the click:
-//! there is no job for the notice to be about. So is a PR nobody has touched
-//! for a day ([`FRESH_MS`]): an old pill is not news.
+//! A PR with several possible owners, or none, is left to the click. So is a
+//! PR nobody has touched for a day ([`FRESH_MS`]): an old pill is not news.
 //!
 //! Privacy, as the rest of this module: nothing here is logged.
 
@@ -62,6 +65,11 @@ pub trait Teller {
     fn tell(&self, job_id: &str, reason: &str) -> bool;
     /// What became of the notice handed over at `since_ms` for `job_id`.
     fn outcome(&self, job_id: &str, since_ms: i64) -> Outcome;
+    /// Tell `tag`, which opened the PR `repo#number` (at `url`) itself, that
+    /// it needs attention, for `reason`. `false` when there is nobody to tell.
+    fn tell_pr(&self, tag: &str, repo: &str, number: u64, url: &str, reason: &str) -> bool;
+    /// What became of the PR notice handed over at `since_ms` for `repo#number`.
+    fn pr_outcome(&self, repo: &str, number: u64, since_ms: i64) -> Outcome;
 }
 
 /// A PR's owner was told `attention_key`: see [`AutoTell::settle`].
@@ -75,7 +83,8 @@ pub struct ToldMark {
 
 #[derive(Debug, Clone)]
 struct Pending {
-    job_id: String,
+    /// The job the notice is about; `None` for a PR told directly.
+    job_id: Option<String>,
     mark: ToldMark,
     sent_ms: i64,
 }
@@ -118,20 +127,29 @@ impl AutoTell {
     }
 
     /// A new list (`prs`: its rows). Hands the engine each PR that raises a
-    /// pill, is owned through a Mother job, and was not handed over in this
-    /// state before.
+    /// pill, has one known owner, and was not handed over in this state
+    /// before.
     pub fn on_snapshot(&mut self, prs: &[AuthoredPr], teller: &dyn Teller, now: i64) {
         self.handed
             .retain(|key, _| prs.iter().any(|row| pr_key(row) == *key));
         for row in prs {
             // The pill already means: needs you, not a draft, open, a known
             // open owner that may be told, and not told about this state.
-            if !row.pill || row.owner.kind != OwnerKind::MotherJob {
+            if !row.pill {
                 continue;
             }
-            let (Some(job_id), Some(tag)) = (row.owner.job_id.as_deref(), row.owner.tag.as_deref())
-            else {
+            let Some(tag) = row.owner.tag.as_deref() else {
                 continue;
+            };
+            // Through a job: told as a change of that job. Opened by the
+            // focus itself: told as a PR notice.
+            let job_id = match row.owner.kind {
+                OwnerKind::MotherJob => match row.owner.job_id.as_deref() {
+                    Some(job_id) => Some(job_id),
+                    None => continue,
+                },
+                OwnerKind::Linked | OwnerKind::OnBranch => None,
+                OwnerKind::Ambiguous | OwnerKind::Closed | OwnerKind::Unknown => continue,
             };
             // Stale: not handed over, and not remembered either, so the same
             // state is told if the PR is touched again.
@@ -148,16 +166,29 @@ impl AutoTell {
             // Remembered whether or not there was anyone to tell: the answer
             // for this state of this PR will not change by asking again.
             self.handed.insert(key, row.attention_key.clone());
-            if teller.tell(job_id, &reason) {
-                self.pending.retain(|p| p.job_id != job_id);
+            let handed = match job_id {
+                Some(job_id) => teller.tell(job_id, &reason),
+                None => teller.tell_pr(tag, &row.repo, row.number, &row.url, &reason),
+            };
+            if handed {
+                let mark = ToldMark {
+                    repo: row.repo.clone(),
+                    number: row.number,
+                    tag: tag.to_owned(),
+                    attention_key: row.attention_key.clone(),
+                };
+                // One outcome is awaited per job, and per PR told directly.
+                self.pending.retain(|p| match job_id {
+                    Some(job_id) => p.job_id.as_deref() != Some(job_id),
+                    None => {
+                        p.job_id.is_some()
+                            || p.mark.number != mark.number
+                            || !p.mark.repo.eq_ignore_ascii_case(&mark.repo)
+                    }
+                });
                 self.pending.push(Pending {
-                    job_id: job_id.to_owned(),
-                    mark: ToldMark {
-                        repo: row.repo.clone(),
-                        number: row.number,
-                        tag: tag.to_owned(),
-                        attention_key: row.attention_key.clone(),
-                    },
+                    job_id: job_id.map(str::to_owned),
+                    mark,
                     sent_ms: now,
                 });
             }
@@ -168,15 +199,20 @@ impl AutoTell {
     /// has now been told, for the caller to record.
     pub fn settle(&mut self, teller: &dyn Teller, now: i64) -> Vec<ToldMark> {
         let mut told = Vec::new();
-        self.pending
-            .retain(|p| match teller.outcome(&p.job_id, p.sent_ms) {
+        self.pending.retain(|p| {
+            let outcome = match &p.job_id {
+                Some(job_id) => teller.outcome(job_id, p.sent_ms),
+                None => teller.pr_outcome(&p.mark.repo, p.mark.number, p.sent_ms),
+            };
+            match outcome {
                 Outcome::Told => {
                     told.push(p.mark.clone());
                     false
                 }
                 Outcome::NotTold => false,
                 Outcome::Waiting => now - p.sent_ms <= PENDING_MAX_MS,
-            });
+            }
+        });
         told
     }
 
@@ -205,6 +241,19 @@ impl Teller for NoticeEngine {
             Some(NoticeStatus::Told) => Outcome::Told,
             Some(NoticeStatus::Dropped | NoticeStatus::NotSent) => Outcome::NotTold,
             _ => Outcome::Waiting,
+        }
+    }
+
+    fn tell_pr(&self, tag: &str, repo: &str, number: u64, url: &str, reason: &str) -> bool {
+        self.pr_notice(tag, repo, number, url, reason)
+    }
+
+    fn pr_outcome(&self, repo: &str, number: u64, since_ms: i64) -> Outcome {
+        match self.pr_notice_status(repo, number, since_ms) {
+            None => Outcome::NotTold,
+            Some(NoticeStatus::Told) => Outcome::Told,
+            Some(NoticeStatus::Dropped | NoticeStatus::NotSent) => Outcome::NotTold,
+            Some(NoticeStatus::Held | NoticeStatus::None) => Outcome::Waiting,
         }
     }
 }
@@ -271,8 +320,11 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         told: RefCell<Vec<(String, String)>>,
+        /// `(tag, "repo#number", url, reason)` of each PR told directly.
+        told_prs: RefCell<Vec<(String, String, String, String)>>,
         nobody: bool,
         outcome: RefCell<Option<Outcome>>,
+        pr_outcome: RefCell<Option<Outcome>>,
     }
 
     impl Teller for Fake {
@@ -285,6 +337,28 @@ mod tests {
         fn outcome(&self, _job_id: &str, _since_ms: i64) -> Outcome {
             self.outcome.borrow().unwrap_or(Outcome::Waiting)
         }
+        fn tell_pr(&self, tag: &str, repo: &str, number: u64, url: &str, reason: &str) -> bool {
+            self.told_prs.borrow_mut().push((
+                tag.to_owned(),
+                format!("{repo}#{number}"),
+                url.to_owned(),
+                reason.to_owned(),
+            ));
+            !self.nobody
+        }
+        fn pr_outcome(&self, _repo: &str, _number: u64, _since_ms: i64) -> Outcome {
+            self.pr_outcome.borrow().unwrap_or(Outcome::Waiting)
+        }
+    }
+
+    /// `row`, owned by `focus-a` itself (no job): by a link, or on its branch.
+    fn own(mut row: AuthoredPr, kind: OwnerKind) -> AuthoredPr {
+        row.owner = Owner {
+            kind,
+            tag: Some("focus-a".to_owned()),
+            ..Owner::unknown()
+        };
+        row
     }
 
     fn owned_by_job(job: &str, tag: &str) -> Owner {
@@ -355,16 +429,16 @@ mod tests {
     }
 
     #[test]
-    fn only_a_pill_on_a_pr_owned_through_a_mother_job_is_handed_over() {
+    fn only_a_pill_on_a_pr_with_one_known_owner_is_handed_over() {
         let fake = Fake::default();
         let mut auto = AutoTell::new();
 
         let mut no_pill = row(1, KEY_A);
         no_pill.pill = false;
-        let mut linked = row(2, KEY_A);
-        linked.owner.kind = OwnerKind::Linked;
-        let mut on_branch = row(3, KEY_A);
-        on_branch.owner.kind = OwnerKind::OnBranch;
+        let mut no_tag = own(row(2, KEY_A), OwnerKind::Linked);
+        no_tag.owner.tag = None;
+        let mut closed = row(3, KEY_A);
+        closed.owner.kind = OwnerKind::Closed;
         let mut ambiguous = row(4, KEY_A);
         ambiguous.owner.kind = OwnerKind::Ambiguous;
         let mut jobless = row(5, KEY_A);
@@ -376,8 +450,8 @@ mod tests {
         auto.on_snapshot(
             &snapshot(vec![
                 no_pill,
-                linked,
-                on_branch,
+                no_tag,
+                closed,
                 ambiguous,
                 jobless,
                 nothing_to_fix,
@@ -386,6 +460,71 @@ mod tests {
             0,
         );
         assert!(fake.told.borrow().is_empty(), "{:?}", fake.told.borrow());
+        assert!(fake.told_prs.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_pr_its_focus_opened_itself_is_told_as_a_pr_notice_not_as_a_job() {
+        let fake = Fake::default();
+        let mut auto = AutoTell::new();
+        let snap = snapshot(vec![
+            own(row(7, KEY_A), OwnerKind::Linked),
+            own(row(8, KEY_A), OwnerKind::OnBranch),
+        ]);
+        auto.on_snapshot(&snap, &fake, 0);
+        auto.on_snapshot(&snap, &fake, 1_000);
+        assert!(fake.told.borrow().is_empty(), "no job is involved");
+        assert_eq!(
+            *fake.told_prs.borrow(),
+            [
+                (
+                    "focus-a".to_owned(),
+                    "acme/app#7".to_owned(),
+                    "https://github.com/acme/app/pull/7".to_owned(),
+                    "failing checks: \"build\"".to_owned()
+                ),
+                (
+                    "focus-a".to_owned(),
+                    "acme/app#8".to_owned(),
+                    "https://github.com/acme/app/pull/8".to_owned(),
+                    "failing checks: \"build\"".to_owned()
+                ),
+            ],
+            "once each, however often the list is published"
+        );
+        assert_eq!(auto.pending(), 2);
+
+        // Each waits for its own outcome, which is the PR's, not a job's.
+        *fake.outcome.borrow_mut() = Some(Outcome::Told);
+        assert!(auto.settle(&fake, 2_000).is_empty());
+        *fake.pr_outcome.borrow_mut() = Some(Outcome::Told);
+        let told = auto.settle(&fake, 3_000);
+        assert_eq!(
+            told.iter().map(|m| m.number).collect::<Vec<_>>(),
+            [7, 8],
+            "{told:?}"
+        );
+        assert_eq!(auto.pending(), 0);
+    }
+
+    #[test]
+    fn a_pr_told_directly_follows_the_age_limit_and_a_new_state_like_any_other() {
+        let fake = Fake::default();
+        let mut auto = AutoTell::new();
+        let stale = own(row(7, KEY_A), OwnerKind::OnBranch);
+        let updated = stale.updated_at.timestamp_millis();
+        auto.on_snapshot(&snapshot(vec![stale]), &fake, updated + FRESH_MS + 1);
+        assert!(fake.told_prs.borrow().is_empty(), "an old pill is not news");
+
+        let fresh = own(row(7, KEY_A), OwnerKind::OnBranch);
+        auto.on_snapshot(&snapshot(vec![fresh]), &fake, updated);
+        auto.on_snapshot(
+            &snapshot(vec![own(row(7, KEY_B), OwnerKind::OnBranch)]),
+            &fake,
+            updated + 1_000,
+        );
+        assert_eq!(fake.told_prs.borrow().len(), 2, "once per state");
+        assert_eq!(auto.pending(), 1, "one outcome is awaited per PR");
     }
 
     #[test]

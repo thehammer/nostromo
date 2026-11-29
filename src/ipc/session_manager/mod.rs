@@ -71,7 +71,7 @@ use super::protocol::{
 use super::stream_json::{
     injected_line, load_scrollback, local_command, parse_line, ParsedLine, SessionState,
     SessionTranscript, TurnDelta, TurnOrigin, NOSTROMO_NOTE_CLOSE, NOSTROMO_NOTE_OPEN,
-    SCROLLBACK_TURNS,
+    PR_NOTICE_KIND, SCROLLBACK_TURNS,
 };
 use crate::model::batches;
 use crate::model::hub::ModelHub;
@@ -123,7 +123,7 @@ pub use control::CONTROL_TIMEOUT;
 use inject::PendingOrigin;
 pub use inject::{
     NoticeDelivery, SessionEndHook, TurnAuthor, TurnEvent, TurnHook, INJECT_MERGE_CAP,
-    MOTHER_NOTICE_KEY_PREFIX, SELECTION_KEY_PREFIX,
+    MOTHER_NOTICE_KEY_PREFIX, PR_NOTICE_KEY_PREFIX, SELECTION_KEY_PREFIX,
 };
 pub use login::{ResendOutcome, ResendTrigger};
 use model_switch::{
@@ -3603,7 +3603,18 @@ fn run_reader(
                     // CLI began itself is one. A written one is the user's text,
                     // and so is any echo (`isReplay`), even with nothing left in
                     // the written queue.
-                    if is_injected && (replayed || !matches!(author, TurnAuthor::Cli)) {
+                    // A PR notice is the one injected origin the daemon writes
+                    // itself: only a turn the notice engine wrote keeps it.
+                    let is_pr_notice = matches!(
+                        &turn.origin,
+                        Some(TurnOrigin::InjectedContext { kind, .. }) if kind == PR_NOTICE_KIND
+                    );
+                    let disown = if is_pr_notice {
+                        !author.is_pr_notice()
+                    } else {
+                        is_injected && (replayed || !matches!(author, TurnAuthor::Cli))
+                    };
+                    if disown {
                         if let Some((raw, _)) = &prompt {
                             if lock_recover(&shared.transcript)
                                 .disown_injected_origin(&turn.id, raw)

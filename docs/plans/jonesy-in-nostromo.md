@@ -52,7 +52,8 @@ Nostromo keeps its own vocabulary on the wire and in the audit log. The mapping 
 | `TurnAuthor` / `TurnOrigin` for notices | One general `event` origin | Next |
 | The github-relay | A Jonesy source (`src/data/relay_source.rs`). The plane is its one consumer; Perri's queue and the authored-PR list observe the plane | Done |
 | A PR that needs attention (failing checks, requested changes, comments) | For a PR a Mother job opened: told to the job's focus as `pr_needs_attention`, without a click, when `authored_prs_auto_tell` is on (off by default) | Done |
-| The same for PRs a focus opened itself, and raw relay events (reviews, new commits, CI) to a focus | Needs a PR notice of its own: a lane, a transcript origin and a marker in the apps | Next |
+| The same for PRs a focus opened itself | A PR notice in a hub lane of its own (`pr`): its own message kind, hourly cap and loop guard, drawn as the daemon's in the transcript. Same flag | Done |
+| Raw relay events (reviews, new commits, CI) to a focus | Routed by claims on PR subjects, in the PR lane | Later |
 | The `gh` poller deciding what to probe | Driven by claims on PR subjects | Later |
 | The tracker's CI poller, authored-PR list | GitHub source events (checks, reviews) | Later |
 | Terminal follow | Onto a Jonesy lane, once lanes exist, with its line handling, redaction and caps kept as the terminal's digester (see "Followed surfaces") | Planned |

@@ -292,6 +292,20 @@ final class PeerMarkerTextTests: XCTestCase {
         XCTAssertEqual(WakeMarkerText.injectedContext(kind: "skill", title: "", text: "x", truncated: false).line, "ⓘ Skill loaded: unnamed")
     }
 
+    func testAPRNoticeIsDrawnAsTheDaemonsUnderItsOwnTitle() {
+        let content = WakeMarkerText.injectedContext(kind: "pr_notice", title: "PR acme/app#7 needs attention",
+                                                     text: "acme/app#7: failing checks: \"build\"", truncated: false)
+        XCTAssertEqual(content.line, "ⓘ PR acme/app#7 needs attention")
+        XCTAssertEqual(content.tooltipLines, ["acme/app#7: failing checks: \"build\""])
+        XCTAssertEqual(content.accessibilityLabel, "PR acme/app#7 needs attention. Not typed by you.")
+        XCTAssertEqual(WakeMarkerText.injectedContext(kind: "pr_notice", title: "", text: "x", truncated: false).line,
+                       "ⓘ PR needs attention")
+        let marker = WakeMarkerText.injectedTurnMarker(
+            for: .injectedContext(kind: "pr_notice", title: "2 PRs need attention", text: "x", truncated: false))
+        XCTAssertEqual(marker?.label, "PR")
+        XCTAssertEqual(marker?.content.line, "ⓘ 2 PRs need attention")
+    }
+
     func testASummaryAndAnyOtherKindHaveTheirOwnWords() {
         XCTAssertEqual(WakeMarkerText.injectedContext(kind: "summary", title: "ignored", text: "x", truncated: false).line, "ⓘ Conversation summary")
         for kind in ["other", "", "from_the_future", "Skill", "SUMMARY"] {

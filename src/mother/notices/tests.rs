@@ -14,6 +14,8 @@
 //!   (MF2a-7, MF2a-12).
 //! - `audit_tests.rs`: the audit vocabulary and the TRACE canary (MF2a-12, SR8).
 //! - `concurrency_tests.rs`: the lock-order test (MF2a-13).
+//! - `pr_notice_tests.rs`: PRs a focus opened itself, told in a lane of their
+//!   own.
 //! - `pr_state_tests.rs`: learning that a job's PR merged: relay events, the
 //!   `gh` poll, `GhProbe` and the log canary (MF2b).
 
@@ -42,6 +44,8 @@ mod element_tests;
 mod engine_tests;
 #[path = "limits_tests.rs"]
 mod limits_tests;
+#[path = "pr_notice_tests.rs"]
+mod pr_notice_tests;
 #[path = "pr_state_tests.rs"]
 mod pr_state_tests;
 
@@ -95,6 +99,7 @@ struct Delivery {
 struct FakePort {
     deliveries: Mutex<Vec<Delivery>>,
     withdrawn: Mutex<Vec<String>>,
+    withdrawn_prs: Mutex<Vec<String>>,
     replies: Mutex<HashMap<String, Reply>>,
 }
 
@@ -129,6 +134,10 @@ impl SessionPort for FakePort {
 
     fn withdraw(&self, tag: &str) {
         self.withdrawn.lock().unwrap().push(tag.to_owned());
+    }
+
+    fn withdraw_pr(&self, tag: &str) {
+        self.withdrawn_prs.lock().unwrap().push(tag.to_owned());
     }
 }
 

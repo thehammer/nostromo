@@ -6,7 +6,9 @@
 //! its cap and loop-guard counters, and per job the last state seen, the last
 //! state accounted for (told, dropped or not sent) and the notice record the
 //! feed shows. Titles and PR URLs of waiting items are in it, as in Mother's
-//! own records; nothing here is ever logged.
+//! own records; nothing here is ever logged. PR notices that wait (a PR a
+//! focus opened itself: repository, number, URL and the one-line reason) are
+//! kept per focus under `pr_focuses`, a key absent until one waits.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -39,6 +41,11 @@ pub struct Store {
     pub enabled: bool,
     #[serde(default)]
     pub focuses: BTreeMap<String, FocusRecord>,
+    /// What waits for each focus in the PR lane (notices about a PR the focus
+    /// opened itself), and that lane's cap and loop-guard counters. The switch
+    /// is `focuses`' own: `mode` here is never read.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pr_focuses: BTreeMap<String, FocusRecord>,
     #[serde(default)]
     pub jobs: BTreeMap<String, JobRecord>,
 }
@@ -48,6 +55,7 @@ impl Default for Store {
         Self {
             enabled: true,
             focuses: BTreeMap::new(),
+            pr_focuses: BTreeMap::new(),
             jobs: BTreeMap::new(),
         }
     }
@@ -135,6 +143,8 @@ struct StoreFile {
     #[serde(default)]
     focuses: BTreeMap<String, jonesy_core::ActorRecord<StoredItem>>,
     #[serde(default)]
+    pr_focuses: BTreeMap<String, FocusRecord>,
+    #[serde(default)]
     jobs: BTreeMap<String, JobRecord>,
 }
 
@@ -143,6 +153,7 @@ impl Default for StoreFile {
         Self {
             enabled: true,
             focuses: BTreeMap::new(),
+            pr_focuses: BTreeMap::new(),
             jobs: BTreeMap::new(),
         }
     }
@@ -160,6 +171,7 @@ pub fn load(path: &Path) -> (Store, bool) {
             .into_iter()
             .map(|(tag, focus)| (tag, focus.map_items(EventItem::from)))
             .collect(),
+        pr_focuses: file.pr_focuses,
         jobs: file.jobs,
     };
     (store, existed)

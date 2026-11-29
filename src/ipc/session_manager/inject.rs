@@ -49,6 +49,24 @@ pub type TurnHook = Arc<dyn Fn(&str, &TurnEvent) + Send + Sync>;
 /// focus tag, `#` and a generation).
 pub const MOTHER_NOTICE_KEY_PREFIX: &str = "mother-notice:";
 
+/// The coalesce key of every PR notice (a pull request the focus owns needs
+/// attention) starts with this (then the focus tag, `#` and a generation).
+pub const PR_NOTICE_KEY_PREFIX: &str = "pr-notice:";
+
+/// The kinds of notice the notice engine writes. Each is its own class in a
+/// session's queue: a notice is combined (or replaced) only with a waiting
+/// notice of its own kind, never with another kind, terminal output or
+/// anything else, because a turn carries one origin and each kind is drawn
+/// as its own.
+const NOTICE_KEY_PREFIXES: [&str; 2] = [MOTHER_NOTICE_KEY_PREFIX, PR_NOTICE_KEY_PREFIX];
+
+/// The notice class of `key` (its prefix); `None` when it is not a notice's.
+fn notice_class(key: &str) -> Option<&'static str> {
+    NOTICE_KEY_PREFIXES
+        .into_iter()
+        .find(|prefix| key.starts_with(prefix))
+}
+
 /// What the turn hook hears.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnEvent {
@@ -98,6 +116,11 @@ impl TurnAuthor {
     /// Is this a Mother job notice turn?
     pub fn is_notice(&self) -> bool {
         matches!(self, Self::Injected { key, .. } if is_notice_key(key))
+    }
+
+    /// Is this a PR notice turn?
+    pub fn is_pr_notice(&self) -> bool {
+        matches!(self, Self::Injected { key, .. } if key.starts_with(PR_NOTICE_KEY_PREFIX))
     }
 }
 
@@ -175,9 +198,9 @@ impl Injected {
         self.parts.first().is_some_and(|p| is_selection_key(&p.key))
     }
 
-    /// Is this message a Mother notice (which combines only with notices)?
-    fn is_notice(&self) -> bool {
-        self.parts.first().is_some_and(|p| is_notice_key(&p.key))
+    /// The notice class of this message (see [`notice_class`]).
+    fn notice_class(&self) -> Option<&'static str> {
+        self.parts.first().and_then(|p| notice_class(&p.key))
     }
 
     /// Drop every part (and left-out count) of `key`. `false` when nothing is
@@ -335,9 +358,9 @@ impl SessionManager {
         *self.turn_hook.write().unwrap_or_else(|e| e.into_inner()) = Some(hook);
     }
 
-    /// Hand `tag` a Mother notice message under `key` (a
-    /// [`MOTHER_NOTICE_KEY_PREFIX`] key). When a notice is already queued and
-    /// unwritten, it becomes `merged` (which the caller built to include what
+    /// Hand `tag` a notice message under `key` (a [`MOTHER_NOTICE_KEY_PREFIX`]
+    /// or [`PR_NOTICE_KEY_PREFIX`] key). When a notice of the same kind is
+    /// already queued and unwritten, it becomes `merged` (which the caller built to include what
     /// that one said) and keeps its place; otherwise `fresh` is injected like
     /// [`inject`](Self::inject): written now to an idle session, else queued
     /// behind the turn, never combined with anything but a notice. Fails when
@@ -356,11 +379,15 @@ impl SessionManager {
         if !session.alive() {
             anyhow::bail!("session {tag} is not alive");
         }
+        // A waiting notice of this key's own kind is the one replaced.
+        let class = notice_class(key);
         {
             let _state = lock_recover(&session.shared.state);
             let mut pending = lock_recover(&session.shared.pending);
             let waiting = pending.iter_mut().find_map(|m| match &mut m.origin {
-                PendingOrigin::Injected(injected) if injected.is_notice() => {
+                PendingOrigin::Injected(injected)
+                    if class.is_some() && injected.notice_class() == class =>
+                {
                     Some((&mut m.text, injected))
                 }
                 _ => None,
@@ -422,7 +449,7 @@ fn enqueue(
         }) = pending.back_mut()
         {
             // A notice joins only a notice; anything else never joins one.
-            if !injected.is_selection() && injected.is_notice() == is_notice_key(&key) {
+            if !injected.is_selection() && injected.notice_class() == notice_class(&key) {
                 injected.push(key, text.to_string());
                 *queued = injected.render();
                 return Ok(());

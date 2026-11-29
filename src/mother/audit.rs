@@ -56,6 +56,18 @@ pub enum MotherAuditEvent {
     /// Notices for a focus were thrown away: `focus_off`, `global_off`,
     /// `focus_closed` or `expired` (held longer than 24 h).
     JobNoticeDropped { focus: String, reason: &'static str },
+    /// A notice about a PR the focus opened itself reached its agent.
+    PrNoticeDelivered {
+        focus: String,
+        wake: bool,
+        /// How many PRs the message carried.
+        combined: usize,
+    },
+    /// A due PR notice for a focus waits. Audited when the reason changes.
+    PrNoticeHeld { focus: String, reason: NoticeReason },
+    /// PR notices for a focus were thrown away (the words of
+    /// `JobNoticeDropped`).
+    PrNoticeDropped { focus: String, reason: &'static str },
     /// The operator app changed a notice switch.
     MotherNoticeSettingsChanged {
         scope: NoticeScope,

@@ -459,9 +459,11 @@ pub struct Config {
     #[serde(rename = "authored_prs")]
     pub authored_prs_enabled: bool,
     /// Tell a PR's owner without a click when the PR needs attention
-    /// (default: `false`). Only for PRs a Mother job opened: the focus that
-    /// queued the job is told as one more change to the job. Everything else
-    /// stays with "Tell <focus>". See `docs/authored-prs.md`.
+    /// (default: `false`). For a PR a Mother job opened, the focus that
+    /// queued the job is told as one more change to the job; for a PR a focus
+    /// opened itself (linked to it, or the one focus on its branch), that
+    /// focus is told in a PR notice. A PR with several possible owners, or
+    /// none, stays with "Tell <focus>". See `docs/authored-prs.md`.
     pub authored_prs_auto_tell: bool,
     /// GitHub owner logins whose PRs the author's PR list leaves out
     /// (`authored_prs_exclude_orgs = ["some-org"]`). Kept raw so a value of
