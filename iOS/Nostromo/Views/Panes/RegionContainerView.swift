@@ -236,9 +236,9 @@ struct RegionContainerView<Surface: View>: View {
         direction: .horizontal,
         children: [
             .tabs(children: [.leaf(paneId: "repl"), .leaf(paneId: "queue")],
-                  labels: ["Repl", "Queue"], active: 0),
+                  labels: ["Repl", "Queue"], active: 0, region: nil),
             .tabs(children: [.leaf(paneId: "diff"), .leaf(paneId: "file")],
-                  labels: ["Diff", "File"], active: 0),
+                  labels: ["Diff", "File"], active: 0, region: nil),
         ],
         ratios: [0.6, 0.4]
     )
