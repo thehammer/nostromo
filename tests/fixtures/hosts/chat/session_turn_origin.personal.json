@@ -1,0 +1,17 @@
+{
+  "type": "session_turn_origin",
+  "tag": "cody-1",
+  "turn_id": "t4",
+  "origin": {
+    "type": "local_command",
+    "command": "/compact",
+    "args": "",
+    "output": "Compacted. Your key was [redacted: api-token].",
+    "stream": "stdout",
+    "compact": {
+      "pre_tokens": 120000,
+      "post_tokens": 18000
+    }
+  },
+  "host": "studio"
+}

@@ -1,0 +1,16 @@
+{
+  "type": "session_turn_delta",
+  "tag": "cody-1",
+  "delta": {
+    "delta": "block_appended",
+    "turn_id": "t4",
+    "block": {
+      "kind": "tool_result",
+      "content": "export AWS_KEY=[redacted: secret-assignment]\ndone",
+      "is_error": false,
+      "tool_use_id": "toolu_b3",
+      "ts": "2026-11-28T12:00:09Z"
+    }
+  },
+  "host": "studio"
+}

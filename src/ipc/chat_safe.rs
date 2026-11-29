@@ -941,7 +941,7 @@ mod tests {
         let started = ServerMsg::SessionTurnDelta {
             tag: "cody-1".into(),
             delta: TurnDelta::TurnStarted {
-                turn: turn("t1", &format!("{GH}"), vec![]),
+                turn: turn("t1", GH, vec![]),
             },
             host: None,
         };
@@ -950,7 +950,7 @@ mod tests {
             tag: "cody-1".into(),
             delta: TurnDelta::TurnErrored {
                 turn_id: "t1".into(),
-                message: format!("{GH}"),
+                message: GH.to_string(),
                 discarded: false,
             },
             host: None,
@@ -1176,8 +1176,7 @@ mod tests {
             "[redacted: password=hunter2xyz]".to_string(),
             format!("[redacted: ssn] then [redacted: {AWS}] then [redacted: api-token]"),
         ] {
-            let TurnBlock::Text { text: out, .. } = one_block(TurnBlock::text(text.clone()))
-            else {
+            let TurnBlock::Text { text: out, .. } = one_block(TurnBlock::text(text.clone())) else {
                 panic!()
             };
             for leak in [GH, "hunter2xyz", AWS] {
