@@ -288,8 +288,6 @@
 		FF00000000000000000000B2 /* SidenavGroupingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF00000000000000000000B1 /* SidenavGroupingTests.swift */; };
 		HH00000000000000000000A1 /* PaneContentWireEqualityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = HH00000000000000000000A0 /* PaneContentWireEqualityTests.swift */; };
 		ZZ0000000000000000000002 /* PaneAddressDecodeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000000001 /* PaneAddressDecodeTests.swift */; };
-		KK0000000000000000000011 /* LayoutChangeClassifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = KK0000000000000000000001 /* LayoutChangeClassifier.swift */; };
-		KK0000000000000000000012 /* LayoutChangeClassifier.swift in TestSources */ = {isa = PBXBuildFile; fileRef = KK0000000000000000000001 /* LayoutChangeClassifier.swift */; };
 		KK0000000000000000000021 /* TabRegionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = KK0000000000000000000002 /* TabRegionView.swift */; };
 		KK0000000000000000000022 /* TabRegionView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = KK0000000000000000000002 /* TabRegionView.swift */; };
 		TB0000000000000000000002 /* TabRegionViewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = TB0000000000000000000001 /* TabRegionViewTests.swift */; };
@@ -1120,7 +1118,6 @@
 		FF00000000000000000000B1 /* SidenavGroupingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidenavGroupingTests.swift; sourceTree = "<group>"; };
 		HH00000000000000000000A0 /* PaneContentWireEqualityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaneContentWireEqualityTests.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000000001 /* PaneAddressDecodeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaneAddressDecodeTests.swift; sourceTree = "<group>"; };
-		KK0000000000000000000001 /* LayoutChangeClassifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LayoutChangeClassifier.swift; sourceTree = "<group>"; };
 		KK0000000000000000000002 /* TabRegionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabRegionView.swift; sourceTree = "<group>"; };
 		KK0000000000000000000003 /* LayoutChangeClassifierTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LayoutChangeClassifierTests.swift; sourceTree = "<group>"; };
 		TB0000000000000000000001 /* TabRegionViewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabRegionViewTests.swift; sourceTree = "<group>"; };
@@ -1810,7 +1807,6 @@
 				MM0000000000000000000001 /* MarkdownBlockDocument.swift */,
 				OO0000000000000000000001 /* TicketBlockDocument.swift */,
 				HY0000000000000000000001 /* DocumentBlockDocument.swift */,
-				KK0000000000000000000001 /* LayoutChangeClassifier.swift */,
 				QQ0000000000000000000001 /* PaneRenderPlan.swift */,
 				QQ0000000000000000000002 /* RatioSolver.swift */,
 				QQ0000000000000000000006 /* RatioPersistencePolicy.swift */,
@@ -2691,7 +2687,6 @@
 				II000000000000000000041 /* LoadHarnessTargeting.swift in Sources */,
 				JJ0000000000000000000011 /* IPCLatencyStats.swift in Sources */,
 				JJ0000000000000000000013 /* DaemonDiagnostics.swift in Sources */,
-				KK0000000000000000000011 /* LayoutChangeClassifier.swift in Sources */,
 				KK0000000000000000000021 /* TabRegionView.swift in Sources */,
 				RP0000000000000000000029 /* PerriRowControls.swift in Sources */,
 				RP0000000000000000000026 /* PerriFocusContainerView.swift in Sources */,
@@ -3110,7 +3105,6 @@
 				II000000000000000000122 /* LoadHarnessTargetingTests.swift in Sources */,
 				JJ0000000000000000000012 /* IPCLatencyStats.swift in TestSources */,
 				JJ0000000000000000000014 /* IPCLatencyStatsTests.swift in Sources */,
-				KK0000000000000000000012 /* LayoutChangeClassifier.swift in TestSources */,
 				KK0000000000000000000031 /* LayoutChangeClassifierTests.swift in Sources */,
 				KK0000000000000000000022 /* TabRegionView.swift in TestSources */,
 				RP0000000000000000000030 /* PerriRowControls.swift in TestSources */,

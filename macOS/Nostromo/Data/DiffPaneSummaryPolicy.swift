@@ -1,4 +1,5 @@
 import Foundation
+import NostromoKit
 
 /// Whether the client-composed PR summary may be written into the legacy
 /// `diff` pane — decided in one pure, dependency-free place so the decision

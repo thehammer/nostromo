@@ -1,4 +1,5 @@
 import XCTest
+import NostromoKit
 // PaneTree, SplitDirection, LayoutChange and LayoutChangeClassifier are
 // compiled into this target directly (logic test — no host app, no window).
 // No module imports needed.
@@ -30,7 +31,7 @@ final class LayoutChangeClassifierTests: XCTestCase {
     }
 
     private func tabs(_ children: [PaneTree], _ labels: [String], active: Int) -> PaneTree {
-        .tabs(children: children, labels: labels, active: active)
+        .tabs(children: children, labels: labels, active: active, region: nil)
     }
 
     // MARK: - .identical
