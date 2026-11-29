@@ -20,6 +20,12 @@ use crate::data::work::untrusted::{one_line, sanitize_block};
 pub const PEER_OPEN: &str = "<cross-session-message ";
 const PEER_CLOSE: &str = "</cross-session-message>";
 const PEER_PREAMBLE: &str = "Another Claude session sent a message:";
+/// The CLI's own advisory, appended INSIDE the element of a mid-turn peer
+/// message (an idle one carries it after the closing tag, where it is dropped).
+const PEER_ADVISORY_TAG: &str = "<artifact-content-authored-by-others/>";
+/// The most the sentence after the advisory tag may be for it to be the CLI's
+/// own (one paragraph, short); a longer tail is the peer's text and is kept.
+const PEER_ADVISORY_TAIL_BYTES: usize = 512;
 /// Peer messages one turn's origin keeps; the rest are counted in `omitted`.
 pub const MAX_PEER_ITEMS: usize = 8;
 /// Bytes of a peer body or an injected text the origin keeps.
@@ -60,6 +66,7 @@ pub fn parse_peer_origin(text: &str) -> Option<TurnOrigin> {
     let body = &after[..after.find(PEER_CLOSE)?];
     let body = body.strip_prefix('\n').unwrap_or(body);
     let body = body.strip_suffix('\n').unwrap_or(body);
+    let body = strip_peer_advisory(body);
     let (body, truncated) = cap_bytes(&sanitize_block(body), INJECTED_BODY_BYTES);
     Some(TurnOrigin::PeerMessage {
         items: vec![PeerMessageItem {
@@ -71,6 +78,28 @@ pub fn parse_peer_origin(text: &str) -> Option<TurnOrigin> {
         }],
         omitted: 0,
     })
+}
+
+/// `body` without the CLI's advisory: its LAST [`PEER_ADVISORY_TAG`] and the
+/// sentence after it. Only a short single-paragraph tail goes; anything else
+/// after a tag is the peer's own text (the body is untrusted and may quote the
+/// tag), so nothing is hidden from the reader.
+fn strip_peer_advisory(body: &str) -> &str {
+    match body.rfind(PEER_ADVISORY_TAG) {
+        Some(at) => {
+            let raw = &body[at + PEER_ADVISORY_TAG.len()..];
+            let tail = raw.trim();
+            if tail.len() <= PEER_ADVISORY_TAIL_BYTES
+                && !tail.contains("\n\n")
+                && !raw.trim_start_matches([' ', '\t']).starts_with("\n\n")
+            {
+                body[..at].trim_end()
+            } else {
+                body
+            }
+        }
+        None => body,
+    }
 }
 
 /// The origin of a user-role text the CLI injected, by shape: a peer message,
