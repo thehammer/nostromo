@@ -18,7 +18,8 @@
 //! dropped leaves the pill up: the click still works.
 //!
 //! PRs owned by a link or by a focus on the branch are left to the click:
-//! there is no job for the notice to be about.
+//! there is no job for the notice to be about. So is a PR nobody has touched
+//! for a day ([`FRESH_MS`]): an old pill is not news.
 //!
 //! Privacy, as the rest of this module: nothing here is logged.
 
@@ -33,6 +34,11 @@ use super::notice::{attention_reason, PrFacts};
 use super::snapshot::{AuthoredPr, AuthoredPrsSnapshot, OwnerKind, ReviewState};
 use crate::mother::notices::detect::JobEvent;
 use crate::mother::notices::{NoticeEngine, NoticeStatus};
+
+/// A PR last updated longer ago than this is left to the click. Without it,
+/// turning the flag on (or a list that has just been read for the first time
+/// in a while) would tell focuses about every old pill at once.
+pub const FRESH_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// A send whose outcome is still unknown after this long is forgotten (the
 /// engine drops what it has held for a day).
@@ -127,6 +133,11 @@ impl AutoTell {
             else {
                 continue;
             };
+            // Stale: not handed over, and not remembered either, so the same
+            // state is told if the PR is touched again.
+            if now - row.updated_at.timestamp_millis() > FRESH_MS {
+                continue;
+            }
             let key = pr_key(row);
             if self.handed.get(&key) == Some(&row.attention_key) {
                 continue;
@@ -375,6 +386,40 @@ mod tests {
             0,
         );
         assert!(fake.told.borrow().is_empty(), "{:?}", fake.told.borrow());
+    }
+
+    #[test]
+    fn a_pr_nobody_has_touched_for_a_day_is_left_to_the_click_until_it_is_touched_again() {
+        let fake = Fake::default();
+        let mut auto = AutoTell::new();
+        let stale = row(7, KEY_A);
+        let updated = stale.updated_at.timestamp_millis();
+
+        // The flag was just turned on and the list holds an old pill.
+        auto.on_snapshot(
+            &snapshot(vec![stale.clone()]),
+            &fake,
+            updated + FRESH_MS + 1,
+        );
+        assert!(fake.told.borrow().is_empty(), "an old pill is not news");
+        assert_eq!(auto.pending(), 0);
+
+        // Exactly a day old still counts as fresh.
+        let mut auto_at_limit = AutoTell::new();
+        auto_at_limit.on_snapshot(&snapshot(vec![stale.clone()]), &fake, updated + FRESH_MS);
+        assert_eq!(fake.told.borrow().len(), 1);
+        fake.told.borrow_mut().clear();
+
+        // Someone pushes or comments: the PR is fresh, and the same state,
+        // which was never handed over, is now.
+        let mut touched = stale;
+        touched.updated_at += chrono::Duration::days(3);
+        auto.on_snapshot(
+            &snapshot(vec![touched]),
+            &fake,
+            updated + chrono::Duration::days(3).num_milliseconds() + 5_000,
+        );
+        assert_eq!(fake.told.borrow().len(), 1);
     }
 
     #[test]
