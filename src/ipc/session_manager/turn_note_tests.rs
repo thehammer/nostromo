@@ -296,6 +296,8 @@ async fn a_message_is_written_bare_whenever_the_provider_has_nothing_for_it() {
     let (_reap, shared, out) = session(&dir, "t", &offer);
 
     write_user_message(&shared, &PendingMessage::user("one", &[])).unwrap();
+    // The CLI echoes each frame before the daemon writes the next.
+    turn_runs(&shared);
     *offer.pending.lock().unwrap() = Some("news".into());
     write_user_message(&shared, &PendingMessage::user("two", &[])).unwrap();
     turn_runs(&shared);
@@ -404,6 +406,8 @@ async fn the_note_a_typed_command_skipped_goes_with_the_next_ordinary_message() 
     *shared.note_prefix.lock().unwrap() = Some("model note".into());
 
     write_user_message(&shared, &PendingMessage::user("/clear", &[])).unwrap();
+    // The CLI echoes the command's harness line (it opens no turn).
+    login::on_unbound_echo(&shared);
     write_user_message(&shared, &PendingMessage::user("carry on", &[])).unwrap();
     turn_runs(&shared);
 
@@ -883,4 +887,100 @@ async fn a_typed_command_is_not_given_the_crash_restart_note_and_it_is_kept() {
         broker.peek_restart_note("t").is_some(),
         "the agent was not told, so the note is kept for its next message"
     );
+}
+
+// ── written messages bind to their echoes in order ────────────────────────────
+
+fn injected(key: &str, text: &str) -> PendingMessage {
+    PendingMessage::injected(key.to_string(), text)
+}
+
+fn author_key(author: &TurnAuthor) -> Option<&str> {
+    match author {
+        TurnAuthor::Injected { key, .. } => Some(key),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn two_written_messages_bind_to_their_own_echoes_in_order_when_the_cli_runs_a_turn_between() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = Arc::new(Offer::default());
+    let (_reap, shared, out) = session(&dir, "t", &offer);
+
+    write_user_message(&shared, &injected("terminal:2", "m2")).unwrap();
+    // The CLI began a turn of its own before echoing m2; it ends, so the
+    // session believes itself idle and writes m3.
+    assert_eq!(login::on_cli_turn_started(&shared), TurnAuthor::Cli);
+    login::on_turn_end(&shared, "t", None);
+    write_user_message(&shared, &injected("terminal:3", "m3")).unwrap();
+    wait_for_contents(&out, 2).await;
+
+    let first = login::on_turn_started(&shared);
+    assert_eq!(author_key(&first), Some("terminal:2"));
+    login::on_turn_end(&shared, "t", None);
+    let second = login::on_turn_started(&shared);
+    assert_eq!(author_key(&second), Some("terminal:3"));
+}
+
+#[tokio::test]
+async fn each_written_messages_tracker_note_commits_when_its_own_echo_starts_its_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = Offer::owing("tracker note");
+    let (_reap, shared, out) = session(&dir, "t", &offer);
+
+    write_user_message(&shared, &injected("terminal:2", "m2")).unwrap();
+    write_user_message(&shared, &injected("terminal:3", "m3")).unwrap();
+    wait_for_contents(&out, 2).await;
+    assert_eq!(offer.committed(), 0, "no echo yet: nothing delivered");
+
+    login::on_turn_started(&shared);
+    assert_eq!(offer.committed(), 1, "m2's echo commits m2's note only");
+    login::on_turn_end(&shared, "t", None);
+    login::on_turn_started(&shared);
+    assert_eq!(offer.committed(), 2, "m3's echo commits m3's note");
+}
+
+#[tokio::test]
+async fn a_failed_write_forgets_only_the_message_it_tried_to_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = Offer::owing("tracker note");
+    let (_reap, shared, out) = session(&dir, "t", &offer);
+
+    write_user_message(&shared, &injected("terminal:2", "m2")).unwrap();
+    wait_for_contents(&out, 1).await;
+    let stdin = shared.stdin.lock().unwrap().take();
+    assert!(write_user_message(&shared, &injected("terminal:3", "m3")).is_err());
+    *shared.stdin.lock().unwrap() = stdin;
+
+    let author = login::on_turn_started(&shared);
+    assert_eq!(author_key(&author), Some("terminal:2"));
+    assert_eq!(offer.committed(), 1, "m2's note, not the failed one's");
+    login::on_turn_end(&shared, "t", None);
+    assert_eq!(
+        login::on_turn_started(&shared),
+        TurnAuthor::Cli,
+        "the failed message left nothing to bind"
+    );
+}
+
+#[tokio::test]
+async fn a_phantom_turn_gives_its_message_back_to_the_next_echo() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = Offer::owing("tracker note");
+    let (_reap, shared, out) = session(&dir, "t", &offer);
+
+    write_user_message(&shared, &injected("terminal:2", "m2")).unwrap();
+    write_user_message(&shared, &injected("terminal:3", "m3")).unwrap();
+    wait_for_contents(&out, 2).await;
+
+    // A phantom turn took m2 (and its note), then was discarded.
+    login::on_turn_started(&shared);
+    login::on_turn_discarded(&shared);
+
+    let first = login::on_turn_started(&shared);
+    assert_eq!(author_key(&first), Some("terminal:2"), "m2 is back in front");
+    login::on_turn_end(&shared, "t", None);
+    let second = login::on_turn_started(&shared);
+    assert_eq!(author_key(&second), Some("terminal:3"));
 }
