@@ -53,15 +53,15 @@ Session, before the install:
    `grep -n jonesy Cargo.toml` shows both crates pinned to a commit on Jonesy's `main`.
 2. Confirm the host can fetch the dependency: `cargo fetch` (it clones
    `https://github.com/thehammer/jonesy`; the repository is public). If the host's network policy
-   blocks it, stop and tell the operator. These are Nostromo's first git dependencies, and a
-   global `url.git@github.com:.insteadOf https://github.com/` rewrite makes cargo's built-in fetcher
-   use SSH, which can fail with "no authentication methods succeeded" (it did on Kobe). If so, run
-   `CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked` once. That puts the dependency in the
-   cargo cache, and after that `make daemon` and `make install-daemon` work offline with the default
-   fetcher. An environment variable set in this session is not set in the operator's terminal, so
-   do not rely on it for the install; warm the cache, or set `net.git-fetch-with-cli = true` in
-   `~/.cargo/config.toml`. A failed build stops `make install-daemon` before the restart guard, so
-   nothing restarts.
+   blocks it, stop and tell the operator. A global `url.git@github.com:.insteadOf https://github.com/`
+   rewrite makes cargo's built-in fetcher use SSH, which fails with "no authentication methods
+   succeeded" (it did on Kobe, for Jonesy and then for Hudson). The repository's `.cargo/config.toml`
+   sets `net.git-fetch-with-cli = true`, so a checkout that has it should not hit this. If a checkout
+   predates it, run `CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked` once. That puts the
+   dependencies in the cargo cache, and after that `make daemon` and `make install-daemon` work
+   offline with the default fetcher. An environment variable set in this session is not set in the
+   operator's terminal, so do not rely on it for the install. A failed build stops
+   `make install-daemon` before the restart guard, so nothing restarts.
 3. Build without installing: `make daemon`. Report any failure verbatim.
 4. Back up the notice store: copy `~/.nostromo/mother-notices.json` to
    `~/.nostromo/mother-notices.json.pre-jonesy`. This is the rollback file (see "Rollback"). Do not

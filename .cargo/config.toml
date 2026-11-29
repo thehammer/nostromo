@@ -1,0 +1,8 @@
+# Fetch git dependencies (Jonesy, Hudson) with the git command, not cargo's built-in library.
+#
+# A global `url.git@github.com:.insteadOf https://github.com/` rewrite, which many developer
+# machines have, makes the built-in fetcher try SSH and fail with "no authentication methods
+# succeeded", even for these public repositories. The git command honours the same rewrite and
+# the user's ssh-agent or credential helper, so it works wherever `git clone` does.
+[net]
+git-fetch-with-cli = true
