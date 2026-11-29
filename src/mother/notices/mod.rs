@@ -26,6 +26,13 @@
 //! and the wire and audit vocabulary. `batch` and `limits` are Jonesy's types
 //! under this module's names.
 //!
+//! A PR a focus opened itself is told in the PR lane (`pr_notice`): the
+//! authored-PR list's summary of what needs attention, and, with
+//! `NoticeConfig::pr_routing` on, what the relay reports as it happens (a
+//! review, a push, a finished check), to the focus that **claimed** the PR
+//! (`pr_claims`, from each authored-PR snapshot). A per-PR ledger keeps the two
+//! from telling the same thing twice.
+//!
 //! `pr_state` supplies the "PR merged" signal: relay events and a low-rate
 //! `gh` poll, both ending in [`NoticeEngine::pr_event`].
 //!
@@ -65,6 +72,7 @@ pub mod batch;
 pub mod detect;
 pub mod element;
 pub mod limits;
+pub mod pr_claims;
 pub mod pr_notice;
 pub mod pr_state;
 mod source;
@@ -84,6 +92,7 @@ use tokio::sync::{mpsc, watch};
 use self::batch::HoldReason;
 use self::detect::JobEvent;
 use self::limits::{DayCount, DAY_MS};
+use self::pr_claims::{PrClaim, PrNoticeFacts, PrTold};
 use self::state::{Effect, LaneEffect, State};
 use self::store::Store;
 use super::audit::{MotherAudit, MotherAuditEvent};
@@ -286,6 +295,10 @@ pub struct NoticeConfig {
     pub store_path: Option<PathBuf>,
     pub audit: MotherAudit,
     pub clock: Arc<dyn Clock>,
+    /// Claim the PRs a focus owns and tell it the relay's reviews, pushes and
+    /// finished checks on them (`authored_prs_auto_tell`). Off: none of that
+    /// exists, and the store has no `pr_claims`.
+    pub pr_routing: bool,
 }
 
 /// The notice engine. See the module docs.
@@ -316,7 +329,7 @@ impl NoticeEngine {
         };
         let now = config.clock.now_ms();
         Arc::new(Self {
-            state: Mutex::new(State::new(store, existed, now)),
+            state: Mutex::new(State::new(store, existed, now, config.pr_routing)),
             clock: config.clock,
             audit: config.audit,
             store_path: config.store_path,
@@ -454,11 +467,43 @@ impl NoticeEngine {
     /// Returns whether there was anyone to tell. Fed by the authored-PR list
     /// when `authored_prs_auto_tell` is on.
     pub fn pr_notice(&self, tag: &str, repo: &str, number: u64, url: &str, reason: &str) -> bool {
+        self.pr_notice_with(tag, repo, number, url, reason, &PrNoticeFacts::default())
+    }
+
+    /// [`pr_notice`](Self::pr_notice), with the structured facts the reason
+    /// was composed from: with PR routing on they are noted as told, so the
+    /// relay's events do not say them again.
+    pub fn pr_notice_with(
+        &self,
+        tag: &str,
+        repo: &str,
+        number: u64,
+        url: &str,
+        reason: &str,
+        facts: &PrNoticeFacts,
+    ) -> bool {
         let now = self.now();
         let mut st = self.lock();
-        let routed = st.pr_notice(tag, repo, number, url, reason, now);
+        let routed = st.pr_notice(tag, repo, number, url, reason, facts, now);
         self.finish(st, Vec::new());
         routed
+    }
+
+    /// The authored-PR list was read: `claims` are the open PRs a focus owns
+    /// itself (each is claimed by its focus), `unclaimed` the PRs nobody owns
+    /// that way now (any claim on them is released). A PR in neither keeps
+    /// its claim. A no-op with PR routing off.
+    pub fn claim_prs(&self, claims: &[PrClaim], unclaimed: &[(String, u64)]) {
+        let now = self.now();
+        let mut st = self.lock();
+        st.claim_prs(claims, unclaimed, now);
+        self.finish(st, Vec::new());
+    }
+
+    /// What the focus was told about `repo#number` already (failing checks,
+    /// change requesters), for the summary to leave out.
+    pub fn pr_told(&self, repo: &str, number: u64) -> PrTold {
+        self.lock().pr_told(repo, number)
     }
 
     /// What became of the PR notice about `repo#number` handed over at

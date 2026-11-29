@@ -111,8 +111,10 @@ pub const PR_NOTICE_KIND: &str = "pr_notice";
 const MAX_PR_NOTICE_ITEMS: usize = 20;
 
 /// The origin of a PR notice the daemon wrote: one line per leading
-/// `<nostromo-pr-notice …/>` element (`repo#number: reason`), and a title
-/// naming the PR, or how many there are. `None` unless `text` starts with
+/// `<nostromo-pr-notice …/>` element (`repo#number: reason`, `repo#number:
+/// update` or `repo#number: reason; update`), and a title naming the PR, or
+/// how many there are (`needs attention` when a reason was given, `updated`
+/// when only updates were). `None` unless `text` starts with
 /// [`PR_NOTICE_ELEMENT_PREFIX`], or when an element cannot be read.
 ///
 /// Shape only, like the Mother notice: the session manager keeps it on a
@@ -123,6 +125,7 @@ pub fn parse_pr_notice_origin(text: &str) -> Option<TurnOrigin> {
     }
     let mut names = Vec::new();
     let mut lines = Vec::new();
+    let mut any_reason = false;
     for line in text.lines() {
         let Some(rest) = line.trim_end().strip_prefix(PR_NOTICE_ELEMENT_PREFIX) else {
             break;
@@ -138,17 +141,24 @@ pub fn parse_pr_notice_origin(text: &str) -> Option<TurnOrigin> {
         };
         let name = format!("{}#{}", attr("repo")?, attr("number")?);
         if lines.len() < MAX_PR_NOTICE_ITEMS {
-            lines.push(match attr("reason") {
-                Some(reason) => format!("{name}: {reason}"),
-                None => name.clone(),
+            let reason = attr("reason");
+            any_reason |= reason.is_some();
+            lines.push(match (reason, attr("update")) {
+                (Some(reason), Some(update)) => format!("{name}: {reason}; {update}"),
+                (Some(said), None) | (None, Some(said)) => format!("{name}: {said}"),
+                (None, None) => name.clone(),
             });
+        } else {
+            any_reason |= attr("reason").is_some();
         }
         names.push(name);
     }
-    let title = match names.as_slice() {
-        [] => return None,
-        [one] => format!("PR {one} needs attention"),
-        many => format!("{} PRs need attention", many.len()),
+    let title = match (names.as_slice(), any_reason) {
+        ([], _) => return None,
+        ([one], true) => format!("PR {one} needs attention"),
+        ([one], false) => format!("PR {one} updated"),
+        (many, true) => format!("{} PRs need attention", many.len()),
+        (many, false) => format!("{} PRs updated", many.len()),
     };
     Some(injected(PR_NOTICE_KIND, title, &lines.join("\n")))
 }

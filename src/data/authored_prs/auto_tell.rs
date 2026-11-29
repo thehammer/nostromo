@@ -21,6 +21,12 @@
 //! the pill goes and "Tell <focus>" does not repeat it. A notice the engine
 //! dropped leaves the pill up: the click still works.
 //!
+//! With the notice engine's PR routing on, each list also **claims** the PRs a
+//! focus opened itself (`linked`, `on_branch`, open), so the relay's reviews,
+//! pushes and finished checks on them are told as they happen
+//! (`mother::notices::pr_claims`). The summary then leaves out what those
+//! events already told, and is not sent when nothing is left.
+//!
 //! A PR with several possible owners, or none, is left to the click. So is a
 //! PR nobody has touched for a day ([`FRESH_MS`]): an old pill is not news.
 //!
@@ -34,8 +40,10 @@ use tokio::sync::watch;
 
 use super::actions::AuthoredPrActions;
 use super::notice::{attention_reason, PrFacts};
+use super::snapshot::Lifecycle;
 use super::snapshot::{AuthoredPr, AuthoredPrsSnapshot, OwnerKind, ReviewState};
 use crate::mother::notices::detect::JobEvent;
+use crate::mother::notices::pr_claims::{PrClaim, PrNoticeFacts, PrTold};
 use crate::mother::notices::{NoticeEngine, NoticeStatus};
 
 /// A PR last updated longer ago than this is left to the click. Without it,
@@ -70,6 +78,26 @@ pub trait Teller {
     fn tell_pr(&self, tag: &str, repo: &str, number: u64, url: &str, reason: &str) -> bool;
     /// What became of the PR notice handed over at `since_ms` for `repo#number`.
     fn pr_outcome(&self, repo: &str, number: u64, since_ms: i64) -> Outcome;
+    /// [`tell_pr`](Self::tell_pr), with the structured facts the reason was
+    /// composed from (the engine notes them as told).
+    fn tell_pr_facts(
+        &self,
+        tag: &str,
+        repo: &str,
+        number: u64,
+        url: &str,
+        reason: &str,
+        _facts: &PrNoticeFacts,
+    ) -> bool {
+        self.tell_pr(tag, repo, number, url, reason)
+    }
+    /// The focuses own these PRs themselves (`claims`); nobody does, that way,
+    /// the PRs `unclaimed` (repo, number). Nothing, when routing is off.
+    fn claim_prs(&self, _claims: &[PrClaim], _unclaimed: &[(String, u64)]) {}
+    /// What the focus was told about `repo#number` already.
+    fn pr_told(&self, _repo: &str, _number: u64) -> PrTold {
+        PrTold::default()
+    }
 }
 
 /// A PR's owner was told `attention_key`: see [`AutoTell::settle`].
@@ -119,9 +147,57 @@ pub struct AutoTell {
     /// PR, however often the list is published and whatever became of it.
     handed: HashMap<String, String>,
     pending: Vec<Pending>,
+    /// PRs whose summary the relay's events had already told entirely: marked
+    /// told by the next [`AutoTell::settle`] without a notice.
+    covered: Vec<ToldMark>,
+}
+
+/// Remove from `facts` what `left` (the uncovered part of `notice`) no longer
+/// has, so the reason says only what is not told yet. Returns whether
+/// anything was left out.
+fn left_out(facts: &mut PrFacts, notice: &PrNoticeFacts, left: &PrNoticeFacts) -> bool {
+    let mut removed = false;
+    if left.failing_checks.len() < notice.failing_checks.len() {
+        removed = true;
+        facts.failing_checks = left.failing_checks.clone();
+        if facts.failing_checks.is_empty() {
+            facts.failed_count = 0;
+        }
+    }
+    if left.change_requesters.len() < notice.change_requesters.len() {
+        removed = true;
+        facts.change_requesters = left.change_requesters.clone();
+        if facts.change_requesters.is_empty() {
+            facts.changes_requested = false;
+        }
+    }
+    removed
 }
 
 impl AutoTell {
+    /// Claim the PRs a focus owns itself, whatever their pill and age:
+    /// ownership, not attention, decides a claim.
+    fn claim(prs: &[AuthoredPr], teller: &dyn Teller) {
+        let mut claims = Vec::new();
+        let mut unclaimed = Vec::new();
+        for row in prs {
+            let claim = match (row.owner.kind, row.owner.tag.as_deref(), row.lifecycle) {
+                (OwnerKind::Linked | OwnerKind::OnBranch, Some(tag), Lifecycle::Open) => Some(tag),
+                _ => None,
+            };
+            match claim {
+                Some(tag) => claims.push(PrClaim {
+                    tag: tag.to_owned(),
+                    repo: row.repo.clone(),
+                    number: row.number,
+                    head8: row.head_sha_short.clone(),
+                }),
+                None => unclaimed.push((row.repo.clone(), row.number)),
+            }
+        }
+        teller.claim_prs(&claims, &unclaimed);
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -132,6 +208,7 @@ impl AutoTell {
     pub fn on_snapshot(&mut self, prs: &[AuthoredPr], teller: &dyn Teller, now: i64) {
         self.handed
             .retain(|key, _| prs.iter().any(|row| pr_key(row) == *key));
+        Self::claim(prs, teller);
         for row in prs {
             // The pill already means: needs you, not a draft, open, a known
             // open owner that may be told, and not told about this state.
@@ -160,15 +237,47 @@ impl AutoTell {
             if self.handed.get(&key) == Some(&row.attention_key) {
                 continue;
             }
-            let Some(reason) = attention_reason(&facts_of(row)) else {
+            let mut facts = facts_of(row);
+            // A PR the focus owns itself: what the relay told it already is
+            // not said again.
+            let notice = job_id.is_none().then(|| PrNoticeFacts {
+                head8: row.head_sha_short.clone(),
+                failing_checks: facts.failing_checks.clone(),
+                change_requesters: facts.change_requesters.clone(),
+            });
+            let mut covered = false;
+            if let Some(notice) = &notice {
+                let left = teller.pr_told(&row.repo, row.number).uncovered(notice);
+                covered |= left_out(&mut facts, notice, &left);
+            }
+            let Some(reason) = attention_reason(&facts) else {
+                if covered {
+                    // Everything it says was told: nothing to send, and the
+                    // pill clears as if the engine had told it.
+                    self.handed.insert(key, row.attention_key.clone());
+                    self.covered.push(ToldMark {
+                        repo: row.repo.clone(),
+                        number: row.number,
+                        tag: tag.to_owned(),
+                        attention_key: row.attention_key.clone(),
+                    });
+                }
                 continue;
             };
             // Remembered whether or not there was anyone to tell: the answer
             // for this state of this PR will not change by asking again.
             self.handed.insert(key, row.attention_key.clone());
-            let handed = match job_id {
-                Some(job_id) => teller.tell(job_id, &reason),
-                None => teller.tell_pr(tag, &row.repo, row.number, &row.url, &reason),
+            let handed = match (job_id, &notice) {
+                (Some(job_id), _) => teller.tell(job_id, &reason),
+                (None, Some(notice)) => {
+                    let sent = PrNoticeFacts {
+                        head8: notice.head8.clone(),
+                        failing_checks: facts.failing_checks.clone(),
+                        change_requesters: facts.change_requesters.clone(),
+                    };
+                    teller.tell_pr_facts(tag, &row.repo, row.number, &row.url, &reason, &sent)
+                }
+                (None, None) => unreachable!("a PR told directly has notice facts"),
             };
             if handed {
                 let mark = ToldMark {
@@ -198,7 +307,7 @@ impl AutoTell {
     /// Something changed in the engine (or time passed): the PRs whose owner
     /// has now been told, for the caller to record.
     pub fn settle(&mut self, teller: &dyn Teller, now: i64) -> Vec<ToldMark> {
-        let mut told = Vec::new();
+        let mut told = std::mem::take(&mut self.covered);
         self.pending.retain(|p| {
             let outcome = match &p.job_id {
                 Some(job_id) => teller.outcome(job_id, p.sent_ms),
@@ -246,6 +355,26 @@ impl Teller for NoticeEngine {
 
     fn tell_pr(&self, tag: &str, repo: &str, number: u64, url: &str, reason: &str) -> bool {
         self.pr_notice(tag, repo, number, url, reason)
+    }
+
+    fn tell_pr_facts(
+        &self,
+        tag: &str,
+        repo: &str,
+        number: u64,
+        url: &str,
+        reason: &str,
+        facts: &PrNoticeFacts,
+    ) -> bool {
+        self.pr_notice_with(tag, repo, number, url, reason, facts)
+    }
+
+    fn claim_prs(&self, claims: &[PrClaim], unclaimed: &[(String, u64)]) {
+        NoticeEngine::claim_prs(self, claims, unclaimed);
+    }
+
+    fn pr_told(&self, repo: &str, number: u64) -> PrTold {
+        NoticeEngine::pr_told(self, repo, number)
     }
 
     fn pr_outcome(&self, repo: &str, number: u64, since_ms: i64) -> Outcome {
@@ -311,13 +440,16 @@ mod tests {
     use crate::data::authored_prs::snapshot::{
         Checks, ChecksState, Group, Lifecycle, Owner, Review,
     };
+    use crate::mother::notices::pr_claims::{PrClaim, PrNoticeFacts, PrTold};
     use std::cell::RefCell;
+    use std::collections::HashMap;
 
     const KEY_A: &str = "key-a";
     const KEY_B: &str = "key-b";
 
     /// A teller that records what it was told and answers as scripted.
     #[derive(Default)]
+    #[allow(clippy::type_complexity)] // test double: tuples keep the recorded calls readable
     struct Fake {
         told: RefCell<Vec<(String, String)>>,
         /// `(tag, "repo#number", url, reason)` of each PR told directly.
@@ -325,6 +457,14 @@ mod tests {
         nobody: bool,
         outcome: RefCell<Option<Outcome>>,
         pr_outcome: RefCell<Option<Outcome>>,
+        /// Each `claim_prs` call: the claims, then the PRs `unclaimed`.
+        claims: RefCell<Vec<(Vec<PrClaim>, Vec<(String, u64)>)>>,
+        /// What the engine says it already told, by PR number: the failing
+        /// checks `(head8, name)` and the change requesters.
+        ledger: RefCell<HashMap<u64, (Vec<(Option<String>, String)>, Vec<String>)>>,
+        /// The `(head8, failing checks, change requesters)` of the facts each
+        /// PR told directly came with.
+        told_facts: RefCell<Vec<(Option<String>, Vec<String>, Vec<String>)>>,
     }
 
     impl Teller for Fake {
@@ -348,6 +488,39 @@ mod tests {
         }
         fn pr_outcome(&self, _repo: &str, _number: u64, _since_ms: i64) -> Outcome {
             self.pr_outcome.borrow().unwrap_or(Outcome::Waiting)
+        }
+        fn tell_pr_facts(
+            &self,
+            tag: &str,
+            repo: &str,
+            number: u64,
+            url: &str,
+            reason: &str,
+            facts: &PrNoticeFacts,
+        ) -> bool {
+            self.told_facts.borrow_mut().push((
+                facts.head8.clone(),
+                facts.failing_checks.clone(),
+                facts.change_requesters.clone(),
+            ));
+            self.tell_pr(tag, repo, number, url, reason)
+        }
+        fn claim_prs(&self, claims: &[PrClaim], unclaimed: &[(String, u64)]) {
+            self.claims
+                .borrow_mut()
+                .push((claims.to_vec(), unclaimed.to_vec()));
+        }
+        fn pr_told(&self, _repo: &str, number: u64) -> PrTold {
+            let (failing, requesters) = self
+                .ledger
+                .borrow()
+                .get(&number)
+                .cloned()
+                .unwrap_or_default();
+            PrTold {
+                failing,
+                requesters,
+            }
         }
     }
 
@@ -652,5 +825,264 @@ mod tests {
              2 new comments; 1 unresolved thread"
         );
         assert!(!reason.contains("IGNORE"));
+    }
+
+    // ── claims and the told ledger ──────────────────────────────────────────
+
+    fn claim(tag: &str, number: u64, head8: Option<&str>) -> PrClaim {
+        PrClaim {
+            tag: tag.to_owned(),
+            repo: "acme/app".to_owned(),
+            number,
+            head8: head8.map(str::to_owned),
+        }
+    }
+
+    fn unclaimed(numbers: &[u64]) -> Vec<(String, u64)> {
+        numbers
+            .iter()
+            .map(|n| ("acme/app".to_owned(), *n))
+            .collect()
+    }
+
+    #[test]
+    fn claims_follow_the_snapshot_linked_and_on_branch_rows_only() {
+        let fake = Fake::default();
+        let mut auto = AutoTell::new();
+
+        let mut linked = own(row(1, KEY_A), OwnerKind::Linked);
+        linked.head_sha_short = Some("abc12345".to_owned());
+        let mut on_branch = own(row(2, KEY_A), OwnerKind::OnBranch);
+        on_branch.owner.tag = Some("focus-b".to_owned());
+        // No pill: still owned.
+        let mut quiet = own(row(3, KEY_A), OwnerKind::Linked);
+        quiet.pill = false;
+        quiet.head_sha_short = Some("0123abcd".to_owned());
+        // Not claims: a job, several owners, a closed focus, nobody.
+        let by_job = row(4, KEY_A);
+        let mut ambiguous = row(5, KEY_A);
+        ambiguous.owner.kind = OwnerKind::Ambiguous;
+        let mut closed_focus = row(6, KEY_A);
+        closed_focus.owner.kind = OwnerKind::Closed;
+        let mut unknown = row(7, KEY_A);
+        unknown.owner = Owner::unknown();
+        // Owned, but the PR is over.
+        let mut merged = own(row(8, KEY_A), OwnerKind::Linked);
+        merged.lifecycle = Lifecycle::Merged;
+        let mut closed_pr = own(row(9, KEY_A), OwnerKind::OnBranch);
+        closed_pr.lifecycle = Lifecycle::Closed;
+        // An owner kind with no focus to hear it.
+        let mut no_tag = own(row(10, KEY_A), OwnerKind::Linked);
+        no_tag.owner.tag = None;
+
+        auto.on_snapshot(
+            &snapshot(vec![
+                linked,
+                on_branch,
+                quiet,
+                by_job,
+                ambiguous,
+                closed_focus,
+                unknown,
+                merged,
+                closed_pr,
+                no_tag,
+            ]),
+            &fake,
+            0,
+        );
+        let calls = fake.claims.borrow();
+        assert_eq!(calls.len(), 1, "once per snapshot");
+        assert_eq!(
+            calls[0].0,
+            [
+                claim("focus-a", 1, Some("abc12345")),
+                claim("focus-b", 2, None),
+                claim("focus-a", 3, Some("0123abcd")),
+            ]
+        );
+        assert_eq!(calls[0].1, unclaimed(&[4, 5, 6, 7, 8, 9, 10]));
+    }
+
+    #[test]
+    fn a_pr_nobody_has_touched_for_a_day_still_claims_though_it_is_left_to_the_click() {
+        let fake = Fake::default();
+        let mut auto = AutoTell::new();
+        let stale = own(row(7, KEY_A), OwnerKind::OnBranch);
+        let updated = stale.updated_at.timestamp_millis();
+        auto.on_snapshot(&snapshot(vec![stale]), &fake, updated + FRESH_MS + 1);
+        assert!(fake.told_prs.borrow().is_empty(), "an old pill is not news");
+        assert_eq!(
+            fake.claims.borrow()[0].0,
+            [claim("focus-a", 7, None)],
+            "the focus still owns it"
+        );
+        assert!(fake.claims.borrow()[0].1.is_empty());
+    }
+
+    #[test]
+    fn the_reason_leaves_out_what_the_engine_already_told() {
+        let fake = Fake::default();
+        fake.ledger.borrow_mut().insert(
+            7,
+            (
+                vec![(Some("abc12345".to_owned()), "build".to_owned())],
+                vec!["bob".to_owned()],
+            ),
+        );
+        let mut r = own(row(7, KEY_A), OwnerKind::Linked);
+        r.head_sha_short = Some("abc12345".to_owned());
+        r.checks.failing_names = vec!["build".to_owned(), "lint".to_owned()];
+        r.checks.failed = 2;
+        r.review = Review {
+            state: ReviewState::ChangesRequested,
+            logins: vec!["bob".to_owned(), "carol".to_owned()],
+        };
+        let mut auto = AutoTell::new();
+        auto.on_snapshot(&snapshot(vec![r]), &fake, 0);
+        assert_eq!(
+            *fake.told_prs.borrow(),
+            [(
+                "focus-a".to_owned(),
+                "acme/app#7".to_owned(),
+                "https://github.com/acme/app/pull/7".to_owned(),
+                "failing checks: \"lint\"; changes requested by carol".to_owned()
+            )]
+        );
+        let facts = fake.told_facts.borrow();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].0.as_deref(), Some("abc12345"));
+        assert!(facts[0].1.contains(&"lint".to_owned()), "{:?}", facts[0]);
+        assert!(facts[0].2.contains(&"carol".to_owned()), "{:?}", facts[0]);
+    }
+
+    #[test]
+    fn a_failure_told_at_another_head_is_told_again_and_one_with_an_unknown_head_is_not() {
+        let fake = Fake::default();
+        let told =
+            |head: Option<&str>, name: &str| vec![(head.map(str::to_owned), name.to_owned())];
+        {
+            let mut ledger = fake.ledger.borrow_mut();
+            // Told at an older head: news again at this one.
+            ledger.insert(7, (told(Some("old00000"), "build"), vec![]));
+            // Told, head unknown: treated as the same.
+            ledger.insert(8, (told(None, "build"), vec![]));
+            // Told at this head, but this row's head is unknown.
+            ledger.insert(9, (told(Some("abc12345"), "build"), vec![]));
+            // Change requesters are matched without regard to case.
+            ledger.insert(10, (vec![], vec!["bob".to_owned()]));
+            // A PR a job owns is told as a change of the job: no ledger.
+            ledger.insert(11, (told(None, "build"), vec![]));
+        }
+        let at_head = |n: u64| {
+            let mut r = own(row(n, KEY_A), OwnerKind::Linked);
+            r.head_sha_short = Some("abc12345".to_owned());
+            r
+        };
+        let mut unknown_head = own(row(9, KEY_A), OwnerKind::Linked);
+        unknown_head.head_sha_short = None;
+        let mut requested = at_head(10);
+        requested.checks = Checks::none();
+        requested.review = Review {
+            state: ReviewState::ChangesRequested,
+            logins: vec!["Bob".to_owned(), "carol".to_owned()],
+        };
+        let mut auto = AutoTell::new();
+        auto.on_snapshot(
+            &snapshot(vec![
+                at_head(7),
+                at_head(8),
+                unknown_head,
+                requested,
+                row(11, KEY_A),
+            ]),
+            &fake,
+            0,
+        );
+        let reasons: Vec<(String, String)> = fake
+            .told_prs
+            .borrow()
+            .iter()
+            .map(|(_, pr, _, reason)| (pr.clone(), reason.clone()))
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                (
+                    "acme/app#7".to_owned(),
+                    "failing checks: \"build\"".to_owned()
+                ),
+                (
+                    "acme/app#10".to_owned(),
+                    "changes requested by carol".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(
+            *fake.told.borrow(),
+            [("j1".to_owned(), "failing checks: \"build\"".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_pr_whose_summary_the_relay_already_told_is_not_told_and_is_marked_told_at_once() {
+        let fake = Fake::default();
+        let covered = (
+            vec![(Some("abc12345".to_owned()), "build".to_owned())],
+            vec!["bob".to_owned()],
+        );
+        for n in [7, 8, 9] {
+            fake.ledger.borrow_mut().insert(n, covered.clone());
+        }
+        let covered_row = |n: u64| {
+            let mut r = own(row(n, KEY_A), OwnerKind::Linked);
+            r.head_sha_short = Some("abc12345".to_owned());
+            r.review = Review {
+                state: ReviewState::ChangesRequested,
+                logins: vec!["bob".to_owned()],
+            };
+            r
+        };
+        let mut with_comment = covered_row(8);
+        with_comment.new_comments = 1;
+        let mut with_thread = covered_row(9);
+        with_thread.unresolved_threads = 1;
+
+        let mut auto = AutoTell::new();
+        auto.on_snapshot(
+            &snapshot(vec![covered_row(7), with_comment, with_thread]),
+            &fake,
+            0,
+        );
+
+        // Comments and threads always come in the summary, and say only that.
+        let sent: Vec<(String, String)> = fake
+            .told_prs
+            .borrow()
+            .iter()
+            .map(|(_, pr, _, reason)| (pr.clone(), reason.clone()))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("acme/app#8".to_owned(), "1 new comment".to_owned()),
+                ("acme/app#9".to_owned(), "1 unresolved thread".to_owned()),
+            ],
+            "nothing for #7"
+        );
+        assert_eq!(fake.told_facts.borrow().len(), 2);
+
+        // #7's owner has been told everything: the record is written now.
+        assert_eq!(
+            auto.settle(&fake, 1_000),
+            [ToldMark {
+                repo: "acme/app".to_owned(),
+                number: 7,
+                tag: "focus-a".to_owned(),
+                attention_key: KEY_A.to_owned(),
+            }]
+        );
+        assert!(auto.settle(&fake, 2_000).is_empty(), "recorded once");
+        assert_eq!(auto.pending(), 2, "the other two await their outcome");
     }
 }

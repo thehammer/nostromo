@@ -53,7 +53,7 @@ Nostromo keeps its own vocabulary on the wire and in the audit log. The mapping 
 | The github-relay | A Jonesy source (`src/data/relay_source.rs`). The plane is its one consumer; Perri's queue and the authored-PR list observe the plane | Done |
 | A PR that needs attention (failing checks, requested changes, comments) | For a PR a Mother job opened: told to the job's focus as `pr_needs_attention`, without a click, when `authored_prs_auto_tell` is on (off by default) | Done |
 | The same for PRs a focus opened itself | A PR notice in a hub lane of its own (`pr`): its own message kind, hourly cap and loop guard, drawn as the daemon's in the transcript. Same flag | Done |
-| Raw relay events (reviews, new commits, CI) to a focus | Routed by claims on PR subjects, in the PR lane | Later |
+| Raw relay events (reviews, new commits, checks) to a focus | Routed by claims on PR subjects, in the PR lane | Done (relay-covered repos; Linked/OnBranch PRs) |
 | The `gh` poller deciding what to probe | Driven by claims on PR subjects | Later |
 | The tracker's CI poller, authored-PR list | GitHub source events (checks, reviews) | Later |
 | Terminal follow | On a hub lane of its own (`terminal`). Follow still decides what is sent and when (its line handling, redaction, caps and flood pause are the terminal's digester); the lane writes it into the session. Behaviour unchanged (see "Followed surfaces") | Done |
@@ -233,16 +233,22 @@ already knew. Each one names a missing source.
 
 ## Next
 
-**Route what the relay reports into the PR lane.** The lane exists; what reaches it today is one
-summarised "needs attention", and only when the authored-PR list has read the PR.
+**Finish routing what the relay reports into the PR lane.** The first slice is done: a focus that
+owns a PR it opened itself claims it, and the relay's reviews, pushes and finished checks are told as
+they happen. What is left:
 
-- A focus that owns a PR claims its subject (`github://owner/repo/pull/N`), so a review, a new
-  commit and a finished check are told as they happen, in the PR lane. Review text is untrusted
-  content: drawn fenced, never read by routing.
-- This removes the dependency on the list having read the PR, and lets the `gh` poller ask only
-  about PRs somebody claims.
-- A review request wakes Perri. Perri's queue already observes the plane; nothing starts a turn.
-- The loop guard then counts a push for every owned PR, job-opened ones included.
+- The `gh` poller asking only about claimed PRs. It probes Mother-job PRs for merge state through
+  `gh pr view`; driving it from claims widens its probe set to Linked and OnBranch PRs, so it needs
+  its own rate decision.
+- A review request waking Perri. It needs Perri's focus identity as a claimant on every PR where
+  she is the requested reviewer, a decision about lane and level, and agreement that nothing starts a
+  turn when she has no live session. Perri's queue already refreshes from the plane.
+- Claiming a PR opened while the list is `Idle`. A relay `pr.opened` by the operator, on a PR nobody
+  claims, could read that one PR even when idle, under the existing relay read cap. That changes the
+  list's posture rules.
+- Per-event notices from the poll (diffing snapshots into review, commit and check events for
+  personal-account repositories), and telling an owner that its PR merged or closed.
+- Review and comment bodies, drawn fenced as untrusted content. The relay sends none.
 
 After that, in the order above: peer messages observed, significance and expectations for the
 terminal, the browser.
@@ -257,10 +263,16 @@ As of 2026-11-29.
 - Job titles travel as facts. They are agent-written text and belong in the content lane; they stay
   facts for now so the notice is byte-identical.
 - The `gh` poller picks its candidates from job records, not from claims.
-- Auto-tell learns a PR's state only when the authored-PR list reads it: on relay events for the
-  repositories the relay covers, otherwise only while someone looks at the list.
-- A PR owned through a Mother job is told as a change of that job, and that path does not count a
-  fix that fails again as a loop. Only PR notices do.
+- The summarised notice learns a PR's state only when the authored-PR list reads it: on relay events
+  for the repositories the relay covers, otherwise only while someone looks at the list. Per-event
+  updates need the relay, so a poll-only (personal-account) repository gets only the summary.
+- A PR opened while the list is `Idle` (the operator away, or no app connected) is claimed only when
+  demand returns, which costs one full reconcile. Claims already held keep routing meanwhile.
+- A PR a Mother job opened gets no per-event notices: its focus hears it through the job. Its pushes
+  do count toward the loop guard.
+- What was told about a claimed PR (the ledger that stops a relay event and a summary telling the same
+  thing) is in memory: a restart forgets it, and the next summary may repeat a check or reviewer.
+- The relay carries no review body, so a review is told by who and what state, never its text.
 - Which PRs were told directly is kept in memory: a restart forgets a fix-and-fail loop in progress.
 - If a queued terminal message was already written when a follow stops, another terminal's output
   in the same message can be told twice.
@@ -269,4 +281,5 @@ As of 2026-11-29.
 
 Tried on a host (Kobe): job notices through Jonesy, the relay as a source, the authored-PR list as
 an observer, and auto-tell for a job's PR. Not yet tried on a host: Perri's queue refreshing from
-the plane, PR notices for a PR a focus opened itself, and terminal follow on its lane.
+the plane, PR notices for a PR a focus opened itself, per-event routing of relay reviews, pushes and
+checks to a claimed PR (claims, the ledger, self-echo), and terminal follow on its lane.

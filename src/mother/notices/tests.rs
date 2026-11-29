@@ -16,6 +16,8 @@
 //! - `concurrency_tests.rs`: the lock-order test (MF2a-13).
 //! - `pr_notice_tests.rs`: PRs a focus opened itself, told in a lane of their
 //!   own.
+//! - `pr_routing_tests.rs`: relay events (reviews, checks, pushes) routed to
+//!   the focus that claimed the PR, and told in the PR lane.
 //! - `terminal_lane_tests.rs`: terminal follow through the plane.
 //! - `pr_state_tests.rs`: learning that a job's PR merged: relay events, the
 //!   `gh` poll, `GhProbe` and the log canary (MF2b).
@@ -47,6 +49,8 @@ mod engine_tests;
 mod limits_tests;
 #[path = "pr_notice_tests.rs"]
 mod pr_notice_tests;
+#[path = "pr_routing_tests.rs"]
+mod pr_routing_tests;
 #[path = "pr_state_tests.rs"]
 mod pr_state_tests;
 #[path = "terminal_lane_tests.rs"]
@@ -160,31 +164,45 @@ struct Rig {
     engine: Arc<NoticeEngine>,
     port: Arc<FakePort>,
     store_path: Option<PathBuf>,
+    /// `NoticeConfig::pr_routing`, kept across a [`Rig::restart`].
+    pr_routing: bool,
 }
 
 impl Rig {
     /// An engine without a store file (behaves as already bootstrapped).
     fn new() -> Rig {
-        Self::build(false)
+        Self::build(false, false)
+    }
+
+    /// [`Rig::new`] with relay events routed to the PRs focuses claimed.
+    fn with_pr_routing() -> Rig {
+        Self::build(false, true)
+    }
+
+    /// [`Rig::with_store`] with relay events routed to the PRs focuses
+    /// claimed.
+    fn with_pr_routing_and_store() -> Rig {
+        Self::build(true, true)
     }
 
     /// An engine whose store file does not exist yet (its first look at the
     /// feed is silent).
     fn with_store() -> Rig {
-        Self::build(true)
+        Self::build(true, false)
     }
 
-    fn build(persist: bool) -> Rig {
+    fn build(persist: bool, pr_routing: bool) -> Rig {
         let dir = tempfile::tempdir().expect("tempdir");
         let clock = ManualClock::new(T0);
         let store_path = persist.then(|| dir.path().join("mother-notices.json"));
-        let (engine, port) = Self::engine(&dir, &clock, store_path.clone());
+        let (engine, port) = Self::engine(&dir, &clock, store_path.clone(), pr_routing);
         Rig {
             dir,
             clock,
             engine,
             port,
             store_path,
+            pr_routing,
         }
     }
 
@@ -192,6 +210,7 @@ impl Rig {
         dir: &tempfile::TempDir,
         clock: &ManualClock,
         store_path: Option<PathBuf>,
+        pr_routing: bool,
     ) -> (Arc<NoticeEngine>, Arc<FakePort>) {
         let audit = MotherAudit::open(&dir.path().join("audit").join("mother.jsonl"))
             .expect("open the mother audit");
@@ -199,6 +218,7 @@ impl Rig {
             store_path,
             audit,
             clock: Arc::new(clock.clone()),
+            pr_routing,
         });
         let port = Arc::new(FakePort::default());
         engine.set_port(port.clone());
@@ -214,15 +234,17 @@ impl Rig {
             engine,
             port: _,
             store_path,
+            pr_routing,
         } = self;
         drop(engine);
-        let (engine, port) = Self::engine(&dir, &clock, store_path.clone());
+        let (engine, port) = Self::engine(&dir, &clock, store_path.clone(), pr_routing);
         Rig {
             dir,
             clock,
             engine,
             port,
             store_path,
+            pr_routing,
         }
     }
 

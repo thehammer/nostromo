@@ -149,6 +149,7 @@ impl E2e {
             store_path: None,
             audit,
             clock: Arc::new(clock.clone()),
+            pr_routing: false,
         });
         attach(&engine, &sessions);
         E2e {

@@ -19,10 +19,25 @@
 //! The reason is one line composed from structured facts
 //! (`authored_prs::notice::attention_reason`); it is cleaned, capped and
 //! escaped again here, so no value can close the element or open another.
+//!
+//! A PR the focus claimed (`pr_claims`) is also told what the relay reports
+//! about it as it happens: a review, a push, a finished check. Each is one
+//! entry of the PR's item, and the element gains one more attribute, `update`,
+//! composed from the entries' facts alone (never the PR title, never any
+//! content):
+//!
+//! ```text
+//! <nostromo-pr-notice repo="owner/name" number="12" url="…" update="changes requested by bob; check failed: &quot;build&quot;" />
+//! ```
+//!
+//! An element with both a summary and updates carries `reason` and `update`.
 
-use jonesy_core::{EventItem, Facts, Status};
+use jonesy_core::{Entry, EventItem, Facts, Status};
 
 use super::element::{escape, MAX_ELEMENTS, REASON_MAX_CHARS};
+use super::pr_claims::{E_CHECK, E_CI_STATE, E_HEAD8, E_REVIEWER, E_REVIEW_STATE};
+use crate::data::authored_prs::notice::{defang, quoted};
+use crate::data::authored_prs::snapshot::{valid_login, MAX_CHECK_NAME};
 use crate::data::work::untrusted::one_line;
 
 /// The hub lane PR notices are delivered in.
@@ -40,6 +55,8 @@ const REPO: &str = "repo";
 const NUMBER: &str = "number";
 const URL: &str = "url";
 const REASON: &str = "reason";
+/// The longest `update` line kept (characters, `…` included).
+pub const UPDATE_MAX_CHARS: usize = 300;
 
 /// What became of the newest notice about one PR. Kept in memory only: after
 /// a restart a notice still waiting is delivered all the same, and the
@@ -62,6 +79,131 @@ pub fn facts_of(repo: &str, number: u64, url: &str, reason: &str) -> Facts {
     facts
 }
 
+/// The facts of a PR item that holds relay entries and no summary (yet).
+pub fn update_facts_of(repo: &str, number: u64, url: &str) -> Facts {
+    let mut facts = Facts::new();
+    facts.insert(REPO.to_owned(), repo.into());
+    facts.insert(NUMBER.to_owned(), number.into());
+    facts.insert(URL.to_owned(), url.into());
+    facts
+}
+
+/// The summary's `reason` fact of `item`, if it has one.
+pub fn reason_of(item: &EventItem) -> Option<&str> {
+    item.facts.get(REASON).and_then(|v| v.as_str())
+}
+
+/// The `reason` fact, kept on a newer item that replaces `item`'s facts.
+pub fn carry_reason(newer: &mut EventItem, older: &EventItem) {
+    if let Some(reason) = reason_of(older) {
+        newer.facts.insert(REASON.to_owned(), reason.into());
+    }
+}
+
+enum Part {
+    Text(String),
+    Failed(Vec<String>),
+    Passed(usize),
+    Commits(usize, Option<String>),
+}
+
+fn fact_of<'a>(entry: &'a Entry, key: &str) -> Option<&'a str> {
+    entry
+        .facts
+        .get(key)
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+}
+
+/// One line saying what `entries` report, in their order; `None` when they
+/// say nothing drawable. Facts only.
+fn update_line(entries: &[Entry]) -> Option<String> {
+    let mut parts: Vec<Part> = Vec::new();
+    let slot = |parts: &mut Vec<Part>, pick: fn(&Part) -> bool, new: Part| -> usize {
+        match parts.iter().position(pick) {
+            Some(i) => i,
+            None => {
+                parts.push(new);
+                parts.len() - 1
+            }
+        }
+    };
+    for entry in entries {
+        match entry.kind.as_str() {
+            jonesy_github::REVIEW_SUBMITTED => {
+                let what = match fact_of(entry, E_REVIEW_STATE) {
+                    Some("approved") => "approved",
+                    Some("changes_requested") => "changes requested",
+                    Some("commented") => "commented",
+                    _ => continue,
+                };
+                let who = fact_of(entry, E_REVIEWER).filter(|l| valid_login(l));
+                parts.push(Part::Text(match who {
+                    Some(login) => format!("{what} by {login}"),
+                    None => what.to_owned(),
+                }));
+            }
+            jonesy_github::CI_COMPLETED => match fact_of(entry, E_CI_STATE) {
+                Some("failure") => {
+                    let name = fact_of(entry, E_CHECK)
+                        .map(|n| defang(&one_line(n, MAX_CHECK_NAME)))
+                        .filter(|n| !n.is_empty());
+                    let i = slot(
+                        &mut parts,
+                        |p| matches!(p, Part::Failed(_)),
+                        Part::Failed(vec![]),
+                    );
+                    if let (Part::Failed(names), Some(name)) = (&mut parts[i], name) {
+                        if !names.contains(&name) {
+                            names.push(name);
+                        }
+                    }
+                }
+                Some("success") => {
+                    let i = slot(
+                        &mut parts,
+                        |p| matches!(p, Part::Passed(_)),
+                        Part::Passed(0),
+                    );
+                    if let Part::Passed(n) = &mut parts[i] {
+                        *n += 1;
+                    }
+                }
+                _ => {}
+            },
+            jonesy_github::PULL_SYNCHRONIZED => {
+                let i = slot(
+                    &mut parts,
+                    |p| matches!(p, Part::Commits(..)),
+                    Part::Commits(0, None),
+                );
+                if let Part::Commits(n, head) = &mut parts[i] {
+                    *n += 1;
+                    if let Some(h) = fact_of(entry, E_HEAD8) {
+                        *head = Some(one_line(h, 16));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let lines: Vec<String> = parts
+        .into_iter()
+        .map(|part| match part {
+            Part::Text(t) => t,
+            Part::Failed(names) if names.is_empty() => "check failed".to_owned(),
+            Part::Failed(names) => format!("check failed: {}", quoted(names)),
+            Part::Passed(1) => "1 check passed".to_owned(),
+            Part::Passed(n) => format!("{n} checks passed"),
+            Part::Commits(1, Some(h)) => format!("new commit {h}"),
+            Part::Commits(1, None) => "new commit".to_owned(),
+            Part::Commits(n, Some(h)) => format!("{n} new commits, head {h}"),
+            Part::Commits(n, None) => format!("{n} new commits"),
+        })
+        .collect();
+    (!lines.is_empty()).then(|| one_line(&lines.join("; "), UPDATE_MAX_CHARS))
+}
+
 fn render_element(item: &EventItem) -> Option<String> {
     let text = |key: &str, max: usize| {
         item.facts
@@ -79,8 +221,16 @@ fn render_element(item: &EventItem) -> Option<String> {
     if let Some(url) = text(URL, 300) {
         out.push_str(&format!(" url=\"{}\"", escape(&url)));
     }
-    if let Some(reason) = text(REASON, REASON_MAX_CHARS) {
+    let reason = text(REASON, REASON_MAX_CHARS);
+    let update = update_line(&item.entries);
+    if reason.is_none() && update.is_none() {
+        return None;
+    }
+    if let Some(reason) = reason {
         out.push_str(&format!(" reason=\"{}\"", escape(&reason)));
+    }
+    if let Some(update) = update {
+        out.push_str(&format!(" update=\"{}\"", escape(&update)));
     }
     out.push_str(" />");
     Some(out)

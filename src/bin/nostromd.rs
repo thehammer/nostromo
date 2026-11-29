@@ -628,6 +628,9 @@ async fn main() -> Result<()> {
             )),
             audit: mother_audit,
             clock: Arc::new(nostromo::mother::notices::SystemClock),
+            // The same flag that tells owners about their PRs also claims
+            // those PRs and routes the relay's events about them.
+            pr_routing: config.authored_prs_auto_tell,
         });
     nostromo::mother::notices::attach(&notice_engine, &session_mgr);
     {
@@ -1658,8 +1661,10 @@ fn start_authored_prs(
             authored_prs_clock(),
         ));
         mgr.configure_authored_pr_actions(Arc::clone(&actions));
-        // Off unless `authored_prs_auto_tell = true`: tell the owner of a PR a
-        // Mother job opened that it needs attention, without a click.
+        // Off unless `authored_prs_auto_tell = true`: tell the owner of a PR
+        // that it needs attention, without a click, and (with the notice
+        // engine's PR routing, set from the same flag) tell it the relay's
+        // reviews, pushes and finished checks on a PR it opened itself.
         if config.authored_prs_auto_tell {
             nostromo::data::authored_prs::auto_tell::spawn(
                 Arc::clone(notice_engine),

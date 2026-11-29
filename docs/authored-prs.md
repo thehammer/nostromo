@@ -169,6 +169,42 @@ branch (`on_branch`). Code: `auto_tell.rs`.
   user's own turn.
 - **What it leaves to the click:** ambiguous and closed owners, and starting a session for a PR.
 
+### Claims and per-event updates (same flag)
+
+With the flag on, a focus that owns an open PR it opened itself (`linked`, `on_branch`) also **claims** the PR
+on the event plane, from every authored-PR snapshot (the list need not be on screen, and the claim does not
+depend on the pill or on `FRESH_MS`). Mother-job, ambiguous, closed and unknown owners claim nothing: a job's
+focus already hears its PR through the job. The relay's reviews, pushes and finished checks on a claimed PR
+are then told in the PR lane as they happen, without waiting for the list to read the PR, as one more
+attribute on the same element:
+
+```text
+<nostromo-pr-notice repo="Acme/App" number="7" url="https://github.com/Acme/App/pull/7" update="changes requested by bob; check failed: &quot;build&quot;" />
+```
+
+- **Who is woken.** Requested changes, a comment review and a failed check wake the focus (30 s window, the
+  lane's hourly cap). An approval, a passed check and a push ride along with the next message and wake nobody.
+  A pending check, a review request, a merge and a close are not told. A check result arrives on a commit, so it
+  is mapped to the claimed PR whose head (first 8 hex digits) it matches; a result for an older head is stale.
+- **The focus's own actions do not come back.** A push while the focus is in a turn, or less than 120 s after
+  its last turn, is not told (it still counts for the loop guard), and neither is a review by the PR's own author.
+- **No double telling.** A ledger in memory notes what was told, from either path. A relay repeat is not told
+  again. A summary for a claimed PR leaves out failing checks and change requesters a relay event already
+  told, and is not sent at all (the pill clears) when nothing is left. A relay event a summary already covered
+  is not told. When both fall in one window they are one element carrying `reason` and `update`.
+- **Only facts, never content.** The update is composed from the relay's facts (reviewer, review state,
+  check name and state, head), each cleaned and escaped. The PR title is never in the message and routing
+  ignores it. The relay carries no review text, so there is none to show.
+- **When a claim ends.** The list shows another owner or tag, or the PR is no longer open; the PR is merged or
+  closed (relay or poll); the focus departs; or no snapshot has re-asserted it for 14 days. A PR missing from a
+  snapshot keeps its claim (the list can be partial). Claims are stored in `mother-notices.json` under
+  `pr_claims`, so a restart routes a relay event before any snapshot.
+- **The loop guard** counts a push during a notice turn for every claimed PR, job-opened ones included.
+
+Limits: only PRs in repositories the relay covers get per-event updates; elsewhere only the summary arrives.
+A PR opened while the list is idle (the operator away, or no app connected) is claimed only when demand
+returns. The ledger is lost on a restart.
+
 Limits: the list only learns a PR's state when the engine reads it. Carefeed's PRs are read on relay events;
 everything else is polled only while someone is looking at the list, so a PR elsewhere is not noticed while
 the tab is closed. For a PR owned through a Mother job, a focus that pushes a fix that fails again is told
