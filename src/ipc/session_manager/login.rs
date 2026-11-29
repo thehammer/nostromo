@@ -695,7 +695,10 @@ pub(super) fn on_unbound_echo(shared: &Shared) {
             "written frames never echoed: dropped as stale"
         );
     }
-    cell.written.drain(..=stale);
+    // Nothing may be waiting (a command the daemon did not write): spend
+    // only what is there.
+    let spent = (stale + 1).min(cell.written.len());
+    cell.written.drain(..spent);
 }
 
 /// The turn that last started was a phantom (a replayed system entry), dropped

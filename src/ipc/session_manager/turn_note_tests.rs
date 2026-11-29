@@ -1228,6 +1228,18 @@ async fn an_unbound_echo_spends_the_typed_command_and_the_stale_frame_in_front_o
 }
 
 #[tokio::test]
+async fn an_unbound_echo_with_nothing_written_spends_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = Arc::new(Offer::default());
+    let (_reap, shared, _out) = session(&dir, "t", &offer);
+
+    // A command the daemon did not write was echoed: nothing waits.
+    login::on_unbound_echo(&shared);
+
+    assert_eq!(login::on_turn_started(&shared), TurnAuthor::Cli);
+}
+
+#[tokio::test]
 async fn an_unbound_echo_with_no_command_waiting_spends_the_oldest_frame_as_before() {
     let dir = tempfile::tempdir().unwrap();
     let offer = Arc::new(Offer::default());
