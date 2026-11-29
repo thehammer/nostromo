@@ -332,6 +332,23 @@ impl AuthoredPrActions {
         self.changed(row);
     }
 
+    /// The owner of the PR was told about the state `attention_key` names
+    /// (by the notice engine, without a click): remember it and publish, as
+    /// [`record_told`](Self::record_told) does for a click. The key is the one
+    /// the notice was made from, which may no longer be the row's.
+    pub fn record_told_key(&self, repo: &str, number: u64, tag: &str, attention_key: &str) {
+        self.store.told(
+            &key_string(repo, number),
+            tag,
+            self.clock.now(),
+            attention_key,
+        );
+        self.board.pr_changed(PrKey {
+            repo: repo.to_ascii_lowercase(),
+            number,
+        });
+    }
+
     /// Link the PR to `tag`, or unlink it (`None`). `false` when the PR is not
     /// in the list.
     pub fn set_link(&self, repo: &str, number: u64, tag: Option<&str>) -> bool {

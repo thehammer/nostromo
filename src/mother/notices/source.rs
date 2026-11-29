@@ -61,6 +61,12 @@ fn heard_of(pr_final: Option<bool>) -> Option<u8> {
 /// The claims `job_id`'s focus holds because of the job: on the job, and on
 /// its PR about the job. None for a job no verified focus queued.
 pub(super) fn claims_of(job_id: &str, rec: &JobRecord) -> Vec<Signal> {
+    claims_saying(job_id, rec, None)
+}
+
+/// [`claims_of`], with `reason` as what the next notice about the job's PR
+/// gives as its reason (the claim's facts are what that notice says).
+pub(super) fn claims_saying(job_id: &str, rec: &JobRecord, reason: Option<&str>) -> Vec<Signal> {
     let Some(tag) = rec.focus.as_deref() else {
         return Vec::new();
     };
@@ -75,7 +81,7 @@ pub(super) fn claims_of(job_id: &str, rec: &JobRecord) -> Vec<Signal> {
             level,
             about: Some(About {
                 subject: job,
-                facts: snapshot_facts(&rec.snapshot, None),
+                facts: snapshot_facts(&rec.snapshot, reason),
             }),
             heard: heard_of(rec.pr_final),
             ..Claim::new(tag, pr_subject(job_id, rec))

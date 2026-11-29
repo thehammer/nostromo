@@ -3,12 +3,16 @@
 //! The vocabulary is the PRD's (D3): `queued`, `ready`, `running`,
 //! `retry_started` and `pr_closed` are **quiet** (they never start a turn and
 //! ride along in the next delivery); `awaiting` (needs you), `succeeded`,
-//! `failed`, `cancelled` and `pr_merged` are **waking**; `pr_opened` wakes for
+//! `failed`, `cancelled`, `pr_merged` and `pr_needs_attention` are **waking**; `pr_opened` wakes for
 //! window purposes (with a terminal state in the same window it is one wake).
 
 use serde::{Deserialize, Serialize};
 
 use crate::mother::MotherJob;
+
+/// The kind of the event that says a job's PR needs attention. Nostromo's own:
+/// it is worked out from the authored-PR list, not reported by GitHub.
+pub const PULL_NEEDS_ATTENTION: &str = "pull_request.needs_attention";
 
 /// One change to a job, as a notice names it (`state` / `since` tokens).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -25,6 +29,9 @@ pub enum JobEvent {
     Cancelled,
     PrMerged,
     PrClosed,
+    /// The job's PR has failing checks, requested changes or unanswered
+    /// review comments (the authored-PR list's "needs you").
+    PrNeedsAttention,
 }
 
 impl JobEvent {
@@ -42,6 +49,7 @@ impl JobEvent {
             Self::Cancelled => "cancelled",
             Self::PrMerged => "pr_merged",
             Self::PrClosed => "pr_closed",
+            Self::PrNeedsAttention => "pr_needs_attention",
         }
     }
 
@@ -60,13 +68,14 @@ impl JobEvent {
             Self::Cancelled => "job.cancelled",
             Self::PrMerged => jonesy_github::PULL_MERGED,
             Self::PrClosed => jonesy_github::PULL_CLOSED,
+            Self::PrNeedsAttention => PULL_NEEDS_ATTENTION,
         }
     }
 
     /// The change an event of `kind` reports; `None` for a kind notices do
     /// not name.
     pub fn from_kind(kind: &str) -> Option<Self> {
-        const ALL: [JobEvent; 11] = [
+        const ALL: [JobEvent; 12] = [
             JobEvent::Queued,
             JobEvent::Ready,
             JobEvent::Running,
@@ -78,6 +87,7 @@ impl JobEvent {
             JobEvent::Cancelled,
             JobEvent::PrMerged,
             JobEvent::PrClosed,
+            JobEvent::PrNeedsAttention,
         ];
         ALL.into_iter().find(|e| e.kind() == kind)
     }
@@ -92,6 +102,7 @@ impl JobEvent {
                 | Self::Failed
                 | Self::Cancelled
                 | Self::PrMerged
+                | Self::PrNeedsAttention
         )
     }
 

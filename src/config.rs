@@ -449,6 +449,11 @@ pub struct Config {
     /// task, no relay interest. See `docs/authored-prs.md`.
     #[serde(rename = "authored_prs")]
     pub authored_prs_enabled: bool,
+    /// Tell a PR's owner without a click when the PR needs attention
+    /// (default: `false`). Only for PRs a Mother job opened: the focus that
+    /// queued the job is told as one more change to the job. Everything else
+    /// stays with "Tell <focus>". See `docs/authored-prs.md`.
+    pub authored_prs_auto_tell: bool,
     /// GitHub owner logins whose PRs the author's PR list leaves out
     /// (`authored_prs_exclude_orgs = ["some-org"]`). Kept raw so a value of
     /// the wrong type never fails the load; see
@@ -551,6 +556,7 @@ impl Default for Config {
             relay_token: None,
             perri_targeted_relay: true,
             authored_prs_enabled: true,
+            authored_prs_auto_tell: false,
             authored_prs_exclude_orgs: None,
             vip_senders: Vec::new(),
             jira_site: None,
