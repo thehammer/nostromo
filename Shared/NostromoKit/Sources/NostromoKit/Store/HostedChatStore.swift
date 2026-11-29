@@ -61,6 +61,8 @@ public final class HostedChatStore: ObservableObject {
     private var haveSnapshot = false
     /// Set once the primary says this focus stays on the host: nothing more is sent or shown.
     private var refused = false
+    /// Set by `retire()`: this store was replaced or wiped; `open()` and `retry()` do nothing.
+    private var retired = false
     private var resyncTimes: [Date] = []
     private var lastRetry: Date?
 
@@ -82,6 +84,7 @@ public final class HostedChatStore: ObservableObject {
     /// Shows what the cache holds at once, then attaches (when the link and host are up).
     /// Idempotent per live view: see `close()`.
     public func open() {
+        guard !retired else { return }
         openCount += 1
         guard subscription == nil else { return }
         refused = false
@@ -126,6 +129,16 @@ public final class HostedChatStore: ObservableObject {
         cancelDeadline()
     }
 
+    /// Ends this store for good: detaches, clears what it shows, and ignores later `open()`/`retry()`.
+    /// `DaemonStore` calls it when another chat replaces this one and on a wipe.
+    func retire() {
+        retired = true
+        shutDown()
+        turns = []
+        lastUpdated = nil
+        sessionState = nil
+    }
+
     // MARK: - Connectivity
 
     /// `DaemonStore` feeds the link state and whether the roster lists the host.
@@ -146,7 +159,7 @@ public final class HostedChatStore: ObservableObject {
 
     /// Asks again (an attach is a read). At most one per `retryInterval`.
     public func retry() {
-        guard subscription != nil, !refused, connected, hostPresent else { return }
+        guard !retired, subscription != nil, !refused, connected, hostPresent else { return }
         if let last = lastRetry, now().timeIntervalSince(last) < Self.retryInterval { return }
         lastRetry = now()
         phase = .loading

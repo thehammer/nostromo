@@ -571,7 +571,7 @@ public final class DaemonStore: ObservableObject {
         isWiped = true
         missedUpdates = []
         cache?.wipe()
-        hostedChat?.store.shutDown()
+        hostedChat?.store.retire()
         hostedChat = nil
         chatCache?.wipe()
         clearLastKnownContent()
@@ -1073,7 +1073,7 @@ extension DaemonStore {
     /// and detaches by itself (it sends nothing else).
     public func hostedChatStore(host: String, tag: String) -> HostedChatStore {
         if let current = hostedChat, current.store.host == host, current.store.tag == tag { return current.store }
-        hostedChat?.store.shutDown()
+        hostedChat?.store.retire()
         let created = HostedChatStore(host: host, tag: tag, client: client, cache: chatCache)
         let link = Publishers.CombineLatest($connected, $hostRoster)
             .sink { [weak created] connected, roster in

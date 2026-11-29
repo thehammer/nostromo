@@ -107,11 +107,8 @@ public final class HostedChatCache: @unchecked Sendable {
             ensureLoaded()
             let key = Self.key(host, tag)
             let stamp = now()
-            var entry = Entry(host: host, tag: tag, turns: turns, savedAt: stamp,
+            let entry = Entry(host: host, tag: tag, turns: turns, savedAt: stamp,
                               lastOpenedAt: entries[key]?.lastOpenedAt ?? stamp)
-            while !entry.turns.isEmpty, (try? Self.encoder.encode(entry))?.count ?? 0 > Self.maxEntryBytes {
-                entry.turns.removeFirst()
-            }
             entries[key] = entry
             scheduleWrite()
         }
@@ -123,6 +120,15 @@ public final class HostedChatCache: @unchecked Sendable {
             ensureLoaded()
             guard entries.removeValue(forKey: Self.key(host, tag)) != nil else { return }
             persistRemoval()
+        }
+    }
+
+    /// Drops every expired entry and rewrites the file when any went. Called on launch and on
+    /// foreground so old transcripts do not sit on disk when no chat is opened.
+    public func pruneExpired() {
+        queue.sync {
+            ensureLoaded()
+            dropExpiredPersisting()
         }
     }
 
@@ -159,6 +165,13 @@ public final class HostedChatCache: @unchecked Sendable {
         guard let data = try? Data(contentsOf: url),
               let contents = try? Self.decoder.decode(FileContents.self, from: data) else { return }
         entries = Dictionary(contents.entries.map { (Self.key($0.host, $0.tag), $0) }, uniquingKeysWith: { _, last in last })
+        dropExpiredPersisting()
+    }
+
+    private func dropExpiredPersisting() {
+        let before = entries.count
+        entries = entries.filter { !isExpired($0.value) }
+        if entries.count != before { persistRemoval() }
     }
 
     private func isExpired(_ entry: Entry) -> Bool {
@@ -196,7 +209,7 @@ public final class HostedChatCache: @unchecked Sendable {
             try? FileManager.default.removeItem(at: url)
             return
         }
-        let contents = FileContents(entries: entries.values.sorted { Self.key($0.host, $0.tag) < Self.key($1.host, $1.tag) })
+        let contents = FileContents(entries: entries.values.map(Self.capped).sorted { Self.key($0.host, $0.tag) < Self.key($1.host, $1.tag) })
         guard let data = try? Self.encoder.encode(contents) else { return }
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -208,6 +221,15 @@ public final class HostedChatCache: @unchecked Sendable {
         } catch {
             // A cache that cannot be written is only a missed optimisation.
         }
+    }
+
+    /// The entry with the oldest turns dropped until it encodes within `maxEntryBytes`.
+    private static func capped(_ source: Entry) -> Entry {
+        var entry = source
+        while !entry.turns.isEmpty, (try? encoder.encode(entry))?.count ?? 0 > maxEntryBytes {
+            entry.turns.removeFirst()
+        }
+        return entry
     }
 
     private static func key(_ host: String, _ tag: String) -> String { "\(host)|\(tag)" }

@@ -265,4 +265,14 @@ final class HostedChatStatusTests: XCTestCase {
     func testATurnWithNoToolCallsHasNoRows() {
         XCTAssertTrue(HostedChatToolRow.rows(in: turn(blocks: [.text("hi")]), host: "studio").isEmpty)
     }
+
+    func testTheSliceOneStandInForAnOversizedResultCountsAsTruncated() {
+        let row = HostedChatToolRow(toolName: "Bash", inputSummary: "ls", inputFull: "{}", target: nil,
+                                    result: (content: "[output on studio]", isError: false), host: "studio")
+        XCTAssertTrue(row.outputTruncated)
+
+        let other = HostedChatToolRow(toolName: "Bash", inputSummary: "ls", inputFull: "{}", target: nil,
+                                      result: (content: "[output on kobe]", isError: false), host: "studio")
+        XCTAssertFalse(other.outputTruncated, "only this host's stand-in")
+    }
 }

@@ -524,4 +524,52 @@ final class HostedChatCacheTests: XCTestCase {
         XCTAssertNil(onDisk.range(of: Data(marker.utf8)), "no transcript text reached the content cache")
         XCTAssertNil(content.load()?.frames.first { $0.type.hasPrefix("session_turn") })
     }
+
+    // MARK: - Expiry without a load
+
+    func testPruneExpiredRemovesAnExpiredEntryFromTheFileWithoutAnyLoad() {
+        let clock = ChatTestClock()
+        put(makeCache(clock: clock), "studio", "cody-1", [toolTurn(text: marker)])
+        XCTAssertTrue(fileHolds(marker), "sanity: the entry is on disk")
+
+        clock.advance(24 * 3600 + 1)
+        makeCache(clock: clock).pruneExpired()
+
+        XCTAssertFalse(fileHolds(marker), "the expired transcript is gone from the raw file")
+    }
+
+    func testJustConstructingACacheAndLoadingAnotherChatAlsoDropsExpiredBytes() {
+        let clock = ChatTestClock()
+        put(makeCache(clock: clock), "studio", "cody-1", [toolTurn(text: marker)])
+
+        clock.advance(24 * 3600 + 1)
+        let fresh = makeCache(clock: clock)
+        XCTAssertNil(fresh.load(host: "kobe", tag: "never-cached"))
+
+        XCTAssertFalse(fileHolds(marker), "the first read sweeps expired entries off disk")
+    }
+
+    func testPruneExpiredKeepsEntriesThatAreNotExpired() {
+        let clock = ChatTestClock()
+        put(makeCache(clock: clock), "studio", "cody-1", [toolTurn(text: marker)])
+
+        clock.advance(24 * 3600 - 1)
+        let fresh = makeCache(clock: clock)
+        fresh.pruneExpired()
+
+        XCTAssertTrue(fileHolds(marker))
+        XCTAssertNotNil(fresh.load(host: "studio", tag: "cody-1"))
+    }
+
+    func testAnOversizedEntryIsTrimmedOnTheWriteNotOnEveryStore() throws {
+        let clock = ChatTestClock()
+        let cache = makeCache(clock: clock)
+        let big = String(repeating: "x", count: 100 * 1024)
+        put(cache, "studio", "cody-1", (0..<8).map { turn("t\($0)", text: big) })
+
+        let entry = try XCTUnwrap(reopened(clock).load(host: "studio", tag: "cody-1"))
+        XCTAssertLessThan(entry.turns.count, 8)
+        XCTAssertLessThanOrEqual(rawBytes().count, HostedChatCache.maxEntryBytes + 4096)
+        XCTAssertEqual(entry.turns.last?.id, "t7", "the oldest turns go first")
+    }
 }

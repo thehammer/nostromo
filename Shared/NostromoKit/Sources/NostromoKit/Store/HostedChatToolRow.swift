@@ -17,7 +17,7 @@ public struct HostedChatToolRow: Equatable {
     public let isError: Bool
     /// The call has no result yet.
     public let isRunning: Bool
-    /// The output ends with the "[truncated, full output on <host>]" marker.
+    /// The output ends with the "[truncated, full output on <host>]" marker, or is the "[output on <host>]" stand-in.
     public let outputTruncated: Bool
     public let target: String?
 
@@ -32,9 +32,13 @@ public struct HostedChatToolRow: Equatable {
         outputText = result?.content ?? ""
         isError = failed
         isRunning = result == nil
-        outputTruncated = (result?.content ?? "").hasSuffix(Self.truncationMarker(host: host))
+        let output = result?.content ?? ""
+        outputTruncated = output.hasSuffix(Self.truncationMarker(host: host)) || output == Self.standInOutput(host: host)
         self.target = target
     }
+
+    /// What slice 1 puts in place of a result when the turn is too big to send whole.
+    public static func standInOutput(host: String) -> String { "[output on \(host)]" }
 
     public static func truncationMarker(host: String) -> String { "[truncated, full output on \(host)]" }
 

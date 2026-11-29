@@ -934,6 +934,59 @@ final class HostedChatStoreTests: XCTestCase {
         XCTAssertEqual(kept.last, "b401")
     }
 
+    // MARK: - Retirement
+
+    func testARetiredStoreShowsNothingAndOpenAndRetryDoNothing() async {
+        let rig = makeRig()
+        rig.store.open()
+        await deliver(ChatFrames.snapshot(turns: [ChatFrames.turn("t1")]), rig)
+        XCTAssertEqual(rig.store.turns.count, 1)
+        rig.transport.clearSent()
+
+        rig.store.retire()
+        XCTAssertTrue(rig.store.turns.isEmpty)
+        XCTAssertNil(rig.store.lastUpdated)
+        XCTAssertNil(rig.store.sessionState)
+        XCTAssertEqual(detaches(rig).count, 1)
+
+        rig.store.open()
+        rig.store.retry()
+        await deliver(ChatFrames.snapshot(turns: [ChatFrames.turn("late")]), rig)
+
+        XCTAssertTrue(attaches(rig).isEmpty, "a retired store never attaches again")
+        XCTAssertTrue(rig.store.turns.isEmpty)
+    }
+
+    func testAReplacedChatIsRetiredSoAViewHoldingItCannotAttachOrWriteTheCache() async {
+        let cache = makeCache(clock: ChatTestClock())
+        let (store, transport) = await makeDaemonStore(chatCache: cache)
+        let first = store.hostedChatStore(host: "studio", tag: "cody-1")
+        first.open()
+        _ = store.hostedChatStore(host: "kobe", tag: "f-48a0007a")
+        await hop()
+        transport.clearSent()
+
+        first.open()
+        await pump()
+
+        XCTAssertTrue(transport.sends("session_attach").isEmpty)
+        XCTAssertTrue(first.turns.isEmpty)
+    }
+
+    func testAWipeRetiresTheChatToo() async {
+        let (store, transport) = await makeDaemonStore()
+        let chat = store.hostedChatStore(host: "studio", tag: "cody-1")
+        chat.open()
+        store.wipeAll()
+        transport.clearSent()
+
+        chat.open()
+        await pump()
+
+        XCTAssertTrue(transport.sends("session_attach").isEmpty)
+        XCTAssertTrue(chat.turns.isEmpty)
+    }
+
     // MARK: - Through DaemonStore
 
     private func makeDaemonStore(hosts: [String] = ["studio", "kobe"], chatCache: HostedChatCache? = nil) async

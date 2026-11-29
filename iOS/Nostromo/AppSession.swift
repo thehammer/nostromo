@@ -73,6 +73,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
             phase = .unpaired
             return
         }
+        chatCache.pruneExpired()           // old transcripts go even if no chat is opened
         startPaired(credential: resume.credential, address: resume.address, port: ConnectionSettings.webSocketPort)
     }
 
@@ -120,7 +121,9 @@ final class AppSession: ObservableObject, PairingSideEffects {
         switch phase {
         case .background:
             backgroundedAt = Date()
+            chatCache.flush()
         case .active:
+            chatCache.pruneExpired()
             if let since = backgroundedAt {
                 client?.foreground(backgroundedFor: Date().timeIntervalSince(since))
             }

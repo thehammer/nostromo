@@ -71,7 +71,8 @@ ALLOWED = {
     # NostromoKit is shared with iOS and cannot see `NostromoHome`: the default `home` of a pure resolver.
     # The Mac callers (`CreateFocusSheet`, `NoCodebaseFolder`) pass `NostromoHome.userHome`.
     "Shared/NostromoKit/Sources/NostromoKit/Config/CodeRoot.swift": {"NSHomeDirectory(": 1},
-    # The iOS app's own content cache (its sandbox container); no Mac code constructs it.
+    # The iOS app's own content cache and hosted-chat cache (both in its sandbox container, one shared
+    # directory helper); no Mac code constructs them.
     "Shared/NostromoKit/Sources/NostromoKit/Store/ContentCache.swift": {".applicationSupportDirectory": 1},
     # Help text naming the rules file (a string shown to the operator), not a path that is opened.
     "Shared/NostromoKit/Sources/NostromoKit/Approvals/PersistedRulesText.swift": {'"~/.nostromo': 1},
