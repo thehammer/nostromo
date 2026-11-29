@@ -364,6 +364,35 @@ async fn main() -> Result<()> {
         ),
     };
 
+    // ── PHI repository exemption audit ────────────────────────────────────────
+    // The built-in PHI list can only be loosened by an explicit, named
+    // `phi_repos_exempt`. When one is in effect, say so, naming the repos and
+    // the config file (names only, never content). A satellite reads its
+    // `[uplink]` table; a primary reads `[push]`.
+    {
+        let table = if satellite.is_some() {
+            "uplink"
+        } else {
+            "push"
+        };
+        let config_file = nostromo::config::default_config_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "(unknown)".to_string());
+        for ex in config.phi_exemptions().context("phi_repos_exempt")? {
+            for w in &ex.warnings {
+                warn!(table = ex.table, "{w}");
+            }
+            if ex.table == table && !ex.exempted.is_empty() {
+                info!(
+                    table,
+                    config = %config_file,
+                    "PHI repository exemption active: {} are no longer withheld (phi_repos_exempt)",
+                    ex.exempted.join(", ")
+                );
+            }
+        }
+    }
+
     // ── IPC server (TCP — iOS / LAN clients) ──────────────────────────────────
     let mut tcp_addr = config.tcp_listen_addr();
     if satellite.is_some() && !tcp_addr.ip().is_loopback() {
@@ -906,6 +935,7 @@ async fn main() -> Result<()> {
                     .parent()
                     .unwrap_or_else(|| std::path::Path::new("."))
                     .to_path_buf(),
+                &notice_engine,
             );
         }
     }
@@ -1561,6 +1591,7 @@ fn start_authored_prs(
     broadcast_tx: tokio::sync::broadcast::Sender<ServerMsg>,
     mut republish: tokio::sync::watch::Receiver<u64>,
     state_root: std::path::PathBuf,
+    notice_engine: &Arc<nostromo::mother::notices::NoticeEngine>,
 ) {
     use nostromo::data::authored_prs::{AuthoredPrsSource, Deps, FocusInfo};
     let exclude_orgs = nostromo::data::authored_prs::exclude::ExcludedOrgs::from_config(config);
@@ -1617,17 +1648,25 @@ fn start_authored_prs(
     {
         let mut mgr = session_mgr.lock().unwrap();
         mgr.configure_authored_prs(Arc::clone(&handle.demand));
-        mgr.configure_authored_pr_actions(Arc::new(
-            nostromo::data::authored_prs::AuthoredPrActions::new(
-                &handle,
-                projects_root,
-                dirs_next::home_dir()
-                    .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
-                    .join(".claude")
-                    .join("agents"),
-                authored_prs_clock(),
-            ),
+        let actions = Arc::new(nostromo::data::authored_prs::AuthoredPrActions::new(
+            &handle,
+            projects_root,
+            dirs_next::home_dir()
+                .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+                .join(".claude")
+                .join("agents"),
+            authored_prs_clock(),
         ));
+        mgr.configure_authored_pr_actions(Arc::clone(&actions));
+        // Off unless `authored_prs_auto_tell = true`: tell the owner of a PR a
+        // Mother job opened that it needs attention, without a click.
+        if config.authored_prs_auto_tell {
+            nostromo::data::authored_prs::auto_tell::spawn(
+                Arc::clone(notice_engine),
+                actions,
+                handle.snapshot.clone(),
+            );
+        }
     }
     let mut snapshot_rx = handle.snapshot;
     tokio::spawn(async move {

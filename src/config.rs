@@ -59,8 +59,115 @@ pub const MODE_ENV: &str = "NOSTROMD_MODE";
 pub const UPLINK_URL_ENV: &str = "NOSTROMD_UPLINK_URL";
 
 /// Repos whose work is never sent upstream in anything but metadata form. The
-/// config may add to this list; it cannot remove these.
+/// config may add to this list through `phi_repos`; the only way to take a name
+/// off it is the explicit, logged `phi_repos_exempt` key (see
+/// [`resolve_phi_repos`], the one function every layer builds its list with).
 pub const DEFAULT_PHI_REPOS: [&str; 2] = ["admin-portal", "referral-monitor"];
+
+/// A repository name in comparable form: lower-case, `-` for spaces and
+/// underscores, no `.git` suffix. How the PHI scope matches names.
+pub fn normalize_repo_name(name: &str) -> String {
+    let n: String = name
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c == ' ' || c == '_' { '-' } else { c })
+        .collect();
+    n.strip_suffix(".git").unwrap_or(&n).to_string()
+}
+
+/// The PHI repository list a layer enforces, and how it came to be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhiRepoResolution {
+    /// The effective list: [`DEFAULT_PHI_REPOS`] minus the exemptions that
+    /// took effect, plus the operator's additions.
+    pub repos: Vec<String>,
+    /// The built-in names actually removed by `phi_repos_exempt`.
+    pub exempted: Vec<String>,
+    /// Things the operator should know, names only: an exemption that was
+    /// overridden by `phi_repos`, or that names nothing on the built-in list.
+    pub warnings: Vec<String>,
+}
+
+/// THE resolution of a PHI repository list. Every layer (the satellite's
+/// filter, the primary's push detail) builds its list here, so an exemption
+/// cannot apply in one layer and not another.
+///
+/// `added` is `phi_repos`; `exempt` is `phi_repos_exempt`. Without an exemption
+/// the result is the built-in list plus `added`, as it always was. An exemption
+/// removes exactly the built-in names it lists (case ignored, no globs); an
+/// operator-added name always wins over it. An empty entry, or one holding a
+/// glob character (`*`, `?`, `[`, `]`, `{`, `}`), is an error.
+pub fn resolve_phi_repos(added: &[String], exempt: &[String]) -> Result<PhiRepoResolution> {
+    let mut exempt_names: Vec<String> = Vec::new();
+    for entry in exempt {
+        let name = entry.trim();
+        anyhow::ensure!(
+            !name.is_empty(),
+            "phi_repos_exempt: an empty name is not allowed"
+        );
+        anyhow::ensure!(
+            !name.contains(['*', '?', '[', ']', '{', '}']),
+            "phi_repos_exempt: {name:?} is not allowed; list repository names exactly, no wildcards or globs"
+        );
+        exempt_names.push(name.to_ascii_lowercase());
+    }
+
+    let mut additions: Vec<String> = Vec::new();
+    for repo in added {
+        let repo = repo.trim();
+        if !repo.is_empty() && !additions.iter().any(|r| r.eq_ignore_ascii_case(repo)) {
+            additions.push(repo.to_string());
+        }
+    }
+
+    let mut repos: Vec<String> = Vec::new();
+    let mut exempted: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    for default in DEFAULT_PHI_REPOS {
+        let requested = exempt_names.iter().any(|e| e == default);
+        let operator_added = additions
+            .iter()
+            .any(|a| normalize_repo_name(a) == normalize_repo_name(default));
+        match (requested, operator_added) {
+            (true, false) => exempted.push(default.to_string()),
+            (true, true) => {
+                warnings.push(format!(
+                    "phi_repos_exempt names {default}, but phi_repos lists it too: it stays protected"
+                ));
+                repos.push(default.to_string());
+            }
+            (false, _) => repos.push(default.to_string()),
+        }
+    }
+    for name in &exempt_names {
+        if !DEFAULT_PHI_REPOS.contains(&name.as_str()) {
+            warnings.push(format!(
+                "phi_repos_exempt names {name}, which is not on the built-in list: nothing to exempt"
+            ));
+        }
+    }
+    for repo in additions {
+        if !repos.iter().any(|r| r.eq_ignore_ascii_case(&repo)) {
+            repos.push(repo);
+        }
+    }
+    Ok(PhiRepoResolution {
+        repos,
+        exempted,
+        warnings,
+    })
+}
+
+/// One `[uplink]` or `[push]` table's exemption, for the startup audit line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhiExemption {
+    /// `"uplink"` or `"push"`.
+    pub table: &'static str,
+    /// Built-in names the table exempts, in effect.
+    pub exempted: Vec<String>,
+    pub warnings: Vec<String>,
+}
 
 /// A daemon's role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -83,6 +190,10 @@ pub struct UplinkConfig {
     pub egress: crate::ipc::devices::Egress,
     /// Extra PHI repo names, added to [`DEFAULT_PHI_REPOS`].
     pub phi_repos: Vec<String>,
+    /// Built-in PHI repo names this satellite stops withholding, for an
+    /// operator whose repositories hold no PHI. Explicit, exact names only
+    /// (no globs); a name in `phi_repos` stays protected. Logged at startup.
+    pub phi_repos_exempt: Vec<String>,
     /// Narrow what is published to these topics (default: all the profile allows).
     pub publish_topics: Option<Vec<crate::ipc::protocol::Topic>>,
     /// A local narrowing of the device-admin level the primary grants.
@@ -104,6 +215,7 @@ impl Default for UplinkConfig {
             token_path: default_uplink_token_path(),
             egress: crate::ipc::devices::Egress::Work,
             phi_repos: Vec::new(),
+            phi_repos_exempt: Vec::new(),
             publish_topics: None,
             // A local narrowing: `full` narrows nothing.
             device_admin: crate::ipc::devices::SatelliteAdmin::Full,
@@ -146,6 +258,10 @@ pub struct PushConfig {
     /// Extra PHI repository names, added to [`DEFAULT_PHI_REPOS`]: an item in one
     /// never carries extra detail on the phone (W16). Can only grow.
     pub phi_repos: Vec<String>,
+    /// Built-in PHI repo names whose items may carry detail on the phone, for
+    /// an operator whose repositories hold no PHI. Explicit, exact names only
+    /// (no globs); a name in `phi_repos` stays protected. Logged.
+    pub phi_repos_exempt: Vec<String>,
     /// Seconds a decision waits before it is pushed when the Mac is in use (default 30).
     pub decision_grace_secs: Option<u64>,
     /// Seconds a Mother job or review waits before it is pushed (default 120; tests only).
@@ -163,6 +279,7 @@ impl Default for PushConfig {
             hosts: Default::default(),
             work_owners: Vec::new(),
             phi_repos: Vec::new(),
+            phi_repos_exempt: Vec::new(),
             decision_grace_secs: None,
             grace_secs: None,
             state_dir: None,
@@ -187,17 +304,22 @@ impl PushConfig {
         owners
     }
 
-    /// [`DEFAULT_PHI_REPOS`] plus the configured names, de-duplicated ignoring
-    /// case. The defaults cannot be removed by configuration.
+    /// The PHI repository list this table yields, through [`resolve_phi_repos`].
+    /// A table that does not validate (a wildcard in `phi_repos_exempt`)
+    /// exempts nothing: it fails closed.
     pub fn resolved_phi_repos(&self) -> Vec<String> {
-        let mut repos: Vec<String> = DEFAULT_PHI_REPOS.iter().map(|s| s.to_string()).collect();
-        for repo in &self.phi_repos {
-            let repo = repo.trim();
-            if !repo.is_empty() && !repos.iter().any(|r| r.eq_ignore_ascii_case(repo)) {
-                repos.push(repo.to_string());
-            }
-        }
-        repos
+        self.phi_resolution().repos
+    }
+
+    /// The built-in names `phi_repos_exempt` takes off the list, in effect.
+    pub fn exempted_phi_repos(&self) -> Vec<String> {
+        self.phi_resolution().exempted
+    }
+
+    fn phi_resolution(&self) -> PhiRepoResolution {
+        resolve_phi_repos(&self.phi_repos, &self.phi_repos_exempt).unwrap_or_else(|_| {
+            resolve_phi_repos(&self.phi_repos, &[]).expect("no exemptions always resolves")
+        })
     }
 }
 
@@ -206,7 +328,7 @@ impl PushConfig {
 pub struct SatelliteSetup {
     pub host: String,
     pub uplink: UplinkConfig,
-    /// [`DEFAULT_PHI_REPOS`] plus the configured additions.
+    /// The effective PHI list: [`resolve_phi_repos`] over the `[uplink]` table.
     pub phi_repos: Vec<String>,
 }
 
@@ -336,6 +458,11 @@ pub struct Config {
     /// task, no relay interest. See `docs/authored-prs.md`.
     #[serde(rename = "authored_prs")]
     pub authored_prs_enabled: bool,
+    /// Tell a PR's owner without a click when the PR needs attention
+    /// (default: `false`). Only for PRs a Mother job opened: the focus that
+    /// queued the job is told as one more change to the job. Everything else
+    /// stays with "Tell <focus>". See `docs/authored-prs.md`.
+    pub authored_prs_auto_tell: bool,
     /// GitHub owner logins whose PRs the author's PR list leaves out
     /// (`authored_prs_exclude_orgs = ["some-org"]`). Kept raw so a value of
     /// the wrong type never fails the load; see
@@ -438,6 +565,7 @@ impl Default for Config {
             relay_token: None,
             perri_targeted_relay: true,
             authored_prs_enabled: true,
+            authored_prs_auto_tell: false,
             authored_prs_exclude_orgs: None,
             vip_senders: Vec::new(),
             jira_site: None,
@@ -465,7 +593,45 @@ impl Config {
             .with_context(|| format!("reading config {}", resolved.display()))?;
         let cfg: Config = toml::from_str(&raw)
             .with_context(|| format!("parsing config {}", resolved.display()))?;
+        cfg.phi_exemptions()
+            .with_context(|| format!("invalid PHI exemption in {}", resolved.display()))?;
         Ok(cfg)
+    }
+
+    /// The PHI exemptions the `[uplink]` and `[push]` tables declare, in effect,
+    /// with warnings. An invalid entry is an error, so a config that would
+    /// widen the list by wildcard does not load. Tables with nothing to
+    /// report are left out.
+    pub fn phi_exemptions(&self) -> Result<Vec<PhiExemption>> {
+        let mut out = Vec::new();
+        let tables = [
+            (
+                "uplink",
+                self.uplink
+                    .as_ref()
+                    .map(|u| (&u.phi_repos, &u.phi_repos_exempt)),
+            ),
+            (
+                "push",
+                self.push
+                    .as_ref()
+                    .map(|p| (&p.phi_repos, &p.phi_repos_exempt)),
+            ),
+        ];
+        for (table, lists) in tables {
+            let Some((added, exempt)) = lists else {
+                continue;
+            };
+            let r = resolve_phi_repos(added, exempt).with_context(|| format!("[{table}] table"))?;
+            if !r.exempted.is_empty() || !r.warnings.is_empty() {
+                out.push(PhiExemption {
+                    table,
+                    exempted: r.exempted,
+                    warnings: r.warnings,
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// The enabled built-in agents from the `[agents.<name>]` tables, plus
@@ -733,13 +899,7 @@ impl Config {
             valid_host_name(&host),
             "host_name must match ^[a-z][a-z0-9-]{{0,15}}$"
         );
-        let mut phi_repos: Vec<String> = DEFAULT_PHI_REPOS.iter().map(|s| s.to_string()).collect();
-        for r in &uplink.phi_repos {
-            let r = r.trim().to_string();
-            if !r.is_empty() && !phi_repos.contains(&r) {
-                phi_repos.push(r);
-            }
-        }
+        let phi_repos = resolve_phi_repos(&uplink.phi_repos, &uplink.phi_repos_exempt)?.repos;
         Ok(SatelliteSetup {
             host,
             uplink,
@@ -1473,5 +1633,458 @@ mod share_transcripts_tests {
     fn share_transcripts_false_parses() {
         let up = uplink("[uplink]\nurl = \"ws://primary:47101\"\nshare_transcripts = false\n");
         assert!(!up.share_transcripts);
+    }
+}
+
+/// The PHI repository list and its one explicit exemption (`phi_repos_exempt`).
+///
+/// The built-in list (`admin-portal`, `referral-monitor`) can be added to by
+/// `phi_repos`; the only way to take a built-in name off it is to name it, exactly,
+/// in `phi_repos_exempt`. These pin that contract at its one resolution point and
+/// through the config file.
+#[cfg(test)]
+mod phi_exemption_tests {
+    use super::*;
+
+    const AP: &str = "admin-portal";
+    const RM: &str = "referral-monitor";
+
+    fn v(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn parse(text: &str) -> Config {
+        toml::from_str(text).unwrap_or_else(|e| panic!("{text}: {e}"))
+    }
+
+    fn satellite_toml(uplink_extra: &str) -> String {
+        format!(
+            "host_name = \"kobe\"\n[uplink]\nurl = \"ws://primary.example:47101\"\negress = \"personal\"\n{uplink_extra}\n"
+        )
+    }
+
+    fn sorted(mut names: Vec<String>) -> Vec<String> {
+        names.sort();
+        names
+    }
+
+    // ── the default ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn the_built_in_phi_list_is_exactly_admin_portal_and_referral_monitor() {
+        assert_eq!(DEFAULT_PHI_REPOS, [AP, RM]);
+        let r = resolve_phi_repos(&[], &[]).unwrap();
+        assert_eq!(r.repos, [AP, RM]);
+        assert!(r.exempted.is_empty(), "nothing is exempt by default");
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    }
+
+    #[test]
+    fn with_no_phi_repos_exempt_key_a_satellite_and_a_push_table_use_exactly_the_built_in_list() {
+        let setup = parse(&satellite_toml("")).satellite_setup().unwrap();
+        assert_eq!(setup.phi_repos, [AP, RM]);
+        assert!(setup.uplink.phi_repos_exempt.is_empty());
+
+        assert_eq!(PushConfig::default().resolved_phi_repos(), [AP, RM]);
+        assert!(PushConfig::default().exempted_phi_repos().is_empty());
+        let pushed = parse("[push]\n").push.unwrap();
+        assert_eq!(pushed.resolved_phi_repos(), [AP, RM]);
+    }
+
+    // ── what an exemption removes ─────────────────────────────────────────────
+
+    #[test]
+    fn resolving_the_list_with_additions_and_exemptions() {
+        // (case, added, exempt, repos, exempted)
+        type Case = (
+            &'static str,
+            Vec<String>,
+            Vec<String>,
+            Vec<String>,
+            Vec<String>,
+        );
+        let cases: Vec<Case> = vec![
+            ("no exemption", v(&[]), v(&[]), v(&[AP, RM]), v(&[])),
+            ("exempt one", v(&[]), v(&[AP]), v(&[RM]), v(&[AP])),
+            ("exempt the other", v(&[]), v(&[RM]), v(&[AP]), v(&[RM])),
+            ("exempt both", v(&[]), v(&[AP, RM]), v(&[]), v(&[AP, RM])),
+            (
+                "exempt both, listed the other way round",
+                v(&[]),
+                v(&[RM, AP]),
+                v(&[]),
+                v(&[AP, RM]),
+            ),
+            (
+                "case does not matter to the exemption",
+                v(&[]),
+                v(&["Admin-Portal"]),
+                v(&[RM]),
+                v(&[AP]),
+            ),
+            (
+                "upper case, both",
+                v(&[]),
+                v(&["ADMIN-PORTAL", "Referral-Monitor"]),
+                v(&[]),
+                v(&[AP, RM]),
+            ),
+            (
+                "additions are appended after the surviving defaults",
+                v(&["ledger", "billing"]),
+                v(&[RM]),
+                v(&[AP, "ledger", "billing"]),
+                v(&[RM]),
+            ),
+            (
+                "additions with nothing exempt still follow the defaults",
+                v(&["ledger"]),
+                v(&[]),
+                v(&[AP, RM, "ledger"]),
+                v(&[]),
+            ),
+            (
+                "an exemption never touches an unrelated addition",
+                v(&["ledger"]),
+                v(&[AP, RM]),
+                v(&["ledger"]),
+                v(&[AP, RM]),
+            ),
+            (
+                "duplicates in the exempt list collapse",
+                v(&[]),
+                v(&[AP, AP, "ADMIN-PORTAL"]),
+                v(&[RM]),
+                v(&[AP]),
+            ),
+            (
+                "duplicates in the added list collapse, case ignored",
+                v(&["ledger", "Ledger", "LEDGER"]),
+                v(&[]),
+                v(&[AP, RM, "ledger"]),
+                v(&[]),
+            ),
+            (
+                "blank additions are ignored",
+                v(&["", "   "]),
+                v(&[]),
+                v(&[AP, RM]),
+                v(&[]),
+            ),
+        ];
+        for (why, added, exempt, repos, exempted) in cases {
+            let r = resolve_phi_repos(&added, &exempt).unwrap_or_else(|e| panic!("{why}: {e:#}"));
+            assert_eq!(r.repos, repos, "{why}: repos");
+            assert_eq!(sorted(r.exempted), exempted, "{why}: exempted");
+        }
+    }
+
+    #[test]
+    fn an_exemption_in_effect_is_not_a_warning() {
+        let r = resolve_phi_repos(&[], &v(&[AP])).unwrap();
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    }
+
+    // ── an operator-added name always wins ────────────────────────────────────
+
+    #[test]
+    fn a_name_in_both_phi_repos_and_phi_repos_exempt_stays_protected_with_a_warning() {
+        for (added, exempt) in [
+            (v(&[AP]), v(&[AP])),
+            (v(&["Admin-Portal"]), v(&[AP])),
+            (v(&[AP]), v(&["ADMIN-PORTAL"])),
+            (v(&["admin_portal"]), v(&[AP])),
+            (v(&["Admin Portal.git"]), v(&[AP])),
+        ] {
+            let r = resolve_phi_repos(&added, &exempt).unwrap();
+            assert!(
+                r.repos.iter().any(|n| n == AP),
+                "{added:?} / {exempt:?}: still listed: {:?}",
+                r.repos
+            );
+            assert!(
+                !r.exempted.iter().any(|n| n == AP),
+                "{added:?} / {exempt:?}: not exempted: {:?}",
+                r.exempted
+            );
+            assert!(
+                r.warnings.iter().any(|w| w.contains(AP)),
+                "{added:?} / {exempt:?}: the operator is told: {:?}",
+                r.warnings
+            );
+            // The other built-in is untouched.
+            assert!(r.repos.iter().any(|n| n == RM));
+        }
+    }
+
+    #[test]
+    fn operator_wins_for_one_name_leaves_the_other_exemption_working() {
+        let r = resolve_phi_repos(&v(&[AP]), &v(&[AP, RM])).unwrap();
+        assert_eq!(
+            r.repos,
+            [AP],
+            "admin-portal protected, referral-monitor exempt"
+        );
+        assert_eq!(r.exempted, [RM]);
+        assert!(
+            r.warnings.iter().any(|w| w.contains(AP)),
+            "{:?}",
+            r.warnings
+        );
+    }
+
+    // ── a name that is not on the built-in list ───────────────────────────────
+
+    #[test]
+    fn exempting_a_name_that_is_not_built_in_warns_and_changes_nothing() {
+        let r = resolve_phi_repos(&[], &v(&["ledger"])).unwrap();
+        assert_eq!(r.repos, [AP, RM]);
+        assert!(r.exempted.is_empty());
+        assert!(
+            r.warnings.iter().any(|w| w.contains("ledger")),
+            "{:?}",
+            r.warnings
+        );
+    }
+
+    #[test]
+    fn exempting_an_operator_added_name_does_not_remove_it() {
+        // `phi_repos_exempt` loosens the built-in list only.
+        let r = resolve_phi_repos(&v(&["ledger"]), &v(&["ledger"])).unwrap();
+        assert_eq!(r.repos, [AP, RM, "ledger"]);
+        assert!(r.exempted.is_empty());
+        assert!(!r.warnings.is_empty());
+    }
+
+    #[test]
+    fn a_name_is_exempted_only_when_it_matches_exactly_not_as_a_prefix_or_a_part() {
+        for near in [
+            "admin",
+            "portal",
+            "admin-portal-feat-x",
+            "admin-portals",
+            "referral",
+        ] {
+            let r = resolve_phi_repos(&[], &v(&[near])).unwrap();
+            assert_eq!(r.repos, [AP, RM], "{near} exempts nothing");
+            assert!(r.exempted.is_empty(), "{near}");
+        }
+    }
+
+    // ── no wildcards, no blanks ───────────────────────────────────────────────
+
+    #[test]
+    fn an_empty_or_wildcard_exemption_is_refused_with_an_error_naming_the_key() {
+        for bad in [
+            "",
+            "   ",
+            "*",
+            "**",
+            "admin-*",
+            "*-portal",
+            "?",
+            "admin-portal?",
+            "[ab]",
+            "admin[-]portal",
+            "{admin-portal,referral-monitor}",
+            "a]",
+            "a}",
+            "a{",
+        ] {
+            let err =
+                resolve_phi_repos(&[], &v(&[bad])).expect_err(&format!("{bad:?} must be refused"));
+            assert!(
+                format!("{err:#}").contains("phi_repos_exempt"),
+                "{bad:?}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_bad_entry_refuses_the_whole_list_so_nothing_is_half_exempted() {
+        for list in [
+            v(&[AP, "*"]),
+            v(&["*", AP]),
+            v(&[AP, ""]),
+            v(&[RM, "admin-*"]),
+        ] {
+            assert!(resolve_phi_repos(&[], &list).is_err(), "{list:?}");
+        }
+    }
+
+    #[test]
+    fn a_wildcard_never_exempts_anything_even_when_added_names_are_present() {
+        assert!(resolve_phi_repos(&v(&["ledger"]), &v(&["*"])).is_err());
+    }
+
+    // ── the config file ───────────────────────────────────────────────────────
+
+    #[test]
+    fn the_uplink_tables_phi_repos_exempt_key_is_read() {
+        let cfg = parse(&satellite_toml(
+            "phi_repos_exempt = [\"admin-portal\", \"Referral-Monitor\"]",
+        ));
+        let uplink = cfg.uplink.as_ref().unwrap();
+        assert_eq!(
+            uplink.phi_repos_exempt,
+            ["admin-portal", "Referral-Monitor"]
+        );
+        assert!(parse(&satellite_toml(""))
+            .uplink
+            .unwrap()
+            .phi_repos_exempt
+            .is_empty());
+    }
+
+    #[test]
+    fn the_push_tables_phi_repos_exempt_key_is_read() {
+        let push = parse("[push]\nphi_repos_exempt = [\"admin-portal\"]\n")
+            .push
+            .unwrap();
+        assert_eq!(push.phi_repos_exempt, ["admin-portal"]);
+        assert!(parse("[push]\n").push.unwrap().phi_repos_exempt.is_empty());
+    }
+
+    #[test]
+    fn a_satellite_honours_its_uplink_tables_exemption() {
+        let setup = parse(&satellite_toml("phi_repos_exempt = [\"admin-portal\"]"))
+            .satellite_setup()
+            .unwrap();
+        assert_eq!(setup.phi_repos, [RM]);
+
+        let setup = parse(&satellite_toml(
+            "phi_repos = [\"ledger\"]\nphi_repos_exempt = [\"Admin-Portal\", \"referral-monitor\"]",
+        ))
+        .satellite_setup()
+        .unwrap();
+        assert_eq!(setup.phi_repos, ["ledger"]);
+    }
+
+    #[test]
+    fn a_satellite_whose_exemption_is_a_wildcard_does_not_set_up() {
+        let err = parse(&satellite_toml("phi_repos_exempt = [\"*\"]"))
+            .satellite_setup()
+            .expect_err("a wildcard exemption is refused");
+        assert!(format!("{err:#}").contains("phi_repos_exempt"), "{err:#}");
+    }
+
+    #[test]
+    fn the_push_tables_exemption_resolves_through_the_same_list() {
+        let push =
+            parse("[push]\nphi_repos = [\"ledger\"]\nphi_repos_exempt = [\"admin-portal\"]\n")
+                .push
+                .unwrap();
+        assert_eq!(push.resolved_phi_repos(), [RM, "ledger"]);
+        assert_eq!(push.exempted_phi_repos(), [AP]);
+    }
+
+    #[test]
+    fn a_push_table_that_names_a_name_in_both_lists_keeps_it_protected() {
+        let push = parse(
+            "[push]\nphi_repos = [\"admin-portal\"]\nphi_repos_exempt = [\"admin-portal\"]\n",
+        )
+        .push
+        .unwrap();
+        assert_eq!(push.resolved_phi_repos(), [AP, RM]);
+        assert!(push.exempted_phi_repos().is_empty());
+    }
+
+    #[test]
+    fn a_push_table_that_does_not_validate_exempts_nothing() {
+        // Fails closed: a wildcard beside a valid name must not let the valid
+        // name through, and the additions still apply.
+        let push = parse(
+            "[push]\nphi_repos = [\"ledger\"]\nphi_repos_exempt = [\"admin-portal\", \"*\"]\n",
+        )
+        .push
+        .unwrap();
+        assert_eq!(push.resolved_phi_repos(), [AP, RM, "ledger"]);
+        assert!(push.exempted_phi_repos().is_empty());
+    }
+
+    #[test]
+    fn the_two_tables_exemptions_are_independent() {
+        let cfg = parse(&format!(
+            "{}\n[push]\n",
+            satellite_toml("phi_repos_exempt = [\"admin-portal\"]")
+        ));
+        assert_eq!(cfg.satellite_setup().unwrap().phi_repos, [RM]);
+        assert_eq!(
+            cfg.push.unwrap().resolved_phi_repos(),
+            [AP, RM],
+            "the satellite's exemption is not the push table's"
+        );
+    }
+
+    #[test]
+    fn a_config_file_with_a_wildcard_exemption_does_not_load() {
+        let dir = tempfile::tempdir().unwrap();
+        for (table, body) in [
+            ("uplink", satellite_toml("phi_repos_exempt = [\"*\"]")),
+            ("push", "[push]\nphi_repos_exempt = [\"*\"]\n".to_string()),
+            (
+                "push blank",
+                "[push]\nphi_repos_exempt = [\"\"]\n".to_string(),
+            ),
+            (
+                "push glob",
+                "[push]\nphi_repos_exempt = [\"admin-*\"]\n".to_string(),
+            ),
+        ] {
+            let path = dir.path().join("config.toml");
+            std::fs::write(&path, body).unwrap();
+            let err = Config::load(Some(&path))
+                .err()
+                .unwrap_or_else(|| panic!("{table}: a wildcard exemption must not load"));
+            assert!(
+                format!("{err:#}").contains("phi_repos_exempt"),
+                "{table}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_config_file_with_valid_exemptions_loads_and_takes_effect() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n[push]\nphi_repos_exempt = [\"referral-monitor\"]\n",
+                satellite_toml("phi_repos_exempt = [\"admin-portal\"]")
+            ),
+        )
+        .unwrap();
+        let cfg = Config::load(Some(&path)).expect("valid exemptions load");
+        assert_eq!(cfg.satellite_setup().unwrap().phi_repos, [RM]);
+        assert_eq!(cfg.push.unwrap().resolved_phi_repos(), [AP]);
+    }
+
+    #[test]
+    fn a_config_file_without_an_exemption_still_loads_and_exempts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, satellite_toml("phi_repos = [\"ledger\"]")).unwrap();
+        let cfg = Config::load(Some(&path)).unwrap();
+        assert_eq!(cfg.satellite_setup().unwrap().phi_repos, [AP, RM, "ledger"]);
+        assert!(cfg.phi_exemptions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_exemptions_in_effect_are_reported_per_table_for_the_startup_audit() {
+        let cfg = parse(&format!(
+            "{}\n[push]\nphi_repos_exempt = [\"referral-monitor\"]\n",
+            satellite_toml("phi_repos_exempt = [\"admin-portal\"]")
+        ));
+        let report = cfg.phi_exemptions().unwrap();
+        let of = |table: &str| {
+            report
+                .iter()
+                .find(|e| e.table == table)
+                .unwrap_or_else(|| panic!("no report for {table}: {report:?}"))
+        };
+        assert_eq!(of("uplink").exempted, [AP]);
+        assert_eq!(of("push").exempted, [RM]);
+        assert!(parse("").phi_exemptions().unwrap().is_empty());
     }
 }

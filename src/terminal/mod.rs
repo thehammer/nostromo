@@ -53,7 +53,7 @@ use session::{InputError, SignalOps, TerminalSession};
 use staging::{StagingAudit, StagingStore};
 use store::{TerminalRecord, TerminalStore};
 
-use crate::ipc::pane_registry::{PaneError, PaneRegistry, SplitPosition};
+use crate::ipc::pane_registry::{parse_split_position, PaneError, PaneRegistry};
 use crate::ipc::peer::SensitiveTags;
 use crate::ipc::protocol::{
     ClientMsg, PaneContentWire, PaneTree, RemoteShellSummary, ServerMsg, StagingArchive,
@@ -752,7 +752,7 @@ impl TerminalManager {
         placement: &Placement,
     ) -> Result<(), TerminalError> {
         self.check_can_open(tag)?;
-        SplitPosition::parse(placement.position.as_deref().unwrap_or(DEFAULT_POSITION))
+        parse_split_position(placement.position.as_deref().unwrap_or(DEFAULT_POSITION))
             .map_err(TerminalError::Pane)?;
         let relative_to = placement
             .relative_to
@@ -796,7 +796,7 @@ impl TerminalManager {
             Launch::Local => Some(resolve_cwd(req.cwd.as_deref())?),
             Launch::Remote { .. } => None,
         };
-        let position = SplitPosition::parse(req.position.as_deref().unwrap_or(DEFAULT_POSITION))
+        let position = parse_split_position(req.position.as_deref().unwrap_or(DEFAULT_POSITION))
             .map_err(TerminalError::Pane)?;
         let relative_to = req.relative_to.as_deref().unwrap_or(DEFAULT_RELATIVE_TO);
         let pane_id = self.new_pane_id(&req.tag);

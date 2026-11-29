@@ -253,104 +253,11 @@ final class SeqWireTests: XCTestCase {
     }
 
     // MARK: the topic table is the daemon's
-
-    private static let repoRoot: URL = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()   // NostromoKitTests
-        .deletingLastPathComponent()   // Tests
-        .deletingLastPathComponent()   // NostromoKit
-        .deletingLastPathComponent()   // Shared
-        .deletingLastPathComponent()   // <repo>
-
-    private func source(_ relative: String) throws -> String {
-        try String(contentsOf: Self.repoRoot.appendingPathComponent(relative), encoding: .utf8)
-    }
-
-    private func snakeCase(_ camel: String) -> String {
-        var out = ""
-        for (i, ch) in camel.enumerated() {
-            if ch.isUppercase, i > 0 { out.append("_") }
-            out.append(contentsOf: ch.lowercased())
-        }
-        return out
-    }
-
-    /// The body (between the outermost braces) of the first `needle` function in `text`.
-    private func body(ofFunctionStartingWith needle: String, in text: String) -> String? {
-        guard let start = text.range(of: needle),
-              let open = text[start.upperBound...].firstIndex(of: "{") else { return nil }
-        var depth = 0
-        var index = open
-        while index < text.endIndex {
-            if text[index] == "{" { depth += 1 }
-            if text[index] == "}" {
-                depth -= 1
-                if depth == 0 { return String(text[text.index(after: open)..<index]) }
-            }
-            index = text.index(after: index)
-        }
-        return nil
-    }
-
-    private func matches(_ pattern: String, in text: String) -> [[String]] {
-        let regex = try! NSRegularExpression(pattern: pattern)
-        let whole = NSRange(text.startIndex..., in: text)
-        return regex.matches(in: text, range: whole).map { m in
-            (0..<m.numberOfRanges).map { Range(m.range(at: $0), in: text).map { String(text[$0]) } ?? "" }
-        }
-    }
-
-    /// `ServerMsg::topic()` in the daemon, as (wire type, topic) pairs.
-    private func daemonTopicTable() throws -> [String: String] {
-        let rust = try source("src/ipc/protocol.rs")
-        let attrs = try XCTUnwrap(matches(#"((?:#\[[^\n]*\]\n|///[^\n]*\n)*)pub enum ServerMsg "#, in: rust).first?[1],
-                                  "the ServerMsg enum is gone from src/ipc/protocol.rs: update this test's parser")
-        XCTAssertTrue(attrs.contains(#"rename_all = "snake_case""#),
-                      "ServerMsg's wire names are no longer snake_case of the variant: update snakeCase()")
-        let fn = try XCTUnwrap(
-            body(ofFunctionStartingWith: "pub fn topic(&self) -> Option<Topic>", in: rust),
-            "ServerMsg::topic() was not found in src/ipc/protocol.rs: update this test's parser")
-        let code = fn.split(separator: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
-            .joined(separator: "\n")
-        let arms = matches(#"((?:ServerMsg::\w+\s*(?:\{[^}]*\}|\([^)]*\))?\s*\|?\s*)+)=>\s*Some\(Topic::(\w+)\)"#, in: code)
-        var table: [String: String] = [:]
-        for arm in arms {
-            for variant in matches(#"ServerMsg::(\w+)"#, in: arm[1]) {
-                table[snakeCase(variant[1])] = snakeCase(arm[2])
-            }
-        }
-        XCTAssertGreaterThanOrEqual(table.count, 20,
-                                    "parsed only \(table.count) arms of ServerMsg::topic(): update this test's parser")
-        return table
-    }
-
-    /// Every wire type the Kit's own table (`SeqWire.topic(ofFrameType:)`) names: the string
-    /// literals of its `case` lines, read from the source because the table is a `switch`.
-    private func kitFrameTypes() throws -> [String] {
-        let swift = try source("Shared/NostromoKit/Sources/NostromoKit/Wire/SeqWire.swift")
-        let fn = try XCTUnwrap(body(ofFunctionStartingWith: "static func topic(ofFrameType", in: swift),
-                               "SeqWire.topic(ofFrameType:) was not found: update this test's parser")
-        let types = fn.split(separator: "\n")
-            .filter { $0.trimmingCharacters(in: .whitespaces).hasPrefix("case \"") }
-            .flatMap { line -> [String] in
-                let labels = line.prefix(while: { $0 != ":" })
-                return matches(#""([a-z_]+)""#, in: String(labels)).map { $0[1] }
-            }
-        XCTAssertGreaterThanOrEqual(types.count, 20,
-                                    "found only \(types.count) frame types in SeqWire.topic(ofFrameType:): update this test's parser")
-        return types
-    }
-
-    func testTheTopicTableMatchesTheDaemons() throws {
-        let daemon = try daemonTopicTable()
-        for (type, topic) in daemon.sorted(by: { $0.key < $1.key }) {
-            XCTAssertEqual(SeqWire.topic(ofFrameType: type), topic,
-                           "the daemon puts \(type) in topic \(topic); the Kit disagrees")
-        }
-        for type in try kitFrameTypes() {
-            XCTAssertNotNil(daemon[type], "the Kit puts \(type) in topic \(SeqWire.topic(ofFrameType: type) ?? "?"), the daemon names no topic for it")
-        }
-        XCTAssertNil(SeqWire.topic(ofFrameType: "session_state"), "a frame with no topic stays without one")
-    }
+    //
+    // Checked by `tests/swift_rust_source_guards.rs` (`the_kits_topic_table_matches_the_daemons`):
+    // it parses `ServerMsg::topic()` and this Kit's `SeqWire.topic(ofFrameType:)` and compares them.
+    // It lives in a Rust test so that this target never reads `src/`, which keeps `src/**`
+    // skippable for the Swift CI jobs (scripts/ci_changes.py).
 
     // MARK: merged turns in a replayed window
 

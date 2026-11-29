@@ -32,7 +32,8 @@ use tracing::{debug, warn};
 use super::chat_safe;
 use super::devices::Egress;
 use super::peer::{
-    classify_server_msg, is_uplink_metadata_shape, outbound, PeerTrust, SensitiveTags, ServerClass,
+    classify_server_msg, is_uplink_metadata_shape, outbound_for_personal_host, SensitiveTags,
+    ServerClass,
 };
 use super::protocol::{AttachRefusal, ClientMsg, HostInfo, HostUnavailableReason, ServerMsg};
 use super::uplink_wire::UplinkFrame;
@@ -339,7 +340,7 @@ fn never_from_satellite(msg: &ServerMsg) -> bool {
 }
 
 fn unchanged_by_tcp_outbound(msg: &ServerMsg, tags: &SensitiveTags) -> bool {
-    let Some(after) = outbound(PeerTrust::Tcp, msg.clone(), tags) else {
+    let Some(after) = outbound_for_personal_host(msg.clone(), tags) else {
         return false;
     };
     match (serde_json::to_value(msg), serde_json::to_value(&after)) {
@@ -1013,6 +1014,7 @@ fn new_request_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ipc::peer::{outbound, PeerTrust};
     use tokio::sync::mpsc::unbounded_channel;
 
     fn rec(name: &str, egress: Egress) -> SatelliteRecord {
@@ -1689,6 +1691,377 @@ mod tests {
                 "{host:?}"
             );
         }
+    }
+
+    // ── a focus's label and summary at the primary's ingest ──────────────────
+
+    fn kobe_focus(label: Option<&str>, summary: Option<&str>) -> crate::ipc::protocol::FocusMeta {
+        serde_json::from_value(serde_json::json!({
+            "tag": "cody-b", "display_name": "Cody", "agent_name": "cody",
+            "is_built_in": false, "label": label, "session_summary": summary,
+        }))
+        .unwrap()
+    }
+
+    /// The three frames that carry focus metadata, from host `host`.
+    fn focus_frames_from(
+        host: &str,
+        meta: &crate::ipc::protocol::FocusMeta,
+    ) -> Vec<(&'static str, ServerMsg)> {
+        let host = Some(host.to_string());
+        vec![
+            (
+                "FocusCreated",
+                ServerMsg::FocusCreated {
+                    meta: meta.clone(),
+                    host: host.clone(),
+                },
+            ),
+            (
+                "FocusRegistryUpdated",
+                ServerMsg::FocusRegistryUpdated {
+                    focuses: vec![meta.clone()],
+                    host: host.clone(),
+                },
+            ),
+            (
+                "FocusListResp",
+                ServerMsg::FocusListResp {
+                    focuses: vec![meta.clone()],
+                    host,
+                },
+            ),
+        ]
+    }
+
+    fn json_of(msg: &ServerMsg) -> serde_json::Value {
+        serde_json::to_value(msg).unwrap()
+    }
+
+    #[test]
+    fn a_personal_satellites_already_redacted_bounded_focus_text_is_ingested_unchanged() {
+        let tags = SensitiveTags::default();
+        let kobe = rec("kobe", Egress::Personal);
+        let (marked, _) = crate::terminal::redact::Redactor::new()
+            .redact("Deploy with ghp_FAKEfakeFAKEfake0123456789abcd now");
+        let at_label_cap = "L".repeat(crate::ipc::peer::FOCUS_LABEL_MAX_CHARS);
+        let at_summary_cap = "S".repeat(crate::ipc::peer::FOCUS_SUMMARY_MAX_CHARS);
+        let cut_label = format!(
+            "{}…",
+            "L".repeat(crate::ipc::peer::FOCUS_LABEL_MAX_CHARS - 1)
+        );
+        let cut_summary = format!(
+            "{}…",
+            "S".repeat(crate::ipc::peer::FOCUS_SUMMARY_MAX_CHARS - 1)
+        );
+        let cases = [
+            (
+                "clean",
+                "PROJ-9".to_string(),
+                "Refactor the router".to_string(),
+            ),
+            ("already redacted", marked.clone(), marked),
+            ("exactly at the caps", at_label_cap, at_summary_cap),
+            ("already cut", cut_label, cut_summary),
+        ];
+        for (name, label, summary) in cases {
+            let meta = kobe_focus(Some(&label), Some(&summary));
+            for (frame, msg) in focus_frames_from("kobe", &meta) {
+                let before = json_of(&msg);
+                let admitted = ingest_from_satellite(&kobe, msg, &tags)
+                    .unwrap_or_else(|e| panic!("{name} / {frame}: refused {e:?}"));
+                assert_eq!(json_of(&admitted), before, "{name} / {frame}: rewritten");
+            }
+        }
+    }
+
+    #[test]
+    fn a_personal_satellites_focus_frame_with_text_the_network_filter_would_change_is_refused() {
+        let tags = SensitiveTags::default();
+        let kobe = rec("kobe", Egress::Personal);
+        let cases: Vec<(&str, Option<String>, Option<String>)> = vec![
+            (
+                "an unredacted token in the summary",
+                None,
+                Some("run with ghp_FAKEfakeFAKEfake0123456789abcd".into()),
+            ),
+            (
+                "an unredacted token in the label",
+                Some("ghp_FAKEfakeFAKEfake0123456789abcd".into()),
+                None,
+            ),
+            (
+                "an unredacted bearer token",
+                Some("Bearer fakeFAKE0123456789tokenvalue".into()),
+                None,
+            ),
+            (
+                "a multi-line summary",
+                None,
+                Some("first line\nsecond line".into()),
+            ),
+            (
+                "a summary with a doubled space",
+                None,
+                Some("first  second".into()),
+            ),
+            (
+                "a label one past the cap",
+                Some("L".repeat(crate::ipc::peer::FOCUS_LABEL_MAX_CHARS + 1)),
+                None,
+            ),
+            (
+                "a summary one past the cap",
+                None,
+                Some("S".repeat(crate::ipc::peer::FOCUS_SUMMARY_MAX_CHARS + 1)),
+            ),
+            ("a whitespace-only label", Some("  ".into()), None),
+            ("a whitespace-only summary", None, Some("\n".into())),
+        ];
+        for (name, label, summary) in cases {
+            let meta = kobe_focus(label.as_deref(), summary.as_deref());
+            for (frame, msg) in focus_frames_from("kobe", &meta) {
+                assert_eq!(
+                    ingest_from_satellite(&kobe, msg, &tags).unwrap_err(),
+                    IngestDrop::Egress,
+                    "{name} / {frame}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_personal_satellites_focus_frame_with_a_project_path_is_still_refused() {
+        let tags = SensitiveTags::default();
+        let mut meta = kobe_focus(Some("PROJ-9"), None);
+        meta.project_path = Some("/Users/x/repo".into());
+        for (frame, msg) in focus_frames_from("kobe", &meta) {
+            assert_eq!(
+                ingest_from_satellite(&rec("kobe", Egress::Personal), msg, &tags).unwrap_err(),
+                IngestDrop::Egress,
+                "{frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_personal_satellites_text_on_a_sensitive_focus_is_refused() {
+        let tags = SensitiveTags::default();
+        tags.mark_tag("cody-b");
+        let meta = kobe_focus(Some("LABEL-SECRET"), Some("SUMMARY-SECRET"));
+        for (frame, msg) in focus_frames_from("kobe", &meta) {
+            assert_eq!(
+                ingest_from_satellite(&rec("kobe", Egress::Personal), msg, &tags).unwrap_err(),
+                IngestDrop::Egress,
+                "{frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_work_satellites_focus_frame_with_a_label_or_summary_is_refused_for_its_shape() {
+        let tags = SensitiveTags::default();
+        let kobe = rec("kobe", Egress::Work);
+        // Valid in every other respect: a pseudonymous `f-<hex8>` tag and a
+        // display name equal to the agent name. Only the text can be at fault.
+        let work_shaped = |label: Option<&str>, summary: Option<&str>| {
+            let mut meta = kobe_focus(label, summary);
+            meta.tag = "f-0a1b2c3d".into();
+            meta.display_name = meta.agent_name.clone();
+            meta
+        };
+        for (frame, msg) in focus_frames_from("kobe", &work_shaped(None, None)) {
+            assert!(
+                ingest_from_satellite(&kobe, msg, &tags).is_ok(),
+                "a text-free, well-shaped {frame} is accepted"
+            );
+        }
+        for (label, summary) in [
+            (Some("PROJ-9"), None),
+            (None, Some("Refactor the router")),
+            (Some("PROJ-9"), Some("Refactor the router")),
+        ] {
+            for (frame, msg) in focus_frames_from("kobe", &work_shaped(label, summary)) {
+                assert_eq!(
+                    ingest_from_satellite(&kobe, msg, &tags).unwrap_err(),
+                    IngestDrop::Shape,
+                    "{label:?}/{summary:?} / {frame}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_focus_text_ingested_from_a_personal_satellite_reaches_a_paired_device_and_no_one_less() {
+        let tags = SensitiveTags::default();
+        let meta = kobe_focus(Some("PROJ-9"), Some("Refactor the router"));
+        for (frame, msg) in focus_frames_from("kobe", &meta) {
+            let admitted = ingest_from_satellite(&rec("kobe", Egress::Personal), msg, &tags)
+                .unwrap_or_else(|e| panic!("{frame}: {e:?}"));
+            let to_device = outbound(PeerTrust::Paired, admitted.clone(), &tags)
+                .unwrap_or_else(|| panic!("{frame}: withheld from the paired device"));
+            assert_eq!(
+                json_of(&to_device),
+                json_of(&admitted),
+                "{frame}: the paired device is sent what the satellite published"
+            );
+            let to_tcp = outbound(PeerTrust::Tcp, admitted, &tags).unwrap();
+            let json = serde_json::to_string(&to_tcp).unwrap();
+            assert!(
+                !json.contains("PROJ-9") && !json.contains("router"),
+                "{frame}: an unauthenticated peer was sent the text: {json}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_routed_focus_list_reply_is_delivered_with_clean_text_and_refused_with_unclean_text() {
+        let router = Router::new();
+        let (host_tx, _host_rx) = unbounded_channel();
+        router.register("sendai", Egress::Personal, host_tx);
+        let tags = SensitiveTags::default();
+        let (id, _tx, mut rx) = issue(
+            &router,
+            ClientMsg::FocusList {
+                host: Some("sendai".into()),
+            },
+            "sendai",
+        );
+        let sendai = rec("sendai", Egress::Personal);
+        let now = Instant::now();
+        let reply = |label: &str, summary: &str| ServerMsg::FocusListResp {
+            focuses: vec![kobe_focus(Some(label), Some(summary))],
+            host: Some("sendai".into()),
+        };
+        for (name, msg) in [
+            (
+                "an unredacted token",
+                reply("PROJ-9", "ghp_FAKEfakeFAKEfake0123456789abcd"),
+            ),
+            (
+                "a multi-line summary",
+                reply("PROJ-9", "first line\nsecond line"),
+            ),
+            (
+                "an overlong label",
+                reply(
+                    &"L".repeat(crate::ipc::peer::FOCUS_LABEL_MAX_CHARS + 1),
+                    "ok",
+                ),
+            ),
+        ] {
+            assert_eq!(
+                router.accept_routed_reply(&sendai, &id, msg, &tags, now),
+                Err(ReplyDrop::Egress),
+                "{name}"
+            );
+        }
+        assert!(rx.try_recv().is_err(), "nothing unclean was delivered");
+        let clean = reply("PROJ-9", "Refactor the router");
+        assert_eq!(
+            router.accept_routed_reply(&sendai, &id, clean.clone(), &tags, now),
+            Ok(())
+        );
+        let delivered = rx
+            .try_recv()
+            .expect("the clean reply reaches the requester");
+        assert_eq!(json_of(&delivered), json_of(&clean));
+    }
+
+    /// What an exempted repository's work looks like after the satellite's own
+    /// filter: a personal satellite whose `[uplink]` table exempts `admin-portal`.
+    fn published_by_a_satellite_exempting_admin_portal() -> Vec<ServerMsg> {
+        let cfg: crate::config::Config = toml::from_str(
+            "host_name = \"kobe\"\n[uplink]\nurl = \"ws://primary.example:47101\"\negress = \"personal\"\nphi_repos_exempt = [\"admin-portal\"]\n",
+        )
+        .unwrap();
+        let setup = cfg.satellite_setup().unwrap();
+        let mut fwd = crate::ipc::uplink::Forwarder::new(
+            setup.host.clone(),
+            setup.uplink.egress,
+            [7u8; 32],
+            SensitiveTags::default(),
+            setup.phi_repos,
+            None,
+        );
+        let focus = |tag: &str, path: &str| -> crate::ipc::protocol::FocusMeta {
+            serde_json::from_value(serde_json::json!({
+                "tag": tag, "display_name": "name", "agent_name": "cody",
+                "is_built_in": false, "project_path": path,
+                "label": "Ledger rework", "session_summary": "Moving the ledger to the new schema",
+            }))
+            .unwrap()
+        };
+        let list = ServerMsg::FocusListResp {
+            focuses: vec![
+                focus("cody-ap", "/code/admin-portal"),
+                focus("cody-blog", "/code/blog"),
+            ],
+            host: None,
+        };
+        let jobs: ServerMsg = serde_json::from_value(serde_json::json!({
+            "type": "mother_jobs",
+            "jobs": [{
+                "id": "aaaaaaaa", "state": "awaiting", "title": "t",
+                "repo": "/code/admin-portal", "question": "q",
+                "plan_path": "/code/admin-portal/plan.md", "activity": "gate_hold",
+            }],
+        }))
+        .unwrap();
+        let count = ServerMsg::ApprovalPending {
+            tag: "cody-ap".into(),
+            count: 2,
+            host: None,
+        };
+        [list, jobs, count]
+            .into_iter()
+            .map(|m| {
+                fwd.publish(m)
+                    .expect("the exempted repo's frame leaves the satellite")
+            })
+            .collect()
+    }
+
+    fn same_frame(a: &ServerMsg, b: &ServerMsg) -> bool {
+        serde_json::to_value(a).unwrap() == serde_json::to_value(b).unwrap()
+    }
+
+    #[test]
+    fn an_exempted_repos_frames_are_admitted_from_a_personal_satellite_and_sent_on_to_devices_unchanged(
+    ) {
+        let tags = SensitiveTags::default();
+        let kobe = rec("kobe", Egress::Personal);
+        for frame in published_by_a_satellite_exempting_admin_portal() {
+            let admitted = ingest_from_satellite(&kobe, frame.clone(), &tags)
+                .unwrap_or_else(|d| panic!("{d:?}: {frame:?}"));
+            assert!(same_frame(&admitted, &frame), "ingest passes it as it is");
+            let sent = outbound(PeerTrust::Paired, admitted, &tags)
+                .unwrap_or_else(|| panic!("a device is sent {frame:?}"));
+            assert!(
+                same_frame(&sent, &frame),
+                "the per-device filter leaves it alone"
+            );
+        }
+    }
+
+    #[test]
+    fn the_primary_and_the_per_device_filter_judge_a_frame_by_its_tags_not_by_a_repository_list() {
+        // The satellite is where a repository is recognised as PHI. Past it,
+        // only the sensitive tags decide, so the same frame is refused when its
+        // focus is marked sensitive.
+        let frames = published_by_a_satellite_exempting_admin_portal();
+        let kobe = rec("kobe", Egress::Personal);
+        let tags = SensitiveTags::in_memory();
+        tags.mark_tag("cody-ap");
+        let count = frames
+            .iter()
+            .find(|m| matches!(m, ServerMsg::ApprovalPending { .. }))
+            .unwrap();
+        assert_eq!(
+            ingest_from_satellite(&kobe, count.clone(), &tags).unwrap_err(),
+            IngestDrop::Egress
+        );
+        assert!(outbound(PeerTrust::Tcp, count.clone(), &tags).is_none());
     }
 
     #[test]

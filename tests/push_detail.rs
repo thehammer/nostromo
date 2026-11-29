@@ -853,6 +853,107 @@ async fn repositories_added_through_phi_repos_are_phi_too_and_only_once_configur
     }
 }
 
+// ── the explicit exemption: `phi_repos_exempt` ───────────────────────────────
+
+#[tokio::test]
+async fn a_built_in_phi_repository_named_in_phi_repos_exempt_shows_detail_and_not_without_it() {
+    for kind in KINDS {
+        // Without the key the built-in is PHI.
+        assert_no_text(
+            &reply_in_repo(kind, "thehammer", "admin-portal", |_| {}).await,
+            &format!("{kind:?} in admin-portal, no exemption"),
+        );
+        // With it, the item is an ordinary one.
+        for spelling in ["admin-portal", "Admin-Portal"] {
+            assert_shows(
+                &reply_in_repo(kind, "thehammer", "admin-portal", |c| {
+                    c.phi_repos_exempt = vec![spelling.into()];
+                })
+                .await,
+                first_line_of(kind),
+            );
+        }
+        // The other built-in is not exempted by naming the first.
+        assert_no_text(
+            &reply_in_repo(kind, "thehammer", "referral-monitor", |c| {
+                c.phi_repos_exempt = vec!["admin-portal".into()];
+            })
+            .await,
+            &format!("{kind:?} in referral-monitor, only admin-portal exempt"),
+        );
+        assert_shows(
+            &reply_in_repo(kind, "thehammer", "referral-monitor", |c| {
+                c.phi_repos_exempt = vec!["admin-portal".into(), "referral-monitor".into()];
+            })
+            .await,
+            first_line_of(kind),
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_exemption_does_not_loosen_a_repository_added_through_phi_repos() {
+    for kind in KINDS {
+        let ledger = reply_in_repo(kind, "thehammer", "ledger", |c| {
+            c.phi_repos = vec!["ledger".into()];
+            c.phi_repos_exempt = vec!["admin-portal".into(), "referral-monitor".into()];
+        })
+        .await;
+        assert_no_text(&ledger, &format!("{kind:?} in an added PHI repository"));
+
+        // Naming an added repository in the exempt list does nothing either.
+        let named = reply_in_repo(kind, "thehammer", "ledger", |c| {
+            c.phi_repos = vec!["ledger".into()];
+            c.phi_repos_exempt = vec!["ledger".into()];
+        })
+        .await;
+        assert_no_text(
+            &named,
+            &format!("{kind:?} in an added repo that is also exempt"),
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_name_in_both_phi_repos_and_phi_repos_exempt_stays_withheld() {
+    for kind in KINDS {
+        let both = reply_in_repo(kind, "thehammer", "admin-portal", |c| {
+            c.phi_repos = vec!["Admin-Portal".into()];
+            c.phi_repos_exempt = vec!["admin-portal".into()];
+        })
+        .await;
+        assert_no_text(&both, &format!("{kind:?} in a repo both added and exempt"));
+    }
+}
+
+#[tokio::test]
+async fn an_exemption_that_is_a_wildcard_exempts_nothing() {
+    for kind in KINDS {
+        for exempt in [
+            vec!["*".to_string()],
+            vec!["admin-portal".to_string(), "*".to_string()],
+        ] {
+            let reply = reply_in_repo(kind, "thehammer", "admin-portal", |c| {
+                c.phi_repos_exempt = exempt.clone();
+            })
+            .await;
+            assert_no_text(&reply, &format!("{kind:?} with exempt {exempt:?}"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_exempted_repository_still_obeys_the_other_rules_for_detail() {
+    // The exemption lifts the repository rule only: a work owner still has no text.
+    for kind in KINDS {
+        let reply = reply_in_repo(kind, "Carefeed", "admin-portal", |c| {
+            c.phi_repos_exempt = vec!["admin-portal".into()];
+        })
+        .await;
+        assert_no_text(&reply, &format!("{kind:?} owned by a work owner"));
+    }
+}
+
 // ── condition 3: not sensitive, not a work send ──────────────────────────────
 
 #[tokio::test]

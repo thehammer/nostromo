@@ -33,7 +33,8 @@ use crate::config::SatelliteSetup;
 use crate::ipc::chat_safe::chat_safe;
 use crate::ipc::devices::{Egress, SatelliteAdmin};
 use crate::ipc::peer::{
-    outbound, redact_for_uplink_metadata, withheld_msg, PeerTrust, SensitiveTags,
+    outbound, outbound_for_personal_host, redact_for_uplink_metadata, withheld_msg, PeerTrust,
+    SensitiveTags,
 };
 use crate::ipc::protocol::{
     AttachRefusal, ClientMsg, HelloRole, ServerMsg, Topic, PROTOCOL_VERSION,
@@ -104,16 +105,9 @@ pub struct PhiScope {
     phi: HashSet<String>,
 }
 
-/// A repo or project name in comparable form: lower-case, `-` for spaces and
-/// underscores, no `.git` suffix.
+/// A repo or project name in comparable form (see [`crate::config::normalize_repo_name`]).
 fn norm(name: &str) -> String {
-    let n: String = name
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .map(|c| if c == ' ' || c == '_' { '-' } else { c })
-        .collect();
-    n.strip_suffix(".git").unwrap_or(&n).to_string()
+    crate::config::normalize_repo_name(name)
 }
 
 impl PhiScope {
@@ -486,7 +480,7 @@ impl Forwarder {
             Egress::Work => redact_for_uplink_metadata(msg, &self.host_key, &self.tags)?,
             Egress::Personal => {
                 let msg = self.phi.strip(msg)?;
-                outbound(PeerTrust::Tcp, msg, &self.tags)?
+                outbound_for_personal_host(msg, &self.tags)?
             }
         };
         let stamped = stamp_host(shaped, &self.host)?;
@@ -517,7 +511,7 @@ impl Forwarder {
             msg
         };
         // What the primary will accept: unchanged by the network filter.
-        let after = outbound(PeerTrust::Tcp, msg.clone(), &self.tags)?;
+        let after = outbound_for_personal_host(msg.clone(), &self.tags)?;
         (serde_json::to_value(&after).ok()? == serde_json::to_value(&msg).ok()?).then_some(msg)
     }
 
@@ -2110,6 +2104,452 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    // ── a focus's label and summary on the satellite's way out ───────────────
+
+    const FAKE_GH_TOKEN: &str = "ghp_FAKEfakeFAKEfake0123456789abcd";
+
+    fn focus_text(
+        tag: &str,
+        path: &str,
+        label: &str,
+        summary: &str,
+    ) -> crate::ipc::protocol::FocusMeta {
+        serde_json::from_value(serde_json::json!({
+            "tag": tag, "display_name": "Cody", "agent_name": "cody",
+            "is_built_in": false, "project_path": path,
+            "label": label, "session_summary": summary,
+        }))
+        .unwrap()
+    }
+
+    fn focus_frames_of(meta: &crate::ipc::protocol::FocusMeta) -> Vec<(&'static str, ServerMsg)> {
+        vec![
+            (
+                "FocusCreated",
+                ServerMsg::FocusCreated {
+                    meta: meta.clone(),
+                    host: None,
+                },
+            ),
+            (
+                "FocusRegistryUpdated",
+                ServerMsg::FocusRegistryUpdated {
+                    focuses: vec![meta.clone()],
+                    host: None,
+                },
+            ),
+            (
+                "FocusListResp",
+                ServerMsg::FocusListResp {
+                    focuses: vec![meta.clone()],
+                    host: None,
+                },
+            ),
+        ]
+    }
+
+    fn focuses_of(msg: &ServerMsg) -> Vec<crate::ipc::protocol::FocusMeta> {
+        match msg {
+            ServerMsg::FocusCreated { meta, .. } => vec![meta.clone()],
+            ServerMsg::FocusRegistryUpdated { focuses, .. }
+            | ServerMsg::FocusListResp { focuses, .. } => focuses.clone(),
+            other => panic!("not a focus frame: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_personal_satellite_publishes_a_focus_label_and_summary_redacted_and_bounded() {
+        let long_summary = format!("{} and then some", "s".repeat(300));
+        let meta = focus_text(
+            "cody-b",
+            "/code/blog",
+            &format!("PROJ-9 {FAKE_GH_TOKEN}"),
+            &format!("Line one\nline two {long_summary}"),
+        );
+        for (frame, msg) in focus_frames_of(&meta) {
+            let mut f = forwarder(Egress::Personal);
+            let out = f
+                .publish(msg)
+                .unwrap_or_else(|| panic!("{frame}: not published"));
+            assert_eq!(server_msg_host(&out), Some(Some("kobe")), "{frame}");
+            let json = serde_json::to_string(&out).unwrap();
+            assert!(!json.contains("FAKEfake"), "{frame}: secret leaked: {json}");
+            assert!(!json.contains("/code/blog"), "{frame}: path leaked: {json}");
+            let m = focuses_of(&out).remove(0);
+            let label = m.label.expect("the label is published");
+            assert!(label.starts_with("PROJ-9 [redacted"), "{frame}: {label}");
+            let summary = m.session_summary.expect("the summary is published");
+            assert!(
+                summary.starts_with("Line one line two "),
+                "{frame}: {summary}"
+            );
+            assert!(!summary.contains('\n'));
+            assert_eq!(
+                summary.chars().count(),
+                crate::ipc::peer::FOCUS_SUMMARY_MAX_CHARS,
+                "{frame}"
+            );
+            assert!(summary.ends_with('…'), "{frame}");
+            assert_eq!(m.tag, "cody-b", "{frame}: an ordinary focus keeps its tag");
+        }
+    }
+
+    #[test]
+    fn a_personal_satellite_publishes_a_short_clean_label_and_summary_unchanged() {
+        let meta = focus_text("cody-b", "/code/blog", "PROJ-9", "Refactor the router");
+        for (frame, msg) in focus_frames_of(&meta) {
+            let out = forwarder(Egress::Personal)
+                .publish(msg)
+                .unwrap_or_else(|| panic!("{frame}: not published"));
+            let m = focuses_of(&out).remove(0);
+            assert_eq!(m.label.as_deref(), Some("PROJ-9"), "{frame}");
+            assert_eq!(
+                m.session_summary.as_deref(),
+                Some("Refactor the router"),
+                "{frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_work_satellite_publishes_a_focus_with_no_label_and_no_summary() {
+        let meta = focus_text(
+            "cody-b",
+            "/code/blog",
+            "MARKER-label PROJ-9",
+            "MARKER-summary",
+        );
+        let record = SatelliteRecord {
+            name: "kobe".into(),
+            egress: Egress::Work,
+        };
+        for (frame, msg) in focus_frames_of(&meta) {
+            let out = forwarder(Egress::Work)
+                .publish(msg)
+                .unwrap_or_else(|| panic!("{frame}: not published"));
+            let json = serde_json::to_string(&out).unwrap();
+            assert!(!json.contains("MARKER"), "{frame}: {json}");
+            assert!(!json.contains("PROJ-9"), "{frame}: {json}");
+            assert!(!json.contains("/code/blog"), "{frame}: {json}");
+            let m = focuses_of(&out).remove(0);
+            assert!(m.label.is_none() && m.session_summary.is_none(), "{frame}");
+            assert!(
+                ingest_from_satellite(&record, out, &SensitiveTags::default()).is_ok(),
+                "{frame}: the primary takes what the work satellite sends"
+            );
+        }
+    }
+
+    #[test]
+    fn a_personal_satellite_sends_no_label_or_summary_for_a_sensitive_focus() {
+        let tags = SensitiveTags::default();
+        tags.mark_tag("cody-secret-title");
+        let meta = focus_text(
+            "cody-secret-title",
+            "/code/blog",
+            "LABEL-SECRET",
+            "SUMMARY-SECRET",
+        );
+        for (frame, msg) in focus_frames_of(&meta) {
+            let mut f = Forwarder::new(
+                "kobe".into(),
+                Egress::Personal,
+                key(),
+                tags.clone(),
+                vec![],
+                None,
+            );
+            let out = f
+                .publish(msg)
+                .unwrap_or_else(|| panic!("{frame}: not published"));
+            let json = serde_json::to_string(&out).unwrap();
+            assert!(!json.contains("SECRET"), "{frame}: {json}");
+            let m = focuses_of(&out).remove(0);
+            assert!(m.label.is_none() && m.session_summary.is_none(), "{frame}");
+            assert_eq!(m.tag, tags.opaque_tag("cody-secret-title"), "{frame}");
+            assert_eq!(m.display_name, "cody", "{frame}");
+        }
+    }
+
+    #[test]
+    fn a_phi_scoped_focus_is_not_published_with_or_without_its_text() {
+        let phi = focus_text(
+            "cody-a",
+            "/code/admin-portal",
+            "PHI-LABEL",
+            "PHI-SUMMARY secret patient context",
+        );
+        let ok = focus_text("cody-b", "/code/blog", "PROJ-9", "Refactor the router");
+        // Alone: no focus goes out (a list may go out empty).
+        for (frame, msg) in focus_frames_of(&phi) {
+            let mut f = forwarder(Egress::Personal);
+            if let Some(out) = f.publish(msg) {
+                assert!(
+                    focuses_of(&out).is_empty(),
+                    "{frame}: a PHI focus was published: {out:?}"
+                );
+            }
+        }
+        // In a list with an ordinary focus: only the ordinary one, with its text.
+        for msg in [
+            ServerMsg::FocusListResp {
+                focuses: vec![phi.clone(), ok.clone()],
+                host: None,
+            },
+            ServerMsg::FocusRegistryUpdated {
+                focuses: vec![phi.clone(), ok.clone()],
+                host: None,
+            },
+        ] {
+            let mut f = forwarder(Egress::Personal);
+            let out = f.publish(msg).expect("the ordinary focus is published");
+            let json = serde_json::to_string(&out).unwrap();
+            assert!(!json.contains("PHI-"), "{json}");
+            let metas = focuses_of(&out);
+            assert_eq!(metas.len(), 1);
+            assert_eq!(metas[0].tag, "cody-b");
+            assert_eq!(metas[0].label.as_deref(), Some("PROJ-9"));
+            assert_eq!(
+                metas[0].session_summary.as_deref(),
+                Some("Refactor the router")
+            );
+        }
+        // A focus replayed after the registry learned it is PHI stays home.
+        let mut f = forwarder(Egress::Personal);
+        f.refresh_registry(std::slice::from_ref(&phi));
+        let created = ServerMsg::FocusCreated {
+            meta: phi,
+            host: None,
+        };
+        assert!(f.republish(created).is_none());
+    }
+
+    #[test]
+    fn a_personal_satellites_routed_focus_list_reply_carries_redacted_bounded_text() {
+        let meta = focus_text(
+            "cody-b",
+            "/code/blog",
+            &format!("PROJ-9 {FAKE_GH_TOKEN}"),
+            &format!("Line one\nline two {}", "s".repeat(300)),
+        );
+        let list = ServerMsg::FocusListResp {
+            focuses: vec![meta],
+            host: None,
+        };
+        let out = forwarder(Egress::Personal)
+            .reply(list)
+            .expect("a personal host answers a routed focus list");
+        assert_eq!(server_msg_host(&out), Some(Some("kobe")));
+        let json = serde_json::to_string(&out).unwrap();
+        assert!(!json.contains("FAKEfake"), "{json}");
+        assert!(!json.contains("/code/blog"), "{json}");
+        let m = focuses_of(&out).remove(0);
+        assert!(m.label.as_deref().unwrap().starts_with("PROJ-9 [redacted"));
+        let summary = m.session_summary.unwrap();
+        assert!(summary.starts_with("Line one line two "), "{summary}");
+        assert_eq!(
+            summary.chars().count(),
+            crate::ipc::peer::FOCUS_SUMMARY_MAX_CHARS
+        );
+        assert!(summary.ends_with('…'));
+    }
+
+    #[test]
+    fn a_personal_satellites_routed_focus_list_reply_keeps_clean_text_unchanged() {
+        let list = ServerMsg::FocusListResp {
+            focuses: vec![focus_text(
+                "cody-b",
+                "/code/blog",
+                "PROJ-9",
+                "Refactor the router",
+            )],
+            host: None,
+        };
+        let out = forwarder(Egress::Personal).reply(list).unwrap();
+        let m = focuses_of(&out).remove(0);
+        assert_eq!(m.label.as_deref(), Some("PROJ-9"));
+        assert_eq!(m.session_summary.as_deref(), Some("Refactor the router"));
+    }
+
+    #[test]
+    fn a_routed_focus_list_reply_withholds_sensitive_and_phi_focus_text() {
+        let tags = SensitiveTags::default();
+        tags.mark_tag("cody-secret-title");
+        let f = Forwarder::new(
+            "kobe".into(),
+            Egress::Personal,
+            key(),
+            tags.clone(),
+            vec!["admin-portal".into()],
+            None,
+        );
+        let list = ServerMsg::FocusListResp {
+            focuses: vec![
+                focus_text("cody-a", "/code/admin-portal", "PHI-LABEL", "PHI-SUMMARY"),
+                focus_text(
+                    "cody-secret-title",
+                    "/code/blog",
+                    "LABEL-SECRET",
+                    "SUMMARY-SECRET",
+                ),
+                focus_text("cody-b", "/code/blog", "PROJ-9", "Refactor the router"),
+            ],
+            host: None,
+        };
+        let out = f.reply(list).expect("answered");
+        let json = serde_json::to_string(&out).unwrap();
+        assert!(!json.contains("PHI-"), "{json}");
+        assert!(!json.contains("SECRET"), "{json}");
+        let metas = focuses_of(&out);
+        assert_eq!(metas.len(), 2, "the PHI focus is gone: {json}");
+        assert_eq!(metas[1].label.as_deref(), Some("PROJ-9"));
+    }
+
+    #[test]
+    fn a_work_satellite_answers_no_routed_focus_list_even_with_text() {
+        let list = ServerMsg::FocusListResp {
+            focuses: vec![focus_text("cody-b", "/code/blog", "PROJ-9", "summary")],
+            host: None,
+        };
+        assert!(forwarder(Egress::Work).reply(list).is_none());
+    }
+
+    // ── the PHI exemption, at the satellite's filter ─────────────────────────
+
+    /// A personal satellite's forwarder, built the way the daemon builds it: its
+    /// PHI list comes from the `[uplink]` table through `satellite_setup`.
+    fn forwarder_from_uplink_table(extra_keys: &str) -> Forwarder {
+        let cfg: crate::config::Config = toml::from_str(&format!(
+            "host_name = \"kobe\"\n[uplink]\nurl = \"ws://primary.example:47101\"\negress = \"personal\"\n{extra_keys}\n"
+        ))
+        .unwrap();
+        let setup = cfg.satellite_setup().unwrap();
+        Forwarder::new(
+            setup.host.clone(),
+            setup.uplink.egress,
+            key(),
+            SensitiveTags::default(),
+            setup.phi_repos,
+            None,
+        )
+    }
+
+    /// The registry every exemption test publishes: one focus per repository.
+    fn four_focuses() -> Vec<crate::ipc::protocol::FocusMeta> {
+        vec![
+            focus("cody-ap", "/code/admin-portal"),
+            focus("cody-rm", "/code/referral-monitor"),
+            focus("cody-ledger", "/code/ledger"),
+            focus("cody-blog", "/code/blog"),
+        ]
+    }
+
+    /// The focus tags that survive publishing the four-focus registry.
+    fn published_focus_tags(f: &mut Forwarder) -> Vec<String> {
+        let list = ServerMsg::FocusListResp {
+            focuses: four_focuses(),
+            host: None,
+        };
+        match f.publish(list).expect("the ordinary focus is published") {
+            ServerMsg::FocusListResp { focuses, .. } => {
+                focuses.into_iter().map(|m| m.tag).collect()
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn count_is_published(f: &mut Forwarder, tag: &str) -> bool {
+        f.publish(ServerMsg::ApprovalPending {
+            tag: tag.into(),
+            count: 1,
+            host: None,
+        })
+        .is_some()
+    }
+
+    fn published_job_ids(f: &mut Forwarder) -> Vec<String> {
+        let out = f
+            .publish(jobs_msg(vec![
+                job("aaaaaaaa", "/code/admin-portal"),
+                job("bbbbbbbb", "/code/referral-monitor"),
+                job("cccccccc", "/code/ledger"),
+                job("dddddddd", "/code/blog"),
+            ]))
+            .expect("the ordinary job is published");
+        match out {
+            ServerMsg::MotherJobs { jobs, .. } => jobs.into_iter().map(|j| j.id).collect(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn without_an_exemption_both_built_in_phi_repos_are_withheld() {
+        let mut f = forwarder_from_uplink_table("phi_repos = [\"ledger\"]");
+        assert_eq!(published_focus_tags(&mut f), ["cody-blog"]);
+        assert!(!count_is_published(&mut f, "cody-ap"));
+        assert!(!count_is_published(&mut f, "cody-rm"));
+        assert!(!count_is_published(&mut f, "cody-ledger"));
+        assert!(count_is_published(&mut f, "cody-blog"));
+        assert_eq!(published_job_ids(&mut f), ["dddddddd"]);
+    }
+
+    #[test]
+    fn an_exempted_repo_goes_through_while_an_added_phi_repo_and_the_other_built_in_stay_home() {
+        let mut f = forwarder_from_uplink_table(
+            "phi_repos = [\"ledger\"]\nphi_repos_exempt = [\"admin-portal\"]",
+        );
+        // The focus list: admin-portal is now ordinary; ledger and referral-monitor are not.
+        assert_eq!(published_focus_tags(&mut f), ["cody-ap", "cody-blog"]);
+        // Frames about each focus.
+        assert!(count_is_published(&mut f, "cody-ap"));
+        assert!(count_is_published(&mut f, "cody-blog"));
+        assert!(!count_is_published(&mut f, "cody-rm"));
+        assert!(!count_is_published(&mut f, "cody-ledger"));
+        // Mother jobs, in full text, by repository.
+        assert_eq!(published_job_ids(&mut f), ["aaaaaaaa", "dddddddd"]);
+        // Routed reads follow the same scope.
+        f.refresh_registry(&four_focuses());
+        let attach = |tag: &str| ClientMsg::SessionAttach {
+            tag: tag.into(),
+            host: None,
+        };
+        assert!(f.request_allowed(&attach("cody-ap")));
+        assert!(!f.request_allowed(&attach("cody-rm")));
+        assert!(!f.request_allowed(&attach("cody-ledger")));
+        // And so does the name matching, worktrees included.
+        assert!(!f.phi().name_is_phi("admin-portal"));
+        assert!(!f.phi().name_is_phi("admin-portal-feat-x"));
+        assert!(!f.phi().path_is_phi("/code/admin-portal/src"));
+        assert!(f.phi().name_is_phi("referral-monitor-feat-x"));
+        assert!(f.phi().name_is_phi("ledger"));
+    }
+
+    #[test]
+    fn exempting_both_built_ins_leaves_only_the_added_repos_withheld() {
+        let mut f = forwarder_from_uplink_table(
+            "phi_repos = [\"ledger\"]\nphi_repos_exempt = [\"Admin-Portal\", \"referral-monitor\"]",
+        );
+        assert_eq!(
+            published_focus_tags(&mut f),
+            ["cody-ap", "cody-rm", "cody-blog"]
+        );
+        assert_eq!(
+            published_job_ids(&mut f),
+            ["aaaaaaaa", "bbbbbbbb", "dddddddd"]
+        );
+        assert!(!count_is_published(&mut f, "cody-ledger"));
+    }
+
+    #[test]
+    fn a_name_in_both_phi_repos_and_phi_repos_exempt_is_still_withheld_by_the_satellite() {
+        let mut f = forwarder_from_uplink_table(
+            "phi_repos = [\"admin-portal\"]\nphi_repos_exempt = [\"admin-portal\"]",
+        );
+        assert_eq!(published_focus_tags(&mut f), ["cody-ledger", "cody-blog"]);
+        assert!(!count_is_published(&mut f, "cody-ap"));
+        assert_eq!(published_job_ids(&mut f), ["cccccccc", "dddddddd"]);
     }
 
     #[test]

@@ -411,6 +411,20 @@ impl NoticeEngine {
         }
     }
 
+    /// `job_id`'s PR needs attention (failing checks, requested changes,
+    /// unanswered comments), for `reason`: one clean line composed from
+    /// structured facts (`authored_prs::notice::attention_reason`). The focus
+    /// that queued the job is told like any other change to it, under the same
+    /// switches, window, cap and loop guard. Returns whether there was a focus
+    /// to tell. Fed by the authored-PR list when `authored_prs_auto_tell` is on.
+    pub fn pr_attention(&self, job_id: &str, reason: &str) -> bool {
+        let now = self.now();
+        let mut st = self.lock();
+        let routed = st.pr_attention(job_id, reason, now);
+        self.finish(st, Vec::new());
+        routed
+    }
+
     /// The jobs whose PRs are worth asking about: a verified origin, an open
     /// focus, a level that is not Off, no PR outcome announced yet, still in
     /// the feed, and running or finished less than 14 days ago. `None` until

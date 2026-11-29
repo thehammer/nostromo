@@ -16,10 +16,7 @@
 //! deliberately the same shape as [`crate::mcp::layout_schema::load_from_dir`],
 //! so the two override stories are one story.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-
-use serde::Deserialize;
 
 use super::PlacementError;
 
@@ -28,161 +25,28 @@ use super::PlacementError;
 const COMPILED_IN: &str = include_str!("../views.yaml");
 
 /// The whole rule set: which regions exist and what each view type's home is.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct ViewPlacementConfig {
-    /// Region name → its rule. `BTreeMap` rather than `HashMap` so any
-    /// iteration over regions is in a stable order — determinism is a product
-    /// criterion here, not a preference.
-    pub regions: BTreeMap<String, RegionRule>,
-    /// View-type name → where it goes.
-    pub views: BTreeMap<String, ViewRule>,
-}
-
-/// One region's rule.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct RegionRule {
-    /// Whether this region hosts several views with one frontmost. A
-    /// non-tabbed region holds at most one view, which is R1's "the queue
-    /// region … never tabbed" expressed as data rather than as a check on the
-    /// string `"queue"`.
-    #[serde(default)]
-    pub tabbed: bool,
-    /// The pane id a non-tabbed region occupies. Required for a non-tabbed
-    /// region (it *is* one pane); ignored for a tabbed one, whose pane ids are
-    /// generated from [`RegionRule::pane_prefix`].
-    #[serde(default)]
-    pub pane: Option<String>,
-    /// New-tab pane ids are `<pane_prefix>.<n>`.
-    #[serde(default)]
-    pub pane_prefix: Option<String>,
-    /// R4's cap. `None` means unbounded.
-    #[serde(default)]
-    pub tab_cap: Option<usize>,
-    /// R4's eviction policy. `None` means never evict (the cap, if any, is
-    /// then simply exceeded rather than enforced).
-    #[serde(default)]
-    pub evict: Option<EvictPolicy>,
-    /// Ordered candidates for creating this region when the focus's tree
-    /// doesn't have it yet (D5). The first whose `relative_to` names a live
-    /// leaf wins; if none do, the region can't be created and the show is
-    /// refused rather than landing somewhere arbitrary.
-    #[serde(default)]
-    pub create: Vec<RegionCreateRule>,
-}
-
-/// How a full region picks its victim.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EvictPolicy {
-    /// R4: the least-recently-focused tab that is neither frontmost nor
-    /// pinned.
-    LeastRecentlyFocusedUnpinned,
-}
-
-/// One candidate for bringing a region into existence: split `relative_to` and
-/// put the region on the side `position` names.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct RegionCreateRule {
-    /// The pane id to split.
-    pub relative_to: String,
-    /// One of `split_left` / `split_right` / `split_above` / `split_below` —
-    /// the same four `create_pane` already parses.
-    pub position: String,
-    /// Ratios for the resulting split, in child order. Must have exactly two
-    /// entries; anything else is a malformed rule.
-    pub ratios: Vec<f32>,
-}
-
-/// One view type's home region and tab order.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct ViewRule {
-    /// R1: the view type's one home region.
-    pub region: String,
-    /// R3: the type's position among the region's tabs. Lower sorts left.
-    pub order: u32,
-    /// A fixed pane id for this view, instead of the region's generated
-    /// `<prefix>.<n>`. The review queue is `queue`: the pane id the whole system
-    /// (bindings, refresh, `load_pr`, the client's tab rules) already knows it
-    /// by, so it keeps that id when it becomes a tab.
-    #[serde(default)]
-    pub pane: Option<String>,
-    /// Never evicted by R4's cap, whatever its recency. The queue is the one
-    /// view that belongs to no PR and must always be reachable.
-    #[serde(default)]
-    pub pinned: bool,
-}
-
-impl ViewPlacementConfig {
-    /// The rule for `view_type`, or [`PlacementError::UnknownViewType`].
-    ///
-    /// Deliberately keyed on the *name* rather than on the [`ViewType`] enum:
-    /// an override that omits a type the binary knows about is a
-    /// configuration error the caller should see, not a silent fallback to a
-    /// compiled-in default the operator thought they had replaced.
-    ///
-    /// [`ViewType`]: super::ViewType
-    pub fn view(&self, view_type: &str) -> Result<&ViewRule, PlacementError> {
-        self.views
-            .get(view_type)
-            .ok_or_else(|| PlacementError::UnknownViewType(view_type.to_string()))
-    }
-
-    /// The rule for `region`, or [`PlacementError::UnknownRegion`].
-    pub fn region(&self, region: &str) -> Result<&RegionRule, PlacementError> {
-        self.regions
-            .get(region)
-            .ok_or_else(|| PlacementError::UnknownRegion(region.to_string()))
-    }
-}
+/// Hudson's [`hudson_core::placement::PlacementRules`], which is what the
+/// engine reads; `views.yaml` is its YAML form.
+///
+/// `view(name)` is deliberately keyed on the *name* rather than on the
+/// [`ViewType`] enum: an override that omits a type the binary knows about is
+/// a configuration error the caller should see, not a silent fallback to a
+/// compiled-in default the operator thought they had replaced.
+///
+/// [`ViewType`]: super::ViewType
+pub use hudson_core::placement::PlacementRules as ViewPlacementConfig;
+pub use hudson_core::placement::{EvictPolicy, RegionCreateRule, RegionRule, ViewRule};
 
 /// Parse and validate a `views.yaml` document.
 pub fn parse(yaml: &str) -> Result<ViewPlacementConfig, PlacementError> {
     let cfg: ViewPlacementConfig =
         serde_yaml::from_str(yaml).map_err(|e| PlacementError::InvalidConfig(e.to_string()))?;
-    validate(&cfg)?;
+    // Refused when the engine could only act on it by guessing: a view whose
+    // home region isn't declared, a non-tabbed region with no pane id, a
+    // tabbed region with no pane prefix, or a creation candidate whose split
+    // isn't two-sided.
+    cfg.validate()?;
     Ok(cfg)
-}
-
-/// Refuse a rule set the engine could only act on by guessing: a view whose
-/// home region isn't declared, a non-tabbed region with no pane id, a tabbed
-/// region with no pane prefix, or a creation candidate whose split isn't
-/// two-sided.
-fn validate(cfg: &ViewPlacementConfig) -> Result<(), PlacementError> {
-    for (name, view) in &cfg.views {
-        if !cfg.regions.contains_key(&view.region) {
-            return Err(PlacementError::InvalidConfig(format!(
-                "view `{name}` names region `{}`, which is not declared",
-                view.region
-            )));
-        }
-    }
-    for (name, region) in &cfg.regions {
-        if region.tabbed {
-            if region.pane_prefix.is_none() {
-                return Err(PlacementError::InvalidConfig(format!(
-                    "tabbed region `{name}` needs a `pane_prefix`"
-                )));
-            }
-        } else if region.pane.is_none() {
-            return Err(PlacementError::InvalidConfig(format!(
-                "untabbed region `{name}` needs a `pane`"
-            )));
-        }
-        for rule in &region.create {
-            if rule.ratios.len() != 2 {
-                return Err(PlacementError::InvalidConfig(format!(
-                    "region `{name}`: a create rule needs exactly two ratios"
-                )));
-            }
-            if crate::ipc::pane_registry::SplitPosition::parse(&rule.position).is_err() {
-                return Err(PlacementError::InvalidConfig(format!(
-                    "region `{name}`: `{}` is not a split position",
-                    rule.position
-                )));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Resolve the rules: an override at `<dir>/views.yaml` if present and
@@ -289,7 +153,7 @@ mod tests {
     fn an_undeclared_view_type_is_an_unknown_view_type_error() {
         let cfg = parse(COMPILED_IN).unwrap();
         assert!(matches!(
-            cfg.view("activity"),
+            cfg.view("activity").map_err(PlacementError::from),
             Err(PlacementError::UnknownViewType(t)) if t == "activity"
         ));
     }
@@ -298,7 +162,7 @@ mod tests {
     fn an_undeclared_region_is_an_unknown_region_error() {
         let cfg = parse(COMPILED_IN).unwrap();
         assert!(matches!(
-            cfg.region("nowhere"),
+            cfg.region("nowhere").map_err(PlacementError::from),
             Err(PlacementError::UnknownRegion(r)) if r == "nowhere"
         ));
     }

@@ -943,6 +943,7 @@ fn start_satellite(url: String, token: &str, name: &str, egress: Egress) -> Sat 
                 token_path,
                 egress,
                 phi_repos: vec![],
+                phi_repos_exempt: vec![],
                 publish_topics: None,
                 device_admin: SatelliteAdmin::Full,
                 share_transcripts: true,

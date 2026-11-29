@@ -95,6 +95,56 @@ fn plural(n: u32, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+/// The longest reason [`attention_reason`] gives (characters, `…` included).
+pub const MAX_REASON: usize = 160;
+
+/// Why the PR needs attention, on one line, for a notice the daemon sends
+/// without a click: the same structured facts as [`compose`], the same
+/// sanitising, nothing GitHub-authored but check names (each defanged and
+/// quoted) and validated logins. `None` when there is nothing to fix.
+pub fn attention_reason(facts: &PrFacts) -> Option<String> {
+    let checks: Vec<String> = facts
+        .failing_checks
+        .iter()
+        .map(|n| defang(&one_line(n, MAX_CHECK_NAME)))
+        .filter(|n| !n.is_empty())
+        .collect();
+    let logins: Vec<String> = facts
+        .change_requesters
+        .iter()
+        .filter(|l| valid_login(l))
+        .cloned()
+        .collect();
+    let mut parts = Vec::new();
+    if !checks.is_empty() {
+        parts.push(format!("failing checks: {}", quoted(checks)));
+    } else if facts.failed_count > 0 {
+        parts.push(format!(
+            "{} failing",
+            plural(facts.failed_count, "check", "checks")
+        ));
+    }
+    if !logins.is_empty() {
+        parts.push(format!("changes requested by {}", listed(logins)));
+    } else if facts.changes_requested {
+        parts.push("changes requested".to_owned());
+    }
+    if facts.new_comments > 0 {
+        parts.push(plural(facts.new_comments, "new comment", "new comments"));
+    }
+    if facts.unresolved_threads > 0 {
+        parts.push(plural(
+            facts.unresolved_threads,
+            "unresolved thread",
+            "unresolved threads",
+        ));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(one_line(&parts.join("; "), MAX_REASON))
+}
+
 /// The operator-facing message for `facts`. Lines with nothing to say are
 /// omitted; `\n` line ends, no trailing newline.
 pub fn compose(facts: &PrFacts) -> Result<String, NoticeError> {

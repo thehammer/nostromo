@@ -17,63 +17,31 @@ use crate::ipc::protocol::{PaneTree, SplitDirection};
 
 /// The tabs node for `region`, if the tree has one.
 pub fn tabs_region<'a>(tree: &'a PaneTree, region: &str) -> Option<&'a PaneTree> {
-    match tree {
-        PaneTree::Tabs {
-            region: Some(name), ..
-        } if name == region => Some(tree),
-        PaneTree::Split { children, .. } | PaneTree::Tabs { children, .. } => {
-            children.iter().find_map(|c| tabs_region(c, region))
-        }
-        PaneTree::Leaf { .. } => None,
-    }
+    tree.region(region)
 }
 
 /// True when `pane_id` is a leaf of `tree`.
 pub fn has_leaf(tree: &PaneTree, pane_id: &str) -> bool {
-    tree.pane_ids().iter().any(|id| id == pane_id)
+    tree.contains(pane_id)
 }
 
 /// Build a tabs node for `region` from an ordered `(pane_id, label)` list.
 pub fn build_tabs(region: &str, tabs: &[(String, String)], active: usize) -> PaneTree {
-    PaneTree::Tabs {
-        children: tabs
-            .iter()
-            .map(|(pane_id, _)| PaneTree::Leaf {
-                pane_id: pane_id.clone(),
-            })
-            .collect(),
-        labels: tabs.iter().map(|(_, label)| label.clone()).collect(),
-        active: active.min(tabs.len().saturating_sub(1)),
-        region: Some(region.to_string()),
-    }
+    PaneTree::region_tabs(region, tabs, active)
 }
 
 /// Replace `region`'s tabs node with `replacement`. Returns false when the tree
 /// has no such region.
 pub fn replace_tabs_region(tree: &mut PaneTree, region: &str, replacement: PaneTree) -> bool {
-    if matches!(tree, PaneTree::Tabs { region: Some(name), .. } if name == region) {
-        *tree = replacement;
-        return true;
-    }
-    match tree {
-        PaneTree::Split { children, .. } | PaneTree::Tabs { children, .. } => {
-            for child in children.iter_mut() {
-                if replace_tabs_region(child, region, replacement.clone()) {
-                    return true;
-                }
-            }
-            false
-        }
-        PaneTree::Leaf { .. } => false,
-    }
+    tree.replace_region(region, replacement)
 }
 
 /// Split the leaf `relative_to` and put `node` on the side `position` names,
 /// with `ratios` in child order. Returns false when the leaf isn't in the tree.
 ///
-/// The generalisation of `PaneRegistry`'s own private `split_leaf`: that one
-/// always inserts a bare leaf at a fixed 0.5/0.5, and a region's creation rule
-/// gets to say both what goes in and how the space is divided.
+/// The generalisation of `create_pane`'s split: that one always inserts a bare
+/// leaf at a fixed 0.5/0.5, and a region's creation rule gets to say both what
+/// goes in and how the space is divided.
 pub fn insert_beside(
     tree: &mut PaneTree,
     relative_to: &str,
@@ -81,35 +49,7 @@ pub fn insert_beside(
     ratios: &[f32],
     node: PaneTree,
 ) -> bool {
-    match tree {
-        PaneTree::Leaf { pane_id } => {
-            if pane_id != relative_to {
-                return false;
-            }
-            let original = PaneTree::Leaf {
-                pane_id: pane_id.clone(),
-            };
-            let children = if position.new_pane_first() {
-                vec![node, original]
-            } else {
-                vec![original, node]
-            };
-            *tree = PaneTree::Split {
-                direction: position.direction(),
-                children,
-                ratios: ratios.to_vec(),
-            };
-            true
-        }
-        PaneTree::Split { children, .. } | PaneTree::Tabs { children, .. } => {
-            for child in children.iter_mut() {
-                if insert_beside(child, relative_to, position, ratios, node.clone()) {
-                    return true;
-                }
-            }
-            false
-        }
-    }
+    tree.insert_beside(relative_to, position, ratios, node)
 }
 
 /// Remove `region`'s tabs node from the tree, collapsing the split that held it
@@ -121,75 +61,7 @@ pub fn insert_beside(
 /// `children.len() >= 2` invariant — the removal has to leave a tree that is
 /// still valid, not one that merely has the node gone.
 pub fn remove_tabs_region(tree: &mut PaneTree, region: &str) -> bool {
-    remove_where(
-        tree,
-        &|node| matches!(node, PaneTree::Tabs { region: Some(name), .. } if name == region),
-    )
-}
-
-/// Remove the first node satisfying `pred`, collapsing its parent split. The
-/// root itself is never removed — there would be nothing to leave behind.
-fn remove_where(tree: &mut PaneTree, pred: &dyn Fn(&PaneTree) -> bool) -> bool {
-    let children_ratios = match tree {
-        PaneTree::Split {
-            children, ratios, ..
-        } => Some((children, Some(ratios))),
-        PaneTree::Tabs { children, .. } => Some((children, None)),
-        PaneTree::Leaf { .. } => None,
-    };
-    let Some((children, ratios)) = children_ratios else {
-        return false;
-    };
-
-    if let Some(index) = children.iter().position(pred) {
-        children.remove(index);
-        if let Some(ratios) = ratios {
-            if index < ratios.len() {
-                ratios.remove(index);
-            }
-            normalise(ratios);
-        }
-        collapse_single_child(tree);
-        return true;
-    }
-
-    let mut removed = false;
-    for child in children.iter_mut() {
-        if remove_where(child, pred) {
-            removed = true;
-            break;
-        }
-    }
-    if removed {
-        collapse_single_child(tree);
-    }
-    removed
-}
-
-/// A split or tabs node left holding exactly one child becomes that child.
-fn collapse_single_child(node: &mut PaneTree) {
-    let only = match node {
-        PaneTree::Split { children, .. } | PaneTree::Tabs { children, .. }
-            if children.len() == 1 =>
-        {
-            Some(children.remove(0))
-        }
-        _ => None,
-    };
-    if let Some(child) = only {
-        *node = child;
-    }
-}
-
-/// Renormalise ratios to sum to 1.0, leaving them alone when they can't be
-/// (an all-zero or empty list).
-fn normalise(ratios: &mut [f32]) {
-    let sum: f32 = ratios.iter().sum();
-    if sum > 0.0 {
-        for r in ratios.iter_mut() {
-            *r /= sum;
-        }
-    }
+    tree.remove_region(region)
 }
 
 /// The label the queue tab carries.
@@ -357,11 +229,7 @@ pub fn default_native_tree(tag: &str) -> Option<PaneTree> {
 /// only, i.e. NOT inside a `Tabs` node, so it is on screen by default rather
 /// than behind another tab.
 pub fn is_top_level_leaf(tree: &PaneTree, pane_id: &str) -> bool {
-    match tree {
-        PaneTree::Leaf { pane_id: id } => id == pane_id,
-        PaneTree::Split { children, .. } => children.iter().any(|c| is_top_level_leaf(c, pane_id)),
-        PaneTree::Tabs { .. } => false,
-    }
+    tree.is_top_level_leaf(pane_id)
 }
 
 /// True when `tree` holds a pane named `queue` that is NOT a tab — the old
@@ -396,7 +264,7 @@ pub fn fold_queue_into_detail(tree: &mut PaneTree) -> bool {
     if tabs_region(tree, "detail").is_some() {
         let is_bare_queue =
             |node: &PaneTree| matches!(node, PaneTree::Leaf { pane_id } if pane_id == "queue");
-        if !remove_where(tree, &is_bare_queue) {
+        if !tree.remove_where(&is_bare_queue) {
             return false;
         }
         insert_queue_tab_first(tree);
@@ -452,26 +320,6 @@ fn replace_bare_queue(node: &mut PaneTree) -> bool {
 /// Every pane id live in `tree`, as a set.
 pub fn taken_pane_ids(tree: &PaneTree) -> std::collections::BTreeSet<String> {
     tree.pane_ids().into_iter().collect()
-}
-
-/// The direction / ordering helpers `insert_beside` needs from a
-/// [`SplitPosition`], which `PaneRegistry` keeps private to itself.
-trait SplitPositionExt {
-    fn direction(self) -> SplitDirection;
-    fn new_pane_first(self) -> bool;
-}
-
-impl SplitPositionExt for SplitPosition {
-    fn direction(self) -> SplitDirection {
-        match self {
-            SplitPosition::Left | SplitPosition::Right => SplitDirection::Horizontal,
-            SplitPosition::Above | SplitPosition::Below => SplitDirection::Vertical,
-        }
-    }
-
-    fn new_pane_first(self) -> bool {
-        matches!(self, SplitPosition::Left | SplitPosition::Above)
-    }
 }
 
 // ── tests ────────────────────────────────────────────────────────────────────

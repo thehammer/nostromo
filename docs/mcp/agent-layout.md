@@ -32,6 +32,11 @@ nostromo-mcp-bridge   ── Unix socket (NOSTROMO_MCP_SOCKET) ──▶  nostro
   structural call (`create_pane` / `reset_panes` / `set_pane_layout`) re-declares
   geometry.
 
+The tree type, its mutations and the structural rules are
+[Hudson](https://github.com/thehammer/hudson)'s `hudson-core`; `PaneRegistry`
+(`src/ipc/pane_registry.rs`) is Nostromo's edge over it: which focus has which
+tree, the source bindings, the default layouts, the store and the wire codes.
+
 ## Identity
 
 A daemon-hosted session is spawned with:

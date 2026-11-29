@@ -9,6 +9,7 @@
 //! label, when it is a tab, is the literal [`TRACKER_LABEL`], never the board's
 //! title: the tree reaches TCP peers.
 
+use crate::ipc::protocol::ReplLeaf;
 use crate::ipc::protocol::{PaneTree, SplitDirection};
 
 /// The reserved pane id of the tracker leaf.
@@ -466,7 +467,7 @@ mod tests {
             let tree = crate::mcp::layout_schema::load_from_dir(name, nowhere)
                 .unwrap_or_else(|_| panic!("{name} loads"))
                 .tree
-                .to_pane_tree();
+                .to_tree();
             let placed = place_tracker(&tree).unwrap_or_else(|| panic!("{name} takes the tracker"));
             assert!(
                 ids(&placed).contains(&"tracker".to_string()),
@@ -482,7 +483,7 @@ mod tests {
         let tree = crate::mcp::layout_schema::load_from_dir("perri-curated", nowhere)
             .unwrap()
             .tree
-            .to_pane_tree();
+            .to_tree();
         let placed = place_tracker(&tree).unwrap();
         let (children, labels, active) = tabs_of(&placed);
         assert_eq!(children[0].pane_ids(), ["queue"]);

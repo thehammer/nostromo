@@ -9,6 +9,7 @@
 //! returned as `Existing` and nothing is created, unless `allow_duplicate`.
 //! The MCP handler [`create_focus`] is a thin adapter over the core.
 
+use crate::ipc::protocol::ReplLeaf;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

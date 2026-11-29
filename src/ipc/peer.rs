@@ -93,6 +93,26 @@ impl PeerTrust {
             PeerTrust::OperatorApp | PeerTrust::LocalOther => false,
         }
     }
+
+    /// May a focus's `label` and `session_summary` reach a peer of this trust
+    /// (after the secret redactor and the length caps; see [`redact_meta`])?
+    ///
+    /// Only the operator's own devices: a paired phone/iPad, and the routed
+    /// read a satellite answers for the primary (whose answer the primary
+    /// forwards to such a device). Exhaustive on purpose: a new trust kind
+    /// does not compile until someone decides, and the default answer is no.
+    /// An unauthenticated `Tcp` peer and a `Satellite` uplink (which is sent
+    /// no focus metadata) never get them. A `work` satellite's own egress
+    /// never uses this path at all (`redact_for_uplink_metadata`).
+    pub fn discloses_focus_text(&self) -> bool {
+        match self {
+            PeerTrust::Paired | PeerTrust::Routed => true,
+            PeerTrust::Tcp
+            | PeerTrust::Satellite { .. }
+            | PeerTrust::OperatorApp
+            | PeerTrust::LocalOther => false,
+        }
+    }
 }
 
 // ── sensitive tags ────────────────────────────────────────────────────────────
@@ -1084,10 +1104,19 @@ pub fn outbound(trust: PeerTrust, msg: ServerMsg, tags: &SensitiveTags) -> Optio
         return None;
     }
     Some(if trust.is_network() {
-        redact_for_network(msg, tags)
+        redact_for_network_as(trust, msg, tags)
     } else {
         msg
     })
+}
+
+/// What the operator's **personal** satellite may publish, and what the
+/// primary's ingest check holds a personal host's frame to: the frame a paired
+/// device would be sent. Named so the uplink and the router cannot pick a
+/// trust (and so a disclosure rule) by accident: a new caller that wants
+/// something stricter or looser has to say so.
+pub fn outbound_for_personal_host(msg: ServerMsg, tags: &SensitiveTags) -> Option<ServerMsg> {
+    outbound(PeerTrust::Paired, msg, tags)
 }
 
 // ── client → server classification ───────────────────────────────────────────
@@ -1472,16 +1501,80 @@ pub fn refuse_for_network(msg: &ClientMsg, tags: &SensitiveTags) -> bool {
 
 // ── trimming for network peers ───────────────────────────────────────────────
 
+/// Longest focus `label` a network peer is sent, in characters (a Jira key or
+/// a short doc title; longer is cut with a trailing `…`).
+pub const FOCUS_LABEL_MAX_CHARS: usize = 80;
+/// Longest `session_summary` a network peer is sent, in characters: one line.
+pub const FOCUS_SUMMARY_MAX_CHARS: usize = 240;
+
+/// Stands in for a focus text the redactor cannot settle on; see [`disclosable_text`].
+const UNSTABLE_TEXT_MARKER: &str = "[redacted: unstable-text]";
+
+/// What a disclosed focus text becomes: the secret redactor (the one used for
+/// followed-terminal and transcript text) over the whole text, then one line
+/// (runs of whitespace become a space), then at most `max` characters (the
+/// last is `…` when cut), `None` if nothing is left. A fixed point, which the
+/// primary's ingest check (unchanged by the network filter) relies on: the cut
+/// can create a secret the first pass did not match (a 20-character key cut
+/// at 19 plus `…` now ends a pattern), so the pass is repeated until nothing
+/// changes. If it does not settle within the bound (the redactor is not
+/// idempotent on every input of its own: `Authorization: Bearer <token>`
+/// redacts to `Authorization: Bearer [redacted: bearer-token]`, whose marker
+/// it then redacts again, growing each pass) the text is replaced by
+/// [`UNSTABLE_TEXT_MARKER`], a fixed point, rather than sent in a form the
+/// primary would refuse; the frame carrying it then survives.
+fn disclosable_text(text: &str, max: usize) -> Option<String> {
+    const MAX_PASSES: usize = 6;
+    let mut current = text.to_owned();
+    for _ in 0..MAX_PASSES {
+        let next = disclosable_pass(&current, max)?;
+        if next == current {
+            return Some(next);
+        }
+        current = next;
+    }
+    Some(UNSTABLE_TEXT_MARKER.to_owned())
+}
+
+fn disclosable_pass(text: &str, max: usize) -> Option<String> {
+    let (redacted, _) = crate::terminal::redact::Redactor::new().redact(text);
+    let one_line = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.is_empty() {
+        return None;
+    }
+    if one_line.chars().count() <= max {
+        return Some(one_line);
+    }
+    let mut cut: String = one_line.chars().take(max.saturating_sub(1)).collect();
+    cut.push('…');
+    Some(cut)
+}
+
 /// Strip from a focus's metadata what a network peer must not see: the
-/// absolute project path, the work-item label (a Jira key or doc title), the
-/// first-user-message summary (seeded context), and, for a sensitive focus,
-/// the agent-supplied title and the tag (the tag of a work-derived focus is a
-/// slug of that title). A built-in `fred`/`teri` tag is public.
-fn redact_meta(meta: &mut FocusMeta, tags: &SensitiveTags) {
+/// absolute project path; the work-item label (a Jira key or doc title) and
+/// the first-user-message summary (seeded context), unless `disclose_text`
+/// (the operator's own devices, see [`PeerTrust::discloses_focus_text`]), in
+/// which case they are redacted and bounded; and, for a sensitive focus, the
+/// label and summary whatever the peer, the agent-supplied title and the tag
+/// (the tag of a work-derived focus is a slug of that title). A built-in
+/// `fred`/`teri` tag is public.
+fn redact_meta(meta: &mut FocusMeta, tags: &SensitiveTags, disclose_text: bool) {
     meta.project_path = None;
-    meta.label = None;
-    meta.session_summary = None;
-    if tags.focus_is_sensitive(&meta.tag, &meta.agent_name) {
+    let sensitive = tags.focus_is_sensitive(&meta.tag, &meta.agent_name);
+    if disclose_text && !sensitive {
+        meta.label = meta
+            .label
+            .take()
+            .and_then(|l| disclosable_text(&l, FOCUS_LABEL_MAX_CHARS));
+        meta.session_summary = meta
+            .session_summary
+            .take()
+            .and_then(|s| disclosable_text(&s, FOCUS_SUMMARY_MAX_CHARS));
+    } else {
+        meta.label = None;
+        meta.session_summary = None;
+    }
+    if sensitive {
         meta.display_name = meta.agent_name.clone();
         // Only the exact built-in names are public. Every other sensitive tag
         // (registered, alias-looking, or sensitive because the registry is
@@ -1496,24 +1589,42 @@ fn redact_meta(meta: &mut FocusMeta, tags: &SensitiveTags) {
 /// [`redact_meta`], plus: session and Mother-job lists drop their sensitive
 /// entries, and model frames lose the budget posture, the last request and
 /// the agents' declared models and configured defaults.
+///
+/// This is the strictest form: no label or summary (an unauthenticated peer).
+/// [`redact_for_network_as`] is the one that discloses them to a trust that may.
 pub fn redact_for_network(msg: ServerMsg, tags: &SensitiveTags) -> ServerMsg {
-    fn redact_all(mut metas: Vec<FocusMeta>, tags: &SensitiveTags) -> Vec<FocusMeta> {
+    redact_frame(msg, tags, false)
+}
+
+/// [`redact_for_network`] for a peer of this trust: the focus `label` and
+/// `session_summary` survive (redacted and bounded) only where
+/// [`PeerTrust::discloses_focus_text`] says so.
+pub fn redact_for_network_as(trust: PeerTrust, msg: ServerMsg, tags: &SensitiveTags) -> ServerMsg {
+    redact_frame(msg, tags, trust.discloses_focus_text())
+}
+
+fn redact_frame(msg: ServerMsg, tags: &SensitiveTags, disclose_text: bool) -> ServerMsg {
+    fn redact_all(
+        mut metas: Vec<FocusMeta>,
+        tags: &SensitiveTags,
+        disclose_text: bool,
+    ) -> Vec<FocusMeta> {
         for m in &mut metas {
-            redact_meta(m, tags);
+            redact_meta(m, tags, disclose_text);
         }
         metas
     }
     match msg {
         ServerMsg::FocusListResp { focuses, host } => ServerMsg::FocusListResp {
-            focuses: redact_all(focuses, tags),
+            focuses: redact_all(focuses, tags, disclose_text),
             host,
         },
         ServerMsg::FocusRegistryUpdated { focuses, host } => ServerMsg::FocusRegistryUpdated {
-            focuses: redact_all(focuses, tags),
+            focuses: redact_all(focuses, tags, disclose_text),
             host,
         },
         ServerMsg::FocusCreated { mut meta, host } => {
-            redact_meta(&mut meta, tags);
+            redact_meta(&mut meta, tags, disclose_text);
             ServerMsg::FocusCreated { meta, host }
         }
         ServerMsg::SessionListResp { mut sessions, host } => {
@@ -1735,44 +1846,498 @@ mod tests {
             other => panic!("expected Withheld, got {other:?}"),
         }
     }
-    #[test]
-    fn network_peers_never_see_a_focus_project_path() {
-        let meta = FocusMeta {
+    // ── a focus's label and summary, by kind of peer ─────────────────────────
+    //
+    // The operator's own devices (a paired phone, the routed read a personal
+    // satellite answers, a personal satellite's published frames) are sent a
+    // focus's `label` and `session_summary`, redacted, one line and bounded.
+    // Everyone else is not: an unauthenticated network peer, a work
+    // satellite's egress, and a sensitive focus's text whatever the peer.
+    // The absolute project path is never sent to a network peer.
+
+    /// Fake-looking credentials: the right shapes, no real secret.
+    const FAKE_GH_TOKEN: &str = "ghp_FAKEfakeFAKEfake0123456789abcd";
+    const FAKE_BEARER: &str = "Bearer fakeFAKE0123456789tokenvalue";
+
+    fn text_meta(tag: &str, agent: &str, label: Option<&str>, summary: Option<&str>) -> FocusMeta {
+        FocusMeta {
             initial_model: None,
             initial_effort: None,
             no_codebase: None,
-            tag: "t".into(),
+            tag: tag.into(),
             display_name: "T".into(),
-            agent_name: "cody".into(),
-            project_name: None,
-            org: None,
+            agent_name: agent.into(),
+            project_name: Some("Repo".into()),
+            org: Some("Personal".into()),
             is_built_in: false,
-            session_summary: None,
-            label: Some("L".into()),
+            session_summary: summary.map(String::from),
+            label: label.map(String::from),
             project_path: Some("/Users/x/repo".into()),
             select_for_client: None,
+        }
+    }
+
+    /// The three frames that carry a focus's metadata.
+    fn focus_frames(meta: &FocusMeta) -> Vec<(&'static str, ServerMsg)> {
+        vec![
+            (
+                "FocusCreated",
+                ServerMsg::FocusCreated {
+                    meta: meta.clone(),
+                    host: None,
+                },
+            ),
+            (
+                "FocusRegistryUpdated",
+                ServerMsg::FocusRegistryUpdated {
+                    focuses: vec![meta.clone()],
+                    host: None,
+                },
+            ),
+            (
+                "FocusListResp",
+                ServerMsg::FocusListResp {
+                    focuses: vec![meta.clone()],
+                    host: None,
+                },
+            ),
+        ]
+    }
+
+    fn metas_of(msg: &ServerMsg) -> Vec<FocusMeta> {
+        match msg {
+            ServerMsg::FocusCreated { meta, .. } => vec![meta.clone()],
+            ServerMsg::FocusRegistryUpdated { focuses, .. }
+            | ServerMsg::FocusListResp { focuses, .. } => focuses.clone(),
+            other => panic!("not a focus frame: {other:?}"),
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Peer {
+        /// A paired phone/iPad (WebSocket with a device token).
+        PairedDevice,
+        /// A read the primary routed to a personal satellite, which the
+        /// satellite answers (and the primary forwards to a paired device).
+        RoutedReadOnSatellite,
+        /// What a personal satellite publishes upstream.
+        PersonalSatellitePublish,
+        /// What a work satellite publishes upstream.
+        WorkSatellitePublish,
+        /// What the primary sends down a satellite's own uplink.
+        SatelliteUplinkReceiver,
+        /// An unauthenticated TCP peer.
+        UnauthenticatedTcp,
+        OperatorApp,
+        LocalOther,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Sees {
+        /// Label and summary survive (redacted, bounded); the path does not.
+        Text,
+        /// The frame arrives with no label, summary or path.
+        NoText,
+        /// The frame is not sent at all.
+        Nothing,
+        /// The frame exactly as it is (a local peer).
+        Everything,
+    }
+
+    fn shown_to(peer: Peer, msg: ServerMsg, tags: &SensitiveTags) -> Option<ServerMsg> {
+        match peer {
+            Peer::PairedDevice => outbound(PeerTrust::Paired, msg, tags),
+            Peer::RoutedReadOnSatellite => outbound(PeerTrust::Routed, msg, tags),
+            Peer::PersonalSatellitePublish => outbound_for_personal_host(msg, tags),
+            Peer::WorkSatellitePublish => redact_for_uplink_metadata(msg, &[7u8; 32], tags),
+            Peer::SatelliteUplinkReceiver => outbound(
+                PeerTrust::Satellite {
+                    admin: SatelliteAdmin::Full,
+                },
+                msg,
+                tags,
+            ),
+            Peer::UnauthenticatedTcp => outbound(PeerTrust::Tcp, msg, tags),
+            Peer::OperatorApp => outbound(PeerTrust::OperatorApp, msg, tags),
+            Peer::LocalOther => outbound(PeerTrust::LocalOther, msg, tags),
+        }
+    }
+
+    #[test]
+    fn a_focus_label_and_summary_reach_only_the_peers_that_may_have_them() {
+        let tags = SensitiveTags::in_memory();
+        let table = [
+            (Peer::PairedDevice, Sees::Text),
+            (Peer::RoutedReadOnSatellite, Sees::Text),
+            (Peer::PersonalSatellitePublish, Sees::Text),
+            (Peer::WorkSatellitePublish, Sees::NoText),
+            (Peer::SatelliteUplinkReceiver, Sees::Nothing),
+            (Peer::UnauthenticatedTcp, Sees::NoText),
+            (Peer::OperatorApp, Sees::Everything),
+            (Peer::LocalOther, Sees::Everything),
+        ];
+        let meta = text_meta(
+            "t",
+            "cody",
+            Some("PROJ-123"),
+            Some("Fix the flaky router test"),
+        );
+        for (peer, sees) in table {
+            for (frame, msg) in focus_frames(&meta) {
+                let ctx = format!("{peer:?} / {frame}");
+                let shown = shown_to(peer, msg.clone(), &tags);
+                if sees == Sees::Nothing {
+                    assert!(shown.is_none(), "{ctx}: sent {shown:?}");
+                    continue;
+                }
+                let shown = shown.unwrap_or_else(|| panic!("{ctx}: withheld"));
+                if sees == Sees::Everything {
+                    assert_eq!(
+                        serde_json::to_value(&shown).unwrap(),
+                        serde_json::to_value(&msg).unwrap(),
+                        "{ctx}: a local peer is sent the frame as it is"
+                    );
+                    continue;
+                }
+                let json = serde_json::to_string(&shown).unwrap();
+                let metas = metas_of(&shown);
+                assert_eq!(metas.len(), 1, "{ctx}");
+                let m = &metas[0];
+                if sees == Sees::Text {
+                    assert_eq!(m.label.as_deref(), Some("PROJ-123"), "{ctx}");
+                    assert_eq!(
+                        m.session_summary.as_deref(),
+                        Some("Fix the flaky router test"),
+                        "{ctx}"
+                    );
+                } else {
+                    assert!(m.label.is_none(), "{ctx}: {json}");
+                    assert!(m.session_summary.is_none(), "{ctx}: {json}");
+                    assert!(!json.contains("PROJ-123"), "{ctx}: {json}");
+                    assert!(!json.contains("flaky"), "{ctx}: {json}");
+                }
+                // Whatever else a network peer is sent, never the path.
+                assert!(m.project_path.is_none(), "{ctx}: {json}");
+                assert!(
+                    !json.contains("/Users/x/repo"),
+                    "{ctx}: path leaked: {json}"
+                );
+                // A work satellite's metadata is pseudonymised on purpose; the
+                // other peers keep an ordinary focus's identity.
+                if !matches!(peer, Peer::WorkSatellitePublish) {
+                    assert_eq!(m.tag, "t", "{ctx}");
+                    assert_eq!(m.agent_name, "cody", "{ctx}");
+                    assert_eq!(m.display_name, "T", "{ctx}");
+                    assert_eq!(m.project_name.as_deref(), Some("Repo"), "{ctx}");
+                    assert_eq!(m.org.as_deref(), Some("Personal"), "{ctx}");
+                }
+            }
+        }
+    }
+
+    /// What an operator's paired device is shown of a focus's text.
+    fn paired_text(label: Option<&str>, summary: Option<&str>) -> (Option<String>, Option<String>) {
+        let msg = ServerMsg::FocusCreated {
+            meta: text_meta("t", "cody", label, summary),
+            host: None,
         };
-        for msg in [
-            ServerMsg::FocusCreated {
-                meta: meta.clone(),
-                host: None,
-            },
-            ServerMsg::FocusRegistryUpdated {
-                focuses: vec![meta.clone()],
-                host: None,
-            },
-            ServerMsg::FocusListResp {
-                focuses: vec![meta.clone()],
-                host: None,
-            },
+        let shown = outbound(PeerTrust::Paired, msg, &SensitiveTags::in_memory())
+            .expect("an ordinary focus is sent");
+        let m = metas_of(&shown).remove(0);
+        (m.label, m.session_summary)
+    }
+
+    #[test]
+    fn the_label_and_summary_caps_are_what_the_clients_are_built_for() {
+        assert_eq!(FOCUS_LABEL_MAX_CHARS, 80);
+        assert_eq!(FOCUS_SUMMARY_MAX_CHARS, 240);
+    }
+
+    #[test]
+    fn a_secret_in_a_focus_label_or_summary_is_redacted_for_every_disclosing_peer() {
+        let tags = SensitiveTags::in_memory();
+        let label = format!("Deploy with {FAKE_GH_TOKEN} today");
+        let summary = format!("curl -H 'Authorization: {FAKE_BEARER}' https://x.invalid");
+        let meta = text_meta("t", "cody", Some(&label), Some(&summary));
+        for peer in [
+            Peer::PairedDevice,
+            Peer::RoutedReadOnSatellite,
+            Peer::PersonalSatellitePublish,
         ] {
-            let json = serde_json::to_string(&redact_for_network(msg, &SensitiveTags::in_memory()))
-                .unwrap();
-            assert!(!json.contains("/Users/x/repo"), "path leaked: {json}");
-            // The label is withheld from network peers too (it can be a Jira
-            // key or doc title); an ordinary focus's identity is kept.
-            assert!(!json.contains("\"label\""), "label leaked: {json}");
-            assert!(json.contains("\"tag\":\"t\""), "other fields kept: {json}");
+            for (frame, msg) in focus_frames(&meta) {
+                let shown = shown_to(peer, msg, &tags).expect("sent");
+                let json = serde_json::to_string(&shown).unwrap();
+                let m = metas_of(&shown).remove(0);
+                for secret in ["FAKEfakeFAKEfake", "fakeFAKE0123456789tokenvalue"] {
+                    assert!(
+                        !json.contains(secret),
+                        "{peer:?} / {frame}: secret leaked: {json}"
+                    );
+                }
+                assert!(
+                    m.label.as_deref().unwrap().contains("[redacted"),
+                    "{peer:?} / {frame}: {:?}",
+                    m.label
+                );
+                assert!(
+                    m.session_summary.as_deref().unwrap().contains("[redacted"),
+                    "{peer:?} / {frame}: {:?}",
+                    m.session_summary
+                );
+                // The text around the secret is still there.
+                assert!(m.label.as_deref().unwrap().starts_with("Deploy with "));
+            }
+        }
+    }
+
+    #[test]
+    fn a_bearer_token_alone_in_a_label_is_redacted() {
+        let (label, _) = paired_text(Some(FAKE_BEARER), None);
+        let label = label.expect("a redaction marker is not nothing");
+        assert!(!label.contains("fakeFAKE0123456789tokenvalue"), "{label}");
+        assert!(label.contains("[redacted"), "{label}");
+    }
+
+    #[test]
+    fn a_multi_line_summary_is_collapsed_to_one_line() {
+        let (_, summary) = paired_text(
+            None,
+            Some("  First line\n\nsecond\tline  \r\n   third line\n"),
+        );
+        assert_eq!(
+            summary.as_deref(),
+            Some("First line second line third line")
+        );
+        let (label, _) = paired_text(Some("Line one\nline two"), None);
+        assert_eq!(label.as_deref(), Some("Line one line two"));
+    }
+
+    #[test]
+    fn an_empty_or_whitespace_label_or_summary_is_not_sent() {
+        for blank in ["", " ", "\n\t \r\n"] {
+            let (label, summary) = paired_text(Some(blank), Some(blank));
+            assert_eq!((label, summary), (None, None), "{blank:?}");
+        }
+    }
+
+    #[test]
+    fn text_within_the_caps_is_sent_as_it_is() {
+        let (label, summary) = paired_text(Some("PROJ-123"), Some("Refactor the router"));
+        assert_eq!(label.as_deref(), Some("PROJ-123"));
+        assert_eq!(summary.as_deref(), Some("Refactor the router"));
+    }
+
+    #[test]
+    fn a_label_is_kept_at_the_cap_and_cut_with_an_ellipsis_one_past_it() {
+        let at_cap = "L".repeat(FOCUS_LABEL_MAX_CHARS);
+        let (label, _) = paired_text(Some(&at_cap), None);
+        assert_eq!(label.as_deref(), Some(at_cap.as_str()));
+
+        let past_cap = "L".repeat(FOCUS_LABEL_MAX_CHARS + 1);
+        let (label, _) = paired_text(Some(&past_cap), None);
+        let label = label.expect("a long label is cut, not dropped");
+        assert_eq!(label.chars().count(), FOCUS_LABEL_MAX_CHARS);
+        assert!(label.ends_with('…'), "{label}");
+        assert!(label.starts_with(&"L".repeat(FOCUS_LABEL_MAX_CHARS - 1)));
+    }
+
+    #[test]
+    fn a_summary_is_kept_at_the_cap_and_cut_with_an_ellipsis_one_past_it() {
+        let at_cap = "S".repeat(FOCUS_SUMMARY_MAX_CHARS);
+        let (_, summary) = paired_text(None, Some(&at_cap));
+        assert_eq!(summary.as_deref(), Some(at_cap.as_str()));
+
+        let past_cap = "S".repeat(FOCUS_SUMMARY_MAX_CHARS + 1);
+        let (_, summary) = paired_text(None, Some(&past_cap));
+        let summary = summary.expect("a long summary is cut, not dropped");
+        assert_eq!(summary.chars().count(), FOCUS_SUMMARY_MAX_CHARS);
+        assert!(summary.ends_with('…'), "{summary}");
+        assert!(summary.starts_with(&"S".repeat(FOCUS_SUMMARY_MAX_CHARS - 1)));
+    }
+
+    #[test]
+    fn the_caps_count_characters_not_bytes() {
+        let wide_summary = "日".repeat(FOCUS_SUMMARY_MAX_CHARS);
+        let (label, summary) = paired_text(
+            Some(&"é".repeat(FOCUS_LABEL_MAX_CHARS)),
+            Some(&wide_summary),
+        );
+        assert_eq!(label.unwrap().chars().count(), FOCUS_LABEL_MAX_CHARS);
+        assert_eq!(
+            summary.as_deref(),
+            Some(wide_summary.as_str()),
+            "exactly at the cap in characters is kept whole"
+        );
+        let (label, _) = paired_text(Some(&"é".repeat(FOCUS_LABEL_MAX_CHARS + 1)), None);
+        let label = label.unwrap();
+        assert_eq!(label.chars().count(), FOCUS_LABEL_MAX_CHARS);
+        assert!(label.ends_with('…'));
+    }
+
+    #[test]
+    fn the_cap_applies_to_the_one_line_form_not_the_raw_text() {
+        // 40 + a blank line + 39 collapses to exactly 80 characters.
+        let raw = format!("{}\n\n{}", "a".repeat(40), "b".repeat(39));
+        let (label, _) = paired_text(Some(&raw), None);
+        assert_eq!(
+            label.as_deref(),
+            Some(format!("{} {}", "a".repeat(40), "b".repeat(39)).as_str())
+        );
+    }
+
+    #[test]
+    fn a_secret_that_straddles_the_cap_does_not_leak_its_prefix() {
+        let summary = format!(
+            "{} {FAKE_GH_TOKEN}",
+            "a".repeat(FOCUS_SUMMARY_MAX_CHARS - 10)
+        );
+        let (_, shown) = paired_text(None, Some(&summary));
+        let shown = shown.unwrap();
+        assert!(!shown.contains("ghp_"), "{shown}");
+        assert!(!shown.contains("FAKEfake"), "{shown}");
+        assert!(shown.chars().count() <= FOCUS_SUMMARY_MAX_CHARS);
+    }
+
+    #[test]
+    fn disclosing_a_focus_text_twice_is_the_same_as_once() {
+        let long = "word ".repeat(200);
+        let secret_and_long = format!("{FAKE_GH_TOKEN} {}", "x".repeat(400));
+        let multi = "one\n\ntwo   three\n".repeat(30);
+        // A cut can create a fixed-length secret the redactor did not match
+        // before it: the 20-character AWS key cut at 19 plus `…`.
+        let cut_makes_aws = format!("{} AKIAABCDEFGHIJKLMNOPQRSTUV", "a".repeat(58));
+        let cut_makes_google = format!("{} AIza{}", "a".repeat(55), "B".repeat(40));
+        for text in [
+            long.as_str(),
+            secret_and_long.as_str(),
+            multi.as_str(),
+            cut_makes_aws.as_str(),
+            cut_makes_google.as_str(),
+            "plain",
+        ] {
+            let (label_once, summary_once) = paired_text(Some(text), Some(text));
+            let (label_twice, summary_twice) =
+                paired_text(label_once.as_deref(), summary_once.as_deref());
+            assert_eq!(label_twice, label_once, "label of {text:.30?}");
+            assert_eq!(summary_twice, summary_once, "summary of {text:.30?}");
+        }
+    }
+
+    #[test]
+    fn a_text_the_redactor_cannot_settle_on_becomes_a_stable_marker() {
+        let text = format!("curl -H 'Authorization: {FAKE_BEARER}' https://x.invalid");
+        let once = disclosable_text(&text, FOCUS_SUMMARY_MAX_CHARS).unwrap();
+        assert_eq!(once, UNSTABLE_TEXT_MARKER);
+        assert_eq!(
+            disclosable_text(&once, FOCUS_SUMMARY_MAX_CHARS).as_deref(),
+            Some(UNSTABLE_TEXT_MARKER)
+        );
+    }
+
+    #[test]
+    fn disclosing_is_a_fixed_point_for_secrets_straddling_the_cap() {
+        let secrets = [
+            "AKIAABCDEFGHIJKLMNOPQRSTUV".to_string(),
+            format!("AIza{}", "B".repeat(40)),
+        ];
+        for max in [FOCUS_LABEL_MAX_CHARS, FOCUS_SUMMARY_MAX_CHARS] {
+            for secret in &secrets {
+                for pad in (max.saturating_sub(secret.len() + 2))..(max + 3) {
+                    let text = format!("{} {secret}", "a".repeat(pad));
+                    let once = disclosable_text(&text, max);
+                    let twice = once.as_deref().and_then(|o| disclosable_text(o, max));
+                    assert_eq!(twice, once, "max {max}, pad {pad}, {secret:.8}");
+                    if let Some(o) = &once {
+                        assert!(o.chars().count() <= max);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_sensitive_focus_never_discloses_its_label_or_summary_to_any_peer() {
+        let tags = tags_with("cody-secret-title");
+        let meta = text_meta(
+            "cody-secret-title",
+            "cody",
+            Some("LABEL-SECRET"),
+            Some("SUMMARY-SECRET"),
+        );
+        for peer in [
+            Peer::PairedDevice,
+            Peer::RoutedReadOnSatellite,
+            Peer::PersonalSatellitePublish,
+            Peer::UnauthenticatedTcp,
+        ] {
+            for (frame, msg) in focus_frames(&meta) {
+                let ctx = format!("{peer:?} / {frame}");
+                let shown = shown_to(peer, msg, &tags).unwrap_or_else(|| panic!("{ctx}: withheld"));
+                let json = serde_json::to_string(&shown).unwrap();
+                assert!(!json.contains("SECRET"), "{ctx}: {json}");
+                let m = metas_of(&shown).remove(0);
+                assert!(m.label.is_none() && m.session_summary.is_none(), "{ctx}");
+                // As before: its agent and an opaque, stable tag.
+                assert_eq!(m.display_name, "cody", "{ctx}");
+                assert_eq!(m.tag, tags.opaque_tag("cody-secret-title"), "{ctx}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_focus_that_is_sensitive_by_its_agent_discloses_no_text_to_a_paired_device() {
+        let tags = SensitiveTags::in_memory();
+        for (tag, agent) in [("huey", "huey"), ("anything", "huey"), ("x", "fred")] {
+            let meta = text_meta(tag, agent, Some("LABEL-SECRET"), Some("SUMMARY-SECRET"));
+            for (frame, msg) in focus_frames(&meta) {
+                let shown = outbound(PeerTrust::Paired, msg, &tags).expect("masked, not withheld");
+                let json = serde_json::to_string(&shown).unwrap();
+                assert!(!json.contains("SECRET"), "{tag}/{agent}/{frame}: {json}");
+            }
+        }
+    }
+
+    #[test]
+    fn in_a_focus_list_only_the_sensitive_entries_lose_their_text() {
+        let tags = tags_with("cody-secret-title");
+        let msg = ServerMsg::FocusListResp {
+            focuses: vec![
+                text_meta("cody-ok", "cody", Some("PROJ-1"), Some("Fine summary")),
+                text_meta(
+                    "cody-secret-title",
+                    "cody",
+                    Some("LABEL-SECRET"),
+                    Some("SUMMARY-SECRET"),
+                ),
+            ],
+            host: None,
+        };
+        let shown = outbound(PeerTrust::Paired, msg, &tags).unwrap();
+        let metas = metas_of(&shown);
+        assert_eq!(metas.len(), 2);
+        assert_eq!(metas[0].label.as_deref(), Some("PROJ-1"));
+        assert_eq!(metas[0].session_summary.as_deref(), Some("Fine summary"));
+        assert!(metas[1].label.is_none() && metas[1].session_summary.is_none());
+        assert!(!serde_json::to_string(&shown).unwrap().contains("SECRET"));
+    }
+
+    #[test]
+    fn a_focus_without_a_label_or_summary_stays_without_one_for_every_peer() {
+        let meta = text_meta("t", "cody", None, None);
+        for peer in [
+            Peer::PairedDevice,
+            Peer::RoutedReadOnSatellite,
+            Peer::PersonalSatellitePublish,
+            Peer::UnauthenticatedTcp,
+        ] {
+            for (frame, msg) in focus_frames(&meta) {
+                let shown = shown_to(peer, msg, &SensitiveTags::in_memory()).unwrap();
+                let m = metas_of(&shown).remove(0);
+                assert!(
+                    m.label.is_none() && m.session_summary.is_none(),
+                    "{peer:?} / {frame}"
+                );
+            }
         }
     }
 

@@ -38,8 +38,9 @@ use serde_json::{json, Value};
 
 use crate::data::file_source::FileSourceError;
 use crate::data::perri_current_pr::BUILTIN_PERRI_TAG;
-use crate::ipc::pane_registry::{PaneError, SplitPosition};
+use crate::ipc::pane_registry::PaneError;
 use crate::ipc::peer::is_perri_agent;
+use crate::ipc::protocol::ReplLeaf;
 use crate::ipc::protocol::{Anchor, Emphasis, PaneContentWire, ServerMsg};
 use crate::mcp::pane_sources::{broadcast_pane_content, broadcast_pane_content_with_address};
 use crate::mcp::state::{DaemonMcpBackend, McpSharedState};
@@ -846,53 +847,7 @@ fn apply_to_tree(
     tree: &mut crate::ipc::protocol::PaneTree,
     placement: &placement::Placement,
 ) -> Result<(), PlacementError> {
-    let tabs: Vec<(String, String)> = placement
-        .tab_order
-        .iter()
-        .cloned()
-        .zip(placement.labels.iter().cloned())
-        .collect();
-
-    match &placement.create_region {
-        Some(creation) => {
-            let position = SplitPosition::parse(&creation.position).map_err(|_| {
-                PlacementError::InvalidConfig(format!(
-                    "`{}` is not a split position",
-                    creation.position
-                ))
-            })?;
-            let node = if placement.tabbed {
-                view_tree::build_tabs(&placement.region, &tabs, placement.tab_index)
-            } else {
-                crate::ipc::protocol::PaneTree::Leaf {
-                    pane_id: placement.pane_id.clone(),
-                }
-            };
-            if !view_tree::insert_beside(
-                tree,
-                &creation.relative_to,
-                position,
-                &creation.ratios,
-                node,
-            ) {
-                return Err(PlacementError::RegionNotCreatable(placement.region.clone()));
-            }
-        }
-        None if placement.tabbed
-            && !view_tree::replace_tabs_region(
-                tree,
-                &placement.region,
-                view_tree::build_tabs(&placement.region, &tabs, placement.tab_index),
-            ) =>
-        {
-            return Err(PlacementError::RegionNotCreatable(placement.region.clone()));
-        }
-        // A non-tabbed region that already exists is one leaf holding one
-        // view: the tree needs no change at all, only the rebinding the caller
-        // does next.
-        None => {}
-    }
-    Ok(())
+    Ok(placement.apply(tree)?)
 }
 
 // ── state derivation ─────────────────────────────────────────────────────────

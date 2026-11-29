@@ -11,7 +11,7 @@
 
 use serde_json::{json, Value};
 
-use crate::ipc::pane_registry::SplitPosition;
+use crate::ipc::pane_registry::parse_split_position;
 use crate::ipc::protocol::ServerMsg;
 use crate::mcp::state::McpSharedState;
 
@@ -33,7 +33,7 @@ pub async fn create_pane(state: &McpSharedState, args: &Value, pty_id: Option<&s
         _ => return json!({ "error": "invalid_args", "detail": "missing pane_id" }),
     };
     let position = match args.get("position").and_then(|v| v.as_str()) {
-        Some(s) => match SplitPosition::parse(s) {
+        Some(s) => match parse_split_position(s) {
             Ok(p) => p,
             Err(e) => return json!({ "error": e.code() }),
         },

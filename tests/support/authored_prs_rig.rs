@@ -405,6 +405,9 @@ pub struct State {
     /// How long a merge request is held before it is answered (real time: the
     /// fake runs on its own thread).
     pub merge_delay: Option<Duration>,
+    /// How long every other answer is held before it is sent (real time, for
+    /// the same reason): a slow GitHub.
+    pub read_delay: Option<Duration>,
     /// A merge that succeeds turns the PR merged (GitHub does).
     pub merge_marks_merged: bool,
     /// When set, the `enqueuePullRequest` mutation is answered with this status
@@ -558,6 +561,9 @@ fn respond(state: &Arc<Mutex<State>>, req: &Request) -> ResponseTemplate {
     };
 
     let finish = |mut t: ResponseTemplate, st: &State| {
+        if let Some(d) = st.read_delay {
+            t = t.set_delay(d);
+        }
         if let Some(r) = st.rate {
             t = t
                 .insert_header("x-ratelimit-resource", resource)
@@ -861,6 +867,7 @@ impl Fake {
                 graphql_script: std::collections::VecDeque::new(),
                 graphql_script_retry: std::collections::VecDeque::new(),
                 merge_delay: None,
+                read_delay: None,
                 merge_marks_merged: true,
                 enqueue_reply: None,
             })),
@@ -958,6 +965,11 @@ impl Fake {
     /// Answer every GraphQL request `200` with `body` (`None`: back to normal).
     pub fn force_graphql_body(&self, body: Option<Value>) {
         self.lock().graphql_body = body;
+    }
+
+    /// Hold every answer but a merge's this long (real time) before sending it.
+    pub fn delay_reads(&self, d: Option<Duration>) {
+        self.lock().read_delay = d;
     }
 
     /// Hold every merge request this long (real time) before answering it.
@@ -1340,7 +1352,12 @@ impl Rig {
             std::thread::sleep(Duration::from_micros(250));
             self.collect();
             let now = (self.fake.log_len(), self.published.len());
-            if now != last {
+            // A read on the wire is not quiet, however long nothing shows: the
+            // fake (another thread) may not have seen the request yet, or the
+            // engine may not have read the answer. On a busy machine that gap
+            // outlasts any fixed number of polls, and the clock must not move
+            // across it.
+            if now != last || self.calls_in_flight() > 0 {
                 last = now;
                 quiet = 0;
             } else {
@@ -1348,6 +1365,15 @@ impl Rig {
             }
         }
         self.stamp();
+    }
+
+    /// Reads of the fake GitHub the engine has started and not finished.
+    fn calls_in_flight(&self) -> usize {
+        self.api
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |api| api.in_flight())
     }
 
     pub async fn advance(&mut self, d: Duration) {

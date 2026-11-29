@@ -75,6 +75,14 @@ pub fn status(config: &Config, out: &mut impl Write) -> Result<()> {
         "work owners: {}",
         push.resolved_work_owners().join(", ")
     )?;
+    let exempted = push.exempted_phi_repos();
+    if !exempted.is_empty() {
+        writeln!(
+            out,
+            "phi repositories exempted (phi_repos_exempt): {}",
+            exempted.join(", ")
+        )?;
+    }
     let devices = DeviceStore::load(dir.join("devices.json"));
     let log = SentLog::load(dir.join("sent.jsonl"), Utc::now());
     // A corrupt file reads as no devices, and the phone only sees "failed": say why.
@@ -226,6 +234,71 @@ mod tests {
         let text = status_text(dir.path());
         assert!(text.contains("no devices registered"), "{text}");
         assert!(!text.contains("refused"), "{text}");
+    }
+
+    fn status_text_for(push: PushConfig) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            push: Some(PushConfig {
+                state_dir: Some(dir.path().to_path_buf()),
+                ..push
+            }),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        status(&config, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn status_says_which_phi_repositories_are_exempted_and_says_nothing_by_default() {
+        let by_default = status_text_for(PushConfig::default());
+        assert!(!by_default.contains("phi_repos_exempt"), "{by_default}");
+        assert!(!by_default.contains("exempt"), "{by_default}");
+
+        let exempted = status_text_for(PushConfig {
+            phi_repos_exempt: vec!["Admin-Portal".into()],
+            ..Default::default()
+        });
+        let line = exempted
+            .lines()
+            .find(|l| l.contains("phi_repos_exempt"))
+            .unwrap_or_else(|| panic!("an exemption line is shown: {exempted}"));
+        assert!(line.contains("admin-portal"), "{line}");
+        assert!(
+            !line.contains("referral-monitor"),
+            "only what is exempt: {line}"
+        );
+
+        let both = status_text_for(PushConfig {
+            phi_repos_exempt: vec!["admin-portal".into(), "referral-monitor".into()],
+            ..Default::default()
+        });
+        let line = both
+            .lines()
+            .find(|l| l.contains("phi_repos_exempt"))
+            .unwrap();
+        assert!(
+            line.contains("admin-portal") && line.contains("referral-monitor"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn status_shows_no_exemption_for_one_that_did_not_take_effect() {
+        // Named in both lists: the operator's addition wins, so nothing is exempt.
+        let overridden = status_text_for(PushConfig {
+            phi_repos: vec!["admin-portal".into()],
+            phi_repos_exempt: vec!["admin-portal".into()],
+            ..Default::default()
+        });
+        assert!(!overridden.contains("exempt"), "{overridden}");
+        // An invalid table fails closed: nothing is exempt.
+        let invalid = status_text_for(PushConfig {
+            phi_repos_exempt: vec!["admin-portal".into(), "*".into()],
+            ..Default::default()
+        });
+        assert!(!invalid.contains("exempt"), "{invalid}");
     }
 
     #[test]

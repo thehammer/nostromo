@@ -890,6 +890,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
+name = "hudson-core"
+version = "0.1.0"
+source = "git+https://github.com/thehammer/hudson?rev=5930810a663736fe5fd4aed97f500e76d07a6949#5930810a663736fe5fd4aed97f500e76d07a6949"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hyper"
 version = "0.14.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1208,7 +1217,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 [[package]]
 name = "jonesy-core"
 version = "0.1.0"
-source = "git+https://github.com/thehammer/jonesy?rev=13147184f83bcd34d3e87dddf788bdc32a3d06f4#13147184f83bcd34d3e87dddf788bdc32a3d06f4"
+source = "git+https://github.com/thehammer/jonesy?rev=f3fff5e1ee71375e14fbcb08f2e6a59e552299d7#f3fff5e1ee71375e14fbcb08f2e6a59e552299d7"
 dependencies = [
  "chrono",
  "serde",
@@ -1218,7 +1227,7 @@ dependencies = [
 [[package]]
 name = "jonesy-github"
 version = "0.1.0"
-source = "git+https://github.com/thehammer/jonesy?rev=13147184f83bcd34d3e87dddf788bdc32a3d06f4#13147184f83bcd34d3e87dddf788bdc32a3d06f4"
+source = "git+https://github.com/thehammer/jonesy?rev=f3fff5e1ee71375e14fbcb08f2e6a59e552299d7#f3fff5e1ee71375e14fbcb08f2e6a59e552299d7"
 dependencies = [
  "jonesy-core",
  "serde_json",
@@ -1447,6 +1456,7 @@ dependencies = [
  "feed-rs",
  "futures",
  "hostname",
+ "hudson-core",
  "jonesy-core",
  "jonesy-github",
  "libc",

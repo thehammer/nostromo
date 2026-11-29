@@ -12,6 +12,7 @@
 //! URL or token. The in-memory head branch and SHA never leave the process.
 
 pub mod actions;
+pub mod auto_tell;
 pub mod budget;
 pub mod classify;
 mod engine;
