@@ -14,6 +14,9 @@ merged; nothing is in flight. Read `docs/plans/jonesy-in-nostromo.md` first: it 
 4. The cloud session this came from was `session_01CCkSDe6D7kKQ9jAowbmzvH`
    (<https://claude.ai/code/session_01CCkSDe6D7kKQ9jAowbmzvH>). Its conversation is long and has
    been summarised several times; this file and the plan are the better starting point.
+   To continue that conversation itself in a terminal: from a clean checkout of this repository,
+   signed in to the same claude.ai account, run
+   `claude --teleport session_01CCkSDe6D7kKQ9jAowbmzvH` (or `claude --teleport` for a picker).
 
 ## Where things stand
 
