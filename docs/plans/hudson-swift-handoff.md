@@ -188,3 +188,10 @@ compare `Float(ratio)` on both sides, never the `Double`s and never text.
 - **After this step:** the split and tab containers (step 4), which is where
   design tokens and the translucent-chrome surface come in. The decision
   taken was to wait for step 4 for those, not to add them in Nostromo first.
+
+## After steps 3 and 4: the A2UI spike
+
+Next for the Mac session is a short throwaway spike that decides how pane
+content travels. The decision, the four parts of the spike, the gate and where
+to write the result are in
+[hudson-content-a2ui.md](hudson-content-a2ui.md).
