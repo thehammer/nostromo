@@ -211,8 +211,7 @@ pub fn view_state(
 /// free function over a plain `Vec` so it is as testable as everything else
 /// here.
 pub fn touch(lru: &mut Vec<String>, live: &[String], pane_id: &str) {
-    lru.retain(|p| live.contains(p) && p != pane_id);
-    lru.push(pane_id.to_string());
+    hudson_core::placement::touch_focus(lru, live, pane_id);
 }
 
 /// Seed `lru` from a region's left-to-right tab order for any pane it hasn't
@@ -221,17 +220,9 @@ pub fn touch(lru: &mut Vec<String>, live: &[String], pane_id: &str) {
 /// Called before every derive, so a daemon that restarted mid-review evicts in
 /// tab order rather than treating every tab as equally unknown.
 pub fn seed(lru: &mut Vec<String>, tab_order: &[String]) {
-    lru.retain(|p| tab_order.contains(p));
-    let missing: Vec<String> = tab_order
-        .iter()
-        .filter(|p| !lru.contains(p))
-        .cloned()
-        .collect();
-    // Prepended, not appended: a pane we have never seen focused is *less*
-    // recent than one we have.
-    let mut seeded = missing;
-    seeded.append(lru);
-    *lru = seeded;
+    // Missing panes go first, not last: a pane we have never seen focused is
+    // *less* recent than one we have.
+    hudson_core::placement::seed_focus(lru, tab_order);
 }
 
 // ── tests ────────────────────────────────────────────────────────────────────
