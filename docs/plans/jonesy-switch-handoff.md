@@ -140,6 +140,7 @@ duplicate. It is harmless and happens once, and it is why a late backup is bette
   still there.
 - A merge reached the focus about 2.5 minutes after it happened on Kobe. Whether that is the
   relay or the `gh` poll, and whether it changed with the second change, has not been measured.
+- A running Mother job survived a `nostromd` restart on Kobe (2026-11-29): its runner and its `claude` process kept going and it was still listed as running afterwards. Whether the job's connection to the daemon's MCP reconnected was not checked.
 
 ## Known limits (not bugs to fix during the switch)
 
