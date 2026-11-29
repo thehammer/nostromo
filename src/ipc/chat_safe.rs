@@ -56,8 +56,26 @@ const STAND_IN_OPEN: char = '\u{E000}';
 const STAND_IN_CLOSE: char = '\u{E001}';
 /// The most redaction passes (see [`redact`]).
 const REDACT_PASSES: usize = 4;
-/// How an existing redaction marker begins (see [`redact`]).
+/// How a redaction marker begins.
 const MARKER_OPEN: &str = "[redacted: ";
+/// Every marker `terminal::redact::Redactor` writes, spelled out (a kind per
+/// `RedactionKind`, and the private-key block that never ended). Only these
+/// exact strings are ever hidden from the redactor (see [`lift_markers`]); the
+/// test `every_marker_the_redactor_writes_is_known` fails if the redactor
+/// grows another.
+const KNOWN_MARKERS: [&str; 11] = [
+    "[redacted: aws-access-key]",
+    "[redacted: aws-secret-key]",
+    "[redacted: bearer-token]",
+    "[redacted: api-token]",
+    "[redacted: secret-assignment]",
+    "[redacted: url-password]",
+    "[redacted: private-key]",
+    "[redacted: basic-auth]",
+    "[redacted: ssn]",
+    "[redacted: dob]",
+    "[redacted: private-key (no END line; output resumes)]",
+];
 
 /// Where a cut string says what was left out.
 #[derive(Clone, Copy)]
@@ -160,28 +178,25 @@ fn redact_once(text: &str) -> String {
     put_markers_back(&redacted, &markers)
 }
 
-/// `text` with each `[redacted: …]` marker (one that closes on its own line)
-/// replaced by a numbered stand-in, and the markers in order.
-fn lift_markers(text: &str) -> (String, Vec<&str>) {
+/// `text` with each marker the redactor itself writes (exactly, see
+/// [`KNOWN_MARKERS`]) replaced by a numbered stand-in, and the markers in
+/// order. Marker-shaped text that is not exactly one of them is left for the
+/// redactor to read, so a secret cannot be hidden inside a made-up marker.
+fn lift_markers(text: &str) -> (String, Vec<&'static str>) {
     let mut out = String::with_capacity(text.len());
     let mut markers = Vec::new();
     let mut rest = text;
     let mut from = 0;
-    loop {
-        let Some(found) = rest[from..].find(MARKER_OPEN) else {
-            break;
-        };
+    while let Some(found) = rest[from..].find(MARKER_OPEN) {
         let at = from + found;
-        let line_end = rest[at..].find('\n').map_or(rest.len(), |n| at + n);
-        match rest[at..line_end].find(']') {
-            Some(close) => {
-                let end = at + close + 1;
+        match KNOWN_MARKERS.iter().find(|m| rest[at..].starts_with(**m)) {
+            Some(marker) => {
                 out.push_str(&rest[..at]);
                 out.push(STAND_IN_OPEN);
                 out.push_str(&markers.len().to_string());
                 out.push(STAND_IN_CLOSE);
-                markers.push(&rest[at..end]);
-                rest = &rest[end..];
+                markers.push(*marker);
+                rest = &rest[at + marker.len()..];
                 from = 0;
             }
             None => from = at + MARKER_OPEN.len(),
@@ -193,7 +208,7 @@ fn lift_markers(text: &str) -> (String, Vec<&str>) {
 
 /// Undo [`lift_markers`]. A stand-in the redactor consumed is already a fresh
 /// marker in the text.
-fn put_markers_back(text: &str, markers: &[&str]) -> String {
+fn put_markers_back(text: &str, markers: &[&'static str]) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(open) = rest.find(STAND_IN_OPEN) {
@@ -1152,6 +1167,43 @@ mod tests {
         let out = json(&chat_safe(turns_msg(vec![t]), HOST));
         for leak in ["hunter2xyz", GH, AWS] {
             assert!(!out.contains(leak), "{leak} leaked: {out}");
+        }
+    }
+    #[test]
+    fn a_secret_inside_a_made_up_marker_is_still_redacted() {
+        for text in [
+            format!("[redacted: {GH}]"),
+            "[redacted: password=hunter2xyz]".to_string(),
+            format!("[redacted: ssn] then [redacted: {AWS}] then [redacted: api-token]"),
+        ] {
+            let TurnBlock::Text { text: out, .. } = one_block(TurnBlock::text(text.clone()))
+            else {
+                panic!()
+            };
+            for leak in [GH, "hunter2xyz", AWS] {
+                assert!(!out.contains(leak), "{leak} survived in {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_marker_the_redactor_writes_is_known() {
+        let mut seen = std::collections::BTreeSet::new();
+        for text in corpus() {
+            let out = Redactor::new().redact(&text).0;
+            let mut rest = out.as_str();
+            while let Some(at) = rest.find(MARKER_OPEN) {
+                let end = rest[at..].find(']').map_or(rest.len(), |e| at + e + 1);
+                seen.insert(rest[at..end].to_owned());
+                rest = &rest[end..];
+            }
+        }
+        assert!(!seen.is_empty());
+        for marker in &seen {
+            assert!(
+                KNOWN_MARKERS.contains(&marker.as_str()),
+                "the redactor writes {marker}, which chat_safe does not know"
+            );
         }
     }
 }
