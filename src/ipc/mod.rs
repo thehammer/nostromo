@@ -18,10 +18,12 @@
 //! - [`peer_verify`]     — who is on the other end of a Unix connection (the Mac app?)
 //! - [`auth_failure`]    — spotting a turn that failed because Claude could not sign in
 //! - [`claude_login`]    — the credential watch and the "sessions waiting for a sign-in" frame
+//! - [`chat_safe`]       — what a routed transcript frame may carry to a phone
 //! - [`focus_activity`]  — per-session counters of finished turns, agent messages and problems (sidebar marks)
 
 pub mod auth_failure;
 pub mod authored_pr_verbs;
+pub mod chat_safe;
 pub mod claude_login;
 pub mod client;
 pub mod codec;

@@ -456,12 +456,43 @@ fn session_list_resp(host: Option<&str>) -> ServerMsg {
 }
 
 fn turns(tag: &str) -> ServerMsg {
-    dec(json!({"type": "session_turns", "tag": tag, "turns": []}))
+    dec(json!({"type": "session_turns", "tag": tag, "turns": [], "host": "sendai"}))
 }
 
 fn delta(tag: &str) -> ServerMsg {
-    dec(json!({"type": "session_turn_delta", "tag": tag,
-        "delta": {"delta": "block_appended", "turn_id": "1", "block": {"kind": "text", "text": "hi"}}}))
+    dec(
+        json!({"type": "session_turn_delta", "tag": tag, "host": "sendai",
+        "delta": {"delta": "block_appended", "turn_id": "1", "block": {"kind": "text", "text": "hi"}}}),
+    )
+}
+
+/// The primary routes an attach only for a focus the host has published. A
+/// phone learns the host's focuses with a `FocusList` first, and this is that
+/// read: `sendai` answers it with `tags`.
+async fn sendai_lists_focuses(sendai: &mut Sat, client: &mut Conn, tags: &[&str]) {
+    client
+        .send(&ClientMsg::FocusList {
+            host: Some("sendai".into()),
+        })
+        .await;
+    let (id, _) = sendai.next_request("the focus list").await;
+    let focuses: Vec<Value> = tags
+        .iter()
+        .map(|t| json!({"tag": t, "display_name": "x", "agent_name": "cody", "is_built_in": false}))
+        .collect();
+    assert!(
+        sendai
+            .reply(
+                &id,
+                &dec(json!({"type": "focus_list_resp", "focuses": focuses, "host": "sendai"}))
+            )
+            .await
+    );
+    client
+        .next_matching("the focus list", |m| {
+            matches!(m, ServerMsg::FocusListResp { .. })
+        })
+        .await;
 }
 
 fn is_not_permitted(m: &ServerMsg) -> bool {
@@ -3143,6 +3174,7 @@ async fn a_routed_attach_delivers_the_snapshot_and_live_deltas_to_the_requester_
     let mut sendai = join(&rig, "sendai", Egress::Personal, SatelliteAdmin::RevokeOnly).await;
     let mut a = rig.unix(vec![], false).await;
     let mut b = rig.unix(vec![], false).await;
+    sendai_lists_focuses(&mut sendai, &mut a, &["cody-1"]).await;
     a.send(&ClientMsg::SessionAttach {
         tag: "cody-1".into(),
         host: Some("sendai".into()),
@@ -3170,8 +3202,8 @@ async fn a_routed_attach_delivers_the_snapshot_and_live_deltas_to_the_requester_
         a.raw
             .iter()
             .filter(|r| r.contains("session_turn"))
-            .all(|r| !r.contains("\"host\"")),
-        "the transcript frames carry no host: {:?}",
+            .all(|r| r.contains("\"host\":\"sendai\"")),
+        "the transcript frames carry the satellite's host: {:?}",
         a.raw
     );
     b.sync().await;
@@ -3191,6 +3223,7 @@ async fn a_refusal_for_a_routed_attach_reaches_the_requester_alone_and_ends_the_
     let mut sendai = join(&rig, "sendai", Egress::Personal, SatelliteAdmin::RevokeOnly).await;
     let mut a = rig.unix(vec![], false).await;
     let mut b = rig.unix(vec![], false).await;
+    sendai_lists_focuses(&mut sendai, &mut a, &["cody-1"]).await;
     a.send(&ClientMsg::SessionAttach {
         tag: "cody-1".into(),
         host: Some("sendai".into()),
@@ -3233,6 +3266,7 @@ async fn a_requester_that_disconnects_has_its_attach_detached_on_the_satellite_w
     let rig = Rig::new().await;
     let mut sendai = join(&rig, "sendai", Egress::Personal, SatelliteAdmin::RevokeOnly).await;
     let mut a = rig.unix(vec![], false).await;
+    sendai_lists_focuses(&mut sendai, &mut a, &["cody-1"]).await;
     a.send(&ClientMsg::SessionAttach {
         tag: "cody-1".into(),
         host: Some("sendai".into()),
@@ -3250,6 +3284,7 @@ async fn an_explicit_detach_naming_the_host_detaches_the_attach_with_the_same_id
     let rig = Rig::new().await;
     let mut sendai = join(&rig, "sendai", Egress::Personal, SatelliteAdmin::RevokeOnly).await;
     let mut a = rig.unix(vec![], false).await;
+    sendai_lists_focuses(&mut sendai, &mut a, &["cody-1"]).await;
     a.send(&ClientMsg::SessionAttach {
         tag: "cody-1".into(),
         host: Some("sendai".into()),
@@ -3395,6 +3430,8 @@ async fn an_attach_id_cannot_carry_anything_but_the_attach_family_back_to_its_re
     let mut sendai = join(&rig, "sendai", Egress::Personal, SatelliteAdmin::RevokeOnly).await;
     let mut a = rig.unix(vec![], false).await;
     a.take_all();
+    sendai_lists_focuses(&mut sendai, &mut a, &["cody-1"]).await;
+    a.take_all();
     a.send(&ClientMsg::SessionAttach {
         tag: "cody-1".into(),
         host: Some("sendai".into()),
@@ -3507,6 +3544,7 @@ async fn a_satellite_flooding_deltas_on_one_attach_id_reaches_the_requester_only
     let rig = Rig::new().await;
     let mut sendai = join(&rig, "sendai", Egress::Personal, SatelliteAdmin::RevokeOnly).await;
     let mut a = rig.unix(vec![], false).await;
+    sendai_lists_focuses(&mut sendai, &mut a, &["cody-1"]).await;
     a.send(&ClientMsg::SessionAttach {
         tag: "cody-1".into(),
         host: Some("sendai".into()),

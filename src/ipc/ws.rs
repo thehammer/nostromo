@@ -630,6 +630,7 @@ impl UplinkSession {
                 }
                 match ingest_from_satellite(&self.record, msg, &self.tags) {
                     Ok(admitted) => {
+                        router.observe_published(&name, &admitted);
                         let _ = shared.tx.send(admitted);
                     }
                     Err(why) => {

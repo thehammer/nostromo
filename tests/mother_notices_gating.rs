@@ -619,12 +619,14 @@ async fn a_notice_turn_of_a_sensitive_focus_never_reaches_a_tcp_peer() {
         env.server.broadcast(ServerMsg::SessionTurns {
             tag: tag.into(),
             turns: vec![notice_turn("t0")],
+            host: None,
         });
         env.server.broadcast(ServerMsg::SessionTurnDelta {
             tag: tag.into(),
             delta: TurnDelta::TurnStarted {
                 turn: notice_turn("t1"),
             },
+            host: None,
         });
     }
     let app_frames = through_fence(&env, &mut app).await;

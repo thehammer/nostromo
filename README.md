@@ -171,6 +171,7 @@ url = "ws://10.0.0.5:47101"   # the primary's WireGuard/LAN address
 egress = "work"               # work (default): metadata only; personal: what a paired phone may see
 device_admin = "full"         # only ever narrows what the primary grants
 # phi_repos = ["billing"]     # added to admin-portal and referral-monitor
+# share_transcripts = false   # personal only: refuse every routed transcript read (default true)
 # phi_repos_exempt = ["admin-portal", "referral-monitor"]   # see below; off by default
 ```
 
@@ -185,7 +186,11 @@ A `work` satellite publishes fixed-vocabulary metadata only (job states, short
 references, counts, the host name). A `personal` satellite publishes what a
 paired phone could see anyway, minus PHI-repo work; mail, calendar and todos stay
 home on every host, and approvals and decisions are answered only at the Mac
-they belong to. Device administration from a satellite's Mac app goes up the
+they belong to. Routed attach replies (a phone reading a focus's conversation) are chat-safe:
+redacted with the Mac's secret redactor, tool input and output capped at 16 KiB each and the snapshot at 20 turns
+and 512 KiB, and they carry `host`; a refused attach (PHI, sensitive, unknown focus, or
+`share_transcripts = false`) is answered with `session_attach_refused`, never a transcript.
+A `work` satellite is never asked for one. Device administration from a satellite's Mac app goes up the
 same outbound socket; with the uplink down it answers `server_unreachable` at
 once. On a managed laptop use a split-tunnel WireGuard profile (`AllowedIPs` =
 the home subnet) so corporate traffic stays on its own VPN.
