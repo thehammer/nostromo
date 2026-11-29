@@ -1241,3 +1241,647 @@ async fn through_the_plane_a_follower_with_no_live_session_is_refused_as_before(
     sink.drop_injected("nobody", "term-1");
     drop(sessions);
 }
+
+// ── a follower is told each hand-over once (host sequence) ───────────────────
+//
+// Rule: what terminal follow hands a live follower session is written to it
+// exactly once, whether it wakes the session, queues behind a user turn or
+// another message, or is replaced while it waits. The agent never reads the
+// same hand-over in two messages.
+
+use crate::mother::notices::{ManagerPort, SessionPort};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// What the rig saw, in order: every outcome the session port returned and
+/// every turn event the session's hook heard. Printed when a test fails.
+#[derive(Default)]
+struct Trace {
+    lines: Mutex<Vec<String>>,
+    started: AtomicUsize,
+    completed: AtomicUsize,
+}
+
+impl Trace {
+    fn push(&self, line: String) {
+        self.lines.lock().unwrap().push(line);
+    }
+
+    fn dump(&self) -> String {
+        self.lines.lock().unwrap().join("\n")
+    }
+
+    fn started(&self) -> usize {
+        self.started.load(Ordering::SeqCst)
+    }
+
+    fn completed(&self) -> usize {
+        self.completed.load(Ordering::SeqCst)
+    }
+
+    fn on_turn(&self, event: &TurnEvent) {
+        match event {
+            TurnEvent::Started { .. } => self.started.fetch_add(1, Ordering::SeqCst),
+            TurnEvent::Completed => self.completed.fetch_add(1, Ordering::SeqCst),
+            _ => 0,
+        };
+        self.push(format!("  hook heard {event:?}"));
+    }
+}
+
+/// The `<<MARKER>>`s in `text`, in order.
+fn markers_in(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find("<<") {
+        let Some(len) = rest[open..].find(">>") else {
+            break;
+        };
+        out.push(rest[open..open + len + 2].to_owned());
+        rest = &rest[open + len + 2..];
+    }
+    out
+}
+
+/// The real port, with every `deliver` outcome written to the trace.
+struct TracingPort {
+    inner: ManagerPort,
+    trace: Arc<Trace>,
+}
+
+impl SessionPort for TracingPort {
+    fn deliver(
+        &self,
+        tag: &str,
+        key: &str,
+        merged: &str,
+        fresh: &str,
+    ) -> anyhow::Result<NoticeDelivery> {
+        let result = self.inner.deliver(tag, key, merged, fresh);
+        self.trace.push(format!(
+            "port.deliver {key} -> {:?} fresh={:?} merged={:?}",
+            result.as_ref().ok(),
+            markers_in(fresh),
+            markers_in(merged)
+        ));
+        result
+    }
+
+    fn withdraw(&self, tag: &str) {
+        self.trace.push("port.withdraw".into());
+        self.inner.withdraw(tag);
+    }
+
+    fn withdraw_pr(&self, tag: &str) {
+        self.trace.push("port.withdraw_pr".into());
+        self.inner.withdraw_pr(tag);
+    }
+
+    fn withdraw_terminal(&self, tag: &str) {
+        self.trace.push("port.withdraw_terminal".into());
+        self.inner.withdraw_terminal(tag);
+    }
+}
+
+/// [`with_plane`], with the port and the turn hook traced. The engine still
+/// hears every turn event and delivers through the real session manager.
+fn traced_plane(
+    mgr: SessionManager,
+) -> (
+    Arc<Mutex<SessionManager>>,
+    Arc<NoticeEngine>,
+    PlaneSink,
+    Arc<Trace>,
+) {
+    let (sessions, engine, sink) = with_plane(mgr);
+    let trace = Arc::new(Trace::default());
+    engine.set_port(Arc::new(TracingPort {
+        inner: ManagerPort::new(&sessions),
+        trace: Arc::clone(&trace),
+    }));
+    {
+        let mut mgr = sessions.lock().unwrap();
+        let engine_hook = mgr.turn_hook.read().unwrap().clone();
+        let seen = Arc::clone(&trace);
+        mgr.set_turn_hook(Arc::new(move |tag: &str, event: &TurnEvent| {
+            seen.on_turn(event);
+            if let Some(hook) = &engine_hook {
+                hook(tag, event);
+            }
+        }));
+    }
+    (sessions, engine, sink, trace)
+}
+
+/// A tracker note (`<<TRACKER>>`) for the `on_call`-th message written, and
+/// for no other; `committed` counts how often a note was marked as seen.
+struct NoteOnce {
+    on_call: usize,
+    calls: AtomicUsize,
+    committed: Arc<AtomicUsize>,
+}
+
+struct TrackerNote {
+    committed: Arc<AtomicUsize>,
+}
+
+impl TurnNote for TrackerNote {
+    fn text(&self) -> &str {
+        "<<TRACKER>>"
+    }
+
+    fn commit(self: Box<Self>) {
+        self.committed.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl TurnNoteProvider for NoteOnce {
+    fn prepare(&self, _tag: &str, _session_id: &str) -> Option<Box<dyn TurnNote>> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        (call == self.on_call).then(|| {
+            Box::new(TrackerNote {
+                committed: Arc::clone(&self.committed),
+            }) as Box<dyn TurnNote>
+        })
+    }
+}
+
+/// A user line the CLI starts a turn with on its own: no `isReplay`, nothing
+/// the daemon wrote.
+const CLI_OWN_PROMPT: &str =
+    r#"{"type":"user","message":{"role":"user","content":"the CLI began this turn itself"}}"#;
+
+/// A stub agent whose turns the test opens and closes. For the n-th user
+/// frame it reads: log the frame, (with `delayed_echo`) wait for the file
+/// `echo-n`, (when the file `cli-n` exists) first run a turn of the CLI's own
+/// that lasts until the file `cli-done-n` exists, echo the prompt as the CLI
+/// does (`isReplay`), answer, then wait for the file `done-n` before ending
+/// the turn with a result.
+fn turn_gated_stub(log: &Path, gates: &Path, delayed_echo: bool) -> String {
+    let wait_echo = if delayed_echo {
+        format!(
+            "while [ ! -e '{}/echo-'\"$n\" ]; do sleep 0.05; done",
+            gates.display()
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"n=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{log}'
+  case "$line" in
+    *'"type":"user"'*)
+      n=$((n+1))
+      {wait_echo}
+      if [ -e '{gates}/cli-'"$n" ]; then
+        printf '%s\n' '{cli_prompt}'
+        printf '%s\n' '{assistant}'
+        while [ ! -e '{gates}/cli-done-'"$n" ]; do sleep 0.05; done
+        printf '%s\n' '{result}'
+      fi
+      printf '%s\n' "${{line%\}}}},\"isReplay\":true}}"
+      printf '%s\n' '{assistant}'
+      while [ ! -e '{gates}/done-'"$n" ]; do sleep 0.05; done
+      printf '%s\n' '{result}'
+      ;;
+  esac
+done"#,
+        log = log.display(),
+        gates = gates.display(),
+        cli_prompt = CLI_OWN_PROMPT,
+        assistant = ASSISTANT_LINE,
+        result = RESULT_LINE,
+    )
+}
+
+/// The text of every user frame the stub has read, oldest first.
+fn user_frames(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["type"] == "user")
+        .map(|v| {
+            v["message"]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect()
+}
+
+/// Poll `probe`; on a timeout fail with everything the rig saw.
+async fn wait_traced(what: &str, trace: &Trace, log: &Path, mut probe: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !probe() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what}\nframes: {:#?}\ntrace:\n{}",
+            user_frames(log)
+                .iter()
+                .map(|f| markers_in(f))
+                .collect::<Vec<_>>(),
+            trace.dump()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Fail unless every marker was written to the agent at most once.
+fn assert_no_repeats(frames: &[String], trace: &Trace) {
+    let all: Vec<String> = frames.iter().flat_map(|f| markers_in(f)).collect();
+    for marker in &all {
+        assert_eq!(
+            all.iter().filter(|m| *m == marker).count(),
+            1,
+            "{marker} was written to the agent more than once\nframes: {:#?}\ntrace:\n{}",
+            frames.iter().map(|f| markers_in(f)).collect::<Vec<_>>(),
+            trace.dump()
+        );
+    }
+}
+
+const FOLLOWED_PANE: &str = "local shell in /tmp/project";
+
+fn follow_element(event: &str, reason: Option<&str>, line: &str) -> String {
+    let reason = reason
+        .map(|r| format!(" reason=\"{r}\""))
+        .unwrap_or_default();
+    format!(
+        "<nostromo-terminal-follow event=\"{event}\" terminal_id=\"t-1\" pane=\"{FOLLOWED_PANE}\"{reason}/>\n{line}"
+    )
+}
+
+fn started_notice() -> String {
+    follow_element(
+        "started",
+        None,
+        &format!("You are now following {FOLLOWED_PANE}. Output it produces from now on will be delivered to you; you cannot type into it. <<STARTED>>"),
+    )
+}
+
+fn staged_notice(number: u8, marker: &str) -> String {
+    follow_element(
+        "staged_inserted",
+        Some(&format!("entry_{number}")),
+        &format!("The user placed staged entry {number} at the prompt of {FOLLOWED_PANE}. Only the user's Enter runs it; any output arrives as usual. {marker}"),
+    )
+}
+
+fn app_closed_notice() -> String {
+    follow_element(
+        "stopped",
+        Some("app_closed"),
+        &format!(
+            "You are no longer following {FOLLOWED_PANE} (the Nostromo app closed). <<STOPPED>>"
+        ),
+    )
+}
+
+/// What follow hands over in one call: notices and output, joined as follow
+/// joins them (`inject_notices`).
+fn handed(parts: &[String]) -> String {
+    parts.join("\n\n")
+}
+
+/// The hand-overs of the host sequence after the started notice, each one
+/// call to the sink: prompt output; a staged entry with the echo of its
+/// insertion; a staged entry with the first line of a loop; then loop lines
+/// as they come, and the app closing.
+fn host_hand_overs() -> Vec<Vec<String>> {
+    vec![
+        vec![delivery("<<PROMPT>>")],
+        vec![staged_notice(1, "<<STAGED1>>"), delivery("<<ECHO>>")],
+        vec![staged_notice(2, "<<STAGED2>>"), delivery("<<L1>>")],
+        vec![delivery("<<L2>>"), delivery("<<L3>>")],
+        vec![delivery("<<L4>>"), app_closed_notice()],
+    ]
+}
+
+fn marker_list(markers: &[&str]) -> Vec<String> {
+    markers.iter().map(|m| (*m).to_owned()).collect()
+}
+
+/// Hand-overs follow the host: each arrives while the previous message's turn
+/// is still running, and that turn ends after it. With `delay_echo` the CLI
+/// echoes a written message (the start of its turn) only after the next
+/// hand-over was made.
+async fn follow_hand_overs_while_turns_run(delay_echo: bool) {
+    let mut mgr = SessionManager::with_store_path(tmp_store());
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("stdin.log");
+    let gate = |name: String| std::fs::write(dir.path().join(name), b"go").unwrap();
+    spawn_stub(
+        &mut mgr,
+        "f",
+        &turn_gated_stub(&log, dir.path(), delay_echo),
+    );
+    let committed = Arc::new(AtomicUsize::new(0));
+    // The host's tracker note rode in the message after the user's.
+    mgr.set_turn_note_provider(Arc::new(NoteOnce {
+        on_call: 2,
+        calls: AtomicUsize::new(0),
+        committed: Arc::clone(&committed),
+    }));
+    let (sessions, _engine, sink, trace) = traced_plane(mgr);
+    let frames = || user_frames(&log);
+    // Turn `n` is running: written to the CLI, and (unless the echo is held
+    // back) started as far as the daemon can tell.
+    let running = |n: usize| {
+        let (log, trace) = (&log, &trace);
+        async move {
+            wait_traced(&format!("turn {n} to run"), trace, log, || {
+                user_frames(log).len() >= n && (delay_echo || trace.started() >= n)
+            })
+            .await;
+        }
+    };
+
+    // The user's turn, left open.
+    sessions
+        .lock()
+        .unwrap()
+        .send_user_message("f", "go", &[])
+        .unwrap();
+    if delay_echo {
+        gate("echo-1".into());
+    }
+    wait_traced("the user's turn to start", &trace, &log, || {
+        trace.started() >= 1
+    })
+    .await;
+    // Follow started: handed over mid-turn, so queued; the turn ends and the
+    // one message that follows carries the tracker note and the notice.
+    trace.push("# hand over STARTED".into());
+    sink.inject("f", &started_notice(), "t-1").unwrap();
+    trace.push("# close turn 1".into());
+    gate("done-1".into());
+
+    for (i, parts) in host_hand_overs().iter().enumerate() {
+        let n = i + 2;
+        running(n).await;
+        assert_no_repeats(&frames(), &trace);
+        trace.push(format!("# hand over {:?}", markers_in(&handed(parts))));
+        sink.inject("f", &handed(parts), "t-1").unwrap();
+        trace.push(format!("# close turn {n}"));
+        if delay_echo {
+            gate(format!("echo-{n}"));
+        }
+        gate(format!("done-{n}"));
+        wait_traced(&format!("message {}", n + 1), &trace, &log, || {
+            frames().len() > n
+        })
+        .await;
+    }
+    let last = host_hand_overs().len() + 2;
+    running(last).await;
+    gate(format!("echo-{last}"));
+    gate(format!("done-{last}"));
+    wait_traced("every turn to end", &trace, &log, || {
+        trace.completed() >= last
+            && sessions.lock().unwrap().session_state("f") == Some(SessionState::Idle)
+    })
+    .await;
+    // Nothing more may arrive: allow what the engine would still write to land.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let frames = frames();
+    let seen: Vec<Vec<String>> = frames.iter().map(|f| markers_in(f)).collect();
+    assert_no_repeats(&frames, &trace);
+    assert_eq!(
+        seen,
+        vec![
+            marker_list(&[]),
+            marker_list(&["<<TRACKER>>", "<<STARTED>>"]),
+            marker_list(&["<<PROMPT>>"]),
+            marker_list(&["<<STAGED1>>", "<<ECHO>>"]),
+            marker_list(&["<<STAGED2>>", "<<L1>>"]),
+            marker_list(&["<<L2>>", "<<L3>>"]),
+            marker_list(&["<<L4>>", "<<STOPPED>>"]),
+        ],
+        "one message per hand-over group, none repeated\ntrace:\n{}",
+        trace.dump()
+    );
+    assert_eq!(committed.load(Ordering::SeqCst), 1, "the tracker note once");
+    sessions.lock().unwrap().stop("f");
+}
+
+#[tokio::test]
+async fn a_follower_reads_each_hand_over_once_in_the_host_sequence() {
+    follow_hand_overs_while_turns_run(false).await;
+}
+
+#[tokio::test]
+async fn a_follower_reads_each_hand_over_once_when_the_cli_echoes_a_message_late() {
+    follow_hand_overs_while_turns_run(true).await;
+}
+
+#[tokio::test]
+async fn a_follower_reads_each_hand_over_once_when_each_arrives_to_an_idle_session() {
+    let mut mgr = SessionManager::with_store_path(tmp_store());
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("stdin.log");
+    spawn_stub(&mut mgr, "i", &turn_gated_stub(&log, dir.path(), false));
+    let committed = Arc::new(AtomicUsize::new(0));
+    mgr.set_turn_note_provider(Arc::new(NoteOnce {
+        on_call: 2,
+        calls: AtomicUsize::new(0),
+        committed: Arc::clone(&committed),
+    }));
+    let (sessions, _engine, sink, trace) = traced_plane(mgr);
+    // Every turn ends the moment it starts.
+    for n in 1..=9 {
+        std::fs::write(dir.path().join(format!("done-{n}")), b"go").unwrap();
+    }
+    let idle_after = |turns: usize| {
+        let (sessions, trace, log) = (&sessions, &trace, &log);
+        async move {
+            wait_traced(&format!("{turns} turns to end"), trace, log, || {
+                trace.completed() >= turns
+                    && sessions.lock().unwrap().session_state("i") == Some(SessionState::Idle)
+            })
+            .await;
+        }
+    };
+
+    sessions
+        .lock()
+        .unwrap()
+        .send_user_message("i", "go", &[])
+        .unwrap();
+    idle_after(1).await;
+    let mut hand_overs = vec![vec![started_notice()]];
+    hand_overs.extend(host_hand_overs().into_iter().flat_map(|parts| {
+        // The host's loop lines arrived one at a time here: each is its own hand-over.
+        if markers_in(&handed(&parts)).contains(&"<<L2>>".to_owned()) {
+            parts.into_iter().map(|p| vec![p]).collect()
+        } else {
+            vec![parts]
+        }
+    }));
+    for (i, parts) in hand_overs.iter().enumerate() {
+        let turns = i + 2;
+        trace.push(format!("# hand over {:?}", markers_in(&handed(parts))));
+        sink.inject("i", &handed(parts), "t-1").unwrap();
+        wait_traced(&format!("message {turns}"), &trace, &log, || {
+            user_frames(&log).len() >= turns
+        })
+        .await;
+        idle_after(turns).await;
+        assert_no_repeats(&user_frames(&log), &trace);
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let frames = user_frames(&log);
+    let seen: Vec<Vec<String>> = frames.iter().map(|f| markers_in(f)).collect();
+    assert_no_repeats(&frames, &trace);
+    assert_eq!(
+        seen,
+        vec![
+            marker_list(&[]),
+            marker_list(&["<<TRACKER>>", "<<STARTED>>"]),
+            marker_list(&["<<PROMPT>>"]),
+            marker_list(&["<<STAGED1>>", "<<ECHO>>"]),
+            marker_list(&["<<STAGED2>>", "<<L1>>"]),
+            marker_list(&["<<L2>>"]),
+            marker_list(&["<<L3>>"]),
+            marker_list(&["<<L4>>", "<<STOPPED>>"]),
+        ],
+        "one message per hand-over, none repeated\ntrace:\n{}",
+        trace.dump()
+    );
+    assert_eq!(committed.load(Ordering::SeqCst), 1, "the tracker note once");
+    sessions.lock().unwrap().stop("i");
+}
+
+#[tokio::test]
+async fn a_follower_reads_each_hand_over_once_when_several_arrive_before_the_cli_echoes_a_written_message(
+) {
+    let mut mgr = SessionManager::with_store_path(tmp_store());
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("stdin.log");
+    let gate = |name: String| std::fs::write(dir.path().join(name), b"go").unwrap();
+    spawn_stub(&mut mgr, "g", &turn_gated_stub(&log, dir.path(), true));
+    let committed = Arc::new(AtomicUsize::new(0));
+    mgr.set_turn_note_provider(Arc::new(NoteOnce {
+        on_call: 2,
+        calls: AtomicUsize::new(0),
+        committed: Arc::clone(&committed),
+    }));
+    let (sessions, _engine, sink, trace) = traced_plane(mgr);
+    // Everything after message 2 flows: echoed and ended at once.
+    for n in 3..=9 {
+        gate(format!("echo-{n}"));
+        gate(format!("done-{n}"));
+    }
+
+    sessions
+        .lock()
+        .unwrap()
+        .send_user_message("g", "go", &[])
+        .unwrap();
+    gate("echo-1".into());
+    wait_traced("the user's turn to start", &trace, &log, || {
+        trace.started() >= 1
+    })
+    .await;
+    sink.inject("g", &started_notice(), "t-1").unwrap();
+    gate("done-1".into());
+    // Message 2 (tracker note and started notice) is written; the CLI has not
+    // echoed it, so no turn of it has started as far as the daemon can tell.
+    wait_traced("message 2 to be written", &trace, &log, || {
+        user_frames(&log).len() >= 2
+    })
+    .await;
+    for parts in host_hand_overs().iter().take(3) {
+        trace.push(format!("# hand over {:?}", markers_in(&handed(parts))));
+        sink.inject("g", &handed(parts), "t-1").unwrap();
+    }
+    trace.push("# the CLI echoes message 2 and ends its turn".into());
+    gate("echo-2".into());
+    gate("done-2".into());
+    wait_traced("every turn to end", &trace, &log, || {
+        trace.completed() >= 3
+            && sessions.lock().unwrap().session_state("g") == Some(SessionState::Idle)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let frames = user_frames(&log);
+    assert_no_repeats(&frames, &trace);
+    let seen: Vec<Vec<String>> = frames.iter().map(|f| markers_in(f)).collect();
+    assert_eq!(
+        seen,
+        vec![
+            marker_list(&[]),
+            marker_list(&["<<TRACKER>>", "<<STARTED>>"]),
+            marker_list(&["<<PROMPT>>", "<<STAGED1>>", "<<ECHO>>", "<<STAGED2>>", "<<L1>>"]),
+        ],
+        "the hand-overs made while message 2 was unechoed wait behind it as one message\ntrace:\n{}",
+        trace.dump()
+    );
+    sessions.lock().unwrap().stop("g");
+}
+
+#[tokio::test]
+async fn a_follower_reads_each_hand_over_once_when_the_cli_runs_a_turn_of_its_own_before_a_written_message(
+) {
+    let mut mgr = SessionManager::with_store_path(tmp_store());
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("stdin.log");
+    let gate = |name: String| std::fs::write(dir.path().join(name), b"go").unwrap();
+    spawn_stub(&mut mgr, "c", &turn_gated_stub(&log, dir.path(), false));
+    let committed = Arc::new(AtomicUsize::new(0));
+    mgr.set_turn_note_provider(Arc::new(NoteOnce {
+        on_call: 2,
+        calls: AtomicUsize::new(0),
+        committed: Arc::clone(&committed),
+    }));
+    let (sessions, _engine, sink, trace) = traced_plane(mgr);
+    for n in 3..=9 {
+        gate(format!("done-{n}"));
+    }
+
+    sessions
+        .lock()
+        .unwrap()
+        .send_user_message("c", "go", &[])
+        .unwrap();
+    wait_traced("the user's turn to start", &trace, &log, || {
+        trace.started() >= 1
+    })
+    .await;
+    sink.inject("c", &started_notice(), "t-1").unwrap();
+    // The CLI starts a turn of its own just before it reads message 2.
+    gate("cli-2".into());
+    gate("done-1".into());
+    wait_traced("the CLI's own turn to start", &trace, &log, || {
+        user_frames(&log).len() >= 2 && trace.started() >= 2
+    })
+    .await;
+    for parts in host_hand_overs().iter().take(2) {
+        trace.push(format!("# hand over {:?}", markers_in(&handed(parts))));
+        sink.inject("c", &handed(parts), "t-1").unwrap();
+    }
+    trace.push("# the CLI's own turn ends; message 2's turn follows".into());
+    gate("cli-done-2".into());
+    gate("done-2".into());
+    wait_traced("every turn to end", &trace, &log, || {
+        trace.completed() >= 4
+            && sessions.lock().unwrap().session_state("c") == Some(SessionState::Idle)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let frames = user_frames(&log);
+    assert_no_repeats(&frames, &trace);
+    let all: Vec<String> = frames.iter().flat_map(|f| markers_in(f)).collect();
+    for marker in ["<<STARTED>>", "<<PROMPT>>", "<<STAGED1>>", "<<ECHO>>"] {
+        assert!(
+            all.iter().any(|m| m == marker),
+            "{marker} never reached the agent\ntrace:\n{}",
+            trace.dump()
+        );
+    }
+    sessions.lock().unwrap().stop("c");
+}

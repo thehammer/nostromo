@@ -254,3 +254,37 @@ fn nothing_of_a_followed_terminal_is_stored_or_audited_by_the_plane() {
     r.after(HOUR);
     assert!(terminal_deliveries(&r, F).is_empty());
 }
+
+#[test]
+fn a_hand_over_never_rewrites_one_the_session_already_wrote_while_its_echo_is_pending() {
+    // The host regression (2026-11-29), narrowed. A user turn runs; the
+    // started notice queues behind it; the turn ends and the session writes
+    // that message from its queue. The CLI has not yet echoed it, so the lane
+    // has not heard its `Started`. Hand-overs in that gap find the session
+    // busy (queue them, then replace the waiting message with `merged`).
+    // `merged` is built from every untold in-flight item, so it carries the
+    // started notice again: it is written a second time.
+    let r = Rig::new();
+    r.user_turn_starts(F);
+    r.reply(F, Reply::Queued);
+    let (started, a, b) = (
+        follow_notice(T1, "<<STARTED>>"),
+        delivery(T1, "<<A>>"),
+        delivery(T1, "<<B>>"),
+    );
+    r.engine.terminal_output(F, T1, &started);
+    // The user turn ends; the session writes `started` from its queue.
+    r.turn_ends(F);
+
+    r.reply(F, Reply::Queued);
+    r.engine.terminal_output(F, T1, &a);
+    r.reply(F, Reply::Replaced);
+    r.engine.terminal_output(F, T1, &b);
+
+    let last = terminal_deliveries(&r, F).pop().unwrap();
+    assert!(
+        !last.merged.contains("<<STARTED>>"),
+        "the started notice was already written; the replacement must not carry it again: {:#?}",
+        last.merged
+    );
+}
