@@ -1023,7 +1023,12 @@ final class HostedChatStoreTests: XCTestCase {
         first.open()
         store.wipeAll()
         await first.waitUntilRetired()
-        // a wipe forgets the roster; the primary lists the hosts again on the next link
+        // a wipe forgets the roster and ignores frames until the link comes back; then the primary
+        // lists the hosts again
+        transport.connectedSubject.send(false)
+        await pump()
+        transport.connectedSubject.send(true)
+        await pump()
         transport.frames.send(ServerMsg.decodeHosted(from: Data(ChatFrames.hosts(["studio", "kobe"]).utf8)))
         await pump()
         transport.clearSent()
