@@ -1013,7 +1013,12 @@ final class HostedChatStoreTests: XCTestCase {
         XCTAssertEqual(chat.phase, .notCurrent(.noConnection))
         XCTAssertEqual(chat.turns.map(\.id), ["t1"])
 
+        // A drop without a cache clears the roster; the primary lists its satellites again on
+        // reconnect, and only then is the host present (and the chat re-attached).
         transport.connectedSubject.send(true)
+        await pump()
+        XCTAssertEqual(transport.sends("session_attach").count, 2, "no attach while the host is not listed")
+        transport.frames.send(ServerMsg.decodeHosted(from: Data(ChatFrames.hosts(["kobe", "studio"]).utf8)))
         await pump()
         XCTAssertEqual(transport.sends("session_attach").count, 3, "exactly one re-attach when the link returns")
         XCTAssertEqual(chat.phase, .loading)
