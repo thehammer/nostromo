@@ -92,38 +92,11 @@ pub fn compute(state: &McpSharedState, tag: &str) -> Value {
 
 /// The expected/rendered comparison for one window: which expected pane ids
 /// never showed up (`missing`), which rendered pane ids weren't expected
-/// (`extra`), and whether the two sets are identical (`agrees`).
-struct ShapeDiff {
-    missing: Vec<String>,
-    extra: Vec<String>,
-    agrees: bool,
-}
-
-/// Pure set-diff of `expected` vs `rendered`. Order in the inputs is
-/// irrelevant (both are treated as sets, matching the "duplicate pane ids
-/// can't exist in a valid tree" invariant `PaneRegistry` already upholds);
-/// output lists are sorted for a deterministic wire shape.
-fn diff_shapes(expected: &[String], rendered: &[String]) -> ShapeDiff {
-    use std::collections::BTreeSet;
-
-    let expected_set: BTreeSet<&str> = expected.iter().map(String::as_str).collect();
-    let rendered_set: BTreeSet<&str> = rendered.iter().map(String::as_str).collect();
-
-    let missing: Vec<String> = expected_set
-        .difference(&rendered_set)
-        .map(|s| s.to_string())
-        .collect();
-    let extra: Vec<String> = rendered_set
-        .difference(&expected_set)
-        .map(|s| s.to_string())
-        .collect();
-    let agrees = missing.is_empty() && extra.is_empty();
-
-    ShapeDiff {
-        missing,
-        extra,
-        agrees,
-    }
+/// (`extra`), and whether the two sets are identical (`agrees`). Hudson's
+/// [`hudson_core::observe::compare`]: a pure set-diff, order in the inputs
+/// irrelevant, output lists sorted for a deterministic wire shape.
+fn diff_shapes(expected: &[String], rendered: &[String]) -> hudson_core::observe::ShapeDiff {
+    hudson_core::observe::compare(expected, rendered)
 }
 
 #[cfg(test)]
