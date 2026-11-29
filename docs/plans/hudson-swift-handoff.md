@@ -189,6 +189,32 @@ compare `Float(ratio)` on both sides, never the `Double`s and never text.
   design tokens and the translucent-chrome surface come in. The decision
   taken was to wait for step 4 for those, not to add them in Nostromo first.
 
+## Step 4 (as built)
+
+Pinned revision: Hudson `a9c1379df5e92b95f406a8ee3ee11b34879761f1`, a merge
+commit on its `main`. `NostromoKit` now also depends on the `HudsonSwiftUI`
+product.
+
+- **Mac.** `PaneRenderPlan`, `RatioSolver`, `RatioPersistencePolicy` and
+  `RatioApplicationAudit` are deleted from `macOS/Nostromo/UI/`. The same
+  names survive as public typealiases to `Hudson.*` in NostromoKit
+  (`Layout/SplitDecisions.swift`), and as internal typealiases in
+  `macOS/Nostromo/UI/HudsonSplitAliases.swift`, compiled into both the app and
+  `NostromoTests` so the test files did not change.
+- **iOS.** `RegionContainerView` and `TabStripView` keep their names and
+  initializers and are thin wrappers over `HudsonSwiftUI.RegionContainer` and
+  `HudsonSwiftUI.TabStrip`. `RegionContainerView` builds a `RegionSelection`
+  from `FocusRegionState` (frontmost, unread), with `reason` as the caption
+  and `onSelect` as select. No `ContainerStyle` is passed: the defaults are the
+  values the iOS code used. The D6/D7 rationale stays in the wrapper's header.
+- **One deliberate difference.** `SplitExtents` falls back to an equal division
+  over the number of regions, where the old iOS code divided by the number of
+  shares. They agree whenever there is one share per region, which
+  `layoutPlan` guarantees.
+- **Not checked by CI.** An iPad (or iPad Simulator) in landscape drawing the
+  same splits, dividers, strip, unread dot and caption, and keeping scroll
+  position across tab switches, is checked by eye after merge.
+
 ## After steps 3 and 4: the A2UI spike
 
 Next for the Mac session is a short throwaway spike that decides how pane
