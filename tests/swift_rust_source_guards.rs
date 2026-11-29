@@ -409,7 +409,10 @@ fn kit_topic_table(root: &Path) -> Result<BTreeMap<String, String>, String> {
     for case in case_re.captures_iter(&code) {
         for ty in literal_re.captures_iter(&case[1]) {
             // A Swift `switch` takes the first matching arm; a map keeps the last. Refuse the ambiguity.
-            if table.insert(ty[1].to_string(), case[2].to_string()).is_some() {
+            if table
+                .insert(ty[1].to_string(), case[2].to_string())
+                .is_some()
+            {
                 return Err(format!(
                     "frame type {} appears in more than one case of SeqWire.topic(ofFrameType:)",
                     &ty[1]
