@@ -65,10 +65,12 @@ pub mod batch;
 pub mod detect;
 pub mod element;
 pub mod limits;
+pub mod pr_notice;
 pub mod pr_state;
 mod source;
 mod state;
 pub mod store;
+pub mod terminal_lane;
 mod wiring;
 
 use std::collections::HashMap;
@@ -82,7 +84,7 @@ use tokio::sync::{mpsc, watch};
 use self::batch::HoldReason;
 use self::detect::JobEvent;
 use self::limits::{DayCount, DAY_MS};
-use self::state::{Effect, State};
+use self::state::{Effect, LaneEffect, State};
 use self::store::Store;
 use super::audit::{MotherAudit, MotherAuditEvent};
 use super::origin::NotifyLevel;
@@ -90,7 +92,10 @@ use super::MotherJob;
 use crate::data::relay_client::{QueueSignal, RelayEvent};
 use crate::data::relay_source::relay_event_of;
 use crate::ipc::protocol::ServerMsg;
-use crate::ipc::session_manager::{NoticeDelivery, TurnEvent, MOTHER_NOTICE_KEY_PREFIX};
+use crate::ipc::session_manager::{
+    NoticeDelivery, TurnEvent, MOTHER_NOTICE_KEY_PREFIX, PR_NOTICE_KEY_PREFIX,
+    TERMINAL_FOLLOW_KEY_PREFIX,
+};
 
 pub use self::wiring::{
     attach, spawn_feed_watcher, spawn_publisher, ManagerPort, PUBLISH_DEBOUNCE, TICK_EVERY,
@@ -241,6 +246,10 @@ pub trait SessionPort: Send + Sync {
     ) -> anyhow::Result<NoticeDelivery>;
     /// Take back a queued, unwritten notice for `tag`.
     fn withdraw(&self, tag: &str);
+    /// Take back a queued, unwritten PR notice for `tag`.
+    fn withdraw_pr(&self, _tag: &str) {}
+    /// Take back the queued, unwritten terminal-follow message for `tag`.
+    fn withdraw_terminal(&self, _tag: &str) {}
 }
 
 /// The coalesce key of generation `gen` of `tag`'s notices.
@@ -248,9 +257,21 @@ pub fn notice_key(tag: &str, gen: u64) -> String {
     format!("{MOTHER_NOTICE_KEY_PREFIX}{tag}#{gen}")
 }
 
-/// The generation in a notice key.
+/// The coalesce key of generation `gen` of `tag`'s PR notices.
+pub fn pr_notice_key(tag: &str, gen: u64) -> String {
+    format!("{PR_NOTICE_KEY_PREFIX}{tag}#{gen}")
+}
+
+/// The coalesce key of generation `gen` of `tag`'s terminal-follow messages.
+pub fn terminal_follow_key(tag: &str, gen: u64) -> String {
+    format!("{TERMINAL_FOLLOW_KEY_PREFIX}{tag}#{gen}")
+}
+
+/// The generation in a key the plane wrote a message under (any lane's).
 fn gen_of(key: &str) -> Option<u64> {
-    key.strip_prefix(MOTHER_NOTICE_KEY_PREFIX)?
+    key.strip_prefix(MOTHER_NOTICE_KEY_PREFIX)
+        .or_else(|| key.strip_prefix(PR_NOTICE_KEY_PREFIX))
+        .or_else(|| key.strip_prefix(TERMINAL_FOLLOW_KEY_PREFIX))?
         .rsplit_once('#')?
         .1
         .parse()
@@ -425,6 +446,49 @@ impl NoticeEngine {
         routed
     }
 
+    /// `tag` owns the PR `repo#number` at `url`, which it opened itself (no
+    /// Mother job is involved), and the PR needs attention, for `reason`: one
+    /// clean line composed from structured facts. The focus is told in a
+    /// message of its own kind (`pr_notice`), under its notify switch, with
+    /// the job notices' window, cap and loop guard but a budget of its own.
+    /// Returns whether there was anyone to tell. Fed by the authored-PR list
+    /// when `authored_prs_auto_tell` is on.
+    pub fn pr_notice(&self, tag: &str, repo: &str, number: u64, url: &str, reason: &str) -> bool {
+        let now = self.now();
+        let mut st = self.lock();
+        let routed = st.pr_notice(tag, repo, number, url, reason, now);
+        self.finish(st, Vec::new());
+        routed
+    }
+
+    /// What became of the PR notice about `repo#number` handed over at
+    /// `since_ms`; `None` when the engine knows nothing of it.
+    pub fn pr_notice_status(&self, repo: &str, number: u64, since_ms: i64) -> Option<NoticeStatus> {
+        self.lock()
+            .pr_notice_status(repo, number, since_ms)
+            .map(NoticeStatus::from)
+    }
+
+    /// Terminal follow hands `tag` (the follower) `text` about `terminal_id`:
+    /// exactly what it used to write into the session itself. Delivered now,
+    /// or with the rest of what waits when the lane's running turn ends (see
+    /// [`terminal_lane`]). A follower with no live session loses it.
+    pub fn terminal_output(&self, tag: &str, terminal_id: &str, text: &str) {
+        let now = self.now();
+        let mut st = self.lock();
+        let effects = st.terminal_output(tag, terminal_id, text, now);
+        self.finish(st, effects);
+    }
+
+    /// `tag` no longer follows `terminal_id`: what was handed over about it
+    /// and not yet written is taken back.
+    pub fn terminal_retract(&self, tag: &str, terminal_id: &str) {
+        let now = self.now();
+        let mut st = self.lock();
+        let effects = st.terminal_retract(tag, terminal_id, now);
+        self.finish(st, effects);
+    }
+
     /// The jobs whose PRs are worth asking about: a verified origin, an open
     /// focus, a level that is not Off, no PR outcome announced yet, still in
     /// the feed, and running or finished less than 14 days ago. `None` until
@@ -552,7 +616,7 @@ impl NoticeEngine {
     /// Snapshot the store if it needs writing, release the lock, then write
     /// it, audit, publish and run `effects` (each delivery's outcome is
     /// applied under the lock again).
-    fn finish(&self, mut st: MutexGuard<'_, State>, effects: Vec<Effect>) {
+    fn finish(&self, mut st: MutexGuard<'_, State>, effects: Vec<LaneEffect>) {
         let snapshot = (st.take_dirty() && self.store_path.is_some()).then(|| {
             st.saves += 1;
             (st.saves, st.store())
@@ -574,11 +638,21 @@ impl NoticeEngine {
         if changed {
             self.changes.send_modify(|v| *v = v.wrapping_add(1));
         }
-        for effect in effects {
+        for LaneEffect { lane, effect } in effects {
+            let (pr, terminal) = (
+                lane == pr_notice::PR_LANE,
+                lane == terminal_lane::TERMINAL_LANE,
+            );
             match effect {
                 Effect::Withdraw { actor: tag } => {
                     if let Some(port) = self.port() {
-                        port.withdraw(&tag);
+                        if pr {
+                            port.withdraw_pr(&tag);
+                        } else if terminal {
+                            port.withdraw_terminal(&tag);
+                        } else {
+                            port.withdraw(&tag);
+                        }
                     }
                 }
                 Effect::Deliver {
@@ -587,16 +661,29 @@ impl NoticeEngine {
                     merged,
                     fresh,
                 } => {
+                    let key = if pr {
+                        pr_notice_key(&tag, gen)
+                    } else if terminal {
+                        terminal_follow_key(&tag, gen)
+                    } else {
+                        notice_key(&tag, gen)
+                    };
                     let result = match self.port() {
-                        Some(port) => port.deliver(&tag, &notice_key(&tag, gen), &merged, &fresh),
+                        Some(port) => port.deliver(&tag, &key, &merged, &fresh),
                         None => Err(anyhow::anyhow!("no session port")),
                     };
                     if result.is_err() {
-                        tracing::debug!(tag = %tag, gen, "mother notice not delivered: no live session");
+                        tracing::debug!(tag = %tag, gen, "not delivered: no live session");
                     }
+                    let lost = terminal && result.is_err();
                     let now = self.now();
                     let mut st = self.lock();
-                    st.delivered(&tag, gen, result.ok(), now);
+                    st.delivered(&tag, &lane, gen, result.ok(), now);
+                    if lost {
+                        // A follower whose session is down loses what it was
+                        // sent: nothing waits for a session to come back.
+                        st.terminal_forget(&tag, now);
+                    }
                     self.finish(st, Vec::new());
                 }
             }

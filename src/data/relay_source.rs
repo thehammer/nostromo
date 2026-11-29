@@ -113,6 +113,7 @@ pub fn event_of(ev: &RelayEvent, now: i64) -> Event {
             text: title.clone(),
         }),
         stage,
+        append: false,
     }
 }
 

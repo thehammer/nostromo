@@ -52,10 +52,11 @@ Nostromo keeps its own vocabulary on the wire and in the audit log. The mapping 
 | `TurnAuthor` / `TurnOrigin` for notices | One general `event` origin | Next |
 | The github-relay | A Jonesy source (`src/data/relay_source.rs`). The plane is its one consumer; Perri's queue and the authored-PR list observe the plane | Done |
 | A PR that needs attention (failing checks, requested changes, comments) | For a PR a Mother job opened: told to the job's focus as `pr_needs_attention`, without a click, when `authored_prs_auto_tell` is on (off by default) | Done |
-| The same for PRs a focus opened itself, and raw relay events (reviews, new commits, CI) to a focus | Needs a PR notice of its own: a lane, a transcript origin and a marker in the apps | Next |
+| The same for PRs a focus opened itself | A PR notice in a hub lane of its own (`pr`): its own message kind, hourly cap and loop guard, drawn as the daemon's in the transcript. Same flag | Done |
+| Raw relay events (reviews, new commits, CI) to a focus | Routed by claims on PR subjects, in the PR lane | Later |
 | The `gh` poller deciding what to probe | Driven by claims on PR subjects | Later |
 | The tracker's CI poller, authored-PR list | GitHub source events (checks, reviews) | Later |
-| Terminal follow | Onto a Jonesy lane, once lanes exist, with its line handling, redaction and caps kept as the terminal's digester (see "Followed surfaces") | Planned |
+| Terminal follow | On a hub lane of its own (`terminal`). Follow still decides what is sent and when (its line handling, redaction, caps and flood pause are the terminal's digester); the lane writes it into the session. Behaviour unchanged (see "Followed surfaces") | Done |
 | Peer messages between sessions | Claude Code's own transport stays; Jonesy observes them so caps and loop guards cover agent-to-agent traffic | Later |
 | Mother's `awaiting` pushes, approvals, decisions | The operator as an actor with a push sink | Later |
 
@@ -143,21 +144,58 @@ value offered, as staging offers a command.
 
 **Order.**
 
-1. Lanes in `jonesy-core`, and the digester interface.
-2. Terminal follow onto a lane, with its behaviour unchanged (its tests are the parity check, as the
-   notice tests were).
+1. Lanes in `jonesy-core`. Done.
+2. Terminal follow onto a lane, with its behaviour unchanged. Done: see "The terminal lane" below.
 3. Significance, expectations and backoff for the terminal.
 4. The browser digester, the operator driving.
 5. The agent driving: its own actions come back as tool results, and every observation says who
    caused it, so the loop guard counts only changes the agent did not make.
 
+### The terminal lane
+
+`src/mother/notices/terminal_lane.rs`. Follow's one way of telling a follower anything
+(`FollowManager::inject_notices`) used to write into the session directly. In the daemon its sink is
+now `PlaneSink`, which hands the same text to the hub.
+
+- **Each hand-over is one entry of the terminal's log** (`Event::append` in Jonesy): subject
+  `terminal://<id>`, kind `terminal.output`, the text as untrusted content.
+- **The lane has no window, no cap and no loop guard**, and is looked at the moment something is
+  handed over. Follow's own policy already decided that now is the time.
+- **The notify switches do not apply.** A focus follows a terminal because the operator invited it.
+- **The message is the same bytes.** Entries that go together are joined in the order they were
+  produced, across terminals, by the function the session queue itself uses
+  (`session_manager::combine_injected`): a blank line between, and past 48 KiB the oldest deliveries
+  after the first are left out and counted. A test injects the same parts both ways and compares.
+- **Stopping a follow** takes back what waits about that terminal (`Hub::retract`), as
+  `drop_injected` did.
+- **Nothing is stored or audited by the plane.** A new daemon follows nothing; follow keeps its own
+  audit log.
+- **A follower with no live session loses the output**, as before, and what waited for a turn to end
+  is dropped if the session exits instead.
+
+What differs from before, on purpose or by necessity:
+
+| | Before | Now |
+|---|---|---|
+| Output that arrives while an earlier delivery is running its turn | Queued in the session, visible in its queue | Held by the plane until that turn ends, then written (or queued behind what the session started next) |
+| A delivery while one waits behind the user's queued message | A second message after the user's | Joins the one already waiting, ahead of the user's |
+| The key a terminal turn is written under | The terminal's id | `terminal-follow:<focus>#<generation>` (a message class of its own, like a job notice) |
+| More than 200 hand-overs waiting for one turn | All kept until the size cap | The newest 200; the rest are counted with the left-out deliveries |
+
+A selection the user sends from a terminal is not a follow delivery and is still written directly.
+
+What the lane makes possible next is step 3: with every delivery passing through the engine, an
+unremarkable burst can be quiet and ride along with the next thing that wakes the focus.
+
 ## Sources, in the order we want them
 
 Each step adds one new kind of difficulty. The existing agents are where an unclaimed event goes.
 
-1. **Mother jobs** (done), then terminal follow and peer messages observed.
+1. **Mother jobs** (done) and **terminal follow** (done, on its own lane). Peer messages observed
+   are still to come.
 2. **The PR loop:** checks, reviews, mergeability. Claimed by the focus that opened the PR; review
-   requests go to Perri. Review comments are the first untrusted text.
+   requests go to Perri. Review comments are the first untrusted text. Partly done: a focus is told
+   when a PR it owns needs attention (see "Next" below for what is missing).
 3. **After it ships:** deploys (ECS), Sentry, Datadog monitors. Claims pass from a PR to the release
    it rode in. The first rule that starts a triage session.
 4. **Tickets and time:** Jira (new assignments to Archie), timers, and silence (no review in two
@@ -193,12 +231,42 @@ already knew. Each one names a missing source.
 - **Sources in-process first.** The out-of-process plugin protocol waits until someone wants a
   source that is not Rust.
 
-## Known gaps after step 1
+## Next
+
+**Route what the relay reports into the PR lane.** The lane exists; what reaches it today is one
+summarised "needs attention", and only when the authored-PR list has read the PR.
+
+- A focus that owns a PR claims its subject (`github://owner/repo/pull/N`), so a review, a new
+  commit and a finished check are told as they happen, in the PR lane. Review text is untrusted
+  content: drawn fenced, never read by routing.
+- This removes the dependency on the list having read the PR, and lets the `gh` poller ask only
+  about PRs somebody claims.
+- A review request wakes Perri. Perri's queue already observes the plane; nothing starts a turn.
+- The loop guard then counts a push for every owned PR, job-opened ones included.
+
+After that, in the order above: peer messages observed, significance and expectations for the
+terminal, the browser.
+
+## Known gaps
+
+As of 2026-11-29.
 
 - Claims are in memory, rebuilt from job records at startup and on each feed pass.
 - PR outcomes are deduplicated twice: Jonesy's staged events, and the older per-job `pr_final`
   guard kept in front for parity.
 - Job titles travel as facts. They are agent-written text and belong in the content lane; they stay
   facts for now so the notice is byte-identical.
-- The windows and caps are constants in `jonesy-core`.
-- Nothing has run on a real host yet (see the hand-off doc).
+- The `gh` poller picks its candidates from job records, not from claims.
+- Auto-tell learns a PR's state only when the authored-PR list reads it: on relay events for the
+  repositories the relay covers, otherwise only while someone looks at the list.
+- A PR owned through a Mother job is told as a change of that job, and that path does not count a
+  fix that fails again as a loop. Only PR notices do.
+- Which PRs were told directly is kept in memory: a restart forgets a fix-and-fail loop in progress.
+- If a queued terminal message was already written when a follow stops, another terminal's output
+  in the same message can be told twice.
+- The envelope is CloudEvents-shaped but not yet CloudEvents: no event `id`, verification record or
+  data class (Jonesy's `docs/design.md`, "Planned additions").
+
+Tried on a host (Kobe): job notices through Jonesy, the relay as a source, the authored-PR list as
+an observer, and auto-tell for a job's PR. Not yet tried on a host: Perri's queue refreshing from
+the plane, PR notices for a PR a focus opened itself, and terminal follow on its lane.

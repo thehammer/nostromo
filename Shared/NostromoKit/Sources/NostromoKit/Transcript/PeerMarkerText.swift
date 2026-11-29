@@ -13,6 +13,8 @@ extension WakeMarkerText {
     public static let injectedMark = "ⓘ"
     /// Longest sender name in the line.
     public static let peerNameLimit = 40
+    /// The longest PR notice title drawn (`PR owner/repo#7 needs attention`).
+    public static let prNoticeTitleLimit = 120
     /// Longest first line of a body in the one-line marker.
     public static let peerLineBodyLimit = 120
     /// Longest text a tooltip or the copy text carries (the wire already caps it at 8 KiB).
@@ -68,14 +70,18 @@ extension WakeMarkerText {
     }
 
     /// The marker for an injected-context turn: `kind` `skill` reads `Skill loaded: <name>`, `summary`
-    /// `Conversation summary`, anything else `Injected context`. The text is the tooltip's and the
-    /// copy text; it never appears raw in the line.
+    /// `Conversation summary`, `pr_notice` (the daemon told the focus about a PR it owns) the
+    /// daemon's own title (`PR owner/repo#7 needs attention`), anything else `Injected context`. The
+    /// text is the tooltip's and the copy text; it never appears raw in the line.
     public static func injectedContext(kind: String, title: String, text: String, truncated: Bool) -> WakeMarkerContent {
         let cleanTitle = capped(oneLine(FoldTextSanitizer.sanitize(title)), to: peerNameLimit)
         let words: String
         switch kind {
         case "skill": words = "Skill loaded: \(cleanTitle.isEmpty ? "unnamed" : cleanTitle)"
         case "summary": words = "Conversation summary"
+        case "pr_notice":
+            let name = capped(oneLine(FoldTextSanitizer.sanitize(title)), to: prNoticeTitleLimit)
+            words = name.isEmpty ? "PR needs attention" : name
         default: words = "Injected context"
         }
         let body = FoldTextSanitizer.sanitizeMultiline(text)
@@ -103,7 +109,8 @@ extension WakeMarkerText {
         case .peerMessage(let items, let omitted)?:
             return InjectedTurnMarker(label: "Peer", content: peerMessage(items, omitted: omitted))
         case .injectedContext(let kind, let title, let text, let truncated)?:
-            return InjectedTurnMarker(label: kind == "skill" ? "Skill" : "Injected",
+            let label = kind == "skill" ? "Skill" : kind == "pr_notice" ? "PR" : "Injected"
+            return InjectedTurnMarker(label: label,
                                       content: injectedContext(kind: kind, title: title, text: text, truncated: truncated))
         default:
             return nil

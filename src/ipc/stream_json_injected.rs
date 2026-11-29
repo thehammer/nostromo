@@ -103,6 +103,56 @@ pub fn parse_injected_origin(text: &str, compact_summary: bool) -> Option<TurnOr
     None
 }
 
+/// A PR notice starts with this (`mother::notices::pr_notice`).
+pub const PR_NOTICE_ELEMENT_PREFIX: &str = "<nostromo-pr-notice ";
+/// [`TurnOrigin::InjectedContext::kind`] of a PR notice turn.
+pub const PR_NOTICE_KIND: &str = "pr_notice";
+/// PR notice elements read for the origin; more are only counted.
+const MAX_PR_NOTICE_ITEMS: usize = 20;
+
+/// The origin of a PR notice the daemon wrote: one line per leading
+/// `<nostromo-pr-notice …/>` element (`repo#number: reason`), and a title
+/// naming the PR, or how many there are. `None` unless `text` starts with
+/// [`PR_NOTICE_ELEMENT_PREFIX`], or when an element cannot be read.
+///
+/// Shape only, like the Mother notice: the session manager keeps it on a
+/// turn the notice engine wrote and takes it back from any other.
+pub fn parse_pr_notice_origin(text: &str) -> Option<TurnOrigin> {
+    if !text.starts_with(PR_NOTICE_ELEMENT_PREFIX) {
+        return None;
+    }
+    let mut names = Vec::new();
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.trim_end().strip_prefix(PR_NOTICE_ELEMENT_PREFIX) else {
+            break;
+        };
+        let head = rest.trim_end().strip_suffix("/>")?;
+        let attrs = parse_attributes(head)?;
+        let attr = |key: &str| {
+            attrs
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| one_line(v, 200))
+                .filter(|v| !v.is_empty())
+        };
+        let name = format!("{}#{}", attr("repo")?, attr("number")?);
+        if lines.len() < MAX_PR_NOTICE_ITEMS {
+            lines.push(match attr("reason") {
+                Some(reason) => format!("{name}: {reason}"),
+                None => name.clone(),
+            });
+        }
+        names.push(name);
+    }
+    let title = match names.as_slice() {
+        [] => return None,
+        [one] => format!("PR {one} needs attention"),
+        many => format!("{} PRs need attention", many.len()),
+    };
+    Some(injected(PR_NOTICE_KIND, title, &lines.join("\n")))
+}
+
 /// The generic origin for injected text of no known shape.
 pub fn other_injected_origin(text: &str) -> TurnOrigin {
     injected("other", "Injected context".to_owned(), text)

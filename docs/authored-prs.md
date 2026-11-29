@@ -135,16 +135,23 @@ offered again. No title, branch, check or comment data is stored or logged. The 
 
 ## Telling the owner without a click (`authored_prs_auto_tell`)
 
-Off by default. With `authored_prs_auto_tell = true` in `config.toml`, the daemon does for one case what
-"Tell <focus>" does on a click: when a row raises a pill and its owner is known **through a Mother job**
-(`mother_job`), the focus that queued the job is told. Code: `auto_tell.rs`.
+Off by default. With `authored_prs_auto_tell = true` in `config.toml`, the daemon does what "Tell <focus>"
+does on a click, whenever a row raises a pill and the PR has **one known owner**: the focus that queued the
+Mother job that opened it (`mother_job`), the focus the user linked it to (`linked`), or the one focus on its
+branch (`on_branch`). Code: `auto_tell.rs`.
 
 - **What triggers it** is the pill: needs you, not a draft, open, a known open owner that may be told, and
   not told about the current `attention_key`. Each state of a PR is handed over once.
-- **What is sent** is not a message of its own. The notice engine tells the focus as one more change to the
-  job: `<nostromo-mother-job … state="pr_needs_attention" reason="…"/>` (see `docs/mother-focus.md`). So it is
-  attributed to the daemon, never to the operator, and it obeys the focus's notify switch, the 30 s batch
-  window, the cap of six notice turns an hour and the loop guard.
+- **What is sent** depends on how the PR is owned. Either way the notice engine sends it, so it is attributed
+  to the daemon, never to the operator, and it obeys the focus's notify switch, the 30 s batch window, a cap
+  of six turns an hour and the loop guard.
+  - *Through a Mother job:* one more change to the job,
+    `<nostromo-mother-job … state="pr_needs_attention" reason="…"/>` (see `docs/mother-focus.md`).
+  - *Opened by the focus itself* (`linked`, `on_branch`): a PR notice,
+    `<nostromo-pr-notice repo="owner/name" number="7" url="…" reason="…" />`, then one advisory line. Several
+    PRs in one window are one message. It is a message of its own kind: never combined with a job notice,
+    terminal output or the user's text, with an hourly cap of its own, and drawn in the transcript as a marker
+    (`ⓘ PR owner/name#7 needs attention`), not as a user bubble. Code: `mother/notices/pr_notice.rs`.
 - **The reason** is one line of at most 160 characters built from the same structured facts as the click's
   message (`notice::attention_reason`): failing check names (sanitised, quoted, at most 10), validated logins
   that requested changes, and the comment and thread counts. No title, body, comment or check output.
@@ -157,13 +164,16 @@ Off by default. With `authored_prs_auto_tell = true` in `config.toml`, the daemo
   pill stays for the click, and the same state is told if the PR is touched again. GitHub does not always
   move a PR's `updated_at` when a check finishes, so a check re-run on a PR nobody touched for a day is also
   left to the click.
-- **What it leaves to the click:** PRs owned by a link or by a focus on the branch (there is no job for the
-  notice to be about), ambiguous and closed owners, and starting a session for a PR.
+- **The loop guard for a PR notice.** A push to the PR made in the turn the notice began counts as work the
+  notice caused. Three such turns in a row (told, fixed, failed again) and the next notice waits for the
+  user's own turn.
+- **What it leaves to the click:** ambiguous and closed owners, and starting a session for a PR.
 
 Limits: the list only learns a PR's state when the engine reads it. Carefeed's PRs are read on relay events;
 everything else is polled only while someone is looking at the list, so a PR elsewhere is not noticed while
-the tab is closed. A focus that pushes a fix that fails again is told again, up to the hourly cap; nothing yet
-counts that as a loop.
+the tab is closed. For a PR owned through a Mother job, a focus that pushes a fix that fails again is told
+again, up to the hourly cap; only PR notices count that as a loop. Which PRs were told directly is kept in
+memory, so a daemon restart forgets a loop in progress (a PR notice still waiting is kept and delivered).
 
 ## Perri's verdict and the Merge verb (`authored_prs_perri_v1`, `authored_prs_merge_v1`)
 

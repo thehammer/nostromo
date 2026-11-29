@@ -267,7 +267,8 @@ review findings. Code: `src/mother/notices/element.rs`.
 `pr_needs_attention` (failing checks, requested changes, unanswered review comments) comes from
 `NoticeEngine::pr_attention`, fed by the authored-PR list when `authored_prs_auto_tell` is on (off by default;
 `docs/authored-prs.md`). Its `reason` is one line built from structured facts only, and it is told again when
-the PR's state changes.
+the PR's state changes. A PR the focus opened itself has no job to be about: it is told as a PR notice
+(`<nostromo-pr-notice …/>`, `NoticeEngine::pr_notice`), a separate message with its own hourly cap.
 
 ### PR merged
 

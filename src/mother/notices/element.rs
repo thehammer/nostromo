@@ -138,7 +138,6 @@ pub fn notice_item(item: &EventItem) -> Option<NoticeItem> {
 impl From<NoticeItem> for EventItem {
     fn from(n: NoticeItem) -> Self {
         Self {
-            subject: job_subject(&n.job_id),
             states: n.states.iter().map(|s| s.kind().to_owned()).collect(),
             facts: facts_of(
                 &n.title,
@@ -146,7 +145,7 @@ impl From<NoticeItem> for EventItem {
                 n.cost_usd,
                 n.reason.as_deref(),
             ),
-            content: None,
+            ..EventItem::new(job_subject(&n.job_id))
         }
     }
 }

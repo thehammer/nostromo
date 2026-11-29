@@ -10,7 +10,8 @@ use tokio::sync::watch;
 use super::{NoticeEngine, SessionPort};
 use crate::ipc::protocol::ServerMsg;
 use crate::ipc::session_manager::{
-    NoticeDelivery, SessionManager, TurnEvent, MOTHER_NOTICE_KEY_PREFIX,
+    NoticeDelivery, SessionManager, TurnEvent, MOTHER_NOTICE_KEY_PREFIX, PR_NOTICE_KEY_PREFIX,
+    TERMINAL_FOLLOW_KEY_PREFIX,
 };
 use crate::mother::JobsFeed;
 
@@ -51,6 +52,24 @@ impl SessionPort for ManagerPort {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .drop_injected_prefix(tag, MOTHER_NOTICE_KEY_PREFIX);
+        }
+    }
+
+    fn withdraw_terminal(&self, tag: &str) {
+        if let Some(sessions) = self.0.upgrade() {
+            sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drop_injected_prefix(tag, TERMINAL_FOLLOW_KEY_PREFIX);
+        }
+    }
+
+    fn withdraw_pr(&self, tag: &str) {
+        if let Some(sessions) = self.0.upgrade() {
+            sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drop_injected_prefix(tag, PR_NOTICE_KEY_PREFIX);
         }
     }
 }

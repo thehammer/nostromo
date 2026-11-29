@@ -2389,6 +2389,9 @@ impl SessionTranscript {
                 let mut deltas: Vec<TurnDelta> = self.discard_orphan_prompt().into_iter().collect();
                 let origin = parse_terminal_origin(&text)
                     .or_else(|| parse_mother_origin(&text))
+                    // A PR notice, by shape: the session reader keeps it only
+                    // on a turn the notice engine wrote.
+                    .or_else(|| parse_pr_notice_origin(&text))
                     .or_else(|| {
                         // A line the host sent is the user's or the daemon's,
                         // whatever its shape; only a summary says so itself.
@@ -3390,7 +3393,7 @@ use local_command::{
 mod injected;
 pub use injected::{
     injected_line, other_injected_origin, parse_injected_origin, parse_peer_origin,
-    INJECTED_BODY_BYTES, MAX_PEER_ITEMS, PEER_OPEN,
+    parse_pr_notice_origin, INJECTED_BODY_BYTES, MAX_PEER_ITEMS, PEER_OPEN, PR_NOTICE_KIND,
 };
 
 #[cfg(test)]

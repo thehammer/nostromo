@@ -320,6 +320,7 @@ impl Source for MotherSource {
                     content: None,
                     waking: event.is_waking(),
                     stage: None,
+                    append: false,
                 }));
             }
         }
