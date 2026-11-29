@@ -312,6 +312,7 @@ impl Source for MotherSource {
             for event in events {
                 let reason = element::reason_for(job, event);
                 out.push(Signal::Event(Event {
+                    id: None,
                     source: SOURCE.to_owned(),
                     kind: event.kind().to_owned(),
                     subject: job_subject(&job.id),
