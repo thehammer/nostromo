@@ -4,6 +4,17 @@ For a Claude Code session picking this work up on another machine. Everything de
 merged; nothing is in flight. Read `docs/plans/jonesy-in-nostromo.md` first: it is the plan, and its
 "Next" and "Known gaps" sections are current as of this date.
 
+## Picking it up
+
+1. Pull `main` in both repositories (`thehammer/nostromo`, `thehammer/jonesy`). Clone them side by
+   side, so `../jonesy` resolves from Nostromo for path dependencies during development.
+2. Start the session in the Nostromo checkout and have it read this file and
+   `docs/plans/jonesy-in-nostromo.md`.
+3. Before new work, deploy `main` and run the host check below: #585 has not run on a host.
+4. The cloud session this came from was `session_01CCkSDe6D7kKQ9jAowbmzvH`
+   (<https://claude.ai/code/session_01CCkSDe6D7kKQ9jAowbmzvH>). Its conversation is long and has
+   been summarised several times; this file and the plan are the better starting point.
+
 ## Where things stand
 
 | Repository | `main` at | What is there |
@@ -14,8 +25,8 @@ merged; nothing is in flight. Read `docs/plans/jonesy-in-nostromo.md` first: it 
 Nostromo pins both Jonesy crates by git `rev` in `Cargo.toml` (currently `32fddba68e36…`). A Jonesy
 change reaches Nostromo only when those two lines move.
 
-No open PRs. No uncommitted work. The cloud session's branch (`claude/dazzling-edison-re6sm3` in
-both repositories) holds nothing that is not on `main`, apart from this file until it is merged.
+No open PRs besides the one adding this file. No uncommitted work. The cloud session's branch
+(`claude/dazzling-edison-re6sm3` in both repositories) holds nothing that is not on `main`.
 
 ## What is built
 
