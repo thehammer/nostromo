@@ -892,7 +892,7 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 [[package]]
 name = "hudson-core"
 version = "0.1.0"
-source = "git+https://github.com/thehammer/hudson?rev=5930810a663736fe5fd4aed97f500e76d07a6949#5930810a663736fe5fd4aed97f500e76d07a6949"
+source = "git+https://github.com/thehammer/hudson?rev=540469db34af2b01e5ac263780bd5db4090444dd#540469db34af2b01e5ac263780bd5db4090444dd"
 dependencies = [
  "serde",
  "serde_json",

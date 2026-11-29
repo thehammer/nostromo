@@ -64,7 +64,7 @@ async-trait = "0.1"
 # Hudson: the display layer agents work with. Its layout model (the pane tree,
 # its mutations and the layout rules) is what src/ipc/pane_registry.rs is the
 # edge of.
-hudson-core = { git = "https://github.com/thehammer/hudson", rev = "5930810a663736fe5fd4aed97f500e76d07a6949" }
+hudson-core = { git = "https://github.com/thehammer/hudson", rev = "540469db34af2b01e5ac263780bd5db4090444dd" }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
