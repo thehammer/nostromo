@@ -58,7 +58,7 @@ final class ChatTestClock {
     var date: Date
     init(_ date: Date = Date(timeIntervalSince1970: 1_800_000_000)) { self.date = date }   // a whole second
     func advance(_ seconds: TimeInterval) { date = date.addingTimeInterval(seconds) }
-    var now: () -> Date { { [unowned self] in self.date } }
+    var now: () -> Date { { [self] in self.date } }
 }
 
 /// The scheduler the store is given: nothing fires until the test says so.
