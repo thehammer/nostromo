@@ -32,8 +32,8 @@ use tracing::{debug, warn};
 use super::chat_safe;
 use super::devices::Egress;
 use super::peer::{
-    classify_server_msg, is_uplink_metadata_shape, outbound_for_personal_host, SensitiveTags,
-    ServerClass,
+    classify_server_msg, is_uplink_metadata_shape, outbound_for_personal_host, PeerTrust,
+    SensitiveTags, ServerClass,
 };
 use super::protocol::{AttachRefusal, ClientMsg, HostInfo, HostUnavailableReason, ServerMsg};
 use super::uplink_wire::UplinkFrame;
@@ -113,6 +113,22 @@ fn without_host(msg: ClientMsg) -> ClientMsg {
         ClientMsg::SessionDetach { tag, .. } => ClientMsg::SessionDetach { tag, host: None },
         other => other,
     }
+}
+
+/// The refusal a routed read gets because of who asked, before it is routed.
+/// A routed transcript (`session_attach`) goes to the operator's own devices
+/// only: a local peer or a paired device. An unauthenticated TCP peer is
+/// refused, with the same typed refusal as any focus that stays on its host.
+/// The one place this is decided; `route` itself never looks at trust.
+pub fn refusal_for_trust(trust: PeerTrust, msg: &ClientMsg) -> Option<ServerMsg> {
+    let ClientMsg::SessionAttach { tag, host } = msg else {
+        return None;
+    };
+    (trust == PeerTrust::Tcp).then(|| ServerMsg::SessionAttachRefused {
+        tag: tag.clone(),
+        host: host.clone(),
+        reason: AttachRefusal::StaysOnHost,
+    })
 }
 
 fn tag_of(msg: &ClientMsg) -> Option<&str> {
@@ -2669,5 +2685,32 @@ mod tests {
             assert_eq!(server_msg_tag(&frame), MsgTag::Tag("cody-1"));
         }
         assert_eq!(server_msg_host(&turns_with("ok", None)), Some(None));
+    }
+
+    #[test]
+    fn only_an_unauthenticated_tcp_peer_is_refused_a_routed_transcript() {
+        let attach = ClientMsg::SessionAttach {
+            tag: "cody-1".into(),
+            host: Some("sendai".into()),
+        };
+        match refusal_for_trust(PeerTrust::Tcp, &attach) {
+            Some(ServerMsg::SessionAttachRefused { tag, host, reason }) => assert_eq!(
+                (tag.as_str(), host.as_deref(), reason),
+                ("cody-1", Some("sendai"), AttachRefusal::StaysOnHost)
+            ),
+            other => panic!("{other:?}"),
+        }
+        for trust in [
+            PeerTrust::Paired,
+            PeerTrust::OperatorApp,
+            PeerTrust::LocalOther,
+        ] {
+            assert!(refusal_for_trust(trust, &attach).is_none(), "{trust:?}");
+        }
+        // Reads that carry no transcript are not this function's to refuse.
+        let list = ClientMsg::FocusList {
+            host: Some("sendai".into()),
+        };
+        assert!(refusal_for_trust(PeerTrust::Tcp, &list).is_none());
     }
 }

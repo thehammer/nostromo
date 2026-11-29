@@ -30,7 +30,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, error, info, warn};
 
 use crate::config::SatelliteSetup;
-use crate::ipc::chat_safe::chat_safe;
+use crate::ipc::chat_safe::{chat_safe, is_chat_safe};
 use crate::ipc::devices::{Egress, SatelliteAdmin};
 use crate::ipc::peer::{
     outbound, outbound_for_personal_host, redact_for_uplink_metadata, withheld_msg, PeerTrust,
@@ -504,12 +504,25 @@ impl Forwarder {
         }
         let msg = outbound(PeerTrust::Routed, msg, &self.tags)?;
         // Transcripts: redacted, capped and bounded (what the primary checks).
+        let transcript_tag = match &msg {
+            ServerMsg::SessionTurns { tag, .. }
+            | ServerMsg::SessionTurnDelta { tag, .. }
+            | ServerMsg::SessionTurnOrigin { tag, .. } => Some(tag.clone()),
+            _ => None,
+        };
         let msg = chat_safe(msg, &self.host);
         let msg = if server_msg_host(&msg).is_some() {
             stamp_host(msg, &self.host)?
         } else {
             msg
         };
+        // The primary drops a transcript frame `chat_safe` would still change.
+        // Never send one: say the phone's copy must start over instead.
+        if let Some(tag) = transcript_tag {
+            if !is_chat_safe(&msg, &self.host) {
+                return self.attach_refusal(&tag, AttachRefusal::Resync);
+            }
+        }
         // What the primary will accept: unchanged by the network filter.
         let after = outbound_for_personal_host(msg.clone(), &self.tags)?;
         (serde_json::to_value(&after).ok()? == serde_json::to_value(&msg).ok()?).then_some(msg)
@@ -1630,6 +1643,8 @@ async fn serve_routed(read: RoutedRead) {
             sh.forwarder.reply(m)
         };
         if let Some(m) = filtered {
+            // A refusal in place of a frame (`resync`) ends the attach.
+            let ends_attach = attach && matches!(m, ServerMsg::SessionAttachRefused { .. });
             if out
                 .try_send(UplinkFrame::Reply {
                     id: reply_id.clone(),
@@ -1641,6 +1656,8 @@ async fn serve_routed(read: RoutedRead) {
                 if attach {
                     gap_since = Some(tokio::time::Instant::now());
                 }
+            } else if ends_attach {
+                break;
             }
         }
         // A refusal ends the read: nothing more will be asked of it.

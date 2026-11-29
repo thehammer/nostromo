@@ -76,6 +76,7 @@ fn setup_for(
     token_path: PathBuf,
     egress: Egress,
     share_transcripts: bool,
+    phi_repos: Vec<String>,
 ) -> SatelliteSetup {
     SatelliteSetup {
         host: name.to_string(),
@@ -89,11 +90,27 @@ fn setup_for(
             device_admin: SatelliteAdmin::Full,
             share_transcripts,
         },
-        phi_repos: vec!["admin-portal".into(), "referral-monitor".into()],
+        phi_repos,
     }
 }
 
+/// The satellite's resolved PHI repo list when nothing is exempted.
+fn default_phi() -> Vec<String> {
+    vec!["admin-portal".into(), "referral-monitor".into()]
+}
+
 fn start(url: String, token: &str, name: &str, egress: Egress, share_transcripts: bool) -> Sat {
+    start_with_phi(url, token, name, egress, share_transcripts, default_phi())
+}
+
+fn start_with_phi(
+    url: String,
+    token: &str,
+    name: &str,
+    egress: Egress,
+    share_transcripts: bool,
+    phi_repos: Vec<String>,
+) -> Sat {
     let tmp = TempDir::new().unwrap();
     let socket = tmp.path().join("sat.sock");
     let session_mgr = Arc::new(Mutex::new(SessionManager::with_store_path(
@@ -114,7 +131,7 @@ fn start(url: String, token: &str, name: &str, egress: Egress, share_transcripts
     let token_path = tmp.path().join("uplink-token");
     nostromo::uplink_cli::write_token(&token_path, token).unwrap();
     server.bind_uplink(
-        setup_for(name, url, token_path, egress, share_transcripts),
+        setup_for(name, url, token_path, egress, share_transcripts, phi_repos),
         tmp.path().join("tag-key"),
         session_mgr.clone(),
         perri,
@@ -130,6 +147,16 @@ fn start(url: String, token: &str, name: &str, egress: Egress, share_transcripts
 
 /// Enrol `name` on the primary and start a satellite dialing it.
 async fn join(primary: &Rig, name: &str, egress: Egress, share_transcripts: bool) -> Sat {
+    join_with_phi(primary, name, egress, share_transcripts, default_phi()).await
+}
+
+async fn join_with_phi(
+    primary: &Rig,
+    name: &str,
+    egress: Egress,
+    share_transcripts: bool,
+    phi_repos: Vec<String>,
+) -> Sat {
     let r = primary
         .registry
         .redeem_with_egress(
@@ -140,12 +167,13 @@ async fn join(primary: &Rig, name: &str, egress: Egress, share_transcripts: bool
             None,
         )
         .expect("a satellite record");
-    let sat = start(
+    let sat = start_with_phi(
         format!("ws://127.0.0.1:{}", primary.ws_port),
         &r.token,
         name,
         egress,
         share_transcripts,
+        phi_repos,
     );
     Rig::wait_until("the uplink to be admitted", || {
         primary.hub.router().is_connected(name)
@@ -311,8 +339,23 @@ struct World {
 }
 
 async fn world(share_transcripts: bool, focuses: Vec<nostromo::ipc::protocol::FocusMeta>) -> World {
+    world_with_phi(share_transcripts, focuses, default_phi()).await
+}
+
+async fn world_with_phi(
+    share_transcripts: bool,
+    focuses: Vec<nostromo::ipc::protocol::FocusMeta>,
+    phi_repos: Vec<String>,
+) -> World {
     let primary = Rig::with_sessions().await;
-    let sat = join(&primary, "sat", Egress::Personal, share_transcripts).await;
+    let sat = join_with_phi(
+        &primary,
+        "sat",
+        Egress::Personal,
+        share_transcripts,
+        phi_repos,
+    )
+    .await;
     let sessions = SatelliteSessions(Arc::clone(&sat.session_mgr));
     start_fake_session_on(&sat);
     sat.session_mgr.lock().unwrap().set_focus_registry(focuses);
@@ -775,6 +818,111 @@ async fn a_sensitive_focus_is_refused_with_a_typed_refusal_and_no_text() {
         "a refusal is a refusal alone (no transcript, no withheld state): {rest:?}"
     );
     assert!(!w.phone.raw.join("\n").contains("SENSITIVE-MARKER"));
+}
+
+// ── 4b. who may be sent a transcript ─────────────────────────────────────────
+
+#[tokio::test]
+async fn an_unauthenticated_tcp_peer_is_refused_a_routed_attach_but_paired_and_local_peers_get_it()
+{
+    let mut w = default_world().await;
+    let file = w.transcript("trust", &[text_line("TRUST-MARKER hello")]);
+    w.play(&file, "go").await;
+
+    // An unauthenticated TCP peer may list the focus, and is refused its transcript.
+    let mut tcp = w.primary.tcp_raw().await;
+    tcp.handshake(&[], vec![], false).await;
+    tcp.send(&ClientMsg::FocusList {
+        host: Some("sat".into()),
+    })
+    .await;
+    tcp.next_matching("the focus list", |m| {
+        matches!(m, ServerMsg::FocusListResp { .. })
+    })
+    .await;
+    tcp.send(&ClientMsg::SessionAttach {
+        tag: "cody-1".into(),
+        host: Some("sat".into()),
+    })
+    .await;
+    let refused = tcp.next_matching("the refusal", is_refusal).await;
+    assert_refusal(refused, "cody-1", AttachRefusal::StaysOnHost);
+    let rest = quiet_then_sync(&mut tcp, Duration::from_millis(300)).await;
+    assert!(rest
+        .iter()
+        .all(|m| !matches!(m, ServerMsg::SessionTurns { .. })));
+    assert!(!tcp.raw.join("\n").contains("TRUST-MARKER"));
+    assert_eq!(
+        w.primary.hub.router().outstanding(),
+        0,
+        "nothing was routed"
+    );
+    assert_no_uplink_peer_for(&w.sat, Duration::from_millis(200)).await;
+
+    // A paired phone (its WebSocket is `Paired`) gets the transcript.
+    w.list_focuses().await;
+    w.attach("cody-1").await;
+    w.phone
+        .next_matching("the paired phone's snapshot", |m| {
+            matches!(m, ServerMsg::SessionTurns { .. })
+        })
+        .await;
+    assert!(w.phone.raw.join("\n").contains("TRUST-MARKER"));
+
+    // So does a local (Unix) peer on the primary.
+    let mut local = w.primary.unix(vec![], false).await;
+    local
+        .send(&ClientMsg::FocusList {
+            host: Some("sat".into()),
+        })
+        .await;
+    local
+        .next_matching("the focus list", |m| {
+            matches!(m, ServerMsg::FocusListResp { .. })
+        })
+        .await;
+    local
+        .send(&ClientMsg::SessionAttach {
+            tag: "cody-1".into(),
+            host: Some("sat".into()),
+        })
+        .await;
+    local
+        .next_matching("the local peer's snapshot", |m| {
+            matches!(m, ServerMsg::SessionTurns { .. })
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn an_exempted_phi_repo_attaches_and_a_protected_one_is_still_refused() {
+    // `admin-portal` is exempted (#566): the satellite's resolved PHI list has
+    // only `referral-monitor`.
+    let mut w = world_with_phi(
+        true,
+        vec![
+            focus_json("cody-1", "/code/admin-portal-feat-x"),
+            focus_json("cody-phi", "/code/referral-monitor-feat-y"),
+        ],
+        vec!["referral-monitor".into()],
+    )
+    .await;
+    let file = w.transcript("exempt", &[text_line("EXEMPT-MARKER hello")]);
+    w.play(&file, "go").await;
+
+    let listed = w.list_focuses().await;
+    assert_eq!(listed, ["cody-1"], "only the protected repo is withheld");
+    w.attach("cody-1").await;
+    w.phone
+        .next_matching("the exempted repo's snapshot", |m| {
+            matches!(m, ServerMsg::SessionTurns { .. })
+        })
+        .await;
+    assert!(w.phone.raw.join("\n").contains("EXEMPT-MARKER"));
+
+    w.attach("cody-phi").await;
+    let refused = w.phone.next_matching("the refusal", is_refusal).await;
+    assert_refusal(refused, "cody-phi", AttachRefusal::StaysOnHost);
 }
 
 // ── 5. a PHI repo ─────────────────────────────────────────────────────────────

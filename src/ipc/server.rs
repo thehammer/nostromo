@@ -1970,6 +1970,10 @@ where
                         if let Some(host) = client_host(&msg) {
                             let refused = trust.is_network() && refuse_for_network(&msg, &sensitive);
                             if !refused {
+                                if let Some(refusal) = crate::ipc::router::refusal_for_trust(trust, &msg) {
+                                    let _ = targeted_tx.send(refusal);
+                                    continue;
+                                }
                                 let routed = match hub.get() {
                                     Some(h) => h.router().route(
                                         host,

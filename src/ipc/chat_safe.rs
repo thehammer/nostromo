@@ -46,6 +46,16 @@ pub const MAX_OPTIONS: usize = 12;
 /// Peer-message bodies and a local command's output.
 pub const ORIGIN_TEXT_CAP: usize = 2 * 1024;
 
+/// Items an origin (peer messages, task wakes, job notices) and a turn's
+/// `user_parts` keep.
+pub const MAX_ITEMS: usize = 20;
+/// A sender's name, socket or mode, and an injected context's kind.
+pub const NAME_CAP: usize = 128;
+/// The most passes [`tidy`] makes before giving up on a text.
+const TIDY_PASSES: usize = 6;
+/// Stands in for a text the redactor and the cap cannot settle on.
+const UNSTABLE_TEXT: &str = "[redacted: unstable-text]";
+
 /// A string longer than this is cut before it is redacted, so one absurd tool
 /// output does not cost the redactor its whole length. It is far above every
 /// cap, and the cut backs up to a line end.
@@ -268,16 +278,38 @@ fn cap(text: String, cap: usize, marker: Marker, host: &str) -> String {
     out
 }
 
-/// Redact, then cap.
+/// Redact, then cap, repeated until nothing changes. The cut can make text the
+/// redactor matches (`AKIA` + 40 capitals is no key; cut to `AKIA` + 16 letters
+/// and the marker it is), so one pass is not a fixed point and the primary's
+/// [`is_chat_safe`] check would drop the frame. If the text does not settle
+/// within [`TIDY_PASSES`] it becomes [`UNSTABLE_TEXT`], a fixed point that fits
+/// every cap.
 fn tidy(text: String, limit: usize, marker: Marker, host: &str) -> String {
-    cap(redact(&text), limit, marker, host)
+    let mut current = text;
+    for _ in 0..TIDY_PASSES {
+        let next = cap(redact(&current), limit, marker, host);
+        if next == current {
+            return next;
+        }
+        current = next;
+    }
+    UNSTABLE_TEXT.to_owned()
 }
 
 /// [`tidy`], and whether the text was cut.
 fn tidy_flagged(text: String, limit: usize, marker: Marker, host: &str) -> (String, bool) {
-    let redacted = redact(&text);
-    let cut = redacted.len() > limit;
-    (cap(redacted, limit, marker, host), cut)
+    let cut = redact(&text).len() > limit;
+    (tidy(text, limit, marker, host), cut)
+}
+
+/// Cap a list at `limit` items; the second value is how many were left out.
+fn cap_items<T>(items: Vec<T>, limit: usize) -> (Vec<T>, usize) {
+    let left_out = items.len().saturating_sub(limit);
+    (items.into_iter().take(limit).collect(), left_out)
+}
+
+fn name(text: String, limit: usize, host: &str) -> String {
+    tidy(text, limit, Marker::Ellipsis, host)
 }
 
 fn short(text: String, host: &str) -> String {
@@ -370,23 +402,30 @@ fn origin_safe(origin: TurnOrigin, host: &str) -> TurnOrigin {
             text: _,
             truncated,
         } => TurnOrigin::InjectedContext {
-            kind,
+            kind: name(kind, NAME_CAP, host),
             title: short(title, host),
             text: String::new(),
             truncated,
         },
-        TurnOrigin::PeerMessage { items, omitted } => TurnOrigin::PeerMessage {
-            items: items
-                .into_iter()
-                .map(|mut item| {
-                    let (body, cut) = tidy_flagged(item.body, ORIGIN_TEXT_CAP, Marker::Rest, host);
-                    item.body = body;
-                    item.truncated |= cut;
-                    item
-                })
-                .collect(),
-            omitted,
-        },
+        TurnOrigin::PeerMessage { items, omitted } => {
+            let (items, left_out) = cap_items(items, MAX_ITEMS);
+            TurnOrigin::PeerMessage {
+                items: items
+                    .into_iter()
+                    .map(|mut item| {
+                        let (body, cut) =
+                            tidy_flagged(item.body, ORIGIN_TEXT_CAP, Marker::Rest, host);
+                        item.body = body;
+                        item.truncated |= cut;
+                        item.from_name = item.from_name.map(|s| name(s, NAME_CAP, host));
+                        item.from_mode = item.from_mode.map(|s| name(s, NAME_CAP, host));
+                        item.from_socket = item.from_socket.map(|s| name(s, NAME_CAP, host));
+                        item
+                    })
+                    .collect(),
+                omitted: omitted.saturating_add(left_out as u32),
+            }
+        }
         TurnOrigin::LocalCommand {
             command,
             args,
@@ -408,18 +447,22 @@ fn origin_safe(origin: TurnOrigin, host: &str) -> TurnOrigin {
                 }),
             }
         }
-        TurnOrigin::TaskWake { items, omitted } => TurnOrigin::TaskWake {
-            items: items
-                .into_iter()
-                .map(|mut item| {
-                    item.description = short(item.description, host);
-                    item
-                })
-                .collect(),
-            omitted,
-        },
+        TurnOrigin::TaskWake { items, omitted } => {
+            let (items, left_out) = cap_items(items, MAX_ITEMS);
+            TurnOrigin::TaskWake {
+                items: items
+                    .into_iter()
+                    .map(|mut item| {
+                        item.description = short(item.description, host);
+                        item
+                    })
+                    .collect(),
+                omitted: omitted.saturating_add(left_out as u32),
+            }
+        }
         TurnOrigin::MotherJobNotice { items } => TurnOrigin::MotherJobNotice {
-            items: items
+            items: cap_items(items, MAX_ITEMS)
+                .0
                 .into_iter()
                 .map(|mut item| {
                     item.title = short(item.title, host);
@@ -453,11 +496,28 @@ fn turn_safe(turn: Turn, host: &str) -> Turn {
         blocks: blocks.into_iter().map(|b| block_safe(b, host)).collect(),
         is_complete,
         origin: origin.map(|o| origin_safe(o, host)),
-        user_parts: user_parts
-            .into_iter()
-            .map(|p| tidy(p, USER_INPUT_CAP, Marker::Rest, host))
-            .collect(),
+        user_parts: user_parts_safe(user_parts, host),
     }
+}
+
+/// At most [`MAX_ITEMS`] parts: past that, the first `MAX_ITEMS - 1` and a last
+/// part `[n more]` (so a second pass finds exactly `MAX_ITEMS` and leaves it).
+fn user_parts_safe(parts: Vec<String>, host: &str) -> Vec<String> {
+    let total = parts.len();
+    let keep = if total > MAX_ITEMS {
+        MAX_ITEMS - 1
+    } else {
+        total
+    };
+    let mut out: Vec<String> = parts
+        .into_iter()
+        .take(keep)
+        .map(|p| tidy(p, USER_INPUT_CAP, Marker::Rest, host))
+        .collect();
+    if total > keep {
+        out.push(format!("[{} more]", total - keep));
+    }
+    out
 }
 
 // ── sizes ─────────────────────────────────────────────────────────────────────
@@ -1204,5 +1264,256 @@ mod tests {
                 "the redactor writes {marker}, which chat_safe does not know"
             );
         }
+    }
+
+    // ── the cap must not create a secret ──────────────────────────────────────
+
+    /// Text that is no secret, but is one once cut at the right byte: a key's
+    /// prefix and its body run on into more key characters.
+    fn secret_shapes() -> Vec<String> {
+        vec![
+            format!("AKIA{}", "Q".repeat(40)),
+            format!("AIza{}", "a".repeat(60)),
+        ]
+    }
+
+    /// `pad` units, then `secret`: long enough to be cut.
+    fn padded(unit: &str, count: usize, secret: &str) -> String {
+        format!("{}{secret}", unit.repeat(count))
+    }
+
+    fn assert_settled(msg: &ServerMsg, what: &str) {
+        assert!(is_chat_safe(msg, HOST), "not a fixed point: {what}");
+    }
+
+    /// The pad counts that put the cut near every alignment of the secret:
+    /// all of them around the cap, a coarse sweep below it.
+    fn pad_counts(cap_bytes: usize, unit_len: usize) -> Vec<usize> {
+        let edge = cap_bytes / unit_len;
+        let mut counts: Vec<usize> = (0..=edge + 5).step_by(997).collect();
+        counts.extend(edge.saturating_sub(60)..=edge + 5);
+        counts
+    }
+
+    fn probe_all_paths(unit: &str, shape: &str, counts: impl Fn(usize) -> Vec<usize>) {
+        for (cap_bytes, path) in [
+            (TOOL_OUTPUT_CAP, "tool output"),
+            (TEXT_CAP, "text"),
+            (SUMMARY_CAP, "summary"),
+        ] {
+            for n in counts(cap_bytes) {
+                let text = padded(unit, n, shape);
+                let block = match path {
+                    "tool output" => result(&text, false),
+                    "text" => TurnBlock::text(text.clone()),
+                    _ => call("Bash", &text, "x"),
+                };
+                let msg = turns_msg(vec![turn("t0", "hi", vec![block])]);
+                let once = chat_safe(msg, HOST);
+                assert_settled(&once, &format!("{path}, {n} x {unit:?} + {shape}"));
+                assert!(json(&once).len() < 2 * (TOOL_OUTPUT_CAP + 1024));
+            }
+        }
+    }
+
+    #[test]
+    fn a_cut_that_lands_on_a_key_prefix_is_still_a_fixed_point() {
+        // Exactly the case: AKIA + 16 capitals, then the marker.
+        for shape in secret_shapes() {
+            let marker_len = Marker::Tool.text(HOST).len();
+            let tail = shape.chars().last().unwrap().to_string().repeat(100);
+            let text = padded(
+                " ",
+                TOOL_OUTPUT_CAP - marker_len - 20,
+                &format!("{shape}{tail}"),
+            );
+            let msg = turns_msg(vec![turn("t0", "hi", vec![result(&text, false)])]);
+            let once = chat_safe(msg, HOST);
+            assert_settled(&once, &shape);
+        }
+    }
+
+    #[test]
+    fn the_cut_boundary_sweep_holds_for_every_path_and_secret_shape() {
+        for shape in secret_shapes() {
+            for unit in [" ", "\u{e9}", "\u{65e5}"] {
+                probe_all_paths(unit, &shape, |c| pad_counts(c, unit.len()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_cap_is_swept_at_every_pad() {
+        for shape in secret_shapes() {
+            let mut counts: Vec<usize> = (0..SUMMARY_CAP + 6).collect();
+            counts.sort_unstable();
+            for n in counts {
+                let text = padded(" ", n, &shape);
+                let msg = turns_msg(vec![turn("t0", "hi", vec![call("Bash", &text, "x")])]);
+                assert_settled(&chat_safe(msg, HOST), &format!("summary pad {n}"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_that_never_settles_becomes_the_fixed_text() {
+        // The redactor grows `Authorization: Bearer <token>` on every pass of
+        // its own; here the fixed point is the fallback, which every cap fits.
+        assert!(UNSTABLE_TEXT.len() <= TOOL_NAME_CAP);
+        assert_eq!(redact(UNSTABLE_TEXT), UNSTABLE_TEXT);
+        assert_eq!(
+            tidy(
+                UNSTABLE_TEXT.to_owned(),
+                TOOL_NAME_CAP,
+                Marker::Ellipsis,
+                HOST
+            ),
+            UNSTABLE_TEXT
+        );
+    }
+
+    // ── counts and names are bounded ──────────────────────────────────────────
+
+    #[test]
+    fn user_parts_beyond_the_cap_end_in_a_count_and_stay_put_on_a_second_pass() {
+        let mut t = turn("t0", "hi", vec![]);
+        t.user_parts = (0..MAX_ITEMS + 30).map(|i| format!("part {i}")).collect();
+        let once = chat_safe(turns_msg(vec![t]), HOST);
+        let ServerMsg::SessionTurns { turns, .. } = &once else {
+            panic!()
+        };
+        let parts = &turns[0].user_parts;
+        assert_eq!(parts.len(), MAX_ITEMS);
+        assert_eq!(parts[0], "part 0");
+        assert_eq!(parts[MAX_ITEMS - 1], "[31 more]");
+        assert_settled(&once, "user_parts");
+
+        let mut few = turn("t0", "hi", vec![]);
+        few.user_parts = (0..MAX_ITEMS).map(|i| format!("p{i}")).collect();
+        let once = chat_safe(turns_msg(vec![few.clone()]), HOST);
+        let ServerMsg::SessionTurns { turns, .. } = &once else {
+            panic!()
+        };
+        assert_eq!(
+            turns[0].user_parts, few.user_parts,
+            "at the cap is kept whole"
+        );
+    }
+
+    #[test]
+    fn peer_messages_task_wakes_and_notices_are_counted_and_their_names_capped() {
+        let long = format!("{GH}{}", "n".repeat(10 * NAME_CAP));
+        let peer = |i: usize| PeerMessageItem {
+            from_name: Some(format!("{long}{i}")),
+            from_mode: Some(long.clone()),
+            from_socket: Some(long.clone()),
+            body: "hi".into(),
+            truncated: false,
+        };
+        let origin = TurnOrigin::PeerMessage {
+            items: (0..MAX_ITEMS + 5).map(peer).collect(),
+            omitted: 2,
+        };
+        let msg = ServerMsg::SessionTurnOrigin {
+            tag: "cody-1".into(),
+            turn_id: "t0".into(),
+            origin,
+            host: None,
+        };
+        let once = chat_safe(msg, HOST);
+        let ServerMsg::SessionTurnOrigin {
+            origin: TurnOrigin::PeerMessage { items, omitted },
+            ..
+        } = &once
+        else {
+            panic!()
+        };
+        assert_eq!((items.len(), *omitted), (MAX_ITEMS, 7));
+        for item in items {
+            for field in [&item.from_name, &item.from_mode, &item.from_socket] {
+                let field = field.as_deref().unwrap();
+                assert!(field.len() <= NAME_CAP && !field.contains(GH), "{field}");
+            }
+        }
+        assert_settled(&once, "peer messages");
+
+        let wake = |i: usize| TaskWakeItem {
+            task_id: None,
+            tool_use_id: None,
+            kind: "shell".into(),
+            outcome: "completed".into(),
+            description: format!("job {i}"),
+        };
+        let msg = ServerMsg::SessionTurnOrigin {
+            tag: "cody-1".into(),
+            turn_id: "t0".into(),
+            origin: TurnOrigin::TaskWake {
+                items: (0..MAX_ITEMS + 3).map(wake).collect(),
+                omitted: 0,
+            },
+            host: None,
+        };
+        let once = chat_safe(msg, HOST);
+        let ServerMsg::SessionTurnOrigin {
+            origin: TurnOrigin::TaskWake { items, omitted },
+            ..
+        } = &once
+        else {
+            panic!()
+        };
+        assert_eq!((items.len(), *omitted), (MAX_ITEMS, 3));
+        assert_settled(&once, "task wakes");
+
+        let msg = ServerMsg::SessionTurnOrigin {
+            tag: "cody-1".into(),
+            turn_id: "t0".into(),
+            origin: TurnOrigin::InjectedContext {
+                kind: format!("{GH}{long}"),
+                title: "t".into(),
+                text: String::new(),
+                truncated: false,
+            },
+            host: None,
+        };
+        let once = chat_safe(msg, HOST);
+        let ServerMsg::SessionTurnOrigin {
+            origin: TurnOrigin::InjectedContext { kind, .. },
+            ..
+        } = &once
+        else {
+            panic!()
+        };
+        assert!(kind.len() <= NAME_CAP && !kind.contains(GH));
+        assert_settled(&once, "injected kind");
+    }
+
+    #[test]
+    fn a_huge_turn_started_delta_with_only_fixed_parts_fits_the_frame_limit() {
+        let mut t = turn("t0", &"u".repeat(10 * USER_INPUT_CAP), vec![]);
+        t.user_parts = (0..5_000).map(|_| "p".repeat(USER_INPUT_CAP)).collect();
+        t.origin = Some(TurnOrigin::PeerMessage {
+            items: (0..5_000)
+                .map(|_| PeerMessageItem {
+                    from_name: Some("n".repeat(100_000)),
+                    from_mode: Some("m".repeat(100_000)),
+                    from_socket: Some("s".repeat(100_000)),
+                    body: "b".repeat(100_000),
+                    truncated: false,
+                })
+                .collect(),
+            omitted: 0,
+        });
+        let msg = ServerMsg::SessionTurnDelta {
+            tag: "cody-1".into(),
+            delta: TurnDelta::TurnStarted { turn: t },
+            host: None,
+        };
+        let once = chat_safe(msg, HOST);
+        assert!(
+            json(&once).len() <= 4 * 1024 * 1024,
+            "{}",
+            json(&once).len()
+        );
+        assert_settled(&once, "huge turn started");
     }
 }
