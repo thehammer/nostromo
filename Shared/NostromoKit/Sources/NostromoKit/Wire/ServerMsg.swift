@@ -36,6 +36,8 @@ public enum ServerMsg {
     case sessionTurnDelta(tag: String, delta: DaemonTurnDelta)
     /// A turn's origin changed in place (a background wake merged another event).
     case sessionTurnOrigin(tag: String, turnId: String, origin: TurnOriginWire)
+    /// A routed `session_attach` the primary will not serve (slice 1 of the read-only hosted chat).
+    case sessionAttachRefused(tag: String, reason: AttachRefusalReason)
     /// A permission request surfaced on the stream.
     case sessionPermissionRequest(tag: String, requestId: String, tool: String)
     /// The session's child process exited.
@@ -358,6 +360,22 @@ public struct SessionInfo: Decodable {
     }
 }
 
+// MARK: - AttachRefusalReason
+
+/// Why the primary refused a routed `session_attach`. Any reason this client does not know is
+/// `.unknown` (the phone treats it as "stays on the host").
+public enum AttachRefusalReason: String, Decodable, Equatable {
+    case staysOnHost = "stays_on_host"
+    case busy
+    case resync
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = AttachRefusalReason(rawValue: raw) ?? .unknown
+    }
+}
+
 // MARK: - SessionState
 
 /// Lifecycle state of a daemon-hosted session.
@@ -426,7 +444,7 @@ public enum ProblemKind: String, Decodable, Equatable {
 // MARK: - DaemonTurn / DaemonTurnDelta / DaemonTurnBlock
 
 /// Mirrors `stream_json::Turn` in Rust.
-public struct DaemonTurn: Decodable {
+public struct DaemonTurn: Codable {
     public let id:          String
     public let userInput:   String
     public let timestamp:   String?
@@ -461,6 +479,17 @@ public struct DaemonTurn: Decodable {
         case isComplete = "is_complete"
         case origin
         case userParts  = "user_parts"
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(userInput, forKey: .userInput)
+        try c.encodeIfPresent(timestamp, forKey: .timestamp)
+        try c.encode(blocks, forKey: .blocks)
+        try c.encode(isComplete, forKey: .isComplete)
+        try c.encodeIfPresent(origin, forKey: .origin)
+        try c.encode(userParts, forKey: .userParts)
     }
 
     public init(from decoder: Decoder) throws {
@@ -716,7 +745,7 @@ public struct TerminalOriginItem: Codable, Equatable {
     }
 }
 
-public struct DaemonAskOption: Decodable {
+public struct DaemonAskOption: Codable {
     public let label:       String
     public let description: String
 }
@@ -760,6 +789,8 @@ enum DaemonTimestamp {
         return f
     }()
 
+    static func format(_ date: Date) -> String { fractional.string(from: date) }
+
     static func parse(_ raw: String?) -> Date? {
         guard let raw else { return nil }
         return fractional.date(from: raw) ?? whole.date(from: raw)
@@ -767,7 +798,7 @@ enum DaemonTimestamp {
 }
 
 /// Mirrors `stream_json::TurnBlock` — tagged by `kind`.
-public enum DaemonTurnBlock: Decodable {
+public enum DaemonTurnBlock: Codable {
     /// `parentToolUseId`: the Agent/Task call a subagent said this under.
     case text(String, parentToolUseId: String? = nil)
     case toolCall(toolName: String, inputSummary: String, inputFull: String, meta: DaemonToolMeta = .none)
@@ -855,6 +886,57 @@ public enum DaemonTurnBlock: Decodable {
 }
 
 extension DaemonTurnBlock {
+    /// Writes the same wire shape `init(from:)` reads, so a cached turn decodes back to itself.
+    public func encode(to e: Encoder) throws {
+        var c = e.container(keyedBy: K.self)
+        func meta(_ m: DaemonToolMeta) throws {
+            try c.encodeIfPresent(m.toolUseId, forKey: .toolUseId)
+            try c.encodeIfPresent(m.parentToolUseId, forKey: .parentToolUseId)
+            try c.encodeIfPresent(m.target, forKey: .target)
+            if let ts = m.ts {
+                try c.encode(DaemonTimestamp.format(ts), forKey: .ts)
+            }
+        }
+        switch self {
+        case .text(let text, let parent):
+            try c.encode("text", forKey: .kind)
+            try c.encode(text, forKey: .text)
+            try c.encodeIfPresent(parent, forKey: .parentToolUseId)
+        case .toolCall(let name, let summary, let full, let m):
+            try c.encode("tool_call", forKey: .kind)
+            try c.encode(name, forKey: .toolName)
+            try c.encode(summary, forKey: .inputSummary)
+            try c.encode(full, forKey: .inputFull)
+            try meta(m)
+        case .toolResult(let content, let isError, let m):
+            try c.encode("tool_result", forKey: .kind)
+            try c.encode(content, forKey: .content)
+            try c.encode(isError, forKey: .isError)
+            try meta(m)
+        case .resultSummary(let ms, let cost, let isError, let interrupted):
+            try c.encode("result_summary", forKey: .kind)
+            try c.encode(ms, forKey: .durationMs)
+            try c.encode(cost, forKey: .costUsd)
+            try c.encode(isError, forKey: .isError)
+            try c.encode(interrupted, forKey: .interrupted)
+        case .errorMessage(let message):
+            try c.encode("error_message", forKey: .kind)
+            try c.encode(message, forKey: .message)
+        case .askQuestion(let question, let header, let options, let multi, let id):
+            try c.encode("ask_question", forKey: .kind)
+            try c.encode(question, forKey: .question)
+            try c.encode(header, forKey: .header)
+            try c.encode(options, forKey: .options)
+            try c.encode(multi, forKey: .multiSelect)
+            try c.encodeIfPresent(id, forKey: .toolUseId)
+        case .note(let kind, let text, let ts):
+            try c.encode("note", forKey: .kind)
+            try c.encode(kind, forKey: .noteKind)
+            try c.encode(text, forKey: .text)
+            try c.encodeIfPresent(ts, forKey: .ts)
+        }
+    }
+
     private static func decodeMeta(_ c: KeyedDecodingContainer<K>) throws -> DaemonToolMeta {
         DaemonToolMeta(
             toolUseId:       try c.decodeIfPresent(String.self, forKey: .toolUseId),
@@ -972,6 +1054,7 @@ extension ServerMsg {
         let tag: String; let turnId: String; let origin: TurnOriginWire
         enum CodingKeys: String, CodingKey { case tag, turnId = "turn_id", origin }
     }
+    private struct SessionAttachRefusedWrapper: Decodable { let tag: String; let reason: AttachRefusalReason }
     private struct SessionPermWrapper:       Decodable { let tag: String; let request_id: String; let tool: String }
     private struct SessionExitedWrapper:     Decodable { let tag: String; let exit_code: Int? }
     private struct FocusListWrapper:         Decodable { let focuses: [FocusMeta] }
@@ -1076,6 +1159,11 @@ extension ServerMsg {
         case "session_turn_delta":
             if let m = try? dec.decode(SessionTurnDeltaWrapper.self, from: data) {
                 return .sessionTurnDelta(tag: m.tag, delta: m.delta)
+            }
+
+        case "session_attach_refused":
+            if let m = try? dec.decode(SessionAttachRefusedWrapper.self, from: data) {
+                return .sessionAttachRefused(tag: m.tag, reason: m.reason)
             }
 
         case "session_turn_origin":

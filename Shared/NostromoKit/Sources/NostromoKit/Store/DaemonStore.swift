@@ -314,6 +314,10 @@ public final class DaemonStore: ObservableObject {
     /// The on-disk last-known content, or `nil` for the legacy transport (which keeps no content
     /// across a drop and clears the screen on disconnect, as it always has).
     private let cache: ContentCache?
+    /// The on-disk copy of the last few hosted conversations opened (read-only chat), or `nil`.
+    private let chatCache: HostedChatCache?
+    /// The one hosted chat that may be attached at a time, with its link/roster subscription.
+    private var hostedChat: (store: HostedChatStore, link: AnyCancellable)?
     /// Where the scope selection is kept: `UserDefaults.standard` in the app, a throwaway suite in tests.
     private let scopeDefaults: UserDefaults
     static let scopeDefaultsKey = "nostromo.hostScope"
@@ -329,9 +333,10 @@ public final class DaemonStore: ObservableObject {
     /// `cache` non-nil is the backplane mode: the cached collections survive a drop (marked
     /// `isStale`), and a relaunch starts from the saved snapshot.
     public init(client: any DaemonTransport, cache: ContentCache? = nil,
-                scopeDefaults: UserDefaults = .standard) {
+                chatCache: HostedChatCache? = nil, scopeDefaults: UserDefaults = .standard) {
         self.client = client
         self.cache = cache
+        self.chatCache = chatCache
         self.scopeDefaults = scopeDefaults
         self.scopeSelection = HostScope(storageValue: scopeDefaults.string(forKey: Self.scopeDefaultsKey))
         bind()
@@ -566,6 +571,9 @@ public final class DaemonStore: ObservableObject {
         isWiped = true
         missedUpdates = []
         cache?.wipe()
+        hostedChat?.store.retire()
+        hostedChat = nil
+        chatCache?.wipe()
         clearLastKnownContent()
         focusLayouts = [:]
         focusRegionStates = [:]
@@ -1056,6 +1064,22 @@ extension DaemonStore {
         if let existing = transcriptStores[tag] { return existing }
         let created = TranscriptStore(client: client)
         transcriptStores[tag] = created
+        return created
+    }
+
+    /// The read-only chat of `tag` on satellite `host`. At most one is attached at a time: asking for
+    /// another `(host, tag)` closes the previous one (detach). Not `@Published`; views observe the
+    /// returned store. The store hears about the link and the host roster from here, and attaches
+    /// and detaches by itself (it sends nothing else).
+    public func hostedChatStore(host: String, tag: String) -> HostedChatStore {
+        if let current = hostedChat, current.store.host == host, current.store.tag == tag { return current.store }
+        hostedChat?.store.retire()
+        let created = HostedChatStore(host: host, tag: tag, client: client, cache: chatCache)
+        let link = Publishers.CombineLatest($connected, $hostRoster)
+            .sink { [weak created] connected, roster in
+                created?.update(connected: connected, hostPresent: roster.records[host]?.connected == true)
+            }
+        hostedChat = (created, link)
         return created
     }
 
