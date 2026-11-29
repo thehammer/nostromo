@@ -191,9 +191,11 @@ unremarkable burst can be quiet and ride along with the next thing that wakes th
 
 Each step adds one new kind of difficulty. The existing agents are where an unclaimed event goes.
 
-1. **Mother jobs** (done), then terminal follow and peer messages observed.
+1. **Mother jobs** (done) and **terminal follow** (done, on its own lane). Peer messages observed
+   are still to come.
 2. **The PR loop:** checks, reviews, mergeability. Claimed by the focus that opened the PR; review
-   requests go to Perri. Review comments are the first untrusted text.
+   requests go to Perri. Review comments are the first untrusted text. Partly done: a focus is told
+   when a PR it owns needs attention (see "Next" below for what is missing).
 3. **After it ships:** deploys (ECS), Sentry, Datadog monitors. Claims pass from a PR to the release
    it rode in. The first rule that starts a triage session.
 4. **Tickets and time:** Jira (new assignments to Archie), timers, and silence (no review in two
@@ -229,12 +231,42 @@ already knew. Each one names a missing source.
 - **Sources in-process first.** The out-of-process plugin protocol waits until someone wants a
   source that is not Rust.
 
-## Known gaps after step 1
+## Next
+
+**Route what the relay reports into the PR lane.** The lane exists; what reaches it today is one
+summarised "needs attention", and only when the authored-PR list has read the PR.
+
+- A focus that owns a PR claims its subject (`github://owner/repo/pull/N`), so a review, a new
+  commit and a finished check are told as they happen, in the PR lane. Review text is untrusted
+  content: drawn fenced, never read by routing.
+- This removes the dependency on the list having read the PR, and lets the `gh` poller ask only
+  about PRs somebody claims.
+- A review request wakes Perri. Perri's queue already observes the plane; nothing starts a turn.
+- The loop guard then counts a push for every owned PR, job-opened ones included.
+
+After that, in the order above: peer messages observed, significance and expectations for the
+terminal, the browser.
+
+## Known gaps
+
+As of 2026-11-29.
 
 - Claims are in memory, rebuilt from job records at startup and on each feed pass.
 - PR outcomes are deduplicated twice: Jonesy's staged events, and the older per-job `pr_final`
   guard kept in front for parity.
 - Job titles travel as facts. They are agent-written text and belong in the content lane; they stay
   facts for now so the notice is byte-identical.
-- The windows and caps are constants in `jonesy-core`.
-- Nothing has run on a real host yet (see the hand-off doc).
+- The `gh` poller picks its candidates from job records, not from claims.
+- Auto-tell learns a PR's state only when the authored-PR list reads it: on relay events for the
+  repositories the relay covers, otherwise only while someone looks at the list.
+- A PR owned through a Mother job is told as a change of that job, and that path does not count a
+  fix that fails again as a loop. Only PR notices do.
+- Which PRs were told directly is kept in memory: a restart forgets a fix-and-fail loop in progress.
+- If a queued terminal message was already written when a follow stops, another terminal's output
+  in the same message can be told twice.
+- The envelope is CloudEvents-shaped but not yet CloudEvents: no event `id`, verification record or
+  data class (Jonesy's `docs/design.md`, "Planned additions").
+
+Tried on a host (Kobe): job notices through Jonesy, the relay as a source, the authored-PR list as
+an observer, and auto-tell for a job's PR. Not yet tried on a host: Perri's queue refreshing from
+the plane, PR notices for a PR a focus opened itself, and terminal follow on its lane.
