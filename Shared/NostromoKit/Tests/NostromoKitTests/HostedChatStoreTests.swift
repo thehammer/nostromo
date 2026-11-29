@@ -1023,6 +1023,9 @@ final class HostedChatStoreTests: XCTestCase {
         first.open()
         store.wipeAll()
         await first.waitUntilRetired()
+        // a wipe forgets the roster; the primary lists the hosts again on the next link
+        transport.frames.send(ServerMsg.decodeHosted(from: Data(ChatFrames.hosts(["studio", "kobe"]).utf8)))
+        await pump()
         transport.clearSent()
 
         let next = store.hostedChatStore(host: "studio", tag: "cody-1")
