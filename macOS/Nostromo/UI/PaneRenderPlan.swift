@@ -1,4 +1,5 @@
 import Foundation
+import NostromoKit
 
 /// Exactly what a rendered `PaneTree` must contain, by structural path
 /// (fix/detail-region-content-not-rendering — D1).
@@ -85,7 +86,7 @@ struct PaneRenderPlan: Equatable {
                 walk(child, path: "\(path).\(i)", leafPaths: &leafPaths, splitPaths: &splitPaths, tabsNodes: &tabsNodes)
             }
 
-        case .tabs(let children, let labels, let active):
+        case .tabs(let children, let labels, let active, _):
             // Same fallback as DynamicFocusView.buildTabs
             // (`tabs.first?.paneId ?? ""`) and TabRegionView.init
             // (`tabs.first?.paneId ?? activePaneId`) — all three must agree

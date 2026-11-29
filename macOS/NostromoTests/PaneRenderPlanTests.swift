@@ -1,6 +1,7 @@
 import XCTest
-// PaneTree, SplitDirection, and PaneRenderPlan are compiled into this target
-// directly (logic test — no host app, no window). No module imports needed.
+import NostromoKit
+// PaneRenderPlan is compiled into this target
+// directly (logic test — no host app, no window). Types come from NostromoKit.
 
 // MARK: - PaneRenderPlanTests
 
@@ -31,7 +32,7 @@ final class PaneRenderPlanTests: XCTestCase {
     }
 
     private func tabs(_ children: [PaneTree], _ labels: [String], active: Int) -> PaneTree {
-        .tabs(children: children, labels: labels, active: active)
+        .tabs(children: children, labels: labels, active: active, region: nil)
     }
 
     // MARK: 1. Plain leaf tree

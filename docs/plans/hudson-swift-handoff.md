@@ -59,11 +59,11 @@ The pattern each step followed, which this one should too:
 - **`.tabs(` reality.** The case gained `region:`. Sites that changed: the
   patterns in `Layout/` and `PaneLayout.swift`, 4 test helpers and 8
   constructions in `DaemonStoreTests`, and the iOS `RegionContainerView`
-  preview. The macOS module's OWN `PaneTree` (`Data/Models.swift`) shadows
-  the Kit's, so the macOS sources and tests that match `.tabs(`
-  (`PaneRenderPlan`, `DynamicFocusView`, its classifier and tests) are on that
-  type and did not change; the "38 uses in 18 files" figure counted them.
-  They change when that type is removed.
+  preview. The macOS module's own shadow `PaneTree`,
+  `SplitDirection`, `LayoutChange` and `LayoutChangeClassifier` are gone (PR
+  `macos-drop-shadow-pane-tree`): the macOS app uses the Kit's types (Hudson's
+  `Tree`), and its `.tabs(` patterns gained the fourth field (`_`) and
+  constructions `region: nil`.
 - **Unknown `kind`** is Hudson's now: first child, else leaf `unknown`.
   Hudson decodes only the FIRST child, so a malformed sibling no longer loses
   it (a tiny widening). `Decodable` only, as before.

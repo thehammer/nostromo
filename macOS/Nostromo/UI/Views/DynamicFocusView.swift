@@ -378,7 +378,7 @@ final class DynamicFocusView: NSView {
                 path: path,
                 reusing: previous
             )
-        case .tabs(let children, let labels, let active):
+        case .tabs(let children, let labels, let active, _):
             return makeTabsView(
                 children: children,
                 labels: labels,
@@ -671,7 +671,7 @@ final class DynamicFocusView: NSView {
         var allSucceeded = true
         for path in paths {
             if let region = tabRegionsByPath[path],
-               case .tabs(let children, _, let active)? = node(at: path, in: newTree),
+               case .tabs(let children, _, let active, _)? = node(at: path, in: newTree),
                children.indices.contains(active) {
                 let activePaneId = children[active].paneIds.first ?? ""
                 region.selectTab(activePaneId)
@@ -696,7 +696,7 @@ final class DynamicFocusView: NSView {
         var allSucceeded = true
         for path in paths {
             if let oldRegion = tabRegionsByPath[path],
-               case .tabs(let children, let labels, let active)? = node(at: path, in: newTree) {
+               case .tabs(let children, let labels, let active, _)? = node(at: path, in: newTree) {
 
                 // Drop bookkeeping for any pane this region no longer hosts.
                 let newPaneIds = Set(children.compactMap { $0.paneIds.first })
@@ -774,7 +774,7 @@ final class DynamicFocusView: NSView {
             case .split(_, let children, _):
                 guard let idx = Int(component), children.indices.contains(idx) else { return nil }
                 current = children[idx]
-            case .tabs(let children, _, _):
+            case .tabs(let children, _, _, _):
                 guard component.hasPrefix("tab"),
                       let idx = Int(component.dropFirst(3)),
                       children.indices.contains(idx)

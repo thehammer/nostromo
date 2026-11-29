@@ -1477,13 +1477,14 @@ struct CalendarSnapshot: Decodable {
 //   leaf:  { "kind": "leaf",  "pane_id": "repl" }
 //   split: { "kind": "split", "direction": "horizontal", "children": [...], "ratios": [0.5, 0.5] }
 //
-// macOS links NostromoKit and could use its versions of these types, but this
-// file still locally re-declares (and thereby shadows, within the macOS
-// module) `PaneTree`, `PaneContentWire` (+ its `Decodable`/`Equatable`),
-// `SplitDirection`, and `FocusLayoutModel`. `PaneFreshness` is no longer among
-// them — it was de-duplicated in favor of `NostromoKit.PaneFreshness`, which
-// is identical in shape and has no behavioural delta from the macOS copy it
-// replaced. The rest are NOT mechanical deletes: `NostromoKit`'s
+// `PaneTree` (`NostromoKit.PaneTree`, a typealias of `Hudson.Tree`),
+// `SplitDirection` (`Hudson.Direction`), `LayoutChange` and
+// `LayoutChangeClassifier` come from NostromoKit; the macOS module no longer
+// declares its own. This file still locally re-declares (and thereby shadows,
+// within the macOS module) `PaneContentWire` (+ its `Decodable`/`Equatable`)
+// and `FocusLayoutModel`. `PaneFreshness` is not among them — it was
+// de-duplicated in favor of `NostromoKit.PaneFreshness`. The remaining
+// shadows are NOT mechanical deletes: `NostromoKit`'s
 // `PaneContentWire: Decodable` throws on a malformed field where this file's
 // silently defaults (`?? [:]`, `?? []`) — unifying them is filed as a todo,
 // not done here. `.jsonSnapshot`/`.unknown`'s payload is `JSONValue` (below),
@@ -1491,81 +1492,6 @@ struct CalendarSnapshot: Decodable {
 // `PaneContentWire` still carries a bare `Any` for these two cases and
 // compares via `NSObject`/`isEqual` bridging; that divergence is also filed as
 // a todo rather than ported here.
-
-/// Direction a split lays its children out in.
-enum SplitDirection: String, Decodable, Equatable {
-    case horizontal
-    case vertical
-}
-
-/// A node in an agent-authored pane layout tree.
-///
-/// The Rust `#[serde(tag = "kind")]` encoding means each node has a `kind` discriminator.
-indirect enum PaneTree: Equatable {
-    case leaf(paneId: String)
-    case split(direction: SplitDirection, children: [PaneTree], ratios: [Double])
-    /// A region hosting several panes with exactly one frontmost (W1 —
-    /// curated-agent-views). `labels` is parallel to `children`.
-    case tabs(children: [PaneTree], labels: [String], active: Int)
-
-    /// A fresh focus: a single REPL leaf.
-    static let replLeaf = PaneTree.leaf(paneId: "repl")
-
-    /// All pane ids in left-to-right, depth-first order.
-    var paneIds: [String] {
-        switch self {
-        case .leaf(let id): return [id]
-        case .split(_, let children, _): return children.flatMap(\.paneIds)
-        case .tabs(let children, _, _): return children.flatMap(\.paneIds)
-        }
-    }
-}
-
-extension PaneTree: Decodable {
-    private enum CodingKeys: String, CodingKey {
-        case kind
-        case paneId    = "pane_id"
-        case direction
-        case children
-        case ratios
-        case labels
-        case active
-    }
-
-    init(from decoder: Decoder) throws {
-        let c    = try decoder.container(keyedBy: CodingKeys.self)
-        let kind = try c.decode(String.self, forKey: .kind)
-        switch kind {
-        case "leaf":
-            let id = try c.decode(String.self, forKey: .paneId)
-            self = .leaf(paneId: id)
-        case "split":
-            let dir      = try c.decode(SplitDirection.self, forKey: .direction)
-            let children = try c.decode([PaneTree].self,     forKey: .children)
-            let ratios   = try c.decode([Double].self,       forKey: .ratios)
-            self = .split(direction: dir, children: children, ratios: ratios)
-        case "tabs":
-            let children = try c.decode([PaneTree].self, forKey: .children)
-            let labels   = try c.decode([String].self,   forKey: .labels)
-            let active   = try c.decode(Int.self,        forKey: .active)
-            self = .tabs(children: children, labels: labels, active: active)
-        default:
-            // An unrecognised kind (a future node type this client version
-            // doesn't know about yet) must never throw — that would make the
-            // whole `focus_layout` frame undecodable — and must never
-            // fabricate a second `.replLeaf` the way this fallback used to:
-            // that silently created a *second* repl pane on the client.
-            // Degrade instead: decode the node's first child if it has one
-            // (best-effort — something renders), else a harmless non-repl
-            // placeholder leaf.
-            if let children = try? c.decode([PaneTree].self, forKey: .children), let first = children.first {
-                self = first
-            } else {
-                self = .leaf(paneId: "unknown")
-            }
-        }
-    }
-}
 
 // MARK: - Structured diff model (W2 — curated-agent-views)
 
