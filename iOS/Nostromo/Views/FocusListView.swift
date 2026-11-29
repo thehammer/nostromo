@@ -165,7 +165,7 @@ struct FocusListView: View {
 
 /// A focus on a satellite that the operator tapped. `(host, tag)` identifies it: a tag can equal the
 /// primary's.
-struct HostedFocusSelection: Identifiable {
+struct HostedFocusSelection: Identifiable, Hashable {
     let host: String
     let tag: String
     let label: String
