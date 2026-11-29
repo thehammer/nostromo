@@ -1097,7 +1097,7 @@ pub async fn apply_layout(state: &McpSharedState, args: &Value, pty_id: Option<&
     }
 
     // ── build + validate the tree through the existing PaneRegistry path ────
-    let tree = schema.tree.to_pane_tree();
+    let tree = schema.tree.to_tree();
     let set_result = {
         let mut reg = daemon.pane_registry.lock().unwrap();
         if !explicit_view {
