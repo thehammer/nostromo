@@ -1,12 +1,63 @@
 # Hudson content: mapping Nostromo and Maisie onto A2UI
 
-**Status:** evaluation, 2026-11-29. Companion to Hudson's `docs/content.md`
+**Status:** direction agreed 2026-11-29, subject to the spike below. Companion
+to Hudson's `docs/content.md`
 ([thehammer/hudson](https://github.com/thehammer/hudson)), which holds the
-generic argument and the recommendation. This file is the part that names
-real things: what Nostromo and Maisie actually show, how each would map,
-and the spike that would settle it.
+generic argument. This file is the part that names real things: what Nostromo
+and Maisie actually show, how each would map, the decision, and the spike
+that confirms or overturns it.
 
-Nothing here is decided. The recommendation in Hudson is a proposal.
+## Decision
+
+Hammer agreed the following on 2026-11-29. It is a direction, not yet a
+commitment: the spike is the gate.
+
+1. **Composed content travels as A2UI inside a Hudson pane.** Cards, lists,
+   forms, the review queue, `json_snapshot`. Hudson does not design a content
+   vocabulary of its own.
+2. **Document panes stay native.** Code, diffs, PR conversations and
+   terminals. Their value is anchors and emphasis, which A2UI does not have.
+3. **Approvals and decisions stay outside A2UI entirely.** They go through
+   Hudson's ask and Nostromo's decision registry. An agent never composes an
+   approval card.
+4. **Hudson keeps what A2UI lacks:** placement, pane state, audience, and
+   whether a surface was actually drawn.
+5. **Appearance is ours.** A2UI carries no theming, so the look (including any
+   glass material for chrome) is decided in our renderers.
+
+**The gate.** Adopt if spike parts 1, 2 and 4 are straightforward. Part 3 only
+confirms that documents stay native.
+
+**If the SwiftUI renderer is poor** but the protocol holds up: keep A2UI as
+the wire format and write our own renderer for it. That is still less work
+than inventing a vocabulary, and keeps the web renderers.
+
+**Rejected if** a custom component is as much work as a native pane, or a
+SwiftUI surface cannot live in an AppKit pane without focus or scrolling
+problems we cannot fix. Then we design a small vocabulary and say so here.
+
+## Hand-off
+
+**Owner: the session on the Mac**, after roadmap steps 3 and 4 (the Swift
+binding and the first renderer components). It needs Swift and a display,
+which the Linux session does not have.
+
+- Do the spike in a scratch app, not in the Nostromo apps. Throw it away.
+- Budget a day or two. If it is running long, that is a finding: stop and
+  write it up.
+- Write the result into this file as a `## Spike result` section: each of the
+  four parts as passed, failed or not attempted, with what was seen, and a
+  one-line verdict against the gate. Then change the status line above.
+- Also record what the "What was not checked" list at the end turned up,
+  the renderer's code quality above all.
+- Do not start adopting A2UI in NostromoKit or the daemon in the same change.
+  The verdict comes first.
+
+**Nothing else waits on this.** The Rust side (`hudson-core`, the daemon) has
+no work that depends on the answer until the verdict is in. The piece least
+understood is Maisie's: compiling its derived components to A2UI on the
+server. That is not part of this spike and does not block the Nostromo
+decision.
 
 ## The proposal in one paragraph
 
@@ -107,8 +158,7 @@ A2UI has no notion of these, so they stay Hudson's and the hosts':
 
 ## The spike
 
-For the session on the Mac, after steps 3 and 4. A day or two, thrown away
-afterwards. It needs only the A2UI repository's Swift packages and a
+It needs only the A2UI repository's Swift packages and a
 scratch app.
 
 1. **A composed card.** One Maisie-style card (say network status: a few
@@ -128,9 +178,7 @@ scratch app.
    `NSHostingView` inside a real pane and check focus, scrolling and
    resizing against a neighbouring AppKit pane.
 
-**Adopt for composed content** if 1 and 2 are straightforward and 4 has no
-surprises. **3 only decides whether documents stay native**, which is what
-the proposal assumes anyway.
+The gate these answer is under "Decision" above.
 
 ## What was not checked
 
