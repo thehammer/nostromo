@@ -617,6 +617,7 @@ fn a_candidate_names_the_job_and_its_pr_url() {
         Some(vec![PrCandidate {
             job_id: "j1".to_owned(),
             pr_url: FOREIGN.to_owned(),
+            finished_ms: None,
         }])
     );
 }
@@ -704,6 +705,96 @@ async fn an_open_pr_says_nothing_and_is_probed_again_no_sooner_than_five_minutes
     assert_eq!(t.probe.count(), 2, "the gap runs from the last probe");
     r.after(HOUR);
     assert_eq!(r.deliveries().len(), 1);
+}
+
+#[tokio::test]
+async fn an_open_pr_of_a_job_that_finished_within_two_hours_is_probed_every_cycle() {
+    let r = Rig::new();
+    let finished = r.now() - 10 * MIN;
+    r.jobs(&[pr_job("j1", FOREIGN).finished(finished)]);
+    settle(&r);
+    let t = tracker_for(&r);
+    let base = r.now();
+
+    cycle_at(&r, &t, base).await;
+    assert_eq!(t.probe.count(), 1);
+    assert_eq!(r.deliveries().len(), 1, "open: nothing to say");
+
+    cycle_at(&r, &t, base + 30 * SEC).await;
+    assert_eq!(t.probe.count(), 1, "not before the fast gap has run");
+    cycle_at(&r, &t, base + MIN).await;
+    assert_eq!(t.probe.count(), 2, "the next cycle probes it");
+    cycle_at(&r, &t, base + 2 * MIN).await;
+    assert_eq!(t.probe.count(), 3, "and the one after that");
+}
+
+#[tokio::test]
+async fn an_open_pr_of_a_job_that_finished_over_two_hours_ago_is_probed_every_five_minutes() {
+    let r = Rig::new();
+    let finished = r.now() - 2 * HOUR - MIN;
+    r.jobs(&[pr_job("j1", FOREIGN).finished(finished)]);
+    settle(&r);
+    let t = tracker_for(&r);
+    let base = r.now();
+
+    cycle_at(&r, &t, base).await;
+    assert_eq!(t.probe.count(), 1);
+    cycle_at(&r, &t, base + MIN).await;
+    cycle_at(&r, &t, base + 4 * MIN + 59 * SEC).await;
+    assert_eq!(t.probe.count(), 1, "not before five minutes");
+    cycle_at(&r, &t, base + 5 * MIN).await;
+    assert_eq!(t.probe.count(), 2, "at five minutes");
+}
+
+#[tokio::test]
+async fn a_pr_probed_fast_slows_to_five_minutes_when_its_job_passes_two_hours_old() {
+    let r = Rig::new();
+    // `settle` moves the clock on 30 s, so at `base` the job is 110 s short
+    // of two hours old, at `base + 1 min` 50 s short and at `base + 2 min`
+    // 10 s over.
+    let finished = r.now() - 2 * HOUR + 140 * SEC;
+    r.jobs(&[pr_job("j1", FOREIGN).finished(finished)]);
+    settle(&r);
+    let t = tracker_for(&r);
+    let base = r.now();
+
+    cycle_at(&r, &t, base).await;
+    cycle_at(&r, &t, base + MIN).await;
+    assert_eq!(t.probe.count(), 2, "still inside the window: every cycle");
+
+    // The job is over two hours old by now: this probe is made on the fast
+    // gap, and its outcome sets the slow one.
+    cycle_at(&r, &t, base + 2 * MIN).await;
+    assert_eq!(t.probe.count(), 3);
+    cycle_at(&r, &t, base + 3 * MIN).await;
+    assert_eq!(
+        t.probe.count(),
+        3,
+        "outside the window: the five-minute gap"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_probe_still_backs_off_for_a_recently_finished_job() {
+    let r = Rig::new();
+    let finished = r.now() - 10 * MIN;
+    r.jobs(&[pr_job("j1", FOREIGN).finished(finished)]);
+    settle(&r);
+    let t = tracker_for(&r);
+    t.probe.answer(FOREIGN_CANON, Err(ProbeError::Spawn));
+    let base = r.now();
+
+    cycle_at(&r, &t, base).await;
+    assert_eq!(t.probe.count(), 1);
+    cycle_at(&r, &t, base + MIN).await;
+    cycle_at(&r, &t, base + 4 * MIN + 59 * SEC).await;
+    assert_eq!(
+        t.probe.count(),
+        1,
+        "a failure backs off five minutes, not one"
+    );
+    cycle_at(&r, &t, base + 5 * MIN).await;
+    assert_eq!(t.probe.count(), 2);
 }
 
 #[tokio::test]

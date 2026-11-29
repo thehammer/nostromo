@@ -383,6 +383,7 @@ impl State {
                 Some(PrCandidate {
                     job_id: id.clone(),
                     pr_url: rec.snapshot.pr_url.clone()?,
+                    finished_ms: rec.finished_ms,
                 })
             })
             .collect();
