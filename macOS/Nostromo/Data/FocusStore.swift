@@ -152,7 +152,8 @@ final class FocusStore {
                 session_summary: f.sessionSummary,
                 initial_model:   f.initialModel,
                 initial_effort:  f.initialEffort,
-                no_codebase:     f.noCodebase ? true : nil
+                no_codebase:     f.noCodebase ? true : nil,
+                label:           Focus.normalizedLabel(f.label)
             )
         }
     }

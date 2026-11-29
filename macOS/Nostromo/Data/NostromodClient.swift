@@ -1841,6 +1841,9 @@ class NostromodClient {
         var initial_effort: String? = nil
         /// True for a focus with no codebase (it runs in a private folder). Omitted when false.
         var no_codebase: Bool? = nil
+        /// The operator's label for the focus (the sidebar name; may be a Jira key). Nil when
+        /// unset or blank, and then omitted from the JSON.
+        var label: String? = nil
     }
 
     private struct FocusRegistryPushMsg: Encodable {
