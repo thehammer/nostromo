@@ -48,7 +48,7 @@ public enum TabPlan {
                 for (i, child) in children.enumerated() {
                     walk(child, path: RegionPath.splitChild(path, i), suppliedLabel: nil)
                 }
-            case .tabs(let children, let labels, _):
+            case .tabs(let children, let labels, _, _):
                 for (i, child) in children.enumerated() {
                     let label = i < labels.count ? labels[i] : nil
                     walk(child, path: RegionPath.tabChild(path, i), suppliedLabel: label)

@@ -25,7 +25,7 @@ final class TabPlanTests: XCTestCase {
     }
 
     private func tabs(_ children: [PaneTree], _ labels: [String], active: Int) -> PaneTree {
-        .tabs(children: children, labels: labels, active: active)
+        .tabs(children: children, labels: labels, active: active, region: nil)
     }
 
     // MARK: - Ordering: repl first, tabs runs contiguous, nothing dropped/duplicated

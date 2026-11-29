@@ -6,8 +6,8 @@
 // These types are consumed by DaemonStore on both iOS and macOS.
 // The macOS app additionally defines its own AppKit-coupled variants
 // in Models.swift; those shadow these types within the macOS module.
-
 import Foundation
+import Hudson
 import os
 
 /// Wire-decode complaints. Deliberately its own category: a lenient decoder
@@ -16,87 +16,18 @@ import os
 /// never sent any.
 private let wireLog = Logger(subsystem: "com.hammer.nostromo", category: "wire")
 
-// MARK: - SplitDirection
+// MARK: - Pane tree (Hudson's)
 
-/// Axis of a split node in a pane tree.
-/// `.horizontal` means a vertical divider (left | right),
-/// `.vertical` means a horizontal divider (top | bottom).
-public enum SplitDirection: String, Decodable, Equatable {
-    case horizontal
-    case vertical
-}
+/// Axis of a split node in a pane tree (Hudson's `Direction`).
+public typealias SplitDirection = Hudson.Direction
 
-// MARK: - PaneTree
+/// Recursive pane tree (Hudson's `Tree`), under Nostromo's historical name.
+public typealias PaneTree = Hudson.Tree
 
-/// Recursive pane tree. Leaf nodes hold a `pane_id`; split nodes contain
-/// two or more ordered children with corresponding layout ratios; `tabs`
-/// nodes (W1 — curated-agent-views) host several panes with exactly one
-/// frontmost, `labels` parallel to `children`.
-public indirect enum PaneTree: Equatable {
-    case leaf(paneId: String)
-    case split(direction: SplitDirection, children: [PaneTree], ratios: [Double])
-    case tabs(children: [PaneTree], labels: [String], active: Int)
-
+extension PaneTree {
     /// Convenience: a single `"repl"` leaf (the initial state for every focus).
+    /// Hudson knows no pane by name, so this stays here.
     public static let replLeaf = PaneTree.leaf(paneId: "repl")
-
-    /// Ordered list of all leaf pane IDs (depth-first).
-    public var paneIds: [String] {
-        switch self {
-        case .leaf(let paneId):
-            return [paneId]
-        case .split(_, let children, _):
-            return children.flatMap { $0.paneIds }
-        case .tabs(let children, _, _):
-            return children.flatMap { $0.paneIds }
-        }
-    }
-}
-
-extension PaneTree: Decodable {
-    private enum K: String, CodingKey {
-        case kind
-        case paneId    = "pane_id"
-        case direction
-        case children
-        case ratios
-        case labels
-        case active
-    }
-
-    public init(from d: Decoder) throws {
-        let c = try d.container(keyedBy: K.self)
-        switch try c.decode(String.self, forKey: .kind) {
-        case "leaf":
-            self = .leaf(paneId: try c.decode(String.self, forKey: .paneId))
-        case "split":
-            self = .split(
-                direction: try c.decode(SplitDirection.self, forKey: .direction),
-                children:  try c.decode([PaneTree].self,     forKey: .children),
-                ratios:    try c.decode([Double].self,       forKey: .ratios)
-            )
-        case "tabs":
-            self = .tabs(
-                children: try c.decode([PaneTree].self, forKey: .children),
-                labels:   try c.decode([String].self,   forKey: .labels),
-                active:   try c.decode(Int.self,        forKey: .active)
-            )
-        default:
-            // An unrecognised kind (a future node type this client version
-            // doesn't know about yet) must never throw — that would make the
-            // whole `focus_layout` frame undecodable — and must never
-            // fabricate a second `.replLeaf` (the pre-existing macOS-side
-            // fallback did exactly that, silently creating a duplicate repl
-            // pane on the client). Degrade instead: decode the node's first
-            // child if it has one (best-effort — something renders), else a
-            // harmless non-repl placeholder leaf.
-            if let children = try? c.decode([PaneTree].self, forKey: .children), let first = children.first {
-                self = first
-            } else {
-                self = .leaf(paneId: "unknown")
-            }
-        }
-    }
 }
 
 // MARK: - PrListItemModel

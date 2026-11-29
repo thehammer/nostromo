@@ -2,6 +2,14 @@
   "originHash" : "37829c9126bbb763abb2786876e625b9d138921a9107609becf937388d4dfa54",
   "pins" : [
     {
+      "identity" : "hudson",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/thehammer/hudson",
+      "state" : {
+        "revision" : "abec8e0d495c5d6ee0481ebcf878246a494c0e9e"
+      }
+    },
+    {
       "identity" : "swift-argument-parser",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-argument-parser",

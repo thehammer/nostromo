@@ -326,7 +326,7 @@ extension PaneTree {
             return []
         case .split(_, let children, _):
             return children.flatMap { $0.activeTabsLeaves }
-        case .tabs(let children, _, let active):
+        case .tabs(let children, _, let active, _):
             var results = children.flatMap { $0.activeTabsLeaves }
             if children.indices.contains(active) {
                 results.append(Self.firstLeaf(children[active]))
@@ -344,7 +344,7 @@ extension PaneTree {
             return paneId
         case .split(_, let children, _):
             return children.first.map(firstLeaf) ?? "unknown"
-        case .tabs(let children, _, let active):
+        case .tabs(let children, _, let active, _):
             let index = children.indices.contains(active) ? active : 0
             return children.indices.contains(index) ? firstLeaf(children[index]) : "unknown"
         }

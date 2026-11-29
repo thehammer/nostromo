@@ -100,7 +100,7 @@ public enum LayoutChangeClassifier {
                 sigs += splitSignature(child, path: RegionPath.splitChild(path, i))
             }
             return sigs
-        case .tabs(let children, _, _):
+        case .tabs(let children, _, _, _):
             var sigs: [SplitSig] = []
             for (i, child) in children.enumerated() {
                 sigs += splitSignature(child, path: RegionPath.tabChild(path, i))
@@ -146,7 +146,7 @@ public enum LayoutChangeClassifier {
             for i in 0..<min(oldChildren.count, newChildren.count) {
                 collectTabsDiffs(oldChildren[i], newChildren[i], path: RegionPath.splitChild(path, i), membership: &membership, active: &active)
             }
-        case (.tabs(let oldChildren, let oldLabels, let oldActive), .tabs(let newChildren, let newLabels, let newActive)):
+        case (.tabs(let oldChildren, let oldLabels, let oldActive, _), .tabs(let newChildren, let newLabels, let newActive, _)):
             let oldIds = oldChildren.map(\.paneIds)
             let newIds = newChildren.map(\.paneIds)
             if oldIds != newIds || oldLabels != newLabels {

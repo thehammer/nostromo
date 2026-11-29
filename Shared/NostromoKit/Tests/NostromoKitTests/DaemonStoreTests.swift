@@ -178,11 +178,11 @@ final class DaemonStoreTests: XCTestCase {
 
         let treeActive0 = PaneTree.split(direction: .horizontal, children: [
             .leaf(paneId: "repl"),
-            .tabs(children: [.leaf(paneId: "a"), .leaf(paneId: "b")], labels: ["A", "B"], active: 0)
+            .tabs(children: [.leaf(paneId: "a"), .leaf(paneId: "b")], labels: ["A", "B"], active: 0, region: nil)
         ], ratios: [0.5, 0.5])
         let treeActive1 = PaneTree.split(direction: .horizontal, children: [
             .leaf(paneId: "repl"),
-            .tabs(children: [.leaf(paneId: "a"), .leaf(paneId: "b")], labels: ["A", "B"], active: 1)
+            .tabs(children: [.leaf(paneId: "a"), .leaf(paneId: "b")], labels: ["A", "B"], active: 1, region: nil)
         ], ratios: [0.5, 0.5])
 
         await deliver(.focusLayout(tag: tag, tree: treeActive0, focusedPane: nil), via: client)
@@ -201,7 +201,7 @@ final class DaemonStoreTests: XCTestCase {
         let client = await NetworkClient()
         let store  = await DaemonStore(client: client)
         let tag = "focus1"
-        let tree = PaneTree.tabs(children: [.leaf(paneId: "a"), .leaf(paneId: "b")], labels: ["A", "B"], active: 0)
+        let tree = PaneTree.tabs(children: [.leaf(paneId: "a"), .leaf(paneId: "b")], labels: ["A", "B"], active: 0, region: nil)
 
         await deliver(.focusLayout(tag: tag, tree: tree, focusedPane: nil), via: client)
         let before = await store.focusRegionStates[tag]
@@ -219,7 +219,7 @@ final class DaemonStoreTests: XCTestCase {
         let client = await NetworkClient()
         let store  = await DaemonStore(client: client)
         let tag = "focus1"
-        let tree = PaneTree.tabs(children: [.leaf(paneId: "a"), .leaf(paneId: "b")], labels: ["A", "B"], active: 0)
+        let tree = PaneTree.tabs(children: [.leaf(paneId: "a"), .leaf(paneId: "b")], labels: ["A", "B"], active: 0, region: nil)
 
         await deliver(.focusLayout(tag: tag, tree: tree, focusedPane: nil), via: client)
         let before = await store.focusRegionStates[tag]
@@ -242,7 +242,7 @@ final class DaemonStoreTests: XCTestCase {
 
         let tree = PaneTree.split(direction: .horizontal, children: [
             .leaf(paneId: "repl"),
-            .tabs(children: [.leaf(paneId: "a"), .leaf(paneId: "b")], labels: ["A", "B"], active: 0)
+            .tabs(children: [.leaf(paneId: "a"), .leaf(paneId: "b")], labels: ["A", "B"], active: 0, region: nil)
         ], ratios: [0.5, 0.5])
         await deliver(.focusLayout(tag: tag, tree: tree, focusedPane: nil), via: client)
 
@@ -285,8 +285,8 @@ final class DaemonStoreTests: XCTestCase {
 
     private func twoRegionTree() -> PaneTree {
         .split(direction: .horizontal, children: [
-            .tabs(children: [.leaf(paneId: "a"), .leaf(paneId: "b")], labels: ["A", "B"], active: 0),
-            .tabs(children: [.leaf(paneId: "c"), .leaf(paneId: "d")], labels: ["C", "D"], active: 0)
+            .tabs(children: [.leaf(paneId: "a"), .leaf(paneId: "b")], labels: ["A", "B"], active: 0, region: nil),
+            .tabs(children: [.leaf(paneId: "c"), .leaf(paneId: "d")], labels: ["C", "D"], active: 0, region: nil)
         ], ratios: [0.5, 0.5])
     }
 
@@ -512,7 +512,7 @@ final class DaemonStoreTests: XCTestCase {
             "sanity check: \"c\" must be recorded unread in \"root.1\" before that region is ever dropped")
 
         // Collapse to a single tabs node at root — "root.1", "c", and "d" no longer exist anywhere in the tree.
-        let collapsed = PaneTree.tabs(children: [.leaf(paneId: "a"), .leaf(paneId: "b")], labels: ["A", "B"], active: 0)
+        let collapsed = PaneTree.tabs(children: [.leaf(paneId: "a"), .leaf(paneId: "b")], labels: ["A", "B"], active: 0, region: nil)
         await deliver(.focusLayout(tag: tag, tree: collapsed, focusedPane: nil), via: client)
 
         let unreadAfter = await store.focusRegionStates[tag]?.isUnread(

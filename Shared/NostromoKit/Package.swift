@@ -13,6 +13,11 @@ let package = Package(
             targets: ["NostromoKit"]
         ),
     ],
+    dependencies: [
+        // Hudson: the display layer Nostromo is moving onto, one piece at a time. Pinned to a
+        // merge commit on its `main` (a squash would have orphaned the pin).
+        .package(url: "https://github.com/thehammer/hudson", revision: "abec8e0d495c5d6ee0481ebcf878246a494c0e9e"),
+    ],
     targets: [
         // A few lines of Objective-C: Swift cannot catch an NSException (see ObjCExceptionGuard).
         .target(
@@ -21,7 +26,10 @@ let package = Package(
         ),
         .target(
             name: "NostromoKit",
-            dependencies: ["NostromoObjCGuard"],
+            dependencies: [
+                "NostromoObjCGuard",
+                .product(name: "Hudson", package: "hudson"),
+            ],
             path: "Sources/NostromoKit"
         ),
         .testTarget(

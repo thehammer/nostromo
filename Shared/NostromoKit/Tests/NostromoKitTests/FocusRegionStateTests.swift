@@ -29,7 +29,7 @@ final class FocusRegionStateTests: XCTestCase {
     }
 
     private func tabs(_ children: [PaneTree], _ labels: [String], active: Int) -> PaneTree {
-        .tabs(children: children, labels: labels, active: active)
+        .tabs(children: children, labels: labels, active: active, region: nil)
     }
 
     /// The region path this wedge actually uses everywhere (W6 adds real

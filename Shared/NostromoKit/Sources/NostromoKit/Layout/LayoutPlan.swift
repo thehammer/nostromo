@@ -190,7 +190,7 @@ private func regionNode(
             shares: normalisedShares(ratios: ratios, childCount: children.count)
         )
 
-    case .tabs(let children, let labels, _):
+    case .tabs(let children, let labels, _, _):
         // `active` is deliberately ignored here. Which tab is frontmost is
         // `FocusRegionState`'s job, not the plan's: the daemon's `active`
         // pointer reaches it through `LayoutChangeClassifier`'s five-way
@@ -388,7 +388,7 @@ extension LayoutRegions {
     /// tree's own pointers, not only of `focused_pane`.
     public static func activePane(forRegion regionPath: String, in tree: PaneTree) -> String? {
         func walk(_ node: PaneTree, _ nodePath: String) -> String? {
-            if nodePath == regionPath, case .tabs(let children, _, let active) = node {
+            if nodePath == regionPath, case .tabs(let children, _, let active, _) = node {
                 let index = children.indices.contains(active) ? active : 0
                 guard children.indices.contains(index) else { return nil }
                 return firstLeafPaneId(children[index])
@@ -401,7 +401,7 @@ extension LayoutRegions {
                     if let found = walk(child, RegionPath.splitChild(nodePath, index)) { return found }
                 }
                 return nil
-            case .tabs(let children, _, _):
+            case .tabs(let children, _, _, _):
                 for (index, child) in children.enumerated() {
                     if let found = walk(child, RegionPath.tabChild(nodePath, index)) { return found }
                 }
@@ -431,7 +431,7 @@ private func firstLeafPaneId(_ node: PaneTree) -> String? {
             if let found = firstLeafPaneId(child) { return found }
         }
         return nil
-    case .tabs(let children, _, let active):
+    case .tabs(let children, _, let active, _):
         let index = children.indices.contains(active) ? active : 0
         guard children.indices.contains(index) else { return nil }
         return firstLeafPaneId(children[index])
