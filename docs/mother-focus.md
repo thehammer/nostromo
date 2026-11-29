@@ -293,7 +293,9 @@ already announced silences a later close.
 - **The poll.** `gh pr view <url> --json state,mergedAt` (no shell, 20 s timeout, stderr discarded),
   `MERGED`, `CLOSED` or `OPEN`. Rate limits: a job is probed at most once every 50 seconds (so, in
   practice, once per cycle) while it finished under two hours ago, and at most once every 5 minutes
-  after that or when its finish time is unknown; a cycle (every 60 s) starts at most 20 probes, the
+  after that or while it is still running. A PR first probed while its job was still running (the usual
+  case: the job opens the PR, then finishes) moves to the fast gap as soon as the job finishes, without
+  waiting out the five minutes it was given. A cycle (every 60 s) starts at most 20 probes, the
   oldest-checked first; after a failed probe the job backs off 5, 10, 20, 40 and at most 60 minutes,
   however recently the job finished. Tracking ends on a merge, a close, 14 days after the job
   finished, or when the job leaves the feed.

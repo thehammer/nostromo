@@ -413,7 +413,23 @@ impl PrTracker {
                 continue;
             }
             let schedule = book.schedules.get(&id);
-            if !swept && schedule.is_some_and(|s| now < s.next_ok_ms) {
+            // A schedule is set when a probe settles, from what is known then.
+            // A job often opens its PR while still running (no finish time, so
+            // the slow gap) and finishes soon after; its PR is probed fast
+            // from then on, without waiting out the slow gap it was given.
+            // A failed probe's backoff is never shortened.
+            let in_fast_window = book
+                .finished
+                .get(&id)
+                .is_some_and(|f| now - f < FAST_WINDOW_MS);
+            let next_ok = schedule.map(|s| {
+                if s.failures == 0 && in_fast_window {
+                    s.next_ok_ms.min(s.last_checked_ms + FAST_PROBE_GAP_MS)
+                } else {
+                    s.next_ok_ms
+                }
+            });
+            if !swept && next_ok.is_some_and(|ok| now < ok) {
                 continue;
             }
             due.push((schedule.map(|s| s.last_checked_ms), id, pr));
