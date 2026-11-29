@@ -3011,6 +3011,35 @@ mod tests {
         assert!(!rig.opened("one-too-many"));
     }
 
+    #[tokio::test]
+    async fn a_work_satellite_answers_no_routed_read_and_opens_no_peer() {
+        let mut rig = RoutedRig::new();
+        rig.set_registry(vec![focus("cody-b", "/code/blog")]);
+        // A crafted primary asks anyway: `personal` is false for a work host.
+        for (id, msg) in [
+            ("r1", ClientMsg::SessionList { host: None }),
+            (
+                "a1",
+                ClientMsg::SessionAttach {
+                    tag: "cody-b".into(),
+                    host: None,
+                },
+            ),
+        ] {
+            handle_request(
+                &rig.env,
+                &rig.shared,
+                &mut rig.routed,
+                &rig.out,
+                false,
+                id.to_string(),
+                msg,
+            );
+            assert!(!rig.opened(id), "{id}: a work host opens no routed peer");
+        }
+        rig.assert_silent().await;
+    }
+
     /// The frames of an attach, fed by hand, through `serve_routed`.
     struct AttachTask {
         feed: mpsc::UnboundedSender<ServerMsg>,
