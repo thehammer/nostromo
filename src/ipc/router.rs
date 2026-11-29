@@ -1517,6 +1517,101 @@ mod tests {
         }
     }
 
+    /// What an exempted repository's work looks like after the satellite's own
+    /// filter: a personal satellite whose `[uplink]` table exempts `admin-portal`.
+    fn published_by_a_satellite_exempting_admin_portal() -> Vec<ServerMsg> {
+        let cfg: crate::config::Config = toml::from_str(
+            "host_name = \"kobe\"\n[uplink]\nurl = \"ws://primary.example:47101\"\negress = \"personal\"\nphi_repos_exempt = [\"admin-portal\"]\n",
+        )
+        .unwrap();
+        let setup = cfg.satellite_setup().unwrap();
+        let mut fwd = crate::ipc::uplink::Forwarder::new(
+            setup.host.clone(),
+            setup.uplink.egress,
+            [7u8; 32],
+            SensitiveTags::default(),
+            setup.phi_repos,
+            None,
+        );
+        let focus = |tag: &str, path: &str| -> crate::ipc::protocol::FocusMeta {
+            serde_json::from_value(serde_json::json!({
+                "tag": tag, "display_name": "name", "agent_name": "cody",
+                "is_built_in": false, "project_path": path,
+            }))
+            .unwrap()
+        };
+        let list = ServerMsg::FocusListResp {
+            focuses: vec![
+                focus("cody-ap", "/code/admin-portal"),
+                focus("cody-blog", "/code/blog"),
+            ],
+            host: None,
+        };
+        let jobs: ServerMsg = serde_json::from_value(serde_json::json!({
+            "type": "mother_jobs",
+            "jobs": [{
+                "id": "aaaaaaaa", "state": "awaiting", "title": "t",
+                "repo": "/code/admin-portal", "question": "q",
+                "plan_path": "/code/admin-portal/plan.md", "activity": "gate_hold",
+            }],
+        }))
+        .unwrap();
+        let count = ServerMsg::ApprovalPending {
+            tag: "cody-ap".into(),
+            count: 2,
+            host: None,
+        };
+        [list, jobs, count]
+            .into_iter()
+            .map(|m| {
+                fwd.publish(m)
+                    .expect("the exempted repo's frame leaves the satellite")
+            })
+            .collect()
+    }
+
+    fn same_frame(a: &ServerMsg, b: &ServerMsg) -> bool {
+        serde_json::to_value(a).unwrap() == serde_json::to_value(b).unwrap()
+    }
+
+    #[test]
+    fn an_exempted_repos_frames_are_admitted_from_a_personal_satellite_and_sent_on_to_devices_unchanged(
+    ) {
+        let tags = SensitiveTags::default();
+        let kobe = rec("kobe", Egress::Personal);
+        for frame in published_by_a_satellite_exempting_admin_portal() {
+            let admitted = ingest_from_satellite(&kobe, frame.clone(), &tags)
+                .unwrap_or_else(|d| panic!("{d:?}: {frame:?}"));
+            assert!(same_frame(&admitted, &frame), "ingest passes it as it is");
+            let sent = outbound(PeerTrust::Tcp, admitted, &tags)
+                .unwrap_or_else(|| panic!("a device is sent {frame:?}"));
+            assert!(
+                same_frame(&sent, &frame),
+                "the per-device filter leaves it alone"
+            );
+        }
+    }
+
+    #[test]
+    fn the_primary_and_the_per_device_filter_judge_a_frame_by_its_tags_not_by_a_repository_list() {
+        // The satellite is where a repository is recognised as PHI. Past it,
+        // only the sensitive tags decide, so the same frame is refused when its
+        // focus is marked sensitive.
+        let frames = published_by_a_satellite_exempting_admin_portal();
+        let kobe = rec("kobe", Egress::Personal);
+        let tags = SensitiveTags::in_memory();
+        tags.mark_tag("cody-ap");
+        let count = frames
+            .iter()
+            .find(|m| matches!(m, ServerMsg::ApprovalPending { .. }))
+            .unwrap();
+        assert_eq!(
+            ingest_from_satellite(&kobe, count.clone(), &tags).unwrap_err(),
+            IngestDrop::Egress
+        );
+        assert!(outbound(PeerTrust::Tcp, count.clone(), &tags).is_none());
+    }
+
     #[test]
     fn administrative_and_host_less_frames_are_never_ingested() {
         let tags = SensitiveTags::default();
