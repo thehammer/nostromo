@@ -979,7 +979,11 @@ async fn a_phantom_turn_gives_its_message_back_to_the_next_echo() {
     login::on_turn_discarded(&shared);
 
     let first = login::on_turn_started(&shared);
-    assert_eq!(author_key(&first), Some("terminal:2"), "m2 is back in front");
+    assert_eq!(
+        author_key(&first),
+        Some("terminal:2"),
+        "m2 is back in front"
+    );
     login::on_turn_end(&shared, "t", None);
     let second = login::on_turn_started(&shared);
     assert_eq!(author_key(&second), Some("terminal:3"));
