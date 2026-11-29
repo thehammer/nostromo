@@ -78,7 +78,7 @@ struct TurnCard: View {
             switch item.kind {
             case .tool(let callIndex):
                 if rows.indices.contains(callIndex) {
-                    HostedToolRow(row: rows[callIndex], host: host, isExpanded: expandedBinding(item.key))
+                    HostedToolRow(row: rows[callIndex], host: host, turnIsRunning: !turn.isComplete, isExpanded: expandedBinding(item.key))
                 }
             case .other(let block):
                 BlockView(block: block, canAnswer: canAnswer, onAnswer: onAnswer)
@@ -125,6 +125,8 @@ struct TurnCard: View {
 struct HostedToolRow: View {
     let row: HostedChatToolRow
     let host: String
+    /// The turn is still running; a call in a finished (interrupted or cached) turn never spins.
+    let turnIsRunning: Bool
     @Binding var isExpanded: Bool
 
     var body: some View {
@@ -135,7 +137,7 @@ struct HostedToolRow: View {
                     Text(row.collapsedLine)
                         .font(.caption)
                         .lineLimit(1)
-                    if row.isRunning {
+                    if row.isRunning && turnIsRunning {
                         ProgressView().controlSize(.mini)
                     }
                     Spacer(minLength: 0)

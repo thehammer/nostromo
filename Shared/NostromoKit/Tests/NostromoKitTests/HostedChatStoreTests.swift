@@ -987,6 +987,68 @@ final class HostedChatStoreTests: XCTestCase {
         XCTAssertTrue(chat.turns.isEmpty)
     }
 
+    /// Guards the endless spinner: dropping `isRetired`, or leaving a retired store's `.loading`
+    /// phase in place, lets a view that kept a retired store spin with no turns and no deadline.
+    func testARetiredStoreSaysSoAndIsNeverLeftLoading() async {
+        let rig = makeRig()
+        rig.store.open()
+        XCTAssertEqual(rig.store.phase, .loading)
+        XCTAssertFalse(rig.store.isRetired)
+
+        rig.store.retire()
+
+        XCTAssertTrue(rig.store.isRetired)
+        XCTAssertNotEqual(rig.store.phase, .loading, "a retired store has no deadline: it must not claim to be loading")
+        XCTAssertNotEqual(rig.store.phase, .live)
+    }
+
+    /// Guards the view's loop: removing the wait, or retire not signalling it, never re-resolves.
+    func testWaitingForRetirementReturnsWhenTheStoreIsRetired() async {
+        let rig = makeRig()
+        let waited = expectation(description: "returned")
+        Task { @MainActor in
+            await rig.store.waitUntilRetired()
+            waited.fulfill()
+        }
+        await pump()
+        rig.store.retire()
+        await fulfillment(of: [waited], timeout: 2)
+    }
+
+    /// The view's recovery after a wipe underneath it: ask `DaemonStore` again, open the result.
+    /// Guards "asked but never opened" (a fresh store left at `.loading` with no attach and no deadline).
+    func testAfterAWipeTheNextStoreForTheSameChatOpensAndAttaches() async {
+        let (store, transport) = await makeDaemonStore()
+        let first = store.hostedChatStore(host: "studio", tag: "cody-1")
+        first.open()
+        store.wipeAll()
+        await first.waitUntilRetired()
+        transport.clearSent()
+
+        let next = store.hostedChatStore(host: "studio", tag: "cody-1")
+        XCTAssertFalse(next === first)
+        XCTAssertFalse(next.isRetired)
+        next.open()
+
+        XCTAssertEqual(transport.sends("session_attach").count, 1)
+        XCTAssertEqual(next.phase, .loading)
+    }
+
+    func testAChatReplacedByAnotherWindowIsRetiredAndAskingAgainGivesAnOpenableStore() async {
+        let (store, transport) = await makeDaemonStore()
+        let first = store.hostedChatStore(host: "studio", tag: "cody-1")
+        first.open()
+        _ = store.hostedChatStore(host: "kobe", tag: "f-48a0007a")
+        XCTAssertTrue(first.isRetired)
+        transport.clearSent()
+
+        let again = store.hostedChatStore(host: "studio", tag: "cody-1")
+        again.open()
+
+        XCTAssertFalse(again.isRetired)
+        XCTAssertEqual(transport.sends("session_attach").count, 1)
+    }
+
     // MARK: - Through DaemonStore
 
     private func makeDaemonStore(hosts: [String] = ["studio", "kobe"], chatCache: HostedChatCache? = nil) async

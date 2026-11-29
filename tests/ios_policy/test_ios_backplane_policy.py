@@ -432,6 +432,7 @@ HOSTED_WHOLE_FILES = (
     os.path.join(IOS_DIR, "Views", "MergedQueueList.swift"),
     os.path.join(IOS_DIR, "Views", "FocusListView.swift"),
     os.path.join(IOS_DIR, "Views", "HostedChatView.swift"),
+    os.path.join(IOS_DIR, "Views", "TranscriptBlocks.swift"),
 )
 PERRI_VIEW = os.path.join(IOS_DIR, "Views", "PerriView.swift")
 DAEMON_STORE = os.path.join(KIT_DIR, "NostromoKit", "Store", "DaemonStore.swift")
@@ -518,6 +519,16 @@ class HostedContentReadOnlyPolicyTests(unittest.TestCase):
 
     def test_no_hosted_code_names_an_answering_or_mutating_call(self):
         self.assertEqual(answering_call_violations(hosted_regions()), [])
+
+    def test_the_shared_transcript_blocks_are_scanned_and_bite_on_a_send(self):
+        # Mutation: `store.send` added inside `BlockView` in TranscriptBlocks.swift.
+        path = os.path.join(IOS_DIR, "Views", "TranscriptBlocks.swift")
+        self.assertIn(path, HOSTED_WHOLE_FILES)
+        real = _read(path)
+        self.assertEqual(answering_call_violations([(path, real)]), [])
+        mutated = real.replace("struct BlockView: View {", "struct BlockView: View {\n    func x() { store.send(m) }", 1)
+        self.assertNotEqual(mutated, real)
+        self.assertTrue(answering_call_violations([(path, mutated)]))
 
     def test_the_hosted_handler_sends_nothing(self):
         text = dict(hosted_regions())["DaemonStore.swift (handle(_:host:))"]

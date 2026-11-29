@@ -14,13 +14,45 @@ struct HostedChatView: View {
     let label: String
 
     @EnvironmentObject private var store: DaemonStore
+    @Environment(\.scenePhase) private var scenePhase
+    /// The store this view draws. Resolved in the task below, never in `body`, so asking
+    /// `DaemonStore` (which may retire the previous chat) cannot publish during a view update.
+    @State private var chat: HostedChatStore?
+
+    private struct TaskKey: Equatable {
+        let host: String
+        let tag: String
+        let inBackground: Bool
+    }
 
     var body: some View {
-        // The Kit store outlives this view (DaemonStore keeps it), so a width-class rebuild
-        // gets the same instance back and neither reloads nor jumps.
-        HostedChatContent(chat: store.hostedChatStore(host: host, tag: tag),
-                          host: host, tag: tag, label: label,
-                          hasPendingDecision: (store.hostedDecisions[host] ?? []).contains { $0.tag == tag })
+        Group {
+            if let chat {
+                HostedChatContent(chat: chat, host: host, tag: tag, label: label,
+                                  hasPendingDecision: (store.hostedDecisions[host] ?? []).contains { $0.tag == tag })
+                    // A new store (after a wipe or another window's chat) is a new view, so
+                    // its scroll position and state start clean.
+                    .id(ObjectIdentifier(chat))
+            } else {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .navigationTitle(label)
+            }
+        }
+        // Opens the store identity it draws, and again for each replacement. Backgrounding
+        // ends the task (closing the chat, which detaches); coming back re-opens it.
+        .task(id: TaskKey(host: host, tag: tag, inBackground: scenePhase == .background)) {
+            guard scenePhase != .background else { return }
+            while !Task.isCancelled {
+                let current = store.hostedChatStore(host: host, tag: tag)
+                chat = current
+                current.open()
+                await current.waitUntilRetired()
+                current.close()
+                if Task.isCancelled { return }
+                // Retired under us (a wipe, or another window's chat): take the current store.
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
     }
 }
 
@@ -55,8 +87,6 @@ private struct HostedChatContent: View {
                 .padding(.vertical, 8)
                 .background(.bar)
         }
-        .onAppear { chat.open() }
-        .onDisappear { chat.close() }
     }
 
     // MARK: - Header
@@ -69,7 +99,7 @@ private struct HostedChatContent: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 2)
                     .background(Capsule().fill(Color.secondary.opacity(0.18)))
-                if chat.phase != .staysOnHost,
+                if chat.phase != .staysOnHost, !isNotCurrent,
                    let status = HostedChatStatus.statusText(state: chat.sessionState, turns: chat.turns,
                                                             hasPendingDecision: hasPendingDecision) {
                     Text(status)
@@ -153,6 +183,7 @@ private struct HostedChatContent: View {
                 .frame(maxWidth: 720)
                 .frame(maxWidth: .infinity)
             }
+            .defaultScrollAnchor(.bottom)
             .opacity(isNotCurrent ? 0.55 : 1)
             .onChange(of: chat.lastUpdated) { _, _ in
                 if atBottom { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
