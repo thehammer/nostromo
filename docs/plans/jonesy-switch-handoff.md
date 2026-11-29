@@ -149,6 +149,7 @@ duplicate. It is harmless and happens once, and it is why a late backup is bette
   guard kept in front for parity.
 - Which PRs the tracker polls is still decided from job records, not from claims.
 - The windows and caps are constants in `jonesy-core`.
+- A merge in a repository the GitHub relay does not cover (anything outside its organisation) reaches a focus only when Mother's PR tracker polls: about every minute for two hours after the job finished, then every five minutes (#576). Before that it was always every five minutes.
 
 ## If something is wrong
 
