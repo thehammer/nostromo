@@ -2,8 +2,10 @@
 
 **Written:** 2026-11-28, by the session that built it (a cloud container, not a Mac).
 **For:** a Nostromo session on the host being switched (first: Kobe), and the operator.
-**Status:** Jonesy is merged. The Nostromo PR is pinned to Jonesy's `main` and waits on CI and a
-merge. Nothing is installed yet.
+**Status:** the first change (#555) is merged and was installed and checked on Kobe on 2026-11-28.
+The second (#559, the relay as a source) is merged and was installed on Kobe the same day; its two consumers
+(the Perri queue and the authored-PR list) are still being verified. This document is the
+procedure for any later step and for the next host: Sendai, then Tokyo if it needs it.
 
 ## What this is
 
@@ -25,18 +27,18 @@ Apache-2.0), an event plane this engine is the first piece of:
 | | PR | State | Notes |
 |---|---|---|---|
 | Jonesy | thehammer/jonesy#1 | merged (`e6099ef`) | 36 tests |
-| Nostromo | thehammer/nostromo#555 | open | 148 existing notice tests unchanged, 2 added |
+| Nostromo | thehammer/nostromo#555 | merged; installed on Kobe | 148 existing notice tests unchanged, 2 added |
+| Jonesy | thehammer/jonesy#3 | merged (`1314718`) | the relay's event vocabulary |
+| Nostromo | thehammer/nostromo#559 | merged; installed on Kobe | the relay as a source |
 
-The Nostromo PR pins `jonesy-core` and `jonesy-github` by git revision to `e6099ef`, the merge
-commit on Jonesy's `main`.
+Nostromo pins `jonesy-core` and `jonesy-github` by git revision. Read the current pin from
+`Cargo.toml` (`grep -n jonesy Cargo.toml`); it is the merge commit of a Jonesy PR on Jonesy's `main`.
 
 ## Step 1: land the Nostromo PR (operator)
 
-Done so far: thehammer/jonesy#1 is merged, and this PR's pin points at the merge commit on Jonesy's
-`main`. Left: wait for CI on thehammer/nostromo#555, then merge it.
-
-A later change to Jonesy reaches Nostromo only when the two `rev` values in `Cargo.toml` are moved
-(then `cargo check --lib`, so `Cargo.lock` follows).
+Merge the Jonesy PR first, then re-pin Nostromo to the resulting commit on Jonesy's `main`. A later
+change to Jonesy reaches Nostromo only when the two `rev` values in `Cargo.toml` are moved (then
+`cargo check --lib`, so `Cargo.lock` follows). Wait for CI on the Nostromo PR, then merge it.
 
 ## Step 2: install on the host
 
@@ -51,10 +53,20 @@ Session, before the install:
    `grep -n jonesy Cargo.toml` shows both crates pinned to a commit on Jonesy's `main`.
 2. Confirm the host can fetch the dependency: `cargo fetch` (it clones
    `https://github.com/thehammer/jonesy`; the repository is public). If the host's network policy
-   blocks it, stop and tell the operator.
+   blocks it, stop and tell the operator. These are Nostromo's first git dependencies, and a
+   global `url.git@github.com:.insteadOf https://github.com/` rewrite makes cargo's built-in fetcher
+   use SSH, which can fail with "no authentication methods succeeded" (it did on Kobe). If so, run
+   `CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked` once. That puts the dependency in the
+   cargo cache, and after that `make daemon` and `make install-daemon` work offline with the default
+   fetcher. An environment variable set in this session is not set in the operator's terminal, so
+   do not rely on it for the install; warm the cache, or set `net.git-fetch-with-cli = true` in
+   `~/.cargo/config.toml`. A failed build stops `make install-daemon` before the restart guard, so
+   nothing restarts.
 3. Build without installing: `make daemon`. Report any failure verbatim.
 4. Back up the notice store: copy `~/.nostromo/mother-notices.json` to
-   `~/.nostromo/mother-notices.json.pre-jonesy`. This is the rollback file (see "Rollback").
+   `~/.nostromo/mother-notices.json.pre-jonesy`. This is the rollback file (see "Rollback"). Do not
+   install without it. Take it as late as you can, right before the operator installs: the daemon
+   is still running, and any switch or job change after the backup is lost on rollback.
 5. Note what is in flight: any Mother job in `awaiting`, and any focus with held notices (the Mother
    pane shows both). Tell the operator, so a notice that arrives during the restart is not a
    surprise.
@@ -79,8 +91,10 @@ checked:
    confirm the focus gets one `<nostromo-mother-job …/>` message when it succeeds, about 30 seconds
    after the change, and that the job's notice record says `told`.
 5. A PR outcome works: when a job's PR merges, its focus gets one `pr_merged` notice, once.
-6. `~/.nostromo/mother-notices.json` parses as JSON. A waiting item, if any, now has `subject`
-   (`mother://job/<id>`), `states` and `facts`, not `job_id`.
+6. `~/.nostromo/mother-notices.json` parses as JSON. A waiting item, if any, has `subject`
+   (`mother://job/<id>`), `states` and `facts`, not `job_id`, **after the next store write**.
+   Loading an old-shape file does not mark the store dirty, so until something writes it an old
+   `job_id` item is still on disk and still reads fine. That is not a failed migration.
 
 ## The one intended behaviour change
 
@@ -94,20 +108,36 @@ Reinstalling the previous build is not enough by itself. The new build writes wa
 shape the old build cannot read; the old build would treat the whole file as unreadable, keep it as
 a `.bak`, start silent, and lose the focus switches. So, with the daemon stopped:
 
-1. Restore `~/.nostromo/mother-notices.json.pre-jonesy` over `~/.nostromo/mother-notices.json`.
-2. Check out the commit before #555, then `make install-daemon` (operator, plain terminal).
+1. Restore the backup you took before the install being undone over
+   `~/.nostromo/mother-notices.json`.
+2. Check out the commit before the change being undone, then `make install-daemon` (operator, plain
+   terminal).
 
-Jobs that changed between the backup and the rollback are then announced once by the old build's
-restart check, which is the correct behaviour, not a duplicate.
+Which backup and which commit depend on what is being undone. To undo only the second change
+(#559, the relay as a source), reinstall the build before it; its description says the store format
+did not change, so the restore is a precaution, with `mother-notices.json.pre-559`. To undo the first
+change (#555), restore `mother-notices.json.pre-jonesy` and check out the commit before #555. That
+also undoes #559, which sits on top of it.
+
+The old build's restart check compares each job against the backup. Jobs that changed after the
+backup are announced once. That includes jobs the new build had already told: for those it is a
+duplicate. It is harmless and happens once, and it is why a late backup is better than an early one.
 
 ## What was and was not tested
 
 - Tested: the notice engine's 150 tests (CI and locally), and the whole Rust, Swift, Mac and Python
   suites in CI on the PR head.
-- **Not tested: anything on a real Mac with a real daemon.** No install, no restart, no live
-  session, no real Mother feed, no relay. Step 3 is the first time this runs for real.
+- **Kobe, 2026-11-28: installed and checked on a real host.** For the first change (#555): daemon up
+  with no errors, nothing re-announced, switches and store intact, and live notices for a job's
+  queued-to-succeeded run, a cancel, a PR opening and a PR merge, each told once. For the second
+  (#559): daemon up with no errors and the relay connected and subscribed; its two consumers were
+  still being checked with a live event. Only Kobe has run it. **Sendai and Tokyo have not.**
 - Reading a store written by the previous build is covered by a test that rewrites the file by hand,
-  not by a file from a real host. The backup in step 2 is there for that reason.
+  and on Kobe by a store that carried over untouched (it had no waiting items). A store with waiting
+  items from a real host has not been loaded by the new build, which is why the backup in step 2 is
+  still there.
+- A merge reached the focus about 2.5 minutes after it happened on Kobe. Whether that is the
+  relay or the `gh` poll, and whether it changed with the second change, has not been measured.
 
 ## Known limits (not bugs to fix during the switch)
 
