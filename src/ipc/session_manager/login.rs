@@ -24,8 +24,8 @@ use uuid::Uuid;
 use super::merge;
 use super::queue::EntryKind;
 use super::{
-    advance, lock_recover, resolve_claude, write_batch_frame, write_user_frame, PendingMessage,
-    SessionEvent, SessionManager, Shared, TurnAuthor, TurnNote,
+    advance, lock_recover, resolve_claude, unreadable_images_note, write_batch_frame,
+    write_user_frame, PendingMessage, SessionEvent, SessionManager, Shared, TurnAuthor, TurnNote,
 };
 use crate::ipc::auth_failure::TurnAuthOutcome;
 use crate::ipc::claude_login::{
@@ -219,9 +219,12 @@ struct Written {
 #[derive(Default)]
 struct LoginCell {
     /// The frames written and not yet bound to a turn, oldest first. The CLI
-    /// echoes them in the order they were written, so each echo binds to the
-    /// front. More than one can wait when the CLI runs a turn of its own
-    /// between a write and its echo, and the session writes again.
+    /// echoes them in the order they were written. More than one can wait
+    /// when the CLI runs a turn of its own between a write and its echo, and
+    /// the session writes again. An echo binds the first frame its text
+    /// matches and drops the frames in front of it as stale (never echoed);
+    /// when nothing matches, or an undecidable frame comes first, it binds the
+    /// front. See [`on_echo_turn_started`].
     written: VecDeque<Written>,
     /// The frame that started the turn now running.
     bound: Option<PendingMessage>,
@@ -447,14 +450,123 @@ fn commit_note(note: Option<Box<dyn TurnNote>>) {
 /// A turn started: it belongs to the message the daemon last wrote, if any.
 /// Returns who wrote that message (the turn's author; never read from the
 /// prompt text).
+#[cfg(test)]
 pub(super) fn on_turn_started(shared: &Shared) -> TurnAuthor {
-    let mut cell = lock_recover(&shared.login.cell);
+    bind_front(lock_recover(&shared.login.cell))
+}
+
+/// Bind the oldest written frame to the turn that started, commit its note
+/// (the lock released first) and return its author.
+fn bind_front(mut cell: std::sync::MutexGuard<'_, LoginCell>) -> TurnAuthor {
     let (bound, note) = take_front(&mut cell);
     cell.bound = bound;
     let author = TurnAuthor::of(cell.bound.as_ref());
     drop(cell);
     commit_note(note);
     author
+}
+
+/// The text of a replayed echo that started a turn.
+pub(super) enum Echo<'a> {
+    /// A user line: the prompt's text.
+    Prompt(&'a str),
+    /// A prompt-type slash command's echo, as its rebuilt `/name args` line.
+    Command(&'a str),
+}
+
+/// What an echo says about one written frame.
+#[derive(PartialEq, Eq)]
+enum Verdict {
+    /// The echo is this frame's.
+    Match,
+    /// The echo is surely not this frame's.
+    NoMatch,
+    /// Cannot be decided from the text.
+    Unknown,
+}
+
+/// A frame's text as typed: no note prefix, trimmed.
+fn frame_key(w: &Written) -> &str {
+    strip_nostromo_note(w.msg.text.trim_start()).trim()
+}
+
+fn echo_verdict(w: &Written, echo: &Echo<'_>) -> Verdict {
+    let key = frame_key(w);
+    let text = match echo {
+        Echo::Prompt(t) | Echo::Command(t) => t.trim(),
+    };
+    let verdict = |matched: bool| {
+        if matched {
+            Verdict::Match
+        } else {
+            Verdict::NoMatch
+        }
+    };
+    if let Some(batch) = &w.msg.batch {
+        return verdict(text.contains(&batch.boundary));
+    }
+    if let Some((name, args)) = local_command::split_typed_command(key) {
+        // How the CLI echoes a typed command is not settled: never NoMatch.
+        let same = match echo {
+            Echo::Command(_) => text == local_command::command_line(&name, &args),
+            Echo::Prompt(_) => text == key,
+        };
+        return if same {
+            Verdict::Match
+        } else {
+            Verdict::Unknown
+        };
+    }
+    if matches!(echo, Echo::Command(_)) {
+        return Verdict::NoMatch;
+    }
+    if !w.msg.images.is_empty() {
+        let note = unreadable_images_note(&[]);
+        let note_open = note
+            .trim_start()
+            .split_once(':')
+            .map_or("", |(open, _)| open);
+        return verdict(
+            text == key
+                || text
+                    .strip_prefix(key)
+                    .is_some_and(|rest| rest.trim_start().starts_with(note_open)),
+        );
+    }
+    verdict(text == key)
+}
+
+/// A replayed echo started a turn. It belongs to the first written frame its
+/// text matches; the frames in front of that one were never echoed and are
+/// dropped (their notes uncommitted). With no match, or an undecidable frame
+/// first, it binds the front, as [`on_turn_started`] does. The text only picks
+/// among the daemon's own records: the author comes from the record.
+pub(super) fn on_echo_turn_started(shared: &Shared, tag: &str, echo: Echo<'_>) -> TurnAuthor {
+    let mut cell = lock_recover(&shared.login.cell);
+    let mut stale = 0;
+    let mut matched = false;
+    for w in &cell.written {
+        match echo_verdict(w, &echo) {
+            Verdict::NoMatch => stale += 1,
+            Verdict::Match => {
+                matched = true;
+                break;
+            }
+            Verdict::Unknown => break,
+        }
+    }
+    if !matched {
+        stale = 0;
+    }
+    drop(cell.written.drain(..stale));
+    if stale > 0 {
+        warn!(
+            tag,
+            dropped = stale,
+            "written frames never echoed: dropped as stale"
+        );
+    }
+    bind_front(cell)
 }
 
 /// The oldest written frame and its note: the one the next echo belongs to.
@@ -567,8 +679,23 @@ pub(super) fn on_cli_turn_started(shared: &Shared) -> TurnAuthor {
 /// bind it.
 pub(super) fn on_unbound_echo(shared: &Shared) {
     let mut cell = lock_recover(&shared.login.cell);
-    // The echoed line is the oldest written one.
-    cell.written.pop_front();
+    // The echoed line is a typed command's: the first one waiting. Frames in
+    // front of it were never echoed. With none waiting, the oldest goes.
+    let at = cell.written.iter().position(|w| {
+        let key = frame_key(w);
+        local_command::split_typed_command(key).is_some()
+            || key.starts_with("<command-name>")
+            || key.starts_with("<command-message>")
+            || !w.msg.images.is_empty()
+    });
+    let stale = at.unwrap_or(0);
+    if stale > 0 {
+        warn!(
+            dropped = stale,
+            "written frames never echoed: dropped as stale"
+        );
+    }
+    cell.written.drain(..=stale);
 }
 
 /// The turn that last started was a phantom (a replayed system entry), dropped

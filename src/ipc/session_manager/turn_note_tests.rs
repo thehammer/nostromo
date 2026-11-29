@@ -988,3 +988,256 @@ async fn a_phantom_turn_gives_its_message_back_to_the_next_echo() {
     let second = login::on_turn_started(&shared);
     assert_eq!(author_key(&second), Some("terminal:3"));
 }
+
+// ── an echo binds the frame it is the echo of, healing lost echoes ────────────
+
+/// The CLI echoed `text` as a prompt and a turn started; the turn then ends,
+/// so the next echo starts from a settled session.
+fn echo_runs(shared: &Shared, text: &str) -> TurnAuthor {
+    let author = login::on_echo_turn_started(shared, "t", login::Echo::Prompt(text));
+    login::on_turn_end(shared, "t", None);
+    author
+}
+
+#[tokio::test]
+async fn an_echo_binds_the_frame_it_is_the_echo_of_and_drops_the_older_frames_whose_echo_was_lost()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let offer = Offer::owing("tracker note");
+    let (_reap, shared, out) = session(&dir, "t", &offer);
+
+    // Frame A carries the tracker note; B and C are bare.
+    write_user_message(&shared, &injected("terminal:1", "m1")).unwrap();
+    *shared.turn_note.write().unwrap() = None;
+    write_user_message(&shared, &injected("terminal:2", "m2")).unwrap();
+    write_user_message(&shared, &injected("terminal:3", "m3")).unwrap();
+    wait_for_contents(&out, 3).await;
+
+    // The CLI never echoed A; it echoes B, then C.
+    let b = echo_runs(&shared, "m2");
+    let c = echo_runs(&shared, "m3");
+
+    assert_eq!(author_key(&b), Some("terminal:2"), "B's echo binds B");
+    assert_eq!(author_key(&c), Some("terminal:3"), "C's echo binds C");
+    assert_eq!(
+        offer.committed(),
+        0,
+        "A was never read by the agent: its note is not committed"
+    );
+    assert!(offer.still_owes().is_some(), "the tracker still owes it");
+    assert_eq!(
+        login::on_turn_started(&shared),
+        TurnAuthor::Cli,
+        "A is gone: nothing is left to bind"
+    );
+}
+
+#[tokio::test]
+async fn the_echo_of_a_later_frame_commits_that_frames_note_not_the_dropped_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = Offer::owing("tracker note");
+    let (_reap, shared, out) = session(&dir, "t", &offer);
+
+    // Both frames carry a note (the tracker still owes it when each is written).
+    write_user_message(&shared, &injected("terminal:1", "m1")).unwrap();
+    write_user_message(&shared, &injected("terminal:2", "m2")).unwrap();
+    wait_for_contents(&out, 2).await;
+
+    let author = login::on_echo_turn_started(&shared, "t", login::Echo::Prompt("m2"));
+
+    assert_eq!(author_key(&author), Some("terminal:2"));
+    assert_eq!(offer.committed(), 1, "only the bound frame's note commits");
+}
+
+#[tokio::test]
+async fn frames_with_identical_text_bind_in_write_order_across_two_echoes() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = Arc::new(Offer::default());
+    let (_reap, shared, out) = session(&dir, "t", &offer);
+
+    write_user_message(&shared, &injected("terminal:1", "same")).unwrap();
+    write_user_message(&shared, &injected("terminal:2", "same")).unwrap();
+    wait_for_contents(&out, 2).await;
+
+    let first = echo_runs(&shared, "same");
+    let second = echo_runs(&shared, "same");
+
+    assert_eq!(author_key(&first), Some("terminal:1"));
+    assert_eq!(author_key(&second), Some("terminal:2"));
+}
+
+#[tokio::test]
+async fn a_lone_frame_still_binds_when_the_echo_text_matches_nothing_and_its_note_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = Offer::owing("tracker note");
+    let (_reap, shared, out) = session(&dir, "t", &offer);
+    write_user_message(&shared, &injected("terminal:2", "m2")).unwrap();
+    wait_for_contents(&out, 1).await;
+
+    let author = login::on_echo_turn_started(
+        &shared,
+        "t",
+        login::Echo::Prompt("something the CLI rewrote entirely"),
+    );
+
+    assert_eq!(
+        author_key(&author),
+        Some("terminal:2"),
+        "bound positionally"
+    );
+    assert_eq!(offer.committed(), 1, "its note was delivered");
+}
+
+#[tokio::test]
+async fn a_merged_frame_whose_echo_was_lost_is_dropped_when_a_plain_frames_echo_arrives() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = Arc::new(Offer::default());
+    let (_reap, shared, out) = session(&dir, "t", &offer);
+    let mut queued: VecDeque<PendingMessage> = VecDeque::from([
+        PendingMessage::user("part one", &[]),
+        PendingMessage::user("part two", &[]),
+    ]);
+    let merged = merge::take_front(&mut queued, true).expect("a frame");
+    assert!(merged.batch.is_some(), "the two typed messages merged");
+
+    write_user_message(&shared, &merged).unwrap();
+    write_user_message(&shared, &injected("terminal:2", "plain")).unwrap();
+    wait_for_contents(&out, 2).await;
+
+    let author = echo_runs(&shared, "plain");
+
+    assert_eq!(
+        author_key(&author),
+        Some("terminal:2"),
+        "the plain echo is the plain frame's, not the merged one's"
+    );
+    assert_eq!(
+        login::on_turn_started(&shared),
+        TurnAuthor::Cli,
+        "the merged frame was dropped as stale"
+    );
+}
+
+#[tokio::test]
+async fn a_merged_frames_own_echo_binds_it_ahead_of_a_later_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = Arc::new(Offer::default());
+    let (_reap, shared, out) = session(&dir, "t", &offer);
+    let mut queued: VecDeque<PendingMessage> = VecDeque::from([
+        PendingMessage::user("part one", &[]),
+        PendingMessage::user("part two", &[]),
+    ]);
+    let merged = merge::take_front(&mut queued, true).expect("a frame");
+    write_user_message(&shared, &merged).unwrap();
+    write_user_message(&shared, &injected("terminal:2", "plain")).unwrap();
+    wait_for_contents(&out, 2).await;
+
+    // The CLI echoes the envelope as it was written.
+    let first = echo_runs(&shared, &merged.text);
+    let second = echo_runs(&shared, "plain");
+
+    assert_eq!(first, TurnAuthor::User, "the merged frame's turn");
+    assert_eq!(author_key(&second), Some("terminal:2"));
+}
+
+#[tokio::test]
+async fn a_typed_command_in_front_is_kept_and_binds_even_when_the_echo_is_some_other_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = Arc::new(Offer::default());
+    let (_reap, shared, out) = session(&dir, "t", &offer);
+    write_user_message(&shared, &PendingMessage::user("/x arg", &[])).unwrap();
+    write_user_message(&shared, &injected("terminal:2", "plain")).unwrap();
+    wait_for_contents(&out, 2).await;
+
+    let first = echo_runs(&shared, "some other text");
+    let second = echo_runs(&shared, "plain");
+
+    assert_eq!(first, TurnAuthor::User, "the command, bound positionally");
+    assert_eq!(
+        author_key(&second),
+        Some("terminal:2"),
+        "the frame behind it was not consumed"
+    );
+}
+
+#[tokio::test]
+async fn a_typed_command_never_echoed_is_not_dropped_by_the_next_frames_echo() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = Arc::new(Offer::default());
+    let (_reap, shared, out) = session(&dir, "t", &offer);
+    write_user_message(&shared, &PendingMessage::user("/x", &[])).unwrap();
+    write_user_message(&shared, &injected("terminal:2", "plain")).unwrap();
+    wait_for_contents(&out, 2).await;
+
+    // The command's echo never came; the plain frame's echo arrives.
+    let first = echo_runs(&shared, "plain");
+    let second = echo_runs(&shared, "plain");
+
+    assert_eq!(
+        first,
+        TurnAuthor::User,
+        "positional: the echo binds the front, the command"
+    );
+    assert_eq!(
+        author_key(&second),
+        Some("terminal:2"),
+        "the plain frame is still waiting for its own echo"
+    );
+}
+
+#[tokio::test]
+async fn a_typed_commands_own_command_echo_binds_it_and_drops_the_stale_frame_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = Arc::new(Offer::default());
+    let (_reap, shared, out) = session(&dir, "t", &offer);
+    write_user_message(&shared, &injected("terminal:1", "stale")).unwrap();
+    write_user_message(&shared, &PendingMessage::user("/compact", &[])).unwrap();
+    wait_for_contents(&out, 2).await;
+
+    let line = local_command::command_line("compact", "");
+    let author = login::on_echo_turn_started(&shared, "t", login::Echo::Command(&line));
+    login::on_turn_end(&shared, "t", None);
+
+    assert_eq!(author, TurnAuthor::User, "the command's turn");
+    assert_eq!(
+        login::on_turn_started(&shared),
+        TurnAuthor::Cli,
+        "the stale frame in front of it was dropped"
+    );
+}
+
+#[tokio::test]
+async fn an_unbound_echo_spends_the_typed_command_and_the_stale_frame_in_front_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = Arc::new(Offer::default());
+    let (_reap, shared, out) = session(&dir, "t", &offer);
+    write_user_message(&shared, &injected("terminal:1", "stale")).unwrap();
+    write_user_message(&shared, &PendingMessage::user("/x", &[])).unwrap();
+    write_user_message(&shared, &injected("terminal:3", "after")).unwrap();
+    wait_for_contents(&out, 3).await;
+
+    // The command's harness line was echoed (it opens no turn).
+    login::on_unbound_echo(&shared);
+
+    let author = echo_runs(&shared, "after");
+    assert_eq!(
+        author_key(&author),
+        Some("terminal:3"),
+        "the frame behind the command binds to its own echo"
+    );
+}
+
+#[tokio::test]
+async fn an_unbound_echo_with_no_command_waiting_spends_the_oldest_frame_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = Arc::new(Offer::default());
+    let (_reap, shared, out) = session(&dir, "t", &offer);
+    write_user_message(&shared, &injected("terminal:1", "m1")).unwrap();
+    write_user_message(&shared, &injected("terminal:2", "m2")).unwrap();
+    wait_for_contents(&out, 2).await;
+
+    login::on_unbound_echo(&shared);
+
+    let author = login::on_turn_started(&shared);
+    assert_eq!(author_key(&author), Some("terminal:2"));
+}

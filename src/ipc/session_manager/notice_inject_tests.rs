@@ -1920,3 +1920,75 @@ async fn a_follower_reads_each_hand_over_once_when_the_cli_runs_a_turn_of_its_ow
     }
     sessions.lock().unwrap().stop("c");
 }
+
+// ── a lost echo never takes a later message's turn ────────────────────────────
+
+/// [`echo_stub`], except the CLI never echoes the FIRST user frame it reads:
+/// it runs a turn of its own instead (a live prompt that is not a replay),
+/// answers and ends it. Every later frame is echoed, answered and ended.
+fn first_frame_unechoed_stub(log: &Path) -> String {
+    r#"n=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '@LOG@'
+  case "$line" in
+    *'"type":"user"'*)
+      n=$((n+1))
+      if [ "$n" -eq 1 ]; then
+        printf '%s\n' '{"type":"user","message":{"role":"user","content":"the CLI own prompt"}}'
+      else
+        printf '%s\n' "${line%\}},\"isReplay\":true}"
+      fi
+      printf '%s\n' '@ASSISTANT@'
+      printf '%s\n' '@RESULT@'
+      ;;
+  esac
+done"#
+        .replace("@LOG@", &log.display().to_string())
+        .replace("@ASSISTANT@", ASSISTANT_LINE)
+        .replace("@RESULT@", RESULT_LINE)
+}
+
+#[tokio::test]
+async fn a_message_whose_echo_the_cli_never_sent_does_not_take_the_turns_of_the_messages_after_it()
+{
+    let mut mgr = SessionManager::with_store_path(tmp_store());
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("stdin.log");
+    spawn_stub(&mut mgr, "l", &first_frame_unechoed_stub(&log));
+    let heard = record_turns(&mut mgr);
+
+    // Message 1 is written and never echoed. Messages 2 (a notice) and 3 (the
+    // user's) are written after it and echoed.
+    mgr.send_user_message("l", "one", &[]).unwrap();
+    let key = notice_key("l", 1);
+    let text = notice_msg("j-1", "<<N1>>");
+    mgr.inject_notice("l", &key, &text, &text).unwrap();
+    mgr.send_user_message("l", "three", &[]).unwrap();
+
+    // The CLI's own turn, message 2's turn, message 3's turn: each starts and ends.
+    let events = wait_for_events(&heard, "l", 6).await;
+    eventually("the session to be idle", || {
+        (mgr.session_state("l") == Some(SessionState::Idle)).then_some(())
+    })
+    .await;
+
+    assert_eq!(
+        heard_by(&heard, "l"),
+        vec![
+            TurnEvent::Started {
+                author: TurnAuthor::Cli
+            },
+            TurnEvent::Completed,
+            TurnEvent::Started {
+                author: notice_author(&key)
+            },
+            TurnEvent::Completed,
+            TurnEvent::Started {
+                author: TurnAuthor::User
+            },
+            TurnEvent::Completed,
+        ],
+        "message 1 (never echoed) produced no turn; each later turn is its own message's: {events:?}"
+    );
+    mgr.stop("l");
+}
