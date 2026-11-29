@@ -6,6 +6,8 @@
 //! a login in an error. Every request carries [`USER_AGENT`] so the feature's
 //! traffic can be told from Perri's (in a test, or in GitHub's own logs).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeZone, Utc};
@@ -115,6 +117,19 @@ pub struct Api {
     /// Built once: the exclusion list is fixed for the daemon's life, so the
     /// search ETag never belongs to a different query.
     search_path: String,
+    /// Reads of GitHub that have started and not yet returned: see
+    /// [`Api::in_flight`]. Shared by every clone.
+    in_flight: Arc<AtomicUsize>,
+}
+
+/// One read of GitHub in progress; counted from the moment it starts until its
+/// reply has been read (or it is dropped).
+struct InFlight(Arc<AtomicUsize>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn header_str<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -237,7 +252,27 @@ impl Api {
             token,
             base: base.trim_end_matches('/').to_owned(),
             search_path: SEARCH_PATH.to_owned(),
+            in_flight: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// How many reads of GitHub this client (and its clones) has started and
+    /// not finished: sent, waiting for the reply, or reading it. Zero means
+    /// none of the engine's reads is on the wire. The tests' rig waits on it
+    /// before moving the clock: a request in flight is invisible from outside
+    /// (the fake has not seen it yet, or the engine has not read the answer),
+    /// so "nothing observable happened for a moment" is not "idle".
+    ///
+    /// Reads only (`user`, `org_name`, the search and the detail queries). A
+    /// merge or an enqueue is something a person asked for, and whoever asked
+    /// waits for its answer.
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::SeqCst)
+    }
+
+    fn begin(&self) -> InFlight {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        InFlight(Arc::clone(&self.in_flight))
     }
 
     /// The same client, its discovery search leaving `excluded` owners out.
@@ -347,6 +382,7 @@ impl Api {
 
     /// The login the token belongs to (`GET /user`, charged 1).
     pub async fn user(&self) -> Result<(String, Meta), Failure> {
+        let _in_flight = self.begin();
         #[derive(Deserialize)]
         struct U {
             login: String,
@@ -361,6 +397,7 @@ impl Api {
 
     /// An organisation's login by id (`GET /organizations/{id}`, charged 1).
     pub async fn org_name(&self, id: u64) -> Result<(String, Meta), Failure> {
+        let _in_flight = self.begin();
         #[derive(Deserialize)]
         struct O {
             login: String,
@@ -375,6 +412,7 @@ impl Api {
 
     /// The discovery search. `None` items means 304: reuse the last list.
     pub async fn search(&self, etag: Option<&str>) -> Result<SearchResult, Failure> {
+        let _in_flight = self.begin();
         let reply = self.get(&self.search_path, etag).await?;
         if reply.status == 304 {
             return Ok(SearchResult {
@@ -451,6 +489,7 @@ impl Api {
     }
 
     async fn run_detail(&self, query: String, count: usize) -> Result<DetailBatch, Failure> {
+        let _in_flight = self.begin();
         let req = self
             .http
             .post(format!("{}/graphql", self.base))
