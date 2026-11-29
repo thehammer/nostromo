@@ -60,6 +60,7 @@
 		B20000000000000000000204 /* PairLinkRoutingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000203 /* PairLinkRoutingTests.swift */; };
 		B20000000000000000000302 /* PushSheetEnvironmentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000301 /* PushSheetEnvironmentTests.swift */; };
 		B20000000000000000000206 /* ContentCacheProtectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000205 /* ContentCacheProtectionTests.swift */; };
+		B20000000000000000000222 /* HostedChatCacheProtectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000221 /* HostedChatCacheProtectionTests.swift */; };
 		B10000000000000000000B02 /* PushAppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000B01 /* PushAppDelegate.swift */; };
 		B10000000000000000000B04 /* PushItemView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000B03 /* PushItemView.swift */; };
 		B10000000000000000000B06 /* NotificationSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000B05 /* NotificationSettingsView.swift */; };
@@ -154,6 +155,7 @@
 		B20000000000000000000203 /* PairLinkRoutingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairLinkRoutingTests.swift; sourceTree = "<group>"; };
 		B20000000000000000000301 /* PushSheetEnvironmentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushSheetEnvironmentTests.swift; sourceTree = "<group>"; };
 		B20000000000000000000205 /* ContentCacheProtectionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentCacheProtectionTests.swift; sourceTree = "<group>"; };
+		B20000000000000000000221 /* HostedChatCacheProtectionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostedChatCacheProtectionTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000B01 /* PushAppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushAppDelegate.swift; sourceTree = "<group>"; };
 		B10000000000000000000B03 /* PushItemView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushItemView.swift; sourceTree = "<group>"; };
 		B10000000000000000000B05 /* NotificationSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationSettingsView.swift; sourceTree = "<group>"; };
@@ -294,6 +296,7 @@
 				B20000000000000000000213 /* AppTransportSecurityTests.swift */,
 				B20000000000000000000215 /* AppSessionLaunchTests.swift */,
 				B20000000000000000000205 /* ContentCacheProtectionTests.swift */,
+				B20000000000000000000221 /* HostedChatCacheProtectionTests.swift */,
 				B20000000000000000000203 /* PairLinkRoutingTests.swift */,
 				B20000000000000000000301 /* PushSheetEnvironmentTests.swift */,
 				B20000000000000000000201 /* KeychainCredentialStoreTests.swift */,
@@ -502,6 +505,7 @@
 				B20000000000000000000214 /* AppTransportSecurityTests.swift in Sources */,
 				B20000000000000000000216 /* AppSessionLaunchTests.swift in Sources */,
 				B20000000000000000000206 /* ContentCacheProtectionTests.swift in Sources */,
+				B20000000000000000000222 /* HostedChatCacheProtectionTests.swift in Sources */,
 				B20000000000000000000204 /* PairLinkRoutingTests.swift in Sources */,
 				B20000000000000000000302 /* PushSheetEnvironmentTests.swift in Sources */,
 				B20000000000000000000202 /* KeychainCredentialStoreTests.swift in Sources */,

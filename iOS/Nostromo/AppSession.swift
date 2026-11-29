@@ -37,6 +37,9 @@ final class AppSession: ObservableObject, PairingSideEffects {
 
     let credentials: DeviceCredentialStore
     private let cache: ContentCache
+    /// The read-only hosted chat's transcripts. Wiped with the rest on revoke and un-pair, and here
+    /// directly because a cold launch into "not paired" has no store to wipe it.
+    private let chatCache: HostedChatCache
     private var client: WebSocketClient?
     private var stateWatch: AnyCancellable?
     private var successTask: Task<Void, Never>?
@@ -45,9 +48,11 @@ final class AppSession: ObservableObject, PairingSideEffects {
     var kindName: String { kind == .ipad ? "iPad" : "iPhone" }
 
     init(credentials: DeviceCredentialStore = KeychainDeviceCredentialStore(),
-         cache: ContentCache = ContentCache(url: ContentCache.defaultURL())) {
+         cache: ContentCache = ContentCache(url: ContentCache.defaultURL()),
+         chatCache: HostedChatCache = HostedChatCache(url: HostedChatCache.defaultURL())) {
         self.credentials = credentials
         self.cache = cache
+        self.chatCache = chatCache
         launch()
     }
 
@@ -64,6 +69,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
         // A credential with no saved address (the app was deleted and reinstalled: the Keychain
         // item survives, UserDefaults does not) is deleted here, so no pairing link can ask for it.
         guard let resume = credentials.resumeOrDiscardOrphan(address: ConnectionSettings.lastAddress) else {
+            chatCache.wipe()               // a cold launch into "not paired" leaves no transcripts
             phase = .unpaired
             return
         }
@@ -72,7 +78,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
 
     private func startPaired(credential: DeviceCredential, address: String, port: UInt16) {
         let client = WebSocketClient(host: address, port: port, credential: credential)
-        let store = DaemonStore(client: client, cache: cache)
+        let store = DaemonStore(client: client, cache: cache, chatCache: chatCache)
         self.client = client
         self.store = store
         // The extension reads the address, the host classes and the "Show full details" switches
@@ -95,6 +101,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
         client?.stop()
         try? credentials.clear()           // 1. the credential
         store?.wipeAll()                   // 2. memory, then the cache file
+        chatCache.wipe()                   //    and the transcripts, with or without a store
         store = nil
         push = nil
         PushCoordinator.shared.reset()
@@ -146,6 +153,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
         client?.stop()
         try? credentials.clear()
         store?.wipeAll()
+        chatCache.wipe()
         store = nil
         push = nil
         PushCoordinator.shared.reset()
@@ -201,7 +209,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
 
     func stopCurrentClient() { client?.stop() }
     func restartCurrentClient() { client?.start() }
-    func wipeContent() { store?.wipeAll() }
+    func wipeContent() { store?.wipeAll(); chatCache.wipe() }
 
     func unpairFromOldServer(address: String, port: UInt16, credential: DeviceCredential) async {
         _ = await DeviceUnpairer.unpair(host: address, port: port, credential: credential)
