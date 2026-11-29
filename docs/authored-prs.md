@@ -152,6 +152,11 @@ Off by default. With `authored_prs_auto_tell = true` in `config.toml`, the daemo
   notice was made from. The pill then goes and "Tell <focus>" does not repeat it. If the engine drops the
   notice (the focus is off or closed, or it expired after a day) nothing is recorded: the pill stays and the
   click still works. The same state is not handed over twice either way.
+- **Only a fresh PR.** A PR last updated more than 24 hours ago is not handed over, so turning the flag on
+  (or reading the list for the first time in a while) does not tell focuses about every old pill at once. The
+  pill stays for the click, and the same state is told if the PR is touched again. GitHub does not always
+  move a PR's `updated_at` when a check finishes, so a check re-run on a PR nobody touched for a day is also
+  left to the click.
 - **What it leaves to the click:** PRs owned by a link or by a focus on the branch (there is no job for the
   notice to be about), ambiguous and closed owners, and starting a session for a PR.
 
