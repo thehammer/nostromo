@@ -37,8 +37,6 @@ pub mod derive;
 pub mod placement;
 pub mod tree;
 
-use std::collections::BTreeSet;
-
 pub use config::ViewPlacementConfig;
 pub use placement::{place, Placement, RegionCreation};
 
@@ -228,24 +226,18 @@ pub fn pane_label(pane_id: &str) -> String {
 
 // ── the derived state the engine reasons over ────────────────────────────────
 
-/// One live view in a region.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LiveView {
-    pub pane_id: String,
-    /// `None` for a pane the curated layer doesn't recognise — an
-    /// agent-authored tab from the raw tools, or a binding to a source outside
-    /// the vocabulary. Such a tab is never *reused* (it has no identity to
-    /// match) but is still counted, ordered and evictable, because silently
-    /// dropping it from the engine's view of the region would let the applier
-    /// rebuild the tabs node without it.
-    pub view: Option<LiveViewKind>,
-    /// R4: pinned tabs are never evicted. Derived, never stored — see the
-    /// module doc.
-    pub pinned: bool,
-    /// Higher is more recently focused. Seeded from left-to-right tab order on
-    /// daemon start.
-    pub lru_rank: u64,
-}
+/// One live view in a region: Hudson's [`hudson_core::placement::LiveView`]
+/// over Nostromo's views.
+///
+/// `view` is `None` for a pane the curated layer doesn't recognise — an
+/// agent-authored tab from the raw tools, or a binding to a source outside
+/// the vocabulary. Such a tab is never *reused* (it has no identity to
+/// match) but is still counted, ordered and evictable, because silently
+/// dropping it from the engine's view of the region would let the applier
+/// rebuild the tabs node without it. `pinned` (R4: never evicted) is derived,
+/// never stored — see the module doc. `lru_rank`: higher is more recently
+/// focused, seeded from left-to-right tab order on daemon start.
+pub type LiveView = hudson_core::placement::LiveView<LiveViewKind>;
 
 /// A live view's `(type, identity)` pair.
 #[derive(Debug, Clone, PartialEq)]
@@ -254,35 +246,53 @@ pub struct LiveViewKind {
     pub identity: ViewIdentity,
 }
 
-/// One region's current contents.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct RegionState {
-    /// Left-to-right tab order. A non-tabbed region holds at most one.
-    pub tabs: Vec<LiveView>,
-    /// Index into `tabs` of the frontmost one. `None` for an empty region.
-    pub active: Option<usize>,
-}
+impl hudson_core::placement::View for LiveViewKind {
+    /// R8's subject: the PR a region's review context is about.
+    type Subject = (String, u64);
 
-/// Everything the engine knows about a focus, derived from the pane registry.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ViewState {
-    /// Region name → contents. A region *absent* from this map does not exist
-    /// in the focus's tree yet and has to be created before anything can land
-    /// in it (D5).
-    pub regions: std::collections::BTreeMap<String, RegionState>,
-    /// Every pane id live anywhere in the focus, including `repl` and panes
-    /// outside any curated region. New tab ids are the smallest unused
-    /// `<prefix>.<n>` against this set, which is what keeps id assignment a
-    /// pure function of state.
-    pub taken_pane_ids: BTreeSet<String>,
-}
+    fn kind(&self) -> &str {
+        self.view_type.as_str()
+    }
 
-impl ViewState {
-    /// The region's contents, or an empty region when it doesn't exist yet.
-    pub fn region(&self, name: &str) -> Option<&RegionState> {
-        self.regions.get(name)
+    fn sort_key(&self) -> String {
+        self.identity.key()
+    }
+
+    fn label(&self) -> String {
+        label_for(self.view_type, &self.identity)
+    }
+
+    /// A PR view is of its PR. The queue is a singleton that belongs to no PR
+    /// and survives every review-context change (it is the way BACK to the
+    /// queue). `file` and `ticket` belong to whichever review is current.
+    fn scope(&self) -> hudson_core::placement::Scope<(String, u64)> {
+        use hudson_core::placement::Scope;
+        match &self.identity {
+            ViewIdentity::Pr { repo, number } => Scope::Subject((repo.clone(), *number)),
+            ViewIdentity::Singleton => Scope::Standing,
+            ViewIdentity::File { .. } | ViewIdentity::Ticket { .. } => Scope::Current,
+        }
+    }
+
+    fn unrecognised_label(pane_id: &str) -> String {
+        pane_label(pane_id)
     }
 }
+
+/// One region's current contents: `tabs` in left-to-right order (a non-tabbed
+/// region holds at most one) and `active`, the index of the frontmost one
+/// (`None` for an empty region).
+pub type RegionState = hudson_core::placement::RegionState<LiveViewKind>;
+
+/// Everything the engine knows about a focus, derived from the pane registry.
+///
+/// A region *absent* from `regions` does not exist in the focus's tree yet
+/// and has to be created before anything can land in it (D5).
+/// `taken_pane_ids` is every pane id live anywhere in the focus, including
+/// `repl` and panes outside any curated region: new tab ids are the smallest
+/// unused `<prefix>.<n>` against this set, which is what keeps id assignment
+/// a pure function of state.
+pub type ViewState = hudson_core::placement::ViewState<LiveViewKind>;
 
 // ── failure modes ────────────────────────────────────────────────────────────
 
@@ -314,6 +324,22 @@ pub enum PlacementError {
     PaneIdTaken(String),
     /// `views.yaml` (compiled-in or override) is malformed.
     InvalidConfig(String),
+}
+
+impl From<hudson_core::placement::PlacementError> for PlacementError {
+    /// Hudson's refusals under the names (and so the wire codes) they have
+    /// always had here.
+    fn from(e: hudson_core::placement::PlacementError) -> Self {
+        use hudson_core::placement::PlacementError as H;
+        match e {
+            H::UnknownViewKind(t) => PlacementError::UnknownViewType(t),
+            H::UnknownRegion(r) => PlacementError::UnknownRegion(r),
+            H::RegionNotTabbed(r) => PlacementError::RegionNotTabbed(r),
+            H::RegionNotCreatable(r) => PlacementError::RegionNotCreatable(r),
+            H::PaneIdTaken(p) => PlacementError::PaneIdTaken(p),
+            H::InvalidRules(d) => PlacementError::InvalidConfig(d),
+        }
+    }
 }
 
 impl PlacementError {

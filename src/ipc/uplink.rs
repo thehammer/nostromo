@@ -99,16 +99,9 @@ pub struct PhiScope {
     phi: HashSet<String>,
 }
 
-/// A repo or project name in comparable form: lower-case, `-` for spaces and
-/// underscores, no `.git` suffix.
+/// A repo or project name in comparable form (see [`crate::config::normalize_repo_name`]).
 fn norm(name: &str) -> String {
-    let n: String = name
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .map(|c| if c == ' ' || c == '_' { '-' } else { c })
-        .collect();
-    n.strip_suffix(".git").unwrap_or(&n).to_string()
+    crate::config::normalize_repo_name(name)
 }
 
 impl PhiScope {
@@ -2245,6 +2238,142 @@ mod tests {
             host: None,
         };
         assert!(forwarder(Egress::Work).reply(list).is_none());
+    }
+
+    // ── the PHI exemption, at the satellite's filter ─────────────────────────
+
+    /// A personal satellite's forwarder, built the way the daemon builds it: its
+    /// PHI list comes from the `[uplink]` table through `satellite_setup`.
+    fn forwarder_from_uplink_table(extra_keys: &str) -> Forwarder {
+        let cfg: crate::config::Config = toml::from_str(&format!(
+            "host_name = \"kobe\"\n[uplink]\nurl = \"ws://primary.example:47101\"\negress = \"personal\"\n{extra_keys}\n"
+        ))
+        .unwrap();
+        let setup = cfg.satellite_setup().unwrap();
+        Forwarder::new(
+            setup.host.clone(),
+            setup.uplink.egress,
+            key(),
+            SensitiveTags::default(),
+            setup.phi_repos,
+            None,
+        )
+    }
+
+    /// The registry every exemption test publishes: one focus per repository.
+    fn four_focuses() -> Vec<crate::ipc::protocol::FocusMeta> {
+        vec![
+            focus("cody-ap", "/code/admin-portal"),
+            focus("cody-rm", "/code/referral-monitor"),
+            focus("cody-ledger", "/code/ledger"),
+            focus("cody-blog", "/code/blog"),
+        ]
+    }
+
+    /// The focus tags that survive publishing the four-focus registry.
+    fn published_focus_tags(f: &mut Forwarder) -> Vec<String> {
+        let list = ServerMsg::FocusListResp {
+            focuses: four_focuses(),
+            host: None,
+        };
+        match f.publish(list).expect("the ordinary focus is published") {
+            ServerMsg::FocusListResp { focuses, .. } => {
+                focuses.into_iter().map(|m| m.tag).collect()
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn count_is_published(f: &mut Forwarder, tag: &str) -> bool {
+        f.publish(ServerMsg::ApprovalPending {
+            tag: tag.into(),
+            count: 1,
+            host: None,
+        })
+        .is_some()
+    }
+
+    fn published_job_ids(f: &mut Forwarder) -> Vec<String> {
+        let out = f
+            .publish(jobs_msg(vec![
+                job("aaaaaaaa", "/code/admin-portal"),
+                job("bbbbbbbb", "/code/referral-monitor"),
+                job("cccccccc", "/code/ledger"),
+                job("dddddddd", "/code/blog"),
+            ]))
+            .expect("the ordinary job is published");
+        match out {
+            ServerMsg::MotherJobs { jobs, .. } => jobs.into_iter().map(|j| j.id).collect(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn without_an_exemption_both_built_in_phi_repos_are_withheld() {
+        let mut f = forwarder_from_uplink_table("phi_repos = [\"ledger\"]");
+        assert_eq!(published_focus_tags(&mut f), ["cody-blog"]);
+        assert!(!count_is_published(&mut f, "cody-ap"));
+        assert!(!count_is_published(&mut f, "cody-rm"));
+        assert!(!count_is_published(&mut f, "cody-ledger"));
+        assert!(count_is_published(&mut f, "cody-blog"));
+        assert_eq!(published_job_ids(&mut f), ["dddddddd"]);
+    }
+
+    #[test]
+    fn an_exempted_repo_goes_through_while_an_added_phi_repo_and_the_other_built_in_stay_home() {
+        let mut f = forwarder_from_uplink_table(
+            "phi_repos = [\"ledger\"]\nphi_repos_exempt = [\"admin-portal\"]",
+        );
+        // The focus list: admin-portal is now ordinary; ledger and referral-monitor are not.
+        assert_eq!(published_focus_tags(&mut f), ["cody-ap", "cody-blog"]);
+        // Frames about each focus.
+        assert!(count_is_published(&mut f, "cody-ap"));
+        assert!(count_is_published(&mut f, "cody-blog"));
+        assert!(!count_is_published(&mut f, "cody-rm"));
+        assert!(!count_is_published(&mut f, "cody-ledger"));
+        // Mother jobs, in full text, by repository.
+        assert_eq!(published_job_ids(&mut f), ["aaaaaaaa", "dddddddd"]);
+        // Routed reads follow the same scope.
+        f.refresh_registry(&four_focuses());
+        let attach = |tag: &str| ClientMsg::SessionAttach {
+            tag: tag.into(),
+            host: None,
+        };
+        assert!(f.request_allowed(&attach("cody-ap")));
+        assert!(!f.request_allowed(&attach("cody-rm")));
+        assert!(!f.request_allowed(&attach("cody-ledger")));
+        // And so does the name matching, worktrees included.
+        assert!(!f.phi().name_is_phi("admin-portal"));
+        assert!(!f.phi().name_is_phi("admin-portal-feat-x"));
+        assert!(!f.phi().path_is_phi("/code/admin-portal/src"));
+        assert!(f.phi().name_is_phi("referral-monitor-feat-x"));
+        assert!(f.phi().name_is_phi("ledger"));
+    }
+
+    #[test]
+    fn exempting_both_built_ins_leaves_only_the_added_repos_withheld() {
+        let mut f = forwarder_from_uplink_table(
+            "phi_repos = [\"ledger\"]\nphi_repos_exempt = [\"Admin-Portal\", \"referral-monitor\"]",
+        );
+        assert_eq!(
+            published_focus_tags(&mut f),
+            ["cody-ap", "cody-rm", "cody-blog"]
+        );
+        assert_eq!(
+            published_job_ids(&mut f),
+            ["aaaaaaaa", "bbbbbbbb", "dddddddd"]
+        );
+        assert!(!count_is_published(&mut f, "cody-ledger"));
+    }
+
+    #[test]
+    fn a_name_in_both_phi_repos_and_phi_repos_exempt_is_still_withheld_by_the_satellite() {
+        let mut f = forwarder_from_uplink_table(
+            "phi_repos = [\"admin-portal\"]\nphi_repos_exempt = [\"admin-portal\"]",
+        );
+        assert_eq!(published_focus_tags(&mut f), ["cody-ledger", "cody-blog"]);
+        assert!(!count_is_published(&mut f, "cody-ap"));
+        assert_eq!(published_job_ids(&mut f), ["cccccccc", "dddddddd"]);
     }
 
     #[test]

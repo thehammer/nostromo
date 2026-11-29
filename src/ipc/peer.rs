@@ -1505,9 +1505,26 @@ pub const FOCUS_SUMMARY_MAX_CHARS: usize = 240;
 /// What a disclosed focus text becomes: the secret redactor (the one used for
 /// followed-terminal and transcript text) over the whole text, then one line
 /// (runs of whitespace become a space), then at most `max` characters (the
-/// last is `…` when cut), `None` if nothing is left. Idempotent, which the
-/// primary's ingest check (unchanged by the network filter) relies on.
+/// last is `…` when cut), `None` if nothing is left. A fixed point, which the
+/// primary's ingest check (unchanged by the network filter) relies on: the cut
+/// can create a secret the first pass did not match (a 20-character key cut
+/// at 19 plus `…` now ends a pattern), so the pass is repeated until nothing
+/// changes. It converges in two passes in practice; if it somehow does not
+/// within the bound the text is withheld rather than sent unstable.
 fn disclosable_text(text: &str, max: usize) -> Option<String> {
+    const MAX_PASSES: usize = 6;
+    let mut current = text.to_owned();
+    for _ in 0..MAX_PASSES {
+        let next = disclosable_pass(&current, max)?;
+        if next == current {
+            return Some(next);
+        }
+        current = next;
+    }
+    None
+}
+
+fn disclosable_pass(text: &str, max: usize) -> Option<String> {
     let (redacted, _) = crate::terminal::redact::Redactor::new().redact(text);
     let one_line = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
     if one_line.is_empty() {
@@ -2174,10 +2191,16 @@ mod tests {
         let long = "word ".repeat(200);
         let secret_and_long = format!("{FAKE_GH_TOKEN} {}", "x".repeat(400));
         let multi = "one\n\ntwo   three\n".repeat(30);
+        // A cut can create a fixed-length secret the redactor did not match
+        // before it: the 20-character AWS key cut at 19 plus `…`.
+        let cut_makes_aws = format!("{} AKIAABCDEFGHIJKLMNOPQRSTUV", "a".repeat(58));
+        let cut_makes_google = format!("{} AIza{}", "a".repeat(55), "B".repeat(40));
         for text in [
             long.as_str(),
             secret_and_long.as_str(),
             multi.as_str(),
+            cut_makes_aws.as_str(),
+            cut_makes_google.as_str(),
             "plain",
         ] {
             let (label_once, summary_once) = paired_text(Some(text), Some(text));
@@ -2185,6 +2208,27 @@ mod tests {
                 paired_text(label_once.as_deref(), summary_once.as_deref());
             assert_eq!(label_twice, label_once, "label of {text:.30?}");
             assert_eq!(summary_twice, summary_once, "summary of {text:.30?}");
+        }
+    }
+
+    #[test]
+    fn disclosing_is_a_fixed_point_for_secrets_straddling_the_cap() {
+        let secrets = [
+            "AKIAABCDEFGHIJKLMNOPQRSTUV".to_string(),
+            format!("AIza{}", "B".repeat(40)),
+        ];
+        for max in [FOCUS_LABEL_MAX_CHARS, FOCUS_SUMMARY_MAX_CHARS] {
+            for secret in &secrets {
+                for pad in (max.saturating_sub(secret.len() + 2))..(max + 3) {
+                    let text = format!("{} {secret}", "a".repeat(pad));
+                    let once = disclosable_text(&text, max);
+                    let twice = once.as_deref().and_then(|o| disclosable_text(o, max));
+                    assert_eq!(twice, once, "max {max}, pad {pad}, {secret:.8}");
+                    if let Some(o) = &once {
+                        assert!(o.chars().count() <= max);
+                    }
+                }
+            }
         }
     }
 

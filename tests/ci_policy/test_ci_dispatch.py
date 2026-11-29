@@ -2,12 +2,24 @@
 `workflow_dispatch` trigger that `make ci-remote` uses to run slices of CI on
 GitHub's runners.
 
-RED phase: `ci.yml` has not been modified yet, so every real-file test below
-that depends on the dispatch wiring is expected to fail until it is. Like
-`test_macos_launch_smoke_workflow.py`, each rule is a text-scanning check
+Like `test_macos_launch_smoke_workflow.py`, each rule is a text-scanning check
 function returning a list of violations, a "bites" companion test proves the
 check can fail (run on a synthetic workflow string), and real-file tests run the
 checks against the committed `ci.yml`. No YAML parser: stdlib only.
+
+The path classifier (`changes` job) gates two groups of jobs, both per STEP and
+never per job (a job skipped by a job-level `if:` posts its check under the raw
+`name:` expression, so a required check would stay "Expected"):
+
+  * the Swift jobs, on `needs.changes.outputs.swift`
+    (`check_swift_jobs_wait_for_the_path_classifier`);
+  * `rust-fmt`, `rust-clippy`, `rust-test` and `python-tooling`, on
+    `needs.changes.outputs.code`
+    (`check_code_jobs_wait_for_the_path_classifier`).
+
+`build` (`Build & Lint`, the required check) is never gated: it needs the three
+Rust parts and passes only if each concluded `success`
+(`check_build_and_lint_fails_when_a_part_did_not_succeed`).
 
 Run with:
     python3 -m unittest discover -s tests/ci_policy -v
@@ -68,12 +80,24 @@ WRAPPER_PREFIX = {
 # (tests/ci_policy/test_swift_runner_choice.py owns the rule).
 SWIFT_RUNS_ON = "${{ needs.changes.outputs.swift == 'true' && 'macos-26' || 'ubuntu-24.04' }}"
 SWIFT_GATE = "needs.changes.outputs.swift == 'true'"
+# The Rust parts and Python tooling are gated the same way on the classifier's `code` output.
+CODE_GATE = "needs.changes.outputs.code == 'true'"
+# After a failed `Test` step the step that names the hung tests must still run (when code
+# is true), so it carries `always()`: this exact expression is the only other allowed gate.
+CODE_ALWAYS_GATE = (
+    "${{ needs.changes.outputs.code == 'true' && always() && steps.test.outcome != 'success' }}"
+)
+CODE_ALWAYS_STEP = ("rust-test", "Name the tests still running")
+# Python tooling needs macOS only when its steps run (tests/ci_policy/test_swift_runner_choice.py).
+CODE_RUNS_ON = "${{ needs.changes.outputs.code == 'true' && 'macos-26' || 'ubuntu-24.04' }}"
 CHANGES_JOB = ("changes", "Detect changed paths")
 # The only job whose display name may be the required check's name.
 REQUIRED_CHECK_NAME = "Build & Lint"
 RUST_PARTS = ("rust-fmt", "rust-clippy", "rust-test")
 # Jobs whose every step (but checkout) is gated per step on the path classifier.
 SWIFT_JOBS = (SHARD_JOB, "swift-tests-kit", "ios-simulator-build")
+CODE_JOBS = ("rust-fmt", "rust-clippy", "rust-test", "python-tooling")
+CODE_NEEDS = ["changes"]
 # The aggregate reads the classifier too, but evaluates its verdict unconditionally.
 MAC_AGGREGATE = "swift-tests-mac"
 # Extra step conditions allowed on the shard job only (after the swift gate).
@@ -414,9 +438,110 @@ def check_swift_jobs_wait_for_the_path_classifier(text):
                     "job `%s` step %r `if:` is %r; it must be exactly `%s` (optionally `&& failure()`)"
                     % (key, first.strip(), cond, SWIFT_GATE)
                 )
-    for key in blocks:
-        if key not in SWIFT_JOBS and key not in (CHANGES_JOB[0], MAC_AGGREGATE) and "needs.changes" in blocks[key]:
-            violations.append("job `%s` is gated on the path classifier; only the Swift jobs may be" % key)
+    violations.extend(_stray_classifier_readers(blocks))
+    return violations
+
+
+def _stray_classifier_readers(blocks):
+    """Only the Swift jobs (and the Mac aggregate that reads the verdict) and the four code jobs
+    may read the classifier. `build` (`Build & Lint`) and every other job must not."""
+    allowed = set(SWIFT_JOBS) | set(CODE_JOBS) | {CHANGES_JOB[0], MAC_AGGREGATE}
+    return [
+        "job `%s` is gated on the path classifier; only the Swift jobs and %s may be"
+        % (key, ", ".join("`%s`" % j for j in CODE_JOBS))
+        for key, block in blocks.items()
+        if key not in allowed and "needs.changes" in block
+    ]
+
+
+def _step_name(step):
+    first = step.splitlines()[0]
+    m = re.match(r"^      - (?:name:[ \t]*(.*?)|uses:[ \t]*(.*?)|run:[ \t]*(.*?))[ \t]*$", first)
+    return first.strip() if m is None else (m.group(1) or m.group(2) or m.group(3) or "")
+
+
+def check_code_jobs_wait_for_the_path_classifier(text):
+    """`rust-fmt`, `rust-clippy`, `rust-test` and `python-tooling` depend on `changes` and gate every
+    step (but checkout) on its `code` output, never the whole job (a job-level skip posts the check
+    under an unevaluated name), and never on the `swift` output. The Rust parts stay on ubuntu-24.04;
+    `build` and every other job stay ungated."""
+    blocks = _job_blocks(text)
+    violations = []
+    if blocks.get(CHANGES_JOB[0]) is None:
+        return ["job `changes` is missing"]
+    for key in CODE_JOBS:
+        if key not in blocks:
+            violations.append("job `%s` is missing" % key)
+            continue
+        block = blocks[key]
+        if _needs_of(block) != CODE_NEEDS:
+            violations.append("job `%s` needs %r, expected %r" % (key, _needs_of(block), CODE_NEEDS))
+        if "needs.changes" in (_job_level(block, "if") or ""):
+            violations.append(
+                "job `%s` is skipped by a job-level `if:` on the classifier; that posts the check "
+                "under the raw name expression. Gate the steps instead." % key
+            )
+        if key in RUST_PARTS and _job_level(block, "runs-on") != "ubuntu-24.04":
+            violations.append(
+                "job `%s` runs-on is %r, must stay ubuntu-24.04" % (key, _job_level(block, "runs-on"))
+            )
+        if "outputs.swift" in block:
+            violations.append("job `%s` reads the `swift` output; it is gated on `code`" % key)
+        gated = 0
+        for step in _steps_of(block):
+            first = step.splitlines()[0]
+            if "actions/checkout" in first:
+                continue
+            m = re.search(r"(?m)^        if:[ \t]*(.*?)[ \t]*$", step)
+            cond = m.group(1) if m else ""
+            allowed = [CODE_GATE]
+            if (key, _step_name(step)) == CODE_ALWAYS_STEP:
+                allowed.append(CODE_ALWAYS_GATE)
+            if cond not in allowed:
+                violations.append(
+                    "job `%s` step %r `if:` is %r; it must be exactly `%s`"
+                    % (key, first.strip(), cond, " ` or `".join(allowed))
+                )
+            else:
+                gated += 1
+        if gated == 0:
+            violations.append("job `%s` has no step gated on `%s`" % (key, CODE_GATE))
+    violations.extend(_stray_classifier_readers(blocks))
+    return violations
+
+
+def check_build_and_lint_fails_when_a_part_did_not_succeed(text):
+    """`Build & Lint` is the required check and a skipped required check counts as passing, so it
+    must never be skipped itself and must fail unless every Rust part concluded exactly `success`.
+    The parts are allowed to be skipped-green by the classifier; `build` is what catches a part that
+    was failed, cancelled or skipped by anything else."""
+    block = _job_blocks(text).get("build")
+    if block is None:
+        return ["job `build` (the required `%s` check) is missing" % REQUIRED_CHECK_NAME]
+    violations = []
+    if sorted(_needs_of(block) or []) != sorted(RUST_PARTS):
+        violations.append("job `build` needs %r, expected exactly %r" % (_needs_of(block), sorted(RUST_PARTS)))
+    cond = _unquote(_job_level(block, "if") or "").strip()
+    wrapped = re.match(r"^\$\{\{\s*(.*?)\s*\}\}$", cond)
+    cond = wrapped.group(1) if wrapped else cond
+    if not re.match(r"^always\(\)\s*&&\s*\(", cond):
+        violations.append(
+            "job `build` `if:` is %r; it must start `always() && (` so a failed or cancelled part fails it "
+            "instead of skipping it (a skipped required check counts as passing)" % cond
+        )
+    if "needs.changes" in block:
+        violations.append("job `build` reads the path classifier; the required check is never gated")
+    verdict = [s for s in _steps_of(block) if "= success" in s]
+    if len(verdict) != 1:
+        violations.append("job `build` must have exactly one verdict step testing `= success`, found %d" % len(verdict))
+    else:
+        script = verdict[0]
+        for var in ("FMT", "CLIPPY", "TEST"):
+            if '[ "$%s" = success ]' % var not in script:
+                violations.append("job `build` verdict never requires `$%s` = success" % var)
+        for weakening in ("skipped", "cancelled", "||", "!=", "continue-on-error"):
+            if weakening in script:
+                violations.append("job `build` verdict contains %r: it must accept `success` only" % weakening)
     return violations
 
 
@@ -602,11 +727,14 @@ def good_workflow(
             out.append("    name: %s" % name)
         if key in NEEDS:
             out.append("    needs: [%s]" % ", ".join(NEEDS[key]))
+        if key in CODE_JOBS:
+            out.append("    needs: [%s]" % ", ".join(CODE_NEEDS))
         if key == "build":
             out.append("    needs: [%s]" % ", ".join(RUST_PARTS))
         if cond is not None:
             out.append("    if: %s" % cond)
-        out.append("    runs-on: %s" % (SWIFT_RUNS_ON if key == SHARD_JOB else "ubuntu-24.04"))
+        runs_on = {SHARD_JOB: SWIFT_RUNS_ON, "python-tooling": CODE_RUNS_ON}.get(key, "ubuntu-24.04")
+        out.append("    runs-on: %s" % runs_on)
         if key == SHARD_JOB:
             out += ["    strategy:", "      fail-fast: false", "      matrix:", "        shard: [1, 2, 3]"]
         out.append("    concurrency:")
@@ -656,8 +784,22 @@ def good_workflow(
                 "        run: |",
                 '          [ "$FMT" = success ] && [ "$CLIPPY" = success ] && [ "$TEST" = success ]',
             ]
+        if key in CODE_JOBS:
+            out += ["      - name: Do the work", "        if: %s" % CODE_GATE, "        run: true"]
+        if key == "rust-test":
+            out += [
+                "      - name: Test",
+                "        if: %s" % CODE_GATE,
+                "        id: test",
+                "        run: true",
+                "      - name: %s" % CODE_ALWAYS_STEP[1],
+                "        if: %s" % CODE_ALWAYS_GATE,
+                "        run: true",
+            ]
         out += ["      - name: Build & Lint inside a step"]
-        if key != "build":  # the aggregate's steps must be unconditional
+        if key in CODE_JOBS:
+            out.append("        if: %s" % CODE_GATE)
+        elif key != "build":  # the aggregate's steps must be unconditional
             out.append("        if: %s" % (SWIFT_GATE + " && failure()" if key in SWIFT_JOBS else "failure()"))
         out += ["        run: true", ""]
     return "\n".join(out)
@@ -670,6 +812,28 @@ def _without_line(text, predicate):
 def _real_ci_yml():
     with open(CI_YML_PATH, "r", encoding="utf-8") as f:
         return f.read()
+
+
+def _in_job(text, key, old, new, count=1):
+    """`text` with `old` replaced by `new` inside job `key` only; fails if that changes nothing."""
+    block = _job_blocks(text)[key]
+    mutated = block.replace(old, new, count)
+    assert mutated != block, "mutation of job %r was a no-op: %r not found" % (key, old)
+    return text.replace(block, mutated, 1)
+
+
+def _raw_job(text, key):
+    """The raw text (comments kept) of job `key` in a workflow file."""
+    m = re.search(r"(?ms)^  %s:\n.*?(?=^  [A-Za-z0-9_-]+:\n|\Z)" % re.escape(key), text)
+    assert m, key
+    return m.group(0)
+
+
+def _mutate_raw_job(text, key, fn):
+    block = _raw_job(text, key)
+    new = fn(block)
+    assert new != block, "mutation of job %r was a no-op" % key
+    return text.replace(block, new, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -688,6 +852,8 @@ class SyntheticBaselineTests(unittest.TestCase):
             check_no_path_filters,
             check_required_check_is_the_aggregate_of_the_rust_parts,
             check_swift_jobs_wait_for_the_path_classifier,
+            check_code_jobs_wait_for_the_path_classifier,
+            check_build_and_lint_fails_when_a_part_did_not_succeed,
             check_mac_shard_job,
             check_mac_aggregate_judges_every_shard,
             check_ios_runs_after_kit_without_being_skipped_by_it,
@@ -936,7 +1102,7 @@ class RequiredCheckAggregateTests(unittest.TestCase):
 
 class SwiftJobsPathGateTests(unittest.TestCase):
     def test_bites_when_a_swift_job_does_not_need_changes(self):
-        text = good_workflow().replace("    needs: [changes]\n", "", 1)
+        text = _in_job(good_workflow(), "swift-tests-kit", "    needs: [changes]\n", "")
         self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
 
     def test_bites_when_a_step_is_not_gated(self):
@@ -974,8 +1140,274 @@ class SwiftJobsPathGateTests(unittest.TestCase):
         text = good_workflow().replace("  changes:\n", "  changes-renamed:\n")
         self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
 
+    def test_bites_when_a_non_swift_non_code_job_is_gated_on_the_classifier(self):
+        # The four code jobs may read the classifier; any other job (here `build`) may not.
+        text = _in_job(good_workflow(), "build", "needs: [rust-fmt, rust-clippy, rust-test]",
+                       "needs: [rust-fmt, rust-clippy, rust-test, changes]")
+        text = _in_job(text, "build", "      - name: Every Rust part must have succeeded\n",
+                       "      - name: Every Rust part must have succeeded\n        if: %s\n" % CODE_GATE)
+        self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
+
+    def test_bites_when_the_changes_job_itself_is_gated(self):
+        text = _in_job(good_workflow(), "changes", "    runs-on: ubuntu-24.04\n",
+                       "    if: %s\n    runs-on: ubuntu-24.04\n" % CODE_GATE)
+        self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
+
     def test_real_ci_yml_swift_jobs_wait_for_the_classifier(self):
         self.assertEqual(check_swift_jobs_wait_for_the_path_classifier(_real_ci_yml()), [])
+
+
+# ---------------------------------------------------------------------------
+# 8b. The Rust parts and Python tooling are skipped only through the `code` output
+# ---------------------------------------------------------------------------
+
+class CodeJobsPathGateTests(unittest.TestCase):
+    def _check(self, text):
+        return check_code_jobs_wait_for_the_path_classifier(text)
+
+    def test_the_four_code_jobs_are_the_gated_ones(self):
+        self.assertEqual(sorted(CODE_JOBS), ["python-tooling", "rust-clippy", "rust-fmt", "rust-test"])
+
+    def test_bites_when_a_step_gate_is_removed_from_each_code_job(self):
+        for key in CODE_JOBS:
+            with self.subTest(job=key):
+                text = _in_job(good_workflow(), key, "        if: %s\n" % CODE_GATE, "")
+                self.assertTrue(self._check(text))
+
+    def test_bites_when_a_step_gate_is_removed_from_the_real_workflow(self):
+        real = _real_ci_yml()
+        for key in CODE_JOBS:
+            with self.subTest(job=key):
+                mutated = _mutate_raw_job(
+                    real, key, lambda b: b.replace("        if: %s\n" % CODE_GATE, "", 1))
+                self.assertTrue(self._check(mutated))
+
+    def test_bites_when_each_step_gate_is_removed_from_the_real_workflow(self):
+        real = _real_ci_yml()
+        for key in CODE_JOBS:
+            count = _raw_job(real, key).count("        if: %s\n" % CODE_GATE)
+            for nth in range(count):
+                with self.subTest(job=key, nth=nth):
+                    def drop(block, nth=nth):
+                        parts = block.split("        if: %s\n" % CODE_GATE)
+                        return "".join(
+                            part + ("" if i == nth else "        if: %s\n" % CODE_GATE)
+                            for i, part in enumerate(parts[:-1])
+                        ) + parts[-1]
+                    self.assertTrue(self._check(_mutate_raw_job(real, key, drop)))
+
+    def test_bites_when_a_job_level_if_on_the_classifier_is_added(self):
+        for key in CODE_JOBS:
+            with self.subTest(job=key):
+                text = _in_job(good_workflow(), key, "\n    if: ", "\n    if: %s && " % CODE_GATE)
+                self.assertTrue(self._check(text))
+
+    def test_bites_when_a_job_level_if_on_the_classifier_is_added_to_rust_test(self):
+        text = _in_job(good_workflow(), "rust-test",
+                       "    if: github.event_name != 'workflow_dispatch'",
+                       "    if: needs.changes.outputs.code == 'true' && github.event_name != 'workflow_dispatch'")
+        self.assertTrue(self._check(text))
+
+    def test_bites_when_the_classifier_is_and_ed_into_the_dispatch_selector(self):
+        selector = ("%s && (github.event_name != 'workflow_dispatch' || "
+                    "contains(fromJSON('[\"all\",\"rust\"]'), inputs.only))" % CODE_GATE)
+        text = good_workflow(ifs={"rust-test": selector})
+        self.assertTrue(self._check(text))
+        self.assertTrue(check_job_if_selects_by_only_input(text))
+
+    def test_bites_when_the_swift_output_is_used_instead_of_code(self):
+        for key in CODE_JOBS:
+            with self.subTest(job=key):
+                text = _in_job(good_workflow(), key, CODE_GATE, SWIFT_GATE)
+                self.assertTrue(self._check(text))
+
+    def test_bites_when_needs_changes_is_dropped(self):
+        for key in CODE_JOBS:
+            with self.subTest(job=key):
+                text = _in_job(good_workflow(), key, "    needs: [changes]\n", "")
+                self.assertTrue(self._check(text))
+
+    def test_bites_when_needs_changes_is_dropped_from_the_real_workflow(self):
+        real = _real_ci_yml()
+        for key in CODE_JOBS:
+            with self.subTest(job=key):
+                mutated = _mutate_raw_job(real, key, lambda b: b.replace("    needs: changes\n", "", 1))
+                self.assertTrue(self._check(mutated))
+
+    def test_bites_when_needs_gains_another_job(self):
+        text = _in_job(good_workflow(), "rust-fmt", "needs: [changes]", "needs: [changes, rust-test]")
+        self.assertTrue(self._check(text))
+
+    def test_bites_when_the_gate_is_or_ed_with_true(self):
+        text = _in_job(good_workflow(), "rust-clippy", CODE_GATE, CODE_GATE + " || true")
+        self.assertTrue(self._check(text))
+
+    def test_bites_when_the_gate_is_compared_loosely(self):
+        # `!= 'false'` would also be true if the output went missing; the gate must demand 'true'.
+        text = _in_job(good_workflow(), "rust-clippy", CODE_GATE, "needs.changes.outputs.code != 'false'")
+        self.assertTrue(self._check(text))
+
+    def test_bites_when_a_step_condition_is_not_the_exact_gate(self):
+        text = _in_job(good_workflow(), "rust-fmt", CODE_GATE, CODE_GATE + " && failure()")
+        self.assertTrue(self._check(text))
+
+    def test_bites_when_a_code_job_has_no_gated_step_at_all(self):
+        block = _job_blocks(good_workflow())["rust-fmt"]
+        steps_at = block.index("    steps:")
+        stripped = block[:steps_at] + "    steps:\n      - uses: actions/checkout@v4\n"
+        text = good_workflow().replace(block, stripped, 1)
+        self.assertTrue(self._check(text))
+
+    def test_bites_when_a_rust_part_moves_off_ubuntu(self):
+        for key in RUST_PARTS:
+            with self.subTest(job=key):
+                text = _in_job(good_workflow(), key, "runs-on: ubuntu-24.04", "runs-on: " + CODE_RUNS_ON)
+                self.assertTrue(self._check(text))
+
+    def test_bites_when_build_is_gated_on_the_classifier(self):
+        text = _in_job(good_workflow(), "build", "needs: [rust-fmt, rust-clippy, rust-test]",
+                       "needs: [rust-fmt, rust-clippy, rust-test, changes]")
+        text = _in_job(text, "build", "      - name: Every Rust part must have succeeded\n",
+                       "      - name: Every Rust part must have succeeded\n        if: %s\n" % CODE_GATE)
+        self.assertTrue(self._check(text))
+        self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
+
+    def test_bites_when_build_reads_the_classifier_output_in_its_env(self):
+        text = _in_job(good_workflow(), "build", "          FMT: ${{ needs.rust-fmt.result }}",
+                       "          FMT: ${{ needs.changes.outputs.code }}")
+        self.assertTrue(self._check(text))
+
+    def test_bites_when_a_swift_job_is_gated_on_code_instead_of_swift(self):
+        # The two groups do not share a gate: a Swift step on `code` would run the Mac build for a docs-free Rust change.
+        text = _in_job(good_workflow(), "swift-tests-kit", SWIFT_GATE, CODE_GATE)
+        self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
+
+    def test_bites_when_the_always_step_forgets_the_code_gate(self):
+        text = _in_job(good_workflow(), "rust-test", CODE_ALWAYS_GATE,
+                       "${{ always() && steps.test.outcome != 'success' }}")
+        self.assertTrue(self._check(text))
+
+    def test_bites_when_the_always_step_is_gated_on_swift(self):
+        text = _in_job(good_workflow(), "rust-test", CODE_ALWAYS_GATE,
+                       CODE_ALWAYS_GATE.replace("code", "swift"))
+        self.assertTrue(self._check(text))
+
+    def test_bites_when_the_always_step_loses_its_always(self):
+        # Without `always()` the step is skipped exactly when it is needed: after the Test step failed.
+        text = _in_job(good_workflow(), "rust-test", CODE_ALWAYS_GATE,
+                       "${{ needs.changes.outputs.code == 'true' && steps.test.outcome != 'success' }}")
+        self.assertTrue(self._check(text))
+
+    def test_the_always_gate_is_only_allowed_on_the_named_rust_test_step(self):
+        text = _in_job(good_workflow(), "rust-fmt", "        if: %s\n" % CODE_GATE,
+                       "        if: %s\n" % CODE_ALWAYS_GATE)
+        self.assertTrue(self._check(text))
+        text = _in_job(good_workflow(), "rust-test", "      - name: Test\n        if: %s\n" % CODE_GATE,
+                       "      - name: Test\n        if: %s\n" % CODE_ALWAYS_GATE)
+        self.assertTrue(self._check(text))
+
+    def test_the_always_step_is_accepted_in_its_exact_form(self):
+        text = good_workflow()
+        self.assertIn(CODE_ALWAYS_GATE, text)
+        self.assertEqual(self._check(text), [])
+
+    def test_the_dispatch_selector_job_level_if_is_fine(self):
+        text = good_workflow()
+        for key in CODE_JOBS:
+            self.assertIn("    if: github.event_name != 'workflow_dispatch'", _job_blocks(text)[key])
+        self.assertEqual(self._check(text), [])
+        self.assertEqual(check_job_if_selects_by_only_input(text), [])
+
+    def test_bites_without_the_changes_job(self):
+        text = good_workflow().replace("  changes:\n", "  changes-renamed:\n")
+        self.assertTrue(self._check(text))
+
+    def test_real_ci_yml_code_jobs_wait_for_the_classifier(self):
+        self.assertEqual(self._check(_real_ci_yml()), [])
+
+    def test_real_ci_yml_gates_the_four_jobs_and_only_them_per_step(self):
+        blocks = _job_blocks(_real_ci_yml())
+        for key in CODE_JOBS:
+            with self.subTest(job=key):
+                self.assertEqual(_needs_of(blocks[key]), CODE_NEEDS)
+                self.assertGreaterEqual(blocks[key].count(CODE_GATE), 1)
+        for key in ("changes", "build"):
+            with self.subTest(job=key):
+                self.assertNotIn(CODE_GATE, blocks[key])
+        for key in SWIFT_JOBS:
+            with self.subTest(job=key):
+                self.assertNotIn("outputs.code", blocks[key])
+
+    def test_real_ci_yml_classify_step_exports_both_outputs(self):
+        changes = _job_blocks(_real_ci_yml())["changes"]
+        self.assertIn("swift: ${{ steps.classify.outputs.swift }}", changes)
+        self.assertIn("code: ${{ steps.classify.outputs.code }}", changes)
+
+
+# ---------------------------------------------------------------------------
+# 8c. `Build & Lint` still fails when a Rust part failed, was cancelled or was skipped
+# ---------------------------------------------------------------------------
+
+class BuildAndLintFailsWhenAPartDidNotSucceedTests(unittest.TestCase):
+    def _check(self, text):
+        return check_build_and_lint_fails_when_a_part_did_not_succeed(text)
+
+    def test_the_good_workflow_passes(self):
+        self.assertEqual(self._check(good_workflow()), [])
+
+    def test_bites_when_the_verdict_accepts_a_skipped_part(self):
+        for var in ("FMT", "CLIPPY", "TEST"):
+            with self.subTest(var=var):
+                text = _in_job(good_workflow(), "build", '[ "$%s" = success ]' % var,
+                               '{ [ "$%s" = success ] || [ "$%s" = skipped ]; }' % (var, var))
+                self.assertTrue(self._check(text))
+                self.assertTrue(check_required_check_is_the_aggregate_of_the_rust_parts(text))
+
+    def test_bites_when_the_verdict_only_rejects_failure(self):
+        text = _in_job(good_workflow(), "build", '[ "$TEST" = success ]', '[ "$TEST" != failure ]')
+        self.assertTrue(self._check(text))
+
+    def test_bites_when_a_part_is_no_longer_tested(self):
+        text = _in_job(good_workflow(), "build", ' && [ "$TEST" = success ]', "")
+        self.assertTrue(self._check(text))
+
+    def test_bites_when_build_stops_always_running(self):
+        text = _in_job(good_workflow(), "build", "if: always() && (", "if: (")
+        self.assertTrue(self._check(text))
+
+    def test_bites_when_build_is_not_always_but_success(self):
+        text = _in_job(good_workflow(), "build", "if: always() && (", "if: success() && (")
+        self.assertTrue(self._check(text))
+
+    def test_bites_when_build_stops_needing_a_part(self):
+        for part in RUST_PARTS:
+            with self.subTest(part=part):
+                needs = ", ".join(p for p in RUST_PARTS if p != part)
+                text = _in_job(good_workflow(), "build", "needs: [%s]" % ", ".join(RUST_PARTS), "needs: [%s]" % needs)
+                self.assertTrue(self._check(text))
+
+    def test_bites_when_build_is_gated_on_the_classifier(self):
+        text = _in_job(good_workflow(), "build", "needs: [rust-fmt, rust-clippy, rust-test]",
+                       "needs: [rust-fmt, rust-clippy, rust-test, changes]")
+        self.assertTrue(self._check(text))
+
+    def test_bites_when_build_is_missing(self):
+        self.assertTrue(self._check(good_workflow().replace("  build:\n", "  build-renamed:\n")))
+
+    def test_real_ci_yml_build_and_lint_fails_when_a_part_did_not_succeed(self):
+        self.assertEqual(self._check(_real_ci_yml()), [])
+
+    def test_real_ci_yml_weakened_to_accept_skipped_is_reported(self):
+        real = _real_ci_yml()
+        mutated = _mutate_raw_job(
+            real, "build", lambda b: b.replace('[ "$TEST" = success ]', '[ "$TEST" != failure ]'))
+        self.assertTrue(self._check(mutated))
+        mutated = _mutate_raw_job(
+            real, "build",
+            lambda b: b.replace('[ "$CLIPPY" = success ]', '{ [ "$CLIPPY" = success ] || [ "$CLIPPY" = skipped ]; }'))
+        self.assertTrue(self._check(mutated))
+        mutated = _mutate_raw_job(real, "build", lambda b: b.replace("if: always() && (", "if: ("))
+        self.assertTrue(self._check(mutated))
 
 
 # ---------------------------------------------------------------------------

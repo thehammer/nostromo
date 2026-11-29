@@ -61,8 +61,9 @@ public enum SeqWire {
     static let contiguousTopics: Set<String> = ["focuses", "mother_statusline"]
 
     /// The topic a frame of wire `type` belongs to, or `nil` for a frame with no topic. Mirrors
-    /// `ServerMsg::topic()` in `src/ipc/protocol.rs`; `SeqWireTests.testTheTopicTableMatchesTheDaemons`
-    /// parses that source and fails when the two differ.
+    /// `ServerMsg::topic()` in `src/ipc/protocol.rs`; `tests/swift_rust_source_guards.rs`
+    /// (`the_kits_topic_table_matches_the_daemons`) parses both and fails when the two differ; it reads
+    /// this function's `case "...": return "..."` lines, so keep that shape.
     static func topic(ofFrameType type: String) -> String? {
         switch type {
         case "activity", "activity_snapshot", "activity_health":

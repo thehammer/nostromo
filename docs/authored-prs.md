@@ -133,6 +133,33 @@ offered again. No title, branch, check or comment data is stored or logged. The 
 `pill` is true when a needs-you, non-draft PR has a known open owner that has not been told its current
 `attention_key` (a hash of the failing checks, change requesters, newest new-comment time and unresolved count).
 
+## Telling the owner without a click (`authored_prs_auto_tell`)
+
+Off by default. With `authored_prs_auto_tell = true` in `config.toml`, the daemon does for one case what
+"Tell <focus>" does on a click: when a row raises a pill and its owner is known **through a Mother job**
+(`mother_job`), the focus that queued the job is told. Code: `auto_tell.rs`.
+
+- **What triggers it** is the pill: needs you, not a draft, open, a known open owner that may be told, and
+  not told about the current `attention_key`. Each state of a PR is handed over once.
+- **What is sent** is not a message of its own. The notice engine tells the focus as one more change to the
+  job: `<nostromo-mother-job … state="pr_needs_attention" reason="…"/>` (see `docs/mother-focus.md`). So it is
+  attributed to the daemon, never to the operator, and it obeys the focus's notify switch, the 30 s batch
+  window, the cap of six notice turns an hour and the loop guard.
+- **The reason** is one line of at most 160 characters built from the same structured facts as the click's
+  message (`notice::attention_reason`): failing check names (sanitised, quoted, at most 10), validated logins
+  that requested changes, and the comment and thread counts. No title, body, comment or check output.
+- **The told record** is written when the engine has actually told the focus, with the `attention_key` the
+  notice was made from. The pill then goes and "Tell <focus>" does not repeat it. If the engine drops the
+  notice (the focus is off or closed, or it expired after a day) nothing is recorded: the pill stays and the
+  click still works. The same state is not handed over twice either way.
+- **What it leaves to the click:** PRs owned by a link or by a focus on the branch (there is no job for the
+  notice to be about), ambiguous and closed owners, and starting a session for a PR.
+
+Limits: the list only learns a PR's state when the engine reads it. Carefeed's PRs are read on relay events;
+everything else is polled only while someone is looking at the list, so a PR elsewhere is not noticed while
+the tab is closed. A focus that pushes a fix that fails again is told again, up to the hourly cap; nothing yet
+counts that as a loop.
+
 ## Perri's verdict and the Merge verb (`authored_prs_perri_v1`, `authored_prs_merge_v1`)
 
 The user's rule: a PR may be merged only when a human reviewer approved it on GitHub, the required checks are

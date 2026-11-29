@@ -258,11 +258,16 @@ review findings. Code: `src/mother/notices/element.rs`.
 
 | Change | Kind |
 |---|---|
-| `awaiting` (needs you), `succeeded`, `failed`, `cancelled`, `pr_merged` | waking |
+| `awaiting` (needs you), `succeeded`, `failed`, `cancelled`, `pr_merged`, `pr_needs_attention` | waking |
 | `pr_opened` | waking for the batch window: with a final state in the same window it is one wake |
 | `queued`, `ready`, `running`, `retry_started` (`failed` back to `queued`/`ready`/`running`), `pr_closed` | quiet: never starts a turn; rides along in the next delivery's `since` |
 
 `pr_merged` and `pr_closed` come from `NoticeEngine::pr_event`, fed by the tracker described under [PR merged](#pr-merged).
+
+`pr_needs_attention` (failing checks, requested changes, unanswered review comments) comes from
+`NoticeEngine::pr_attention`, fed by the authored-PR list when `authored_prs_auto_tell` is on (off by default;
+`docs/authored-prs.md`). Its `reason` is one line built from structured facts only, and it is told again when
+the PR's state changes.
 
 ### PR merged
 

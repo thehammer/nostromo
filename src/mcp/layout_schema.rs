@@ -5,7 +5,7 @@
 //! `children`; leaves are `{ pane: <id> }`), and binds each non-repl pane to a
 //! data `source` + `content_kind` (+ optional `placeholder`) via [`PaneSpec`].
 //!
-//! `SchemaNode::to_pane_tree` converts the DSL tree into the existing
+//! `SchemaNode::to_tree` converts the DSL tree into the existing
 //! [`crate::ipc::protocol::PaneTree`] wire type; the *existing*
 //! `PaneRegistry::set_layout` validation path (exactly one `repl` leaf, unique
 //! ids, well-formed splits) is reused rather than reimplemented here — this
@@ -25,6 +25,8 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::ipc::pane_registry::REPL_PANE_ID;
+// What the tests below compare converted trees against.
+#[cfg(test)]
 use crate::ipc::protocol::{PaneTree, SplitDirection};
 use crate::mcp::tools::apply_layout::{source_content_kind, source_is_known, ApplyLayoutError};
 
@@ -55,88 +57,22 @@ pub struct LayoutSchema {
 }
 
 /// One entry in a `SchemaNode::Tabs`'s `tabs:` list — a pane reference plus
-/// its display label. A struct (rather than a bare `{ pane: "x", label: "Y" }`
-/// leaf-with-extra-field) so the DSL reads as "a list of (pane, label) pairs"
-/// rather than overloading the leaf shape.
-#[derive(Debug, Clone, Deserialize)]
-pub struct SchemaTabEntry {
-    pub pane: String,
-    pub label: String,
-}
+/// its display label. Hudson's [`hudson_core::layout::TabEntry`].
+pub use hudson_core::layout::TabEntry as SchemaTabEntry;
 
 /// A node in the DSL tree: an interior split, a tabbed region, or a leaf pane
-/// reference.
+/// reference. Hudson's [`hudson_core::layout::LayoutNode`].
 ///
 /// Untagged: a leaf is `{ pane: "queue" }`; a split is `{ direction, ratios,
 /// children }`; a tabbed region is `{ tabs: [{ pane, label }, ...], active:
-/// "<pane id>" }`. Serde tries each variant in declaration order and falls
-/// through to the next on a field mismatch — `Tabs` is listed first (it has
-/// the most distinctive field, `tabs`), then `Split`, then `Leaf` last as the
-/// catch-all shape.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
-pub enum SchemaNode {
-    Tabs {
-        tabs: Vec<SchemaTabEntry>,
-        /// The pane id (not index) of the frontmost tab — matching the DSL's
-        /// pane-id-centric vocabulary elsewhere, rather than an index that
-        /// would silently drift if `tabs` were reordered.
-        active: String,
-        /// The placement-engine region this node IS (e.g. `detail`), so
-        /// `nostromo.show` can find it again. Absent for an agent-authored tabs
-        /// node the engine knows nothing about.
-        #[serde(default)]
-        region: Option<String>,
-    },
-    Split {
-        direction: SplitDirection,
-        ratios: Vec<f32>,
-        children: Vec<SchemaNode>,
-    },
-    Leaf {
-        pane: String,
-    },
-}
-
-impl SchemaNode {
-    /// Convert this DSL node into the wire [`PaneTree`] shape. Purely
-    /// structural — the registry's own `set_layout` validates the result
-    /// (including that `active` actually names one of `tabs`).
-    pub fn to_pane_tree(&self) -> PaneTree {
-        match self {
-            SchemaNode::Leaf { pane } => PaneTree::Leaf {
-                pane_id: pane.clone(),
-            },
-            SchemaNode::Split {
-                direction,
-                ratios,
-                children,
-            } => PaneTree::Split {
-                direction: *direction,
-                children: children.iter().map(SchemaNode::to_pane_tree).collect(),
-                ratios: ratios.clone(),
-            },
-            SchemaNode::Tabs {
-                tabs,
-                active,
-                region,
-            } => {
-                let active_index = tabs.iter().position(|t| &t.pane == active).unwrap_or(0);
-                PaneTree::Tabs {
-                    children: tabs
-                        .iter()
-                        .map(|t| PaneTree::Leaf {
-                            pane_id: t.pane.clone(),
-                        })
-                        .collect(),
-                    labels: tabs.iter().map(|t| t.label.clone()).collect(),
-                    active: active_index,
-                    region: region.clone(),
-                }
-            }
-        }
-    }
-}
+/// "<pane id>" }`, with an optional `region` naming the placement-engine
+/// region the node IS (e.g. `detail`), so `nostromo.show` can find it again.
+/// `active` is the pane id (not index) of the frontmost tab, so it cannot
+/// silently drift if `tabs` is reordered.
+///
+/// `to_tree` converts a node into the wire [`PaneTree`] shape. Purely
+/// structural — the registry's own `set_layout` validates the result.
+pub use hudson_core::layout::LayoutNode as SchemaNode;
 
 /// A single pane's data binding within a [`LayoutSchema`].
 #[derive(Debug, Clone, Deserialize)]
@@ -211,21 +147,10 @@ pub fn validate(schema: &LayoutSchema) -> Result<(), ApplyLayoutError> {
 /// is a perfectly normal `pane:` reference inside a `SchemaNode::Tabs`'s
 /// `tabs:` list, so that shape needs its own walk.
 fn validate_no_repl_in_tabs(node: &SchemaNode) -> Result<(), ApplyLayoutError> {
-    match node {
-        SchemaNode::Leaf { .. } => Ok(()),
-        SchemaNode::Split { children, .. } => {
-            for child in children {
-                validate_no_repl_in_tabs(child)?;
-            }
-            Ok(())
-        }
-        SchemaNode::Tabs { tabs, .. } => {
-            if tabs.iter().any(|t| t.pane == REPL_PANE_ID) {
-                return Err(ApplyLayoutError::ReplInTabs);
-            }
-            Ok(())
-        }
+    if node.has_tab(REPL_PANE_ID) {
+        return Err(ApplyLayoutError::ReplInTabs);
     }
+    Ok(())
 }
 
 /// Resolve a named layout: an on-disk override under `dir` if present, else
@@ -295,7 +220,7 @@ mod tests {
     #[test]
     fn dsl_to_pane_tree_is_structurally_correct() {
         let schema = compiled_in("perri-standard").unwrap();
-        let tree = schema.tree.to_pane_tree();
+        let tree = schema.tree.to_tree();
 
         // vertical([ horizontal([queue, diff]), repl ])
         match tree.clone() {
@@ -434,7 +359,7 @@ panes:
     content_kind: text
 "#;
         let schema = parse(yaml).expect("a tabs region must parse");
-        let tree = schema.tree.to_pane_tree();
+        let tree = schema.tree.to_tree();
 
         match &tree {
             PaneTree::Split { children, .. } => {
@@ -560,7 +485,7 @@ tree:
 panes: {}
 "#;
         let schema = parse(yaml).expect("DSL-level parse succeeds; registry catches this");
-        let tree = schema.tree.to_pane_tree();
+        let tree = schema.tree.to_tree();
 
         let mut reg = PaneRegistry::in_memory();
         reg.init_focus("perri");

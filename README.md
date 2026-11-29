@@ -171,6 +171,7 @@ url = "ws://10.0.0.5:47101"   # the primary's WireGuard/LAN address
 egress = "work"               # work (default): metadata only; personal: what a paired phone may see
 device_admin = "full"         # only ever narrows what the primary grants
 # phi_repos = ["billing"]     # added to admin-portal and referral-monitor
+# phi_repos_exempt = ["admin-portal", "referral-monitor"]   # see below; off by default
 ```
 
 Enrol it once. On the primary: `nostromo device pair --satellite kobe --egress work
@@ -189,9 +190,21 @@ same outbound socket; with the uplink down it answers `server_unreachable` at
 once. On a managed laptop use a split-tunnel WireGuard profile (`AllowedIPs` =
 the home subnet) so corporate traffic stays on its own VPN.
 
+**Exempting built-in PHI repositories.** `admin-portal` and `referral-monitor` are
+always withheld, and `phi_repos` can only add to them. An operator whose
+repositories contain no PHI can remove them explicitly with
+`phi_repos_exempt = ["admin-portal"]` under `[uplink]` (the satellite's filter)
+and under `[push]` on the primary (the phone's detail check). It takes exact
+repository names (case ignored; no wildcards, no empty entries: the config does
+not load), removes only those built-in names, and never overrides a name also in
+`phi_repos`. It is off unless set, and the daemon logs one INFO line at startup
+naming the exempted repositories and the config file; `nostromo push status` lists
+them too. Each layer reads its own config file, so set it where each applies
+(see [`docs/push-enrichment.md`](docs/push-enrichment.md#exempting-built-in-phi-repositories)).
+
 ### Push notifications
 
-A primary with a `[push]` table (`relay_url`, plus `hosts`, `work_owners`, `phi_repos`) sends the paired phone
+A primary with a `[push]` table (`relay_url`, plus `hosts`, `work_owners`, `phi_repos`, and the explicit, logged `phi_repos_exempt` for operators whose repositories hold no PHI) sends the paired phone
 fixed-vocabulary notifications through a relay you deploy: setup in
 [`infra/push-relay/README.md`](infra/push-relay/README.md). Classifying a host `personal`
 (`nostromo push host sendai personal`) also lets the phone show the first line of its items; what that needs,

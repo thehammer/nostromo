@@ -97,20 +97,8 @@ final class StatusBarPostureWindowsTests: XCTestCase {
         XCTAssertTrue((missing?.statusWindows(now: now) ?? []).isEmpty)
     }
 
-    /// Nostromo must never read the tmux-era rate-limits cache file.
-    func testNoSourceReferencesTheTmuxRateLimitsFile() throws {
-        let root = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let needle = ".claude-rate" + "-limits"
-        for dir in ["macOS/Nostromo", "src"] {
-            guard let e = FileManager.default.enumerator(at: root.appendingPathComponent(dir),
-                                                         includingPropertiesForKeys: nil) else { continue }
-            for case let url as URL in e where ["swift", "rs"].contains(url.pathExtension) {
-                let text = try String(contentsOf: url, encoding: .utf8)
-                XCTAssertFalse(text.contains(needle), "\(url.path) references \(needle)")
-            }
-        }
-    }
+    // "Nostromo must never read the tmux-era rate-limits cache file" is checked over macOS/Nostromo
+    // and src/ by `no_source_references_the_tmux_rate_limits_file` in `tests/swift_rust_source_guards.rs`.
 
     // MARK: - Quota bar value texts
 
