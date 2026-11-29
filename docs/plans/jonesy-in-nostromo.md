@@ -173,7 +173,22 @@ now `PlaneSink`, which hands the same text to the hub.
 - **A follower with no live session loses the output**, as before, and what waited for a turn to end
   is dropped if the session exits instead.
 - **A hand-over is written to a live follower exactly once**, whether it wakes the session, waits
-  behind a turn or another message, or is replaced while waiting. Not yet true: see "Known gaps".
+  behind a turn or another message, or is replaced while waiting.
+- **Fixed (2026-11-29): a hand-over could be written twice.** The host check after PR #585 found a
+  follower handed four hand-overs it had already read, in one message. Cause: the engine learns a
+  message was told only when that message's own turn `Started` arrives, so between the session
+  writing a queued message and the CLI echoing it, the lane still held its items as untold, and a
+  replacement built from every untold item wrote them again. Separately, `login::on_turn_started`
+  bound echoes to a single `written` slot: when the CLI began a turn of its own between a write and
+  its echo, the session wrote again, overwrote the slot, and the echoes were bound to the wrong
+  messages. Fixes: Jonesy `12c5728143cbd224ae43e43f28fa59861dda5460` (`merged` holds only what is
+  actually waiting plus the fresh items; a written but unechoed message is never offered again),
+  and in Nostromo `login.rs` keeps a FIFO of written messages (each with its tracker note) matched
+  to echoes in order. Tests: `a_follower_reads_each_hand_over_once_*` (`notice_inject_tests.rs`),
+  `a_hand_over_never_rewrites_one_the_session_already_wrote_while_its_echo_is_pending`
+  (`terminal_lane_tests.rs`), the same for job and PR notices (`told_once_tests.rs`), and the FIFO
+  unit tests in `turn_note_tests.rs`. The exact host sequence was not reproduced; the host's repeat
+  is inferred to be this gap.
 
 What differs from before, on purpose or by necessity:
 
@@ -264,23 +279,11 @@ As of 2026-11-29.
 - A PR owned through a Mother job is told as a change of that job, and that path does not count a
   fix that fails again as a loop. Only PR notices do.
 - Which PRs were told directly is kept in memory: a restart forgets a fix-and-fail loop in progress.
-- If a queued terminal message was already written when a follow stops, another terminal's output
-  in the same message can be told twice.
-- **A hand-over can be written twice** (found by the host check on 2026-11-29 after PR #585: a
-  follower got four hand-overs it had already read in one message). Cause, found by tests, in
-  Jonesy's engine: it learns a message was told only when that message's own turn `Started` arrives.
-  Between the session writing a queued message and the CLI echoing it, the lane still holds that
-  message's items as untold. A hand-over in that gap is queued, the next one replaces the waiting
-  message, and `Delivery::hand_over` builds `merged` from every untold item, the written one
-  included, so it is written again. A CLI-begun turn in the gap (a task wake, a peer message) widens
-  it, and `login::on_turn_started` then also binds the single `written` slot to the wrong message.
-  Tests: `a_follower_reads_each_hand_over_once_when_several_arrive_before_the_cli_echoes_a_written_message`
-  and `..._the_cli_runs_a_turn_of_its_own_before_a_written_message` (`notice_inject_tests.rs`),
-  `a_hand_over_never_rewrites_one_the_session_already_wrote_while_its_echo_is_pending`
-  (`terminal_lane_tests.rs`); all fail until Jonesy stops merging written items. The host sequence
-  itself was not reproduced. The job and PR lanes share the engine and were not checked.
-- The envelope is CloudEvents-shaped but not yet CloudEvents: no event `id`, verification record or
-  data class (Jonesy's `docs/design.md`, "Planned additions").
+- If the newest queued terminal message was already written when a follow stops, another terminal's
+  output in the same message can be told twice (Jonesy now withdraws only the newest message).
+- The envelope is CloudEvents-shaped but not yet CloudEvents: Jonesy's envelope now has an event
+  `id`, but none of Nostromo's sources sets one yet (follow-up: id-based dedupe); there is still no
+  verification record or data class (Jonesy's `docs/design.md`, "Planned additions").
 
 Tried on a host (Kobe): job notices through Jonesy, the relay as a source, the authored-PR list as
 an observer, and auto-tell for a job's PR. Not yet tried on a host: Perri's queue refreshing from
