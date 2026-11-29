@@ -775,6 +775,52 @@ async fn a_pr_probed_fast_slows_to_five_minutes_when_its_job_passes_two_hours_ol
 }
 
 #[tokio::test]
+async fn a_pr_probed_while_its_job_ran_is_probed_fast_once_the_job_finishes() {
+    let r = Rig::new();
+    // The PR is open while the job still runs: no finish time, so the first
+    // probe leaves it on the five-minute gap.
+    r.jobs(&[job(F, "j1", "running").with_pr(FOREIGN)]);
+    settle(&r);
+    let t = tracker_for(&r);
+    let base = r.now();
+
+    cycle_at(&r, &t, base).await;
+    assert_eq!(t.probe.count(), 1);
+    cycle_at(&r, &t, base + MIN).await;
+    assert_eq!(t.probe.count(), 1, "still running: the five-minute gap");
+
+    // The job finishes. Its PR is probed on the next cycle, not five
+    // minutes after the first probe.
+    r.clock.set(base + MIN + 10 * SEC);
+    r.jobs(&[pr_job("j1", FOREIGN).finished(base + MIN + 10 * SEC)]);
+    cycle_at(&r, &t, base + 2 * MIN).await;
+    assert_eq!(t.probe.count(), 2, "finished: due on the fast gap");
+    cycle_at(&r, &t, base + 3 * MIN).await;
+    assert_eq!(t.probe.count(), 3, "and every cycle after");
+}
+
+#[tokio::test]
+async fn a_job_finishing_does_not_shorten_a_failed_probes_backoff() {
+    let r = Rig::new();
+    r.jobs(&[job(F, "j1", "running").with_pr(FOREIGN)]);
+    settle(&r);
+    let t = tracker_for(&r);
+    t.probe.answer(FOREIGN_CANON, Err(ProbeError::Spawn));
+    let base = r.now();
+
+    cycle_at(&r, &t, base).await;
+    assert_eq!(t.probe.count(), 1);
+
+    r.clock.set(base + 10 * SEC);
+    r.jobs(&[pr_job("j1", FOREIGN).finished(base + 10 * SEC)]);
+    cycle_at(&r, &t, base + MIN).await;
+    cycle_at(&r, &t, base + 4 * MIN + 59 * SEC).await;
+    assert_eq!(t.probe.count(), 1, "the failure's five minutes still hold");
+    cycle_at(&r, &t, base + 5 * MIN).await;
+    assert_eq!(t.probe.count(), 2);
+}
+
+#[tokio::test]
 async fn a_failed_probe_still_backs_off_for_a_recently_finished_job() {
     let r = Rig::new();
     let finished = r.now() - 10 * MIN;
