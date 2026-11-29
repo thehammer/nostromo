@@ -1259,6 +1259,8 @@ struct Trace {
     lines: Mutex<Vec<String>>,
     started: AtomicUsize,
     completed: AtomicUsize,
+    /// The author of each turn that started, in order.
+    authors: Mutex<Vec<TurnAuthor>>,
 }
 
 impl Trace {
@@ -1278,9 +1280,16 @@ impl Trace {
         self.completed.load(Ordering::SeqCst)
     }
 
+    fn authors(&self) -> Vec<TurnAuthor> {
+        self.authors.lock().unwrap().clone()
+    }
+
     fn on_turn(&self, event: &TurnEvent) {
         match event {
-            TurnEvent::Started { .. } => self.started.fetch_add(1, Ordering::SeqCst),
+            TurnEvent::Started { author } => {
+                self.authors.lock().unwrap().push(author.clone());
+                self.started.fetch_add(1, Ordering::SeqCst)
+            }
             TurnEvent::Completed => self.completed.fetch_add(1, Ordering::SeqCst),
             _ => 0,
         };
@@ -1872,6 +1881,32 @@ async fn a_follower_reads_each_hand_over_once_when_the_cli_runs_a_turn_of_its_ow
     })
     .await;
     tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // Turns, in order: the user's, the CLI's own, then message 2's and message
+    // 3's. Each of the daemon's turns is its own message's, never the CLI's.
+    let authors = trace.authors();
+    assert_eq!(authors.len(), 4, "trace:\n{}", trace.dump());
+    assert_eq!(authors[0], TurnAuthor::User, "trace:\n{}", trace.dump());
+    assert_eq!(authors[1], TurnAuthor::Cli, "trace:\n{}", trace.dump());
+    let key_of = |author: &TurnAuthor| match author {
+        TurnAuthor::Injected { key_prefix, key } => {
+            assert_eq!(key_prefix, "terminal-follow", "trace:\n{}", trace.dump());
+            key.clone()
+        }
+        other => panic!("not an injected turn: {other:?}\ntrace:\n{}", trace.dump()),
+    };
+    assert_eq!(
+        key_of(&authors[2]),
+        "terminal-follow:c#1",
+        "message 2's turn has message 2's key\ntrace:\n{}",
+        trace.dump()
+    );
+    assert_ne!(
+        key_of(&authors[3]),
+        key_of(&authors[2]),
+        "message 3's turn has its own key\ntrace:\n{}",
+        trace.dump()
+    );
 
     let frames = user_frames(&log);
     assert_no_repeats(&frames, &trace);
