@@ -243,6 +243,139 @@ fn a_merged_pr_wakes_once_however_often_it_is_reported() {
 }
 
 #[test]
+fn a_pr_that_needs_attention_wakes_the_jobs_focus_with_the_reason() {
+    let pr = "https://github.com/acme/repo/pull/11";
+    let r = Rig::new();
+    r.jobs(&[job(F, "a", "succeeded")
+        .titled("Fix the export")
+        .with_pr(pr)]);
+    r.after(30 * SEC);
+    assert_eq!(r.deliveries().len(), 1);
+
+    assert!(r.engine.pr_attention("a", "failing checks: \"build\""));
+    assert_eq!(
+        r.status("a"),
+        (NoticeStatus::Held, Some(NoticeReason::Batching))
+    );
+    r.after(30 * SEC);
+    let ds = r.deliveries();
+    assert_eq!(ds.len(), 2, "one delivery, when the window closes");
+    assert_eq!(ds[1].tag, F);
+    let el = element_for(&ds[1].fresh, "a");
+    assert_eq!(attr(el, "state").as_deref(), Some("pr_needs_attention"));
+    // Inside the attribute the quotes around a check name are escaped, so the
+    // name cannot end the attribute.
+    assert_eq!(
+        attr(el, "reason").as_deref(),
+        Some("failing checks: &quot;build&quot;")
+    );
+    assert_eq!(attr(el, "title").as_deref(), Some("Fix the export"));
+    assert_eq!(attr(el, "pr").as_deref(), Some(pr));
+    assert_eq!(r.status("a"), (NoticeStatus::Told, None));
+    assert_eq!(r.notice("a").last_state, Some(JobEvent::PrNeedsAttention));
+}
+
+#[test]
+fn a_pr_needing_attention_again_for_another_reason_is_told_again_and_the_reason_does_not_linger() {
+    let r = Rig::new();
+    r.jobs(&[job(F, "a", "succeeded").with_pr("https://github.com/acme/repo/pull/12")]);
+    r.after(30 * SEC);
+    r.notice_turn(F);
+
+    assert!(r.engine.pr_attention("a", "failing checks: \"build\""));
+    // The facts moved before the window closed: one notice, the newest reason.
+    assert!(r.engine.pr_attention("a", "changes requested by alice"));
+    r.after(30 * SEC);
+    assert_eq!(r.deliveries().len(), 2);
+    let el_text = r.last_delivery(F).fresh;
+    assert_eq!(
+        attr(element_for(&el_text, "a"), "reason").as_deref(),
+        Some("changes requested by alice")
+    );
+    r.notice_turn(F);
+
+    assert!(r.engine.pr_attention("a", "failing checks: \"lint\""));
+    r.after(30 * SEC);
+    assert_eq!(r.deliveries().len(), 3, "a later state is news again");
+    r.notice_turn(F);
+
+    // The merge that follows carries no reason from before.
+    r.engine.pr_event("a", true);
+    r.after(30 * SEC);
+    let merged = r.last_delivery(F).fresh;
+    let el = element_for(&merged, "a");
+    assert_eq!(attr(el, "state").as_deref(), Some("pr_merged"));
+    assert_eq!(attr(el, "reason"), None);
+}
+
+#[test]
+fn a_pr_needing_attention_obeys_the_focus_switch_and_tells_nobody_without_a_verified_focus() {
+    let r = Rig::new();
+    r.jobs(&[
+        job(F, "a", "succeeded"),
+        job(G, "b", "succeeded"),
+        job_of_kind(OriginKind::Unverified, Some(F), "c", "succeeded"),
+    ]);
+    r.after(30 * SEC);
+    let before = r.deliveries().len();
+
+    set_focus(&r, F, NotifyLevel::Off);
+    assert!(
+        r.engine.pr_attention("a", "1 failing check"),
+        "routed, then dropped"
+    );
+    assert!(
+        !r.engine.pr_attention("c", "1 failing check"),
+        "nobody to tell"
+    );
+    assert!(!r.engine.pr_attention("no-such-job", "1 failing check"));
+    r.after(HOUR);
+    assert_eq!(r.deliveries().len(), before);
+    assert_eq!(
+        r.status("a"),
+        (NoticeStatus::Dropped, Some(NoticeReason::FocusOff))
+    );
+
+    assert!(r.engine.pr_attention("b", "1 failing check"));
+    r.after(30 * SEC);
+    assert_eq!(r.deliveries().len(), before + 1, "G is told");
+}
+
+#[test]
+fn the_engine_says_what_became_of_a_pr_attention_notice() {
+    use crate::data::authored_prs::auto_tell::{Outcome, Teller};
+    let r = Rig::new();
+    r.jobs(&[job(F, "a", "succeeded"), job(G, "b", "succeeded")]);
+    r.after(30 * SEC);
+    r.notice_turn(F);
+    r.notice_turn(G);
+    let engine: &dyn Teller = r.engine.as_ref();
+
+    let sent = r.now();
+    assert!(engine.tell("a", "1 failing check"));
+    assert_eq!(engine.outcome("a", sent), Outcome::Waiting, "batching");
+    r.after(30 * SEC);
+    assert_eq!(engine.outcome("a", sent), Outcome::Told);
+    // An older told entry is not this notice's.
+    assert_eq!(engine.outcome("a", r.now() + 1), Outcome::Waiting);
+
+    // Told together with a later state, the notice still counts as told.
+    r.notice_turn(F);
+    let sent = r.now();
+    assert!(engine.tell("a", "2 failing checks"));
+    r.engine.pr_event("a", true);
+    r.after(30 * SEC);
+    assert_eq!(r.notice("a").last_state, Some(JobEvent::PrMerged));
+    assert_eq!(engine.outcome("a", sent), Outcome::Told);
+
+    set_focus(&r, G, NotifyLevel::Off);
+    let sent = r.now();
+    assert!(engine.tell("b", "1 failing check"));
+    assert_eq!(engine.outcome("b", sent), Outcome::NotTold, "dropped");
+    assert_eq!(engine.outcome("no-such-job", sent), Outcome::NotTold);
+}
+
+#[test]
 fn a_closed_pr_is_quiet_and_rides_along_in_the_next_delivery() {
     let r = Rig::new();
     r.jobs(&[job(F, "a", "succeeded").with_pr("https://github.com/acme/repo/pull/10")]);

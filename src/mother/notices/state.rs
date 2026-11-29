@@ -453,6 +453,34 @@ impl State {
         }
     }
 
+    /// `job_id`'s PR needs attention, for `reason` (already one clean line).
+    /// The job's focus hears it through its claim on the PR, as a change of
+    /// the job: `state="pr_needs_attention"` with that reason. Returns whether
+    /// there was anyone to tell (a job a verified focus queued).
+    pub(super) fn pr_attention(&mut self, job_id: &str, reason: &str, now: i64) -> bool {
+        let Some(rec) = self.mother.jobs.get(job_id) else {
+            return false;
+        };
+        if rec.focus.is_none() {
+            return false;
+        }
+        let claims = source::claims_saying(job_id, rec, Some(reason));
+        let event = Event {
+            source: jonesy_github::SOURCE.to_owned(),
+            kind: JobEvent::PrNeedsAttention.kind().to_owned(),
+            subject: source::pr_subject(job_id, rec),
+            time_ms: now,
+            facts: Default::default(),
+            content: None,
+            waking: JobEvent::PrNeedsAttention.is_waking(),
+            stage: None,
+        };
+        self.apply(claims, now);
+        self.hub
+            .publish(&mut Jobs(&mut self.mother.jobs), &event, now)
+            > 0
+    }
+
     /// Watch every GitHub event the relay reports.
     pub(super) fn observe_github(&mut self) -> ObserverId {
         self.hub.observe(relay_source::SUBJECT_PREFIX)
