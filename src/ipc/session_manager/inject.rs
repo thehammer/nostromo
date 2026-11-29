@@ -53,12 +53,20 @@ pub const MOTHER_NOTICE_KEY_PREFIX: &str = "mother-notice:";
 /// attention) starts with this (then the focus tag, `#` and a generation).
 pub const PR_NOTICE_KEY_PREFIX: &str = "pr-notice:";
 
-/// The kinds of notice the notice engine writes. Each is its own class in a
-/// session's queue: a notice is combined (or replaced) only with a waiting
-/// notice of its own kind, never with another kind, terminal output or
-/// anything else, because a turn carries one origin and each kind is drawn
-/// as its own.
-const NOTICE_KEY_PREFIXES: [&str; 2] = [MOTHER_NOTICE_KEY_PREFIX, PR_NOTICE_KEY_PREFIX];
+/// The coalesce key of every message the event plane's terminal lane writes
+/// (output of the terminals a focus follows, and follow notices) starts with
+/// this (then the focus tag, `#` and a generation).
+pub const TERMINAL_FOLLOW_KEY_PREFIX: &str = "terminal-follow:";
+
+/// The kinds of message the event plane writes. Each is its own class in a
+/// session's queue: one is combined (or replaced) only with a waiting message
+/// of its own kind, never with another kind or anything else, because a turn
+/// carries one origin and each kind is drawn as its own.
+const NOTICE_KEY_PREFIXES: [&str; 3] = [
+    MOTHER_NOTICE_KEY_PREFIX,
+    PR_NOTICE_KEY_PREFIX,
+    TERMINAL_FOLLOW_KEY_PREFIX,
+];
 
 /// The notice class of `key` (its prefix); `None` when it is not a notice's.
 fn notice_class(key: &str) -> Option<&'static str> {
@@ -121,6 +129,11 @@ impl TurnAuthor {
     /// Is this a PR notice turn?
     pub fn is_pr_notice(&self) -> bool {
         matches!(self, Self::Injected { key, .. } if key.starts_with(PR_NOTICE_KEY_PREFIX))
+    }
+
+    /// Is this a turn the event plane's terminal lane began?
+    pub fn is_terminal_follow(&self) -> bool {
+        matches!(self, Self::Injected { key, .. } if key.starts_with(TERMINAL_FOLLOW_KEY_PREFIX))
     }
 }
 
@@ -227,6 +240,26 @@ impl Injected {
         }
         out
     }
+}
+
+/// `parts` as one injected message: what a session's queue makes of the same
+/// parts injected one after another while it is busy (a blank line between
+/// each; past [`INJECT_MERGE_CAP`] the oldest deliveries after the first part
+/// are left out and counted). `omitted_before` deliveries were already left
+/// out before these parts and are counted with them.
+pub fn combine_injected(parts: &[String], omitted_before: usize) -> String {
+    let mut parts = parts.iter();
+    let Some(first) = parts.next() else {
+        return String::new();
+    };
+    let mut injected = Injected::new(String::new(), first.clone());
+    for part in parts {
+        injected.push(String::new(), part.clone());
+    }
+    if omitted_before > 0 {
+        *injected.elided.entry(String::new()).or_default() += omitted_before;
+    }
+    injected.render()
 }
 
 impl PendingMessage {

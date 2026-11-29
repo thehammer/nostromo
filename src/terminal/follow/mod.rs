@@ -29,8 +29,8 @@ mod truncate;
 pub use deliver::{deliver, deliver_snapshot, deliver_snapshot_in, Delivery, WITHHELD_MARKER};
 pub use lines::{LineAssembler, MAX_BUFFERED_CELLS, MAX_BUFFERED_ROWS, MAX_LINE_COLUMNS};
 pub use manager::{
-    FollowAccess, FollowError, FollowManager, FollowSink, FollowVia, ScreenRead, ScreenReadError,
-    SELECTION_ADVISORY,
+    FollowAccess, FollowError, FollowManager, FollowSink, FollowVia, PlaneSink, ScreenRead,
+    ScreenReadError, SELECTION_ADVISORY,
 };
 pub use policy::{Decision, DeliveryKind, DeliveryPolicy, PauseReason};
 pub use snapshot::screen_snapshot;

@@ -104,6 +104,56 @@ impl FollowSink for Arc<Mutex<SessionManager>> {
     }
 }
 
+/// The daemon's sink: through the event plane.
+///
+/// What follow sends a follower is handed to the plane's terminal lane
+/// (`mother::notices::terminal_lane`), which writes it into the session: now,
+/// or together with whatever else waits when the lane's running turn ends. So
+/// the plane sees everything an agent is told about a terminal, and follow
+/// keeps deciding what and when.
+///
+/// A session manager with no plane configured (a test, a daemon without one)
+/// is written to directly, as before.
+pub struct PlaneSink(Arc<Mutex<SessionManager>>);
+
+impl PlaneSink {
+    pub fn new(sessions: &Arc<Mutex<SessionManager>>) -> Self {
+        Self(Arc::clone(sessions))
+    }
+}
+
+impl FollowSink for PlaneSink {
+    fn inject(&self, tag: &str, text: &str, key: &str) -> Result<(), String> {
+        // The plane calls back into the session manager: never under its lock.
+        let engine = {
+            let sessions = lock(&self.0);
+            if !sessions.has_live_session(tag) {
+                return Err(format!("session {tag} is not alive"));
+            }
+            sessions.notice_engine()
+        };
+        match engine {
+            Some(engine) => {
+                engine.terminal_output(tag, key, text);
+                Ok(())
+            }
+            None => self.0.inject(tag, text, key),
+        }
+    }
+
+    fn drop_injected(&self, tag: &str, key: &str) {
+        let engine = lock(&self.0).notice_engine();
+        match engine {
+            Some(engine) => engine.terminal_retract(tag, key),
+            None => self.0.drop_injected(tag, key),
+        }
+    }
+
+    fn is_running(&self, tag: &str) -> bool {
+        self.0.is_running(tag)
+    }
+}
+
 /// How the invitation was made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FollowVia {
@@ -630,7 +680,7 @@ impl FollowManager {
         terminals: &Arc<Mutex<TerminalManager>>,
         sessions: &Arc<Mutex<SessionManager>>,
     ) -> Arc<FollowManager> {
-        let follow = Self::install(terminals, Arc::new(Arc::clone(sessions)));
+        let follow = Self::install(terminals, Arc::new(PlaneSink::new(sessions)));
         let weak = Arc::downgrade(&follow);
         lock(sessions).set_session_end_hook(Arc::new(move |tag: &str| {
             if let Some(fm) = weak.upgrade() {

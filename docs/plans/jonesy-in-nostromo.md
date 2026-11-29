@@ -56,7 +56,7 @@ Nostromo keeps its own vocabulary on the wire and in the audit log. The mapping 
 | Raw relay events (reviews, new commits, CI) to a focus | Routed by claims on PR subjects, in the PR lane | Later |
 | The `gh` poller deciding what to probe | Driven by claims on PR subjects | Later |
 | The tracker's CI poller, authored-PR list | GitHub source events (checks, reviews) | Later |
-| Terminal follow | Onto a Jonesy lane, once lanes exist, with its line handling, redaction and caps kept as the terminal's digester (see "Followed surfaces") | Planned |
+| Terminal follow | On a hub lane of its own (`terminal`). Follow still decides what is sent and when (its line handling, redaction, caps and flood pause are the terminal's digester); the lane writes it into the session. Behaviour unchanged (see "Followed surfaces") | Done |
 | Peer messages between sessions | Claude Code's own transport stays; Jonesy observes them so caps and loop guards cover agent-to-agent traffic | Later |
 | Mother's `awaiting` pushes, approvals, decisions | The operator as an actor with a push sink | Later |
 
@@ -144,13 +144,48 @@ value offered, as staging offers a command.
 
 **Order.**
 
-1. Lanes in `jonesy-core`, and the digester interface.
-2. Terminal follow onto a lane, with its behaviour unchanged (its tests are the parity check, as the
-   notice tests were).
+1. Lanes in `jonesy-core`. Done.
+2. Terminal follow onto a lane, with its behaviour unchanged. Done: see "The terminal lane" below.
 3. Significance, expectations and backoff for the terminal.
 4. The browser digester, the operator driving.
 5. The agent driving: its own actions come back as tool results, and every observation says who
    caused it, so the loop guard counts only changes the agent did not make.
+
+### The terminal lane
+
+`src/mother/notices/terminal_lane.rs`. Follow's one way of telling a follower anything
+(`FollowManager::inject_notices`) used to write into the session directly. In the daemon its sink is
+now `PlaneSink`, which hands the same text to the hub.
+
+- **Each hand-over is one entry of the terminal's log** (`Event::append` in Jonesy): subject
+  `terminal://<id>`, kind `terminal.output`, the text as untrusted content.
+- **The lane has no window, no cap and no loop guard**, and is looked at the moment something is
+  handed over. Follow's own policy already decided that now is the time.
+- **The notify switches do not apply.** A focus follows a terminal because the operator invited it.
+- **The message is the same bytes.** Entries that go together are joined in the order they were
+  produced, across terminals, by the function the session queue itself uses
+  (`session_manager::combine_injected`): a blank line between, and past 48 KiB the oldest deliveries
+  after the first are left out and counted. A test injects the same parts both ways and compares.
+- **Stopping a follow** takes back what waits about that terminal (`Hub::retract`), as
+  `drop_injected` did.
+- **Nothing is stored or audited by the plane.** A new daemon follows nothing; follow keeps its own
+  audit log.
+- **A follower with no live session loses the output**, as before, and what waited for a turn to end
+  is dropped if the session exits instead.
+
+What differs from before, on purpose or by necessity:
+
+| | Before | Now |
+|---|---|---|
+| Output that arrives while an earlier delivery is running its turn | Queued in the session, visible in its queue | Held by the plane until that turn ends, then written (or queued behind what the session started next) |
+| A delivery while one waits behind the user's queued message | A second message after the user's | Joins the one already waiting, ahead of the user's |
+| The key a terminal turn is written under | The terminal's id | `terminal-follow:<focus>#<generation>` (a message class of its own, like a job notice) |
+| More than 200 hand-overs waiting for one turn | All kept until the size cap | The newest 200; the rest are counted with the left-out deliveries |
+
+A selection the user sends from a terminal is not a follow delivery and is still written directly.
+
+What the lane makes possible next is step 3: with every delivery passing through the engine, an
+unremarkable burst can be quiet and ride along with the next thing that wakes the focus.
 
 ## Sources, in the order we want them
 

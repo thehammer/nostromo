@@ -11,10 +11,12 @@
 //!   claimed its subject and decides when they are told: batch windows, the
 //!   switches, holds, the cap, the loop guard. The focus is its actor.
 //!
-//! The hub has two lanes. Job notices (and a job's PR, told as a change of the
-//! job) go in the main lane. A PR a focus opened itself is told in the `pr`
-//! lane (`pr_notice`): a message of its own kind with its own hourly cap,
-//! under the same switches.
+//! The hub has three lanes. Job notices (and a job's PR, told as a change of
+//! the job) go in the main lane. A PR a focus opened itself is told in the
+//! `pr` lane (`pr_notice`): a message of its own kind with its own hourly cap,
+//! under the same switches. What a followed terminal sends its follower goes
+//! in the `terminal` lane (`terminal_lane`): no window, no cap, no switches,
+//! nothing stored.
 //!
 //! What is left here is the edge between Jonesy's vocabulary and this
 //! module's: the job records as the hub's host (each job's notice record and
@@ -39,6 +41,7 @@ use super::pr_notice::{self, PrRecord, PR_ATTENTION_KIND, PR_LANE, PR_RECORD_MAX
 use super::pr_state::{self, PrCandidate};
 use super::source::{self, MotherSource};
 use super::store::{JobRecord, Store};
+use super::terminal_lane::{self, TERMINAL_LANE};
 use super::{
     gen_of, FocusNoticeState, HeldSummary, NoticeHistoryEntry, NoticeReason, NoticeScope,
     NoticeStatus, SettingsError, HISTORY_MAX,
@@ -138,6 +141,7 @@ fn began_by(event: &TurnEvent) -> Option<&'static str> {
     match event {
         TurnEvent::Started { author } if author.is_notice() => Some(MAIN_LANE),
         TurnEvent::Started { author } if author.is_pr_notice() => Some(PR_LANE),
+        TurnEvent::Started { author } if author.is_terminal_follow() => Some(TERMINAL_LANE),
         _ => None,
     }
 }
@@ -308,6 +312,13 @@ impl Host<EventItem> for Jobs<'_> {
 
     fn render(&self, items: &[EventItem]) -> String {
         let notices: Vec<_> = items.iter().filter_map(element::notice_item).collect();
+        // The terminal lane's message is follow's own text, and only that.
+        if items
+            .iter()
+            .any(|i| i.subject.starts_with(terminal_lane::SUBJECT_PREFIX))
+        {
+            return terminal_lane::render_message(items);
+        }
         let (prs, others): (Vec<EventItem>, Vec<EventItem>) = items
             .iter()
             .filter(|i| job_id_of(&i.subject).is_none())
@@ -338,6 +349,8 @@ pub(super) struct State {
     mother: MotherSource,
     /// The PRs told directly (the PR lane), by subject.
     prs: BTreeMap<String, PrRecord>,
+    /// How many hand-overs the terminal lane has taken: their order.
+    terminal_seq: u64,
     /// Store snapshots taken, so a write can tell it is stale.
     pub(super) saves: u64,
 }
@@ -366,6 +379,15 @@ impl State {
             Policy::default(),
             now,
         );
+        // Terminal follow: always on, nothing kept (a new daemon follows nothing).
+        hub.add_lane(
+            TERMINAL_LANE,
+            terminal_lane::SUBJECT_PREFIX,
+            true,
+            BTreeMap::new(),
+            terminal_lane::policy(),
+            now,
+        );
         // A PR notice that waited through the restart is still drawn as one.
         let mut prs = BTreeMap::new();
         if let Some(lane) = hub.lane(PR_LANE) {
@@ -391,6 +413,7 @@ impl State {
             hub,
             mother,
             prs,
+            terminal_seq: 0,
             saves: 0,
         }
     }
@@ -432,6 +455,10 @@ impl State {
             .hub
             .lane_mut(PR_LANE)
             .is_some_and(|lane| lane.take_dirty());
+        // Nothing of the terminal lane is stored.
+        if let Some(lane) = self.hub.lane_mut(TERMINAL_LANE) {
+            lane.take_dirty();
+        }
         self.mother.take_dirty() | delivery | prs
     }
 
@@ -442,6 +469,10 @@ impl State {
             .hub
             .lane_mut(PR_LANE)
             .is_some_and(|lane| lane.take_changed());
+        // Nor shown: the terminal's own state says who follows it.
+        if let Some(lane) = self.hub.lane_mut(TERMINAL_LANE) {
+            lane.take_changed();
+        }
         self.mother.take_changed() | delivery | prs
     }
 
@@ -456,6 +487,10 @@ impl State {
             .collect();
         if let Some(lane) = self.hub.lane_mut(PR_LANE) {
             audits.extend(lane.take_audits().into_iter().filter_map(pr_audit_of));
+        }
+        // Follow audits itself (`terminal::audit`).
+        if let Some(lane) = self.hub.lane_mut(TERMINAL_LANE) {
+            lane.take_audits();
         }
         audits
     }
@@ -606,6 +641,7 @@ impl State {
             content: None,
             waking: JobEvent::PrNeedsAttention.is_waking(),
             stage: None,
+            append: false,
         };
         self.apply(claims, now);
         self.hub
@@ -693,13 +729,19 @@ impl State {
     }
 
     pub(super) fn on_turn(&mut self, tag: &str, event: &TurnEvent, now: i64) -> Vec<LaneEffect> {
-        self.hub.on_turn(
+        let effects = self.hub.on_turn(
             &mut Jobs(&mut self.mother.jobs, &mut self.prs),
             tag,
             began_by(event),
             turn_of(event),
             now,
-        )
+        );
+        if matches!(event, TurnEvent::Exited) {
+            // Following ends with the follower's session: what the terminal
+            // lane still held for it is never handed to a later session.
+            self.terminal_forget(tag, now);
+        }
+        effects
     }
 
     pub(super) fn on_registry(&mut self, present: &[String], departed: &[String], now: i64) {
@@ -770,6 +812,91 @@ impl State {
     }
 }
 
+// ── terminal follow ─────────────────────────────────────────────────────────
+
+impl State {
+    /// Follow hands `tag` (the follower) `text` about `terminal_id`: a
+    /// delivery, a notice, or both, as follow built it. It is delivered now
+    /// unless a message of this lane is running its turn, in which case it
+    /// joins what goes when that turn ends.
+    pub(super) fn terminal_output(
+        &mut self,
+        tag: &str,
+        terminal_id: &str,
+        text: &str,
+        now: i64,
+    ) -> Vec<LaneEffect> {
+        self.terminal_seq += 1;
+        let item = terminal_lane::item(terminal_id, self.terminal_seq, text, now);
+        let subject = item.subject.clone();
+        let host = &mut Jobs(&mut self.mother.jobs, &mut self.prs);
+        let Some(lane) = self.hub.lane_mut(TERMINAL_LANE) else {
+            return Vec::new();
+        };
+        lane.route(
+            host,
+            &subject,
+            tag,
+            None,
+            item,
+            terminal_lane::OUTPUT_KIND.to_owned(),
+            true,
+            now,
+        );
+        // No window: the lane is looked at the moment something is handed over.
+        lane.tick(host, now)
+            .into_iter()
+            .map(|effect| LaneEffect {
+                lane: TERMINAL_LANE.to_owned(),
+                effect,
+            })
+            .collect()
+    }
+
+    /// `tag` no longer follows `terminal_id`: what waits about it is taken
+    /// back (see `Hub::retract`).
+    pub(super) fn terminal_retract(
+        &mut self,
+        tag: &str,
+        terminal_id: &str,
+        now: i64,
+    ) -> Vec<LaneEffect> {
+        self.hub.retract(
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs),
+            tag,
+            &terminal_lane::subject(terminal_id),
+            now,
+        )
+    }
+
+    /// `tag` has no live session: what the terminal lane holds for it is
+    /// lost, as it always was for a follower whose session is down.
+    pub(super) fn terminal_forget(&mut self, tag: &str, now: i64) {
+        let subjects: Vec<String> = self
+            .hub
+            .lane(TERMINAL_LANE)
+            .and_then(|lane| lane.actors().get(tag))
+            .map(|actor| {
+                let bucket = &actor.bucket;
+                let waiting = bucket.items.iter().map(|p| &p.item);
+                waiting
+                    .chain(bucket.inflight.iter().map(|f| &f.item))
+                    .map(|item| item.subject.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for subject in subjects {
+            // Its effects would hand the rest to the same dead session.
+            self.hub.retract(
+                &mut Jobs(&mut self.mother.jobs, &mut self.prs),
+                tag,
+                &subject,
+                now,
+            );
+        }
+    }
+}
+
 // ── PRs told directly ───────────────────────────────────────────────────────
 
 impl State {
@@ -806,10 +933,8 @@ impl State {
             },
         );
         let item = EventItem {
-            subject: subject.clone(),
-            states: Vec::new(),
             facts: pr_notice::facts_of(repo, number, url, reason),
-            content: None,
+            ..EventItem::new(subject.clone())
         };
         let Some(lane) = self.hub.lane_mut(PR_LANE) else {
             return false;

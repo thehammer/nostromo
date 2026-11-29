@@ -1063,3 +1063,181 @@ async fn a_job_notice_turn_is_not_a_pr_notice_turn_and_the_other_way_round() {
     assert!(pr.is_pr_notice() && !pr.is_notice());
     assert!(!TurnAuthor::User.is_pr_notice() && !TurnAuthor::Cli.is_pr_notice());
 }
+
+// ── terminal follow through the event plane ───────────────────────────────────
+
+use crate::mother::audit::MotherAudit;
+use crate::mother::notices::{self, NoticeConfig, NoticeEngine, SystemClock};
+use crate::terminal::follow::{FollowSink, PlaneSink};
+
+/// `mgr` behind the lock the daemon keeps it behind, with an event plane
+/// attached: the sink terminal follow uses in the daemon.
+fn with_plane(mgr: SessionManager) -> (Arc<Mutex<SessionManager>>, Arc<NoticeEngine>, PlaneSink) {
+    let sessions = Arc::new(Mutex::new(mgr));
+    let engine = NoticeEngine::new(NoticeConfig {
+        store_path: None,
+        audit: MotherAudit::disabled(),
+        clock: Arc::new(SystemClock),
+    });
+    notices::attach(&engine, &sessions);
+    let sink = PlaneSink::new(&sessions);
+    (sessions, engine, sink)
+}
+
+fn queued_in(sessions: &Arc<Mutex<SessionManager>>, tag: &str) -> Vec<String> {
+    queued(&sessions.lock().unwrap(), tag)
+}
+
+#[tokio::test]
+async fn combining_parts_gives_what_the_queue_makes_of_them_one_by_one() {
+    let big = |marker: &str| delivery(&format!("{marker} {}", "x".repeat(20 * 1024)));
+    let parts = vec![
+        big("<<D1>>"),
+        delivery("<<D2>>"),
+        "<nostromo-terminal-follow event=\"paused\">n</nostromo-terminal-follow>".to_owned(),
+        big("<<D3>>"),
+        big("<<D4>>"),
+    ];
+    let mut mgr = busy_session("cmb");
+    for part in &parts {
+        mgr.inject("cmb", part, "term-1".into()).unwrap();
+    }
+    let queue = queued(&mgr, "cmb");
+    assert_eq!(queue.len(), 1);
+    assert!(
+        queue[0].contains("earlier deliveries omitted"),
+        "the cap bit"
+    );
+    assert_eq!(combine_injected(&parts, 0), queue[0]);
+    assert_eq!(combine_injected(&parts[..2], 0), parts[..2].join("\n\n"));
+    assert_eq!(combine_injected(&[], 0), "");
+    mgr.stop("cmb");
+}
+
+#[tokio::test]
+async fn through_the_plane_a_busy_follower_gets_the_same_one_message_as_before() {
+    // The same three hand-overs, written directly and through the plane.
+    let parts = [delivery("<<D1>>"), delivery("<<D2>>"), delivery("<<D3>>")];
+    let mut direct = busy_session("dir");
+    for part in &parts {
+        direct.inject("dir", part, "term-1".into()).unwrap();
+    }
+    let expected = queued(&direct, "dir");
+    direct.stop("dir");
+
+    let (sessions, _engine, sink) = with_plane(busy_session("pl"));
+    for part in &parts {
+        sink.inject("pl", part, "term-1").unwrap();
+    }
+    assert_eq!(queued_in(&sessions, "pl"), expected);
+    sessions.lock().unwrap().stop("pl");
+}
+
+#[tokio::test]
+async fn through_the_plane_stopping_a_follow_takes_back_that_terminals_output_only() {
+    let (sessions, _engine, sink) = with_plane(busy_session("st"));
+    sink.inject("st", &delivery("<<T1>>"), "term-1").unwrap();
+    sink.inject("st", &delivery("<<T2>>"), "term-2").unwrap();
+    sessions
+        .lock()
+        .unwrap()
+        .send_user_message("st", "<<USER>>", &[])
+        .unwrap();
+
+    sink.drop_injected("st", "term-1");
+    let queue = queued_in(&sessions, "st");
+    assert!(queue.iter().any(|m| m == &delivery("<<T2>>")), "{queue:#?}");
+    assert!(queue.iter().any(|m| m.contains("<<USER>>")), "{queue:#?}");
+    assert!(!queue.iter().any(|m| m.contains("<<T1>>")), "{queue:#?}");
+
+    sink.drop_injected("st", "term-2");
+    let queue = queued_in(&sessions, "st");
+    assert_eq!(queue.len(), 1, "{queue:#?}");
+    assert!(queue[0].contains("<<USER>>"));
+    sessions.lock().unwrap().stop("st");
+}
+
+#[tokio::test]
+async fn through_the_plane_an_idle_follower_is_written_to_now_and_the_turn_is_a_terminals() {
+    let mut mgr = SessionManager::with_store_path(tmp_store());
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("stdin.log");
+    spawn_stub(&mut mgr, "idle", &echo_stub(&log, None));
+    let (sessions, _engine, sink) = with_plane(mgr);
+
+    sink.inject("idle", &delivery("<<LIVE>>"), "term-1")
+        .unwrap();
+    let written = wait_for_file(&log, "<<LIVE>>").await;
+    assert_eq!(written.matches("<<LIVE>>").count(), 1, "written once");
+
+    let origin = eventually("the terminal turn in the transcript", || {
+        let mgr = sessions.lock().unwrap();
+        let turns = mgr.sessions["idle"]
+            .shared
+            .transcript
+            .lock()
+            .unwrap()
+            .snapshot();
+        turns
+            .iter()
+            .find(|t| t.origin.is_some())
+            .map(|t| t.origin.clone())
+    })
+    .await;
+    assert!(
+        matches!(
+            origin,
+            Some(crate::ipc::stream_json::TurnOrigin::TerminalDelivery { .. })
+        ),
+        "{origin:?}"
+    );
+
+    // A second hand-over after that turn is a second message, not a repeat.
+    sink.inject("idle", &delivery("<<NEXT>>"), "term-1")
+        .unwrap();
+    let written = wait_for_file(&log, "<<NEXT>>").await;
+    assert_eq!(written.matches("<<LIVE>>").count(), 1, "{written}");
+    sessions.lock().unwrap().stop("idle");
+}
+
+#[tokio::test]
+async fn through_the_plane_terminal_output_never_shares_a_message_with_a_notice_or_the_user() {
+    let (sessions, engine, sink) = with_plane(busy_session("mix"));
+    let job = notice_msg("j-1", "<<N1>>");
+    sessions
+        .lock()
+        .unwrap()
+        .inject_notice("mix", &notice_key("mix", 1), &job, &job)
+        .unwrap();
+    sink.inject("mix", &delivery("<<D1>>"), "term-1").unwrap();
+    assert!(engine.pr_notice(
+        "mix",
+        "acme/app",
+        7,
+        "https://github.com/acme/app/pull/7",
+        "r"
+    ));
+    sink.inject("mix", &delivery("<<D2>>"), "term-1").unwrap();
+    let queue = queued_in(&sessions, "mix");
+    assert_no_mixed_message(&queue);
+    assert_eq!(
+        queue,
+        vec![
+            job,
+            format!("{}\n\n{}", delivery("<<D1>>"), delivery("<<D2>>"))
+        ],
+        "the PR notice is still in its batch window"
+    );
+    sessions.lock().unwrap().stop("mix");
+}
+
+#[tokio::test]
+async fn through_the_plane_a_follower_with_no_live_session_is_refused_as_before() {
+    let (sessions, _engine, sink) = with_plane(SessionManager::with_store_path(tmp_store()));
+    assert!(sink
+        .inject("nobody", &delivery("<<D1>>"), "term-1")
+        .is_err());
+    assert!(!sink.is_running("nobody"));
+    sink.drop_injected("nobody", "term-1");
+    drop(sessions);
+}

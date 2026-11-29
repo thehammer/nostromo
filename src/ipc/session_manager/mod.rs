@@ -122,8 +122,9 @@ use control::ControlReply;
 pub use control::CONTROL_TIMEOUT;
 use inject::PendingOrigin;
 pub use inject::{
-    NoticeDelivery, SessionEndHook, TurnAuthor, TurnEvent, TurnHook, INJECT_MERGE_CAP,
-    MOTHER_NOTICE_KEY_PREFIX, PR_NOTICE_KEY_PREFIX, SELECTION_KEY_PREFIX,
+    combine_injected, NoticeDelivery, SessionEndHook, TurnAuthor, TurnEvent, TurnHook,
+    INJECT_MERGE_CAP, MOTHER_NOTICE_KEY_PREFIX, PR_NOTICE_KEY_PREFIX, SELECTION_KEY_PREFIX,
+    TERMINAL_FOLLOW_KEY_PREFIX,
 };
 pub use login::{ResendOutcome, ResendTrigger};
 use model_switch::{
