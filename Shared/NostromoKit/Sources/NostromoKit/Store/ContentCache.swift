@@ -57,11 +57,17 @@ public final class ContentCache: @unchecked Sendable {
 
     /// `Application Support/Nostromo/content-cache.json`.
     public static func defaultURL() -> URL {
+        cacheDirectory().appendingPathComponent("content-cache.json")
+    }
+
+    /// `Application Support/Nostromo`, inside the iOS app sandbox container (never the
+    /// user's real `~/` state). Shared by every Kit cache so the state-path policy has one
+    /// allow-listed call site.
+    static func cacheDirectory() -> URL {
         let base = (try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                  appropriateFor: nil, create: true))
             ?? FileManager.default.temporaryDirectory
         return base.appendingPathComponent("Nostromo", isDirectory: true)
-            .appendingPathComponent("content-cache.json")
     }
 
     // MARK: - Read

@@ -67,11 +67,7 @@ public final class HostedChatCache: @unchecked Sendable {
 
     /// `Application Support/Nostromo/chat-cache.json`.
     public static func defaultURL() -> URL {
-        let base = (try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
-                                                 appropriateFor: nil, create: true))
-            ?? FileManager.default.temporaryDirectory
-        return base.appendingPathComponent("Nostromo", isDirectory: true)
-            .appendingPathComponent("chat-cache.json")
+        ContentCache.cacheDirectory().appendingPathComponent("chat-cache.json")
     }
 
     // MARK: - Read
