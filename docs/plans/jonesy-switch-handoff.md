@@ -66,7 +66,9 @@ Session, before the install:
 4. Back up the notice store: copy `~/.nostromo/mother-notices.json` to
    `~/.nostromo/mother-notices.json.pre-jonesy`. This is the rollback file (see "Rollback"). Do not
    install without it. Take it as late as you can, right before the operator installs: the daemon
-   is still running, and any switch or job change after the backup is lost on rollback.
+   is still running, and any switch or job change after the backup is lost on rollback. Give each
+   install its own backup, named for the change it precedes (`.pre-jonesy` for the first,
+   `.pre-559` for the second), so a later rollback can restore the right one.
 5. Note what is in flight: any Mother job in `awaiting`, and any focus with held notices (the Mother
    pane shows both). Tell the operator, so a notice that arrives during the restart is not a
    surprise.
