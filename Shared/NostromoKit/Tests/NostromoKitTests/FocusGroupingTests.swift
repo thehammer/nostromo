@@ -104,6 +104,35 @@ final class FocusGroupingTests: XCTestCase {
         XCTAssertEqual(focuses["cody-2"], "Working on login flow")
     }
 
+    // MARK: - Perri: never the session summary
+
+    // Guards: dropping the Perri special case (a stale summary standing in for the PR under review).
+    func testAPerriFocusWithASummaryAndNoPrShowsNoPr() {
+        let perri = makeFocus(tag: "perri-1", agentName: "perri", projectName: "admin-portal",
+                              sessionSummary: "Reviewed something old")
+        let sibling = makeFocus(tag: "redd-9", agentName: "redd", projectName: "admin-portal")
+        let rows = buildFocusRows([perri, sibling]) { _ in (nil, nil) }
+        let by = Dictionary(uniqueKeysWithValues: focusRows(rows).map { ($0.meta.tag, $0.secondary) })
+        XCTAssertEqual(by["perri-1"], FocusPRLabel.noPR)
+    }
+
+    // Guards: the Perri rule leaking to the PR line (a Perri PR must still show).
+    func testAPerriFocusWithAPrShowsThePrLine() {
+        let perri = makeFocus(tag: "perri-2", agentName: "perri", projectName: "admin-portal",
+                              sessionSummary: "Reviewed something old")
+        let rows = buildFocusRows([perri]) { _ in (repo: "Carefeed/admin-portal", number: 7) }
+        XCTAssertEqual(focusRows(rows)[0].secondary,
+                       FocusPRLabel.label(repo: "Carefeed/admin-portal", number: 7))
+    }
+
+    // Guards: applying the Perri rule to every agent (non-Perri keeps its summary).
+    func testANonPerriFocusWithASummaryAndNoPrStillShowsTheSummary() {
+        let cody = makeFocus(tag: "cody-9", agentName: "cody", projectName: "admin-portal",
+                             sessionSummary: "Working on login flow")
+        let rows = buildFocusRows([cody]) { _ in (nil, nil) }
+        XCTAssertEqual(focusRows(rows)[0].secondary, "Working on login flow")
+    }
+
     // MARK: - Isolation: two focuses' PRs never bleed into each other or a third, PR-less focus
 
     func testTwoFocusesWithDifferentPrsProduceDifferentSecondariesAndLeaveAThirdUnaffected() {

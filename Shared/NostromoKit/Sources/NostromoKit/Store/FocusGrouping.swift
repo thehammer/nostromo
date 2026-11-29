@@ -68,9 +68,12 @@ public func buildFocusRows(
 
     // The PR under review always wins over any other candidate for the
     // secondary line (D5); the result is never nil (D6).
-    func secondary(forTag tag: String, fallback: String?) -> String {
-        let (repo, number) = prFor(tag)
-        return FocusPRLabel.secondary(repo: repo, number: number, fallback: fallback)
+    // A Perri focus never falls back to the summary (a stale one must not stand in
+    // for what Perri is reviewing); it says "No PR", like the Mac's `secondaryLine`.
+    func secondary(for f: FocusMeta, fallback: String?) -> String {
+        let (repo, number) = prFor(f.tag)
+        let isPerri = f.agentName.lowercased() == "perri"
+        return FocusPRLabel.secondary(repo: repo, number: number, fallback: isPerri ? nil : fallback)
     }
 
     /// The user's label when set, else `defaultLabel` (the Mac's `focusRow`).
@@ -95,7 +98,7 @@ public func buildFocusRows(
         let pathless = orgFocuses.filter { $0.projectName == nil }
         for f in sortedPathlessFocusMetas(pathless) {
             rows.append(.focus(f, label: primary(f, default: f.agentName.capitalized),
-                               secondary: secondary(forTag: f.tag, fallback: FocusLabel.oneLine(f.sessionSummary)),
+                               secondary: secondary(for: f, fallback: FocusLabel.oneLine(f.sessionSummary)),
                                indented: false))
         }
 
@@ -115,7 +118,7 @@ public func buildFocusRows(
                     ? repoName
                     : "\(f.agentName.capitalized) in \(repoName)"
                 rows.append(.focus(f, label: primary(f, default: label),
-                                   secondary: secondary(forTag: f.tag, fallback: FocusLabel.oneLine(f.sessionSummary)),
+                                   secondary: secondary(for: f, fallback: FocusLabel.oneLine(f.sessionSummary)),
                                    indented: false))
             } else {
                 rows.append(.repoHeader(repoName))
@@ -135,7 +138,7 @@ public func buildFocusRows(
                         fallback = String(f.tag.prefix(8))
                     }
                     rows.append(.focus(f, label: primary(f, default: f.agentName.capitalized),
-                                       secondary: secondary(forTag: f.tag, fallback: fallback), indented: true))
+                                       secondary: secondary(for: f, fallback: fallback), indented: true))
                 }
             }
         }

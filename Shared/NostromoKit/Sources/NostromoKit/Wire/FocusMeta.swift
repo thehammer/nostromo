@@ -16,12 +16,12 @@ public struct FocusMeta: Decodable, Identifiable, Equatable {
     public let org:            String?
     public let isBuiltIn:      Bool
     public let sessionSummary: String?
-    /// The model and effort chosen when the focus was created. The daemon reads them only to
-    /// create the focus's model record and omits them everywhere else.
     /// User-facing label (a Jira key or doc title). The daemon withholds it from every network
     /// peer today (`redact_meta` in `src/ipc/peer.rs`), so it is nil on the phone until that
     /// policy changes; the row builder honours it whenever it is present.
     public var label:          String? = nil
+    /// The model and effort chosen when the focus was created. The daemon reads them only to
+    /// create the focus's model record and omits them everywhere else.
     public var initialModel:   String? = nil
     public var initialEffort:  String? = nil
 
