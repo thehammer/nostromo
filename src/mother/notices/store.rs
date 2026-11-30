@@ -11,6 +11,9 @@
 //! kept per focus under `pr_focuses`, a key absent until one waits. The PRs a
 //! focus owns and claims (`pr_claims`, by PR subject) are kept the same way:
 //! absent while there are none, and only ever written with PR routing on.
+//! What waits in the review lane (a review requested of the user, told to the
+//! built-in Perri focus) is kept per focus under `review_focuses`, likewise
+//! absent while empty and only ever written with `perri_review_wake` on.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -49,6 +52,12 @@ pub struct Store {
     /// is `focuses`' own: `mode` here is never read.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pr_focuses: BTreeMap<String, FocusRecord>,
+    /// What waits for each focus in the review lane (a review requested of
+    /// the user, told to the built-in Perri focus), and that lane's cap and
+    /// loop-guard counters. Written only with `perri_review_wake` on; the
+    /// switch is `focuses`' own.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub review_focuses: BTreeMap<String, FocusRecord>,
     /// The PRs a focus claimed (it opened them itself), by PR subject.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pr_claims: BTreeMap<String, PrClaimRecord>,
@@ -62,6 +71,7 @@ impl Default for Store {
             enabled: true,
             focuses: BTreeMap::new(),
             pr_focuses: BTreeMap::new(),
+            review_focuses: BTreeMap::new(),
             pr_claims: BTreeMap::new(),
             jobs: BTreeMap::new(),
         }
@@ -152,6 +162,8 @@ struct StoreFile {
     #[serde(default)]
     pr_focuses: BTreeMap<String, FocusRecord>,
     #[serde(default)]
+    review_focuses: BTreeMap<String, FocusRecord>,
+    #[serde(default)]
     pr_claims: BTreeMap<String, PrClaimRecord>,
     #[serde(default)]
     jobs: BTreeMap<String, JobRecord>,
@@ -163,6 +175,7 @@ impl Default for StoreFile {
             enabled: true,
             focuses: BTreeMap::new(),
             pr_focuses: BTreeMap::new(),
+            review_focuses: BTreeMap::new(),
             pr_claims: BTreeMap::new(),
             jobs: BTreeMap::new(),
         }
@@ -182,6 +195,7 @@ pub fn load(path: &Path) -> (Store, bool) {
             .map(|(tag, focus)| (tag, focus.map_items(EventItem::from)))
             .collect(),
         pr_focuses: file.pr_focuses,
+        review_focuses: file.review_focuses,
         pr_claims: file.pr_claims,
         jobs: file.jobs,
     };

@@ -631,8 +631,35 @@ async fn main() -> Result<()> {
             // The same flag that tells owners about their PRs also claims
             // those PRs and routes the relay's events about them.
             pr_routing: config.authored_prs_auto_tell,
+            // A review requested of the user wakes the built-in Perri focus.
+            review_wake: config.perri_review_wake,
         });
     nostromo::mother::notices::attach(&notice_engine, &session_mgr);
+    if config.perri_review_wake {
+        // The engine tells nothing until it knows the user's login.
+        let engine = Arc::clone(&notice_engine);
+        let token_path = config.github_token_path.clone();
+        tokio::spawn(async move {
+            let Ok(client) =
+                nostromo::data::github_client::GithubClient::new(token_path.as_deref())
+            else {
+                tracing::warn!("perri review wake: GitHub client unavailable");
+                return;
+            };
+            loop {
+                match nostromo::data::perri_queue_native::get_authenticated_user(&client).await {
+                    Ok(login) => {
+                        engine.set_review_login(&login);
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::warn!("perri review wake: GitHub login unknown, retrying");
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    }
+                }
+            }
+        });
+    }
     {
         let engine = Arc::downgrade(&notice_engine);
         origin_book.set_focus_job_hook(Arc::new(move |job: &str, tag: &str| {

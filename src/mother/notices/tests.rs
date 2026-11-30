@@ -18,6 +18,8 @@
 //!   own.
 //! - `pr_routing_tests.rs`: relay events (reviews, checks, pushes) routed to
 //!   the focus that claimed the PR, and told in the PR lane.
+//! - `review_request_tests.rs`: a review requested of the user, told to the
+//!   built-in Perri focus in a lane of its own.
 //! - `terminal_lane_tests.rs`: terminal follow through the plane.
 //! - `told_once_tests.rs`: a message the session already wrote is never
 //!   offered again while its echo is pending (job and PR lanes).
@@ -55,6 +57,8 @@ mod pr_notice_tests;
 mod pr_routing_tests;
 #[path = "pr_state_tests.rs"]
 mod pr_state_tests;
+#[path = "review_request_tests.rs"]
+mod review_request_tests;
 #[path = "terminal_lane_tests.rs"]
 mod terminal_lane_tests;
 #[path = "told_once_tests.rs"]
@@ -111,6 +115,7 @@ struct FakePort {
     deliveries: Mutex<Vec<Delivery>>,
     withdrawn: Mutex<Vec<String>>,
     withdrawn_prs: Mutex<Vec<String>>,
+    withdrawn_reviews: Mutex<Vec<String>>,
     withdrawn_terminals: Mutex<Vec<String>>,
     replies: Mutex<HashMap<String, Reply>>,
 }
@@ -157,6 +162,10 @@ impl SessionPort for FakePort {
         self.withdrawn_prs.lock().unwrap().push(tag.to_owned());
     }
 
+    fn withdraw_review(&self, tag: &str) {
+        self.withdrawn_reviews.lock().unwrap().push(tag.to_owned());
+    }
+
     fn withdraw_terminal(&self, tag: &str) {
         self.withdrawn_terminals
             .lock()
@@ -175,36 +184,77 @@ struct Rig {
     store_path: Option<PathBuf>,
     /// `NoticeConfig::pr_routing`, kept across a [`Rig::restart`].
     pr_routing: bool,
+    /// `NoticeConfig::review_wake`, kept across a [`Rig::restart`].
+    review_wake: bool,
+    /// The user's login, told to the engine (`set_review_login`) each time it
+    /// is built; `None`: the engine is never told.
+    review_login: Option<&'static str>,
 }
+
+/// The user's GitHub login in the review-request rigs.
+const REVIEW_LOGIN: &str = "me-user";
 
 impl Rig {
     /// An engine without a store file (behaves as already bootstrapped).
     fn new() -> Rig {
-        Self::build(false, false)
+        Self::build(false, false, None)
     }
 
     /// [`Rig::new`] with relay events routed to the PRs focuses claimed.
     fn with_pr_routing() -> Rig {
-        Self::build(false, true)
+        Self::build(false, true, None)
+    }
+
+    /// [`Rig::new`] with a review requested of the user (`REVIEW_LOGIN`) told
+    /// to the built-in Perri focus.
+    fn with_review_wake() -> Rig {
+        Self::build(false, false, Some(Some(REVIEW_LOGIN)))
+    }
+
+    /// [`Rig::with_review_wake`] whose engine was never told the user's login.
+    fn with_review_wake_unnamed() -> Rig {
+        Self::build(false, false, Some(None))
+    }
+
+    /// [`Rig::with_review_wake`] with a store file.
+    fn with_review_wake_and_store() -> Rig {
+        Self::build(true, false, Some(Some(REVIEW_LOGIN)))
+    }
+
+    /// [`Rig::with_review_wake`] with relay events also routed to the PRs
+    /// focuses claimed.
+    fn with_review_wake_and_pr_routing() -> Rig {
+        Self::build(false, true, Some(Some(REVIEW_LOGIN)))
     }
 
     /// [`Rig::with_store`] with relay events routed to the PRs focuses
     /// claimed.
     fn with_pr_routing_and_store() -> Rig {
-        Self::build(true, true)
+        Self::build(true, true, None)
     }
 
     /// An engine whose store file does not exist yet (its first look at the
     /// feed is silent).
     fn with_store() -> Rig {
-        Self::build(true, false)
+        Self::build(true, false, None)
     }
 
-    fn build(persist: bool, pr_routing: bool) -> Rig {
+    /// `review`: `None` keeps the review lane off; `Some(login)` turns it on
+    /// and tells the engine `login`, when there is one.
+    fn build(persist: bool, pr_routing: bool, review: Option<Option<&'static str>>) -> Rig {
         let dir = tempfile::tempdir().expect("tempdir");
         let clock = ManualClock::new(T0);
         let store_path = persist.then(|| dir.path().join("mother-notices.json"));
-        let (engine, port) = Self::engine(&dir, &clock, store_path.clone(), pr_routing);
+        let review_wake = review.is_some();
+        let review_login = review.flatten();
+        let (engine, port) = Self::engine(
+            &dir,
+            &clock,
+            store_path.clone(),
+            pr_routing,
+            review_wake,
+            review_login,
+        );
         Rig {
             dir,
             clock,
@@ -212,6 +262,8 @@ impl Rig {
             port,
             store_path,
             pr_routing,
+            review_wake,
+            review_login,
         }
     }
 
@@ -220,6 +272,8 @@ impl Rig {
         clock: &ManualClock,
         store_path: Option<PathBuf>,
         pr_routing: bool,
+        review_wake: bool,
+        review_login: Option<&'static str>,
     ) -> (Arc<NoticeEngine>, Arc<FakePort>) {
         let audit = MotherAudit::open(&dir.path().join("audit").join("mother.jsonl"))
             .expect("open the mother audit");
@@ -228,7 +282,11 @@ impl Rig {
             audit,
             clock: Arc::new(clock.clone()),
             pr_routing,
+            review_wake,
         });
+        if let Some(login) = review_login {
+            engine.set_review_login(login);
+        }
         let port = Arc::new(FakePort::default());
         engine.set_port(port.clone());
         (engine, port)
@@ -244,9 +302,18 @@ impl Rig {
             port: _,
             store_path,
             pr_routing,
+            review_wake,
+            review_login,
         } = self;
         drop(engine);
-        let (engine, port) = Self::engine(&dir, &clock, store_path.clone(), pr_routing);
+        let (engine, port) = Self::engine(
+            &dir,
+            &clock,
+            store_path.clone(),
+            pr_routing,
+            review_wake,
+            review_login,
+        );
         Rig {
             dir,
             clock,
@@ -254,6 +321,8 @@ impl Rig {
             port,
             store_path,
             pr_routing,
+            review_wake,
+            review_login,
         }
     }
 
@@ -419,7 +488,7 @@ impl Rig {
 /// The author of a turn answering the notice written under `key`.
 fn notice_author(key: &str) -> TurnAuthor {
     TurnAuthor::Injected {
-        key_prefix: "mother-notice".to_owned(),
+        key_prefix: key.split(':').next().unwrap_or_default().to_owned(),
         key: key.to_owned(),
     }
 }

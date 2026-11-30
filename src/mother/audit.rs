@@ -68,6 +68,18 @@ pub enum MotherAuditEvent {
     /// PR notices for a focus were thrown away (the words of
     /// `JobNoticeDropped`).
     PrNoticeDropped { focus: String, reason: &'static str },
+    /// A review requested of the user reached the built-in Perri focus's agent.
+    ReviewRequestDelivered {
+        focus: String,
+        wake: bool,
+        /// How many PRs the message carried.
+        combined: usize,
+    },
+    /// A due review request for a focus waits. Audited when the reason changes.
+    ReviewRequestHeld { focus: String, reason: NoticeReason },
+    /// Review requests for a focus were thrown away (the words of
+    /// `JobNoticeDropped`).
+    ReviewRequestDropped { focus: String, reason: &'static str },
     /// The operator app changed a notice switch.
     MotherNoticeSettingsChanged {
         scope: NoticeScope,

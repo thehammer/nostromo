@@ -123,8 +123,8 @@ pub use control::CONTROL_TIMEOUT;
 use inject::PendingOrigin;
 pub use inject::{
     combine_injected, NoticeDelivery, SessionEndHook, TurnAuthor, TurnEvent, TurnHook,
-    INJECT_MERGE_CAP, MOTHER_NOTICE_KEY_PREFIX, PR_NOTICE_KEY_PREFIX, SELECTION_KEY_PREFIX,
-    TERMINAL_FOLLOW_KEY_PREFIX,
+    INJECT_MERGE_CAP, MOTHER_NOTICE_KEY_PREFIX, PR_NOTICE_KEY_PREFIX, REVIEW_REQUEST_KEY_PREFIX,
+    SELECTION_KEY_PREFIX, TERMINAL_FOLLOW_KEY_PREFIX,
 };
 pub use login::{ResendOutcome, ResendTrigger};
 use model_switch::{
@@ -3609,14 +3609,15 @@ fn run_reader(
                     // CLI began itself is one. A written one is the user's text,
                     // and so is any echo (`isReplay`), even with nothing left in
                     // the written queue.
-                    // A PR notice is the one injected origin the daemon writes
-                    // itself: only a turn the notice engine wrote keeps it.
+                    // A PR notice (and a review request, drawn as one) is the one
+                    // injected origin the daemon writes itself: only a turn the
+                    // notice engine wrote keeps it.
                     let is_pr_notice = matches!(
                         &turn.origin,
                         Some(TurnOrigin::InjectedContext { kind, .. }) if kind == PR_NOTICE_KIND
                     );
                     let disown = if is_pr_notice {
-                        !author.is_pr_notice()
+                        !(author.is_pr_notice() || author.is_review_request())
                     } else {
                         is_injected && (replayed || !matches!(author, TurnAuthor::Cli))
                     };

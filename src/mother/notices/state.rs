@@ -11,14 +11,17 @@
 //!   claimed its subject and decides when they are told: batch windows, the
 //!   switches, holds, the cap, the loop guard. The focus is its actor.
 //!
-//! The hub has three lanes. Job notices (and a job's PR, told as a change of
+//! The hub has three lanes (a fourth, `review`, with `perri_review_wake`). Job notices (and a job's PR, told as a change of
 //! the job) go in the main lane. A PR a focus opened itself is told in the
 //! `pr` lane (`pr_notice`): a message of its own kind with its own hourly cap,
 //! under the same switches. With PR routing on, the focus also **claims** such
 //! a PR (`pr_claims`), and the relay's reviews, pushes and finished checks on
 //! it are routed to that claim in the same lane, as they happen. What a followed terminal sends its follower goes
 //! in the `terminal` lane (`terminal_lane`): no window, no cap, no switches,
-//! nothing stored.
+//! nothing stored. With `perri_review_wake` on, a review the relay reports as
+//! requested of the user is told to the built-in Perri focus in the `review`
+//! lane (`review_request`): the PR lane's delivery rules, its own key and cap,
+//! and one standing claim on every subject under `github-review://`.
 //!
 //! What is left here is the edge between Jonesy's vocabulary and this
 //! module's: the job records as the hub's host (each job's notice record and
@@ -44,6 +47,7 @@ use super::pr_claims::{
 };
 use super::pr_notice::{self, PrRecord, PR_ATTENTION_KIND, PR_LANE, PR_RECORD_MAX_MS};
 use super::pr_state::{self, PrCandidate};
+use super::review_request::{self, REVIEW_CLAIM, REVIEW_LANE, REVIEW_SUBJECT_PREFIX};
 use super::source::{self, MotherSource};
 use super::store::{JobRecord, Store};
 use super::terminal_lane::{self, TERMINAL_LANE};
@@ -51,6 +55,9 @@ use super::{
     gen_of, FocusNoticeState, HeldSummary, NoticeHistoryEntry, NoticeReason, NoticeScope,
     NoticeStatus, SettingsError, HISTORY_MAX,
 };
+use crate::data::authored_prs::snapshot::valid_login;
+use crate::data::perri_current_pr::BUILTIN_PERRI_TAG;
+use crate::data::perri_queue_targeted::logins_match;
 use crate::data::relay_client::RelayEvent;
 use crate::data::relay_source::{self, RelaySource};
 use crate::ipc::session_manager::{NoticeDelivery, TurnAuthor, TurnEvent};
@@ -147,6 +154,7 @@ fn began_by(event: &TurnEvent) -> Option<&'static str> {
         TurnEvent::Started { author } if author.is_notice() => Some(MAIN_LANE),
         TurnEvent::Started { author } if author.is_pr_notice() => Some(PR_LANE),
         TurnEvent::Started { author } if author.is_terminal_follow() => Some(TERMINAL_LANE),
+        TurnEvent::Started { author } if author.is_review_request() => Some(REVIEW_LANE),
         _ => None,
     }
 }
@@ -169,6 +177,31 @@ fn pr_audit_of(audit: Audit) -> Option<MotherAuditEvent> {
             reason: reason.into(),
         },
         Audit::Dropped { actor, why } => MotherAuditEvent::PrNoticeDropped {
+            focus: actor,
+            reason: drop_word(why),
+        },
+        Audit::ActorModeSet { .. } | Audit::EnabledSet { .. } => return None,
+    })
+}
+
+/// The audit line for something the review lane did (its switches are the job
+/// lane's, audited once, there).
+fn review_audit_of(audit: Audit) -> Option<MotherAuditEvent> {
+    Some(match audit {
+        Audit::Delivered {
+            subjects,
+            actor,
+            wake,
+        } => MotherAuditEvent::ReviewRequestDelivered {
+            focus: actor,
+            wake,
+            combined: subjects.len(),
+        },
+        Audit::Held { actor, reason } => MotherAuditEvent::ReviewRequestHeld {
+            focus: actor,
+            reason: reason.into(),
+        },
+        Audit::Dropped { actor, why } => MotherAuditEvent::ReviewRequestDropped {
             focus: actor,
             reason: drop_word(why),
         },
@@ -328,6 +361,14 @@ impl Host<EventItem> for Jobs<'_> {
 
     fn render(&self, items: &[EventItem]) -> String {
         let notices: Vec<_> = items.iter().filter_map(element::notice_item).collect();
+        // A lane's message holds only that lane's items: the review lane's
+        // is its own elements.
+        if items
+            .iter()
+            .any(|i| i.subject.starts_with(REVIEW_SUBJECT_PREFIX))
+        {
+            return review_request::render_message(items);
+        }
         // The terminal lane's message is follow's own text, and only that.
         if items
             .iter()
@@ -368,6 +409,10 @@ pub(super) struct State {
     /// PR routing is on (`NoticeConfig::pr_routing`): claims and per-event
     /// notices. Everything below it is empty and inert while it is off.
     pr_routing: bool,
+    /// The review lane exists (`NoticeConfig::review_wake`).
+    review_wake: bool,
+    /// The user's GitHub login, once known: a review requested of it is told.
+    review_login: Option<String>,
     /// The PRs a focus claimed, by PR subject (`Store::pr_claims`).
     pr_claims: BTreeMap<String, PrClaimRecord>,
     /// What each claimed PR's owner was told, by PR subject (not stored).
@@ -386,7 +431,13 @@ pub(super) struct State {
 
 impl State {
     /// State over a loaded `store`; `existed` is whether its file did.
-    pub(super) fn new(store: Store, existed: bool, now: i64, pr_routing: bool) -> Self {
+    pub(super) fn new(
+        store: Store,
+        existed: bool,
+        now: i64,
+        pr_routing: bool,
+        review_wake: bool,
+    ) -> Self {
         let mut mother = MotherSource::new(store.jobs, existed);
         // Messages in flight died with the previous daemon's queue: the
         // delivery engine makes them wait for the session's next turn.
@@ -395,6 +446,20 @@ impl State {
         for (tag, focus) in &store.focuses {
             if focus.mode.is_some() || pr_focuses.contains_key(tag) {
                 pr_focuses.entry(tag.clone()).or_default().mode = focus.mode;
+            }
+        }
+        // The review lane's too, when there is one; with it off the key is not
+        // loaded and the next write drops it.
+        let mut review_focuses = if review_wake {
+            store.review_focuses
+        } else {
+            BTreeMap::new()
+        };
+        if review_wake {
+            for (tag, focus) in &store.focuses {
+                if focus.mode.is_some() || review_focuses.contains_key(tag) {
+                    review_focuses.entry(tag.clone()).or_default().mode = focus.mode;
+                }
             }
         }
         let mut hub = Hub::new(store.enabled, store.focuses, now);
@@ -406,6 +471,16 @@ impl State {
             Policy::default(),
             now,
         );
+        if review_wake {
+            hub.add_lane(
+                REVIEW_LANE,
+                REVIEW_SUBJECT_PREFIX,
+                store.enabled,
+                review_focuses,
+                Policy::default(),
+                now,
+            );
+        }
         // Terminal follow: always on, nothing kept (a new daemon follows nothing).
         hub.add_lane(
             TERMINAL_LANE,
@@ -418,7 +493,10 @@ impl State {
         // A PR notice that waited through the restart is still drawn as one.
         let mut prs = BTreeMap::new();
         let mut told = BTreeMap::new();
-        if let Some(lane) = hub.lane(PR_LANE) {
+        for lane_name in [PR_LANE, REVIEW_LANE] {
+            let Some(lane) = hub.lane(lane_name) else {
+                continue;
+            };
             for (tag, focus) in lane.actors() {
                 let bucket = &focus.bucket;
                 let waiting = bucket.items.iter().map(|p| &p.item);
@@ -441,6 +519,14 @@ impl State {
             claims,
             now,
         );
+        // Perri's one standing claim: every review requested of the user.
+        if review_wake {
+            hub.apply(
+                &mut Jobs(&mut mother.jobs, &mut prs, &mut told),
+                vec![Signal::Claim(Claim::new(BUILTIN_PERRI_TAG, REVIEW_CLAIM))],
+                now,
+            );
+        }
         // The PRs a focus claimed come back with the store, before the relay
         // reports anything or a snapshot is read. With routing off they are
         // not loaded, and the next write drops them.
@@ -462,6 +548,8 @@ impl State {
             mother,
             prs,
             pr_routing,
+            review_wake,
+            review_login: None,
             pr_claims,
             told,
             turns: BTreeMap::new(),
@@ -479,6 +567,17 @@ impl State {
             pr_focuses: self
                 .hub
                 .lane(PR_LANE)
+                .map(|lane| {
+                    lane.actors()
+                        .iter()
+                        .filter(|(_, focus)| !focus.bucket.is_empty() || !focus.limits.is_empty())
+                        .map(|(tag, focus)| (tag.clone(), focus.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            review_focuses: self
+                .hub
+                .lane(REVIEW_LANE)
                 .map(|lane| {
                     lane.actors()
                         .iter()
@@ -513,12 +612,16 @@ impl State {
             .hub
             .lane_mut(PR_LANE)
             .is_some_and(|lane| lane.take_dirty());
+        let review = self
+            .hub
+            .lane_mut(REVIEW_LANE)
+            .is_some_and(|lane| lane.take_dirty());
         // Nothing of the terminal lane is stored.
         if let Some(lane) = self.hub.lane_mut(TERMINAL_LANE) {
             lane.take_dirty();
         }
         let claims = std::mem::take(&mut self.claims_dirty);
-        self.mother.take_dirty() | delivery | prs | claims
+        self.mother.take_dirty() | delivery | prs | review | claims
     }
 
     /// Did something the app or the feed shows change? Clears the flag.
@@ -528,11 +631,15 @@ impl State {
             .hub
             .lane_mut(PR_LANE)
             .is_some_and(|lane| lane.take_changed());
+        let review = self
+            .hub
+            .lane_mut(REVIEW_LANE)
+            .is_some_and(|lane| lane.take_changed());
         // Nor shown: the terminal's own state says who follows it.
         if let Some(lane) = self.hub.lane_mut(TERMINAL_LANE) {
             lane.take_changed();
         }
-        self.mother.take_changed() | delivery | prs
+        self.mother.take_changed() | delivery | prs | review
     }
 
     /// The audit events recorded since the last call.
@@ -546,6 +653,9 @@ impl State {
             .collect();
         if let Some(lane) = self.hub.lane_mut(PR_LANE) {
             audits.extend(lane.take_audits().into_iter().filter_map(pr_audit_of));
+        }
+        if let Some(lane) = self.hub.lane_mut(REVIEW_LANE) {
+            audits.extend(lane.take_audits().into_iter().filter_map(review_audit_of));
         }
         // Follow audits itself (`terminal::audit`).
         if let Some(lane) = self.hub.lane_mut(TERMINAL_LANE) {
@@ -786,6 +896,7 @@ impl State {
             }
             shown.extend(self.hub.observed(&event));
             self.note_pr_push(&event, now);
+            effects.extend(self.route_review_request(&event, now));
             if event.stage.is_some() {
                 // Before the outcome: the hub would route it to the PR lane
                 // as an item with no reason and no update.
@@ -853,12 +964,14 @@ impl State {
     /// waiting was undrawable): the items that cannot be drawn are taken back,
     /// so they are not handed over again and again.
     pub(super) fn drop_undrawable(&mut self, tag: &str, lane: &str, now: i64) -> Vec<LaneEffect> {
-        if lane != PR_LANE {
-            return Vec::new();
-        }
+        let drawable: fn(&EventItem) -> bool = match lane {
+            PR_LANE => pr_notice::is_drawable,
+            REVIEW_LANE => review_request::is_drawable,
+            _ => return Vec::new(),
+        };
         let subjects: Vec<String> = self
             .hub
-            .lane(PR_LANE)
+            .lane(lane)
             .and_then(|lane| lane.actors().get(tag))
             .map(|actor| {
                 actor
@@ -866,7 +979,7 @@ impl State {
                     .items
                     .iter()
                     .map(|p| &p.item)
-                    .filter(|item| !pr_notice::is_drawable(item))
+                    .filter(|item| !drawable(item))
                     .map(|item| item.subject.clone())
                     .collect()
             })
@@ -1002,7 +1115,7 @@ impl State {
         effects
     }
 
-    /// The switches are one set: the PR lane follows the job lane's.
+    /// The switches are one set: the PR and review lanes follow the job lane's.
     pub(super) fn apply_settings(
         &mut self,
         scope: NoticeScope,
@@ -1018,7 +1131,7 @@ impl State {
                 let (Some(tag), Some(mode)) = (tag.filter(|t| is_tag_like(t)), mode) else {
                     return Err(SettingsError::FocusNeedsTagAndMode);
                 };
-                for lane in [MAIN_LANE, PR_LANE] {
+                for lane in [MAIN_LANE, PR_LANE, REVIEW_LANE] {
                     let Some(delivery) = self.hub.lane_mut(lane) else {
                         continue;
                     };
@@ -1034,7 +1147,7 @@ impl State {
                 let Some(enabled) = enabled else {
                     return Err(SettingsError::GlobalNeedsEnabled);
                 };
-                for lane in [MAIN_LANE, PR_LANE] {
+                for lane in [MAIN_LANE, PR_LANE, REVIEW_LANE] {
                     let Some(delivery) = self.hub.lane_mut(lane) else {
                         continue;
                     };
@@ -1254,6 +1367,90 @@ impl State {
             })
             .collect();
         self.apply(caused, now);
+    }
+}
+
+// ── a review requested of the user ──────────────────────────────────────────
+
+impl State {
+    /// The user's GitHub login. Kept only when it is one.
+    pub(super) fn set_review_login(&mut self, login: &str) {
+        if valid_login(login) {
+            self.review_login = Some(login.to_owned());
+        }
+    }
+
+    /// What the relay reports about a PR, as it concerns Perri (the review
+    /// lane). A request naming the user is published on the PR's subject in
+    /// the lane; a removal, a review the user submitted, a merge or a close
+    /// takes back what waits. Facts only: the title is never read. Nothing
+    /// unless the lane exists and the user's login is known.
+    fn route_review_request(&mut self, event: &Event, now: i64) -> Vec<LaneEffect> {
+        if !self.review_wake {
+            return Vec::new();
+        }
+        let Some(login) = self.review_login.clone() else {
+            return Vec::new();
+        };
+        let text = |key: &str| event.facts.get(key).and_then(|v| v.as_str());
+        let mine = text("reviewer").is_some_and(|r| logins_match(r, &login));
+        match event.kind.as_str() {
+            jonesy_github::REVIEW_REQUESTED if mine => {
+                let number = event.facts.get("number").and_then(|v| v.as_u64());
+                let (Some(repo), Some(number)) = (text("repo"), number) else {
+                    return Vec::new();
+                };
+                let Some(derived) = review_request::event_of(repo, number, text("author"), now)
+                else {
+                    return Vec::new();
+                };
+                self.prs.insert(
+                    derived.subject.clone(),
+                    PrRecord {
+                        tag: BUILTIN_PERRI_TAG.to_owned(),
+                        status: Status::None,
+                        at_ms: now,
+                    },
+                );
+                self.hub.publish(
+                    &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+                    &derived,
+                    now,
+                );
+                Vec::new()
+            }
+            jonesy_github::REVIEW_REQUEST_REMOVED if mine => self.retract_review(event, now),
+            jonesy_github::REVIEW_SUBMITTED if mine => {
+                // Perri's own review is work she caused: it counts toward her
+                // loop guard, like a push she made.
+                self.apply(
+                    vec![Signal::Caused {
+                        actor: BUILTIN_PERRI_TAG.to_owned(),
+                        at_ms: Some(now),
+                    }],
+                    now,
+                );
+                self.retract_review(event, now)
+            }
+            jonesy_github::PULL_MERGED | jonesy_github::PULL_CLOSED => {
+                self.retract_review(event, now)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Take back what waits for Perri about the PR `event` is about.
+    fn retract_review(&mut self, event: &Event, now: i64) -> Vec<LaneEffect> {
+        let Some(rest) = event.subject.strip_prefix("github://") else {
+            return Vec::new();
+        };
+        let subject = format!("{REVIEW_SUBJECT_PREFIX}{rest}");
+        self.hub.retract(
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            BUILTIN_PERRI_TAG,
+            &subject,
+            now,
+        )
     }
 }
 

@@ -75,6 +75,7 @@ pub mod limits;
 pub mod pr_claims;
 pub mod pr_notice;
 pub mod pr_state;
+pub mod review_request;
 mod source;
 mod state;
 pub mod store;
@@ -103,7 +104,7 @@ use crate::data::relay_source::relay_event_of;
 use crate::ipc::protocol::ServerMsg;
 use crate::ipc::session_manager::{
     NoticeDelivery, TurnEvent, MOTHER_NOTICE_KEY_PREFIX, PR_NOTICE_KEY_PREFIX,
-    TERMINAL_FOLLOW_KEY_PREFIX,
+    REVIEW_REQUEST_KEY_PREFIX, TERMINAL_FOLLOW_KEY_PREFIX,
 };
 
 pub use self::wiring::{
@@ -259,6 +260,8 @@ pub trait SessionPort: Send + Sync {
     fn withdraw_pr(&self, _tag: &str) {}
     /// Take back the queued, unwritten terminal-follow message for `tag`.
     fn withdraw_terminal(&self, _tag: &str) {}
+    /// Take back the queued, unwritten review-request message for `tag`.
+    fn withdraw_review(&self, _tag: &str) {}
 }
 
 /// The coalesce key of generation `gen` of `tag`'s notices.
@@ -271,6 +274,11 @@ pub fn pr_notice_key(tag: &str, gen: u64) -> String {
     format!("{PR_NOTICE_KEY_PREFIX}{tag}#{gen}")
 }
 
+/// The coalesce key of generation `gen` of `tag`'s review-request messages.
+pub fn review_request_key(tag: &str, gen: u64) -> String {
+    format!("{REVIEW_REQUEST_KEY_PREFIX}{tag}#{gen}")
+}
+
 /// The coalesce key of generation `gen` of `tag`'s terminal-follow messages.
 pub fn terminal_follow_key(tag: &str, gen: u64) -> String {
     format!("{TERMINAL_FOLLOW_KEY_PREFIX}{tag}#{gen}")
@@ -280,6 +288,7 @@ pub fn terminal_follow_key(tag: &str, gen: u64) -> String {
 fn gen_of(key: &str) -> Option<u64> {
     key.strip_prefix(MOTHER_NOTICE_KEY_PREFIX)
         .or_else(|| key.strip_prefix(PR_NOTICE_KEY_PREFIX))
+        .or_else(|| key.strip_prefix(REVIEW_REQUEST_KEY_PREFIX))
         .or_else(|| key.strip_prefix(TERMINAL_FOLLOW_KEY_PREFIX))?
         .rsplit_once('#')?
         .1
@@ -299,6 +308,10 @@ pub struct NoticeConfig {
     /// finished checks on them (`authored_prs_auto_tell`). Off: none of that
     /// exists, and the store has no `pr_claims`.
     pub pr_routing: bool,
+    /// Wake the built-in Perri focus on a review requested of the user
+    /// (`perri_review_wake`). Off: no review lane, nothing stored under
+    /// `review_focuses`.
+    pub review_wake: bool,
 }
 
 /// The notice engine. See the module docs.
@@ -329,7 +342,13 @@ impl NoticeEngine {
         };
         let now = config.clock.now_ms();
         Arc::new(Self {
-            state: Mutex::new(State::new(store, existed, now, config.pr_routing)),
+            state: Mutex::new(State::new(
+                store,
+                existed,
+                now,
+                config.pr_routing,
+                config.review_wake,
+            )),
             clock: config.clock,
             audit: config.audit,
             store_path: config.store_path,
@@ -340,6 +359,13 @@ impl NoticeEngine {
             #[cfg(test)]
             before_write: Mutex::new(None),
         })
+    }
+
+    /// The GitHub login of the user, whose review requests wake the built-in
+    /// Perri focus (`NoticeConfig::review_wake`). Until it is known, nothing
+    /// is told.
+    pub fn set_review_login(&self, login: &str) {
+        self.lock().set_review_login(login);
     }
 
     /// Where deliveries go from now on.
@@ -684,9 +710,10 @@ impl NoticeEngine {
             self.changes.send_modify(|v| *v = v.wrapping_add(1));
         }
         for LaneEffect { lane, effect } in effects {
-            let (pr, terminal) = (
+            let (pr, terminal, review) = (
                 lane == pr_notice::PR_LANE,
                 lane == terminal_lane::TERMINAL_LANE,
+                lane == review_request::REVIEW_LANE,
             );
             match effect {
                 Effect::Withdraw { actor: tag } => {
@@ -695,6 +722,8 @@ impl NoticeEngine {
                             port.withdraw_pr(&tag);
                         } else if terminal {
                             port.withdraw_terminal(&tag);
+                        } else if review {
+                            port.withdraw_review(&tag);
                         } else {
                             port.withdraw(&tag);
                         }
@@ -710,6 +739,8 @@ impl NoticeEngine {
                         pr_notice_key(&tag, gen)
                     } else if terminal {
                         terminal_follow_key(&tag, gen)
+                    } else if review {
+                        review_request_key(&tag, gen)
                     } else {
                         notice_key(&tag, gen)
                     };

@@ -150,6 +150,7 @@ impl E2e {
             audit,
             clock: Arc::new(clock.clone()),
             pr_routing: false,
+            review_wake: false,
         });
         attach(&engine, &sessions);
         E2e {

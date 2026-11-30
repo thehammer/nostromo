@@ -310,6 +310,7 @@ async fn tracker_commands(with_feature: bool) -> Vec<Vec<String>> {
         audit: MotherAudit::disabled(),
         clock: Arc::new(clock.clone()),
         pr_routing: false,
+        review_wake: false,
     });
     engine.on_jobs(&[mother_job()]);
     let runner = Arc::new(RecordingRunner::default());

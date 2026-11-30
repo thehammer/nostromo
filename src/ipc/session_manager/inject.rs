@@ -53,6 +53,11 @@ pub const MOTHER_NOTICE_KEY_PREFIX: &str = "mother-notice:";
 /// attention) starts with this (then the focus tag, `#` and a generation).
 pub const PR_NOTICE_KEY_PREFIX: &str = "pr-notice:";
 
+/// The coalesce key of every review-request message (a pull request the user
+/// was asked to review, told to the built-in Perri focus) starts with this
+/// (then the focus tag, `#` and a generation).
+pub const REVIEW_REQUEST_KEY_PREFIX: &str = "review-request:";
+
 /// The coalesce key of every message the event plane's terminal lane writes
 /// (output of the terminals a focus follows, and follow notices) starts with
 /// this (then the focus tag, `#` and a generation).
@@ -62,10 +67,11 @@ pub const TERMINAL_FOLLOW_KEY_PREFIX: &str = "terminal-follow:";
 /// session's queue: one is combined (or replaced) only with a waiting message
 /// of its own kind, never with another kind or anything else, because a turn
 /// carries one origin and each kind is drawn as its own.
-const NOTICE_KEY_PREFIXES: [&str; 3] = [
+const NOTICE_KEY_PREFIXES: [&str; 4] = [
     MOTHER_NOTICE_KEY_PREFIX,
     PR_NOTICE_KEY_PREFIX,
     TERMINAL_FOLLOW_KEY_PREFIX,
+    REVIEW_REQUEST_KEY_PREFIX,
 ];
 
 /// The notice class of `key` (its prefix); `None` when it is not a notice's.
@@ -129,6 +135,11 @@ impl TurnAuthor {
     /// Is this a PR notice turn?
     pub fn is_pr_notice(&self) -> bool {
         matches!(self, Self::Injected { key, .. } if key.starts_with(PR_NOTICE_KEY_PREFIX))
+    }
+
+    /// Is this a review-request turn?
+    pub fn is_review_request(&self) -> bool {
+        matches!(self, Self::Injected { key, .. } if key.starts_with(REVIEW_REQUEST_KEY_PREFIX))
     }
 
     /// Is this a turn the event plane's terminal lane began?
@@ -392,7 +403,7 @@ impl SessionManager {
     }
 
     /// Hand `tag` a notice message under `key` (a [`MOTHER_NOTICE_KEY_PREFIX`]
-    /// or [`PR_NOTICE_KEY_PREFIX`] key). When a notice of the same kind is
+    /// [`PR_NOTICE_KEY_PREFIX`] or [`REVIEW_REQUEST_KEY_PREFIX`] key). When a notice of the same kind is
     /// already queued and unwritten, it becomes `merged` (which the caller built to include what
     /// that one said) and keeps its place; otherwise `fresh` is injected like
     /// [`inject`](Self::inject): written now to an idle session, else queued
