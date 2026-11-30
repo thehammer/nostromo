@@ -461,7 +461,7 @@ final class AuthoredPrTellAppearanceTests: XCTestCase {
             XCTAssertEqual(bar.size, slot.size, "\(count): the bar fills its slot")
             let phrase = count == 1 ? "1 item waiting" : "\(count) items waiting"
             XCTAssertEqual(item.rowAccessibilityLabel, phrase, "VoiceOver says the number of PRs")
-            XCTAssertEqual(item.rowToolTip, phrase, "the tooltip says the number of PRs")
+            XCTAssertTrue(item.rowToolTip?.hasPrefix(phrase) == true, "the tooltip says the number of PRs first, then the row's secondary text")
         }
     }
 }
