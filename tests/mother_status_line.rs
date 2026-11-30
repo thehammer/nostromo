@@ -5,8 +5,8 @@
 //!
 //! * DECODE: both job sources (the `mother list --format json` poll and the
 //!   broker snapshot) read the key leniently. A wrong-typed or absent line is
-//!   no line, never a lost job; a string is one clean line of at most 160
-//!   characters. Mother's `status_facts` object is not read.
+//!   no line, never a lost job; a string is one clean line of at most 512
+//!   characters (a network peer is sent at most 160, cut after redaction). Mother's `status_facts` object is not read.
 //! * WORK EGRESS: a `work` host never publishes the line, and the primary
 //!   refuses a work host's job that carries one.
 //! * NETWORK PEERS: only the operator's own devices (a paired phone, the routed
@@ -32,7 +32,7 @@ use nostromo::ipc::protocol::ServerMsg;
 use nostromo::ipc::router::{ingest_from_satellite, IngestDrop, SatelliteRecord};
 use nostromo::mother::decode::parse_jobs;
 use nostromo::mother::protocol::SnapshotData;
-use nostromo::mother::{MotherJob, STATUS_LINE_MAX_CHARS};
+use nostromo::mother::{MotherJob, STATUS_LINE_MAX_CHARS, STATUS_LINE_READ_MAX_CHARS};
 use serde_json::{json, Value};
 
 const KEY: [u8; 32] = [7u8; 32];
@@ -100,9 +100,11 @@ fn jobs_frame(jobs: Vec<MotherJob>, host: Option<&str>) -> ServerMsg {
 
 /// `None` stands for the key being absent.
 fn decode_cases() -> Vec<(&'static str, Option<Value>, Option<String>)> {
-    let exactly_cap = "x".repeat(STATUS_LINE_MAX_CHARS);
-    let one_over = "x".repeat(STATUS_LINE_MAX_CHARS + 1);
-    let capped_multibyte = format!("{}…", "é".repeat(STATUS_LINE_MAX_CHARS - 1));
+    let exactly_cap = "x".repeat(STATUS_LINE_READ_MAX_CHARS);
+    let one_over = "x".repeat(STATUS_LINE_READ_MAX_CHARS + 1);
+    let capped_multibyte = format!("{}…", "é".repeat(STATUS_LINE_READ_MAX_CHARS - 1));
+    // Longer than a network peer is sent, shorter than the read bound: kept whole here.
+    let past_the_wire_cap = "y".repeat(STATUS_LINE_MAX_CHARS + 1);
     vec![
         ("absent", None, None),
         ("null", Some(json!(null)), None),
@@ -149,11 +151,16 @@ fn decode_cases() -> Vec<(&'static str, Option<Value>, Option<String>)> {
         (
             "one over the cap ends in an ellipsis at the cap",
             Some(json!(one_over)),
-            Some(format!("{}…", "x".repeat(STATUS_LINE_MAX_CHARS - 1))),
+            Some(format!("{}…", "x".repeat(STATUS_LINE_READ_MAX_CHARS - 1))),
+        ),
+        (
+            "past the wire cap but within the read cap is kept whole",
+            Some(json!(past_the_wire_cap)),
+            Some(past_the_wire_cap.clone()),
         ),
         (
             "very long multibyte text is capped by characters, not bytes",
-            Some(json!("é".repeat(500))),
+            Some(json!("é".repeat(1500))),
             Some(capped_multibyte),
         ),
     ]
@@ -264,7 +271,7 @@ fn status_line_serialises_only_when_present_and_round_trips_to_a_fixed_point() {
             "awaiting",
             json!({"status_line": "held: cost cap since 14:02"}),
         ),
-        job_json("capped", "running", json!({"status_line": "é".repeat(400)})),
+        job_json("capped", "running", json!({"status_line": "é".repeat(900)})),
     ]);
 
     let none = serde_json::to_value(&jobs[0]).unwrap();
@@ -283,7 +290,7 @@ fn status_line_serialises_only_when_present_and_round_trips_to_a_fixed_point() {
     }
     // The capped line survives its own round trip at the cap.
     let line = jobs[2].status_line.as_deref().unwrap();
-    assert_eq!(line.chars().count(), STATUS_LINE_MAX_CHARS);
+    assert_eq!(line.chars().count(), STATUS_LINE_READ_MAX_CHARS);
     assert!(line.ends_with('…'));
 }
 
@@ -441,6 +448,37 @@ fn the_primary_admits_a_personal_satellites_job_with_a_line_it_would_send_a_pair
         lines_by_id(&jobs_frame(jobs, None)),
         "the primary forwards the frame it checked, lines intact"
     );
+}
+
+#[test]
+fn a_secret_straddling_the_wire_cap_is_redacted_whole_before_the_line_is_cut() {
+    // The cut at the wire cap must come after the redactor has seen the whole line: a token
+    // that crosses it would otherwise be cut to a prefix the redactor does not match.
+    let tags = SensitiveTags::in_memory();
+    let lead = format!("held:{}", " x".repeat(72)); // 149 characters, the token starts at 150
+    assert!(lead.chars().count() < STATUS_LINE_MAX_CHARS);
+    let raw = format!("{lead} {FAKE_GH_TOKEN} and more");
+    assert!(raw.chars().count() > STATUS_LINE_MAX_CHARS);
+    let job = job_with("job-straddle", "awaiting", &raw);
+    assert_eq!(
+        job.status_line.as_deref(),
+        Some(raw.as_str()),
+        "the daemon holds the whole line"
+    );
+
+    for (frame_name, frame) in one_job_frames(&job) {
+        for trust in [PeerTrust::Paired, PeerTrust::Routed] {
+            let got = outcome_of(outbound(trust, frame.clone(), &tags));
+            let Outcome::Line(sent) = got else {
+                panic!("{frame_name} / {trust:?}: the line is still sent, got {got:?}")
+            };
+            assert!(
+                !sent.contains("ghp_FAKE"),
+                "{frame_name} / {trust:?}: a token prefix leaked: {sent}"
+            );
+            assert!(sent.chars().count() <= STATUS_LINE_MAX_CHARS, "{sent}");
+        }
+    }
 }
 
 #[test]

@@ -253,7 +253,8 @@ pub struct MotherJob {
     /// is running (`held: cost cap since 14:02`). Text produced by another
     /// program, so it is read leniently (a non-string is none, never a lost job)
     /// and bounded at decode: one line, no control or invisible characters, at
-    /// most [`STATUS_LINE_MAX_CHARS`]. Mother's `status_facts` is not read: its
+    /// most [`STATUS_LINE_READ_MAX_CHARS`] (a network peer is sent at most
+    /// [`STATUS_LINE_MAX_CHARS`], redacted first). Mother's `status_facts` is not read: its
     /// `text` is always this line.
     ///
     /// Free text (gate names, reasons): it never leaves a `work` host
@@ -411,8 +412,14 @@ where
     Ok(v.as_f64().filter(|c| c.is_finite() && *c >= 0.0))
 }
 
-/// Longest `status_line` kept, in characters (a longer one ends in `…`).
+/// Longest `status_line` a network peer is sent, in characters (a longer one
+/// ends in `…`). The cut is made on the network path, after the secret redactor
+/// has seen the whole line, so a token straddling the cut cannot slip through.
 pub const STATUS_LINE_MAX_CHARS: usize = 160;
+
+/// Longest `status_line` the daemon holds, in characters: only a bound on what
+/// another program can make it keep, well above any line Mother writes.
+pub const STATUS_LINE_READ_MAX_CHARS: usize = 512;
 
 fn lenient_status_line<'de, D>(d: D) -> Result<Option<String>, D::Error>
 where
@@ -421,7 +428,7 @@ where
     let text: Option<String> =
         crew::lenient::decode_key(d, "status_line", crew::lenient::Shape::Scalar)?;
     Ok(text
-        .map(|t| crate::data::work::untrusted::one_line(&t, STATUS_LINE_MAX_CHARS))
+        .map(|t| crate::data::work::untrusted::one_line(&t, STATUS_LINE_READ_MAX_CHARS))
         .filter(|t| !t.is_empty()))
 }
 
