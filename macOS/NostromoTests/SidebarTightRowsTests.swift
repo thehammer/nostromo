@@ -2,23 +2,23 @@ import XCTest
 import AppKit
 import NostromoKit
 
-// Sidebar rows are tight, and the "needs you" markers have a fixed place.
+// Sidebar rows are tight, and the "needs you" bars have a fixed place.
 //
 //   * A regular (dynamic) focus row is ONE line, `Theme.navItemHeight` = 28 pt, in every state: no mark, each
-//     activity mark, each marker, both markers, whatever its summary / branch / PR says (that text is only the
+//     activity mark, each bar, all bars, whatever its summary / branch / PR says (that text is only the
 //     tooltip). A built-in row (Fred, Mother, Perri, Teri, Huey) keeps its second line and is
 //     `Theme.navItemSubtitleHeight` = 40 pt. Nothing about a row's state changes its height or where its name sits.
-//   * The red (blocking) and yellow (waiting) markers are 8 pt marks in fixed slots 2 and 3 of the marker
-//     cluster, each with a click target 14 pt wide and as tall as the row; a count going from 9 to 10 never
-//     resizes a marker (the count is in the tooltip and the spoken label, not drawn).
-//   * The highlight bars span the whole row, and the activity mark, the markers and the attention dot sit on
-//     the title line.
+//   * The blue (active), red (blocking) and amber (waiting) bars are 3 pt wide, full-height, in fixed slots at
+//     x = 0, 3 and 6; a count going from 9 to 10 never changes a bar (the count is in the tooltip and the
+//     spoken label, not drawn).
+//   * The activity mark and the attention dot sit on the title line.
 //
 // Rows here are the real ones: built by `TabBarView` (through `buildNavRows`) and laid out by its own
 // constraints, so the height is whatever the app really pins, never a number the test supplies.
 //
-// Retired with the count pills (the behaviour no longer exists): the 12 pt trailing inset of a pill, the
-// equal width of every full pill, and the 8 pt padding around a pill's glyph and count.
+// Retired with the count pills and then the marker cluster (the behaviour no longer exists): the 12 pt trailing
+// inset of a pill, the equal width of every full pill, the 8 pt padding around a pill's glyph and count, and the
+// marks' click targets.
 
 final class SidebarTightRowsTests: XCTestCase {
 
@@ -81,10 +81,10 @@ final class SidebarTightRowsTests: XCTestCase {
         State(name: "activity ring", activity: .activity, blocking: 0, waiting: 0),
         State(name: "unread dot", activity: .unread(count: 3), blocking: 0, waiting: 0),
         State(name: "problem mark", activity: .problem(nil), blocking: 0, waiting: 0),
-        State(name: "red marker", activity: .none, blocking: 2, waiting: 0),
-        State(name: "yellow marker", activity: .none, blocking: 0, waiting: 7),
-        State(name: "both markers", activity: .none, blocking: 2, waiting: 7),
-        State(name: "both markers, three digits", activity: .none, blocking: 150, waiting: 150),
+        State(name: "red bar", activity: .none, blocking: 2, waiting: 0),
+        State(name: "amber bar", activity: .none, blocking: 0, waiting: 7),
+        State(name: "both bars", activity: .none, blocking: 2, waiting: 7),
+        State(name: "both bars, three digits", activity: .none, blocking: 150, waiting: 150),
         State(name: "everything", activity: .problem(nil), blocking: 2, waiting: 7, attention: true),
     ]
 
@@ -144,20 +144,12 @@ final class SidebarTightRowsTests: XCTestCase {
         }
     }
 
-    // MARK: 3. The markers fit, in their slots, whatever the count
+    // MARK: 3. The bars sit in their fixed slots, whatever the count
 
     private static let sampleCounts = [1, 9, 10, 99, 100]
 
-    private func markerFrame(_ kind: String, on item: NavTabItem) -> NSRect? {
-        kind == "blocking" ? item.blockingMarkerFrame : item.waitingMarkerFrame
-    }
-
-    private func hitFrame(_ kind: String, on item: NavTabItem) -> NSRect? {
-        kind == "blocking" ? item.blockingMarkerHitFrame : item.waitingMarkerHitFrame
-    }
-
-    // Guards: a marker sized, moved or capped by its count (the old pill grew with its digits).
-    func testAMarkerIsExactlyTheSameShapeInTheSameSlotForEveryCount() throws {
+    // Guards: a bar sized, moved or capped by its count, or by which other bars show.
+    func testABarIsExactlyTheSameShapeInTheSameSlotForEveryCount() throws {
         for width in [Theme.sidebarWidth, 140] {
             let (tabBar, rows) = makeSidebar(width: width, focuses: Focus.builtIns + dynamicFocuses())
             for item in rows {
@@ -166,69 +158,45 @@ final class SidebarTightRowsTests: XCTestCase {
                         item.setBadge(kind == "blocking" ? counts(count, 0) : counts(0, count))
                         relayout(tabBar)
                         let at = "\(kind) \(count), \(item.focus.id), \(Int(width)) pt"
-                        let marker = try XCTUnwrap(markerFrame(kind, on: item), at)
-                        XCTAssertEqual(marker.size, CGSize(width: 8, height: 8), "8 pt whatever the count: \(at)")
-                        XCTAssertEqual(marker.minX, item.markerSlotFrames[slotIndex].minX, accuracy: 0.01, "in its slot: \(at)")
-                        XCTAssertEqual(marker.minY, item.markerSlotFrames[slotIndex].minY, accuracy: 0.51, "in its slot: \(at)")
-                        XCTAssertTrue(item.bounds.insetBy(dx: -0.5, dy: -0.5).contains(marker), "inside the row: \(at)")
+                        let bar = try XCTUnwrap(item.barFrames[slotIndex], at)
+                        let slot = item.barSlotFrames[slotIndex]
+                        XCTAssertEqual(bar.size, CGSize(width: 3, height: item.bounds.height), "3 pt wide, full height whatever the count: \(at)")
+                        XCTAssertEqual(bar.minX, CGFloat(slotIndex) * 3, accuracy: 0.01, "in its slot: \(at)")
+                        XCTAssertEqual(bar.minX, slot.minX, accuracy: 0.01, "in its slot: \(at)")
+                        XCTAssertEqual(bar.minY, 0, accuracy: 0.01, "from the row's bottom: \(at)")
                         XCTAssertEqual(kind == "blocking" ? item.blockingPillText : item.waitingPillText,
                                        count > 99 ? "99+" : "\(count)", "the count is still capped at 99+: \(at)")
                     }
                     item.setBadge(nil)
                     relayout(tabBar)
-                    XCTAssertNil(markerFrame(kind, on: item), "\(kind) marker gone with its count: \(item.focus.id)")
+                    XCTAssertNil(item.barFrames[slotIndex], "\(kind) bar gone with its count: \(item.focus.id)")
                 }
             }
         }
     }
 
-    // Guards: a click target that is only as big as the 8 pt shape, or not as tall as the row.
-    func testEachMarkersClickTargetIsFourteenWideAsTallAsTheRowAndHoldsTheShape() throws {
-        let (tabBar, rows) = makeSidebar(focuses: Focus.builtIns + dynamicFocuses())
-        for item in rows {
-            item.setBadge(counts(2, 7))
-            relayout(tabBar)
-            for kind in ["blocking", "waiting"] {
-                let at = "\(kind), \(item.focus.id)"
-                let hit = try XCTUnwrap(hitFrame(kind, on: item), at), marker = try XCTUnwrap(markerFrame(kind, on: item), at)
-                XCTAssertGreaterThanOrEqual(hit.width, 14 - 0.01, "14 pt wide: \(at)")
-                XCTAssertEqual(hit.height, item.bounds.height, accuracy: 0.01, "as tall as the row: \(at)")
-                XCTAssertTrue(hit.insetBy(dx: -0.01, dy: -0.01).contains(marker), "holds the shape: \(at)")
-            }
-            let blocking = try XCTUnwrap(item.blockingMarkerHitFrame), waiting = try XCTUnwrap(item.waitingMarkerHitFrame)
-            XCTAssertFalse(blocking.intersects(waiting.insetBy(dx: 0.01, dy: 0.01)), "the two targets do not overlap: \(item.focus.id)")
-            item.setBadge(nil)
-        }
-    }
-
     // MARK: 5. The highlight bars span the whole row
 
-    private func barViews(of item: NavTabItem) -> [NSView?] {
-        // The bars are the 3 pt wide subviews at x = 0 and x = 3 (see `NavRowHighlight`).
-        (0 ..< 2).map { index in
-            item.subviews.first { $0.frame.width == 3 && abs($0.frame.minX - CGFloat(index) * 3) < 0.01 }
-        }
-    }
-
     func testTheHighlightBarsSpanTheFullRowHeight() throws {
-        let (tabBar, rows) = makeSidebar(focuses: dynamicFocuses())
-        let cases: [(name: String, active: Bool, blocking: Int, visibleBars: Int)] = [
-            ("blocking", false, 2, 1), ("active", true, 0, 1), ("active and blocking", true, 2, 2),
+        let (tabBar, rows) = makeSidebar(focuses: Focus.builtIns + dynamicFocuses())
+        // (name, active, blocking, waiting, shown slots)
+        let cases: [(String, Bool, Int, Int, [Int])] = [
+            ("blocking", false, 2, 0, [1]), ("active", true, 0, 0, [0]), ("active and blocking", true, 2, 0, [0, 1]),
+            ("waiting", false, 0, 3, [2]), ("all three", true, 2, 3, [0, 1, 2]),
         ]
         for item in rows {
             for c in cases {
-                item.isActive = c.active
-                item.setBadge(counts(c.blocking, 0))
+                item.isActive = c.1
+                item.setBadge(counts(c.2, c.3))
                 relayout(tabBar)
-                let at = "\(c.name), \(item.focus.id)"
-                let shown = item.drawnBars.enumerated().filter { !$0.element.isHidden }.map { $0.offset }
-                XCTAssertEqual(shown.count, c.visibleBars, "bars shown: \(at)")
-                let views = barViews(of: item)
+                let at = "\(c.0), \(item.focus.id)"
+                let shown = item.barFrames.enumerated().filter { $0.element != nil }.map { $0.offset }
+                XCTAssertEqual(shown, c.4, "bars shown: \(at)")
                 for index in shown {
-                    let bar = try XCTUnwrap(views[index], "bar \(index) is a 3 pt wide view at x = \(index * 3): \(at)")
-                    XCTAssertEqual(bar.frame.minY, 0, accuracy: 0.01, "bar \(index) starts at the row's bottom: \(at)")
-                    XCTAssertEqual(bar.frame.height, Theme.navItemHeight, accuracy: 0.01, "bar \(index) spans the full 28 pt: \(at)")
-                    XCTAssertEqual(bar.frame.height, item.bounds.height, accuracy: 0.01, "and the whole row: \(at)")
+                    let bar = try XCTUnwrap(item.barFrames[index], at)
+                    XCTAssertEqual(bar.minY, 0, accuracy: 0.01, "bar \(index) starts at the row's bottom: \(at)")
+                    XCTAssertEqual(bar.height, expectedHeight(item), accuracy: 0.01, "bar \(index) spans the full row (\(expectedHeight(item)) pt): \(at)")
+                    XCTAssertEqual(bar.height, item.bounds.height, accuracy: 0.01, "and the whole row: \(at)")
                 }
             }
             item.isActive = false
@@ -238,7 +206,7 @@ final class SidebarTightRowsTests: XCTestCase {
 
     // MARK: 6. The marks sit on the title line
 
-    func testTheActivityMarkAndTheMarkersAreCentredOnTheTitleLineInEveryState() {
+    func testTheActivityMarkIsCentredOnTheTitleLineInEveryState() {
         for width in [Theme.sidebarWidth, 140] {
             let (tabBar, rows) = makeSidebar(width: width, focuses: Focus.builtIns + dynamicFocuses())
             for s in states {
@@ -249,20 +217,16 @@ final class SidebarTightRowsTests: XCTestCase {
                     XCTAssertEqual(item.activitySlotFrame.midY, item.labelFrame.midY, accuracy: 0.51, "mark on the title line: \(at)")
                     XCTAssertGreaterThanOrEqual(item.activitySlotFrame.minY, 0)
                     XCTAssertLessThanOrEqual(item.activitySlotFrame.maxY, item.bounds.height)
-                    for marker in [item.blockingMarkerFrame, item.waitingMarkerFrame].compactMap({ $0 }) {
-                        XCTAssertEqual(marker.midY, item.labelFrame.midY, accuracy: 0.51, "marker on the title line: \(at)")
-                        XCTAssertGreaterThanOrEqual(marker.minY, 0, at)
-                        XCTAssertLessThanOrEqual(marker.maxY, item.bounds.height, at)
-                    }
                 }
             }
         }
     }
 
-    func testAnOwnPillAndTheAttentionDotAreCentredOnTheTitleLineAndClearOfTheMarkers() throws {
+    func testAnOwnPillAndTheAttentionDotAreCentredOnTheTitleLineAndClearOfTheBars() throws {
         let (tabBar, rows) = makeSidebar(focuses: Focus.builtIns + dynamicFocuses())
         for item in rows {
             item.needsAttention = true
+            item.isActive = true
             item.setBadge(FocusBadge(pill: "12", level: .attention, accessibilityLabel: "\(item.focus.agentTag), 12",
                                      blocking: 2, waiting: 7))
             relayout(tabBar)
@@ -274,9 +238,9 @@ final class SidebarTightRowsTests: XCTestCase {
             XCTAssertLessThanOrEqual(dot.maxY, item.bounds.height)
             XCTAssertGreaterThanOrEqual(pill.minY, 0)
             XCTAssertLessThanOrEqual(pill.maxY, item.bounds.height)
-            for hit in [item.blockingMarkerHitFrame, item.waitingMarkerHitFrame].compactMap({ $0 }) {
-                XCTAssertFalse(hit.intersects(dot), "a marker's click target never covers the attention dot: \(item.focus.id)")
-                XCTAssertFalse(hit.intersects(pill), "nor the row's own pill: \(item.focus.id)")
+            for bar in item.barFrames.compactMap({ $0 }) {
+                XCTAssertFalse(bar.intersects(dot), "a bar never covers the attention dot: \(item.focus.id)")
+                XCTAssertFalse(bar.intersects(pill), "nor the row's own pill: \(item.focus.id)")
             }
         }
     }

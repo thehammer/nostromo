@@ -6,31 +6,33 @@ list.
 
 | Mark | Meaning | Where it comes from | Look |
 |---|---|---|---|
-| **Blocking** marker (slot 2) + row highlight | An agent is stopped until you decide. | A pending approval (`NeedsYouReason.approvalPending`). | Red filled square marker, in slot 2 of the row's marker cluster; the count is in its tooltip and VoiceOver label. The row gets a red-tinted fill and a 3 pt red bar on its leading edge. |
-| **Waiting** marker (slot 3) | Nothing is stalled, but something wants you. | Tracker items marked needs-you (`trackerWaiting`, which includes un-run staged commands), Mother holds and awaiting jobs (`motherHold`, `motherAwaiting`, `motherAttention`), one of your open PRs that needs you (`prAttention`: the daemon marks the row `pill`, its owner is a known open focus, it is not a draft, and that focus has not been told about its current state; a notify clears it, a new failing check, change request or comment raises it again) and anything else (`other`). | Yellow filled triangle marker, in slot 3; the count is in its tooltip and VoiceOver label. No row highlight. |
-| **Attention dot** | An open decision (AskUserQuestion) is waiting. | `NeedsYouReason.decisionOpen`, via the attention registry. | Purple dot on the title line. Unchanged; open decisions are counted in neither marker. |
+| **Blocking** bar (slot 1) + row fill | An agent is stopped until you decide. | A pending approval (`NeedsYouReason.approvalPending`). | A red 3 pt bar (`Theme.needsYouNow`) at x = 3 on the row's leading edge, and the red-tinted row fill. The count is in the row's tooltip and VoiceOver label. |
+| **Waiting** bar (slot 2) | Nothing is stalled, but something wants you. | Tracker items marked needs-you (`trackerWaiting`, which includes un-run staged commands), Mother holds and awaiting jobs (`motherHold`, `motherAwaiting`, `motherAttention`), one of your open PRs that needs you (`prAttention`: the daemon marks the row `pill`, its owner is a known open focus, it is not a draft, and that focus has not been told about its current state; a notify clears it, a new failing check, change request or comment raises it again) and anything else (`other`). | An amber 3 pt bar (`Theme.waitingPillText`) at x = 6. The count is in the row's tooltip and VoiceOver label. It never changes the row's fill. |
+| **Attention dot** | An open decision (AskUserQuestion) is waiting. | `NeedsYouReason.decisionOpen`, via the attention registry. | Purple dot on the title line. Unchanged; open decisions are counted in neither bar. |
 
-A focus with both shows both markers, and still gets the highlight. Each kind of mark is also shaped
-differently (circle / ring in slot 1, square in slot 2, triangle in slot 3), so nothing relies on colour alone.
+### The leading bars
 
-### The marker cluster
+Every row has three fixed 3 pt, full-height bar slots at its leading edge (`NavRowHighlight.slots`):
+**slot 0, x = 0, blue** (`Theme.cornflower`: the active focus), **slot 1, x = 3, red** (blocking), **slot 2, x = 6,
+amber** (waiting). A bar's place depends only on its slot, so a bar never moves when another appears or clears
+(red is always at x = 3, amber at x = 6), and an absent bar leaves its slot empty. The three columns line up down
+the list. The bars are not click or hover targets; the row's tooltip and VoiceOver label carry the counts
+(`2 approvals blocking`, `7 items waiting`).
 
-Every row has three fixed slots left of the name, 14 pt apart from x = 6 (`NavTabItem.markerClusterLeading`,
-`markerPitch`), each holding an 8 pt mark centred on the title line: **slot 1 blue** (the activity mark below),
-**slot 2 red** (blocking), **slot 3 yellow** (waiting). A slot is reserved whether or not it shows, so a marker
-never moves when another appears or clears and the name (at x = 50, `nameLeading`; an indented row adds
-`Theme.navChildIndent`) never shifts. The markers line up in a column down the list. Red and yellow have a
-click target of 14 pt by the full row height (only while shown), a hover tooltip and a VoiceOver label with the
-count (`2 approvals blocking`, `7 items waiting`). Contrast (WCAG, non-text needs 3:1): red `Theme.needsYouNow`
-3.57:1 on the bar, 3.05:1 on the active fill, 3.19:1 on the blocked fill; yellow `Theme.waitingPillText`
-9.78 / 8.36 / 8.75:1; blue `Theme.focusMark` 6.30 / 5.39 / 5.64:1.
+The row's fill is red (`Theme.blockingRowFill`) when blocked, cornflower at 12% when active (and not blocked),
+and none otherwise. It is never yellow: waiting adds only the amber bar.
+
+The name starts at x = 22 (`NavTabItem.nameLeading`: the 9 pt of slots, then room for the activity mark; an
+indented row adds `Theme.navChildIndent`) whatever bars show. Contrast (WCAG, non-text needs 3:1): blue
+`Theme.cornflower` 6.31:1 on the bar, 5.40 on the active fill, 5.65 on the blocked fill; red `Theme.needsYouNow`
+3.57 / 3.05 / 3.19; amber `Theme.waitingPillText` 9.78 / 8.36 / 8.75.
 
 ## Activity mark: something happened since you looked
 
 A second, much quieter question: *has anything happened in this focus since I last looked at it?* It is
-answered by one small mark at the **leading edge** of the row, left of the focus name, in a slot that is
-slot 1 of the marker cluster, reserved on every row. A mark appearing or going moves nothing: the row's height, the name's
-frame and the other markers are identical in every state. It never animates, never makes a sound, never notifies.
+answered by one small mark at the **leading edge** of the row, left of the focus name, in a slot reserved on
+every row. A mark appearing or going moves nothing: the row's height, the name's frame and the bars are identical
+in every state. It never animates, never makes a sound, never notifies.
 
 | Mark | Meaning | Shape and colour |
 |---|---|---|
@@ -116,16 +118,15 @@ would remove the refresh timers; it is a candidate follow-up, not part of this s
 
 ## Layout
 
-- **Title line:** the marker cluster, the focus name, its environment tags (`PRODUCTION`) and the attention dot
+- **Title line:** the activity mark, the focus name, its environment tags (`PRODUCTION`) and the attention dot
   (trailing, unchanged). A built-in's own count pill (Fred's unread, Perri's queue) keeps its place on the title line.
 - **No second line on a regular focus row:** it is one line, `Theme.navItemHeight` (28 pt). Its branch / summary /
   PR text (and a no-codebase row's words) lives in the row's tooltip and accessibility help, so its height never
-  changes when a summary, branch, PR or marker loads or clears.
+  changes when a summary, branch, PR or bar loads or clears.
 - **Built-in rows** (Fred, Mother, Perri, Teri) keep their detail line and are `Theme.navItemSubtitleHeight`
   (40 pt) tall: mixed heights in the list are intended.
-- **Highlight when the row is also the active focus:** the cornflower active bar stays at the edge and
-  the red bar sits beside it, and the red fill replaces the cornflower tint. Active, blocked and both
-  are three distinct looks (`NavRowHighlight.style`).
+- **Active and blocked:** both bars show (blue at x = 0, red at x = 3), and the red fill replaces the cornflower
+  tint (`NavRowHighlight.style`).
 
 ## Counts
 
@@ -134,14 +135,14 @@ would remove the refresh timers; it is a candidate follow-up, not part of this s
 it is classified). Only items whose source is a focus count. `approvalPending(n)` counts as `n`; the
 approvals producer raises one `approvalPending(1)` per request.
 
-The count is in the marker's tooltip and label. VoiceOver reads `2 approvals blocking`,
-`7 items waiting`, or `2 approvals blocking, 7 items waiting`; hovering a marker says what it counts.
+The counts are in the row's tooltip and label (a regular row's tooltip also carries its branch / summary).
+VoiceOver reads `2 approvals blocking`, `7 items waiting`, or `2 approvals blocking, 7 items waiting`.
 
 ## Clicks
 
-- A **blocking** (red) marker, on any focus, selects that focus (where the approval card is).
-- A **waiting** (yellow) marker on a built-in focus keeps the old deep link (Fred: inbox; Teri: todos); on any
-  other focus it selects the focus.
+- The bars are not buttons. A click anywhere on a row selects its focus. A built-in row (Fred: inbox; Teri: todos)
+  with something waiting also follows its deep link, as its waiting pill used to; so does a click on the built-in's
+  own count pill.
 - The **notification** for a pending approval, when clicked, brings the app forward, selects the
   focus that needs it and expands its card (`ApprovalNotifier.handleClick`, wired in
   `AppDelegate.userNotificationCenter(_:didReceive:)`). It never answers the request.

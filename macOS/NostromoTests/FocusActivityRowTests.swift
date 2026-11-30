@@ -5,11 +5,11 @@ import NostromoKit
 
 // The quiet mark at the leading edge of a sidebar focus row.
 //
-// A row shows, left of the focus name and in a RESERVED slot (slot 1 of the three-slot marker cluster: the
-// red and yellow "needs you" markers take slots 2 and 3), one of: nothing; a hollow ring (activity since the
+// A row shows, left of the focus name and in a RESERVED slot (right of the three leading bar slots, which carry
+// the active, blocking and waiting bars), one of: nothing; a hollow ring (activity since the
 // operator last looked); a filled dot (unread responses, tooltip carries the count); a filled dot with a
 // small "!" cut out (a problem). The slot is reserved whether or not a mark shows, so the name (and a
-// built-in's second line) start after the cluster and NEVER move when a mark comes or goes.
+// built-in's second line) start after the slot and NEVER move when a mark comes or goes.
 //
 // Sections:
 //   FocusActivityRowDrawingTests  one row hosted as in NeedsYouPillsTests: what is drawn (read from the real
@@ -27,8 +27,8 @@ import NostromoKit
 //
 // Mutations caught here:
 //   (3) the mark in the wrong slot (right of the name, overlapping it, or its frame depending on the state)
-//       -> testTheActivitySlotIsTheFirstMarkerSlotLeftOfTheNameAndTheSameForEveryState,
-//          testTheNameStartsAfterTheMarkerClusterWhateverTheMarkShows, testTheSlotNeverTouchesAnythingElseInARealRow,
+//       -> testTheActivitySlotSitsJustLeftOfTheNameAfterTheBarSlotsAndIsTheSameForEveryState,
+//          testTheNameStartsAtNameLeadingWhateverTheMarkShows, testTheSlotNeverTouchesAnythingElseInARealRow,
 //          testFlippingTheMarkNeverMovesAnythingInTheRealRows, testNarrowRowsNeverLetTheSlotOverlapTheName
 //   (4) UNREAD losing to ACTIVITY is a model rule: see FocusActivityModelTests and FocusActivityCoordinatorTests.
 
@@ -256,7 +256,7 @@ final class FocusActivityRowDrawingTests: XCTestCase {
         XCTAssertEqual(Set(shapes.map { "\($0)" }).count, 3, "ring, dot and warning dot read differently without colour")
     }
 
-    func testTheMarkIsStillDrawnNextToARedBlockingMarkerAndAYellowWaitingMarker() throws {
+    func testTheMarkIsStillDrawnBesideTheRedBlockingBarAndTheAmberWaitingBar() throws {
         let item = makeItem()
         item.setBadge(FocusBadge.needsYou(blocking: 2, waiting: 7))
         relayout(item)
@@ -266,8 +266,8 @@ final class FocusActivityRowDrawingTests: XCTestCase {
         XCTAssertEqual(item.blockingPillText, "2")
         XCTAssertEqual(item.waitingPillText, "7")
         let slot = item.activitySlotFrame
-        XCTAssertFalse(slot.intersects(try XCTUnwrap(item.blockingMarkerFrame)))
-        XCTAssertFalse(slot.intersects(try XCTUnwrap(item.waitingMarkerFrame)))
+        XCTAssertFalse(slot.intersects(try XCTUnwrap(item.barFrames[1])))
+        XCTAssertFalse(slot.intersects(try XCTUnwrap(item.barFrames[2])))
     }
 
     func testSettingTheSameStateTwiceAndClearingItAreStable() throws {
@@ -287,8 +287,9 @@ final class FocusActivityRowDrawingTests: XCTestCase {
 
     // MARK: Where the slot is
 
-    func testTheActivitySlotIsTheFirstMarkerSlotLeftOfTheNameAndTheSameForEveryState() {
-        // Slot 1 of the cluster: an 8 pt square centred in the first 14 pt slot (x = 6 + 3), on the name's line.
+    func testTheActivitySlotSitsJustLeftOfTheNameAfterTheBarSlotsAndIsTheSameForEveryState() {
+        // An 8 pt square 4 pt left of the name (the same relative geometry as before the bars), clear of the
+        // three 3 pt bar slots, on the name's line.
         for indented in [false, true] {
             for width in [Theme.sidebarWidth, 140] {
                 let item = makeItem(width: width, indented: indented)
@@ -296,10 +297,8 @@ final class FocusActivityRowDrawingTests: XCTestCase {
                 let baseline = item.activitySlotFrame
                 XCTAssertEqual(baseline.width, 8, at)
                 XCTAssertEqual(baseline.height, 8, at)
-                XCTAssertEqual(baseline.minX, NavTabItem.markerClusterLeading + (NavTabItem.markerPitch - 8) / 2, accuracy: 0.01,
-                               "centred in the first slot: \(at)")
-                XCTAssertEqual(baseline.minX, item.markerSlotFrames[0].minX, accuracy: 0.01, "the activity slot is marker slot 1: \(at)")
-                XCTAssertEqual(baseline.minY, item.markerSlotFrames[0].minY, accuracy: 0.51, "the activity slot is marker slot 1: \(at)")
+                XCTAssertEqual(baseline.maxX, item.nameAlignmentFrame.minX - 4, accuracy: 0.01, "the mark ends 4 pt before the name: \(at)")
+                XCTAssertGreaterThanOrEqual(baseline.minX, 9, "clear of the three bar slots (x < 9): \(at)")
                 XCTAssertEqual(baseline.midY, item.nameAlignmentFrame.midY, accuracy: 0.51, "centred on the name's line: \(at)")
                 XCTAssertLessThan(baseline.maxX, item.labelFrame.minX, "left of the name, not on or right of it: \(at)")
                 for (label, state) in allStates {
@@ -310,9 +309,9 @@ final class FocusActivityRowDrawingTests: XCTestCase {
         }
     }
 
-    func testTheNameStartsAfterTheMarkerClusterWhateverTheMarkShows() throws {
+    func testTheNameStartsAtNameLeadingWhateverTheMarkShows() throws {
         // The name's alignment rect (its frame less the text field's own 2 pt padding) starts at `nameLeading`,
-        // plus the child indent for a nested row, however the mark and the other markers are.
+        // plus the child indent for a nested row, however the mark and the bars are.
         for (indented, focus) in [(false, Optional<Focus>.none), (true, Optional<Focus>.none),
                                   (false, Optional(builtIn("perri"))), (true, Optional(builtIn("perri")))] {
             let expected = NavTabItem.nameLeading + (indented ? Theme.navChildIndent : 0)
@@ -329,10 +328,10 @@ final class FocusActivityRowDrawingTests: XCTestCase {
         }
     }
 
-    func testTheSlotClearsTheLeadingHighlightBarsOnEveryRow() {
+    func testTheSlotClearsTheThreeLeadingBarSlotsOnEveryRow() {
         for indented in [false, true] {
             let item = makeItem(indented: indented)
-            XCTAssertGreaterThanOrEqual(item.activitySlotFrame.minX, 6, "the two 3 pt bars take x < 6 (indented \(indented))")
+            XCTAssertGreaterThanOrEqual(item.activitySlotFrame.minX, 9, "the three 3 pt bar slots take x < 9 (indented \(indented))")
             XCTAssertGreaterThanOrEqual(item.activitySlotFrame.minY, 0)
             XCTAssertLessThanOrEqual(item.activitySlotFrame.maxY, item.bounds.height)
         }
@@ -341,13 +340,13 @@ final class FocusActivityRowDrawingTests: XCTestCase {
     // MARK: Narrow widths
 
     func testNarrowRowsNeverLetTheSlotOverlapTheName() {
-        // 120 pt is far narrower than the sidebar is: the cluster alone takes 50 pt (62 indented) of it.
+        // 120 pt is far narrower than the sidebar is: the bar slots and the mark slot take 22 pt (indented: more) of it.
         for width in stride(from: CGFloat(200), through: 120, by: -10) {
             for indented in [false, true] {
-                for withMarkers in [false, true] {
+                for withBars in [false, true] {
                     let reference = makeItem(width: width, indented: indented)
                     let item = makeItem(width: width, indented: indented)
-                    if withMarkers {
+                    if withBars {
                         reference.setBadge(FocusBadge.needsYou(blocking: 2, waiting: 7)); relayout(reference)
                         item.setBadge(FocusBadge.needsYou(blocking: 2, waiting: 7)); relayout(item)
                     }
@@ -356,7 +355,7 @@ final class FocusActivityRowDrawingTests: XCTestCase {
                     let referenceSlot = reference.activitySlotFrame
                     for (label, state) in shownStates + [("none", FocusActivityState.none)] {
                         show(item, state)
-                        let at = "\(label), \(Int(width)) pt, indented \(indented), markers \(withMarkers)"
+                        let at = "\(label), \(Int(width)) pt, indented \(indented), markers \(withBars)"
                         assertSameRect(item.labelFrame, referenceLabel, "the name did not move: \(at)")
                         assertSameOptionalRect(item.secondaryFrame, referenceSecond, "the second line did not move: \(at)")
                         assertSameRect(item.activitySlotFrame, referenceSlot, "the slot did not move: \(at)")
@@ -608,8 +607,7 @@ final class FocusActivityRowSidebarTests: XCTestCase {
         let frame: NSRect
         let label: NSRect
         let secondary: NSRect?
-        let blocking: NSRect?
-        let waiting: NSRect?
+        let bars: [NSRect?]
         let slots: [NSRect]
         let ownPill: NSRect?
         let attentionDot: NSRect?
@@ -730,8 +728,7 @@ final class FocusActivityRowSidebarTests: XCTestCase {
     private func documentHeight(_ sidebar: Sidebar) throws -> CGFloat { try documentView(sidebar).frame.height }
 
     private func shot(_ item: NavTabItem) -> Shot {
-        Shot(frame: item.frame, label: item.labelFrame, secondary: item.secondaryFrame, blocking: item.blockingMarkerFrame,
-             waiting: item.waitingMarkerFrame, slots: item.markerSlotFrames, ownPill: item.pillFrame,
+        Shot(frame: item.frame, label: item.labelFrame, secondary: item.secondaryFrame, bars: item.barFrames, slots: item.barSlotFrames, ownPill: item.pillFrame,
              attentionDot: item.attentionDotFrame, slot: item.activitySlotFrame)
     }
 
@@ -739,13 +736,15 @@ final class FocusActivityRowSidebarTests: XCTestCase {
         assertSameRect(a.frame, b.frame, "row frame (height!): \(context)", file: file, line: line)
         assertSameRect(a.label, b.label, "name: \(context)", file: file, line: line)
         assertSameOptionalRect(a.secondary, b.secondary, "second line: \(context)", file: file, line: line)
-        assertSameOptionalRect(a.blocking, b.blocking, "red marker: \(context)", file: file, line: line)
-        assertSameOptionalRect(a.waiting, b.waiting, "yellow marker: \(context)", file: file, line: line)
+        XCTAssertEqual(a.bars.count, b.bars.count, "bar count: \(context)", file: file, line: line)
+        for (index, pair) in zip(a.bars, b.bars).enumerated() {
+            assertSameOptionalRect(pair.0, pair.1, "bar \(index): \(context)", file: file, line: line)
+        }
         assertSameOptionalRect(a.ownPill, b.ownPill, "own pill: \(context)", file: file, line: line)
         assertSameOptionalRect(a.attentionDot, b.attentionDot, "attention dot: \(context)", file: file, line: line)
         assertSameRect(a.slot, b.slot, "slot: \(context)", file: file, line: line)
         XCTAssertEqual(a.slots.count, b.slots.count, "slot count: \(context)", file: file, line: line)
-        for (x, y) in zip(a.slots, b.slots) { assertSameRect(x, y, "marker slot: \(context)", file: file, line: line) }
+        for (x, y) in zip(a.slots, b.slots) { assertSameRect(x, y, "bar slot: \(context)", file: file, line: line) }
     }
 
     private struct Decoration {
@@ -801,7 +800,7 @@ final class FocusActivityRowSidebarTests: XCTestCase {
         XCTAssertGreaterThan(try documentHeight(sidebar), 8 * Theme.navItemHeight)
         let xs = Set(rows.map { $0.nameAlignmentFrame.minX })
         let top = NavTabItem.nameLeading, nested = NavTabItem.nameLeading + Theme.navChildIndent
-        XCTAssertTrue(xs.isSubset(of: [top, nested]), "names start after the marker cluster (and the child indent when nested): \(xs)")
+        XCTAssertTrue(xs.isSubset(of: [top, nested]), "names start at nameLeading (and the child indent when nested): \(xs)")
         XCTAssertTrue(xs.contains(nested), "some rows are nested, so both indents are exercised")
     }
 
@@ -864,7 +863,7 @@ final class FocusActivityRowSidebarTests: XCTestCase {
                     let sidebar = makeSidebar(width: width)
                     try decorate(sidebar, d)
                     if highlighted {
-                        // Selected rows draw two 3 pt bars at the leading edge; blocked rows add the red one.
+                        // Selected rows draw the blue bar at the leading edge; blocked rows add the red one.
                         sidebar.tabBar.activeFocus = try XCTUnwrap(items(sidebar).first { !$0.focus.isBuiltIn }?.focus)
                         for item in try items(sidebar) where !item.focus.isBuiltIn && !d.pills {
                             item.setBadge(FocusBadge.needsYou(blocking: 2, waiting: 0))
@@ -884,12 +883,12 @@ final class FocusActivityRowSidebarTests: XCTestCase {
                             XCTAssertFalse(slot.intersects(item.labelFrame), "overlaps the name: \(at)")
                             if let second = item.secondaryFrame { XCTAssertFalse(slot.intersects(second), "overlaps the second line: \(at)") }
                             if let dot = item.attentionDotFrame { XCTAssertFalse(slot.intersects(dot), "overlaps the attention dot: \(at)") }
-                            for other in [item.blockingMarkerFrame, item.waitingMarkerFrame, item.pillFrame].compactMap({ $0 }) {
-                                XCTAssertFalse(slot.intersects(other), "overlaps a marker or a pill: \(at)")
+                            for other in (item.barFrames + [item.pillFrame]).compactMap({ $0 }) {
+                                XCTAssertFalse(slot.intersects(other), "overlaps a bar or a pill: \(at)")
                             }
-                            let bars = NSRect(x: 0, y: 0, width: 6, height: item.bounds.height)
-                            XCTAssertFalse(slot.intersects(bars), "overlaps the leading bars: \(at)")
-                            XCTAssertGreaterThanOrEqual(slot.minX, 6, at)
+                            let bars = NSRect(x: 0, y: 0, width: 9, height: item.bounds.height)
+                            XCTAssertFalse(slot.intersects(bars), "overlaps the leading bar slots: \(at)")
+                            XCTAssertGreaterThanOrEqual(slot.minX, 9, at)
                         }
                     }
                 }
@@ -902,8 +901,7 @@ final class FocusActivityRowSidebarTests: XCTestCase {
         for item in try items(sidebar) {
             XCTAssertNil(item.activityMarkFrame, item.focus.id)
             XCTAssertEqual(item.activitySlotFrame.size, CGSize(width: 8, height: 8), item.focus.id)
-            XCTAssertEqual(item.activitySlotFrame.minX, item.markerSlotFrames[0].minX, accuracy: 0.01, item.focus.id)
-            XCTAssertEqual(item.activitySlotFrame.minY, item.markerSlotFrames[0].minY, accuracy: 0.51, item.focus.id)
+            XCTAssertEqual(item.activitySlotFrame.maxX, item.nameAlignmentFrame.minX - 4, accuracy: 0.01, item.focus.id)
             XCTAssertLessThan(item.activitySlotFrame.maxX, item.nameAlignmentFrame.minX, item.focus.id)
         }
     }

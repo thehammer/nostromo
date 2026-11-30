@@ -3,100 +3,33 @@ import NostromoKit
 
 // MARK: - NavRowHighlight
 
-/// How a focus row is marked: the fill behind it and the 3 pt bars down its leading edge (left to right).
-/// Two independent inputs: the focus is the active one (cornflower), an agent is blocked on the operator
-/// (red). Active-and-blocked is its own look: the active cornflower bar stays first with the red bar
-/// beside it, and the red fill wins, so neither fact hides the other. Bars overlay the row's leading
-/// inset; they never move text or change the row's height.
+/// How a focus row is marked: the fill behind it and the three fixed 3 pt bar slots down its leading edge.
+/// Slot 0 (x = 0) is cornflower: the active focus. Slot 1 (x = 3) is red: an agent is blocked on the operator.
+/// Slot 2 (x = 6) is amber: something is waiting on the operator. A bar's place depends only on its slot,
+/// never on which other bars show; an absent bar leaves its slot empty. The fill is red when blocked, else
+/// cornflower when active, else none; waiting never shades the row. Bars overlay the row's leading inset;
+/// they never move text or change the row's height.
 struct NavRowHighlight: Equatable {
     var fill: NSColor?
-    var bars: [NSColor]
+    /// One colour per slot (blue, red, amber); `nil` leaves the slot empty.
+    var slots: [NSColor?]
 
-    static func style(isActive: Bool, isBlocking: Bool) -> NavRowHighlight {
-        switch (isActive, isBlocking) {
-        case (false, false): return NavRowHighlight(fill: nil, bars: [])
-        case (true, false): return NavRowHighlight(fill: Theme.cornflower.withAlphaComponent(0.12), bars: [Theme.cornflower])
-        case (false, true): return NavRowHighlight(fill: Theme.blockingRowFill, bars: [Theme.needsYouNow])
-        case (true, true): return NavRowHighlight(fill: Theme.blockingRowFill, bars: [Theme.cornflower, Theme.needsYouNow])
+    static let slotCount = 3
+
+    static func style(isActive: Bool, isBlocking: Bool, isWaiting: Bool = false) -> NavRowHighlight {
+        let fill: NSColor?
+        if isBlocking {
+            fill = Theme.blockingRowFill
+        } else if isActive {
+            fill = Theme.cornflower.withAlphaComponent(0.12)
+        } else {
+            fill = nil
         }
-    }
-}
-
-// MARK: - NeedsYouMarkView
-
-/// One of the two "needs you" markers in a row's marker cluster (slots 2 and 3): an 8 pt shape, the same
-/// size as the activity mark's dot, centred in a padded click target that is `slotWidth` wide and as tall as
-/// the row. BLOCKING (slot 2) is a red filled square (stopped: the agent waits for your yes); WAITING (slot 3)
-/// is a yellow filled triangle (nothing is stalled). The shape, not the colour, tells them apart from each
-/// other and from the circles of slot 1. The count lives in the tooltip and the VoiceOver label. Hidden when
-/// the count is 0, which also removes its click target; its slot is never reused.
-private final class NeedsYouMarkView: NSView {
-    enum Kind { case blocking, waiting }
-
-    /// Width of the click target, and the pitch of the three slots.
-    static let slotWidth: CGFloat = 14
-    static let size: CGFloat = FocusActivityMarkView.size
-
-    let kind: Kind
-    /// The 8 pt shape's host, centred in the target by the row's constraints.
-    let mark = NSView()
-    var onPress: (() -> Void)?
-    private let shape = CAShapeLayer()
-    /// The drawn outline; differs between the two kinds. Exposed for tests.
-    var shapePath: CGPath? { shape.path }
-
-    init(kind: Kind) {
-        self.kind = kind
-        super.init(frame: .zero)
-        wantsLayer = true
-        mark.wantsLayer = true
-        mark.translatesAutoresizingMaskIntoConstraints = false
-        mark.layer?.addSublayer(shape)
-        shape.frame = CGRect(x: 0, y: 0, width: Self.size, height: Self.size)
-        let path = CGMutablePath()
-        switch kind {
-        case .blocking:
-            path.addRoundedRect(in: CGRect(x: 0, y: 0, width: Self.size, height: Self.size), cornerWidth: 1.5, cornerHeight: 1.5)
-            shape.fillColor = Theme.needsYouNow.cgColor
-        case .waiting:
-            path.move(to: CGPoint(x: 0, y: 0.5))
-            path.addLine(to: CGPoint(x: Self.size, y: 0.5))
-            path.addLine(to: CGPoint(x: Self.size / 2, y: Self.size - 0.5))
-            path.closeSubpath()
-            shape.fillColor = Theme.waitingPillText.cgColor
-        }
-        shape.path = path
-        addSubview(mark)
-        isHidden = true
-        setAccessibilityElement(true)
-        setAccessibilityRole(.button)
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    override func accessibilityPerformPress() -> Bool {
-        onPress?()
-        return onPress != nil
-    }
-
-    /// Show the marker for `count` (hidden at 0). `phrase` is what VoiceOver reads; the tooltip adds why.
-    func apply(count: Int) {
-        isHidden = count <= 0
-        guard count > 0 else {
-            toolTip = nil
-            setAccessibilityLabel(nil)
-            return
-        }
-        switch kind {
-        case .blocking:
-            let phrase = FocusBadge.needsYouPhrase(blocking: count, waiting: 0) ?? ""
-            setAccessibilityLabel(phrase)
-            toolTip = phrase + ": the agent is stopped until you decide"
-        case .waiting:
-            let phrase = FocusBadge.needsYouPhrase(blocking: 0, waiting: count) ?? ""
-            setAccessibilityLabel(phrase)
-            toolTip = phrase + " for you: nothing is stalled"
-        }
+        return NavRowHighlight(fill: fill, slots: [
+            isActive ? Theme.cornflower : nil,
+            isBlocking ? Theme.needsYouNow : nil,
+            isWaiting ? Theme.waitingPillText : nil,
+        ])
     }
 }
 
@@ -190,63 +123,55 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
 
     let focus: Focus
     var onTap: (() -> Void)?
-    /// Click on a built-in's count pill, and (by default) on the yellow marker. Falls back to `onTap` when unset.
+    /// Click on a built-in's count pill; also a click on a built-in row while something is waiting (its deep link).
+    /// Falls back to `onTap` when unset.
     var onBadgeTap: (() -> Void)?
 
     /// Pill text currently shown (nil when hidden). Exposed for tests.
     var pillText: String? { pillBox.isHidden ? nil : pillLabel.stringValue }
-    /// The "needs you" counts, drawn as the red (blocking) and yellow (waiting) markers in slots 2 and 3.
-    /// Exposed for tests and `approvals badges`.
+    /// The "needs you" counts, drawn as the red (slot 1) and amber (slot 2) leading bars and spelled out in the
+    /// row's tooltip and VoiceOver label. Exposed for tests and `approvals badges`.
     private(set) var blocking = 0
     private(set) var waiting = 0
     var blockingPillText: String? { blocking > 0 ? Self.countText(blocking) : nil }
     var waitingPillText: String? { waiting > 0 ? Self.countText(waiting) : nil }
     /// An agent is blocked on the operator: the row carries the red highlight.
     var showsBlockingHighlight: Bool { blocking > 0 }
-    var highlight: NavRowHighlight { .style(isActive: isActive, isBlocking: blocking > 0) }
+    var highlight: NavRowHighlight { .style(isActive: isActive, isBlocking: blocking > 0, isWaiting: waiting > 0) }
     var secondaryFrame: NSRect? { secondaryLabel?.frame }
     /// What `updateAppearance` actually drew: the row's layer fill and each leading bar (hidden, colour).
     /// Exposed for tests.
     var drawnFill: CGColor? { layer?.backgroundColor }
     var drawnBars: [(isHidden: Bool, color: CGColor?)] { bars.map { ($0.isHidden, $0.layer?.backgroundColor) } }
     var secondaryVisible: Bool { secondaryLabel.map { !$0.isHidden } ?? false }
-    /// Clicks on the red and yellow markers; each falls back to `onTap` when unset.
-    var onBlockingMarkerTap: (() -> Void)?
-    var onWaitingMarkerTap: (() -> Void)?
     /// Second-line text currently shown (built-in rows only: a regular focus row has no second line).
     var secondaryText: String? { secondaryLabel?.stringValue }
 
-    // MARK: Marker cluster (exposed for tests)
+    // MARK: Leading bars (exposed for tests)
 
-    /// The three marker slots, left to right: 1 blue (activity), 2 red (blocking), 3 yellow (waiting). Each is
-    /// `markerPitch` wide from `markerClusterLeading`, at a fixed x whether or not its neighbours show.
-    static let markerPitch: CGFloat = NeedsYouMarkView.slotWidth
-    static let markerClusterLeading: CGFloat = 6
-    static let markerSize: CGFloat = FocusActivityMarkView.size
-    /// Where the name starts, from the row's leading edge: after the cluster and a gap (an indented row adds
-    /// `Theme.navChildIndent`). Constant for every row.
-    static let nameLeading: CGFloat = markerClusterLeading + 3 * markerPitch + 2
-    /// The fixed 8 pt frame of each slot's mark, in this row's coordinates, shown or not.
-    var markerSlotFrames: [NSRect] {
-        (0..<3).map { index in
-            NSRect(x: Self.markerClusterLeading + CGFloat(index) * Self.markerPitch + (Self.markerPitch - Self.markerSize) / 2,
-                   y: label.frame.midY - Self.markerSize / 2, width: Self.markerSize, height: Self.markerSize)
-        }
+    static let barWidth: CGFloat = 3
+    /// The three bar slots' total width: where the name's inset starts.
+    static let barsWidth: CGFloat = CGFloat(NavRowHighlight.slotCount) * barWidth
+    /// Where the name starts, from the row's leading edge (an indented row adds `Theme.navChildIndent`): after
+    /// the reserved bar slots, then room for the activity mark. Constant for every row, whatever bars show.
+    static let nameLeading: CGFloat = barsWidth + 3 + activitySlotWidth
+    /// The fixed frame of each bar slot in this row's coordinates, shown or not.
+    var barSlotFrames: [NSRect] {
+        (0..<NavRowHighlight.slotCount).map { NSRect(x: CGFloat($0) * Self.barWidth, y: 0, width: Self.barWidth, height: bounds.height) }
     }
-    /// The red and yellow shapes' real frames while shown (nil otherwise).
-    var blockingMarkerFrame: NSRect? { blockingMark.isHidden ? nil : blockingMark.convert(blockingMark.mark.frame, to: self) }
-    var waitingMarkerFrame: NSRect? { waitingMark.isHidden ? nil : waitingMark.convert(waitingMark.mark.frame, to: self) }
-    /// The padded click targets while shown (nil otherwise).
-    var blockingMarkerHitFrame: NSRect? { blockingMark.isHidden ? nil : blockingMark.frame }
-    var waitingMarkerHitFrame: NSRect? { waitingMark.isHidden ? nil : waitingMark.frame }
-    var blockingMarkerToolTip: String? { blockingMark.toolTip }
-    var waitingMarkerToolTip: String? { waitingMark.toolTip }
-    var blockingMarkerAccessibilityLabel: String? { blockingMark.isHidden ? nil : blockingMark.accessibilityLabel() }
-    var waitingMarkerAccessibilityLabel: String? { waitingMark.isHidden ? nil : waitingMark.accessibilityLabel() }
-    /// Red is a square, yellow a triangle: never colour alone.
-    var markerShapesDiffer: Bool { blockingMark.shapePath != waitingMark.shapePath }
+    /// The real frame of each bar view (nil while hidden).
+    var barFrames: [NSRect?] { bars.map { $0.isHidden ? nil : $0.frame } }
+    /// The row's tooltip and its VoiceOver label, exposed for tests.
+    var rowToolTip: String? { toolTip }
+    var rowAccessibilityLabel: String? { accessibilityLabel() }
+    var rowAccessibilityHelp: String? { accessibilityHelp() }
 
     // MARK: Focus activity mark (exposed for tests)
+
+    /// Room for the activity mark between the bar slots and the name. Constant for every row.
+    static let activitySlotWidth: CGFloat = 10
+    /// Gap between the mark and the name.
+    private static let activityMarkGap: CGFloat = 4
 
     /// What the mark says now.
     private(set) var activityState: FocusActivityState = .none
@@ -285,8 +210,6 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
     // Test hooks (read-only geometry in this view's coordinates, and click simulation
     // that runs the same actions the gesture recognizers do). Used by logic tests only.
     var pillFrame: NSRect? { pillBox.isHidden ? nil : pillBox.frame }
-    func simulateBlockingMarkerClick() { blockingMarkerTapped() }
-    func simulateWaitingMarkerClick() { waitingMarkerTapped() }
     var attentionDotFrame: NSRect? { attentionDot.isHidden ? nil : attentionDot.frame }
     var labelFrame: NSRect { label.frame }
     func simulateRowClick() { tapped() }
@@ -344,11 +267,8 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
     private var labelKeepsItsName: NSLayoutConstraint?
     private static let badgeSpacing: CGFloat = 3
     private static let badgeHeight: CGFloat = 14
-    /// The leading highlight bars (3 pt each, at x = 0 and 3): see `NavRowHighlight`.
-    private let bars           = [NSView(), NSView()]
-    /// Slots 2 and 3 of the marker cluster (slot 1 is `activityMark`).
-    private let blockingMark   = NeedsYouMarkView(kind: .blocking)
-    private let waitingMark    = NeedsYouMarkView(kind: .waiting)
+    /// The leading highlight bars (3 pt each, at x = 0, 3 and 6): see `NavRowHighlight`.
+    private let bars           = [NSView(), NSView(), NSView()]
     private let label          = NSTextField(labelWithString: "")
     private let dot            = NSView()
     private let attentionDot   = NSView()
@@ -412,10 +332,10 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
             setAccessibilityLabel(spokenName(displayLabel))
         }
 
-        // The name and a built-in's second line start after the marker cluster (and the child indent).
+        // The name and a built-in's second line start after the reserved bar slots (and the child indent).
         let leadingInset: CGFloat = Self.nameLeading + (indented ? Theme.navChildIndent : 0)
 
-        // Leading highlight bars — 3px, full height; the first is at the edge, the second beside it.
+        // Leading highlight bars — three 3 pt full-height slots at x = 0, 3, 6 (blue, red, amber).
         for (index, bar) in bars.enumerated() {
             bar.wantsLayer = true
             bar.isHidden = true
@@ -428,7 +348,6 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
                 bar.widthAnchor.constraint(equalToConstant: 3),
             ])
         }
-        let accentBar = bars[0]
 
         // Primary label — left-aligned
         label.stringValue    = displayLabel
@@ -498,40 +417,15 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
         labelClearsAttentionDot = label.trailingAnchor.constraint(lessThanOrEqualTo: attentionDot.leadingAnchor, constant: -4)
         labelClearsAttentionDot?.isActive = needsAttention
 
-        // The marker cluster: three fixed `markerPitch` slots from `markerClusterLeading`, each mark an 8 pt
-        // shape centred in its slot on the name's line. Slot 1 (blue) is the activity mark; 2 (red) and 3
-        // (yellow) are the needs-you markers, whose padded click targets are the slot's full width and the
-        // row's full height. A mark only ever shows or hides; no slot's place or size depends on the
-        // others' state, so no marker moves and the name never shifts.
-        func slotCenterX(_ index: Int) -> CGFloat {
-            Self.markerClusterLeading + (CGFloat(index) + 0.5) * Self.markerPitch
-        }
+        // The quiet activity mark sits just before the name, as it always has.
         activityMark.translatesAutoresizingMaskIntoConstraints = false
         addSubview(activityMark)
         NSLayoutConstraint.activate([
             activityMark.widthAnchor.constraint(equalToConstant: FocusActivityMarkView.size),
             activityMark.heightAnchor.constraint(equalToConstant: FocusActivityMarkView.size),
-            activityMark.centerXAnchor.constraint(equalTo: leadingAnchor, constant: slotCenterX(0)),
+            activityMark.trailingAnchor.constraint(equalTo: label.leadingAnchor, constant: -Self.activityMarkGap),
             activityMark.centerYAnchor.constraint(equalTo: label.centerYAnchor),
         ])
-        for (offset, marker) in [blockingMark, waitingMark].enumerated() {
-            marker.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(marker)
-            NSLayoutConstraint.activate([
-                marker.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.markerClusterLeading + CGFloat(offset + 1) * Self.markerPitch),
-                marker.widthAnchor.constraint(equalToConstant: Self.markerPitch),
-                marker.topAnchor.constraint(equalTo: topAnchor),
-                marker.bottomAnchor.constraint(equalTo: bottomAnchor),
-                marker.mark.widthAnchor.constraint(equalToConstant: Self.markerSize),
-                marker.mark.heightAnchor.constraint(equalToConstant: Self.markerSize),
-                marker.mark.centerXAnchor.constraint(equalTo: marker.centerXAnchor),
-                marker.mark.centerYAnchor.constraint(equalTo: label.centerYAnchor),
-            ])
-        }
-        blockingMark.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(blockingMarkerTapped)))
-        waitingMark.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(waitingMarkerTapped)))
-        blockingMark.onPress = { [weak self] in self?.blockingMarkerTapped() }
-        waitingMark.onPress = { [weak self] in self?.waitingMarkerTapped() }
         // A no-codebase row's speech bubble: the same slot, the same size. It shows while no activity mark does.
         noCodebaseMark.translatesAutoresizingMaskIntoConstraints = false
         noCodebaseMark.isHidden = !focus.noCodebase || !activityMark.isHidden
@@ -539,7 +433,7 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
         NSLayoutConstraint.activate([
             noCodebaseMark.widthAnchor.constraint(equalToConstant: FocusActivityMarkView.size),
             noCodebaseMark.heightAnchor.constraint(equalToConstant: FocusActivityMarkView.size),
-            noCodebaseMark.centerXAnchor.constraint(equalTo: activityMark.centerXAnchor),
+            noCodebaseMark.trailingAnchor.constraint(equalTo: activityMark.trailingAnchor),
             noCodebaseMark.centerYAnchor.constraint(equalTo: activityMark.centerYAnchor),
         ])
 
@@ -651,25 +545,23 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
         return box
     }
 
-    @objc private func tapped() { onTap?() }
+    /// A built-in with something waiting also opens its deep link (what the waiting pill used to do).
+    @objc private func tapped() {
+        if focus.isBuiltIn, waiting > 0 { (onBadgeTap ?? onTap)?() } else { onTap?() }
+    }
 
     @objc private func pillTapped() { (onBadgeTap ?? onTap)?() }
 
-    @objc private func blockingMarkerTapped() { (onBlockingMarkerTap ?? onTap)?() }
-
-    @objc private func waitingMarkerTapped() { (onWaitingMarkerTap ?? onTap)?() }
-
     private static func countText(_ count: Int) -> String { count > 99 ? "99+" : "\(count)" }
 
-    /// A click on the pill or a shown marker belongs to its own recognizer, not the row's.
+    /// A click on the pill belongs to its own recognizer, not the row's.
     func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer,
                            shouldAttemptToRecognizeWith event: NSEvent) -> Bool {
         let point = convert(event.locationInWindow, from: nil)
-        let pills = [pillBox.isHidden ? nil : pillBox.frame, blockingMarkerHitFrame, waitingMarkerHitFrame].compactMap { $0 }
-        return !pills.contains { $0.contains(point) }
+        return pillBox.isHidden || !pillBox.frame.contains(point)
     }
 
-    /// Apply a badge in place: pill text, the blocking and waiting markers, second line (Fred/Mother/Teri
+    /// Apply a badge in place: pill text, the blocking and waiting bars, second line (Fred/Mother/Teri
     /// built-ins only) and accessibility label. `nil` clears them. Never changes the row's height.
     func setBadge(_ badge: FocusBadge?) {
         if let pill = badge?.pill {
@@ -738,21 +630,28 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
         }
     }
 
+    /// The row's tooltip: the counts the bars stand for, then the secondary text a regular row does not draw.
+    private func updateToolTip() {
+        let counts = FocusBadge.needsYouPhrase(blocking: blocking, waiting: waiting)
+        let secondary = focus.isBuiltIn ? nil : baseSecondary.flatMap { $0.isEmpty ? nil : $0 }
+        let text = [counts, secondary].compactMap { $0 }.joined(separator: "\n")
+        toolTip = text.isEmpty ? nil : text
+    }
+
     private func applyNeedsYou(blocking: Int, waiting: Int) {
-        let wasBlocking = self.blocking > 0
         self.blocking = max(0, blocking)
         self.waiting = max(0, waiting)
-        blockingMark.apply(count: self.blocking)
-        waitingMark.apply(count: self.waiting)
-        if wasBlocking != (self.blocking > 0) { updateAppearance() }
+        updateAppearance()
+        updateToolTip()
         needsLayout = true
     }
 
     private func updateAppearance() {
         let style = highlight
         for (index, bar) in bars.enumerated() {
-            bar.isHidden = index >= style.bars.count
-            if index < style.bars.count { bar.layer?.backgroundColor = style.bars[index].cgColor }
+            let color = style.slots[index]
+            bar.isHidden = color == nil
+            bar.layer?.backgroundColor = color?.cgColor
         }
         layer?.backgroundColor = (style.fill ?? .clear).cgColor
 

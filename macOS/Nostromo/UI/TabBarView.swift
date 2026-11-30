@@ -300,10 +300,8 @@ class TabBarView: NSView {
                     self?.onSwitch?(focus)
                     if let target = SidebarBadgeModel.deepLink(for: focus) { FocusDeepLink.post(target) }
                 }
-                // The yellow marker goes where the waiting pill went (a built-in's deep link).
-                item.onWaitingMarkerTap = item.onBadgeTap
-                // The red marker on any focus selects that focus, where the approval card is.
-                item.onBlockingMarkerTap = { [weak self] in self?.onSwitch?(focus) }
+                // The bars are not click targets: a click anywhere on the row selects the focus (a built-in with
+                // something waiting also follows `onBadgeTap`'s deep link, as its waiting pill used to).
 
                 if !focus.isBuiltIn {
                     let menu = NSMenu()

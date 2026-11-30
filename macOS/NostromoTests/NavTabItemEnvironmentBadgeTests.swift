@@ -31,10 +31,10 @@ final class NavTabItemEnvironmentBadgeTests: XCTestCase {
         var hasCompetingTrailing: Bool { pill != nil || attention }
     }
 
-    // The marker cluster (three 14 pt slots, `NavTabItem.nameLeading` = 50 pt in all) takes that much from every
-    // row. In the one worst case here (a long label with a two-digit count pill, the attention dot, a sweater
-    // dot and two tags) the label keeps 45 pt at 140 pt and would drop below its 40 pt at 135, so 140 is the
-    // narrowest stress width. The sidebar is a fixed `Theme.sidebarWidth`.
+    // The leading inset (the three bar slots and the activity mark's slot, `NavTabItem.nameLeading` = 22 pt in
+    // all) takes that much from every row. 140 pt is the narrowest stress width here (a long label with a
+    // two-digit count pill, the attention dot, a sweater dot and two tags). The sidebar is a fixed
+    // `Theme.sidebarWidth`.
     private let widths: [CGFloat] = [Theme.sidebarWidth, 150, 140]
 
     private func dynamicFocus() -> Focus {

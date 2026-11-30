@@ -169,21 +169,21 @@ final class ApprovalBadgesTests: XCTestCase {
             item.setBadge(FocusBadge.needsYou(blocking: 12, waiting: 0))
             item.layoutSubtreeIfNeeded()
             XCTAssertEqual(item.blockingPillText, "12")
-            XCTAssertNotNil(item.blockingMarkerFrame, "the red marker is drawn")
-            XCTAssertEqual(item.blockingMarkerAccessibilityLabel, "12 approvals blocking")
+            XCTAssertNotNil(item.barFrames[1], "the red bar is drawn")
+            XCTAssertEqual(item.rowToolTip, "12 approvals blocking")
             XCTAssertNil(item.pillText, "the red marker is not the row's own pill")
             XCTAssertTrue(item.showsBlockingHighlight)
             XCTAssertEqual(item.frame.height, Theme.navItemSubtitleHeight, "marker shown (attention dot: \(attention))")
             XCTAssertEqual(item.fittingSize.height, fitting)
             XCTAssertEqual(item.accessibilityLabel(), "12 approvals blocking")
-            if attention, let marker = item.blockingMarkerHitFrame, let dot = item.attentionDotFrame {
-                XCTAssertFalse(marker.intersects(dot), "the marker's click target never covers the purple dot")
+            if attention, let bar = item.barFrames[1], let dot = item.attentionDotFrame {
+                XCTAssertFalse(bar.intersects(dot), "the red bar never covers the purple dot")
             }
 
             item.setBadge(nil)
             item.layoutSubtreeIfNeeded()
             XCTAssertNil(item.blockingPillText)
-            XCTAssertNil(item.blockingMarkerFrame)
+            XCTAssertNil(item.barFrames[1])
             XCTAssertFalse(item.showsBlockingHighlight)
             XCTAssertEqual(item.frame.height, Theme.navItemSubtitleHeight, "marker hidden (attention dot: \(attention))")
             XCTAssertEqual(item.fittingSize.height, fitting)
@@ -450,8 +450,8 @@ final class ApprovalBadgesTests: XCTestCase {
             XCTAssertEqual(window.rows["cody-1"]?.blockingPillText, "2")
             XCTAssertEqual(window.rows["cody-1"]?.showsBlockingHighlight, true)
             XCTAssertNil(window.rows["perri-1"]?.blockingPillText, "only the focus that is blocked shows a marker")
-            XCTAssertNotNil(window.rows["cody-1"]?.blockingMarkerFrame)
-            XCTAssertNil(window.rows["perri-1"]?.blockingMarkerFrame)
+            XCTAssertNotNil(window.rows["cody-1"]?.barFrames[1] ?? nil)
+            XCTAssertNil(window.rows["perri-1"]?.barFrames[1] ?? nil)
             XCTAssertNil(window.rows["perri-1"]?.waitingPillText)
             XCTAssertEqual(window.rows["perri-1"]?.showsBlockingHighlight, false)
             for item in window.rows.values {

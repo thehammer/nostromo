@@ -32,7 +32,7 @@ import NostromoKit
 //   M2 the detail lines run under the button (trailing constraint to the row edge)       -> testTheOtherLinesKeepTheirRightMarginAndStayClearOfTheButton
 //   M3 the told label truncates                                                          -> testTheToldTextIsDrawnWhole
 //   M4 the message view is one line too short (height constraint short)                  -> testThePreviewShowsItsLastLineAndItsButtonTitlesWhole
-//   M5 the waiting marker's tooltip / label caps or drops the count                       -> testTheWaitingMarkerIsShownAndNamesTheWholeCount...
+//   M5 the waiting marker's tooltip / label caps or drops the count                       -> testTheWaitingBarIsShownAndNamesTheWholeCount...
 final class AuthoredPrTellAppearanceTests: XCTestCase {
 
     private var windows: [NSWindow] = []
@@ -437,10 +437,10 @@ final class AuthoredPrTellAppearanceTests: XCTestCase {
         return item
     }
 
-    /// Waiting PRs on one focus, through the producer and the sidebar's counting, onto a real row; the yellow
-    /// marker is drawn in its slot and the tooltip and the spoken label say the whole number of PRs. (The marker
-    /// draws no digits, so there is no ink to clip: the count lives in these two strings.)
-    func testTheWaitingMarkerIsShownAndNamesTheWholeCountForOneNineTenAndNinetyNinePrs() throws {
+    /// Waiting PRs on one focus, through the producer and the sidebar's counting, onto a real row; the amber
+    /// bar is drawn in its slot and the tooltip and the spoken label say the whole number of PRs. (The bar
+    /// draws no digits: the count lives in these two strings.)
+    func testTheWaitingBarIsShownAndNamesTheWholeCountForOneNineTenAndNinetyNinePrs() throws {
         let tag = "pill-appearance"
         for count in [1, 9, 10, 99] {
             let prs = (1...count).map { HF.pr($0, owner: AuthoredPrOwner(kind: .motherJob, tag: tag, name: "Cody (nostromo)", jobId: "a1b2c3"), pill: true) }
@@ -453,15 +453,15 @@ final class AuthoredPrTellAppearanceTests: XCTestCase {
             item.setBadge(FocusBadge.needsYou(blocking: 0, waiting: counts.waiting[tag] ?? 0))
             (item.superview ?? item).layoutSubtreeIfNeeded()
 
-            let marker = try XCTUnwrap(item.waitingMarkerFrame, "\(count): the waiting marker is shown")
-            XCTAssertNil(item.blockingMarkerFrame, "\(count): and the red one is not")
-            let slot = item.markerSlotFrames[2]
-            XCTAssertEqual(marker.minX, slot.minX, accuracy: 0.01, "\(count): the marker is in the third slot")
-            XCTAssertEqual(marker.minY, slot.minY, accuracy: 0.51, "\(count): the marker is in the third slot")
-            XCTAssertEqual(marker.size, slot.size, "\(count): the marker fills its slot")
+            let bar = try XCTUnwrap(item.barFrames[2], "\(count): the waiting (amber) bar is shown")
+            XCTAssertNil(item.barFrames[1], "\(count): and the red one is not")
+            let slot = item.barSlotFrames[2]
+            XCTAssertEqual(bar.minX, slot.minX, accuracy: 0.01, "\(count): the bar is in the third slot")
+            XCTAssertEqual(bar.minY, slot.minY, accuracy: 0.51, "\(count): the bar is in the third slot")
+            XCTAssertEqual(bar.size, slot.size, "\(count): the bar fills its slot")
             let phrase = count == 1 ? "1 item waiting" : "\(count) items waiting"
-            XCTAssertEqual(item.waitingMarkerAccessibilityLabel, phrase, "VoiceOver says the number of PRs")
-            XCTAssertEqual(item.waitingMarkerToolTip, phrase + " for you: nothing is stalled", "the tooltip says the number of PRs")
+            XCTAssertEqual(item.rowAccessibilityLabel, phrase, "VoiceOver says the number of PRs")
+            XCTAssertEqual(item.rowToolTip, phrase, "the tooltip says the number of PRs")
         }
     }
 }
