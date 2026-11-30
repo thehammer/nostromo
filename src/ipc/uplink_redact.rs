@@ -731,6 +731,12 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::Devices { .. }
         | ServerMsg::DeviceRevoked { .. }
         | ServerMsg::DeviceAdminError { .. }
+        // The Act tier never goes to the work path: a work satellite is sent no
+        // roster and its acceptance reports are dropped.
+        | ServerMsg::DeviceActOffer { .. }
+        | ServerMsg::DeviceActState { .. }
+        | ServerMsg::DeviceActRoster { .. }
+        | ServerMsg::DeviceActAcceptances { .. }
         | ServerMsg::Hosts { .. }
         | ServerMsg::HostUnavailable { .. }
         | ServerMsg::Gap { .. }

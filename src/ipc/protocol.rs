@@ -2637,6 +2637,15 @@ pub enum ClientMsg {
     },
     /// An authenticated device removes its own pairing.
     DeviceUnpairSelf,
+    /// Step 2 of the Act grant: the device proves it holds a key. `public_key`
+    /// is the X9.63 point and `signature` the DER ECDSA over the grant bytes
+    /// (see `ipc::act::proof`), both base64url. Handled for a `Paired` peer
+    /// only, and only for the connection's own device.
+    DeviceActConfirm {
+        grant_id: String,
+        public_key: String,
+        signature: String,
+    },
 
     // ── device administration (local clients only) ────────────────────────────
     /// Start a pairing; the reply is `DevicePairing`, the end is
@@ -2680,6 +2689,34 @@ pub enum ClientMsg {
         request_id: String,
         host: String,
         admin: crate::ipc::devices::SatelliteAdmin,
+    },
+    /// Step 1 of the Act grant (`act`: raise, nothing changes until the device
+    /// confirms) or the withdrawal of Act (`watch`: immediate).
+    DeviceSetTier {
+        request_id: String,
+        device: String,
+        tier: crate::ipc::act::ActTierChange,
+    },
+    /// Step 3: this satellite's human accepts (or withdraws acceptance of) a
+    /// device, pinning the key with `key_id`. Answered by the satellite's own
+    /// daemon, for the verified operator app only; never relayed.
+    DeviceActAccept {
+        request_id: String,
+        device_id: String,
+        key_id: String,
+        accept: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
+    /// The satellite's roster and acceptances (operator app only).
+    DeviceActAcceptancesGet {
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
+    /// A satellite's own verb up its uplink: the devices it has accepted.
+    DeviceAcceptancesReport {
+        accepted: Vec<crate::ipc::act::AcceptedDevice>,
     },
 
     // ── push notifications (W13) ──────────────────────────────────────────────
@@ -4274,6 +4311,39 @@ pub enum ServerMsg {
     DeviceAdminError {
         request_id: String,
         reason: String,
+    },
+
+    // ── device Act tier ───────────────────────────────────────────────────────
+    /// To the device: a human raised Act. Sign the grant bytes and send
+    /// `DeviceActConfirm` before `expires_at`.
+    DeviceActOffer {
+        grant_id: String,
+        challenge: String,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    },
+    /// To the device: where its Act grant stands. `hosts_accepted` names the
+    /// connected personal satellites that accepted the device's current key.
+    DeviceActState {
+        tier: crate::ipc::act::ActTier,
+        #[serde(default)]
+        key_id: Option<String>,
+        #[serde(default)]
+        hosts_accepted: Vec<String>,
+        server_time_ms: u64,
+        #[serde(default)]
+        alert: Option<crate::ipc::act::ActAlert>,
+    },
+    /// Primary to a personal satellite only (an uplink `server` frame): the
+    /// devices holding Act and their keys.
+    DeviceActRoster {
+        devices: Vec<crate::ipc::act::ActRosterEntry>,
+    },
+    /// A satellite to its own operator app: devices waiting for acceptance and
+    /// those accepted. Fingerprints, never keys.
+    DeviceActAcceptances {
+        request_id: Option<String>,
+        pending: Vec<crate::ipc::act::ActRosterEntryView>,
+        accepted: Vec<crate::ipc::act::AcceptedDeviceView>,
     },
 
     /// Updates on `topic` between `from` and `to` (inclusive `seq` bounds) were

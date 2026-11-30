@@ -963,6 +963,18 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         | ServerMsg::PushDetail { .. }
         | ServerMsg::PushStatus(_) => ServerClass::Open,
 
+        // Act tier replies: written only to the one paired device they are about
+        // (never broadcast), and carrying its own tier, key id, accepting host
+        // names and a clock reading.
+        ServerMsg::DeviceActOffer { .. } | ServerMsg::DeviceActState { .. } => ServerClass::Open,
+
+        // The roster holds device keys and the acceptance view names devices:
+        // never to a network peer. The roster reaches a satellite only as an
+        // uplink `server` frame the primary writes itself.
+        ServerMsg::DeviceActRoster { .. } | ServerMsg::DeviceActAcceptances { .. } => {
+            ServerClass::LocalOnly
+        }
+
         // Device administration: local peers only.
         ServerMsg::DevicePairing { .. }
         | ServerMsg::DevicePairOutcome { .. }
@@ -1141,6 +1153,8 @@ pub fn satellite_allowed(msg: &ClientMsg) -> bool {
             | ClientMsg::DevicePairStart { .. }
             | ClientMsg::DevicePairCancel { .. }
             | ClientMsg::DeviceSetAdmin { .. }
+            | ClientMsg::DeviceSetTier { .. }
+            | ClientMsg::DeviceAcceptancesReport { .. }
     )
 }
 
@@ -1338,6 +1352,19 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         | ClientMsg::DeviceList { .. }
         | ClientMsg::DeviceRevoke { .. }
         | ClientMsg::DeviceSetAdmin { .. }
+        // Act tier (slice 1). The confirm is a paired phone's, handled by
+        // `DeviceHub::act_dispatch` for `(Paired, Some(device_id))` only.
+        | ClientMsg::DeviceActConfirm { .. }
+        // Raising or withdrawing Act is device administration: local peers and
+        // a satellite's uplink (judged by `DeviceHub::dispatch_satellite`).
+        | ClientMsg::DeviceSetTier { .. }
+        // Accepting a device on this Mac is the verified Mac app's alone,
+        // answered by the satellite's own daemon, never by a network peer.
+        | ClientMsg::DeviceActAccept { .. }
+        | ClientMsg::DeviceActAcceptancesGet { .. }
+        // A satellite's uplink report, judged in `dispatch_satellite`; no other
+        // network peer may send it.
+        | ClientMsg::DeviceAcceptancesReport { .. }
         // The four push verbs are a paired phone's, scoped to its own device
         // record, and are handled by the push engine's pre-dispatch hook for
         // `(Paired, Some(device_id))` only (W13); `OperatorPresence` is the
@@ -1403,6 +1430,12 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::DeviceList { .. }
         | ClientMsg::DeviceRevoke { .. }
         | ClientMsg::DeviceSetAdmin { .. }
+        // None of the five Act verbs names a session.
+        | ClientMsg::DeviceActConfirm { .. }
+        | ClientMsg::DeviceSetTier { .. }
+        | ClientMsg::DeviceActAccept { .. }
+        | ClientMsg::DeviceActAcceptancesGet { .. }
+        | ClientMsg::DeviceAcceptancesReport { .. }
         | ClientMsg::RegisterPush { .. }
         | ClientMsg::SetPushPrefs { .. }
         | ClientMsg::PushSentLog
@@ -3063,6 +3096,28 @@ mod tests {
                 host: "h".into(),
                 admin: crate::ipc::devices::SatelliteAdmin::Full,
             },
+            ClientMsg::DeviceActConfirm {
+                grant_id: "g".into(),
+                public_key: "k".into(),
+                signature: "s".into(),
+            },
+            ClientMsg::DeviceSetTier {
+                request_id: "r".into(),
+                device: "d".into(),
+                tier: crate::ipc::act::ActTierChange::Act,
+            },
+            ClientMsg::DeviceActAccept {
+                request_id: "r".into(),
+                device_id: "d".into(),
+                key_id: "k".into(),
+                accept: true,
+                operator_nonce: None,
+            },
+            ClientMsg::DeviceActAcceptancesGet {
+                request_id: "r".into(),
+                operator_nonce: None,
+            },
+            ClientMsg::DeviceAcceptancesReport { accepted: vec![] },
             ClientMsg::RegisterPush {
                 apns_token: "t".into(),
                 environment: crate::push::wire::PushEnvironment::Sandbox,
@@ -3308,7 +3363,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 112;
+    const CLIENT_MSG_VARIANTS: usize = 117;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -3425,6 +3480,11 @@ mod tests {
             ClientMsg::PushWaiting => 109,
             ClientMsg::OperatorPresence { .. } => 110,
             ClientMsg::PushDetail { .. } => 111,
+            ClientMsg::DeviceActConfirm { .. } => 112,
+            ClientMsg::DeviceSetTier { .. } => 113,
+            ClientMsg::DeviceActAccept { .. } => 114,
+            ClientMsg::DeviceActAcceptancesGet { .. } => 115,
+            ClientMsg::DeviceAcceptancesReport { .. } => 116,
         }
     }
 
@@ -3472,9 +3532,10 @@ mod tests {
         // 93 with `TrackerEdit` (T3a); 94 with `AuthoredPrMerge`; 97 with the three queue verbs; 98 with `SessionMcp`;
         // 106 with the seven pairing and device-admin verbs (W9) and `DeviceSetAdmin`;
         // 111 with the four push verbs and `OperatorPresence` (W13);
-        // 112 with `PushDetail` (W16).
-        assert_eq!(CLIENT_MSG_VARIANTS, 112);
-        assert_eq!(every_client_msg().len(), 112);
+        // 112 with `PushDetail` (W16);
+        // 117 with the five Act-tier verbs.
+        assert_eq!(CLIENT_MSG_VARIANTS, 117);
+        assert_eq!(every_client_msg().len(), 117);
     }
 
     #[test]
@@ -3521,7 +3582,62 @@ mod tests {
         "DevicePairStart",
         "DevicePairCancel",
         "DeviceSetAdmin",
+        "DeviceSetTier",
+        "DeviceAcceptancesReport",
     ];
+
+    /// The verbs `DeviceHub::act_dispatch` takes, for a `Paired` peer with a
+    /// device id, written out independently of the hook (slices 2 and 3 extend it).
+    const ACT_DEVICE_VERBS: &[&str] = &["DeviceActConfirm"];
+
+    #[test]
+    fn the_act_hook_takes_exactly_the_device_act_verbs_for_a_paired_device_only() {
+        use crate::ipc::device_hub::{DeviceHub, Dispatched};
+        let dir = tempfile::tempdir().unwrap();
+        let registry = std::sync::Arc::new(
+            crate::ipc::devices::DeviceRegistry::load(dir.path().join("devices.json")).unwrap(),
+        );
+        let hub = DeviceHub::new(
+            registry,
+            std::time::Duration::from_secs(300),
+            "127.0.0.1".into(),
+            1,
+        );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let handled = |msg: &ClientMsg, trust: PeerTrust, dev: Option<&str>| {
+            hub.act_dispatch(msg, trust, dev, &tx) == Dispatched::Handled
+        };
+        for msg in every_client_msg() {
+            let name = variant_name(&msg);
+            let expected = ACT_DEVICE_VERBS.contains(&name.as_str());
+            assert_eq!(
+                handled(&msg, PeerTrust::Paired, Some("dev_x")),
+                expected,
+                "{name}"
+            );
+            assert!(
+                !handled(&msg, PeerTrust::Paired, None),
+                "{name}: no device id"
+            );
+            for trust in [
+                PeerTrust::OperatorApp,
+                PeerTrust::LocalOther,
+                PeerTrust::Tcp,
+                PeerTrust::Routed,
+                PeerTrust::Satellite {
+                    admin: SatelliteAdmin::Full,
+                },
+            ] {
+                assert!(!handled(&msg, trust, Some("dev_x")), "{name} for {trust:?}");
+            }
+        }
+        for name in ACT_DEVICE_VERBS {
+            assert!(
+                every_client_msg().iter().any(|m| variant_name(m) == *name),
+                "no fixture for {name}"
+            );
+        }
+    }
 
     #[test]
     fn a_satellite_may_send_exactly_the_allowed_verbs_and_no_other_client_message() {

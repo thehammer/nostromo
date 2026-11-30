@@ -305,6 +305,10 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::Devices { .. }
         | ServerMsg::DeviceRevoked { .. }
         | ServerMsg::DeviceAdminError { .. }
+        | ServerMsg::DeviceActOffer { .. }
+        | ServerMsg::DeviceActState { .. }
+        | ServerMsg::DeviceActRoster { .. }
+        | ServerMsg::DeviceActAcceptances { .. }
         | ServerMsg::Hosts { .. }
         | ServerMsg::HostUnavailable { .. }
         | ServerMsg::Gap { .. }
@@ -334,6 +338,9 @@ const NEVER_FROM_SATELLITE: &[&str] = &[
     "pair_refused",
     "unauthorized",
     "device_unpaired",
+    // Replies to one paired device; never state a satellite publishes.
+    "device_act_offer",
+    "device_act_state",
     // Transcripts and attach refusals answer a routed read; they are never
     // state a satellite publishes.
     "session_turns",
@@ -713,6 +720,40 @@ impl Router {
 
     pub fn is_connected(&self, name: &str) -> bool {
         self.inner.lock().unwrap().hosts.contains_key(name)
+    }
+
+    /// Names of the connected satellites whose egress is `personal`.
+    pub fn personal_hosts(&self) -> Vec<String> {
+        let inner = self.inner.lock().unwrap();
+        let mut hosts: Vec<String> = inner
+            .hosts
+            .iter()
+            .filter(|(_, u)| u.egress == Egress::Personal)
+            .map(|(name, _)| name.clone())
+            .collect();
+        hosts.sort();
+        hosts
+    }
+
+    /// Write `msg` to every connected **personal** satellite as an uplink
+    /// `server` frame. A `work` host is skipped: it never receives it.
+    pub fn send_server_to_personal(&self, msg: ServerMsg) {
+        let inner = self.inner.lock().unwrap();
+        for up in inner.hosts.values().filter(|u| u.egress != Egress::Work) {
+            let _ = up.tx.send(UplinkFrame::Server { msg: msg.clone() });
+        }
+    }
+
+    /// [`Self::send_server_to_personal`] for one host; `false` when it is not
+    /// connected or is a `work` host.
+    pub fn send_server_to_host_if_personal(&self, name: &str, msg: ServerMsg) -> bool {
+        let inner = self.inner.lock().unwrap();
+        match inner.hosts.get(name) {
+            Some(up) if up.egress == Egress::Personal => {
+                up.tx.send(UplinkFrame::Server { msg }).is_ok()
+            }
+            _ => false,
+        }
     }
 
     /// Routed requests currently outstanding (all hosts).
