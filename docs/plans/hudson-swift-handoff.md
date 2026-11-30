@@ -1,12 +1,12 @@
 # Hudson, the Swift half: hand-off
 
-**Status:** step 3 is done on both sides once the Nostromo PR
-(`hudson-swift-adopt`) merges. Hudson's Swift package is merged
-(`abec8e0d495c5d6ee0481ebcf878246a494c0e9e`, a merge commit on its `main`);
-NostromoKit depends on it by URL pinned to that revision. This file began as a
-hand-off written on a Linux box without a Swift compiler; the tables below
-have been corrected against what the compiler and the code actually showed,
-and are the record for whoever does step 4.
+**Status:** step 3 is done on both sides (nostromo #589, #594) and step 4 is
+done on both sides (Hudson's split decisions and SwiftUI containers; nostromo
+#596). Hudson's Swift package is merged
+(`abec8e0d495c5d6ee0481ebcf878246a494c0e9e`, a merge commit on its `main`) for
+step 3; NostromoKit depends on it by URL pinned to a revision. This file began
+as a hand-off written on a Linux box without a Swift compiler; the tables below
+have been corrected against what the compiler and the code actually showed.
 
 This is step 3 of Hudson's roadmap (`docs/design.md` in
 [thehammer/hudson](https://github.com/thehammer/hudson)). The generic side of
@@ -222,9 +222,10 @@ product.
   same splits, dividers, strip, unread dot and caption, and keeping scroll
   position across tab switches, is checked by eye after merge.
 
-## After steps 3 and 4: the A2UI spike
+## What is next
 
-Next for the Mac session is a short throwaway spike that decides how pane
-content travels. The decision, the four parts of the spike, the gate and where
-to write the result are in
+The scratch-app spike on how pane content travels (A2UI), run together with
+the appearance experiments; then Hudson roadmap step 5 (content and ask) once
+the verdict is in. The decision, the four parts of the spike, the gate and
+where to write the result are in
 [hudson-content-a2ui.md](hudson-content-a2ui.md).
