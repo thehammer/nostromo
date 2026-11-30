@@ -187,7 +187,9 @@ attribute on the same element:
   A pending check, a review request, a merge and a close are not told. A check result arrives on a commit, so it
   is mapped to the claimed PR whose head (first 8 hex digits) it matches; a result for an older head is stale.
 - **The focus's own actions do not come back.** A push while the focus is in a turn, or less than 120 s after
-  its last turn, is not told (it still counts for the loop guard), and neither is a review by the PR's own author.
+  a turn that ran (completed, or its session exited), is not told, and neither is a review by the PR's own
+  author. A discarded turn did not run and opens no 120 s window. Only a push *during* a notice turn counts
+  toward the loop guard: a push in the 120 s after the turn is not told and does not count.
 - **No double telling.** A ledger in memory notes what was told, from either path. A relay repeat is not told
   again. A summary for a claimed PR leaves out failing checks and change requesters a relay event already
   told, and is not sent at all (the pill clears) when nothing is left. A relay event a summary already covered
@@ -195,15 +197,35 @@ attribute on the same element:
 - **Only facts, never content.** The update is composed from the relay's facts (reviewer, review state,
   check name and state, head), each cleaned and escaped. The PR title is never in the message and routing
   ignores it. The relay carries no review text, so there is none to show.
-- **When a claim ends.** The list shows another owner or tag, or the PR is no longer open; the PR is merged or
-  closed (relay or poll); the focus departs; or no snapshot has re-asserted it for 14 days. A PR missing from a
-  snapshot keeps its claim (the list can be partial). Claims are stored in `mother-notices.json` under
-  `pr_claims`, so a restart routes a relay event before any snapshot.
+- **When a claim ends.** The list shows a Mother job or several candidates as the owner, another focus owns
+  the PR, or the PR is no longer open; the PR is merged or closed (relay or poll); the focus departs or the
+  hub learns it is closed; or no snapshot has re-asserted it for 14 days. A row whose owner is `unknown` or
+  `closed` neither claims nor releases: after a daemon start the focus registry is empty until the app pushes
+  one, and the list then resolves a link to `closed` and a branch to `unknown`. Reading that as "released"
+  would drop every stored claim at the first snapshot. A focus that really closed is released by its
+  departure, and every claim by the 14-day expiry. A PR missing from a snapshot keeps its claim (the list
+  can be partial). Every release takes back what still waits for the old owner about that PR. Claims are
+  stored in `mother-notices.json` under `pr_claims`, so a restart routes a relay event before any snapshot.
+  A snapshot read before a relay push does not move the claim's head back.
+- **Drafts are claimed.** The summary path skips draft PRs, but a claim does not look at drafts: a failing
+  check on a draft wakes its owner.
 - **The loop guard** counts a push during a notice turn for every claimed PR, job-opened ones included.
 
 Limits: only PRs in repositories the relay covers get per-event updates; elsewhere only the summary arrives.
 A PR opened while the list is idle (the operator away, or no app connected) is claimed only when demand
 returns. The ledger is lost on a restart.
+
+Known gaps in the told ledger:
+
+- If the list reads a PR while its update still waits, the summary finds it covered and the pill clears; if
+  the waiting update is dropped afterwards, the pill is already cleared. Only "dropped, then the list reads"
+  is repaired (a drop forgets the PR's ledger, so the next summary says it).
+- The relay's check-run names can differ from the list's failing names (the list prefers a check's `name`,
+  else its `context`), so a failing check may be told twice, once per path, and is never swallowed. The relay's
+  `check_suite` pseudo-check is ignored.
+- Two genuine "commented" reviews by one reviewer on one head are told once: without an event id a repeat
+  cannot be told from a second review.
+- A relay-missed revert of a PR to a head a push already superseded waits for the next relay event.
 
 Limits: the list only learns a PR's state when the engine reads it. Carefeed's PRs are read on relay events;
 everything else is polled only while someone is looking at the list, so a PR elsewhere is not noticed while

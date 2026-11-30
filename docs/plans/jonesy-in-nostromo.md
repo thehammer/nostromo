@@ -271,7 +271,19 @@ As of 2026-11-29.
 - A PR a Mother job opened gets no per-event notices: its focus hears it through the job. Its pushes
   do count toward the loop guard.
 - What was told about a claimed PR (the ledger that stops a relay event and a summary telling the same
-  thing) is in memory: a restart forgets it, and the next summary may repeat a check or reviewer.
+  thing) is in memory: a restart forgets it, and the next summary may repeat a check or reviewer. A drop
+  of a PR item (a switch, a closed focus, the 24 h expiry) forgets the PR's whole ledger, which can repeat
+  something told earlier but never swallows news. If the list reads a PR while its update still waits and
+  the update is dropped later, the pill is already cleared.
+- Self-echo: a push during a notice turn is not told and counts toward the loop guard; a push in the 120 s
+  after a turn that ran is not told and does not count. A discarded turn opens no window.
+- Claims include draft PRs: a failing check on a draft wakes its owner.
+- A row whose owner is `unknown` or `closed` neither claims nor releases (an empty focus registry after a
+  start looks exactly like that); a truly closed focus is released by its departure or the 14-day expiry.
+- The relay's check-run names can differ from the list's failing names, so a failing check may be told
+  twice, never swallowed. The relay's `check_suite` pseudo-check is ignored.
+- Two "commented" reviews by one reviewer on one head are told once (no event id). A relay-missed revert to
+  a head a push superseded waits for the next relay event.
 - The relay carries no review body, so a review is told by who and what state, never its text.
 - Which PRs were told directly is kept in memory: a restart forgets a fix-and-fail loop in progress.
 - If a queued terminal message was already written when a follow stops, another terminal's output
