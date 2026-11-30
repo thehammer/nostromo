@@ -784,4 +784,108 @@ mod tests {
         );
         assert!(!text.to_lowercase().contains("token"));
     }
+
+    // ── how a raise that did not confirm is reported ────────────────────────
+
+    fn secs(n: i64) -> chrono::Duration {
+        chrono::Duration::seconds(n)
+    }
+
+    #[test]
+    fn the_four_endings_say_four_different_things() {
+        let lines = [
+            ACT_CONTESTED_LINE,
+            ACT_BAD_PROOFS_LINE,
+            ACT_LAPSED_LINE,
+            ACT_CANCELLED_LINE,
+        ];
+        for (i, a) in lines.iter().enumerate() {
+            assert!(a.contains("Watch"), "{a}");
+            for b in &lines[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        assert_eq!(RaiseEnd::Contested.line(), ACT_CONTESTED_LINE);
+        assert_eq!(RaiseEnd::BadProofs.line(), ACT_BAD_PROOFS_LINE);
+        assert_eq!(RaiseEnd::Lapsed.line(), ACT_LAPSED_LINE);
+        assert_eq!(RaiseEnd::Cancelled.line(), ACT_CANCELLED_LINE);
+    }
+
+    #[test]
+    fn what_the_daemon_said_decides_a_contest_or_bad_proofs() {
+        let deadline = Utc::now() + chrono::Duration::minutes(10);
+        let now = Utc::now();
+        assert_eq!(
+            RaiseEnd::classify(Some("act_contested"), now, deadline),
+            RaiseEnd::Contested
+        );
+        assert_eq!(
+            RaiseEnd::classify(Some("act_bad_proofs"), now, deadline),
+            RaiseEnd::BadProofs
+        );
+    }
+
+    #[test]
+    fn a_contest_or_bad_proofs_beat_the_time_even_at_the_deadline() {
+        let deadline = Utc::now();
+        for after in [secs(0), secs(3), secs(60)] {
+            let now = deadline + after;
+            assert_eq!(
+                RaiseEnd::classify(Some("act_contested"), now, deadline),
+                RaiseEnd::Contested,
+                "{after}"
+            );
+            assert_eq!(
+                RaiseEnd::classify(Some("act_bad_proofs"), now, deadline),
+                RaiseEnd::BadProofs,
+                "{after}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_end_at_or_near_the_deadline_is_a_lapse() {
+        let deadline = Utc::now() + chrono::Duration::minutes(10);
+        for offset in [secs(-4), secs(-1), secs(0), secs(2), secs(30)] {
+            assert_eq!(
+                RaiseEnd::classify(None, deadline + offset, deadline),
+                RaiseEnd::Lapsed,
+                "{offset} from the deadline"
+            );
+        }
+    }
+
+    #[test]
+    fn an_end_well_before_the_deadline_is_a_withdraw_or_a_revoke() {
+        let deadline = Utc::now() + chrono::Duration::minutes(10);
+        for offset in [secs(-6), secs(-30), secs(-300), secs(-599)] {
+            assert_eq!(
+                RaiseEnd::classify(None, deadline + offset, deadline),
+                RaiseEnd::Cancelled,
+                "{offset} from the deadline"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reason_the_command_does_not_know_falls_back_to_the_time() {
+        let deadline = Utc::now() + chrono::Duration::minutes(10);
+        assert_eq!(
+            RaiseEnd::classify(Some("unknown_device"), deadline - secs(100), deadline),
+            RaiseEnd::Cancelled
+        );
+        assert_eq!(
+            RaiseEnd::classify(Some("something_new"), deadline, deadline),
+            RaiseEnd::Lapsed
+        );
+    }
+
+    #[test]
+    fn a_tier_this_command_does_not_know_is_not_shown_as_act() {
+        let mut d = summary("iPad", DeviceKind::Ipad);
+        d.tier = Some(ActTier::Unknown);
+        d.act_key_fingerprint = Some("4F2A 91C3 7B10 E5D2".into());
+        let cell = tier_cell(&d);
+        assert!(!cell.starts_with("act"), "{cell}");
+    }
 }

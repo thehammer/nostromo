@@ -464,4 +464,261 @@ mod tests {
         assert!(!json.contains(&k.to_b64()));
         assert!(json.contains("accepted_at"));
     }
+
+    // ── what the human is shown is what is accepted ─────────────────────────
+
+    /// The pending and accepted halves of a view.
+    fn halves(view: ServerMsg) -> (Vec<ActRosterEntryView>, Vec<AcceptedDeviceView>) {
+        match view {
+            ServerMsg::DeviceActAcceptances {
+                pending, accepted, ..
+            } => (pending, accepted),
+            other => panic!("not a view: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_accept_built_only_from_the_pending_view_entry_succeeds() {
+        let (_d, mut s) = store();
+        let k = TestKey::new().public();
+        apply(&mut s, &[entry("d", &k)]);
+        let (pending, _) = halves(s.view(None));
+        let shown = &pending[0];
+        assert_eq!(shown.fingerprint, fingerprint(&k));
+        // Nothing but what the view carried goes into the accept.
+        s.accept(&shown.device_id, &shown.key_id, "me@mac", Utc::now())
+            .expect("the entry the human saw is accepted");
+        assert!(s.is_accepted("d").is_some());
+    }
+
+    #[test]
+    fn an_accept_built_from_a_view_the_primary_has_since_re_keyed_is_refused() {
+        let (_d, mut s) = store();
+        let (old, new) = (TestKey::new().public(), TestKey::new().public());
+        apply(&mut s, &[entry("d", &old)]);
+        let (pending, _) = halves(s.view(None));
+        let seen = pending[0].clone();
+
+        apply(&mut s, &[entry("d", &new)]);
+        assert_eq!(
+            s.accept(&seen.device_id, &seen.key_id, "me@mac", Utc::now()),
+            Err(AcceptError::KeyChanged)
+        );
+        assert!(s.is_accepted("d").is_none());
+        // A view rendered after the re-key shows the new key, in both forms.
+        let (pending, _) = halves(s.view(None));
+        assert_eq!(pending[0].fingerprint, fingerprint(&new));
+        assert_eq!(pending[0].key_id, key_id(&new));
+        assert_ne!(pending[0].key_id, seen.key_id);
+        s.accept("d", &pending[0].key_id, "me@mac", Utc::now())
+            .expect("the new key is accepted when it is the one shown");
+    }
+
+    #[test]
+    fn the_view_names_the_key_id_of_every_pending_and_accepted_entry() {
+        let (_d, mut s) = store();
+        let (a, b) = (TestKey::new().public(), TestKey::new().public());
+        apply(&mut s, &[entry("a", &a), entry("b", &b)]);
+        s.accept("a", &key_id(&a), "me@mac", Utc::now()).unwrap();
+        let (pending, accepted) = halves(s.view(None));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            (pending[0].device_id.as_str(), pending[0].key_id.as_str()),
+            ("b", key_id(&b).as_str())
+        );
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(
+            (accepted[0].device_id.as_str(), accepted[0].key_id.as_str()),
+            ("a", key_id(&a).as_str())
+        );
+        assert_eq!(accepted[0].fingerprint, fingerprint(&a));
+    }
+
+    // ── who accepted ────────────────────────────────────────────────────────
+
+    #[test]
+    fn who_accepted_is_in_the_view_and_in_the_record_on_disk() {
+        let (d, mut s) = store();
+        let k = TestKey::new().public();
+        apply(&mut s, &[entry("d", &k)]);
+        s.accept("d", &key_id(&k), "ada@studio", Utc::now()).unwrap();
+
+        let (_, accepted) = halves(s.view(None));
+        assert_eq!(accepted[0].accepted_by.as_deref(), Some("ada@studio"));
+
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(d.path().join("acc.json")).unwrap()).unwrap();
+        let record = &on_disk["accepted"][0];
+        assert_eq!(record["device_id"], "d");
+        assert_eq!(record["accepted_by"], "ada@studio");
+
+        // And it is still there when the file is loaded again.
+        let mut again = AcceptanceStore::load(d.path().join("acc.json")).unwrap();
+        apply(&mut again, &[entry("d", &k)]);
+        let (_, accepted) = halves(again.view(None));
+        assert_eq!(accepted[0].accepted_by.as_deref(), Some("ada@studio"));
+    }
+
+    #[test]
+    fn the_label_the_daemon_records_is_user_at_host() {
+        let label = accepted_by_label();
+        let (user, host) = label.split_once('@').expect("user@host");
+        assert!(!user.is_empty() && !host.is_empty(), "{label}");
+    }
+
+    // ── roster freshness ────────────────────────────────────────────────────
+
+    fn accepted_store(k: &PublicKey) -> (tempfile::TempDir, AcceptanceStore) {
+        let (d, mut s) = store();
+        s.apply_roster("b1", 10, &[entry("d", k)]).unwrap();
+        s.accept("d", &key_id(k), "me@mac", Utc::now()).unwrap();
+        (d, s)
+    }
+
+    #[test]
+    fn a_replayed_older_roster_is_refused_and_the_newer_one_stays_in_force() {
+        let k = TestKey::new().public();
+        let (_d, mut s) = accepted_store(&k);
+        // The primary revokes: a newer roster that lists nothing.
+        s.apply_roster("b1", 11, &[]).unwrap();
+        assert!(s.is_accepted("d").is_none());
+
+        // Someone replays the roster from before the revoke.
+        assert_eq!(
+            s.apply_roster("b1", 10, &[entry("d", &k)]),
+            Err(RosterRefused::Stale)
+        );
+        assert!(
+            s.is_accepted("d").is_none(),
+            "a replay must not bring the device back"
+        );
+        let (pending, accepted) = halves(s.view(None));
+        assert!(pending.is_empty() && accepted.is_empty());
+        assert!(matches!(s.report(), ClientMsg::DeviceAcceptancesReport { accepted } if accepted.is_empty()));
+    }
+
+    #[test]
+    fn a_refused_stale_roster_leaves_the_roster_in_force_whether_it_adds_or_removes() {
+        let k = TestKey::new().public();
+        let (_d, mut s) = accepted_store(&k);
+        // An old roster that lists nothing does not revoke what the newer one holds.
+        assert_eq!(s.apply_roster("b1", 9, &[]), Err(RosterRefused::Stale));
+        assert!(s.is_accepted("d").is_some());
+    }
+
+    #[test]
+    fn a_roster_with_the_same_sequence_again_is_stale() {
+        let k = TestKey::new().public();
+        let (_d, mut s) = accepted_store(&k);
+        assert_eq!(s.apply_roster("b1", 10, &[]), Err(RosterRefused::Stale));
+        assert!(s.is_accepted("d").is_some());
+    }
+
+    #[test]
+    fn a_higher_sequence_applies() {
+        let k = TestKey::new().public();
+        let (_d, mut s) = accepted_store(&k);
+        assert_eq!(s.apply_roster("b1", 11, &[]), Ok(()));
+        assert!(s.is_accepted("d").is_none());
+    }
+
+    #[test]
+    fn an_older_sequence_is_still_stale_after_the_uplink_reconnects_but_a_higher_one_applies() {
+        let k = TestKey::new().public();
+        let (_d, mut s) = accepted_store(&k);
+        s.apply_roster("b1", 11, &[]).unwrap();
+
+        // The uplink drops and comes back.
+        s.clear_roster();
+        assert!(s.is_accepted("d").is_none(), "no roster, fail closed");
+        assert_eq!(
+            s.apply_roster("b1", 10, &[entry("d", &k)]),
+            Err(RosterRefused::Stale),
+            "the replay of an older roster on the new connection"
+        );
+        assert!(s.is_accepted("d").is_none());
+        assert_eq!(
+            s.apply_roster("b1", 12, &[entry("d", &k)]),
+            Ok(()),
+            "a fresh roster on the new connection"
+        );
+        assert!(s.is_accepted("d").is_some());
+    }
+
+    #[test]
+    fn a_different_boot_inside_one_uplink_session_is_refused() {
+        let k = TestKey::new().public();
+        let (_d, mut s) = accepted_store(&k);
+        assert_eq!(
+            s.apply_roster("b2", 1_000, &[]),
+            Err(RosterRefused::BootChanged)
+        );
+        assert!(
+            s.is_accepted("d").is_some(),
+            "the roster in force is unchanged"
+        );
+        // The refusal did not move the sequence: this session's boot still works.
+        assert_eq!(s.apply_roster("b1", 11, &[entry("d", &k)]), Ok(()));
+    }
+
+    #[test]
+    fn after_a_reconnect_a_restarted_primary_with_a_higher_sequence_applies() {
+        let k = TestKey::new().public();
+        let (_d, mut s) = accepted_store(&k);
+        s.clear_roster();
+        assert_eq!(s.apply_roster("b2", 5_000, &[entry("d", &k)]), Ok(()));
+        assert!(s.is_accepted("d").is_some());
+        // And the new boot is now the session's.
+        assert_eq!(
+            s.apply_roster("b1", 5_001, &[]),
+            Err(RosterRefused::BootChanged)
+        );
+    }
+
+    #[test]
+    fn a_restarted_primary_whose_sequence_is_not_higher_is_still_refused() {
+        let k = TestKey::new().public();
+        let (_d, mut s) = accepted_store(&k);
+        s.clear_roster();
+        assert_eq!(
+            s.apply_roster("b2", 3, &[entry("d", &k)]),
+            Err(RosterRefused::Stale)
+        );
+        assert!(s.is_accepted("d").is_none());
+    }
+
+    // ── keys that are not keys ──────────────────────────────────────────────
+
+    #[test]
+    fn a_roster_entry_whose_key_is_not_on_the_curve_is_dropped_even_with_a_matching_key_id() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        let (_d, mut s) = store();
+        // 0x04 then 64 bytes that are not a point: the right shape, so it parses.
+        let mut bytes = vec![0x04u8];
+        bytes.extend(1..=64u8);
+        let off_curve = PublicKey::parse(&URL_SAFE_NO_PAD.encode(&bytes)).expect("it parses");
+        let forged = ActRosterEntry {
+            device_id: "d".into(),
+            name: "iPhone".into(),
+            kind: DeviceKind::Iphone,
+            public_key: URL_SAFE_NO_PAD.encode(&bytes),
+            key_id: key_id(&off_curve),
+        };
+        let real = TestKey::new().public();
+        apply(&mut s, &[forged.clone(), entry("real", &real)]);
+
+        assert_eq!(
+            s.accept("d", &forged.key_id, "me@mac", Utc::now()),
+            Err(AcceptError::NotInRoster)
+        );
+        let (pending, _) = halves(s.view(None));
+        assert_eq!(
+            pending.iter().map(|p| p.device_id.as_str()).collect::<Vec<_>>(),
+            ["real"],
+            "the off-curve key is not offered to the human"
+        );
+        s.accept("real", &key_id(&real), "me@mac", Utc::now())
+            .expect("a real key in the same roster still works");
+    }
 }

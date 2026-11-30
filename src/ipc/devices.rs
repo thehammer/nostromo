@@ -1806,4 +1806,103 @@ mod tests {
         let json = serde_json::to_string(&(devices, hosts)).unwrap();
         assert!(!json.contains(&pk) && !json.contains("token_hash"));
     }
+
+    // ── the offer a device that connects later is still given ───────────────
+
+    #[test]
+    fn an_open_raise_is_offered_again_with_the_same_grant_until_its_deadline() {
+        let (_d, reg) = registry();
+        let id = phone(&reg);
+        let t0 = Instant::now();
+        let (_, raise) = reg.raise_act(&id, t0).unwrap();
+        let ttl = reg.act_raise_ttl();
+
+        let again = reg.open_offer(&id, t0).expect("the raise is open");
+        assert_eq!(
+            (&again.grant_id, &again.challenge, again.expires_at),
+            (&raise.grant_id, &raise.challenge, raise.expires_at)
+        );
+        assert!(
+            reg.open_offer(&id, t0 + ttl - std::time::Duration::from_millis(1))
+                .is_some(),
+            "still open a moment before the deadline"
+        );
+        assert!(
+            reg.open_offer(&id, t0 + ttl).is_none(),
+            "at the deadline it is over, whether or not the sweep has run"
+        );
+        assert!(reg.open_offer(&id, t0 + ttl * 2).is_none());
+    }
+
+    #[test]
+    fn no_offer_after_the_device_confirmed() {
+        let (_d, reg) = registry();
+        let id = phone(&reg);
+        let now = Instant::now();
+        let (_, raise) = reg.raise_act(&id, now).unwrap();
+        assert!(reg.open_offer(&id, now).is_some());
+        let (pk, sig) = signed(&id, &raise, &TestKey::new());
+        reg.confirm_act(&id, &raise.grant_id, &pk, &sig, now)
+            .unwrap();
+        assert!(reg.open_offer(&id, now).is_none());
+    }
+
+    #[test]
+    fn no_offer_after_a_withdraw_or_three_bad_proofs_or_a_revoke() {
+        let (_d, reg) = registry();
+        let (a, b, c) = (
+            phone(&reg),
+            reg.redeem("iPad", DeviceKind::Ipad, None, None)
+                .unwrap()
+                .device_id,
+            reg.redeem("Old", DeviceKind::Iphone, None, None)
+                .unwrap()
+                .device_id,
+        );
+        let now = Instant::now();
+        let (_, raise_a) = reg.raise_act(&a, now).unwrap();
+        let (_, raise_b) = reg.raise_act(&b, now).unwrap();
+        reg.raise_act(&c, now).unwrap();
+
+        reg.withdraw_act(&a).unwrap();
+        assert!(reg.open_offer(&a, now).is_none(), "withdrawn");
+
+        let (pk, _) = signed(&b, &raise_b, &TestKey::new());
+        let wrong = TestKey::new().sign(b"nope");
+        for _ in 0..3 {
+            let _ = reg.confirm_act(&b, &raise_b.grant_id, &pk, &wrong, now);
+        }
+        assert!(reg.open_offer(&b, now).is_none(), "three bad proofs");
+
+        reg.revoke(&c, RevokedBy::Operator).unwrap();
+        assert!(reg.open_offer(&c, now).is_none(), "revoked");
+        let _ = raise_a;
+    }
+
+    #[test]
+    fn an_offer_is_only_ever_for_the_device_that_was_raised() {
+        let (_d, reg) = registry();
+        let raised = phone(&reg);
+        let other = reg
+            .redeem("iPad", DeviceKind::Ipad, None, None)
+            .unwrap()
+            .device_id;
+        let sat = reg
+            .redeem("kobe", DeviceKind::Satellite, None, None)
+            .unwrap()
+            .device_id;
+        let now = Instant::now();
+        reg.raise_act(&raised, now).unwrap();
+        assert!(reg.open_offer(&raised, now).is_some());
+        assert!(reg.open_offer(&other, now).is_none());
+        assert!(reg.open_offer(&sat, now).is_none());
+        assert!(reg.open_offer("dev_nobody", now).is_none());
+    }
+
+    #[test]
+    fn a_tier_a_newer_daemon_sends_reads_as_unknown_never_as_act() {
+        let tier: ActTier = serde_json::from_str("\"supervised\"").unwrap();
+        assert_eq!(tier, ActTier::Unknown);
+        assert_ne!(tier, ActTier::Act);
+    }
 }

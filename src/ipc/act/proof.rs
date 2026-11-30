@@ -351,6 +351,40 @@ mod tests {
         b.iter().map(|x| format!("{x:02X}")).collect()
     }
 
+    /// 0x04 then 1..=64: the right shape, but not a point on the curve.
+    const OFF_CURVE_B64: &str =
+        "BAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0A";
+
+    #[test]
+    fn the_fingerprint_of_a_known_key_is_64_bits_of_its_hash_in_four_groups() {
+        // The expected strings were computed outside this code (SHA-256 of the
+        // 65 bytes), so a shorter or differently grouped fingerprint fails here.
+        let key = PublicKey::parse(OFF_CURVE_B64).expect("the right shape");
+        assert_eq!(fingerprint(&key), "0ED3 A6AB 957F F6F5");
+        assert_eq!(key_id(&key), "DtOmq5V_9vWaljCk");
+    }
+
+    #[test]
+    fn every_fingerprint_is_sixteen_upper_case_hex_digits_in_four_groups() {
+        for _ in 0..20 {
+            let fp = fingerprint(&TestKey::new().public());
+            let groups: Vec<&str> = fp.split(' ').collect();
+            assert_eq!(groups.len(), 4, "{fp}");
+            assert!(
+                groups.iter().all(|g| g.len() == 4
+                    && g.chars().all(|c| c.is_ascii_digit() || ('A'..='F').contains(&c))),
+                "{fp}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_point_on_the_curve_passes_the_on_curve_check() {
+        assert!(TestKey::new().public().is_on_curve());
+        let off = PublicKey::parse(OFF_CURVE_B64).expect("the shape is all `parse` checks");
+        assert!(!off.is_on_curve());
+    }
+
     #[test]
     fn a_control_character_in_any_field_is_refused() {
         assert_eq!(
