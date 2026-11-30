@@ -1,0 +1,53 @@
+{
+  "devices": [
+    {
+      "act_key_fingerprint": "6CBE AB95 D53A 1BD7",
+      "connected": false,
+      "id": "dev_1",
+      "kind": "iphone",
+      "last_seen_at": null,
+      "name": "Ada's iPhone",
+      "paired_at": "2026-11-20T10:00:00Z",
+      "revoked_at": null,
+      "revoked_by": null,
+      "tier": "supervised"
+    },
+    {
+      "connected": false,
+      "id": "dev_2",
+      "kind": "ipad",
+      "last_seen_at": null,
+      "name": "Ada's iPad",
+      "paired_at": "2026-11-20T10:00:00Z",
+      "revoked_at": null,
+      "revoked_by": null,
+      "tier": "pending"
+    },
+    {
+      "connected": false,
+      "id": "dev_3",
+      "kind": "iphone",
+      "last_seen_at": null,
+      "name": "Old iPhone",
+      "paired_at": "2026-11-20T10:00:00Z",
+      "revoked_at": null,
+      "revoked_by": null,
+      "tier": "watch"
+    }
+  ],
+  "hosts": [
+    {
+      "admin": "full",
+      "connected": false,
+      "egress": "personal",
+      "id": "host_1",
+      "kind": "satellite",
+      "last_seen_at": null,
+      "name": "sendai",
+      "paired_at": "2026-11-20T10:00:00Z",
+      "revoked_at": null,
+      "revoked_by": null
+    }
+  ],
+  "type": "devices"
+}

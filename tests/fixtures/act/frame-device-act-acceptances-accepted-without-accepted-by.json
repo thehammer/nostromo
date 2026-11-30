@@ -1,0 +1,15 @@
+{
+  "type": "device_act_acceptances",
+  "request_id": "r2",
+  "pending": [],
+  "accepted": [
+    {
+      "device_id": "dev_1",
+      "name": "Ada's iPhone",
+      "kind": "iphone",
+      "fingerprint": "6CBE AB95 D53A 1BD7",
+      "key_id": "bL6rldU6G9e770ES",
+      "accepted_at": "2026-11-30T12:05:00Z"
+    }
+  ]
+}

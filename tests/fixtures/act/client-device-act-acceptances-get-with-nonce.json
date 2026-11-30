@@ -1,0 +1,5 @@
+{
+  "type": "device_act_acceptances_get",
+  "request_id": "r7",
+  "operator_nonce": "0123456789abcdef0123456789abcdef"
+}

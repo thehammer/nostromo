@@ -1,0 +1,9 @@
+{
+  "type": "device_acceptances_report",
+  "accepted": [
+    {
+      "device_id": "dev_1",
+      "key_id": "bL6rldU6G9e770ES"
+    }
+  ]
+}

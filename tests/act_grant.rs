@@ -25,10 +25,13 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use futures::{SinkExt, StreamExt};
 use nostromo::config::{SatelliteSetup, UplinkConfig};
-use nostromo::ipc::act::{AcceptedDevice, ActAlert, ActRosterEntry, ActTier, ActTierChange};
+use nostromo::ipc::act::{
+    AcceptedDevice, AcceptedDeviceView, ActAlert, ActRosterEntry, ActRosterEntryView, ActTier,
+    ActTierChange,
+};
 use nostromo::ipc::codec::{read_frame, write_frame};
 use nostromo::ipc::decisions::DecisionRegistry;
-use nostromo::ipc::devices::{DeviceKind, Egress, RevokedBy, SatelliteAdmin};
+use nostromo::ipc::devices::{DeviceKind, DeviceSummary, Egress, RevokedBy, SatelliteAdmin};
 use nostromo::ipc::peer_verify::testing::FakePeerVerifier;
 use nostromo::ipc::protocol::{ClientMsg, HelloRole, ServerMsg, Topic, PROTOCOL_VERSION};
 use nostromo::ipc::server::Server;
@@ -423,6 +426,9 @@ fn reply_to(m: &ServerMsg, rid: &str) -> bool {
 struct View {
     pending: Vec<(String, String)>,
     accepted: Vec<(String, String)>,
+    /// The same entries as the operator app receives them, key ids and all.
+    pending_entries: Vec<ActRosterEntryView>,
+    accepted_entries: Vec<AcceptedDeviceView>,
 }
 
 impl View {
@@ -432,6 +438,15 @@ impl View {
 
     fn lists_accepted(&self, id: &str) -> bool {
         self.accepted.iter().any(|(d, _)| d == id)
+    }
+
+    /// What the operator app was shown for `id` while it waited for acceptance.
+    fn pending_entry(&self, id: &str) -> ActRosterEntryView {
+        self.pending_entries
+            .iter()
+            .find(|e| e.device_id == id)
+            .unwrap_or_else(|| panic!("{id} is not pending in {self:#?}"))
+            .clone()
     }
 }
 
@@ -448,6 +463,8 @@ fn as_view(m: &ServerMsg) -> Option<View> {
                 .iter()
                 .map(|e| (e.device_id.clone(), e.fingerprint.clone()))
                 .collect(),
+            pending_entries: pending.clone(),
+            accepted_entries: accepted.clone(),
         }),
         _ => None,
     }
@@ -745,6 +762,9 @@ struct FakePrimary {
     to_sat: tokio::sync::mpsc::UnboundedSender<String>,
 }
 
+/// Queued in place of a frame: close the satellite's connection (it reconnects).
+const DROP_THE_CONNECTION: &str = "\u{0}drop";
+
 async fn fake_primary() -> FakePrimary {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -776,6 +796,9 @@ async fn fake_primary() -> FakePrimary {
                         _ => break,
                     },
                     Some(down_frame) = down.recv() => {
+                        if down_frame == DROP_THE_CONNECTION {
+                            break;
+                        }
                         ws.send(Message::Text(down_frame)).await.unwrap();
                     }
                 }
@@ -817,6 +840,41 @@ impl FakePrimary {
         self.to_sat
             .send(serde_json::to_string(frame).unwrap())
             .unwrap();
+    }
+
+    /// End the satellite's uplink connection; it dials again. Wait for the
+    /// next `hello` (see [`hellos`](Self::hellos)) before sending anything.
+    fn drop_connection(&self) {
+        self.to_sat.send(DROP_THE_CONNECTION.to_string()).unwrap();
+    }
+
+    /// How many times a satellite has said hello (once per connection).
+    fn hellos(&self) -> usize {
+        self.frames()
+            .iter()
+            .filter(|f| f["msg"]["type"] == "hello")
+            .count()
+    }
+
+    /// The accepted lists of every report the satellite has sent, in order.
+    fn reports(&self) -> Vec<Vec<(String, String)>> {
+        self.frames()
+            .iter()
+            .filter(|f| f["msg"]["type"] == "device_acceptances_report")
+            .map(|f| {
+                f["msg"]["accepted"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|d| {
+                        (
+                            d["device_id"].as_str().unwrap().to_string(),
+                            d["key_id"].as_str().unwrap().to_string(),
+                        )
+                    })
+                    .collect()
+            })
+            .collect()
     }
 
     /// A roster from one primary boot whose sequence rises on every call.
@@ -1940,4 +1998,1142 @@ async fn the_registry_never_prints_a_key_or_token() {
         !on_disk.contains(&phone.token),
         "devices.json holds a token"
     );
+}
+
+// ── the fingerprint, wherever a human reads it ───────────────────────────────
+
+/// 16 upper-case hex digits in four groups of four: `4F2A 91C3 7B10 E5D2`.
+fn assert_sixteen_hex_digits(fp: &str, from: &str) {
+    let groups: Vec<&str> = fp.split(' ').collect();
+    assert_eq!(groups.len(), 4, "{from}: {fp:?}");
+    assert!(
+        groups.iter().all(|g| g.len() == 4
+            && g.chars()
+                .all(|c| c.is_ascii_digit() || ('A'..='F').contains(&c))),
+        "{from}: {fp:?} is not 16 upper-case hex digits in four groups"
+    );
+}
+
+#[tokio::test]
+async fn the_fingerprint_is_sixteen_hex_digits_in_four_groups_wherever_it_is_shown() {
+    let (primary, mut admin, sat, mut app) = primary_with_personal_sat().await;
+    let mut phone = Phone::new(&primary, "Phone").await;
+    let key = DeviceKey::new();
+    grant_act(&mut admin, &mut phone, &key).await;
+
+    // The primary's device list.
+    let (_, listed_fp, _) = listed(&mut admin, &phone.id).await;
+    let listed_fp = listed_fp.expect("a fingerprint on Act");
+    assert_sixteen_hex_digits(&listed_fp, "the device list");
+    assert_eq!(listed_fp, key.fingerprint());
+
+    // The satellite's view while the human decides, and after.
+    let view = app.wait_pending(&phone).await;
+    let shown = view.pending_entry(&phone.id).fingerprint;
+    assert_sixteen_hex_digits(&shown, "the satellite's pending view");
+    assert_eq!(shown, key.fingerprint());
+    app.accept(&phone.id, &key.key_id(), true).await;
+    let view = app
+        .wait_view("accepted", |v| v.lists_accepted(&phone.id))
+        .await;
+    let kept = &view.accepted_entries[0].fingerprint;
+    assert_sixteen_hex_digits(kept, "the satellite's accepted view");
+    assert_eq!(*kept, key.fingerprint());
+    assert!(sat.server.device_accepted(&phone.id).is_some());
+
+    // `nostromo device list`.
+    let client = nostromo::ipc::DaemonClient::connect(&primary.socket_path)
+        .await
+        .expect("connect to the daemon");
+    let mut out = Shared::default();
+    nostromo::device_cli::list(&client, false, &mut out)
+        .await
+        .expect("device list ran");
+    assert!(
+        out.text().contains(&format!("act {}", key.fingerprint())),
+        "{}",
+        out.text()
+    );
+}
+
+// ── a phone that connects after the raise is still offered the grant ─────────
+
+/// The offer among `frames`, if there is one.
+fn offer_in(frames: &[ServerMsg]) -> Option<Offer> {
+    frames.iter().find_map(|m| match m {
+        ServerMsg::DeviceActOffer {
+            grant_id,
+            challenge,
+            expires_at,
+        } => Some(Offer {
+            grant_id: grant_id.clone(),
+            challenge: challenge.clone(),
+            expires_at: *expires_at,
+        }),
+        _ => None,
+    })
+}
+
+/// Connect a phone that was minted and is not connected yet.
+async fn connect(primary: &Rig, minted: &Minted) -> Phone {
+    Phone {
+        id: minted.device_id.clone(),
+        token: minted.token.clone(),
+        conn: primary.device(&minted.token, &[], vec![]).await,
+    }
+}
+
+/// Another connection of the same phone (same credential).
+async fn reconnect(primary: &Rig, of: &Phone) -> Phone {
+    Phone {
+        id: of.id.clone(),
+        token: of.token.clone(),
+        conn: primary.device(&of.token, &[], vec![]).await,
+    }
+}
+
+/// Raise `id` (a phone nobody is connected as) and wait for the primary to list it pending.
+async fn raise_unconnected(admin: &mut Conn, id: &str) {
+    admin
+        .send(&ClientMsg::DeviceSetTier {
+            request_id: request_id(),
+            device: id.to_string(),
+            tier: ActTierChange::Act,
+        })
+        .await;
+    admin
+        .next_matching("the list with the device pending", |m| {
+            matches!(m, ServerMsg::Devices { devices, .. }
+                if devices.iter().any(|d| d.id == id && d.tier == Some(ActTier::Pending)))
+        })
+        .await;
+}
+
+/// The frames a freshly connected phone started with: its state, and whether it was offered a grant.
+fn first_frames(phone: &mut Phone) -> (State, Option<Offer>) {
+    let frames = phone.conn.take_all();
+    let state = frames
+        .iter()
+        .find_map(as_state)
+        .unwrap_or_else(|| panic!("no Act state on connect: {frames:#?}"));
+    (state, offer_in(&frames))
+}
+
+#[tokio::test]
+async fn a_phone_that_connects_after_the_raise_is_offered_the_open_grant_and_can_confirm_it() {
+    let primary = Rig::new().await;
+    let mut admin = primary.unix(vec![Topic::Devices], false).await;
+    let minted = primary.mint_device("Phone");
+    let key = DeviceKey::new();
+    // Raised while nobody is connected as the phone: the offer reaches no one.
+    raise_unconnected(&mut admin, &minted.device_id).await;
+
+    let mut phone = connect(&primary, &minted).await;
+    let (state, offer) = first_frames(&mut phone);
+    assert_eq!(
+        (state.tier, state.key_id, state.alert),
+        (ActTier::Pending, None, None)
+    );
+    let offer = offer.expect("the open raise is offered to the phone that connects");
+    let left = offer.expires_at - chrono::Utc::now();
+    assert!(
+        left > chrono::Duration::minutes(9) && left <= chrono::Duration::minutes(10),
+        "{left}"
+    );
+
+    // The offer it was given is one it can finish.
+    phone.confirm(&key, &offer).await;
+    let acted = phone.state("Act", |s| s.tier == ActTier::Act).await;
+    assert_eq!(acted.key_id, Some(key.key_id()));
+    assert_eq!(
+        listed(&mut admin, &minted.device_id).await,
+        (Some(ActTier::Act), Some(key.fingerprint()), false)
+    );
+}
+
+#[tokio::test]
+async fn the_offer_a_late_connection_gets_is_the_grant_the_raise_made() {
+    let primary = Rig::new().await;
+    let mut admin = primary.unix(vec![Topic::Devices], false).await;
+    let mut witness = Phone::new(&primary, "Phone").await;
+    let live = raise_for(&mut admin, &mut witness).await;
+
+    let mut late = reconnect(&primary, &witness).await;
+    let (state, again) = first_frames(&mut late);
+    assert_eq!(state.tier, ActTier::Pending);
+    let again = again.expect("offered again");
+    assert_eq!(
+        (&again.grant_id, &again.challenge, again.expires_at),
+        (&live.grant_id, &live.challenge, live.expires_at),
+        "the same grant, not a new raise"
+    );
+
+    // Either connection can answer it, once.
+    let key = DeviceKey::new();
+    late.confirm(&key, &again).await;
+    late.state("Act", |s| s.tier == ActTier::Act).await;
+    witness.state("Act", |s| s.tier == ActTier::Act).await;
+}
+
+#[tokio::test]
+async fn once_the_device_confirmed_a_connecting_phone_is_not_offered_the_grant_again() {
+    let primary = Rig::new().await;
+    let mut admin = primary.unix(vec![Topic::Devices], false).await;
+    let mut phone = Phone::new(&primary, "Phone").await;
+    let key = DeviceKey::new();
+    grant_act(&mut admin, &mut phone, &key).await;
+
+    let mut again = reconnect(&primary, &phone).await;
+    let (state, offer) = first_frames(&mut again);
+    assert_eq!((state.tier, state.key_id), (ActTier::Act, Some(key.key_id())));
+    assert!(offer.is_none(), "a granted raise was offered again");
+}
+
+#[tokio::test]
+async fn once_the_raise_lapsed_a_connecting_phone_is_not_offered_the_grant() {
+    let primary = Rig::new().await;
+    primary
+        .registry
+        .set_act_raise_ttl(Duration::from_millis(300));
+    let mut admin = primary.unix(vec![Topic::Devices], false).await;
+    let minted = primary.mint_device("Phone");
+    raise_unconnected(&mut admin, &minted.device_id).await;
+    Rig::wait_until("the raise to lapse", || {
+        primary
+            .registry
+            .act_tier(&minted.device_id, Instant::now())
+            .0
+            == ActTier::Watch
+    })
+    .await;
+
+    let mut phone = connect(&primary, &minted).await;
+    let (state, offer) = first_frames(&mut phone);
+    assert_eq!((state.tier, state.key_id), (ActTier::Watch, None));
+    assert!(offer.is_none(), "a lapsed raise was offered");
+}
+
+#[tokio::test]
+async fn a_raise_past_its_deadline_is_not_offered_even_before_the_lapse_timer_runs() {
+    let primary = Rig::new().await;
+    primary
+        .registry
+        .set_act_raise_ttl(Duration::from_millis(150));
+    let minted = primary.mint_device("Phone");
+    // Raised straight in the registry: no lapse timer exists to clean it up, so
+    // only the deadline itself can keep the offer back.
+    primary
+        .registry
+        .raise_act(&minted.device_id, Instant::now())
+        .expect("a raise");
+    Rig::wait_until("the deadline to pass", || {
+        primary
+            .registry
+            .act_tier(&minted.device_id, Instant::now())
+            .0
+            == ActTier::Watch
+    })
+    .await;
+
+    let mut phone = connect(&primary, &minted).await;
+    let (state, offer) = first_frames(&mut phone);
+    assert_eq!(state.tier, ActTier::Watch);
+    assert!(offer.is_none(), "an expired raise was offered");
+}
+
+#[tokio::test]
+async fn a_withdrawn_raise_is_not_offered_to_a_connecting_phone() {
+    let primary = Rig::new().await;
+    let mut admin = primary.unix(vec![Topic::Devices], false).await;
+    let minted = primary.mint_device("Phone");
+    raise_unconnected(&mut admin, &minted.device_id).await;
+    withdraw(&mut admin, &minted.device_id).await;
+    assert_eq!(
+        listed(&mut admin, &minted.device_id).await,
+        (Some(ActTier::Watch), None, false)
+    );
+
+    let mut phone = connect(&primary, &minted).await;
+    let (state, offer) = first_frames(&mut phone);
+    assert_eq!(state.tier, ActTier::Watch);
+    assert!(offer.is_none(), "a withdrawn raise was offered");
+}
+
+#[tokio::test]
+async fn a_raise_voided_by_three_bad_proofs_is_not_offered_to_a_connecting_phone() {
+    let primary = Rig::new().await;
+    let mut admin = primary.unix(vec![Topic::Devices], false).await;
+    let mut phone = Phone::new(&primary, "Phone").await;
+    let key = DeviceKey::new();
+    let offer = raise_for(&mut admin, &mut phone).await;
+    for _ in 0..3 {
+        phone
+            .send_confirm(&offer.grant_id, &key.public_b64(), "AAAA")
+            .await;
+        phone
+            .conn
+            .next_matching(
+                "a refusal",
+                |m| matches!(m, ServerMsg::Error { message } if message == "act_bad_proof"),
+            )
+            .await;
+    }
+
+    let mut again = reconnect(&primary, &phone).await;
+    let (state, offer) = first_frames(&mut again);
+    assert_eq!((state.tier, state.key_id), (ActTier::Watch, None));
+    assert!(offer.is_none(), "a voided raise was offered");
+}
+
+#[tokio::test]
+async fn a_device_is_never_offered_another_devices_grant() {
+    let primary = Rig::new().await;
+    let mut admin = primary.unix(vec![Topic::Devices], false).await;
+    let mut bystander = Phone::new(&primary, "Bystander").await;
+    let raised = primary.mint_device("Raised");
+    raise_unconnected(&mut admin, &raised.device_id).await;
+
+    // Connected before the raise, and connecting after it.
+    bystander.conn.sync().await;
+    assert!(offer_in(&bystander.conn.take_all()).is_none());
+    let other = primary.mint_device("Other");
+    let mut other = connect(&primary, &other).await;
+    let (state, offer) = first_frames(&mut other);
+    assert_eq!(state.tier, ActTier::Watch);
+    assert!(offer.is_none(), "another device's grant was offered");
+
+    // The raised device itself is offered it.
+    let mut phone = connect(&primary, &raised).await;
+    let (state, offer) = first_frames(&mut phone);
+    assert_eq!(state.tier, ActTier::Pending);
+    assert!(offer.is_some());
+}
+
+// ── what the satellite's human is shown is what is accepted ──────────────────
+
+#[tokio::test]
+async fn an_accept_built_only_from_the_satellites_pending_entry_is_accepted() {
+    let (primary, mut admin, sat, mut app) = primary_with_personal_sat().await;
+    let mut phone = Phone::new(&primary, "Phone").await;
+    let key = DeviceKey::new();
+    grant_act(&mut admin, &mut phone, &key).await;
+
+    // Everything the accept carries comes from what the view said.
+    let shown = app.wait_pending(&phone).await.pending_entry(&phone.id);
+    let reply = app.accept(&shown.device_id, &shown.key_id, true).await;
+    let view = as_view(&reply).unwrap_or_else(|| panic!("refused: {reply:?}"));
+    assert!(view.lists_accepted(&phone.id) && !view.lists_pending(&phone.id));
+    // What it pinned is the phone's key, by the contract's own arithmetic.
+    assert_eq!(
+        sat.server.device_accepted(&phone.id),
+        Some(AcceptedDevice {
+            device_id: phone.id.clone(),
+            key_id: key.key_id(),
+        })
+    );
+    phone
+        .state("the host accepting", |s| s.hosts == ["sat"])
+        .await;
+}
+
+#[tokio::test]
+async fn an_accept_from_a_view_the_primary_has_since_re_keyed_is_refused_as_key_changed() {
+    let fake = fake_primary().await;
+    let sat = start(
+        fake.url(),
+        "tok",
+        "sat",
+        Egress::Personal,
+        SatelliteAdmin::Full,
+    );
+    fake.wait_for("subscribe", |f| f["msg"]["type"] == "subscribe")
+        .await;
+    let mut app = App::connect(&sat.socket).await;
+    let (old, new) = (DeviceKey::new(), DeviceKey::new());
+
+    fake.send_roster(vec![roster_entry("dev_rekey", "Phone", &old)]);
+    let seen = app
+        .wait_view("the device pending", |v| v.lists_pending("dev_rekey"))
+        .await
+        .pending_entry("dev_rekey");
+    assert_eq!(
+        (seen.fingerprint.as_str(), seen.key_id.as_str()),
+        (old.fingerprint().as_str(), old.key_id().as_str())
+    );
+
+    // The primary re-keys the device between the view and the accept.
+    fake.send_roster(vec![roster_entry("dev_rekey", "Phone", &new)]);
+    let shown = app
+        .wait_view("the new key", |v| {
+            v.pending_entries
+                .iter()
+                .any(|e| e.device_id == "dev_rekey" && e.key_id == new.key_id())
+        })
+        .await
+        .pending_entry("dev_rekey");
+    // A view rendered after the re-key shows the new key, in both forms.
+    assert_eq!(
+        (shown.fingerprint.as_str(), shown.key_id.as_str()),
+        (new.fingerprint().as_str(), new.key_id().as_str())
+    );
+
+    let stale = app.accept(&seen.device_id, &seen.key_id, true).await;
+    assert_eq!(refusal(&stale), Some("key_changed"), "{stale:?}");
+    assert!(sat.server.device_accepted("dev_rekey").is_none());
+
+    // What the human is shown now can be accepted.
+    let reply = app.accept(&shown.device_id, &shown.key_id, true).await;
+    assert!(as_view(&reply).is_some_and(|v| v.lists_accepted("dev_rekey")));
+    assert_eq!(
+        sat.server.device_accepted("dev_rekey"),
+        Some(AcceptedDevice {
+            device_id: "dev_rekey".into(),
+            key_id: new.key_id(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn an_acceptance_records_who_accepted_it_as_user_at_host() {
+    let (primary, mut admin, sat, mut app) = primary_with_personal_sat().await;
+    let mut phone = Phone::new(&primary, "Phone").await;
+    let key = DeviceKey::new();
+    grant_act(&mut admin, &mut phone, &key).await;
+    app.wait_pending(&phone).await;
+    let reply = app.accept(&phone.id, &key.key_id(), true).await;
+
+    let view = as_view(&reply).expect("the new view");
+    let entry = &view.accepted_entries[0];
+    assert_eq!(entry.key_id, key.key_id());
+    let by = entry.accepted_by.as_deref().expect("who accepted it");
+    let (user, host) = by.split_once('@').unwrap_or_else(|| panic!("{by:?}"));
+    assert!(!user.is_empty() && !host.is_empty(), "{by:?}");
+
+    // It is in the record on disk too, which is what an audit reads.
+    let on_disk: Value =
+        serde_json::from_slice(&std::fs::read(acceptance_file(&sat)).unwrap()).unwrap();
+    let record = on_disk["accepted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["device_id"] == phone.id.as_str())
+        .unwrap_or_else(|| panic!("no record in {on_disk}"));
+    assert_eq!(record["accepted_by"], by);
+    assert_eq!(record["key_id"], key.key_id().as_str());
+}
+
+// ── Act verbs from the network ───────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_paired_phone_and_a_tcp_peer_cannot_raise_or_withdraw_act() {
+    let primary = Rig::new().await;
+    let mut admin = primary.unix(vec![Topic::Devices], false).await;
+    let mut meddler = Phone::new(&primary, "Meddler").await;
+    let mut raised = Phone::new(&primary, "Raised").await;
+    let mut holder = Phone::new(&primary, "Holder").await;
+    let key = DeviceKey::new();
+    grant_act(&mut admin, &mut holder, &key).await;
+    holder.forget();
+    raised.forget();
+    meddler.forget();
+    let raised_before = listed(&mut admin, &raised.id).await;
+    let holder_before = listed(&mut admin, &holder.id).await;
+    let meddler_before = listed(&mut admin, &meddler.id).await;
+    assert_eq!(raised_before, (Some(ActTier::Watch), None, false));
+    assert_eq!(
+        holder_before,
+        (Some(ActTier::Act), Some(key.fingerprint()), false)
+    );
+
+    let mut tcp = primary.tcp_raw().await;
+    tcp.handshake(&[], vec![], false).await;
+    let attempts = [
+        (raised.id.clone(), ActTierChange::Act),
+        (meddler.id.clone(), ActTierChange::Act),
+        (holder.id.clone(), ActTierChange::Watch),
+        ("Holder".to_string(), ActTierChange::Watch),
+    ];
+    for (who, conn) in [("a paired phone", &mut meddler.conn), ("a TCP peer", &mut tcp)] {
+        for (device, tier) in &attempts {
+            conn.send(&ClientMsg::DeviceSetTier {
+                request_id: request_id(),
+                device: device.clone(),
+                tier: *tier,
+            })
+            .await;
+            // The first frame that answers it is the network refusal: not a
+            // device list, an admin error or an offer.
+            let answer = conn
+                .next_matching("the answer", |m| {
+                    matches!(
+                        m,
+                        ServerMsg::Error { .. }
+                            | ServerMsg::Devices { .. }
+                            | ServerMsg::DeviceAdminError { .. }
+                            | ServerMsg::DeviceActOffer { .. }
+                    )
+                })
+                .await;
+            assert!(
+                matches!(&answer, ServerMsg::Error { message }
+                    if message.contains("requires_secure_connection")),
+                "{who} sent {tier:?} for {device}: {answer:?}"
+            );
+        }
+        conn.sync().await;
+        assert!(
+            conn.take_all().iter().all(|m| !matches!(
+                m,
+                ServerMsg::Devices { .. }
+                    | ServerMsg::DeviceAdminError { .. }
+                    | ServerMsg::DeviceActOffer { .. }
+            )),
+            "{who} was answered as an admin"
+        );
+    }
+
+    // Nothing changed, and nobody was offered or told anything.
+    assert_eq!(listed(&mut admin, &raised.id).await, raised_before);
+    assert_eq!(listed(&mut admin, &holder.id).await, holder_before);
+    assert_eq!(listed(&mut admin, &meddler.id).await, meddler_before);
+    assert!(primary
+        .registry
+        .open_offer(&raised.id, Instant::now())
+        .is_none());
+    assert!(primary
+        .registry
+        .open_offer(&meddler.id, Instant::now())
+        .is_none());
+    for phone in [&mut raised, &mut holder, &mut meddler] {
+        phone.conn.sync().await;
+        let frames = phone.conn.take_all();
+        assert!(
+            frames.iter().all(|m| !matches!(m, ServerMsg::DeviceActOffer { .. })),
+            "{frames:#?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .filter_map(as_state)
+                .all(|s| s.tier == ActTier::Watch || s.tier == ActTier::Act),
+            "{frames:#?}"
+        );
+    }
+    // The holder still holds Act, with the same key.
+    assert_eq!(
+        primary
+            .registry
+            .act_tier(&holder.id, Instant::now()),
+        (ActTier::Act, Some(key.key_id()))
+    );
+}
+
+// ── roster freshness, end to end ─────────────────────────────────────────────
+
+/// A satellite on a hand-written primary that has accepted `dev_replay`, then
+/// been told (roster 101) that the device is gone.
+async fn satellite_that_accepted_then_lost_a_device() -> (FakePrimary, Sat, App, ActRosterEntry) {
+    let fake = fake_primary().await;
+    let sat = start(
+        fake.url(),
+        "tok",
+        "sat",
+        Egress::Personal,
+        SatelliteAdmin::Full,
+    );
+    fake.wait_for("subscribe", |f| f["msg"]["type"] == "subscribe")
+        .await;
+    let mut app = App::connect(&sat.socket).await;
+    let key = DeviceKey::new();
+    let entry = roster_entry("dev_replay", "Phone", &key);
+
+    fake.send_roster_as("boot-a", 100, vec![entry.clone()]);
+    app.wait_view("pending", |v| v.lists_pending("dev_replay"))
+        .await;
+    app.accept("dev_replay", &key.key_id(), true).await;
+    assert!(sat.server.device_accepted("dev_replay").is_some());
+    fake.wait_for_report_of("dev_replay", &key.key_id()).await;
+
+    // The primary revokes the device: the next roster lists nothing.
+    fake.send_roster_as("boot-a", 101, vec![]);
+    Rig::wait_until("the satellite to stop accepting", || {
+        sat.server.device_accepted("dev_replay").is_none()
+    })
+    .await;
+    app.wait_view("nothing accepted", |v| v.accepted.is_empty())
+        .await;
+    (fake, sat, app, entry)
+}
+
+/// How many reports ever listed `device_id` as accepted.
+fn reports_listing(fake: &FakePrimary, device_id: &str) -> usize {
+    fake.reports()
+        .iter()
+        .filter(|r| r.iter().any(|(d, _)| d == device_id))
+        .count()
+}
+
+/// Send a fresh roster that lists only a marker device, and wait until the
+/// satellite's app shows it: every earlier frame has been handled by then.
+async fn pass_a_marker(fake: &FakePrimary, app: &mut App, seq: u64) {
+    let marker = roster_entry("dev_marker", "Marker", &DeviceKey::new());
+    fake.send_roster_as("boot-a", seq, vec![marker]);
+    app.next_matching("the marker roster applied", |m| {
+        as_view(m).is_some_and(|v| v.lists_pending("dev_marker"))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_replay_of_an_older_roster_does_not_give_a_revoked_device_its_acceptance_back() {
+    let (fake, sat, mut app, entry) = satellite_that_accepted_then_lost_a_device().await;
+    let reported = reports_listing(&fake, "dev_replay");
+    app.inbox.retain(|m| as_view(m).is_none());
+
+    // The roster from before the revoke, sent again.
+    fake.send_roster_as("boot-a", 100, vec![entry]);
+    pass_a_marker(&fake, &mut app, 102).await;
+
+    assert!(sat.server.device_accepted("dev_replay").is_none());
+    assert_eq!(
+        reports_listing(&fake, "dev_replay"),
+        reported,
+        "the satellite reported the device accepted again"
+    );
+    assert!(
+        app.inbox
+            .iter()
+            .filter_map(as_view)
+            .all(|v| !v.lists_accepted("dev_replay")),
+        "the operator app was shown the device accepted again"
+    );
+}
+
+#[tokio::test]
+async fn a_replay_after_the_uplink_drops_and_reconnects_is_refused_too() {
+    let (fake, sat, mut app, entry) = satellite_that_accepted_then_lost_a_device().await;
+    let subscribes = |f: &FakePrimary| {
+        f.frames()
+            .iter()
+            .filter(|f| f["msg"]["type"] == "subscribe")
+            .count()
+    };
+    let before = subscribes(&fake);
+    fake.drop_connection();
+    Rig::wait_until("the satellite to dial again", || {
+        fake.hellos() >= 2 && subscribes(&fake) > before
+    })
+    .await;
+    let reported = reports_listing(&fake, "dev_replay");
+    app.inbox.retain(|m| as_view(m).is_none());
+
+    // On the new connection the old roster arrives first, then a fresh one.
+    fake.send_roster_as("boot-a", 100, vec![entry.clone()]);
+    pass_a_marker(&fake, &mut app, 102).await;
+    assert!(sat.server.device_accepted("dev_replay").is_none());
+    assert_eq!(
+        reports_listing(&fake, "dev_replay"),
+        reported,
+        "the satellite reported the device accepted again"
+    );
+    assert!(
+        app.inbox
+            .iter()
+            .filter_map(as_view)
+            .all(|v| !v.lists_accepted("dev_replay")),
+        "the operator app was shown the device accepted again"
+    );
+
+    // A fresh roster that lists the device does bring the acceptance back.
+    fake.send_roster_as("boot-a", 103, vec![entry]);
+    Rig::wait_until("the fresh roster to apply", || {
+        sat.server.device_accepted("dev_replay").is_some()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_roster_from_another_primary_boot_inside_one_uplink_session_changes_nothing() {
+    let (fake, sat, mut app, entry) = satellite_that_accepted_then_lost_a_device().await;
+    app.inbox.retain(|m| as_view(m).is_none());
+
+    // A foreign boot, even with a far higher sequence number.
+    fake.send_roster_as("boot-b", 9_999_999, vec![entry]);
+    pass_a_marker(&fake, &mut app, 102).await;
+    assert!(sat.server.device_accepted("dev_replay").is_none());
+    assert!(
+        app.inbox
+            .iter()
+            .filter_map(as_view)
+            .all(|v| !v.lists_accepted("dev_replay")),
+        "a roster from another boot was applied"
+    );
+}
+
+#[tokio::test]
+async fn the_primary_numbers_its_rosters_upwards_and_a_restart_has_a_new_boot_and_higher_numbers() {
+    let primary = Rig::new().await;
+    let stamp = |m: ServerMsg| match m {
+        ServerMsg::DeviceActRoster { boot, seq, .. } => (boot, seq),
+        other => panic!("not a roster: {other:?}"),
+    };
+    let stamps: Vec<(String, u64)> = (0..5).map(|_| stamp(primary.hub.roster_msg())).collect();
+    let (boot, last) = stamps.last().cloned().unwrap();
+    assert!(!boot.is_empty());
+    assert!(stamps.iter().all(|(b, _)| *b == boot), "one boot: {stamps:?}");
+    assert!(
+        stamps.windows(2).all(|w| w[0].1 < w[1].1),
+        "strictly increasing: {stamps:?}"
+    );
+
+    // A restarted primary: a new hub, a little later by the wall clock.
+    Rig::wait_until("the clock to move past the last sequence", || {
+        chrono::Utc::now().timestamp_millis() as u64 > last + 1
+    })
+    .await;
+    let dir = TempDir::new().unwrap();
+    let registry = Arc::new(
+        nostromo::ipc::devices::DeviceRegistry::load(&dir.path().join("devices.json")).unwrap(),
+    );
+    let restarted = nostromo::ipc::device_hub::DeviceHub::new(
+        registry,
+        Duration::from_secs(300),
+        "127.0.0.1".into(),
+        1,
+    );
+    let (new_boot, new_seq) = stamp(restarted.roster_msg());
+    assert_ne!(new_boot, boot, "a restart is a new boot");
+    assert!(
+        new_seq > last,
+        "a restart goes on above where the last run got to: {new_seq} <= {last}"
+    );
+}
+
+#[tokio::test]
+async fn every_roster_the_primary_sends_a_personal_satellite_is_numbered_above_the_last() {
+    let primary = Rig::new().await;
+    let mut admin = primary.unix(vec![Topic::Devices], false).await;
+    let mut personal = raw_sat(
+        &primary,
+        "sat2",
+        Egress::Personal,
+        SatelliteAdmin::RevokeOnly,
+    )
+    .await;
+    let mut phone = Phone::new(&primary, "Phone").await;
+    let key = DeviceKey::new();
+    grant_act(&mut admin, &mut phone, &key).await;
+    withdraw(&mut admin, &phone.id).await;
+    phone.state("Watch", |s| s.tier == ActTier::Watch).await;
+    personal.settle().await;
+
+    let rosters: Vec<(String, u64)> = personal
+        .roster_frames()
+        .iter()
+        .map(|f| {
+            (
+                f["msg"]["boot"].as_str().expect("a boot").to_string(),
+                f["msg"]["seq"].as_u64().expect("a seq"),
+            )
+        })
+        .collect();
+    assert!(
+        rosters.len() >= 3,
+        "one on connect, one per change: {rosters:?}"
+    );
+    assert!(rosters.iter().all(|(b, _)| *b == rosters[0].0), "{rosters:?}");
+    assert!(
+        rosters.windows(2).all(|w| w[0].1 < w[1].1),
+        "strictly increasing: {rosters:?}"
+    );
+}
+
+// ── `nostromo device act`: how a raise ends, as the operator reads it ─────────
+
+use nostromo::device_cli;
+
+/// A `Write` the test can read while the command is still running.
+#[derive(Clone, Default)]
+struct Shared(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Shared {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Shared {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+/// Start `device act <who>` against the daemon at `socket`, and wait until it
+/// has raised (it prints `Raised:`). The running command and what it prints.
+async fn run_act_at(socket: &Path, who: &str) -> (tokio::task::JoinHandle<i32>, Shared) {
+    let client = nostromo::ipc::DaemonClient::connect(socket)
+        .await
+        .expect("connect to the daemon");
+    let out = Shared::default();
+    let printed = out.clone();
+    let who = who.to_string();
+    let command = tokio::spawn(async move {
+        let mut out = out;
+        device_cli::act(&client, &who, &mut out)
+            .await
+            .expect("device act ran")
+    });
+    let started = Instant::now();
+    while !printed.text().contains("Raised:") {
+        assert!(
+            started.elapsed() < READ_TIMEOUT,
+            "no raise printed: {:?}",
+            printed.text()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (command, printed)
+}
+
+async fn run_act(primary: &Rig, who: &str) -> (tokio::task::JoinHandle<i32>, Shared) {
+    run_act_at(&primary.socket_path, who).await
+}
+
+/// The exit code once the command has ended.
+async fn ended(command: tokio::task::JoinHandle<i32>) -> i32 {
+    tokio::time::timeout(READ_TIMEOUT, command)
+        .await
+        .expect("the command to end")
+        .expect("the command did not panic")
+}
+
+/// The next offer the phone is sent.
+async fn next_offer(phone: &mut Phone) -> Offer {
+    offer_in(&[phone
+        .conn
+        .next_matching("the Act offer", |m| {
+            matches!(m, ServerMsg::DeviceActOffer { .. })
+        })
+        .await])
+    .unwrap()
+}
+
+/// Which of the four endings' lines `text` carries.
+fn endings_in(text: &str) -> Vec<&'static str> {
+    [
+        ("contested", device_cli::ACT_CONTESTED_LINE),
+        ("bad proofs", device_cli::ACT_BAD_PROOFS_LINE),
+        ("lapsed", device_cli::ACT_LAPSED_LINE),
+        ("cancelled", device_cli::ACT_CANCELLED_LINE),
+    ]
+    .into_iter()
+    .filter(|(_, line)| text.contains(line))
+    .map(|(name, _)| name)
+    .collect()
+}
+
+#[tokio::test]
+async fn device_act_prints_the_confirmed_line_with_the_sixteen_digit_fingerprint() {
+    let primary = Rig::new().await;
+    let mut phone = Phone::new(&primary, "Phone").await;
+    let key = DeviceKey::new();
+    let (command, printed) = run_act(&primary, "Phone").await;
+    let offer = next_offer(&mut phone).await;
+    phone.confirm(&key, &offer).await;
+
+    assert_eq!(ended(command).await, device_cli::EXIT_OK);
+    let text = printed.text();
+    assert!(
+        text.contains(&device_cli::act_confirmed_line(
+            "Phone",
+            Some(&key.fingerprint())
+        )),
+        "{text}"
+    );
+    assert!(text.contains(&key.fingerprint()), "{text}");
+    assert_sixteen_hex_digits(&key.fingerprint(), "the test's own arithmetic");
+    assert_eq!(endings_in(&text), Vec::<&str>::new(), "{text}");
+}
+
+#[tokio::test]
+async fn device_act_says_three_bad_proofs_voided_the_raise() {
+    let primary = Rig::new().await;
+    let mut phone = Phone::new(&primary, "Phone").await;
+    let key = DeviceKey::new();
+    let (command, printed) = run_act(&primary, "Phone").await;
+    let offer = next_offer(&mut phone).await;
+    for _ in 0..3 {
+        phone
+            .send_confirm(&offer.grant_id, &key.public_b64(), "AAAA")
+            .await;
+    }
+
+    assert_eq!(ended(command).await, device_cli::EXIT_FAILED);
+    let text = printed.text();
+    assert!(text.contains(device_cli::ACT_BAD_PROOFS_LINE), "{text}");
+    assert_eq!(endings_in(&text), ["bad proofs"], "{text}");
+    assert!(!text.contains("Confirmed"), "{text}");
+}
+
+/// The frames `admin` read after `mark`, as JSON.
+fn frames_after(admin: &Conn, mark: usize) -> Vec<Value> {
+    admin.raw[mark..]
+        .iter()
+        .map(|t| serde_json::from_str(t).unwrap())
+        .collect()
+}
+
+/// Where in `frames` a broadcast `DeviceAdminError` with `reason` is, and where the
+/// first device list showing `device_id` on Watch is.
+fn reason_and_watch_list(frames: &[Value], reason: &str, device_id: &str) -> (usize, usize) {
+    let why = frames
+        .iter()
+        .position(|f| {
+            f["type"] == "device_admin_error" && f["request_id"] == "" && f["reason"] == reason
+        })
+        .unwrap_or_else(|| panic!("no broadcast {reason}: {frames:#?}"));
+    let back_on_watch = frames
+        .iter()
+        .position(|f| {
+            f["type"] == "devices"
+                && f["devices"].as_array().is_some_and(|d| {
+                    d.iter()
+                        .any(|d| d["id"] == device_id && d["tier"] == "watch")
+                })
+        })
+        .unwrap_or_else(|| panic!("no list with the device on Watch: {frames:#?}"));
+    (why, back_on_watch)
+}
+
+#[tokio::test]
+async fn three_bad_proofs_are_announced_to_admin_clients_before_the_list_shows_the_device_back_on_watch(
+) {
+    let primary = Rig::new().await;
+    let mut admin = primary.unix(vec![Topic::Devices], false).await;
+    let mut phone = Phone::new(&primary, "Phone").await;
+    let key = DeviceKey::new();
+    let offer = raise_for(&mut admin, &mut phone).await;
+    admin.sync().await;
+    admin.take_all();
+    let mark = admin.raw.len();
+
+    for _ in 0..3 {
+        phone
+            .send_confirm(&offer.grant_id, &key.public_b64(), "AAAA")
+            .await;
+    }
+    admin
+        .next_matching("the bad-proofs notice", |m| {
+            refusal(m) == Some("act_bad_proofs")
+        })
+        .await;
+    admin.sync().await;
+    let frames = frames_after(&admin, mark);
+    let (why, watch) = reason_and_watch_list(&frames, "act_bad_proofs", &phone.id);
+    assert!(why < watch, "{frames:#?}");
+}
+
+#[tokio::test]
+async fn a_second_key_is_announced_to_admin_clients_before_the_list_shows_the_device_back_on_watch()
+{
+    let primary = Rig::new().await;
+    let mut admin = primary.unix(vec![Topic::Devices], false).await;
+    let mut phone = Phone::new(&primary, "Phone").await;
+    let (first, second) = (DeviceKey::new(), DeviceKey::new());
+    let offer = grant_act(&mut admin, &mut phone, &first).await;
+    admin.sync().await;
+    admin.take_all();
+    let mark = admin.raw.len();
+
+    phone.confirm(&second, &offer).await;
+    admin
+        .next_matching("the contested notice", |m| {
+            refusal(m) == Some("act_contested")
+        })
+        .await;
+    admin.sync().await;
+    let frames = frames_after(&admin, mark);
+    let (why, watch) = reason_and_watch_list(&frames, "act_contested", &phone.id);
+    assert!(why < watch, "{frames:#?}");
+}
+
+#[tokio::test]
+async fn device_act_says_so_when_another_client_withdraws_the_raise() {
+    let primary = Rig::new().await;
+    let mut phone = Phone::new(&primary, "Phone").await;
+    let (command, printed) = run_act(&primary, "Phone").await;
+    next_offer(&mut phone).await;
+
+    // `nostromo device watch` from another terminal.
+    let other = nostromo::ipc::DaemonClient::connect(&primary.socket_path)
+        .await
+        .unwrap();
+    let mut said = Shared::default();
+    assert_eq!(
+        device_cli::watch(&other, "Phone", &mut said).await.unwrap(),
+        device_cli::EXIT_OK
+    );
+
+    assert_eq!(ended(command).await, device_cli::EXIT_FAILED);
+    let text = printed.text();
+    assert_eq!(endings_in(&text), ["cancelled"], "{text}");
+    assert!(!text.contains("Confirmed"), "{text}");
+}
+
+#[tokio::test]
+async fn device_act_ends_with_a_failure_and_never_a_false_reason_when_the_daemon_lapses_the_raise()
+{
+    // The command computes its own deadline from the ten-minute lifetime, so a
+    // raise the daemon lapses after 300 ms (the test's shortened lifetime) ends
+    // far from it: the line printed is the withdraw-or-revoke one. A lapse at
+    // the real deadline cannot be waited for here; `RaiseEnd::classify` is
+    // covered at the boundary in the unit tests.
+    let primary = Rig::new().await;
+    primary
+        .registry
+        .set_act_raise_ttl(Duration::from_millis(300));
+    let _phone = Phone::new(&primary, "Phone").await;
+    let (command, printed) = run_act(&primary, "Phone").await;
+
+    assert_eq!(ended(command).await, device_cli::EXIT_FAILED);
+    let text = printed.text();
+    let said = endings_in(&text);
+    assert_eq!(said.len(), 1, "exactly one ending: {text}");
+    assert!(
+        said == ["lapsed"] || said == ["cancelled"],
+        "a lapse is never reported as a contest or bad proofs: {text}"
+    );
+    assert!(!text.contains("Confirmed"), "{text}");
+}
+
+// A real daemon cannot show the CLI a contest: the first key's confirm already
+// shows the device on Act, and the command exits `Confirmed` before a second
+// key can void it. The contested ending is reached only when the command misses
+// that frame, so it is checked against a daemon that says what the real one
+// says in the real order (see the ordering test above).
+
+/// A stand-in daemon for `device act`: it greets the client, answers the raise
+/// with the device pending, and then says whatever the test tells it to.
+struct ScriptedDaemon {
+    socket: PathBuf,
+    say: tokio::sync::mpsc::UnboundedSender<ServerMsg>,
+    _tmp: TempDir,
+}
+
+fn stub_device(tier: ActTier) -> DeviceSummary {
+    DeviceSummary {
+        tier: Some(tier),
+        act_key_fingerprint: None,
+        id: "dev_stub".into(),
+        name: "Phone".into(),
+        kind: DeviceKind::Iphone,
+        paired_at: chrono::Utc::now(),
+        last_seen_at: None,
+        connected: true,
+        revoked_at: None,
+        revoked_by: None,
+        admin: None,
+        egress: None,
+    }
+}
+
+fn stub_list(tier: ActTier) -> ServerMsg {
+    ServerMsg::Devices {
+        devices: vec![stub_device(tier)],
+        hosts: vec![],
+    }
+}
+
+fn stub_error(reason: &str) -> ServerMsg {
+    ServerMsg::DeviceAdminError {
+        request_id: String::new(),
+        reason: reason.to_string(),
+    }
+}
+
+async fn scripted_daemon() -> ScriptedDaemon {
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("stub.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let (say, mut said) = tokio::sync::mpsc::unbounded_channel::<ServerMsg>();
+    tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let (frames_tx, mut frames) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        tokio::spawn(async move {
+            while let Ok(bytes) = read_frame(&mut reader).await {
+                if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                    let _ = frames_tx.send(v);
+                }
+            }
+        });
+        let welcome = json!({"type": "welcome", "protocol_version": PROTOCOL_VERSION,
+            "daemon_pid": 1, "features": []});
+        loop {
+            tokio::select! {
+                Some(frame) = frames.recv() => match frame["type"].as_str() {
+                    Some("hello") => {
+                        write_frame(&mut writer, welcome.to_string().as_bytes()).await.unwrap();
+                    }
+                    Some("device_set_tier") => {
+                        let list = serde_json::to_vec(&stub_list(ActTier::Pending)).unwrap();
+                        write_frame(&mut writer, &list).await.unwrap();
+                    }
+                    _ => {}
+                },
+                Some(msg) = said.recv() => {
+                    write_frame(&mut writer, &serde_json::to_vec(&msg).unwrap()).await.unwrap();
+                }
+                else => break,
+            }
+        }
+    });
+    ScriptedDaemon {
+        socket,
+        say,
+        _tmp: tmp,
+    }
+}
+
+#[tokio::test]
+async fn device_act_says_two_devices_answered_when_the_daemon_says_so_before_the_list() {
+    let daemon = scripted_daemon().await;
+    let (command, printed) = run_act_at(&daemon.socket, "Phone").await;
+    daemon.say.send(stub_error("act_contested")).unwrap();
+    daemon.say.send(stub_list(ActTier::Watch)).unwrap();
+
+    assert_eq!(ended(command).await, device_cli::EXIT_FAILED);
+    assert_eq!(endings_in(&printed.text()), ["contested"], "{}", printed.text());
+}
+
+#[tokio::test]
+async fn device_act_says_bad_proofs_when_the_daemon_says_so_before_the_list() {
+    let daemon = scripted_daemon().await;
+    let (command, printed) = run_act_at(&daemon.socket, "Phone").await;
+    daemon.say.send(stub_error("act_bad_proofs")).unwrap();
+    daemon.say.send(stub_list(ActTier::Watch)).unwrap();
+
+    assert_eq!(ended(command).await, device_cli::EXIT_FAILED);
+    assert_eq!(endings_in(&printed.text()), ["bad proofs"], "{}", printed.text());
+}
+
+#[tokio::test]
+async fn a_contest_about_another_device_does_not_become_this_raises_reason() {
+    let daemon = scripted_daemon().await;
+    let (command, printed) = run_act_at(&daemon.socket, "Phone").await;
+    // Another phone's raise was contested; ours is still open ...
+    daemon.say.send(stub_error("act_contested")).unwrap();
+    daemon.say.send(stub_list(ActTier::Pending)).unwrap();
+    // ... and then ours is withdrawn.
+    daemon.say.send(stub_list(ActTier::Watch)).unwrap();
+
+    assert_eq!(ended(command).await, device_cli::EXIT_FAILED);
+    assert_eq!(endings_in(&printed.text()), ["cancelled"], "{}", printed.text());
 }

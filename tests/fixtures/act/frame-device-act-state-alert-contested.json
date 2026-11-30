@@ -1,0 +1,8 @@
+{
+  "type": "device_act_state",
+  "tier": "watch",
+  "key_id": null,
+  "hosts_accepted": [],
+  "server_time_ms": 1795000000000,
+  "alert": "contested"
+}
