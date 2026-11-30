@@ -293,7 +293,7 @@ fn a_failed_check_on_the_claimed_head_is_told_and_one_on_an_older_head_is_not() 
     assert_eq!(pr_deliveries(&r, F).len(), 2);
     assert_eq!(
         r.last_delivery(F).fresh,
-        update("check failed: &quot;test&quot;")
+        update("check failed: &quot;test&quot; (new commit bbbb2222)")
     );
 }
 
@@ -482,7 +482,10 @@ fn the_same_check_result_reported_twice_is_told_once() {
     check(&r, "build", "failure", H2);
     r.after(30 * SEC);
     assert_eq!(pr_deliveries(&r, F).len(), 2);
-    assert_eq!(r.last_delivery(F).fresh, update(BUILD_FAILED));
+    assert_eq!(
+        r.last_delivery(F).fresh,
+        update("check failed: &quot;build&quot; (new commit bbbb2222)")
+    );
 }
 
 #[test]
@@ -731,6 +734,239 @@ fn a_pr_with_only_a_summary_is_drawn_exactly_as_before() {
              url=\"https://github.com/Acme/App/pull/8\" \
              reason=\"failing checks: &quot;build&quot;\" />\n{PR_ADVISORY}"
         )
+    );
+}
+
+// ── the reason is told once; a check on a new commit names it ───────────────
+
+const HOST_FAIL: &str = "failing checks: \"host-check-fail\"";
+const HOST_FAIL_REASON: &str = " reason=\"failing checks: &quot;host-check-fail&quot;\"";
+const HOST_FAIL_UPDATE: &str = "check failed: &quot;host-check-fail&quot;";
+
+fn host_summary_facts() -> PrNoticeFacts {
+    PrNoticeFacts {
+        head8: Some(H1.to_owned()),
+        failing_checks: vec!["host-check-fail".to_owned()],
+        ..Default::default()
+    }
+}
+
+/// The summary of PR 7 the host tells: one failing check at `H1`.
+fn host_summary(r: &Rig) {
+    assert!(r
+        .engine
+        .pr_notice_with(F, REPO, 7, URL, HOST_FAIL, &host_summary_facts()));
+}
+
+fn host_summary_told() -> String {
+    told_as(HOST_FAIL_REASON)
+}
+
+fn new_commit_failure() -> String {
+    update(&format!("{HOST_FAIL_UPDATE} (new commit {H2})"))
+}
+
+/// What the session reads for a PR delivery: the merged text when it replaced
+/// a message that waited, else the fresh text.
+fn read_by_session(d: &Delivery, reply: Reply) -> String {
+    match reply {
+        Reply::Replaced => d.merged.clone(),
+        _ => d.fresh.clone(),
+    }
+}
+
+#[test]
+fn the_host_sequence_tells_the_reason_once_and_names_the_new_commit() {
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, Some(H1));
+    r.user_turn_starts(F);
+    r.reply(F, Reply::Queued);
+    host_summary(&r);
+    r.after(30 * SEC); // the summary is handed over, queued behind the turn
+    push(&r, 7, Some(H2)); // the session's own push, in its turn
+    check(&r, "host-check-fail", "failure", H2);
+    r.turn_ends(F); // the session writes the summary's message
+    r.notice_turn_starts(F);
+    r.after(30 * SEC);
+    r.reply(F, Reply::Woke);
+    r.turn_ends(F);
+
+    let ds = pr_deliveries(&r, F);
+    assert_eq!(ds.len(), 2, "{ds:#?}");
+    assert_eq!(read_by_session(&ds[0], Reply::Queued), host_summary_told());
+    assert_eq!(read_by_session(&ds[1], Reply::Woke), new_commit_failure());
+}
+
+#[test]
+fn a_new_commits_failure_while_the_summary_still_waits_replaces_it_with_one_message() {
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, Some(H1));
+    r.user_turn_starts(F);
+    r.reply(F, Reply::Queued);
+    host_summary(&r);
+    r.after(30 * SEC);
+    push(&r, 7, Some(H2));
+    check(&r, "host-check-fail", "failure", H2);
+    r.reply(F, Reply::Replaced);
+    r.after(30 * SEC); // the user turn still runs
+
+    let ds = pr_deliveries(&r, F);
+    assert_eq!(ds.len(), 2, "{ds:#?}");
+    assert_eq!(read_by_session(&ds[0], Reply::Queued), host_summary_told());
+    assert_eq!(
+        read_by_session(&ds[1], Reply::Replaced),
+        told_as(&format!(
+            "{HOST_FAIL_REASON} update=\"{HOST_FAIL_UPDATE} (new commit {H2})\""
+        ))
+    );
+    assert_eq!(ds[1].fresh, new_commit_failure());
+
+    // Nothing more is said once the turns have run.
+    r.turn_ends(F);
+    r.notice_turn_starts(F);
+    r.turn_ends(F);
+    r.after(10 * MIN);
+    assert_eq!(pr_deliveries(&r, F).len(), 2);
+}
+
+#[test]
+fn a_reason_is_carried_when_the_summary_still_waits_in_the_bucket() {
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, Some(H1));
+    host_summary(&r);
+    check(&r, "lint", "failure", H1);
+    r.after(30 * SEC);
+
+    let ds = pr_deliveries(&r, F);
+    assert_eq!(ds.len(), 1, "{ds:#?}");
+    assert_eq!(
+        read_by_session(&ds[0], Reply::Woke),
+        told_as(&format!(
+            "{HOST_FAIL_REASON} update=\"check failed: &quot;lint&quot;\""
+        )),
+        "the same head: no new-commit suffix"
+    );
+}
+
+#[test]
+fn a_reason_is_not_carried_once_the_summarys_message_was_written() {
+    // The summary woke an idle focus and its turn ran.
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, Some(H1));
+    host_summary(&r);
+    r.after(30 * SEC);
+    r.notice_turn_starts(F);
+    check(&r, "lint", "failure", H1);
+    r.turn_ends(F);
+    r.after(30 * SEC);
+
+    let ds = pr_deliveries(&r, F);
+    assert_eq!(ds.len(), 2, "{ds:#?}");
+    assert_eq!(read_by_session(&ds[0], Reply::Woke), host_summary_told());
+    assert_eq!(
+        read_by_session(&ds[1], Reply::Woke),
+        update("check failed: &quot;lint&quot;")
+    );
+
+    // The summary waited behind a user turn, which then ended: its message
+    // is written, though its own turn has not started to echo it.
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, Some(H1));
+    r.user_turn_starts(F);
+    r.reply(F, Reply::Queued);
+    host_summary(&r);
+    r.after(30 * SEC);
+    r.turn_ends(F);
+    check(&r, "lint", "failure", H1);
+    r.after(30 * SEC);
+
+    let ds = pr_deliveries(&r, F);
+    assert_eq!(ds.len(), 2, "{ds:#?}");
+    assert_eq!(read_by_session(&ds[0], Reply::Queued), host_summary_told());
+    assert!(
+        !ds[1].fresh.contains("reason="),
+        "the reason was written once already: {}",
+        ds[1].fresh
+    );
+    assert_eq!(ds[1].fresh, update("check failed: &quot;lint&quot;"));
+}
+
+/// Scenario (a): nothing told yet, so no commit to differ from.
+#[test]
+fn a_check_result_names_no_commit_when_nothing_was_told_before_it() {
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, Some(H1));
+    check(&r, "build", "failure", H1);
+    r.after(30 * SEC);
+
+    let ds = pr_deliveries(&r, F);
+    assert_eq!(ds.len(), 1, "{ds:#?}");
+    assert_eq!(read_by_session(&ds[0], Reply::Woke), update(BUILD_FAILED));
+}
+
+/// Scenario (b): the push to the new head was told, so the check on it is no
+/// news about the commit.
+#[test]
+fn a_check_on_a_head_whose_push_was_told_does_not_repeat_the_commit() {
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, Some(H1));
+    host_summary(&r);
+    push(&r, 7, Some(H2)); // idle owner: told quietly, it rides along
+    check(&r, "build", "failure", H2);
+    r.after(30 * SEC);
+
+    let ds = pr_deliveries(&r, F);
+    assert_eq!(ds.len(), 1, "{ds:#?}");
+    assert_eq!(
+        read_by_session(&ds[0], Reply::Woke),
+        told_as(&format!(
+            "{HOST_FAIL_REASON} update=\"new commit {H2}; check failed: &quot;build&quot;\""
+        ))
+    );
+}
+
+/// Scenario (c): later results on the same new head carry the suffix too.
+#[test]
+fn every_result_on_the_same_new_head_names_it() {
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, Some(H1));
+    host_summary(&r);
+    r.after(30 * SEC);
+    r.notice_turn(F); // the summary was told and its turn ran
+    r.user_turn_starts(F);
+    push(&r, 7, Some(H2)); // self-echo
+    check(&r, "lint", "failure", H2);
+    check(&r, "build", "success", H2);
+    r.after(30 * SEC);
+
+    let ds = pr_deliveries(&r, F);
+    assert_eq!(ds.len(), 2, "{ds:#?}");
+    assert_eq!(read_by_session(&ds[0], Reply::Woke), host_summary_told());
+    assert_eq!(
+        read_by_session(&ds[1], Reply::Woke),
+        update(&format!(
+            "check failed: &quot;lint&quot; (new commit {H2}); 1 check passed (new commit {H2})"
+        ))
+    );
+}
+
+/// Scenario (d): the same check failing on the old head and on the new one is
+/// two results, and only the second is on a new commit.
+#[test]
+fn the_same_check_failing_on_a_new_head_is_told_again_naming_it() {
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, Some(H1));
+    r.user_turn_starts(F);
+    check(&r, "build", "failure", H1);
+    push(&r, 7, Some(H2)); // self-echo
+    check(&r, "build", "failure", H2);
+    r.after(30 * SEC);
+
+    let ds = pr_deliveries(&r, F);
+    assert_eq!(ds.len(), 1, "{ds:#?}");
+    assert_eq!(
+        read_by_session(&ds[0], Reply::Woke),
+        update(&format!("{BUILD_FAILED}; {BUILD_FAILED} (new commit {H2})"))
     );
 }
 
@@ -1159,6 +1395,20 @@ fn the_session_reads_an_update_back_as_the_daemons_with_an_updated_title() {
     };
     assert_eq!(title, "PR Acme/App#7 updated");
     assert_eq!(text, "Acme/App#7: changes requested by bob");
+}
+
+#[test]
+fn the_session_reads_a_check_on_a_new_commit_with_the_commit_in_the_line() {
+    let msg = update(&format!("{HOST_FAIL_UPDATE} (new commit {H2})"));
+    let (title, text) = match parse_pr_notice_origin(&msg) {
+        Some(TurnOrigin::InjectedContext { title, text, .. }) => (title, text),
+        other => panic!("not a PR notice origin: {other:?}"),
+    };
+    assert_eq!(title, "PR Acme/App#7 updated");
+    assert!(
+        text.contains("(new commit bbbb2222)"),
+        "the line the session reads: {text}"
+    );
 }
 
 // ── the told ledger holds only what may have reached the focus ──────────────

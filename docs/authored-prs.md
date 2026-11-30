@@ -194,6 +194,10 @@ attribute on the same element:
   again. A summary for a claimed PR leaves out failing checks and change requesters a relay event already
   told, and is not sent at all (the pill clears) when nothing is left. A relay event a summary already covered
   is not told. When both fall in one window they are one element carrying `reason` and `update`.
+  A summary's `reason` is drawn only in a message that is, or replaces, the unwritten summary: an update
+  after the summary's message was written does not repeat it. A check result for a head other than the last
+  one told (summary, push or check result) reads `check failed: "build" (new commit bbbb2222)`; when the push
+  was told, or nothing was told before, there is no suffix.
 - **Only facts, never content.** The update is composed from the relay's facts (reviewer, review state,
   check name and state, head), each cleaned and escaped. The PR title is never in the message and routing
   ignores it. The relay carries no review text, so there is none to show.
@@ -226,6 +230,11 @@ Known gaps in the told ledger:
 - Two genuine "commented" reviews by one reviewer on one head are told once: without an event id a repeat
   cannot be told from a second review.
 - A relay-missed revert of a PR to a head a push already superseded waits for the next relay event.
+- A summary queued behind a user turn, then an update: the update waits for the lane's 30 s window, and the
+  session writes the queued summary when its turn ends. If that comes first, the update is a second message
+  (summary with `reason`, then the update with `update` only, naming the new commit). If the window closes
+  while the summary still waits, one message replaces it with `reason` and `update`. Always one message
+  would need a Jonesy hand-over rule or a zero PR-lane window.
 
 Limits: the list only learns a PR's state when the engine reads it. Carefeed's PRs are read on relay events;
 everything else is polled only while someone is looking at the list, so a PR elsewhere is not noticed while

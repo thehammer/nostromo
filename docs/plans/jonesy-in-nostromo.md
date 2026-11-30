@@ -272,7 +272,18 @@ terminal, the browser.
 
 ## Known gaps
 
-As of 2026-11-29.
+As of 2026-11-30.
+
+- Fixed (2026-11-30, found by the host check): a summary's reason was repeated on the next update. The
+  update item carries the summary's `reason` as a fact (so a replacing message keeps it), but it was drawn
+  on every element that had it, so a focus read the same reason twice after a push. Now `reason` is drawn
+  only where the item's states include `pull_request.needs_attention`, and a check result for a head other
+  than the last told reads `(new commit <head8>)` (`E_NEW_HEAD`, `Ledger::last_head`). Tests:
+  `the_host_sequence_tells_the_reason_once_and_names_the_new_commit`,
+  `a_new_commits_failure_while_the_summary_still_waits_replaces_it_with_one_message`,
+  `a_reason_is_not_carried_once_the_summarys_message_was_written`.
+- Remaining: a queued summary the session writes before an update's 30 s window closes is followed by a
+  second message. One message needs a Jonesy rule or a zero PR-lane window.
 
 - Claims are in memory, rebuilt from job records at startup and on each feed pass.
 - PR outcomes are deduplicated twice: Jonesy's staged events, and the older per-job `pr_final`
