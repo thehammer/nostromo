@@ -1,8 +1,9 @@
 // NostromoKit — MotherJobStatusLineDecodeTests.swift
 //
-// `status_line` and `status_facts` on a Mother job are read tolerantly: the wire may omit them, send
-// null, or send something richer than strings later. None of that may ever cost the job (iOS decodes
-// the whole `mother_jobs` frame all-or-nothing).
+// `status_line` on a Mother job is read tolerantly: the wire may omit it, send null, or send the wrong
+// type. `status_facts` is Mother's whole status OBJECT (its `text` is the status line), so it is not
+// decoded: whatever shape it has, it never costs the job (iOS decodes the whole `mother_jobs` frame
+// all-or-nothing). Fixtures below are copied from the shapes lib/status_line.sh emits.
 
 import XCTest
 @testable import NostromoKit
@@ -26,7 +27,6 @@ final class MotherJobStatusLineDecodeTests: XCTestCase {
     func testStatusLineIsNilWhenAbsent() throws {
         let job = try decode()
         XCTAssertNil(job.statusLine)
-        XCTAssertEqual(job.statusFacts, [])
     }
 
     /// Mutation: replace `try?` with `try` on status_line -> a null throws and the job is lost.
@@ -45,42 +45,43 @@ final class MotherJobStatusLineDecodeTests: XCTestCase {
         XCTAssertEqual(job.title, "T")
     }
 
-    /// Mutation: drop the status_facts key mapping -> facts come back empty.
-    func testStatusFactsOfStringsAreKept() throws {
-        let job = try decode(extra: #""status_facts": ["3 gates passed", "review pending"]"#)
-        XCTAssertEqual(job.statusFacts, ["3 gates passed", "review pending"])
-    }
+    // Real shapes (mother_job_status_json): status_facts is the object, status_line its `text`.
+    private let heldFacts = #"{"phase":"held","reason":"gate_hold","since":"2026-11-28T14:02:11Z","text":"held: gate hold: blocking gates still red since 14:02 UTC","supervisor_pid":null,"gate":null,"outlived_s":null,"state":"awaiting"}"#
+    private let gatingFacts = #"{"phase":"running","reason":"gates_running","since":null,"text":"running: gate lint (2/4), attempt 1/3, 5 min","supervisor_pid":4242,"gate":{"name":"lint","index":2,"total":4,"attempt":1,"max_attempts":3,"started_at":"2026-11-28T14:00:00Z"},"outlived_s":null,"state":"running"}"#
+    private let queuedFacts = #"{"phase":"waiting","reason":"next","since":null,"text":"waiting: next to start","supervisor_pid":null,"gate":null,"outlived_s":null,"state":"queued"}"#
 
-    /// Mutation: decode facts as `[String]` strictly (one bad element loses all) or keep non-strings
-    /// (e.g. stringify them) -> fails.
-    func testMixedStatusFactsKeepOnlyTheStringsInOrder() throws {
-        let job = try decode(extra: #""status_facts": ["first", 5, {}, "second", null, ["x"]]"#)
-        XCTAssertEqual(job.statusFacts, ["first", "second"])
-        XCTAssertEqual(job.id, "j1", "A richer fact never costs the job")
-    }
-
-    /// Mutation: default status_facts to nil-then-crash or non-empty -> fails.
-    func testAbsentStatusFactsAreEmpty() throws {
-        XCTAssertEqual(try decode().statusFacts, [])
-    }
-
-    /// Mutation: replace `try?` with `try` on status_facts -> a non-array throws and the job is lost.
-    func testNonArrayOrNullStatusFactsAreEmptyAndTheJobStillDecodes() throws {
-        for value in ["null", "\"just a string\"", "7", "{\"a\": 1}"] {
-            let job = try decode(extra: "\"status_facts\": \(value)")
-            XCTAssertEqual(job.statusFacts, [], "status_facts: \(value)")
+    /// Mutation: map statusLine to the wrong key, or let the object-valued status_facts throw -> fails.
+    func testRealMotherStatusObjectsDecodeAndTheLineIsKept() throws {
+        let cases: [(facts: String, line: String)] = [
+            (heldFacts, "held: gate hold: blocking gates still red since 14:02 UTC"),
+            (gatingFacts, "running: gate lint (2/4), attempt 1/3, 5 min"),
+            (queuedFacts, "waiting: next to start"),
+        ]
+        for c in cases {
+            let job = try decode(extra: "\"status_line\": \"\(c.line)\", \"status_facts\": \(c.facts)")
+            XCTAssertEqual(job.statusLine, c.line)
             XCTAssertEqual(job.id, "j1")
         }
     }
 
-    /// Mutation: forget to encode statusLine / statusFacts (or encode under a different key) -> the
+    /// Mutation: decode status_facts strictly (non-try) -> an odd shape loses the job.
+    func testStatusFactsAloneOrOfAnyShapeNeverCostTheJob() throws {
+        for value in [heldFacts, gatingFacts, queuedFacts, "null", "\"just a string\"", "7", "[\"a\", 5, {}]",
+                      #"{"phase": 3, "text": {"x": 1}, "gate": "no"}"#, "{}"] {
+            let job = try decode(extra: "\"status_facts\": \(value)")
+            XCTAssertNil(job.statusLine, "status_facts: \(value)")
+            XCTAssertEqual(job.id, "j1")
+            XCTAssertEqual(job.state, "running")
+        }
+    }
+
+    /// Mutation: forget to encode statusLine (or encode under a different key) -> the
     /// round trip loses them.
-    func testStatusLineAndFactsSurviveAnEncodeDecodeRoundTrip() throws {
+    func testStatusLineSurvivesAnEncodeDecodeRoundTrip() throws {
         let job = MotherJob(id: "j2", state: "running", title: "T",
-                            statusLine: "Waiting on review", statusFacts: ["a", "b"])
+                            statusLine: "Waiting on review")
         let back = try JSONDecoder().decode(MotherJob.self, from: try JSONEncoder().encode(job))
         XCTAssertEqual(back.statusLine, "Waiting on review")
-        XCTAssertEqual(back.statusFacts, ["a", "b"])
         XCTAssertEqual(back, job)
     }
 
@@ -89,7 +90,6 @@ final class MotherJobStatusLineDecodeTests: XCTestCase {
         let job = MotherJob(id: "j3", state: "queued", title: "T")
         let back = try JSONDecoder().decode(MotherJob.self, from: try JSONEncoder().encode(job))
         XCTAssertNil(back.statusLine)
-        XCTAssertEqual(back.statusFacts, [])
         XCTAssertEqual(back, job)
     }
 }

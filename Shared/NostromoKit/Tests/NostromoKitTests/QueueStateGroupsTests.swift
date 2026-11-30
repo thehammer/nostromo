@@ -18,7 +18,7 @@ final class QueueStateGroupsTests: XCTestCase {
                      statusLine: String? = nil, statusFacts: [String] = []) -> MotherJob {
         MotherJob(id: id, state: state, title: title, createdAt: createdAt, startedAt: startedAt,
                   finishedAt: finishedAt, question: question, crew: MotherCrewState(activity: activity),
-                  pausedReason: pausedReason, statusLine: statusLine, statusFacts: statusFacts)
+                  pausedReason: pausedReason, statusLine: statusLine)
     }
 
     private func session(_ tag: String, state: SessionState = .idle) -> SessionInfo {
@@ -141,10 +141,12 @@ final class QueueStateGroupsTests: XCTestCase {
         XCTAssertEqual(groups.map(\.kind), [.running, .failed, .succeeded, .other])
     }
 
-    /// Mutation: build a work host's status line from title/question (e.g. by reading a job that should
-    /// be nil) -> a SECRET marker leaks.
+    /// Mutation: build a work host's status line from title/question, from `row.jobState`, or a literal
+    /// like "Working on it" -> the nil status-line / fixed-label assertions fail (and a SECRET marker leaks).
     func testWorkHostPresentationNeverContainsTitleOrQuestion() {
         let secrets = ["SECRET-TITLE", "SECRET-QUESTION"]
+        let fixedLabels: Set<String> = ["Needs you", "Running", "Held", "Queued", "Ready", "Failed", "Done",
+                                        "Cancelled", "Unknown state"]
         var jobs = allStates.map { job("a1b2c3d\($0.count)-\($0)", state: $0, title: "SECRET-TITLE",
                                        question: "SECRET-QUESTION", pausedReason: "user") }
         jobs.append(job("zz", state: "mystery", title: "SECRET-TITLE", question: "SECRET-QUESTION"))
@@ -153,6 +155,9 @@ final class QueueStateGroupsTests: XCTestCase {
         for row in rows {
             XCTAssertNil(row.job)
             let p = QueueStateGroups.presentation(for: row)
+            // Nothing is invented: no status line at all, and only a fixed state label.
+            XCTAssertNil(p.statusLine, "a metadata-only row has no second line (\(row.jobState ?? "?"))")
+            XCTAssertTrue(fixedLabels.contains(p.stateLabel), "label \(p.stateLabel) is not a fixed state label")
             for secret in secrets {
                 XCTAssertFalse((p.statusLine ?? "").contains(secret))
                 XCTAssertFalse(p.stateLabel.contains(secret))
@@ -360,24 +365,17 @@ final class QueueStateGroupsTests: XCTestCase {
 
     // MARK: - Status line
 
-    /// Mutation: reorder the precedence (e.g. facts before statusLine) -> fails.
-    func testStatusLineBeatsFactsHeldReasonAndFootnote() {
-        let j = job("j", state: "awaiting", pausedReason: "user", statusLine: "Mother says hi", statusFacts: ["f1"])
+    /// Mutation: reorder the precedence (e.g. held reason before statusLine) -> fails.
+    func testStatusLineBeatsHeldReasonAndFootnote() {
+        let j = job("j", state: "awaiting", pausedReason: "user", statusLine: "Mother says hi")
         let p = QueueStateGroups.presentation(for: jobRow("j", state: "awaiting", job: j, footnote: "foot"))
         XCTAssertEqual(p.statusLine, "Mother says hi")
     }
 
-    /// Mutation: skip facts, or join them with something other than " · " -> fails.
-    func testFactsAreJoinedWhenThereIsNoStatusLine() {
-        let j = job("j", state: "awaiting", pausedReason: "user", statusFacts: ["3 gates", "1 review"])
-        let p = QueueStateGroups.presentation(for: jobRow("j", state: "awaiting", job: j, footnote: "foot"))
-        XCTAssertEqual(p.statusLine, "3 gates · 1 review")
-    }
-
-    /// Mutation: treat a blank status line as present (hiding the facts below it) -> fails.
+    /// Mutation: treat a blank status line as present (hiding the footnote below it) -> fails.
     func testABlankStatusLineFallsThroughToTheNextSource() {
-        let j = job("j", state: "queued", statusLine: "  \n ", statusFacts: ["fact"])
-        XCTAssertEqual(QueueStateGroups.presentation(for: jobRow("j", state: "queued", job: j)).statusLine, "fact")
+        let j = job("j", state: "queued", statusLine: "  \n ")
+        XCTAssertEqual(QueueStateGroups.presentation(for: jobRow("j", state: "queued", job: j, footnote: "foot")).statusLine, "foot")
     }
 
     /// Mutation: ignore pausedReason for a held job, or use it for a non-held job -> fails.
@@ -471,5 +469,9 @@ final class QueueStateGroupsTests: XCTestCase {
         XCTAssertTrue(source.contains("startedAt ?? $0.createdAt"),
                       "The Mac's within-group order changed; update MergedQueueRow.listDate and newestFirst to match")
         XCTAssertFalse(source.contains("finishedAt"), "The Mac's order must not use finishedAt")
+        // Direction (newest first) and the id tie-break, as the Mac writes them.
+        let compact = source.replacingOccurrences(of: " ", with: "")
+        XCTAssertTrue(compact.contains("ifa!=b{returna>b}"), "The Mac's sort is no longer newest first (a > b)")
+        XCTAssertTrue(compact.contains("return$0.id<$1.id"), "The Mac's id tie-break changed; update newestFirst")
     }
 }
