@@ -13,6 +13,7 @@ use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use tokio::sync::broadcast;
 
+use crate::ipc::act::{ActTier, ActTierChange, ACT_RAISE_TTL};
 use crate::ipc::client::{ConnectionState, DaemonClient};
 use crate::ipc::devices::{DeviceSummary, Egress, PairOutcomeKind, RevokedBy, SatelliteAdmin};
 use crate::ipc::protocol::{default_socket_path, ClientMsg, ServerMsg};
@@ -162,6 +163,7 @@ pub fn format_device_list(
         let mut rows = vec![vec![
             "NAME".to_string(),
             "KIND".to_string(),
+            "TIER".to_string(),
             "PAIRED".to_string(),
             "LAST SEEN".to_string(),
         ]];
@@ -169,6 +171,7 @@ pub fn format_device_list(
             rows.push(vec![
                 d.name.clone(),
                 kind_name(d).to_string(),
+                tier_cell(d),
                 ago(d.paired_at, now),
                 last_seen(d, now),
             ]);
@@ -213,6 +216,34 @@ pub fn format_device_list(
     out
 }
 
+/// `watch`, `pending`, or `act 4F2A 91C3` (the fingerprint, never the key).
+pub fn tier_cell(d: &DeviceSummary) -> String {
+    match d.tier {
+        None | Some(ActTier::Watch) => "watch".to_string(),
+        Some(ActTier::Pending) => "pending".to_string(),
+        Some(ActTier::Act) => match &d.act_key_fingerprint {
+            Some(fp) => format!("act {fp}"),
+            None => "act".to_string(),
+        },
+    }
+}
+
+pub const ACT_LAPSED_LINE: &str =
+    "The raise lapsed. The device is still on Watch. Run the command again.";
+pub const ACT_VOIDED_LINE: &str = "Two devices answered: raise again. The device is back on Watch.";
+
+/// The line printed when a raise is confirmed.
+pub fn act_confirmed_line(name: &str, fingerprint: Option<&str>) -> String {
+    match fingerprint {
+        Some(fp) => format!(
+            "Confirmed: {name} holds Act (key {fp}). It can act only on a Mac that has accepted it."
+        ),
+        None => {
+            format!("Confirmed: {name} holds Act. It can act only on a Mac that has accepted it.")
+        }
+    }
+}
+
 /// The `device revoke` output.
 pub fn revoke_line(name: &str, was_connected: bool) -> String {
     if was_connected {
@@ -228,6 +259,9 @@ pub fn admin_error_text(reason: &str) -> String {
         "unknown_device" => "No such device.".to_string(),
         "ambiguous_name" => "More than one device has that name; use its id.".to_string(),
         "unknown_pairing" => "No such pairing.".to_string(),
+        "already_act" => "That device already holds Act. Run `nostromo device watch <name>` first to start over.".to_string(),
+        "not_a_device" => "Only a paired phone or iPad can hold Act.".to_string(),
+        "not_permitted_on_this_mac" | "not_permitted" => "This Mac's device-admin level does not allow that.".to_string(),
         "not_saved" => "The change took effect now but could not be saved, so it will be undone when the daemon restarts. Check the disk and the daemon log, then repeat it.".to_string(),
         "devices_unavailable" => {
             "This daemon has no device listener. Set ws_addr (or unset NOSTROMD_WS_ADDR=off) and restart it.".to_string()
@@ -355,6 +389,113 @@ pub async fn set_admin(
     Ok(EXIT_OK)
 }
 
+fn find_device<'a>(devices: &'a [DeviceSummary], who: &str) -> Option<&'a DeviceSummary> {
+    devices.iter().find(|d| d.id == who).or_else(|| {
+        devices
+            .iter()
+            .find(|d| d.revoked_at.is_none() && d.name.eq_ignore_ascii_case(who))
+    })
+}
+
+/// Run `device act`: raise Act, then wait, showing the countdown, until the
+/// device confirms, the raise lapses or it is voided. Exit 0 only on confirmed.
+/// Raising changes nothing by itself: the device stays on Watch until it confirms.
+pub async fn act(client: &DaemonClient, who: &str, out: &mut impl Write) -> Result<i32> {
+    let mut rx = client.subscribe();
+    let mut state = client.connection_state();
+    let request_id = new_request_id();
+    client.send(ClientMsg::DeviceSetTier {
+        request_id: request_id.clone(),
+        device: who.to_string(),
+        tier: ActTierChange::Act,
+    })?;
+    let devices = await_reply(&mut rx, &request_id, |m| match m {
+        ServerMsg::Devices { devices, .. } => Some(devices),
+        _ => None,
+    })
+    .await?;
+    let Some(target) = find_device(&devices, who) else {
+        bail!("{}", admin_error_text("unknown_device"));
+    };
+    let (id, name) = (target.id.clone(), target.name.clone());
+    let deadline = Utc::now()
+        + chrono::Duration::from_std(ACT_RAISE_TTL)
+            .unwrap_or_else(|_| chrono::Duration::minutes(10));
+    writeln!(
+        out,
+        "Raised: confirm on {name} within {}. It stays on Watch until then.",
+        countdown(deadline, Utc::now())
+    )?;
+    out.flush()?;
+
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let voided = |out: &mut dyn Write| -> Result<i32> {
+        writeln!(out, "\r{ACT_VOIDED_LINE}          ")?;
+        Ok(EXIT_FAILED)
+    };
+    loop {
+        tokio::select! {
+            msg = rx.recv() => match msg {
+                Ok(ServerMsg::Devices { devices, .. }) => {
+                    if let Some(d) = devices.iter().find(|d| d.id == id) {
+                        match d.tier {
+                            Some(ActTier::Act) => {
+                                writeln!(out, "\r{}          ", act_confirmed_line(&name, d.act_key_fingerprint.as_deref()))?;
+                                return Ok(EXIT_OK);
+                            }
+                            Some(ActTier::Pending) => {}
+                            _ if Utc::now() >= deadline => {
+                                writeln!(out, "\r{ACT_LAPSED_LINE}          ")?;
+                                return Ok(EXIT_FAILED);
+                            }
+                            _ => return voided(out),
+                        }
+                    }
+                }
+                Ok(ServerMsg::DeviceAdminError { request_id, reason })
+                    if request_id.is_empty() && reason == crate::ipc::device_hub::ACT_CONTESTED_REASON =>
+                {
+                    return voided(out);
+                }
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => bail!("the daemon connection closed"),
+            },
+            changed = state.changed() => {
+                if changed.is_err() || !matches!(*state.borrow(), ConnectionState::Connected { .. }) {
+                    bail!("lost the connection to the daemon; the raise still lapses on its own");
+                }
+            }
+            _ = tick.tick() => {
+                if Utc::now() >= deadline + chrono::Duration::seconds(2) {
+                    writeln!(out, "\r{ACT_LAPSED_LINE}          ")?;
+                    return Ok(EXIT_FAILED);
+                }
+                write!(out, "\rWaiting for {name}: {} left  ", countdown(deadline, Utc::now()))?;
+                out.flush()?;
+            }
+        }
+    }
+}
+
+/// Run `device watch`: take Act away (and any open raise), at once.
+pub async fn watch(client: &DaemonClient, who: &str, out: &mut impl Write) -> Result<i32> {
+    let mut rx = client.subscribe();
+    let request_id = new_request_id();
+    client.send(ClientMsg::DeviceSetTier {
+        request_id: request_id.clone(),
+        device: who.to_string(),
+        tier: ActTierChange::Watch,
+    })?;
+    let devices = await_reply(&mut rx, &request_id, |m| match m {
+        ServerMsg::Devices { devices, .. } => Some(devices),
+        _ => None,
+    })
+    .await?;
+    let name = find_device(&devices, who).map_or(who, |d| d.name.as_str());
+    writeln!(out, "{name} is on Watch.")?;
+    Ok(EXIT_OK)
+}
+
 /// `host` and `port` out of the pairing URL.
 fn server_of(url: &str) -> String {
     let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
@@ -462,6 +603,8 @@ mod tests {
 
     fn summary(name: &str, kind: DeviceKind) -> DeviceSummary {
         DeviceSummary {
+            tier: None,
+            act_key_fingerprint: None,
             id: format!("id-{name}"),
             name: name.to_string(),
             kind,
@@ -562,6 +705,30 @@ mod tests {
             revoke_line("iPhone", false),
             "Revoked iPhone. Wasn't connected; it will be refused the next time it tries."
         );
+    }
+
+    #[test]
+    fn the_list_shows_each_devices_tier_with_a_fingerprint_only() {
+        let now = Utc::now();
+        let mut act = summary("iPhone", DeviceKind::Iphone);
+        act.tier = Some(ActTier::Act);
+        act.act_key_fingerprint = Some("4F2A 91C3".into());
+        let mut pending = summary("iPad", DeviceKind::Ipad);
+        pending.tier = Some(ActTier::Pending);
+        let watch = summary("Old iPad", DeviceKind::Ipad);
+        let text = format_device_list(&[act, pending, watch], &[], false, now);
+        assert!(text.contains("TIER"), "{text}");
+        assert!(text.contains("act 4F2A 91C3"), "{text}");
+        assert!(text.contains("pending"), "{text}");
+        assert!(text.contains("watch"), "{text}");
+        assert!(!text.to_lowercase().contains("public"), "{text}");
+    }
+
+    #[test]
+    fn only_the_confirmed_line_names_act_as_held() {
+        assert!(act_confirmed_line("iPhone", Some("4F2A 91C3")).contains("4F2A 91C3"));
+        assert!(ACT_LAPSED_LINE.contains("Watch"));
+        assert!(ACT_VOIDED_LINE.contains("raise again"));
     }
 
     #[test]

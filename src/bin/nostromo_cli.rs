@@ -98,6 +98,11 @@ enum Device {
     },
     /// Revoke a device by name or id.
     Revoke { device: String },
+    /// Raise a phone or iPad to Act, then wait for it to confirm on the device
+    /// (10 minutes). Changes nothing until the device confirms.
+    Act { device: String },
+    /// Put a phone or iPad back on Watch, at once.
+    Watch { device: String },
     /// Change a satellite's device-admin level.
     Admin {
         host: String,
@@ -157,6 +162,8 @@ async fn run(device: Device) -> anyhow::Result<i32> {
         }
         Device::List { all } => device_cli::list(&client, all, &mut out).await,
         Device::Revoke { device } => device_cli::revoke(&client, &device, &mut out).await,
+        Device::Act { device } => device_cli::act(&client, &device, &mut out).await,
+        Device::Watch { device } => device_cli::watch(&client, &device, &mut out).await,
         Device::Admin { host, level } => {
             device_cli::set_admin(&client, &host, level, &mut out).await
         }
@@ -217,4 +224,27 @@ fn run_push(push: Push) -> anyhow::Result<i32> {
         }
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    /// Acceptance happens in the satellite's Mac app alone: the command line
+    /// has no way to do it.
+    #[test]
+    fn device_has_no_accept_command() {
+        let mut cli = Cli::command();
+        let device = cli.find_subcommand_mut("device").expect("device group");
+        let names: Vec<String> = device
+            .get_subcommands()
+            .map(|c| c.get_name().to_string())
+            .collect();
+        assert!(names.iter().any(|n| n == "act"), "{names:?}");
+        assert!(names.iter().any(|n| n == "watch"), "{names:?}");
+        assert!(!names.iter().any(|n| n.contains("accept")), "{names:?}");
+        let help = device.render_long_help().to_string().to_lowercase();
+        assert!(!help.contains("accept"), "{help}");
+    }
 }

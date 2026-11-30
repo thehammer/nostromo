@@ -447,6 +447,14 @@ impl Server {
             broadcast_tx: self.tx.clone(),
         };
         let relay = super::uplink::UplinkRelay::new(setup.uplink.device_admin);
+        // Only a personal satellite takes acceptances (a work one ignores the roster).
+        if setup.uplink.egress == super::devices::Egress::Personal {
+            let path = super::act::acceptances::acceptances_path_beside(&tag_key_path);
+            match super::act::acceptances::AcceptanceStore::load(&path) {
+                Ok(store) => relay.enable_acceptances(store),
+                Err(e) => warn!("device acceptances unavailable ({}): {e:#}", path.display()),
+            }
+        }
         let _ = self.hub.set_relay(Arc::clone(&relay));
         super::uplink::spawn(super::uplink::Env {
             setup,
@@ -1237,6 +1245,13 @@ where
         }
     }
 
+    // A paired device's live connection, so its Act state reaches it (and is
+    // sent now, right after `Welcome`). Removed when this handler returns.
+    let _act_sender = match (trust, hub.get(), origin.ws_device()) {
+        (PeerTrust::Paired, Some(h), Some(id)) => Some(h.attach_sender(id, targeted_tx.clone())),
+        _ => None,
+    };
+
     // ── Satellite admission ───────────────────────────────────────────────────
     // The uplink is entered in the host table under the *record's* name (never
     // what the `Hello` claimed), and told its level and where it may pair from:
@@ -1259,6 +1274,8 @@ where
             if let PeerOrigin::Ws { admitted, .. } = &origin {
                 admitted.admit();
             }
+            // A personal satellite is told who holds Act (a work one never is).
+            h.host_connected(&info.name);
             uplink = Some((info.name, conn_id));
             let pair_from = h.registry().full_hosts();
             let _ = targeted_tx.send(ServerMsg::DeviceAdminLevel {
@@ -1887,6 +1904,8 @@ where
                             | ClientMsg::SessionQueueRemove { operator_nonce: sent, .. }
                             | ClientMsg::PaneAction { operator_nonce: sent, .. }
                             | ClientMsg::TrackerEdit { operator_nonce: sent, .. }
+                            | ClientMsg::DeviceActAccept { operator_nonce: sent, .. }
+                            | ClientMsg::DeviceActAcceptancesGet { operator_nonce: sent, .. }
                                 if trust == PeerTrust::OperatorApp =>
                             {
                                 Some(check_operator_answer(&origin, operator_nonce.as_deref(), sent.as_deref()).await)
@@ -1935,6 +1954,28 @@ where
                         if let Some(push) = hub.push() {
                             if push.dispatch(&msg, trust, origin.ws_device(), &targeted_tx)
                                 == crate::push::Dispatched::Handled
+                            {
+                                continue;
+                            }
+                        }
+                        // The satellite's own acceptance verbs: its daemon answers them,
+                        // for the verified operator app only.
+                        if let Some(reply) = act_local_reply(
+                            &msg,
+                            trust,
+                            answer_check.clone(),
+                            hub.relay(),
+                            hub.get().is_none(),
+                            &conn_key,
+                            &targeted_tx,
+                        ) {
+                            let _ = targeted_tx.send(reply);
+                            continue;
+                        }
+                        // A paired device's Act verbs (the confirm), scoped to its own record.
+                        if let Some(h) = hub.get() {
+                            if h.act_dispatch(&msg, trust, origin.ws_device(), &targeted_tx)
+                                == Dispatched::Handled
                             {
                                 continue;
                             }
@@ -2033,6 +2074,7 @@ where
             }
             if h.router().unregister(name, *conn_id) {
                 purge_host_retained(&retained, name);
+                h.host_disconnected(name);
             }
         }
     }
@@ -4415,8 +4457,17 @@ fn handle_client_msg(
         | ClientMsg::DevicePairCancel { .. }
         | ClientMsg::DeviceList { .. }
         | ClientMsg::DeviceRevoke { .. }
-        | ClientMsg::DeviceSetAdmin { .. } => {
+        | ClientMsg::DeviceSetAdmin { .. }
+        | ClientMsg::DeviceSetTier { .. }
+        | ClientMsg::DeviceActConfirm { .. }
+        | ClientMsg::DeviceAcceptancesReport { .. } => {
             debug!(?trust, "device verb ignored on this connection");
+        }
+
+        // The satellite-local acceptance verbs are answered in `handle_client`
+        // (`act_local_reply`); a peer that reaches here was refused above.
+        ClientMsg::DeviceActAccept { .. } | ClientMsg::DeviceActAcceptancesGet { .. } => {
+            debug!(?trust, "act acceptance verb ignored on this connection");
         }
 
         // Whether the operator is at the Mac (W13, S7a): from the verified app
@@ -4975,6 +5026,65 @@ fn deliverable_topics(mut topics: Vec<Topic>, trust: PeerTrust) -> Vec<Topic> {
     topics
 }
 
+/// The answer to `DeviceActAccept` / `DeviceActAcceptancesGet` from a local
+/// peer, or `None` for any other message (and for a network peer, which the
+/// normal refusal path handles). Only the verified operator app whose frame
+/// carried the connection's nonce is answered; everyone else gets
+/// `not_permitted`. A daemon that is not a satellite answers `not_a_satellite`.
+fn act_local_reply(
+    msg: &ClientMsg,
+    trust: PeerTrust,
+    answer_check: Option<Result<(), String>>,
+    relay: Option<&Arc<super::uplink::UplinkRelay>>,
+    is_satellite_daemon: bool,
+    conn_key: &str,
+    tx: &mpsc::UnboundedSender<ServerMsg>,
+) -> Option<ServerMsg> {
+    let request_id = match msg {
+        ClientMsg::DeviceActAccept { request_id, .. }
+        | ClientMsg::DeviceActAcceptancesGet { request_id, .. } => request_id,
+        _ => return None,
+    };
+    if trust.is_network() {
+        return None;
+    }
+    let refuse = |reason: &str| {
+        Some(ServerMsg::DeviceAdminError {
+            request_id: request_id.clone(),
+            reason: reason.to_string(),
+        })
+    };
+    if trust != PeerTrust::OperatorApp || !matches!(answer_check, Some(Ok(()))) {
+        warn!(
+            ?trust,
+            "a device acceptance verb was refused: not the verified operator app"
+        );
+        return refuse("not_permitted");
+    }
+    let relay = match relay {
+        Some(r) if is_satellite_daemon => r,
+        _ => return refuse("not_a_satellite"),
+    };
+    Some(match msg {
+        ClientMsg::DeviceActAccept {
+            device_id,
+            key_id,
+            accept,
+            ..
+        } => match relay.accept_device(device_id, key_id, *accept) {
+            Ok(()) => relay.acceptances_view(Some(request_id.clone())),
+            Err(reason) => ServerMsg::DeviceAdminError {
+                request_id: request_id.clone(),
+                reason: reason.to_string(),
+            },
+        },
+        _ => {
+            relay.follow_acceptances(conn_key, tx);
+            relay.acceptances_view(Some(request_id.clone()))
+        }
+    })
+}
+
 /// Is `msg` one of the local device-admin verbs?
 fn is_device_admin_verb(msg: &ClientMsg) -> bool {
     matches!(
@@ -4984,6 +5094,7 @@ fn is_device_admin_verb(msg: &ClientMsg) -> bool {
             | ClientMsg::DeviceList { .. }
             | ClientMsg::DeviceRevoke { .. }
             | ClientMsg::DeviceSetAdmin { .. }
+            | ClientMsg::DeviceSetTier { .. }
     )
 }
 
@@ -4993,6 +5104,7 @@ fn device_admin_request_id(msg: &ClientMsg) -> String {
         | ClientMsg::DevicePairCancel { request_id, .. }
         | ClientMsg::DeviceList { request_id }
         | ClientMsg::DeviceRevoke { request_id, .. }
+        | ClientMsg::DeviceSetTier { request_id, .. }
         | ClientMsg::DeviceSetAdmin { request_id, .. } => request_id.clone(),
         _ => String::new(),
     }
@@ -5937,9 +6049,14 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         ServerMsg::DevicePairing { .. }
         | ServerMsg::DevicePairOutcome { .. }
         | ServerMsg::DeviceRevoked { .. }
-        | ServerMsg::DeviceAdminError { .. }
         | ServerMsg::DeviceAdminLevel { .. }
         | ServerMsg::HostUnavailable { .. }
+        // The Act tier's frames are targeted: to one device, to one personal
+        // satellite or to one local operator-app connection. Never broadcast.
+        | ServerMsg::DeviceActOffer { .. }
+        | ServerMsg::DeviceActState { .. }
+        | ServerMsg::DeviceActRoster { .. }
+        | ServerMsg::DeviceActAcceptances { .. }
         | ServerMsg::PairOffer { .. }
         | ServerMsg::Paired { .. }
         | ServerMsg::PairRefused { .. }
@@ -5949,6 +6066,11 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         | ServerMsg::PushDetail { .. }
         | ServerMsg::PushStatus(_)
         | ServerMsg::DeviceUnpaired => false,
+        // A refusal is targeted; the one broadcast exception is the fixed alert
+        // that two devices answered an Act raise, which every admin client hears.
+        ServerMsg::DeviceAdminError { request_id, reason } => {
+            request_id.is_empty() && reason == crate::ipc::device_hub::ACT_CONTESTED_REASON
+        }
         ServerMsg::MotherPeek { .. } => subscribed(topics, Topic::MotherPeek),
         ServerMsg::TeriState { .. } => subscribed(topics, Topic::Teri),
         ServerMsg::WorkSourceStatus { .. }
