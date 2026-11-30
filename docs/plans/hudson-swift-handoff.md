@@ -211,6 +211,13 @@ product.
   over the number of regions, where the old iOS code divided by the number of
   shares. They agree whenever there is one share per region, which
   `layoutPlan` guarantees.
+- **Policy checks rewritten.** Three iOS view policy checks in
+  `tests/ios_policy/test_ios_view_policy.py` were rewritten because their
+  subject moved to Hudson (no layout fraction in `RegionContainerView`, one
+  shared tab strip, unread dot). Hudson does not yet pin two of those
+  invariants with a test of its own (the unread dot toggled by opacity rather
+  than inserted; one strip for both widths). That is a follow-up for the
+  Hudson repository, not this PR.
 - **Not checked by CI.** An iPad (or iPad Simulator) in landscape drawing the
   same splits, dividers, strip, unread dot and caption, and keeping scroll
   position across tab switches, is checked by eye after merge.
