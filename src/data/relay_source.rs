@@ -100,6 +100,7 @@ pub fn event_of(ev: &RelayEvent, now: i64) -> Event {
         _ => None,
     };
     Event {
+        id: None,
         source: jonesy_github::SOURCE.to_owned(),
         waking: kind == jonesy_github::PULL_MERGED,
         kind,
