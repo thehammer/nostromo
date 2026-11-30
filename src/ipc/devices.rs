@@ -401,7 +401,8 @@ pub struct DeviceRegistry {
     touch_save_every: std::time::Duration,
     /// Open Act raises by device id. Lock order: `state`, then this.
     act_raises: Mutex<HashMap<String, ActRaise>>,
-    act_raise_ttl: std::time::Duration,
+    /// Milliseconds an Act raise waits for the device; tests shorten it.
+    act_raise_ttl_ms: std::sync::atomic::AtomicU64,
 }
 
 /// `last_seen_at` is kept in memory on every connect and disconnect but written
@@ -441,7 +442,7 @@ impl DeviceRegistry {
             touch_saved: Mutex::new(None),
             touch_save_every: TOUCH_SAVE_EVERY,
             act_raises: Mutex::new(HashMap::new()),
-            act_raise_ttl: ACT_RAISE_TTL,
+            act_raise_ttl_ms: std::sync::atomic::AtomicU64::new(ACT_RAISE_TTL.as_millis() as u64),
         };
         if minted {
             registry.save(&registry.state.lock().unwrap())?;
@@ -455,14 +456,18 @@ impl DeviceRegistry {
         self
     }
 
-    /// How long an Act raise waits for the device (tests shorten it).
-    pub fn with_act_raise_ttl(mut self, ttl: std::time::Duration) -> Self {
-        self.act_raise_ttl = ttl;
-        self
+    /// How long an Act raise waits for the device before it lapses. The
+    /// default is `ACT_RAISE_TTL` (10 minutes); tests shorten it.
+    pub fn set_act_raise_ttl(&self, ttl: std::time::Duration) {
+        self.act_raise_ttl_ms
+            .store(ttl.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn act_raise_ttl(&self) -> std::time::Duration {
-        self.act_raise_ttl
+        std::time::Duration::from_millis(
+            self.act_raise_ttl_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     pub fn server_id(&self) -> String {
@@ -827,7 +832,7 @@ impl DeviceRegistry {
             grant_id: random_token()[..22].to_string(),
             challenge: random_token(),
             expires_at: now
-                + chrono::Duration::from_std(self.act_raise_ttl).unwrap_or(chrono::Duration::MAX),
+                + chrono::Duration::from_std(self.act_raise_ttl()).unwrap_or(chrono::Duration::MAX),
             confirmed_key: None,
             bad_proofs: 0,
         };
