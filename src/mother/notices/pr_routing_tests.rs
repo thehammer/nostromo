@@ -1361,3 +1361,223 @@ fn a_second_change_request_on_a_newer_head_is_told_in_the_summary() {
             + PR_ADVISORY
     );
 }
+
+// ── claim lifecycle: re-assertion, closure, release and what still waits ────
+
+/// A job of `tag` whose origin book says the focus is closed.
+fn closed_job(tag: &str, id: &str, state: &str) -> MotherJob {
+    let mut j = job(tag, id, state);
+    j.nostromo.as_mut().expect("annotated").origin.closed = Some(true);
+    j
+}
+
+#[test]
+fn a_claim_reasserted_daily_survives_a_restart_after_fourteen_days() {
+    let r = Rig::with_pr_routing_and_store();
+    r.jobs(&[]);
+    claim_pr(&r, F, 7, Some(H1));
+    for _ in 0..20 {
+        r.advance(DAY);
+        claim_pr(&r, F, 7, Some(H1));
+    }
+    r.tick();
+    let stored = stored_claims(&r).expect("still claimed");
+    let asserted = stored[SUBJECT]["asserted_ms"].as_i64().unwrap();
+    assert!(r.now() - asserted <= HOUR, "{asserted} vs {}", r.now());
+
+    let r = r.restart();
+    r.tick();
+    review(&r, 7, "bob", "changes_requested");
+    r.after(30 * SEC);
+    assert_eq!(r.last_delivery(F).fresh, update("changes requested by bob"));
+}
+
+#[test]
+fn a_merge_takes_back_a_check_failure_still_waiting_for_the_old_owner() {
+    for (what, event) in [
+        ("merged", pr_event("pr.merged", 7)),
+        (
+            "closed",
+            RelayEvent {
+                merged: Some(false),
+                ..pr_event("pr.closed", 7)
+            },
+        ),
+    ] {
+        let r = Rig::with_pr_routing();
+        claim_pr(&r, F, 7, Some(H1));
+        check(&r, "build", "failure", H1);
+        relay(&r, event);
+        assert!(r.engine.pr_told(REPO, 7).failing.is_empty(), "{what}");
+        assert_nothing_told(&r, F, what);
+    }
+}
+
+#[test]
+fn a_snapshot_moving_the_pr_to_another_focus_takes_back_what_waited_for_the_old_one() {
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, Some(H1));
+    check(&r, "build", "failure", H1);
+    r.engine.claim_prs(&[claim(G, 7, Some(H1))], &[]);
+    r.after(30 * SEC);
+    r.after(HOUR);
+    assert!(
+        pr_deliveries(&r, F).is_empty(),
+        "the old owner is told nothing"
+    );
+    assert!(pr_deliveries(&r, G).is_empty(), "the new one nothing old");
+
+    review(&r, 7, "zed", "changes_requested");
+    r.after(30 * SEC);
+    assert_eq!(pr_deliveries(&r, G).len(), 1);
+}
+
+#[test]
+fn a_claim_that_expires_takes_back_what_still_waits_for_its_owner() {
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, Some(H1));
+    set_focus_mode(&r, F, NotifyLevel::Quiet);
+    r.advance(14 * DAY - HOUR);
+    r.tick();
+    check(&r, "build", "failure", H1);
+    r.after(2 * HOUR);
+
+    set_focus_mode(&r, F, NotifyLevel::Wake);
+    r.after(HOUR);
+    assert!(pr_deliveries(&r, F).is_empty(), "expired with its claim");
+}
+
+#[test]
+fn a_focus_the_hub_learns_is_closed_releases_its_claims() {
+    let r = Rig::with_pr_routing_and_store();
+    r.jobs(&[]);
+    claim_pr(&r, F, 7, Some(H1));
+    r.tick();
+    assert!(stored_claims(&r).is_some());
+
+    r.jobs(&[closed_job(F, "j1", "succeeded")]);
+    r.tick();
+    assert!(stored_claims(&r).is_none(), "{}", store_json(&r));
+    review(&r, 7, "zed", "changes_requested");
+    assert_nothing_told(&r, F, "its focus is closed");
+    let told = r.engine.pr_told(REPO, 7);
+    assert!(told.failing.is_empty() && told.requesters.is_empty());
+}
+
+#[test]
+fn a_release_drops_the_ledger_with_the_claim() {
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, Some(H1));
+    review(&r, 7, "bob", "changes_requested");
+    r.after(30 * SEC);
+    assert!(!r.engine.pr_told(REPO, 7).requesters.is_empty());
+    relay(&r, pr_event("pr.merged", 7));
+    assert!(r.engine.pr_told(REPO, 7).requesters.is_empty());
+}
+
+// ── what the poll path and `pr_attention` publish ───────────────────────────
+
+#[test]
+fn a_merge_the_poll_reports_releases_the_plain_claim_and_tells_the_owner_nothing() {
+    let r = Rig::with_pr_routing();
+    r.jobs(&[job(F, "j1", "succeeded").with_pr(URL)]);
+    r.after(30 * SEC);
+    r.notice_turn(F);
+    claim_pr(&r, F, 7, Some(H1));
+    r.engine.pr_event("j1", true);
+    r.after(30 * SEC);
+    let ds = r.deliveries_to(F);
+    assert_eq!(ds.len(), 2, "the job's notices only: {ds:#?}");
+    assert_eq!(
+        attr(element_for(&ds[1].fresh, "j1"), "state").as_deref(),
+        Some("pr_merged")
+    );
+    assert!(pr_deliveries(&r, F).is_empty());
+
+    review(&r, 7, "zed", "changes_requested");
+    assert_nothing_told(&r, F, "the claim was released");
+}
+
+#[test]
+fn a_job_pr_needing_attention_releases_a_stale_plain_claim_and_the_job_focus_is_told_once() {
+    let r = Rig::with_pr_routing();
+    r.jobs(&[job(F, "j1", "succeeded").with_pr(URL)]);
+    r.after(30 * SEC);
+    r.notice_turn(F);
+    claim_pr(&r, F, 7, Some(H1));
+    assert!(r.engine.pr_attention("j1", "failing checks: \"build\""));
+    r.after(30 * SEC);
+    let ds = r.deliveries_to(F);
+    assert_eq!(ds.len(), 2, "{ds:#?}");
+    assert_eq!(
+        attr(element_for(&ds[1].fresh, "j1"), "state").as_deref(),
+        Some("pr_needs_attention")
+    );
+    assert!(pr_deliveries(&r, F).is_empty());
+    review(&r, 7, "zed", "changes_requested");
+    assert_nothing_told(&r, F, "the stale claim was released");
+}
+
+#[test]
+fn an_item_with_nothing_to_draw_is_never_handed_to_a_session() {
+    let r = Rig::with_pr_routing();
+    let now = r.now();
+    r.engine
+        .lock()
+        .route_raw_pr_item(F, jonesy_core::EventItem::new(SUBJECT), now);
+    r.after(30 * SEC);
+    r.after(HOUR);
+    assert!(r.deliveries().is_empty(), "{:?}", r.deliveries());
+    assert!(r.engine.lock().pr_lane_idle(F), "nothing waits, no hold");
+
+    // The lane still works.
+    claim_pr(&r, F, 7, Some(H1));
+    review(&r, 7, "bob", "changes_requested");
+    r.after(30 * SEC);
+    assert_eq!(r.last_delivery(F).fresh, update("changes requested by bob"));
+}
+
+// ── a snapshot that knows nothing of the owner releases nothing ─────────────
+
+#[test]
+fn a_snapshot_with_unknown_or_closed_owners_releases_no_claim() {
+    let r = Rig::with_pr_routing_and_store();
+    r.jobs(&[]);
+    claim_pr(&r, F, 7, Some(H1));
+    claim_pr(&r, F, 8, Some(H2));
+    r.tick();
+
+    let r = r.restart();
+    // The focus registry is still empty after the start: the list resolves
+    // a link to "closed" and a branch to "unknown".
+    let mut closed = linked_row(7, F);
+    closed.owner.kind = OwnerKind::Closed;
+    let mut unknown = linked_row(8, F);
+    unknown.owner = Owner::unknown();
+    let mut auto = AutoTell::new();
+    auto.on_snapshot(&[closed, unknown], r.engine.as_ref(), r.now());
+
+    review(&r, 7, "bob", "changes_requested");
+    r.after(30 * SEC);
+    assert_eq!(pr_deliveries(&r, F).len(), 1, "still claimed");
+}
+
+#[test]
+fn stored_claims_are_not_loaded_with_routing_off_and_the_next_write_drops_the_key() {
+    let r = Rig::with_pr_routing_and_store();
+    r.jobs(&[]);
+    claim_pr(&r, F, 7, Some(H1));
+    r.tick();
+    assert!(stored_claims(&r).is_some());
+
+    let r = r.restart_with_routing(false);
+    review(&r, 7, "bob", "changes_requested");
+    assert_nothing_told(&r, F, "routing is off");
+    r.engine
+        .apply_settings(NoticeScope::Global, None, None, Some(true))
+        .unwrap();
+    r.tick();
+    r.jobs(&[job(F, "j1", "failed")]);
+    r.after(30 * SEC);
+    assert!(stored_claims(&r).is_none(), "{}", store_json(&r));
+}

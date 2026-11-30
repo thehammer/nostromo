@@ -54,8 +54,33 @@ pub struct PrClaimRecord {
     /// The PR author's login, as learned from a relay event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
-    /// When a snapshot last asserted the claim.
+    /// Heads a relay push moved the claim off (newest last, at most
+    /// [`SUPERSEDED_MAX`]): a list read before that push still shows one of
+    /// them, and must not move the head back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relay_superseded: Vec<String>,
+    /// When a snapshot last asserted the claim (as last written to the store).
     pub asserted_ms: i64,
+}
+
+/// How many superseded heads a claim remembers.
+pub const SUPERSEDED_MAX: usize = 8;
+
+impl PrClaimRecord {
+    /// A relay event says the PR's head is now `head`: the head it had goes
+    /// to the superseded list.
+    pub fn move_head(&mut self, head: String) {
+        if self.head8.as_deref() == Some(head.as_str()) {
+            return;
+        }
+        if let Some(old) = self.head8.replace(head.clone()) {
+            self.relay_superseded.retain(|h| *h != old);
+            self.relay_superseded.push(old);
+            let excess = self.relay_superseded.len().saturating_sub(SUPERSEDED_MAX);
+            self.relay_superseded.drain(..excess);
+        }
+        self.relay_superseded.retain(|h| *h != head);
+    }
 }
 
 /// What the authored-PR list says about one PR a focus owns.
@@ -437,6 +462,7 @@ mod tests {
             number: 7,
             head8: Some("abc12345".into()),
             author: None,
+            relay_superseded: Vec::new(),
             asserted_ms: NOW,
         }
     }

@@ -119,6 +119,11 @@ impl SessionPort for FakePort {
         merged: &str,
         fresh: &str,
     ) -> anyhow::Result<NoticeDelivery> {
+        // The engine never hands a session an empty message.
+        assert!(
+            !merged.trim().is_empty(),
+            "an empty message was delivered to {tag} ({key})"
+        );
         self.deliveries.lock().unwrap().push(Delivery {
             tag: tag.to_owned(),
             key: key.to_owned(),
@@ -246,6 +251,12 @@ impl Rig {
             store_path,
             pr_routing,
         }
+    }
+
+    /// [`Rig::restart`], with PR routing set to `pr_routing` this time.
+    fn restart_with_routing(mut self, pr_routing: bool) -> Rig {
+        self.pr_routing = pr_routing;
+        self.restart()
     }
 
     fn audit_path(&self) -> PathBuf {

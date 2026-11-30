@@ -370,8 +370,8 @@ impl NoticeEngine {
     pub fn on_jobs(&self, jobs: &[MotherJob]) {
         let now = self.now();
         let mut st = self.lock();
-        st.on_jobs(jobs, now);
-        self.finish(st, Vec::new());
+        let effects = st.on_jobs(jobs, now);
+        self.finish(st, effects);
     }
 
     /// A job's PR was merged (`true`) or closed without merging (`false`).
@@ -379,8 +379,8 @@ impl NoticeEngine {
     pub fn pr_event(&self, job_id: &str, merged: bool) {
         let now = self.now();
         let mut st = self.lock();
-        st.pr_event(job_id, merged, now);
-        self.finish(st, Vec::new());
+        let effects = st.pr_event(job_id, merged, now);
+        self.finish(st, effects);
     }
 
     /// Show `tx` every GitHub event the relay reports, and a `Reconnected`
@@ -408,8 +408,8 @@ impl NoticeEngine {
     pub fn ingest_relay(&self, event: &RelayEvent) {
         let now = self.now();
         let mut st = self.lock();
-        let shown = st.ingest_relay(event, now);
-        self.finish(st, Vec::new());
+        let (shown, effects) = st.ingest_relay(event, now);
+        self.finish(st, effects);
         self.show(shown);
     }
 
@@ -454,8 +454,8 @@ impl NoticeEngine {
     pub fn pr_attention(&self, job_id: &str, reason: &str) -> bool {
         let now = self.now();
         let mut st = self.lock();
-        let routed = st.pr_attention(job_id, reason, now);
-        self.finish(st, Vec::new());
+        let (routed, effects) = st.pr_attention(job_id, reason, now);
+        self.finish(st, effects);
         routed
     }
 
@@ -496,8 +496,8 @@ impl NoticeEngine {
     pub fn claim_prs(&self, claims: &[PrClaim], unclaimed: &[(String, u64)]) {
         let now = self.now();
         let mut st = self.lock();
-        st.claim_prs(claims, unclaimed, now);
-        self.finish(st, Vec::new());
+        let effects = st.claim_prs(claims, unclaimed, now);
+        self.finish(st, effects);
     }
 
     /// What the focus was told about `repo#number` already (failing checks,
@@ -713,6 +713,18 @@ impl NoticeEngine {
                     } else {
                         notice_key(&tag, gen)
                     };
+                    // A session is never handed an empty message. It means every
+                    // item waiting was undrawable: they go back, and those that
+                    // can never be drawn are dropped.
+                    if merged.trim().is_empty() {
+                        tracing::warn!(tag = %tag, lane = %lane, gen, "empty notice not delivered");
+                        let now = self.now();
+                        let mut st = self.lock();
+                        st.delivered(&tag, &lane, gen, None, now);
+                        let effects = st.drop_undrawable(&tag, &lane, now);
+                        self.finish(st, effects);
+                        continue;
+                    }
                     let result = match self.port() {
                         Some(port) => port.deliver(&tag, &key, &merged, &fresh),
                         None => Err(anyhow::anyhow!("no session port")),

@@ -236,6 +236,11 @@ fn render_element(item: &EventItem) -> Option<String> {
     Some(out)
 }
 
+/// Can `item` be drawn at all? One with no reason and no update says nothing.
+pub(super) fn is_drawable(item: &EventItem) -> bool {
+    render_element(item).is_some()
+}
+
 /// The message that tells a focus about `items` (PR notices); empty when
 /// none of them can be drawn.
 pub fn render_message(items: &[EventItem]) -> String {
