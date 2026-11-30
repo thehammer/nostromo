@@ -12,7 +12,8 @@ import NostromoKit
 //    edge; the told text is drawn whole.
 //  * The preview popover's content at its width (440 pt) with a ten-check message: the last line of text is
 //    inside the text view (not cut off by its height) and the default button's title is whole.
-//  * The waiting pill on a focus row, with 1, 9, 10 and 99 PRs waiting: the count is drawn whole.
+//  * The waiting marker on a focus row, with 1, 9, 10 and 99 PRs waiting: it is in its slot and its tooltip and
+//    spoken label carry the whole count.
 //
 // MEASURING A BUTTON'S TITLE. A button's bezel is ink too, so a plain "pixels that differ from the background"
 // measure finds the bezel, not the text. The title is therefore painted pure red (same string, same font, so
@@ -31,7 +32,7 @@ import NostromoKit
 //   M2 the detail lines run under the button (trailing constraint to the row edge)       -> testTheOtherLinesKeepTheirRightMarginAndStayClearOfTheButton
 //   M3 the told label truncates                                                          -> testTheToldTextIsDrawnWhole
 //   M4 the message view is one line too short (height constraint short)                  -> testThePreviewShowsItsLastLineAndItsButtonTitlesWhole
-//   M5 the waiting pill is too narrow for two digits                                     -> testTheWaitingPillCountIsDrawnWhole...
+//   M5 the waiting marker's tooltip / label caps or drops the count                       -> testTheWaitingMarkerIsShownAndNamesTheWholeCount...
 final class AuthoredPrTellAppearanceTests: XCTestCase {
 
     private var windows: [NSWindow] = []
@@ -408,13 +409,13 @@ final class AuthoredPrTellAppearanceTests: XCTestCase {
         }
     }
 
-    // MARK: - The waiting pill
+    // MARK: - The waiting marker
 
     private func makeItem() -> NavTabItem {
         let focus = Focus(id: "11111111-aaaa", agentTag: "cody", projectPath: "/Users/hammer/Code/nostromo", isBuiltIn: false, org: "Carefeed")
         let width = Theme.sidebarWidth
         let item = NavTabItem(focus: focus, label: "Cody in Nostromo", secondary: "main", indented: false)
-        let height = Theme.navItemSubtitleHeight
+        let height = Theme.navItemHeight   // a dynamic focus row is one line
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height + 20),
                               styleMask: [.borderless], backing: .buffered, defer: false)
@@ -436,32 +437,10 @@ final class AuthoredPrTellAppearanceTests: XCTestCase {
         return item
     }
 
-    /// The horizontal extent, in points, of the ink of `text` drawn alone and unclipped in the pill's font.
-    private func referenceInkWidth(_ text: String, scale: CGFloat) -> CGFloat {
-        let font = NSFont.systemFont(ofSize: 10, weight: .semibold)
-        let str = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.black])
-        let size = NSSize(width: ceil(str.size().width) + 8, height: 20)
-        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * scale), pixelsHigh: Int(size.height * scale),
-                                   bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-                                   colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
-        rep.size = size
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-        str.draw(at: NSPoint(x: 4, y: 5))
-        NSGraphicsContext.restoreGraphicsState()
-        var first = Int.max, last = -1
-        for y in 0..<rep.pixelsHigh {
-            for x in 0..<rep.pixelsWide where (rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.7 {
-                first = min(first, x)
-                last = max(last, x)
-            }
-        }
-        return CGFloat(last - first + 1) / scale
-    }
-
-    /// Waiting PRs on one focus, through the producer and the sidebar's counting, onto a real row; the count the
-    /// pill draws must be the whole number.
-    func testTheWaitingPillCountIsDrawnWholeForOneNineTenAndNinetyNinePrs() throws {
+    /// Waiting PRs on one focus, through the producer and the sidebar's counting, onto a real row; the yellow
+    /// marker is drawn in its slot and the tooltip and the spoken label say the whole number of PRs. (The marker
+    /// draws no digits, so there is no ink to clip: the count lives in these two strings.)
+    func testTheWaitingMarkerIsShownAndNamesTheWholeCountForOneNineTenAndNinetyNinePrs() throws {
         let tag = "pill-appearance"
         for count in [1, 9, 10, 99] {
             let prs = (1...count).map { HF.pr($0, owner: AuthoredPrOwner(kind: .motherJob, tag: tag, name: "Cody (nostromo)", jobId: "a1b2c3"), pill: true) }
@@ -474,37 +453,15 @@ final class AuthoredPrTellAppearanceTests: XCTestCase {
             item.setBadge(FocusBadge.needsYou(blocking: 0, waiting: counts.waiting[tag] ?? 0))
             (item.superview ?? item).layoutSubtreeIfNeeded()
 
-            let pill = try XCTUnwrap(item.waitingPillFrame, "\(count): the waiting pill is shown")
-            let text = try XCTUnwrap(item.waitingPillText, "\(count): it has a count")
-            XCTAssertEqual(text, "\(count)", "the pill says the number of PRs")
-            let rep = try XCTUnwrap(item.bitmapImageRepForCachingDisplay(in: item.bounds))
-            item.cacheDisplay(in: item.bounds, to: rep)
-            let scale = CGFloat(rep.pixelsWide) / item.bounds.width
-            // Where the count sits: right of the 10 pt glyph, which is inset by max(8, (width - content) / 2), or 0 when collapsed.
-            let textWidth = ceil((text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 10, weight: .semibold)]).width)
-            let inset = item.waitingPillIsCollapsed ? 0 : max(8, (pill.width - (12 + textWidth)) / 2)
-            let from = pill.minX + inset + 10 + 1   // just right of the glyph
-            let to = pill.maxX - 1.5                 // keep the pill's own 1 pt outline out of the measurement
-            var first = Int.max, last = -1
-            for py in 0..<rep.pixelsHigh {
-                let fromTop = (CGFloat(py) + 0.5) / scale
-                let y = item.isFlipped ? fromTop : item.bounds.height - fromTop   // bitmap rows run top-down
-                guard abs(y - pill.midY) <= 4 else { continue }   // middle rows only, clear of the outline
-                for px in Int(from * scale)..<Int(to * scale) {
-                    guard let c = rep.colorAt(x: px, y: py)?.usingColorSpace(.sRGB) else { continue }
-                    // Waiting: amber text on clear (its outline is 60% alpha, under the bar).
-                    if Double(c.alphaComponent) > 0.7 {
-                        first = min(first, px)
-                        last = max(last, px)
-                    }
-                }
-            }
-            let name = "waiting pill, \(count) PRs\(item.waitingPillIsCollapsed ? ", collapsed" : "")"
-            XCTAssertGreaterThan(last, -1, "\(name): no count drawn at all")
-            let drawn = CGFloat(last - first + 1) / scale
-            let whole = referenceInkWidth(text, scale: scale)
-            XCTAssertGreaterThanOrEqual(drawn, whole - 0.5, "\(name): the count's last glyph is clipped (ink \(drawn) pt wide, whole is \(whole))")
-            XCTAssertLessThanOrEqual(CGFloat(last + 1) / scale, pill.maxX - 2, "\(name): the count's ink is within 2 pt of the pill's right edge")
+            let marker = try XCTUnwrap(item.waitingMarkerFrame, "\(count): the waiting marker is shown")
+            XCTAssertNil(item.blockingMarkerFrame, "\(count): and the red one is not")
+            let slot = item.markerSlotFrames[2]
+            XCTAssertEqual(marker.minX, slot.minX, accuracy: 0.01, "\(count): the marker is in the third slot")
+            XCTAssertEqual(marker.minY, slot.minY, accuracy: 0.51, "\(count): the marker is in the third slot")
+            XCTAssertEqual(marker.size, slot.size, "\(count): the marker fills its slot")
+            let phrase = count == 1 ? "1 item waiting" : "\(count) items waiting"
+            XCTAssertEqual(item.waitingMarkerAccessibilityLabel, phrase, "VoiceOver says the number of PRs")
+            XCTAssertEqual(item.waitingMarkerToolTip, phrase + " for you: nothing is stalled", "the tooltip says the number of PRs")
         }
     }
 }

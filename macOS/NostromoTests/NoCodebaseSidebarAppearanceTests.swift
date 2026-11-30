@@ -35,7 +35,7 @@ final class NoCodebaseSidebarAppearanceTests: XCTestCase {
     private func makeItem(focus: Focus, label: String, secondary: String,
                           width: CGFloat = Theme.sidebarWidth) -> NavTabItem {
         let item = NavTabItem(focus: focus, label: label, secondary: secondary, indented: false)
-        let height = Theme.navItemSubtitleHeight
+        let height = focus.isBuiltIn ? Theme.navItemSubtitleHeight : Theme.navItemHeight   // a regular row is one line
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height + 20),
                               styleMask: [.borderless], backing: .buffered, defer: false)
@@ -81,7 +81,7 @@ final class NoCodebaseSidebarAppearanceTests: XCTestCase {
             item.cacheDisplay(in: item.bounds, to: rep)
             self.rep = rep
             scale = CGFloat(rep.pixelsWide) / item.bounds.width
-            // The row's own background, from a quiet spot: the right edge, mid-height (no pills in these rows).
+            // The row's own background, from a quiet spot: the right edge, mid-height (no markers in these rows).
             background = try XCTUnwrap(rep.colorAt(x: rep.pixelsWide - 2, y: rep.pixelsHigh / 2)?.usingColorSpace(.sRGB))
         }
 
@@ -112,28 +112,6 @@ final class NoCodebaseSidebarAppearanceTests: XCTestCase {
             guard count > 0 else { return (0, 0, 0) }
             return (count, CGFloat(first) / scale, CGFloat(last + 1) / scale)
         }
-    }
-
-    /// The horizontal extent, in points, of `text` drawn alone and unclipped in `font`.
-    private func referenceInkWidth(_ text: String, font: NSFont, scale: CGFloat) -> CGFloat {
-        let str = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.black])
-        let size = NSSize(width: ceil(str.size().width) + 8, height: 20)
-        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * scale), pixelsHigh: Int(size.height * scale),
-                                   bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-                                   colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
-        rep.size = size
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-        str.draw(at: NSPoint(x: 4, y: 5))
-        NSGraphicsContext.restoreGraphicsState()
-        var first = Int.max, last = -1
-        for y in 0..<rep.pixelsHigh {
-            for x in 0..<rep.pixelsWide where (rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.5 {
-                first = min(first, x)
-                last = max(last, x)
-            }
-        }
-        return last < 0 ? 0 : CGFloat(last - first + 1) / scale
     }
 
     // MARK: The speech bubble
@@ -206,42 +184,33 @@ final class NoCodebaseSidebarAppearanceTests: XCTestCase {
         XCTAssertFalse(view.isAccessibilityElement(), "the row's name and second line say it in words")
     }
 
-    // MARK: The second line
+    // MARK: The words (a regular row has no second line: they are its tooltip and spoken help)
 
-    func testTheNoCodebaseSecondLineIsDrawnWholeAndInsideTheRowAtTheRealSidebarWidth() throws {
+    func testTheNoCodebaseRowIsOneLineAndTheWordsAreItsTooltipAndHelp() throws {
         let item = ncItem()
         XCTAssertEqual(item.bounds.width, Theme.sidebarWidth, "the real sidebar width")
-        XCTAssertEqual(item.secondaryText, "No codebase")
-        XCTAssertTrue(item.secondaryVisible)
-        let line = try XCTUnwrap(item.secondaryFrame)
-
-        XCTAssertTrue(item.bounds.insetBy(dx: -0.5, dy: -0.5).contains(line), "the field is inside the row: \(line) in \(item.bounds)")
-        XCTAssertLessThan(line.intersection(item.labelFrame).height, 1, "and below the name, not over it")
-        let textWidth = ("No codebase" as NSString).size(withAttributes: [.font: Theme.navSubFont]).width
-        XCTAssertGreaterThanOrEqual(line.width, textWidth, "the field is wide enough for its words")
-
-        let raster = try Raster(item)
-        let ink = raster.ink(in: line.insetBy(dx: 0, dy: -1))
-        XCTAssertGreaterThan(ink.count, 20, "the words are on the screen")
-        XCTAssertGreaterThanOrEqual(ink.minX, line.minX - 1, "not drawn left of its field")
-        XCTAssertLessThanOrEqual(ink.maxX, line.maxX + 1, "not drawn past its field")
-        XCTAssertLessThanOrEqual(ink.maxX, item.bounds.width, "inside the row")
-        let whole = referenceInkWidth("No codebase", font: Theme.navSubFont, scale: raster.scale)
-        XCTAssertGreaterThanOrEqual(ink.maxX - ink.minX, whole - 2.5,
-                                    "all of \u{201C}No codebase\u{201D} is drawn, not cut or ellipsized (\(ink.maxX - ink.minX) of \(whole) pt)")
+        XCTAssertEqual(item.bounds.height, Theme.navItemHeight, "one line, like every regular row")
+        XCTAssertNil(item.secondaryText, "no second line")
+        XCTAssertFalse(item.secondaryVisible)
+        XCTAssertNil(item.secondaryFrame)
+        XCTAssertEqual(item.toolTip, "No codebase", "the words are the row's tooltip")
+        XCTAssertEqual(item.accessibilityHelp(), "No codebase", "and its accessibility help")
+        XCTAssertTrue(item.accessibilityLabel()?.lowercased().contains("no codebase") == true,
+                      "and the spoken name says it too: \(item.accessibilityLabel() ?? "nil")")
+        XCTAssertTrue(item.bounds.insetBy(dx: -0.5, dy: -0.5).contains(item.labelFrame), "the name is inside the row")
     }
 
-    func testTheSecondLineStartsAfterTheBubbleSlotLikeTheName() throws {
+    func testTheBubbleComesBeforeTheNameInTheMarkerCluster() throws {
         let item = ncItem()
-        let line = try XCTUnwrap(item.secondaryFrame)
         let glyph = try XCTUnwrap(item.noCodebaseGlyphFrame)
-        XCTAssertGreaterThanOrEqual(line.minX, glyph.maxX, "the words start right of the bubble")
-        XCTAssertEqual(line.minX, item.labelFrame.minX, accuracy: 1.0, "aligned with the name")
+        XCTAssertLessThan(glyph.maxX, item.nameAlignmentFrame.minX, "the name starts right of the cluster, after the bubble")
+        XCTAssertEqual(item.nameAlignmentFrame.minX, NavTabItem.nameLeading, accuracy: 0.01)
     }
 
-    func testARepoRowsSecondLineStaysForThePillsAndDrawsNoWords() throws {
+    func testARepoRowIsOneLineToo() throws {
         let item = repoItem()
-        let line = try XCTUnwrap(item.secondaryFrame)
-        XCTAssertEqual(try Raster(item).ink(in: line.insetBy(dx: 0, dy: -1)).count, 0, "nothing drawn there")
+        XCTAssertNil(item.secondaryFrame)
+        XCTAssertEqual(item.bounds.height, Theme.navItemHeight)
+        XCTAssertEqual(item.toolTip, "main", "its branch is the tooltip")
     }
 }

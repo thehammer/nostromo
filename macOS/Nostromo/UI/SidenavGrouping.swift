@@ -45,9 +45,10 @@ enum NavRow: Equatable {
 ///   or the summary alone (`branchFor` / `sessionSummary`, collapsed to one line),
 ///   followed — only when two same-agent focuses in the same repo are otherwise
 ///   indistinguishable (same label, same branch, no summary) — by the first 8
-///   chars of `id` as a last resort. Never `nil` (W8, D6: a row's height must not
-///   change when a summary, branch or PR loads or clears, so every row always has a
-///   second line, empty or not).
+///   chars of `id` as a last resort. Never `nil`. Only a built-in row draws this as
+///   a second line; every other focus row is one line and carries it as its tooltip
+///   and accessibility help, so its height cannot change when a summary, branch or
+///   PR loads or clears (W8, D6).
 ///
 /// - Parameter prFor: Resolves a focus's `sessionTag` to its PR under review
 ///   (`repo`, `number`), both `nil` when it has none. Defaults to "no focus has a

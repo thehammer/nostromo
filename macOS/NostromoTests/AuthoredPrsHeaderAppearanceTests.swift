@@ -5,7 +5,7 @@ import NostromoKit
 
 // The Overview's header, the group headers and every count pill, measured from a real render: a count drawn
 // into a pill must be drawn whole and sit well inside it (a frame-only check passed a clipped last digit in
-// #456 and #457; see NeedsYouPillsTests.testTheCountIsDrawnWholeAndInsideThePillForBothKinds, whose method
+// #456 and #457; see the sidebar row's former count-ink test (retired with its count pills), whose method
 // this copies: render, measure ink, compare with the same text drawn whole).
 //
 // "Ink" is a pixel that differs from the palette background. A count pill's own fill is too faint to count, so
