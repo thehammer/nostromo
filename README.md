@@ -150,6 +150,29 @@ each device token, in `~/.nostromo/devices.json` (mode 0600); the token itself
 appears only in the phone's pairing reply. Mail, calendar and todos aren't
 shared from your Macs in this version.
 
+#### Act tier: letting a phone send to sessions (grant only)
+
+A paired phone or iPad is **Watch** (read-only) by default. **Act** is a
+three-step human grant; nothing can be done with it yet (no action verb ships in
+this slice), but the trust is built:
+
+1. **Raise** on the primary: `nostromo device act "iPhone"` (or a full-admin Mac
+   app). This alone changes nothing: the device stays on Watch.
+2. **Confirm on the device** with Face ID within 10 minutes, or the raise lapses.
+   The phone creates a key in its Secure Enclave and proves it holds it; a second
+   device answering the same raise with a different key voids it ("Two devices
+   answered: raise again").
+3. **Accept per satellite**, in that satellite's Mac app only ("Let iPhone send
+   to sessions on kobe"). There is no command-line accept. Until a satellite
+   accepts, it refuses the device whatever the primary says. Only `personal`
+   satellites are asked; a `work` satellite never is.
+
+`nostromo device watch "iPhone"` withdraws Act at once; revoking the device does
+too. A satellite unaccepts within one roster round trip, and also whenever its
+uplink is down, the device is re-keyed or it has not yet heard a roster. Each
+satellite pins the key it accepted. `nostromo device list` shows a TIER column
+(`watch`, `pending`, `act 4F2A 91C3`: the key's fingerprint, never the key).
+
 The raw TCP listener (`tcp_addr`, port 47100, plus Bonjour) is **deprecated**:
 it has no authentication and is read-only. New clients use the WebSocket
 endpoint.
