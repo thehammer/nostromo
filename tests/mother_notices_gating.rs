@@ -104,6 +104,7 @@ async fn env(verifier: FakePeerVerifier) -> Env {
         audit: MotherAudit::open(&audit_path).expect("open the mother audit"),
         clock: Arc::new(ManualClock::new(1_793_000_000_000)),
         pr_routing: false,
+        review_wake: false,
     });
     attach(&engine, &session_mgr);
     let _publisher = spawn_publisher(

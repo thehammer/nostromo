@@ -465,6 +465,12 @@ pub struct Config {
     /// focus is told in a PR notice. A PR with several possible owners, or
     /// none, stays with "Tell <focus>". See `docs/authored-prs.md`.
     pub authored_prs_auto_tell: bool,
+    /// Wake the built-in Perri focus when a review is requested of the user
+    /// (default: `false`). `perri_review_wake = true` in `config.toml` tells
+    /// Perri, in a lane of its own, about each pull request the relay reports
+    /// as awaiting the user's review. Off: nothing is told and nothing is
+    /// stored for it.
+    pub perri_review_wake: bool,
     /// GitHub owner logins whose PRs the author's PR list leaves out
     /// (`authored_prs_exclude_orgs = ["some-org"]`). Kept raw so a value of
     /// the wrong type never fails the load; see
@@ -568,6 +574,7 @@ impl Default for Config {
             perri_targeted_relay: true,
             authored_prs_enabled: true,
             authored_prs_auto_tell: false,
+            perri_review_wake: false,
             authored_prs_exclude_orgs: None,
             vip_senders: Vec::new(),
             jira_site: None,
@@ -1635,6 +1642,26 @@ mod share_transcripts_tests {
     fn share_transcripts_false_parses() {
         let up = uplink("[uplink]\nurl = \"ws://primary:47101\"\nshare_transcripts = false\n");
         assert!(!up.share_transcripts);
+    }
+}
+
+#[cfg(test)]
+mod perri_review_wake_tests {
+    use super::*;
+
+    #[test]
+    fn a_review_requested_of_the_user_does_not_wake_perri_unless_the_config_says_so() {
+        let absent: Config = toml::from_str("").unwrap();
+        assert!(!absent.perri_review_wake);
+        assert!(!Config::default().perri_review_wake);
+    }
+
+    #[test]
+    fn perri_review_wake_true_parses_and_false_stays_off() {
+        let on: Config = toml::from_str("perri_review_wake = true\n").unwrap();
+        assert!(on.perri_review_wake);
+        let off: Config = toml::from_str("perri_review_wake = false\n").unwrap();
+        assert!(!off.perri_review_wake);
     }
 }
 

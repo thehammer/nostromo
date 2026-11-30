@@ -54,6 +54,7 @@ Nostromo keeps its own vocabulary on the wire and in the audit log. The mapping 
 | A PR that needs attention (failing checks, requested changes, comments) | For a PR a Mother job opened: told to the job's focus as `pr_needs_attention`, without a click, when `authored_prs_auto_tell` is on (off by default) | Done |
 | The same for PRs a focus opened itself | A PR notice in a hub lane of its own (`pr`): its own message kind, hourly cap and loop guard, drawn as the daemon's in the transcript. Same flag | Done |
 | Raw relay events (reviews, new commits, checks) to a focus | Routed by claims on PR subjects, in the PR lane | Done (relay-covered repos; Linked/OnBranch PRs) |
+| A review request to Perri | The `review` lane: `pr.review_requested` naming the user, told to the built-in Perri focus behind `perri_review_wake` (off by default) | Done (relay-covered repos; direct requests) |
 | The `gh` poller deciding what to probe | Driven by claims on PR subjects | Later |
 | The tracker's CI poller, authored-PR list | GitHub source events (checks, reviews) | Later |
 | Terminal follow | On a hub lane of its own (`terminal`). Follow still decides what is sent and when (its line handling, redaction, caps and flood pause are the terminal's digester); the lane writes it into the session. Behaviour unchanged (see "Followed surfaces") | Done |
@@ -257,9 +258,17 @@ they happen. What is left:
 - The `gh` poller asking only about claimed PRs. It probes Mother-job PRs for merge state through
   `gh pr view`; driving it from claims widens its probe set to Linked and OnBranch PRs, so it needs
   its own rate decision.
-- A review request waking Perri. It needs Perri's focus identity as a claimant on every PR where
-  she is the requested reviewer, a decision about lane and level, and agreement that nothing starts a
-  turn when she has no live session. Perri's queue already refreshes from the plane.
+- Follow-ups to the review lane (a review request waking Perri, now done for direct requests on
+  relay-covered repositories):
+  - **F1 Team requests.** Needs the relay to say a `reviewer` is a team (a github-relay change) and the
+    daemon to know the user's teams. CODEOWNERS auto-requests teams on most PRs, so it would wake Perri
+    often.
+  - **F2 Poll-only repositories**, with the per-event notices from the poll below.
+  - **F3 Starting a Perri session for a request.** Risks: cost with nobody watching, an agent started by an
+    outside party's action, no user turn to bound the loop guard. Needs an explicit opt-in, budget-posture
+    gating, a daily cap and a visible "started by review request" marker.
+  - **F4 Requester login** (a github-relay `sender`), drawn as a fact.
+  - **F5 Which Perri.** Waking a focus by agent name, or a chosen review focus, instead of the built-in tag.
 - Claiming a PR opened while the list is `Idle`. A relay `pr.opened` by the operator, on a PR nobody
   claims, could read that one PR even when idle, under the existing relay read cap. That changes the
   list's posture rules.
@@ -286,6 +295,20 @@ As of 2026-11-30.
   second message. One message needs a Jonesy rule or a zero PR-lane window.
 
 - Claims are in memory, rebuilt from job records at startup and on each feed pass.
+- Review lane (`perri_review_wake`): only the built-in `perri` focus is woken; other focuses running the
+  perri agent are not.
+- Team review requests are not told (the relay's `reviewer` cannot say it is a team, and team membership is
+  unknown).
+- The relay names no requester, so none is told.
+- Poll-only repositories: requests reach the queue list only.
+- The user's login comes from one `GET /user` at daemon start (retried every 60 s); nothing is told before
+  it is known.
+- A request reported while the relay was disconnected is never told (the reconnect reconciles the queue
+  list, not the lane).
+- A request made by the user (or an agent acting as the user) cannot be told apart from anyone else's: the
+  relay sends no sender.
+- Any review the user submits counts toward Perri's loop guard while she is in an event turn, even one
+  posted from another focus.
 - PR outcomes are deduplicated twice: Jonesy's staged events, and the older per-job `pr_final`
   guard kept in front for parity.
 - Job titles travel as facts. They are agent-written text and belong in the content lane; they stay
@@ -331,4 +354,35 @@ As of 2026-11-30.
 Tried on a host (Kobe): job notices through Jonesy, the relay as a source, the authored-PR list as
 an observer, and auto-tell for a job's PR. Not yet tried on a host: Perri's queue refreshing from
 the plane, PR notices for a PR a focus opened itself, per-event routing of relay reviews, pushes and
-checks to a claimed PR (claims, the ledger, self-echo), and terminal follow on its lane.
+checks to a claimed PR (claims, the ledger, self-echo), terminal follow on its lane, and the review
+lane (a review request waking Perri).
+
+## Host checks
+
+Run on Kobe after merge and install; not part of the job that added the review lane. Preconditions:
+`relay_url` and `relay_token` set, Perri enabled, a second GitHub account with write access to a
+relay-covered (Carefeed) repository, and a PR there by that account. Evidence: the Perri pane, the Perri
+transcript and `~/.nostromo/audit/mother.jsonl`.
+
+- **H1, the queue refreshes from the plane** (flag either way). With the Perri pane on the queue, the other
+  account requests the user's review. The PR appears under requested reviews within 10 s. Repeat three
+  times at different points of the minute (a 60 s poll would be under 10 s only about one time in six).
+  Remove the request: the PR leaves the bucket within 10 s. Optional proof: run nostromd with
+  `RUST_LOG=nostromo::data::perri_queue_targeted=debug` and see one targeted line per event and no full
+  refresh.
+- **H2, a request wakes an idle Perri.** `perri_review_wake = true`, daemon restarted, the `perri` focus
+  open, its session idle, its notify mode Wake, the global switch on. Request the review. Within about 40 s
+  exactly one turn starts in Perri; the transcript row is a muted `PR` marker reading `Review requested:
+  <owner>/<repo>#<n>`, not a user bubble; Perri's message starts with `<nostromo-review-request ` and
+  carries no title; the audit has one `review_request_delivered` with `focus: "perri"`, `wake: true`,
+  `combined: 1`. Nothing reaches any other focus.
+- **H3, no Perri session.** Stop Perri's session, request a review. No session starts and no turn runs; the
+  audit has `review_request_held` with `session_not_running`. Start Perri's session and send any message:
+  after that turn, one daemon-drawn review-request turn follows. Repeat, but remove the request before
+  starting the session: nothing follows the user's turn.
+- **H4, removed inside the window.** Request, then remove within 20 s. Nothing is told; no
+  `review_request_delivered` line.
+- **H5, Perri's review is not news; a re-request is.** After H2, submit the review as the user. No new Perri
+  turn. The other account pushes and re-requests: one new turn.
+- **H6, the owner side is unchanged.** With `authored_prs_auto_tell = true`, a review on a PR a focus owns
+  is told to that focus exactly as before, and not to Perri.

@@ -1666,8 +1666,9 @@ fn review_from_cache(
 
 // ── GitHub API calls ──────────────────────────────────────────────────────────
 
-/// Fetch the authenticated user's login.
-async fn get_authenticated_user(client: &GithubClient) -> Result<String> {
+/// Fetch the authenticated user's login. Public so `nostromd` can resolve the
+/// login for the review wake (`perri_review_wake`) with the same client.
+pub async fn get_authenticated_user(client: &GithubClient) -> Result<String> {
     let resp = client
         .http
         .get(format!("{}/user", api_base()))
