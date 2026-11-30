@@ -6,7 +6,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/thehammer/hudson",
       "state" : {
-        "revision" : "a9c1379df5e92b95f406a8ee3ee11b34879761f1"
+        "revision" : "959a11897f4c0ef829aa06282701079f03ca0767"
       }
     },
     {
