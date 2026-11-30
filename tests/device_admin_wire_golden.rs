@@ -29,6 +29,8 @@ fn at(day: u32, h: u32, m: u32) -> DateTime<Utc> {
 
 fn summary(id: &str, name: &str, kind: DeviceKind) -> DeviceSummary {
     DeviceSummary {
+        tier: None,
+        act_key_fingerprint: None,
         id: id.into(),
         name: name.into(),
         kind,
