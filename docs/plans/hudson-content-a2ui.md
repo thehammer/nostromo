@@ -139,7 +139,8 @@ Do not design a content vocabulary for Hudson. A Hudson pane holds one A2UI
 surface: Hudson decides where the pane is and what may happen to it, A2UI
 says what is in it. Use that for composed content (cards, lists, forms).
 Keep document content (code, diffs, conversations, terminals) as native
-panes for now. Spike with A2UI's SwiftUI renderer before committing.
+panes for now. Spike with A2UI's SwiftUI renderer before committing. (Done
+on 2026-11-30: adopted. See "Spike result".)
 
 A2UI v1.0 is marked current in its repository, is Apache 2.0, has SwiftUI
 packages for iOS 17 and macOS 14 (NostromoKit's own minimums) and React, Lit,
@@ -171,8 +172,10 @@ Things to notice:
 - **Anchors and emphasis.** `nostromo.show` sends an anchor (a line, a
   comment, a section, a queue row) and emphasis ranges beside the content,
   and the client decides whether that means scrolling. A2UI has nothing
-  like it. For document panes that is most of the value, which is the main
-  reason they stay native.
+  like it. For document panes that is most of the value. (Written before
+  the spike as the main reason they stay native. The spike found an anchor
+  can be expressed as a data path; the reason that held up is text selection
+  across lines. See "Spike result".)
 - **Content is fetched by the daemon and bound to a pane** (`source` plus
   `params` in the pane registry), so it repaints with no agent turn and
   survives a restart. A2UI's data model with `updateDataModel` fits that:
@@ -231,6 +234,9 @@ A2UI has no notion of these, so they stay Hudson's and the hosts':
   surface rendered" is the natural next part of observe.
 
 ## The spike
+
+This is the spike as planned, kept for the record. It ran on 2026-11-30; the
+result is under "Spike result".
 
 It needs only the A2UI repository's Swift packages and a
 scratch app.
