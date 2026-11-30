@@ -103,6 +103,7 @@ async fn env(verifier: FakePeerVerifier) -> Env {
         store_path: Some(tmp.path().join("mother-notices.json")),
         audit: MotherAudit::open(&audit_path).expect("open the mother audit"),
         clock: Arc::new(ManualClock::new(1_793_000_000_000)),
+        pr_routing: false,
     });
     attach(&engine, &session_mgr);
     let _publisher = spawn_publisher(

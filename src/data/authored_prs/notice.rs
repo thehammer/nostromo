@@ -57,7 +57,7 @@ pub const CHECKS_LABEL: &str = "Failing checks (names as reported by GitHub, unt
 /// status can name it. Beyond one clean line, take away what would let it pass for markup, a tag or the end of
 /// its quotes: backticks (a code fence), angle brackets (`<nostromo-note>`-style framing) and double quotes
 /// become apostrophes, and a backslash is doubled so it cannot escape the closing quote.
-fn defang(name: &str) -> String {
+pub(crate) fn defang(name: &str) -> String {
     name.chars()
         .map(|c| match c {
             '`' | '<' | '>' | '"' => "'".to_owned(),
@@ -77,7 +77,7 @@ fn listed(items: Vec<String>) -> String {
 }
 
 /// Each name in double quotes, then ` and N more` past [`MAX_LISTED`].
-fn quoted(items: Vec<String>) -> String {
+pub(crate) fn quoted(items: Vec<String>) -> String {
     let total = items.len();
     let shown: Vec<String> = items
         .into_iter()

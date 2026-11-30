@@ -8,7 +8,9 @@
 //! feed shows. Titles and PR URLs of waiting items are in it, as in Mother's
 //! own records; nothing here is ever logged. PR notices that wait (a PR a
 //! focus opened itself: repository, number, URL and the one-line reason) are
-//! kept per focus under `pr_focuses`, a key absent until one waits.
+//! kept per focus under `pr_focuses`, a key absent until one waits. The PRs a
+//! focus owns and claims (`pr_claims`, by PR subject) are kept the same way:
+//! absent while there are none, and only ever written with PR routing on.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -18,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use jonesy_core::EventItem;
 
 use super::element::NoticeItem;
+use super::pr_claims::PrClaimRecord;
 use super::NoticeView;
 use crate::mother::origin::{load_json_checked, write_private, NotifyLevel};
 
@@ -46,6 +49,9 @@ pub struct Store {
     /// is `focuses`' own: `mode` here is never read.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pr_focuses: BTreeMap<String, FocusRecord>,
+    /// The PRs a focus claimed (it opened them itself), by PR subject.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pr_claims: BTreeMap<String, PrClaimRecord>,
     #[serde(default)]
     pub jobs: BTreeMap<String, JobRecord>,
 }
@@ -56,6 +62,7 @@ impl Default for Store {
             enabled: true,
             focuses: BTreeMap::new(),
             pr_focuses: BTreeMap::new(),
+            pr_claims: BTreeMap::new(),
             jobs: BTreeMap::new(),
         }
     }
@@ -145,6 +152,8 @@ struct StoreFile {
     #[serde(default)]
     pr_focuses: BTreeMap<String, FocusRecord>,
     #[serde(default)]
+    pr_claims: BTreeMap<String, PrClaimRecord>,
+    #[serde(default)]
     jobs: BTreeMap<String, JobRecord>,
 }
 
@@ -154,6 +163,7 @@ impl Default for StoreFile {
             enabled: true,
             focuses: BTreeMap::new(),
             pr_focuses: BTreeMap::new(),
+            pr_claims: BTreeMap::new(),
             jobs: BTreeMap::new(),
         }
     }
@@ -172,6 +182,7 @@ pub fn load(path: &Path) -> (Store, bool) {
             .map(|(tag, focus)| (tag, focus.map_items(EventItem::from)))
             .collect(),
         pr_focuses: file.pr_focuses,
+        pr_claims: file.pr_claims,
         jobs: file.jobs,
     };
     (store, existed)

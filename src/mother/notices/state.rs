@@ -14,7 +14,9 @@
 //! The hub has three lanes. Job notices (and a job's PR, told as a change of
 //! the job) go in the main lane. A PR a focus opened itself is told in the
 //! `pr` lane (`pr_notice`): a message of its own kind with its own hourly cap,
-//! under the same switches. What a followed terminal sends its follower goes
+//! under the same switches. With PR routing on, the focus also **claims** such
+//! a PR (`pr_claims`), and the relay's reviews, pushes and finished checks on
+//! it are routed to that claim in the same lane, as they happen. What a followed terminal sends its follower goes
 //! in the `terminal` lane (`terminal_lane`): no window, no cap, no switches,
 //! nothing stored.
 //!
@@ -27,16 +29,19 @@
 //! `changed`) and return [`Effect`]s for the engine to run once the lock is
 //! released (see the lock-order note in the module docs).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jonesy_core::{
-    Audit, Author, DropWhy, Event, EventItem, Host, Hub, Level, Observed, ObserverId, Outcome,
-    Policy, Reason, Record, Signal, Source, Status, Turn, MAIN_LANE,
+    Audit, Author, Claim, DropWhy, Event, EventItem, Host, Hub, Level, Observed, ObserverId,
+    Outcome, Policy, Reason, Record, Signal, Source, Status, Turn, MAIN_LANE,
 };
 use jonesy_github::{PullOutcome, Pulls};
 
 use super::detect::JobEvent;
 use super::element::{self, job_id_of};
+use super::pr_claims::{
+    self, Decision, Ledger, PrClaim, PrClaimRecord, PrNoticeFacts, PrTold, TurnMark,
+};
 use super::pr_notice::{self, PrRecord, PR_ATTENTION_KIND, PR_LANE, PR_RECORD_MAX_MS};
 use super::pr_state::{self, PrCandidate};
 use super::source::{self, MotherSource};
@@ -226,9 +231,17 @@ fn audit_of(audit: Audit) -> MotherAuditEvent {
 /// lane) has its record in `prs` and is drawn as a PR notice
 /// ([`pr_notice::render_message`]). An item about neither would be drawn as
 /// Jonesy's own element.
+///
+/// The third field is the told ledger (`State::told`). When the hub records
+/// that a PR item was dropped or never sent (a switch, a closed or departed
+/// focus, the 24 h expiry), the subject's whole ledger goes with it: what it
+/// says was told may never have reached the focus. Forgetting more than the
+/// dropped item can make a later summary or relay repeat say again something
+/// told earlier; it can never swallow news.
 struct Jobs<'a>(
     &'a mut BTreeMap<String, JobRecord>,
     &'a mut BTreeMap<String, PrRecord>,
+    &'a mut BTreeMap<String, Ledger>,
 );
 
 impl Host<EventItem> for Jobs<'_> {
@@ -267,6 +280,9 @@ impl Host<EventItem> for Jobs<'_> {
             }
             pr.status = rec.status;
             pr.at_ms = rec.at_ms;
+            if matches!(rec.status, Status::Dropped | Status::NotSent) {
+                self.2.remove(subject);
+            }
             return true;
         }
         let Some(job) = job_id_of(subject).and_then(|id| self.0.get_mut(id)) else {
@@ -349,6 +365,17 @@ pub(super) struct State {
     mother: MotherSource,
     /// The PRs told directly (the PR lane), by subject.
     prs: BTreeMap<String, PrRecord>,
+    /// PR routing is on (`NoticeConfig::pr_routing`): claims and per-event
+    /// notices. Everything below it is empty and inert while it is off.
+    pr_routing: bool,
+    /// The PRs a focus claimed, by PR subject (`Store::pr_claims`).
+    pr_claims: BTreeMap<String, PrClaimRecord>,
+    /// What each claimed PR's owner was told, by PR subject (not stored).
+    told: BTreeMap<String, Ledger>,
+    /// Where each focus's turns are: a push it made itself is not news.
+    turns: BTreeMap<String, TurnMark>,
+    /// `pr_claims` changed in a way the store file must record.
+    claims_dirty: bool,
     /// How many hand-overs the terminal lane has taken: their order.
     terminal_seq: u64,
     /// Store snapshots taken, so a write can tell it is stale.
@@ -359,7 +386,7 @@ pub(super) struct State {
 
 impl State {
     /// State over a loaded `store`; `existed` is whether its file did.
-    pub(super) fn new(store: Store, existed: bool, now: i64) -> Self {
+    pub(super) fn new(store: Store, existed: bool, now: i64, pr_routing: bool) -> Self {
         let mut mother = MotherSource::new(store.jobs, existed);
         // Messages in flight died with the previous daemon's queue: the
         // delivery engine makes them wait for the session's next turn.
@@ -390,6 +417,7 @@ impl State {
         );
         // A PR notice that waited through the restart is still drawn as one.
         let mut prs = BTreeMap::new();
+        let mut told = BTreeMap::new();
         if let Some(lane) = hub.lane(PR_LANE) {
             for (tag, focus) in lane.actors() {
                 let bucket = &focus.bucket;
@@ -408,11 +436,36 @@ impl State {
         }
         // Claims are not stored: the records say who queued what.
         let claims = mother.claims();
-        hub.apply(&mut Jobs(&mut mother.jobs, &mut prs), claims, now);
+        hub.apply(
+            &mut Jobs(&mut mother.jobs, &mut prs, &mut told),
+            claims,
+            now,
+        );
+        // The PRs a focus claimed come back with the store, before the relay
+        // reports anything or a snapshot is read. With routing off they are
+        // not loaded, and the next write drops them.
+        let mut pr_claims = BTreeMap::new();
+        if pr_routing {
+            for (subject, record) in store.pr_claims {
+                if is_tag_like(&record.tag) {
+                    hub.apply(
+                        &mut Jobs(&mut mother.jobs, &mut prs, &mut told),
+                        vec![Signal::Claim(Claim::new(&record.tag, &subject))],
+                        now,
+                    );
+                    pr_claims.insert(subject, record);
+                }
+            }
+        }
         Self {
             hub,
             mother,
             prs,
+            pr_routing,
+            pr_claims,
+            told,
+            turns: BTreeMap::new(),
+            claims_dirty: false,
             terminal_seq: 0,
             saves: 0,
         }
@@ -434,6 +487,11 @@ impl State {
                         .collect()
                 })
                 .unwrap_or_default(),
+            pr_claims: if self.pr_routing {
+                self.pr_claims.clone()
+            } else {
+                BTreeMap::new()
+            },
             jobs: self.mother.jobs.clone(),
         }
     }
@@ -459,7 +517,8 @@ impl State {
         if let Some(lane) = self.hub.lane_mut(TERMINAL_LANE) {
             lane.take_dirty();
         }
-        self.mother.take_dirty() | delivery | prs
+        let claims = std::mem::take(&mut self.claims_dirty);
+        self.mother.take_dirty() | delivery | prs | claims
     }
 
     /// Did something the app or the feed shows change? Clears the flag.
@@ -504,12 +563,28 @@ impl State {
 
     /// Apply what a source reported. (What observers would be shown is
     /// dropped: nothing observes the job feed's events.)
-    fn apply(&mut self, signals: Vec<Signal>, now: i64) {
+    ///
+    /// A focus the hub learns is closed (`Signal::ActorClosed`, from the
+    /// origin book after a restart) gives up its claims; what the release
+    /// takes back is returned.
+    fn apply(&mut self, signals: Vec<Signal>, now: i64) -> Vec<LaneEffect> {
+        let closed: Vec<String> = signals
+            .iter()
+            .filter_map(|signal| match signal {
+                Signal::ActorClosed { actor } => Some(actor.clone()),
+                _ => None,
+            })
+            .collect();
         self.hub.apply(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs),
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
             signals,
             now,
         );
+        let mut effects = Vec::new();
+        for tag in closed {
+            effects.extend(self.release_claims_of(&tag, now));
+        }
+        effects
     }
 }
 
@@ -517,9 +592,13 @@ impl State {
 
 impl State {
     /// A new job list from the feed: the Mother source says what it means.
-    pub(super) fn on_jobs(&mut self, jobs: &[crate::mother::MotherJob], now: i64) {
+    pub(super) fn on_jobs(
+        &mut self,
+        jobs: &[crate::mother::MotherJob],
+        now: i64,
+    ) -> Vec<LaneEffect> {
         let signals = self.mother.ingest(jobs, now);
-        self.apply(signals, now);
+        self.apply(signals, now)
     }
 
     /// See `NoticeEngine::pr_candidates`.
@@ -558,11 +637,14 @@ impl State {
 
     /// `job_id`'s PR was merged or closed (the tracker's poll found it): the
     /// GitHub source reports it on the PR's subject.
-    pub(super) fn pr_event(&mut self, job_id: &str, merged: bool, now: i64) {
+    pub(super) fn pr_event(&mut self, job_id: &str, merged: bool, now: i64) -> Vec<LaneEffect> {
         let Some(rec) = self.mother.jobs.get(job_id) else {
-            return;
+            return Vec::new();
         };
         let subject = source::pr_subject(job_id, rec);
+        // Before the outcome: the hub would route it to a plain claim on the
+        // subject as an item with no reason and no update.
+        let effects = self.release_claim(&subject, now);
         let signals = Pulls.ingest(
             PullOutcome {
                 subject: &subject,
@@ -576,6 +658,7 @@ impl State {
                 self.pr_outcome(&[job_id.to_owned()], &event, now);
             }
         }
+        effects
     }
 
     /// A PR outcome (`event`, staged, on the PR's subject) reported for
@@ -604,8 +687,11 @@ impl State {
             return;
         }
         self.apply(claims, now);
-        self.hub
-            .publish(&mut Jobs(&mut self.mother.jobs, &mut self.prs), event, now);
+        self.hub.publish(
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            event,
+            now,
+        );
         // Another job on the same PR heard it too: its record says so, so a
         // report for that job (or a restart) does not announce it again.
         for claim in self.hub.claims().matching(&event.subject) {
@@ -625,13 +711,26 @@ impl State {
     /// The job's focus hears it through its claim on the PR, as a change of
     /// the job: `state="pr_needs_attention"` with that reason. Returns whether
     /// there was anyone to tell (a job a verified focus queued).
-    pub(super) fn pr_attention(&mut self, job_id: &str, reason: &str, now: i64) -> bool {
+    pub(super) fn pr_attention(
+        &mut self,
+        job_id: &str,
+        reason: &str,
+        now: i64,
+    ) -> (bool, Vec<LaneEffect>) {
         let Some(rec) = self.mother.jobs.get(job_id) else {
-            return false;
+            return (false, Vec::new());
         };
         if rec.focus.is_none() {
-            return false;
+            return (false, Vec::new());
         }
+        // A PR a job reports on has a job's owner, which never holds a plain
+        // claim: one here is stale (a fix-up job pushing to a PR that was
+        // linked). Released first, the hub's publish would draw it as nothing.
+        let subject = source::pr_subject(job_id, rec);
+        let effects = self.release_claim(&subject, now);
+        let Some(rec) = self.mother.jobs.get(job_id) else {
+            return (false, effects);
+        };
         let claims = source::claims_saying(job_id, rec, Some(reason));
         let event = Event {
             id: None,
@@ -646,9 +745,12 @@ impl State {
             append: false,
         };
         self.apply(claims, now);
-        self.hub
-            .publish(&mut Jobs(&mut self.mother.jobs, &mut self.prs), &event, now)
-            > 0
+        let routed = self.hub.publish(
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            &event,
+            now,
+        ) > 0;
+        (routed, effects)
     }
 
     /// Watch every GitHub event the relay reports.
@@ -658,21 +760,29 @@ impl State {
 
     /// One event from the github-relay. Every observer of the plane is shown
     /// it. A PR's end is also routed to the focuses that claimed the PR, for
-    /// the jobs whose PRs the tracker follows ([`State::pr_candidates`]).
-    /// Nothing else the relay reports is routed to a focus yet.
+    /// the jobs whose PRs the tracker follows ([`State::pr_candidates`]). With
+    /// PR routing on, a review, a push or a finished check on a PR a focus
+    /// claimed itself is told to it in the PR lane ([`State::route_pr_event`]),
+    /// and a PR's end releases that claim.
     pub(super) fn ingest_relay(
         &mut self,
         ev: &RelayEvent,
         now: i64,
-    ) -> Vec<(ObserverId, Observed)> {
+    ) -> (Vec<(ObserverId, Observed)>, Vec<LaneEffect>) {
         let mut shown = Vec::new();
+        let mut effects = Vec::new();
         for signal in RelaySource.ingest(ev, now) {
             let Signal::Event(event) = signal else {
                 continue;
             };
             shown.extend(self.hub.observed(&event));
             self.note_pr_push(&event, now);
-            if event.stage.is_none() {
+            if event.stage.is_some() {
+                // Before the outcome: the hub would route it to the PR lane
+                // as an item with no reason and no update.
+                effects.extend(self.release_claim(&event.subject, now));
+            } else {
+                self.route_pr_event(&event, now);
                 continue;
             }
             let job_ids: Vec<String> = self
@@ -691,7 +801,7 @@ impl State {
                 self.pr_outcome(&job_ids, &event, now);
             }
         }
-        shown
+        (shown, effects)
     }
 
     /// The relay reconnected: it buffers nothing, so it may have missed events.
@@ -700,7 +810,7 @@ impl State {
             source: jonesy_github::SOURCE.to_owned(),
         };
         self.hub.apply(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs),
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
             vec![gap],
             now,
         )
@@ -721,7 +831,7 @@ impl State {
         now: i64,
     ) {
         self.hub.delivered(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs),
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
             tag,
             lane,
             gen,
@@ -730,9 +840,93 @@ impl State {
         );
     }
 
+    /// `tag`'s PR lane was handed a message with nothing in it (every item
+    /// waiting was undrawable): the items that cannot be drawn are taken back,
+    /// so they are not handed over again and again.
+    pub(super) fn drop_undrawable(&mut self, tag: &str, lane: &str, now: i64) -> Vec<LaneEffect> {
+        if lane != PR_LANE {
+            return Vec::new();
+        }
+        let subjects: Vec<String> = self
+            .hub
+            .lane(PR_LANE)
+            .and_then(|lane| lane.actors().get(tag))
+            .map(|actor| {
+                actor
+                    .bucket
+                    .items
+                    .iter()
+                    .map(|p| &p.item)
+                    .filter(|item| !pr_notice::is_drawable(item))
+                    .map(|item| item.subject.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut effects = Vec::new();
+        for subject in subjects {
+            effects.extend(self.hub.retract(
+                &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+                tag,
+                &subject,
+                now,
+            ));
+        }
+        effects
+    }
+
+    /// Does the PR lane hold nothing for `tag`: no item waiting, no window, no
+    /// hold (tests only)?
+    #[cfg(test)]
+    pub(super) fn pr_lane_idle(&self, tag: &str) -> bool {
+        self.hub
+            .lane(PR_LANE)
+            .and_then(|lane| lane.actors().get(tag))
+            .is_none_or(|actor| {
+                let bucket = &actor.bucket;
+                bucket.items.is_empty() && bucket.window.is_none() && bucket.hold.is_none()
+            })
+    }
+
+    /// Route `item` to `tag` in the PR lane as it is (tests only).
+    #[cfg(test)]
+    pub(super) fn route_raw_pr_item(&mut self, tag: &str, item: EventItem, now: i64) {
+        let subject = item.subject.clone();
+        self.prs.insert(
+            subject.clone(),
+            PrRecord {
+                tag: tag.to_owned(),
+                status: Status::None,
+                at_ms: now,
+            },
+        );
+        let lane = self.hub.lane_mut(PR_LANE).expect("the PR lane");
+        lane.route(
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            &subject,
+            tag,
+            None,
+            item,
+            PR_ATTENTION_KIND.to_owned(),
+            true,
+            now,
+        );
+    }
+
     pub(super) fn on_turn(&mut self, tag: &str, event: &TurnEvent, now: i64) -> Vec<LaneEffect> {
+        if self.pr_routing {
+            let mark = self.turns.entry(tag.to_owned()).or_default();
+            match event {
+                TurnEvent::Started { .. } => mark.in_turn = true,
+                TurnEvent::Completed | TurnEvent::Exited => {
+                    mark.in_turn = false;
+                    mark.ended_ms = Some(now);
+                }
+                // A discarded turn did not run: it opens no self-echo window.
+                TurnEvent::Discarded => mark.in_turn = false,
+            }
+        }
         let effects = self.hub.on_turn(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs),
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
             tag,
             began_by(event),
             turn_of(event),
@@ -747,21 +941,55 @@ impl State {
     }
 
     pub(super) fn on_registry(&mut self, present: &[String], departed: &[String], now: i64) {
+        // The hub first: its `drop_all` takes everything waiting for a
+        // departed focus, so the releases below find nothing to retract.
         self.hub.on_registry(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs),
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
             present,
             departed,
             now,
         );
+        let gone: Vec<String> = self
+            .pr_claims
+            .iter()
+            .filter(|(_, claim)| departed.contains(&claim.tag))
+            .map(|(subject, _)| subject.clone())
+            .collect();
+        for subject in gone {
+            // Called under the session manager's lock: nothing is delivered
+            // here. A departed focus's session is gone, so a Withdraw for it
+            // would be moot.
+            let _ = self.release_claim(&subject, now);
+        }
+        for tag in departed {
+            self.turns.remove(tag);
+        }
     }
 
     pub(super) fn tick(&mut self, now: i64) -> Vec<LaneEffect> {
-        let effects = self
-            .hub
-            .tick(&mut Jobs(&mut self.mother.jobs, &mut self.prs), now);
+        let mut effects = self.hub.tick(
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            now,
+        );
         let forgotten = self.mother.forget_absent(now);
-        self.apply(forgotten, now);
+        effects.extend(self.apply(forgotten, now));
         self.prs.retain(|_, pr| now - pr.at_ms <= PR_RECORD_MAX_MS);
+        // Expired, or its focus is closed (however the hub came to know).
+        let delivery = self.hub.delivery();
+        let ended: Vec<String> = self
+            .pr_claims
+            .iter()
+            .filter(|(_, claim)| {
+                now - claim.asserted_ms > PR_RECORD_MAX_MS || delivery.is_closed(&claim.tag)
+            })
+            .map(|(subject, _)| subject.clone())
+            .collect();
+        for subject in ended {
+            effects.extend(self.release_claim(&subject, now));
+        }
+        let (claims, prs) = (&self.pr_claims, &self.prs);
+        self.told
+            .retain(|subject, _| claims.contains_key(subject) || prs.contains_key(subject));
         effects
     }
 
@@ -774,7 +1002,7 @@ impl State {
         enabled: Option<bool>,
         now: i64,
     ) -> Result<Vec<LaneEffect>, SettingsError> {
-        let host = &mut Jobs(&mut self.mother.jobs, &mut self.prs);
+        let host = &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told);
         let mut out = Vec::new();
         match scope {
             NoticeScope::Focus => {
@@ -831,7 +1059,7 @@ impl State {
         self.terminal_seq += 1;
         let item = terminal_lane::item(terminal_id, self.terminal_seq, text, now);
         let subject = item.subject.clone();
-        let host = &mut Jobs(&mut self.mother.jobs, &mut self.prs);
+        let host = &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told);
         let Some(lane) = self.hub.lane_mut(TERMINAL_LANE) else {
             return Vec::new();
         };
@@ -864,7 +1092,7 @@ impl State {
         now: i64,
     ) -> Vec<LaneEffect> {
         self.hub.retract(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs),
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
             tag,
             &terminal_lane::subject(terminal_id),
             now,
@@ -890,7 +1118,7 @@ impl State {
         for subject in subjects {
             // Its effects would hand the rest to the same dead session.
             self.hub.retract(
-                &mut Jobs(&mut self.mother.jobs, &mut self.prs),
+                &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
                 tag,
                 &subject,
                 now,
@@ -907,9 +1135,11 @@ impl State {
     /// line). The focus is told in the PR lane. Returns whether there was
     /// anyone to tell.
     ///
-    /// Nothing is claimed: the caller (the authored-PR list) already decided
-    /// who owns the PR, and a claim on the PR's subject would also be handed
-    /// everything the relay reports about it.
+    /// Nothing is claimed here: the caller (the authored-PR list) decides who
+    /// owns the PR and claims it ([`State::claim_prs`]). `facts` are what the
+    /// reason was composed from; with PR routing on they are noted as told, so
+    /// the relay does not say them again.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn pr_notice(
         &mut self,
         tag: &str,
@@ -917,9 +1147,10 @@ impl State {
         number: u64,
         url: &str,
         reason: &str,
+        facts: &PrNoticeFacts,
         now: i64,
     ) -> bool {
-        if !is_tag_like(tag) {
+        if !is_tag_like(tag) || reason.trim().is_empty() {
             return false;
         }
         let Some((owner, name)) = jonesy_github::split_repo(repo) else {
@@ -942,7 +1173,7 @@ impl State {
             return false;
         };
         lane.route(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs),
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
             &subject,
             tag,
             None,
@@ -951,7 +1182,19 @@ impl State {
             true,
             now,
         );
+        // Noted as told only when the switch did not throw it away.
+        if self.pr_routing && !self.route_refused(&subject, now) {
+            self.told.entry(subject).or_default().record_summary(facts);
+        }
         true
+    }
+
+    /// Did the route just made at `now` end in a drop or a "not sent" (a
+    /// switch refused it)?
+    fn route_refused(&self, subject: &str, now: i64) -> bool {
+        self.prs.get(subject).is_some_and(|pr| {
+            matches!(pr.status, Status::Dropped | Status::NotSent) && pr.at_ms == now
+        })
     }
 
     /// What became of the notice about `repo#number` handed over at
@@ -976,19 +1219,32 @@ impl State {
     /// The relay reported `event`. A push to a PR its focus was told about,
     /// made in the turn that notice began, is work the notice caused: it
     /// counts toward the loop guard, so fix, fail, tell, fix cannot run on
-    /// without the user.
+    /// without the user. With PR routing on, so is a push to any PR the focus
+    /// holds a claim on, a PR a Mother job opened included.
     fn note_pr_push(&mut self, event: &Event, now: i64) {
         if event.kind != jonesy_github::PULL_SYNCHRONIZED {
             return;
         }
-        let Some(pr) = self.prs.get(&event.subject) else {
-            return;
-        };
-        let caused = Signal::Caused {
-            actor: pr.tag.clone(),
-            at_ms: Some(now),
-        };
-        self.apply(vec![caused], now);
+        let mut actors: BTreeSet<String> = BTreeSet::new();
+        if self.pr_routing {
+            actors.extend(
+                self.hub
+                    .claims()
+                    .matching(&event.subject)
+                    .map(|claim| claim.actor.clone()),
+            );
+        }
+        if let Some(pr) = self.prs.get(&event.subject) {
+            actors.insert(pr.tag.clone());
+        }
+        let caused: Vec<Signal> = actors
+            .into_iter()
+            .map(|actor| Signal::Caused {
+                actor,
+                at_ms: Some(now),
+            })
+            .collect();
+        self.apply(caused, now);
     }
 }
 
@@ -1011,5 +1267,282 @@ impl State {
                 wakes_by_day: a.wakes_by_day,
             })
             .collect()
+    }
+}
+
+// ── claims on PRs, and what the relay reports about them ────────────────────
+
+/// A claim's `asserted_ms` is written to the store at most this often when
+/// nothing else about it changed. The in-memory value advances only when it is
+/// written, so it always equals the stored one: after a restart a claim is
+/// never judged older than it was, and expiry comes at most this much early.
+const CLAIM_REWRITE_MS: i64 = 60 * 60 * 1000;
+
+fn pr_subject_of(repo: &str, number: u64) -> Option<String> {
+    let (owner, name) = jonesy_github::split_repo(repo)?;
+    Some(jonesy_github::pull_subject(owner, name, number))
+}
+
+impl State {
+    /// The authored-PR list was read. `claims` are the open PRs a focus owns
+    /// itself (`Linked`, `OnBranch`): each is claimed by its focus, and one
+    /// claimed by another focus is taken from it. `unclaimed` are PRs the list
+    /// says nobody owns that way now (another kind of owner, no longer open):
+    /// any plain claim on them is released. A PR in neither is left as it is:
+    /// the list can be partial.
+    pub(super) fn claim_prs(
+        &mut self,
+        claims: &[PrClaim],
+        unclaimed: &[(String, u64)],
+        now: i64,
+    ) -> Vec<LaneEffect> {
+        let mut effects = Vec::new();
+        if !self.pr_routing {
+            return effects;
+        }
+        for (repo, number) in unclaimed {
+            if let Some(subject) = pr_subject_of(repo, *number) {
+                effects.extend(self.release_claim(&subject, now));
+            }
+        }
+        for claim in claims {
+            if !is_tag_like(&claim.tag) || self.hub.delivery().is_closed(&claim.tag) {
+                continue;
+            }
+            let Some(subject) = pr_subject_of(&claim.repo, claim.number) else {
+                continue;
+            };
+            let head8 = claim.head8.as_deref().and_then(pr_claims::head8_of);
+            if self
+                .pr_claims
+                .get(&subject)
+                .is_some_and(|held| held.tag != claim.tag)
+            {
+                effects.extend(self.release_claim(&subject, now));
+            }
+            match self.pr_claims.get_mut(&subject) {
+                Some(held) => {
+                    let mut changed = false;
+                    if let Some(head) = head8 {
+                        if held.head8.as_deref() == Some(head.as_str()) {
+                            changed |= !held.relay_superseded.is_empty();
+                            held.relay_superseded.clear();
+                        } else if !held.relay_superseded.contains(&head) {
+                            // A head the relay did not supersede: taken. One it
+                            // did is a snapshot read before that push: ignored.
+                            held.head8 = Some(head);
+                            held.relay_superseded.clear();
+                            changed = true;
+                        }
+                    }
+                    if now - held.asserted_ms > CLAIM_REWRITE_MS {
+                        held.asserted_ms = now;
+                        changed = true;
+                    }
+                    self.claims_dirty |= changed;
+                }
+                None => {
+                    self.pr_claims.insert(
+                        subject.clone(),
+                        PrClaimRecord {
+                            tag: claim.tag.clone(),
+                            repo: claim.repo.clone(),
+                            number: claim.number,
+                            head8,
+                            author: None,
+                            relay_superseded: Vec::new(),
+                            asserted_ms: now,
+                        },
+                    );
+                    self.claims_dirty = true;
+                }
+            }
+            effects.extend(self.apply(vec![Signal::Claim(Claim::new(&claim.tag, &subject))], now));
+        }
+        effects
+    }
+
+    /// What was told about `repo#number` already, for the list to leave out.
+    pub(super) fn pr_told(&self, repo: &str, number: u64) -> PrTold {
+        pr_subject_of(repo, number)
+            .and_then(|subject| self.told.get(&subject))
+            .map(Ledger::told)
+            .unwrap_or_default()
+    }
+
+    /// The plain claim on `subject` (about nothing) is over: it is released,
+    /// and so is what was told about it. What still waits for the old owner
+    /// about the PR is taken back (the effects withdraw a message already
+    /// handed to its session).
+    fn release_claim(&mut self, subject: &str, now: i64) -> Vec<LaneEffect> {
+        let Some(held) = self.pr_claims.remove(subject) else {
+            return Vec::new();
+        };
+        self.told.remove(subject);
+        self.claims_dirty = true;
+        let mut signals = vec![Signal::Release {
+            actor: held.tag.clone(),
+            subject: subject.to_owned(),
+            about: None,
+        }];
+        // Releasing names no "about", so it also took the focus's claim on
+        // the same PR about a job it queued. That one is the job's: give it back.
+        for (id, rec) in &self.mother.jobs {
+            if rec.focus.as_deref() == Some(held.tag.as_str())
+                && source::pr_subject(id, rec) == subject
+            {
+                signals.extend(source::claims_of(id, rec));
+            }
+        }
+        let mut effects = self.apply(signals, now);
+        effects.extend(self.hub.retract(
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            &held.tag,
+            subject,
+            now,
+        ));
+        effects
+    }
+
+    /// Every plain claim `tag` holds is over (its focus is closed).
+    fn release_claims_of(&mut self, tag: &str, now: i64) -> Vec<LaneEffect> {
+        let subjects: Vec<String> = self
+            .pr_claims
+            .iter()
+            .filter(|(_, claim)| claim.tag == tag)
+            .map(|(subject, _)| subject.clone())
+            .collect();
+        subjects
+            .iter()
+            .flat_map(|subject| self.release_claim(subject, now))
+            .collect()
+    }
+
+    /// The PR subjects `event` is about, among those a focus claimed: the PR
+    /// itself, or for a check result reported on a commit, the PR whose head
+    /// it is.
+    fn claimed_subjects(&self, event: &Event) -> Vec<String> {
+        if self.pr_claims.contains_key(&event.subject) {
+            return vec![event.subject.clone()];
+        }
+        let text = |key: &str| event.facts.get(key).and_then(|v| v.as_str());
+        match (event.kind.as_str(), text("repo"), text("head_sha")) {
+            (jonesy_github::CI_COMPLETED, Some(repo), Some(sha)) => {
+                pr_claims::claims_for_commit(&self.pr_claims, repo, sha)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Route one relay event, not an end, to the focus that claimed its PR: a
+    /// review, a push or a finished check, as a one-entry item of the PR in the
+    /// PR lane (never the hub's `publish`, which would also hand it to a focus
+    /// that only follows the PR because of a job). Facts decide everything;
+    /// the PR title is never looked at.
+    fn route_pr_event(&mut self, event: &Event, now: i64) {
+        if !self.pr_routing {
+            return;
+        }
+        for subject in self.claimed_subjects(event) {
+            self.route_to_claim(&subject, event, now);
+        }
+    }
+
+    fn route_to_claim(&mut self, subject: &str, event: &Event, now: i64) {
+        let text = |key: &str| {
+            event
+                .facts
+                .get(key)
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty())
+        };
+        // What the claim learns from the event; a check is judged against the
+        // head the claim had before it.
+        let (held, learned) = {
+            let Some(held) = self.pr_claims.get_mut(subject) else {
+                return;
+            };
+            let before = held.clone();
+            if let Some(author) = text("author") {
+                if held.author.as_deref() != Some(author) {
+                    held.author = Some(author.to_owned());
+                }
+            }
+            if matches!(
+                event.kind.as_str(),
+                jonesy_github::PULL_SYNCHRONIZED | jonesy_github::PULL_OPENED
+            ) {
+                if let Some(head) = pr_claims::event_head8(event) {
+                    held.move_head(head);
+                }
+            }
+            let learned = *held != before;
+            (before, learned)
+        };
+        self.claims_dirty |= learned;
+        let mark = self.turns.get(&held.tag).copied();
+        let decision = pr_claims::decide(event, &held, mark.as_ref(), self.told.get(subject), now);
+        let Decision::Tell { entry, waking } = decision else {
+            return;
+        };
+        let repo = text("repo").unwrap_or(held.repo.as_str()).to_owned();
+        let url = format!("https://github.com/{repo}/pull/{}", held.number);
+        let mut item = EventItem {
+            facts: pr_notice::update_facts_of(&repo, held.number, &url),
+            entries: vec![entry.clone()],
+            ..EventItem::new(subject)
+        };
+        // An update replaces the item's facts: a summary still waiting keeps
+        // its reason.
+        if let Some(lane) = self.hub.lane(PR_LANE) {
+            if let Some(actor) = lane.actors().get(&held.tag) {
+                let bucket = &actor.bucket;
+                let waiting = bucket.items.iter().find(|p| p.item.subject == subject);
+                // One subject can have an untold entry in more than one
+                // generation: the newest holds the reason last given.
+                let inflight = bucket
+                    .inflight
+                    .iter()
+                    .filter(|f| !f.told && f.item.subject == subject)
+                    .max_by_key(|f| f.gen);
+                let older = waiting.map(|p| &p.item).or(inflight.map(|f| &f.item));
+                if let Some(older) = older {
+                    pr_notice::carry_reason(&mut item, older);
+                }
+            }
+        }
+        match self.prs.get_mut(subject) {
+            Some(record) => record.tag = held.tag.clone(),
+            None => {
+                self.prs.insert(
+                    subject.to_owned(),
+                    PrRecord {
+                        tag: held.tag.clone(),
+                        status: Status::None,
+                        at_ms: now,
+                    },
+                );
+            }
+        }
+        let Some(lane) = self.hub.lane_mut(PR_LANE) else {
+            return;
+        };
+        lane.route(
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            subject,
+            &held.tag,
+            None,
+            item,
+            entry.kind.clone(),
+            waking,
+            now,
+        );
+        // Told, or on its way, unless a switch just threw it away.
+        if !self.route_refused(subject, now) {
+            self.told
+                .entry(subject.to_owned())
+                .or_default()
+                .record(&entry);
+        }
     }
 }

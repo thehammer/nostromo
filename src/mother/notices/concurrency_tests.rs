@@ -79,6 +79,7 @@ fn concurrent_feed_turns_settings_registry_timers_and_reads_never_deadlock() {
         store_path: Some(dir.path().join("mother-notices.json")),
         audit: MotherAudit::open(&dir.path().join("audit").join("mother.jsonl")).unwrap(),
         clock: Arc::new(clock.clone()),
+        pr_routing: false,
     });
     let manager = Arc::new(Mutex::new(()));
     let port = Arc::new(ReentrantPort {
@@ -264,6 +265,7 @@ fn engine_with_first_write_held() -> (
         store_path: Some(dir.path().join("mother-notices.json")),
         audit: MotherAudit::open(&dir.path().join("audit").join("mother.jsonl")).unwrap(),
         clock: Arc::new(ManualClock::new(T0)),
+        pr_routing: false,
     });
     let (held_tx, held_rx) = mpsc::channel::<()>();
     let (release_tx, release_rx) = mpsc::channel::<()>();
