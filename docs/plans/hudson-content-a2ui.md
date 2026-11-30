@@ -9,21 +9,28 @@ that confirms or overturns it.
 
 ## Decision
 
-Hammer agreed the following on 2026-11-29. It is a direction, not yet a
-commitment: the spike is the gate.
+Hammer agreed the following on 2026-11-29 as a direction, with the spike as
+the gate. The spike ran on 2026-11-30 and the gate was met: see "Spike
+result". The list below is as it was agreed; where the spike changed a
+reason, a note says so.
 
 1. **Composed content travels as A2UI inside a Hudson pane.** Cards, lists,
    forms, the review queue, `json_snapshot`. Hudson does not design a content
    vocabulary of its own.
 2. **Document panes stay native.** Code, diffs, PR conversations and
    terminals. Their value is anchors and emphasis, which A2UI does not have.
+   (After the spike: the conclusion stands for a different reason. An anchor
+   could be expressed as a data path; what a document drawn from A2UI's own
+   components lacks is text selection across lines.)
 3. **Approvals and decisions stay outside A2UI entirely.** They go through
    Hudson's ask and Nostromo's decision registry. An agent never composes an
    approval card.
 4. **Hudson keeps what A2UI lacks:** placement, pane state, audience, and
    whether a surface was actually drawn.
 5. **Appearance is ours.** A2UI carries no theming, so the look (including any
-   glass material for chrome) is decided in our renderers.
+   glass material for chrome) is decided in our renderers. (After the spike:
+   the stock SwiftUI renderer only partly meets this. Its basic catalog draws
+   its own card, button and text field; see "Spike result".)
 
 **The gate.** Adopt if spike parts 1, 2 and 4 are straightforward. Part 3 only
 confirms that documents stay native.
@@ -267,9 +274,18 @@ measured by the scratch app's self-check, not seen on screen.
 | 4. Hosting | passed | Keys go to the pane that was clicked (A2UI text field, terminal, back). A hidden tab's text field receives nothing. Scrolling never chains into a neighbouring pane, either way. In an AppKit-hosted window, dragging dividers to the extremes: the surface fills its width, nothing blank or clipped, live updates continue without the pane flickering. |
 
 **Verdict against the gate** (adopt if 1, 2 and 4 are straightforward):
-**adopt**, with the official renderer. Parts 2 and 4 passed outright and
-part 1 passed on behaviour. The cost found is styling: the basic catalog's
-look is not ours, so adoption includes restyling work (below).
+**adopt**, with the official renderer. Hammer confirmed this on 2026-11-30.
+Parts 2 and 4 passed outright. Part 1 passed on behaviour, and its first
+question ("no A2UI styling to fight?") was answered no: there is styling to
+fight, so adoption includes restyling work (below). Part 1 also leaves two
+repaint gaps open: the unexplained 7, and the gauge was not counted. All of
+this was judged in Dark appearance only; Light was not looked at.
+
+The "Rejected if" clause (a custom component is as much work as a native
+pane) was not triggered. The row component is 51 lines against a native row
+of 12, but it does more than the native row and it is the only per-kind code:
+the list, scrolling, selection state and the action round trip came from the
+renderer. That is a judgement from one component, not a measurement.
 
 ### What follows from it
 
@@ -278,22 +294,36 @@ look is not ours, so adoption includes restyling work (below).
   wording: an A2UI custom component whose implementation IS the native text
   view would be acceptable as a way to deliver a document, since payload,
   speed and anchors were fine. Whether that is worth doing is open.
-- **Styling is real work.** The card and the button each have a replaceable
-  style (`a2uiCardStyle`, `a2uiButtonStyle`). The text field has no such
-  hook, and theme data carries only a primary colour. Expect to supply our
-  own styles for card and button and to wrap or replace the text field.
-- **A resend-everything agent costs no extra repaints.** Whole-model
-  replacement repainted the same nodes as path-level updates.
-- **Per-row state belongs on the row.** A single "selected" value compared in
-  every row changed all thirty rows on each click; the scratch app put a
-  boolean on each row instead. Hosts and agents should follow that pattern.
+- **Styling is real work, and it is not sized here.** The card and the
+  button each have a replaceable style (`a2uiCardStyle`, `a2uiButtonStyle`).
+  The text field has no such hook. The protocol has no theming; the Swift
+  renderer reads one value, a primary colour, from a surface's theme data,
+  and the basic catalog defines no theme schema (read in code). Expect to
+  supply our own styles for card and button and to wrap or replace the text
+  field. How much work that is was not estimated.
+- **Resending the whole model cost no extra repaints on the card.** Seen on
+  screen with the counters, on part 1's card only: the same counts in both
+  modes, including the unexplained 7. The gauge was not counted and the
+  queue was not tested this way.
+- **Per-row state belongs on the row.** The scratch app put a "selected"
+  boolean on each row. This was a design choice made from reading the
+  renderer (a single "selected" value read by every row would change every
+  row's properties on each click); the alternative was not built or
+  measured.
+- **Review notes not answered by the spike.** Note 1 asked for trust rules
+  before the verdict; the verdict was taken without them and they are now
+  the first item for the adoption design. Note 7 asked for the flat spec
+  claims in this file to be confirmed or qualified: the spike confirmed
+  only what is stated in this section, and the rest stay "per the README".
+  Note 8 (the cost of our own renderer) was not needed, since the official
+  renderer was used.
 
 ### Found on the way, in Hudson
 
 Three defects in Hudson's SwiftUI containers were found by hand in the same
-scratch app and fixed there: a hidden tab kept the keyboard and the
-selected-tab highlight ran under the title bar (Hudson #17), and a tab took
-a click only on its label (Hudson #18). A host's platform-view pane must
+scratch app and fixed in Hudson, in two pull requests: a hidden tab kept the
+keyboard, and the selected-tab highlight ran under the title bar (both in
+Hudson #17); and a tab took a click only on its label (Hudson #18). A host's platform-view pane must
 give up the keyboard when Hudson tells it that it is no longer frontmost,
 and take it when a selection brings it forward; the scratch app's terminal
 pane does this.
@@ -302,9 +332,9 @@ pane does this.
 
 - Renderer code quality: `A2UISwiftUI` is 1,150 lines and the basic catalog
   4,444 (18 components); 110 Swift test files. Each node is observed on its
-  own, and a property update fires only when the resolved properties differ,
-  which is what the repaint counts showed. Styling is hard-coded apart from
-  the two style hooks.
+  own, and a property update fires only when the resolved properties differ
+  (read in code; the on-screen counts are consistent with it but do not
+  prove it). Styling is hard-coded apart from the two style hooks.
 - Basic catalog schema: read at `catalogs/basic/v1/catalog.json` in the
   pinned checkout. The Swift types are generated from it and match.
 - Rust emitting A2UI: not attempted.
@@ -314,6 +344,9 @@ pane does this.
   the spike.
 
 ## What was not checked
+
+This is the list as written before the spike. What the spike did about each
+item is under "Spike result".
 
 - The basic catalog's schema file and the JSON schemas (not fetched).
 - The quality, completeness and maintenance of the SwiftUI renderer. Its
