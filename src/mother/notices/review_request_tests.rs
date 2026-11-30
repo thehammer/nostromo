@@ -265,6 +265,18 @@ fn the_login_matches_whatever_its_case() {
 }
 
 #[test]
+fn a_login_the_engine_cannot_use_is_refused_and_nothing_is_told() {
+    let r = Rig::with_review_wake_unnamed();
+    for odd in ["", " ", "me user", "me\nuser", "<me>"] {
+        assert!(!r.engine.set_review_login(odd), "{odd:?}");
+    }
+    request(&r, 7, ME);
+    assert_nobody_told_however_long(&r, "no usable login was given");
+
+    assert!(r.engine.set_review_login(ME));
+}
+
+#[test]
 fn nothing_is_told_until_the_users_login_is_known() {
     let r = Rig::with_review_wake_unnamed();
     request(&r, 7, ME);

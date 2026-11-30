@@ -640,21 +640,30 @@ async fn main() -> Result<()> {
         let engine = Arc::clone(&notice_engine);
         let token_path = config.github_token_path.clone();
         tokio::spawn(async move {
-            let Ok(client) =
-                nostromo::data::github_client::GithubClient::new(token_path.as_deref())
-            else {
-                tracing::warn!("perri review wake: GitHub client unavailable");
-                return;
-            };
+            let retry = std::time::Duration::from_secs(60);
             loop {
+                // A token that is not there yet may appear: build the client
+                // again on each try.
+                let Ok(client) =
+                    nostromo::data::github_client::GithubClient::new(token_path.as_deref())
+                else {
+                    tracing::warn!("perri review wake: GitHub client unavailable, retrying");
+                    tokio::time::sleep(retry).await;
+                    continue;
+                };
                 match nostromo::data::perri_queue_native::get_authenticated_user(&client).await {
                     Ok(login) => {
-                        engine.set_review_login(&login);
+                        if !engine.set_review_login(&login) {
+                            // Never the login itself.
+                            tracing::warn!(
+                                "perri review wake: GitHub login not usable, review requests will not wake Perri"
+                            );
+                        }
                         return;
                     }
                     Err(_) => {
                         tracing::warn!("perri review wake: GitHub login unknown, retrying");
-                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                        tokio::time::sleep(retry).await;
                     }
                 }
             }

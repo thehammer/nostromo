@@ -363,9 +363,10 @@ impl NoticeEngine {
 
     /// The GitHub login of the user, whose review requests wake the built-in
     /// Perri focus (`NoticeConfig::review_wake`). Until it is known, nothing
-    /// is told.
-    pub fn set_review_login(&self, login: &str) {
-        self.lock().set_review_login(login);
+    /// is told. Returns whether `login` is one the engine can use (a login it
+    /// cannot validate is not kept, and nothing is told).
+    pub fn set_review_login(&self, login: &str) -> bool {
+        self.lock().set_review_login(login)
     }
 
     /// Where deliveries go from now on.

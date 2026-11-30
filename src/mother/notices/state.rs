@@ -1373,11 +1373,13 @@ impl State {
 // ── a review requested of the user ──────────────────────────────────────────
 
 impl State {
-    /// The user's GitHub login. Kept only when it is one.
-    pub(super) fn set_review_login(&mut self, login: &str) {
-        if valid_login(login) {
+    /// The user's GitHub login. Kept only when it is one; says whether it was.
+    pub(super) fn set_review_login(&mut self, login: &str) -> bool {
+        let valid = valid_login(login);
+        if valid {
             self.review_login = Some(login.to_owned());
         }
+        valid
     }
 
     /// What the relay reports about a PR, as it concerns Perri (the review
@@ -1388,6 +1390,14 @@ impl State {
     fn route_review_request(&mut self, event: &Event, now: i64) -> Vec<LaneEffect> {
         if !self.review_wake {
             return Vec::new();
+        }
+        // A PR that is over takes back what waits whoever the user is: after a
+        // restart, requests kept in the store wait before the login is known.
+        if matches!(
+            event.kind.as_str(),
+            jonesy_github::PULL_MERGED | jonesy_github::PULL_CLOSED
+        ) {
+            return self.retract_review(event, now);
         }
         let Some(login) = self.review_login.clone() else {
             return Vec::new();
@@ -1430,9 +1440,6 @@ impl State {
                     }],
                     now,
                 );
-                self.retract_review(event, now)
-            }
-            jonesy_github::PULL_MERGED | jonesy_github::PULL_CLOSED => {
                 self.retract_review(event, now)
             }
             _ => Vec::new(),
