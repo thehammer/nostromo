@@ -775,6 +775,15 @@ impl State {
             let Signal::Event(event) = signal else {
                 continue;
             };
+            // The relay's per-delivery id: a redelivery of one webhook is
+            // dropped before observers and routing. Staged events carry no
+            // id, so the later `hub.publish` in `pr_outcome` is not affected
+            // (Jonesy's rule: never `first_report` then `publish` an id'd
+            // event).
+            debug_assert!(event.stage.is_none() || event.id.is_none());
+            if !self.hub.first_report(&event) {
+                continue;
+            }
             shown.extend(self.hub.observed(&event));
             self.note_pr_push(&event, now);
             if event.stage.is_some() {
@@ -1482,8 +1491,16 @@ impl State {
         self.claims_dirty |= learned;
         let mark = self.turns.get(&held.tag).copied();
         let decision = pr_claims::decide(event, &held, mark.as_ref(), self.told.get(subject), now);
-        let Decision::Tell { entry, waking } = decision else {
-            return;
+        let (entry, waking) = match decision {
+            Decision::Tell { entry, waking } => (entry, waking),
+            Decision::Covered { entry } => {
+                self.told
+                    .entry(subject.to_owned())
+                    .or_default()
+                    .record(&entry);
+                return;
+            }
+            _ => return,
         };
         let repo = text("repo").unwrap_or(held.repo.as_str()).to_owned();
         let url = format!("https://github.com/{repo}/pull/{}", held.number);

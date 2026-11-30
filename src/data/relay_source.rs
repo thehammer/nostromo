@@ -6,6 +6,16 @@
 //! fields as facts, and the PR title as untrusted content. A merge or a close
 //! is staged, so a claim hears it once however often it is reported.
 //!
+//! The event's id is the relay's `event_id`, which is per webhook delivery
+//! (`<X-GitHub-Delivery>-<discriminator>`): GitHub keeps it on a retry or a
+//! redelivery, so the hub drops a repeat of one webhook. Two different
+//! webhooks about one fact (a check re-run that fails again) have different
+//! ids and are not deduped here. An id starting with `-` (the relay had no
+//! delivery header) is no id. Staged outcomes (merged, closed) carry none: the
+//! relay sends no closing time, so no id could match the poll's, the stage
+//! already tells each claim an outcome once, and an id would make a later
+//! claim on the PR miss the report.
+//!
 //! The daemon's event plane (the notice engine's hub) is the relay's one
 //! consumer. Everything else that wants GitHub activity observes the plane:
 //! [`relay_event_of`] gives an observer back the relay event it would have
@@ -99,8 +109,14 @@ pub fn event_of(ev: &RelayEvent, now: i64) -> Event {
         jonesy_github::PULL_CLOSED => Some(jonesy_github::STAGE_CLOSED),
         _ => None,
     };
+    // The relay's id is per webhook delivery. A staged outcome carries none.
+    let id = stage
+        .is_none()
+        .then(|| ev.event_id.clone())
+        .flatten()
+        .filter(|id| !id.is_empty() && !id.starts_with('-'));
     Event {
-        id: None,
+        id,
         source: jonesy_github::SOURCE.to_owned(),
         waking: kind == jonesy_github::PULL_MERGED,
         kind,
@@ -291,6 +307,48 @@ mod tests {
             assert!(!e.waking && e.stage.is_none(), "{ty}");
         }
         assert_eq!(event_of(&full("pr.x"), 5).kind, "github.pr.x");
+    }
+
+    #[test]
+    fn a_non_staged_event_carries_the_relays_delivery_id() {
+        for ty in [
+            "pr.opened",
+            "pr.reopened",
+            "pr.synchronize",
+            "pr.review_requested",
+            "pr.review_request_removed",
+            "pr.review_submitted",
+            "ci.completed",
+            "pr.something_new",
+        ] {
+            let e = event_of(&full(ty), 5);
+            assert_eq!(e.id.as_deref(), Some("evt-1"), "{ty}");
+            assert_eq!(
+                e.facts.get(EVENT_ID).and_then(|v| v.as_str()),
+                Some("evt-1")
+            );
+        }
+    }
+
+    #[test]
+    fn a_merge_or_close_carries_no_id() {
+        for merged in [None, Some(false), Some(true)] {
+            for ty in ["pr.merged", "pr.closed"] {
+                let ev = RelayEvent { merged, ..full(ty) };
+                assert_eq!(event_of(&ev, 5).id, None, "{ty} {merged:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_empty_or_dash_led_event_id_is_no_id() {
+        for bad in [None, Some(""), Some("-rev-sub")] {
+            let ev = RelayEvent {
+                event_id: bad.map(str::to_owned),
+                ..full("pr.review_submitted")
+            };
+            assert_eq!(event_of(&ev, 5).id, None, "{bad:?}");
+        }
     }
 
     #[test]

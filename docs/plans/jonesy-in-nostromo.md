@@ -310,8 +310,16 @@ As of 2026-11-30.
   start looks exactly like that); a truly closed focus is released by its departure or the 14-day expiry.
 - The relay's check-run names can differ from the list's failing names, so a failing check may be told
   twice, never swallowed. The relay's `check_suite` pseudo-check is ignored.
-- Two "commented" reviews by one reviewer on one head are told once (no event id). A relay-missed revert to
-  a head a push superseded waits for the next relay event.
+- A relay-missed revert to a head a push superseded waits for the next relay event.
+- Relay events carry the relay's per-delivery id (`event_id`); `Hub::first_report` gates them in
+  `State::ingest_relay`, so a redelivery of one webhook is told and shown once, and two reviews with
+  different ids are both told. The id does not dedupe two webhooks about one fact (the ledger does). Events
+  with no id, or an id starting with `-`, rely on the ledger alone, as do ids the hub forgot (4096).
+- Merges and closes carry no id: the relay sends no closing time, so an id could not match the poll's, the
+  stage already tells each claim once, and an id would hide a later report from a late claimer.
+- A late claimer misses what was first reported before its claim and the summary does not carry: an approval,
+  a passed check or a push. A redelivery after the claim is not told; the summary path tells what still
+  needs attention.
 - The relay carries no review body, so a review is told by who and what state, never its text.
 - Which PRs were told directly is kept in memory: a restart forgets a fix-and-fail loop in progress.
 - If the newest queued terminal message was already written when a follow stops, another terminal's

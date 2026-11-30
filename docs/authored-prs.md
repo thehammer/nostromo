@@ -190,8 +190,21 @@ attribute on the same element:
   a turn that ran (completed, or its session exited), is not told, and neither is a review by the PR's own
   author. A discarded turn did not run and opens no 120 s window. Only a push *during* a notice turn counts
   toward the loop guard: a push in the 120 s after the turn is not told and does not count.
-- **No double telling.** A ledger in memory notes what was told, from either path. A relay repeat is not told
-  again. A summary for a claimed PR leaves out failing checks and change requesters a relay event already
+- **No double telling.** Relay events carry the relay's delivery id (`<X-GitHub-Delivery>-<kind>`), and the
+  event plane drops a repeat of one id before observers and routing: a redelivery of one webhook is told once
+  and shown to observers once. Two reviews by one reviewer in one state at one head have different ids and
+  are both told (in one window: `commented by bob (2 reviews)`). A merge or a close carries no id (the relay
+  sends no closing time, so no id could match the poll's; each claim hears its end once from its stage), and
+  neither does an event whose id is missing or starts with `-`. The plane remembers a first report whether or
+  not anyone claimed the PR, so a redelivery after the claim is made is not told: it is the same webhook, the
+  first report was shown to the list that made the claim, and the summary tells the owner what still needs
+  attention (failing checks, change requesters, comments, threads). What a late claimer misses is an
+  approval, a passed check or a push first reported before the claim.
+  A ledger in memory also notes what was told, from either path, and stays the only guard for events without
+  an id, for ids the plane forgot (it keeps the last 4096) and for different webhooks about one fact. Its
+  rules are unchanged: a failing or passed check is keyed by head and name (a re-run that fails again is not
+  told again), a commit by head, change requesters by login and head. A repeated review without an id is
+  not told again. A summary for a claimed PR leaves out failing checks and change requesters a relay event already
   told, and is not sent at all (the pill clears) when nothing is left. A relay event a summary already covered
   is not told. When both fall in one window they are one element carrying `reason` and `update`.
   A summary's `reason` is drawn only in a message that is, or replaces, the unwritten summary: an update
@@ -227,8 +240,6 @@ Known gaps in the told ledger:
 - The relay's check-run names can differ from the list's failing names (the list prefers a check's `name`,
   else its `context`), so a failing check may be told twice, once per path, and is never swallowed. The relay's
   `check_suite` pseudo-check is ignored.
-- Two genuine "commented" reviews by one reviewer on one head are told once: without an event id a repeat
-  cannot be told from a second review.
 - A relay-missed revert of a PR to a head a push already superseded waits for the next relay event.
 - A summary queued behind a user turn, then an update: the update waits for the lane's 30 s window, and the
   session writes the queued summary when its turn ends. If that comes first, the update is a second message

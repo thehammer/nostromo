@@ -1957,3 +1957,152 @@ fn with_routing_off_a_push_during_a_notice_turn_counts_only_for_a_pr_told_direct
     assert_eq!(delivered(7), 4, "a claim in the store is nobody's work");
     assert_eq!(delivered(8), 3, "the PR told directly counts");
 }
+
+// ── relay event ids (one webhook delivery, one id) ───────────────────────────
+
+fn with_id(mut event: RelayEvent, id: &str) -> RelayEvent {
+    event.event_id = Some(id.to_owned());
+    event
+}
+
+/// How many events the observer has been shown so far.
+fn shown(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::data::relay_client::QueueSignal>,
+) -> usize {
+    let mut n = 0;
+    while let Ok(signal) = rx.try_recv() {
+        if matches!(signal, crate::data::relay_client::QueueSignal::Event(_)) {
+            n += 1;
+        }
+    }
+    n
+}
+
+#[test]
+fn two_comment_reviews_with_different_ids_are_both_told() {
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, Some(H1));
+    for id in ["d1-rev-sub", "d2-rev-sub"] {
+        relay(&r, with_id(review_event(7, "bob", "commented"), id));
+    }
+    r.after(30 * SEC);
+    assert_eq!(pr_deliveries(&r, F).len(), 1);
+    assert_eq!(
+        r.last_delivery(F).fresh,
+        update("commented by bob (2 reviews)")
+    );
+}
+
+#[test]
+fn a_redelivered_review_is_told_once_and_shown_to_observers_once() {
+    let r = Rig::with_pr_routing();
+    let mut rx = r.engine.github_events();
+    claim_pr(&r, F, 7, Some(H1));
+    for _ in 0..2 {
+        relay(
+            &r,
+            with_id(review_event(7, "bob", "commented"), "d1-rev-sub"),
+        );
+    }
+    r.after(30 * SEC);
+    assert_eq!(pr_deliveries(&r, F).len(), 1);
+    assert_eq!(r.last_delivery(F).fresh, update("commented by bob"));
+    assert_eq!(shown(&mut rx), 1);
+    r.notice_turn(F);
+
+    // A check failure and a push, each reported twice with one id.
+    for _ in 0..2 {
+        relay(
+            &r,
+            with_id(check_event_in(REPO, "build", "failure", H1), "d2-cr"),
+        );
+    }
+    for _ in 0..2 {
+        relay(
+            &r,
+            with_id(
+                RelayEvent {
+                    head_sha: Some(sha(H2)),
+                    ..pr_event("pr.synchronize", 7)
+                },
+                "d3-sync",
+            ),
+        );
+    }
+    assert_eq!(shown(&mut rx), 2);
+    r.after(30 * SEC);
+    assert_eq!(r.last_delivery(F).fresh, update(BUILD_FAILED));
+    assert_eq!(pr_deliveries(&r, F).len(), 2);
+}
+
+#[test]
+fn events_without_ids_behave_as_before() {
+    let r = Rig::with_pr_routing();
+    let mut rx = r.engine.github_events();
+    claim_pr(&r, F, 7, Some(H1));
+    review(&r, 7, "bob", "commented");
+    review(&r, 7, "bob", "commented");
+    r.after(30 * SEC);
+    assert_eq!(pr_deliveries(&r, F).len(), 1);
+    assert_eq!(r.last_delivery(F).fresh, update("commented by bob"));
+    assert_eq!(shown(&mut rx), 2);
+}
+
+#[test]
+fn a_redelivery_after_the_owner_claimed_the_pr_is_not_told() {
+    let r = Rig::with_pr_routing();
+    let mut rx = r.engine.github_events();
+    let event = with_id(review_event(7, "bob", "changes_requested"), "d1-rev-sub");
+    relay(&r, event.clone());
+    claim_pr(&r, F, 7, Some(H1));
+    relay(&r, event);
+    assert_nothing_told(&r, F, "a redelivery after the claim");
+    assert_eq!(shown(&mut rx), 1);
+
+    // The summary path carries it.
+    let facts = PrNoticeFacts {
+        head8: Some(H1.to_owned()),
+        change_requesters: vec!["bob".to_owned()],
+        ..Default::default()
+    };
+    assert!(r
+        .engine
+        .pr_notice_with(F, REPO, 7, URL, "changes requested by bob", &facts));
+    r.after(30 * SEC);
+    assert_eq!(pr_deliveries(&r, F).len(), 1);
+}
+
+#[test]
+fn after_a_restart_a_redelivery_is_told_again() {
+    let r = Rig::with_pr_routing_and_store();
+    claim_pr(&r, F, 7, Some(H1));
+    let event = with_id(review_event(7, "bob", "changes_requested"), "d1-rev-sub");
+    relay(&r, event.clone());
+    r.after(30 * SEC);
+    assert_eq!(pr_deliveries(&r, F).len(), 1);
+
+    let r = r.restart();
+    relay(&r, event);
+    r.after(30 * SEC);
+    assert_eq!(r.last_delivery(F).fresh, update("changes requested by bob"));
+}
+
+#[test]
+fn with_routing_off_ids_change_nothing_told() {
+    let r = Rig::with_store();
+    let mut rx = r.engine.github_events();
+    r.jobs(&[job(G, "j1", "succeeded")]);
+    r.after(30 * SEC);
+    r.engine.claim_prs(&[claim(F, 7, Some(H1))], &[]);
+    let event = with_id(review_event(7, "bob", "changes_requested"), "d1-rev-sub");
+    relay(&r, event.clone());
+    relay(&r, event);
+    relay(
+        &r,
+        with_id(check_event_in(REPO, "build", "failure", H1), "d2-cr"),
+    );
+    r.after(30 * SEC);
+    r.after(2 * HOUR);
+    assert!(r.deliveries_to(F).is_empty(), "{:?}", r.deliveries_to(F));
+    assert_eq!(shown(&mut rx), 2);
+}

@@ -110,7 +110,8 @@ pub fn carry_reason(newer: &mut EventItem, older: &EventItem) {
 }
 
 enum Part {
-    Text(String),
+    /// A review's text, and how many reviews said it.
+    Text(String, usize),
     /// The head named (a new commit) and the failed checks' names.
     Failed(Option<String>, Vec<String>),
     Passed(Option<String>, usize),
@@ -158,10 +159,17 @@ fn update_line(entries: &[Entry]) -> Option<String> {
                     _ => continue,
                 };
                 let who = fact_of(entry, E_REVIEWER).filter(|l| valid_login(l));
-                parts.push(Part::Text(match who {
+                let text = match who {
                     Some(login) => format!("{what} by {login}"),
                     None => what.to_owned(),
-                }));
+                };
+                match parts
+                    .iter_mut()
+                    .find_map(|p| matches!(p, Part::Text(t, _) if *t == text).then_some(p))
+                {
+                    Some(Part::Text(_, n)) => *n += 1,
+                    _ => parts.push(Part::Text(text, 1)),
+                }
             }
             jonesy_github::CI_COMPLETED => {
                 let key = fact_of(entry, E_HEAD8)
@@ -219,7 +227,8 @@ fn update_line(entries: &[Entry]) -> Option<String> {
     let lines: Vec<String> = parts
         .into_iter()
         .map(|part| match part {
-            Part::Text(t) => t,
+            Part::Text(t, 1) => t,
+            Part::Text(t, n) => format!("{t} ({n} reviews)"),
             Part::Failed(head, names) if names.is_empty() => {
                 format!("check failed{}", suffix(head))
             }
