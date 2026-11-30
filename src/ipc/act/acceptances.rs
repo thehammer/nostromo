@@ -1,0 +1,394 @@
+//! A satellite's acceptances: which devices its human let send to sessions on
+//! this Mac, and the key each was pinned to.
+//!
+//! The list lives in `~/.nostromo/device-acceptances.json` (0600). A device
+//! counts as accepted only while the **latest roster** from the primary, on the
+//! current uplink connection, lists it with the **same key id** that was
+//! accepted: before any roster, after the uplink drops, after the primary
+//! withdraws or revokes the device and after it re-keys, nothing is accepted.
+//! Records stay on disk for audit.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use super::proof::{fingerprint, key_id, PublicKey};
+use super::{AcceptedDevice, AcceptedDeviceView, ActRosterEntry, ActRosterEntryView};
+use crate::ipc::devices::DeviceKind;
+use crate::ipc::protocol::{ClientMsg, ServerMsg};
+
+/// Environment variable that overrides the store's path (tests).
+pub const ACCEPTANCES_PATH_ENV: &str = "NOSTROMO_ACCEPTANCES_PATH";
+
+/// The store's path for a satellite whose uplink tag key is `tag_key_path`:
+/// `NOSTROMO_ACCEPTANCES_PATH`, else beside the tag key (`~/.nostromo` in
+/// production, the test's own directory in tests).
+pub fn acceptances_path_beside(tag_key_path: &Path) -> PathBuf {
+    if let Some(p) = std::env::var_os(ACCEPTANCES_PATH_ENV) {
+        return PathBuf::from(p);
+    }
+    tag_key_path
+        .parent()
+        .map(|d| d.join("device-acceptances.json"))
+        .unwrap_or_else(default_acceptances_path)
+}
+
+/// `~/.nostromo/device-acceptances.json`, or `NOSTROMO_ACCEPTANCES_PATH`.
+pub fn default_acceptances_path() -> PathBuf {
+    if let Some(p) = std::env::var_os(ACCEPTANCES_PATH_ENV) {
+        return PathBuf::from(p);
+    }
+    dirs_next::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".nostromo")
+        .join("device-acceptances.json")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcceptError {
+    /// The latest roster does not list this device (or there is no roster).
+    NotInRoster,
+    /// The roster lists the device under a different key than the one shown.
+    KeyChanged,
+    /// There is nothing accepted for this device to withdraw.
+    NotAccepted,
+    /// The change is in effect in memory but could not be written.
+    NotSaved,
+}
+
+impl AcceptError {
+    pub fn reason(&self) -> &'static str {
+        match self {
+            AcceptError::NotInRoster => "not_in_roster",
+            AcceptError::KeyChanged => "key_changed",
+            AcceptError::NotAccepted => "not_accepted",
+            AcceptError::NotSaved => "not_saved",
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Record {
+    device_id: String,
+    name: String,
+    kind: DeviceKind,
+    key_id: String,
+    public_key: String,
+    accepted_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    withdrawn_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct File {
+    #[serde(default)]
+    accepted: Vec<Record>,
+}
+
+pub struct AcceptanceStore {
+    path: PathBuf,
+    file: File,
+    /// The latest roster of this uplink connection; `None` until one arrives.
+    roster: Option<Vec<ActRosterEntry>>,
+}
+
+impl AcceptanceStore {
+    /// Load the store at `path` (empty when absent). No roster yet: nothing is accepted.
+    pub fn load(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        let file = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .with_context(|| format!("parse {}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => File::default(),
+            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        };
+        Ok(Self {
+            path,
+            file,
+            roster: None,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The primary's latest roster. An entry whose key is malformed or does not
+    /// hash to its `key_id` is dropped.
+    pub fn apply_roster(&mut self, roster: &[ActRosterEntry]) {
+        self.roster = Some(
+            roster
+                .iter()
+                .filter(|e| PublicKey::parse(&e.public_key).is_some_and(|k| key_id(&k) == e.key_id))
+                .cloned()
+                .collect(),
+        );
+    }
+
+    /// The uplink is gone: nothing is accepted until the next roster.
+    pub fn clear_roster(&mut self) {
+        self.roster = None;
+    }
+
+    /// Accept the roster's entry for `device_id`, pinning `key_id`.
+    pub fn accept(
+        &mut self,
+        device_id: &str,
+        key_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AcceptError> {
+        let entry = self
+            .roster
+            .as_ref()
+            .and_then(|r| r.iter().find(|e| e.device_id == device_id))
+            .ok_or(AcceptError::NotInRoster)?;
+        if entry.key_id != key_id {
+            return Err(AcceptError::KeyChanged);
+        }
+        let record = Record {
+            device_id: entry.device_id.clone(),
+            name: entry.name.clone(),
+            kind: entry.kind,
+            key_id: entry.key_id.clone(),
+            public_key: entry.public_key.clone(),
+            accepted_at: now,
+            withdrawn_at: None,
+        };
+        self.file.accepted.retain(|r| r.device_id != device_id);
+        self.file.accepted.push(record);
+        self.save()
+    }
+
+    /// The human withdraws acceptance; effective at once.
+    pub fn withdraw(&mut self, device_id: &str, now: DateTime<Utc>) -> Result<(), AcceptError> {
+        let rec = self
+            .file
+            .accepted
+            .iter_mut()
+            .find(|r| r.device_id == device_id && r.withdrawn_at.is_none())
+            .ok_or(AcceptError::NotAccepted)?;
+        rec.withdrawn_at = Some(now);
+        self.save()
+    }
+
+    fn live_record(&self, device_id: &str) -> Option<&Record> {
+        let rec = self
+            .file
+            .accepted
+            .iter()
+            .find(|r| r.device_id == device_id && r.withdrawn_at.is_none())?;
+        let roster = self.roster.as_ref()?;
+        roster
+            .iter()
+            .any(|e| e.device_id == device_id && e.key_id == rec.key_id)
+            .then_some(rec)
+    }
+
+    /// `Some` only when accepted, not withdrawn, and the latest roster lists
+    /// the device under the pinned key.
+    pub fn is_accepted(&self, device_id: &str) -> Option<AcceptedDevice> {
+        self.live_record(device_id).map(|r| AcceptedDevice {
+            device_id: r.device_id.clone(),
+            key_id: r.key_id.clone(),
+        })
+    }
+
+    /// The key a satellite verifies the device's actions against (slice 2).
+    pub fn pinned_key(&self, device_id: &str) -> Option<PublicKey> {
+        self.live_record(device_id)
+            .and_then(|r| PublicKey::parse(&r.public_key))
+    }
+
+    fn accepted_devices(&self) -> Vec<AcceptedDevice> {
+        self.roster
+            .iter()
+            .flatten()
+            .filter_map(|e| self.is_accepted(&e.device_id))
+            .collect()
+    }
+
+    /// What this satellite reports up to the primary.
+    pub fn report(&self) -> ClientMsg {
+        ClientMsg::DeviceAcceptancesReport {
+            accepted: self.accepted_devices(),
+        }
+    }
+
+    /// What this satellite's operator app shows.
+    pub fn view(&self, request_id: Option<String>) -> ServerMsg {
+        let pending = self
+            .roster
+            .iter()
+            .flatten()
+            .filter(|e| self.is_accepted(&e.device_id).is_none())
+            .filter_map(|e| {
+                Some(ActRosterEntryView {
+                    device_id: e.device_id.clone(),
+                    name: e.name.clone(),
+                    kind: e.kind,
+                    fingerprint: fingerprint(&PublicKey::parse(&e.public_key)?),
+                })
+            })
+            .collect();
+        let accepted = self
+            .accepted_devices()
+            .iter()
+            .filter_map(|a| self.live_record(&a.device_id))
+            .filter_map(|r| {
+                Some(AcceptedDeviceView {
+                    device_id: r.device_id.clone(),
+                    name: r.name.clone(),
+                    kind: r.kind,
+                    fingerprint: fingerprint(&PublicKey::parse(&r.public_key)?),
+                    accepted_at: r.accepted_at,
+                })
+            })
+            .collect();
+        ServerMsg::DeviceActAcceptances {
+            request_id,
+            pending,
+            accepted,
+        }
+    }
+
+    fn save(&self) -> Result<(), AcceptError> {
+        crate::ipc::devices::write_atomic(
+            &self.path,
+            &serde_json::to_vec_pretty(&self.file).map_err(|_| AcceptError::NotSaved)?,
+        )
+        .map_err(|e| {
+            tracing::error!("could not save the device acceptances: {e:#}");
+            AcceptError::NotSaved
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::proof::testing::TestKey;
+    use super::*;
+
+    fn entry(id: &str, key: &PublicKey) -> ActRosterEntry {
+        ActRosterEntry {
+            device_id: id.into(),
+            name: "iPhone".into(),
+            kind: DeviceKind::Iphone,
+            public_key: key.to_b64(),
+            key_id: key_id(key),
+        }
+    }
+
+    fn store() -> (tempfile::TempDir, AcceptanceStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let s = AcceptanceStore::load(dir.path().join("acc.json")).unwrap();
+        (dir, s)
+    }
+
+    #[test]
+    fn nothing_is_accepted_before_a_roster_or_for_an_unlisted_device() {
+        let (_d, mut s) = store();
+        let k = TestKey::new().public();
+        assert_eq!(
+            s.accept("d", &key_id(&k), Utc::now()),
+            Err(AcceptError::NotInRoster)
+        );
+        s.apply_roster(&[entry("d", &k)]);
+        assert_eq!(
+            s.accept("other", &key_id(&k), Utc::now()),
+            Err(AcceptError::NotInRoster)
+        );
+        assert!(s.is_accepted("d").is_none());
+    }
+
+    #[test]
+    fn acceptance_holds_only_while_the_roster_lists_the_same_key() {
+        let (_d, mut s) = store();
+        let (k1, k2) = (TestKey::new().public(), TestKey::new().public());
+        s.apply_roster(&[entry("d", &k1)]);
+        s.accept("d", &key_id(&k1), Utc::now()).unwrap();
+        assert!(s.is_accepted("d").is_some());
+        assert!(s.pinned_key("d").is_some());
+        s.apply_roster(&[entry("d", &k2)]);
+        assert!(s.is_accepted("d").is_none(), "re-keyed");
+        s.apply_roster(&[]);
+        assert!(s.is_accepted("d").is_none(), "absent from the roster");
+        s.apply_roster(&[entry("d", &k1)]);
+        assert!(s.is_accepted("d").is_some(), "the same key is back");
+        s.clear_roster();
+        assert!(s.is_accepted("d").is_none(), "no roster, fail closed");
+    }
+
+    #[test]
+    fn accepting_a_different_key_than_the_one_shown_is_refused() {
+        let (_d, mut s) = store();
+        let (k1, k2) = (TestKey::new().public(), TestKey::new().public());
+        s.apply_roster(&[entry("d", &k2)]);
+        assert_eq!(
+            s.accept("d", &key_id(&k1), Utc::now()),
+            Err(AcceptError::KeyChanged)
+        );
+    }
+
+    #[test]
+    fn a_withdraw_is_immediate_and_the_record_is_kept() {
+        let (d, mut s) = store();
+        let k = TestKey::new().public();
+        s.apply_roster(&[entry("d", &k)]);
+        s.accept("d", &key_id(&k), Utc::now()).unwrap();
+        s.withdraw("d", Utc::now()).unwrap();
+        assert!(s.is_accepted("d").is_none());
+        assert_eq!(s.withdraw("d", Utc::now()), Err(AcceptError::NotAccepted));
+        let on_disk = std::fs::read_to_string(d.path().join("acc.json")).unwrap();
+        assert!(on_disk.contains("withdrawn_at"));
+    }
+
+    #[test]
+    fn the_file_is_0600_and_survives_a_reload_but_not_without_a_roster() {
+        use std::os::unix::fs::PermissionsExt;
+        let (d, mut s) = store();
+        let k = TestKey::new().public();
+        s.apply_roster(&[entry("d", &k)]);
+        s.accept("d", &key_id(&k), Utc::now()).unwrap();
+        let path = d.path().join("acc.json");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let mut again = AcceptanceStore::load(&path).unwrap();
+        assert!(
+            again.is_accepted("d").is_none(),
+            "fail closed until a roster"
+        );
+        again.apply_roster(&[entry("d", &k)]);
+        assert!(again.is_accepted("d").is_some());
+    }
+
+    #[test]
+    fn a_roster_entry_whose_key_does_not_match_its_id_is_dropped() {
+        let (_d, mut s) = store();
+        let k = TestKey::new().public();
+        let mut bad = entry("d", &k);
+        bad.key_id = "AAAAAAAAAAAAAAAA".into();
+        s.apply_roster(&[bad]);
+        assert_eq!(
+            s.accept("d", "AAAAAAAAAAAAAAAA", Utc::now()),
+            Err(AcceptError::NotInRoster)
+        );
+    }
+
+    #[test]
+    fn the_view_carries_fingerprints_never_keys() {
+        let (_d, mut s) = store();
+        let k = TestKey::new().public();
+        s.apply_roster(&[entry("d", &k)]);
+        let json = serde_json::to_string(&s.view(None)).unwrap();
+        assert!(json.contains(&fingerprint(&k)));
+        assert!(!json.contains(&k.to_b64()));
+        s.accept("d", &key_id(&k), Utc::now()).unwrap();
+        let json = serde_json::to_string(&s.view(Some("r".into()))).unwrap();
+        assert!(!json.contains(&k.to_b64()));
+        assert!(json.contains("accepted_at"));
+    }
+}
