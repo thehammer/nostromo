@@ -1611,3 +1611,67 @@ async fn nothing_the_tracker_logs_at_trace_or_audits_carries_a_repo_title_or_com
         );
     }
 }
+
+// ── relay event ids: merges carry none ───────────────────────────────────────
+
+fn merged_with_id(repo: &str, number: u64, id: &str) -> QueueSignal {
+    QueueSignal::Event(RelayEvent {
+        event_id: Some(id.to_owned()),
+        event_type: "pr.merged".to_owned(),
+        repo: Some(repo.to_owned()),
+        number: Some(number),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn a_relay_merge_carries_no_id_so_a_second_jobs_focus_still_hears_it() {
+    for from_poll in [false, true] {
+        let r = Rig::new();
+        r.jobs(&[pr_job("j1", COVERED)]);
+        settle(&r);
+        let t = tracker_for(&r);
+        t.tracker
+            .on_signal(&merged_with_id("carefeed/app", 7, "d1-merged"));
+        r.after(30 * SEC);
+        assert_eq!(
+            state_of(&r.last_delivery(F).fresh, "j1").as_deref(),
+            Some("pr_merged"),
+            "A's focus is told"
+        );
+        r.notice_turn(F);
+        let told_f = r.deliveries_to(F).len();
+
+        // Job B, from another focus, joins the feed after the merge.
+        r.jobs(&[
+            pr_job("j1", COVERED),
+            job(G, "j2", "succeeded").with_pr(COVERED),
+        ]);
+        r.after(30 * SEC);
+        r.notice_turn(G);
+        let before = r
+            .deliveries_to(G)
+            .iter()
+            .filter(|d| state_of(&d.fresh, "j2").as_deref() == Some("pr_merged"))
+            .count();
+        if from_poll {
+            r.engine.pr_event("j2", true);
+        } else {
+            t.tracker
+                .on_signal(&merged_with_id("carefeed/app", 7, "d1-merged"));
+        }
+        r.after(30 * SEC);
+        r.after(HOUR);
+        let after = r
+            .deliveries_to(G)
+            .iter()
+            .filter(|d| state_of(&d.fresh, "j2").as_deref() == Some("pr_merged"))
+            .count();
+        assert_eq!(
+            after,
+            before + 1,
+            "B's focus hears it once (poll: {from_poll})"
+        );
+        assert_eq!(r.deliveries_to(F).len(), told_f, "A's is not told again");
+    }
+}

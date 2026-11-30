@@ -1217,7 +1217,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 [[package]]
 name = "jonesy-core"
 version = "0.1.0"
-source = "git+https://github.com/thehammer/jonesy?rev=12c5728143cbd224ae43e43f28fa59861dda5460#12c5728143cbd224ae43e43f28fa59861dda5460"
+source = "git+https://github.com/thehammer/jonesy?rev=25f02835e19b301cd0ed8a0bd69dab08470131e3#25f02835e19b301cd0ed8a0bd69dab08470131e3"
 dependencies = [
  "chrono",
  "serde",
@@ -1227,7 +1227,7 @@ dependencies = [
 [[package]]
 name = "jonesy-github"
 version = "0.1.0"
-source = "git+https://github.com/thehammer/jonesy?rev=12c5728143cbd224ae43e43f28fa59861dda5460#12c5728143cbd224ae43e43f28fa59861dda5460"
+source = "git+https://github.com/thehammer/jonesy?rev=25f02835e19b301cd0ed8a0bd69dab08470131e3#25f02835e19b301cd0ed8a0bd69dab08470131e3"
 dependencies = [
  "jonesy-core",
  "serde_json",

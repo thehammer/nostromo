@@ -28,6 +28,8 @@ pub const E_REVIEW_STATE: &str = "review_state";
 pub const E_CHECK: &str = "check";
 pub const E_CI_STATE: &str = "ci_state";
 pub const E_HEAD8: &str = "head8";
+/// The relay's delivery id, on a review entry whose event had one.
+pub const E_EVENT_ID: &str = "event_id";
 /// A JSON `true` on a check entry whose head differs from the head last told.
 pub const E_NEW_HEAD: &str = "new_head";
 
@@ -196,6 +198,9 @@ pub enum Decision {
     SelfEcho,
     /// Told already (a relay repeat, or a summary covered it).
     Duplicate,
+    /// A summary covered this review without knowing its id: not told, but
+    /// `entry` is recorded so the next review with another id is a second one.
+    Covered { entry: Entry },
     /// Not news to the owner, or not about this claim.
     NotForOwner,
 }
@@ -265,12 +270,14 @@ pub fn decide(
                     (E_REVIEWER, reviewer),
                     (E_REVIEW_STATE, Some(state)),
                     (E_HEAD8, head.as_deref()),
+                    (E_EVENT_ID, event.id.as_deref()),
                 ],
             );
-            if ledger.has(&entry) {
-                return Decision::Duplicate;
+            match ledger.review_cover(&entry) {
+                ReviewCover::None => Decision::Tell { entry, waking },
+                ReviewCover::Untagged if event.id.is_some() => Decision::Covered { entry },
+                ReviewCover::SameId | ReviewCover::Untagged => Decision::Duplicate,
             }
-            Decision::Tell { entry, waking }
         }
         jonesy_github::CI_COMPLETED => {
             let waking = match fact_str(event, fact::CI_STATE) {
@@ -347,6 +354,18 @@ pub fn claims_for_commit(
         .collect()
 }
 
+/// How the ledger covers a review entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewCover {
+    /// Not told: tell it.
+    None,
+    /// Told by this very id, or the entry has no id to tell it apart.
+    SameId,
+    /// Told by a summary or an id-less event, so the entry's id is unknown to
+    /// the ledger.
+    Untagged,
+}
+
 /// What a PR's owner was told, for no repeat in either direction (relay event
 /// after a summary, summary after a relay event, a relay repeat). In memory
 /// only: lost on a restart and when the claim is released.
@@ -356,7 +375,9 @@ pub struct Ledger {
     /// `(login lowercased, head8)`.
     requesters: BTreeSet<(String, Option<String>)>,
     /// `(reviewer lowercased, review_state, head8)`.
-    reviews: BTreeSet<(String, String, Option<String>)>,
+    /// The value is the id of the relay review that told it (`None`: a summary
+    /// or an event without an id).
+    reviews: BTreeMap<(String, String, Option<String>), Option<String>>,
     commits: BTreeSet<String>,
     passed: BTreeSet<(Option<String>, String)>,
     /// The head of the newest summary, told push or told check result.
@@ -369,15 +390,7 @@ impl Ledger {
         let text = |key: &str| entry.facts.get(key).and_then(|v| v.as_str());
         let head = text(E_HEAD8).map(str::to_owned);
         match entry.kind.as_str() {
-            jonesy_github::REVIEW_SUBMITTED => {
-                let (Some(reviewer), Some(state)) = (text(E_REVIEWER), text(E_REVIEW_STATE)) else {
-                    return false;
-                };
-                let reviewer = reviewer.to_ascii_lowercase();
-                self.reviews.iter().any(|(r, s, h)| {
-                    *r == reviewer && s == state && heads_agree(h.as_deref(), head.as_deref())
-                })
-            }
+            jonesy_github::REVIEW_SUBMITTED => self.review_cover(entry) != ReviewCover::None,
             jonesy_github::CI_COMPLETED => {
                 let Some(name) = text(E_CHECK) else {
                     return false;
@@ -393,6 +406,32 @@ impl Ledger {
             jonesy_github::PULL_SYNCHRONIZED => head.is_some_and(|h| self.commits.contains(&h)),
             _ => false,
         }
+    }
+
+    /// How a review entry's news is covered by what was told. A second review
+    /// by one reviewer in one state at one head has another relay id than the
+    /// one told, so it is not covered.
+    fn review_cover(&self, entry: &Entry) -> ReviewCover {
+        let text = |key: &str| entry.facts.get(key).and_then(|v| v.as_str());
+        let (Some(reviewer), Some(state)) = (text(E_REVIEWER), text(E_REVIEW_STATE)) else {
+            return ReviewCover::None;
+        };
+        let reviewer = reviewer.to_ascii_lowercase();
+        let head = text(E_HEAD8);
+        let id = text(E_EVENT_ID);
+        let mut cover = ReviewCover::None;
+        for ((r, s, h), told_id) in &self.reviews {
+            if *r != reviewer || s != state || !heads_agree(h.as_deref(), head) {
+                continue;
+            }
+            match (id, told_id.as_deref()) {
+                (None, _) => return ReviewCover::SameId,
+                (Some(id), Some(told)) if id == told => return ReviewCover::SameId,
+                (Some(_), None) => cover = ReviewCover::Untagged,
+                (Some(_), Some(_)) => {}
+            }
+        }
+        cover
     }
 
     /// The head of the newest summary, told push or told check result.
@@ -419,7 +458,7 @@ impl Ledger {
                 let reviewer = reviewer.to_ascii_lowercase();
                 // A reviewer's latest state replaces their earlier one at the
                 // same head: "changes, approved, changes again" tells the third.
-                self.reviews.retain(|(r, s, h)| {
+                self.reviews.retain(|(r, s, h), _| {
                     !(*r == reviewer && s != state && heads_agree(h.as_deref(), head.as_deref()))
                 });
                 if state == CHANGES_REQUESTED {
@@ -429,7 +468,15 @@ impl Ledger {
                         !(*r == reviewer && heads_agree(h.as_deref(), head.as_deref()))
                     });
                 }
-                self.reviews.insert((reviewer, state.to_owned(), head));
+                let key = (reviewer, state.to_owned(), head);
+                match text(E_EVENT_ID) {
+                    Some(id) => {
+                        self.reviews.insert(key, Some(id.to_owned()));
+                    }
+                    None => {
+                        self.reviews.entry(key).or_insert(None);
+                    }
+                }
             }
             jonesy_github::CI_COMPLETED => {
                 let Some(name) = text(E_CHECK) else { return };
@@ -460,7 +507,8 @@ impl Ledger {
             let login = login.to_ascii_lowercase();
             self.requesters.insert((login.clone(), facts.head8.clone()));
             self.reviews
-                .insert((login, CHANGES_REQUESTED.to_owned(), facts.head8.clone()));
+                .entry((login, CHANGES_REQUESTED.to_owned(), facts.head8.clone()))
+                .or_insert(None);
         }
     }
 
@@ -980,5 +1028,145 @@ mod tests {
                 entry.facts
             );
         }
+    }
+
+    fn review_id(state: &str, reviewer: &str, id: Option<&str>) -> Event {
+        let mut e = review(state, reviewer);
+        e.id = id.map(str::to_owned);
+        e
+    }
+
+    fn tell(ledger: &mut Ledger, ev: &Event) {
+        let d = decide(ev, &claim(), None, Some(&*ledger), NOW);
+        let Decision::Tell { entry, .. } = d else {
+            panic!("told: {d:?}")
+        };
+        ledger.record(&entry);
+    }
+
+    #[test]
+    fn two_reviews_with_different_ids_are_both_told_and_the_same_id_is_a_duplicate() {
+        let c = claim();
+        let mut ledger = Ledger::default();
+        let first = review_id("commented", "bob", Some("d1-rev-sub"));
+        tell(&mut ledger, &first);
+        tell(
+            &mut ledger,
+            &review_id("commented", "bob", Some("d2-rev-sub")),
+        );
+        // The latest id told is the one remembered.
+        assert_eq!(
+            decide(
+                &review_id("commented", "bob", Some("d2-rev-sub")),
+                &c,
+                None,
+                Some(&ledger),
+                NOW
+            ),
+            Decision::Duplicate
+        );
+    }
+
+    #[test]
+    fn the_same_id_again_is_a_duplicate() {
+        let mut ledger = Ledger::default();
+        tell(
+            &mut ledger,
+            &review_id("commented", "bob", Some("d1-rev-sub")),
+        );
+        assert_eq!(
+            decide(
+                &review_id("commented", "bob", Some("d1-rev-sub")),
+                &claim(),
+                None,
+                Some(&ledger),
+                NOW
+            ),
+            Decision::Duplicate
+        );
+    }
+
+    #[test]
+    fn an_id_less_repeat_of_a_told_review_is_a_duplicate() {
+        let mut ledger = Ledger::default();
+        tell(
+            &mut ledger,
+            &review_id("commented", "bob", Some("d1-rev-sub")),
+        );
+        assert_eq!(
+            decide(
+                &review("commented", "bob"),
+                &claim(),
+                None,
+                Some(&ledger),
+                NOW
+            ),
+            Decision::Duplicate
+        );
+        let mut ledger = Ledger::default();
+        tell(&mut ledger, &review("commented", "bob"));
+        assert_eq!(
+            decide(
+                &review("commented", "bob"),
+                &claim(),
+                None,
+                Some(&ledger),
+                NOW
+            ),
+            Decision::Duplicate
+        );
+    }
+
+    #[test]
+    fn a_review_a_summary_covered_is_covered_and_the_next_one_with_another_id_is_told() {
+        let c = claim();
+        let mut ledger = Ledger::default();
+        ledger.record_summary(&PrNoticeFacts {
+            head8: Some("abc12345".into()),
+            change_requesters: vec!["bob".into()],
+            ..Default::default()
+        });
+        let d1 = review_id("changes_requested", "bob", Some("d1"));
+        let d = decide(&d1, &c, None, Some(&ledger), NOW);
+        let Decision::Covered { entry } = d else {
+            panic!("covered: {d:?}")
+        };
+        ledger.record(&entry);
+        assert_eq!(
+            decide(&d1, &c, None, Some(&ledger), NOW),
+            Decision::Duplicate
+        );
+        let d2 = review_id("changes_requested", "bob", Some("d2"));
+        assert!(matches!(
+            decide(&d2, &c, None, Some(&ledger), NOW),
+            Decision::Tell { .. }
+        ));
+    }
+
+    #[test]
+    fn a_summary_after_a_relay_told_review_keeps_the_reviews_id() {
+        let c = claim();
+        let mut ledger = Ledger::default();
+        let d1 = review_id("changes_requested", "bob", Some("d1"));
+        tell(&mut ledger, &d1);
+        ledger.record_summary(&PrNoticeFacts {
+            head8: Some("abc12345".into()),
+            change_requesters: vec!["bob".into()],
+            ..Default::default()
+        });
+        assert_eq!(
+            decide(&d1, &c, None, Some(&ledger), NOW),
+            Decision::Duplicate
+        );
+        assert!(matches!(
+            decide(
+                &review_id("changes_requested", "bob", Some("d2")),
+                &c,
+                None,
+                Some(&ledger),
+                NOW
+            ),
+            Decision::Tell { .. }
+        ));
     }
 }
