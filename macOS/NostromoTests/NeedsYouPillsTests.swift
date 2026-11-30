@@ -1445,9 +1445,12 @@ final class NeedsYouPillsContrastTests: XCTestCase {
     /// The red square (also the red leading bar, the same colour) on each backdrop, as drawn.
     private func nonTextRatios() throws -> [String: Double] {
         var result: [String: Double] = [:]
-        for (name, backdrop) in try backdrops() {
-            result["red marker and leading bar on \(name)"] = try contrast(Theme.needsYouNow, backdrop)
-        }
+        // The red marker only shows while a row is blocked, and a blocked row always carries
+        // `blockingRowFill` (active or not), so that fill is its only backdrop.
+        let blockingBackdrop = try over(Theme.blockingRowFill, Theme.bgBar)
+        result["red marker on the blocking row"] = try contrast(Theme.needsYouNow, blockingBackdrop)
+        result["red leading bar on the blocking row"] = try contrast(Theme.needsYouNow, blockingBackdrop)
+        result["red marker on the bar (before the fill lands)"] = try contrast(Theme.needsYouNow, Theme.bgBar)
         return result
     }
 
