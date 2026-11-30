@@ -2804,11 +2804,16 @@ async fn run_act(primary: &Rig, who: &str) -> (tokio::task::JoinHandle<i32>, Sha
     run_act_at(&primary.socket_path, who).await
 }
 
-/// The exit code once the command has ended.
-async fn ended(command: tokio::task::JoinHandle<i32>) -> i32 {
+/// The exit code once the command has ended; what it had printed if it does not.
+async fn ended(command: tokio::task::JoinHandle<i32>, printed: &Shared) -> i32 {
     tokio::time::timeout(READ_TIMEOUT, command)
         .await
-        .expect("the command to end")
+        .unwrap_or_else(|_| {
+            panic!(
+                "`device act` was still waiting {READ_TIMEOUT:?} after the raise ended; it had printed: {:?}",
+                printed.text()
+            )
+        })
         .expect("the command did not panic")
 }
 
@@ -2846,7 +2851,7 @@ async fn device_act_prints_the_confirmed_line_with_the_sixteen_digit_fingerprint
     let offer = next_offer(&mut phone).await;
     phone.confirm(&key, &offer).await;
 
-    assert_eq!(ended(command).await, device_cli::EXIT_OK);
+    assert_eq!(ended(command, &printed).await, device_cli::EXIT_OK);
     let text = printed.text();
     assert!(
         text.contains(&device_cli::act_confirmed_line(
@@ -2873,7 +2878,7 @@ async fn device_act_says_three_bad_proofs_voided_the_raise() {
             .await;
     }
 
-    assert_eq!(ended(command).await, device_cli::EXIT_FAILED);
+    assert_eq!(ended(command, &printed).await, device_cli::EXIT_FAILED);
     let text = printed.text();
     assert!(text.contains(device_cli::ACT_BAD_PROOFS_LINE), "{text}");
     assert_eq!(endings_in(&text), ["bad proofs"], "{text}");
@@ -2979,7 +2984,7 @@ async fn device_act_says_so_when_another_client_withdraws_the_raise() {
         device_cli::EXIT_OK
     );
 
-    assert_eq!(ended(command).await, device_cli::EXIT_FAILED);
+    assert_eq!(ended(command, &printed).await, device_cli::EXIT_FAILED);
     let text = printed.text();
     assert_eq!(endings_in(&text), ["cancelled"], "{text}");
     assert!(!text.contains("Confirmed"), "{text}");
@@ -3000,7 +3005,7 @@ async fn device_act_ends_with_a_failure_and_never_a_false_reason_when_the_daemon
     let _phone = Phone::new(&primary, "Phone").await;
     let (command, printed) = run_act(&primary, "Phone").await;
 
-    assert_eq!(ended(command).await, device_cli::EXIT_FAILED);
+    assert_eq!(ended(command, &printed).await, device_cli::EXIT_FAILED);
     let text = printed.text();
     let said = endings_in(&text);
     assert_eq!(said.len(), 1, "exactly one ending: {text}");
@@ -3109,7 +3114,7 @@ async fn device_act_says_two_devices_answered_when_the_daemon_says_so_before_the
     daemon.say.send(stub_error("act_contested")).unwrap();
     daemon.say.send(stub_list(ActTier::Watch)).unwrap();
 
-    assert_eq!(ended(command).await, device_cli::EXIT_FAILED);
+    assert_eq!(ended(command, &printed).await, device_cli::EXIT_FAILED);
     assert_eq!(endings_in(&printed.text()), ["contested"], "{}", printed.text());
 }
 
@@ -3120,7 +3125,7 @@ async fn device_act_says_bad_proofs_when_the_daemon_says_so_before_the_list() {
     daemon.say.send(stub_error("act_bad_proofs")).unwrap();
     daemon.say.send(stub_list(ActTier::Watch)).unwrap();
 
-    assert_eq!(ended(command).await, device_cli::EXIT_FAILED);
+    assert_eq!(ended(command, &printed).await, device_cli::EXIT_FAILED);
     assert_eq!(endings_in(&printed.text()), ["bad proofs"], "{}", printed.text());
 }
 
@@ -3134,6 +3139,6 @@ async fn a_contest_about_another_device_does_not_become_this_raises_reason() {
     // ... and then ours is withdrawn.
     daemon.say.send(stub_list(ActTier::Watch)).unwrap();
 
-    assert_eq!(ended(command).await, device_cli::EXIT_FAILED);
+    assert_eq!(ended(command, &printed).await, device_cli::EXIT_FAILED);
     assert_eq!(endings_in(&printed.text()), ["cancelled"], "{}", printed.text());
 }
