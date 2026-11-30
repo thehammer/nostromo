@@ -759,24 +759,31 @@ def check_no_local_placement_or_ratio_persistence(files):
 
 
 def check_unread_glyph_uses_opacity_not_conditional_insertion(files):
-    """`Views/Panes/TabStripView.swift` must render its unread indicator via
-    a `.opacity(` modifier rather than an `if unread { ... }`/
-    `if isUnread { ... }`-conditional view insertion.
+    """`Views/Panes/TabStripView.swift` draws no unread indicator itself and
+    passes `isUnread` through to Hudson's `TabStrip(`.
 
-    An inserted/removed view retriggers layout of the strip; a fixed view
-    whose opacity toggles never does. A missing file counts as a violation
-    too — the same `check_ticker_bar_has_fixed_single_line_height` pattern
-    for `ActivityTickerBar.swift` when absent: this file doesn't exist yet
-    (W5 creates it), so the default empty source naturally fails the
-    `.opacity(` check below.
+    The invariant — the unread dot is a fixed view whose `.opacity(` toggles,
+    never one inserted/removed by `if unread { ... }` (insertion retriggers
+    layout of the strip) — now lives in Hudson's `HudsonSwiftUI.TabStrip`,
+    which Nostromo's CI cannot read. What is checkable here is that the host
+    wrapper does not reintroduce an indicator of its own: no `Circle()`, no
+    `if unread`/`if isUnread` insertion, and `isUnread` is handed to
+    `TabStrip(`. Hudson does not yet pin the opacity invariant with its own
+    test (follow-up in the Hudson repository). A missing file is a violation.
     """
     violations = []
     match = next(((p, s) for p, s in files if os.path.basename(p) == "TabStripView.swift"), None)
     path, source = match if match else ("iOS/Nostromo/Views/Panes/TabStripView.swift", "")
+    stripped = _strip_line_comments(source)
 
-    if ".opacity(" not in source:
-        violations.append((path, "TabStripView.swift must render its unread indicator via .opacity("))
-    if re.search(r"if\s+(unread|isUnread)\s*\{", source):
+    call = re.search(r"\bTabStrip\(", stripped)
+    if not call:
+        violations.append((path, "TabStripView.swift must instantiate Hudson's TabStrip("))
+    elif not re.search(r"isUnread\s*:", stripped[call.end():]):
+        violations.append((path, "TabStripView.swift must pass isUnread through to TabStrip("))
+    if "Circle()" in stripped:
+        violations.append((path, "TabStripView.swift must not draw an unread indicator (Circle()) itself — the indicator is Hudson's"))
+    if re.search(r"if\s+(\w+\.)?(unread|isUnread)\b", stripped):
         violations.append((
             path, "TabStripView.swift must not use `if unread`/`if isUnread` conditional view insertion"
         ))
@@ -1023,8 +1030,14 @@ def check_no_sheet_presented_from_inside_a_region(files):
 
 
 def check_region_container_computes_no_layout_fraction(files):
-    """`RegionContainerView.swift` divides space only by the plan's
-    `shares`, never by a fraction of its own.
+    """`RegionContainerView.swift` delegates to Hudson's `RegionContainer(`
+    and computes no layout proportion of its own.
+
+    Every split size comes from the node's `shares` through Hudson's
+    `SplitExtents`; that code is in the Hudson package, which this
+    repository's CI cannot read, so the checkable half here is negative: the
+    wrapper has no `GeometryReader`, never touches `shares`, and has no
+    fraction literal in a sizing expression.
 
     The layout DECISION is a pure function tested with no device and no
     simulator (`LayoutPlanTests`); this view's job is to obey it. A literal
@@ -1043,8 +1056,12 @@ def check_region_container_computes_no_layout_fraction(files):
     path, source = match if match else ("iOS/Nostromo/Views/Panes/RegionContainerView.swift", "")
     stripped = _strip_line_comments(source)
 
-    if "shares" not in stripped:
-        violations.append((path, "RegionContainerView.swift never references the plan's `shares` — proportions must come from the plan"))
+    if not re.search(r"\bRegionContainer\(", stripped):
+        violations.append((path, "RegionContainerView.swift must delegate to HudsonSwiftUI's RegionContainer( — proportions come from the plan's `shares` inside Hudson"))
+    if "GeometryReader" in stripped:
+        violations.append((path, "RegionContainerView.swift must not use a GeometryReader — it computes no layout of its own"))
+    if re.search(r"\bshares\b", stripped):
+        violations.append((path, "RegionContainerView.swift must not do arithmetic on `shares` — Hudson's SplitExtents does"))
 
     fraction = re.compile(r"0\.\d+")
     for line in stripped.splitlines():
@@ -1080,21 +1097,33 @@ def check_no_scroll_restore_key_in_view_state(files):
 
 
 def check_region_container_reuses_the_shared_tab_strip(files):
-    """`RegionContainerView.swift` renders a tabbed region with
-    `TabStripView`, the same view the compact strip uses.
+    """One strip for both widths: `TabStripView.swift` instantiates Hudson's
+    `TabStrip(`, the compact presentation (`DynamicFocusView.swift`) goes
+    through `TabStripView(`, and `RegionContainerView.swift` builds no strip
+    of its own.
 
-    The width test is the only branch: a region's strip is not a second,
-    iPad-only strip that could drift from the phone's in labels, unread
-    marks, or `reason` captions. W5 parameterised `TabStripView` by region
-    for exactly this, so "each tabbed region has its own tab strip and its
-    own frontmost tab" is one view instantiated per region rather than a
-    parallel implementation.
+    A region's strip is drawn by Hudson's `RegionContainer`, which
+    instantiates the same `TabStrip` that `TabStripView` wraps for the
+    compact presentation, so the strip cannot drift between widths. Hudson
+    does not yet pin that with a test of its own (follow-up in Hudson). Here
+    we check that the wrapper exists, compact uses it, and the region
+    wrapper has no `ScrollView(.horizontal` or `TabStrip`/`TabStripView`.
     """
     violations = []
-    match = next(((p, s) for p, s in files if os.path.basename(p) == "RegionContainerView.swift"), None)
-    path, source = match if match else ("iOS/Nostromo/Views/Panes/RegionContainerView.swift", "")
-    if "TabStripView(" not in _strip_line_comments(source):
-        violations.append((path, "RegionContainerView.swift does not instantiate TabStripView — a region's strip must be the same view the compact strip uses"))
+    by_name = {os.path.basename(p): (p, s) for p, s in files}
+
+    tsv_path, tsv = by_name.get("TabStripView.swift", ("iOS/Nostromo/Views/Panes/TabStripView.swift", ""))
+    if not re.search(r"\bTabStrip\(", _strip_line_comments(tsv)):
+        violations.append((tsv_path, "TabStripView.swift does not instantiate Hudson's TabStrip( — the strip must be Hudson's"))
+
+    dfv_path, dfv = by_name.get("DynamicFocusView.swift", ("iOS/Nostromo/Views/DynamicFocusView.swift", ""))
+    if "TabStripView(" not in _strip_line_comments(dfv):
+        violations.append((dfv_path, "DynamicFocusView.swift does not use TabStripView( — the compact strip must be the shared one"))
+
+    rc_path, rc = by_name.get("RegionContainerView.swift", ("iOS/Nostromo/Views/Panes/RegionContainerView.swift", ""))
+    rc = _strip_line_comments(rc)
+    if re.search(r"ScrollView\(\s*\.horizontal", rc) or re.search(r"\bTabStrip(View)?\(", rc):
+        violations.append((rc_path, "RegionContainerView.swift builds a tab strip of its own — a region's strip is drawn by Hudson's RegionContainer"))
     return violations
 
 
@@ -2494,27 +2523,43 @@ class NoLocalPlacementOrRatioPersistenceTests(unittest.TestCase):
 
 
 class UnreadGlyphUsesOpacityNotConditionalInsertionTests(unittest.TestCase):
+    WRAPPER = "TabStrip(entries: entries, frontmostPaneId: f, caption: reason, isUnread: isUnread, onSelect: onSelect)"
+
     def test_bites_when_the_file_does_not_exist(self):
         violations = check_unread_glyph_uses_opacity_not_conditional_insertion([("SomeOtherFile.swift", "irrelevant")])
         self.assertTrue(len(violations) > 0)
 
-    def test_bites_when_opacity_is_missing(self):
-        source = "Circle().fill(.blue).frame(width: 6, height: 6)"
+    def test_bites_when_it_draws_its_own_indicator(self):
+        source = self.WRAPPER + "\nCircle().fill(.blue).opacity(entry.unread ? 1 : 0)"
         violations = check_unread_glyph_uses_opacity_not_conditional_insertion([("TabStripView.swift", source)])
-        self.assertTrue(any("opacity" in msg for _, msg in violations))
+        self.assertTrue(any("Circle()" in msg for _, msg in violations))
 
     def test_bites_on_if_unread_conditional_insertion(self):
-        source = "VStack { if unread { Circle().opacity(1) } }"
+        source = self.WRAPPER + "\nVStack { if unread { Text(\"x\") } }"
         violations = check_unread_glyph_uses_opacity_not_conditional_insertion([("TabStripView.swift", source)])
-        self.assertTrue(any("if unread" in msg or "if isUnread" in msg for _, msg in violations))
+        self.assertTrue(any("if unread" in msg for _, msg in violations))
 
     def test_bites_on_if_isunread_conditional_insertion(self):
-        source = "VStack { if isUnread { Circle().opacity(1) } }"
+        source = self.WRAPPER + "\nVStack { if isUnread { Text(\"x\") } }"
         violations = check_unread_glyph_uses_opacity_not_conditional_insertion([("TabStripView.swift", source)])
-        self.assertTrue(any("if unread" in msg or "if isUnread" in msg for _, msg in violations))
+        self.assertTrue(any("if unread" in msg for _, msg in violations))
 
-    def test_passes_on_a_fixed_glyph_with_toggled_opacity(self):
-        source = "Circle().fill(.blue).frame(width: 6, height: 6).opacity(entry.unread ? 1 : 0)"
+    def test_bites_when_isunread_is_not_passed_through(self):
+        source = "TabStrip(entries: entries, frontmostPaneId: f, caption: reason, onSelect: onSelect)"
+        violations = check_unread_glyph_uses_opacity_not_conditional_insertion([("TabStripView.swift", source)])
+        self.assertTrue(any("pass isUnread" in msg for _, msg in violations))
+
+    def test_bites_when_it_does_not_instantiate_tabstrip(self):
+        violations = check_unread_glyph_uses_opacity_not_conditional_insertion([("TabStripView.swift", "struct TabStripView: View {}")])
+        self.assertTrue(any("instantiate" in msg for _, msg in violations))
+
+    def test_passes_on_a_thin_wrapper_passing_isunread_through(self):
+        self.assertEqual(
+            check_unread_glyph_uses_opacity_not_conditional_insertion([("TabStripView.swift", self.WRAPPER)]), []
+        )
+
+    def test_comments_naming_a_circle_do_not_trip_it(self):
+        source = "// the Circle() dot is Hudson's\n" + self.WRAPPER
         self.assertEqual(
             check_unread_glyph_uses_opacity_not_conditional_insertion([("TabStripView.swift", source)]), []
         )
@@ -2861,28 +2906,40 @@ class NoSheetPresentedFromInsideARegionTests(unittest.TestCase):
 
 class RegionContainerComputesNoLayoutFractionTests(unittest.TestCase):
     def test_bites_on_a_layout_fraction_in_a_frame_expression(self):
-        files = [("RegionContainerView.swift", "let allocation = shares[i]\nFoo().frame(width: geometry.size.width * 0.6)")]
+        files = [("RegionContainerView.swift", "RegionContainer(node: n)\nFoo().frame(width: geometry.size.width * 0.6)")]
         violations = check_region_container_computes_no_layout_fraction(files)
         self.assertEqual(len(violations), 1)
         self.assertIn("layout fraction literal", violations[0][1])
 
-    def test_bites_when_the_file_never_references_shares(self):
+    def test_bites_when_the_file_does_not_delegate_to_RegionContainer(self):
         files = [("RegionContainerView.swift", "struct RegionContainerView: View { var body: some View { EmptyView() } }")]
         violations = check_region_container_computes_no_layout_fraction(files)
         self.assertEqual(len(violations), 1)
-        self.assertIn("never references the plan's `shares`", violations[0][1])
+        self.assertIn("must delegate to HudsonSwiftUI's RegionContainer(", violations[0][1])
+
+    def test_bites_on_a_geometry_reader(self):
+        files = [("RegionContainerView.swift", "GeometryReader { g in RegionContainer(node: n) }")]
+        violations = check_region_container_computes_no_layout_fraction(files)
+        self.assertEqual(len(violations), 1)
+        self.assertIn("GeometryReader", violations[0][1])
+
+    def test_bites_on_arithmetic_on_shares(self):
+        files = [("RegionContainerView.swift", "RegionContainer(node: n)\nlet w = total * node.shares[i]")]
+        violations = check_region_container_computes_no_layout_fraction(files)
+        self.assertEqual(len(violations), 1)
+        self.assertIn("shares", violations[0][1])
 
     def test_ignores_opacity_on_a_non_sizing_line(self):
-        files = [("RegionContainerView.swift", "let allocation = shares[i]\nCircle().opacity(0.25)")]
+        files = [("RegionContainerView.swift", "RegionContainer(node: n)\nCircle().opacity(0.25)")]
         self.assertEqual(check_region_container_computes_no_layout_fraction(files), [])
 
     def test_ignores_an_integer_literal_on_a_frame_line(self):
         # A 1-point hairline thickness, not a proportion of the container.
-        files = [("RegionContainerView.swift", "let allocation = shares[i]\nDivider().frame(height: 1)")]
+        files = [("RegionContainerView.swift", "RegionContainer(node: n)\nDivider().frame(height: 1)")]
         self.assertEqual(check_region_container_computes_no_layout_fraction(files), [])
 
     def test_ignores_a_literal_greater_than_or_equal_to_one_on_a_frame_line(self):
-        files = [("RegionContainerView.swift", "let allocation = shares[i]\nDivider().frame(width: 1.5)")]
+        files = [("RegionContainerView.swift", "RegionContainer(node: n)\nDivider().frame(width: 1.5)")]
         self.assertEqual(check_region_container_computes_no_layout_fraction(files), [])
 
     # Not covered, by the check's own docstring: a fraction laundered
@@ -2890,8 +2947,8 @@ class RegionContainerComputesNoLayoutFractionTests(unittest.TestCase):
     # regionSplitFraction)`) reads as an identifier, not a `0.\d+` literal,
     # and this heuristic will not catch it. No test asserts otherwise.
 
-    def test_passes_on_a_clean_region_container(self):
-        files = [("RegionContainerView.swift", "let width = totalWidth * shares[i] / totalShares")]
+    def test_passes_on_a_thin_delegating_wrapper(self):
+        files = [("RegionContainerView.swift", "RegionContainer(node: node, selection: selection, pane: surface)")]
         self.assertEqual(check_region_container_computes_no_layout_fraction(files), [])
 
 
@@ -2924,18 +2981,37 @@ class NoScrollRestoreKeyInViewStateTests(unittest.TestCase):
 
 
 class RegionContainerReusesTheSharedTabStripTests(unittest.TestCase):
-    def test_bites_when_RegionContainerView_does_not_instantiate_TabStripView(self):
-        source = "struct RegionContainerView: View { var body: some View { EmptyView() } }"
-        violations = check_region_container_reuses_the_shared_tab_strip([("RegionContainerView.swift", source)])
-        self.assertEqual(len(violations), 1)
+    TSV = ("TabStripView.swift", "TabStrip(entries: e, frontmostPaneId: f, caption: c, isUnread: u, onSelect: s)")
+    DFV = ("DynamicFocusView.swift", "TabStripView(entries: e, frontmostPaneId: f, reason: r, isUnread: u, onSelect: s)")
+    RCV = ("RegionContainerView.swift", "RegionContainer(node: node, selection: selection, pane: surface)")
 
-    def test_bites_when_the_file_is_missing_entirely(self):
-        violations = check_region_container_reuses_the_shared_tab_strip([("SomeOtherFile.swift", "irrelevant")])
-        self.assertEqual(len(violations), 1)
+    def test_passes_on_the_wrapper_shape(self):
+        self.assertEqual(check_region_container_reuses_the_shared_tab_strip([self.TSV, self.DFV, self.RCV]), [])
 
-    def test_passes_when_TabStripView_is_instantiated(self):
-        source = "struct RegionContainerView: View { var body: some View { TabStripView(tag: tag, region: region) } }"
-        self.assertEqual(check_region_container_reuses_the_shared_tab_strip([("RegionContainerView.swift", source)]), [])
+    def test_bites_when_TabStripView_does_not_instantiate_TabStrip(self):
+        files = [("TabStripView.swift", "struct TabStripView: View {}"), self.DFV, self.RCV]
+        violations = check_region_container_reuses_the_shared_tab_strip(files)
+        self.assertEqual(len(violations), 1)
+        self.assertIn("TabStripView.swift", violations[0][0])
+
+    def test_bites_when_the_compact_presentation_bypasses_TabStripView(self):
+        files = [self.TSV, ("DynamicFocusView.swift", "TabStrip(entries: e)"), self.RCV]
+        violations = check_region_container_reuses_the_shared_tab_strip(files)
+        self.assertEqual(len(violations), 1)
+        self.assertIn("DynamicFocusView.swift", violations[0][0])
+
+    def test_bites_when_RegionContainerView_builds_its_own_horizontal_strip(self):
+        files = [self.TSV, self.DFV, ("RegionContainerView.swift", self.RCV[1] + "\nScrollView(.horizontal) { HStack {} }")]
+        violations = check_region_container_reuses_the_shared_tab_strip(files)
+        self.assertEqual(len(violations), 1)
+        self.assertIn("RegionContainerView.swift", violations[0][0])
+
+    def test_bites_when_RegionContainerView_instantiates_a_strip_view(self):
+        files = [self.TSV, self.DFV, ("RegionContainerView.swift", self.RCV[1] + "\nTabStripView(entries: e)")]
+        self.assertEqual(len(check_region_container_reuses_the_shared_tab_strip(files)), 1)
+
+    def test_bites_when_files_are_missing_entirely(self):
+        self.assertEqual(len(check_region_container_reuses_the_shared_tab_strip([("Other.swift", "x")])), 2)
 
 
 # --------------------------------------------------------------------------
@@ -3537,8 +3613,6 @@ class RealIOSTreeTests(unittest.TestCase):
         self.assertEqual(violations, [], violations)
 
     def test_unread_glyph_uses_opacity_not_conditional_insertion(self):
-        # Expected to FAIL against today's tree, pre-W5: TabStripView.swift
-        # doesn't exist yet.
         violations = check_unread_glyph_uses_opacity_not_conditional_insertion(self.files)
         self.assertEqual(violations, [], violations)
 
