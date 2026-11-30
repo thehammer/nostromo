@@ -15,7 +15,7 @@ final class QueueStateGroupsTests: XCTestCase {
     private func job(_ id: String, state: String = "running", title: String = "A title",
                      question: String? = nil, createdAt: String? = nil, startedAt: String? = nil,
                      finishedAt: String? = nil, pausedReason: String? = nil, activity: String? = nil,
-                     statusLine: String? = nil, statusFacts: [String] = []) -> MotherJob {
+                     statusLine: String? = nil) -> MotherJob {
         MotherJob(id: id, state: state, title: title, createdAt: createdAt, startedAt: startedAt,
                   finishedAt: finishedAt, question: question, crew: MotherCrewState(activity: activity),
                   pausedReason: pausedReason, statusLine: statusLine)
