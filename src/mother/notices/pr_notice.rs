@@ -31,11 +31,17 @@
 //! ```
 //!
 //! An element with both a summary and updates carries `reason` and `update`.
+//!
+//! Two rules keep the text honest. A `reason` is drawn only where the item is,
+//! or replaces, the unwritten summary (its states include
+//! [`PR_ATTENTION_KIND`]), so an update after the summary's message was
+//! written does not repeat it. A check result for a head other than the last
+//! one told reads `… (new commit <head8>)`.
 
 use jonesy_core::{Entry, EventItem, Facts, Status};
 
 use super::element::{escape, MAX_ELEMENTS, REASON_MAX_CHARS};
-use super::pr_claims::{E_CHECK, E_CI_STATE, E_HEAD8, E_REVIEWER, E_REVIEW_STATE};
+use super::pr_claims::{E_CHECK, E_CI_STATE, E_HEAD8, E_NEW_HEAD, E_REVIEWER, E_REVIEW_STATE};
 use crate::data::authored_prs::notice::{defang, quoted};
 use crate::data::authored_prs::snapshot::{valid_login, MAX_CHECK_NAME};
 use crate::data::work::untrusted::one_line;
@@ -88,12 +94,15 @@ pub fn update_facts_of(repo: &str, number: u64, url: &str) -> Facts {
     facts
 }
 
-/// The summary's `reason` fact of `item`, if it has one.
+/// The summary's `reason` fact of `item`, if it has one. It is drawn only
+/// where the summary is part of the item (see `render_element`).
 pub fn reason_of(item: &EventItem) -> Option<&str> {
     item.facts.get(REASON).and_then(|v| v.as_str())
 }
 
-/// The `reason` fact, kept on a newer item that replaces `item`'s facts.
+/// The `reason` fact, kept on a newer item that replaces `older`'s facts, so a
+/// message replacing the unwritten summary does not lose it. Carried as a
+/// fact only: it is drawn where the item's states include the summary's.
 pub fn carry_reason(newer: &mut EventItem, older: &EventItem) {
     if let Some(reason) = reason_of(older) {
         newer.facts.insert(REASON.to_owned(), reason.into());
@@ -102,8 +111,9 @@ pub fn carry_reason(newer: &mut EventItem, older: &EventItem) {
 
 enum Part {
     Text(String),
-    Failed(Vec<String>),
-    Passed(usize),
+    /// The head named (a new commit) and the failed checks' names.
+    Failed(Option<String>, Vec<String>),
+    Passed(Option<String>, usize),
     Commits(usize, Option<String>),
 }
 
@@ -118,8 +128,18 @@ fn fact_of<'a>(entry: &'a Entry, key: &str) -> Option<&'a str> {
 /// One line saying what `entries` report, in their order; `None` when they
 /// say nothing drawable. Facts only.
 fn update_line(entries: &[Entry]) -> Option<String> {
+    // Heads of check results flagged as being for a new commit: a later
+    // result for the same head, not flagged itself, names it too.
+    let new_heads: Vec<&str> = entries
+        .iter()
+        .filter(|e| {
+            e.kind == jonesy_github::CI_COMPLETED
+                && e.facts.get(E_NEW_HEAD).and_then(|v| v.as_bool()) == Some(true)
+        })
+        .filter_map(|e| fact_of(e, E_HEAD8))
+        .collect();
     let mut parts: Vec<Part> = Vec::new();
-    let slot = |parts: &mut Vec<Part>, pick: fn(&Part) -> bool, new: Part| -> usize {
+    let slot = |parts: &mut Vec<Part>, pick: &dyn Fn(&Part) -> bool, new: Part| -> usize {
         match parts.iter().position(pick) {
             Some(i) => i,
             None => {
@@ -143,38 +163,43 @@ fn update_line(entries: &[Entry]) -> Option<String> {
                     None => what.to_owned(),
                 }));
             }
-            jonesy_github::CI_COMPLETED => match fact_of(entry, E_CI_STATE) {
-                Some("failure") => {
-                    let name = fact_of(entry, E_CHECK)
-                        .map(|n| defang(&one_line(n, MAX_CHECK_NAME)))
-                        .filter(|n| !n.is_empty());
-                    let i = slot(
-                        &mut parts,
-                        |p| matches!(p, Part::Failed(_)),
-                        Part::Failed(vec![]),
-                    );
-                    if let (Part::Failed(names), Some(name)) = (&mut parts[i], name) {
-                        if !names.contains(&name) {
-                            names.push(name);
+            jonesy_github::CI_COMPLETED => {
+                let key = fact_of(entry, E_HEAD8)
+                    .filter(|h| new_heads.contains(h))
+                    .map(|h| one_line(h, 16));
+                match fact_of(entry, E_CI_STATE) {
+                    Some("failure") => {
+                        let name = fact_of(entry, E_CHECK)
+                            .map(|n| defang(&one_line(n, MAX_CHECK_NAME)))
+                            .filter(|n| !n.is_empty());
+                        let i = slot(
+                            &mut parts,
+                            &|p| matches!(p, Part::Failed(h, _) if *h == key),
+                            Part::Failed(key.clone(), vec![]),
+                        );
+                        if let (Part::Failed(_, names), Some(name)) = (&mut parts[i], name) {
+                            if !names.contains(&name) {
+                                names.push(name);
+                            }
                         }
                     }
-                }
-                Some("success") => {
-                    let i = slot(
-                        &mut parts,
-                        |p| matches!(p, Part::Passed(_)),
-                        Part::Passed(0),
-                    );
-                    if let Part::Passed(n) = &mut parts[i] {
-                        *n += 1;
+                    Some("success") => {
+                        let i = slot(
+                            &mut parts,
+                            &|p| matches!(p, Part::Passed(h, _) if *h == key),
+                            Part::Passed(key.clone(), 0),
+                        );
+                        if let Part::Passed(_, n) = &mut parts[i] {
+                            *n += 1;
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             jonesy_github::PULL_SYNCHRONIZED => {
                 let i = slot(
                     &mut parts,
-                    |p| matches!(p, Part::Commits(..)),
+                    &|p| matches!(p, Part::Commits(..)),
                     Part::Commits(0, None),
                 );
                 if let Part::Commits(n, head) = &mut parts[i] {
@@ -187,14 +212,22 @@ fn update_line(entries: &[Entry]) -> Option<String> {
             _ => {}
         }
     }
+    let suffix = |head: Option<String>| match head {
+        Some(h) => format!(" (new commit {h})"),
+        None => String::new(),
+    };
     let lines: Vec<String> = parts
         .into_iter()
         .map(|part| match part {
             Part::Text(t) => t,
-            Part::Failed(names) if names.is_empty() => "check failed".to_owned(),
-            Part::Failed(names) => format!("check failed: {}", quoted(names)),
-            Part::Passed(1) => "1 check passed".to_owned(),
-            Part::Passed(n) => format!("{n} checks passed"),
+            Part::Failed(head, names) if names.is_empty() => {
+                format!("check failed{}", suffix(head))
+            }
+            Part::Failed(head, names) => {
+                format!("check failed: {}{}", quoted(names), suffix(head))
+            }
+            Part::Passed(head, 1) => format!("1 check passed{}", suffix(head)),
+            Part::Passed(head, n) => format!("{n} checks passed{}", suffix(head)),
             Part::Commits(1, Some(h)) => format!("new commit {h}"),
             Part::Commits(1, None) => "new commit".to_owned(),
             Part::Commits(n, Some(h)) => format!("{n} new commits, head {h}"),
@@ -221,7 +254,13 @@ fn render_element(item: &EventItem) -> Option<String> {
     if let Some(url) = text(URL, 300) {
         out.push_str(&format!(" url=\"{}\"", escape(&url)));
     }
-    let reason = text(REASON, REASON_MAX_CHARS);
+    // The reason is drawn only where the summary is part of the item.
+    let reason = item
+        .states
+        .iter()
+        .any(|s| s == PR_ATTENTION_KIND)
+        .then(|| text(REASON, REASON_MAX_CHARS))
+        .flatten();
     let update = update_line(&item.entries);
     if reason.is_none() && update.is_none() {
         return None;

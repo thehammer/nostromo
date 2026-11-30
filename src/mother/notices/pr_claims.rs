@@ -28,6 +28,8 @@ pub const E_REVIEW_STATE: &str = "review_state";
 pub const E_CHECK: &str = "check";
 pub const E_CI_STATE: &str = "ci_state";
 pub const E_HEAD8: &str = "head8";
+/// A JSON `true` on a check entry whose head differs from the head last told.
+pub const E_NEW_HEAD: &str = "new_head";
 
 /// The relay sends every check suite as a `ci.completed` named this, beside
 /// one per check run (github-relay `normalize.FromCheckSuiteEvent`). It is a
@@ -290,7 +292,7 @@ pub fn decide(
             {
                 return Decision::NotForOwner;
             }
-            let entry = entry_of(
+            let mut entry = entry_of(
                 event,
                 &[
                     (E_CHECK, Some(name)),
@@ -300,6 +302,13 @@ pub fn decide(
             );
             if ledger.has(&entry) {
                 return Decision::Duplicate;
+            }
+            // A result for a head other than the last one told says so.
+            if ledger
+                .last_head()
+                .is_some_and(|told| !head.starts_with(told) && !told.starts_with(&head))
+            {
+                entry.facts.insert(E_NEW_HEAD.to_owned(), true.into());
             }
             Decision::Tell { entry, waking }
         }
@@ -350,6 +359,8 @@ pub struct Ledger {
     reviews: BTreeSet<(String, String, Option<String>)>,
     commits: BTreeSet<String>,
     passed: BTreeSet<(Option<String>, String)>,
+    /// The head of the newest summary, told push or told check result.
+    last_head: Option<String>,
 }
 
 impl Ledger {
@@ -384,10 +395,22 @@ impl Ledger {
         }
     }
 
+    /// The head of the newest summary, told push or told check result.
+    pub fn last_head(&self) -> Option<&str> {
+        self.last_head.as_deref()
+    }
+
     /// Note that this entry's news was told.
     pub fn record(&mut self, entry: &Entry) {
         let text = |key: &str| entry.facts.get(key).and_then(|v| v.as_str());
         let head = text(E_HEAD8).map(str::to_owned);
+        if matches!(
+            entry.kind.as_str(),
+            jonesy_github::PULL_SYNCHRONIZED | jonesy_github::CI_COMPLETED
+        ) && head.is_some()
+        {
+            self.last_head = head.clone();
+        }
         match entry.kind.as_str() {
             jonesy_github::REVIEW_SUBMITTED => {
                 let (Some(reviewer), Some(state)) = (text(E_REVIEWER), text(E_REVIEW_STATE)) else {
@@ -427,6 +450,9 @@ impl Ledger {
 
     /// Note that a summarised notice with `facts` was handed over.
     pub fn record_summary(&mut self, facts: &PrNoticeFacts) {
+        if facts.head8.is_some() {
+            self.last_head = facts.head8.clone();
+        }
         for name in &facts.failing_checks {
             self.failing.insert((facts.head8.clone(), name.clone()));
         }
@@ -786,5 +812,173 @@ mod tests {
         assert_eq!(head8_of("abc").as_deref(), Some("abc"));
         assert_eq!(head8_of(""), None);
         assert_eq!(head8_of("xyz"), None);
+    }
+
+    // ── the last head the owner was told, and a check on a newer one ────────
+
+    fn at_head(head8: &str) -> PrClaimRecord {
+        PrClaimRecord {
+            head8: Some(head8.into()),
+            ..claim()
+        }
+    }
+
+    fn told_summary_at(ledger: &mut Ledger, head8: Option<&str>) {
+        ledger.record_summary(&PrNoticeFacts {
+            head8: head8.map(Into::into),
+            failing_checks: vec!["build".into()],
+            change_requesters: Vec::new(),
+        });
+    }
+
+    fn record_decided(ledger: &mut Ledger, ev: &Event, c: &PrClaimRecord) {
+        let Decision::Tell { entry, .. } = decide(ev, c, None, Some(ledger), NOW) else {
+            panic!("{} is told", ev.kind);
+        };
+        ledger.record(&entry);
+    }
+
+    #[test]
+    fn the_last_told_head_follows_summaries_pushes_and_check_results_and_ignores_reviews() {
+        let mut ledger = Ledger::default();
+        assert_eq!(ledger.last_head(), None, "nothing told yet");
+
+        // A summary that knows no head says nothing about it.
+        let mut headless = Ledger::default();
+        told_summary_at(&mut headless, None);
+        assert_eq!(headless.last_head(), None);
+
+        told_summary_at(&mut ledger, Some("abc12345"));
+        assert_eq!(ledger.last_head(), Some("abc12345"));
+
+        // A push moves it.
+        let c = at_head("def67890");
+        record_decided(&mut ledger, &push("def67890aaaa"), &c);
+        assert_eq!(ledger.last_head(), Some("def67890"));
+
+        // A review, even one carrying another head, does not.
+        let other = at_head("11112222");
+        record_decided(&mut ledger, &review("changes_requested", "bob"), &other);
+        assert_eq!(
+            ledger.last_head(),
+            Some("def67890"),
+            "a review is no commit"
+        );
+
+        // A check result moves it to the commit it ran on.
+        let c = at_head("33334444");
+        record_decided(&mut ledger, &check("failure", "33334444ffff"), &c);
+        assert_eq!(ledger.last_head(), Some("33334444"));
+    }
+
+    #[test]
+    fn a_check_on_a_head_other_than_the_last_told_is_flagged_new_head_and_one_on_it_is_not() {
+        let flagged_as = |state: &str, ledger: &Ledger, c: &PrClaimRecord, sha: &str| match decide(
+            &check(state, sha),
+            c,
+            None,
+            Some(ledger),
+            NOW,
+        ) {
+            Decision::Tell { entry, .. } => {
+                entry.facts.get(E_NEW_HEAD).and_then(|v| v.as_bool()) == Some(true)
+            }
+            other => panic!("told: {other:?}"),
+        };
+
+        let flagged =
+            |ledger: &Ledger, c: &PrClaimRecord, sha: &str| flagged_as("failure", ledger, c, sha);
+
+        let mut ledger = Ledger::default();
+        told_summary_at(&mut ledger, Some("abc12345"));
+        // (The summary's failing "build" is a duplicate at its own head, so
+        // the same-head case is a passed result.)
+        assert!(!flagged_as(
+            "success",
+            &ledger,
+            &at_head("abc12345"),
+            "abc12345ffff"
+        ));
+        assert!(flagged(&ledger, &at_head("def67890"), "def67890ffff"));
+
+        // Passed results are flagged the same way as failed ones.
+        let passed = decide(
+            &check("success", "def67890ffff"),
+            &at_head("def67890"),
+            None,
+            Some(&ledger),
+            NOW,
+        );
+        let Decision::Tell { entry, .. } = passed else {
+            panic!("told: {passed:?}")
+        };
+        assert_eq!(
+            entry.facts.get(E_NEW_HEAD).and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        // Nothing told yet: there is no head to differ from.
+        assert!(!flagged(
+            &Ledger::default(),
+            &at_head("def67890"),
+            "def67890ffff"
+        ));
+    }
+
+    #[test]
+    fn a_seven_digit_told_head_is_the_same_head_as_its_eight_digit_form() {
+        let mut ledger = Ledger::default();
+        told_summary_at(&mut ledger, Some("abc1234"));
+        let d = decide(
+            &check("failure", "abc12345ffff"),
+            &at_head("abc12345"),
+            None,
+            Some(&ledger),
+            NOW,
+        );
+        let Decision::Tell { entry, .. } = d else {
+            panic!("told: {d:?}")
+        };
+        assert_ne!(
+            entry.facts.get(E_NEW_HEAD).and_then(|v| v.as_bool()),
+            Some(true),
+            "the same commit, spelled shorter"
+        );
+
+        // And the other way round: a told eight-digit head, a seven-digit event.
+        let mut ledger = Ledger::default();
+        told_summary_at(&mut ledger, Some("abc12345"));
+        let d = decide(
+            &check("failure", "abc1234"),
+            &at_head("abc1234"),
+            None,
+            Some(&ledger),
+            NOW,
+        );
+        let Decision::Tell { entry, .. } = d else {
+            panic!("told: {d:?}")
+        };
+        assert_ne!(
+            entry.facts.get(E_NEW_HEAD).and_then(|v| v.as_bool()),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn only_a_check_result_is_ever_flagged_new_head() {
+        let mut ledger = Ledger::default();
+        told_summary_at(&mut ledger, Some("abc12345"));
+        let c = at_head("def67890");
+        for ev in [push("def67890aaaa"), review("changes_requested", "bob")] {
+            let Decision::Tell { entry, .. } = decide(&ev, &c, None, Some(&ledger), NOW) else {
+                panic!("{} is told", ev.kind);
+            };
+            assert!(
+                entry.facts.get(E_NEW_HEAD).is_none(),
+                "{} carries {:?}",
+                ev.kind,
+                entry.facts
+            );
+        }
     }
 }

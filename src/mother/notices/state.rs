@@ -1492,8 +1492,10 @@ impl State {
             entries: vec![entry.clone()],
             ..EventItem::new(subject)
         };
-        // An update replaces the item's facts: a summary still waiting keeps
-        // its reason.
+        // An update replaces the item's facts, so the summary's reason is
+        // carried as a fact: a message that replaces the unwritten summary
+        // keeps it. It is drawn only where the item's states include the
+        // summary's, never in an update-only message.
         if let Some(lane) = self.hub.lane(PR_LANE) {
             if let Some(actor) = lane.actors().get(&held.tag) {
                 let bucket = &actor.bucket;
