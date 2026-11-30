@@ -29,6 +29,11 @@ pub const E_CHECK: &str = "check";
 pub const E_CI_STATE: &str = "ci_state";
 pub const E_HEAD8: &str = "head8";
 
+/// The relay sends every check suite as a `ci.completed` named this, beside
+/// one per check run (github-relay `normalize.FromCheckSuiteEvent`). It is a
+/// summary of the runs, not a check of its own: told or counted, it would
+/// double them.
+const CHECK_SUITE: &str = "check_suite";
 const CHANGES_REQUESTED: &str = "changes_requested";
 const COMMENTED: &str = "commented";
 const APPROVED: &str = "approved";
@@ -77,13 +82,21 @@ pub struct PrNoticeFacts {
 pub struct PrTold {
     /// Failing checks: `(head8 when known, check name)`.
     pub failing: Vec<(Option<String>, String)>,
-    /// Logins (lowercased) that requested changes.
-    pub requesters: Vec<String>,
+    /// Change requests: `(login lowercased, head8 when known)`.
+    pub requesters: Vec<(String, Option<String>)>,
 }
 
 impl PrTold {
     /// `facts` without what was told already: failing checks told at the same
-    /// head (or with either head unknown) and told change requesters.
+    /// head (or with either head unknown) and change requests told by the same
+    /// login at the same head.
+    ///
+    /// The two differ on an unknown head on purpose. A failing check that is
+    /// named again is most likely the same failure, so either side unknown
+    /// agrees (decision 9). A change request is covered only when the heads
+    /// are both known and equal, or both unknown: a second request on a newer
+    /// head must not be swallowed, and the cost of being strict is at most one
+    /// repeat.
     pub fn uncovered(&self, facts: &PrNoticeFacts) -> PrNoticeFacts {
         PrNoticeFacts {
             head8: facts.head8.clone(),
@@ -100,7 +113,13 @@ impl PrTold {
             change_requesters: facts
                 .change_requesters
                 .iter()
-                .filter(|l| !self.requesters.contains(&l.to_ascii_lowercase()))
+                .filter(|l| {
+                    let login = l.to_ascii_lowercase();
+                    !self
+                        .requesters
+                        .iter()
+                        .any(|(r, h)| *r == login && *h == facts.head8)
+                })
                 .cloned()
                 .collect(),
         }
@@ -235,6 +254,9 @@ pub fn decide(
             let (Some(name), Some(head)) = (fact_str(event, fact::CHECK), head) else {
                 return Decision::NotForOwner;
             };
+            if name == CHECK_SUITE {
+                return Decision::NotForOwner;
+            }
             // A result for a head the claim no longer has is stale.
             if claim
                 .head8
@@ -297,7 +319,8 @@ pub fn claims_for_commit(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Ledger {
     failing: BTreeSet<(Option<String>, String)>,
-    requesters: BTreeSet<String>,
+    /// `(login lowercased, head8)`.
+    requesters: BTreeSet<(String, Option<String>)>,
     /// `(reviewer lowercased, review_state, head8)`.
     reviews: BTreeSet<(String, String, Option<String>)>,
     commits: BTreeSet<String>,
@@ -346,8 +369,17 @@ impl Ledger {
                     return;
                 };
                 let reviewer = reviewer.to_ascii_lowercase();
+                // A reviewer's latest state replaces their earlier one at the
+                // same head: "changes, approved, changes again" tells the third.
+                self.reviews.retain(|(r, s, h)| {
+                    !(*r == reviewer && s != state && heads_agree(h.as_deref(), head.as_deref()))
+                });
                 if state == CHANGES_REQUESTED {
-                    self.requesters.insert(reviewer.clone());
+                    self.requesters.insert((reviewer.clone(), head.clone()));
+                } else {
+                    self.requesters.retain(|(r, h)| {
+                        !(*r == reviewer && heads_agree(h.as_deref(), head.as_deref()))
+                    });
                 }
                 self.reviews.insert((reviewer, state.to_owned(), head));
             }
@@ -375,7 +407,7 @@ impl Ledger {
         }
         for login in &facts.change_requesters {
             let login = login.to_ascii_lowercase();
-            self.requesters.insert(login.clone());
+            self.requesters.insert((login.clone(), facts.head8.clone()));
             self.reviews
                 .insert((login, CHANGES_REQUESTED.to_owned(), facts.head8.clone()));
         }
@@ -565,7 +597,10 @@ mod tests {
         );
         assert_eq!(waking(&again), None, "stale for the claim's head");
         let told = ledger.told();
-        assert_eq!(told.requesters, ["bob"]);
+        assert_eq!(
+            told.requesters,
+            [("bob".to_owned(), Some("abc12345".to_owned()))]
+        );
         assert_eq!(
             told.failing,
             [(Some("abc12345".to_owned()), "build".to_owned())]
@@ -614,6 +649,109 @@ mod tests {
             change_requesters: Vec::new(),
         });
         assert_eq!(other_head.failing_checks, ["build"], "a new head");
+    }
+
+    fn requested(head8: Option<&str>, logins: &[&str]) -> PrNoticeFacts {
+        PrNoticeFacts {
+            head8: head8.map(Into::into),
+            failing_checks: Vec::new(),
+            change_requesters: logins.iter().map(|l| (*l).to_owned()).collect(),
+        }
+    }
+
+    fn told_requests(head8: Option<&str>) -> PrTold {
+        let mut ledger = Ledger::default();
+        ledger.record_summary(&requested(head8, &["bob"]));
+        ledger.told()
+    }
+
+    #[test]
+    fn a_second_request_by_the_same_login_on_a_newer_head_is_uncovered() {
+        let told = told_requests(Some("abc12345"));
+        let left = told.uncovered(&requested(Some("def67890"), &["Bob"]));
+        assert_eq!(left.change_requesters, ["Bob"]);
+        let same = told.uncovered(&requested(Some("abc12345"), &["Bob"]));
+        assert!(same.change_requesters.is_empty(), "a pure repeat");
+    }
+
+    #[test]
+    fn a_request_with_the_head_unknown_on_one_side_only_is_uncovered() {
+        let known = told_requests(Some("abc12345"));
+        assert_eq!(
+            known
+                .uncovered(&requested(None, &["bob"]))
+                .change_requesters,
+            ["bob"]
+        );
+        let unknown = told_requests(None);
+        assert_eq!(
+            unknown
+                .uncovered(&requested(Some("abc12345"), &["bob"]))
+                .change_requesters,
+            ["bob"]
+        );
+        assert!(unknown
+            .uncovered(&requested(None, &["bob"]))
+            .change_requesters
+            .is_empty());
+    }
+
+    #[test]
+    fn a_flip_back_to_changes_requested_after_an_approval_at_one_head_is_told() {
+        let c = claim();
+        let mut ledger = Ledger::default();
+        for state in ["changes_requested", "approved"] {
+            let Decision::Tell { entry, .. } =
+                decide(&review(state, "bob"), &c, None, Some(&ledger), NOW)
+            else {
+                panic!("{state} told");
+            };
+            ledger.record(&entry);
+        }
+        assert!(
+            ledger.told().requesters.is_empty(),
+            "the approval replaced the request"
+        );
+        let again = decide(
+            &review("changes_requested", "bob"),
+            &c,
+            None,
+            Some(&ledger),
+            NOW,
+        );
+        assert_eq!(waking(&again), Some(true), "{again:?}");
+        let Decision::Tell { entry, .. } = again else {
+            unreachable!()
+        };
+        ledger.record(&entry);
+        assert_eq!(
+            decide(
+                &review("changes_requested", "bob"),
+                &c,
+                None,
+                Some(&ledger),
+                NOW
+            ),
+            Decision::Duplicate
+        );
+    }
+
+    #[test]
+    fn the_suite_summary_the_relay_sends_beside_the_runs_is_not_for_the_owner() {
+        let suite = event_of(
+            &RelayEvent {
+                number: None,
+                ci_state: Some("failure".into()),
+                name: Some("check_suite".into()),
+                head_sha: Some("abc12345ffff".into()),
+                ..relay("ci.completed")
+            },
+            NOW,
+        );
+        assert_eq!(
+            decide(&suite, &claim(), None, None, NOW),
+            Decision::NotForOwner
+        );
     }
 
     #[test]

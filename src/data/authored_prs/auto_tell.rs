@@ -40,8 +40,9 @@ use tokio::sync::watch;
 
 use super::actions::AuthoredPrActions;
 use super::notice::{attention_reason, PrFacts};
-use super::snapshot::Lifecycle;
-use super::snapshot::{AuthoredPr, AuthoredPrsSnapshot, OwnerKind, ReviewState};
+use super::snapshot::{
+    AuthoredPr, AuthoredPrsSnapshot, Lifecycle, OwnerKind, ReviewState, MAX_LOGINS,
+};
 use crate::mother::notices::detect::JobEvent;
 use crate::mother::notices::pr_claims::{PrClaim, PrNoticeFacts, PrTold};
 use crate::mother::notices::{NoticeEngine, NoticeStatus};
@@ -159,15 +160,19 @@ fn left_out(facts: &mut PrFacts, notice: &PrNoticeFacts, left: &PrNoticeFacts) -
     let mut removed = false;
     if left.failing_checks.len() < notice.failing_checks.len() {
         removed = true;
+        // The list counts every failure but names only some: the unnamed
+        // remainder was never covered.
+        let covered = u32::try_from(notice.failing_checks.len() - left.failing_checks.len())
+            .unwrap_or(u32::MAX);
         facts.failing_checks = left.failing_checks.clone();
-        if facts.failing_checks.is_empty() {
-            facts.failed_count = 0;
-        }
+        facts.failed_count = facts.failed_count.saturating_sub(covered);
     }
     if left.change_requesters.len() < notice.change_requesters.len() {
         removed = true;
         facts.change_requesters = left.change_requesters.clone();
-        if facts.change_requesters.is_empty() {
+        // The logins list is capped: when it may have been, someone unnamed
+        // still wants changes.
+        if facts.change_requesters.is_empty() && notice.change_requesters.len() < MAX_LOGINS {
             facts.changes_requested = false;
         }
     }
@@ -181,18 +186,30 @@ impl AutoTell {
         let mut claims = Vec::new();
         let mut unclaimed = Vec::new();
         for row in prs {
-            let claim = match (row.owner.kind, row.owner.tag.as_deref(), row.lifecycle) {
-                (OwnerKind::Linked | OwnerKind::OnBranch, Some(tag), Lifecycle::Open) => Some(tag),
-                _ => None,
-            };
-            match claim {
-                Some(tag) => claims.push(PrClaim {
-                    tag: tag.to_owned(),
-                    repo: row.repo.clone(),
-                    number: row.number,
-                    head8: row.head_sha_short.clone(),
-                }),
-                None => unclaimed.push((row.repo.clone(), row.number)),
+            match (row.owner.kind, row.owner.tag.as_deref(), row.lifecycle) {
+                (OwnerKind::Linked | OwnerKind::OnBranch, Some(tag), Lifecycle::Open) => {
+                    claims.push(PrClaim {
+                        tag: tag.to_owned(),
+                        repo: row.repo.clone(),
+                        number: row.number,
+                        head8: row.head_sha_short.clone(),
+                    });
+                }
+                // No longer open: nobody's to tell.
+                (_, _, lifecycle) if lifecycle != Lifecycle::Open => {
+                    unclaimed.push((row.repo.clone(), row.number));
+                }
+                // Positive evidence of another owner (a job's record, several
+                // candidates).
+                (OwnerKind::MotherJob | OwnerKind::Ambiguous, ..) => {
+                    unclaimed.push((row.repo.clone(), row.number));
+                }
+                // `Unknown` and `Closed` are what an empty or partial focus
+                // registry produces (a daemon just started, before the app
+                // pushed one): no evidence either way, so no claim and no
+                // release. A focus that really closed is released by its
+                // departure, and every claim by its 14-day expiry.
+                _ => {}
             }
         }
         teller.claim_prs(&claims, &unclaimed);
@@ -461,7 +478,8 @@ mod tests {
         claims: RefCell<Vec<(Vec<PrClaim>, Vec<(String, u64)>)>>,
         /// What the engine says it already told, by PR number: the failing
         /// checks `(head8, name)` and the change requesters.
-        ledger: RefCell<HashMap<u64, (Vec<(Option<String>, String)>, Vec<String>)>>,
+        ledger:
+            RefCell<HashMap<u64, (Vec<(Option<String>, String)>, Vec<(String, Option<String>)>)>>,
         /// The `(head8, failing checks, change requesters)` of the facts each
         /// PR told directly came with.
         told_facts: RefCell<Vec<(Option<String>, Vec<String>, Vec<String>)>>,
@@ -858,7 +876,8 @@ mod tests {
         let mut quiet = own(row(3, KEY_A), OwnerKind::Linked);
         quiet.pill = false;
         quiet.head_sha_short = Some("0123abcd".to_owned());
-        // Not claims: a job, several owners, a closed focus, nobody.
+        // Not claims: a job, several owners (released); a closed focus, nobody
+        // (left alone).
         let by_job = row(4, KEY_A);
         let mut ambiguous = row(5, KEY_A);
         ambiguous.owner.kind = OwnerKind::Ambiguous;
@@ -871,7 +890,7 @@ mod tests {
         merged.lifecycle = Lifecycle::Merged;
         let mut closed_pr = own(row(9, KEY_A), OwnerKind::OnBranch);
         closed_pr.lifecycle = Lifecycle::Closed;
-        // An owner kind with no focus to hear it.
+        // An owner kind with no focus to hear it (left alone).
         let mut no_tag = own(row(10, KEY_A), OwnerKind::Linked);
         no_tag.owner.tag = None;
 
@@ -901,7 +920,9 @@ mod tests {
                 claim("focus-a", 3, Some("0123abcd")),
             ]
         );
-        assert_eq!(calls[0].1, unclaimed(&[4, 5, 6, 7, 8, 9, 10]));
+        // A closed focus, an unknown owner and a link with no focus say
+        // nothing: an empty focus registry looks exactly like that.
+        assert_eq!(calls[0].1, unclaimed(&[4, 5, 8, 9]));
     }
 
     #[test]
@@ -927,7 +948,7 @@ mod tests {
             7,
             (
                 vec![(Some("abc12345".to_owned()), "build".to_owned())],
-                vec!["bob".to_owned()],
+                vec![("bob".to_owned(), Some("abc12345".to_owned()))],
             ),
         );
         let mut r = own(row(7, KEY_A), OwnerKind::Linked);
@@ -970,7 +991,13 @@ mod tests {
             // Told at this head, but this row's head is unknown.
             ledger.insert(9, (told(Some("abc12345"), "build"), vec![]));
             // Change requesters are matched without regard to case.
-            ledger.insert(10, (vec![], vec!["bob".to_owned()]));
+            ledger.insert(
+                10,
+                (
+                    vec![],
+                    vec![("bob".to_owned(), Some("abc12345".to_owned()))],
+                ),
+            );
             // A PR a job owns is told as a change of the job: no ledger.
             ledger.insert(11, (told(None, "build"), vec![]));
         }
@@ -1029,7 +1056,7 @@ mod tests {
         let fake = Fake::default();
         let covered = (
             vec![(Some("abc12345".to_owned()), "build".to_owned())],
-            vec!["bob".to_owned()],
+            vec![("bob".to_owned(), Some("abc12345".to_owned()))],
         );
         for n in [7, 8, 9] {
             fake.ledger.borrow_mut().insert(n, covered.clone());
@@ -1084,5 +1111,54 @@ mod tests {
         );
         assert!(auto.settle(&fake, 2_000).is_empty(), "recorded once");
         assert_eq!(auto.pending(), 2, "the other two await their outcome");
+    }
+
+    #[test]
+    fn failures_that_outnumber_the_named_ones_still_report_the_unnamed_remainder() {
+        let fake = Fake::default();
+        fake.ledger.borrow_mut().insert(
+            7,
+            (
+                vec![(Some("abc12345".to_owned()), "build".to_owned())],
+                vec![],
+            ),
+        );
+        let mut r = own(row(7, KEY_A), OwnerKind::Linked);
+        r.head_sha_short = Some("abc12345".to_owned());
+        r.checks.failed = 3;
+        let mut auto = AutoTell::new();
+        auto.on_snapshot(&snapshot(vec![r]), &fake, 0);
+        let sent = fake.told_prs.borrow();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].3, "2 checks failing");
+        assert!(auto.settle(&fake, 1_000).is_empty());
+    }
+
+    #[test]
+    fn requesters_are_not_cleared_when_the_logins_list_may_have_been_capped() {
+        let fake = Fake::default();
+        let logins: Vec<String> = (0..MAX_LOGINS).map(|i| format!("rev{i}")).collect();
+        fake.ledger.borrow_mut().insert(
+            7,
+            (
+                vec![],
+                logins
+                    .iter()
+                    .map(|l| (l.clone(), Some("abc12345".to_owned())))
+                    .collect(),
+            ),
+        );
+        let mut r = own(row(7, KEY_A), OwnerKind::Linked);
+        r.head_sha_short = Some("abc12345".to_owned());
+        r.checks = Checks::none();
+        r.review = Review {
+            state: ReviewState::ChangesRequested,
+            logins,
+        };
+        let mut auto = AutoTell::new();
+        auto.on_snapshot(&snapshot(vec![r]), &fake, 0);
+        let sent = fake.told_prs.borrow();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].3, "changes requested");
     }
 }

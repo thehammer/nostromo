@@ -231,9 +231,17 @@ fn audit_of(audit: Audit) -> MotherAuditEvent {
 /// lane) has its record in `prs` and is drawn as a PR notice
 /// ([`pr_notice::render_message`]). An item about neither would be drawn as
 /// Jonesy's own element.
+///
+/// The third field is the told ledger (`State::told`). When the hub records
+/// that a PR item was dropped or never sent (a switch, a closed or departed
+/// focus, the 24 h expiry), the subject's whole ledger goes with it: what it
+/// says was told may never have reached the focus. Forgetting more than the
+/// dropped item can make a later summary or relay repeat say again something
+/// told earlier; it can never swallow news.
 struct Jobs<'a>(
     &'a mut BTreeMap<String, JobRecord>,
     &'a mut BTreeMap<String, PrRecord>,
+    &'a mut BTreeMap<String, Ledger>,
 );
 
 impl Host<EventItem> for Jobs<'_> {
@@ -272,6 +280,9 @@ impl Host<EventItem> for Jobs<'_> {
             }
             pr.status = rec.status;
             pr.at_ms = rec.at_ms;
+            if matches!(rec.status, Status::Dropped | Status::NotSent) {
+                self.2.remove(subject);
+            }
             return true;
         }
         let Some(job) = job_id_of(subject).and_then(|id| self.0.get_mut(id)) else {
@@ -406,6 +417,7 @@ impl State {
         );
         // A PR notice that waited through the restart is still drawn as one.
         let mut prs = BTreeMap::new();
+        let mut told = BTreeMap::new();
         if let Some(lane) = hub.lane(PR_LANE) {
             for (tag, focus) in lane.actors() {
                 let bucket = &focus.bucket;
@@ -424,7 +436,11 @@ impl State {
         }
         // Claims are not stored: the records say who queued what.
         let claims = mother.claims();
-        hub.apply(&mut Jobs(&mut mother.jobs, &mut prs), claims, now);
+        hub.apply(
+            &mut Jobs(&mut mother.jobs, &mut prs, &mut told),
+            claims,
+            now,
+        );
         // The PRs a focus claimed come back with the store, before the relay
         // reports anything or a snapshot is read. With routing off they are
         // not loaded, and the next write drops them.
@@ -433,7 +449,7 @@ impl State {
             for (subject, record) in store.pr_claims {
                 if is_tag_like(&record.tag) {
                     hub.apply(
-                        &mut Jobs(&mut mother.jobs, &mut prs),
+                        &mut Jobs(&mut mother.jobs, &mut prs, &mut told),
                         vec![Signal::Claim(Claim::new(&record.tag, &subject))],
                         now,
                     );
@@ -447,7 +463,7 @@ impl State {
             prs,
             pr_routing,
             pr_claims,
-            told: BTreeMap::new(),
+            told,
             turns: BTreeMap::new(),
             claims_dirty: false,
             terminal_seq: 0,
@@ -549,7 +565,7 @@ impl State {
     /// dropped: nothing observes the job feed's events.)
     fn apply(&mut self, signals: Vec<Signal>, now: i64) {
         self.hub.apply(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs),
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
             signals,
             now,
         );
@@ -646,8 +662,11 @@ impl State {
             return;
         }
         self.apply(claims, now);
-        self.hub
-            .publish(&mut Jobs(&mut self.mother.jobs, &mut self.prs), event, now);
+        self.hub.publish(
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            event,
+            now,
+        );
         // Another job on the same PR heard it too: its record says so, so a
         // report for that job (or a restart) does not announce it again.
         for claim in self.hub.claims().matching(&event.subject) {
@@ -687,9 +706,11 @@ impl State {
             append: false,
         };
         self.apply(claims, now);
-        self.hub
-            .publish(&mut Jobs(&mut self.mother.jobs, &mut self.prs), &event, now)
-            > 0
+        self.hub.publish(
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            &event,
+            now,
+        ) > 0
     }
 
     /// Watch every GitHub event the relay reports.
@@ -748,7 +769,7 @@ impl State {
             source: jonesy_github::SOURCE.to_owned(),
         };
         self.hub.apply(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs),
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
             vec![gap],
             now,
         )
@@ -769,7 +790,7 @@ impl State {
         now: i64,
     ) {
         self.hub.delivered(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs),
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
             tag,
             lane,
             gen,
@@ -790,7 +811,7 @@ impl State {
             }
         }
         let effects = self.hub.on_turn(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs),
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
             tag,
             began_by(event),
             turn_of(event),
@@ -818,7 +839,7 @@ impl State {
             self.turns.remove(tag);
         }
         self.hub.on_registry(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs),
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
             present,
             departed,
             now,
@@ -826,9 +847,10 @@ impl State {
     }
 
     pub(super) fn tick(&mut self, now: i64) -> Vec<LaneEffect> {
-        let effects = self
-            .hub
-            .tick(&mut Jobs(&mut self.mother.jobs, &mut self.prs), now);
+        let effects = self.hub.tick(
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            now,
+        );
         let forgotten = self.mother.forget_absent(now);
         self.apply(forgotten, now);
         self.prs.retain(|_, pr| now - pr.at_ms <= PR_RECORD_MAX_MS);
@@ -856,7 +878,7 @@ impl State {
         enabled: Option<bool>,
         now: i64,
     ) -> Result<Vec<LaneEffect>, SettingsError> {
-        let host = &mut Jobs(&mut self.mother.jobs, &mut self.prs);
+        let host = &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told);
         let mut out = Vec::new();
         match scope {
             NoticeScope::Focus => {
@@ -913,7 +935,7 @@ impl State {
         self.terminal_seq += 1;
         let item = terminal_lane::item(terminal_id, self.terminal_seq, text, now);
         let subject = item.subject.clone();
-        let host = &mut Jobs(&mut self.mother.jobs, &mut self.prs);
+        let host = &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told);
         let Some(lane) = self.hub.lane_mut(TERMINAL_LANE) else {
             return Vec::new();
         };
@@ -946,7 +968,7 @@ impl State {
         now: i64,
     ) -> Vec<LaneEffect> {
         self.hub.retract(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs),
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
             tag,
             &terminal_lane::subject(terminal_id),
             now,
@@ -972,7 +994,7 @@ impl State {
         for subject in subjects {
             // Its effects would hand the rest to the same dead session.
             self.hub.retract(
-                &mut Jobs(&mut self.mother.jobs, &mut self.prs),
+                &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
                 tag,
                 &subject,
                 now,
@@ -1004,7 +1026,7 @@ impl State {
         facts: &PrNoticeFacts,
         now: i64,
     ) -> bool {
-        if !is_tag_like(tag) {
+        if !is_tag_like(tag) || reason.trim().is_empty() {
             return false;
         }
         let Some((owner, name)) = jonesy_github::split_repo(repo) else {
@@ -1026,14 +1048,8 @@ impl State {
         let Some(lane) = self.hub.lane_mut(PR_LANE) else {
             return false;
         };
-        if self.pr_routing {
-            self.told
-                .entry(subject.clone())
-                .or_default()
-                .record_summary(facts);
-        }
         lane.route(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs),
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
             &subject,
             tag,
             None,
@@ -1042,7 +1058,19 @@ impl State {
             true,
             now,
         );
+        // Noted as told only when the switch did not throw it away.
+        if self.pr_routing && !self.route_refused(&subject, now) {
+            self.told.entry(subject).or_default().record_summary(facts);
+        }
         true
+    }
+
+    /// Did the route just made at `now` end in a drop or a "not sent" (a
+    /// switch refused it)?
+    fn route_refused(&self, subject: &str, now: i64) -> bool {
+        self.prs.get(subject).is_some_and(|pr| {
+            matches!(pr.status, Status::Dropped | Status::NotSent) && pr.at_ms == now
+        })
     }
 
     /// What became of the notice about `repo#number` handed over at
@@ -1324,7 +1352,7 @@ impl State {
             return;
         };
         lane.route(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs),
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
             subject,
             &held.tag,
             None,
@@ -1334,10 +1362,7 @@ impl State {
             now,
         );
         // Told, or on its way, unless a switch just threw it away.
-        let refused = self.prs.get(subject).is_some_and(|pr| {
-            matches!(pr.status, Status::Dropped | Status::NotSent) && pr.at_ms == now
-        });
-        if !refused {
+        if !self.route_refused(subject, now) {
             self.told
                 .entry(subject.to_owned())
                 .or_default()

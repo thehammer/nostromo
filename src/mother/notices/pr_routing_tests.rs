@@ -494,7 +494,11 @@ fn the_ledger_remembers_what_the_focus_was_told_about_a_pr() {
     r.after(30 * SEC);
     let told = r.engine.pr_told(REPO, 7);
     assert_eq!(told.failing, [(Some(H1.to_owned()), "build".to_owned())]);
-    assert_eq!(told.requesters, ["bob"], "lowercased");
+    assert_eq!(
+        told.requesters,
+        [("bob".to_owned(), Some(H1.to_owned()))],
+        "lowercased"
+    );
     let again = r.engine.pr_told("acme/app", 7);
     assert_eq!(again.failing, told.failing, "the repo is matched by case");
     let other = r.engine.pr_told(REPO, 8);
@@ -611,7 +615,7 @@ fn a_relay_event_after_a_summary_that_covered_it_is_not_told() {
     r.notice_turn(F);
     let told = r.engine.pr_told(REPO, 7);
     assert_eq!(told.failing, [(Some(H1.to_owned()), "build".to_owned())]);
-    assert_eq!(told.requesters, ["bob"]);
+    assert_eq!(told.requesters, [("bob".to_owned(), Some(H1.to_owned()))]);
 
     // The relay reports what the summary already said.
     r.advance(MIN);
@@ -1155,4 +1159,205 @@ fn the_session_reads_an_update_back_as_the_daemons_with_an_updated_title() {
     };
     assert_eq!(title, "PR Acme/App#7 updated");
     assert_eq!(text, "Acme/App#7: changes requested by bob");
+}
+
+// ── the told ledger holds only what may have reached the focus ──────────────
+
+fn set_focus_mode(r: &Rig, tag: &str, mode: NotifyLevel) {
+    r.engine
+        .apply_settings(NoticeScope::Focus, Some(tag), Some(mode), None)
+        .unwrap();
+}
+
+fn set_global(r: &Rig, enabled: bool) {
+    r.engine
+        .apply_settings(NoticeScope::Global, None, None, Some(enabled))
+        .unwrap();
+}
+
+fn build_summary_facts() -> PrNoticeFacts {
+    PrNoticeFacts {
+        head8: Some(H1.to_owned()),
+        failing_checks: vec!["build".to_owned()],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_summary_the_switch_refused_is_not_in_the_ledger() {
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, Some(H1));
+    set_focus_mode(&r, F, NotifyLevel::Off);
+    assert!(r.engine.pr_notice_with(
+        F,
+        REPO,
+        7,
+        URL,
+        "failing checks: \"build\"",
+        &build_summary_facts()
+    ));
+    let told = r.engine.pr_told(REPO, 7);
+    assert!(
+        told.failing.is_empty() && told.requesters.is_empty(),
+        "{told:?}"
+    );
+
+    set_focus_mode(&r, F, NotifyLevel::Wake);
+    check(&r, "build", "failure", H1);
+    r.after(30 * SEC);
+    assert_eq!(r.last_delivery(F).fresh, update(BUILD_FAILED));
+}
+
+#[test]
+fn a_relay_update_dropped_when_the_focus_is_switched_off_is_forgotten() {
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, Some(H1));
+    check(&r, "build", "failure", H1);
+    assert!(!r.engine.pr_told(REPO, 7).failing.is_empty(), "waiting");
+    set_focus_mode(&r, F, NotifyLevel::Off);
+    assert!(r.engine.pr_told(REPO, 7).failing.is_empty());
+    r.after(30 * SEC);
+    assert!(pr_deliveries(&r, F).is_empty(), "switched off");
+
+    set_focus_mode(&r, F, NotifyLevel::Wake);
+    check(&r, "build", "failure", H1);
+    r.after(30 * SEC);
+    assert_eq!(pr_deliveries(&r, F).len(), 1);
+    assert_eq!(r.last_delivery(F).fresh, update(BUILD_FAILED));
+}
+
+#[test]
+fn a_relay_update_dropped_when_the_global_switch_is_off_is_forgotten() {
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, Some(H1));
+    check(&r, "build", "failure", H1);
+    set_global(&r, false);
+    assert!(r.engine.pr_told(REPO, 7).failing.is_empty());
+    r.after(30 * SEC);
+    assert!(pr_deliveries(&r, F).is_empty(), "switched off");
+
+    set_global(&r, true);
+    check(&r, "build", "failure", H1);
+    r.after(30 * SEC);
+    assert_eq!(pr_deliveries(&r, F).len(), 1);
+    assert_eq!(r.last_delivery(F).fresh, update(BUILD_FAILED));
+}
+
+#[test]
+fn an_update_for_a_closed_focus_is_not_in_the_ledger() {
+    let r = Rig::with_pr_routing();
+    r.engine.on_registry(&[G.to_owned()], &[F.to_owned()]);
+    assert!(r.engine.pr_notice_with(
+        F,
+        REPO,
+        7,
+        URL,
+        "failing checks: \"build\"",
+        &build_summary_facts()
+    ));
+    let told = r.engine.pr_told(REPO, 7);
+    assert!(told.failing.is_empty(), "{told:?}");
+    r.after(30 * SEC);
+    assert!(pr_deliveries(&r, F).is_empty());
+}
+
+/// F's row for PR 7 as the list reads it now, with one failing check only.
+fn build_row(r: &Rig, key: &str) -> AuthoredPr {
+    let mut row = linked_row(7, F);
+    row.updated_at = chrono::DateTime::from_timestamp_millis(r.now()).unwrap();
+    row.checks.failed = 1;
+    row.checks.failing_names = vec!["build".to_owned()];
+    row.review = Review::none();
+    row.attention_key = key.to_owned();
+    row
+}
+
+#[test]
+fn an_update_that_expired_unread_is_forgotten_and_the_summary_says_it() {
+    let r = Rig::with_pr_routing();
+    let mut auto = AutoTell::new();
+    set_focus_mode(&r, F, NotifyLevel::Quiet);
+    let mut row = build_row(&r, "k1");
+    row.pill = false;
+    auto.on_snapshot(std::slice::from_ref(&row), r.engine.as_ref(), r.now());
+
+    // The relay's failure waits for the user; nobody reads it for a day.
+    check(&r, "build", "failure", H1);
+    r.after(DAY + MIN);
+    assert!(pr_deliveries(&r, F).is_empty());
+    assert!(r.engine.pr_told(REPO, 7).failing.is_empty(), "forgotten");
+
+    // The list now says the PR needs attention: the summary is sent and
+    // names the check.
+    set_focus_mode(&r, F, NotifyLevel::Wake);
+    let mut row = build_row(&r, "k2");
+    row.pill = true;
+    auto.on_snapshot(std::slice::from_ref(&row), r.engine.as_ref(), r.now());
+    r.after(30 * SEC);
+    assert_eq!(
+        r.last_delivery(F).fresh,
+        "<nostromo-pr-notice repo=\"acme/app\" number=\"7\" \
+         url=\"https://github.com/acme/app/pull/7\" \
+         reason=\"failing checks: &quot;build&quot;\" />\n"
+            .to_owned()
+            + PR_ADVISORY
+    );
+}
+
+#[test]
+fn a_summary_the_relay_fully_told_sends_nothing_and_marks_the_pr_told() {
+    let r = Rig::with_pr_routing();
+    let mut auto = AutoTell::new();
+    let mut row = build_row(&r, "k1");
+    row.pill = false;
+    auto.on_snapshot(std::slice::from_ref(&row), r.engine.as_ref(), r.now());
+    check(&r, "build", "failure", H1);
+    r.after(30 * SEC);
+    r.notice_turn(F);
+
+    r.advance(MIN);
+    let mut row = build_row(&r, "k2");
+    row.pill = true;
+    auto.on_snapshot(std::slice::from_ref(&row), r.engine.as_ref(), r.now());
+    r.after(30 * SEC);
+    assert_eq!(pr_deliveries(&r, F).len(), 1, "only the relay's update");
+    let marks = auto.settle(r.engine.as_ref(), r.now());
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert_eq!(marks[0].attention_key, "k2");
+}
+
+#[test]
+fn a_second_change_request_on_a_newer_head_is_told_in_the_summary() {
+    let r = Rig::with_pr_routing();
+    let mut auto = AutoTell::new();
+    let mut row = build_row(&r, "k1");
+    row.pill = false;
+    auto.on_snapshot(std::slice::from_ref(&row), r.engine.as_ref(), r.now());
+
+    review(&r, 7, "bob", "changes_requested");
+    r.after(30 * SEC);
+    r.notice_turn(F);
+    // The fix, pushed by the focus itself (self-echo), moves the head.
+    push(&r, 7, Some(H2));
+
+    // Bob asks again on the new head; the list's summary must say so.
+    r.advance(MIN);
+    let mut row = build_row(&r, "k2");
+    row.checks = Checks::none();
+    row.review = Review {
+        state: ReviewState::ChangesRequested,
+        logins: vec!["bob".to_owned()],
+    };
+    row.head_sha_short = Some(H2.to_owned());
+    row.pill = true;
+    auto.on_snapshot(std::slice::from_ref(&row), r.engine.as_ref(), r.now());
+    r.after(30 * SEC);
+    assert_eq!(
+        r.last_delivery(F).fresh,
+        "<nostromo-pr-notice repo=\"acme/app\" number=\"7\" \
+         url=\"https://github.com/acme/app/pull/7\" \
+         reason=\"changes requested by bob\" />\n"
+            .to_owned()
+            + PR_ADVISORY
+    );
 }
