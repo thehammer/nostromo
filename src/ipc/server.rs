@@ -426,6 +426,13 @@ impl Server {
         self.hub.set_push(engine).is_ok()
     }
 
+    /// Whether this satellite's human has accepted `device_id` and the latest
+    /// roster from the primary still lists the pinned key. `None` on a daemon
+    /// that is not a personal satellite. (What slice 2 consults before it acts.)
+    pub fn device_accepted(&self, device_id: &str) -> Option<super::act::AcceptedDevice> {
+        self.hub.relay()?.is_accepted(device_id)
+    }
+
     /// Start a satellite's uplink: dial `setup.uplink.url` with the token in
     /// `token_path`, publish this server's filtered broadcasts upstream and
     /// answer the reads the primary routes back. Local admin verbs are relayed
