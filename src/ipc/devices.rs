@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -172,7 +173,7 @@ pub struct DeviceSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<ActTier>,
     /// Phones and iPads on Act only: the fingerprint of the key the device
-    /// confirmed with (`4F2A 91C3`). Never the key.
+    /// confirmed with (`4F2A 91C3 7B10 E5D2`). Never the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub act_key_fingerprint: Option<String>,
 }
@@ -267,12 +268,18 @@ impl DeviceRecord {
     }
 }
 
-/// An open Act raise: in memory only, so a restart drops it.
+/// An open Act raise: in memory only, so a daemon restart drops it and the
+/// device is back on Watch (a raise lapses; nothing about it is on disk).
+///
+/// Expiry is judged on the monotonic clock (`deadline`), so a wall-clock step
+/// cannot extend a raise or end one early. `expires_at` is the wall-clock time
+/// shown to the device and the CLI; it decides nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActRaise {
     pub grant_id: String,
     pub challenge: String,
     pub expires_at: DateTime<Utc>,
+    deadline: Instant,
     /// The key id of the first good confirm.
     pub confirmed_key: Option<String>,
     bad_proofs: u8,
@@ -291,6 +298,8 @@ pub enum ActGrantError {
     BadProof,
     /// A second device answered the raise: it is void and Act is cleared.
     Contested,
+    /// The third bad proof: the raise is void.
+    BadProofsVoided,
     NotSaved,
 }
 
@@ -304,6 +313,7 @@ impl ActGrantError {
             ActGrantError::Lapsed => "lapsed",
             ActGrantError::BadProof => "bad_proof",
             ActGrantError::Contested => "contested",
+            ActGrantError::BadProofsVoided => "bad_proofs_voided",
             ActGrantError::NotSaved => "not_saved",
         }
     }
@@ -791,7 +801,7 @@ impl DeviceRegistry {
     ) -> (Vec<DeviceSummary>, Vec<DeviceSummary>) {
         let state = self.state.lock().unwrap();
         let raises = self.act_raises.lock().unwrap();
-        let now = Utc::now();
+        let now = Instant::now();
         let (hosts, devices): (Vec<_>, Vec<_>) = state
             .devices
             .iter()
@@ -799,7 +809,7 @@ impl DeviceRegistry {
                 let pending = d.active()
                     && raises
                         .get(&d.id)
-                        .is_some_and(|r| r.confirmed_key.is_none() && r.expires_at > now);
+                        .is_some_and(|r| r.confirmed_key.is_none() && r.deadline > now);
                 d.summary(connected(&d.id) && d.active(), pending)
             })
             .partition(|d| d.kind.is_satellite());
@@ -814,7 +824,7 @@ impl DeviceRegistry {
     pub fn raise_act(
         &self,
         selector: &str,
-        now: DateTime<Utc>,
+        now: Instant,
     ) -> Result<(String, ActRaise), ActGrantError> {
         let state = self.state.lock().unwrap();
         let idx = Self::index_of(&state, selector).map_err(|e| match e {
@@ -828,11 +838,13 @@ impl DeviceRegistry {
         if rec.act.is_some() {
             return Err(ActGrantError::AlreadyAct);
         }
+        let ttl = self.act_raise_ttl();
         let raise = ActRaise {
             grant_id: random_token()[..22].to_string(),
             challenge: random_token(),
-            expires_at: now
-                + chrono::Duration::from_std(self.act_raise_ttl()).unwrap_or(chrono::Duration::MAX),
+            expires_at: Utc::now()
+                + chrono::Duration::from_std(ttl).unwrap_or(chrono::Duration::MAX),
+            deadline: now + ttl,
             confirmed_key: None,
             bad_proofs: 0,
         };
@@ -855,7 +867,7 @@ impl DeviceRegistry {
         grant_id: &str,
         public_key: &str,
         signature: &str,
-        now: DateTime<Utc>,
+        now: Instant,
     ) -> Result<ConfirmOutcome, ActGrantError> {
         let mut state = self.state.lock().unwrap();
         let mut raises = self.act_raises.lock().unwrap();
@@ -865,7 +877,7 @@ impl DeviceRegistry {
             .position(|d| d.id == device_id && d.active() && !d.kind.is_satellite())
             .ok_or(ActGrantError::NotADevice)?;
         let raise = match raises.get_mut(device_id) {
-            Some(r) if r.grant_id == grant_id && r.expires_at > now => r,
+            Some(r) if r.grant_id == grant_id && r.deadline > now => r,
             _ => return Err(ActGrantError::Lapsed),
         };
         // Proof of possession: the signature covers this grant and this key.
@@ -882,6 +894,7 @@ impl DeviceRegistry {
                 drop(raises);
                 drop(state);
                 self.bump();
+                return Err(ActGrantError::BadProofsVoided);
             }
             return Err(ActGrantError::BadProof);
         };
@@ -906,7 +919,7 @@ impl DeviceRegistry {
         let previous = state.devices[idx].act.replace(ActGrantRecord {
             public_key: key.to_b64(),
             key_id: key_id.clone(),
-            granted_at: now,
+            granted_at: Utc::now(),
         });
         if let Err(e) = self.save(&state) {
             tracing::error!("could not save the device registry; Act is not granted: {e:#}");
@@ -954,8 +967,23 @@ impl DeviceRegistry {
             .and_then(|a| PublicKey::parse(&a.public_key))
     }
 
+    /// The offer a device that connects now should still be given: the open,
+    /// unconfirmed, unexpired raise (the same grant id and challenge), if any.
+    pub fn open_offer(&self, device_id: &str, now: Instant) -> Option<ActRaise> {
+        let state = self.state.lock().unwrap();
+        let raises = self.act_raises.lock().unwrap();
+        let rec = state
+            .devices
+            .iter()
+            .find(|d| d.id == device_id && d.active() && !d.kind.is_satellite())?;
+        raises
+            .get(&rec.id)
+            .filter(|r| r.confirmed_key.is_none() && r.deadline > now)
+            .cloned()
+    }
+
     /// The tier of a device now, and its key id on Act.
-    pub fn act_tier(&self, device_id: &str, now: DateTime<Utc>) -> (ActTier, Option<String>) {
+    pub fn act_tier(&self, device_id: &str, now: Instant) -> (ActTier, Option<String>) {
         let state = self.state.lock().unwrap();
         let raises = self.act_raises.lock().unwrap();
         let Some(rec) = state
@@ -970,7 +998,7 @@ impl DeviceRegistry {
         }
         let open = raises
             .get(device_id)
-            .is_some_and(|r| r.confirmed_key.is_none() && r.expires_at > now);
+            .is_some_and(|r| r.confirmed_key.is_none() && r.deadline > now);
         (
             if open {
                 ActTier::Pending
@@ -1003,12 +1031,12 @@ impl DeviceRegistry {
 
     /// Drop raises that are past their time. Returns the devices whose
     /// *unconfirmed* raise lapsed (they are told).
-    pub fn sweep_raises(&self, now: DateTime<Utc>) -> Vec<String> {
+    pub fn sweep_raises(&self, now: Instant) -> Vec<String> {
         let lapsed: Vec<String> = {
             let mut raises = self.act_raises.lock().unwrap();
             let due: Vec<(String, bool)> = raises
                 .iter()
-                .filter(|(_, r)| r.expires_at <= now)
+                .filter(|(_, r)| r.deadline <= now)
                 .map(|(id, r)| (id.clone(), r.confirmed_key.is_none()))
                 .collect();
             for (id, _) in &due {
@@ -1594,16 +1622,20 @@ mod tests {
     fn a_raise_alone_leaves_the_device_on_watch_in_the_record_and_lapses() {
         let (dir, reg) = registry();
         let id = phone(&reg);
-        let t0 = Utc::now();
+        let t0 = Instant::now();
         let (_, raise) = reg.raise_act(&id, t0).unwrap();
-        assert_eq!(raise.expires_at, t0 + chrono::Duration::minutes(10));
+        let shown = raise.expires_at - Utc::now();
+        assert!(
+            shown > chrono::Duration::minutes(9) && shown <= chrono::Duration::minutes(10),
+            "{shown}"
+        );
         assert_eq!(reg.act_tier(&id, t0).0, ActTier::Pending);
         assert!(reg.act_roster().is_empty());
         assert!(reg.act_key(&id).is_none());
         // In memory only: nothing about it is on disk.
         let on_disk = std::fs::read_to_string(dir.path().join("devices.json")).unwrap();
         assert!(!on_disk.contains(&raise.grant_id) && !on_disk.contains("\"act\""));
-        let later = t0 + chrono::Duration::minutes(10);
+        let later = t0 + std::time::Duration::from_secs(10 * 60);
         assert_eq!(reg.act_tier(&id, later).0, ActTier::Watch);
         assert_eq!(reg.sweep_raises(later), vec![id.clone()]);
         let key = TestKey::new();
@@ -1618,7 +1650,7 @@ mod tests {
     fn a_good_proof_stores_the_key_and_it_survives_a_reload() {
         let (dir, reg) = registry();
         let id = phone(&reg);
-        let now = Utc::now();
+        let now = Instant::now();
         let (_, raise) = reg.raise_act("iPhone", now).unwrap();
         let key = TestKey::new();
         let (pk, sig) = signed(&id, &raise, &key);
@@ -1649,7 +1681,7 @@ mod tests {
     fn a_bad_proof_is_refused_and_three_void_the_raise() {
         let (_d, reg) = registry();
         let id = phone(&reg);
-        let now = Utc::now();
+        let now = Instant::now();
         let (_, raise) = reg.raise_act(&id, now).unwrap();
         let (pk, _) = signed(&id, &raise, &TestKey::new());
         let wrong = TestKey::new().sign(b"nope");
@@ -1662,7 +1694,7 @@ mod tests {
         assert_eq!(reg.act_tier(&id, now).0, ActTier::Pending);
         assert_eq!(
             reg.confirm_act(&id, &raise.grant_id, &pk, &wrong, now),
-            Err(ActGrantError::BadProof)
+            Err(ActGrantError::BadProofsVoided)
         );
         assert_eq!(reg.act_tier(&id, now).0, ActTier::Watch, "three voided it");
         // Even a good proof now finds no raise.
@@ -1682,7 +1714,7 @@ mod tests {
             .redeem("iPad", DeviceKind::Ipad, None, None)
             .unwrap()
             .device_id;
-        let now = Utc::now();
+        let now = Instant::now();
         let (_, raise) = reg.raise_act(&id, now).unwrap();
         let key = TestKey::new();
         let (pk, sig) = signed(&id, &raise, &key);
@@ -1702,7 +1734,7 @@ mod tests {
     fn a_second_key_voids_the_raise_and_clears_act() {
         let (_d, reg) = registry();
         let id = phone(&reg);
-        let now = Utc::now();
+        let now = Instant::now();
         let (_, raise) = reg.raise_act(&id, now).unwrap();
         let (a, b) = (TestKey::new(), TestKey::new());
         let (pk_a, sig_a) = signed(&id, &raise, &a);
@@ -1722,7 +1754,7 @@ mod tests {
     fn revoke_and_withdraw_clear_act_and_the_epoch_moves() {
         let (_d, reg) = registry();
         let id = phone(&reg);
-        let now = Utc::now();
+        let now = Instant::now();
         let grant = |reg: &DeviceRegistry| {
             let (_, raise) = reg.raise_act(&id, now).unwrap();
             let (pk, sig) = signed(&id, &raise, &TestKey::new());
@@ -1754,11 +1786,11 @@ mod tests {
         reg.redeem("kobe", DeviceKind::Satellite, None, None)
             .unwrap();
         assert_eq!(
-            reg.raise_act("kobe", Utc::now()).map(|_| ()),
+            reg.raise_act("kobe", Instant::now()).map(|_| ()),
             Err(ActGrantError::NotADevice)
         );
         let id = phone(&reg);
-        let now = Utc::now();
+        let now = Instant::now();
         let (_, raise) = reg.raise_act(&id, now).unwrap();
         let key = TestKey::new();
         let (pk, sig) = signed(&id, &raise, &key);

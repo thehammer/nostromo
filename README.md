@@ -171,7 +171,7 @@ this slice), but the trust is built:
 too. A satellite unaccepts within one roster round trip, and also whenever its
 uplink is down, the device is re-keyed or it has not yet heard a roster. Each
 satellite pins the key it accepted. `nostromo device list` shows a TIER column
-(`watch`, `pending`, `act 4F2A 91C3`: the key's fingerprint, never the key).
+(`watch`, `pending`, `act 4F2A 91C3 7B10 E5D2`: the key's fingerprint, never the key).
 
 The raw TCP listener (`tcp_addr`, port 47100, plus Bonjour) is **deprecated**:
 it has no authentication and is read-only. New clients use the WebSocket

@@ -35,6 +35,23 @@ impl PublicKey {
         URL_SAFE_NO_PAD.encode(&self.0)
     }
 
+    /// Is this a point on the P-256 curve? `from_bytes` checks only the shape;
+    /// ring rejects an off-curve peer key when it agrees, so a throwaway
+    /// agreement is the check (a roster entry is rare and small).
+    pub fn is_on_curve(&self) -> bool {
+        use ring::agreement::{agree_ephemeral, EphemeralPrivateKey, UnparsedPublicKey, ECDH_P256};
+        let rng = ring::rand::SystemRandom::new();
+        let Ok(private) = EphemeralPrivateKey::generate(&ECDH_P256, &rng) else {
+            return false;
+        };
+        agree_ephemeral(
+            private,
+            &UnparsedPublicKey::new(&ECDH_P256, &self.0),
+            |_| (),
+        )
+        .is_ok()
+    }
+
     fn digest(&self) -> [u8; 32] {
         Sha256::digest(&self.0).into()
     }
@@ -45,14 +62,26 @@ pub fn key_id(key: &PublicKey) -> String {
     URL_SAFE_NO_PAD.encode(key.digest())[..16].to_string()
 }
 
-/// What a human compares: the first 8 hex digits of SHA-256(key), upper case,
-/// in two groups (`4F2A 91C3`).
+/// What a human compares: the first 64 bits of SHA-256(key) as 16 upper-case
+/// hex digits in four groups (`4F2A 91C3 7B10 E5D2`). The one function behind
+/// every fingerprint shown or sent: the CLI, the roster view and every frame.
+///
+/// Work factor: it is the only defence when the network, the primary or an
+/// agent on the primary is hostile and a human compares it with the phone, so
+/// an attacker must find a key of their own with the **same** fingerprint as
+/// the real phone's (a second preimage on 64 bits). That takes about 2^64 key
+/// generations, which cannot be precomputed or done while a raise is open. The
+/// earlier 32 bits took about 2^32, within reach of a precomputed table.
 pub fn fingerprint(key: &PublicKey) -> String {
-    let hex: String = key.digest()[..4]
+    let hex: String = key.digest()[..8]
         .iter()
         .map(|b| format!("{b:02X}"))
         .collect();
-    format!("{} {}", &hex[..4], &hex[4..])
+    hex.as_bytes()
+        .chunks(4)
+        .map(|g| std::str::from_utf8(g).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn clean(field: &str) -> Result<&str, ProofError> {
@@ -312,9 +341,9 @@ mod tests {
         let digest = Sha256::digest(URL_SAFE_NO_PAD.decode(key.to_b64()).unwrap());
         assert_eq!(key_id(&key), URL_SAFE_NO_PAD.encode(digest)[..16]);
         let fp = fingerprint(&key);
-        assert_eq!(fp.len(), 9);
-        assert_eq!(fp.as_bytes()[4], b' ');
-        assert_eq!(fp.replace(' ', ""), hex_upper(&digest[..4]));
+        assert_eq!(fp.len(), 19, "16 hex digits in four groups: {fp}");
+        assert!([4, 9, 14].iter().all(|&i| fp.as_bytes()[i] == b' '));
+        assert_eq!(fp.replace(' ', ""), hex_upper(&digest[..8]));
         assert_ne!(fp, fingerprint(&TestKey::new().public()));
     }
 

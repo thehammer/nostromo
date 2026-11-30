@@ -41,6 +41,10 @@ pub enum ActTier {
     /// A raise is open: the device is still on Watch until it confirms.
     Pending,
     Act,
+    /// A tier a newer daemon sends. A client that does not know it must treat
+    /// the device as having no Act (never as Act).
+    #[serde(other)]
+    Unknown,
 }
 
 /// The tier an admin asks for.
@@ -100,7 +104,12 @@ pub struct ActRosterEntryView {
     pub device_id: String,
     pub name: String,
     pub kind: crate::ipc::devices::DeviceKind,
+    /// What the human compares (see [`proof::fingerprint`]).
     pub fingerprint: String,
+    /// The id of the key the fingerprint was made from (a hash, not secret).
+    /// `DeviceActAccept` carries it back, so the satellite accepts exactly the
+    /// entry the human saw, and refuses it if the key changed in between.
+    pub key_id: String,
 }
 
 /// An accepted device as the satellite's operator sees it.
@@ -110,5 +119,9 @@ pub struct AcceptedDeviceView {
     pub name: String,
     pub kind: crate::ipc::devices::DeviceKind,
     pub fingerprint: String,
+    pub key_id: String,
     pub accepted_at: chrono::DateTime<chrono::Utc>,
+    /// Who accepted it: `user@host` of the Mac that did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_by: Option<String>,
 }

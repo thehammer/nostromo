@@ -196,12 +196,18 @@ impl DeviceKey {
         URL_SAFE_NO_PAD.encode(Sha256::digest(self.public_bytes()))[..16].to_string()
     }
 
-    /// What a human compares: the first 8 hex digits of SHA-256(key), upper
-    /// case, in two groups.
+    /// What a human compares: the first 16 hex digits (64 bits) of
+    /// SHA-256(key), upper case, in four groups of four.
     fn fingerprint(&self) -> String {
         let digest = Sha256::digest(self.public_bytes());
-        let hex: String = digest[..4].iter().map(|b| format!("{b:02X}")).collect();
-        format!("{} {}", &hex[..4], &hex[4..])
+        let hex: String = digest[..8].iter().map(|b| format!("{b:02X}")).collect();
+        format!(
+            "{} {} {} {}",
+            &hex[..4],
+            &hex[4..8],
+            &hex[8..12],
+            &hex[12..]
+        )
     }
 
     /// base64url of the DER ECDSA P-256/SHA-256 signature of `msg`.
@@ -813,9 +819,24 @@ impl FakePrimary {
             .unwrap();
     }
 
+    /// A roster from one primary boot whose sequence rises on every call.
     fn send_roster(&self, devices: Vec<ActRosterEntry>) {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.send_roster_as(
+            "test-boot",
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            devices,
+        );
+    }
+
+    /// A roster with an explicit boot nonce and sequence.
+    fn send_roster_as(&self, boot: &str, seq: u64, devices: Vec<ActRosterEntry>) {
         self.send(&UplinkFrame::Server {
-            msg: ServerMsg::DeviceActRoster { devices },
+            msg: ServerMsg::DeviceActRoster {
+                boot: boot.to_string(),
+                seq,
+                devices,
+            },
         });
     }
 
@@ -999,7 +1020,7 @@ async fn a_confirm_after_the_deadline_is_refused_even_before_the_lapse_timer_run
     // deadline itself can refuse the confirm.
     let (id, raise) = primary
         .registry
-        .raise_act(&phone.id, chrono::Utc::now())
+        .raise_act(&phone.id, Instant::now())
         .expect("a raise");
     assert_eq!(id, phone.id);
     Rig::wait_until("the deadline to pass", || {

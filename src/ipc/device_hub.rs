@@ -89,6 +89,12 @@ pub struct DeviceHub {
     accepted_by_host: Mutex<HashMap<String, HashSet<(String, String)>>>,
     /// Acceptance reports dropped because the record is a `work` satellite.
     report_drops: AtomicU64,
+    /// Names this run of the primary in every roster it sends.
+    roster_boot: String,
+    /// The next roster's sequence. Starts at the boot's wall-clock
+    /// milliseconds so it also rises across restarts. The lock makes the
+    /// sequence order match the order the registry was read in.
+    roster_seq: Mutex<u64>,
 }
 
 /// One live connection of a device: an id (for removal) and where to write.
@@ -167,6 +173,8 @@ impl DeviceHub {
             sender_ids: AtomicU64::new(1),
             accepted_by_host: Mutex::new(HashMap::new()),
             report_drops: AtomicU64::new(0),
+            roster_boot: super::devices::random_token()[..16].to_string(),
+            roster_seq: Mutex::new(Utc::now().timestamp_millis().max(0) as u64),
         })
     }
 
@@ -629,6 +637,11 @@ impl DeviceHub {
             .or_default()
             .push((id, tx.clone()));
         let _ = tx.send(self.act_state_for(device_id));
+        // A raise that is still open and unconfirmed is offered again: the
+        // operator often raises first and unlocks the phone afterwards.
+        if let Some(raise) = self.registry.open_offer(device_id, Instant::now()) {
+            let _ = tx.send(offer_msg(raise));
+        }
         SenderGuard {
             hub: Arc::clone(self),
             device_id: device_id.to_string(),
@@ -654,7 +667,7 @@ impl DeviceHub {
 
     fn act_state_with(&self, device_id: &str, alert: Option<ActAlert>) -> ServerMsg {
         let now = Utc::now();
-        let (tier, key_id) = self.registry.act_tier(device_id, now);
+        let (tier, key_id) = self.registry.act_tier(device_id, Instant::now());
         let mut hosts_accepted: Vec<String> = Vec::new();
         if let Some(key_id) = &key_id {
             let reports = self.accepted_by_host.lock().unwrap();
@@ -684,7 +697,11 @@ impl DeviceHub {
 
     /// The devices holding Act and their keys: what a personal satellite is told.
     pub fn roster_msg(&self) -> ServerMsg {
+        let mut seq = self.roster_seq.lock().unwrap();
+        *seq += 1;
         ServerMsg::DeviceActRoster {
+            boot: self.roster_boot.clone(),
+            seq: *seq,
             devices: self.registry.act_roster(),
         }
     }
@@ -726,17 +743,10 @@ impl DeviceHub {
             ActTierChange::Act => {
                 let (device_id, raise) = self
                     .registry
-                    .raise_act(selector, Utc::now())
+                    .raise_act(selector, Instant::now())
                     .map_err(|e| e.reason())?;
                 info!(device = %device_id, "Act raised");
-                self.send_to_device(
-                    &device_id,
-                    ServerMsg::DeviceActOffer {
-                        grant_id: raise.grant_id,
-                        challenge: raise.challenge,
-                        expires_at: raise.expires_at,
-                    },
-                );
+                self.send_to_device(&device_id, offer_msg(raise));
                 self.push_act_state(&device_id, None);
                 self.schedule_raise_sweep();
             }
@@ -762,7 +772,7 @@ impl DeviceHub {
         let ttl = self.registry.act_raise_ttl();
         tokio::spawn(async move {
             tokio::time::sleep(ttl + Duration::from_millis(5)).await;
-            let lapsed = hub.registry.sweep_raises(Utc::now());
+            let lapsed = hub.registry.sweep_raises(Instant::now());
             for id in &lapsed {
                 hub.push_act_state(id, Some(ActAlert::Lapsed));
             }
@@ -796,7 +806,7 @@ impl DeviceHub {
         };
         match self
             .registry
-            .confirm_act(device_id, grant_id, public_key, signature, Utc::now())
+            .confirm_act(device_id, grant_id, public_key, signature, Instant::now())
         {
             Ok(ConfirmOutcome::Confirmed { .. }) => {
                 info!(device = %device_id, "Act confirmed on the device");
@@ -809,11 +819,19 @@ impl DeviceHub {
             Err(ActGrantError::Contested) => {
                 warn!(device = %device_id, "two devices answered one Act raise: voided");
                 self.act_changed(device_id, Some(ActAlert::Contested));
+                // Every admin client hears why before it sees the new `Devices`
+                // (`DeviceAdminError` under no request).
+                self.broadcast_admin_error(ACT_CONTESTED_REASON);
                 self.broadcast_devices();
-                // Every admin client hears it too (`DeviceAdminError` under no request).
-                if let Some(tx) = self.broadcast.get() {
-                    let _ = tx.send(admin_error("", ACT_CONTESTED_REASON));
-                }
+            }
+            Err(ActGrantError::BadProofsVoided) => {
+                warn!(device = %device_id, "three bad Act proofs: the raise is void");
+                let _ = reply.send(ServerMsg::Error {
+                    message: format!("act_{}", ActGrantError::BadProof.reason()),
+                });
+                self.push_act_state(device_id, None);
+                self.broadcast_admin_error(ACT_BAD_PROOFS_REASON);
+                self.broadcast_devices();
             }
             Err(ActGrantError::Lapsed) => {
                 let _ = reply.send(self.act_state_with(device_id, Some(ActAlert::Lapsed)));
@@ -827,6 +845,13 @@ impl DeviceHub {
             }
         }
         Dispatched::Handled
+    }
+
+    /// Tell every admin client something under no request id.
+    fn broadcast_admin_error(&self, reason: &str) {
+        if let Some(tx) = self.broadcast.get() {
+            let _ = tx.send(admin_error("", reason));
+        }
     }
 
     /// A satellite's report of the devices it accepted. Only a **personal**
@@ -886,9 +911,21 @@ fn revoke_reason(e: RevokeError) -> &'static str {
     }
 }
 
-/// The reason of the one broadcast `DeviceAdminError`: two devices answered an
-/// Act raise (no request id).
+/// A broadcast `DeviceAdminError` under no request id: two devices answered an
+/// Act raise. Sent before the `Devices` frame that shows the device back on Watch.
 pub const ACT_CONTESTED_REASON: &str = "act_contested";
+
+/// A broadcast `DeviceAdminError` under no request id: three bad proofs voided
+/// an Act raise. Sent before the `Devices` frame that shows it.
+pub const ACT_BAD_PROOFS_REASON: &str = "act_bad_proofs";
+
+fn offer_msg(raise: super::devices::ActRaise) -> ServerMsg {
+    ServerMsg::DeviceActOffer {
+        grant_id: raise.grant_id,
+        challenge: raise.challenge,
+        expires_at: raise.expires_at,
+    }
+}
 
 /// The refusal a satellite gets for a verb its level does not allow.
 const NOT_PERMITTED: &str = "not_permitted_on_this_mac";

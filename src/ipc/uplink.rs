@@ -30,7 +30,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, error, info, warn};
 
 use crate::config::SatelliteSetup;
-use crate::ipc::act::acceptances::{AcceptError, AcceptanceStore};
+use crate::ipc::act::acceptances::{self, AcceptError, AcceptanceStore};
 use crate::ipc::chat_safe::{chat_safe, is_chat_safe};
 use crate::ipc::devices::{Egress, SatelliteAdmin};
 use crate::ipc::peer::{
@@ -767,7 +767,7 @@ impl UplinkRelay {
         };
         let now = chrono::Utc::now();
         let done = if accept {
-            store.accept(device_id, key_id, now)
+            store.accept(device_id, key_id, &acceptances::accepted_by_label(), now)
         } else {
             store.withdraw(device_id, now)
         };
@@ -823,13 +823,17 @@ impl UplinkRelay {
     }
 
     /// The primary's roster: apply it, report what is accepted, show the apps.
-    fn on_roster(&self, devices: Vec<crate::ipc::act::ActRosterEntry>) {
+    fn on_roster(&self, boot: &str, seq: u64, devices: Vec<crate::ipc::act::ActRosterEntry>) {
         let up = self.state.lock().unwrap().up.clone();
         let mut a = self.acceptances.lock().unwrap();
         let Some(store) = a.store.as_mut() else {
             return;
         };
-        store.apply_roster(&devices);
+        if let Err(refused) = store.apply_roster(boot, seq, &devices) {
+            // Not applied: what is in force stays, and nothing is reported.
+            tracing::warn!(seq, ?refused, "a stale or foreign device roster was refused");
+            return;
+        }
         let report = store.report();
         let view = store.view(None);
         for tx in a.followers.values() {
@@ -1044,8 +1048,8 @@ impl UplinkRelay {
     /// A frame the primary wrote to this uplink: deliver it to the one local
     /// client it answers (or to every `devices` follower).
     pub fn from_primary(&self, msg: ServerMsg) {
-        if let ServerMsg::DeviceActRoster { devices } = msg {
-            return self.on_roster(devices);
+        if let ServerMsg::DeviceActRoster { boot, seq, devices } = msg {
+            return self.on_roster(&boot, seq, devices);
         }
         let mut st = self.state.lock().unwrap();
         match msg {

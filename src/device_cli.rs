@@ -216,11 +216,12 @@ pub fn format_device_list(
     out
 }
 
-/// `watch`, `pending`, or `act 4F2A 91C3` (the fingerprint, never the key).
+/// `watch`, `pending`, or `act 4F2A 91C3 7B10 E5D2` (the fingerprint, never the key).
 pub fn tier_cell(d: &DeviceSummary) -> String {
     match d.tier {
         None | Some(ActTier::Watch) => "watch".to_string(),
         Some(ActTier::Pending) => "pending".to_string(),
+        Some(ActTier::Unknown) => "unknown".to_string(),
         Some(ActTier::Act) => match &d.act_key_fingerprint {
             Some(fp) => format!("act {fp}"),
             None => "act".to_string(),
@@ -230,7 +231,48 @@ pub fn tier_cell(d: &DeviceSummary) -> String {
 
 pub const ACT_LAPSED_LINE: &str =
     "The raise lapsed. The device is still on Watch. Run the command again.";
-pub const ACT_VOIDED_LINE: &str = "Two devices answered: raise again. The device is back on Watch.";
+pub const ACT_CONTESTED_LINE: &str =
+    "Two devices answered: raise again. The device is back on Watch.";
+pub const ACT_BAD_PROOFS_LINE: &str =
+    "Three bad proofs voided the raise. The device is back on Watch. Raise again.";
+pub const ACT_CANCELLED_LINE: &str =
+    "The raise ended before the device confirmed (withdrawn or revoked). The device is on Watch.";
+
+/// How close to its deadline a raise that ended counts as having lapsed: the
+/// daemon's timer and this command's clock start a little apart.
+const LAPSE_SLACK: chrono::Duration = chrono::Duration::seconds(5);
+
+/// Why a raise this command was watching ended without the device confirming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaiseEnd {
+    Contested,
+    BadProofs,
+    Lapsed,
+    Cancelled,
+}
+
+impl RaiseEnd {
+    /// What the daemon said first (`reason` of a broadcast admin error), else
+    /// the time: a raise that ends within [`LAPSE_SLACK`] of its deadline
+    /// lapsed; any other end is a withdraw or a revoke.
+    pub fn classify(told: Option<&str>, now: DateTime<Utc>, deadline: DateTime<Utc>) -> Self {
+        match told {
+            Some(r) if r == crate::ipc::device_hub::ACT_CONTESTED_REASON => Self::Contested,
+            Some(r) if r == crate::ipc::device_hub::ACT_BAD_PROOFS_REASON => Self::BadProofs,
+            _ if now >= deadline - LAPSE_SLACK => Self::Lapsed,
+            _ => Self::Cancelled,
+        }
+    }
+
+    pub fn line(self) -> &'static str {
+        match self {
+            Self::Contested => ACT_CONTESTED_LINE,
+            Self::BadProofs => ACT_BAD_PROOFS_LINE,
+            Self::Lapsed => ACT_LAPSED_LINE,
+            Self::Cancelled => ACT_CANCELLED_LINE,
+        }
+    }
+}
 
 /// The line printed when a raise is confirmed.
 pub fn act_confirmed_line(name: &str, fingerprint: Option<&str>) -> String {
@@ -429,10 +471,9 @@ pub async fn act(client: &DaemonClient, who: &str, out: &mut impl Write) -> Resu
     out.flush()?;
 
     let mut tick = tokio::time::interval(Duration::from_secs(1));
-    let voided = |out: &mut dyn Write| -> Result<i32> {
-        writeln!(out, "\r{ACT_VOIDED_LINE}          ")?;
-        Ok(EXIT_FAILED)
-    };
+    // What the daemon said about a raise ending, until the `Devices` frame that
+    // shows whether it was this device's.
+    let mut told: Option<String> = None;
     loop {
         tokio::select! {
             msg = rx.recv() => match msg {
@@ -443,19 +484,21 @@ pub async fn act(client: &DaemonClient, who: &str, out: &mut impl Write) -> Resu
                                 writeln!(out, "\r{}          ", act_confirmed_line(&name, d.act_key_fingerprint.as_deref()))?;
                                 return Ok(EXIT_OK);
                             }
-                            Some(ActTier::Pending) => {}
-                            _ if Utc::now() >= deadline => {
-                                writeln!(out, "\r{ACT_LAPSED_LINE}          ")?;
+                            Some(ActTier::Pending) => told = None,
+                            _ => {
+                                let end = RaiseEnd::classify(told.as_deref(), Utc::now(), deadline);
+                                writeln!(out, "\r{}          ", end.line())?;
                                 return Ok(EXIT_FAILED);
                             }
-                            _ => return voided(out),
                         }
                     }
                 }
                 Ok(ServerMsg::DeviceAdminError { request_id, reason })
-                    if request_id.is_empty() && reason == crate::ipc::device_hub::ACT_CONTESTED_REASON =>
+                    if request_id.is_empty()
+                        && (reason == crate::ipc::device_hub::ACT_CONTESTED_REASON
+                            || reason == crate::ipc::device_hub::ACT_BAD_PROOFS_REASON) =>
                 {
-                    return voided(out);
+                    told = Some(reason);
                 }
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => bail!("the daemon connection closed"),
@@ -467,7 +510,7 @@ pub async fn act(client: &DaemonClient, who: &str, out: &mut impl Write) -> Resu
             }
             _ = tick.tick() => {
                 if Utc::now() >= deadline + chrono::Duration::seconds(2) {
-                    writeln!(out, "\r{ACT_LAPSED_LINE}          ")?;
+                    writeln!(out, "\r{}          ", RaiseEnd::Lapsed.line())?;
                     return Ok(EXIT_FAILED);
                 }
                 write!(out, "\rWaiting for {name}: {} left  ", countdown(deadline, Utc::now()))?;
@@ -712,13 +755,13 @@ mod tests {
         let now = Utc::now();
         let mut act = summary("iPhone", DeviceKind::Iphone);
         act.tier = Some(ActTier::Act);
-        act.act_key_fingerprint = Some("4F2A 91C3".into());
+        act.act_key_fingerprint = Some("4F2A 91C3 7B10 E5D2".into());
         let mut pending = summary("iPad", DeviceKind::Ipad);
         pending.tier = Some(ActTier::Pending);
         let watch = summary("Old iPad", DeviceKind::Ipad);
         let text = format_device_list(&[act, pending, watch], &[], false, now);
         assert!(text.contains("TIER"), "{text}");
-        assert!(text.contains("act 4F2A 91C3"), "{text}");
+        assert!(text.contains("act 4F2A 91C3 7B10 E5D2"), "{text}");
         assert!(text.contains("pending"), "{text}");
         assert!(text.contains("watch"), "{text}");
         assert!(!text.to_lowercase().contains("public"), "{text}");
@@ -726,9 +769,9 @@ mod tests {
 
     #[test]
     fn only_the_confirmed_line_names_act_as_held() {
-        assert!(act_confirmed_line("iPhone", Some("4F2A 91C3")).contains("4F2A 91C3"));
+        assert!(act_confirmed_line("iPhone", Some("4F2A 91C3 7B10 E5D2")).contains("4F2A 91C3 7B10 E5D2"));
         assert!(ACT_LAPSED_LINE.contains("Watch"));
-        assert!(ACT_VOIDED_LINE.contains("raise again"));
+        assert!(ACT_CONTESTED_LINE.contains("raise again"));
     }
 
     #[test]

@@ -7,6 +7,17 @@
 //! accepted: before any roster, after the uplink drops, after the primary
 //! withdraws or revokes the device and after it re-keys, nothing is accepted.
 //! Records stay on disk for audit.
+//!
+//! **Roster freshness.** Each roster carries the primary's boot nonce and a
+//! sequence number that only goes up (it starts at the boot's wall-clock
+//! milliseconds, so it also goes up across primary restarts). The store refuses
+//! a roster whose sequence is not above the last one it applied, for as long as
+//! the satellite process lives (so a roster replayed on a later uplink
+//! connection is refused too), and refuses a roster from a different boot
+//! inside one uplink session. This is **not** authentication: on plain `ws://`
+//! an active attacker can still forge or hold back frames, and a roster held
+//! back keeps the last one in force. The reliable kill switch is to withdraw
+//! the device **on the satellite** (see the README).
 
 use std::path::{Path, PathBuf};
 
@@ -46,6 +57,25 @@ pub fn default_acceptances_path() -> PathBuf {
         .join("device-acceptances.json")
 }
 
+/// Why a roster was not applied.
+/// `user@host` of this Mac, for the acceptance record. The operator app that
+/// accepts runs as the logged-in user on the same machine as this daemon.
+pub fn accepted_by_label() -> String {
+    let user = std::env::var("USER").unwrap_or_else(|_| "unknown".into());
+    let host = hostname::get()
+        .map(|h| h.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "unknown".into());
+    format!("{user}@{host}")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RosterRefused {
+    /// Its sequence is not above the last one applied: a replay or a delay.
+    Stale,
+    /// A different primary boot inside one uplink session.
+    BootChanged,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AcceptError {
     /// The latest roster does not list this device (or there is no roster).
@@ -79,6 +109,9 @@ struct Record {
     accepted_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     withdrawn_at: Option<DateTime<Utc>>,
+    /// Who accepted it (`user@host` of this Mac).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    accepted_by: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -92,6 +125,10 @@ pub struct AcceptanceStore {
     file: File,
     /// The latest roster of this uplink connection; `None` until one arrives.
     roster: Option<Vec<ActRosterEntry>>,
+    /// The boot nonce of the roster this uplink session started with.
+    session_boot: Option<String>,
+    /// The highest roster sequence applied since this process started.
+    last_seq: Option<u64>,
 }
 
 impl AcceptanceStore {
@@ -108,6 +145,8 @@ impl AcceptanceStore {
             path,
             file,
             roster: None,
+            session_boot: None,
+            last_seq: None,
         })
     }
 
@@ -115,28 +154,51 @@ impl AcceptanceStore {
         &self.path
     }
 
-    /// The primary's latest roster. An entry whose key is malformed or does not
-    /// hash to its `key_id` is dropped.
-    pub fn apply_roster(&mut self, roster: &[ActRosterEntry]) {
+    /// The primary's latest roster, if it is fresh (see the module docs). An
+    /// entry whose key is malformed, is not a point on the curve or does not
+    /// hash to its `key_id` is dropped, never stored.
+    pub fn apply_roster(
+        &mut self,
+        boot: &str,
+        seq: u64,
+        roster: &[ActRosterEntry],
+    ) -> Result<(), RosterRefused> {
+        if self.session_boot.as_deref().is_some_and(|b| b != boot) {
+            return Err(RosterRefused::BootChanged);
+        }
+        if self.last_seq.is_some_and(|last| seq <= last) {
+            return Err(RosterRefused::Stale);
+        }
+        self.session_boot = Some(boot.to_string());
+        self.last_seq = Some(seq);
         self.roster = Some(
             roster
                 .iter()
-                .filter(|e| PublicKey::parse(&e.public_key).is_some_and(|k| key_id(&k) == e.key_id))
+                .filter(|e| {
+                    PublicKey::parse(&e.public_key)
+                        .is_some_and(|k| key_id(&k) == e.key_id && k.is_on_curve())
+                })
                 .cloned()
                 .collect(),
         );
+        Ok(())
     }
 
     /// The uplink is gone: nothing is accepted until the next roster.
     pub fn clear_roster(&mut self) {
         self.roster = None;
+        // A new uplink session may meet a restarted primary; the sequence is
+        // what orders rosters across sessions, so `last_seq` stays.
+        self.session_boot = None;
     }
 
-    /// Accept the roster's entry for `device_id`, pinning `key_id`.
+    /// Accept the roster's entry for `device_id`, pinning `key_id`;
+    /// `accepted_by` names who did (`user@host`).
     pub fn accept(
         &mut self,
         device_id: &str,
         key_id: &str,
+        accepted_by: &str,
         now: DateTime<Utc>,
     ) -> Result<(), AcceptError> {
         let entry = self
@@ -155,6 +217,7 @@ impl AcceptanceStore {
             public_key: entry.public_key.clone(),
             accepted_at: now,
             withdrawn_at: None,
+            accepted_by: Some(accepted_by.to_string()),
         };
         self.file.accepted.retain(|r| r.device_id != device_id);
         self.file.accepted.push(record);
@@ -229,6 +292,7 @@ impl AcceptanceStore {
                     name: e.name.clone(),
                     kind: e.kind,
                     fingerprint: fingerprint(&PublicKey::parse(&e.public_key)?),
+                    key_id: e.key_id.clone(),
                 })
             })
             .collect();
@@ -242,7 +306,9 @@ impl AcceptanceStore {
                     name: r.name.clone(),
                     kind: r.kind,
                     fingerprint: fingerprint(&PublicKey::parse(&r.public_key)?),
+                    key_id: r.key_id.clone(),
                     accepted_at: r.accepted_at,
+                    accepted_by: r.accepted_by.clone(),
                 })
             })
             .collect();
@@ -280,6 +346,13 @@ mod tests {
         }
     }
 
+    /// Apply a roster from one boot with a sequence that goes up each call.
+    fn apply(s: &mut AcceptanceStore, roster: &[ActRosterEntry]) {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        s.apply_roster("boot", seq, roster).unwrap();
+    }
+
     fn store() -> (tempfile::TempDir, AcceptanceStore) {
         let dir = tempfile::tempdir().unwrap();
         let s = AcceptanceStore::load(dir.path().join("acc.json")).unwrap();
@@ -291,12 +364,12 @@ mod tests {
         let (_d, mut s) = store();
         let k = TestKey::new().public();
         assert_eq!(
-            s.accept("d", &key_id(&k), Utc::now()),
+            s.accept("d", &key_id(&k), "me@mac", Utc::now()),
             Err(AcceptError::NotInRoster)
         );
-        s.apply_roster(&[entry("d", &k)]);
+        apply(&mut s, &[entry("d", &k)]);
         assert_eq!(
-            s.accept("other", &key_id(&k), Utc::now()),
+            s.accept("other", &key_id(&k), "me@mac", Utc::now()),
             Err(AcceptError::NotInRoster)
         );
         assert!(s.is_accepted("d").is_none());
@@ -306,15 +379,15 @@ mod tests {
     fn acceptance_holds_only_while_the_roster_lists_the_same_key() {
         let (_d, mut s) = store();
         let (k1, k2) = (TestKey::new().public(), TestKey::new().public());
-        s.apply_roster(&[entry("d", &k1)]);
-        s.accept("d", &key_id(&k1), Utc::now()).unwrap();
+        apply(&mut s, &[entry("d", &k1)]);
+        s.accept("d", &key_id(&k1), "me@mac", Utc::now()).unwrap();
         assert!(s.is_accepted("d").is_some());
         assert!(s.pinned_key("d").is_some());
-        s.apply_roster(&[entry("d", &k2)]);
+        apply(&mut s, &[entry("d", &k2)]);
         assert!(s.is_accepted("d").is_none(), "re-keyed");
-        s.apply_roster(&[]);
+        apply(&mut s, &[]);
         assert!(s.is_accepted("d").is_none(), "absent from the roster");
-        s.apply_roster(&[entry("d", &k1)]);
+        apply(&mut s, &[entry("d", &k1)]);
         assert!(s.is_accepted("d").is_some(), "the same key is back");
         s.clear_roster();
         assert!(s.is_accepted("d").is_none(), "no roster, fail closed");
@@ -324,9 +397,9 @@ mod tests {
     fn accepting_a_different_key_than_the_one_shown_is_refused() {
         let (_d, mut s) = store();
         let (k1, k2) = (TestKey::new().public(), TestKey::new().public());
-        s.apply_roster(&[entry("d", &k2)]);
+        apply(&mut s, &[entry("d", &k2)]);
         assert_eq!(
-            s.accept("d", &key_id(&k1), Utc::now()),
+            s.accept("d", &key_id(&k1), "me@mac", Utc::now()),
             Err(AcceptError::KeyChanged)
         );
     }
@@ -335,8 +408,8 @@ mod tests {
     fn a_withdraw_is_immediate_and_the_record_is_kept() {
         let (d, mut s) = store();
         let k = TestKey::new().public();
-        s.apply_roster(&[entry("d", &k)]);
-        s.accept("d", &key_id(&k), Utc::now()).unwrap();
+        apply(&mut s, &[entry("d", &k)]);
+        s.accept("d", &key_id(&k), "me@mac", Utc::now()).unwrap();
         s.withdraw("d", Utc::now()).unwrap();
         assert!(s.is_accepted("d").is_none());
         assert_eq!(s.withdraw("d", Utc::now()), Err(AcceptError::NotAccepted));
@@ -349,8 +422,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let (d, mut s) = store();
         let k = TestKey::new().public();
-        s.apply_roster(&[entry("d", &k)]);
-        s.accept("d", &key_id(&k), Utc::now()).unwrap();
+        apply(&mut s, &[entry("d", &k)]);
+        s.accept("d", &key_id(&k), "me@mac", Utc::now()).unwrap();
         let path = d.path().join("acc.json");
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -361,7 +434,7 @@ mod tests {
             again.is_accepted("d").is_none(),
             "fail closed until a roster"
         );
-        again.apply_roster(&[entry("d", &k)]);
+        apply(&mut again, &[entry("d", &k)]);
         assert!(again.is_accepted("d").is_some());
     }
 
@@ -371,9 +444,9 @@ mod tests {
         let k = TestKey::new().public();
         let mut bad = entry("d", &k);
         bad.key_id = "AAAAAAAAAAAAAAAA".into();
-        s.apply_roster(&[bad]);
+        apply(&mut s, &[bad]);
         assert_eq!(
-            s.accept("d", "AAAAAAAAAAAAAAAA", Utc::now()),
+            s.accept("d", "AAAAAAAAAAAAAAAA", "me@mac", Utc::now()),
             Err(AcceptError::NotInRoster)
         );
     }
@@ -382,11 +455,11 @@ mod tests {
     fn the_view_carries_fingerprints_never_keys() {
         let (_d, mut s) = store();
         let k = TestKey::new().public();
-        s.apply_roster(&[entry("d", &k)]);
+        apply(&mut s, &[entry("d", &k)]);
         let json = serde_json::to_string(&s.view(None)).unwrap();
         assert!(json.contains(&fingerprint(&k)));
         assert!(!json.contains(&k.to_b64()));
-        s.accept("d", &key_id(&k), Utc::now()).unwrap();
+        s.accept("d", &key_id(&k), "me@mac", Utc::now()).unwrap();
         let json = serde_json::to_string(&s.view(Some("r".into()))).unwrap();
         assert!(!json.contains(&k.to_b64()));
         assert!(json.contains("accepted_at"));

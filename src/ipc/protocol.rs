@@ -4334,8 +4334,12 @@ pub enum ServerMsg {
         alert: Option<crate::ipc::act::ActAlert>,
     },
     /// Primary to a personal satellite only (an uplink `server` frame): the
-    /// devices holding Act and their keys.
+    /// devices holding Act and their keys. `boot` names this primary run and
+    /// `seq` only goes up (across runs too), so a satellite can refuse a
+    /// roster that is older than one it has applied.
     DeviceActRoster {
+        boot: String,
+        seq: u64,
         devices: Vec<crate::ipc::act::ActRosterEntry>,
     },
     /// A satellite to its own operator app: devices waiting for acceptance and
