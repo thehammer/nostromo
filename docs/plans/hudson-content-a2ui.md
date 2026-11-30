@@ -1,6 +1,6 @@
 # Hudson content: mapping Nostromo and Maisie onto A2UI
 
-**Status:** direction agreed 2026-11-29, subject to the spike below. Companion
+**Status:** adopted 2026-11-30 after the spike; see "Spike result". Companion
 to Hudson's `docs/content.md`
 ([thehammer/hudson](https://github.com/thehammer/hudson)), which holds the
 generic argument. This file is the part that names real things: what Nostromo
@@ -96,6 +96,11 @@ above.
    kinds (`json_snapshot`, `pr_list`, `document`, `ticket`).
 
 ## Hand-off
+
+**Update 2026-11-30: the spike is done.** Its result and verdict are under
+"Spike result" below. What follows is the hand-off as it stood before the
+spike, kept for the record. Next is roadmap step 5 (content and ask): an
+adoption design that answers the review notes above.
 
 **Owner: the session on the Mac.** Hudson roadmap steps 3 and 4 (the Swift
 binding and the first renderer components) are DONE, so the spike is next. It
@@ -241,6 +246,72 @@ scratch app.
    resizing against a neighbouring AppKit pane.
 
 The gate these answer is under "Decision" above.
+
+## Spike result
+
+Run on 2026-11-30, macOS 27.2.1, Xcode 27.2, Swift 6.4.2. Scratch app at
+`~/Code/hudson-scratch` (a local throwaway; not published). A2UI pinned at
+`v0.12.0+swift`, `0c08d86`, protocol v1.0; renderer used: the official
+`A2UISwiftUI` with `BasicCatalogSwiftUI`, unmodified. Hudson at `959a118`
+by the end (it started at `a9c1379`). The same scratch app carried the
+appearance and sidebar experiments; the time was not tracked per part.
+
+Each part was judged by Hammer at the screen. Numbers marked "headless" were
+measured by the scratch app's self-check, not seen on screen.
+
+| Part | Result | What was seen |
+| --- | --- | --- |
+| 1. Composed card | passed, with a styling caveat | Look: "a little off", not polished. The renderer brings its own grey card with a shadow, its own bordered text field and its own button. Custom components: Gauge 23 lines, StatusDot 21 (non-blank, schema included). Repaint with render counters on: the value that changes each second repainted once per tick (60 after a minute); the three unchanged values stayed at 7 and did not grow. Whole-model replacement gave the same counts. Two gaps: the 7 (not 1) is unexplained, and the gauge had no counter. Text field: keys arrive, Tab behaves. |
+| 2. Review queue | passed | Row component 51 lines against a native row of 12 (it does more: two glyphs, unread dot, selection, tap). Scrolling smooth at 30 and at 300 rows. A click highlights the row, clears its dot and sends `open_pr`; it felt instant. Headless round trip about 80 to 100 ms in process at 30 rows. |
+| 3. Document pane | passed for display, failed for selection | 3,000 lines: 92,943 B payload, processing in the tens of ms (headless). Scrolling fast; the three anchors jump and highlight, expressed as a data path. Text cannot be selected across lines, so nothing can be copied: the component is a list of text rows, and that is what a list of rows can do. |
+| 4. Hosting | passed | Keys go to the pane that was clicked (A2UI text field, terminal, back). A hidden tab's text field receives nothing. Scrolling never chains into a neighbouring pane, either way. In an AppKit-hosted window, dragging dividers to the extremes: the surface fills its width, nothing blank or clipped, live updates continue without the pane flickering. |
+
+**Verdict against the gate** (adopt if 1, 2 and 4 are straightforward):
+**adopt**, with the official renderer. Parts 2 and 4 passed outright and
+part 1 passed on behaviour. The cost found is styling: the basic catalog's
+look is not ours, so adoption includes restyling work (below).
+
+### What follows from it
+
+- **Documents and code keep a native text view.** Part 3 confirms decision 2:
+  A2UI's own text components are not for documents. What changed is the
+  wording: an A2UI custom component whose implementation IS the native text
+  view would be acceptable as a way to deliver a document, since payload,
+  speed and anchors were fine. Whether that is worth doing is open.
+- **Styling is real work.** The card and the button each have a replaceable
+  style (`a2uiCardStyle`, `a2uiButtonStyle`). The text field has no such
+  hook, and theme data carries only a primary colour. Expect to supply our
+  own styles for card and button and to wrap or replace the text field.
+- **A resend-everything agent costs no extra repaints.** Whole-model
+  replacement repainted the same nodes as path-level updates.
+- **Per-row state belongs on the row.** A single "selected" value compared in
+  every row changed all thirty rows on each click; the scratch app put a
+  boolean on each row instead. Hosts and agents should follow that pattern.
+
+### Found on the way, in Hudson
+
+Three defects in Hudson's SwiftUI containers were found by hand in the same
+scratch app and fixed there: a hidden tab kept the keyboard and the
+selected-tab highlight ran under the title bar (Hudson #17), and a tab took
+a click only on its label (Hudson #18). A host's platform-view pane must
+give up the keyboard when Hudson tells it that it is no longer frontmost,
+and take it when a selection brings it forward; the scratch app's terminal
+pane does this.
+
+### What the "What was not checked" list turned up
+
+- Renderer code quality: `A2UISwiftUI` is 1,150 lines and the basic catalog
+  4,444 (18 components); 110 Swift test files. Each node is observed on its
+  own, and a property update fires only when the resolved properties differ,
+  which is what the repaint counts showed. Styling is hard-coded apart from
+  the two style hooks.
+- Basic catalog schema: read at `catalogs/basic/v1/catalog.json` in the
+  pinned checkout. The Swift types are generated from it and match.
+- Rust emitting A2UI: not attempted.
+- Project website: not attempted.
+- Not judged: Light appearance, and the review-notes points on trust rules,
+  state replay and vocabulary ("surface"). Those are for adoption design, not
+  the spike.
 
 ## What was not checked
 
