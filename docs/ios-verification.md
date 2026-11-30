@@ -449,9 +449,12 @@ thing a compile check can't see and a screenshot can't prove either:
   outside `NostromoApp.swift`, that no view assigns to the root tab
   selection or mutates a navigation path, that the frontmost pane comes from
   `FocusRegionState` rather than view `@State`, that no local
-  placement/ratio persistence exists, that the unread glyph is
-  opacity-toggled rather than conditionally inserted, and that the W4
-  ticker still survives the rewrite.
+  placement/ratio persistence exists, that `TabStripView.swift`
+  draws no unread indicator of its own and passes `isUnread` to Hudson's
+  `TabStrip(` (the opacity-toggled, never-inserted dot now lives in Hudson;
+  one strip serves both widths because `RegionContainerView.swift` delegates
+  to Hudson's `RegionContainer(` and builds no strip or layout fraction of its
+  own), and that the W4 ticker still survives the rewrite.
 - **L3** (`make ios-build`): that `TabStripView.swift` compiles and is wired
   into the app target's build phase, and that the rewritten
   `DynamicFocusView.swift` still builds with no new warnings.

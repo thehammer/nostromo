@@ -15,6 +15,11 @@
 // — walking to depth one and treating everything below as a leaf —
 // produces a plausible-looking layout that silently loses panes.
 //
+// The drawing itself lives in Hudson (`HudsonSwiftUI.RegionContainer`); this
+// file is the host's thin wrapper: it keeps the type name and initializer the
+// app's callers use and adapts `FocusRegionState` into Hudson's
+// `RegionSelection`. The rationale below is host knowledge and stays here.
+//
 // This view computes NO layout proportion of its own. Every fraction it
 // divides space by comes from `RegionNode.split`'s `shares`, which
 // `layoutPlan` already normalised (one per child, strictly positive,
@@ -40,6 +45,7 @@
 // attempted without first reading what macOS's `clearSavedRatios` had to do.
 import SwiftUI
 import NostromoKit
+import HudsonSwiftUI
 
 struct RegionContainerView<Surface: View>: View {
 
@@ -48,7 +54,9 @@ struct RegionContainerView<Surface: View>: View {
     /// and unread marks. Passed down as a value rather than re-read per
     /// region — it lives in `DaemonStore`, never in view `@State`, which is
     /// exactly why it survives the width-class change that destroys this
-    /// whole view hierarchy.
+    /// whole view hierarchy. Hudson's selection closures read this value
+    /// during `body`; the parent rebuilds this view when the store's state
+    /// changes, which is what refreshes the containers.
     let region: FocusRegionState
     /// Per-pane current content version, for the unread predicate.
     let contentVersion: [String: Int]
@@ -61,161 +69,21 @@ struct RegionContainerView<Surface: View>: View {
     let surface: (String) -> Surface
 
     var body: some View {
-        switch node {
-        case .bare(_, let paneId):
-            AnyView(surface(paneId))
-
-        case .split(let direction, let children, let shares):
-            AnyView(splitView(direction: direction, children: children, shares: shares))
-
-        case .tabbed(let path, let tabs):
-            AnyView(tabbedView(path: path, tabs: tabs))
-        }
+        RegionContainer(node: node, selection: selection, pane: surface)
     }
 
-    // MARK: - Split
-
-    /// `SplitDirection.horizontal` means a VERTICAL divider (left | right),
-    /// so it lays out in an `HStack`; `.vertical` means a horizontal divider
-    /// (top over bottom) and lays out in a `VStack`. See
-    /// `PaneLayout.swift:14-20` — getting this backwards produces a layout
-    /// that looks deliberate and is wrong.
-    private func splitView(direction: SplitDirection, children: [RegionNode], shares: [Double]) -> some View {
-        GeometryReader { geometry in
-            let dividerTotal = Double(max(0, children.count - 1)) * Self.dividerThickness
-            let span = direction == .horizontal ? geometry.size.width : geometry.size.height
-            let usable = max(0, Double(span) - dividerTotal)
-
-            // Each region is sized on the split's axis from the plan's
-            // shares and filled on the cross axis — a region that sized
-            // itself to its content on the cross axis would collapse to the
-            // height of whatever it happens to be showing.
-            //
-            // The two arms below differ only in which dimension gets
-            // `usable * share(...)` and which gets `geometry`'s raw span —
-            // deliberately left as two arms rather than factored into one,
-            // because `HStack` and `VStack` are different types in SwiftUI
-            // and unifying them means either type-erasing every child (an
-            // `AnyView` per region on top of the one `recurse` already
-            // applies) or reaching for the `Layout` protocol, both of which
-            // are more machinery than four lines of arithmetic justify.
-            if direction == .horizontal {
-                HStack(spacing: 0) {
-                    ForEach(Array(children.enumerated()), id: \.offset) { index, childNode in
-                        if index > 0 { divider(.vertical) }
-                        recurse(childNode)
-                            .frame(width: usable * share(shares, index), height: geometry.size.height)
-                    }
-                }
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(children.enumerated()), id: \.offset) { index, childNode in
-                        if index > 0 { divider(.horizontal) }
-                        recurse(childNode)
-                            .frame(width: geometry.size.width, height: usable * share(shares, index))
-                    }
-                }
-            }
-        }
-    }
-
-    /// A region's share of its parent's span, taken from the plan and never
-    /// computed here. The fallback is defensive only: `layoutPlan`
-    /// guarantees one strictly-positive share per child summing to 1, for
-    /// well-formed and malformed daemon input alike, and `LayoutPlanTests`
-    /// asserts that invariant for every case. This exists so a shape
-    /// mismatch degrades to an equal division rather than collapsing a
-    /// region to zero width on screen.
-    private func share(_ shares: [Double], _ index: Int) -> Double {
-        guard shares.indices.contains(index) else {
-            return 1 / Double(max(1, shares.count))
-        }
-        return shares[index]
-    }
-
-    /// A hairline separator. NOT a handle — see D6 in the file header.
-    /// Deliberately plain: no grab dots, no wider hit area, no pressed or
-    /// hovered appearance. It must not invite an attempt to drag it.
-    private func divider(_ axis: Axis) -> some View {
-        Rectangle()
-            .fill(Color.secondary.opacity(0.25))
-            .frame(
-                width:  axis == .vertical   ? Self.dividerThickness : nil,
-                height: axis == .horizontal ? Self.dividerThickness : nil
-            )
-            .frame(maxHeight: axis == .vertical ? .infinity : nil)
-            .frame(maxWidth: axis == .horizontal ? .infinity : nil)
-            .accessibilityHidden(true)
-    }
-
-    /// Hairline thickness in points — a separator's stroke, not a layout
-    /// fraction. Every fraction this view divides space by comes from the
-    /// plan's `shares`.
-    private static var dividerThickness: Double { 1 }
-
-    // MARK: - Tabbed
-
-    /// A region with its own strip and its own frontmost tab (D4). One
-    /// `TabStripView` per `.tabbed` node — the view W5 built parameterised
-    /// by region for exactly this — each reading and writing
-    /// `FocusRegionState` at its OWN region path, which is what makes a show
-    /// into one region leave another region's frontmost tab alone.
-    private func tabbedView(path: String, tabs: [RegionTab]) -> some View {
-        let entries = tabs.map(\.entry)
-        let available = entries.map(\.paneId)
-        let frontmost = region.frontmostPane(
-            for: path,
-            available: available,
-            fallback: available.first ?? ""
-        )
-
-        return VStack(spacing: 0) {
-            TabStripView(
-                entries: entries,
-                frontmostPaneId: frontmost,
-                reason: reason(frontmost),
-                isUnread: { paneId in
-                    region.isUnread(
-                        paneId: paneId, regionPath: path,
-                        contentVersion: contentVersion[paneId] ?? 0
-                    )
-                },
-                onSelect: { paneId in onSelect(path, paneId) }
-            )
-
-            // Resident, visibility-toggled tab content — every tab's view is
-            // built once and kept alive, exactly as the compact strip and
-            // macOS's `TabRegionView` do, so switching tabs is a visibility
-            // toggle rather than a rebuild and scroll position survives a
-            // switch with no bookkeeping.
-            ZStack {
-                ForEach(tabs, id: \.entry.paneId) { tab in
-                    recurse(tab.content)
-                        .opacity(tab.entry.paneId == frontmost ? 1 : 0)
-                        .allowsHitTesting(tab.entry.paneId == frontmost)
-                        .accessibilityHidden(tab.entry.paneId != frontmost)
-                }
-            }
-        }
-    }
-
-    // MARK: - Recursion
-
-    /// Type-erased on purpose: a SwiftUI view whose `body` mentions its own
-    /// opaque return type is a circular type reference the compiler refuses.
-    /// `AnyView` is the standard way to express a genuinely recursive view
-    /// hierarchy, and the recursion here is the whole point — nesting is
-    /// real nesting (D3).
-    private func recurse(_ node: RegionNode) -> AnyView {
-        AnyView(
-            RegionContainerView(
-                node:           node,
-                region:         region,
-                contentVersion: contentVersion,
-                reason:         reason,
-                onSelect:       onSelect,
-                surface:        surface
-            )
+    private var selection: RegionSelection {
+        let region = region
+        let contentVersion = contentVersion
+        return RegionSelection(
+            frontmost: { path, available in
+                region.frontmostPane(for: path, available: available, fallback: available.first ?? "")
+            },
+            isUnread: { path, paneId in
+                region.isUnread(paneId: paneId, regionPath: path, contentVersion: contentVersion[paneId] ?? 0)
+            },
+            caption: reason,
+            select: onSelect
         )
     }
 }

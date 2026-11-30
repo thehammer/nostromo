@@ -59,11 +59,11 @@ The pattern each step followed, which this one should too:
 - **`.tabs(` reality.** The case gained `region:`. Sites that changed: the
   patterns in `Layout/` and `PaneLayout.swift`, 4 test helpers and 8
   constructions in `DaemonStoreTests`, and the iOS `RegionContainerView`
-  preview. The macOS module's OWN `PaneTree` (`Data/Models.swift`) shadows
-  the Kit's, so the macOS sources and tests that match `.tabs(`
-  (`PaneRenderPlan`, `DynamicFocusView`, its classifier and tests) are on that
-  type and did not change; the "38 uses in 18 files" figure counted them.
-  They change when that type is removed.
+  preview. The macOS module's own shadow `PaneTree`,
+  `SplitDirection`, `LayoutChange` and `LayoutChangeClassifier` are gone (PR
+  `macos-drop-shadow-pane-tree`): the macOS app uses the Kit's types (Hudson's
+  `Tree`), and its `.tabs(` patterns gained the fourth field (`_`) and
+  constructions `region: nil`.
 - **Unknown `kind`** is Hudson's now: first child, else leaf `unknown`.
   Hudson decodes only the FIRST child, so a malformed sibling no longer loses
   it (a tiny widening). `Decodable` only, as before.
@@ -188,6 +188,39 @@ compare `Float(ratio)` on both sides, never the `Double`s and never text.
 - **After this step:** the split and tab containers (step 4), which is where
   design tokens and the translucent-chrome surface come in. The decision
   taken was to wait for step 4 for those, not to add them in Nostromo first.
+
+## Step 4 (as built)
+
+Pinned revision: Hudson `a9c1379df5e92b95f406a8ee3ee11b34879761f1`, a merge
+commit on its `main`. `NostromoKit` now also depends on the `HudsonSwiftUI`
+product.
+
+- **Mac.** `PaneRenderPlan`, `RatioSolver`, `RatioPersistencePolicy` and
+  `RatioApplicationAudit` are deleted from `macOS/Nostromo/UI/`. The same
+  names survive as public typealiases to `Hudson.*` in NostromoKit
+  (`Layout/SplitDecisions.swift`), and as internal typealiases in
+  `macOS/Nostromo/UI/HudsonSplitAliases.swift`, compiled into both the app and
+  `NostromoTests` so the test files did not change.
+- **iOS.** `RegionContainerView` and `TabStripView` keep their names and
+  initializers and are thin wrappers over `HudsonSwiftUI.RegionContainer` and
+  `HudsonSwiftUI.TabStrip`. `RegionContainerView` builds a `RegionSelection`
+  from `FocusRegionState` (frontmost, unread), with `reason` as the caption
+  and `onSelect` as select. No `ContainerStyle` is passed: the defaults are the
+  values the iOS code used. The D6/D7 rationale stays in the wrapper's header.
+- **One deliberate difference.** `SplitExtents` falls back to an equal division
+  over the number of regions, where the old iOS code divided by the number of
+  shares. They agree whenever there is one share per region, which
+  `layoutPlan` guarantees.
+- **Policy checks rewritten.** Three iOS view policy checks in
+  `tests/ios_policy/test_ios_view_policy.py` were rewritten because their
+  subject moved to Hudson (no layout fraction in `RegionContainerView`, one
+  shared tab strip, unread dot). Hudson does not yet pin two of those
+  invariants with a test of its own (the unread dot toggled by opacity rather
+  than inserted; one strip for both widths). That is a follow-up for the
+  Hudson repository, not this PR.
+- **Not checked by CI.** An iPad (or iPad Simulator) in landscape drawing the
+  same splits, dividers, strip, unread dot and caption, and keeping scroll
+  position across tab switches, is checked by eye after merge.
 
 ## After steps 3 and 4: the A2UI spike
 

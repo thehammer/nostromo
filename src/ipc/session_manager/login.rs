@@ -13,6 +13,7 @@
 //! `security` output: the held frame is kept in memory only (a daemon restart
 //! forgets it, like `pending`).
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -23,8 +24,8 @@ use uuid::Uuid;
 use super::merge;
 use super::queue::EntryKind;
 use super::{
-    advance, lock_recover, resolve_claude, write_batch_frame, write_user_frame, PendingMessage,
-    SessionEvent, SessionManager, Shared, TurnAuthor, TurnNote,
+    advance, lock_recover, resolve_claude, unreadable_images_note, write_batch_frame,
+    write_user_frame, PendingMessage, SessionEvent, SessionManager, Shared, TurnAuthor, TurnNote,
 };
 use crate::ipc::auth_failure::TurnAuthOutcome;
 use crate::ipc::claude_login::{
@@ -202,17 +203,32 @@ impl Hold {
     }
 }
 
+/// Written-but-unbound frames kept at most; the session writes one message per
+/// idle moment, so a longer line means echoes are being lost.
+const MAX_WRITTEN: usize = 4;
+
+/// A frame the daemon wrote, waiting for the echo that starts its turn.
+struct Written {
+    msg: PendingMessage,
+    /// The tracker note the frame carries, committed the moment the message
+    /// binds to its turn (the agent has it from then on); dropped
+    /// (uncommitted) whenever the message is lost or never bound.
+    note: Option<Box<dyn TurnNote>>,
+}
+
 #[derive(Default)]
 struct LoginCell {
-    /// The frame most recently written, not yet bound to the turn it starts.
-    written: Option<PendingMessage>,
+    /// The frames written and not yet bound to a turn, oldest first. The CLI
+    /// echoes them in the order they were written. More than one can wait
+    /// when the CLI runs a turn of its own between a write and its echo, and
+    /// the session writes again. An echo binds the first frame its text
+    /// matches and drops the frames in front of it as stale (never echoed);
+    /// when nothing matches, or an undecidable frame comes first, it binds the
+    /// front. See [`on_echo_turn_started`].
+    written: VecDeque<Written>,
     /// The frame that started the turn now running.
     bound: Option<PendingMessage>,
     hold: Option<Hold>,
-    /// The tracker note `written` carries, committed the moment the message
-    /// binds to its turn (the agent has it from then on); dropped
-    /// (uncommitted) whenever the message is lost or never bound.
-    written_note: Option<Box<dyn TurnNote>>,
 }
 
 /// A session's login state, shared with its reader thread.
@@ -347,14 +363,21 @@ impl LoginLink {
 
     fn remember_written(&self, msg: &PendingMessage, note: Option<Box<dyn TurnNote>>) {
         let mut cell = lock_recover(&self.cell);
-        cell.written = Some(msg.clone());
-        cell.written_note = note;
+        cell.written.push_back(Written {
+            msg: msg.clone(),
+            note,
+        });
+        if cell.written.len() > MAX_WRITTEN {
+            // Dropped with its note uncommitted. Tag only, never text.
+            cell.written.pop_front();
+            warn!("written frames over the cap: dropped the oldest unbound one");
+        }
     }
 
+    /// The write just made failed: forget that frame (the newest), not the
+    /// ones before it that are still waiting for their echoes.
     fn forget_written(&self) {
-        let mut cell = lock_recover(&self.cell);
-        cell.written = None;
-        cell.written_note = None;
+        lock_recover(&self.cell).written.pop_back();
     }
 }
 
@@ -427,14 +450,131 @@ fn commit_note(note: Option<Box<dyn TurnNote>>) {
 /// A turn started: it belongs to the message the daemon last wrote, if any.
 /// Returns who wrote that message (the turn's author; never read from the
 /// prompt text).
+#[cfg(test)]
 pub(super) fn on_turn_started(shared: &Shared) -> TurnAuthor {
-    let mut cell = lock_recover(&shared.login.cell);
-    cell.bound = cell.written.take();
-    let note = cell.written_note.take();
+    bind_front(lock_recover(&shared.login.cell))
+}
+
+/// Bind the oldest written frame to the turn that started, commit its note
+/// (the lock released first) and return its author.
+fn bind_front(mut cell: std::sync::MutexGuard<'_, LoginCell>) -> TurnAuthor {
+    let (bound, note) = take_front(&mut cell);
+    cell.bound = bound;
     let author = TurnAuthor::of(cell.bound.as_ref());
     drop(cell);
     commit_note(note);
     author
+}
+
+/// The text of a replayed echo that started a turn.
+pub(super) enum Echo<'a> {
+    /// A user line: the prompt's text.
+    Prompt(&'a str),
+    /// A prompt-type slash command's echo, as its rebuilt `/name args` line.
+    Command(&'a str),
+}
+
+/// What an echo says about one written frame.
+#[derive(PartialEq, Eq)]
+enum Verdict {
+    /// The echo is this frame's.
+    Match,
+    /// The echo is surely not this frame's.
+    NoMatch,
+    /// Cannot be decided from the text.
+    Unknown,
+}
+
+/// A frame's text as typed: no note prefix, trimmed.
+fn frame_key(w: &Written) -> &str {
+    strip_nostromo_note(w.msg.text.trim_start()).trim()
+}
+
+fn echo_verdict(w: &Written, echo: &Echo<'_>) -> Verdict {
+    let key = frame_key(w);
+    let text = match echo {
+        Echo::Prompt(t) | Echo::Command(t) => t.trim(),
+    };
+    let verdict = |matched: bool| {
+        if matched {
+            Verdict::Match
+        } else {
+            Verdict::NoMatch
+        }
+    };
+    if let Some(batch) = &w.msg.batch {
+        return verdict(text.contains(&batch.boundary));
+    }
+    if let Some((name, args)) = local_command::split_typed_command(key) {
+        // How the CLI echoes a typed command is not settled: never NoMatch.
+        let same = match echo {
+            Echo::Command(_) => text == local_command::command_line(&name, &args),
+            Echo::Prompt(_) => text == key,
+        };
+        return if same {
+            Verdict::Match
+        } else {
+            Verdict::Unknown
+        };
+    }
+    if matches!(echo, Echo::Command(_)) {
+        return Verdict::NoMatch;
+    }
+    if !w.msg.images.is_empty() {
+        let note = unreadable_images_note(&[]);
+        let note_open = note
+            .trim_start()
+            .split_once(':')
+            .map_or("", |(open, _)| open);
+        return verdict(
+            text == key
+                || text
+                    .strip_prefix(key)
+                    .is_some_and(|rest| rest.trim_start().starts_with(note_open)),
+        );
+    }
+    verdict(text == key)
+}
+
+/// A replayed echo started a turn. It belongs to the first written frame its
+/// text matches; the frames in front of that one were never echoed and are
+/// dropped (their notes uncommitted). With no match, or an undecidable frame
+/// first, it binds the front, as [`on_turn_started`] does. The text only picks
+/// among the daemon's own records: the author comes from the record.
+pub(super) fn on_echo_turn_started(shared: &Shared, tag: &str, echo: Echo<'_>) -> TurnAuthor {
+    let mut cell = lock_recover(&shared.login.cell);
+    let mut stale = 0;
+    let mut matched = false;
+    for w in &cell.written {
+        match echo_verdict(w, &echo) {
+            Verdict::NoMatch => stale += 1,
+            Verdict::Match => {
+                matched = true;
+                break;
+            }
+            Verdict::Unknown => break,
+        }
+    }
+    if !matched {
+        stale = 0;
+    }
+    drop(cell.written.drain(..stale));
+    if stale > 0 {
+        warn!(
+            tag,
+            dropped = stale,
+            "written frames never echoed: dropped as stale"
+        );
+    }
+    bind_front(cell)
+}
+
+/// The oldest written frame and its note: the one the next echo belongs to.
+fn take_front(cell: &mut LoginCell) -> (Option<PendingMessage>, Option<Box<dyn TurnNote>>) {
+    match cell.written.pop_front() {
+        Some(w) => (Some(w.msg), w.note),
+        None => (None, None),
+    }
 }
 
 /// The parts (as typed) of the merged frame the turn that just started was
@@ -461,14 +601,15 @@ pub(super) fn bound_batch_parts(shared: &Shared) -> Option<Vec<String>> {
 /// from the turn's text alone.
 pub(super) fn on_wake_turn_started(shared: &Shared) -> TurnAuthor {
     let mut cell = lock_recover(&shared.login.cell);
-    let is_ours = cell.written.as_ref().is_some_and(|msg| {
-        strip_nostromo_note(msg.text.trim_start())
+    let is_ours = cell.written.front().is_some_and(|w| {
+        strip_nostromo_note(w.msg.text.trim_start())
             .trim_start()
             .starts_with(TASK_NOTIFICATION_OPEN)
     });
     let note = if is_ours {
-        cell.bound = cell.written.take();
-        cell.written_note.take()
+        let (bound, note) = take_front(&mut cell);
+        cell.bound = bound;
+        note
     } else {
         cell.bound = None;
         None
@@ -479,11 +620,11 @@ pub(super) fn on_wake_turn_started(shared: &Shared) -> TurnAuthor {
     author
 }
 
-/// The text of the message the daemon last wrote, when it is a typed slash
-/// command (`/name …`) no turn has taken yet, as the user typed it (the
+/// The text of the oldest message the daemon wrote that no turn has taken, when it is a typed slash
+/// command (`/name …`), as the user typed it (the
 /// daemon's `<nostromo-note>` prefix, if any, removed).
 fn written_command_text(cell: &LoginCell) -> Option<String> {
-    let text = strip_nostromo_note(cell.written.as_ref()?.text.trim_start()).trim();
+    let text = strip_nostromo_note(cell.written.front()?.msg.text.trim_start()).trim();
     local_command::split_typed_command(text).map(|_| text.to_owned())
 }
 
@@ -501,8 +642,9 @@ pub(super) fn on_local_command_started(shared: &Shared) -> (TurnAuthor, Option<S
     let mut cell = lock_recover(&shared.login.cell);
     let text = written_command_text(&cell);
     let note = if text.is_some() {
-        cell.bound = cell.written.take();
-        cell.written_note.take()
+        let (bound, note) = take_front(&mut cell);
+        cell.bound = bound;
+        note
     } else {
         cell.bound = None;
         None
@@ -537,16 +679,36 @@ pub(super) fn on_cli_turn_started(shared: &Shared) -> TurnAuthor {
 /// bind it.
 pub(super) fn on_unbound_echo(shared: &Shared) {
     let mut cell = lock_recover(&shared.login.cell);
-    cell.written = None;
-    cell.written_note = None;
+    // The echoed line is a typed command's: the first one waiting. Frames in
+    // front of it were never echoed. With none waiting, the oldest goes.
+    let at = cell.written.iter().position(|w| {
+        let key = frame_key(w);
+        local_command::split_typed_command(key).is_some()
+            || key.starts_with("<command-name>")
+            || key.starts_with("<command-message>")
+            || !w.msg.images.is_empty()
+    });
+    let stale = at.unwrap_or(0);
+    if stale > 0 {
+        warn!(
+            dropped = stale,
+            "written frames never echoed: dropped as stale"
+        );
+    }
+    // Nothing may be waiting (a command the daemon did not write): spend
+    // only what is there.
+    let spent = (stale + 1).min(cell.written.len());
+    cell.written.drain(..spent);
 }
 
 /// The turn that last started was a phantom (a replayed system entry), dropped
 /// as the real prompt arrives: the message it took belongs to that prompt.
 pub(super) fn on_turn_discarded(shared: &Shared) {
     let mut cell = lock_recover(&shared.login.cell);
-    if cell.written.is_none() {
-        cell.written = cell.bound.take();
+    // Its note was committed when the phantom turn started; the entry that
+    // goes back carries none.
+    if let Some(msg) = cell.bound.take() {
+        cell.written.push_front(Written { msg, note: None });
     }
 }
 
@@ -559,12 +721,10 @@ pub(super) fn on_turn_end(shared: &Shared, tag: &str, outcome: Option<TurnAuthOu
         // A turn that did not fail ends a resend: the message went through.
         let cleared = {
             let mut cell = lock_recover(&link.cell);
-            // A turn the CLI began itself (a wake) bound nothing: a message
-            // written meanwhile is still waiting for its own turn.
-            if cell.bound.take().is_some() {
-                cell.written = None;
-                cell.written_note = None;
-            }
+            // Only the bound frame is spent. Frames written after it are
+            // still waiting for their own echoes, as are those written during
+            // a turn the CLI began itself (a wake).
+            cell.bound = None;
             let resending = cell
                 .hold
                 .as_ref()
@@ -586,10 +746,11 @@ pub(super) fn on_turn_end(shared: &Shared, tag: &str, outcome: Option<TurnAuthOu
     let (first, stamp_for) = {
         let mut cell = lock_recover(&link.cell);
         let bound = cell.bound.take();
-        cell.written = None;
-        // The note was committed when its turn started, and stays so: the
+        // An auth failure empties the line, as it did with one slot: the
+        // notes of frames not yet bound are dropped uncommitted. The bound
+        // frame's note was committed when its turn started, and stays so: the
         // held message is resent byte for byte, note included.
-        cell.written_note = None;
+        cell.written.clear();
         match cell.hold.take() {
             Some(prev) if prev.phase == HoldPhase::Resending => {
                 let hold = prev.failed_again(outcome.resendable);

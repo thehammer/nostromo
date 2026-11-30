@@ -18,8 +18,8 @@ import Foundation
 ///
 /// `import Foundation` only, no AppKit — so it can be exercised in the
 /// host-less `NostromoTests` logic bundle via dual Sources/TestSources
-/// membership (see `PaneRenderPlan.swift` for the established pattern this
-/// follows). The view does the measuring; this type only judges.
+/// membership (the render plan is Hudson's, aliased in
+/// `HudsonSplitAliases.swift`, and follows the same pattern). The view does the measuring; this type only judges.
 enum PaneFirstPaintAudit {
 
     /// What `PaneContentNSView.layout()` can observe about itself in the

@@ -1,4 +1,5 @@
 import XCTest
+import NostromoKit
 
 // DiffPaneSummaryPolicy is compiled into this target directly (logic test —
 // no host app, no window), same as RatioPersistencePolicyTests. `PaneTree`
@@ -43,7 +44,8 @@ final class DiffPaneSummaryPolicyTests: XCTestCase {
                         .tabs(
                             children: [.leaf(paneId: "detail.0"), .leaf(paneId: "detail.1")],
                             labels: ["PR #1", "PR #2"],
-                            active: 0
+                            active: 0,
+                            region: nil
                         ),
                     ],
                     ratios: [0.5, 0.5]
@@ -216,7 +218,8 @@ final class DiffPaneSummaryPolicyTests: XCTestCase {
                 .tabs(
                     children: [.leaf(paneId: "diff"), .leaf(paneId: "detail.0")],
                     labels: ["Diff", "PR #1"],
-                    active: 0
+                    active: 0,
+                    region: nil
                 ),
             ],
             ratios: [0.5, 0.5]

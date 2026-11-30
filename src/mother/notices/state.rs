@@ -649,6 +649,7 @@ impl State {
             PullOutcome {
                 subject: &subject,
                 merged,
+                closed_at: None,
             },
             now,
         );
@@ -732,6 +733,7 @@ impl State {
         };
         let claims = source::claims_saying(job_id, rec, Some(reason));
         let event = Event {
+            id: None,
             source: jonesy_github::SOURCE.to_owned(),
             kind: JobEvent::PrNeedsAttention.kind().to_owned(),
             subject: source::pr_subject(job_id, rec),

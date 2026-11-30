@@ -12,10 +12,14 @@
 // these today — W6 (regular width) instantiates one per simultaneously-
 // visible region without this view needing to change shape.
 //
+// The drawing lives in Hudson (`HudsonSwiftUI.TabStrip`); this is the thin
+// wrapper that keeps the host's `reason:` parameter name.
+//
 // Selecting a tab is local client state (`onSelect`), with no daemon round
 // trip — see `DaemonStore.selectPane`.
 import SwiftUI
 import NostromoKit
+import HudsonSwiftUI
 
 struct TabStripView: View {
     let entries:         [TabPlanEntry]
@@ -27,56 +31,12 @@ struct TabStripView: View {
     let onSelect:        (String) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 0) {
-                    ForEach(entries, id: \.paneId) { entry in
-                        tabButton(entry)
-                    }
-                }
-            }
-
-            if let reason, !reason.isEmpty {
-                Text(reason)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 4)
-            }
-        }
-        .background(.bar)
-    }
-
-    // MARK: - Tab button
-
-    private func tabButton(_ entry: TabPlanEntry) -> some View {
-        let selected = entry.paneId == frontmostPaneId
-        let unread = isUnread(entry.paneId)
-        return Button {
-            onSelect(entry.paneId)
-        } label: {
-            HStack(spacing: 4) {
-                Text(entry.label)
-                    .font(.system(size: 13, weight: selected ? .semibold : .regular))
-                    .lineLimit(1)
-                    .foregroundStyle(selected ? .primary : .secondary)
-
-                // Unread dot: always present, opacity-toggled rather than
-                // conditionally inserted — a dot appearing must never
-                // reflow the strip under the operator's eyes. Same
-                // technique as NostromoKit's `PerriPRRow.markGlyph`.
-                Circle()
-                    .fill(Color.accentColor)
-                    .frame(width: 6, height: 6)
-                    .opacity(unread ? 1 : 0)
-                    .accessibilityHidden(!unread)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(selected ? Color.accentColor.opacity(0.15) : Color.clear)
-        }
-        .buttonStyle(.plain)
+        TabStrip(
+            entries: entries,
+            frontmostPaneId: frontmostPaneId,
+            caption: reason,
+            isUnread: isUnread,
+            onSelect: onSelect
+        )
     }
 }

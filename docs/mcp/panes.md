@@ -325,8 +325,9 @@ The decision itself is `layoutPlan(tree:width:)` in
 `Shared/NostromoKit/Sources/NostromoKit/Layout/LayoutPlan.swift` — pure, with
 no view hierarchy, no `GeometryReader`, no environment and no device, and
 exercised for both width classes by tests that run with no device and no
-simulator. `iOS/Nostromo/Views/Panes/RegionContainerView.swift` renders
-whatever it returns and computes no proportion of its own. See
+simulator. `iOS/Nostromo/Views/Panes/RegionContainerView.swift` wraps
+Hudson's `RegionContainer`, which draws whatever it returns, and computes no
+proportion of its own. See
 `docs/ios-verification.md` for the honest split between what that buys and
 what is still checkable only by hand on an iPad.
 

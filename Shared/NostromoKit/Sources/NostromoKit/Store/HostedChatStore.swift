@@ -43,6 +43,8 @@ public final class HostedChatStore: ObservableObject {
     @Published public private(set) var phase: Phase = .loading
     @Published public private(set) var lastUpdated: Date?
     @Published public private(set) var sessionState: SessionState?
+    /// True once `DaemonStore` replaced or wiped this store. A view holding it must ask for the current one.
+    @Published public private(set) var isRetired = false
 
     public let host: String
     public let tag: String
@@ -134,9 +136,16 @@ public final class HostedChatStore: ObservableObject {
     func retire() {
         retired = true
         shutDown()
+        phase = .notCurrent(.noConnection)   // never a stale phase, never a spinner with no deadline
         turns = []
         lastUpdated = nil
         sessionState = nil
+        isRetired = true
+    }
+
+    /// Returns once this store is retired (or the awaiting task is cancelled).
+    public func waitUntilRetired() async {
+        for await retired in $isRetired.values where retired { return }
     }
 
     // MARK: - Connectivity

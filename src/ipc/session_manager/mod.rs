@@ -3540,8 +3540,13 @@ fn run_reader(
                     let replayed = prompt.as_ref().is_some_and(|(_, r)| *r);
                     let author = if is_wake {
                         login::on_wake_turn_started(&shared)
-                    } else if replayed {
-                        login::on_turn_started(&shared)
+                    } else if let (true, Some((text, _))) = (replayed, prompt.as_ref()) {
+                        let echo = if command_echo {
+                            login::Echo::Command(text)
+                        } else {
+                            login::Echo::Prompt(text)
+                        };
+                        login::on_echo_turn_started(&shared, &tag, echo)
                     } else {
                         login::on_cli_turn_started(&shared)
                     };

@@ -19,6 +19,8 @@
 //! - `pr_routing_tests.rs`: relay events (reviews, checks, pushes) routed to
 //!   the focus that claimed the PR, and told in the PR lane.
 //! - `terminal_lane_tests.rs`: terminal follow through the plane.
+//! - `told_once_tests.rs`: a message the session already wrote is never
+//!   offered again while its echo is pending (job and PR lanes).
 //! - `pr_state_tests.rs`: learning that a job's PR merged: relay events, the
 //!   `gh` poll, `GhProbe` and the log canary (MF2b).
 
@@ -55,6 +57,8 @@ mod pr_routing_tests;
 mod pr_state_tests;
 #[path = "terminal_lane_tests.rs"]
 mod terminal_lane_tests;
+#[path = "told_once_tests.rs"]
+mod told_once_tests;
 
 // ── constants ────────────────────────────────────────────────────────────────
 

@@ -726,6 +726,7 @@ fn parse_value(v: &Value) -> Option<ParsedLine> {
         }
 
         "user" => parse_user_event(obj),
+        "attachment" => parse_queued_peer_attachment(obj),
 
         "result" => Some(ParsedLine::Result(ResultSummary {
             duration_ms: obj.get("duration_ms").and_then(|x| x.as_u64()).unwrap_or(0),
@@ -746,6 +747,60 @@ fn parse_value(v: &Value) -> Option<ParsedLine> {
         // rate_limit_event and any other type render nothing.
         _ => None,
     }
+}
+
+/// Is a user line the echo of a stdin write (`isReplay`)? Not when the CLI's
+/// own record field says a peer session sent it: `origin.kind: "peer"` is set
+/// by the CLI on a message it drained from another session, and the host's
+/// frame cannot carry it (the daemon builds the frame; typed text is only its
+/// `content`). Such a line is the CLI's own, as an idle peer message is.
+fn line_is_echo(obj: &serde_json::Map<String, Value>) -> bool {
+    let peer = obj
+        .get("origin")
+        .and_then(|o| o.get("kind"))
+        .and_then(|k| k.as_str())
+        == Some("peer");
+    obj.get("isReplay").and_then(|x| x.as_bool()) == Some(true) && !peer
+}
+
+/// A stored `attachment` record of a queued command the CLI drained into a
+/// running turn, when the record's own `origin.kind` says a peer session sent
+/// it: the mid-turn form of a peer message (no `user` record exists for it).
+/// Read by the record's provenance field, never by its text: any other queued
+/// command (the user's own mid-turn message) stays unread, as it always was.
+/// The prompt is the untrusted text; the origin parsers read its shape only
+/// after this field vouched for it.
+fn parse_queued_peer_attachment(obj: &serde_json::Map<String, Value>) -> Option<ParsedLine> {
+    let att = obj.get("attachment")?.as_object()?;
+    if att.get("type")?.as_str()? != "queued_command" {
+        return None;
+    }
+    if att.get("origin")?.get("kind")?.as_str()? != "peer" {
+        return None;
+    }
+    let text = match att.get("prompt")? {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    let text = text.trim().to_owned();
+    if text.is_empty() {
+        return None;
+    }
+    Some(ParsedLine::UserPrompt {
+        text,
+        is_replay: false,
+        timestamp: line_timestamp(obj).or_else(|| line_timestamp(att)),
+        host_sent: false,
+        human: false,
+        compact_summary: false,
+        injected: true,
+    })
 }
 
 /// The line's top-level `timestamp`, if it has one.
@@ -922,10 +977,7 @@ fn parse_user_event(obj: &serde_json::Map<String, Value>) -> Option<ParsedLine> 
         }
         return Some(ParsedLine::UserPrompt {
             text: strip_nostromo_note(s).to_string(),
-            is_replay: obj
-                .get("isReplay")
-                .and_then(|x| x.as_bool())
-                .unwrap_or(false),
+            is_replay: line_is_echo(obj),
             timestamp: obj
                 .get("timestamp")
                 .and_then(|x| x.as_str())
@@ -982,10 +1034,7 @@ fn parse_user_event(obj: &serde_json::Map<String, Value>) -> Option<ParsedLine> 
     }
     Some(ParsedLine::UserPrompt {
         text: strip_nostromo_note(&text).to_string(),
-        is_replay: obj
-            .get("isReplay")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false),
+        is_replay: line_is_echo(obj),
         timestamp: obj
             .get("timestamp")
             .and_then(|x| x.as_str())

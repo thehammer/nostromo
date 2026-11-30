@@ -20,11 +20,11 @@ fn url(number: u64) -> String {
 }
 
 /// PR `number` of [`REPO`], which `tag` opened itself, needs attention.
-fn needs_attention(r: &Rig, tag: &str, number: u64) {
+pub(super) fn needs_attention(r: &Rig, tag: &str, number: u64) {
     assert!(r.engine.pr_notice(tag, REPO, number, &url(number), REASON));
 }
 
-fn pr_status(r: &Rig, number: u64) -> Option<NoticeStatus> {
+pub(super) fn pr_status(r: &Rig, number: u64) -> Option<NoticeStatus> {
     r.engine.pr_notice_status(REPO, number, 0)
 }
 

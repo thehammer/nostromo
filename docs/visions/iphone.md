@@ -185,6 +185,15 @@ sequence delivers it, or **(later, when opened up)** where it is deferred.
 - **Voice input**: lean on system dictation in v1; explicit voice mode
   only if v1 evidence demands it.
 
+## Read-only chat for a personal satellite's focus
+
+A focus on a **personal** satellite (decided by the host's egress, never its name) opens a read-only
+chat of its Claude conversation on the phone: title, host badge, a status line, user and assistant
+messages, and one collapsed line per tool call that expands to its redacted input and output. There is
+no composer, Stop or answer button; the footer says to answer on the Mac. A focus on a **work**
+satellite keeps the small "open this on <host>" sheet. This is Phase 1 of the device-chat PRD
+(`docs/prds/device-chat-and-perri-review.md`).
+
 ## Related work
 
 - `docs/prds/daemon-pairing-flow.md` and `docs/prds/push-relay.md` (both
