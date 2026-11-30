@@ -307,6 +307,10 @@ impl DeviceHub {
                 };
             }
         };
+        // A re-pair revokes the old record, and its Act with it: tell the satellites.
+        if let (true, Some(old)) = (redeemed.replaced, taken.matched_device.as_deref()) {
+            self.act_changed(old, None);
+        }
         taken.notify_paired(&redeemed.name, redeemed.replaced);
         info!(device = %redeemed.device_id, kind = ?kind, replaced = redeemed.replaced, "device paired");
         self.broadcast_devices();
@@ -321,10 +325,11 @@ impl DeviceHub {
 
     /// An authenticated device removes its own record.
     pub fn unpair_self(&self, device_id: &str) {
-        match self.registry.revoke(device_id, RevokedBy::Device) {
+        let revoked = self.registry.revoke(device_id, RevokedBy::Device);
+        self.act_changed(device_id, None);
+        match revoked {
             Ok(_) => {
                 info!(device = %device_id, "device unpaired itself");
-                self.act_changed(device_id, None);
                 self.broadcast_devices();
             }
             Err(e) => warn!(device = %device_id, "device unpair failed: {e:?}"),
@@ -431,9 +436,11 @@ impl DeviceHub {
                 Err(e) => admin_error(request_id, revoke_reason(e)),
                 Ok(target) => {
                     let was_connected = self.is_connected(&target.id);
-                    match self.registry.revoke(&target.id, RevokedBy::Operator) {
+                    let revoked = self.registry.revoke(&target.id, RevokedBy::Operator);
+                    // In effect even when `NotSaved`: Act goes with the record.
+                    self.act_changed(&target.id, None);
+                    match revoked {
                         Ok(_) => {
-                            self.act_changed(&target.id, None);
                             self.broadcast_devices();
                             ServerMsg::DeviceRevoked {
                                 request_id: request_id.clone(),
@@ -519,9 +526,10 @@ impl DeviceHub {
                     }
                     Ok(target) => {
                         let was_connected = self.is_connected(&target.id);
-                        match self.registry.revoke(&target.id, RevokedBy::Operator) {
+                        let revoked = self.registry.revoke(&target.id, RevokedBy::Operator);
+                        self.act_changed(&target.id, None);
+                        match revoked {
                             Ok(_) => {
-                                self.act_changed(&target.id, None);
                                 self.broadcast_devices();
                                 ServerMsg::DeviceRevoked {
                                     request_id: request_id.to_string(),
@@ -733,12 +741,15 @@ impl DeviceHub {
                 self.schedule_raise_sweep();
             }
             ActTierChange::Watch => {
-                let device_id = self
-                    .registry
-                    .withdraw_act(selector)
-                    .map_err(|e| e.reason())?;
+                let device_id = self.registry.resolve(selector).map_err(revoke_reason)?.id;
+                let withdrawn = self.registry.withdraw_act(&device_id);
+                // A withdraw is in effect in memory even when it could not be
+                // saved: satellites and the device hear it either way.
                 info!(device = %device_id, "Act withdrawn");
                 self.act_changed(&device_id, None);
+                self.broadcast_devices();
+                withdrawn.map_err(|e| e.reason())?;
+                return Ok(());
             }
         }
         self.broadcast_devices();
