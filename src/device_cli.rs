@@ -16,7 +16,7 @@ use tokio::sync::broadcast;
 use crate::ipc::act::{ActTier, ActTierChange, ACT_RAISE_TTL};
 use crate::ipc::client::{ConnectionState, DaemonClient};
 use crate::ipc::devices::{DeviceSummary, Egress, PairOutcomeKind, RevokedBy, SatelliteAdmin};
-use crate::ipc::protocol::{default_socket_path, ClientMsg, ServerMsg};
+use crate::ipc::protocol::{default_socket_path, ClientMsg, ServerMsg, Topic};
 
 /// Ada's copy: mail, calendar and todos are not shared in this version.
 pub const MAIL_LINE: &str =
@@ -460,6 +460,21 @@ pub async fn act(client: &DaemonClient, who: &str, out: &mut impl Write) -> Resu
         bail!("{}", admin_error_text("unknown_device"));
     };
     let (id, name) = (target.id.clone(), target.name.clone());
+    // `Devices` frames reach only a client that follows the topic. Subscribe
+    // after the raise, then ask for the list: a change before the subscribe is
+    // in the list, one after it is broadcast, so none is missed.
+    client.send(ClientMsg::Subscribe {
+        topics: vec![Topic::Devices],
+        renders_decisions: false,
+        renders_approvals: false,
+        capabilities: vec![],
+        operator_nonce: None,
+        resume: Default::default(),
+        seq_epoch: None,
+    })?;
+    client.send(ClientMsg::DeviceList {
+        request_id: new_request_id(),
+    })?;
     let deadline = Utc::now()
         + chrono::Duration::from_std(ACT_RAISE_TTL)
             .unwrap_or_else(|_| chrono::Duration::minutes(10));

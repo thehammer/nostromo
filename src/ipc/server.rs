@@ -6073,10 +6073,13 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         | ServerMsg::PushDetail { .. }
         | ServerMsg::PushStatus(_)
         | ServerMsg::DeviceUnpaired => false,
-        // A refusal is targeted; the one broadcast exception is the fixed alert
-        // that two devices answered an Act raise, which every admin client hears.
+        // A refusal is targeted; the broadcast exceptions are the two fixed
+        // alerts that an Act raise was voided (two devices answered, or three
+        // bad proofs), which every admin client hears.
         ServerMsg::DeviceAdminError { request_id, reason } => {
-            request_id.is_empty() && reason == crate::ipc::device_hub::ACT_CONTESTED_REASON
+            request_id.is_empty()
+                && (reason == crate::ipc::device_hub::ACT_CONTESTED_REASON
+                    || reason == crate::ipc::device_hub::ACT_BAD_PROOFS_REASON)
         }
         ServerMsg::MotherPeek { .. } => subscribed(topics, Topic::MotherPeek),
         ServerMsg::TeriState { .. } => subscribed(topics, Topic::Teri),
