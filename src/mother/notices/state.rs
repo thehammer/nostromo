@@ -1495,9 +1495,16 @@ impl State {
         if let Some(lane) = self.hub.lane(PR_LANE) {
             if let Some(actor) = lane.actors().get(&held.tag) {
                 let bucket = &actor.bucket;
-                let waiting = bucket.items.iter().map(|p| &p.item);
-                let inflight = bucket.inflight.iter().filter(|f| !f.told).map(|f| &f.item);
-                if let Some(older) = waiting.chain(inflight).find(|i| i.subject == subject) {
+                let waiting = bucket.items.iter().find(|p| p.item.subject == subject);
+                // One subject can have an untold entry in more than one
+                // generation: the newest holds the reason last given.
+                let inflight = bucket
+                    .inflight
+                    .iter()
+                    .filter(|f| !f.told && f.item.subject == subject)
+                    .max_by_key(|f| f.gen);
+                let older = waiting.map(|p| &p.item).or(inflight.map(|f| &f.item));
+                if let Some(older) = older {
                     pr_notice::carry_reason(&mut item, older);
                 }
             }
