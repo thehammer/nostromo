@@ -1,17 +1,24 @@
 # Show composed pane content as A2UI: trust, state, and the first slice
 
-**Status:** agreed by the operator, 2026-11-30 (the four open questions
-at the end are answered). Hudson roadmap step 5
+**Status:** agreed by the operator, 2026-11-30 (the four original
+questions at the end are answered); revised the same day after review, with
+two new questions for the operator at the very end. Hudson roadmap step 5
 ("content and ask"), content half only. Direction and spike:
 `docs/plans/hudson-content-a2ui.md` (verdict: adopt, official SwiftUI
 renderer, pinned `v0.12.0+swift`, `0c08d86`, protocol v1.0). This document
 says what the user and the agents must see and be able to rely on. How it is
 built is Archie's plan, which pairs with this file under the same slug.
 
-Not reopened here: composed content travels as A2UI; documents, code, diffs,
-PR conversations and terminals keep a native text view; approvals and
-decisions never go through A2UI; the renderer and its pin; Hudson stays
-generic.
+Not reopened here: composed content travels as A2UI; code, diffs, PR
+conversations and terminals keep a native text view; approvals and decisions
+never go through A2UI; the renderer and its pin; Hudson stays generic. The
+`document` and `ticket` content kinds are a different matter: the direction
+doc calls them mostly composed, and this document defers them to after
+slice 3 (see "Which pane kinds move"). Deferred is not the same as decided.
+
+Also not in question: the cost of writing our own renderer (review note 8
+of the direction doc). The official renderer was adopted, so that cost is
+only relevant if it fails, and then it is its own decision.
 
 ## Problem
 
@@ -84,6 +91,24 @@ catalog) but are not framed and may carry host intents. Authorship is decided
 by the path the content arrived on, never by anything in the message: an
 agent cannot claim to be the daemon.
 
+**The author is the agent that sent it, not the pane it landed in.** Today
+an agent can write content into a pane of another focus (see T7 for what the
+code does). Wherever this document says "the author", it means the session
+that sent the content, identified by the daemon from the connection the
+call came in on; the pane's focus is only where it is shown.
+
+**Mixed authorship: daemon structure, agent data.** Some content has a
+structure the daemon builds and data an agent supplied. Slice 1 is the
+first case: the agent pushes a `json_snapshot` value and the daemon builds
+the described interface from it. The agent names no component and declares
+no intent; every string in it is still the agent's. Such content follows
+the daemon's rules for structure (no frame needed for the structure to be
+trusted, no agent-chosen components) and the agent's rules for everything
+the data can carry: its text is agent text (T2), its audience follows the
+author (T7), and it is kept and replayed as agent-authored content (State
+and replay). Whether it is framed is stated per kind; for `json_snapshot`,
+see slice 1.
+
 ## Trust rules
 
 These apply to every described interface on every device. Each says why, and
@@ -91,43 +116,67 @@ what was rejected.
 
 **T1. Nothing is fetched because of a described interface.** No image, font,
 video, audio, stylesheet or link preview is loaded from the network by
-rendering, tapping or scrolling. An image may only come from data the host
-already holds (inline image data under a size cap, or an asset the app
-ships). Why: an image URL can carry data out ("pixel with the PR title in the
-query string") and loads content nobody vetted. Rejected: an operator-managed
-allowlist of origins in the first slices. It adds a settings surface and a
-way to get the rule wrong, for no use case we have yet. It can be added later
-without breaking anything; removing it later would.
+rendering, tapping or scrolling.
+
+**Images: agents may not show them at all in these slices.** `Image` is not
+in the agents' allowlist (T3), whatever its source. A daemon-authored
+described interface may show an image only from an asset the app ships.
+Icons (`Icon`, named symbols the app ships) are allowed for both. Why: an
+image URL can carry data out ("pixel with the PR title in the query
+string") and loads content nobody vetted; and an image an agent supplies
+inline, though fetched from nowhere, can depict anything pixel for pixel,
+including a host dialog or a frame inside the frame. Text and the allowed
+components cannot. No agent use case for an image has been named. Rejected:
+inline image data under a size cap (the earlier draft of this rule), which
+buys nothing we need and gives up the property above; and an
+operator-managed allowlist of origins, which adds a settings surface and a
+way to get the rule wrong. Either can be added later without breaking
+anything; removing one later would.
 
 **T2. Agent text is text.** Strings an agent supplies (in components or in
 the data model) are shown as written. Markdown in agent text may render
 emphasis, code and lists, but a markdown image is shown as its alt text and
-never loaded (T1), and a markdown link follows T5. Why: the basic catalog's
-`Text` renders markdown, which would otherwise turn any string into a link or
-an image request.
+never loaded (T1), and a markdown link follows T5. Slice 1 is stricter: in
+a `json_snapshot`, no link is tappable at all, because today's native view
+shows links as plain text and slice 1 is parity. Links in agent text become
+tappable (under T5) from slice 2. Why: the basic catalog's `Text` renders
+markdown, which would otherwise turn any string into a link or an image
+request.
 
 **T3. A closed allowlist of components and functions.** Allowed for agents:
 the basic catalog's `Text`, `Icon`, `Row`, `Column`, `List`, `Card`, `Tabs`,
 `Divider`, `Button`, `CheckBox`, `TextField`, `DateTimeInput`,
 `ChoicePicker`, `Slider`, the formatting and validation functions, and the
-custom components listed under "Custom components". Not allowed: `Video` and
-`AudioPlayer` (remote media, autoplay, no use case), `Modal` (it can cover
-the pane and look like a system sheet), `Image` with a URL (T1). Any function
-with an effect outside the described interface is not allowed; the only way
-out is an intent. A described interface naming anything outside the
-allowlist is refused whole when the agent sends it (see T8), not drawn with
-holes. Why refuse whole: a form missing its submit button is worse than a
-clear error. Rejected: dropping unknown parts silently, which is A2UI's
-default for an unresolvable component. We keep that default only for a
-newer component reaching an older app (version skew), where refusing would
-blank a pane the person was using.
+custom components marked **agent-allowed** under "Custom components". Not
+allowed: `Image` (T1), `Video` and `AudioPlayer` (remote media, autoplay, no
+use case), `Modal` (it can cover the pane and look like a system sheet), and
+every custom component marked **daemon-only** (for example the PR row, which
+would let an agent draw something indistinguishable from the host's queue).
+Any function with an effect outside the described interface is not allowed.
+There are exactly two ways out: an intent (T4), and opening an `https:` link
+on a tap (T5). Whatever component or function A2UI uses to open a link is
+allowed only where it goes through the host's link handling, which enforces
+T5; no other path may open anything. A described interface naming anything
+outside the allowlist is refused whole when the agent sends it (see T8), not
+drawn with holes. Why refuse whole: a form missing its submit button is
+worse than a clear error. Rejected: dropping unknown parts silently, which,
+per A2UI's README (not verified in the spike), is its default for an
+unresolvable component. We keep that default only for a newer component
+reaching an older app (version skew), where refusing would blank a pane the
+person was using.
 
 **T4. An intent is a name returned to the host, never a call.** A tap sends
 the intent's name, the pane, the component, and the values the described
 interface declared for it. The host then does one of three things:
 - an **agent-authored** described interface: the intent is delivered to the
-  agent that authored it, as information, in the same way other notices
-  reach a session. Nothing else happens;
+  agent that authored it (T6: the session that sent it, not the session of
+  the pane's focus) as a **notice**, the path Mother job notices and
+  terminal-follow notices take today: marked as a notice, saying which pane,
+  which device and which intent, with any submitted values set apart as
+  data. It is never delivered as a message from the person, never combined
+  with one, and never carries the person's authority. If the agent is idle,
+  the notice reaches it at once; if it is mid-turn, the notice waits for the
+  turn to end, as notices do today. Nothing else happens;
 - a **daemon-authored** one: the daemon carries out the intent if it is one
   of its own closed set (for example "open this PR");
 - an **unknown** intent (not declared by the described interface, or not in
@@ -137,7 +186,13 @@ interface declared for it. The host then does one of three things:
 
 An intent is not consent. An agent must not treat a tap as permission for
 anything it would otherwise ask about; that is what the decision registry is
-for. The tool documentation says so in those words.
+for. The tool documentation says so in those words. Why a notice and not a
+message: a message in a session is the person speaking with their
+authority, and an agent acts on it. If an intent arrived the same way, a tap
+on an agent-drawn button would be indistinguishable from the person typing
+"yes, do it", which is exactly what "an intent is not consent" forbids.
+Rejected: delivering an intent like a queued message (the earlier draft's
+wording under "Actions and round trips").
 
 **T5. Links open only on a tap, and say where they go.** A link in a
 described interface opens only `https:` addresses (the rule `document` panes
@@ -149,27 +204,60 @@ point anywhere.
 **T6. Agent-authored content is always framed, and never looks like
 Nostromo asking.** Every agent-authored described interface is drawn inside a
 frame the host draws: a consistent border and a label naming the agent that
-composed it (its focus tag). The frame cannot be hidden, covered, restyled or
-scrolled away by the described interface, and the described interface cannot
-draw outside its pane. Alongside it, one rule the operator can learn once:
-**Nostromo never asks for an approval or a decision inside a pane.**
-Approvals and decisions appear only in their own host interface. Anything
-inside a pane that looks like an approval is not one. Why both: we cannot
-stop an agent writing "Allow rm -rf?" next to a button, so we make it
-recognisable instead (the frame) and harmless (a tap is only an intent, T4).
-Rejected: banning words like "Approve" or "Allow" in labels, which is easy to
-evade and blocks honest uses.
+composed it, which is the focus tag of the **session that sent it**, not of
+the focus whose pane it sits in. Where the two differ, the frame says so
+(for example "from cody-2", in a pane of the `perri` focus). The frame cannot
+be hidden, covered, restyled or scrolled away by the described interface, and
+the described interface cannot draw outside its pane. Alongside it, one rule
+the operator can learn once: **Nostromo never asks you, inside a pane, to
+decide something on an agent's behalf or to grant a permission.** Tool
+approvals, decisions and grants appear only in their own host interface.
+Anything inside a pane that looks like one is not one. The rule is about
+Nostromo asking the operator; it does not cover the operator's own host
+actions on daemon-authored panes, such as approving a PR from the queue
+pane (a host affordance whose target comes from the daemon, with its own
+confirmation). Why both: we cannot stop an agent writing "Allow rm -rf?"
+next to a button, so we make it recognisable instead (the frame) and
+harmless (a tap is only an intent, T4). Rejected: banning words like
+"Approve" or "Allow" in labels, which is easy to evade and blocks honest
+uses.
 
-**T7. Audience follows the pane.** A2UI has no sensitivity field, so a
-described interface carries the classification of the pane and focus it is
-in, exactly as other pane content does today: a sensitive focus's panes never
-leave the Mac, and a network peer (iPhone, iPad, another host) receives a
-described interface only where it would receive that focus's other pane
-content. An agent may mark its described interface sensitive, which tightens
-this; nothing an agent sends can loosen it. Every described interface counts
-as personal under Hudson's audience rule, so none reaches a shared-room
-display (Nostromo has none today; the rule exists before the display does).
-Why: one rule, enforced in one place, already understood.
+**T7. Audience is the stricter of the pane and the author.** A2UI has no
+sensitivity field (per its README; the spike did not verify this), so the
+host supplies it. A network peer (iPhone, iPad, another host) receives a
+described interface only if it would receive **both** the other content of
+the pane's focus **and** content from the author's focus. Content authored
+in a sensitive focus never leaves the Mac, whichever focus's pane it is
+written into; a sensitive focus's panes never leave the Mac, whoever wrote
+into them. The author's sensitivity is judged when the content is sent and
+travels with it: it holds on replay and after a restart, and the author's
+focus becoming ordinary later does not release it (the rule the event ring
+already follows for what was sensitive then). An agent may mark its
+described interface sensitive, which tightens this; nothing an agent sends
+can loosen it. Every described interface counts as personal under Hudson's
+audience rule, so none reaches a shared-room display (Nostromo has none
+today; the rule exists before the display does).
+
+What the code does today (origin/main, read 2026-11-30):
+`nostromo.set_pane_content` takes the target focus (`view_id`) from the
+call's arguments and checks only that the target pane is not a live
+terminal (`refuse_terminal_target`). It does not check that the focus is
+the caller's own. So **an agent in one focus can write content into a pane
+of any other focus today**, and doing so also cuts that pane's live source
+binding. The content is then broadcast under the target focus's tag, and
+the network filter classifies pane content by that tag alone. So content
+an agent in a sensitive focus writes into an ordinary focus's pane reaches
+network peers today. Slice 1 adds replay and persistence to exactly this
+content, so the rule above applies from slice 1, not from slice 2.
+
+Whether an agent should be able to write into another focus's panes at all
+is not settled here; this PRD neither adds nor removes that ability. It
+requires only that, where it happens, the frame names the real author (T6),
+the intent goes to the real author (T4), and the author's sensitivity
+travels with the content (above). Why: the pane's focus is where content is
+shown, not who wrote it; using it for audience lets any agent launder
+sensitive content into an ordinary pane. Rejected: audience from the pane
+alone (the earlier draft), for that reason.
 
 **T8. Refusals are named, at the agent, before anything is drawn.** A
 described interface that breaks T1 to T7 or the size limits is refused when
@@ -188,21 +276,43 @@ frame (T6) tells the person who is asking. Where typed text goes:
   keystroke by keystroke, not replayed to other devices, and not kept by the
   daemon;
 - when the person submits (an intent that declares the field's value), the
-  value goes to the authoring agent only, and becomes part of that agent's
-  session like anything else the person tells it.
-Why: typed text is the person speaking to one agent. It should travel exactly
-as far as a message typed into that agent's terminal, and no further.
-Rejected: syncing in-progress input across devices. It is a convenience
-nobody has asked for, and it would store half-typed text on the daemon.
+  value goes to the authoring agent only, inside the intent's notice (T4),
+  set apart as data the person typed into a pane. It becomes part of that
+  agent's session, but as the content of a notice, not as a message from
+  the person.
+- from a phone or tablet, submitting typed text is allowed only under T10.
+Why: typed text is the person speaking to one agent. It should travel no
+further than a message typed into that agent's terminal, and carry less
+authority than one, because the agent chose the question and the frame
+around it. Rejected: syncing in-progress input across devices. It is a
+convenience nobody has asked for, and it would store half-typed text on the
+daemon.
+
+**T10. A device gains no power to reach a session by tapping.** A phone or
+tablet that may not send to a session today must not gain that ability by
+tapping a button or submitting a form in a described interface. Viewing
+needs no grant: a device on **Watch** sees a described interface wherever T7
+lets it. Sending an agent intent from a device is held to the bar the
+device Act tier sets (`docs/prds/device-chat-and-perri-review.md`, in
+progress in nostromo #603): see "Which devices may send intents" for the
+exact requirement and the one choice left to the operator. Why: under the
+Act tier, a Watch device "sends only reads" and "answers nothing", and
+answering a session's own multiple-choice question is already one of Act's
+named verbs. An intent is that same act in another form: it reaches a
+session, it can carry the person's words, and the agent may act on it. The
+fact that it arrives as a notice (T4) lowers its authority; it does not
+make it a read. Rejected: letting any paired device send intents because an
+intent carries no authority (the earlier reading of answer 3). It would turn
+every agent-drawn form into a way round the Act grant.
 
 ## Generic (Hudson) versus Nostromo
 
 | Goes into Hudson (public, generic) | Stays in Nostromo |
 | --- | --- |
 | The binding: a pane holds at most one described interface; the vocabulary above | Which content kinds move, and in what order |
-| The trust rules T1 to T9, worded without Nostromo's names ("the host", "an agent", "a network peer") | Which focuses are sensitive; network-peer and satellite rules; `LocalOnly` |
+| The trust rules T1 to T9, worded without Nostromo's names ("the host", "an agent", "a network peer") | Which focuses are sensitive; network-peer and satellite rules; `LocalOnly`; T10 and the device Act tier |
 | The frame as a renderer requirement for third-party content | The frame's label (a focus tag) and its look |
-| Replay semantics: the host holds the current state of each described interface and gives a newly attached renderer that state, collapsed | Where the daemon keeps it, persistence across restart, the limits' numbers |
+| Replay semantics: the host holds the current state of each described interface and gives a newly attached renderer that state, never the history of updates | Where the daemon keeps it, persistence across restart, the limits' numbers |
 | The observe extension: a renderer reports, per pane, which version of a described interface it drew and its error count | `get_render_state` / `get_view_state` wording for agents |
 | A generic instruments catalog (status dot, gauge, and similar) that Maisie will also need | The PR row component and any other component that names a Nostromo thing |
 | Style hooks so the basic catalog can look native under a host's containers | Nostromo's actual styles, opacity settings, colours |
@@ -218,23 +328,30 @@ Nostromo's.
   both authors: its components and its data model, per pane. It is the
   natural home because it already holds each pane and its binding, and it is
   the only party present for every device.
-- **What a device gets on attach** is the current state, collapsed into one
-  creation and one data model, never the history of updates. Structure first,
-  then content, as today.
+- **What a device gets on attach** is the current state, never the history
+  of updates: what it draws is the same as a device that watched every
+  update. Structure first, then content, as today. (A suggestion to Archie,
+  not a requirement: one creation plus one data model is the obvious shape.)
 - **Daemon-authored** described interfaces are regenerated from their bound
   source on restart, as bound panes are today.
-- **Agent-authored** described interfaces survive a daemon restart and an app
-  relaunch: they are restored with the pane. This is new; today agent-written
-  content is lost on restart and missing on late attach. They are discarded
-  when their pane is removed or the focus's panes are reset.
+- **Agent-authored** described interfaces, and content with agent-supplied
+  data such as slice 1's `json_snapshot` (see "Mixed authorship"), survive a
+  daemon restart and an app relaunch: they are restored with the pane. They
+  have no source to regenerate from, which is why they count as
+  agent-authored here even when the daemon built the structure. This is
+  new; today agent-written content is lost on restart and missing on late
+  attach. They are discarded when their pane is removed or the focus's panes
+  are reset. What is restored carries its author and the author's
+  sensitivity (T6, T7), so a restart never widens its audience.
 - **Limits.** One described interface may hold at most 500 components and a
   data model of at most 1 MB (the spike's 3,000-line document was 93 KB).
   Over the limit the update is refused as `too_large`, named, and the pane
   keeps its last good state. Authors may update as often as they like;
-  devices may skip intermediate states and always converge on the latest
-  within a second of it being sent. These numbers are mine, not measured;
-  Archie may move them with evidence, but the behaviour (a stated limit, a
-  named refusal, last good kept) is the requirement.
+  devices may skip intermediate states and always converge on the latest.
+  **Target, to be measured:** within a second of it being sent. These
+  numbers are mine, not measured; Archie may move them with evidence, but
+  the behaviour (a stated limit, a named refusal, last good kept, converging
+  on the latest) is the requirement.
 - **When the authoring agent's session ends** while its described interface
   is shown, the content stays (it still informs), its controls become
   disabled, and the frame says the agent has ended. A tap explains that and
@@ -246,13 +363,25 @@ Nostromo's.
 | Kind | Decision | Why |
 | --- | --- | --- |
 | `json_snapshot` | **Becomes A2UI. Slice 1** | The clearest win, the least to lose, drawn on both platforms today, and its native view has no anchors, emphasis or actions to rebuild. It exercises the daemon emitting A2UI, both renderers, replay and observe with nothing else in the way |
-| (new) agent-authored described interface | **Slice 2** | The product reason for adopting A2UI: an agent shows something new without a client release. It is the first slice that needs T1 to T9 in force, intents to agents, and the frame |
-| `pr_list` | **Becomes A2UI. Slice 3** | The spike's best result. But today's queue has bucket sections, a "reviewing" row, marks from `nostromo.show` anchors, ticket chips, side-pane commands and Approve (Mac context menu; iPhone swipe with a confirmation). Parity is real work, and Approve is a consequential action: it must stay a host affordance whose target comes from the daemon's queue, never from data in the described interface |
+| (new) agent-authored described interface | **Slice 2** | The product reason for adopting A2UI: an agent shows something new without a client release. It is the first slice that needs T1 to T10 in force, intents to agents, and the frame |
+| `pr_list` | **Becomes A2UI. Slice 3** | The spike's best result. But today's queue has bucket sections, a "reviewing" row, marks from `nostromo.show` anchors, ticket chips, side-pane commands, and Approve on iPhone (a swipe, then a confirmation naming the PR; not offered on a satellite's rows). Parity is real work, and Approve is a consequential action: it must stay a host affordance whose target comes from the daemon's queue, never from data in the described interface. **The Mac has no working Approve today:** the row's context menu shows an Approve item, but it is wired to do nothing (`DynamicFocusView.swift`, "no native approve path exists"). See "Approve on the Mac in slice 3" below |
 | `text` | Stays native | Selection across the whole text works today; the basic `Text` renders markdown and would change what plain text looks like. Nothing to gain |
 | `loading`, `error` | Stay native; not content | They are pane state, which is Hudson's (see "What Hudson would add around a surface"). Moving them into Hudson's pane is separate work |
 | `document`, `ticket` | Stay native for now; revisit after slice 3 | Banners and buttons would map well, but the body is long markdown that must stay selectable. Candidates for A2UI with a wrapping component for the body, once slices 1 to 3 have been lived with |
 | `pr_conversation`, `code`, `diff` | Stay native | Decided. Text selection across lines |
 | `terminal` | Native, always | Decided |
+
+**Approve on the Mac in slice 3.** Parity cannot mean copying a menu item
+that does nothing: a control that silently ignores a consequential tap is
+exactly what T4 forbids for intents ("the control shows that it was not
+accepted"). So in slice 3 the Mac queue shows **no Approve control** until a
+real one exists; the iPhone keeps its swipe and confirmation exactly as
+today. Wiring a working Approve on the Mac is a new capability, and comes in
+its own change, named as such. Rejected: keeping the inert item (it lies to
+the operator), and wiring it inside slice 3 (it widens a parity slice into a
+new consequential action). This removes a visible, if broken, item, so it is
+put to the operator below (open question 1); the criterion is written so
+that either answer is a one-line edit.
 
 **Is a custom component that wraps the native text view worth having?** Not
 to replace a document pane: the native pane already works, and wrapping it
@@ -275,6 +404,18 @@ on both today; leaving one on the old view would mean two looks for one kind
 and no point at which parity can be declared. The replay criterion also needs
 a second device to be meaningful. The Mac is judged first.
 
+**Slice 1's authorship.** A `json_snapshot` is daemon structure with
+agent-supplied data ("Mixed authorship"). The agent pushes a value through
+the same tool as today; the daemon decides how it is drawn; the agent can
+name no component, declare no intent and make no link tappable. In slice 1
+it is **not framed**: it has no controls, so nothing in it can be mistaken
+for a request, and slice 1 is parity with a view that has no frame today.
+From slice 2, when the frame exists, a `json_snapshot` is framed like any
+agent content, because every string in it is the agent's. Rejected: framing
+it in slice 1, which would change a parity slice's look and design the
+frame before slice 2 needs it. It is kept and replayed as agent-authored
+content, and its audience is the stricter of the pane and the author (T7).
+
 ## Appearance
 
 The spike's stock look was "a little off": the basic catalog draws its own
@@ -290,8 +431,10 @@ sample app.
   replaced is Archie's.
 - Under frosted panes, composed content lets the pane's wash show through:
   no opaque fill behind a described interface or its cards. Cards are told
-  apart by a hairline or a light tint that reads at every pane opacity the
-  settings allow (0.5 to 0.9).
+  apart by a hairline or a light tint that reads at every pane opacity from
+  0.5 to 0.9. That range is the operator's own judgement of the scratch app
+  on 2026-11-30 (every opacity from 0.5 to 0.9 was comfortable; the default
+  is 0.70), not a measurement.
 - The frame (T6) is visible but quiet: noticeable when you look for it,
   not something that competes with the content.
 - Text in composed content stays readable at the extremes: opacity 0.5 and
@@ -306,20 +449,26 @@ judged in the spike; it must be in slice 1.
 
 ## Custom components
 
-| Component | Catalog | Needed by |
-| --- | --- | --- |
-| Key and value row, if the basic catalog cannot show `json_snapshot`'s two columns at parity (Archie shows which, with a screenshot) | Hudson generic | Slice 1, maybe |
-| Status dot | Hudson generic (instruments) | Slice 2. The basic `Icon` cannot be coloured per status |
-| Gauge | Hudson generic (instruments) | Slice 2 |
-| Excerpt (wraps the native text view) | Nostromo | When first needed, see above |
-| PR row | Nostromo | Slice 3 |
+| Component | Catalog | Who may use it | Needed by |
+| --- | --- | --- | --- |
+| Key and value row, if the basic catalog cannot show `json_snapshot`'s two columns at parity (Archie shows which, with a screenshot) | Hudson generic | **Agent-allowed.** It shows text only, as `Text` does | Slice 1, maybe |
+| Status dot | Hudson generic (instruments) | **Agent-allowed.** A coloured mark, no intent | Slice 2. The basic `Icon` cannot be coloured per status |
+| Gauge | Hudson generic (instruments) | **Agent-allowed.** A value drawn, no intent | Slice 2 |
+| Excerpt (wraps the native text view) | Nostromo | **Agent-allowed.** Its purpose is an agent quoting a file or comment; its text is agent text (T2) | When first needed, see above |
+| PR row | Nostromo | **Daemon-only.** It carries host intents (`open_pr`) and sits beside Approve; an agent drawing it could pass off its own content as the host's queue | Slice 3 |
 
-**Catalog identity.** Two catalogs besides the basic one: Hudson's generic
-instruments catalog, identified by an address under Hudson's public
-repository, and Nostromo's own, identified by an address under Nostromo's.
-Each is versioned, and a version, once shipped, never changes meaning.
-Rejected: one Nostromo catalog holding the instruments, which would leave
-Maisie copying them.
+The default for a new component is **daemon-only**. It becomes
+agent-allowed only when its entry says why an agent drawing it cannot be
+mistaken for the host and why it can carry no host intent.
+
+**Catalog identity.** The outcome required: Maisie can use the instruments
+without copying them, Nostromo-specific components stay out of Hudson, and
+a component, once shipped under a given identity, never changes meaning, so
+an older app never draws a newer meaning. Rejected: one Nostromo catalog
+holding the instruments, which would leave Maisie copying them. A
+suggestion to Archie, not a requirement: two catalogs besides the basic
+one, Hudson's instruments and Nostromo's own, each identified by an address
+under its repository and versioned.
 
 **The rule for adding a component.**
 1. Show that the basic catalog cannot express it acceptably (a screenshot,
@@ -332,11 +481,15 @@ Maisie copying them.
    older or other renderers show instead.
 5. It is judged at a screen in Dark and Light, and its redraws are counted
    (see the evidence gaps).
-6. Per-row state lives on the row: a list's selection, unread mark or
-   pending state is a value on each row, so a change touches one row, not
-   all of them.
+6. A change to one row of a list (its selection, unread mark or pending
+   state) redraws that row and no other, shown by redraw count. (The spike
+   put per-row state on each row, a choice made from reading the renderer
+   and not measured against the alternative; it is a suggestion to Archie,
+   not the requirement.)
 7. It never fetches, never opens anything without a tap, and is never an
    approval, decision or consent control.
+8. It says whether it is agent-allowed or daemon-only, and why (see the
+   default above).
 
 ## Actions and round trips
 
@@ -346,30 +499,59 @@ Maisie copying them.
   native control.
 - **Host intents** (daemon-authored only, for example opening a PR): carried
   out by the daemon with no agent turn. The tapped control shows it was
-  pressed at once; the effect (for example the PR's panes opening) is visible
-  within half a second on the Mac. The spike's in-process round trip was 80
-  to 100 ms.
-- **Agent intents**: delivered to the authoring agent within a second. The
-  control shows "sent" until the agent updates the described interface or 30
-  seconds pass, then returns to normal. A second tap on a control that is
+  pressed at once; the effect (for example the PR's panes opening) is
+  visible on the Mac within half a second (**target, to be measured**). For
+  reference only: the spike measured about 80 to 100 ms for this round trip,
+  but headless, in one process, at 30 rows, with no daemon and no device
+  hop, so it says little about the real path.
+- **Agent intents**: delivered to the authoring agent as a notice (T4),
+  reaching the session within a second of the tap (**target, to be
+  measured**). The control shows "sent" until the agent updates the
+  described interface or 30 seconds pass (**a starting value, to be tuned
+  with use**), then returns to normal. A second tap on a control that is
   still "sent" does nothing. If the agent is in the middle of a turn, the
-  intent waits and is delivered when the turn ends, like a queued message.
-  The answer takes as long as an agent turn does; the rest of the app stays
-  usable meanwhile.
+  notice waits and reaches it when the turn ends, as other notices do; it
+  is never turned into a message from the person. The answer takes as long
+  as an agent turn does; the rest of the app stays usable meanwhile.
 - **Failures.** Agent ended: controls are disabled before any tap (see
   State). Intent unknown or refused: the control shows it was not accepted;
   nothing else happens. Device offline: the control does not show "sent", it
-  shows that the tap did not leave the device.
+  shows that the tap did not leave the device. A device not allowed to send
+  (below): the controls are shown disabled, with a line saying where they
+  can be used ("Answer it on <host>", the wording the Act tier uses for
+  question cards), and never appear to work.
 - **Which devices may send intents.** Today a document pane's buttons work
   only from the verified Mac app. Host intents keep whatever rule the
-  equivalent native action has today. Agent intents carry no authority (T4),
-  so they may be sent from any paired device that may see the described
-  interface. See open question 3.
+  equivalent native action has today. Agent intents:
+  - **The Mac app** sends them under the same rule as typing into that
+    session from that Mac app today.
+  - **A phone or tablet** sees them wherever T7 lets it (Watch is enough to
+    view), but **sending** an agent intent is an action under the device Act
+    tier (T10): the device must hold Act, the focus's host must have
+    accepted it, an Act session must be open (Face ID on the first action),
+    and Act's rules apply in full: refused for work-egress hosts, hosts that
+    do not share transcripts, sensitive and protected-repository sessions;
+    at most once per tap; inside Act's rate limits; refused with a reason,
+    never silence; and listed in the host's Device activity log, labelled
+    with the device. An intent sent from a device is labelled with that
+    device in its notice.
+  - **The one choice left** (open question 2): whether *every* agent intent
+    from a device needs Act (recommended), or only intents that carry text
+    the person typed, with plain taps and choices allowed from Watch. Until
+    the Act tier's sending slice ships, no device sends agent intents under
+    either answer; they view only.
+
+  This refines answer 3 below: "any paired device that may see the
+  described interface" may see it; sending is bounded by T10. Why: the
+  Act tier exists so that reaching a session from a phone takes three human
+  steps; an agent-drawn button must not be a fourth door that takes none.
 
 ## Observe
 
-A2UI reports errors and never success, and "the daemon broadcast it" is not
-"the person can see it".
+Per A2UI's README, its renderer reports errors and never success (the spike
+did not verify this beyond what the direction doc's spike result states).
+Either way, "the daemon broadcast it" is not "the person can see it", so
+the host needs its own report.
 
 - **Drawn** means: this device has applied this version of the described
   interface to a pane it has materialised, with no renderer errors for that
@@ -394,8 +576,8 @@ A2UI reports errors and never success, and "the daemon broadcast it" is not
   scrolling never chains into a neighbouring pane. The spike passed all of
   these; they become criteria.
 - **iPhone and iPad.** SwiftUI. Same content as the Mac, subject to T7. Slice
-  1 has no intents, so the iPhone's network-peer limits do not bite until
-  slice 2.
+  1 has no intents, so the device rules for sending (T10) do not bite until
+  slice 2; T7's audience rule bites from slice 1.
 - **The daemon (Rust).** Emits A2UI for its own described interfaces and
   accepts, checks against the trust rules, stores and relays agents'. Not
   attempted in the spike. What slice 1 must learn and record: whether plain
@@ -415,17 +597,27 @@ Parity:
 - For any `json_snapshot` value an agent can push today, the pane shows the
   same keys and values, in the same order, on Mac and on iPhone/iPad.
 - A string value containing markdown link or image syntax is shown as text;
-  no link becomes tappable and nothing is loaded (T2).
+  no link becomes tappable and nothing is loaded (T2's slice 1 rule, which is
+  stricter than T5).
 - No pane that held a `json_snapshot` before the change shows "waiting for
   content…" in a situation where it showed content before.
 - `set_pane_content` with a `json_snapshot` is accepted and refused exactly
   as today, except for the new `too_large` limit, which names itself.
 
+Audience (T7, new behaviour):
+- A `json_snapshot` pushed by an agent in a sensitive focus into a pane of an
+  ordinary focus never reaches an iPhone, iPad or another host: not when it
+  is pushed, not on a later attach, not after a daemon restart.
+- A `json_snapshot` pushed into a pane of a sensitive focus never reaches
+  them, whoever pushed it (as today).
+
 Replay and restart (new behaviour):
-- An iPhone that connects after an agent pushed a `json_snapshot` shows it
-  with no further agent action.
+- An iPhone that connects after an agent pushed a `json_snapshot`, where the
+  iPhone would receive that content today (T7), shows it with no further
+  agent action.
 - After the Mac app is quit and relaunched, the pane shows the same content.
-- After the daemon restarts, the pane shows the same content.
+- After the daemon restarts, the pane shows the same content, and its
+  audience is unchanged.
 - After the pane is removed or the focus's panes are reset, the content does
   not come back on any device, nor after a restart.
 
@@ -435,7 +627,8 @@ Observe:
   unknown, never as drawn.
 
 Appearance (judged by the operator at a screen):
-- In Dark and in Light, at pane opacity 0.5 and 0.9, the operator judges the
+- In Dark and in Light, at pane opacity 0.5 and 0.9 (the range the operator
+  judged comfortable on 2026-11-30), the operator judges the
   composed `json_snapshot` to look at least as good as the native view it
   replaces, and to belong in the app.
 - No A2UI default card fill, shadow or bordered text field is visible.
@@ -461,28 +654,73 @@ Evidence the spike left open, which slice 1 must measure or close:
 
 ### Slice 2: agent-authored described interfaces (written now, so the rules are fixed first)
 
-- A described interface naming `Modal`, `Video`, `AudioPlayer`, or an
-  `Image` with a URL is refused with a reason naming the component or rule,
-  and the pane is unchanged.
+- A described interface from an agent naming `Image` (with any source),
+  `Modal`, `Video`, `AudioPlayer` or a daemon-only custom component (such as
+  the PR row) is refused with a reason naming the component or rule, and the
+  pane is unchanged.
 - A described interface over 500 components or with a data model over 1 MB
   is refused as `too_large`, and the pane is unchanged.
 - Every agent-authored described interface is drawn inside a frame naming
-  its focus tag, on every device; no content it sends can hide or cover the
-  frame or draw outside its pane.
+  the focus tag of the session that sent it, on every device. Written by an
+  agent of focus A into a pane of focus B, the frame names A, not B. No
+  content it sends can hide or cover the frame or draw outside its pane.
 - Tapping a button delivers its intent's name and declared values to the
-  authoring agent, and to no other session.
+  authoring agent (focus A in the case above, not B), and to no other
+  session.
+- **An intent never appears to the agent as a message from the person.** It
+  arrives marked as a notice naming the pane, the device and the intent,
+  with submitted values set apart as data; it is never combined with a
+  message the person typed; this holds whether the agent was idle or
+  mid-turn when the tap happened.
 - An intent not declared by the described interface does nothing, the
   control shows it was not accepted, and the agent is told.
 - Text typed into a field and not submitted is not present on any other
   device and not in the daemon's stored state.
 - A link to a non-`https:` address does nothing when tapped; an `https:`
-  link shows its destination host before it is opened.
-- A described interface in a sensitive focus never reaches an iPhone, iPad or
-  another host; one an agent marks sensitive behaves the same in an
-  otherwise ordinary focus.
+  link shows its destination host before it is opened. No other control
+  opens anything.
+- A described interface in a sensitive focus's pane, or sent by an agent in
+  a sensitive focus into any pane, never reaches an iPhone, iPad or another
+  host; one an agent marks sensitive behaves the same in an otherwise
+  ordinary focus.
 - When the authoring session ends, the content stays, its controls are
   disabled, and the frame says the agent has ended.
-- No approval or decision is ever shown inside a pane.
+- No tool approval, decision or grant is ever asked for inside a pane.
+- A `json_snapshot` is drawn inside the frame, naming the session that
+  pushed it.
+
+Devices sending intents (T10). Exactly one of the two criteria below holds,
+per open question 2; the choice is a one-line edit:
+- *(Recommended: every intent needs Act.)* A device on Watch, a device the
+  focus's host has not accepted, or a device with no open Act session sees
+  the described interface but its controls are disabled with "Answer it on
+  <host>"; any agent intent it sends (by a scripted client too) is refused at
+  the host with a reason and never reaches the agent.
+- *(Alternative: only typed text needs Act.)* A device on Watch may send an
+  agent intent that carries no typed text; an intent that carries typed text
+  from a device on Watch, not accepted by the host, or with no open Act
+  session is refused at the host with a reason and never reaches the agent,
+  and its text field shows "Answer it on <host>".
+
+Under either answer:
+- An agent intent sent from a device that is allowed to send arrives at most
+  once, counts against the device's Act rate limits, is labelled with the
+  device in its notice, and is listed in the host's Device activity log; a
+  refused one is listed there with its reason.
+- No device sends agent intents to a work-egress host, a host that does not
+  share transcripts, or a sensitive or protected-repository session.
+
+### Slice 3: the PR queue (requirements fixed now; criteria written with the slice)
+
+- The iPhone and iPad keep Approve exactly as today: a swipe, then a
+  confirmation naming the repository and PR number, and nothing reaches
+  GitHub until the confirmation is tapped. The PR approved is the one the
+  daemon's queue names for that row, whatever the described interface's
+  data says.
+- On the Mac, the queue shows **no** Approve control (open question 1,
+  recommended). *Alternative, if the operator keeps the item:* the Mac's
+  Approve item is shown disabled with a line saying it is not available on
+  the Mac yet, and choosing it does nothing.
 
 ## In scope
 
@@ -490,6 +728,7 @@ Evidence the spike left open, which slice 1 must measure or close:
 - Slice 1 (`json_snapshot`) end to end on Mac and iPhone/iPad.
 - The requirements for slices 2 and 3, so the plan for slice 1 does not
   close doors on them.
+- Audience from the author as well as the pane (T7), from slice 1.
 - The observe extension for described interfaces.
 - Restyling the basic catalog for Nostromo, including under frosted panes.
 
@@ -503,8 +742,14 @@ Evidence the spike left open, which slice 1 must measure or close:
   whether an agent could later replace them with described interfaces is a
   separate question.
 - An origin allowlist for images (T1, rejected for now).
-- Writing our own A2UI renderer. That is the fallback only if the official
-  one fails, which the spike did not show.
+- Writing our own A2UI renderer, and sizing it (direction doc review note
+  8). That is the fallback only if the official one fails, which the spike
+  did not show.
+- A working Approve on the Mac (its own change; see open question 1).
+- Restricting which focuses' panes an agent may write into (T7 records
+  today's behaviour; changing it is a separate decision).
+- Changing the device Act tier itself. This PRD only says where intents sit
+  under it.
 - Moving `loading` and `error` into Hudson's pane state.
 - Any web renderer, and Maisie.
 - Upgrading A2UI past the pin. An upgrade is its own change, with the
@@ -524,13 +769,20 @@ Evidence the spike left open, which slice 1 must measure or close:
 - **Two looks during migration.** Until slice 3, the queue is native and
   `json_snapshot` is A2UI. If they diverge visibly, the app looks patched.
   The appearance criteria are meant to catch this.
-- **A2UI moves under us.** v0.9 to v1.0 broke catalogs. The pin protects us
-  until we choose to move; the cost is that upstream fixes need a deliberate
-  upgrade.
+- **A2UI moves under us.** Its v0.9 to v1.0 step renamed messages, changed
+  the MIME type, removed theming and made v0.9 catalogs unusable as they
+  were (source: Hudson's `docs/content.md` and `docs/prior-art.md`, from
+  A2UI's own v0.9 to v1.0 evolution guide). The pin protects us until we
+  choose to move; the cost is that upstream fixes need a deliberate upgrade.
 - **Persisting agent content.** Surviving a restart means agent-composed
   content, possibly quoting mail or tickets, is now kept on disk where before
-  it was not. It is kept with the same protection as the pane store, and
-  removed with its pane.
+  it was not. The requirement: it is no more readable on disk than the pane
+  content Nostromo already keeps there, it stays on the Mac that runs the
+  daemon, it keeps its author's sensitivity (T7), and it is gone from disk
+  when its pane is removed or the panes are reset. How is Archie's.
+- **Intents as a second door.** If T10 is not held, an agent-drawn form
+  becomes a way to reach a session from a phone without the Act grant. The
+  slice 2 device criteria exist to catch that.
 
 ## Questions put to the operator, and his answers
 
@@ -550,10 +802,38 @@ Hammer answered all four on 2026-11-30, each as recommended.
    paired device that may see the described interface,** because an intent
    carries no authority and goes only to the agent that asked. The
    alternative is Mac-only, as document buttons are today, which would make
-   composed forms useless away from the desk. This sits beside the device
-   Act tier, which governs a device sending messages to a session; the plan
-   must say how the two relate.
+   composed forms useless away from the desk. **Refined after review
+   (2026-11-30):** "may see" stands as answered; sending is bounded by T10.
+   A device that cannot send to a session today does not gain that ability
+   through a described interface, so sending an agent intent from a phone or
+   tablet is held to the device Act tier (see "Which devices may send
+   intents"). This is a privilege boundary, so it is fixed here, not left to
+   the plan. What is still open is only how far Act reaches (open question
+   2 below).
 4. **Is "described interface" the word?** **Answer: yes.** It is the term
    Hudson's prior-art notes already use for A2UI's category, and it cannot be
    mistaken for a layout. "Composed pane" is acceptable in conversation for
    the pane that holds one, never for the tree itself.
+
+## Open questions (raised by the review of 2026-11-30)
+
+1. **The Mac's Approve item in slice 3: remove it, or keep it inert?**
+   Today the Mac queue's context menu shows Approve and it does nothing.
+   **Recommended: remove it in slice 3** and add a working Mac Approve as
+   its own change, because a consequential control that silently does
+   nothing teaches the operator that buttons lie. The alternative keeps the
+   item, shown disabled and saying it is not available on the Mac yet. Not
+   offered: wiring it inside slice 3, which turns a parity slice into a new
+   consequential action. The slice 3 criterion is written both ways.
+2. **Does every agent intent from a phone or tablet need Act, or only one
+   carrying typed text?** **Recommended: every intent.** The Act tier
+   already counts answering a session's own multiple-choice question as an
+   Act verb, and Watch "answers nothing"; a tap on an agent's choice
+   buttons is the same act. The alternative lets Watch devices tap and
+   choose but not submit text: more useful on an un-granted phone, but it
+   makes Watch answer things, and a choice can steer an agent as surely as
+   a sentence. Either way, intents from devices are added to the Act
+   tier's list of what a device may do, which amends
+   `docs/prds/device-chat-and-perri-review.md` ("Watch, plus exactly"
+   five verbs); that edit should be made in the same breath. The slice 2
+   criterion is written both ways.
