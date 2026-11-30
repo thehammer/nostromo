@@ -148,6 +148,11 @@ Returns Perri's live PR review queue (all three buckets).
 }
 ```
 
+The queue refreshes from the event plane: a relay event that requests or removes the user's review
+updates that one PR, besides the full fetch every 60 s. With `perri_review_wake = true` the built-in
+Perri focus is also told about a new request (see "Review requests (Perri)" in
+[`docs/mother-focus.md`](../mother-focus.md)).
+
 Source: `src/mcp/tools/perri.rs`
 
 ---
