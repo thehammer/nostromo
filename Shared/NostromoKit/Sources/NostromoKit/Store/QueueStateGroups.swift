@@ -135,7 +135,6 @@ public enum QueueStateGroups {
     private static func statusLine(for row: MergedQueueRow) -> String? {
         if let job = row.job {
             if let line = clean(job.statusLine) { return line }
-            if let facts = clean(job.statusFacts.joined(separator: " · ")) { return facts }
             if row.jobState == "awaiting", !row.needsYou, let paused = job.pausedReason {
                 return ReasonPhrases.reason(pausedReason: paused, activity: job.crew.activity)
             }

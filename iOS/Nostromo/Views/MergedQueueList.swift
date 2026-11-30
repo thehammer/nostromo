@@ -1,8 +1,9 @@
 // Nostromo iOS — MergedQueueList.swift
 //
 // The Queue tab over the WebSocket transport: one merged list across Macs (Q8, PRD AC52, AC53).
-// Grouped by state like the Mac's Mother pane (Needs you first); see QueueStateGroups. Every row carries its Mac's name only when the list holds rows
-// from more than one Mac, or while the scope is a group of Macs (All, Work, Personal). It is
+// Grouped by state like the Mac's Mother pane (Needs you first); see QueueStateGroups.
+// Every row carries its Mac's name only when the list holds rows from more than one Mac, or while
+// the scope is a group of Macs (All, Work, Personal). It is
 // read-only: no cancel, retry, answer or approve control (B10). A work host's row is a fixed phrase;
 // tapping it opens a card that says where the details are. A satellite's held decision or approval
 // is a row that says to answer it on the Mac. A Mac that is not connected shows its last-known rows
