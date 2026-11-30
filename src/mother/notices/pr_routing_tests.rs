@@ -1581,3 +1581,129 @@ fn stored_claims_are_not_loaded_with_routing_off_and_the_next_write_drops_the_ke
     r.after(30 * SEC);
     assert!(stored_claims(&r).is_none(), "{}", store_json(&r));
 }
+
+// ── self-echo: what counts as the focus's own push ──────────────────────────
+
+/// A push 60 s after a turn of F ended with `end`, then a failing check on
+/// the new head (it wakes, so the update shows whether the push was told).
+fn update_after_a_turn_ended_with(end: TurnEvent, idle_before: bool) -> String {
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, Some(H1));
+    if idle_before {
+        r.advance(10 * MIN);
+    }
+    r.user_turn_starts(F);
+    r.turn(F, end);
+    r.advance(60 * SEC);
+    push(&r, 7, Some(H2));
+    check(&r, "build", "failure", H2);
+    r.after(30 * SEC);
+    r.last_delivery(F).fresh
+}
+
+#[test]
+fn a_push_after_a_completed_or_exited_turn_is_self_echo_and_after_a_discarded_one_it_is_told() {
+    assert_eq!(
+        update_after_a_turn_ended_with(TurnEvent::Completed, false),
+        update(BUILD_FAILED)
+    );
+    assert_eq!(
+        update_after_a_turn_ended_with(TurnEvent::Exited, false),
+        update(BUILD_FAILED)
+    );
+    // The discarded turn did not run: no window opens, and the push is news.
+    assert_eq!(
+        update_after_a_turn_ended_with(TurnEvent::Discarded, true),
+        update("new commit bbbb2222; check failed: &quot;build&quot;")
+    );
+}
+
+// ── the claim's head and the relay ──────────────────────────────────────────
+
+#[test]
+fn a_snapshot_read_before_a_push_does_not_move_the_head_back() {
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, Some(H1));
+    r.user_turn_starts(F);
+    r.turn_ends(F);
+    push(&r, 7, Some(H2));
+    // The list was read before the push: it still shows the old head.
+    claim_pr(&r, F, 7, Some(H1));
+    check(&r, "build", "failure", H2);
+    r.after(30 * SEC);
+    assert_eq!(r.last_delivery(F).fresh, update(BUILD_FAILED));
+}
+
+#[test]
+fn a_snapshot_with_a_head_the_relay_never_showed_is_taken() {
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, Some(H1));
+    r.user_turn_starts(F);
+    r.turn_ends(F);
+    push(&r, 7, Some(H2));
+    claim_pr(&r, F, 7, Some(H3));
+    check(&r, "build", "failure", H2);
+    check(&r, "lint", "failure", H3);
+    r.after(30 * SEC);
+    assert_eq!(
+        r.last_delivery(F).fresh,
+        update("check failed: &quot;lint&quot;"),
+        "H3 is the head now; H2 is stale"
+    );
+}
+
+// ── the relay's check_suite pseudo-check ────────────────────────────────────
+
+#[test]
+fn a_failing_suite_beside_a_failing_run_tells_one_failure_and_a_passing_suite_counts_for_nothing() {
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, Some(H1));
+    check(&r, "check_suite", "failure", H1);
+    check(&r, "build", "failure", H1);
+    r.after(30 * SEC);
+    assert_eq!(r.last_delivery(F).fresh, update(BUILD_FAILED));
+    r.notice_turn(F);
+
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, Some(H1));
+    check(&r, "lint", "failure", H1);
+    check(&r, "check_suite", "success", H1);
+    check(&r, "build", "success", H1);
+    r.after(30 * SEC);
+    assert_eq!(
+        r.last_delivery(F).fresh,
+        update("check failed: &quot;lint&quot;; 1 check passed")
+    );
+}
+
+// ── the loop guard with routing off ─────────────────────────────────────────
+
+const URL8: &str = "https://github.com/Acme/App/pull/8";
+
+#[test]
+fn with_routing_off_a_push_during_a_notice_turn_counts_only_for_a_pr_told_directly() {
+    /// Four notices about PR 8, each followed by a push to `push_to` during
+    /// its turn: how many reach the focus without the user.
+    fn delivered(push_to: u64) -> usize {
+        let r = Rig::with_pr_routing_and_store();
+        r.jobs(&[]);
+        claim_pr(&r, F, 7, Some(H1));
+        r.tick();
+        // A restart with routing off: the stored claim is not loaded.
+        let r = r.restart_with_routing(false);
+        for k in 1..=4 {
+            assert!(r
+                .engine
+                .pr_notice(F, REPO, 8, URL8, &format!("{k} new comments")));
+            r.after(30 * SEC);
+            r.notice_turn_starts(F);
+            push(&r, push_to, None);
+            r.turn_ends(F);
+            r.advance(MIN);
+        }
+        r.after(2 * HOUR);
+        pr_deliveries(&r, F).len()
+    }
+    assert_eq!(delivered(7), 4, "a claim in the store is nobody's work");
+    assert_eq!(delivered(8), 3, "the PR told directly counts");
+}
