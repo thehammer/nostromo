@@ -768,8 +768,9 @@ def check_unread_glyph_uses_opacity_not_conditional_insertion(files):
     which Nostromo's CI cannot read. What is checkable here is that the host
     wrapper does not reintroduce an indicator of its own: no `Circle()`, no
     `if unread`/`if isUnread` insertion, and `isUnread` is handed to
-    `TabStrip(`. Hudson does not yet pin the opacity invariant with its own
-    test (follow-up in the Hudson repository). A missing file is a violation.
+    `TabStrip(`. Hudson pins the opacity invariant with its own test,
+    `swift/Tests/HudsonSwiftUITests/ContainerInvariantTests.swift`, since
+    959a118 (Hudson #16). A missing file is a violation.
     """
     violations = []
     match = next(((p, s) for p, s in files if os.path.basename(p) == "TabStripView.swift"), None)
@@ -1105,7 +1106,8 @@ def check_region_container_reuses_the_shared_tab_strip(files):
     A region's strip is drawn by Hudson's `RegionContainer`, which
     instantiates the same `TabStrip` that `TabStripView` wraps for the
     compact presentation, so the strip cannot drift between widths. Hudson
-    does not yet pin that with a test of its own (follow-up in Hudson). Here
+    pins that in `swift/Tests/HudsonSwiftUITests/ContainerInvariantTests.swift`
+    since 959a118 (Hudson #16). Here
     we check that the wrapper exists, compact uses it, and the region
     wrapper has no `ScrollView(.horizontal` or `TabStrip`/`TabStripView`.
     """
@@ -1124,6 +1126,45 @@ def check_region_container_reuses_the_shared_tab_strip(files):
     rc = _strip_line_comments(rc)
     if re.search(r"ScrollView\(\s*\.horizontal", rc) or re.search(r"\bTabStrip(View)?\(", rc):
         violations.append((rc_path, "RegionContainerView.swift builds a tab strip of its own — a region's strip is drawn by Hudson's RegionContainer"))
+    return violations
+
+
+#: UIKit-backed views that are never pane content, so never inside a Hudson
+#: RegionContainer. Every other one must honour Hudson's isFrontmostPane.
+PLATFORM_VIEW_OUTSIDE_PANES_ALLOWLIST = ("QRScannerView.swift",)
+
+_PLATFORM_VIEW_RE = re.compile(r"\bUIView(Controller)?Representable\b")
+
+
+def check_platform_views_in_ios_read_is_frontmost_pane(files):
+    """Every UIKit-backed view in the iOS app reads `isFrontmostPane`, unless
+    it is allowlisted as never being pane content.
+
+    Hudson's `RegionContainer` hides a non-selected tab's content by opacity,
+    marks it `isFrontmostPane == false` and `.disabled`. That reaches SwiftUI
+    controls but not a UIKit view, which can keep first responder (and the
+    keyboard) while invisible. The contract (Hudson docs/bindings.md,
+    "Frontmost panes and the keyboard"): a platform-view pane resigns first
+    responder when `isFrontmostPane` becomes `false`; the host, not Hudson,
+    decides whether a pane claims the keyboard after a selection.
+
+    No iOS pane is UIKit-backed today, so the only representable
+    (`QRScannerView`, pairing flow) is allowlisted. The first new one must
+    read `isFrontmostPane` or be added to the allowlist as not-a-pane.
+
+    A text heuristic: it proves the value is read, not that the resign is
+    correct; the manual checks cover that.
+    """
+    violations = []
+    for path, source in files:
+        stripped = _strip_line_comments(source)
+        match = _PLATFORM_VIEW_RE.search(stripped)
+        if not match:
+            continue
+        if os.path.basename(path) in PLATFORM_VIEW_OUTSIDE_PANES_ALLOWLIST:
+            continue
+        if "isFrontmostPane" not in stripped:
+            violations.append((path, f"{match.group(0)} wraps a UIKit view but never reads isFrontmostPane — a platform-view pane must resign first responder when Hudson hides it (Hudson docs/bindings.md)"))
     return violations
 
 
@@ -1787,6 +1828,7 @@ CHECKS = (
     check_region_container_computes_no_layout_fraction,
     check_no_scroll_restore_key_in_view_state,
     check_region_container_reuses_the_shared_tab_strip,
+    check_platform_views_in_ios_read_is_frontmost_pane,
     check_code_surface_no_truncation,
     check_code_surface_no_horizontal_panning,
     check_code_surface_gutter_top_aligned_wrapping_column,
@@ -3014,6 +3056,33 @@ class RegionContainerReusesTheSharedTabStripTests(unittest.TestCase):
         self.assertEqual(len(check_region_container_reuses_the_shared_tab_strip([("Other.swift", "x")])), 2)
 
 
+class PlatformViewsReadIsFrontmostPaneTests(unittest.TestCase):
+    def test_bites_on_a_view_representable_that_never_reads_the_value(self):
+        files = [("Wrapped.swift", "struct T: UIViewRepresentable {}")]
+        violations = check_platform_views_in_ios_read_is_frontmost_pane(files)
+        self.assertEqual(len(violations), 1)
+        self.assertIn("isFrontmostPane", violations[0][1])
+
+    def test_bites_on_a_view_controller_representable(self):
+        files = [("Wrapped.swift", "struct T: UIViewControllerRepresentable {}")]
+        self.assertEqual(len(check_platform_views_in_ios_read_is_frontmost_pane(files)), 1)
+
+    def test_passes_when_the_file_reads_the_environment_value(self):
+        source = "struct T: UIViewRepresentable {\n  @Environment(\\.isFrontmostPane) var front\n}"
+        self.assertEqual(check_platform_views_in_ios_read_is_frontmost_pane([("Wrapped.swift", source)]), [])
+
+    def test_passes_for_an_allowlisted_file_by_name(self):
+        files = [("iOS/Nostromo/Views/Pairing/QRScannerView.swift", "struct Q: UIViewControllerRepresentable {}")]
+        self.assertEqual(check_platform_views_in_ios_read_is_frontmost_pane(files), [])
+
+    def test_a_mention_only_in_a_comment_still_bites(self):
+        source = "// TODO read isFrontmostPane\nstruct T: UIViewRepresentable {}"
+        self.assertEqual(len(check_platform_views_in_ios_read_is_frontmost_pane([("Wrapped.swift", source)])), 1)
+
+    def test_passes_on_a_file_with_no_representable(self):
+        self.assertEqual(check_platform_views_in_ios_read_is_frontmost_pane([("Plain.swift", "struct V: View {}")]), [])
+
+
 # --------------------------------------------------------------------------
 # ios-curated-view-parity W7 — the `code` surface
 # --------------------------------------------------------------------------
@@ -3651,6 +3720,19 @@ class RealIOSTreeTests(unittest.TestCase):
     def test_region_container_reuses_the_shared_tab_strip(self):
         violations = check_region_container_reuses_the_shared_tab_strip(self.files)
         self.assertEqual(violations, [], violations)
+
+    def test_every_platform_view_honours_is_frontmost_pane(self):
+        violations = check_platform_views_in_ios_read_is_frontmost_pane(self.files)
+        self.assertEqual(violations, [], violations)
+
+    def test_the_platform_view_allowlist_is_not_stale(self):
+        by_name = {os.path.basename(p): s for p, s in self.files}
+        for name in PLATFORM_VIEW_OUTSIDE_PANES_ALLOWLIST:
+            self.assertIn(name, by_name, f"{name} is allowlisted but no longer exists")
+            self.assertTrue(
+                _PLATFORM_VIEW_RE.search(_strip_line_comments(by_name[name])),
+                f"{name} is allowlisted but no longer declares a representable",
+            )
 
     def test_code_surface_no_truncation(self):
         violations = check_code_surface_no_truncation(self.files)
