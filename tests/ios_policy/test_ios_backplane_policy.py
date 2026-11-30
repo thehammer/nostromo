@@ -431,6 +431,8 @@ HOSTED_WHOLE_FILES = (
     os.path.join(IOS_DIR, "Views", "HostScopePicker.swift"),
     os.path.join(IOS_DIR, "Views", "MergedQueueList.swift"),
     os.path.join(IOS_DIR, "Views", "FocusListView.swift"),
+    os.path.join(IOS_DIR, "Views", "HostedChatView.swift"),
+    os.path.join(IOS_DIR, "Views", "TranscriptBlocks.swift"),
 )
 PERRI_VIEW = os.path.join(IOS_DIR, "Views", "PerriView.swift")
 DAEMON_STORE = os.path.join(KIT_DIR, "NostromoKit", "Store", "DaemonStore.swift")
@@ -518,6 +520,16 @@ class HostedContentReadOnlyPolicyTests(unittest.TestCase):
     def test_no_hosted_code_names_an_answering_or_mutating_call(self):
         self.assertEqual(answering_call_violations(hosted_regions()), [])
 
+    def test_the_shared_transcript_blocks_are_scanned_and_bite_on_a_send(self):
+        # Mutation: `store.send` added inside `BlockView` in TranscriptBlocks.swift.
+        path = os.path.join(IOS_DIR, "Views", "TranscriptBlocks.swift")
+        self.assertIn(path, HOSTED_WHOLE_FILES)
+        real = _read(path)
+        self.assertEqual(answering_call_violations([(path, real)]), [])
+        mutated = real.replace("struct BlockView: View {", "struct BlockView: View {\n    func x() { store.send(m) }", 1)
+        self.assertNotEqual(mutated, real)
+        self.assertTrue(answering_call_violations([(path, mutated)]))
+
     def test_the_hosted_handler_sends_nothing(self):
         text = dict(hosted_regions())["DaemonStore.swift (handle(_:host:))"]
         self.assertNotIn("send(", text)
@@ -541,7 +553,7 @@ class HostedContentReadOnlyPolicyTests(unittest.TestCase):
         routed = ("DynamicFocusView(tag: meta.tag, displayName: label, agentName: meta.agentName, "
                   "viewName: meta.displayName, client: store.client)")
         # (a) the satellite's Button now opens the primary's focus view
-        a = real.replace("hostedSelection = HostedFocusSelection(", routed + "\n hostedSelection = HostedFocusSelection(", 1)
+        a = real.replace("let selection = HostedFocusSelection(", routed + "\n let selection = HostedFocusSelection(", 1)
         self.assertNotEqual(a, real)
         self.assertTrue(focus_list_routing_violations(a))
         # (b) only the client is reached from the satellite's sheet or elsewhere
@@ -557,7 +569,7 @@ class HostedContentReadOnlyPolicyTests(unittest.TestCase):
         self.assertNotEqual(d, real)
         self.assertTrue(focus_list_routing_violations(d))
         # (e) a NavigationLink to the transcript in the satellite branch
-        e = real.replace("hostedSelection = HostedFocusSelection(", "_ = NavigationLink(destination: TranscriptView())\n hostedSelection = HostedFocusSelection(", 1)
+        e = real.replace("let selection = HostedFocusSelection(", "_ = NavigationLink(destination: TranscriptView())\n let selection = HostedFocusSelection(", 1)
         self.assertTrue(focus_list_routing_violations(e))
 
     def test_ignores_the_primary_branch_and_comments_in_the_satellite_branch(self):

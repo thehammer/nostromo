@@ -17,6 +17,14 @@ companion "bites" test on a synthetic file proving it fails when the rule is bro
    `ContentCache.record` (the transcript cache is kept apart from the allow-listed content cache).
 4. allow_list_violations: the transport's `allowedTypes` names none of the verbs that change state.
 
+Slice 3 (the iOS view) adds, over `iOS/Nostromo/Views/`:
+
+5. chat_view_violations: `HostedChatView.swift` has no composer, send, Stop or primary-client name,
+   and passes `canAnswer: false` to every `TurnCard`.
+6. transcript_view_violations: `TranscriptView.swift` never passes `expandableTools`.
+7. focus_list_chat_violations: `FocusListView.swift` chooses the chat only behind one
+   `egress == .personal` check inside the satellite branch, and still presents `HostedFocusSheet`.
+
 This suite must never report a skip (CI greps for skips); SuiteNeverSkipsTests guards it.
 
 Run with:
@@ -240,6 +248,152 @@ class AllowListBitesTests(unittest.TestCase):
 
     def test_a_missing_list_is_an_error_not_a_pass(self):
         self.assertTrue(allow_list_violations("// gone"))
+
+
+# --------------------------------------------------------------------------
+# Slice 3: the iOS view
+# --------------------------------------------------------------------------
+
+VIEWS_DIR = os.path.join(REPO_ROOT, "iOS", "Nostromo", "Views")
+CHAT_VIEW = os.path.join(VIEWS_DIR, "HostedChatView.swift")
+TRANSCRIPT_BLOCKS = os.path.join(VIEWS_DIR, "TranscriptBlocks.swift")
+TRANSCRIPT_VIEW = os.path.join(VIEWS_DIR, "TranscriptView.swift")
+FOCUS_LIST = os.path.join(VIEWS_DIR, "FocusListView.swift")
+
+CHAT_VIEW_FORBIDDEN = re.compile(
+    r"\bTextField\b|\bTextEditor\b|\.onSubmit\b|\bClientSession\w*|\bstore\.client\b|\bcanMutate\b"
+    r'|Button\(\s*"Stop"|Button\(\s*"Send"|\.send\('
+    # the primary's own transcript or pane machinery: a tag collides across Macs (see FocusListView)
+    r"|\bTranscriptView\b|\bDynamicFocusView\b|transcriptStore\(|selectPane\(")
+
+
+def _call_text(code, start):
+    """The balanced `( ... )` text of the call whose `(` is at `start` ('' when unbalanced)."""
+    depth = 0
+    for i in range(start, len(code)):
+        if code[i] == "(":
+            depth += 1
+        elif code[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return code[start:i + 1]
+    return ""
+
+
+def _brace_end(code, open_index):
+    depth = 0
+    for i in range(open_index, len(code)):
+        if code[i] == "{":
+            depth += 1
+        elif code[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return -1
+
+
+def chat_view_violations(source):
+    code = _strip_line_comments(source)
+    out = ["names %r" % m.group(0) for m in CHAT_VIEW_FORBIDDEN.finditer(code)]
+    cards = list(re.finditer(r"\bTurnCard\(", code))
+    if not cards:
+        out.append("renders no TurnCard: the scan is stale")
+    for m in cards:
+        if not re.search(r"canAnswer:\s*false\b", _call_text(code, m.end() - 1)):
+            out.append("a TurnCard without canAnswer: false")
+    return out
+
+
+def question_prompt_violations(source):
+    """Every shared `AskQuestionPrompt(` call passes `canAnswer: canAnswer`, so the hosted view's
+    `false` (and `TurnCard`'s own plumbing) cannot be bypassed by a literal `true`."""
+    code = _strip_line_comments(source)
+    calls = list(re.finditer(r"\bAskQuestionPrompt\(", code))
+    if not calls:
+        return ["no AskQuestionPrompt call: the scan is stale"]
+    return ["an AskQuestionPrompt call without `canAnswer: canAnswer`" for m in calls
+            if not re.search(r"canAnswer:\s*canAnswer\b", _call_text(code, m.end() - 1))]
+
+
+def transcript_view_violations(source):
+    return ["passes expandableTools"] if "expandableTools" in _strip_line_comments(source) else []
+
+
+def focus_list_chat_violations(source):
+    code = _strip_line_comments(source)
+    out = []
+    checks = list(re.finditer(r"egress\s*==\s*\.personal", code))
+    if len(checks) != 1:
+        out.append("expected exactly one `egress == .personal` check, found %d" % len(checks))
+    else:
+        guard = re.search(r"\bif\s+section\.host\.isPrimary\s*\{", code)
+        end = _brace_end(code, guard.end() - 1) if guard else -1
+        if end < 0 or checks[0].start() < end:
+            out.append("the personal-egress check is not in the satellite branch")
+    if not re.search(r"\.sheet\(item:[^)]*\)\s*\{[^}]*HostedFocusSheet\(", code):
+        out.append("HostedFocusSheet is no longer presented")
+    if "HostedChatView(" not in code:
+        out.append("the chat is never presented")
+    return out
+
+
+class ChatViewPolicyTests(unittest.TestCase):
+    def test_the_real_files_pass(self):
+        self.assertEqual(chat_view_violations(_read(CHAT_VIEW)), [])
+        self.assertEqual(transcript_view_violations(_read(TRANSCRIPT_VIEW)), [])
+        self.assertEqual(question_prompt_violations(_read(TRANSCRIPT_BLOCKS)), [])
+        self.assertEqual(focus_list_chat_violations(_read(FOCUS_LIST)), [])
+
+    def test_chat_view_bites_on_each_forbidden_name(self):
+        real = _read(CHAT_VIEW)
+        for bad in ('TextField("m", text: $t)', "TextEditor(text: $t)", "x.onSubmit { }", "ClientSessionSend(tag: t)",
+                    "_ = store.client", "if chat.canMutate { }", 'Button("Stop") { }', 'Button("Send") { }',
+                    "client.send(m)"):
+            self.assertTrue(chat_view_violations(real + "\n" + bad), bad)
+
+    def test_chat_view_bites_on_the_primarys_transcript_and_pane_machinery(self):
+        # Mutation: HostedChatView renders the primary's TranscriptView / calls store.transcriptStore(for:).
+        real = _read(CHAT_VIEW)
+        for bad in ("TranscriptView(tag: tag)", "_ = store.transcriptStore(for: tag)",
+                    "DynamicFocusView(tag: tag)", "store.selectPane(id)"):
+            self.assertTrue(chat_view_violations(real + "\n" + bad), bad)
+
+    def test_question_prompt_bites_on_a_literal_can_answer(self):
+        # Mutation: the shared AskQuestionPrompt call changed to `canAnswer: true`.
+        real = _read(TRANSCRIPT_BLOCKS)
+        mutated = real.replace("canAnswer: canAnswer\n            )", "canAnswer: true\n            )")
+        self.assertNotEqual(mutated, real)
+        self.assertTrue(question_prompt_violations(mutated))
+        self.assertTrue(question_prompt_violations("// AskQuestionPrompt(canAnswer: canAnswer)"))
+
+    def test_chat_view_bites_on_a_turn_card_that_can_answer(self):
+        real = _read(CHAT_VIEW)
+        self.assertNotEqual(real.replace("canAnswer: false", "canAnswer: true"), real)
+        self.assertTrue(chat_view_violations(real.replace("canAnswer: false", "canAnswer: true")))
+        self.assertTrue(chat_view_violations(real.replace("canAnswer: false, ", "")))
+
+    def test_chat_view_ignores_a_comment_naming_a_composer(self):
+        self.assertEqual(chat_view_violations(_read(CHAT_VIEW) + "\n// no TextField here\n"), [])
+
+    def test_transcript_view_bites_on_expandable_tools(self):
+        real = _read(TRANSCRIPT_VIEW)
+        edited = real.replace("onAnswer: { store.send($0) })", 'onAnswer: { store.send($0) }, expandableTools: "h")')
+        self.assertNotEqual(edited, real)
+        self.assertTrue(transcript_view_violations(edited))
+
+    def test_focus_list_bites_when_the_chat_check_is_wrong(self):
+        real = _read(FOCUS_LIST)
+        # a second egress check, an egress check outside the satellite branch, none at all
+        self.assertTrue(focus_list_chat_violations(real + "\nlet z = host.egress == .personal\n"))
+        outside = "let z = e.egress == .personal\n" + real.replace("egress == .personal", "x")
+        self.assertTrue(focus_list_chat_violations(outside))
+        self.assertTrue(focus_list_chat_violations(real.replace("egress == .personal", "true")))
+
+    def test_focus_list_bites_when_the_sheet_is_dropped(self):
+        real = _read(FOCUS_LIST)
+        dropped = real.replace("HostedFocusSheet(selection: selection)", "EmptyView()", 1)
+        self.assertNotEqual(dropped, real)
+        self.assertTrue(focus_list_chat_violations(dropped))
 
 
 class SuiteNeverSkipsTests(unittest.TestCase):
