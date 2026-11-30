@@ -1,8 +1,9 @@
 // Nostromo iOS — MergedQueueList.swift
 //
 // The Queue tab over the WebSocket transport: one merged list across Macs (Q8, PRD AC52, AC53).
-// "Needs you" first, then recency. Every row carries its Mac's name only when the list holds rows
-// from more than one Mac, or while the scope is a group of Macs (All, Work, Personal). It is
+// Grouped by state like the Mac's Mother pane (Needs you first); see QueueStateGroups.
+// Every row carries its Mac's name only when the list holds rows from more than one Mac, or while
+// the scope is a group of Macs (All, Work, Personal). It is
 // read-only: no cancel, retry, answer or approve control (B10). A work host's row is a fixed phrase;
 // tapping it opens a card that says where the details are. A satellite's held decision or approval
 // is a row that says to answer it on the Mac. A Mac that is not connected shows its last-known rows
@@ -32,16 +33,20 @@ struct MergedQueueList: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             List {
-                let needsYou = rows.filter(\.needsYou)
-                let rest = rows.filter { !$0.needsYou }
-                if !needsYou.isEmpty {
-                    Section("Needs you") { ForEach(needsYou) { row in rowLink(row) } }
-                }
-                if !rest.isEmpty {
-                    Section(needsYou.isEmpty ? "" : "Everything else") { ForEach(rest) { row in rowLink(row) } }
+                // The Mac's Mother pane order, condensed: Needs you, then one section per state.
+                ForEach(QueueStateGroups.groups(from: rows)) { group in
+                    Section {
+                        ForEach(group.rows) { row in rowLink(row) }
+                    } header: {
+                        Text("\(group.title) \(group.count)")
+                            .accessibilityLabel("\(group.title), \(group.count)")
+                            .accessibilityAddTraits(.isHeader)
+                    }
                 }
             }
             .listStyle(.insetGrouped)
+            .frame(maxWidth: 720)
+            .frame(maxWidth: .infinity)
         }
     }
 
@@ -57,18 +62,47 @@ struct MergedQueueList: View {
     }
 
     private func label(_ row: MergedQueueRow) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            if let badge = row.hostBadge {
-                Text(badge).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+        let look = QueueStateGroups.presentation(for: row)
+        return HStack(alignment: .top, spacing: 10) {
+            Image(systemName: look.symbol)
+                .foregroundStyle(Self.color(look.colorRole))
+                .frame(width: 22)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                if let badge = row.hostBadge {
+                    Text(badge).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                }
+                Text(row.text).font(.body).lineLimit(2)
+                if let line = look.statusLine {
+                    Text(line).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }
+                LastKnownCaption(text: row.lastKnownLabel)
             }
-            Text(row.text).font(.body)
-            if let footnote = row.footnote {
-                Text(footnote).font(.caption).foregroundStyle(.secondary)
+            if look.showsActivity {
+                Spacer(minLength: 4)
+                ProgressView().controlSize(.small).accessibilityHidden(true)
             }
-            LastKnownCaption(text: row.lastKnownLabel)
         }
         .opacity(row.isLastKnown ? 0.55 : 1)
         .accessibilityElement(children: .combine)
+        .accessibilityLabel(Self.spoken(row, look))
+    }
+
+    private static func color(_ role: QueueColorRole) -> Color {
+        switch role {
+        case .attention: return .orange
+        case .active:    return .blue
+        case .waiting:   return .gray
+        case .success:   return .green
+        case .failure:   return .red
+        case .neutral:   return .secondary
+        }
+    }
+
+    /// State first, so VoiceOver says it for every row whatever its colour.
+    private static func spoken(_ row: MergedQueueRow, _ look: QueueRowPresentation) -> String {
+        [look.stateLabel, row.hostBadge, row.text, look.statusLine, row.lastKnownLabel]
+            .compactMap { $0 }.joined(separator: ". ")
     }
 }
 

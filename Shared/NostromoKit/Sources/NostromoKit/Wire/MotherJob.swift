@@ -36,10 +36,17 @@ public struct MotherJob: Codable, Identifiable, Equatable {
     /// Why Mother paused the job (`user`, `adherence_blocked`, `operator_hold`, `cost_cap`, ...).
     /// A fixed vocabulary: the one reason a work host's metadata-only frame still carries.
     public let pausedReason: String?
+    /// Mother's one-line account of what the job is doing (`status_line`), when the wire carries it.
+    /// Read tolerantly: absent, null or the wrong type is `nil`, never a lost job.
+    /// Mother's `status_facts` is an object (`{phase, reason, text, since, ...}`) whose `text` is
+    /// always the `status_line` (broker/statuslines.go `addStatus`), so it is not decoded: unknown
+    /// keys are ignored like any other.
+    public let statusLine: String?
 
     enum CodingKeys: String, CodingKey {
         case id, state, title, repo, branch, question, origin, nostromo
         case pausedReason = "paused_reason"
+        case statusLine   = "status_line"
         case prUrl      = "pr_url"
         case createdAt  = "created_at"
         case startedAt  = "started_at"
@@ -60,7 +67,8 @@ public struct MotherJob: Codable, Identifiable, Equatable {
         originLabel: String? = nil,
         crew: MotherCrewState = MotherCrewState(),
         nostromo: MotherJobAnnotation? = nil,
-        pausedReason: String? = nil
+        pausedReason: String? = nil,
+        statusLine: String? = nil
     ) {
         self.id         = id
         self.state      = state
@@ -76,6 +84,7 @@ public struct MotherJob: Codable, Identifiable, Equatable {
         self.crew       = crew
         self.nostromo   = nostromo
         self.pausedReason = pausedReason
+        self.statusLine = statusLine
     }
 
     private struct Origin: Codable {
@@ -102,6 +111,7 @@ public struct MotherJob: Codable, Identifiable, Equatable {
         // job (iOS decodes the whole `mother_jobs` frame all-or-nothing).
         nostromo   = (try? c.decodeIfPresent(MotherJobAnnotation.self, forKey: .nostromo)) ?? nil
         pausedReason = (try? c.decodeIfPresent(String.self, forKey: .pausedReason)) ?? nil
+        statusLine = (try? c.decodeIfPresent(String.self, forKey: .statusLine)) ?? nil
     }
 
     /// Writes the crew keys flat, next to the job's own, in the daemon's form.
@@ -120,6 +130,7 @@ public struct MotherJob: Codable, Identifiable, Equatable {
         if let originLabel { try c.encode(Origin(label: originLabel), forKey: .origin) }
         try c.encodeIfPresent(nostromo, forKey: .nostromo)
         try c.encodeIfPresent(pausedReason, forKey: .pausedReason)
+        try c.encodeIfPresent(statusLine, forKey: .statusLine)
         try crew.encode(to: encoder)
     }
 }
