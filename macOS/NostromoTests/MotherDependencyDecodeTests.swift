@@ -173,3 +173,151 @@ final class MotherDependencyDecodeTests: XCTestCase {
         XCTAssertNil(current()?.depWait, "nothing waits once the job has left the queue")
     }
 }
+
+// MARK: - Mother's status_line and the newer wait codes
+
+// A job's `status_line` is one line another program wrote: any wrong type decodes as no line and never costs
+// the job; a string is one clean line of at most 160 characters. `status_facts` (Mother's whole status object,
+// whose `text` is this line) is not read.
+final class MotherStatusLineDecodeTests: XCTestCase {
+
+    private func decode(_ extra: [String: Any], state: String = "running") throws -> MotherJob {
+        var object: [String: Any] = ["id": "j9", "state": state, "repo": "r", "isolation": "worktree", "title": "t"]
+        object.merge(extra) { _, new in new }
+        let data = try JSONSerialization.data(withJSONObject: object)
+        return try JSONDecoder().decode(MotherJobSlim.self, from: data).toMotherJob()
+    }
+
+    private func assertOneCleanLine(_ s: String, file: StaticString = #filePath, line: UInt = #line) {
+        for scalar in s.unicodeScalars {
+            let v = scalar.value
+            let bad = v <= 0x1F || (0x7F...0x9F).contains(v) || v == 0x2028 || v == 0x2029 || v == 0x200E || v == 0x200F
+                || (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v)
+                || (0x200B...0x200D).contains(v) || v == 0xFEFF
+            XCTAssertFalse(bad, "U+\(String(v, radix: 16, uppercase: true)) survived in \(s)", file: file, line: line)
+        }
+    }
+
+    // MARK: Decode tolerance
+
+    func testAStringLineIsKept() throws {
+        let job = try decode(["status_line": "running: gate swift-ci (attempt 1/2), 14 min"])
+        XCTAssertEqual(job.statusLine, "running: gate swift-ci (attempt 1/2), 14 min")
+        XCTAssertEqual(job.id, "j9")
+        XCTAssertEqual(job.state, "running")
+    }
+
+    func testAbsentNullAndWrongTypedLinesAreNoLineAndTheJobStillDecodes() throws {
+        let cases: [(String, [String: Any])] = [
+            ("absent", [:]),
+            ("null", ["status_line": NSNull()]),
+            ("number", ["status_line": 42]),
+            ("float", ["status_line": 1.5]),
+            ("bool", ["status_line": true]),
+            ("object", ["status_line": ["text": "held: cost cap"]]),
+            ("array", ["status_line": ["held: cost cap"]]),
+        ]
+        for (name, extra) in cases {
+            var withOthers = extra
+            withOthers["question"] = "Proceed?"
+            let job = try decode(withOthers, state: "awaiting")
+            XCTAssertNil(job.statusLine, name)
+            XCTAssertEqual(job.id, "j9", name)
+            XCTAssertEqual(job.state, "awaiting", name)
+            XCTAssertEqual(job.title, "t", name)
+            XCTAssertEqual(job.question, "Proceed?", name)
+        }
+    }
+
+    func testAnEmptyOrBlankOrInvisibleLineIsNoLine() throws {
+        for raw in ["", "   ", " \t\n\r\n ", "\u{0007}", "\u{200B}\u{202E}\u{0007}"] {
+            XCTAssertNil(try decode(["status_line": raw]).statusLine, raw.debugDescription)
+        }
+    }
+
+    func testStatusFactsIsNotReadAndIsNotAFallbackForTheLine() throws {
+        let facts: [String: Any] = ["text": "held: cost cap since 14:02", "phase": "held", "gate": NSNull()]
+        XCTAssertNil(try decode(["status_facts": facts]).statusLine)
+        let both = try decode(["status_line": "running: gate lint", "status_facts": facts])
+        XCTAssertEqual(both.statusLine, "running: gate lint")
+        let odd: [Any] = ["a string", 7, ["a", 5] as [Any], NSNull()]
+        for shape in odd {
+            let job = try decode(["status_facts": shape])
+            XCTAssertNil(job.statusLine)
+            XCTAssertEqual(job.id, "j9")
+        }
+    }
+
+    // MARK: Bounded and clean
+
+    func testALongLineIsCappedAt160CharactersEndingInAnEllipsis() throws {
+        XCTAssertEqual(MotherJobSlim.statusLineLimit, 160)
+        let job = try decode(["status_line": String(repeating: "x", count: 500)])
+        XCTAssertEqual(job.statusLine, String(repeating: "x", count: 159) + "…")
+        XCTAssertEqual(job.statusLine?.count, 160)
+    }
+
+    func testALineOfExactlyTheCapIsKeptWholeAndOneOverIsCut() throws {
+        let exact = String(repeating: "y", count: 160)
+        XCTAssertEqual(try decode(["status_line": exact]).statusLine, exact)
+        XCTAssertEqual(try decode(["status_line": exact + "y"]).statusLine, String(repeating: "y", count: 159) + "…")
+    }
+
+    func testAMultiLineLineWithControlCharactersBecomesOneCleanLine() throws {
+        let raw = "running: gate a\ngate b\r\ngate c\tgate d\u{0007}\u{1B}[31m red\u{202E}\u{200B} end"
+        let line = try XCTUnwrap(try decode(["status_line": raw]).statusLine)
+        XCTAssertFalse(line.contains("\n") || line.contains("\r") || line.contains("\t"), line)
+        assertOneCleanLine(line)
+        XCTAssertTrue(line.hasPrefix("running: gate a"), line)
+        XCTAssertTrue(line.contains("gate b") && line.contains("gate c") && line.contains("gate d"), line)
+    }
+
+    func testTheLineIsTrimmed() throws {
+        XCTAssertEqual(try decode(["status_line": "  held: cost cap since 14:02 \n"]).statusLine,
+                       "held: cost cap since 14:02")
+    }
+
+    func testTheDecoderTakesAnyAndNeverThrows() {
+        XCTAssertNil(MotherJobSlim.decodeStatusLine(nil))
+        XCTAssertNil(MotherJobSlim.decodeStatusLine(NSNull()))
+        XCTAssertNil(MotherJobSlim.decodeStatusLine(3))
+        XCTAssertNil(MotherJobSlim.decodeStatusLine(["a": 1]))
+        XCTAssertEqual(MotherJobSlim.decodeStatusLine("held"), "held")
+    }
+
+    // MARK: The slim job carries it into the app's job
+
+    func testTheAppsJobCarriesTheLineForEveryState() throws {
+        for state in ["queued", "ready", "running", "awaiting", "succeeded", "failed", "cancelled"] {
+            XCTAssertEqual(try decode(["status_line": "held: cost cap since 14:02"], state: state).statusLine,
+                           "held: cost cap since 14:02", state)
+        }
+    }
+
+    // MARK: Newer wait codes
+
+    // The app has no code-to-label mapping: `code` is an opaque string and the words shown are Mother's own
+    // `reason`, so a code this build has never seen still decodes.
+    func testTheSupervisorWaitAndDrainedCodesDecodeInsideALimiterWait() throws {
+        for (code, reason) in [("supervisor_wait", "supervisor still running, 14 min"),
+                               ("drained", "queue is draining, nothing new starts")] {
+            let wait: [String: Any] = ["code": code, "reason": reason, "source": "supervisor", "advisory": false,
+                                       "since": "2026-11-28T14:02:11Z"]
+            let job = try decode(["limiter": ["wait": wait]], state: "queued")
+            let decoded = try XCTUnwrap(job.limiterWait, code)
+            XCTAssertEqual(decoded.code, code)
+            XCTAssertEqual(decoded.reason, reason)
+            XCTAssertEqual(decoded.source, "supervisor")
+            XCTAssertFalse(decoded.advisory)
+            XCTAssertEqual(MotherLimiterPresentation.waitText(decoded), "Waiting: \(reason)", code)
+        }
+    }
+
+    func testAJobWithBothALineAndAWaitDecodesBoth() throws {
+        let wait: [String: Any] = ["code": "supervisor_wait", "reason": "supervisor still running", "advisory": false]
+        let job = try decode(["status_line": "held: supervisor still running", "limiter": ["wait": wait]],
+                             state: "queued")
+        XCTAssertEqual(job.statusLine, "held: supervisor still running")
+        XCTAssertEqual(job.limiterWait?.code, "supervisor_wait")
+    }
+}

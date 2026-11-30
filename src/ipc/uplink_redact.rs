@@ -258,6 +258,9 @@ fn metadata_job(job: &MotherJob, key: &[u8; 32]) -> MotherJob {
         paused_at: job.paused_at,
         activity: vocab_opt(&job.activity, REASONS),
         crew_opt_in: job.crew_opt_in,
+        // `status_line` is deliberately not copied: it is free text (gate names,
+        // reasons), and nothing but a fixed word leaves a work host. Because it
+        // is blank here, `job_shape_ok` refuses a work host's job that carries one.
         ..MotherJob::default()
     };
     out.gates = job.gates.as_ref().map(|g| CrewGates {

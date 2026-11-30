@@ -249,6 +249,22 @@ pub struct MotherJob {
         skip_serializing_if = "Option::is_none"
     )]
     pub actual_cost_usd: Option<f64>,
+    /// Mother's `status_line`: one plain line on why the job is held or what it
+    /// is running (`held: cost cap since 14:02`). Text produced by another
+    /// program, so it is read leniently (a non-string is none, never a lost job)
+    /// and bounded at decode: one line, no control or invisible characters, at
+    /// most [`STATUS_LINE_MAX_CHARS`]. Mother's `status_facts` is not read: its
+    /// `text` is always this line.
+    ///
+    /// Free text (gate names, reasons): it never leaves a `work` host
+    /// (`ipc::uplink_redact`) and a network peer sees it only when paired
+    /// (`ipc::peer`).
+    #[serde(
+        default,
+        deserialize_with = "lenient_status_line",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub status_line: Option<String>,
 
     // ── headless-crew keys ────────────────────────────────────────────────
     //
@@ -393,6 +409,20 @@ where
 {
     let v = serde_json::Value::deserialize(d)?;
     Ok(v.as_f64().filter(|c| c.is_finite() && *c >= 0.0))
+}
+
+/// Longest `status_line` kept, in characters (a longer one ends in `…`).
+pub const STATUS_LINE_MAX_CHARS: usize = 160;
+
+fn lenient_status_line<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let text: Option<String> =
+        crew::lenient::decode_key(d, "status_line", crew::lenient::Shape::Scalar)?;
+    Ok(text
+        .map(|t| crate::data::work::untrusted::one_line(&t, STATUS_LINE_MAX_CHARS))
+        .filter(|t| !t.is_empty()))
 }
 
 /// The `--label` of every Mother job queued from a work item (Send to agent).

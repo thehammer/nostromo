@@ -10,6 +10,8 @@
 //! Wire payloads carry no free text, so none of these types has a field for
 //! gate output, finding text, claim quotes or checklist text (`excerpt`,
 //! `summary`, `quote`, `output`, `text`). Do not add one, even an optional one.
+//! (The job's own `status_line`, `MotherJob::status_line`, is the one free-text key
+//! and sits outside these types: it never leaves a `work` host.)
 //! The `label` and `consequence` strings are Mother-templated option text.
 
 use serde::{Deserialize, Serialize};

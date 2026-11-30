@@ -31,6 +31,9 @@ public struct MotherRowLineTwo: Equatable, Sendable {
     /// Room kept at the right edge for the notified mark: at least this much, even with no mark.
     public static let notifiedSlotWidth: CGFloat = 14
     public static let factCap = 40
+    /// Longest Mother `status_line` kept as the fact. It is cut to the width like any fact; the cap only
+    /// bounds the spoken label and the tooltip.
+    public static let statusLineCap = 80
     /// Longest title in the spoken label and the tooltip.
     public static let titleCap = 200
     public static let separator = " · "
@@ -118,6 +121,7 @@ public struct MotherRowLineTwo: Equatable, Sendable {
 
     /// The one most useful fact for the job's state, sanitised and capped. Never truncated by width.
     public static func stateFact(for model: MotherJobRowModel) -> String {
+        if let line = statusLineFact(for: model) { return line }
         switch model.state {
         case "running":
             return progressFact(model.progressLine) ?? "running"
@@ -139,6 +143,16 @@ public struct MotherRowLineTwo: Equatable, Sendable {
             let s = MotherOriginDisplay.clean(model.state, cap: 20)
             return s.isEmpty ? "unknown" : s
         }
+    }
+
+    /// Mother's own line (`held: cost cap since 14:02`) for a job that is not finished. It stands in for the
+    /// progress, wait and pause facts; an awaiting job's question stays (it is the ask), and a finished job
+    /// keeps its PR or failure fact (Mother's line for it is only the state word).
+    static func statusLineFact(for model: MotherJobRowModel) -> String? {
+        guard !model.isDone else { return nil }
+        if model.state == "awaiting", !MotherOriginDisplay.clean(model.question, cap: factCap).isEmpty { return nil }
+        let line = MotherOriginDisplay.clean(model.statusLine, cap: statusLineCap)
+        return line.isEmpty ? nil : line
     }
 
     /// `≈60% · gates 2/3`: the progress line without its ETA.
@@ -176,7 +190,9 @@ public struct MotherRowLineTwo: Equatable, Sendable {
             let clean = MotherOriginDisplay.clean(progress, cap: 80)
             if !clean.isEmpty { spokenProgress = clean }
         }
-        if spokenProgress == nil || model.state != "running" { parts.append(sentence(stateFact(for: model))) }
+        if spokenProgress == nil || model.state != "running" || statusLineFact(for: model) != nil {
+            parts.append(sentence(stateFact(for: model)))
+        }
         if let spokenProgress { parts.append(sentence(spokenProgress)) }
         if let cost = model.cost, !cost.isEmpty { parts.append(sentence("Cost \(MotherOriginDisplay.clean(cost, cap: 20))")) }
         for badge in model.attentionBadges {
