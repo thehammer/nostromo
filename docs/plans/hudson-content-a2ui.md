@@ -36,11 +36,73 @@ than inventing a vocabulary, and keeps the web renderers.
 SwiftUI surface cannot live in an AppKit pane without focus or scrolling
 problems we cannot fix. Then we design a small vocabulary and say so here.
 
+## Review notes (2026-11-30)
+
+Open points for the spike and for adoption. They do not change the direction
+above.
+
+1. **Trust rules for agent-composed interface.** Decision 3 covers approvals
+   only. A surface an agent composes also carries buttons, text, images and
+   links, so the renderer needs stated rules before adoption: no remote
+   fetching (an image URL can leak data or load tracking content; allow only
+   data the host supplies or an allowlisted origin); a component and function
+   allowlist; an action is a NAMED intent sent back to the host, never an
+   arbitrary call; a composed surface must not imitate system interface (an
+   approval card, a permission prompt); a surface carrying sensitive-class
+   data must not reach a shared display or another host (A2UI has no
+   sensitivity field, so Hudson's audience rule carries it). Ask: write these
+   as a short rules list in this file before the spike's verdict. It is the
+   same principle as the event plane's facts versus content: agent-authored
+   interface is third-party content that can inform but not instruct.
+
+2. **Spike part 4 (hosting) is mostly answered already.** The Mac app hosts
+   every pane's SwiftUI content in an `NSHostingView` today
+   (`PaneContentNSView` in `macOS/Nostromo/UI/Views/DynamicFocusView.swift`,
+   with `sizingOptions = []` and four edge pins; the comment there records
+   why). Ask: narrow part 4 to what is left, which is A2UI's own sizing and
+   keyboard focus inside such a pane, next to a terminal.
+
+3. **Make the gate measurable.** "Straightforward" should be recorded as
+   numbers. Ask: for the spike result, record lines of code for one custom
+   component; whether a data-model update repaints only what changed; scroll
+   smoothness at thirty rows; and a focus, scroll and resize checklist
+   against a neighbouring AppKit pane.
+
+4. **"Surface" means two things.** In Hudson it is one screen's layout; in
+   A2UI it is one interface tree. "A Hudson pane holds one A2UI surface" will
+   confuse. Ask: pick distinct words before the docs spread (for example "a
+   described interface" for the A2UI one).
+
+5. **Pin the A2UI version first.** Hudson's `docs/prior-art.md` notes the
+   repository called v1.0 a candidate while a write-up called it released on
+   the same day. Ask: the spike's first step is to pin an exact version or
+   commit and record it here.
+
+6. **State and replay.** A2UI is a stateful stream (create, update, data
+   model). A device that attaches later needs the current surface replayed,
+   so the host must hold each surface's current state. Ask: decide where. The
+   daemon plays the agent side for a bound pane, and the pane registry is the
+   natural place.
+
+7. **Qualify the unverified spec claims.** "What was not checked" says the
+   schemas were not fetched, yet several A2UI facts are stated flatly (no
+   anchors or emphasis; no sensitivity marking; reports errors not success;
+   theming removed; `formatNumber` / `formatDate`). Ask: read each of these as
+   "per the README" until the spike confirms them, and edit the text to say so
+   once it has.
+
+8. **Fallback cost.** "Write our own renderer for A2UI" is real work. Ask: the
+   gate should say how many components that means for Nostromo's composed
+   kinds (`json_snapshot`, `pr_list`, `document`, `ticket`).
+
 ## Hand-off
 
-**Owner: the session on the Mac**, after roadmap steps 3 and 4 (the Swift
-binding and the first renderer components). It needs Swift and a display,
-which the Linux session does not have.
+**Owner: the session on the Mac.** Hudson roadmap steps 3 and 4 (the Swift
+binding and the first renderer components) are DONE, so the spike is next. It
+needs Swift and a display, which the Linux session does not have. The plan is
+to run it in one scratch app together with the appearance experiments: which
+elements get a translucent material, and the sidebar as a panel that slides
+over the main screen.
 
 - Do the spike in a scratch app, not in the Nostromo apps. Throw it away.
 - Budget a day or two. If it is running long, that is a finding: stop and
