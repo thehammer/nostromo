@@ -498,6 +498,41 @@ async fn a_conflict_github_reports_after_computing_is_not_mergeable() {
     assert!(rig.fake.merges().is_empty());
 }
 
+/// Every gate runs on the LAST read. The head moves during the wait, to one
+/// Perri also approved: it is still not the head the app showed.
+#[tokio::test]
+async fn a_head_that_moves_while_github_is_computing_is_head_changed_and_nothing_is_sent() {
+    let mut rig = waiting_rig(ready_pr(N)).await;
+    record(&mut rig, N, &sha('d'), Verdict::Approved).await;
+    rig.fake.edit(REPO, N, |p| p.mergeable = "UNKNOWN".into());
+    let task = rig.spawn_merge("req-1", REPO, N, &short('a'));
+    rig.settle().await;
+    rig.fake.edit(REPO, N, |p| {
+        p.head_sha = "d".repeat(40);
+        p.mergeable = "MERGEABLE".into();
+    });
+    rig.advance(secs(1) + TICK).await;
+    let answer = rig.drive(task).await;
+    assert_eq!(code_of(&answer), "head_changed", "{answer:?}");
+    assert!(rig.fake.merges().is_empty());
+}
+
+/// A PR closed during the wait stops the waiting and answers for what it is.
+#[tokio::test]
+async fn a_pr_closed_while_github_is_computing_is_not_open_without_further_waits() {
+    let mut rig = waiting_rig(ready_pr(N)).await;
+    rig.fake.edit(REPO, N, |p| p.mergeable = "UNKNOWN".into());
+    let mark = rig.fake.log_len();
+    let task = rig.spawn_merge("req-1", REPO, N, &short('a'));
+    rig.settle().await;
+    rig.fake.edit(REPO, N, |p| p.state = "CLOSED".into());
+    rig.advance(secs(1) + TICK).await;
+    let answer = rig.drive(task).await;
+    assert_eq!(code_of(&answer), "not_open", "{answer:?}");
+    assert_eq!(merge_reads_since(&rig, mark), 2, "no third read");
+    assert!(rig.fake.merges().is_empty());
+}
+
 /// A draft or closed PR is answered at once: there is nothing to wait for.
 #[tokio::test]
 async fn a_draft_whose_mergeability_is_unknown_is_refused_without_waiting() {
