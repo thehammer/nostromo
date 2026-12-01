@@ -222,6 +222,20 @@ product.
   same splits, dividers, strip, unread dot and caption, and keeping scroll
   position across tab switches, is checked by eye after merge.
 
+### Re-pin to 959a118
+
+- Hudson is now pinned at merge commit `959a118` (was `a9c1379`). It brings #16: the unread-dot
+  and one-strip invariants are pinned by Hudson's own tests, so the two "follow-up for the Hudson
+  repository" items above are done. #17: `isFrontmostPane` (false on hidden tabs), hidden tab
+  content is `.disabled`, and the selected tab's highlight stays out of the safe area. #18: the
+  whole tab is the hit area.
+- No Nostromo pane inside a `RegionContainer` is backed by a UIKit view, so no pane reads
+  `isFrontmostPane` yet. The iOS policy suite now requires the first UIKit-backed view to read it
+  (or be allowlisted as not-a-pane).
+- The compact iPhone strip is the host's own `ZStack` (`DynamicFocusView.tabbedContent`), not
+  `RegionContainer`, so #17 does not touch it. Nothing holds the keyboard after a selection on
+  either path; that is a known gap, not addressed here.
+
 ## What is next
 
 The scratch-app spike on how pane content travels (A2UI), run together with
