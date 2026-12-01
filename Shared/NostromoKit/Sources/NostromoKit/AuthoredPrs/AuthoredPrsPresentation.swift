@@ -515,7 +515,9 @@ public enum AuthoredPrsPresentation {
             if let job = o.jobId, !job.isEmpty { return ("Mother job ", job, name.isEmpty ? "" : " · \(name)") }
             return (name.isEmpty ? "Mother job" : "Mother job · \(name)", nil, "")
         case .onBranch: return (name.isEmpty ? "On branch" : "On branch in \(name)", nil, "")
-        case .linked: return (name.isEmpty ? "Linked" : "Linked to \(name)", nil, "")
+        case .linked:
+            if o.via == .claimed { return (name.isEmpty ? "Claimed" : "Claimed by \(name)", nil, "") }
+            return (name.isEmpty ? "Linked" : "Linked to \(name)", nil, "")
         case .ambiguous: return ("\(o.candidates.count) possible focuses", nil, "")
         case .closed: return (name.isEmpty ? "Closed" : "\(name) · closed", nil, "")
         case .unknown: return ("Owner unknown", nil, "")
@@ -555,7 +557,9 @@ public enum AuthoredPrsPresentation {
         switch pr.owner.kind {
         case .motherJob: parts.append(name.isEmpty ? "owner Mother job" : "owner \(name), Mother job")
         case .onBranch: parts.append(name.isEmpty ? "owner on branch" : "owner \(name), on branch")
-        case .linked: parts.append(name.isEmpty ? "owner linked" : "owner \(name), linked")
+        case .linked:
+            let how = pr.owner.via == .claimed ? "claimed" : "linked"
+            parts.append(name.isEmpty ? "owner \(how)" : "owner \(name), \(how)")
         case .ambiguous: parts.append("\(pr.owner.candidates.count) possible owners")
         case .closed: parts.append(name.isEmpty ? "owner closed" : "owner \(name), closed")
         case .unknown: parts.append("owner unknown")

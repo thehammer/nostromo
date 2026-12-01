@@ -59,7 +59,7 @@ public enum AuthoredPrPerriVerdict: String, LenientWireEnum, Sendable {
 
 /// How a focus came to be a candidate owner.
 public enum AuthoredPrVia: String, LenientWireEnum, Sendable {
-    case motherJob = "mother_job", linked, onBranch = "on_branch", unknown
+    case motherJob = "mother_job", linked, claimed, onBranch = "on_branch", unknown
     static var unknownCase: Self { .unknown }
 }
 
@@ -260,17 +260,21 @@ public struct AuthoredPrOwner: Equatable, Sendable {
     public var name: String?
     public var jobId: String?
     public var candidates: [AuthoredPrCandidate]
+    /// What the owner rests on (a `linked` owner is `.claimed` when a session claimed the PR).
+    public var via: AuthoredPrVia
     public init(kind: AuthoredPrOwnerKind, tag: String? = nil, name: String? = nil, jobId: String? = nil,
-                candidates: [AuthoredPrCandidate] = []) {
+                candidates: [AuthoredPrCandidate] = [], via: AuthoredPrVia = .unknown) {
         self.kind = kind; self.tag = tag; self.name = name; self.jobId = jobId; self.candidates = candidates
+        self.via = via
     }
     public static let unknown = AuthoredPrOwner(kind: .unknown)
 }
 extension AuthoredPrOwner: Decodable {
-    private enum K: String, CodingKey { case kind, tag, name, jobId = "job_id", candidates }
+    private enum K: String, CodingKey { case kind, tag, name, jobId = "job_id", candidates, via }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: K.self)
         kind = c.lenient(.kind, AuthoredPrOwnerKind.self)
+        via = c.lenient(.via, AuthoredPrVia.self)
         tag = c.string(.tag, max: AuthoredPrsBounds.name)
         name = c.string(.name, max: AuthoredPrsBounds.name)
         jobId = c.string(.jobId, max: AuthoredPrsBounds.name)
