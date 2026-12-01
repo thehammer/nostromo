@@ -42,10 +42,10 @@ in every state. It never animates, never makes a sound, never notifies.
 | **Problem** | Something went wrong: the session crashed or was stopped, a turn ended in an error, a message was held or could not be sent, a turn finished without a reply. Hover says which (from `last_problem`). | Filled quiet-amber dot with a "!" cut out (`Theme.focusMarkProblem`). |
 
 Precedence: **Problem > Unread > Activity > none**. The shapes differ (ring, dot, dot with a mark), so the
-state never rests on colour alone. The colours are not the red or amber of the pills, not the cornflower of
+state never rests on colour alone. The colours are not the red or amber of the leading bars, not the cornflower of
 the active-focus highlight and not the purple decision dot, and every one is at least 3:1 against the row
 fill in dark and light and in the selected and blocked states (pinned in `FocusActivityRowTests`). A focus
-that also has a blocking or waiting pill shows its mark as well: they answer different questions.
+that also has a blocking or waiting bar shows its mark as well: they answer different questions.
 
 VoiceOver: the row's label gains a phrase, composed after the badge's own (`2 approvals blocking, 7 items
 waiting, 3 unread responses`): `unread response` / `N unread responses`, `activity since you last looked`,

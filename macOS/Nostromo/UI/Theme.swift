@@ -32,9 +32,9 @@ enum Theme {
     static let needsYouNow = NSColor(red: 205/255, green: 44/255, blue: 44/255, alpha: 1)
     /// The sidebar row of a focus an agent is blocked on (a pending approval): `needsYouNow` at 16% over
     /// the bar. Measured over `bgBar`, the row's label (`navRepoColor`, `fgMuted`) stays above 4.5:1
-    /// and the yellow marker above 7:1 (pinned in `NeedsYouPillsTests`).
+    /// and the amber waiting bar above 7:1 (pinned in `NeedsYouPillsTests`).
     static let blockingRowFill = needsYouNow.withAlphaComponent(0.16)
-    /// The glyph and count of the quiet "waiting on you" pill (outlined, amber): `amber` on the bar is
+    /// The amber of the "waiting on you" leading bar (slot 2 of a sidebar row): `amber` on the bar is
     /// about 9.8:1, and above 4.5:1 on every row fill it can sit on.
     static let waitingPillText = amber
     /// A remote (ECS) terminal's frame and header background. White (`hazardText`) on it is 5.7:1,

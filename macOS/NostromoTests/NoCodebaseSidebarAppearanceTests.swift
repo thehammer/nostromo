@@ -200,7 +200,7 @@ final class NoCodebaseSidebarAppearanceTests: XCTestCase {
         XCTAssertTrue(item.bounds.insetBy(dx: -0.5, dy: -0.5).contains(item.labelFrame), "the name is inside the row")
     }
 
-    func testTheBubbleComesBeforeTheNameInTheMarkerCluster() throws {
+    func testTheBubbleComesBeforeTheName() throws {
         let item = ncItem()
         let glyph = try XCTUnwrap(item.noCodebaseGlyphFrame)
         XCTAssertLessThan(glyph.maxX, item.nameAlignmentFrame.minX, "the name starts right of the cluster, after the bubble")
