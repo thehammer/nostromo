@@ -27,10 +27,11 @@ enum Theme {
     /// session-health dots on a dark background.
     static let attention   = NSColor(red: 192/255, green: 132/255, blue: 252/255, alpha: 1)
     /// "Needs you now" pill background (a pending approval) and the red leading bar (slot 1: a pending approval OR a
-    /// session problem): an explicit dark red so the pill's
-    /// white digit reads at 5.3:1 (WCAG AA needs 4.5:1). Not `redSweater`, which is too light for white text.
-    /// Light enough that the 3 pt leading bar clears 3:1 (non-text) over the row's own red fill too.
-    static let needsYouNow = NSColor(red: 205/255, green: 44/255, blue: 44/255, alpha: 1)
+    /// session problem): an explicit dark red so the pill's white digit reads at 4.8:1 (WCAG AA needs 4.5:1).
+    /// Not `redSweater`, which is too light for white text. Light enough that the 3 pt leading bar clears 3:1
+    /// (non-text) on the bar, on the row's own red fill and, since a problem on the selected row draws it over the
+    /// cornflower fill, on that too (it was 205/44/44, which was 2.90:1 there).
+    static let needsYouNow = NSColor(red: 214/255, green: 52/255, blue: 52/255, alpha: 1)
     /// The sidebar row of a focus an agent is blocked on (a pending approval): `needsYouNow` at 16% over
     /// the bar. Measured over `bgBar`, the row's label (`navRepoColor`, `fgMuted`) stays above 4.5:1
     /// and the amber waiting bar above 7:1 (pinned in `NeedsYouPillsTests`).
@@ -58,8 +59,8 @@ enum Theme {
     /// Slot 3 of a sidebar row's four leading bars (x = 9): full height = unread responses, half height
     /// (centred) = activity since the operator looked. A near-white blue-grey, so it differs from the
     /// cornflower of slot 0 (the active focus) by luminance and not only by hue (2.16:1 against `cornflower`,
-    /// RGB distance 0.72), and clears 3:1 (non-text) on the bar (13.6:1), on the active fill (11.6:1) and on
-    /// `blockingRowFill` (12.2:1), pinned in `FocusActivityColorTests`. Fixed sRGB: the same in every appearance.
+    /// RGB distance 0.72), and clears 3:1 (non-text) on the bar (13.1:1), on the active fill (11.1:1) and on
+    /// `blockingRowFill` (11.5:1), pinned in `FocusActivityColorTests`. Fixed sRGB: the same in every appearance.
     static let focusActivityBar = NSColor(srgbRed: 210/255, green: 220/255, blue: 240/255, alpha: 1)
 
     static let fg               = NSColor(white: 220/255, alpha: 1)

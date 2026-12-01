@@ -35,9 +35,12 @@ The name starts at x = 18 (`NavTabItem.nameLeading`: the 12 pt of bar slots plus
 `Theme.navChildIndent`) whatever bars show. It used to start at 22 (the 9 pt of three slots, then room for the
 activity mark). A no-codebase row (below) starts its name at 30.
 
-Contrast (WCAG, non-text needs 3:1), on the bar / the active fill / the blocking fill: blue `Theme.cornflower`
-6.31 / 5.40 / 5.65; red `Theme.needsYouNow` 3.57 / 3.05 / 3.19; amber `Theme.waitingPillText` 9.78 / 8.36 / 8.75;
-activity bar `Theme.focusActivityBar` 13.6 / 11.6 / 12.2.
+Contrast (WCAG, non-text needs 3:1), on the bar / the active fill / the blocking fill (computed the way the
+tests do, over `Theme.bgBar`; each is pinned at 3:1 in `NeedsYouBarsContrastTests` and `FocusActivityColorTests`):
+blue `Theme.cornflower` 6.1 / 5.1 / 5.3; red `Theme.needsYouNow` 3.8 / 3.2 / 3.3; amber `Theme.waitingPillText`
+9.4 / 8.0 / 8.3; activity bar `Theme.focusActivityBar` 13.1 / 11.1 / 11.5. The red also sits on the active fill
+now (a problem on the selected row has no red fill under it), which the old 205/44/44 red missed by 2.90:1; it
+is 214/52/52 (white text on it is 4.8:1, still AA).
 
 ## Activity bar: something happened since you looked
 

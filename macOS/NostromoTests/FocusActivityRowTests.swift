@@ -1361,6 +1361,7 @@ final class FocusActivityRowSidebarTests: XCTestCase {
         // Change one focus's answer and refresh: only that row changes.
         box.perTag[unread.sessionTag] = .activity
         sidebar.tabBar.refreshActivity()
+        settle(sidebar.window, turns: 4)   // the half height is a constraint change: it lands on the next layout pass
         for item in try items(sidebar) where item.focus.id == "farow-2" {
             XCTAssertEqual(item.activityState, .activity)
             try assertBars(item, active: item.isActive, blocked: item.blockingPillText != nil, waiting: item.waitingPillText != nil, state: .activity, "activity: half bar in slot 3")
