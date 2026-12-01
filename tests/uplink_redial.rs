@@ -19,11 +19,13 @@
 //!   works again;
 //! * (d) a dial that accepts TCP but never answers the upgrade, and one that
 //!   never sends the `Welcome`, time out, say so in the log and are retried;
+//! * (e) the watchdog redials a satellite whose own deadlines are an hour
+//!   away, both for a first dial and for one that follows a session that ended;
 //! * (g) the primary logs one INFO line when a satellite's or a device's
-//!   connection ends, with the reason.
+//!   connection ends, with the reason (and nothing else about its end).
 //!
-//! The wall-clock and watchdog behaviours (e, f) need a clock a test can move,
-//! so they are unit tests in `src/ipc/uplink.rs`.
+//! The wall-clock jumps (f) need a clock a test can move, so they, and the
+//! rest of the watchdog's behaviour, are unit tests in `src/ipc/uplink.rs`.
 //!
 //! Every wait here has its own deadline: a satellite that never redials fails
 //! its test, it does not hang the suite. The satellites run with short
@@ -623,6 +625,64 @@ async fn a_primary_that_never_sends_the_welcome_is_given_up_on_logged_and_retrie
     .await;
 }
 
+// ── (e) the watchdog: no await of the loop's own can hold the satellite ───────
+//
+// The satellite's own deadlines are set to an hour, so that only the watchdog
+// (a task of its own, with a tick and a slack of a second or two here) can get
+// it dialling again. Real time, bounded waits.
+
+fn only_the_watchdog_can_help() -> UplinkTimings {
+    UplinkTimings {
+        connect: Duration::from_secs(3600),
+        watchdog_tick: ms(100),
+        watchdog_slack: ms(1500),
+        ..quick()
+    }
+}
+
+#[tokio::test]
+async fn a_first_dial_with_an_hour_to_live_is_redialled_by_the_watchdog() {
+    // Accepts every connection and never answers the upgrade.
+    let fake = fake_primary(vec![], Plan::NoUpgrade).await;
+    let _sat = start_sat(fake.url(), "tok", "sat-e1", only_the_watchdog_can_help());
+    let first = fake.connection(0, Duration::from_secs(5)).await;
+
+    let second = fake.connection(1, Duration::from_secs(15)).await;
+    assert!(
+        second.duration_since(first) >= ms(1000),
+        "redialled after {:?}: before the loop was overdue",
+        second.duration_since(first)
+    );
+    // Told in the log, at WARN, and again if the new dial hangs too.
+    let lines = wait_for_log(
+        "the watchdog's warning",
+        &["uplink stalled for", "forcing a redial"],
+    )
+    .await;
+    assert!(lines[0].contains("WARN"), "{}", lines[0]);
+    fake.connection(2, Duration::from_secs(15)).await;
+}
+
+#[tokio::test]
+async fn a_satellite_whose_session_ended_and_whose_next_dial_hangs_is_redialled_by_the_watchdog() {
+    // The field scenario: a live session, the primary closes it, and the dial
+    // that follows goes into an await that never finishes.
+    let fake = fake_primary(vec![Plan::ClosesMidStream], Plan::NoUpgrade).await;
+    let _sat = start_sat(fake.url(), "tok", "sat-e2", only_the_watchdog_can_help());
+    fake.connection(0, Duration::from_secs(5)).await;
+    fake.subscribe(0, Duration::from_secs(5)).await;
+
+    // The redial after the backoff: accepted, never upgraded.
+    fake.connection(1, Duration::from_secs(10)).await;
+    // And with the session gone, nothing but the watchdog gets a third dial.
+    fake.connection(2, Duration::from_secs(15)).await;
+    wait_for_log(
+        "the watchdog's warning",
+        &["WARN", "uplink stalled for", "forcing a redial"],
+    )
+    .await;
+}
+
 // ── (g) the primary says when a connection of its ended ───────────────────────
 
 /// A satellite's uplink as a raw client: upgrade with its token, Hello and
@@ -715,6 +775,27 @@ async fn the_one_ended_line(what: &str, who: &str) -> String {
     line
 }
 
+/// The connection's end is one line, not two: the older "device disconnected"
+/// line about the same device is gone. (Call it after [`the_one_ended_line`],
+/// which waits long enough for a second line to have appeared.)
+fn assert_no_device_disconnected_line(device_id: &str) {
+    let lines = log_lines_with(&["device disconnected", &format!("device={device_id}")]);
+    assert!(
+        lines.is_empty(),
+        "the end of a connection is logged once, but there is also: {lines:#?}"
+    );
+}
+
+/// A device's kind is logged as a bare word (`kind=Iphone`), not a quoted
+/// string with escapes (`kind="Iphone"`).
+fn assert_kind_is_plain(line: &str, kind: &str) {
+    assert!(line.contains(&format!("kind={kind}")), "its kind: {line}");
+    assert!(
+        !line.contains("kind=\""),
+        "the kind is a bare word, not a quoted string: {line}"
+    );
+}
+
 #[tokio::test]
 async fn the_primary_logs_one_line_with_the_reason_when_a_satellite_closes_its_uplink() {
     let rig = Rig::new().await;
@@ -728,6 +809,7 @@ async fn the_primary_logs_one_line_with_the_reason_when_a_satellite_closes_its_u
         !line.contains(&minted.token),
         "names only, never a credential: {line}"
     );
+    assert_no_device_disconnected_line(&minted.device_id);
 }
 
 #[tokio::test]
@@ -741,6 +823,7 @@ async fn the_primary_logs_a_heartbeat_timeout_when_a_satellites_uplink_swallows_
     assert!(line.contains("heartbeat timeout"), "the reason: {line}");
     assert!(!line.contains(&minted.token), "{line}");
     assert!(!rig.hub.router().is_connected("sat-g2"));
+    assert_no_device_disconnected_line(&minted.device_id);
 }
 
 #[tokio::test]
@@ -770,7 +853,9 @@ async fn the_primary_logs_one_line_with_the_reason_when_a_phone_says_goodbye() {
     assert!(line.contains("device connection ended"), "{line}");
     assert!(line.contains("peer closed"), "the reason: {line}");
     assert!(line.contains("phone-g3"), "who it was: {line}");
+    assert_kind_is_plain(&line, "Iphone");
     assert!(!line.contains(&phone.token), "{line}");
+    assert_no_device_disconnected_line(&phone.device_id);
 }
 
 #[tokio::test]
@@ -784,7 +869,9 @@ async fn the_primary_logs_one_line_when_a_phone_drops_the_connection_without_a_g
     let line = the_one_ended_line("a phone that vanished", &who).await;
     assert!(line.contains("device connection ended"), "{line}");
     assert!(line.contains("reason="), "it says why: {line}");
+    assert_kind_is_plain(&line, "Iphone");
     assert!(!line.contains(&phone.token), "{line}");
+    assert_no_device_disconnected_line(&phone.device_id);
 }
 
 #[tokio::test]
@@ -799,4 +886,5 @@ async fn the_primary_logs_a_heartbeat_timeout_when_a_phone_swallows_its_pings() 
     assert!(line.contains("device connection ended"), "{line}");
     assert!(line.contains("heartbeat timeout"), "the reason: {line}");
     assert!(!line.contains(&phone.token), "{line}");
+    assert_no_device_disconnected_line(&phone.device_id);
 }

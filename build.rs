@@ -57,7 +57,10 @@ fn main() {
             rerun_if_changed(&path);
         }
     }
-    if let Some(packed) = git(&["rev-parse", "--git-path", "packed-refs"]) {
-        rerun_if_changed(&packed);
+    // Only when there is one: its absence is not worth watching `.git` for.
+    if let Some(packed) =
+        git(&["rev-parse", "--git-path", "packed-refs"]).filter(|p| Path::new(p).exists())
+    {
+        println!("cargo:rerun-if-changed={packed}");
     }
 }
