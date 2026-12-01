@@ -219,7 +219,7 @@ async fn load_pr_daemon(
     // conversation, diff or ticket from the queue row.
     let perri_focus = show::is_perri_focus(daemon, &tag);
     if !perri_focus && had_review_tabs && !show::has_review_tabs(daemon, &tag) {
-        show::recreate_detail_region_for_pr(daemon, &tag, repo, number);
+        show::recreate_detail_region_for_pr(daemon, author.as_ref(), &tag, repo, number);
     }
 
     // D1/D2: resolve which of the focus's *live* panes load_pr may push its

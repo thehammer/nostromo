@@ -41,8 +41,8 @@ use crate::data::perri_current_pr::BUILTIN_PERRI_TAG;
 use crate::ipc::pane_registry::PaneError;
 use crate::ipc::peer::is_perri_agent;
 use crate::ipc::protocol::ReplLeaf;
-use crate::ipc::protocol::{Anchor, Emphasis, PaneContentWire, ServerMsg};
-use crate::mcp::pane_sources::{broadcast_pane_content, broadcast_pane_content_as};
+use crate::ipc::protocol::{Anchor, Emphasis, PaneAuthor, PaneContentWire, ServerMsg};
+use crate::mcp::pane_sources::broadcast_pane_content_as;
 use crate::mcp::state::{DaemonMcpBackend, McpSharedState};
 use crate::mcp::tools::apply_layout::{
     address, fetch_async, freshness, pin_for_request, target_tag, ApplyLayoutError, FetchArgs,
@@ -534,6 +534,7 @@ pub fn has_review_tabs(daemon: &DaemonMcpBackend, tag: &str) -> bool {
 /// to guard against.
 pub fn recreate_detail_region_for_pr(
     daemon: &DaemonMcpBackend,
+    author: Option<&PaneAuthor>,
     tag: &str,
     repo: &str,
     number: u64,
@@ -570,11 +571,12 @@ pub fn recreate_detail_region_for_pr(
                 continue;
             };
             tree = t;
-            reg.bind_source_with_params(
+            reg.bind_source_authored(
                 tag,
                 &placement.pane_id,
                 source_for(view_type),
                 Some(params.clone()),
+                author.cloned(),
             );
             reg.touch_view_focus(tag, &placement.tab_order, &placement.pane_id);
             placed_panes.push(placement.pane_id);
@@ -591,7 +593,15 @@ pub fn recreate_detail_region_for_pr(
         focused_pane: Some(frontmost),
     });
     for pane_id in &placed_panes {
-        broadcast_pane_content(daemon, tag, pane_id, PaneContentWire::Loading, None);
+        broadcast_pane_content_as(
+            daemon,
+            author,
+            tag,
+            pane_id,
+            PaneContentWire::Loading,
+            None,
+            None,
+        );
     }
 }
 
