@@ -20,7 +20,9 @@
 //! A `received` record with no later state, found when the daemon starts, is
 //! `lost`: reported so, and never acted on again.
 //!
-//! Nothing here logs or records message text.
+//! Nothing here logs or records message text. Refusals and status reads are
+//! written to the log a few per window per device and counted past that, and
+//! every field a peer supplied is bounded first (see `activity_log`).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,12 +33,13 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use super::acceptances::Standing;
-use super::activity_log::ActivityLog;
+use super::activity_log::{is_outcome_reason, ActivityLog, GateClass, RefusalGate};
 use super::clock::ActClock;
 use super::proof::{self, PublicKey};
 use super::rules::{check_fresh, check_text, Action, DeviceLimits};
 use super::{
-    ActKind, ActRefusal, ActState, ActivityEntry, ActivityKind, ACT_DEDUPE_TTL, ACT_MAX_STATUS_IDS,
+    loggable, ActKind, ActRefusal, ActState, ActivityEntry, ActivityKind, ACT_DEDUPE_TTL,
+    ACT_MAX_STATUS_IDS, LOG_ACTION_ID_MAX, LOG_DEVICE_ID_MAX, LOG_TAG_MAX,
 };
 use crate::ipc::devices::{DeviceKind, Egress};
 use crate::ipc::protocol::{ClientMsg, ServerMsg};
@@ -103,6 +106,8 @@ struct ExecState {
     /// last 10 minutes (reloaded from the log when the daemon starts).
     seen: HashMap<(String, String), Seen>,
     limits: HashMap<String, DeviceLimits>,
+    /// Which refusal and status lines are written: a flood is counted.
+    gate: RefusalGate,
 }
 
 pub struct ActExecutor {
@@ -220,7 +225,11 @@ impl ActExecutor {
             } else if let Some(seen) = st.seen.get_mut(&key) {
                 if !seen.state.is_terminal() {
                     seen.state = state;
-                    seen.reason = e.reason;
+                    // A `lost` line written before the reason existed has none.
+                    seen.reason = match state {
+                        ActState::Lost => Some(ActRefusal::MayHaveReached),
+                        _ => e.reason,
+                    };
                     seen.at_ms = at_ms;
                 }
             }
@@ -229,8 +238,9 @@ impl ActExecutor {
         let mut lost = Vec::new();
         for ((device_id, action_id), seen) in st.seen.iter_mut() {
             if !seen.state.is_terminal() {
+                // The text may have gone in before the daemon stopped.
                 seen.state = ActState::Lost;
-                seen.reason = None;
+                seen.reason = Some(ActRefusal::MayHaveReached);
                 lost.push((device_id.clone(), action_id.clone(), seen.clone()));
             }
         }
@@ -244,7 +254,7 @@ impl ActExecutor {
                 activity_kind(seen.kind, ActState::Lost),
                 &action_id,
                 ActState::Lost,
-                None,
+                Some(ActRefusal::MayHaveReached),
             );
         }
     }
@@ -259,6 +269,15 @@ impl ActExecutor {
             warn!("a work satellite dropped a device action");
             return;
         }
+        // A field too long to log is refused before anything else looks at it
+        // or writes it down (the log never holds its content).
+        if device_id.chars().count() > LOG_DEVICE_ID_MAX
+            || device_id.chars().any(char::is_control)
+            || Action::of(msg).is_some_and(|a| a.tag.chars().count() > LOG_TAG_MAX)
+        {
+            return self.refuse_unidentified(device_id, msg);
+        }
+        self.flush_suppressed();
         if let ClientMsg::DeviceActStatus { host, action_ids } = msg {
             return self.status(device_id, host, action_ids);
         }
@@ -296,8 +315,12 @@ impl ActExecutor {
         let now = self.clock.mono();
         {
             let mut st = self.state.lock().unwrap();
-            st.seen
-                .retain(|_, s| now.saturating_duration_since(s.changed) < ACT_DEDUPE_TTL);
+            // An action with no last word yet (queued behind a long turn) is
+            // kept until it has one, however long that takes: its fate must
+            // still reach the device and the log.
+            st.seen.retain(|_, s| {
+                !s.state.is_terminal() || now.saturating_duration_since(s.changed) < ACT_DEDUPE_TTL
+            });
             if let Some(seen) = st.seen.get(&key_seen) {
                 let (state, reason, at_ms) = (seen.state, seen.reason, seen.at_ms);
                 drop(st);
@@ -453,16 +476,12 @@ impl ActExecutor {
     /// came signed by the accepted key (a forged one must not poison the id).
     fn refuse(&self, device_id: &str, name: &str, action: &Action<'_>, reason: ActRefusal) {
         let action_id = action.proof.action_id.as_str();
-        warn!(%action_id, reason = reason.as_str(), "a device action was refused");
-        self.log_line(
-            device_id,
-            name,
-            action.tag,
-            ActivityKind::RefusedAction,
-            action_id,
-            ActState::Refused,
-            Some(reason),
+        warn!(
+            action_id = %loggable(action_id, LOG_ACTION_ID_MAX),
+            reason = reason.as_str(),
+            "a device action was refused"
         );
+        self.log_refusal(device_id, name, action.tag, action_id, Some(reason));
         self.answer(
             action_id,
             ActState::Refused,
@@ -471,19 +490,13 @@ impl ActExecutor {
         );
     }
 
+    /// Refuse a frame that names no action this executor can identify (an
+    /// unknown verb, or a field too long to log).
     fn refuse_unidentified(&self, device_id: &str, msg: &ClientMsg) {
         let _ = msg;
         warn!("a device action of an unknown verb was refused");
         let name = self.target.device_name(device_id).unwrap_or_default();
-        self.log_line(
-            device_id,
-            &name,
-            "",
-            ActivityKind::RefusedAction,
-            "",
-            ActState::Refused,
-            Some(ActRefusal::Malformed),
-        );
+        self.log_refusal(device_id, &name, "", "", Some(ActRefusal::Malformed));
         self.answer(
             "",
             ActState::Refused,
@@ -517,40 +530,47 @@ impl ActExecutor {
                 .collect()
         };
         let _ = host;
+        // A status read is not an action: it is counted, with one line for the
+        // first of each window, never one line each.
         let name = self.target.device_name(device_id).unwrap_or_default();
-        self.log_line(
-            device_id,
-            &name,
-            "",
-            ActivityKind::Status,
-            "",
-            ActState::Unknown,
-            None,
-        );
+        if self.admit(GateClass::Status, device_id) {
+            self.log.append(&self.entry(
+                device_id,
+                &name,
+                "",
+                ActivityKind::Status,
+                "",
+                None,
+                None,
+            ));
+        }
         for (id, state, reason, at_ms) in answers {
             self.answer(&id, state, reason, at_ms);
         }
     }
 
     /// A refusal the primary made for an action addressed here (its audit
-    /// notice), for this Mac's Device activity log.
+    /// notice), for this Mac's Device activity log. A frame from the primary
+    /// is not trusted with the log: every field is bounded, the lines are
+    /// counted past a few per window, and a reason only the end of a received
+    /// action can carry (which would make the line outlast the others) is
+    /// not taken.
     pub fn audit(&self, device_id: &str, tag: &str, action_id: &str, reason: ActRefusal) {
-        if self.egress != Egress::Personal {
+        if self.egress != Egress::Personal || is_outcome_reason(reason) {
             return;
         }
+        self.flush_suppressed();
         let name = self.target.device_name(device_id).unwrap_or_default();
-        self.log_line(
-            device_id,
-            &name,
-            tag,
-            ActivityKind::RefusedAction,
-            action_id,
-            ActState::Refused,
-            Some(reason),
-        );
+        self.log_refusal(device_id, &name, tag, action_id, Some(reason));
     }
 
     fn answer(&self, action_id: &str, state: ActState, reason: Option<ActRefusal>, at_ms: u64) {
+        // An id too long to be one is not echoed back.
+        let action_id = if action_id.len() > LOG_ACTION_ID_MAX {
+            ""
+        } else {
+            action_id
+        };
         let msg = ServerMsg::DeviceActResult {
             action_id: action_id.to_string(),
             host: self.host.clone(),
@@ -577,20 +597,72 @@ impl ActExecutor {
         result: Option<ActState>,
         reason: Option<ActRefusal>,
     ) -> ActivityEntry {
+        // Everything a peer or a device supplied is bounded here, once, so no
+        // line can be made long by what it names.
         ActivityEntry {
             ts: self.clock.now_utc(),
-            device_id: device_id.to_string(),
-            device_name: device_name.to_string(),
+            device_id: loggable(device_id, LOG_DEVICE_ID_MAX),
+            device_name: loggable(device_name, LOG_DEVICE_ID_MAX),
             host: self.host.clone(),
-            tag: tag.to_string(),
-            focus_label: (!tag.is_empty())
+            tag: loggable(tag, LOG_TAG_MAX),
+            focus_label: (!tag.is_empty() && tag.len() <= LOG_TAG_MAX)
                 .then(|| self.target.focus_label(tag))
                 .flatten(),
             kind,
-            action_id: action_id.to_string(),
+            action_id: loggable(action_id, LOG_ACTION_ID_MAX),
             result,
             reason,
             suppressed: 0,
+        }
+    }
+
+    /// May a line of `class` for `device_id` be written now? (Else it is
+    /// counted, and reported later by [`Self::flush_suppressed`].)
+    fn admit(&self, class: GateClass, device_id: &str) -> bool {
+        let now = self.clock.mono();
+        self.state
+            .lock()
+            .unwrap()
+            .gate
+            .admit(class, &loggable(device_id, LOG_DEVICE_ID_MAX), now)
+    }
+
+    /// Write a refusal line, if the flood gate lets it through.
+    fn log_refusal(
+        &self,
+        device_id: &str,
+        device_name: &str,
+        tag: &str,
+        action_id: &str,
+        reason: Option<ActRefusal>,
+    ) {
+        if !self.admit(GateClass::Refusal, device_id) {
+            return;
+        }
+        self.log.append(&self.entry(
+            device_id,
+            device_name,
+            tag,
+            ActivityKind::RefusedAction,
+            action_id,
+            Some(ActState::Refused),
+            reason,
+        ));
+    }
+
+    /// Write one line for each device whose window ended with refusals or
+    /// status reads left out: how many.
+    fn flush_suppressed(&self) {
+        let now = self.clock.mono();
+        let overdue = self.state.lock().unwrap().gate.drain_overdue(now);
+        for (class, device_id, count) in overdue {
+            let (kind, result) = match class {
+                GateClass::Refusal => (ActivityKind::RefusedAction, Some(ActState::Refused)),
+                GateClass::Status => (ActivityKind::Status, None),
+            };
+            let mut entry = self.entry(&device_id, "", "", kind, "", result, None);
+            entry.suppressed = count;
+            self.log.append(&entry);
         }
     }
 

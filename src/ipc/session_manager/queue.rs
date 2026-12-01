@@ -691,7 +691,38 @@ impl SessionManager {
             self.send_to_client(client, snap.to_msg(tag));
         });
         info!(tag, client_id = client, "queue watch");
+        // The Mac app opening this queue gets back the typed messages a
+        // device's Stop dropped while it was away.
+        if self.conv.operator_conns.contains(client) {
+            for (reason, entries) in self.take_held_returns(tag) {
+                self.send_to_client(
+                    client,
+                    ServerMsg::SessionQueueReturned {
+                        tag: tag.to_owned(),
+                        reason,
+                        entries,
+                    },
+                );
+            }
+        }
         Ok(())
+    }
+
+    /// The typed messages held for `tag` (by reason), taken out.
+    fn take_held_returns(&self, tag: &str) -> Vec<(String, Vec<QueueReturnedEntry>)> {
+        let mut held = lock_recover(&self.conv.held_returns);
+        let reasons: Vec<String> = held
+            .keys()
+            .filter(|(t, _)| t == tag)
+            .map(|(_, r)| r.clone())
+            .collect();
+        reasons
+            .into_iter()
+            .filter_map(|r| {
+                held.remove(&(tag.to_owned(), r.clone()))
+                    .map(|entries| (r, entries))
+            })
+            .collect()
     }
 
     /// Answer a take-back or remove of entry `id` of `tag`'s queue. Anything
@@ -706,6 +737,10 @@ impl SessionManager {
     /// Hand `entries` (typed messages a Stop dropped) back to every verified
     /// operator-app connection that watches `tag`'s queue, with `reason`.
     /// Nobody else gets the texts. Returns how many connections were told.
+    /// When none watches (the Mac app is closed, or showing another focus) the
+    /// entries are held for `tag` and handed to the first operator app that
+    /// next watches its queue, so a Stop from a device never loses text typed
+    /// at the Mac.
     pub fn return_to_operator_apps(
         &self,
         tag: &str,
@@ -722,6 +757,13 @@ impl SessionManager {
             .filter(|c| self.queue_watching(tag, c))
             .cloned()
             .collect();
+        if watchers.is_empty() {
+            lock_recover(&self.conv.held_returns)
+                .entry((tag.to_owned(), reason.to_owned()))
+                .or_default()
+                .extend(entries);
+            return 0;
+        }
         for client in &watchers {
             self.send_to_client(
                 client,

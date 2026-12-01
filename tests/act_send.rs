@@ -2222,25 +2222,80 @@ async fn rate_limits_refuse_and_queue_nothing() {
     );
 }
 
+/// Texts both the primary and a satellite refuse, with the reason each is told.
+/// The Claude CLI treats a message as a slash command when
+/// `text.trim().startsWith("/")`, and expands `@path` into a file read with no
+/// permission prompt: neither may be reachable from a phone.
+fn refused_texts() -> Vec<(String, ActRefusal)> {
+    let mut texts: Vec<(String, ActRefusal)> = vec![
+        ("a".repeat(8_001), ActRefusal::TooLong),
+        ("/clear".into(), ActRefusal::SlashCommand),
+        ("  /model x".into(), ActRefusal::SlashCommand),
+    ];
+    // A slash command behind everything JavaScript's `trim` strips, and behind
+    // what is invisible.
+    for slash in [
+        "\u{FEFF}/clear",
+        "\u{FEFF}\u{FEFF} /model opus",
+        "\u{FEFF}   /compact",
+        "\u{200B}/clear",
+        "\u{200D}/clear",
+        "\u{200C}\u{200D}/clear",
+        "\u{2060}/clear",
+        "\u{00A0}/clear",
+        "\u{2028}/clear",
+        "\u{2029}/clear",
+        "\u{3000}/clear",
+        "\u{00AD}/clear",
+        "\u{200B}\u{FEFF}\u{00A0}\u{2028}  \u{2060}/model x",
+        "\n\t \u{FEFF}/compact",
+    ] {
+        texts.push((slash.into(), ActRefusal::SlashCommand));
+    }
+    // An `@` the CLI would expand into a file or directory read.
+    for mention in [
+        "@note.txt",
+        "look at @./note.txt please",
+        "read @\"my file.txt\"",
+        "see @sub",
+        "@server:resource",
+        "line one\n@notes",
+        "tab\t@x",
+        "(@x)",
+        "\u{200B}@x",
+        "@@x",
+    ] {
+        texts.push((mention.into(), ActRefusal::FileMention));
+    }
+    // The slash is judged first.
+    texts.push(("/read @note.txt".into(), ActRefusal::SlashCommand));
+    texts
+}
+
+/// Texts that look like those and are not: they go through.
+const ALLOWED_TEXTS: [&str; 7] = [
+    "use /tmp please",
+    "hello /clear",
+    "hello\n/clear",
+    "mail me at bob@example.com",
+    "price @ 5",
+    "\u{FF0F}clear",
+    "fullwidth \u{FF20}note.txt",
+];
+
+fn preview(text: &str) -> String {
+    text.chars().take(12).collect()
+}
+
 #[tokio::test]
 async fn slash_commands_and_long_text_are_refused() {
     let mut w = World::new(true).await;
     let fake = spawn_fake_session(&w.sat, "cody-1");
     open_registry(&w.sat, &[("cody-1", "/code/blog")]);
 
-    let too_long = "a".repeat(8_001);
-    for (text, reason) in [
-        (too_long.as_str(), ActRefusal::TooLong),
-        ("/clear", ActRefusal::SlashCommand),
-        ("  /model x", ActRefusal::SlashCommand),
-    ] {
-        let msg = w.send_msg("cody-1", text);
-        assert_eq!(
-            w.run(&msg).await,
-            refused(reason),
-            "{:?}",
-            &text[..text.len().min(12)]
-        );
+    for (text, reason) in refused_texts() {
+        let msg = w.send_msg("cody-1", &text);
+        assert_eq!(w.run(&msg).await, refused(reason), "{:?}", preview(&text));
     }
     assert_eq!(user_texts(&fake), Vec::<String>::new());
 
@@ -2255,18 +2310,104 @@ async fn slash_commands_and_long_text_are_refused() {
     Rig::wait_until("both to reach the CLI", || user_texts(&fake).len() == 2).await;
     assert_eq!(user_texts(&fake), [widest.as_str(), "use /tmp please"]);
 
+    // Text that only looks like a command or a mention is just text: a slash
+    // or an `@` that is not at the start of a word, a later line, an address,
+    // the fullwidth look-alikes.
+    let mut sent = vec![widest.clone(), "use /tmp please".to_string()];
+    for text in &ALLOWED_TEXTS[1..] {
+        w.advance(Duration::from_secs(3));
+        let msg = w.send_msg("cody-1", text);
+        assert_eq!(
+            w.run(&msg).await.last(),
+            Some(&(ActState::Delivered, None)),
+            "{text:?}"
+        );
+        sent.push(text.to_string());
+        Rig::wait_until("it to reach the CLI", || {
+            user_texts(&fake).len() == sent.len()
+        })
+        .await;
+    }
+    assert_eq!(user_texts(&fake), sent);
+
     // The satellite refuses them too, whatever the primary let through.
     let mut fw = FakeWorld::new(true).await;
-    for (text, reason) in [
-        (too_long.as_str(), ActRefusal::TooLong),
-        ("/clear", ActRefusal::SlashCommand),
-        ("  /model x", ActRefusal::SlashCommand),
-    ] {
+    for (text, reason) in refused_texts() {
         fw.advance_satellite(Duration::from_secs(3));
-        let msg = fw.signer().send("sat", "cody-1", text, fw.now_ms());
-        assert_eq!(fw.run(&msg).await, refused(reason));
+        let msg = fw.signer().send("sat", "cody-1", &text, fw.now_ms());
+        assert_eq!(fw.run(&msg).await, refused(reason), "{:?}", preview(&text));
     }
     assert_eq!(received_lines(&sat_log(&fw.sat)), vec![]);
+}
+
+#[tokio::test]
+async fn a_flood_of_forged_frames_costs_a_satellites_activity_log_a_handful_of_lines() {
+    let mut fw = FakeWorld::new(true).await;
+    let _sessions = SatelliteSessions(Arc::clone(&fw.sat.session_mgr));
+    let _cli = spawn_fake_session(&fw.sat, "cody-1");
+    let real = fw
+        .signer()
+        .send("sat", "cody-1", "the real message", fw.now_ms());
+    assert_eq!(
+        fw.run(&real).await.last(),
+        Some(&(ActState::Delivered, None))
+    );
+
+    // Frames the primary would never build: invented devices, and one with a
+    // device id of 3 MB.
+    let forged = fw.signer().send("sat", "cody-1", "x", fw.now_ms());
+    for i in 0..200 {
+        fw.fake.send(&UplinkFrame::Act {
+            id: "forwarded".into(),
+            device_id: format!("ghost-{i}"),
+            msg: forged.clone(),
+        });
+    }
+    fw.fake.send(&UplinkFrame::Act {
+        id: "forwarded".into(),
+        device_id: "Q".repeat(3 * 1024 * 1024),
+        msg: forged.clone(),
+    });
+    // The satellite takes actions one at a time, in order: a real one after
+    // them is not recorded until all of them were judged.
+    fw.advance_satellite(Duration::from_secs(3));
+    let marker = fw
+        .signer()
+        .send("sat", "cody-1", "after the flood", fw.now_ms());
+    let marker_id = action_id(&marker);
+    fw.fake.send(&UplinkFrame::Act {
+        id: "forwarded".into(),
+        device_id: fw.device_id.clone(),
+        msg: marker.clone(),
+    });
+    let path = sat_log(&fw.sat);
+    Rig::wait_until("the marker to be recorded", || {
+        received_lines(&path)
+            .iter()
+            .any(|e| e.action_id == marker_id)
+    })
+    .await;
+
+    let entries = entries_of(&path);
+    let refusals = entries
+        .iter()
+        .filter(|e| e.kind == ActivityKind::RefusedAction)
+        .count();
+    assert!(
+        refusals <= 15,
+        "{refusals} refusal lines for 201 forged frames"
+    );
+    let real_id = action_id(&real);
+    assert!(
+        received_lines(&path).iter().any(|e| e.action_id == real_id),
+        "the real action's line is there"
+    );
+    let raw = raw_log(&path);
+    assert!(
+        !raw.contains("QQQQQQQQ"),
+        "the 3 MB device id reached the log"
+    );
+    assert!(raw.lines().all(|l| l.len() <= 4 * 1024));
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

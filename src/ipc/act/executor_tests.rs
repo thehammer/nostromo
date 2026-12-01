@@ -35,7 +35,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use super::acceptances::Standing;
-use super::activity_log::ActivityLog;
+use super::activity_log::{ActivityLog, MAX_BYTES, MAX_LINE_BYTES};
 use super::clock::ActClock;
 use super::executor::{ActExecutor, ActTarget, OutcomeMsg, StopResult};
 use super::proof::testing::TestKey;
@@ -43,7 +43,7 @@ use super::{ActKind, ActProof, ActRefusal, ActState, ActivityEntry, ActivityKind
 use crate::ipc::devices::{DeviceKind, Egress};
 use crate::ipc::protocol::{ClientMsg, QueueResultCode, ServerMsg};
 use crate::ipc::session_manager::{
-    DeviceSender, InterruptOutcome, OutcomeHook, QueueVerb, SessionManager,
+    DeviceOutcome, DeviceSender, InterruptOutcome, OutcomeHook, QueueVerb, SessionManager,
 };
 
 const HOST: &str = "mac-a";
@@ -302,9 +302,17 @@ fn new_target(
 }
 
 fn build(egress: Egress, with_session: bool) -> Rig {
+    build_with_cap(egress, with_session, MAX_BYTES)
+}
+
+/// [`build`], with the activity log's size cap set.
+fn build_with_cap(egress: Egress, with_session: bool, cap: u64) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ActClock::default());
-    let log = Arc::new(ActivityLog::open(dir.path().join("device-activity.jsonl")));
+    let log = Arc::new(ActivityLog::with_cap(
+        dir.path().join("device-activity.jsonl"),
+        cap,
+    ));
     let key = TestKey::new();
     let session_stdin = dir.path().join("session-stdin");
     let manager = with_session.then(|| {
@@ -1462,14 +1470,22 @@ fn a_satellite_crash_after_received_reports_lost_not_redelivered() {
     );
     assert_eq!(
         answers(&replies2),
-        vec![(d.id.clone(), ActState::Lost, None)],
-        "asked after the restart: lost"
+        vec![(
+            d.id.clone(),
+            ActState::Lost,
+            Some(ActRefusal::MayHaveReached)
+        )],
+        "asked after the restart: lost, and it may have reached the host"
     );
 
     exec2.run(DEVICE, &d.sign(&key));
     assert_eq!(
         answers(&replies2),
-        vec![(d.id.clone(), ActState::Lost, None)],
+        vec![(
+            d.id.clone(),
+            ActState::Lost,
+            Some(ActRefusal::MayHaveReached)
+        )],
         "sent again: lost"
     );
     assert!(
@@ -1477,6 +1493,14 @@ fn a_satellite_crash_after_received_reports_lost_not_redelivered() {
         "never run again: {:?}",
         target2.calls()
     );
+    let lost: Vec<ActivityEntry> = log2
+        .load()
+        .into_iter()
+        .filter(|e| e.result == Some(ActState::Lost))
+        .collect();
+    assert_eq!(lost.len(), 1, "one lost line: {lost:?}");
+    assert_eq!(lost[0].action_id, d.id);
+    assert_eq!(lost[0].reason, Some(ActRefusal::MayHaveReached));
 }
 
 #[test]
@@ -1591,4 +1615,920 @@ fn a_work_satellite_logs_no_audit_notice() {
     r.exec.audit(DEVICE, TAG, &id(1), ActRefusal::RateLimited);
 
     assert!(r.lines_of_log().is_empty());
+}
+
+// ── what the text rules refuse: hidden slash commands and `@` mentions ───────
+
+#[test]
+fn a_slash_command_hidden_behind_invisible_characters_is_refused_and_stays_on_the_host() {
+    let r = rig();
+    for (i, text) in [
+        "\u{FEFF}/clear",
+        "\u{FEFF}\u{FEFF} /model opus",
+        "\u{200B}/compact",
+        "\u{00A0}/clear",
+        "\u{2028}/clear",
+        "\u{2060}\u{200D} /x",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        r.clock.advance(Duration::from_secs(3));
+        let d = r.send(i as u32, text);
+
+        r.go(&d);
+
+        assert_eq!(
+            r.take_answers(),
+            vec![(
+                d.id.clone(),
+                ActState::Refused,
+                Some(ActRefusal::SlashCommand)
+            )],
+            "{text:?}"
+        );
+    }
+    assert!(r.target.calls().is_empty(), "nothing reached the session");
+    assert!(
+        r.lines_of_log()
+            .iter()
+            .all(|l| l.kind == ActivityKind::RefusedAction),
+        "no action was recorded"
+    );
+}
+
+#[test]
+fn a_message_that_names_a_file_with_an_at_sign_is_refused_file_mention_and_stays_on_the_host() {
+    let r = rig();
+    for (i, text) in [
+        "@note.txt",
+        "look at @./note.txt please",
+        "read @\"my file.txt\"",
+        "see @sub",
+        "\u{200B}@x",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        r.clock.advance(Duration::from_secs(3));
+        let d = r.send(i as u32, text);
+
+        r.go(&d);
+
+        assert_eq!(
+            r.take_answers(),
+            vec![(
+                d.id.clone(),
+                ActState::Refused,
+                Some(ActRefusal::FileMention)
+            )],
+            "{text:?}"
+        );
+    }
+    assert!(r.target.calls().is_empty(), "nothing reached the session");
+}
+
+#[test]
+fn a_mail_address_is_not_a_file_mention() {
+    let r = rig();
+    let d = r.send(1, "mail me at bob@example.com");
+
+    r.go(&d);
+
+    assert_eq!(r.answers(), vec![received(&d)]);
+    assert_eq!(r.target.calls().len(), 1);
+}
+
+#[test]
+fn a_slash_command_is_told_before_a_file_mention_on_the_satellite_too() {
+    let r = rig();
+    let d = r.send(1, "\u{FEFF}/read @note.txt");
+
+    r.go(&d);
+
+    assert_refused_and_untouched(&r, &d, ActRefusal::SlashCommand);
+}
+
+// ── the satellite verifies against its own host name ─────────────────────────
+
+#[test]
+fn an_action_addressed_and_signed_for_another_host_is_refused_bad_proof_and_nothing_is_sent() {
+    let r = rig();
+    // A genuine action of the accepted device, for another Mac entirely: the
+    // frame names it, and so does the signature. It is the right key and a
+    // fresh id; only this Mac's own name can tell it is not for here.
+    let mut d = r.send(1, "for the other Mac");
+    d.frame_host = "kobe-like-other".into();
+    d.signed_host = "kobe-like-other".into();
+
+    r.go(&d);
+
+    assert_refused_and_untouched(&r, &d, ActRefusal::BadProof);
+}
+
+// ── an action keeps its place for as long as it has no last word ─────────────
+
+fn fire(r: &Rig, d: &Draft, outcome: DeviceOutcome) {
+    let hook = r.target.hooks.lock().unwrap()[&d.id].clone();
+    hook.fire(outcome);
+}
+
+fn log_of_action(r: &Rig, d: &Draft) -> Vec<(ActivityKind, Option<ActState>, Option<ActRefusal>)> {
+    r.lines_of_log()
+        .into_iter()
+        .filter(|l| l.action_id == d.id)
+        .map(|l| (l.kind, l.result, l.reason))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_message_queued_for_over_ten_minutes_is_still_taken_back_to_its_device_and_logged() {
+    let mut r = session_rig();
+    r.go(&r.send(1, "first"));
+    r.apply();
+    r.clock.advance(Duration::from_secs(3));
+    let queued = r.send(2, "second");
+    r.go(&queued);
+    r.apply();
+    assert_eq!(
+        r.answers().last(),
+        Some(&(queued.id.clone(), ActState::Queued, None))
+    );
+
+    // A long turn: 11 minutes on, the same device acts again.
+    r.clock.advance(Duration::from_secs(11 * 60));
+    let third = r.send(3, "third");
+    r.go(&third);
+    r.apply();
+    r.take_answers();
+
+    // The old id is answered as it stands (not judged afresh: it is long
+    // expired), by a re-send and by a status read.
+    r.go(&queued);
+    assert_eq!(
+        r.take_answers(),
+        vec![(queued.id.clone(), ActState::Queued, None)]
+    );
+    r.status(vec![queued.id.clone()]);
+    assert_eq!(
+        r.take_answers(),
+        vec![(queued.id.clone(), ActState::Queued, None)]
+    );
+
+    // The Mac takes it back out of the queue: the device is told, and the
+    // log says so.
+    let entry = r.target.entry_id(&queued.id);
+    let answer = r
+        .target
+        .with_manager(|m| m.queue_verb(TAG, &entry, QueueVerb::TakeBack));
+    assert_eq!(answer.code, QueueResultCode::TakenBack);
+    r.apply();
+
+    assert_eq!(
+        r.take_answers(),
+        vec![(queued.id.clone(), ActState::TakenBack, None)]
+    );
+    assert!(
+        log_of_action(&r, &queued).contains(&(
+            ActivityKind::SentMessage,
+            Some(ActState::TakenBack),
+            None
+        )),
+        "{:?}",
+        log_of_action(&r, &queued)
+    );
+}
+
+#[test]
+fn a_message_queued_for_over_ten_minutes_is_still_delivered_to_its_device_and_logged() {
+    let mut r = rig();
+    let queued = r.send(1, "waiting");
+    r.go(&queued);
+    fire(&r, &queued, DeviceOutcome::Queued);
+    r.apply();
+    r.clock.advance(Duration::from_secs(11 * 60));
+    r.go(&r.send(2, "another"));
+    r.take_answers();
+
+    fire(&r, &queued, DeviceOutcome::Delivered);
+    r.apply();
+
+    assert_eq!(
+        r.take_answers(),
+        vec![(queued.id.clone(), ActState::Delivered, None)]
+    );
+    assert!(log_of_action(&r, &queued).contains(&(
+        ActivityKind::SentMessage,
+        Some(ActState::Delivered),
+        None
+    )));
+}
+
+#[tokio::test]
+async fn a_message_queued_for_over_ten_minutes_is_still_refused_stopped_on_host_by_a_stop() {
+    let mut r = session_rig();
+    r.go(&r.send(1, "first"));
+    r.clock.advance(Duration::from_secs(3));
+    let queued = r.send(2, "second");
+    r.go(&queued);
+    r.apply();
+    r.take_answers();
+    r.clock.advance(Duration::from_secs(11 * 60));
+    let stop = r.stop(3, None);
+
+    r.go(&stop);
+    r.apply();
+
+    let answers = r.answers();
+    assert!(
+        answers.contains(&(
+            queued.id.clone(),
+            ActState::Refused,
+            Some(ActRefusal::StoppedOnHost)
+        )),
+        "{answers:?}"
+    );
+    assert!(log_of_action(&r, &queued).contains(&(
+        ActivityKind::RefusedAction,
+        Some(ActState::Refused),
+        Some(ActRefusal::StoppedOnHost)
+    )));
+}
+
+#[test]
+fn an_action_that_has_its_last_word_is_forgotten_ten_minutes_after_it_and_not_before() {
+    let r = rig();
+    let done = r.stop(1, None);
+    r.go(&done);
+    assert_eq!(
+        r.answers().last(),
+        Some(&(done.id.clone(), ActState::Stopped, None))
+    );
+    r.take_answers();
+
+    // 9 minutes on, still remembered.
+    r.clock.advance(Duration::from_secs(9 * 60));
+    r.go(&r.send(2, "b"));
+    r.take_answers();
+    r.status(vec![done.id.clone()]);
+    assert_eq!(
+        r.take_answers(),
+        vec![(done.id.clone(), ActState::Stopped, None)]
+    );
+
+    // 11 minutes after its last word: forgotten. Asked about, it is unknown;
+    // sent again, it is judged by the ordinary checks (and is long expired).
+    r.clock.advance(Duration::from_secs(2 * 60));
+    r.go(&r.send(3, "c"));
+    r.take_answers();
+    r.status(vec![done.id.clone()]);
+    assert_eq!(
+        r.take_answers(),
+        vec![(done.id.clone(), ActState::Unknown, None)]
+    );
+    r.go(&done);
+    assert_eq!(
+        r.take_answers(),
+        vec![(
+            done.id.clone(),
+            ActState::Refused,
+            Some(ActRefusal::Expired)
+        )]
+    );
+}
+
+// ── the log is not for a flood to fill ───────────────────────────────────────
+
+fn read_log(r: &Rig) -> String {
+    std::fs::read_to_string(r.log.path()).unwrap_or_default()
+}
+
+/// A signed send whose id is not an action id (refused `malformed`).
+fn malformed_send(r: &Rig) -> ClientMsg {
+    let mut d = r.send(1, "hello");
+    d.id = "not-an-action-id".into();
+    d.sign(&r.key)
+}
+
+/// A well-formed send from a device nobody accepted (`not_accepted`).
+fn stranger_send(r: &Rig) -> ClientMsg {
+    r.send(1, "hello").sign(&r.key)
+}
+
+fn status_msg(n: u32) -> ClientMsg {
+    ClientMsg::DeviceActStatus {
+        host: HOST.into(),
+        action_ids: vec![id(n)],
+    }
+}
+
+#[test]
+fn a_device_flooding_refusals_gets_five_lines_a_window_then_one_count_of_the_rest() {
+    let r = rig();
+    let msg = malformed_send(&r);
+
+    for _ in 0..100 {
+        r.exec.run(DEVICE, &msg);
+    }
+
+    // Every one is answered; only five are written.
+    let answers = r.answers();
+    assert_eq!(answers.len(), 100);
+    assert!(answers
+        .iter()
+        .all(|a| a.1 == ActState::Refused && a.2 == Some(ActRefusal::Malformed)));
+    let lines = r.lines_of_log();
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    assert!(lines.iter().all(|l| l.kind == ActivityKind::RefusedAction
+        && l.device_id == DEVICE
+        && l.suppressed == 0));
+
+    // The window ends; the next thing the satellite does writes the count.
+    r.clock.advance(Duration::from_secs(10 * 60 + 1));
+    r.exec.audit(DEVICE, TAG, &id(1), ActRefusal::RateLimited);
+
+    let lines = r.lines_of_log();
+    assert_eq!(lines.len(), 7, "{lines:?}");
+    let count = &lines[5];
+    assert_eq!(count.suppressed, 95, "exactly the ones left out");
+    assert_eq!(count.kind, ActivityKind::RefusedAction);
+    assert_eq!(count.result, Some(ActState::Refused));
+    assert_eq!(count.device_id, DEVICE);
+    assert_eq!(count.action_id, "");
+    assert_eq!(count.reason, None);
+    assert_eq!(lines[6].reason, Some(ActRefusal::RateLimited));
+    assert_eq!(lines[6].suppressed, 0);
+}
+
+#[test]
+fn each_device_has_its_own_five_refusal_lines() {
+    let r = rig();
+    second_device(&r);
+    let msg = malformed_send(&r);
+
+    for _ in 0..10 {
+        r.exec.run(DEVICE, &msg);
+        r.exec.run("dev-2", &msg);
+    }
+
+    let lines = r.lines_of_log();
+    for dev in [DEVICE, "dev-2"] {
+        assert_eq!(
+            lines.iter().filter(|l| l.device_id == dev).count(),
+            5,
+            "{dev}"
+        );
+    }
+}
+
+#[test]
+fn a_thousand_invented_devices_cost_the_log_fifteen_lines_a_window_and_a_bounded_count() {
+    let r = rig();
+    let msg = stranger_send(&r);
+
+    for i in 0..1_000 {
+        r.exec.run(&format!("ghost-{i}"), &msg);
+    }
+
+    assert_eq!(r.answers().len(), 1_000, "every one is answered");
+    assert_eq!(r.lines_of_log().len(), 15, "fifteen lines in one window");
+
+    r.clock.advance(Duration::from_secs(10 * 60 + 1));
+    r.exec.audit(DEVICE, TAG, &id(1), ActRefusal::RateLimited);
+
+    let lines = r.lines_of_log();
+    let counts: Vec<&ActivityEntry> = lines.iter().filter(|l| l.suppressed > 0).collect();
+    assert_eq!(
+        counts.iter().map(|l| l.suppressed).sum::<u32>(),
+        985,
+        "every refusal that was left out is counted"
+    );
+    assert!(
+        counts.len() <= 257,
+        "one line per tracked device, and the tracked devices are bounded: {}",
+        counts.len()
+    );
+    assert!(
+        lines.len() <= 15 + 257 + 1,
+        "the log took {} lines for a thousand devices",
+        lines.len()
+    );
+}
+
+#[test]
+fn a_thousand_status_reads_in_a_window_are_one_line_then_a_count_of_999() {
+    let r = rig();
+    for i in 0..1_000 {
+        // The device's own limit is 2 a second: stay under it.
+        r.clock.advance(Duration::from_millis(510));
+        r.status(vec![id(i)]);
+    }
+
+    assert_eq!(r.answers().len(), 1_000, "every read is answered");
+    let lines = r.lines_of_log();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].kind, ActivityKind::Status);
+    assert_eq!(lines[0].device_id, DEVICE);
+    assert_eq!(lines[0].suppressed, 0);
+
+    r.clock.advance(Duration::from_secs(100));
+    r.exec.audit(DEVICE, TAG, &id(1), ActRefusal::RateLimited);
+
+    let lines = r.lines_of_log();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines[1].kind, ActivityKind::Status);
+    assert_eq!(lines[1].suppressed, 999);
+    assert_eq!(lines[1].device_id, DEVICE);
+    assert_eq!(lines[1].result, None);
+    assert_eq!(lines[2].kind, ActivityKind::RefusedAction);
+}
+
+#[test]
+fn status_reads_of_many_devices_are_three_lines_a_window() {
+    let r = rig();
+
+    for i in 0..10 {
+        r.exec.run(&format!("ghost-{i}"), &status_msg(i));
+    }
+
+    assert_eq!(r.answers().len(), 10);
+    let lines = r.lines_of_log();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines.iter().all(|l| l.kind == ActivityKind::Status));
+}
+
+#[test]
+fn a_refusal_flood_does_not_stop_the_next_window_from_logging() {
+    let r = rig();
+    let msg = malformed_send(&r);
+    for _ in 0..50 {
+        r.exec.run(DEVICE, &msg);
+    }
+    r.clock.advance(Duration::from_secs(10 * 60 + 1));
+
+    for _ in 0..50 {
+        r.exec.run(DEVICE, &msg);
+    }
+
+    let lines = r.lines_of_log();
+    let refusals = lines.iter().filter(|l| l.suppressed == 0).count();
+    assert_eq!(refusals, 10, "five in each window: {lines:?}");
+    assert_eq!(
+        lines.iter().map(|l| l.suppressed).sum::<u32>(),
+        45,
+        "45 counted after the first window"
+    );
+}
+
+// ── what a device or a peer supplies is bounded before it is logged ──────────
+
+const MB3: usize = 3 * 1024 * 1024;
+
+fn assert_log_is_short_and_has_none_of(r: &Rig, content: &str) {
+    let raw = read_log(r);
+    assert!(!raw.contains(content), "the content reached the log");
+    for line in raw.lines() {
+        assert!(
+            line.len() <= MAX_LINE_BYTES,
+            "a line of {} bytes",
+            line.len()
+        );
+        serde_json::from_str::<ActivityEntry>(line).expect("every line is one entry");
+    }
+}
+
+#[test]
+fn a_3_mb_device_id_is_refused_malformed_unidentified_and_logged_as_one_short_oversized_line() {
+    let r = rig();
+    let msg = r.send(1, "hello").sign(&r.key);
+    let huge = "Q".repeat(MB3);
+
+    r.exec.run(&huge, &msg);
+
+    assert_eq!(
+        r.answers(),
+        vec![(
+            String::new(),
+            ActState::Refused,
+            Some(ActRefusal::Malformed)
+        )],
+        "an unidentified answer"
+    );
+    assert!(r.target.calls().is_empty());
+    let raw = read_log(&r);
+    assert_eq!(raw.lines().count(), 1, "{raw}");
+    assert_log_is_short_and_has_none_of(&r, "QQQQQQQQ");
+    let line = &r.lines_of_log()[0];
+    assert_eq!(line.device_id, "<oversized>");
+    assert_eq!(line.kind, ActivityKind::RefusedAction);
+    assert_eq!(line.reason, Some(ActRefusal::Malformed));
+    assert_eq!(line.action_id, "");
+}
+
+#[test]
+fn a_3_mb_tag_is_refused_malformed_unidentified_and_never_logged() {
+    let r = rig();
+    let huge = "Q".repeat(MB3);
+    let mut d = r.send(1, "hello");
+    d.frame_tag = huge.clone();
+    d.signed_tag = huge;
+    r.target.open.lock().unwrap().insert(d.frame_tag.clone());
+
+    r.go(&d);
+
+    assert_eq!(
+        r.answers(),
+        vec![(
+            String::new(),
+            ActState::Refused,
+            Some(ActRefusal::Malformed)
+        )]
+    );
+    assert!(r.target.calls().is_empty(), "nothing was sent");
+    assert_eq!(read_log(&r).lines().count(), 1);
+    assert_log_is_short_and_has_none_of(&r, "QQQQQQQQ");
+}
+
+#[test]
+fn a_3_mb_action_id_is_refused_malformed_never_echoed_and_logged_as_oversized() {
+    let r = rig();
+    let mut d = r.send(1, "hello");
+    d.id = "Q".repeat(MB3);
+
+    r.go(&d);
+
+    assert_eq!(
+        r.answers(),
+        vec![(
+            String::new(),
+            ActState::Refused,
+            Some(ActRefusal::Malformed)
+        )],
+        "the id is not echoed back"
+    );
+    assert_eq!(read_log(&r).lines().count(), 1);
+    assert_log_is_short_and_has_none_of(&r, "QQQQQQQQ");
+    assert_eq!(r.lines_of_log()[0].action_id, "<oversized>");
+}
+
+#[test]
+fn control_characters_in_a_device_id_are_stripped_from_the_log_line() {
+    let r = rig();
+    let msg = r.send(1, "hello").sign(&r.key);
+
+    r.exec.run("dev\n-1\r\u{7}\u{1b}x", &msg);
+
+    assert_eq!(
+        r.answers(),
+        vec![(
+            String::new(),
+            ActState::Refused,
+            Some(ActRefusal::Malformed)
+        )]
+    );
+    let raw = read_log(&r);
+    assert_eq!(raw.lines().count(), 1, "one entry, one line: {raw:?}");
+    assert_eq!(r.lines_of_log()[0].device_id, "dev-1x");
+}
+
+#[test]
+fn control_characters_in_a_tag_and_a_device_name_are_stripped_from_the_log_line() {
+    let r = rig();
+    r.target
+        .standing
+        .lock()
+        .unwrap()
+        .insert(DEVICE.into(), accepted(&r.key, "Ev\nil\r\u{7} Phone\u{1b}"));
+    let mut d = r.send(1, "hello");
+    d.frame_tag = "focus\n-\u{7}a\u{1b}".into();
+    d.signed_tag = d.frame_tag.clone();
+
+    r.go(&d);
+
+    // A tag with a control character is never signed for, so it is a bad proof.
+    assert_eq!(
+        r.answers(),
+        vec![(d.id.clone(), ActState::Refused, Some(ActRefusal::BadProof))]
+    );
+    let raw = read_log(&r);
+    assert_eq!(raw.lines().count(), 1, "one entry, one line: {raw:?}");
+    let line = &r.lines_of_log()[0];
+    assert_eq!(line.tag, "focus-a");
+    assert_eq!(line.device_name, "Evil Phone");
+}
+
+#[test]
+fn a_device_id_of_128_characters_acts_and_one_of_129_is_refused_oversized() {
+    let r = rig();
+    let ok = "d".repeat(128);
+    let long = "e".repeat(129);
+    for dev in [&ok, &long] {
+        r.target
+            .standing
+            .lock()
+            .unwrap()
+            .insert(dev.clone(), accepted(&r.key, DEVICE_NAME));
+    }
+    let mut at = r.send(1, "hello");
+    at.device = ok.clone();
+    at.signed_device = ok.clone();
+    r.go(&at);
+    assert_eq!(r.take_answers(), vec![received(&at)]);
+    assert!(r
+        .lines_of_log()
+        .iter()
+        .any(|l| l.device_id == ok && l.result == Some(ActState::Received)));
+
+    r.clock.advance(Duration::from_secs(3));
+    let mut over = r.send(2, "hello");
+    over.device = long.clone();
+    over.signed_device = long.clone();
+    r.go(&over);
+
+    assert_eq!(
+        r.take_answers(),
+        vec![(
+            String::new(),
+            ActState::Refused,
+            Some(ActRefusal::Malformed)
+        )]
+    );
+    assert_eq!(r.target.calls().len(), 1, "only the 128-character one ran");
+    assert!(r
+        .lines_of_log()
+        .iter()
+        .any(|l| l.device_id == "<oversized>"));
+    assert_log_is_short_and_has_none_of(&r, &long);
+}
+
+#[test]
+fn a_tag_of_up_to_256_characters_still_works_and_257_is_refused_malformed() {
+    let r = rig();
+    for (i, len) in [129usize, 200, 256].into_iter().enumerate() {
+        let tag = "t".repeat(len);
+        r.target.open.lock().unwrap().insert(tag.clone());
+        r.clock.advance(Duration::from_secs(3));
+        let mut d = r.send(i as u32, "hello");
+        d.frame_tag = tag.clone();
+        d.signed_tag = tag.clone();
+
+        r.go(&d);
+
+        assert_eq!(r.take_answers(), vec![received(&d)], "{len} characters");
+        assert!(
+            r.lines_of_log()
+                .iter()
+                .any(|l| l.action_id == d.id && l.tag == tag),
+            "the whole tag is in its line ({len})"
+        );
+    }
+    let tag = "t".repeat(257);
+    r.target.open.lock().unwrap().insert(tag.clone());
+    r.clock.advance(Duration::from_secs(3));
+    let mut d = r.send(9, "hello");
+    d.frame_tag = tag.clone();
+    d.signed_tag = tag;
+
+    r.go(&d);
+
+    assert_eq!(
+        r.take_answers(),
+        vec![(
+            String::new(),
+            ActState::Refused,
+            Some(ActRefusal::Malformed)
+        )]
+    );
+    assert_eq!(
+        r.target.calls().len(),
+        3,
+        "the 257-character tag was not sent"
+    );
+}
+
+#[test]
+fn an_action_id_of_64_bytes_is_echoed_and_logged_and_one_of_65_is_neither() {
+    let r = rig();
+    let mut at = r.send(1, "hello");
+    at.id = "a".repeat(64);
+    let mut over = r.send(2, "hello");
+    over.id = "b".repeat(65);
+
+    r.go(&at);
+    r.go(&over);
+
+    assert_eq!(
+        r.answers(),
+        vec![
+            (
+                "a".repeat(64),
+                ActState::Refused,
+                Some(ActRefusal::Malformed)
+            ),
+            (
+                String::new(),
+                ActState::Refused,
+                Some(ActRefusal::Malformed)
+            ),
+        ]
+    );
+    let lines = r.lines_of_log();
+    assert_eq!(lines[0].action_id, "a".repeat(64));
+    assert_eq!(lines[1].action_id, "<oversized>");
+}
+
+#[test]
+fn a_device_name_of_128_characters_is_logged_and_one_of_129_is_logged_as_oversized() {
+    for (len, expect) in [
+        (128usize, "n".repeat(128)),
+        (129, "<oversized>".to_string()),
+    ] {
+        let r = rig();
+        r.target
+            .standing
+            .lock()
+            .unwrap()
+            .insert(DEVICE.into(), accepted(&r.key, &"n".repeat(len)));
+        let d = r.send(1, "hello");
+
+        r.go(&d);
+
+        assert_eq!(r.answers(), vec![received(&d)], "{len}");
+        let line = r.lines_of_log().remove(0);
+        assert_eq!(line.device_name, expect, "{len}");
+    }
+}
+
+// ── an audit notice from the primary is not trusted with the log ─────────────
+
+#[test]
+fn an_audit_that_claims_an_outcome_reason_writes_nothing_so_no_line_outlives_the_others() {
+    let r = rig();
+    for reason in [
+        ActRefusal::StoppedOnHost,
+        ActRefusal::SessionEnded,
+        ActRefusal::MayHaveReached,
+    ] {
+        r.exec.audit(DEVICE, TAG, &id(1), reason);
+    }
+
+    assert!(r.lines_of_log().is_empty(), "{:?}", r.lines_of_log());
+    assert!(r.answers().is_empty());
+
+    // An ordinary reason is written.
+    r.exec.audit(DEVICE, TAG, &id(2), ActRefusal::NotAct);
+    let lines = r.lines_of_log();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].reason, Some(ActRefusal::NotAct));
+    assert_eq!(lines[0].action_id, id(2));
+}
+
+#[test]
+fn audit_notices_are_counted_past_five_a_window_like_any_refusal() {
+    let r = rig();
+
+    for i in 0..30 {
+        r.exec.audit(DEVICE, TAG, &id(i), ActRefusal::BadProof);
+    }
+
+    assert_eq!(r.lines_of_log().len(), 5);
+}
+
+#[test]
+fn an_audit_with_a_huge_tag_or_action_id_is_logged_bounded() {
+    let r = rig();
+    let huge = "Q".repeat(MB3);
+
+    r.exec.audit(DEVICE, &huge, &huge, ActRefusal::BadProof);
+    r.exec.audit(&huge, TAG, &id(1), ActRefusal::BadProof);
+
+    let lines = r.lines_of_log();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(
+        (lines[0].tag.as_str(), lines[0].action_id.as_str()),
+        ("<oversized>", "<oversized>")
+    );
+    assert_eq!(lines[1].device_id, "<oversized>");
+    assert_log_is_short_and_has_none_of(&r, "QQQQQQQQ");
+}
+
+// ── the 30 days: a flood never pushes what ran out of the log ────────────────
+
+/// Every line about one of `ids`, as (id, kind, result, reason).
+fn action_history(
+    r: &Rig,
+    ids: &[String],
+) -> Vec<(String, ActivityKind, Option<ActState>, Option<ActRefusal>)> {
+    r.lines_of_log()
+        .into_iter()
+        .filter(|l| ids.contains(&l.action_id))
+        .map(|l| (l.action_id, l.kind, l.result, l.reason))
+        .collect()
+}
+
+#[test]
+fn a_hundred_thousand_forged_refusals_and_three_megabyte_fields_cannot_push_real_action_lines_out_of_the_log(
+) {
+    const CAP: u64 = 24 * 1024;
+    let mut r = build_with_cap(Egress::Personal, false, CAP);
+
+    // What really happened on this Mac: a message delivered, one taken back,
+    // a stop, and one a Stop on the host dropped.
+    let delivered = r.send(1, "delivered");
+    r.go(&delivered);
+    fire(&r, &delivered, DeviceOutcome::Delivered);
+    r.clock.advance(Duration::from_secs(3));
+    let taken_back = r.send(2, "taken back");
+    r.go(&taken_back);
+    fire(&r, &taken_back, DeviceOutcome::TakenBack);
+    r.clock.advance(Duration::from_secs(3));
+    let dropped = r.send(3, "dropped");
+    r.go(&dropped);
+    fire(&r, &dropped, DeviceOutcome::StoppedOnHost);
+    let stop = r.stop(4, None);
+    r.go(&stop);
+    r.apply();
+    let real: Vec<String> = [&delivered, &taken_back, &dropped, &stop]
+        .iter()
+        .map(|d| d.id.clone())
+        .collect();
+    let before = action_history(&r, &real);
+    assert_eq!(before.len(), 8, "{before:?}");
+    assert!(
+        before
+            .iter()
+            .any(|l| l.3 == Some(ActRefusal::StoppedOnHost)),
+        "{before:?}"
+    );
+
+    // Fields of 3 MB, as a device id, a tag and an action id.
+    let huge = "Q".repeat(MB3);
+    let stranger = r.send(10, "x").sign(&r.key);
+    let mut with_tag = r.send(11, "x");
+    with_tag.frame_tag = huge.clone();
+    with_tag.signed_tag = huge.clone();
+    let with_tag = with_tag.sign(&r.key);
+    let mut with_id = r.send(12, "x");
+    with_id.id = huge.clone();
+    let with_id = with_id.sign(&r.key);
+    for _ in 0..5 {
+        r.exec.run(&huge, &stranger);
+        r.exec.run(DEVICE, &with_tag);
+        r.exec.run(DEVICE, &with_id);
+    }
+    r.exec.audit(&huge, &huge, &huge, ActRefusal::BadProof);
+    assert!(
+        read_log(&r).contains("<oversized>"),
+        "the oversized fields were refused and said so"
+    );
+    assert_log_is_short_and_has_none_of(&r, "QQQQQQQQ");
+
+    // A hundred thousand forged refusals over fifty windows: bad signatures
+    // by the real device, invented devices, malformed ids, forged audit
+    // notices, status reads.
+    r.exec.set_reply(None);
+    let bad_signature = r.send(20, "x").sign(&TestKey::new());
+    let malformed = malformed_send(&r);
+    for i in 0..100_000u32 {
+        match i % 4 {
+            0 => r.exec.run(&format!("ghost-{i}"), &stranger),
+            1 => r.exec.run(DEVICE, &malformed),
+            2 => r.exec.audit(
+                &format!("ghost-{i}"),
+                TAG,
+                &id(1_000 + i),
+                ActRefusal::RateLimited,
+            ),
+            _ => r.exec.run(&format!("ghost-{i}"), &status_msg(i)),
+        }
+        if i % 250 == 0 {
+            r.exec.run(DEVICE, &bad_signature);
+        }
+        if i % 2_000 == 1_999 {
+            r.clock.advance(Duration::from_secs(11 * 60));
+        }
+    }
+    // One more window on, and one more call, so the last counts are written.
+    r.clock.advance(Duration::from_secs(11 * 60));
+    r.exec.audit(DEVICE, TAG, &id(999), ActRefusal::RateLimited);
+
+    assert_eq!(
+        action_history(&r, &real),
+        before,
+        "every action line is still there, as it was"
+    );
+    let size = std::fs::metadata(r.log.path()).unwrap().len();
+    assert!(
+        size <= CAP,
+        "the log is {size} bytes, over its cap of {CAP}"
+    );
+    assert_log_is_short_and_has_none_of(&r, "QQQQQQQQ");
+    for kind in [ActivityKind::RefusedAction, ActivityKind::Status] {
+        assert!(
+            r.lines_of_log()
+                .iter()
+                .any(|l| l.kind == kind && l.suppressed > 0),
+            "what was left out is counted ({kind:?})"
+        );
+    }
 }

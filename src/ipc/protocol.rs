@@ -11544,11 +11544,23 @@ mod act_send_wire_tests {
             ActRefusal::FocusClosed,
             ActRefusal::TooLong,
             ActRefusal::SlashCommand,
+            ActRefusal::FileMention,
             ActRefusal::StoppedOnHost,
             ActRefusal::SessionEnded,
+            ActRefusal::MayHaveReached,
             ActRefusal::Malformed,
         ] {
             assert_eq!(serde_json::to_value(r).unwrap(), r.as_str());
+        }
+        // The two the phone shows its own words for, by their wire names.
+        for (r, name) in [
+            (ActRefusal::FileMention, "file_mention"),
+            (ActRefusal::MayHaveReached, "may_have_reached"),
+        ] {
+            assert_eq!(serde_json::to_value(r).unwrap(), name);
+            assert_eq!(r.as_str(), name);
+            let back: ActRefusal = serde_json::from_value(serde_json::json!(name)).unwrap();
+            assert_eq!(back, r);
         }
     }
 

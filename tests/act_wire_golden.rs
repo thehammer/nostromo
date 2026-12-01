@@ -967,7 +967,7 @@ mod slice2 {
     use nostromo::ipc::act::executor::{ActExecutor, ActTarget, StopResult};
     use nostromo::ipc::act::proof::PublicKey;
     use nostromo::ipc::act::rules::{signed_bytes, Action};
-    use nostromo::ipc::act::{ActProof, ActState};
+    use nostromo::ipc::act::{ActProof, ActRefusal, ActState};
     use nostromo::ipc::session_manager::{DeviceOutcome, DeviceSender, OutcomeHook};
     use nostromo::ipc::stream_json::{SentFrom, Turn, TurnBlock, TurnDelta};
     use nostromo::model::notes::NoteKind;
@@ -1120,14 +1120,26 @@ mod slice2 {
 
     /// A send signed now by `key`, made `ago_ms` before the executor's clock.
     fn live_send(exec: &ActExecutor, key: &Key, id: &str, device: &str, ago_ms: u64) -> ClientMsg {
+        live_send_text(exec, key, id, device, ago_ms, TEXT)
+    }
+
+    /// [`live_send`] of `text`.
+    fn live_send_text(
+        exec: &ActExecutor,
+        key: &Key,
+        id: &str,
+        device: &str,
+        ago_ms: u64,
+        text: &str,
+    ) -> ClientMsg {
         let created = exec.clock().wall_ms() - ago_ms;
-        let body_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(TEXT.as_bytes()));
+        let body_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(text.as_bytes()));
         let msg =
             format!("nostromo-act/1\nsend\n{device}\n{HOST}\n{TAG}\n{id}\n{created}\n{body_hash}");
         ClientMsg::DeviceActSend {
             host: HOST.into(),
             tag: TAG.into(),
-            text: TEXT.into(),
+            text: text.into(),
             proof: ActProof {
                 action_id: id.into(),
                 created_at_ms: created,
@@ -1162,11 +1174,13 @@ mod slice2 {
             hooks: Mutex::new(Vec::new()),
             key: PublicKey::parse(&key.public_b64()).unwrap(),
         });
+        let clock = Arc::new(ActClock::default());
+        let log_path = dir.path().join("activity.jsonl");
         let (exec, mut outcomes) = ActExecutor::new(
             HOST.into(),
             Egress::Personal,
-            Arc::new(ActClock::default()),
-            Arc::new(ActivityLog::open(dir.path().join("activity.jsonl"))),
+            Arc::clone(&clock),
+            Arc::new(ActivityLog::open(&log_path)),
             session.clone(),
         );
         let said: Arc<Mutex<Vec<ServerMsg>>> = Arc::default();
@@ -1231,6 +1245,53 @@ mod slice2 {
         );
         let unknown = take(&mut outcomes, "unknown");
 
+        // A message that names a file with an `@`: the Claude CLI would read
+        // it with no permission prompt, so it stays on the Mac.
+        exec.clock().advance(gap);
+        let mention_id = "5f607182-93a4-4ebf-9fd1-4c5d6e7f8091";
+        exec.run(
+            DEVICE,
+            &live_send_text(
+                &exec,
+                &key,
+                mention_id,
+                DEVICE,
+                0,
+                "Read @notes.txt and summarise it.",
+            ),
+        );
+        let file_mention = take(&mut outcomes, "file mention");
+
+        // Received, and the daemon stopped before it said more: a second
+        // executor on the same log reports it lost, and that it may have gone in.
+        exec.clock().advance(gap);
+        let lost_id = "6a718293-a4b5-4cd0-8e2f-5d6e7f809102";
+        exec.run(DEVICE, &live_send(&exec, &key, lost_id, DEVICE, 0));
+        let (restarted, _outcomes) = ActExecutor::new(
+            HOST.into(),
+            Egress::Personal,
+            Arc::clone(&clock),
+            Arc::new(ActivityLog::open(&log_path)),
+            session.clone(),
+        );
+        let said_after: Arc<Mutex<Vec<ServerMsg>>> = Arc::default();
+        let sink = Arc::clone(&said_after);
+        restarted.set_reply(Some(Arc::new(move |m| sink.lock().unwrap().push(m))));
+        restarted.run(
+            DEVICE,
+            &ClientMsg::DeviceActStatus {
+                host: HOST.into(),
+                action_ids: vec![lost_id.into()],
+            },
+        );
+        let lost = normalised_result(
+            said_after
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap_or_else(|| panic!("no lost")),
+        );
+
         for (m, state) in [
             (&queued, ActState::Queued),
             (&delivered, ActState::Delivered),
@@ -1240,12 +1301,34 @@ mod slice2 {
             (&expired, ActState::Refused),
             (&not_accepted, ActState::Refused),
             (&unknown, ActState::Unknown),
+            (&file_mention, ActState::Refused),
+            (&lost, ActState::Lost),
         ] {
             assert!(
                 matches!(m, ServerMsg::DeviceActResult { state: s, host, .. } if *s == state && host == HOST),
                 "{m:?}"
             );
         }
+        assert!(
+            matches!(
+                &file_mention,
+                ServerMsg::DeviceActResult {
+                    reason: Some(ActRefusal::FileMention),
+                    ..
+                }
+            ),
+            "{file_mention:?}"
+        );
+        assert!(
+            matches!(
+                &lost,
+                ServerMsg::DeviceActResult {
+                    reason: Some(ActRefusal::MayHaveReached),
+                    ..
+                }
+            ),
+            "{lost:?}"
+        );
         vec![
             ("device_act_result.queued.json", queued),
             ("device_act_result.delivered.json", delivered),
@@ -1255,6 +1338,8 @@ mod slice2 {
             ("device_act_result.refused.expired.json", expired),
             ("device_act_result.refused.not_accepted.json", not_accepted),
             ("device_act_result.unknown.json", unknown),
+            ("device_act_result.refused.file_mention.json", file_mention),
+            ("device_act_result.lost.json", lost),
         ]
     }
 
@@ -1457,4 +1542,24 @@ fn the_send_fixture_names_its_device_and_host_in_the_signed_bytes() {
     let canon = k["send_canonical"].as_str().unwrap();
     assert!(canon.starts_with("nostromo-act/1\nsend\n"));
     assert!(canon.contains(&format!("\n{}\n{}\n", slice2::DEVICE, slice2::HOST)));
+}
+
+#[test]
+fn the_lost_and_file_mention_goldens_carry_the_reasons_the_phone_shows_words_for() {
+    for (name, state, reason) in [
+        ("device_act_result.lost.json", "lost", "may_have_reached"),
+        (
+            "device_act_result.refused.file_mention.json",
+            "refused",
+            "file_mention",
+        ),
+    ] {
+        let text = std::fs::read_to_string(slice2::dir().join(name))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["type"], "device_act_result", "{name}");
+        assert_eq!(v["state"], state, "{name}");
+        assert_eq!(v["reason"], reason, "{name}");
+        assert_eq!(v["host"], slice2::HOST, "{name}");
+    }
 }

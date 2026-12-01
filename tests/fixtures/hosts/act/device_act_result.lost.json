@@ -1,0 +1,9 @@
+{
+  "type": "device_act_result",
+  "action_id": "6a718293-a4b5-4cd0-8e2f-5d6e7f809102",
+  "host": "studio",
+  "state": "lost",
+  "reason": "may_have_reached",
+  "at_ms": 1795000000000,
+  "server_time_ms": 1795000000000
+}

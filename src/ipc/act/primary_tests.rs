@@ -39,7 +39,7 @@ use super::proof::testing::TestKey;
 use super::proof::PublicKey;
 use super::{ActKind, ActProof, ActRefusal, ActState, ActivityKind};
 use crate::ipc::devices::Egress;
-use crate::ipc::protocol::{ClientMsg, ServerMsg};
+use crate::ipc::protocol::{ClientMsg, HostUnavailableReason, ServerMsg};
 use crate::ipc::router::{Router, SatelliteRecord};
 use crate::ipc::uplink_wire::UplinkFrame;
 
@@ -1169,4 +1169,281 @@ fn a_status_answer_with_a_state_reaches_the_device_for_an_asked_id() {
 
     assert_eq!(got, Ok(()));
     assert_eq!(r.results(), vec![(id(1), ActState::Lost, None)]);
+}
+
+// ── hidden slash commands and `@` mentions stay on the host ──────────────────
+
+#[test]
+fn a_slash_command_behind_invisible_characters_is_refused_slash_command_and_forwarded_nowhere() {
+    let mut r = rig();
+    for (i, text) in [
+        "\u{FEFF}/clear",
+        "\u{FEFF}\u{FEFF} /model opus",
+        "\u{200B}/compact",
+        "\u{00A0}/clear",
+        "\u{2028}/clear",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let d = r.send(i as u32, text);
+
+        r.go(&d);
+
+        assert_eq!(
+            r.results().last(),
+            Some(&refused(&d, ActRefusal::SlashCommand)),
+            "{text:?}"
+        );
+    }
+    assert_eq!(r.acts_forwarded(), 0, "no act frame was sent to any host");
+}
+
+#[test]
+fn a_message_that_names_a_file_with_an_at_sign_is_refused_file_mention_and_forwarded_nowhere() {
+    let mut r = rig();
+    for (i, text) in [
+        "@note.txt",
+        "look at @./note.txt please",
+        "see @sub",
+        "\u{200B}@x",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let d = r.send(i as u32, text);
+
+        r.go(&d);
+
+        assert_eq!(
+            r.results().last(),
+            Some(&refused(&d, ActRefusal::FileMention)),
+            "{text:?}"
+        );
+    }
+    assert_eq!(r.acts_forwarded(), 0, "no act frame was sent to any host");
+}
+
+#[test]
+fn a_mail_address_is_not_a_file_mention_and_is_forwarded() {
+    let mut r = rig();
+    let d = r.send(1, "mail me at bob@example.com");
+
+    r.go(&d);
+
+    assert!(r.results().is_empty(), "{:?}", r.results());
+    assert_eq!(r.acts_forwarded(), 1);
+}
+
+// ── an action stays outstanding while it has no last word ────────────────────
+
+#[test]
+fn an_answer_to_an_action_the_satellite_queued_still_reaches_the_device_after_20_minutes() {
+    for last in [ActState::Delivered, ActState::TakenBack] {
+        let mut r = rig();
+        let d = forwarded(&mut r, 1);
+        for state in [ActState::Received, ActState::Queued] {
+            assert_eq!(
+                r.reply(MAC_A, Egress::Personal, result_msg(MAC_A, &d.id, state)),
+                Ok(())
+            );
+        }
+        r.clock.advance(Duration::from_secs(20 * 60));
+
+        let got = r.reply(MAC_A, Egress::Personal, result_msg(MAC_A, &d.id, last));
+
+        assert_eq!(got, Ok(()), "{last:?}");
+        assert_eq!(r.results().last(), Some(&(d.id.clone(), last, None)));
+        assert_eq!(r.router.drops.get(ActReplyDrop::Unknown), 0);
+    }
+}
+
+#[test]
+fn an_action_the_satellite_only_acknowledged_is_still_answered_hours_later() {
+    let mut r = rig();
+    let d = forwarded(&mut r, 1);
+    assert_eq!(
+        r.reply(
+            MAC_A,
+            Egress::Personal,
+            result_msg(MAC_A, &d.id, ActState::Received)
+        ),
+        Ok(())
+    );
+    r.clock.advance(Duration::from_secs(3 * 3600));
+
+    let got = r.reply(
+        MAC_A,
+        Egress::Personal,
+        result_msg(MAC_A, &d.id, ActState::Delivered),
+    );
+
+    assert_eq!(got, Ok(()));
+}
+
+#[test]
+fn an_action_forwarded_and_never_answered_is_forgotten_after_15_minutes() {
+    let mut r = rig();
+    let d = forwarded(&mut r, 1);
+    r.clock.advance(Duration::from_secs(14 * 60));
+    let early = forwarded(&mut r, 2);
+    assert_eq!(r.router.outstanding(), 2);
+    r.clock.advance(Duration::from_secs(2 * 60));
+
+    let got = r.reply(
+        MAC_A,
+        Egress::Personal,
+        result_msg(MAC_A, &d.id, ActState::Delivered),
+    );
+
+    assert_eq!(got, Err(ActReplyDrop::Unknown), "16 minutes, no answer");
+    assert_eq!(
+        r.reply(
+            MAC_A,
+            Egress::Personal,
+            result_msg(MAC_A, &early.id, ActState::Delivered)
+        ),
+        Ok(()),
+        "2 minutes, no answer yet: still outstanding"
+    );
+}
+
+#[test]
+fn an_action_with_its_last_word_is_forgotten_ten_minutes_after_it() {
+    let mut r = rig();
+    let d = forwarded(&mut r, 1);
+    assert_eq!(
+        r.reply(
+            MAC_A,
+            Egress::Personal,
+            result_msg(MAC_A, &d.id, ActState::Delivered)
+        ),
+        Ok(())
+    );
+    r.clock.advance(Duration::from_secs(9 * 60));
+    assert_eq!(
+        r.reply(
+            MAC_A,
+            Egress::Personal,
+            result_msg(MAC_A, &d.id, ActState::Delivered)
+        ),
+        Ok(()),
+        "9 minutes after its last word, still remembered"
+    );
+
+    r.clock.advance(Duration::from_secs(11 * 60));
+    let got = r.reply(
+        MAC_A,
+        Egress::Personal,
+        result_msg(MAC_A, &d.id, ActState::Delivered),
+    );
+
+    assert_eq!(got, Err(ActReplyDrop::Unknown));
+}
+
+// ── a work host is never asked ───────────────────────────────────────────────
+
+fn unavailable_to_device(r: &Rig) -> Vec<(String, HostUnavailableReason)> {
+    r.hub
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(d, _)| d == DEVICE)
+        .filter_map(|(_, m)| match m {
+            ServerMsg::HostUnavailable { host, reason } => Some((host.clone(), *reason)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_router_sends_an_action_to_a_personal_host_and_never_to_a_work_or_absent_one() {
+    let mut r = rig();
+    let msg = r.send(1, "hello").sign(&r.key);
+
+    assert_eq!(
+        r.hub
+            .router()
+            .send_act(WORK, "r1".into(), DEVICE, msg.clone()),
+        Err(HostUnavailableReason::EgressMetadata)
+    );
+    assert_eq!(
+        r.hub
+            .router()
+            .send_act("mac-nowhere", "r2".into(), DEVICE, msg.clone()),
+        Err(HostUnavailableReason::NotConnected)
+    );
+    let [a, b, work] = r.drain_all();
+    assert!(a.acts.is_empty() && b.acts.is_empty());
+    assert!(
+        work.acts.is_empty() && work.servers.is_empty() && work.other == 0,
+        "nothing reached the work host's channel"
+    );
+
+    assert_eq!(
+        r.hub.router().send_act(MAC_A, "r3".into(), DEVICE, msg),
+        Ok(())
+    );
+    let [a, _, _] = r.drain_all();
+    assert_eq!(a.acts.len(), 1);
+}
+
+#[test]
+fn a_status_read_for_a_work_host_is_told_egress_metadata_asks_nobody_and_spends_no_budget() {
+    let mut r = rig();
+
+    for _ in 0..6 {
+        r.status(WORK, vec![id(1)]);
+    }
+
+    assert_eq!(
+        unavailable_to_device(&r),
+        vec![(WORK.to_string(), HostUnavailableReason::EgressMetadata); 6],
+        "every read is told, even past the status burst of five (none spent it)"
+    );
+    let [a, b, work] = r.drain_all();
+    assert!(a.acts.is_empty() && b.acts.is_empty());
+    assert!(work.acts.is_empty() && work.servers.is_empty() && work.other == 0);
+    // The status budget is whole: five reads of a personal host still go.
+    for _ in 0..5 {
+        r.status(MAC_A, vec![id(2)]);
+    }
+    assert_eq!(r.acts_forwarded(), 5);
+}
+
+#[test]
+fn a_status_read_for_a_host_that_is_not_connected_is_told_not_connected_and_leaves_nothing_behind()
+{
+    let mut r = rig();
+
+    for _ in 0..6 {
+        r.status("mac-nowhere", vec![id(1)]);
+    }
+
+    assert_eq!(
+        unavailable_to_device(&r),
+        vec![
+            (
+                "mac-nowhere".to_string(),
+                HostUnavailableReason::NotConnected
+            );
+            6
+        ]
+    );
+    assert_eq!(r.acts_forwarded(), 0);
+    for _ in 0..5 {
+        r.status(MAC_A, vec![id(2)]);
+    }
+    assert_eq!(r.acts_forwarded(), 5, "no budget was spent");
+
+    // A satellite of that name connects later and says `unknown`: nobody was
+    // asked, so nothing is owed to the device.
+    let got = r.reply(
+        "mac-nowhere",
+        Egress::Personal,
+        result_msg("mac-nowhere", &id(1), ActState::Unknown),
+    );
+    assert_eq!(got, Err(ActReplyDrop::Unknown));
+    assert!(r.results().is_empty());
 }

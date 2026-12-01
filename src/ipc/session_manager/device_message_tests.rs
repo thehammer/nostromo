@@ -26,8 +26,8 @@ use std::collections::VecDeque;
 use super::merge;
 use super::queue::EntryKind;
 use super::turn_note_tests::{
-    contents, eventually, frames_read, session, spawn_stub, turn_runs, wait_for_contents, Offer,
-    Reap,
+    contents, eventually, frames_read, recording_stub, session, spawn_stub, turn_runs,
+    wait_for_contents, Offer, Reap,
 };
 use super::*;
 use crate::ipc::devices::DeviceKind;
@@ -837,4 +837,254 @@ async fn a_stop_that_stops_a_turn_drops_the_queue_behind_it_as_a_mac_stop_does()
         ["a long job"],
         "nothing behind it was written"
     );
+}
+
+// ── the Mac's typed text a device's Stop dropped is not lost ─────────────────
+//
+// The Mac app hears what a Stop dropped only while it watches that focus's
+// queue. A Stop from a device may come while it is closed, or showing another
+// focus: the text is held, and the first verified operator app that next
+// watches that focus's queue gets it, once. Nobody else ever does.
+
+const STOPPED: &str = "stopped_from_device";
+
+/// A client the manager can send frames to.
+fn client(mgr: &SessionManager, id: &str) -> mpsc::UnboundedReceiver<ServerMsg> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    mgr.client_senders.lock().unwrap().insert(id.into(), tx);
+    rx
+}
+
+/// A verified operator-app connection.
+fn operator(mgr: &mut SessionManager, id: &str) -> mpsc::UnboundedReceiver<ServerMsg> {
+    let rx = client(mgr, id);
+    mgr.mark_operator_conn(id);
+    rx
+}
+
+/// One `SessionQueueReturned` frame: (tag, reason, entries' (id, text) in order).
+type ReturnedFrame = (String, String, Vec<(String, String)>);
+
+/// The `SessionQueueReturned` frames received so far.
+fn returned(rx: &mut mpsc::UnboundedReceiver<ServerMsg>) -> Vec<ReturnedFrame> {
+    let mut out = Vec::new();
+    while let Ok(msg) = rx.try_recv() {
+        if let ServerMsg::SessionQueueReturned {
+            tag,
+            reason,
+            entries,
+        } = msg
+        {
+            out.push((
+                tag,
+                reason,
+                entries.into_iter().map(|e| (e.id, e.text)).collect(),
+            ));
+        }
+    }
+    out
+}
+
+/// Two busy sessions, `t` and `u`, in one manager.
+fn busy_pair(dir: &tempfile::TempDir) -> Reap {
+    let (mut reap, _shared, _out) = busy_session(dir);
+    spawn_stub(
+        &mut reap.0,
+        "u",
+        &recording_stub(&dir.path().join("u-stdin.log")),
+    );
+    *lock_recover(&reap.0.sessions["u"].shared.state) = SessionState::MidTurn;
+    reap
+}
+
+/// Type `texts` behind the running turn of `tag`, then have a device's Stop
+/// drop them and hand them back as the daemon does. The queue entries'
+/// (id, text), and how many operator connections were told at once.
+fn stopped_from_a_device(
+    mgr: &mut SessionManager,
+    tag: &str,
+    texts: &[&str],
+) -> (Vec<(String, String)>, usize) {
+    let ids: Vec<String> = texts
+        .iter()
+        .map(|t| mgr.send_typed_message(tag, t, &[], None).unwrap())
+        .collect();
+    let (_outcome, dropped) = mgr.interrupt_from_device(tag, PHONE, None);
+    let typed: Vec<(String, String)> = dropped
+        .typed
+        .iter()
+        .map(|e| (e.id.clone(), e.text.clone()))
+        .collect();
+    assert_eq!(
+        typed,
+        ids.into_iter()
+            .zip(texts.iter().map(|t| t.to_string()))
+            .collect::<Vec<_>>(),
+        "the Stop dropped what was typed, in order"
+    );
+    let told = mgr.return_to_operator_apps(tag, STOPPED, dropped.typed);
+    (typed, told)
+}
+
+#[tokio::test]
+async fn text_a_device_stop_drops_with_no_operator_app_at_all_goes_to_the_first_one_that_watches() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reap = busy_pair(&dir);
+    let (typed, told) = stopped_from_a_device(&mut reap.0, "t", &["first typed", "second typed"]);
+    assert_eq!(told, 0, "nobody to tell");
+
+    let mut app = operator(&mut reap.0, "app");
+    assert!(returned(&mut app).is_empty(), "nothing before it watches");
+    reap.0.queue_watch("t", "app").unwrap();
+
+    assert_eq!(
+        returned(&mut app),
+        vec![("t".to_string(), STOPPED.to_string(), typed)],
+        "exactly one frame, both entries, text intact, in order"
+    );
+    // Once.
+    reap.0.queue_watch("t", "app").unwrap();
+    assert!(returned(&mut app).is_empty(), "a second watch gets nothing");
+    let mut later = operator(&mut reap.0, "later-app");
+    reap.0.queue_watch("t", "later-app").unwrap();
+    assert!(returned(&mut later).is_empty(), "nor does another app");
+}
+
+#[tokio::test]
+async fn text_a_device_stop_drops_while_the_operator_app_shows_another_focus_waits_for_this_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reap = busy_pair(&dir);
+    let mut app = operator(&mut reap.0, "app");
+    reap.0.queue_watch("u", "app").unwrap();
+    returned(&mut app);
+
+    let (typed, told) = stopped_from_a_device(&mut reap.0, "t", &["typed on t"]);
+
+    assert_eq!(told, 0, "the app watches another focus");
+    assert!(returned(&mut app).is_empty(), "so it is not told now");
+    reap.0.queue_watch("t", "app").unwrap();
+    assert_eq!(
+        returned(&mut app),
+        vec![("t".to_string(), STOPPED.to_string(), typed)]
+    );
+    reap.0.queue_watch("t", "app").unwrap();
+    assert!(returned(&mut app).is_empty());
+}
+
+#[tokio::test]
+async fn text_a_device_stop_drops_while_the_operator_app_watches_is_handed_over_at_once_and_not_held(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reap = busy_pair(&dir);
+    let mut app = operator(&mut reap.0, "app");
+    reap.0.queue_watch("t", "app").unwrap();
+    returned(&mut app);
+
+    let (typed, told) = stopped_from_a_device(&mut reap.0, "t", &["one", "two"]);
+
+    assert_eq!(told, 1);
+    assert_eq!(
+        returned(&mut app),
+        vec![("t".to_string(), STOPPED.to_string(), typed)],
+        "at once"
+    );
+    // Nothing was kept back to hand over again.
+    reap.0.queue_watch("t", "app").unwrap();
+    assert!(returned(&mut app).is_empty(), "a re-watch gets nothing");
+    let mut other = operator(&mut reap.0, "other-app");
+    reap.0.queue_watch("t", "other-app").unwrap();
+    assert!(returned(&mut other).is_empty(), "nor does another app");
+}
+
+#[tokio::test]
+async fn held_text_is_never_handed_to_a_connection_that_is_not_the_operator_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reap = busy_pair(&dir);
+    // A paired device (or any other client) watching the queue.
+    let mut phone = client(&reap.0, "phone");
+    reap.0.queue_watch("t", "phone").unwrap();
+    returned(&mut phone);
+
+    let (typed, told) = stopped_from_a_device(&mut reap.0, "t", &["private to the Mac"]);
+
+    assert_eq!(told, 0, "a watching device is not an operator app");
+    assert!(returned(&mut phone).is_empty());
+    reap.0.queue_watch("t", "phone").unwrap();
+    assert!(
+        returned(&mut phone).is_empty(),
+        "not on a later watch either"
+    );
+    let mut again = client(&reap.0, "phone-2");
+    reap.0.queue_watch("t", "phone-2").unwrap();
+    assert!(returned(&mut again).is_empty());
+    // It is still held for the operator app.
+    let mut app = operator(&mut reap.0, "app");
+    reap.0.queue_watch("t", "app").unwrap();
+    assert_eq!(
+        returned(&mut app),
+        vec![("t".to_string(), STOPPED.to_string(), typed)]
+    );
+}
+
+#[tokio::test]
+async fn held_text_is_per_focus() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reap = busy_pair(&dir);
+    let (typed_t, _) = stopped_from_a_device(&mut reap.0, "t", &["typed on t"]);
+    let (typed_u, _) = stopped_from_a_device(&mut reap.0, "u", &["typed on u"]);
+    let mut app = operator(&mut reap.0, "app");
+
+    reap.0.queue_watch("u", "app").unwrap();
+
+    assert_eq!(
+        returned(&mut app),
+        vec![("u".to_string(), STOPPED.to_string(), typed_u)],
+        "watching u releases u's text, and not t's"
+    );
+    reap.0.queue_watch("t", "app").unwrap();
+    assert_eq!(
+        returned(&mut app),
+        vec![("t".to_string(), STOPPED.to_string(), typed_t)]
+    );
+}
+
+#[tokio::test]
+async fn two_device_stops_in_a_row_with_nobody_watching_give_one_frame_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reap = busy_pair(&dir);
+    let (first, _) = stopped_from_a_device(&mut reap.0, "t", &["a"]);
+    // The session is busy again (the turn that was stopped ended, another began).
+    *lock_recover(&reap.0.sessions["t"].shared.state) = SessionState::MidTurn;
+    let (second, _) = stopped_from_a_device(&mut reap.0, "t", &["b", "c"]);
+    let mut app = operator(&mut reap.0, "app");
+
+    reap.0.queue_watch("t", "app").unwrap();
+
+    let mut all = first;
+    all.extend(second);
+    assert_eq!(
+        returned(&mut app),
+        vec![("t".to_string(), STOPPED.to_string(), all)]
+    );
+}
+
+#[tokio::test]
+async fn a_stop_that_dropped_no_typed_text_leaves_nothing_to_hand_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reap = busy_pair(&dir);
+    let (hook, _heard) = recorder();
+    reap.0
+        .send_device_message("t", "only the phone's", sender(PHONE), hook)
+        .unwrap();
+    let (_outcome, dropped) = reap.0.interrupt_from_device("t", PHONE, None);
+    assert!(dropped.typed.is_empty());
+    assert_eq!(
+        reap.0.return_to_operator_apps("t", STOPPED, dropped.typed),
+        0
+    );
+    let mut app = operator(&mut reap.0, "app");
+
+    reap.0.queue_watch("t", "app").unwrap();
+
+    assert!(returned(&mut app).is_empty());
 }

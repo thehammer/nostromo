@@ -57,6 +57,29 @@ pub const ACT_HOUR: Duration = Duration::from_secs(3600);
 pub const ACT_STATUS_RATE: f64 = 2.0;
 pub const ACT_STATUS_BURST: f64 = 5.0;
 
+/// The longest device id, tag and action id a Device activity line holds; a
+/// longer one is logged as [`OVERSIZED`], never as its content.
+pub const LOG_DEVICE_ID_MAX: usize = 128;
+pub const LOG_TAG_MAX: usize = 256;
+pub const LOG_ACTION_ID_MAX: usize = 64;
+/// What an oversized field is logged as.
+pub const OVERSIZED: &str = "<oversized>";
+
+/// A device- or peer-supplied field as it goes into a log line: control
+/// characters stripped, and [`OVERSIZED`] in place of anything longer than
+/// `max` characters (the content of an oversized field is never logged).
+pub(crate) fn loggable(s: &str, max: usize) -> String {
+    if s.len() > max.saturating_mul(4) {
+        return OVERSIZED.to_string();
+    }
+    let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+    if clean.chars().count() > max {
+        OVERSIZED.to_string()
+    } else {
+        clean
+    }
+}
+
 /// A signed device action's proof (slice 2 attaches it to each verb).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActProof {
@@ -210,10 +233,17 @@ pub enum ActRefusal {
     FocusClosed,
     TooLong,
     SlashCommand,
+    /// The text holds an `@` mention the Claude CLI would expand into a file,
+    /// directory or resource read: those stay on the host.
+    FileMention,
     /// A Stop on the host dropped the queued message before it was sent.
     StoppedOnHost,
     /// The session ended with the message still queued.
     SessionEnded,
+    /// With a `lost` state: the host stopped after recording the action and
+    /// before saying how it ended, so the text may have gone in. The device
+    /// says "It may have reached <host>. Check there before sending again."
+    MayHaveReached,
     Malformed,
     #[serde(other)]
     Unknown,
@@ -234,8 +264,10 @@ impl ActRefusal {
             ActRefusal::FocusClosed => "focus_closed",
             ActRefusal::TooLong => "too_long",
             ActRefusal::SlashCommand => "slash_command",
+            ActRefusal::FileMention => "file_mention",
             ActRefusal::StoppedOnHost => "stopped_on_host",
             ActRefusal::SessionEnded => "session_ended",
+            ActRefusal::MayHaveReached => "may_have_reached",
             ActRefusal::Malformed => "malformed",
             ActRefusal::Unknown => "unknown",
         }
@@ -300,4 +332,55 @@ pub struct ActivityEntry {
 
 fn is_zero(n: &u32) -> bool {
     *n == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_field_is_logged_whole_up_to_its_limit_and_as_oversized_beyond_it() {
+        for (max, name) in [
+            (LOG_DEVICE_ID_MAX, "device id"),
+            (LOG_TAG_MAX, "tag"),
+            (LOG_ACTION_ID_MAX, "action id"),
+        ] {
+            let at = "a".repeat(max);
+            let over = "a".repeat(max + 1);
+            assert_eq!(loggable(&at, max), at, "{name}: {max} chars are kept");
+            assert_eq!(loggable(&over, max), OVERSIZED, "{name}: {} chars", max + 1);
+        }
+        assert_eq!(
+            (LOG_DEVICE_ID_MAX, LOG_TAG_MAX, LOG_ACTION_ID_MAX),
+            (128, 256, 64)
+        );
+    }
+
+    #[test]
+    fn the_limit_counts_characters_not_bytes() {
+        let wide = "é".repeat(LOG_DEVICE_ID_MAX);
+        assert_eq!(loggable(&wide, LOG_DEVICE_ID_MAX), wide);
+        let emoji = "😀".repeat(LOG_DEVICE_ID_MAX);
+        assert_eq!(loggable(&emoji, LOG_DEVICE_ID_MAX), emoji);
+        let emoji = "😀".repeat(LOG_DEVICE_ID_MAX + 1);
+        assert_eq!(loggable(&emoji, LOG_DEVICE_ID_MAX), OVERSIZED);
+    }
+
+    #[test]
+    fn control_characters_are_stripped_and_do_not_count_toward_the_limit() {
+        assert_eq!(loggable("dev\n1\r\u{7}\u{1b}x", 128), "dev1x");
+        let padded = format!("{}{}", "\n".repeat(300), "a".repeat(128));
+        assert_eq!(loggable(&padded, 128), "a".repeat(128));
+        let over = format!("\n{}", "a".repeat(129));
+        assert_eq!(loggable(&over, 128), OVERSIZED);
+    }
+
+    #[test]
+    fn a_huge_field_is_never_logged_as_its_content() {
+        let huge = "SECRET".repeat(1_000_000);
+        for max in [LOG_DEVICE_ID_MAX, LOG_TAG_MAX, LOG_ACTION_ID_MAX] {
+            assert_eq!(loggable(&huge, max), OVERSIZED);
+        }
+        assert_eq!(loggable("", 64), "");
+    }
 }

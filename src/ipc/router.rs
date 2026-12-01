@@ -344,6 +344,9 @@ const NEVER_FROM_SATELLITE: &[&str] = &[
     // Replies to one paired device; never state a satellite publishes.
     "device_act_offer",
     "device_act_state",
+    // A satellite's answer to a device action travels only as an `act_reply`,
+    // judged by the primary's action router; a satellite never publishes one.
+    "device_act_result",
     // Transcripts and attach refusals answer a routed read; they are never
     // state a satellite publishes.
     "session_turns",
@@ -2788,6 +2791,39 @@ mod tests {
                     IngestDrop::NeverFromSatellite,
                     "{frame:?}"
                 );
+            }
+        }
+    }
+
+    fn act_result(host: &str) -> ServerMsg {
+        ServerMsg::DeviceActResult {
+            action_id: "00000001-1111-4111-8111-111111111111".into(),
+            host: host.into(),
+            state: crate::ipc::act::ActState::Delivered,
+            reason: None,
+            at_ms: 1,
+            server_time_ms: 2,
+        }
+    }
+
+    // A satellite's answer to a device action travels only as an `act_reply`,
+    // judged by the primary's action router. This is the one place the
+    // explicit entry in `NEVER_FROM_SATELLITE` shows: `server_msg_host` does
+    // not list a `DeviceActResult`, so a publish is refused as
+    // `NotHostCarrying` without it and as `NeverFromSatellite` with it, and
+    // only the second says it is a variant a satellite never publishes.
+    #[test]
+    fn a_satellite_never_publishes_a_device_act_result_even_one_that_names_itself() {
+        let tags = SensitiveTags::in_memory();
+        for egress in [Egress::Work, Egress::Personal] {
+            for named in ["kobe", "sendai", ""] {
+                let frame = act_result(named);
+                assert_eq!(
+                    ingest_from_satellite(&rec("kobe", egress), frame.clone(), &tags).unwrap_err(),
+                    IngestDrop::NeverFromSatellite,
+                    "{egress:?} naming {named:?}"
+                );
+                assert!(never_from_satellite(&frame));
             }
         }
     }

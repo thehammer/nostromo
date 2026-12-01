@@ -102,6 +102,15 @@ struct ActOutstanding {
     resends: u32,
 }
 
+impl ActOutstanding {
+    /// Still to be remembered: inside its time, or answered with something
+    /// short of a last word (queued behind a long turn), which must still
+    /// reach the device when it ends however long that takes.
+    fn is_open(&self, now: Instant) -> bool {
+        self.expires > now || self.last.is_some_and(|s| !s.is_terminal())
+    }
+}
+
 #[derive(Default)]
 struct RouterState {
     out: HashMap<String, ActOutstanding>,
@@ -201,7 +210,7 @@ impl ActRouter {
         let action_id = action.proof.action_id.as_str();
         let now = self.clock.mono();
         let mut st = self.state.lock().unwrap();
-        st.out.retain(|_, o| o.expires > now);
+        st.out.retain(|_, o| o.is_open(now));
         st.status.retain(|_, (_, due)| *due > now);
         // Known: forwarded again as it is (the satellite says how it stands),
         // without spending a message token.
@@ -345,6 +354,23 @@ impl ActRouter {
         if hub.act_key(device_id).is_none() {
             return;
         }
+        // A status read is a read of a personal host's records: a work host
+        // is never asked, and a host that is not connected cannot answer.
+        let unavailable = match hub.router().host_egress(host) {
+            None => Some(HostUnavailableReason::NotConnected),
+            Some(Egress::Work) => Some(HostUnavailableReason::EgressMetadata),
+            Some(Egress::Personal) => None,
+        };
+        if let Some(reason) = unavailable {
+            hub.send_to_device(
+                device_id,
+                ServerMsg::HostUnavailable {
+                    host: bounded(host),
+                    reason,
+                },
+            );
+            return;
+        }
         let now = self.clock.mono();
         let ids: Vec<String> = action_ids
             .iter()
@@ -435,7 +461,7 @@ impl ActRouter {
         }
         let now = self.clock.mono();
         let mut st = self.state.lock().unwrap();
-        st.out.retain(|_, o| o.expires > now);
+        st.out.retain(|_, o| o.is_open(now));
         st.status.retain(|_, (_, due)| *due > now);
         let device_id = match st.out.get_mut(&action_id) {
             Some(o) if o.host == record.name && state != ActState::Unknown => {

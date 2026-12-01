@@ -841,4 +841,80 @@ mod tests {
         s.accept("real", &key_id(&real), "me@mac", Utc::now())
             .expect("a real key in the same roster still works");
     }
+
+    // ── the pinned key is the one that was accepted ──────────────────────────
+
+    #[test]
+    fn a_roster_after_acceptance_that_claims_the_pinned_key_id_for_another_key_cannot_make_that_key_act(
+    ) {
+        let (_d, mut s) = store();
+        let (pinned, forged) = (TestKey::new().public(), TestKey::new().public());
+        apply(&mut s, &[entry("d", &pinned)]);
+        s.accept("d", &key_id(&pinned), "me@mac", Utc::now())
+            .unwrap();
+        assert_eq!(s.pinned_key("d"), Some(pinned.clone()));
+
+        // A later roster lists the device under the pinned key id, with a
+        // different public key.
+        let mut lying = entry("d", &forged);
+        lying.key_id = key_id(&pinned);
+        apply(&mut s, &[lying.clone()]);
+
+        match s.standing("d") {
+            Standing::Accepted { key, .. } => {
+                assert_eq!(
+                    key, pinned,
+                    "an accepted device is only ever the pinned key"
+                );
+                assert_ne!(key, forged);
+            }
+            // The entry's key does not hash to its id, so it is dropped, and
+            // the roster in force no longer lists the device.
+            other => assert_eq!(other, Standing::Revoked),
+        }
+        assert_eq!(s.standing("d"), Standing::Revoked);
+        assert_ne!(s.pinned_key("d"), Some(forged.clone()));
+        assert!(s.pinned_key("d").is_none());
+        assert!(s.is_accepted("d").is_none());
+        let (pending, accepted) = halves(s.view(None));
+        assert!(
+            pending.is_empty() && accepted.is_empty(),
+            "nothing is offered or shown"
+        );
+        match s.report() {
+            ClientMsg::DeviceAcceptancesReport { accepted } => assert!(accepted.is_empty()),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            s.accept("d", &lying.key_id, "me@mac", Utc::now()),
+            Err(AcceptError::NotInRoster),
+            "and it cannot be accepted as a new device either"
+        );
+
+        // The honest roster is back: the pinned key, and no other, is the one.
+        apply(&mut s, &[entry("d", &pinned)]);
+        match s.standing("d") {
+            Standing::Accepted { key, .. } => assert_eq!(key, pinned),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(s.pinned_key("d"), Some(pinned));
+    }
+
+    #[test]
+    fn a_roster_that_re_keys_an_accepted_device_never_makes_the_new_key_the_accepted_one() {
+        let (_d, mut s) = store();
+        let (pinned, rekeyed) = (TestKey::new().public(), TestKey::new().public());
+        apply(&mut s, &[entry("d", &pinned)]);
+        s.accept("d", &key_id(&pinned), "me@mac", Utc::now())
+            .unwrap();
+
+        apply(&mut s, &[entry("d", &rekeyed)]);
+
+        assert_eq!(s.standing("d"), Standing::NotAccepted);
+        assert!(s.pinned_key("d").is_none());
+        // It is offered to the human as a new key to accept, never as accepted.
+        let (pending, accepted) = halves(s.view(None));
+        assert_eq!(pending.len(), 1);
+        assert!(accepted.is_empty());
+    }
 }
