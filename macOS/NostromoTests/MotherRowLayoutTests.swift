@@ -260,3 +260,115 @@ final class MotherRowLayoutTests: XCTestCase {
         XCTAssertNil(MotherJobListViewModel.prNumber(fromURL: "https://github.com/org/repo/pull/abc"))
     }
 }
+
+// MARK: - Mother's status_line on the row
+
+// `MotherJobListViewModel.rowModel(for:)` hands the job's `status_line` to the row. A job that is not finished
+// shows that line as its second-line fact in place of the Waiting text (which stays on the row model for the
+// detail and the tooltip); an awaiting job's question and a finished job's PR or failure fact stay; a job with
+// no line is exactly what it was.
+final class MotherRowStatusLineTests: XCTestCase {
+
+    private let held = "held: cost cap since 14:02"
+    private let measure: (String) -> CGFloat = { CGFloat($0.count) * 6 }
+
+    private func makeVM() throws -> MotherJobListViewModel {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mother-row-status-line-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        return MotherJobListViewModel(focusStore: FocusStore(storageURL: dir.appendingPathComponent("focuses.json")))
+    }
+
+    private func wait(_ reason: String = "next to start") throws -> MotherLimiter.Waiting {
+        try XCTUnwrap(MotherLimiter.decodeWait(
+            ["code": "next", "reason": reason, "source": "dispatch", "advisory": false]))
+    }
+
+    private func job(state: String, question: String? = nil, failureReason: String? = nil,
+                     wait: MotherLimiter.Waiting? = nil, statusLine: String? = nil) -> MotherJob {
+        MotherJob(id: "j1", state: state, repo: "nostromo", isolation: "worktree", title: "title-j1",
+                  createdAt: Date(timeIntervalSince1970: 1_000), startedAt: nil, finishedAt: nil,
+                  planPath: nil, question: question, pausedReason: nil, adherenceStatus: nil, currentTier: nil,
+                  failureReason: failureReason, limiterWait: wait, statusLine: statusLine)
+    }
+
+    // MARK: Carried to the row
+
+    func testTheRowModelCarriesTheJobsLineForEveryState() throws {
+        let vm = try makeVM()
+        for state in ["queued", "ready", "running", "awaiting", "succeeded", "failed", "cancelled"] {
+            XCTAssertEqual(vm.rowModel(for: job(state: state, statusLine: held)).statusLine, held, state)
+        }
+    }
+
+    func testAJobWithoutALineHasNoneOnItsRow() throws {
+        let vm = try makeVM()
+        for state in ["queued", "ready", "running", "awaiting", "succeeded", "failed", "cancelled"] {
+            XCTAssertNil(vm.rowModel(for: job(state: state)).statusLine, state)
+        }
+    }
+
+    // MARK: What the second line shows
+
+    func testALineSupersedesTheWaitingTextButTheWaitTextStaysOnTheRowModel() throws {
+        let vm = try makeVM()
+        for state in ["ready", "queued"] {
+            let withLine = vm.rowModel(for: job(state: state, wait: try wait(), statusLine: held))
+            XCTAssertEqual(withLine.waitText, "Waiting: next to start", "\(state): the wait text is still there")
+            XCTAssertEqual(MotherRowLineTwo.stateFact(for: withLine), held, "\(state): the line is the fact")
+
+            let without = vm.rowModel(for: job(state: state, wait: try wait()))
+            XCTAssertEqual(MotherRowLineTwo.stateFact(for: without), "Waiting: next to start",
+                           "\(state): no line, no change")
+        }
+    }
+
+    func testARunningRowShowsTheLineInsteadOfItsStateWord() throws {
+        let vm = try makeVM()
+        XCTAssertEqual(MotherRowLineTwo.stateFact(for: vm.rowModel(for: job(state: "running"))), "running")
+        XCTAssertEqual(MotherRowLineTwo.stateFact(for: vm.rowModel(for: job(
+            state: "running", statusLine: "running: gate swift-ci (attempt 1/2), 14 min"))),
+                       "running: gate swift-ci (attempt 1/2), 14 min")
+    }
+
+    func testAnAwaitingRowKeepsItsQuestionAndShowsTheLineWhenItHasNone() throws {
+        let vm = try makeVM()
+        XCTAssertEqual(MotherRowLineTwo.stateFact(for: vm.rowModel(for: job(
+            state: "awaiting", question: "Which branch?", statusLine: held))), "Which branch?")
+        XCTAssertEqual(MotherRowLineTwo.stateFact(for: vm.rowModel(for: job(
+            state: "awaiting", statusLine: held))), held)
+        XCTAssertEqual(MotherRowLineTwo.stateFact(for: vm.rowModel(for: job(state: "awaiting"))), "awaiting")
+    }
+
+    func testAFinishedRowKeepsItsFailureFactWhateverTheLineSays() throws {
+        let vm = try makeVM()
+        let failed = vm.rowModel(for: job(state: "failed", failureReason: "tests red", statusLine: "failed"))
+        XCTAssertEqual(MotherRowLineTwo.stateFact(for: failed), "failed: tests red")
+        XCTAssertEqual(MotherRowLineTwo.stateFact(for: vm.rowModel(for: job(
+            state: "cancelled", statusLine: "cancelled: by you"))), "cancelled")
+        XCTAssertEqual(MotherRowLineTwo.stateFact(for: vm.rowModel(for: job(
+            state: "succeeded", statusLine: "succeeded"))), "succeeded")
+    }
+
+    func testTheComposedLineIsOneLineAtEveryWidthAndTheOriginIsUntouched() throws {
+        let vm = try makeVM()
+        let long = "running: gate swift-ci (attempt 1/2), 14 min"
+        let plain = vm.rowModel(for: job(state: "running"))
+        let withLine = vm.rowModel(for: job(state: "running", statusLine: long))
+        for w in [220, 259, 260, 339, 340, 700] as [CGFloat] {
+            let line = MotherRowLineTwo.compose(model: withLine, availableWidth: w, measure: measure)
+            XCTAssertFalse(line.stateFact.contains("\n"), "@\(w)")
+            XCTAssertFalse(line.stateFact.isEmpty, "@\(w)")
+            XCTAssertEqual(line.origin,
+                           MotherRowLineTwo.compose(model: plain, availableWidth: w, measure: measure).origin, "@\(w)")
+        }
+    }
+
+    func testTheSpokenLabelOfARowWithALineContainsIt() throws {
+        let vm = try makeVM()
+        let label = MotherRowLineTwo.accessibilityLabel(model: vm.rowModel(for: job(
+            state: "queued", wait: try wait(), statusLine: held)))
+        XCTAssertTrue(label.contains(held), label)
+    }
+}

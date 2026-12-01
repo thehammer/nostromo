@@ -456,6 +456,10 @@ struct MotherJob: Identifiable, Equatable {
     var dependsOn: [String] = []
     /// Mother's `dep_wait`: the first unsatisfied dependency, present only while `queued`.
     var depWait: MotherDepWait? = nil
+    /// Mother's `status_line`: why the job is held or what it is running, as one bounded line
+    /// (`MotherJobSlim.decodeStatusLine`). Nil from an older Mother, and after a state event moves the job
+    /// on (the line was written for the old state; the next list or `query.get` brings the new one).
+    var statusLine: String? = nil
 
     /// Apply a `progress_updated` overlay. A strictly older `updated_at` is ignored (events can
     /// arrive out of order, or after a `query.get` that already has a later one); a tie goes to
@@ -575,6 +579,7 @@ struct MotherJobSlim: Decodable {
     let limiterWait:     MotherLimiter.Waiting?
     let dependsOn:       [String]
     let depWait:         MotherDepWait?
+    let statusLine:      String?
 
     private struct Origin: Decodable { let label: String? }
 
@@ -609,6 +614,18 @@ struct MotherJobSlim: Decodable {
         return out
     }
 
+    /// Longest `status_line` kept (the daemon's cap); one line, no control or invisible characters.
+    static let statusLineLimit = 160
+
+    /// Mother's `status_line` as one bounded line; nil when it is not a string or nothing printable is left.
+    /// Another program wrote it, so a wrong type never costs the job.
+    static func decodeStatusLine(_ raw: Any?) -> String? {
+        guard let text = raw as? String else { return nil }
+        let line = FoldTextSanitizer.sanitizeInline(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        if line.isEmpty { return nil }
+        return line.count > statusLineLimit ? String(line.prefix(statusLineLimit - 1)) + "…" : line
+    }
+
     static func decodeDepWait(_ raw: Any?) -> MotherDepWait? {
         guard let o = raw as? [String: Any], let idRaw = o["dep_id"] as? String else { return nil }
         let id = clean(idRaw, limit: 64)
@@ -638,6 +655,7 @@ struct MotherJobSlim: Decodable {
         case id, state, repo, isolation, title, question, kind, phases, cycles, origin, limiter
         case dependsOn       = "depends_on"
         case depWait         = "dep_wait"
+        case statusLine      = "status_line"
         case createdAt       = "created_at"
         case startedAt       = "started_at"
         case finishedAt      = "finished_at"
@@ -678,6 +696,7 @@ struct MotherJobSlim: Decodable {
         limiterWait     = ((try? c.decodeIfPresent(LimiterField.self, forKey: .limiter)) ?? nil)?.wait
         dependsOn       = Self.decodeDependsOn((try? c.decodeIfPresent(WireValue.self, forKey: .dependsOn))??.value)
         depWait         = Self.decodeDepWait((try? c.decodeIfPresent(WireValue.self, forKey: .depWait))??.value)
+        statusLine      = Self.decodeStatusLine((try? c.decodeIfPresent(WireValue.self, forKey: .statusLine))??.value)
     }
 
     private static let fmtFrac: ISO8601DateFormatter = {
@@ -715,7 +734,8 @@ struct MotherJobSlim: Decodable {
                   costUsd:         costUsd,
                   limiterWait:     limiterWait,
                   dependsOn:       dependsOn,
-                  depWait:         depWait)
+                  depWait:         depWait,
+                  statusLine:      statusLine)
     }
 }
 

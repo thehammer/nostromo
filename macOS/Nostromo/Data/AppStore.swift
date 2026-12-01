@@ -1075,7 +1075,9 @@ class AppStore: ObservableObject {
             originLabel: job.originLabel,
             limiterWait: (state == "ready" || state == "queued") ? job.limiterWait : nil,
             dependsOn: job.dependsOn,
-            depWait: state == "queued" ? job.depWait : nil
+            depWait: state == "queued" ? job.depWait : nil,
+            // The line was written for the state the job was in; an event that did not move it keeps it.
+            statusLine: state == job.state ? job.statusLine : nil
         )
     }
 

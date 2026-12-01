@@ -40,6 +40,9 @@ public struct MotherJobRowModel: Identifiable, Equatable {
     public let cost: String?
     /// `Waiting: <reason>` for a ready or queued job Mother's limiter lists (see `MotherLimiterPresentation.waitText`).
     public let waitText: String?
+    /// Mother's one-line account of why the job is held or what it is running (`status_line`), when the
+    /// surface has it. Replaces line two's state fact for a job that is not finished (`MotherRowLineTwo.stateFact`).
+    public let statusLine: String?
     /// The notified mark (`✓ told Claudia`, `⏸ held`); nil when the job's focus is not notified.
     public let noticeMark: MotherNoticeMark?
 
@@ -61,7 +64,8 @@ public struct MotherJobRowModel: Identifiable, Equatable {
         failureReason: String? = nil,
         cost: String? = nil,
         noticeMark: MotherNoticeMark? = nil,
-        waitText: String? = nil
+        waitText: String? = nil,
+        statusLine: String? = nil
     ) {
         self.id               = id
         self.state            = state
@@ -81,6 +85,7 @@ public struct MotherJobRowModel: Identifiable, Equatable {
         self.cost = cost
         self.noticeMark = noticeMark
         self.waitText = waitText
+        self.statusLine = statusLine
     }
 
     /// The row's spoken form. Without an origin (iOS) just the title. With one: the title, `From <origin>.`,

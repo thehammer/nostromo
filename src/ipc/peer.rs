@@ -1659,12 +1659,12 @@ fn redact_frame(msg: ServerMsg, tags: &SensitiveTags, disclose_text: bool) -> Se
             // include it in that gap.
             jobs.retain(|j| !j.is_work_send() && !tags.job_is_sensitive(&j.id));
             for job in &mut jobs {
-                redact_job(job, tags);
+                redact_job(job, tags, disclose_text);
             }
             ServerMsg::MotherJobs { jobs, host }
         }
         ServerMsg::MotherAwaitDetected(mut job) => {
-            redact_job(&mut job, tags);
+            redact_job(&mut job, tags, disclose_text);
             ServerMsg::MotherAwaitDetected(job)
         }
         other => other,
@@ -1675,12 +1675,21 @@ fn redact_frame(msg: ServerMsg, tags: &SensitiveTags, disclose_text: bool) -> Se
 /// daemon's own knowledge: the kind and the names, never the focus tag or the
 /// session prefix, and a sensitive focus's name and notice are replaced (SR6).
 /// Mother's free-form failure reason is for the local app (a notice names only
-/// its class).
-fn redact_job(job: &mut crate::mother::MotherJob, tags: &SensitiveTags) {
+/// its class). Mother's `status_line` (gate names, reasons) is free text too:
+/// it survives only for a peer that [`PeerTrust::discloses_focus_text`] (the
+/// operator's own paired devices), redacted for secrets and bounded; an
+/// unauthenticated `Tcp` peer never gets it, so its `mother_jobs` frame is
+/// what it was before the field existed.
+fn redact_job(job: &mut crate::mother::MotherJob, tags: &SensitiveTags, disclose_text: bool) {
     if let Some(annotation) = &mut job.nostromo {
         annotation.redact_for_network(|tag| tags.tag_is_sensitive(tag));
     }
     job.failure_reason = None;
+    job.status_line = job
+        .status_line
+        .take()
+        .filter(|_| disclose_text)
+        .and_then(|line| disclosable_text(&line, crate::mother::STATUS_LINE_MAX_CHARS));
 }
 
 /// The topics withheld from network peers, as announced in `Withheld`.

@@ -979,7 +979,8 @@ final class MotherJobListViewModel: ObservableObject {
             cost: job.costUsd.flatMap { $0.isFinite && $0 >= 0 ? String(format: "$%.2f", $0) : nil },
             noticeMark: MotherNoticeMark.make(notice: annotations[job.id]?.notice,
                                               originName: origin.kind == .focus && origin.isClickable ? origin.name : nil, now: now),
-            waitText: Self.waitText(for: job)
+            waitText: Self.waitText(for: job),
+            statusLine: job.statusLine
         )
     }
 
