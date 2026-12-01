@@ -272,21 +272,6 @@ impl ActRouter {
                 server_time_ms: now_ms,
             },
         );
-        // A flood of refusals (a copied token signing nothing) is answered,
-        // but logged and echoed to the host at most at the audit rate.
-        let now = self.clock.mono();
-        let allowed = self
-            .state
-            .lock()
-            .unwrap()
-            .audits
-            .entry(device_id.to_string())
-            .or_insert_with(|| Bucket::new(1.0, 20.0, Duration::from_secs(u32::MAX as u64), now))
-            .take(now)
-            == Verdict::Allow;
-        if !allowed {
-            return;
-        }
         self.log.append(&ActivityEntry {
             ts: self.clock.now_utc(),
             device_id: device_id.to_string(),
@@ -299,8 +284,21 @@ impl ActRouter {
             result: Some(ActState::Refused),
             reason: Some(reason),
         });
+        // Every refusal is logged (a flood is bounded by the log's size cap).
+        // The echo to the host is rate-limited per device: a copied token
+        // signing nothing must not make a satellite write without end.
+        let now = self.clock.mono();
+        let echo = self
+            .state
+            .lock()
+            .unwrap()
+            .audits
+            .entry(device_id.to_string())
+            .or_insert_with(|| Bucket::new(1.0, 20.0, Duration::from_secs(u32::MAX as u64), now))
+            .take(now)
+            == Verdict::Allow;
         // The host it named hears it too, if it is a connected personal one.
-        if hub.router().host_egress(action.host) == Some(Egress::Personal) {
+        if echo && hub.router().host_egress(action.host) == Some(Egress::Personal) {
             hub.router().send_server_to_host_if_personal(
                 action.host,
                 ServerMsg::DeviceActAudit {
