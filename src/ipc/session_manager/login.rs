@@ -592,6 +592,24 @@ pub(super) fn bound_batch_parts(shared: &Shared) -> Option<Vec<String>> {
     )
 }
 
+/// The Act device that sent the message the turn that just started was bound
+/// to, if a device sent it. Read only from the daemon's own record of what it
+/// wrote (the queue entry's kind), never from the prompt's text.
+pub(super) fn bound_device(shared: &Shared) -> Option<crate::ipc::stream_json::SentFrom> {
+    let cell = lock_recover(&shared.login.cell);
+    match &cell.bound.as_ref()?.kind {
+        super::queue::EntryKind::Device {
+            device_name,
+            device_kind,
+            ..
+        } => Some(crate::ipc::stream_json::SentFrom {
+            device_name: device_name.clone(),
+            device_kind: *device_kind,
+        }),
+        _ => None,
+    }
+}
+
 /// A turn the transcript read as a wake (`task_wake` origin) started. It is
 /// the message the daemon last wrote only if that message's own text starts
 /// with `<task-notification>` (a user or injected message that quotes one):

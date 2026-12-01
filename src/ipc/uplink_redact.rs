@@ -740,6 +740,9 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::DeviceActState { .. }
         | ServerMsg::DeviceActRoster { .. }
         | ServerMsg::DeviceActAcceptances { .. }
+        | ServerMsg::DeviceActResult { .. }
+        | ServerMsg::DeviceActAudit { .. }
+        | ServerMsg::DeviceActivity { .. }
         | ServerMsg::Hosts { .. }
         | ServerMsg::HostUnavailable { .. }
         | ServerMsg::Gap { .. }

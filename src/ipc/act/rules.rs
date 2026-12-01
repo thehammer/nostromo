@@ -1,0 +1,584 @@
+//! The checks the primary and the satellite both apply to a signed action:
+//! what it is, the text rules, freshness and the signature. Each answers the
+//! [`ActRefusal`] the device is told.
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use sha2::{Digest, Sha256};
+
+use std::collections::VecDeque;
+use std::time::Instant;
+
+use super::proof::{self, PublicKey};
+use super::{ActKind, ActProof, ActRefusal};
+use super::{ACT_EXPIRY, ACT_FORWARD_SKEW, ACT_MAX_TEXT_BYTES, ACT_MAX_TEXT_SCALARS};
+use crate::ipc::protocol::ClientMsg;
+use crate::ipc::router::{Bucket, Verdict};
+
+/// A signed action as both sides read it.
+#[derive(Debug, Clone, Copy)]
+pub struct Action<'a> {
+    pub kind: ActKind,
+    pub host: &'a str,
+    pub tag: &'a str,
+    /// The text of a send; `None` for a stop.
+    pub text: Option<&'a str>,
+    /// The turn a stop names, if any.
+    pub turn_id: Option<&'a str>,
+    pub proof: &'a ActProof,
+}
+
+impl<'a> Action<'a> {
+    /// The signed action `msg` carries, if it is one.
+    pub fn of(msg: &'a ClientMsg) -> Option<Self> {
+        match msg {
+            ClientMsg::DeviceActSend {
+                host,
+                tag,
+                text,
+                proof,
+            } => Some(Self {
+                kind: ActKind::Send,
+                host,
+                tag,
+                text: Some(text),
+                turn_id: None,
+                proof,
+            }),
+            ClientMsg::DeviceActStop {
+                host,
+                tag,
+                turn_id,
+                proof,
+            } => Some(Self {
+                kind: ActKind::Stop,
+                host,
+                tag,
+                text: None,
+                turn_id: turn_id.as_deref(),
+                proof,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The bytes the body hash covers: a send's text, a stop's `turn_id` (or nothing).
+    pub fn body(&self) -> &'a [u8] {
+        match self.kind {
+            ActKind::Send => self.text.unwrap_or_default().as_bytes(),
+            ActKind::Stop => self.turn_id.unwrap_or_default().as_bytes(),
+        }
+    }
+
+    /// Does the proof sign this action for `device_id`, as addressed to
+    /// `host` (the verifier's own idea of the host: a satellite passes its own
+    /// name, so an action signed for another host fails)?
+    pub fn verify(&self, key: &PublicKey, device_id: &str, host: &str) -> bool {
+        signed_bytes(self, device_id, host)
+            .is_some_and(|msg| proof::verify(key, &msg, &self.proof.sig))
+    }
+
+    /// The shape checks every side makes before the signature: the id, then
+    /// a send's text.
+    pub fn check_shape(&self) -> Result<(), ActRefusal> {
+        if !proof::is_action_id(&self.proof.action_id) {
+            return Err(ActRefusal::Malformed);
+        }
+        if self.tag.is_empty() || self.tag.len() > 256 {
+            return Err(ActRefusal::Malformed);
+        }
+        if self.turn_id.is_some_and(|t| t.is_empty() || t.len() > 128) {
+            return Err(ActRefusal::Malformed);
+        }
+        match self.text {
+            Some(text) => check_text(text),
+            None => Ok(()),
+        }
+    }
+}
+
+/// base64url(SHA-256(body)).
+pub fn body_sha256(body: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(body))
+}
+
+/// The canonical bytes of `action` by `device_id` for `host`; `None` when a
+/// field holds a control character (never signed).
+pub fn signed_bytes(action: &Action<'_>, device_id: &str, host: &str) -> Option<Vec<u8>> {
+    proof::action_bytes(
+        action.kind.as_str(),
+        device_id,
+        host,
+        action.tag,
+        &action.proof.action_id,
+        action.proof.created_at_ms,
+        &body_sha256(action.body()),
+    )
+    .ok()
+}
+
+/// A message's text: at most 8,000 Unicode scalars and 32 KiB, no NUL, not
+/// blank (`too_long` / `malformed`); not a slash command (`slash_command`:
+/// those stay on the host); and holding no `@` mention the Claude CLI would
+/// expand into a file or directory read (`file_mention`: those stay on the
+/// host, where tool permissions are decided).
+pub fn check_text(text: &str) -> Result<(), ActRefusal> {
+    if text.len() > ACT_MAX_TEXT_BYTES || text.chars().count() > ACT_MAX_TEXT_SCALARS {
+        return Err(ActRefusal::TooLong);
+    }
+    if text.contains('\0') || text.trim().is_empty() {
+        return Err(ActRefusal::Malformed);
+    }
+    if text
+        .chars()
+        .find(|c| !is_skipped_before_command(*c))
+        .is_some_and(|c| c == '/')
+    {
+        return Err(ActRefusal::SlashCommand);
+    }
+    if has_file_mention(text) {
+        return Err(ActRefusal::FileMention);
+    }
+    Ok(())
+}
+
+/// Does the CLI skip `c` before it decides a message is a slash command? It
+/// tests `text.trim().startsWith("/")`, and JavaScript's `trim` strips
+/// exactly [`is_js_whitespace`]. Beyond that, anything invisible is skipped
+/// here too (control, zero-width and other format characters), so no spelling
+/// of an invisible prefix can slip a command past this check.
+fn is_skipped_before_command(c: char) -> bool {
+    is_js_whitespace(c) || c.is_control() || is_invisible(c)
+}
+
+/// What JavaScript's `String.prototype.trim` strips: WhiteSpace and
+/// LineTerminator of ECMA-262.
+pub fn is_js_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0009}'..='\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Format (Cf) and default-ignorable code points: zero-width spaces and
+/// joiners, word joiner, bidi marks, soft hyphen, variation selectors, tags.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
+
+/// Does `text` hold an `@` the CLI may expand into a file, directory or
+/// resource read? The CLI expands `@path`, `@"path with spaces"`,
+/// `@server:resource` and `@agent` when the `@` starts the message or follows
+/// whitespace, and the CLI's own rule can change, so this is wider on purpose:
+/// any `@` followed by a non-blank character that does not follow a character
+/// of an email address (`a@b.example` is left alone). The fullwidth `＠` is not
+/// an `@`.
+fn has_file_mention(text: &str) -> bool {
+    let mut prev: Option<char> = None;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '@' {
+            let follows_address = prev.is_some_and(is_address_char);
+            let names_something = chars.peek().is_some_and(|n| !is_skipped_before_command(*n));
+            if names_something && !follows_address {
+                return true;
+            }
+        }
+        prev = Some(c);
+    }
+    false
+}
+
+/// A character an email address's local part may end in.
+fn is_address_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-')
+}
+
+/// Is an action made at `created_at_ms` fresh at `now_ms`? Older than 120 s is
+/// `expired`, more than 10 s ahead is `clock_skew`.
+pub fn check_fresh(created_at_ms: u64, now_ms: u64) -> Result<(), ActRefusal> {
+    if now_ms.saturating_sub(created_at_ms) > ACT_EXPIRY.as_millis() as u64 {
+        return Err(ActRefusal::Expired);
+    }
+    if created_at_ms.saturating_sub(now_ms) > ACT_FORWARD_SKEW.as_millis() as u64 {
+        return Err(ActRefusal::ClockSkew);
+    }
+    Ok(())
+}
+
+/// One device's rate limits, across every host (the primary keeps one per
+/// device; each satellite keeps its own with the same numbers): a message
+/// every 2 s and 120 actions in any rolling hour. A refused action spends
+/// nothing.
+#[derive(Debug)]
+pub struct DeviceLimits {
+    messages: Bucket,
+    hour: VecDeque<Instant>,
+    status: Bucket,
+}
+
+impl DeviceLimits {
+    pub fn new(now: Instant) -> Self {
+        // A sustain window no sender reaches: a device is refused, never closed.
+        let never = std::time::Duration::from_secs(u32::MAX as u64);
+        Self {
+            messages: Bucket::new(
+                super::ACT_MESSAGE_RATE,
+                super::ACT_MESSAGE_BURST,
+                never,
+                now,
+            ),
+            hour: VecDeque::new(),
+            status: Bucket::new(super::ACT_STATUS_RATE, super::ACT_STATUS_BURST, never, now),
+        }
+    }
+
+    /// May an action of `kind` go ahead at `now`? Spends a token only when it may.
+    pub fn take_action(&mut self, kind: ActKind, now: Instant) -> bool {
+        while self
+            .hour
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= super::ACT_HOUR)
+        {
+            self.hour.pop_front();
+        }
+        if self.hour.len() >= super::ACT_HOURLY_ACTIONS {
+            return false;
+        }
+        if kind == ActKind::Send && self.messages.take(now) != Verdict::Allow {
+            return false;
+        }
+        self.hour.push_back(now);
+        true
+    }
+
+    /// May a status read go ahead at `now`?
+    pub fn take_status(&mut self, now: Instant) -> bool {
+        self.status.take(now) == Verdict::Allow
+    }
+
+    /// Nothing left to remember: the limits would allow anything now.
+    pub fn is_idle(&self, now: Instant) -> bool {
+        self.hour
+            .back()
+            .is_none_or(|t| now.saturating_duration_since(*t) >= super::ACT_HOUR)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_is_limited_to_8000_scalars_32_kib_no_nul_and_no_slash_command() {
+        assert_eq!(check_text("hello"), Ok(()));
+        assert_eq!(check_text(&"é".repeat(8_000)), Ok(()));
+        assert_eq!(check_text(&"a".repeat(8_001)), Err(ActRefusal::TooLong));
+        // The widest scalars: 8,000 of them are 32,000 bytes, inside 32 KiB.
+        assert_eq!(check_text(&"😀".repeat(8_000)), Ok(()));
+        assert_eq!(check_text(&"😀".repeat(8_001)), Err(ActRefusal::TooLong));
+        assert_eq!(check_text("a\0b"), Err(ActRefusal::Malformed));
+        assert_eq!(check_text("   "), Err(ActRefusal::Malformed));
+        assert_eq!(check_text("/clear"), Err(ActRefusal::SlashCommand));
+        assert_eq!(check_text("  /model x"), Err(ActRefusal::SlashCommand));
+        assert_eq!(check_text("\n\t/compact"), Err(ActRefusal::SlashCommand));
+        assert_eq!(check_text("use /tmp please"), Ok(()));
+    }
+
+    /// Everything JavaScript's `String.prototype.trim` strips (ECMA-262
+    /// WhiteSpace and LineTerminator), written out here independently of the
+    /// daemon's own list: the Claude CLI treats a message as a slash command
+    /// when `text.trim().startsWith("/")`.
+    fn js_trim_set() -> Vec<char> {
+        let mut set: Vec<char> = Vec::new();
+        for (lo, hi) in [
+            (0x0009u32, 0x000D),
+            (0x0020, 0x0020),
+            (0x00A0, 0x00A0),
+            (0x1680, 0x1680),
+            (0x2000, 0x200A),
+            (0x2028, 0x2029),
+            (0x202F, 0x202F),
+            (0x205F, 0x205F),
+            (0x3000, 0x3000),
+            (0xFEFF, 0xFEFF),
+        ] {
+            set.extend((lo..=hi).map(|c| char::from_u32(c).unwrap()));
+        }
+        assert_eq!(set.len(), 25, "the trim set is 25 code points");
+        set
+    }
+
+    #[test]
+    fn a_slash_command_behind_any_run_of_javascript_whitespace_is_refused() {
+        let set = js_trim_set();
+        for &c in &set {
+            for n in 0..=3 {
+                let text = format!("{}/x", c.to_string().repeat(n));
+                assert_eq!(
+                    check_text(&text),
+                    Err(ActRefusal::SlashCommand),
+                    "{n} x U+{:04X} before a slash",
+                    c as u32
+                );
+            }
+        }
+        // Mixed runs: every ordered pair of them, one or two of each.
+        for &a in &set {
+            for &b in &set {
+                for (na, nb) in [(1, 1), (2, 1), (1, 2)] {
+                    let text =
+                        format!("{}{}/x", a.to_string().repeat(na), b.to_string().repeat(nb));
+                    assert_eq!(
+                        check_text(&text),
+                        Err(ActRefusal::SlashCommand),
+                        "U+{:04X} U+{:04X}",
+                        a as u32,
+                        b as u32
+                    );
+                }
+            }
+        }
+        // The whole set at once, in order and reversed, and a long run.
+        let all: String = set.iter().collect();
+        let reversed: String = set.iter().rev().collect();
+        for text in [
+            format!("{all}/x"),
+            format!("{reversed}/x"),
+            format!("{}/x", "\u{FEFF}".repeat(1_000)),
+        ] {
+            assert_eq!(check_text(&text), Err(ActRefusal::SlashCommand));
+        }
+    }
+
+    #[test]
+    fn a_slash_command_behind_invisible_format_or_control_characters_is_refused() {
+        for c in [
+            '\u{200B}', // zero width space
+            '\u{200C}', // zero width non-joiner
+            '\u{200D}', // zero width joiner
+            '\u{200E}', // left-to-right mark
+            '\u{200F}', // right-to-left mark
+            '\u{202A}', // bidi embedding
+            '\u{202E}', // right-to-left override
+            '\u{2060}', // word joiner
+            '\u{2061}', // invisible operators
+            '\u{2064}',
+            '\u{2066}', // bidi isolates
+            '\u{2069}',
+            '\u{206F}',
+            '\u{00AD}', // soft hyphen
+            '\u{034F}', // combining grapheme joiner
+            '\u{061C}', // arabic letter mark
+            '\u{180E}', // mongolian vowel separator
+            '\u{FE00}', // variation selectors
+            '\u{FE0F}',
+            '\u{E0001}', // language tag
+            '\u{E0020}', // tag space
+            '\u{E007F}', // cancel tag
+            '\u{0001}',  // control characters
+            '\u{0007}',
+            '\u{001B}',
+            '\u{007F}',
+        ] {
+            for n in 1..=3 {
+                let text = format!("{}/x", c.to_string().repeat(n));
+                assert_eq!(
+                    check_text(&text),
+                    Err(ActRefusal::SlashCommand),
+                    "{n} x U+{:04X} before a slash",
+                    c as u32
+                );
+            }
+            // Mixed with real whitespace on either side of it.
+            for text in [
+                format!(" {c} /x"),
+                format!("\u{FEFF}{c}\u{00A0}/x"),
+                format!("\n{c}\t{c}/x"),
+            ] {
+                assert_eq!(check_text(&text), Err(ActRefusal::SlashCommand), "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_exact_examples_of_a_hidden_slash_command_are_refused() {
+        for text in [
+            "\u{FEFF}/clear",
+            "\u{FEFF}\u{FEFF} /model opus",
+            "\u{FEFF}   /compact",
+            "\u{200B}/clear",
+            "\u{200D}/clear",
+            "\u{2060}/clear",
+            "\u{00A0}/clear",
+            "\u{2028}/clear",
+            "\u{2029}/clear",
+            "\u{3000}/clear",
+            "\u{200B}\u{FEFF}\u{00A0}\u{2028}  \u{2060}/model x",
+        ] {
+            assert_eq!(check_text(text), Err(ActRefusal::SlashCommand), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn text_that_only_looks_like_a_command_or_has_the_slash_later_is_allowed() {
+        for text in [
+            "use /tmp please",
+            "hello /clear",
+            "hello\n/clear", // a later line is not the start of the message
+            "\u{FEFF}hello\n/clear",
+            "\u{FF0F}clear", // the fullwidth solidus is not a slash
+            "!ls",
+            "x/",
+            "\u{2018}/clear", // a quote in front is real text
+        ] {
+            assert_eq!(check_text(text), Ok(()), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_blank_message_is_malformed_and_an_invisible_prefix_before_ordinary_text_is_allowed() {
+        assert_eq!(check_text(" \n\t"), Err(ActRefusal::Malformed));
+        assert_eq!(check_text("\u{200B}x"), Ok(()));
+    }
+
+    #[test]
+    fn a_text_that_names_a_file_or_directory_with_an_at_sign_is_refused_file_mention() {
+        for text in [
+            "@note.txt",
+            "look at @./note.txt please",
+            "read @\"my file.txt\"",
+            "see @sub",
+            "@server:resource",
+            "line one\n@notes",
+            "tab\t@x",
+            "(@x)",
+            "\u{200B}@x",
+            "\u{FEFF}@x",
+            "@@x",
+            "@note.txt,",
+            "mail bob@example.com and read @note.txt",
+        ] {
+            assert_eq!(check_text(text), Err(ActRefusal::FileMention), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn an_at_sign_that_names_nothing_or_is_part_of_an_address_is_allowed() {
+        for text in [
+            "mail me at bob@example.com",
+            "a@b",
+            "price @ 5",
+            "@",
+            "trailing @",
+            "trailing @\n",
+            "fullwidth \u{FF20}note.txt",
+            "\u{FF20}note.txt",
+            "first.last+tag@example.co.uk",
+        ] {
+            assert_eq!(check_text(text), Ok(()), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_slash_command_is_reported_before_a_file_mention_and_a_mention_otherwise() {
+        assert_eq!(
+            check_text("/clear @note.txt"),
+            Err(ActRefusal::SlashCommand)
+        );
+        assert_eq!(
+            check_text("\u{FEFF}/read @note.txt"),
+            Err(ActRefusal::SlashCommand)
+        );
+        assert_eq!(check_text("@note.txt /clear"), Err(ActRefusal::FileMention));
+    }
+
+    #[test]
+    fn length_and_nul_are_judged_before_a_slash_or_a_mention() {
+        assert_eq!(
+            check_text(&format!("/{}", "a".repeat(8_000))),
+            Err(ActRefusal::TooLong)
+        );
+        assert_eq!(check_text("@a\0"), Err(ActRefusal::Malformed));
+    }
+
+    #[test]
+    fn a_device_may_send_one_message_per_2_s_and_120_actions_an_hour() {
+        let t0 = Instant::now();
+        let mut l = DeviceLimits::new(t0);
+        assert!(l.take_action(ActKind::Send, t0));
+        assert!(!l.take_action(ActKind::Send, t0 + std::time::Duration::from_millis(1_900)));
+        assert!(l.take_action(ActKind::Send, t0 + std::time::Duration::from_secs(2)));
+        // Stops are not messages: only the hour counts them.
+        let mut l = DeviceLimits::new(t0);
+        for i in 0..120 {
+            assert!(
+                l.take_action(ActKind::Stop, t0 + std::time::Duration::from_millis(i)),
+                "{i}"
+            );
+        }
+        assert!(!l.take_action(ActKind::Stop, t0 + std::time::Duration::from_secs(10)));
+        assert!(!l.take_action(ActKind::Send, t0 + std::time::Duration::from_secs(3599)));
+        // An hour after the first, one slot is free again.
+        assert!(l.take_action(ActKind::Stop, t0 + super::super::ACT_HOUR));
+        assert!(!l.take_action(ActKind::Stop, t0 + super::super::ACT_HOUR));
+    }
+
+    #[test]
+    fn a_refused_send_spends_no_hourly_slot() {
+        let t0 = Instant::now();
+        let mut l = DeviceLimits::new(t0);
+        assert!(l.take_action(ActKind::Send, t0));
+        for _ in 0..500 {
+            assert!(!l.take_action(ActKind::Send, t0));
+        }
+        assert_eq!(l.hour.len(), 1);
+    }
+
+    #[test]
+    fn an_action_is_fresh_for_120_s_and_may_be_up_to_10_s_ahead() {
+        let now = 1_700_000_000_000;
+        assert_eq!(check_fresh(now - 119_000, now), Ok(()));
+        assert_eq!(check_fresh(now - 120_000, now), Ok(()));
+        assert_eq!(check_fresh(now - 120_001, now), Err(ActRefusal::Expired));
+        assert_eq!(check_fresh(now - 121_000, now), Err(ActRefusal::Expired));
+        assert_eq!(check_fresh(now + 10_000, now), Ok(()));
+        assert_eq!(check_fresh(now + 11_000, now), Err(ActRefusal::ClockSkew));
+    }
+}

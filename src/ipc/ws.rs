@@ -570,6 +570,7 @@ struct UplinkSession {
     publish: Bucket,
     reply: Bucket,
     client: Bucket,
+    act_reply: Bucket,
     /// Set by the handler once the `Hello` was accepted and the satellite is
     /// registered. Nothing it publishes or answers counts before that.
     admitted: Arc<UplinkAdmission>,
@@ -588,7 +589,8 @@ enum Inbound {
 }
 
 impl UplinkSession {
-    fn read(&mut self, body: &str, shared: &WsShared, router: &Router, now: Instant) -> Inbound {
+    fn read(&mut self, body: &str, shared: &WsShared, hub: &DeviceHub, now: Instant) -> Inbound {
+        let router = hub.router();
         let name = self.record.name.clone();
         let junk = |s: &mut Self, router: &Router| {
             router.drops.junk.fetch_add(1, Ordering::Relaxed);
@@ -661,8 +663,30 @@ impl UplinkSession {
                 }
                 Inbound::Done
             }
+            // Where a device action stands: only for an action outstanding for
+            // this host, from a personal record (see `act::primary`).
+            UplinkFrame::ActReply { msg } => {
+                match self.act_reply.take(now) {
+                    Verdict::Close => return Inbound::Close,
+                    Verdict::Drop => {
+                        router.drops.reply.fetch_add(1, Ordering::Relaxed);
+                        return Inbound::Done;
+                    }
+                    Verdict::Allow => {}
+                }
+                if !self.admitted.is_admitted() {
+                    router.drops.unadmitted.fetch_add(1, Ordering::Relaxed);
+                    return Inbound::Done;
+                }
+                if let Err(why) = hub.act_router().accept_act_reply(hub, &self.record, msg) {
+                    router.note_drop(&name, "act_reply", &format!("{why:?}"));
+                }
+                Inbound::Done
+            }
             // `is_from_satellite` filtered these above.
-            UplinkFrame::Server { .. } | UplinkFrame::Request { .. } => Inbound::Done,
+            UplinkFrame::Server { .. } | UplinkFrame::Request { .. } | UplinkFrame::Act { .. } => {
+                Inbound::Done
+            }
         }
     }
 }
@@ -771,6 +795,12 @@ async fn run_paired(
                     uplink_limits.sustain,
                     now,
                 ),
+                act_reply: Bucket::new(
+                    uplink_limits.act_reply_rate,
+                    uplink_limits.act_reply_burst,
+                    uplink_limits.sustain,
+                    now,
+                ),
                 limits: uplink_limits,
                 admitted: Arc::clone(&admitted),
             };
@@ -873,7 +903,7 @@ async fn run_paired(
                     let body = match uplink.as_mut() {
                         None => body,
                         Some(session) => {
-                            match session.read(&body, &shared, hub.router(), Instant::now()) {
+                            match session.read(&body, &shared, &hub, Instant::now()) {
                                 Inbound::Done => continue,
                                 Inbound::Refused => {
                                     let refusal = text(&ServerMsg::Error {

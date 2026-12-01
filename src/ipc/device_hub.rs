@@ -89,8 +89,12 @@ pub struct DeviceHub {
     accepted_by_host: Mutex<HashMap<String, HashSet<(String, String)>>>,
     /// Acceptance reports dropped because the record is a `work` satellite.
     report_drops: AtomicU64,
-    /// Names this run of the primary in every roster it sends.
+    /// Names this run of the primary. A satellite's rosters carry this and
+    /// its uplink connection's id (see `DeviceHub::send_roster_to`).
     roster_boot: String,
+    /// Device actions: the first layer of checks and the forward to a
+    /// personal satellite (see `act::primary`).
+    act: super::act::primary::ActRouter,
     /// The next roster's sequence. Starts at the boot's wall-clock
     /// milliseconds so it also rises across restarts. The lock makes the
     /// sequence order match the order the registry was read in.
@@ -160,7 +164,21 @@ impl DeviceHub {
         pair_host: String,
         ws_port: u16,
     ) -> Arc<Self> {
+        let activity_path = std::env::var_os(super::act::activity_log::ACTIVITY_PATH_ENV)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                registry
+                    .path()
+                    .parent()
+                    .map(|d| d.join("device-activity.jsonl"))
+                    .unwrap_or_else(super::act::activity_log::default_path)
+            });
+        let act = super::act::primary::ActRouter::new(
+            Arc::new(super::act::clock::ActClock::default()),
+            Arc::new(super::act::activity_log::ActivityLog::open(activity_path)),
+        );
         Arc::new(Self {
+            act,
             registry,
             pairing: Mutex::new(PairingTable::new(pairing_ttl)),
             conns: Mutex::new(HashMap::new()),
@@ -695,14 +713,39 @@ impl DeviceHub {
         self.send_to_device(device_id, self.act_state_with(device_id, alert));
     }
 
-    /// The devices holding Act and their keys: what a personal satellite is told.
+    /// The devices holding Act and their keys, under this run's own boot id.
+    /// A satellite is sent its own (`send_roster_to`), whose boot is its
+    /// connection's; both share one rising sequence.
     pub fn roster_msg(&self) -> ServerMsg {
+        self.roster_with_boot(self.roster_boot.clone())
+    }
+
+    /// Send `host` its roster, under a boot id fresh for its current uplink
+    /// connection (this run's id and the connection's), so a satellite starts
+    /// each session afresh: a forged huge sequence wedges one session at most.
+    /// The boot is read from the connection the frame is sent down, under one
+    /// lock, so a roster can never reach a newer connection under an older
+    /// connection's boot. Lock order: the router's host table, then the sequence.
+    fn send_roster_to(&self, host: &str) {
+        self.router.send_server_to_personal_host_with(host, |conn| {
+            self.roster_with_boot(format!("{}.{conn}", self.roster_boot))
+        });
+    }
+
+    fn roster_with_boot(&self, boot: String) -> ServerMsg {
         let mut seq = self.roster_seq.lock().unwrap();
         *seq += 1;
         ServerMsg::DeviceActRoster {
-            boot: self.roster_boot.clone(),
+            boot,
             seq: *seq,
             devices: self.registry.act_roster(),
+        }
+    }
+
+    /// Send every connected personal satellite its roster.
+    fn send_rosters(&self) {
+        for host in self.router.personal_hosts() {
+            self.send_roster_to(&host);
         }
     }
 
@@ -710,8 +753,7 @@ impl DeviceHub {
     /// report left by an earlier connection of the same host.
     pub fn host_connected(&self, host: &str) {
         self.accepted_by_host.lock().unwrap().remove(host);
-        self.router
-            .send_server_to_host_if_personal(host, self.roster_msg());
+        self.send_roster_to(host);
     }
 
     /// A satellite's uplink ended: what it accepted counts for nothing now.
@@ -732,7 +774,7 @@ impl DeviceHub {
     /// Act changed for `device_id` (withdraw, revoke, unpair, contest): the
     /// personal satellites get the new roster at once and the device its state.
     fn act_changed(&self, device_id: &str, alert: Option<ActAlert>) {
-        self.router.send_server_to_personal(self.roster_msg());
+        self.send_rosters();
         self.push_act_state(device_id, alert);
     }
 
@@ -782,10 +824,30 @@ impl DeviceHub {
         });
     }
 
-    /// The pre-dispatch hook for the paired device's Act verbs (slice 1: the
-    /// confirm). The device confirms only its own record: the id comes from
-    /// the connection, never from the frame. Every other peer is left for the
-    /// normal refusal path.
+    /// The primary's router of device actions.
+    pub fn act_router(&self) -> &super::act::primary::ActRouter {
+        &self.act
+    }
+
+    /// Did `host`'s last report accept `device_id` under its current key?
+    pub fn host_accepts(&self, host: &str, device_id: &str) -> bool {
+        let Some(key) = self.registry.act_key(device_id) else {
+            return false;
+        };
+        let key_id = super::act::proof::key_id(&key);
+        self.router.personal_hosts().iter().any(|h| h == host)
+            && self
+                .accepted_by_host
+                .lock()
+                .unwrap()
+                .get(host)
+                .is_some_and(|r| r.contains(&(device_id.to_string(), key_id)))
+    }
+
+    /// The pre-dispatch hook for the paired device's Act verbs: the confirm,
+    /// and (slice 2) send, stop and status. The device acts only as its own
+    /// record: the id comes from the connection, never from the frame. Every
+    /// other peer is left for the normal refusal path.
     pub fn act_dispatch(
         &self,
         msg: &ClientMsg,
@@ -796,6 +858,15 @@ impl DeviceHub {
         let (PeerTrust::Paired, Some(device_id)) = (trust, ws_device) else {
             return Dispatched::NotHandled;
         };
+        if matches!(
+            msg,
+            ClientMsg::DeviceActSend { .. }
+                | ClientMsg::DeviceActStop { .. }
+                | ClientMsg::DeviceActStatus { .. }
+        ) {
+            self.act.handle(self, device_id, msg);
+            return Dispatched::Handled;
+        }
         let ClientMsg::DeviceActConfirm {
             grant_id,
             public_key,
@@ -903,6 +974,28 @@ impl DeviceHub {
     }
 }
 
+impl super::act::primary::ActHub for DeviceHub {
+    fn act_key(&self, device_id: &str) -> Option<super::act::proof::PublicKey> {
+        self.registry.act_key(device_id)
+    }
+
+    fn device_name(&self, device_id: &str) -> Option<String> {
+        self.registry.name_of(device_id)
+    }
+
+    fn host_accepts(&self, host: &str, device_id: &str) -> bool {
+        DeviceHub::host_accepts(self, host, device_id)
+    }
+
+    fn router(&self) -> &Router {
+        &self.router
+    }
+
+    fn send_to_device(&self, device_id: &str, msg: ServerMsg) {
+        DeviceHub::send_to_device(self, device_id, msg)
+    }
+}
+
 fn revoke_reason(e: RevokeError) -> &'static str {
     match e {
         RevokeError::Unknown => "unknown_device",
@@ -959,6 +1052,55 @@ mod tests {
         let registry = Arc::new(DeviceRegistry::load(dir.path().join("devices.json")).unwrap());
         let hub = DeviceHub::new(registry, Duration::from_secs(300), "127.0.0.1".into(), 1);
         (dir, hub)
+    }
+
+    fn roster_stamp(frame: crate::ipc::uplink_wire::UplinkFrame) -> (String, u64) {
+        match frame {
+            crate::ipc::uplink_wire::UplinkFrame::Server {
+                msg: ServerMsg::DeviceActRoster { boot, seq, .. },
+            } => (boot, seq),
+            other => panic!("not a roster: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn each_uplink_connection_gets_rosters_under_its_own_boot_and_never_another_connections() {
+        let (_d, hub) = hub();
+        let (old_tx, mut old_rx) = mpsc::unbounded_channel();
+        hub.router().register("kobe", Egress::Personal, old_tx);
+        hub.host_connected("kobe");
+        hub.send_rosters();
+        let first = roster_stamp(old_rx.try_recv().unwrap());
+        let second = roster_stamp(old_rx.try_recv().unwrap());
+        assert_eq!(first.0, second.0, "one boot per connection");
+        assert!(first.1 < second.1);
+
+        // A newer connection of the same host replaces it: whatever is sent
+        // from now on carries the new connection's boot, even a roster for a
+        // change that raced the reconnect (no `host_connected` yet).
+        let (new_tx, mut new_rx) = mpsc::unbounded_channel();
+        hub.router().register("kobe", Egress::Personal, new_tx);
+        hub.send_rosters();
+        hub.host_connected("kobe");
+        let raced = roster_stamp(new_rx.try_recv().unwrap());
+        let connected = roster_stamp(new_rx.try_recv().unwrap());
+        assert_ne!(raced.0, first.0, "a new boot for the new connection");
+        assert_eq!(
+            raced.0, connected.0,
+            "the raced roster is the new connection's"
+        );
+        assert!(second.1 < raced.1 && raced.1 < connected.1);
+        assert!(
+            old_rx.try_recv().is_err(),
+            "nothing more on the old connection"
+        );
+
+        // A work host is never sent one.
+        let (work_tx, mut work_rx) = mpsc::unbounded_channel();
+        hub.router().register("tokyo-work", Egress::Work, work_tx);
+        hub.host_connected("tokyo-work");
+        hub.send_rosters();
+        assert!(work_rx.try_recv().is_err());
     }
 
     #[test]

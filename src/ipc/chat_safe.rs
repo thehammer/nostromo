@@ -18,7 +18,7 @@
 //! replacement text is a fixed string, so a second pass changes nothing.
 
 use crate::ipc::protocol::ServerMsg;
-use crate::ipc::stream_json::{AskOption, Turn, TurnBlock, TurnDelta, TurnOrigin};
+use crate::ipc::stream_json::{AskOption, SentFrom, Turn, TurnBlock, TurnDelta, TurnOrigin};
 use crate::terminal::redact::Redactor;
 
 /// Turns a snapshot keeps (the newest).
@@ -488,6 +488,7 @@ fn turn_safe(turn: Turn, host: &str) -> Turn {
         is_complete,
         origin,
         user_parts,
+        sent_from,
     } = turn;
     Turn {
         id,
@@ -497,8 +498,16 @@ fn turn_safe(turn: Turn, host: &str) -> Turn {
         is_complete,
         origin: origin.map(|o| origin_safe(o, host)),
         user_parts: user_parts_safe(user_parts, host),
+        // The operator's own device name: kept, tidied and capped.
+        sent_from: sent_from.map(|f| SentFrom {
+            device_name: name(f.device_name, DEVICE_NAME_CAP, host),
+            device_kind: f.device_kind,
+        }),
     }
 }
+
+/// The longest device name a turn's `sent_from` carries.
+pub const DEVICE_NAME_CAP: usize = 64;
 
 /// At most [`MAX_ITEMS`] parts: past that, the first `MAX_ITEMS - 1` and a last
 /// part `[n more]` (so a second pass finds exactly `MAX_ITEMS` and leaves it).
@@ -678,7 +687,38 @@ mod tests {
             is_complete: true,
             origin: None,
             user_parts: Vec::new(),
+            sent_from: None,
         }
+    }
+
+    #[test]
+    fn a_device_label_is_kept_tidied_and_capped_at_64() {
+        let labelled = |name: &str| {
+            let mut t = turn("t1", "hi", vec![]);
+            t.sent_from = Some(SentFrom {
+                device_name: name.into(),
+                device_kind: crate::ipc::devices::DeviceKind::Iphone,
+            });
+            turns_msg(vec![t])
+        };
+        let name_of = |m: ServerMsg| match m {
+            ServerMsg::SessionTurns { turns, .. } => {
+                turns[0].sent_from.clone().unwrap().device_name
+            }
+            other => panic!("{other:?}"),
+        };
+        let safe = chat_safe(labelled("Ada's iPhone"), HOST);
+        assert!(is_chat_safe(&safe, HOST));
+        assert_eq!(name_of(safe), "Ada's iPhone");
+        let long = chat_safe(labelled(&"x".repeat(200)), HOST);
+        assert!(is_chat_safe(&long, HOST));
+        let long = name_of(long);
+        assert!(
+            long.len() <= DEVICE_NAME_CAP && long.starts_with("xxxx"),
+            "{long}"
+        );
+        let secret = name_of(chat_safe(labelled(GH), HOST));
+        assert!(!secret.contains(GH), "{secret}");
     }
 
     fn call(name: &str, summary: &str, full: &str) -> TurnBlock {

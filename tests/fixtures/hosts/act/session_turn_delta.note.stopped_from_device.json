@@ -1,0 +1,15 @@
+{
+  "type": "session_turn_delta",
+  "tag": "cody-1",
+  "delta": {
+    "delta": "note",
+    "turn_id": "t7",
+    "block": {
+      "kind": "note",
+      "note_kind": "stopped_from_device",
+      "text": "Stopped from Ada's iPhone",
+      "ts": "2026-11-30T12:00:00Z"
+    }
+  },
+  "host": "studio"
+}

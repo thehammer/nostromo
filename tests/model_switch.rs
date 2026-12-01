@@ -2061,6 +2061,7 @@ fn ledger_note(after_prompt: u64, kind: NoteKind, text: &str) -> LedgerNote {
         kind,
         text: text.to_owned(),
         ts: Utc::now(),
+        device_kind: None,
     }
 }
 
@@ -3412,6 +3413,7 @@ fn write_ledger(rig: &Rig, sid: &str, modified: chrono::DateTime<Utc>) -> PathBu
             kind: NoteKind::ModelChanged,
             text: format!("a note of {sid}"),
             ts: Utc::now(),
+            device_kind: None,
         },
     )
     .unwrap();

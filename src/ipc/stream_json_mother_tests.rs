@@ -126,6 +126,7 @@ fn ledger(after_prompt: u64, text: &str) -> LedgerNote {
         kind: NoteKind::ModelChanged,
         text: text.to_owned(),
         ts: chrono::Utc::now(),
+        device_kind: None,
     }
 }
 
