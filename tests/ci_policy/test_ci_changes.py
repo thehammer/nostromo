@@ -317,7 +317,7 @@ class SrcAndBuildRsSkipSwiftTests(unittest.TestCase):
 # The `code` gate: Rust fmt/clippy/tests and Python tooling tests. Skippable
 # ONLY under docs/ and .claude/, minus the two docs Rust tests read.
 # ---------------------------------------------------------------------------
-CARVED_OUT_DOCS = ("docs/terminal.md", "docs/mcp/tools.md")
+CARVED_OUT_DOCS = ("docs/terminal.md", "docs/mcp/tools.md", "docs/mcp/panes.md")
 
 
 class CodeGateSkipsDocsOnlyTests(unittest.TestCase):
