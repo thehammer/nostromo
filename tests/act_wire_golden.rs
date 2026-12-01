@@ -944,3 +944,622 @@ async fn the_fixture_directory_holds_exactly_the_files_built_here() {
     have.sort();
     assert_eq!(have, want, "a stale or unlisted fixture");
 }
+
+// ── slice 2: send, stop, status and their results ─────────────────────────────
+//
+// `tests/fixtures/hosts/act/*.json`, for host `studio`. Built through the real
+// code paths: the results come from a real satellite `ActExecutor` (with a
+// stand-in for the session it writes to), the Act state and offer from the
+// real hub above, and the two transcript frames through the satellite's
+// `Forwarder::reply` (chat-safe). The send and stop envelopes are signed with
+// fixed key A, whose public half is `test_key.pub.json` with the canonical
+// bytes each signature covers: Swift signs with the same key and checks its
+// bytes against these. A fresh ECDSA signature differs every time, so a signed
+// file is checked by verifying its signature with the daemon's own check, then
+// comparing everything else byte for byte. Regenerate as above
+// (`UPDATE_GOLDEN=1`).
+
+mod slice2 {
+    use super::*;
+    use nostromo::ipc::act::acceptances::Standing;
+    use nostromo::ipc::act::activity_log::ActivityLog;
+    use nostromo::ipc::act::clock::ActClock;
+    use nostromo::ipc::act::executor::{ActExecutor, ActTarget, StopResult};
+    use nostromo::ipc::act::proof::PublicKey;
+    use nostromo::ipc::act::rules::{signed_bytes, Action};
+    use nostromo::ipc::act::{ActProof, ActRefusal, ActState};
+    use nostromo::ipc::session_manager::{DeviceOutcome, DeviceSender, OutcomeHook};
+    use nostromo::ipc::stream_json::{SentFrom, Turn, TurnBlock, TurnDelta};
+    use nostromo::model::notes::NoteKind;
+    use std::sync::Mutex;
+
+    pub const HOST: &str = "studio";
+    pub const DEVICE: &str = "dev_0000000000000000000000";
+    const TAG: &str = "cody-1";
+    const TEXT: &str = "Run the tests again, please.";
+    const CREATED_AT_MS: u64 = 1_795_000_000_000;
+    const SEND_ID: &str = "6f1b0f6e-6f0c-4a39-8d55-0c4b1f0a9a11";
+    const STOP_ID: &str = "0d6c1a52-3b7e-4c1f-9a0e-2f5d8b6c4e21";
+    const UNKNOWN_ID: &str = "9a3e2b10-5c4d-4e6f-8a7b-1c2d3e4f5a6b";
+    const TURN_ID: &str = "t7";
+
+    pub fn dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hosts/act")
+    }
+
+    fn read(name: &str) -> String {
+        std::fs::read_to_string(dir().join(name)).unwrap_or_else(|e| {
+            panic!("{name} is missing ({e}); regenerate with UPDATE_GOLDEN=1 (see the module docs)")
+        })
+    }
+
+    pub fn check<T: serde::Serialize>(name: &str, msg: &T) {
+        let want = rendered(msg);
+        if updating() {
+            std::fs::create_dir_all(dir()).unwrap();
+            std::fs::write(dir().join(name), &want).unwrap();
+            return;
+        }
+        let have = read(name);
+        assert!(
+            have == want,
+            "{name} no longer matches what the daemon produces; regenerate with \
+             UPDATE_GOLDEN=1 (see the module docs).\n--- committed:\n{have}\n--- produced:\n{want}"
+        );
+    }
+
+    /// The canonical bytes, written out from the contract (not from the daemon).
+    pub fn canonical(kind: &str, action_id: &str, body: &[u8]) -> String {
+        format!(
+            "nostromo-act/1\n{kind}\n{DEVICE}\n{HOST}\n{TAG}\n{action_id}\n{CREATED_AT_MS}\n{}",
+            URL_SAFE_NO_PAD.encode(Sha256::digest(body))
+        )
+    }
+
+    fn sign(key: &Key, msg: &str) -> String {
+        URL_SAFE_NO_PAD.encode(key.pair.sign(&key.rng, msg.as_bytes()).unwrap().as_ref())
+    }
+
+    fn send_msg(sig: String) -> ClientMsg {
+        ClientMsg::DeviceActSend {
+            host: HOST.into(),
+            tag: TAG.into(),
+            text: TEXT.into(),
+            proof: ActProof {
+                action_id: SEND_ID.into(),
+                created_at_ms: CREATED_AT_MS,
+                sig,
+            },
+        }
+    }
+
+    fn stop_msg(sig: String) -> ClientMsg {
+        ClientMsg::DeviceActStop {
+            host: HOST.into(),
+            tag: TAG.into(),
+            turn_id: Some(TURN_ID.into()),
+            proof: ActProof {
+                action_id: STOP_ID.into(),
+                created_at_ms: CREATED_AT_MS,
+                sig,
+            },
+        }
+    }
+
+    /// The two signed envelopes, freshly signed with key A.
+    pub fn signed_envelopes() -> Vec<(&'static str, ClientMsg)> {
+        let key = Key::fixed(KEY_A_PKCS8);
+        vec![
+            (
+                "device_act_send.json",
+                send_msg(sign(&key, &canonical("send", SEND_ID, TEXT.as_bytes()))),
+            ),
+            (
+                "device_act_stop.json",
+                stop_msg(sign(&key, &canonical("stop", STOP_ID, TURN_ID.as_bytes()))),
+            ),
+        ]
+    }
+
+    pub fn public_key_file() -> Value {
+        let key = Key::fixed(KEY_A_PKCS8);
+        json!({
+            "device_id": DEVICE,
+            "host": HOST,
+            "public_key": key.public_b64(),
+            "key_id": key.key_id(),
+            "fingerprint": key.fingerprint(),
+            "send_canonical": canonical("send", SEND_ID, TEXT.as_bytes()),
+            "stop_canonical": canonical("stop", STOP_ID, TURN_ID.as_bytes()),
+        })
+    }
+
+    pub fn status_msg() -> ClientMsg {
+        ClientMsg::DeviceActStatus {
+            host: HOST.into(),
+            action_ids: vec![SEND_ID.into(), UNKNOWN_ID.into()],
+        }
+    }
+
+    /// The session the executor writes to: it keeps each message's hook so
+    /// the test can move the message on, and stops what it is told to.
+    struct Session {
+        hooks: Mutex<Vec<OutcomeHook>>,
+        key: PublicKey,
+    }
+
+    impl ActTarget for Session {
+        fn standing(&self, device_id: &str) -> Standing {
+            if device_id == DEVICE {
+                Standing::Accepted {
+                    key: self.key.clone(),
+                    name: "Ada's iPhone".into(),
+                    kind: DeviceKind::Iphone,
+                }
+            } else {
+                Standing::NotAccepted
+            }
+        }
+        fn device_name(&self, _: &str) -> Option<String> {
+            Some("Ada's iPhone".into())
+        }
+        fn focus_open(&self, tag: &str) -> bool {
+            tag == TAG
+        }
+        fn focus_label(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn send(&self, _: &str, _: &str, _: DeviceSender, hook: OutcomeHook) -> anyhow::Result<()> {
+            self.hooks.lock().unwrap().push(hook);
+            Ok(())
+        }
+        fn stop(&self, _: &str, _: &str, _: Option<&str>) -> anyhow::Result<StopResult> {
+            Ok(StopResult::Stopped)
+        }
+    }
+
+    /// A send signed now by `key`, made `ago_ms` before the executor's clock.
+    fn live_send(exec: &ActExecutor, key: &Key, id: &str, device: &str, ago_ms: u64) -> ClientMsg {
+        live_send_text(exec, key, id, device, ago_ms, TEXT)
+    }
+
+    /// [`live_send`] of `text`.
+    fn live_send_text(
+        exec: &ActExecutor,
+        key: &Key,
+        id: &str,
+        device: &str,
+        ago_ms: u64,
+        text: &str,
+    ) -> ClientMsg {
+        let created = exec.clock().wall_ms() - ago_ms;
+        let body_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(text.as_bytes()));
+        let msg =
+            format!("nostromo-act/1\nsend\n{device}\n{HOST}\n{TAG}\n{id}\n{created}\n{body_hash}");
+        ClientMsg::DeviceActSend {
+            host: HOST.into(),
+            tag: TAG.into(),
+            text: text.into(),
+            proof: ActProof {
+                action_id: id.into(),
+                created_at_ms: created,
+                sig: sign(key, &msg),
+            },
+        }
+    }
+
+    fn live_stop(exec: &ActExecutor, key: &Key, id: &str) -> ClientMsg {
+        let created = exec.clock().wall_ms();
+        let body_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(b""));
+        let msg =
+            format!("nostromo-act/1\nstop\n{DEVICE}\n{HOST}\n{TAG}\n{id}\n{created}\n{body_hash}");
+        ClientMsg::DeviceActStop {
+            host: HOST.into(),
+            tag: TAG.into(),
+            turn_id: None,
+            proof: ActProof {
+                action_id: id.into(),
+                created_at_ms: created,
+                sig: sign(key, &msg),
+            },
+        }
+    }
+
+    /// The result frames, from a real executor, with the times fixed after
+    /// their shape is checked.
+    pub fn results() -> Vec<(&'static str, ServerMsg)> {
+        let key = Key::fixed(KEY_A_PKCS8);
+        let dir = TempDir::new().unwrap();
+        let session = Arc::new(Session {
+            hooks: Mutex::new(Vec::new()),
+            key: PublicKey::parse(&key.public_b64()).unwrap(),
+        });
+        let clock = Arc::new(ActClock::default());
+        let log_path = dir.path().join("activity.jsonl");
+        let (exec, mut outcomes) = ActExecutor::new(
+            HOST.into(),
+            Egress::Personal,
+            Arc::clone(&clock),
+            Arc::new(ActivityLog::open(&log_path)),
+            session.clone(),
+        );
+        let said: Arc<Mutex<Vec<ServerMsg>>> = Arc::default();
+        let sink = Arc::clone(&said);
+        exec.set_reply(Some(Arc::new(move |m| sink.lock().unwrap().push(m))));
+        let take = |outcomes: &mut _, what: &str| -> ServerMsg {
+            exec.apply_outcomes(outcomes);
+            let m = said
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap_or_else(|| panic!("no {what}"));
+            normalised_result(m)
+        };
+        let hook = |i: usize| session.hooks.lock().unwrap()[i].clone();
+        let gap = Duration::from_secs(3);
+
+        // Queued, then delivered.
+        exec.run(DEVICE, &live_send(&exec, &key, SEND_ID, DEVICE, 0));
+        hook(0).fire(DeviceOutcome::Queued);
+        let queued = take(&mut outcomes, "queued");
+        hook(0).fire(DeviceOutcome::Delivered);
+        let delivered = take(&mut outcomes, "delivered");
+
+        // Taken back at the Mac.
+        exec.clock().advance(gap);
+        let taken_id = "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d";
+        exec.run(DEVICE, &live_send(&exec, &key, taken_id, DEVICE, 0));
+        hook(1).fire(DeviceOutcome::TakenBack);
+        let taken_back = take(&mut outcomes, "taken back");
+
+        // Over the message rate: the next send at once.
+        let limited_id = "2c3d4e5f-6071-4b8c-9dae-1f2a3b4c5d6e";
+        exec.run(DEVICE, &live_send(&exec, &key, limited_id, DEVICE, 0));
+        let rate_limited = take(&mut outcomes, "rate limited");
+
+        // A stop.
+        exec.clock().advance(gap);
+        exec.run(DEVICE, &live_stop(&exec, &key, STOP_ID));
+        let stopped = take(&mut outcomes, "stopped");
+
+        // Too old by the satellite's clock.
+        let old_id = "3d4e5f60-7182-4c9d-aebf-2a3b4c5d6e7f";
+        exec.run(DEVICE, &live_send(&exec, &key, old_id, DEVICE, 121_000));
+        let expired = take(&mut outcomes, "expired");
+
+        // A device this satellite has not accepted.
+        let other_id = "4e5f6071-8293-4dae-8fc0-3b4c5d6e7f80";
+        exec.run(
+            "dev_other",
+            &live_send(&exec, &key, other_id, "dev_other", 0),
+        );
+        let not_accepted = take(&mut outcomes, "not accepted");
+
+        // A status read for an id never received here.
+        exec.run(
+            DEVICE,
+            &ClientMsg::DeviceActStatus {
+                host: HOST.into(),
+                action_ids: vec![UNKNOWN_ID.into()],
+            },
+        );
+        let unknown = take(&mut outcomes, "unknown");
+
+        // A message that names a file with an `@`: the Claude CLI would read
+        // it with no permission prompt, so it stays on the Mac.
+        exec.clock().advance(gap);
+        let mention_id = "5f607182-93a4-4ebf-9fd1-4c5d6e7f8091";
+        exec.run(
+            DEVICE,
+            &live_send_text(
+                &exec,
+                &key,
+                mention_id,
+                DEVICE,
+                0,
+                "Read @notes.txt and summarise it.",
+            ),
+        );
+        let file_mention = take(&mut outcomes, "file mention");
+
+        // Received, and the daemon stopped before it said more: a second
+        // executor on the same log reports it lost, and that it may have gone in.
+        exec.clock().advance(gap);
+        let lost_id = "6a718293-a4b5-4cd0-8e2f-5d6e7f809102";
+        exec.run(DEVICE, &live_send(&exec, &key, lost_id, DEVICE, 0));
+        let (restarted, _outcomes) = ActExecutor::new(
+            HOST.into(),
+            Egress::Personal,
+            Arc::clone(&clock),
+            Arc::new(ActivityLog::open(&log_path)),
+            session.clone(),
+        );
+        let said_after: Arc<Mutex<Vec<ServerMsg>>> = Arc::default();
+        let sink = Arc::clone(&said_after);
+        restarted.set_reply(Some(Arc::new(move |m| sink.lock().unwrap().push(m))));
+        restarted.run(
+            DEVICE,
+            &ClientMsg::DeviceActStatus {
+                host: HOST.into(),
+                action_ids: vec![lost_id.into()],
+            },
+        );
+        let lost = normalised_result(
+            said_after
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap_or_else(|| panic!("no lost")),
+        );
+
+        for (m, state) in [
+            (&queued, ActState::Queued),
+            (&delivered, ActState::Delivered),
+            (&taken_back, ActState::TakenBack),
+            (&rate_limited, ActState::Refused),
+            (&stopped, ActState::Stopped),
+            (&expired, ActState::Refused),
+            (&not_accepted, ActState::Refused),
+            (&unknown, ActState::Unknown),
+            (&file_mention, ActState::Refused),
+            (&lost, ActState::Lost),
+        ] {
+            assert!(
+                matches!(m, ServerMsg::DeviceActResult { state: s, host, .. } if *s == state && host == HOST),
+                "{m:?}"
+            );
+        }
+        assert!(
+            matches!(
+                &file_mention,
+                ServerMsg::DeviceActResult {
+                    reason: Some(ActRefusal::FileMention),
+                    ..
+                }
+            ),
+            "{file_mention:?}"
+        );
+        assert!(
+            matches!(
+                &lost,
+                ServerMsg::DeviceActResult {
+                    reason: Some(ActRefusal::MayHaveReached),
+                    ..
+                }
+            ),
+            "{lost:?}"
+        );
+        vec![
+            ("device_act_result.queued.json", queued),
+            ("device_act_result.delivered.json", delivered),
+            ("device_act_result.taken_back.json", taken_back),
+            ("device_act_result.refused.rate_limited.json", rate_limited),
+            ("device_act_result.stopped.json", stopped),
+            ("device_act_result.refused.expired.json", expired),
+            ("device_act_result.refused.not_accepted.json", not_accepted),
+            ("device_act_result.unknown.json", unknown),
+            ("device_act_result.refused.file_mention.json", file_mention),
+            ("device_act_result.lost.json", lost),
+        ]
+    }
+
+    fn normalised_result(m: ServerMsg) -> ServerMsg {
+        match m {
+            ServerMsg::DeviceActResult {
+                action_id,
+                host,
+                state,
+                reason,
+                at_ms,
+                server_time_ms,
+            } => {
+                assert!(at_ms > 1_700_000_000_000 && server_time_ms > 1_700_000_000_000);
+                ServerMsg::DeviceActResult {
+                    action_id,
+                    host,
+                    state,
+                    reason,
+                    at_ms: SERVER_TIME_MS,
+                    server_time_ms: SERVER_TIME_MS,
+                }
+            }
+            other => panic!("not a result: {other:?}"),
+        }
+    }
+
+    /// The two transcript frames, as a personal satellite answers a routed attach.
+    pub fn transcript() -> Vec<(&'static str, ServerMsg)> {
+        let mut forwarder = nostromo::ipc::uplink::Forwarder::new(
+            HOST.into(),
+            Egress::Personal,
+            [7u8; 32],
+            nostromo::ipc::peer::SensitiveTags::default(),
+            vec![],
+            None,
+        );
+        let focus: nostromo::ipc::protocol::FocusMeta = serde_json::from_value(json!({
+            "tag": TAG,
+            "display_name": "Cody",
+            "agent_name": "cody",
+            "project_path": "/code/ledger",
+            "is_built_in": false,
+        }))
+        .unwrap();
+        forwarder.refresh_registry(&[focus]);
+        let turn = Turn {
+            id: TURN_ID.into(),
+            user_input: TEXT.into(),
+            timestamp: None,
+            blocks: vec![],
+            is_complete: false,
+            origin: None,
+            user_parts: vec![],
+            sent_from: Some(SentFrom {
+                device_name: "Ada's iPhone".into(),
+                device_kind: DeviceKind::Iphone,
+            }),
+        };
+        let started = forwarder
+            .reply(ServerMsg::SessionTurnDelta {
+                tag: TAG.into(),
+                delta: TurnDelta::TurnStarted { turn },
+                host: None,
+            })
+            .expect("a personal satellite answers with the turn");
+        assert!(
+            matches!(&started, ServerMsg::SessionTurnDelta { delta: TurnDelta::TurnStarted { turn }, .. }
+                if turn.sent_from.as_ref().is_some_and(|f| f.device_name == "Ada's iPhone")),
+            "the label survives the chat-safe trim: {started:?}"
+        );
+        let note = forwarder
+            .reply(ServerMsg::SessionTurnDelta {
+                tag: TAG.into(),
+                delta: TurnDelta::Note {
+                    turn_id: Some(TURN_ID.into()),
+                    block: TurnBlock::Note {
+                        note_kind: NoteKind::StoppedFromDevice,
+                        text: "Stopped from Ada's iPhone".into(),
+                        ts: at(30, 12, 0),
+                    },
+                },
+                host: None,
+            })
+            .expect("a personal satellite answers with the note");
+        vec![
+            ("session_turn_delta.turn_started.sent_from.json", started),
+            ("session_turn_delta.note.stopped_from_device.json", note),
+        ]
+    }
+
+    /// Every file this section owns.
+    pub fn names(server: &[(&'static str, ServerMsg)]) -> Vec<String> {
+        let mut n: Vec<String> = [
+            "device_act_send.json",
+            "device_act_stop.json",
+            "device_act_status.json",
+            "test_key.pub.json",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .chain(server.iter().map(|(n, _)| n.to_string()))
+        .collect();
+        n.sort();
+        n
+    }
+
+    /// Check a signed envelope: its signature verifies with the daemon's own
+    /// check for host `studio`, and the rest matches what is built here.
+    pub fn check_signed(name: &str, fresh: &ClientMsg) {
+        if updating() {
+            return check(name, fresh);
+        }
+        let committed: ClientMsg = serde_json::from_str(&read(name)).expect("decodes");
+        let key = PublicKey::parse(&Key::fixed(KEY_A_PKCS8).public_b64()).unwrap();
+        let action = Action::of(&committed).expect("a signed action");
+        assert!(
+            action.verify(&key, DEVICE, HOST),
+            "{name}: its signature does not verify for {HOST} with the test key"
+        );
+        assert!(
+            !action.verify(&key, DEVICE, "kobe"),
+            "{name}: a signature for {HOST} must not verify for another host"
+        );
+        // The daemon's canonical bytes are the contract's.
+        let kind = if name.contains("send") {
+            "send"
+        } else {
+            "stop"
+        };
+        assert_eq!(
+            String::from_utf8(signed_bytes(&action, DEVICE, HOST).unwrap()).unwrap(),
+            canonical(kind, &action.proof.action_id, action.body())
+        );
+        let unsigned = |m: &ClientMsg| -> String {
+            let mut v = serde_json::to_value(m).unwrap();
+            v["proof"]["sig"] = json!(SIGNATURE_PLACEHOLDER);
+            rendered(&v)
+        };
+        assert_eq!(unsigned(&committed), unsigned(fresh), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn slice_2_frames_match_their_committed_golden_files() {
+    for (name, msg) in slice2::signed_envelopes() {
+        slice2::check_signed(name, &msg);
+    }
+    slice2::check("test_key.pub.json", &slice2::public_key_file());
+    slice2::check("device_act_status.json", &slice2::status_msg());
+    let mut server = slice2::results();
+    server.extend(slice2::transcript());
+    let f = fixtures().await;
+    for (from, to) in [
+        (
+            "frame-device-act-state-act.json",
+            "device_act_state.act.json",
+        ),
+        ("frame-device-act-offer.json", "device_act_offer.json"),
+    ] {
+        let m = f
+            .server
+            .iter()
+            .find(|(n, _)| *n == from)
+            .unwrap_or_else(|| panic!("no {from}"))
+            .1
+            .clone();
+        server.push((to, m));
+    }
+    for (name, msg) in &server {
+        slice2::check(name, msg);
+    }
+    // Every file decodes as the daemon's own message and re-encodes identically.
+    for (name, _) in &server {
+        let text = std::fs::read_to_string(slice2::dir().join(name)).unwrap();
+        let back: ServerMsg = serde_json::from_str(&text).expect(name);
+        assert_eq!(rendered(&back), text, "{name}");
+    }
+    for name in [
+        "device_act_send.json",
+        "device_act_stop.json",
+        "device_act_status.json",
+    ] {
+        let text = std::fs::read_to_string(slice2::dir().join(name)).unwrap();
+        let back: ClientMsg = serde_json::from_str(&text).expect(name);
+        assert_eq!(rendered(&back), text, "{name}");
+    }
+    // Exactly these files.
+    let mut have: Vec<String> = std::fs::read_dir(slice2::dir())
+        .expect("fixture directory")
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    have.sort();
+    assert_eq!(have, slice2::names(&server), "a stale or unlisted fixture");
+}
+
+#[test]
+fn the_send_fixture_names_its_device_and_host_in_the_signed_bytes() {
+    let k = slice2::public_key_file();
+    let canon = k["send_canonical"].as_str().unwrap();
+    assert!(canon.starts_with("nostromo-act/1\nsend\n"));
+    assert!(canon.contains(&format!("\n{}\n{}\n", slice2::DEVICE, slice2::HOST)));
+}
+
+#[test]
+fn the_lost_and_file_mention_goldens_carry_the_reasons_the_phone_shows_words_for() {
+    for (name, state, reason) in [
+        ("device_act_result.lost.json", "lost", "may_have_reached"),
+        (
+            "device_act_result.refused.file_mention.json",
+            "refused",
+            "file_mention",
+        ),
+    ] {
+        let text = std::fs::read_to_string(slice2::dir().join(name))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["type"], "device_act_result", "{name}");
+        assert_eq!(v["state"], state, "{name}");
+        assert_eq!(v["reason"], reason, "{name}");
+        assert_eq!(v["host"], slice2::HOST, "{name}");
+    }
+}

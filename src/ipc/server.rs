@@ -433,6 +433,23 @@ impl Server {
         self.hub.relay()?.is_accepted(device_id)
     }
 
+    /// This satellite's device-action executor (`None` before the uplink
+    /// starts and on a primary).
+    pub fn act_executor(&self) -> Option<Arc<super::act::executor::ActExecutor>> {
+        self.hub.relay()?.executor().cloned()
+    }
+
+    /// Move the clock the Act checks read forward by `by`, on this daemon's
+    /// primary router and satellite executor alike (tests).
+    pub fn advance_act_clock(&self, by: std::time::Duration) {
+        if let Some(exec) = self.act_executor() {
+            exec.clock().advance(by);
+        }
+        if let Some(h) = self.hub.get() {
+            h.act_router().clock().advance(by);
+        }
+    }
+
     /// Start a satellite's uplink: dial `setup.uplink.url` with the token in
     /// `token_path`, publish this server's filtered broadcasts upstream and
     /// answer the reads the primary routes back. Local admin verbs are relayed
@@ -552,6 +569,41 @@ impl LocalDispatch {
             None,
             &self.terminals,
         );
+    }
+
+    /// A device's message (the executor's step 10): straight to the session
+    /// manager, never through `handle_client_msg`.
+    pub(super) fn act_send(
+        &self,
+        tag: &str,
+        text: &str,
+        sender: crate::ipc::session_manager::DeviceSender,
+        on_outcome: crate::ipc::session_manager::OutcomeHook,
+    ) -> anyhow::Result<()> {
+        self.session_mgr
+            .lock()
+            .unwrap()
+            .send_device_message(tag, text, sender, on_outcome)
+            .map(|_| ())
+    }
+
+    /// A device's Stop: interrupt like the Mac's Stop, label the turn, and
+    /// hand the typed messages it dropped back to every operator-app
+    /// connection that watches the queue (`stopped_from_device`).
+    pub(super) fn act_stop(
+        &self,
+        tag: &str,
+        device_name: &str,
+        turn_id: Option<&str>,
+    ) -> anyhow::Result<super::act::executor::StopResult> {
+        use crate::ipc::session_manager::InterruptOutcome;
+        let mgr = &mut *self.session_mgr.lock().unwrap();
+        let (outcome, dropped) = mgr.interrupt_from_device(tag, device_name, turn_id);
+        mgr.return_to_operator_apps(tag, "stopped_from_device", dropped.typed);
+        Ok(match outcome? {
+            InterruptOutcome::Requested => super::act::executor::StopResult::Stopped,
+            _ => super::act::executor::StopResult::NotRunning,
+        })
     }
 
     /// The daemon's focus registry: which tag belongs to which project.
@@ -1103,6 +1155,7 @@ where
     if let (ServerMsg::Welcome { features, .. }, Some(_)) = (&mut welcome, hub.get()) {
         features.push(FEATURE_HOSTS.to_string());
         features.push(FEATURE_UPLINK.to_string());
+        features.push(super::act::FEATURE_ACT.to_string());
     }
     // A primary that runs the push engine (W13).
     if let (ServerMsg::Welcome { features, .. }, Some(_)) = (&mut welcome, hub.push()) {
@@ -1934,6 +1987,7 @@ where
                             | ClientMsg::TrackerEdit { operator_nonce: sent, .. }
                             | ClientMsg::DeviceActAccept { operator_nonce: sent, .. }
                             | ClientMsg::DeviceActAcceptancesGet { operator_nonce: sent, .. }
+                            | ClientMsg::DeviceActivityQuery { operator_nonce: sent, .. }
                                 if trust == PeerTrust::OperatorApp =>
                             {
                                 Some(check_operator_answer(&origin, operator_nonce.as_deref(), sent.as_deref()).await)
@@ -1988,6 +2042,10 @@ where
                         }
                         // The satellite's own acceptance verbs: its daemon answers them,
                         // for the verified operator app only.
+                        if let Some(reply) = activity_query_reply(&msg, trust, answer_check.clone(), &hub) {
+                            let _ = targeted_tx.send(reply);
+                            continue;
+                        }
                         if let Some(reply) = act_local_reply(
                             &msg,
                             trust,
@@ -2044,12 +2102,14 @@ where
                                     continue;
                                 }
                                 let routed = match hub.get() {
-                                    Some(h) => h.router().route(
+                                    Some(h) => h.router().route_for_device(
                                         host,
                                         msg.clone(),
                                         &targeted_tx,
                                         &conn_key,
                                         std::time::Instant::now(),
+                                        // Display only (slice 3): which paired device asked.
+                                        origin.ws_device().filter(|_| trust == PeerTrust::Paired),
                                     ),
                                     None => Routed::Unavailable(HostUnavailableReason::NotConnected),
                                 };
@@ -4494,8 +4554,24 @@ fn handle_client_msg(
 
         // The satellite-local acceptance verbs are answered in `handle_client`
         // (`act_local_reply`); a peer that reaches here was refused above.
-        ClientMsg::DeviceActAccept { .. } | ClientMsg::DeviceActAcceptancesGet { .. } => {
+        ClientMsg::DeviceActAccept { .. }
+        | ClientMsg::DeviceActAcceptancesGet { .. }
+        | ClientMsg::DeviceActivityQuery { .. } => {
             debug!(?trust, "act acceptance verb ignored on this connection");
+        }
+
+        // A device's action reaches a satellite only from the primary (an
+        // uplink `act` frame, run by `act::executor` without passing here), and
+        // a paired phone's is taken by the act hook first. Whatever reaches
+        // here (a local process, the operator app, a routed peer) is refused:
+        // nothing is written.
+        ClientMsg::DeviceActSend { .. }
+        | ClientMsg::DeviceActStop { .. }
+        | ClientMsg::DeviceActStatus { .. } => {
+            warn!(?trust, "a device action from a local or routed peer was refused");
+            let _ = targeted_tx.send(ServerMsg::Error {
+                message: DEVICE_ACT_ONLY_FROM_PRIMARY.to_string(),
+            });
         }
 
         // Whether the operator is at the Mac (W13, S7a): from the verified app
@@ -5113,6 +5189,58 @@ fn act_local_reply(
     })
 }
 
+/// The answer to `DeviceActivityQuery`, or `None` for any other message (and
+/// for a network peer, which the normal refusal path handles). The verified
+/// operator app whose frame carried the connection's nonce gets this Mac's
+/// Device activity log (a satellite's, else a primary's own); anyone else
+/// `not_permitted`.
+fn activity_query_reply(
+    msg: &ClientMsg,
+    trust: PeerTrust,
+    answer_check: Option<Result<(), String>>,
+    hub: &HubCell,
+) -> Option<ServerMsg> {
+    let ClientMsg::DeviceActivityQuery {
+        request_id,
+        since_ms,
+        limit,
+        ..
+    } = msg
+    else {
+        return None;
+    };
+    if trust.is_network() {
+        return None;
+    }
+    let refuse = |reason: &str| {
+        Some(ServerMsg::DeviceAdminError {
+            request_id: request_id.clone(),
+            reason: reason.to_string(),
+        })
+    };
+    if trust != PeerTrust::OperatorApp || !matches!(answer_check, Some(Ok(()))) {
+        warn!(
+            ?trust,
+            "a Device activity query was refused: not the verified operator app"
+        );
+        return refuse("not_permitted");
+    }
+    let log = match (hub.relay().and_then(|r| r.executor()), hub.get()) {
+        (Some(exec), _) => Arc::clone(exec.log()),
+        (None, Some(h)) => Arc::clone(h.act_router().log()),
+        (None, None) => return refuse("not_available"),
+    };
+    let since = since_ms.and_then(|ms| chrono::DateTime::from_timestamp_millis(ms as i64));
+    let limit = limit.map_or(500, |l| l.clamp(1, 5_000) as usize);
+    Some(ServerMsg::DeviceActivity {
+        request_id: request_id.clone(),
+        entries: log.query(since, limit),
+    })
+}
+
+/// The answer to a `DeviceAct*` verb from any peer but the primary's act path.
+pub const DEVICE_ACT_ONLY_FROM_PRIMARY: &str = "device actions arrive only from the primary";
+
 /// Is `msg` one of the local device-admin verbs?
 fn is_device_admin_verb(msg: &ClientMsg) -> bool {
     matches!(
@@ -5198,9 +5326,16 @@ fn without_notes_unless_model(
     if !all_notes && !network {
         return Some(msg);
     }
+    use crate::model::notes::NoteKind;
     let dropped = |b: &TurnBlock| match b {
+        // "Stopped from <device>" is the transcript's record of who stopped
+        // the turn, not a model note: every client keeps it.
+        TurnBlock::Note {
+            note_kind: NoteKind::StoppedFromDevice,
+            ..
+        } => false,
         TurnBlock::Note { note_kind, .. } => {
-            all_notes || (network && *note_kind == crate::model::notes::NoteKind::MovedHere)
+            all_notes || (network && *note_kind == NoteKind::MovedHere)
         }
         _ => false,
     };
@@ -6085,6 +6220,9 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         | ServerMsg::DeviceActState { .. }
         | ServerMsg::DeviceActRoster { .. }
         | ServerMsg::DeviceActAcceptances { .. }
+        | ServerMsg::DeviceActResult { .. }
+        | ServerMsg::DeviceActAudit { .. }
+        | ServerMsg::DeviceActivity { .. }
         | ServerMsg::PairOffer { .. }
         | ServerMsg::Paired { .. }
         | ServerMsg::PairRefused { .. }
@@ -6973,6 +7111,7 @@ mod tests {
             ],
             is_complete: true,
             user_parts: Vec::new(),
+            sent_from: None,
             origin: None,
         }
     }

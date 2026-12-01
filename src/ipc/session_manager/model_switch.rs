@@ -1061,9 +1061,35 @@ pub(super) fn emit_note(shared: &Shared, kind: NoteKind, text: String) {
             kind,
             text,
             ts,
+            device_kind: None,
         },
     );
     shared.broadcast(SessionEvent::Delta(delta));
+}
+
+/// Record in the ledger that the prompt just started was sent by an Act
+/// device, so a rebuild labels that prompt's turn again. `after_prompt` is
+/// the count **before** this prompt: the note labels the next one.
+pub(super) fn ledger_sent_from(shared: &Shared, from: &crate::ipc::stream_json::SentFrom) {
+    let after_prompt = shared
+        .transcript
+        .lock()
+        .unwrap()
+        .prompt_count()
+        .saturating_sub(1);
+    let ctx = &shared.ctx;
+    append_ledger_note(
+        &ctx.hub,
+        &ctx.tag,
+        &ctx.session_id,
+        &LedgerNote {
+            after_prompt,
+            kind: NoteKind::SentFromDevice,
+            text: from.device_name.clone(),
+            ts: chrono::Utc::now(),
+            device_kind: Some(from.device_kind),
+        },
+    );
 }
 
 /// Add a note to the ledger of a session that is not running, after the
@@ -1074,6 +1100,7 @@ fn note_while_stopped(hub: &ModelHub, tag: &str, session_id: &str, kind: NoteKin
         kind,
         text,
         ts: chrono::Utc::now(),
+        device_kind: None,
     };
     append_ledger_note(hub, tag, session_id, &note);
 }

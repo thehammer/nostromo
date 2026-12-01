@@ -591,6 +591,7 @@ fn notice_turn(id: &str) -> Turn {
         is_complete: false,
         origin,
         user_parts: Vec::new(),
+        sent_from: None,
     }
 }
 

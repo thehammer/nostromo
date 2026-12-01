@@ -23,6 +23,12 @@ pub enum NoteKind {
     ModelRequest,
     /// A resumed conversation now runs in another folder (its worktree is gone).
     MovedHere,
+    /// The next prompt was sent by an Act device (`text`: its name). On a
+    /// rebuild it labels that prompt's turn (`Turn::sent_from`); it is never
+    /// shown as a block.
+    SentFromDevice,
+    /// An Act device stopped the turn ("Stopped from iPhone").
+    StoppedFromDevice,
 }
 
 /// One ledger line.
@@ -34,6 +40,9 @@ pub struct LedgerNote {
     pub kind: NoteKind,
     pub text: String,
     pub ts: DateTime<Utc>,
+    /// For `sent_from_device`: the device's kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_kind: Option<crate::ipc::devices::DeviceKind>,
 }
 
 /// The ledger file of `session_id` under `dir`.
@@ -99,6 +108,7 @@ mod tests {
             kind: NoteKind::ModelChanged,
             text: text.to_owned(),
             ts: Utc::now(),
+            device_kind: None,
         }
     }
 

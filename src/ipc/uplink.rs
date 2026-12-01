@@ -31,6 +31,8 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::SatelliteSetup;
 use crate::ipc::act::acceptances::{self, AcceptError, AcceptanceStore};
+use crate::ipc::act::activity_log::ActivityLog;
+use crate::ipc::act::executor::{ActExecutor, ActTarget, StopResult};
 use crate::ipc::chat_safe::{chat_safe, is_chat_safe};
 use crate::ipc::devices::{Egress, SatelliteAdmin};
 use crate::ipc::peer::{
@@ -727,6 +729,8 @@ pub struct UplinkRelay {
     /// This satellite's device acceptances (see `ipc::act::acceptances`).
     /// Lock order: `state`, then this.
     acceptances: Mutex<Acceptances>,
+    /// Runs the device actions the primary forwards (see `ipc::act::executor`).
+    executor: std::sync::OnceLock<Arc<ActExecutor>>,
 }
 
 /// The acceptance store, and the local operator-app connections that follow it.
@@ -744,6 +748,7 @@ impl UplinkRelay {
             local,
             state: Mutex::new(RelayState::default()),
             acceptances: Mutex::new(Acceptances::default()),
+            executor: std::sync::OnceLock::new(),
         })
     }
 
@@ -821,6 +826,34 @@ impl UplinkRelay {
             .store
             .as_ref()
             .and_then(|s| s.is_accepted(device_id))
+    }
+
+    /// Where `device_id` stands for a signed action on this Mac. A satellite
+    /// with no store (a `work` one, or an unreadable file) accepts no one.
+    pub fn standing(&self, device_id: &str) -> acceptances::Standing {
+        self.acceptances
+            .lock()
+            .unwrap()
+            .store
+            .as_ref()
+            .map_or(acceptances::Standing::NotAccepted, |s| {
+                s.standing(device_id)
+            })
+    }
+
+    /// The name this Mac knows a device by, for its activity log.
+    pub fn device_name(&self, device_id: &str) -> Option<String> {
+        self.acceptances
+            .lock()
+            .unwrap()
+            .store
+            .as_ref()
+            .and_then(|s| s.device_name(device_id))
+    }
+
+    /// This satellite's device-action executor, once the uplink started.
+    pub fn executor(&self) -> Option<&Arc<ActExecutor>> {
+        self.executor.get()
     }
 
     /// The primary's roster: apply it, report what is accepted, show the apps.
@@ -1055,6 +1088,20 @@ impl UplinkRelay {
     pub fn from_primary(&self, msg: ServerMsg) {
         if let ServerMsg::DeviceActRoster { boot, seq, devices } = msg {
             return self.on_roster(&boot, seq, devices);
+        }
+        // A refusal the primary made for an action addressed here: logged.
+        if let ServerMsg::DeviceActAudit {
+            device_id,
+            tag,
+            action_id,
+            reason,
+            ..
+        } = &msg
+        {
+            if let Some(exec) = self.executor.get() {
+                exec.audit(device_id, tag, action_id, *reason);
+            }
+            return;
         }
         let mut st = self.state.lock().unwrap();
         match msg {
@@ -1437,6 +1484,23 @@ fn spawn_with_clock(env: Env, clock: Clock) {
         #[cfg(test)]
         panic_next_publish: false,
     }));
+    let target = Arc::new(SatelliteTarget {
+        relay: Arc::downgrade(&env.relay),
+        shared: Arc::clone(&shared),
+        dispatch: env.dispatch.clone(),
+    });
+    let log = Arc::new(ActivityLog::open(
+        crate::ipc::act::activity_log::path_beside(&key_path),
+    ));
+    let (executor, outcomes) = ActExecutor::new(
+        env.setup.host.clone(),
+        env.setup.uplink.egress,
+        Arc::new(crate::ipc::act::clock::ActClock::default()),
+        log,
+        target,
+    );
+    executor.spawn_outcomes(outcomes);
+    let _ = env.relay.executor.set(Arc::clone(&executor));
     // Subscribed here, not in the task: a broadcast right after `spawn` must
     // not be missed. A restart after a panic subscribes afresh.
     let mut first_rx = Some(env.tx.subscribe());
@@ -1719,11 +1783,18 @@ struct Admitted<'a> {
     shared: &'a Arc<Mutex<Shared>>,
     live: &'a Liveness,
     routed: RoutedReads,
+    /// The queue to this connection's act worker. Dropped with the session,
+    /// after the reply sink is cleared, so the worker ends with the connection.
+    act_tx: Option<mpsc::Sender<(String, ClientMsg)>>,
 }
 
 impl Drop for Admitted<'_> {
     fn drop(&mut self) {
         lock_shared(self.shared).publish = None;
+        if let Some(exec) = self.env.relay.executor() {
+            exec.set_reply(None);
+        }
+        self.act_tx = None;
         self.env.relay.set_up(None);
         self.routed.close_all(&self.env.dispatch);
         self.live.set_connected(false);
@@ -1852,11 +1923,18 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
         sh.publish = Some(pub_tx.clone());
     }
     env.relay.set_up(Some(out_tx.clone()));
+    // Device actions run one at a time, in arrival order, off this loop (a
+    // session write may block); their answers go up this connection.
+    let act_tx = env.relay.executor().map(|exec| {
+        exec.set_reply(Some(act_reply_sink(out_tx.clone())));
+        spawn_act_worker(Arc::clone(exec))
+    });
     let mut session = Admitted {
         env,
         shared,
         live,
         routed: RoutedReads::default(),
+        act_tx,
     };
     live.set_connected(true);
     let admitted_at = tokio::time::Instant::now();
@@ -1902,9 +1980,17 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
                     Some(Ok(Message::Text(t))) => {
                         match serde_json::from_str::<UplinkFrame>(&t) {
                             Ok(UplinkFrame::Server { msg }) => env.relay.from_primary(msg),
-                            Ok(UplinkFrame::Request { id, msg }) => {
+                            Ok(UplinkFrame::Request { id, msg, .. }) => {
                                 handle_request(env, shared, &mut session.routed, &out_tx, personal, id, msg);
                             }
+                            Ok(UplinkFrame::Act { device_id, msg, .. }) => match &session.act_tx {
+                                Some(tx) => {
+                                    if tx.try_send((device_id, msg)).is_err() {
+                                        note_dropped("a device action (the action queue is full)");
+                                    }
+                                }
+                                None => note_dropped("a device action (no executor)"),
+                            },
                             // `client`, `publish` and `reply` only ever go upward.
                             Ok(_) | Err(_) => note_dropped("a frame that is not a server or request envelope"),
                         }
@@ -1927,6 +2013,119 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
     }
     SessionEnd::Ended {
         up_for: admitted_at.elapsed(),
+    }
+}
+
+/// How many device actions may wait for the executor.
+const ACT_QUEUE: usize = 256;
+
+/// The executor's worker for one uplink connection: actions run one at a
+/// time, in the order they arrived, each on a blocking thread.
+fn spawn_act_worker(exec: Arc<ActExecutor>) -> mpsc::Sender<(String, ClientMsg)> {
+    let (tx, mut rx) = mpsc::channel::<(String, ClientMsg)>(ACT_QUEUE);
+    tokio::spawn(async move {
+        while let Some((device_id, msg)) = rx.recv().await {
+            let exec = Arc::clone(&exec);
+            let ran = tokio::task::spawn_blocking(move || exec.run(&device_id, &msg)).await;
+            if ran.is_err() {
+                error!("a device action panicked; its received record stands (lost)");
+            }
+        }
+    });
+    tx
+}
+
+/// Where the executor's answers go: this connection's out-queue. When it is
+/// full the answer is retried for up to [`ROUTED_TTL`], then dropped
+/// (`ack_dropped`); the device recovers with `DeviceActStatus`.
+fn act_reply_sink(out: mpsc::Sender<UplinkFrame>) -> crate::ipc::act::executor::ReplyFn {
+    Arc::new(move |msg: ServerMsg| {
+        let frame = UplinkFrame::ActReply { msg };
+        match out.try_send(frame) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(frame)) => {
+                let out = out.clone();
+                let send = async move {
+                    if tokio::time::timeout(ROUTED_TTL, out.send(frame))
+                        .await
+                        .map_or(true, |r| r.is_err())
+                    {
+                        warn!("ack_dropped: a device action's answer did not fit the uplink");
+                    }
+                };
+                match tokio::runtime::Handle::try_current() {
+                    Ok(h) => {
+                        h.spawn(send);
+                    }
+                    Err(_) => warn!("ack_dropped: no runtime to retry a device action's answer"),
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                warn!("ack_dropped: the uplink closed before a device action's answer");
+            }
+        }
+    })
+}
+
+/// The executor's view of this satellite: its acceptances, the forwarder's
+/// focus rules, and the session manager.
+struct SatelliteTarget {
+    /// Weak: the relay owns the executor that owns this target, and a strong
+    /// handle would make that a cycle nothing could free.
+    relay: std::sync::Weak<UplinkRelay>,
+    shared: Arc<Mutex<Shared>>,
+    dispatch: LocalDispatch,
+}
+
+impl ActTarget for SatelliteTarget {
+    fn standing(&self, device_id: &str) -> acceptances::Standing {
+        self.relay
+            .upgrade()
+            .map_or(acceptances::Standing::NotAccepted, |r| {
+                r.standing(device_id)
+            })
+    }
+
+    fn device_name(&self, device_id: &str) -> Option<String> {
+        self.relay.upgrade()?.device_name(device_id)
+    }
+
+    fn focus_open(&self, tag: &str) -> bool {
+        // The registry is read before the lock, as everywhere else.
+        let registry = self.dispatch.focus_registry();
+        let mut sh = self.shared.lock().unwrap();
+        sh.forwarder.refresh_registry(&registry);
+        sh.forwarder.attach_allowed(tag)
+    }
+
+    fn focus_label(&self, tag: &str) -> Option<String> {
+        self.dispatch
+            .focus_registry()
+            .into_iter()
+            .find(|f| f.tag == tag)
+            .and_then(|f| f.label)
+            .and_then(|l| {
+                crate::ipc::peer::disclosable_text(&l, crate::ipc::peer::FOCUS_LABEL_MAX_CHARS)
+            })
+    }
+
+    fn send(
+        &self,
+        tag: &str,
+        text: &str,
+        sender: crate::ipc::session_manager::DeviceSender,
+        on_outcome: crate::ipc::session_manager::OutcomeHook,
+    ) -> anyhow::Result<()> {
+        self.dispatch.act_send(tag, text, sender, on_outcome)
+    }
+
+    fn stop(
+        &self,
+        tag: &str,
+        device_name: &str,
+        turn_id: Option<&str>,
+    ) -> anyhow::Result<StopResult> {
+        self.dispatch.act_stop(tag, device_name, turn_id)
     }
 }
 
@@ -3180,6 +3379,7 @@ mod tests {
                 is_complete: true,
                 origin: None,
                 user_parts: Vec::new(),
+                sent_from: None,
             }],
             host: None,
         }
@@ -4165,6 +4365,7 @@ mod tests {
             shared,
             live,
             routed: RoutedReads::default(),
+            act_tx: None,
         }
     }
 
