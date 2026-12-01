@@ -429,7 +429,7 @@ impl AuthoredPrActions {
                     }
                     Ok(ClaimOutcome::Released(released))
                 }
-                Err(()) => Err(ClaimError::new("not_your_claim")),
+                Err(_) => Err(ClaimError::new("not_your_claim")),
             };
         }
         let row = self

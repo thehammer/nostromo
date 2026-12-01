@@ -227,17 +227,16 @@ impl AuthoredPrStore {
                 Ok(true)
             }
         };
+        // A refusal needs an existing entry, so nothing empty is left behind.
         if matches!(result, Ok(true)) {
             self.persist(&mut g);
-        } else if g.get(key).is_some_and(|e| *e == Entry::default()) {
-            g.remove(key);
         }
         result
     }
 
     /// Release `tag`'s own claim. `Ok(true)` when removed, `Ok(false)` when
-    /// there was none, `Err` when another tag holds it (nothing changes).
-    pub fn release_claim(&self, key: &str, tag: &str) -> Result<bool, ()> {
+    /// there was none, `Err(ClaimedByOther)` when another tag holds it (nothing changes).
+    pub fn release_claim(&self, key: &str, tag: &str) -> Result<bool, ClaimRefusal> {
         let mut g = self.lock();
         let Some(e) = g.get_mut(key) else {
             return Ok(false);
@@ -249,7 +248,7 @@ impl AuthoredPrStore {
                 self.persist(&mut g);
                 Ok(true)
             }
-            Some(_) => Err(()),
+            Some(_) => Err(ClaimRefusal::ClaimedByOther),
         }
     }
 
@@ -588,7 +587,10 @@ mod tests {
 
         assert_eq!(store.claim("o/n#1", "a", t(0), None), Ok(true));
         let before = store.get("o/n#1").unwrap();
-        assert_eq!(store.release_claim("o/n#1", "b"), Err(()));
+        assert_eq!(
+            store.release_claim("o/n#1", "b"),
+            Err(ClaimRefusal::ClaimedByOther)
+        );
         assert_eq!(store.get("o/n#1").unwrap(), before, "nothing changed");
 
         assert_eq!(store.release_claim("o/n#1", "a"), Ok(true));
