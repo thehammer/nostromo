@@ -196,6 +196,13 @@ impl PhiScope {
         self.known.contains(tag)
     }
 
+    /// Is this tag's focus PHI-scoped, by what the registry says? Unlike
+    /// [`PhiScope::tag_is_shareable`] a tag the registry does not hold is not
+    /// PHI here: this answers "is it known to be PHI", for stamping an author.
+    pub fn tag_is_phi(&self, tag: &str) -> bool {
+        self.phi.contains(tag)
+    }
+
     pub fn tag_is_shareable(&self, tag: &str) -> bool {
         self.known.contains(tag) && !self.phi.contains(tag)
     }
@@ -262,6 +269,18 @@ impl PhiScope {
                 host,
             }),
             other => {
+                // Pane content is as private as the stricter of its pane's
+                // focus and its author's (T7): an author the registry does not
+                // hold, or whose focus is PHI-scoped, keeps the frame home.
+                if let ServerMsg::PaneContent {
+                    author: Some(author),
+                    ..
+                } = &other
+                {
+                    if !self.tag_is_shareable(&author.tag) {
+                        return None;
+                    }
+                }
                 match server_msg_tag(&other) {
                     MsgTag::Tag(tag) if !self.tag_is_shareable(tag) => return None,
                     // A focus-scoped frame with no tag cannot be classified.
@@ -3223,6 +3242,7 @@ mod tests {
             content: crate::ipc::protocol::PaneContentWire::Text { text: "hi".into() },
             freshness: None,
             address: None,
+            author: None,
         };
         assert!(f.reply(pane).is_none());
     }

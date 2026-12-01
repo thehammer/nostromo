@@ -59,6 +59,7 @@ fn make_daemon_state() -> Harness {
         tickets: Default::default(),
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
+        pane_policy: Default::default(),
     };
     Harness {
         state: McpSharedState::for_daemon(backend),
@@ -946,6 +947,7 @@ async fn make_combined_harness() -> CombinedHarness {
         tickets: Default::default(),
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
+        pane_policy: Default::default(),
     };
     let mcp_server = McpServer::bind(mcp_socket_path.clone(), McpSharedState::for_daemon(backend))
         .await
@@ -1291,8 +1293,10 @@ async fn ask_and_read_frame(
     let mut rx = harness.tx.subscribe();
     let before = chrono::Utc::now();
     let state = harness.state.clone();
+    // The agent runs in the focus it asks in (a decision is asked in the caller's own focus).
+    let caller = args["view_id"].as_str().map(str::to_string);
     let call = tokio::spawn(async move {
-        nostromo::mcp::tools::ask_decision::handle(&state, &args, None).await
+        nostromo::mcp::tools::ask_decision::handle(&state, &args, caller.as_deref()).await
     });
     let frame = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -1539,7 +1543,7 @@ async fn presence_reports_do_not_make_anyone_an_operator() {
         nostromo::mcp::tools::ask_decision::handle(
             &harness.state,
             &ask_args_for("perri", Some(30)),
-            None,
+            Some("perri"),
         ),
     )
     .await

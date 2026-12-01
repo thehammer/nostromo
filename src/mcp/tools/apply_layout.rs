@@ -31,9 +31,9 @@ use crate::ipc::protocol::{
     TicketSection as WireTicketSection,
 };
 use crate::mcp::layout_schema::{self, LayoutSchema};
-use crate::mcp::pane_sources::broadcast_pane_content;
+use crate::mcp::pane_sources::broadcast_pane_content_as;
 use crate::mcp::state::McpSharedState;
-use crate::mcp::tools::terminal;
+use crate::mcp::tools::{pane_scope, terminal};
 
 /// Stable, machine-readable failure modes for `apply_layout` and the layout
 /// schema it resolves. Mirrors `PaneError::code()`'s style: the tool layer
@@ -1080,6 +1080,13 @@ pub async fn apply_layout(state: &McpSharedState, args: &Value, pty_id: Option<&
     };
     let tag = tag.to_string();
 
+    // Own focus only (unless QA allows more), before anything is built, bound
+    // or broadcast. What the layout fetches is stamped with its author (T7).
+    let author = match pane_scope::authorize(daemon, "nostromo.apply_layout", pty_id, &tag) {
+        Ok(author) => author,
+        Err(refusal) => return refusal,
+    };
+
     // A layout cannot give a terminal pane a source: it would overwrite the
     // shell with agent-chosen content. (A tree that merely drops or forges a
     // terminal pane is refused by the registry just below.)
@@ -1141,7 +1148,7 @@ pub async fn apply_layout(state: &McpSharedState, args: &Value, pty_id: Option<&
         // `refresh_pane_content` can answer.
         {
             let mut reg = daemon.pane_registry.lock().unwrap();
-            reg.bind_source(&tag, pane_id, source);
+            reg.bind_source_authored(&tag, pane_id, source, None, Some(author.clone()));
         }
         let args = FetchArgs {
             tag: Some(&tag),
@@ -1165,7 +1172,15 @@ pub async fn apply_layout(state: &McpSharedState, args: &Value, pty_id: Option<&
                 (PaneContentWire::Error { message }, None)
             }
         };
-        broadcast_pane_content(daemon, &tag, pane_id, content, msg_freshness);
+        broadcast_pane_content_as(
+            daemon,
+            Some(&author),
+            &tag,
+            pane_id,
+            content,
+            msg_freshness,
+            None,
+        );
     }
 
     if warnings.is_empty() {

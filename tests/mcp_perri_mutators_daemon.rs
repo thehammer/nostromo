@@ -108,6 +108,7 @@ fn make_daemon_state_with_pr_source(pr_source: PrSource) -> Harness {
         tickets: Default::default(),
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
+        pane_policy: Default::default(),
     };
     let (state, pr_tx, queue_tx) = match pr_source {
         PrSource::StateOwned => (McpSharedState::for_daemon(backend), None, None),

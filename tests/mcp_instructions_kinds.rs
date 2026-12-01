@@ -198,6 +198,7 @@ fn state(dir: &TempDir) -> McpSharedState {
         tickets: Default::default(),
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
+        pane_policy: Default::default(),
     })
 }
 

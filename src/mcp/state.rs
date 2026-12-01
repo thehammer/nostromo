@@ -116,6 +116,26 @@ pub struct TicketRegistryState {
     pub cache: Arc<TicketCache>,
 }
 
+/// What this daemon allows a pane-writing tool to do across focuses, and what
+/// it needs to judge an author's audience (T7). Read from the daemon's config
+/// at startup and never changed afterwards: no tool, session, environment
+/// variable or network peer can set it.
+#[derive(Clone, Debug, Default)]
+pub struct PaneWritePolicy {
+    /// `[qa] allow_cross_focus_pane_writes`. Off unless the operator's config
+    /// file turns it on for a QA run. Default: a session may change panes in
+    /// its own focus only.
+    pub allow_cross_focus: bool,
+    /// A satellite's resolved PHI repository list (`[uplink] phi_repos`
+    /// through `resolve_phi_repos`); empty on a primary, whose paired-device
+    /// filter has no PHI scope. An author whose focus is in one of them is
+    /// local only, exactly as the personal uplink treats that focus.
+    pub phi_repos: Vec<String>,
+    /// This daemon is a `work`-egress satellite: nothing an agent writes on it
+    /// is ever shareable.
+    pub work_egress: bool,
+}
+
 /// Backend for an MCP server hosted **inside `nostromd`**.
 ///
 /// The macOS app is a separate process talking to the daemon over IPC, so pane
@@ -148,6 +168,9 @@ pub struct DaemonMcpBackend {
     /// whether a pane is one, and audit a refusal. Nothing that writes to,
     /// reads from or closes one (see `crate::terminal::agent_api`).
     pub terminals: crate::terminal::TerminalAgentApi,
+    /// Which focuses a pane-writing tool may target, and how an author's
+    /// audience is judged. `Default` is the safe policy: own focus only.
+    pub pane_policy: PaneWritePolicy,
 }
 
 // ── shared state ───────────────────────────────────────────────────────────────

@@ -459,7 +459,10 @@ path can't reach, so the pane is skipped rather than repainted with an error.
 
 ### `nostromo.set_pane_content`
 
-Set the content of a named pane within a view.
+Set the content of a named pane in **your own focus**. `view_id` must be the
+caller's own focus; any other focus is refused with `not_your_focus` and nothing
+is unbound or broadcast (see "A session changes panes in its own focus only" in
+`docs/mcp/panes.md`; QA can lift this with `[qa] allow_cross_focus_pane_writes`).
 
 **Input**:
 ```json
@@ -472,7 +475,7 @@ Set the content of a named pane within a view.
 
 Content can also be `{ "type": "json_snapshot", "value": { ... } }`.
 
-**Output**: `{ "ok": true }` or `{ "error": "unknown_view | unknown_pane | not_supported" }`
+**Output**: `{ "ok": true }` or `{ "error": "not_your_focus | unidentified_caller | unknown_view | unknown_pane | not_supported" }`
 
 Source: `src/mcp/tools/set_pane.rs`
 
@@ -1081,8 +1084,9 @@ for the curated flow this replaces.
 "perri_focus_user_opens", "detail": … }`, returned before placement, fetch or any
 broadcast, so there is nothing to retry: cite the location (repo, `path:line`, the
 ticket key) in the reply instead. The key is the *target* focus (`view_id` or the
-caller's own), so a show aimed at a Perri focus from another agent is a no-op too,
-and a show into any other focus behaves as below. Malformed calls are still refused
+caller's own). An agent's show acts on its own focus only (`not_your_focus`
+otherwise; only QA's `[qa] allow_cross_focus_pane_writes` allows more, and then a
+show aimed at a Perri focus from another agent is a no-op too). Malformed calls are still refused
 as before. A user's click on a tracker link is not an agent show and still opens the
 native view, Perri focus or not. The queue row's Conversation/Diff/Ticket opens are
 the user's way to open PR views there.
@@ -1096,7 +1100,7 @@ the user's way to open PR views there.
 | `anchor` | object | no | where to scroll on arrival — one `Anchor` payload (see `docs/mcp/panes.md`'s `PaneAddress` section for the wire type). |
 | `emphasis` | array | no | zero or more `Emphasis` payloads to mark as significant. |
 | `reason` | string | no | one short phrase shown with the view. Blank/whitespace-only is dropped rather than shown as an empty caption. |
-| `view_id` | string | no | target focus tag; defaults to the caller's own focus (resolved from the `Hello` `pty_id`). A caller with no resolvable tag and no explicit `view_id` gets `unidentified_caller`. |
+| `view_id` | string | no | the caller's own focus (the default, resolved from the `Hello` `pty_id`); another focus is refused with `not_your_focus`. A caller with no resolvable tag gets `unidentified_caller`. |
 
 Targets, and the anchor/emphasis kinds each type's own source acts on:
 
@@ -1190,6 +1194,7 @@ downstream, as its own fetch-level error (`unknown_comment_id`,
 | `unsupported_provider` / `provider_unconfigured` / `unknown_ticket` / `unknown_section` | `ticket`'s fetch-level refusals — see `docs/mcp/panes.md`'s `ticket` section. |
 | `not_supported` | Called against a non-daemon-hosted MCP server. |
 | `unidentified_caller` | No `view_id` and no caller `pty_id` to target. |
+| `not_your_focus` | `view_id` names a focus other than the caller's own. |
 | `unknown_view` | The resolved focus was removed from the registry between placement and mutation — a race, not a normal path. |
 | `concurrent_modification` | The view's layout changed (a concurrent `nostromo.show`, `perri.load_pr`, or `perri.clear_current_pr` targeting the same focus) between this call's placement decision and its mutation — a race, not a normal path. The layout is left exactly as that other call left it; retry. |
 

@@ -2256,6 +2256,7 @@ impl TerminalManager {
             },
             freshness: None,
             address: None,
+            author: None,
         });
     }
 }

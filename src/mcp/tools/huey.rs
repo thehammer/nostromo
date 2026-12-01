@@ -357,6 +357,10 @@ pub fn show(state: &McpSharedState, args: &Value, pty_id: Option<&str>) -> Value
     };
 
     let tag = show_target(state, args, pty_id);
+    // Huey's own tool keeps working across focuses; what it binds is stamped
+    // with the caller as its author (T7). (A report is a document pane, which
+    // is local only on its own.)
+    let author = crate::mcp::tools::pane_scope::author_of_caller(daemon, pty_id);
     let created = {
         let mut reg = daemon.pane_registry.lock().unwrap();
         let report_pane = crate::mcp::views::tree::HUEY_REPORT_PANE;
@@ -370,7 +374,7 @@ pub fn show(state: &McpSharedState, args: &Value, pty_id: Option<&str>) -> Value
                 Err(e) => return json!({ "error": e.code() }),
             }
         }
-        reg.bind_source_with_params(&tag, pane, HueyPane::REPORT_SOURCE, params.clone());
+        reg.bind_source_authored(&tag, pane, HueyPane::REPORT_SOURCE, params.clone(), author);
         created
     };
     if let Some(tree) = created {

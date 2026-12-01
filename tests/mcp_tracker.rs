@@ -202,6 +202,7 @@ impl Fx {
             tickets: Default::default(),
             tracker: Arc::clone(&registry),
             terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
+            pane_policy: Default::default(),
         });
         Fx {
             _tmp: tmp,

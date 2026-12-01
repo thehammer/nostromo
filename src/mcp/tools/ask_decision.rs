@@ -24,6 +24,7 @@ use crate::ipc::decisions::{DecisionMeta, DecisionOutcome};
 use crate::ipc::protocol::DecisionChoice;
 use crate::mcp::state::McpSharedState;
 use crate::mcp::tools::apply_layout::target_tag;
+use crate::mcp::tools::pane_scope;
 
 /// Bounds chosen to keep a decision readable in a sheet, not to be precise —
 /// see the tool's `inputSchema` description in `tools/mod.rs`.
@@ -76,6 +77,14 @@ pub async fn handle(state: &McpSharedState, args: &Value, pty_id: Option<&str>) 
         return json!({ "error": "unidentified_caller" });
     };
     let tag = tag.to_string();
+
+    // A decision modal speaks for the asking agent and lands on a focus's tab:
+    // own focus only. Unlike the pane tools it carries no author stamp, so the
+    // QA flag does not extend to it: a modal aimed at another focus is refused
+    // whatever the config says.
+    if pty_id.filter(|t| !t.is_empty()) != Some(tag.as_str()) {
+        return pane_scope::refuse_decision_target(pty_id, &tag);
+    }
 
     // Fail fast rather than blocking: an agent waiting on a closed GUI for
     // the full timeout is a worse failure than an immediate refusal. Only the

@@ -519,6 +519,27 @@ pub struct Config {
     // ── Terminal panes ──────────────────────────────────────────────────────
     /// `[terminal]`: where the remote-shell vocabulary is read from.
     pub terminal: TerminalConfig,
+
+    /// `[qa]`: switches for QA runs. Every one is off by default and is read
+    /// from this file only (no environment variable, MCP tool or network peer
+    /// can set one).
+    pub qa: QaConfig,
+}
+
+/// `[qa]` in `config.toml`: capabilities that exist for QA only (an agent
+/// driving Nostromo to test something), never for daily use. All off by
+/// default; the daemon logs a warning at startup for each one that is on.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QaConfig {
+    /// Let an agent's pane tools (`set_pane_content`, `set_pane_layout`,
+    /// `create_pane`, `reset_panes`, `apply_layout`, `refresh_pane_content`,
+    /// `show`) target a focus other than the agent's own. Off (the default):
+    /// a session may change panes in its own focus only, and a write aimed at
+    /// another focus is refused with `not_your_focus`. Turning it on does not
+    /// loosen who sees the result: the audience is still the stricter of the
+    /// target focus and the author's focus.
+    pub allow_cross_focus_pane_writes: bool,
 }
 
 /// `[terminal]` in `config.toml`. Every path is optional; a leading `~` is
@@ -581,6 +602,7 @@ impl Default for Config {
             jira_email: None,
             jira_credentials_path: None,
             terminal: TerminalConfig::default(),
+            qa: QaConfig::default(),
         }
     }
 }

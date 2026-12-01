@@ -6,10 +6,76 @@ payloads each pane accepts or rejects.
 
 ---
 
+## A session changes panes in its own focus only
+
+Every tool that changes what a focus shows, or how it is laid out, acts on the
+**caller's own focus**: `set_pane_content`, `set_pane_layout`, `create_pane`,
+`reset_panes`, `apply_layout`, `refresh_pane_content` and `show` (and
+`ask_decision`, which poses a modal in the caller's focus). The caller's focus
+is the tag its session runs under (`nostromo.get_self` returns it as
+`view_id`); leave `view_id` out, or pass exactly that. Aimed at another focus,
+the call is refused before anything is unbound, laid out or broadcast:
+
+```json
+{ "error": "not_your_focus", "detail": "a session may only change panes in its own focus" }
+```
+
+A caller the daemon cannot place in a focus gets `unidentified_caller`. Every
+refusal is logged (the tool and the two focus tags, never content).
+
+Why: content a session writes is shown as part of the focus it lands in, and
+paired devices receive an ordinary focus's panes. A session in a sensitive
+focus must not be able to put its text into an ordinary focus's pane. If you
+want something shown in another focus, say it in your reply or ask the user.
+
+What stays cross-focus: the purpose-built tools of Perri, Huey, Mother, Teri,
+Fred and the tracker (a coordinator session records a verdict and loads a PR
+in Perri's focus), `nostromo.create_focus`, `nostromo.open_terminal` and
+`nostromo.request_follow`. They are not refused for this, but whatever they
+cause to be shown as pane content carries its author (below).
+
+**Who receives what an agent wrote.** A network peer (a paired phone, a TCP
+client, a satellite's uplink) receives agent-authored pane content only if it
+would receive **both** the target focus's content and content from the
+**author's** focus (the session that made the call). The author's
+classification (sensitive, PHI-scoped on a satellite, or a work-egress host)
+is decided when the content is sent and is carried on the frame (`author`
+on `PaneContent`) and on the pane's binding, so it holds for live delivery,
+attach and subscribe replays, the replay ring and a satellite's uplink, and it
+does not relax if the author's focus becomes ordinary later. A focus that
+becomes sensitive later tightens it. See the A2UI PRD, rule T7
+(`docs/prds/a2ui-adoption.md`).
+
+Reading is different: `get_view_state`, `get_render_state`, `list_views`,
+`get_self` and the Perri `get_*` tools return structure and PR/queue state, not
+another focus's pane content, so they may name another focus.
+
+### QA switch: `[qa] allow_cross_focus_pane_writes`
+
+For QA only (an agent driving Nostromo to test something). Off by default. In
+the daemon's `config.toml`:
+
+```toml
+[qa]
+allow_cross_focus_pane_writes = true
+```
+
+With it on, the pane tools above accept another focus as the target (except
+`ask_decision`, which is always refused for another focus). The audience rule
+still applies in full. The daemon logs one WARN at startup naming the key and
+the config path, and one INFO line per cross-focus write (the tool, the author's
+tag and the target's tag; no content). It is read from the config file at
+startup only: no MCP tool, session, environment variable or network peer can
+set it, and changing it takes a daemon restart. Never leave it on for daily use.
+
+---
+
 ## Global pane error codes
 
 | Code | Meaning |
 |------|---------|
+| `not_your_focus` | The `view_id` is not the caller's own focus (see "A session changes panes in its own focus only") |
+| `unidentified_caller` | The daemon cannot place the caller in a focus |
 | `unknown_view` | The `view_id` is not registered |
 | `unknown_pane` | The `pane_id` is not known for this view |
 | `readonly_pane` | Pane is data-driven or PTY-owned; content mutations are not accepted |
@@ -1244,6 +1310,8 @@ Two things a client must do to stay correct under recycling:
 
 ### `nostromo.set_pane_content({ view_id, pane_id, content })`
 
+`view_id` must be the caller's own focus (`not_your_focus` otherwise).
+
 Content payload shape:
 
 ```json
@@ -1255,6 +1323,8 @@ Content payload shape:
 ```
 
 ### `nostromo.set_pane_layout({ view_id, ratios })`
+
+`view_id` must be the caller's own focus (`not_your_focus` otherwise).
 
 Ratios are view-specific.  See the per-view sections above for accepted keys.
 All ratio values are clamped to `[0.1, 0.9]`.
@@ -1396,6 +1466,7 @@ true, "warnings": [...] }`, listing the failed panes.
 | `fetch_failed` | A fetcher ran but failed to produce content (reported via `warnings`, not a hard error) |
 | `invalid_args` | Neither `name` nor `tree` was provided, or both were |
 | `unidentified_caller` | No `view_id` and no caller `pty_id` to target |
+| `not_your_focus` | `view_id` names a focus other than the caller's own |
 | `not_supported` | Called against a non-daemon-hosted MCP server |
 | `unknown_view` / `invalid_layout` | Reused `PaneRegistry` codes — see above |
 

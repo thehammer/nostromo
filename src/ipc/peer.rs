@@ -797,6 +797,18 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
             ..
         } => ServerClass::LocalOnly,
 
+        // Content an agent wrote from a focus that keeps its content home
+        // (sensitive, PHI-scoped, or on a work-egress host) is local only,
+        // whichever focus's pane it sits in (A2UI PRD rule T7). The author's
+        // classification was stamped when the content was sent and travels
+        // with every stored copy: this is the frame's own audience, not a
+        // lookup against today's tags. (A focus that is sensitive *now* is
+        // handled by `may_receive`, which can see the tags.)
+        ServerMsg::PaneContent {
+            author: Some(author),
+            ..
+        } if author.local_only => ServerClass::LocalOnly,
+
         // Scoped to one focus: the transcript, pane content, notifications,
         // decision prompts/details and activity of a focus can all quote
         // mail, todos or Jira text.
@@ -1095,6 +1107,19 @@ pub fn may_receive(trust: PeerTrust, msg: &ServerMsg, tags: &SensitiveTags) -> b
             ServerClass::SatelliteControl => true,
             _ => false,
         };
+    }
+    // Pane content is as private as the stricter of its pane's focus and its
+    // author's focus (T7). The stamped `local_only` is judged by the
+    // classification below; an author whose focus has become sensitive since
+    // tightens it here, and one that became ordinary does not relax it.
+    if let ServerMsg::PaneContent {
+        author: Some(author),
+        ..
+    } = msg
+    {
+        if tags.tag_is_sensitive(&author.tag) {
+            return false;
+        }
     }
     match classify_server_msg(msg) {
         ServerClass::Sensitive => false,
@@ -6229,6 +6254,7 @@ mod huey_document_delivery_tests {
             content,
             freshness: None,
             address: None,
+            author: None,
         }
     }
 
