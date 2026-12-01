@@ -964,7 +964,9 @@ mod slice2 {
     use nostromo::ipc::act::acceptances::Standing;
     use nostromo::ipc::act::activity_log::ActivityLog;
     use nostromo::ipc::act::clock::ActClock;
-    use nostromo::ipc::act::executor::{ActExecutor, ActTarget, StopResult};
+    use nostromo::approvals::broker::DeviceAnswerResult;
+    use nostromo::approvals::wire::QuestionAnswer;
+    use nostromo::ipc::act::executor::{ActExecutor, ActTarget, CardView, HeldQuestion, StopResult};
     use nostromo::ipc::act::proof::PublicKey;
     use nostromo::ipc::act::rules::{signed_bytes, Action};
     use nostromo::ipc::act::{ActProof, ActRefusal, ActState};
@@ -1115,6 +1117,24 @@ mod slice2 {
         }
         fn stop(&self, _: &str, _: &str, _: Option<&str>) -> anyhow::Result<StopResult> {
             Ok(StopResult::Stopped)
+        }
+        fn device_gate(&self, _: &str) -> bool {
+            true
+        }
+        fn held_question(&self, _: &str, _: &str) -> Option<HeldQuestion> {
+            None
+        }
+        fn answer_held(
+            &self,
+            _: &str,
+            _: &str,
+            _: Vec<QuestionAnswer>,
+            _: &str,
+        ) -> DeviceAnswerResult {
+            DeviceAnswerResult::NotFound
+        }
+        fn card(&self, _: &str, _: &str, _: u32) -> Option<CardView> {
+            None
         }
     }
 
@@ -1352,6 +1372,8 @@ mod slice2 {
                 reason,
                 at_ms,
                 server_time_ms,
+                by,
+                choice,
             } => {
                 assert!(at_ms > 1_700_000_000_000 && server_time_ms > 1_700_000_000_000);
                 ServerMsg::DeviceActResult {
@@ -1361,6 +1383,8 @@ mod slice2 {
                     reason,
                     at_ms: SERVER_TIME_MS,
                     server_time_ms: SERVER_TIME_MS,
+                    by,
+                    choice,
                 }
             }
             other => panic!("not a result: {other:?}"),
@@ -1472,7 +1496,7 @@ mod slice2 {
         };
         assert_eq!(
             String::from_utf8(signed_bytes(&action, DEVICE, HOST).unwrap()).unwrap(),
-            canonical(kind, &action.proof.action_id, action.body())
+            canonical(kind, &action.proof.action_id, &action.body())
         );
         let unsigned = |m: &ClientMsg| -> String {
             let mut v = serde_json::to_value(m).unwrap();

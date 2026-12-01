@@ -947,6 +947,22 @@ impl SessionManager {
         self.approvals = Some(broker);
     }
 
+    /// The newest `max_turns` turns of `tag`'s transcript (`None`: no such session).
+    pub fn recent_turns_of(
+        &self,
+        tag: &str,
+        max_turns: usize,
+    ) -> Option<Vec<crate::ipc::stream_json::Turn>> {
+        let session = self.sessions.get(tag)?;
+        let turns = session
+            .shared
+            .transcript
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .recent_turns(max_turns);
+        Some(turns)
+    }
+
     /// The approval broker, if one is configured.
     pub fn approvals(&self) -> Option<&ApprovalBroker> {
         self.approvals.as_ref()

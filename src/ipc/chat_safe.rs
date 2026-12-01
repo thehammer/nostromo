@@ -17,7 +17,7 @@
 //! The function is idempotent: every cap lands at or under its limit and every
 //! replacement text is a fixed string, so a second pass changes nothing.
 
-use crate::ipc::protocol::ServerMsg;
+use crate::ipc::protocol::{QuestionState, ServerMsg};
 use crate::ipc::stream_json::{AskOption, SentFrom, Turn, TurnBlock, TurnDelta, TurnOrigin};
 use crate::terminal::redact::Redactor;
 
@@ -109,8 +109,14 @@ impl Marker {
     }
 }
 
+/// The longest target a stall card names.
+pub const STALL_TARGET_CAP: usize = 120;
+/// The longest option label or device name a question's state carries.
+pub const QUESTION_TEXT_CAP: usize = 200;
+
 /// `msg` as a phone may be sent it. The identity for every variant except the
-/// three transcript ones.
+/// three transcript ones and the three attach frames of the Act tier
+/// (`tool`, `target`, `by` and `choice` are short, redacted and capped).
 pub fn chat_safe(msg: ServerMsg, host: &str) -> ServerMsg {
     match msg {
         ServerMsg::SessionTurns {
@@ -142,8 +148,50 @@ pub fn chat_safe(msg: ServerMsg, host: &str) -> ServerMsg {
             origin: origin_safe(origin, host),
             host: stamped,
         },
+        ServerMsg::SessionApprovalStall {
+            tag,
+            host: stamped,
+            stall_id,
+            tool,
+            target,
+            state,
+        } => ServerMsg::SessionApprovalStall {
+            tag,
+            host: stamped,
+            stall_id,
+            tool: name(tool, TOOL_NAME_CAP, host),
+            target: name(target, STALL_TARGET_CAP, host),
+            state,
+        },
+        ServerMsg::SessionQuestionState {
+            tag,
+            host: stamped,
+            tool_use_id,
+            turn_id,
+            block_index,
+            state,
+        } => ServerMsg::SessionQuestionState {
+            tag,
+            host: stamped,
+            tool_use_id,
+            turn_id,
+            block_index,
+            state: match state {
+                QuestionState::Answered { by, choice } => QuestionState::Answered {
+                    by: name(by, DEVICE_NAME_CAP, host),
+                    choice: choice.map(|c| name(c, QUESTION_TEXT_CAP, host)),
+                },
+                other => other,
+            },
+        },
         other => other,
     }
+}
+
+/// A short free-form field (a device's name, an option label) as a phone may
+/// be sent it: redacted and capped at `limit` bytes, ending in `…` when cut.
+pub fn redacted_name(text: String, limit: usize, host: &str) -> String {
+    name(text, limit, host)
 }
 
 /// Would [`chat_safe`] leave `msg` as it is?

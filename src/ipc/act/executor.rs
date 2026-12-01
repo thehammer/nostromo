@@ -13,9 +13,13 @@
 //! 5. an action id already seen answers its recorded state and does nothing;
 //! 6. freshness on this machine's clock (`expired`, `clock_skew`);
 //! 7. this device's rate limits (`rate_limited`);
-//! 8. the focus is open to devices (`focus_closed`) and the text rules;
+//! 8. the focus is open to devices and its per-focus switch is on
+//!    (`focus_closed`), and the text rules;
 //! 9. a durable `received` record, fsynced, **before** the session is touched;
-//! 10. the send or the stop.
+//! 10. the send, the stop, or the answer to a question (a held `AskUserQuestion`
+//!     through the broker's questions-only method, else a card's option sent as
+//!     a labelled device message). This module never calls
+//!     `ApprovalBroker::answer` and builds no `DecisionKind`.
 //!
 //! A `received` record with no later state, found when the daemon starts, is
 //! `lost`: reported so, and never acted on again.
@@ -33,6 +37,8 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use super::acceptances::Standing;
+use crate::approvals::broker::DeviceAnswerResult;
+use crate::approvals::wire::QuestionAnswer;
 use super::activity_log::{is_outcome_reason, ActivityLog, GateClass, RefusalGate};
 use super::clock::ActClock;
 use super::proof::{self, PublicKey};
@@ -41,6 +47,7 @@ use super::{
     loggable, ActKind, ActRefusal, ActState, ActivityEntry, ActivityKind, ACT_DEDUPE_TTL,
     ACT_MAX_STATUS_IDS, LOG_ACTION_ID_MAX, LOG_DEVICE_ID_MAX, LOG_TAG_MAX,
 };
+use crate::ipc::chat_safe::{self, QUESTION_TEXT_CAP};
 use crate::ipc::devices::{DeviceKind, Egress};
 use crate::ipc::protocol::{ClientMsg, ServerMsg};
 use crate::ipc::session_manager::{DeviceOutcome, DeviceSender, OutcomeHook};
@@ -50,6 +57,31 @@ use crate::ipc::session_manager::{DeviceOutcome, DeviceSender, OutcomeHook};
 pub enum StopResult {
     Stopped,
     NotRunning,
+}
+
+/// A held request the device's answer names (any tool: the broker decides).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldQuestion {
+    /// The one question's text and option labels, when the held request is an
+    /// answerable `AskUserQuestion`; `None` for any other held request.
+    pub question: Option<(String, Vec<String>)>,
+}
+
+/// A question card in the transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardView {
+    pub options: Vec<String>,
+    pub multi_select: bool,
+    /// The first user turn after the card's turn, if there is one.
+    pub later: Option<LaterTurn>,
+}
+
+/// A user turn that came after a question card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaterTurn {
+    /// The device that sent it; `None`: typed on this Mac.
+    pub device: Option<String>,
+    pub text: String,
 }
 
 /// What the executor needs from the daemon it runs in. The production one is
@@ -63,6 +95,20 @@ pub trait ActTarget: Send + Sync {
     /// May a device act on focus `tag`? Not for an unknown, sensitive or
     /// PHI-scoped focus, nor on a host that shares no transcripts.
     fn focus_open(&self, tag: &str) -> bool;
+    /// Has the Mac left device messages on for `tag` (the per-focus switch)?
+    fn device_gate(&self, tag: &str) -> bool;
+    /// The held request with `tool_use_id`, if any.
+    fn held_question(&self, tag: &str, tool_use_id: &str) -> Option<HeldQuestion>;
+    /// The broker's questions-only answer (`answer_questions_from_device`).
+    fn answer_held(
+        &self,
+        tag: &str,
+        tool_use_id: &str,
+        answers: Vec<QuestionAnswer>,
+        device_name: &str,
+    ) -> DeviceAnswerResult;
+    /// The `AskQuestion` block `block_index` of turn `turn_id`, if it is one.
+    fn card(&self, tag: &str, turn_id: &str, block_index: u32) -> Option<CardView>;
     /// The focus's label, redacted and at most 80 characters.
     fn focus_label(&self, tag: &str) -> Option<String>;
     /// Queue or write `text` to `tag`'s session as `sender`'s.
@@ -98,6 +144,9 @@ struct Seen {
     kind: ActKind,
     tag: String,
     device_name: String,
+    /// For an answer: who answered and what.
+    by: Option<String>,
+    choice: Option<String>,
 }
 
 #[derive(Default)]
@@ -225,6 +274,8 @@ impl ActExecutor {
                     kind,
                     tag: e.tag.clone(),
                     device_name: e.device_name.clone(),
+                    by: None,
+                    choice: None,
                 });
             } else if let Some(seen) = st.seen.get_mut(&key) {
                 if !seen.state.is_terminal() {
@@ -285,7 +336,7 @@ impl ActExecutor {
         if let ClientMsg::DeviceActStatus { host, action_ids } = msg {
             return self.status(device_id, host, action_ids);
         }
-        // 2. Only a send or a stop (slice 3 adds answers).
+        // 2. Only a send, a stop or an answer.
         let Some(action) = Action::of(msg) else {
             return self.refuse_unidentified(device_id, msg);
         };
@@ -327,9 +378,10 @@ impl ActExecutor {
             });
             if let Some(seen) = st.seen.get(&key_seen) {
                 let (state, reason, at_ms) = (seen.state, seen.reason, seen.at_ms);
+                let (by, choice) = (seen.by.clone(), seen.choice.clone());
                 drop(st);
                 info!(%action_id, ?state, "a device action seen before: answered, not run");
-                return self.answer(action_id, state, reason, at_ms);
+                return self.answer_with(action_id, state, reason, at_ms, by, choice);
             }
         }
         // 6. Fresh by this machine's clock.
@@ -350,7 +402,7 @@ impl ActExecutor {
             }
         }
         // 8. The focus, then the text.
-        if !self.target.focus_open(action.tag) {
+        if !self.target.focus_open(action.tag) || !self.target.device_gate(action.tag) {
             return refuse(ActRefusal::FocusClosed);
         }
         if let Some(text) = action.text {
@@ -383,6 +435,8 @@ impl ActExecutor {
                 kind: action.kind,
                 tag: action.tag.to_string(),
                 device_name: name.clone(),
+                by: None,
+                choice: action.answer.map(|a| a.option_label.to_string()),
             },
         );
         self.answer(action_id, ActState::Received, None, at_ms);
@@ -422,13 +476,128 @@ impl ActExecutor {
                 };
                 self.settle(device_id, action_id, state.0, state.1);
             }
+            ActKind::Answer => self.do_answer(device_id, &name, kind, &action),
+        }
+    }
+
+    /// An answer to a question. A held `AskUserQuestion` goes through the
+    /// broker's questions-only method (which refuses every other tool); a card
+    /// with no held request is answered by sending its option's label as a
+    /// device message, once no later user turn has answered it.
+    fn do_answer(&self, device_id: &str, name: &str, kind: DeviceKind, action: &Action<'_>) {
+        let action_id = action.proof.action_id.as_str();
+        let Some(a) = action.answer else {
+            return self.settle(device_id, action_id, ActState::Refused, Some(ActRefusal::Malformed));
+        };
+        let tag = action.tag;
+        let label = a.option_label;
+        let refused = |reason| self.settle(device_id, action_id, ActState::Refused, Some(reason));
+        if let Some(tool_use_id) = a.tool_use_id {
+            let held = self.target.held_question(tag, tool_use_id);
+            let question = match &held {
+                Some(HeldQuestion {
+                    question: Some((question, options)),
+                }) => {
+                    if options.get(a.option_index as usize).map(String::as_str) != Some(label) {
+                        return refused(ActRefusal::Malformed);
+                    }
+                    question.clone()
+                }
+                // Not a question (or no held request): the broker decides, and
+                // refuses anything that is not an answerable `AskUserQuestion`.
+                _ => String::new(),
+            };
+            let answers = vec![QuestionAnswer {
+                question,
+                selected: vec![label.to_string()],
+                other: None,
+            }];
+            match self.target.answer_held(tag, tool_use_id, answers, name) {
+                DeviceAnswerResult::Applied { outcome } if outcome == "answered" => {
+                    return self.settle_with(
+                        device_id,
+                        action_id,
+                        ActState::Answered,
+                        None,
+                        Some(name.to_string()),
+                        Some(label.to_string()),
+                    );
+                }
+                DeviceAnswerResult::Applied { .. } | DeviceAnswerResult::Ended { .. } => {
+                    return refused(ActRefusal::SessionEnded);
+                }
+                DeviceAnswerResult::AlreadyAnswered { by, choice } => {
+                    return self.settle_with(
+                        device_id,
+                        action_id,
+                        ActState::AnsweredElsewhere,
+                        None,
+                        Some(by.unwrap_or_else(|| self.host.clone())),
+                        choice,
+                    );
+                }
+                DeviceAnswerResult::InvalidAnswer => return refused(ActRefusal::Malformed),
+                DeviceAnswerResult::NotAQuestion
+                | DeviceAnswerResult::NotAnswerable
+                | DeviceAnswerResult::WrongTag => return refused(ActRefusal::FocusClosed),
+                // No held request: the card in the transcript, below.
+                DeviceAnswerResult::NotFound => {}
+            }
+        }
+        let Some(turn_id) = action.turn_id else {
+            return refused(ActRefusal::Malformed);
+        };
+        let Some(card) = self.target.card(tag, turn_id, a.block_index) else {
+            return refused(ActRefusal::Malformed);
+        };
+        if card.multi_select
+            || card.options.get(a.option_index as usize).map(String::as_str) != Some(label)
+        {
+            return refused(ActRefusal::Malformed);
+        }
+        if let Some(later) = card.later {
+            let choice = card.options.contains(&later.text).then_some(later.text);
+            return self.settle_with(
+                device_id,
+                action_id,
+                ActState::AnsweredElsewhere,
+                None,
+                Some(later.device.unwrap_or_else(|| self.host.clone())),
+                choice,
+            );
+        }
+        if let Err(reason) = check_text(label) {
+            return refused(reason);
+        }
+        let outcomes = self.outcomes.clone();
+        let (dev, act) = (device_id.to_string(), action_id.to_string());
+        let hook = OutcomeHook::new(move |o| {
+            let _ = outcomes.send((dev.clone(), act.clone(), o));
+        });
+        let sender = DeviceSender {
+            device_id: device_id.to_string(),
+            device_name: name.to_string(),
+            device_kind: kind,
+            action_id: action_id.to_string(),
+        };
+        if let Err(e) = self.target.send(tag, label, sender, hook) {
+            warn!(%action_id, "a card answer could not be sent: {e:#}");
+            refused(ActRefusal::SessionEnded);
         }
     }
 
     /// A device message moved on in the session.
     fn on_outcome(&self, device_id: &str, action_id: &str, outcome: DeviceOutcome) {
+        let is_answer = self
+            .state
+            .lock()
+            .unwrap()
+            .seen
+            .get(&(device_id.to_string(), action_id.to_string()))
+            .is_some_and(|s| s.kind == ActKind::Answer);
         let (state, reason) = match outcome {
             DeviceOutcome::Queued => (ActState::Queued, None),
+            DeviceOutcome::Delivered if is_answer => (ActState::Answered, None),
             DeviceOutcome::Delivered => (ActState::Delivered, None),
             DeviceOutcome::TakenBack => (ActState::TakenBack, None),
             DeviceOutcome::StoppedOnHost => (ActState::Refused, Some(ActRefusal::StoppedOnHost)),
@@ -446,8 +615,21 @@ impl ActExecutor {
         state: ActState,
         reason: Option<ActRefusal>,
     ) {
+        self.settle_with(device_id, action_id, state, reason, None, None);
+    }
+
+    /// [`Self::settle`], with who answered and what (answers only).
+    fn settle_with(
+        &self,
+        device_id: &str,
+        action_id: &str,
+        state: ActState,
+        reason: Option<ActRefusal>,
+        by: Option<String>,
+        choice: Option<String>,
+    ) {
         let at_ms = self.clock.wall_ms();
-        let (kind, tag, name) = {
+        let (kind, tag, name, by, choice) = {
             let mut st = self.state.lock().unwrap();
             let Some(seen) = st
                 .seen
@@ -462,7 +644,19 @@ impl ActExecutor {
             seen.reason = reason;
             seen.at_ms = at_ms;
             seen.changed = self.clock.mono();
-            (seen.kind, seen.tag.clone(), seen.device_name.clone())
+            if by.is_some() {
+                seen.by = by;
+            }
+            if choice.is_some() {
+                seen.choice = choice;
+            }
+            (
+                seen.kind,
+                seen.tag.clone(),
+                seen.device_name.clone(),
+                seen.by.clone(),
+                seen.choice.clone(),
+            )
         };
         self.log_line(
             device_id,
@@ -473,7 +667,15 @@ impl ActExecutor {
             state,
             reason,
         );
-        self.answer(action_id, state, reason, at_ms);
+        let answered = matches!(state, ActState::Answered | ActState::AnsweredElsewhere);
+        self.answer_with(
+            action_id,
+            state,
+            reason,
+            at_ms,
+            by.filter(|_| answered),
+            choice.filter(|_| answered),
+        );
     }
 
     /// Refuse `action` with `reason`: logged, told, and remembered only when it
@@ -569,6 +771,18 @@ impl ActExecutor {
     }
 
     fn answer(&self, action_id: &str, state: ActState, reason: Option<ActRefusal>, at_ms: u64) {
+        self.answer_with(action_id, state, reason, at_ms, None, None);
+    }
+
+    fn answer_with(
+        &self,
+        action_id: &str,
+        state: ActState,
+        reason: Option<ActRefusal>,
+        at_ms: u64,
+        by: Option<String>,
+        choice: Option<String>,
+    ) {
         // An id too long to be one is not echoed back.
         let action_id = if action_id.len() > LOG_ACTION_ID_MAX {
             ""
@@ -582,6 +796,8 @@ impl ActExecutor {
             reason,
             at_ms,
             server_time_ms: self.clock.wall_ms(),
+            by: by.map(|b| chat_safe::redacted_name(b, QUESTION_TEXT_CAP, &self.host)),
+            choice: choice.map(|c| chat_safe::redacted_name(c, QUESTION_TEXT_CAP, &self.host)),
         };
         let reply = self.reply.lock().unwrap().clone();
         match reply {
@@ -693,6 +909,7 @@ fn activity_kind(kind: ActKind, state: ActState) -> ActivityKind {
         (_, ActState::Refused) => ActivityKind::RefusedAction,
         (ActKind::Send, _) => ActivityKind::SentMessage,
         (ActKind::Stop, _) => ActivityKind::StoppedTurn,
+        (ActKind::Answer, _) => ActivityKind::AnsweredQuestion,
     }
 }
 
@@ -701,6 +918,7 @@ fn kind_of(kind: ActivityKind) -> Option<ActKind> {
     match kind {
         ActivityKind::SentMessage => Some(ActKind::Send),
         ActivityKind::StoppedTurn => Some(ActKind::Stop),
-        ActivityKind::RefusedAction | ActivityKind::AnsweredQuestion | ActivityKind::Status => None,
+        ActivityKind::AnsweredQuestion => Some(ActKind::Answer),
+        ActivityKind::RefusedAction | ActivityKind::Status => None,
     }
 }

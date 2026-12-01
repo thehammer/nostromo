@@ -157,6 +157,9 @@ pub fn server_msg_host(msg: &ServerMsg) -> Option<Option<&str>> {
         | ServerMsg::PerriState { host, .. }
         | ServerMsg::SessionState { host, .. }
         | ServerMsg::SessionBridge { host, .. }
+        | ServerMsg::SessionQuestionState { host, .. }
+        | ServerMsg::SessionApprovalStall { host, .. }
+        | ServerMsg::SessionDeviceGate { host, .. }
         | ServerMsg::SessionListResp { host, .. }
         | ServerMsg::FocusListResp { host, .. }
         | ServerMsg::FocusRegistryUpdated { host, .. }
@@ -202,6 +205,9 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::SessionAttachRefused { tag, .. }
         | ServerMsg::SessionState { tag, .. }
         | ServerMsg::SessionBridge { tag, .. }
+        | ServerMsg::SessionQuestionState { tag, .. }
+        | ServerMsg::SessionApprovalStall { tag, .. }
+        | ServerMsg::SessionDeviceGate { tag, .. }
         | ServerMsg::SessionExited { tag, .. }
         | ServerMsg::SessionDown { tag, .. }
         | ServerMsg::SessionSummaryUpdate { tag, .. }
@@ -312,6 +318,8 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::DeviceActResult { .. }
         | ServerMsg::DeviceActAudit { .. }
         | ServerMsg::DeviceActivity { .. }
+        | ServerMsg::FocusDevicePresence { .. }
+        | ServerMsg::FocusDeviceGates { .. }
         | ServerMsg::Hosts { .. }
         | ServerMsg::HostUnavailable { .. }
         | ServerMsg::Gap { .. }
@@ -353,6 +361,12 @@ const NEVER_FROM_SATELLITE: &[&str] = &[
     "session_turn_delta",
     "session_turn_origin",
     "session_attach_refused",
+    // The Act tier's attach frames (a question's state, a tool-permission
+    // stall, the per-focus switch): replies to one routed attach, read-only,
+    // never state a satellite publishes.
+    "session_question_state",
+    "session_approval_stall",
+    "session_device_gate",
 ];
 
 /// The administrative classes and the named list. Applied to what a satellite
@@ -452,6 +466,9 @@ pub fn reply_allowed(verb: Verb, msg: &ServerMsg) -> bool {
                 | ServerMsg::SessionState { .. }
                 | ServerMsg::SessionBridge { .. }
                 | ServerMsg::SessionAttachRefused { .. }
+                | ServerMsg::SessionQuestionState { .. }
+                | ServerMsg::SessionApprovalStall { .. }
+                | ServerMsg::SessionDeviceGate { .. }
         ),
         Verb::SessionDetach => false,
     }
@@ -1041,6 +1058,8 @@ impl Router {
             ServerMsg::SessionTurns { .. }
                 | ServerMsg::SessionTurnDelta { .. }
                 | ServerMsg::SessionTurnOrigin { .. }
+                | ServerMsg::SessionQuestionState { .. }
+                | ServerMsg::SessionApprovalStall { .. }
         );
         let chat_safe_ok = (is_transcript
             && record.egress == Egress::Personal
@@ -1663,6 +1682,22 @@ mod tests {
                 "SessionAttachRefused",
                 serde_json::json!({"type": "session_attach_refused", "tag": "t",
                 "reason": "stays_on_host"}),
+            ),
+            (
+                "SessionQuestionState",
+                serde_json::json!({"type": "session_question_state", "tag": "t",
+                "turn_id": "t0", "block_index": 0,
+                "state": {"kind": "open", "answerable": true}}),
+            ),
+            (
+                "SessionApprovalStall",
+                serde_json::json!({"type": "session_approval_stall", "tag": "t",
+                "stall_id": "abcdefghijklmnop", "tool": "Bash", "target": "git",
+                "state": "waiting"}),
+            ),
+            (
+                "SessionDeviceGate",
+                serde_json::json!({"type": "session_device_gate", "tag": "t", "open": true}),
             ),
         ]
         .into_iter()
@@ -2803,6 +2838,7 @@ mod tests {
             reason: None,
             at_ms: 1,
             server_time_ms: 2,
+            by: None, choice: None,
         }
     }
 

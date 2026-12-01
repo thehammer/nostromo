@@ -8,6 +8,7 @@
 //! [`activity_log`]; the primary's router of actions is [`primary`].
 
 pub mod acceptances;
+pub mod attach_view;
 pub mod activity_log;
 pub mod clock;
 pub mod executor;
@@ -199,6 +200,11 @@ pub enum ActState {
     /// A Stop found no turn running (or not the turn it named).
     NotRunning,
     Refused,
+    /// A question's answer took effect (`DeviceActResult.by` and `.choice`
+    /// say who and what).
+    Answered,
+    /// The question was answered first by someone else: `by` and `choice`.
+    AnsweredElsewhere,
     /// Recorded as received, but the satellite stopped before it could say
     /// more; never acted on again.
     Lost,
@@ -280,6 +286,7 @@ impl ActRefusal {
 pub enum ActKind {
     Send,
     Stop,
+    Answer,
 }
 
 impl ActKind {
@@ -287,6 +294,7 @@ impl ActKind {
         match self {
             ActKind::Send => "send",
             ActKind::Stop => "stop",
+            ActKind::Answer => "answer",
         }
     }
 }

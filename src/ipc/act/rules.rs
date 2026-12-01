@@ -6,6 +6,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use sha2::{Digest, Sha256};
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::time::Instant;
 
@@ -25,7 +26,18 @@ pub struct Action<'a> {
     pub text: Option<&'a str>,
     /// The turn a stop names, if any.
     pub turn_id: Option<&'a str>,
+    /// The question an answer names; `None` for a send or a stop.
+    pub answer: Option<AnswerBody<'a>>,
     pub proof: &'a ActProof,
+}
+
+/// What a `DeviceActAnswer` names.
+#[derive(Debug, Clone, Copy)]
+pub struct AnswerBody<'a> {
+    pub tool_use_id: Option<&'a str>,
+    pub block_index: u32,
+    pub option_index: u32,
+    pub option_label: &'a str,
 }
 
 impl<'a> Action<'a> {
@@ -43,6 +55,7 @@ impl<'a> Action<'a> {
                 tag,
                 text: Some(text),
                 turn_id: None,
+                answer: None,
                 proof,
             }),
             ClientMsg::DeviceActStop {
@@ -56,17 +69,54 @@ impl<'a> Action<'a> {
                 tag,
                 text: None,
                 turn_id: turn_id.as_deref(),
+                answer: None,
+                proof,
+            }),
+            ClientMsg::DeviceActAnswer {
+                host,
+                tag,
+                tool_use_id,
+                turn_id,
+                block_index,
+                option_index,
+                option_label,
+                proof,
+            } => Some(Self {
+                kind: ActKind::Answer,
+                host,
+                tag,
+                text: None,
+                turn_id: Some(turn_id),
+                answer: Some(AnswerBody {
+                    tool_use_id: tool_use_id.as_deref(),
+                    block_index: *block_index,
+                    option_index: *option_index,
+                    option_label,
+                }),
                 proof,
             }),
             _ => None,
         }
     }
 
-    /// The bytes the body hash covers: a send's text, a stop's `turn_id` (or nothing).
-    pub fn body(&self) -> &'a [u8] {
-        match self.kind {
-            ActKind::Send => self.text.unwrap_or_default().as_bytes(),
-            ActKind::Stop => self.turn_id.unwrap_or_default().as_bytes(),
+    /// The bytes the body hash covers: a send's text, a stop's `turn_id` (or
+    /// nothing), an answer's `"{tool_use_id or ''}\n{turn_id}\n{block_index}\n{option_index}\n{option_label}"`.
+    pub fn body(&self) -> Cow<'a, [u8]> {
+        match (self.kind, &self.answer) {
+            (ActKind::Send, _) => Cow::Borrowed(self.text.unwrap_or_default().as_bytes()),
+            (ActKind::Stop, _) => Cow::Borrowed(self.turn_id.unwrap_or_default().as_bytes()),
+            (ActKind::Answer, Some(a)) => Cow::Owned(
+                format!(
+                    "{}\n{}\n{}\n{}\n{}",
+                    a.tool_use_id.unwrap_or_default(),
+                    self.turn_id.unwrap_or_default(),
+                    a.block_index,
+                    a.option_index,
+                    a.option_label
+                )
+                .into_bytes(),
+            ),
+            (ActKind::Answer, None) => Cow::Borrowed(&[]),
         }
     }
 
@@ -90,6 +140,16 @@ impl<'a> Action<'a> {
         if self.turn_id.is_some_and(|t| t.is_empty() || t.len() > 128) {
             return Err(ActRefusal::Malformed);
         }
+        if let Some(a) = &self.answer {
+            // Bounded: the label is one option's own text, never a message.
+            if a.tool_use_id.is_some_and(|t| t.is_empty() || t.len() > 128)
+                || a.option_label.is_empty()
+                || a.option_label.chars().count() > 200
+                || a.option_label.contains('\0')
+            {
+                return Err(ActRefusal::Malformed);
+            }
+        }
         match self.text {
             Some(text) => check_text(text),
             None => Ok(()),
@@ -112,7 +172,7 @@ pub fn signed_bytes(action: &Action<'_>, device_id: &str, host: &str) -> Option<
         action.tag,
         &action.proof.action_id,
         action.proof.created_at_ms,
-        &body_sha256(action.body()),
+        &body_sha256(&action.body()),
     )
     .ok()
 }

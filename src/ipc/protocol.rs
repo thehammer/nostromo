@@ -1598,6 +1598,32 @@ pub enum HostUnavailableReason {
     Unavailable,
 }
 
+/// Where a question stands, as a device's attach is told.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum QuestionState {
+    /// Unanswered. `answerable`: a device may answer it (single question,
+    /// single select); otherwise it reads "Answer it on <host>".
+    Open { answerable: bool },
+    Answered {
+        by: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        choice: Option<String>,
+    },
+    /// A held question ended without an answer.
+    Closed,
+}
+
+/// Where a tool-permission prompt stands, as a device's attach is told. There
+/// is no verb that changes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StallState {
+    Waiting,
+    Approved,
+    Denied,
+}
+
 /// Why a routed `session_attach` was refused or ended. A client must treat a
 /// reason it does not know as "stays on host" (`Unknown` is the decode
 /// fallback).
@@ -2742,6 +2768,32 @@ pub enum ClientMsg {
         turn_id: Option<String>,
         proof: crate::ipc::act::ActProof,
     },
+    /// An Act device answers a session's own multiple-choice question on
+    /// `host` (kind `answer`, body = `"{tool_use_id or ''}\n{turn_id}\n{block_index}\n{option_index}\n{option_label}"`).
+    /// Never a decision kind: a held tool-permission request is refused. Handled
+    /// by the act pre-dispatch hook for a `Paired` peer only.
+    DeviceActAnswer {
+        host: String,
+        tag: String,
+        /// The held request's tool-use id, when the question is one the
+        /// session asked through `AskUserQuestion`.
+        #[serde(default)]
+        tool_use_id: Option<String>,
+        turn_id: String,
+        block_index: u32,
+        option_index: u32,
+        option_label: String,
+        proof: crate::ipc::act::ActProof,
+    },
+    /// The Mac switches device messages on or off for focus `tag` (operator
+    /// app only, with the connection's nonce). Answered `FocusDeviceGates`.
+    FocusDeviceSendSet {
+        request_id: String,
+        tag: String,
+        open: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
     /// An Act device asks where its own actions stand on `host` (at most 20
     /// ids). Not signed and not an action; answered one `DeviceActResult` per id.
     DeviceActStatus {
@@ -3652,6 +3704,10 @@ pub enum ServerMsg {
         /// shown (`allowed_by_session_rule`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_use_id: Option<String>,
+        /// The Act device that answered it (its name), when one did: the
+        /// Mac's held form shows "Answered from <device>".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by_device: Option<String>,
     },
     /// A focus's active session rules as a whole (REPLACE semantics), broadcast on
     /// every change and replayed to a connection that renders approvals. `LocalOnly`.
@@ -4401,6 +4457,56 @@ pub enum ServerMsg {
         reason: Option<crate::ipc::act::ActRefusal>,
         at_ms: u64,
         server_time_ms: u64,
+        /// With `answered` / `answered_elsewhere`: who answered (a device's
+        /// name, or the host's own for the Mac).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+        /// With `answered` / `answered_elsewhere`: the option chosen.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        choice: Option<String>,
+    },
+    /// Routed attach, satellite to phone: where one of the focus's questions
+    /// stands. Admitted by the router only as a reply to a routed
+    /// `SessionAttach`; never publishable.
+    SessionQuestionState {
+        tag: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_use_id: Option<String>,
+        turn_id: String,
+        block_index: u32,
+        state: QuestionState,
+    },
+    /// Routed attach: a tool-permission prompt waits on the Mac (read-only:
+    /// no device can answer it) or has been answered there.
+    SessionApprovalStall {
+        tag: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        /// The first 16 base64url characters of SHA-256(request id).
+        stall_id: String,
+        tool: String,
+        target: String,
+        state: StallState,
+    },
+    /// Routed attach: whether this focus takes device messages right now.
+    SessionDeviceGate {
+        tag: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        open: bool,
+    },
+    /// A satellite to its local operator app: the devices (by name) that
+    /// are attached to focus `tag` and accepted here. `LocalOnly`; display only.
+    FocusDevicePresence {
+        tag: String,
+        devices: Vec<String>,
+    },
+    /// A satellite to its local operator app: the focuses whose device
+    /// messages are switched off. `LocalOnly`.
+    FocusDeviceGates {
+        closed: Vec<String>,
     },
     /// Primary to a personal satellite only (an uplink `server` frame): the
     /// primary refused an action addressed to this host, for its Device
@@ -8616,6 +8722,7 @@ mod work_wire_tests {
                 by_window: Some("win-1".into()),
                 at_ms: 1_760_000_000_123,
                 tool_use_id: None,
+                by_device: None,
             },
             r#"{"type":"approval_resolved","tag":"cody-1","request_id":"r1","outcome":"allowed_once","by_window":"win-1","at_ms":1760000000123}"#,
         );
@@ -8627,6 +8734,7 @@ mod work_wire_tests {
                 by_window: None,
                 at_ms: 7,
                 tool_use_id: None,
+                by_device: None,
             },
             r#"{"type":"approval_resolved","tag":"cody-1","request_id":"r1","outcome":"timed_out","at_ms":7}"#,
         );
@@ -8638,6 +8746,7 @@ mod work_wire_tests {
                 by_window: None,
                 at_ms: 7,
                 tool_use_id: Some("toolu_1".into()),
+                by_device: None,
             },
             r#"{"type":"approval_resolved","tag":"cody-1","request_id":"r1","outcome":"allowed_by_session_rule","at_ms":7,"tool_use_id":"toolu_1"}"#,
         );
@@ -11480,6 +11589,8 @@ mod act_send_wire_tests {
             reason: Some(ActRefusal::StoppedOnHost),
             at_ms: 1,
             server_time_ms: 2,
+            by: None,
+            choice: None,
         });
         assert_eq!(r["type"], "device_act_result");
         assert_eq!(r["state"], "refused");

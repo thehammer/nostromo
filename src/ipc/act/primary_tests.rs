@@ -270,6 +270,7 @@ fn result_msg(host: &str, action_id: &str, state: ActState) -> ServerMsg {
         reason: None,
         at_ms: 1,
         server_time_ms: 2,
+        by: None, choice: None,
     }
 }
 
@@ -317,6 +318,7 @@ impl Draft {
         let kind = match self.kind {
             ActKind::Send => "send",
             ActKind::Stop => "stop",
+            ActKind::Answer => unreachable!("answers are drafted in tests/act_questions.rs"),
         };
         let bytes = canonical(
             kind,
@@ -345,6 +347,7 @@ impl Draft {
                 turn_id: None,
                 proof,
             },
+            ActKind::Answer => unreachable!("answers are drafted in tests/act_questions.rs"),
         }
     }
 }

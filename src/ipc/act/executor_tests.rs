@@ -37,7 +37,9 @@ use tokio::sync::mpsc;
 use super::acceptances::Standing;
 use super::activity_log::{ActivityLog, MAX_BYTES, MAX_LINE_BYTES};
 use super::clock::ActClock;
-use super::executor::{ActExecutor, ActTarget, OutcomeMsg, StopResult};
+use super::executor::{ActExecutor, ActTarget, CardView, HeldQuestion, OutcomeMsg, StopResult};
+use crate::approvals::broker::DeviceAnswerResult;
+use crate::approvals::wire::QuestionAnswer;
 use super::proof::testing::TestKey;
 use super::{ActKind, ActProof, ActRefusal, ActState, ActivityEntry, ActivityKind};
 use crate::ipc::devices::{DeviceKind, Egress};
@@ -175,6 +177,28 @@ impl ActTarget for Target {
 
     fn focus_label(&self, _tag: &str) -> Option<String> {
         Some("A focus".into())
+    }
+
+    fn device_gate(&self, _tag: &str) -> bool {
+        true
+    }
+
+    fn held_question(&self, _tag: &str, _tool_use_id: &str) -> Option<HeldQuestion> {
+        None
+    }
+
+    fn answer_held(
+        &self,
+        _tag: &str,
+        _tool_use_id: &str,
+        _answers: Vec<QuestionAnswer>,
+        _device_name: &str,
+    ) -> DeviceAnswerResult {
+        DeviceAnswerResult::NotFound
+    }
+
+    fn card(&self, _tag: &str, _turn_id: &str, _block_index: u32) -> Option<CardView> {
+        None
     }
 
     fn send(
@@ -471,6 +495,7 @@ impl Draft {
         let (kind, body) = match self.kind {
             ActKind::Send => ("send", self.text.clone()),
             ActKind::Stop => ("stop", self.turn_id.clone().unwrap_or_default()),
+            ActKind::Answer => unreachable!("answers are drafted in tests/act_questions.rs"),
         };
         let body = self.signed_body.clone().unwrap_or(body);
         let bytes = canonical(
@@ -500,6 +525,7 @@ impl Draft {
                 turn_id: self.turn_id.clone(),
                 proof,
             },
+            ActKind::Answer => unreachable!("answers are drafted in tests/act_questions.rs"),
         }
     }
 }

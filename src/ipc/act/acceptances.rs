@@ -135,6 +135,10 @@ struct Record {
 struct File {
     #[serde(default)]
     accepted: Vec<Record>,
+    /// Focuses whose device messages the Mac switched off. Persisted here so
+    /// a restart does not reopen them.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    closed_tags: std::collections::BTreeSet<String>,
 }
 
 pub struct AcceptanceStore {
@@ -255,6 +259,30 @@ impl AcceptanceStore {
         self.file.accepted.retain(|r| r.device_id != device_id);
         self.file.accepted.push(record);
         self.save()
+    }
+
+    /// The Mac switches device messages on (`open`) or off for focus `tag`;
+    /// effective at once, and kept across a restart.
+    pub fn set_focus_gate(&mut self, tag: &str, open: bool) -> Result<(), AcceptError> {
+        let changed = if open {
+            self.file.closed_tags.remove(tag)
+        } else {
+            self.file.closed_tags.insert(tag.to_string())
+        };
+        if changed {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// Does focus `tag` take device messages? (Open unless switched off.)
+    pub fn device_gate(&self, tag: &str) -> bool {
+        !self.file.closed_tags.contains(tag)
+    }
+
+    /// The focuses switched off, sorted.
+    pub fn closed_tags(&self) -> Vec<String> {
+        self.file.closed_tags.iter().cloned().collect()
     }
 
     /// The human withdraws acceptance; effective at once.
