@@ -20,7 +20,7 @@ One operator, at his desk, with Nostromo filling every display in native full sc
 | Area | Today |
 |---|---|
 | Sidebar | Always shown, 160 pt, full height, leading edge, opaque (`bgBar`, ~7% white) with a 1 pt trailing border. Org / repo / focus rows in a scroll list starting 8 pt from the top; a "+" (New Focus) button pinned at the bottom. No toggle, no pin, no shortcut, no keyboard navigation; rows react to mouse clicks only. |
-| Row markers | Being reworked by PR #599 (open, not merged): three fixed 3 pt leading bars per row (blue active, red blocking, amber waiting), no count pills, single-line 28 pt rows (built-ins 40 pt), counts in tooltip and VoiceOver label. |
+| Row markers | As PR #599 left them (merged 2026-12-01): three fixed 3 pt leading bars per row (blue active, red blocking, amber waiting), no count pills, single-line 28 pt rows (built-ins 40 pt), counts in tooltip and VoiceOver label. |
 | Bottom of window | Usage bars (5h / 7d / per-model pace, or a health line with Restart / New session / Dismiss), the activity ticker line, then the status bar. They span from the sidebar's trailing edge to the window's trailing edge; the sidebar runs beside them to the bottom. |
 | Pane backgrounds and chrome | Opaque everywhere. Pane bodies near-black (~5%); each tab strip ~7%, a slightly different grey from the body below it. No translucency, no material, no setting. |
 | Full screen | Always native full screen; the app re-enters full screen if it is ever left. Title bar and window buttons hidden. Esc is swallowed at window level (so it can never leave full screen). |
@@ -79,7 +79,7 @@ With **Reduce Motion** on, the panel appears and disappears without sliding.
 - In the list, the highlight starts on the **active focus**. ↓ and ↑ move it over focus rows only (org and repo headers are skipped) and stop at the ends. Typed letters do nothing and never reach the pane behind.
 - **Return** switches to the highlighted focus. An unpinned panel closes; a pinned one stays. The keyboard lands in the newly shown focus's pane that last had it, or its message input if none did. It is never left nowhere. (Return on the focus already shown behaves as Esc.)
 - **Esc** returns the keyboard to exactly the pane that had it when the list took it, and typing goes there at once. An unpinned panel closes; a pinned panel stays open.
-- **Esc belongs to the pane unless the list holds the keyboard.** With the unpinned panel open by mouse and the keyboard in a terminal, Esc goes to the terminal (vim gets it) and the panel stays open. Reason: the operator presses Esc in terminals constantly; a sidebar that eats it would be worse than one that needs a click to close.
+- **Esc belongs to the pane unless the list holds the keyboard.** With the unpinned panel open by mouse and the keyboard in a terminal, Esc goes to the terminal (vim gets it) and the panel stays open. Reason: the operator presses Esc in terminals constantly; a sidebar that eats it would be worse than one that needs a click to close. Today the window swallows Esc so it can never leave full screen, and a second Esc straight after leaving an approval card with Esc collapses that card. Both stay as they are: the list takes Esc only while it holds the keyboard, and an Esc that an approval card has just used is not also taken by the sidebar.
 - **Mouse switching also places the keyboard**: clicking a focus row lands the keyboard in that focus's pane as for Return. Reason: the same rule ("never left nowhere") for both paths; today the operator must click again into the pane.
 
 The shortcut is a **user setting** (Settings ▸ Keyboard, below). Recording a new one takes effect at once (the View menu shows it) and survives relaunch. The recorder:
@@ -123,7 +123,7 @@ The in-pane controls that draw rings today (approval card buttons and the like) 
 
 #### Settings
 
-A new **Settings window** (Nostromo ▸ Settings…, ⌘,), the standard Mac home for preferences. It has two sections in this PRD; slice 1 ships Keyboard, slice 2 adds Appearance.
+A new **Settings window** (Nostromo ▸ Settings…, ⌘,), the standard Mac home for preferences. (The author's choice: the operator asked for settings, not for a window. He judges it in slice 1.) It has two sections in this PRD; slice 1 ships Keyboard, slice 2 adds Appearance.
 
 **Appearance**
 
@@ -144,7 +144,7 @@ Ranges: the operator found 50% to 90% pane opacity comfortable; 100% is included
 
 #### Legibility floor
 
-Decision: **the app does not let the settings make text unreadable.** Whatever the four settings say, body text in every pane measures at least **4.5:1** against what is actually drawn behind it, and secondary text keeps at least the contrast it has today at the opaque setting (never below 3:1). When a combination would break that (for example a pale custom colour, no dim, 50% opacity), the app draws the nearest legible version (darker) instead, and Settings says so next to the controls: "Dimmed further to keep text readable." The stored values stay what the operator chose.
+Decision (the author's, not judged by the operator at the screen; he judges it in slice 2): **the app does not let the settings make text unreadable.** Whatever the four settings say, body text in every pane keeps at least **4.5:1** against what is actually drawn behind it, and secondary text keeps at least the contrast it has today at the opaque setting, and never below 3:1. Both figures are targets, not measurements: 4.5:1 is the WCAG AA threshold for body text and 3:1 its threshold for large text and interface marks. When a combination would break that (for example a pale custom colour, no dim, 50% opacity), what is drawn stays legible, and Settings says so next to the controls: "Dimmed further to keep text readable." The stored values stay what the operator chose. How the app keeps it legible is Archie's to design; drawing a darker backdrop than asked is the obvious way and is what the message assumes.
 
 Rejected: "nothing stops it, Restore Defaults is the way back". Settings itself would stay readable, but a full-screen app whose every pane is unreadable is a bad state to be one colour-well drag away from, and the operator is tuning by eye over days, not testing extremes.
 
@@ -172,7 +172,7 @@ Applies to all panes in main windows. "The wash" is the pane background at pane 
 
 #### Performance
 
-Expectation, to be measured on the operator's machine at full-screen sizes on the largest display, with all displays' windows open:
+Targets, unmeasured (the 10% bound is the author's figure, not a measurement), to be measured on the operator's machine at full-screen sizes on the largest display, with all displays' windows open:
 
 - Terminal key-to-echo, read from Debug ▸ Copy terminal latency stats: p95 at default settings no more than 10% worse than at pane opacity 100% on the same machine.
 - Scrolling a long transcript and a long diff shows no hitching visible to the eye that is absent at 100%.
@@ -218,7 +218,7 @@ Why first: it changes daily navigation, needs no appearance work, and its one gl
 7. Pinning an open unpinned panel pushes the panes aside; unpinning an open pinned panel lets the panes slide back under it while it stays open.
 8. From a terminal, press the shortcut: the panel opens with the active focus highlighted, and typed letters no longer reach the terminal. ↓ ↓ moves two focus rows (headers skipped); ↑ at the top stays put. Esc: typing goes to the same terminal again; an unpinned panel has closed, a pinned one is still open.
 9. Same start, ↓ then Return: the highlighted focus is shown and typing goes into it.
-10. With the unpinned panel open by mouse and vim running in the terminal holding the keyboard, Esc reaches vim and the panel stays open.
+10. With the unpinned panel open by mouse and vim running in the terminal holding the keyboard, Esc reaches vim and the panel stays open. With an approval card showing, Esc on the card and a second Esc behave as they do today (the card collapses), whether or not the panel is open.
 11. The View menu lists Show Sidebar (with its shortcut) and Pin Sidebar (checkmark); both work from a terminal.
 12. Settings… (⌘,) opens over the full-screen window without switching Spaces. In Keyboard, recording a new shortcut changes the View menu immediately and works immediately; it survives relaunch; a bare key is refused; a combination used by a menu item is refused with that item named; ⌃A is accepted only after the terminal warning; Restore Default brings back the default.
 13. Quit and relaunch: each display's window comes back with the open and pinned state it had; two displays can differ.
@@ -228,6 +228,7 @@ Why first: it changes daily navigation, needs no appearance work, and its one gl
 17. Reduce Motion: the panel appears and disappears without sliding. Reduce Transparency or Increase Contrast: the unpinned panel is opaque.
 18. Over the glass panel, with a busy diff beneath it, row labels stay readable and PR #599's bars keep the contrast #599 measured (at least 3:1 for bars, 4.5:1 for labels).
 19. A toast, an approval card and a decision popup are never hidden by the open panel.
+20. **The operator judges two things he did not see in the scratch app:** the panel at today's 160 pt width (the scratch app's was 280 pt), and a Settings window as the home for the shortcut. Either can be changed on his word without reopening the rest.
 
 ### Slice 2: appearance settings
 
@@ -242,8 +243,9 @@ Why first: it changes daily navigation, needs no appearance work, and its one gl
 9. The column and a pinned panel are opaque; an unpinned open panel is glass.
 10. Reduce Transparency on: everything opaque, Settings shows the note, values kept; off again: the look returns live. Same for Increase Contrast.
 11. The default look is the same across five relaunches (**ambitious bet**: the scratch app's system tint varied between launches for unknown reasons; if this cannot be made stable, that is Archie's to show, and the custom colour is the operator's escape).
-12. The performance expectations above hold, or the fallback is visible in Settings for the pane type that missed.
+12. The performance targets above hold, or the fallback is visible in Settings for the pane type that missed.
 13. The Settings window, Approvals log, task windows, sheets and popovers look as they did.
+14. **The operator judges two things he did not see in the scratch app:** the usage bars, activity ticker and status bar taking the pane treatment, and the legibility floor (whether "Dimmed further to keep text readable" is welcome or in the way when he pushes the settings). Either can be changed on his word without reopening the rest.
 
 ### Not a slice: the Hudson opt-in
 
@@ -285,7 +287,7 @@ Lands in Hudson whenever convenient, independently; required before iOS or any H
 
 ## Interaction with PR #599 (sidebar markers)
 
-PR #599 is open (not merged) and changes the rows: three fixed leading bars at x 0 / 3 / 6, labels at x 22, no count pills, 28 pt rows, counts in tooltip and VoiceOver. This PRD:
+PR #599 merged on 2026-12-01 and changed the rows: three fixed leading bars at x 0 / 3 / 6, labels at x 22, no count pills, 28 pt rows, counts in tooltip and VoiceOver (figures as its description gave them; the plan must read them from `main`). This PRD:
 
 - does not change rows, their markers, heights, tooltips or labels;
 - keeps the panel 160 pt wide with its leading edge at the window's edge, so #599's bars stay at the window edge and its geometry holds unchanged;
@@ -293,7 +295,7 @@ PR #599 is open (not merged) and changes the rows: three fixed leading bars at x
 - shows no markers in the collapsed column (consistent with "no hidden-state signal");
 - requires #599's measured contrasts to hold over the unpinned glass panel (slice 1, check 18). The pinned panel stays opaque at today's colour, so #599's measurements there stay valid.
 
-Whichever lands first, the other adapts without a change of behaviour.
+Since #599 has landed, this work builds on its rows as they are on `main`.
 
 ---
 
