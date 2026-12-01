@@ -1,6 +1,6 @@
 // NostromoKit — FocusActivityModel.swift
 //
-// What the sidebar's quiet "something happened since you looked" mark says about one focus.
+// What the sidebar's quiet "something happened since you looked" bar says about one focus.
 //
 // The daemon counts real events per session (`SessionInfo.agentTurns`, `agentMessages`,
 // `agentProblems`, named by an `activityEpoch`). The Mac keeps, per focus, the counters it saw the
@@ -115,14 +115,14 @@ public struct SessionActivityEntry: Decodable, Equatable {
 public enum FocusActivityState: Equatable {
     /// Nothing since the operator last looked.
     case none
-    /// Turns happened, but no message and no problem: a hollow ring.
+    /// Turns happened, but no message and no problem: a half-height activity bar (slot 3).
     case activity
-    /// The agent wrote `count` messages: a filled dot.
+    /// The agent wrote `count` messages: a full-height activity bar (slot 3).
     case unread(count: UInt64)
-    /// Something went wrong (`nil`: the daemon did not say what): a filled dot with a warning mark.
+    /// Something went wrong (`nil`: the daemon did not say what): the red leading bar (slot 1), no fill.
     case problem(ProblemKind?)
 
-    /// What VoiceOver adds to the row's label; `nil` when there is no mark.
+    /// What VoiceOver adds to the row's label; `nil` when there is nothing to say.
     public var accessibilityPhrase: String? {
         switch self {
         case .none: return nil
@@ -132,7 +132,7 @@ public enum FocusActivityState: Equatable {
         }
     }
 
-    /// The hover text of the mark; `nil` when there is no mark.
+    /// The line this state adds to the row's tooltip; `nil` when there is nothing to say.
     public var toolTip: String? {
         switch self {
         case .none: return nil

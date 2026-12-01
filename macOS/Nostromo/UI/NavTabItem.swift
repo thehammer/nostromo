@@ -3,20 +3,32 @@ import NostromoKit
 
 // MARK: - NavRowHighlight
 
-/// How a focus row is marked: the fill behind it and the three fixed 3 pt bar slots down its leading edge.
-/// Slot 0 (x = 0) is cornflower: the active focus. Slot 1 (x = 3) is red: an agent is blocked on the operator.
-/// Slot 2 (x = 6) is amber: something is waiting on the operator. A bar's place depends only on its slot,
-/// never on which other bars show; an absent bar leaves its slot empty. The fill is red when blocked, else
-/// cornflower when active, else none; waiting never shades the row. Bars overlay the row's leading inset;
-/// they never move text or change the row's height.
+/// How a focus row is marked: the fill behind it and the four fixed 3 pt bar slots down its leading edge.
+/// Slot 0 (x = 0) is cornflower: the active focus. Slot 1 (x = 3) is red: an agent is blocked on the operator
+/// (a pending approval) OR the focus's session has a problem. Slot 2 (x = 6) is amber: something is waiting on
+/// the operator. Slot 3 (x = 9) is the quiet activity bar (`Theme.focusActivityBar`, near white so it is not
+/// the cornflower of slot 0): FULL height = unread responses, HALF height (centred) = activity since the
+/// operator looked, empty = nothing new. A bar's place depends only on its slot, never on which other bars
+/// show; an absent bar leaves its slot empty. The fill is red when BLOCKED (a problem alone gets the red bar
+/// and no fill), else cornflower when active, else none; waiting never shades the row. Bars overlay the row's
+/// leading inset; they never move text or change the row's height.
 struct NavRowHighlight: Equatable {
+    /// How tall slot 3's bar is: the row's full height, or half of it, centred. The non-colour cue for
+    /// unread (full) against activity (half).
+    enum ActivityExtent: Equatable { case half, full }
+
     var fill: NSColor?
-    /// One colour per slot (blue, red, amber); `nil` leaves the slot empty.
+    /// One colour per slot (blue, red, amber, activity); `nil` leaves the slot empty.
     var slots: [NSColor?]
+    /// The height of slot 3's bar; `nil` exactly when slot 3 is empty.
+    var activityExtent: ActivityExtent?
 
-    static let slotCount = 3
+    static let slotCount = 4
 
-    static func style(isActive: Bool, isBlocking: Bool, isWaiting: Bool = false) -> NavRowHighlight {
+    /// `isBlocking` is a pending approval (it shades the row); a problem in `activity` lights the red bar only.
+    /// A problem shows in the red slot, so it leaves slot 3 empty (precedence: problem > unread > activity).
+    static func style(isActive: Bool, isBlocking: Bool, isWaiting: Bool = false,
+                      activity: FocusActivityState = .none) -> NavRowHighlight {
         let fill: NSColor?
         if isBlocking {
             fill = Theme.blockingRowFill
@@ -25,74 +37,27 @@ struct NavRowHighlight: Equatable {
         } else {
             fill = nil
         }
+        let hasProblem: Bool
+        let extent: ActivityExtent?
+        switch activity {
+        case .none: hasProblem = false; extent = nil
+        case .activity: hasProblem = false; extent = .half
+        case .unread: hasProblem = false; extent = .full
+        case .problem: hasProblem = true; extent = nil
+        }
         return NavRowHighlight(fill: fill, slots: [
             isActive ? Theme.cornflower : nil,
-            isBlocking ? Theme.needsYouNow : nil,
+            isBlocking || hasProblem ? Theme.needsYouNow : nil,
             isWaiting ? Theme.waitingPillText : nil,
-        ])
-    }
-}
-
-// MARK: - FocusActivityMarkView
-
-/// The quiet mark at the leading edge of a focus row: a hollow ring (activity since the operator looked), a
-/// filled dot (unread responses), or a filled amber dot with a "!" cut out (a problem). Always the same 8 pt
-/// square in the same place, shown or hidden, so a mark appearing moves nothing. No animation. The shapes
-/// differ, so the state never rests on colour alone. Not an accessibility element: the row says it.
-private final class FocusActivityMarkView: NSView {
-    static let size: CGFloat = 8
-    private static let ringWidth: CGFloat = 1.5
-
-    /// The "!" of the problem dot, cut out in `Theme.focusMarkGlyph`.
-    let glyph = CAShapeLayer()
-
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        wantsLayer = true
-        layer?.cornerRadius = Self.size / 2
-        layer?.addSublayer(glyph)
-        glyph.frame = CGRect(x: 0, y: 0, width: Self.size, height: Self.size)
-        let path = CGMutablePath()
-        path.addRoundedRect(in: CGRect(x: 3.25, y: 3.8, width: 1.5, height: 2.7), cornerWidth: 0.6, cornerHeight: 0.6)
-        path.addEllipse(in: CGRect(x: 3.25, y: 1.5, width: 1.5, height: 1.5))
-        glyph.path = path
-        glyph.fillColor = Theme.focusMarkGlyph.cgColor
-        glyph.isHidden = true
-        isHidden = true
-        setAccessibilityElement(false)
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    func apply(_ state: FocusActivityState) {
-        isHidden = state == .none
-        toolTip = state.toolTip
-        guard let layer else { return }
-        switch state {
-        case .none:
-            break
-        case .activity:
-            layer.backgroundColor = NSColor.clear.cgColor
-            layer.borderColor = Theme.focusMark.cgColor
-            layer.borderWidth = Self.ringWidth
-            glyph.isHidden = true
-        case .unread:
-            layer.backgroundColor = Theme.focusMark.cgColor
-            layer.borderWidth = 0
-            glyph.isHidden = true
-        case .problem:
-            layer.backgroundColor = Theme.focusMarkProblem.cgColor
-            layer.borderWidth = 0
-            glyph.fillColor = Theme.focusMarkGlyph.cgColor
-            glyph.isHidden = false
-        }
+            extent == nil ? nil : Theme.focusActivityBar,
+        ], activityExtent: extent)
     }
 }
 
 // MARK: - NoCodebaseGlyphView
 
-/// The speech bubble that marks a focus with no codebase, drawn in the activity mark's slot at the same 8 pt.
-/// Not an accessibility element: the row's name and second line say "No codebase".
+/// The speech bubble that marks a focus with no codebase, drawn between the bar slots and the name (8 pt).
+/// It exists on no-codebase rows only, and the name sits after it on those rows. Not an accessibility element: the row's name and second line say "No codebase".
 private final class NoCodebaseGlyphView: NSView {
     private let image = NSImageView()
 
@@ -129,15 +94,17 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
 
     /// Pill text currently shown (nil when hidden). Exposed for tests.
     var pillText: String? { pillBox.isHidden ? nil : pillLabel.stringValue }
-    /// The "needs you" counts, drawn as the red (slot 1) and amber (slot 2) leading bars and spelled out in the
-    /// row's tooltip and VoiceOver label. Exposed for tests and `approvals badges`.
+    /// The "needs you" counts, drawn as the red (slot 1, with a problem) and amber (slot 2) leading bars and
+    /// spelled out in the row's tooltip and VoiceOver label. Exposed for tests and `approvals badges`.
     private(set) var blocking = 0
     private(set) var waiting = 0
     var blockingPillText: String? { blocking > 0 ? Self.countText(blocking) : nil }
     var waitingPillText: String? { waiting > 0 ? Self.countText(waiting) : nil }
     /// An agent is blocked on the operator: the row carries the red highlight.
     var showsBlockingHighlight: Bool { blocking > 0 }
-    var highlight: NavRowHighlight { .style(isActive: isActive, isBlocking: blocking > 0, isWaiting: waiting > 0) }
+    var highlight: NavRowHighlight {
+        .style(isActive: isActive, isBlocking: blocking > 0, isWaiting: waiting > 0, activity: activityState)
+    }
     var secondaryFrame: NSRect? { secondaryLabel?.frame }
     /// What `updateAppearance` actually drew: the row's layer fill and each leading bar (hidden, colour).
     /// Exposed for tests.
@@ -150,62 +117,38 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
     // MARK: Leading bars (exposed for tests)
 
     static let barWidth: CGFloat = 3
-    /// The three bar slots' total width: where the name's inset starts.
+    /// The four bar slots' total width: where the name's inset starts.
     static let barsWidth: CGFloat = CGFloat(NavRowHighlight.slotCount) * barWidth
-    /// Where the name starts, from the row's leading edge (an indented row adds `Theme.navChildIndent`): after
-    /// the reserved bar slots, then room for the activity mark. Constant for every row, whatever bars show.
-    static let nameLeading: CGFloat = barsWidth + 3 + activitySlotWidth
+    /// Gap between the bar slots and the name (or, on a no-codebase row, the speech bubble).
+    static let nameGap: CGFloat = 6
+    /// Where the name starts on a regular row, from the row's leading edge (an indented row adds
+    /// `Theme.navChildIndent`): after the four bar slots and the gap. Constant, whatever bars show.
+    static let nameLeading: CGFloat = barsWidth + nameGap
+    /// The speech bubble of a no-codebase row, and the gap after it. The name is shifted right by exactly their
+    /// sum on those rows (a static property of the focus, never a runtime state).
+    static let noCodebaseGlyphWidth: CGFloat = 8
+    static let noCodebaseGlyphGap: CGFloat = 4
+    /// Where the name starts on a no-codebase row (before the child indent).
+    static let noCodebaseNameLeading: CGFloat = nameLeading + noCodebaseGlyphWidth + noCodebaseGlyphGap
     /// The fixed frame of each bar slot in this row's coordinates, shown or not.
     var barSlotFrames: [NSRect] {
         (0..<NavRowHighlight.slotCount).map { NSRect(x: CGFloat($0) * Self.barWidth, y: 0, width: Self.barWidth, height: bounds.height) }
     }
-    /// The real frame of each bar view (nil while hidden).
+    /// The real frame of each bar view (nil while hidden). Slot 3 is the full slot frame (unread) or half its
+    /// height, centred (activity).
     var barFrames: [NSRect?] { bars.map { $0.isHidden ? nil : $0.frame } }
     /// The row's tooltip and its VoiceOver label, exposed for tests.
     var rowToolTip: String? { toolTip }
     var rowAccessibilityLabel: String? { accessibilityLabel() }
     var rowAccessibilityHelp: String? { accessibilityHelp() }
 
-    // MARK: Focus activity mark (exposed for tests)
-
-    /// Room for the activity mark between the bar slots and the name. Constant for every row.
-    static let activitySlotWidth: CGFloat = 10
-    /// Gap between the mark and the name.
-    private static let activityMarkGap: CGFloat = 4
-
-    /// What the mark says now.
+    /// What the quiet activity bar says now (slot 3, or the red bar for a problem). Exposed for tests.
     private(set) var activityState: FocusActivityState = .none
-    /// The mark's fixed frame in this row's coordinates, whether or not a mark shows.
-    var activitySlotFrame: NSRect { activityMark.frame }
-    /// The mark's frame while one shows; `nil` when there is none.
-    var activityMarkFrame: NSRect? { activityMark.isHidden ? nil : activityMark.frame }
-    var activityToolTip: String? { activityMark.isHidden ? nil : activityMark.toolTip }
-    /// The no-codebase speech bubble's frame while it shows (the activity mark's slot); `nil` otherwise.
+    /// The no-codebase speech bubble's frame (no-codebase rows only); `nil` on every other row.
     var noCodebaseGlyphFrame: NSRect? { noCodebaseMark.isHidden ? nil : noCodebaseMark.frame }
-    var activityMarkIsAccessibilityElement: Bool { activityMark.isAccessibilityElement() }
     /// Where the name is laid out by its constraints (its alignment rect: the frame less the text field's own
     /// 2 pt side padding).
     var nameAlignmentFrame: NSRect { label.alignmentRect(forFrame: label.frame) }
-
-    /// What the mark's layers actually draw; `nil` when no mark shows.
-    struct DrawnActivityMark: Equatable {
-        enum Shape: Equatable { case ring, dot, warningDot }
-        var shape: Shape
-        var fill: CGColor?
-        var stroke: CGColor?
-        var strokeWidth: CGFloat
-        var glyph: CGColor?
-        var size: CGSize
-    }
-
-    var drawnActivityMark: DrawnActivityMark? {
-        guard !activityMark.isHidden, let layer = activityMark.layer else { return nil }
-        let hasGlyph = !activityMark.glyph.isHidden
-        let shape: DrawnActivityMark.Shape = hasGlyph ? .warningDot : (layer.borderWidth > 0 ? .ring : .dot)
-        return DrawnActivityMark(shape: shape, fill: layer.backgroundColor, stroke: layer.borderColor,
-                                 strokeWidth: layer.borderWidth, glyph: hasGlyph ? activityMark.glyph.fillColor : nil,
-                                 size: activityMark.bounds.size)
-    }
 
     // Test hooks (read-only geometry in this view's coordinates, and click simulation
     // that runs the same actions the gesture recognizers do). Used by logic tests only.
@@ -267,12 +210,14 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
     private var labelKeepsItsName: NSLayoutConstraint?
     private static let badgeSpacing: CGFloat = 3
     private static let badgeHeight: CGFloat = 14
-    /// The leading highlight bars (3 pt each, at x = 0, 3 and 6): see `NavRowHighlight`.
-    private let bars           = [NSView(), NSView(), NSView()]
+    /// The leading highlight bars (3 pt each, at x = 0, 3, 6 and 9): see `NavRowHighlight`.
+    private let bars           = [NSView(), NSView(), NSView(), NSView()]
+    /// Slot 3's two heights: top to bottom (unread), or half the row's height centred (activity). One is active.
+    private var activityBarFull: [NSLayoutConstraint] = []
+    private var activityBarHalf: [NSLayoutConstraint] = []
     private let label          = NSTextField(labelWithString: "")
     private let dot            = NSView()
     private let attentionDot   = NSView()
-    private let activityMark   = FocusActivityMarkView(frame: .zero)
     private let noCodebaseMark = NoCodebaseGlyphView(frame: .zero)
     /// The badge's spoken label (with its attention suffix), kept so the activity phrase can be composed on.
     private var badgeAccessibilityText: String?
@@ -332,21 +277,31 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
             setAccessibilityLabel(spokenName(displayLabel))
         }
 
-        // The name and a built-in's second line start after the reserved bar slots (and the child indent).
-        let leadingInset: CGFloat = Self.nameLeading + (indented ? Theme.navChildIndent : 0)
+        // The name and a built-in's second line start after the reserved bar slots (and the child indent); on a
+        // no-codebase row, after the speech bubble as well. Fixed by the focus, never by a runtime state.
+        let indent: CGFloat = indented ? Theme.navChildIndent : 0
+        let bubbleLeading: CGFloat = Self.nameLeading + indent
+        let leadingInset: CGFloat = (focus.noCodebase ? Self.noCodebaseNameLeading : Self.nameLeading) + indent
 
-        // Leading highlight bars — three 3 pt full-height slots at x = 0, 3, 6 (blue, red, amber).
+        // Leading highlight bars — four 3 pt slots at x = 0, 3, 6, 9 (blue, red, amber, activity). Slots 0-2 are
+        // always full height; slot 3 is full height (unread) or half height, centred (activity).
         for (index, bar) in bars.enumerated() {
             bar.wantsLayer = true
             bar.isHidden = true
             bar.translatesAutoresizingMaskIntoConstraints = false
             addSubview(bar)
             NSLayoutConstraint.activate([
-                bar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: CGFloat(index) * 3),
-                bar.topAnchor.constraint(equalTo: topAnchor),
-                bar.bottomAnchor.constraint(equalTo: bottomAnchor),
-                bar.widthAnchor.constraint(equalToConstant: 3),
+                bar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: CGFloat(index) * Self.barWidth),
+                bar.widthAnchor.constraint(equalToConstant: Self.barWidth),
             ])
+            if index == NavRowHighlight.slotCount - 1 {
+                activityBarFull = [bar.topAnchor.constraint(equalTo: topAnchor), bar.bottomAnchor.constraint(equalTo: bottomAnchor)]
+                activityBarHalf = [bar.centerYAnchor.constraint(equalTo: centerYAnchor),
+                                   bar.heightAnchor.constraint(equalTo: heightAnchor, multiplier: 0.5)]
+                NSLayoutConstraint.activate(activityBarFull)
+            } else {
+                NSLayoutConstraint.activate([bar.topAnchor.constraint(equalTo: topAnchor), bar.bottomAnchor.constraint(equalTo: bottomAnchor)])
+            }
         }
 
         // Primary label — left-aligned
@@ -417,24 +372,15 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
         labelClearsAttentionDot = label.trailingAnchor.constraint(lessThanOrEqualTo: attentionDot.leadingAnchor, constant: -4)
         labelClearsAttentionDot?.isActive = needsAttention
 
-        // The quiet activity mark sits just before the name, as it always has.
-        activityMark.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(activityMark)
-        NSLayoutConstraint.activate([
-            activityMark.widthAnchor.constraint(equalToConstant: FocusActivityMarkView.size),
-            activityMark.heightAnchor.constraint(equalToConstant: FocusActivityMarkView.size),
-            activityMark.trailingAnchor.constraint(equalTo: label.leadingAnchor, constant: -Self.activityMarkGap),
-            activityMark.centerYAnchor.constraint(equalTo: label.centerYAnchor),
-        ])
-        // A no-codebase row's speech bubble: the same slot, the same size. It shows while no activity mark does.
+        // A no-codebase row's speech bubble sits where the name would otherwise start; the name follows it.
         noCodebaseMark.translatesAutoresizingMaskIntoConstraints = false
-        noCodebaseMark.isHidden = !focus.noCodebase || !activityMark.isHidden
+        noCodebaseMark.isHidden = !focus.noCodebase
         addSubview(noCodebaseMark)
         NSLayoutConstraint.activate([
-            noCodebaseMark.widthAnchor.constraint(equalToConstant: FocusActivityMarkView.size),
-            noCodebaseMark.heightAnchor.constraint(equalToConstant: FocusActivityMarkView.size),
-            noCodebaseMark.trailingAnchor.constraint(equalTo: activityMark.trailingAnchor),
-            noCodebaseMark.centerYAnchor.constraint(equalTo: activityMark.centerYAnchor),
+            noCodebaseMark.widthAnchor.constraint(equalToConstant: Self.noCodebaseGlyphWidth),
+            noCodebaseMark.heightAnchor.constraint(equalToConstant: Self.noCodebaseGlyphWidth),
+            noCodebaseMark.leadingAnchor.constraint(equalTo: leadingAnchor, constant: bubbleLeading),
+            noCodebaseMark.centerYAnchor.constraint(equalTo: label.centerYAnchor),
         ])
 
         // Count pill — text only, on the title line (same line as the attention dot, to its
@@ -589,13 +535,15 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
         updateAccessibility()
     }
 
-    /// Show `state` as the row's activity mark, in place. Never changes the row's size or what is where.
+    /// Show `state` on the row's bars, in place: slot 3 (full = unread, half = activity) or the red bar (a
+    /// problem). Never changes the row's size or what is where.
     func setActivity(_ state: FocusActivityState) {
         guard state != activityState else { return }
         activityState = state
-        activityMark.apply(state)
-        noCodebaseMark.isHidden = !focus.noCodebase || !activityMark.isHidden
+        updateAppearance()
+        updateToolTip()
         updateAccessibility()
+        needsLayout = true
     }
 
     /// The row's spoken label: the badge's phrases, then the activity phrase. A row with neither is not an
@@ -630,11 +578,12 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
         }
     }
 
-    /// The row's tooltip: the counts the bars stand for, then the secondary text a regular row does not draw.
+    /// The row's tooltip: the counts the bars stand for, what the activity bar or a problem says, then the
+    /// secondary text a regular row does not draw.
     private func updateToolTip() {
         let counts = FocusBadge.needsYouPhrase(blocking: blocking, waiting: waiting)
         let secondary = focus.isBuiltIn ? nil : baseSecondary.flatMap { $0.isEmpty ? nil : $0 }
-        let text = [counts, secondary].compactMap { $0 }.joined(separator: "\n")
+        let text = [counts, activityState.toolTip, secondary].compactMap { $0 }.joined(separator: "\n")
         toolTip = text.isEmpty ? nil : text
     }
 
@@ -652,6 +601,14 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
             let color = style.slots[index]
             bar.isHidden = color == nil
             bar.layer?.backgroundColor = color?.cgColor
+        }
+        let half = style.activityExtent == .half
+        if half {
+            NSLayoutConstraint.deactivate(activityBarFull)
+            NSLayoutConstraint.activate(activityBarHalf)
+        } else {
+            NSLayoutConstraint.deactivate(activityBarHalf)
+            NSLayoutConstraint.activate(activityBarFull)
         }
         layer?.backgroundColor = (style.fill ?? .clear).cgColor
 

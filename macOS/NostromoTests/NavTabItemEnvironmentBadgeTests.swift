@@ -31,7 +31,7 @@ final class NavTabItemEnvironmentBadgeTests: XCTestCase {
         var hasCompetingTrailing: Bool { pill != nil || attention }
     }
 
-    // The leading inset (the three bar slots and the activity mark's slot, `NavTabItem.nameLeading` = 22 pt in
+    // The leading inset (the four bar slots and the gap after them, `NavTabItem.nameLeading` = 18 pt in
     // all) takes that much from every row. 140 pt is the narrowest stress width here (a long label with a
     // two-digit count pill, the attention dot, a sweater dot and two tags). The sidebar is a fixed
     // `Theme.sidebarWidth`.

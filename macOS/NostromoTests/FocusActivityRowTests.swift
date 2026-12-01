@@ -3,22 +3,29 @@ import AppKit
 import Combine
 import NostromoKit
 
-// The quiet mark at the leading edge of a sidebar focus row.
+// The four leading bars of a sidebar focus row.
 //
-// A row shows, left of the focus name and in a RESERVED slot (right of the three leading bar slots, which carry
-// the active, blocking and waiting bars), one of: nothing; a hollow ring (activity since the
-// operator last looked); a filled dot (unread responses, tooltip carries the count); a filled dot with a
-// small "!" cut out (a problem). The slot is reserved whether or not a mark shows, so the name (and a
-// built-in's second line) start after the slot and NEVER move when a mark comes or goes.
+// A row shows four FIXED 3 pt bar slots down its leading edge, at x = 0, 3, 6, 9, then the name:
+//   slot 0  cornflower  the active focus
+//   slot 1  red         an agent is BLOCKED on the operator (a pending approval) OR the focus's session has a PROBLEM
+//   slot 2  amber       something is waiting on the operator
+//   slot 3  near white  the quiet activity bar: FULL height = unread responses, HALF height (centred) = activity
+//                       since the operator last looked, empty = nothing new (and while a problem shows in slot 1)
+// A bar's place depends only on its slot, never on which other bars show; an absent bar leaves its slot empty.
+// The row's FILL is red when blocked (a problem alone gets the red bar and NO fill), else cornflower when active,
+// else none; waiting, unread, activity and problem never change it. The name starts at the same x whatever bars
+// show (18 pt, plus the child indent; a no-codebase row puts its 8 pt speech bubble first and starts at 30 pt),
+// and nothing about the row's height moves when a bar comes or goes. There is no separate activity mark.
 //
 // Sections:
-//   FocusActivityRowDrawingTests  one row hosted as in NeedsYouPillsTests: what is drawn (read from the real
-//                                 layers) in both appearances and every highlight, tooltip, accessibility
-//                                 label composition, built-in rows, a narrow-width sweep;
+//   FocusActivityRowDrawingTests  one row hosted as in NeedsYouPillsTests: which bars are drawn (read from the real
+//                                 layers and frames) in both appearances and every highlight, the slot table over
+//                                 every combination, tooltip, accessibility label composition, built-in rows, a
+//                                 narrow-width sweep;
 //   FocusActivityRowSidebarTests  the REAL path: buildNavRows -> TabBarView.setFocuses in a laid-out window,
 //                                 the real NavTabItem instances found in the view tree; flipping the provider
-//                                 and calling refreshActivity() moves nothing, rebuilds nothing, and the slot
-//                                 sits where the geometry says it must;
+//                                 and calling refreshActivity() moves nothing, rebuilds nothing, and the bars
+//                                 follow the state;
 //   FocusActivityColorTests       the colours and their WCAG non-text contrast on every row backdrop.
 //
 // Logic test (no host app, no `@testable import`): the app sources are compiled into this target directly.
@@ -26,11 +33,31 @@ import NostromoKit
 // on a private suite and restores the original in tearDown.
 //
 // Mutations caught here:
-//   (3) the mark in the wrong slot (right of the name, overlapping it, or its frame depending on the state)
-//       -> testTheActivitySlotSitsJustLeftOfTheNameAfterTheBarSlotsAndIsTheSameForEveryState,
-//          testTheNameStartsAtNameLeadingWhateverTheMarkShows, testTheSlotNeverTouchesAnythingElseInARealRow,
-//          testFlippingTheMarkNeverMovesAnythingInTheRealRows, testNarrowRowsNeverLetTheSlotOverlapTheName
-//   (4) UNREAD losing to ACTIVITY is a model rule: see FocusActivityModelTests and FocusActivityCoordinatorTests.
+//   (M1) the slot-3 bar moves when another bar clears (its x computed from how many bars show, not its slot)
+//       -> testTheActivityBarKeepsSlotThreeWhenOtherBarsClear,
+//          testEverySlotComboKeepsEveryBarInItsSlotAndTheNameAndFillWhereTheyWere,
+//          testEveryStateIsDrawnAsBarsInBothAppearancesAndEveryHighlight
+//   (M2) the half-height activity bar drawn full height (or unread drawn half; the height is the non-colour cue)
+//       -> testActivityIsAHalfHeightCentredBarAndUnreadIsFullHeightInTheSameColour,
+//          testEverySlotComboKeepsEveryBarInItsSlotAndTheNameAndFillWhereTheyWere
+//   (M3) a problem not shown in the red slot (shown nowhere, or in slot 3, or in a colour of its own)
+//       -> testAProblemShowsInTheRedSlotAndLeavesTheActivitySlotEmpty,
+//          testEverySlotComboKeepsEveryBarInItsSlotAndTheNameAndFillWhereTheyWere
+//   (M4) the name shifts when unread / activity / problem appears (e.g. nameLeading depends on activityState)
+//       -> testTheNameNeverShiftsWhenUnreadActivityOrProblemComesAndGoes,
+//          testTheNameStartsAtNameLeadingWhateverTheBarsShow, testNarrowRowsNeverLetTheBarsOverlapTheName,
+//          testABuiltInRowsBarsSitBesideItsOwnPillWithoutMovingEitherOrTheName,
+//          testFlippingTheStateNeverMovesAnythingInTheRealRows, testNameLeadingIsEighteenAndNoActivityMarkViewExists
+//   (M5) blockingRowFill applied for a problem alone
+//       -> testAProblemAloneNeverShadesTheRowRed, testBlockedAndProblemTogetherShareOneRedBarAndTheRedFill,
+//          testEverySlotComboKeepsEveryBarInItsSlotAndTheNameAndFillWhereTheyWere
+//   (6) the old 8 pt ring / dot / "!" mark coming back, or the bubble stepping aside
+//       -> testNameLeadingIsEighteenAndNoActivityMarkViewExists
+//   (7) tooltip loses a line (counts, activity, secondary) or reorders them
+//       -> testTheTooltipJoinsCountsThenTheStateThenTheBranch, testTheTooltipFollowsTheState
+//   (8) the activity bar's colour drifting toward the active bar (or below 3:1) on any backdrop
+//       -> FocusActivityColorTests
+//   (9) UNREAD losing to ACTIVITY is a model rule: see FocusActivityModelTests and FocusActivityCoordinatorTests.
 
 // MARK: - Shared helpers
 
@@ -100,6 +127,76 @@ private let shownStates: [(String, FocusActivityState)] = allStates.filter { $0.
 
 private let appearances: [NSAppearance.Name] = [.aqua, .darkAqua]
 
+// MARK: - What the four bars must look like
+
+/// What slot 3 shows for a state (the model's precedence is problem > unread > activity; a problem shows in the
+/// red slot instead, so it leaves slot 3 empty).
+private enum Slot3 { case empty, half, full }
+
+private func slot3(for state: FocusActivityState) -> Slot3 {
+    switch state {
+    case .unread: return .full
+    case .activity: return .half
+    case .none, .problem: return .empty
+    }
+}
+
+private func isProblem(_ state: FocusActivityState) -> Bool {
+    if case .problem = state { return true }
+    return false
+}
+
+private let barColours: [NSColor] = [Theme.cornflower, Theme.needsYouNow, Theme.waitingPillText, Theme.focusActivityBar]
+
+/// The four fixed slots of a row of `height`, and the half-height centred frame slot 3 takes for activity.
+private func expectedSlot(_ index: Int, height: CGFloat) -> NSRect {
+    NSRect(x: CGFloat(index) * 3, y: 0, width: 3, height: height)
+}
+
+private func expectedHalfBar(height: CGFloat) -> NSRect {
+    NSRect(x: 9, y: height / 4, width: 3, height: height / 2)
+}
+
+/// Every bar of `item` is exactly where and what the rules say for this situation: slot 0 iff active, slot 1 iff
+/// blocked or a problem, slot 2 iff waiting, slot 3 iff unread (full) or activity (half); shown bars sit at their
+/// slot's frame (x = 0, 3, 6, 9, width 3, full height) except the half bar; absent bars are hidden.
+private func assertBars(_ item: NavTabItem, active: Bool, blocked: Bool, waiting: Bool, state: FocusActivityState,
+                        _ context: String, file: StaticString = #filePath, line: UInt = #line) throws {
+    let height = item.bounds.height
+    let slots = item.barSlotFrames
+    let frames = item.barFrames
+    let drawn = item.drawnBars
+    XCTAssertEqual(slots.count, 4, "four bar slots: \(context)", file: file, line: line)
+    XCTAssertEqual(frames.count, 4, "four bar frames: \(context)", file: file, line: line)
+    XCTAssertEqual(drawn.count, 4, "four drawn bars: \(context)", file: file, line: line)
+    guard slots.count == 4, frames.count == 4, drawn.count == 4 else { return }
+    for index in 0 ..< 4 {
+        assertSameRect(slots[index], expectedSlot(index, height: height), "slot \(index) is fixed: \(context)", file: file, line: line)
+    }
+    let extent = slot3(for: state)
+    let shown = [active, blocked || isProblem(state), waiting, extent != .empty]
+    for index in 0 ..< 4 {
+        XCTAssertEqual(!drawn[index].isHidden, shown[index], "bar \(index) shown: \(context)", file: file, line: line)
+        XCTAssertEqual(frames[index] != nil, shown[index], "bar \(index) frame: \(context)", file: file, line: line)
+        guard shown[index], let frame = frames[index] else { continue }
+        try assertSameColor(drawn[index].color, barColours[index], "bar \(index) colour: \(context)", file: file, line: line)
+        let want = (index == 3 && extent == .half) ? expectedHalfBar(height: height) : expectedSlot(index, height: height)
+        assertSameRect(frame, want, "bar \(index) frame: \(context)", file: file, line: line)
+    }
+}
+
+/// The row's fill: red iff blocked, else cornflower at 12% iff active, else nothing. Never anything else.
+private func assertFill(_ item: NavTabItem, active: Bool, blocked: Bool, _ context: String,
+                        file: StaticString = #filePath, line: UInt = #line) throws {
+    if blocked {
+        try assertSameColor(item.drawnFill, Theme.blockingRowFill, "red fill: \(context)", file: file, line: line)
+    } else if active {
+        try assertSameColor(item.drawnFill, Theme.cornflower.withAlphaComponent(0.12), "cornflower fill: \(context)", file: file, line: line)
+    } else if let fill = item.drawnFill, let color = NSColor(cgColor: fill) {
+        XCTAssertEqual(try rgba(color).a, 0, accuracy: 0.005, "no fill: \(context)", file: file, line: line)
+    }
+}
+
 // MARK: - One row: drawing, tooltip, accessibility
 
 final class FocusActivityRowDrawingTests: XCTestCase {
@@ -155,43 +252,6 @@ final class FocusActivityRowDrawingTests: XCTestCase {
 
     // MARK: What is drawn
 
-    private func assertDrawn(_ item: NavTabItem, _ state: FocusActivityState, _ context: String,
-                             file: StaticString = #filePath, line: UInt = #line) throws {
-        XCTAssertEqual(item.activityState, state, context, file: file, line: line)
-        switch state {
-        case .none:
-            XCTAssertNil(item.drawnActivityMark, "nothing is drawn: \(context)", file: file, line: line)
-            XCTAssertNil(item.activityMarkFrame, "no mark frame: \(context)", file: file, line: line)
-            XCTAssertNil(item.activityToolTip, "no tooltip: \(context)", file: file, line: line)
-            return
-        default: break
-        }
-        let mark = try XCTUnwrap(item.drawnActivityMark, "a mark is drawn: \(context)", file: file, line: line)
-        XCTAssertEqual(mark.size, CGSize(width: 8, height: 8), "8 x 8: \(context)", file: file, line: line)
-        XCTAssertEqual(item.activityMarkFrame, item.activitySlotFrame, "the mark sits in the slot: \(context)", file: file, line: line)
-        switch state {
-        case .activity:
-            XCTAssertEqual(mark.shape, .ring, context, file: file, line: line)
-            if let fill = mark.fill { XCTAssertEqual(fill.alpha, 0, accuracy: 0.001, "a ring is hollow: \(context)", file: file, line: line) }
-            try assertSameColor(mark.stroke, Theme.focusMark, "ring stroke: \(context)", file: file, line: line)
-            XCTAssertGreaterThan(mark.strokeWidth, 0, "the ring has a visible outline: \(context)", file: file, line: line)
-            XCTAssertNil(mark.glyph, "a ring has no glyph: \(context)", file: file, line: line)
-        case .unread:
-            XCTAssertEqual(mark.shape, .dot, context, file: file, line: line)
-            try assertSameColor(mark.fill, Theme.focusMark, "dot fill: \(context)", file: file, line: line)
-            XCTAssertEqual(mark.strokeWidth, 0, accuracy: 0.001, "a dot has no outline: \(context)", file: file, line: line)
-            XCTAssertNil(mark.glyph, "a plain dot has no glyph: \(context)", file: file, line: line)
-        case .problem:
-            XCTAssertEqual(mark.shape, .warningDot, context, file: file, line: line)
-            try assertSameColor(mark.fill, Theme.focusMarkProblem, "problem dot fill: \(context)", file: file, line: line)
-            try assertSameColor(mark.glyph, Theme.focusMarkGlyph, "the cut-out '!': \(context)", file: file, line: line)
-        case .none:
-            break
-        }
-        XCTAssertEqual(item.activityToolTip, state.toolTip, "tooltip is the state's: \(context)", file: file, line: line)
-        XCTAssertFalse(item.activityMarkIsAccessibilityElement, "the mark view is never its own element: \(context)", file: file, line: line)
-    }
-
     private struct Highlight {
         let name: String
         let active: Bool
@@ -210,108 +270,409 @@ final class FocusActivityRowDrawingTests: XCTestCase {
 
     private func configure(_ item: NavTabItem, _ h: Highlight) {
         item.isActive = h.active
-        if h.blocking == 0 && h.waiting == 0 { item.setBadge(nil) }
-        else { item.setBadge(FocusBadge.needsYou(blocking: h.blocking, waiting: h.waiting)) }
+        setNeedsYou(item, blocking: h.blocking, waiting: h.waiting)
+    }
+
+    private func setNeedsYou(_ item: NavTabItem, blocking: Int, waiting: Int) {
+        if blocking == 0 && waiting == 0 { item.setBadge(nil) }
+        else { item.setBadge(FocusBadge.needsYou(blocking: blocking, waiting: waiting)) }
         relayout(item)
     }
 
-    func testEveryStateIsDrawnAsSpecifiedInBothAppearancesAndEveryHighlight() throws {
+    private func noCodebaseFocus() -> Focus {
+        var f = Focus(id: "33333333-0000-0000-0000-000000000003", agentTag: "claudia", projectPath: nil,
+                      isBuiltIn: false, org: "Personal")
+        f.noCodebase = true
+        f.workingDirectory = "/spaces/AAAA"
+        return f
+    }
+
+    func testEveryStateIsDrawnAsBarsInBothAppearancesAndEveryHighlight() throws {
         for name in appearances {
             for h in highlights {
                 let item = makeItem()
                 item.appearance = try XCTUnwrap(NSAppearance(named: name))
                 configure(item, h)
-                // Forward, then backward, so a layer left over from the previous state would show.
+                // Forward, then backward, so a bar left over from the previous state would show.
                 for (label, state) in allStates + allStates.reversed() {
                     show(item, state)
-                    try assertDrawn(item, state, "\(label), \(h.name), \(name.rawValue)")
+                    let at = "\(label), \(h.name), \(name.rawValue)"
+                    XCTAssertEqual(item.activityState, state, at)
+                    try assertBars(item, active: h.active, blocked: h.blocking > 0, waiting: h.waiting > 0, state: state, at)
+                    try assertFill(item, active: h.active, blocked: h.blocking > 0, at)
                 }
             }
         }
     }
 
-    func testTheMarkLooksTheSameWhateverTheRowsHighlight() throws {
-        for (label, state) in shownStates {
-            var seen: [NavTabItem.DrawnActivityMark] = []
-            for name in appearances {
-                for h in highlights {
-                    let item = makeItem()
-                    item.appearance = try XCTUnwrap(NSAppearance(named: name))
-                    configure(item, h)
+    func testEveryStateIsDrawnAsBarsOnBuiltInRowsToo() throws {
+        for name in appearances {
+            for h in highlights {
+                let item = makeItem(focus: builtIn("perri"), label: "Perri")
+                item.appearance = try XCTUnwrap(NSAppearance(named: name))
+                configure(item, h)
+                for (label, state) in allStates + allStates.reversed() {
                     show(item, state)
-                    seen.append(try XCTUnwrap(item.drawnActivityMark, "\(label), \(h.name), \(name.rawValue)"))
+                    let at = "built-in \(label), \(h.name), \(name.rawValue)"
+                    try assertBars(item, active: h.active, blocked: h.blocking > 0, waiting: h.waiting > 0, state: state, at)
+                    try assertFill(item, active: h.active, blocked: h.blocking > 0, at)
                 }
             }
-            XCTAssertTrue(seen.dropFirst().allSatisfy { $0 == seen[0] }, "\(label): the mark is a fixed colour, not tinted by the row")
         }
     }
 
-    func testTheThreeShapesAreDistinguishableFromEachOther() throws {
+    // (M2) Height is the non-colour cue: unread is the full slot, activity is half of it, centred; same colour.
+    func testActivityIsAHalfHeightCentredBarAndUnreadIsFullHeightInTheSameColour() throws {
+        for indented in [false, true] {
+            let item = makeItem(indented: indented)
+            let height = item.bounds.height
+            XCTAssertGreaterThan(height, 8)
+
+            show(item, .unread(count: 3))
+            let full = try XCTUnwrap(item.barFrames[3], "unread shows slot 3")
+            let fullColor = item.drawnBars[3].color
+            assertSameRect(full, NSRect(x: 9, y: 0, width: 3, height: height), "unread is the full slot")
+
+            show(item, .activity)
+            let half = try XCTUnwrap(item.barFrames[3], "activity shows slot 3")
+            let halfColor = item.drawnBars[3].color
+            assertSameRect(half, NSRect(x: 9, y: height / 4, width: 3, height: height / 2), "activity is half height, centred")
+            XCTAssertEqual(half.height, full.height / 2, accuracy: 0.01)
+            XCTAssertNotEqual(half.height, full.height, "the two read differently without colour")
+            XCTAssertEqual(half.midY, full.midY, accuracy: 0.01, "centred on the row")
+            XCTAssertEqual(half.minX, full.minX, accuracy: 0.01, "same slot")
+            try assertSameColor(halfColor, Theme.focusActivityBar, "activity colour")
+            try assertSameColor(fullColor, Theme.focusActivityBar, "unread colour")
+
+            // And back, so the height constraint does not stick.
+            show(item, .unread(count: 1))
+            assertSameRect(try XCTUnwrap(item.barFrames[3]), full, "unread is full again after activity")
+            show(item, .activity)
+            assertSameRect(try XCTUnwrap(item.barFrames[3]), half, "activity is half again after unread")
+            show(item, .none)
+            XCTAssertNil(item.barFrames[3])
+            show(item, .activity)
+            assertSameRect(try XCTUnwrap(item.barFrames[3]), half, "activity from empty is half")
+        }
+    }
+
+    func testTheUnreadCountChangesTheTooltipButNeverTheBar() throws {
         let item = makeItem()
-        var shapes: [NavTabItem.DrawnActivityMark.Shape] = []
-        for state in [FocusActivityState.activity, .unread(count: 1), .problem(.crashed)] {
+        var seen: [NSRect] = []
+        for count in [1, 4, 99, 100_000] {
+            show(item, .unread(count: count))
+            seen.append(try XCTUnwrap(item.barFrames[3], "\(count)"))
+        }
+        for frame in seen.dropFirst() { assertSameRect(frame, seen[0], "the count is in the tooltip, not the bar") }
+    }
+
+    // (M1) The slot-3 bar never moves when another bar clears.
+    func testTheActivityBarKeepsSlotThreeWhenOtherBarsClear() throws {
+        for state in [FocusActivityState.unread(count: 3), .activity] {
+            let item = makeItem()
+            item.isActive = true
+            setNeedsYou(item, blocking: 2, waiting: 7)
             show(item, state)
-            shapes.append(try XCTUnwrap(item.drawnActivityMark).shape)
+            let all = try XCTUnwrap(item.barFrames[3], "\(state)")
+            XCTAssertEqual(all.minX, 9, accuracy: 0.01, "all four bars show: \(state)")
+            XCTAssertEqual(item.barFrames.compactMap { $0 }.count, 4)
+
+            let steps: [(String, () -> Void)] = [
+                ("waiting clears", { self.setNeedsYou(item, blocking: 2, waiting: 0) }),
+                ("blocking clears", { self.setNeedsYou(item, blocking: 0, waiting: 0) }),
+                ("active clears", { item.isActive = false; self.relayout(item) }),
+            ]
+            for (what, step) in steps {
+                step()
+                let now = try XCTUnwrap(item.barFrames[3], "\(what): \(state)")
+                assertSameRect(now, all, "slot 3 did not move when \(what): \(state)")
+                XCTAssertEqual(now.minX, 9, accuracy: 0.01, "\(what): \(state)")
+            }
+            XCTAssertEqual(item.barFrames.compactMap { $0 }.count, 1, "only the activity bar is left: \(state)")
+
+            // And the other bars coming back one at a time never push it.
+            item.isActive = true; relayout(item)
+            assertSameRect(try XCTUnwrap(item.barFrames[3]), all, "active returns: \(state)")
+            setNeedsYou(item, blocking: 0, waiting: 7)
+            assertSameRect(try XCTUnwrap(item.barFrames[3]), all, "waiting returns: \(state)")
+            XCTAssertEqual(try XCTUnwrap(item.barFrames[2]).minX, 6, accuracy: 0.01)
         }
-        XCTAssertEqual(Set(shapes.map { "\($0)" }).count, 3, "ring, dot and warning dot read differently without colour")
     }
 
-    func testTheMarkIsStillDrawnBesideTheRedBlockingBarAndTheAmberWaitingBar() throws {
+    func testTheBarsAreDrawnBesideTheRedBlockingBarAndTheAmberWaitingBar() throws {
         let item = makeItem()
-        item.setBadge(FocusBadge.needsYou(blocking: 2, waiting: 7))
-        relayout(item)
+        setNeedsYou(item, blocking: 2, waiting: 7)
         show(item, .unread(count: 3))
-        let mark = try XCTUnwrap(item.drawnActivityMark)
-        XCTAssertEqual(mark.shape, .dot)
         XCTAssertEqual(item.blockingPillText, "2")
         XCTAssertEqual(item.waitingPillText, "7")
-        let slot = item.activitySlotFrame
-        XCTAssertFalse(slot.intersects(try XCTUnwrap(item.barFrames[1])))
-        XCTAssertFalse(slot.intersects(try XCTUnwrap(item.barFrames[2])))
+        try assertBars(item, active: false, blocked: true, waiting: true, state: .unread(count: 3), "blocked and waiting and unread")
+        let activityBar = try XCTUnwrap(item.barFrames[3])
+        XCTAssertFalse(activityBar.intersects(try XCTUnwrap(item.barFrames[1])))
+        XCTAssertFalse(activityBar.intersects(try XCTUnwrap(item.barFrames[2])))
     }
 
     func testSettingTheSameStateTwiceAndClearingItAreStable() throws {
         let item = makeItem()
         show(item, .unread(count: 4))
-        let first = item.drawnActivityMark
+        let first = try XCTUnwrap(item.barFrames[3])
         show(item, .unread(count: 4))
-        XCTAssertEqual(item.drawnActivityMark, first)
+        assertSameRect(try XCTUnwrap(item.barFrames[3]), first, "same state twice")
         show(item, .unread(count: 5))
-        XCTAssertEqual(item.drawnActivityMark, first, "the count is in the tooltip, not the drawing")
-        XCTAssertEqual(item.activityToolTip, "5 new messages")
+        assertSameRect(try XCTUnwrap(item.barFrames[3]), first, "the count is in the tooltip, not the drawing")
+        XCTAssertEqual(item.rowToolTip?.components(separatedBy: "\n").first, "5 new messages")
         show(item, .none)
-        XCTAssertNil(item.drawnActivityMark)
+        XCTAssertNil(item.barFrames[3])
         show(item, .none)
-        XCTAssertNil(item.drawnActivityMark)
+        XCTAssertNil(item.barFrames[3])
+        XCTAssertTrue(item.drawnBars[3].isHidden)
     }
 
-    // MARK: Where the slot is
+    // MARK: A problem folds into the red slot
 
-    func testTheActivitySlotSitsJustLeftOfTheNameAfterTheBarSlotsAndIsTheSameForEveryState() {
-        // An 8 pt square 4 pt left of the name (the same relative geometry as before the bars), clear of the
-        // three 3 pt bar slots, on the name's line.
-        for indented in [false, true] {
-            for width in [Theme.sidebarWidth, 140] {
-                let item = makeItem(width: width, indented: indented)
-                let at = "indented \(indented), \(Int(width)) pt"
-                let baseline = item.activitySlotFrame
-                XCTAssertEqual(baseline.width, 8, at)
-                XCTAssertEqual(baseline.height, 8, at)
-                XCTAssertEqual(baseline.maxX, item.nameAlignmentFrame.minX - 4, accuracy: 0.01, "the mark ends 4 pt before the name: \(at)")
-                XCTAssertGreaterThanOrEqual(baseline.minX, 9, "clear of the three bar slots (x < 9): \(at)")
-                XCTAssertEqual(baseline.midY, item.nameAlignmentFrame.midY, accuracy: 0.51, "centred on the name's line: \(at)")
-                XCTAssertLessThan(baseline.maxX, item.labelFrame.minX, "left of the name, not on or right of it: \(at)")
-                for (label, state) in allStates {
-                    show(item, state)
-                    assertSameRect(item.activitySlotFrame, baseline, "the slot does not depend on the state (\(label)): \(at)")
+    // (M3)
+    func testAProblemShowsInTheRedSlotAndLeavesTheActivitySlotEmpty() throws {
+        for name in appearances {
+            for kind in [FocusActivityState.problem(.crashed), .problem(nil), .problem(.rateLimited)] {
+                for active in [false, true] {
+                    let item = makeItem()
+                    item.appearance = try XCTUnwrap(NSAppearance(named: name))
+                    item.isActive = active
+                    show(item, kind)
+                    let at = "\(kind), active \(active), \(name.rawValue)"
+                    let red = try XCTUnwrap(item.barFrames[1], "the problem is the red bar: \(at)")
+                    assertSameRect(red, item.barSlotFrames[1], "red bar is slot 1, full height: \(at)")
+                    try assertSameColor(item.drawnBars[1].color, Theme.needsYouNow, "red: \(at)")
+                    XCTAssertNil(item.barFrames[3], "slot 3 stays empty for a problem: \(at)")
+                    XCTAssertTrue(item.drawnBars[3].isHidden, at)
+                    XCTAssertNil(item.barFrames[2], "a problem is not waiting: \(at)")
+                    XCTAssertEqual(item.barFrames[0] != nil, active, at)
+                    try assertBars(item, active: active, blocked: false, waiting: false, state: kind, at)
                 }
             }
         }
     }
 
-    func testTheNameStartsAtNameLeadingWhateverTheMarkShows() throws {
+    func testTheRedBarLeavesWhenTheProblemClearsAndSlotThreeTakesTheNewState() throws {
+        let item = makeItem()
+        show(item, .problem(.crashed))
+        XCTAssertNotNil(item.barFrames[1])
+        show(item, .unread(count: 2))
+        XCTAssertNil(item.barFrames[1], "no blocking, no problem: no red bar")
+        XCTAssertNotNil(item.barFrames[3])
+        show(item, .problem(nil))
+        XCTAssertNotNil(item.barFrames[1])
+        XCTAssertNil(item.barFrames[3], "a problem displaces unread from slot 3")
+        show(item, .none)
+        XCTAssertNil(item.barFrames[1])
+        XCTAssertNil(item.barFrames[3])
+        XCTAssertEqual(item.barFrames.compactMap { $0 }.count, 0)
+    }
+
+    // (M5) A problem alone is a red bar, not a red row.
+    func testAProblemAloneNeverShadesTheRowRed() throws {
+        for name in appearances {
+            let item = makeItem()
+            item.appearance = try XCTUnwrap(NSAppearance(named: name))
+            show(item, .problem(.crashed))
+            try assertFill(item, active: false, blocked: false, "problem alone, \(name.rawValue)")
+            if let fill = item.drawnFill, let color = NSColor(cgColor: fill) {
+                XCTAssertEqual(try rgba(color).a, 0, accuracy: 0.005, "no fill at all for a problem alone, \(name.rawValue)")
+            }
+            XCTAssertNotNil(item.barFrames[1], "but the red bar shows")
+
+            // Active keeps its own cornflower fill, not the red one.
+            item.isActive = true
+            relayout(item)
+            try assertSameColor(item.drawnFill, Theme.cornflower.withAlphaComponent(0.12), "active + problem keeps the cornflower fill, \(name.rawValue)")
+
+            // Clearing the problem restores the plain look, and a problem after a blocked row does not keep its red.
+            item.isActive = false
+            setNeedsYou(item, blocking: 1, waiting: 0)
+            try assertSameColor(item.drawnFill, Theme.blockingRowFill, "blocked row is red, \(name.rawValue)")
+            setNeedsYou(item, blocking: 0, waiting: 0)
+            try assertFill(item, active: false, blocked: false, "blocking cleared, problem remains, \(name.rawValue)")
+        }
+    }
+
+    func testBlockedAndProblemTogetherShareOneRedBarAndTheRedFill() throws {
+        for name in appearances {
+            let item = makeItem()
+            item.appearance = try XCTUnwrap(NSAppearance(named: name))
+            setNeedsYou(item, blocking: 1, waiting: 0)
+            show(item, .none)
+            let blockedOnly = try XCTUnwrap(item.barFrames[1])
+            try assertSameColor(item.drawnBars[1].color, Theme.needsYouNow, "blocked only: red bar")
+            try assertSameColor(item.drawnFill, Theme.blockingRowFill, "blocked only: red fill")
+
+            show(item, .problem(.crashed))
+            assertSameRect(try XCTUnwrap(item.barFrames[1]), blockedOnly, "both: still one red bar in slot 1")
+            XCTAssertEqual(item.barFrames.compactMap { $0 }.count, 1, "both: exactly one bar, not two reds")
+            try assertSameColor(item.drawnBars[1].color, Theme.needsYouNow, "both: red bar")
+            try assertSameColor(item.drawnFill, Theme.blockingRowFill, "both: red fill")
+
+            setNeedsYou(item, blocking: 0, waiting: 0)
+            XCTAssertNotNil(item.barFrames[1], "problem only: the red bar stays")
+            try assertFill(item, active: false, blocked: false, "problem only: no fill")
+
+            show(item, .none)
+            XCTAssertNil(item.barFrames[1], "neither: no red bar")
+            try assertFill(item, active: false, blocked: false, "neither: no fill")
+            XCTAssertEqual(item.barFrames.compactMap { $0 }.count, 0)
+        }
+    }
+
+    // MARK: The slot table
+
+    private struct RowKind {
+        let name: String
+        let focus: Focus
+        let indented: Bool
+        let noCodebase: Bool
+    }
+
+    private func rowKinds() -> [RowKind] {
+        var kinds: [RowKind] = []
+        for indented in [false, true] {
+            kinds.append(RowKind(name: "dynamic", focus: Self.dynamicFocus(), indented: indented, noCodebase: false))
+            kinds.append(RowKind(name: "dynamic no-codebase", focus: noCodebaseFocus(), indented: indented, noCodebase: true))
+            kinds.append(RowKind(name: "built-in", focus: builtIn("perri"), indented: indented, noCodebase: false))
+        }
+        return kinds
+    }
+
+    /// (M1, M2, M3, M5) Every combination of {active, blocked, waiting} x slot-3 state {none, activity, unread, a
+    /// problem} (a problem displaces slot 3), on every kind of row: each bar is in its own slot (the half bar
+    /// excepted), absent bars are hidden, slot 1 is shown iff blocked or problem, slot 3 iff unread or activity, the
+    /// name starts at the one x for its row kind, the fill is one of exactly three values chosen by (blocked,
+    /// active) alone, and the row never changes height or moves its name.
+    func testEverySlotComboKeepsEveryBarInItsSlotAndTheNameAndFillWhereTheyWere() throws {
+        let states: [(String, FocusActivityState)] = [
+            ("none", .none), ("activity", .activity), ("unread", .unread(count: 3)), ("problem", .problem(.crashed)),
+        ]
+        var combos: [(Bool, Bool, Bool, String, FocusActivityState)] = []
+        for active in [false, true] {
+            for blocked in [false, true] {
+                for waiting in [false, true] {
+                    for (label, state) in states { combos.append((active, blocked, waiting, label, state)) }
+                }
+            }
+        }
+        XCTAssertEqual(combos.count, 32)
+        for kind in rowKinds() {
+            // One row walked through every combination forward and backward, so a leftover from the previous one shows.
+            let item = makeItem(focus: kind.focus, indented: kind.indented)
+            let indent = kind.indented ? Theme.navChildIndent : 0
+            let expectedNameX = (kind.noCodebase ? 30 : 18) + indent
+            // An active row's name is semibold, so its text is wider: the baseline is per active state.
+            let baselineLabels = [false, true].map { active -> NSRect in
+                let row = makeItem(focus: kind.focus, indented: kind.indented)
+                row.isActive = active
+                relayout(row)
+                return row.labelFrame
+            }
+            let baselineSecond = item.secondaryFrame
+            let baselineHeight = item.frame.height
+            let baselineBubble = item.noCodebaseGlyphFrame
+            XCTAssertEqual(baselineBubble != nil, kind.noCodebase, "the bubble is static per focus: \(kind.name)")
+            for (active, blocked, waiting, label, state) in combos + combos.reversed() {
+                let at = "\(kind.name), indented \(kind.indented), active \(active), blocked \(blocked), waiting \(waiting), \(label)"
+                item.isActive = active
+                setNeedsYou(item, blocking: blocked ? 2 : 0, waiting: waiting ? 7 : 0)
+                show(item, state)
+                try assertBars(item, active: active, blocked: blocked, waiting: waiting, state: state, at)
+                try assertFill(item, active: active, blocked: blocked, at)
+                XCTAssertEqual(item.nameAlignmentFrame.minX, expectedNameX, accuracy: 0.01, "name x: \(at)")
+                assertSameRect(item.labelFrame, baselineLabels[active ? 1 : 0], "the name does not move: \(at)")
+                assertSameOptionalRect(item.secondaryFrame, baselineSecond, "the second line does not move: \(at)")
+                assertSameOptionalRect(item.noCodebaseGlyphFrame, baselineBubble, "the bubble does not move or hide: \(at)")
+                XCTAssertEqual(item.frame.height, baselineHeight, accuracy: 0.01, "row height: \(at)")
+                if let bubble = item.noCodebaseGlyphFrame {
+                    XCTAssertEqual(bubble.minX, 18 + indent, accuracy: 0.01, "the bubble sits after the bars: \(at)")
+                    XCTAssertEqual(bubble.size, CGSize(width: 8, height: 8), at)
+                    XCTAssertEqual(bubble.midY, item.nameAlignmentFrame.midY, accuracy: 0.51, at)
+                }
+            }
+        }
+    }
+
+    /// The fill is one of exactly three values and nothing but (blocked, active) picks it.
+    func testTheFillIsOneOfThreeValuesWhateverWaitingUnreadActivityOrProblemDo() throws {
+        let others: [(Bool, FocusActivityState)] = allStates.flatMap { [(false, $0.1), (true, $0.1)] }
+        for active in [false, true] {
+            for blocked in [false, true] {
+                let reference = makeItem()
+                reference.isActive = active
+                setNeedsYou(reference, blocking: blocked ? 1 : 0, waiting: 0)
+                let baseline = reference.drawnFill.flatMap { NSColor(cgColor: $0) }
+                for (waiting, state) in others {
+                    let item = makeItem()
+                    item.isActive = active
+                    setNeedsYou(item, blocking: blocked ? 1 : 0, waiting: waiting ? 3 : 0)
+                    show(item, state)
+                    let now = item.drawnFill.flatMap { NSColor(cgColor: $0) }
+                    let at = "active \(active), blocked \(blocked), waiting \(waiting), \(state)"
+                    try assertFill(item, active: active, blocked: blocked, at)
+                    if let baseline, let now {
+                        let a = try rgba(baseline), b = try rgba(now)
+                        XCTAssertEqual(a.r, b.r, accuracy: 0.005, at); XCTAssertEqual(a.g, b.g, accuracy: 0.005, at)
+                        XCTAssertEqual(a.b, b.b, accuracy: 0.005, at); XCTAssertEqual(a.a, b.a, accuracy: 0.005, at)
+                    } else {
+                        XCTAssertEqual(baseline == nil, now == nil, at)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: No separate mark view; where the name starts
+
+    func testNameLeadingIsEighteenAndNoActivityMarkViewExists() throws {
+        XCTAssertLessThan(NavTabItem.nameLeading, 22, "the 8 pt mark slot is gone from the name's inset")
+        XCTAssertEqual(NavTabItem.nameLeading, 18)
+        XCTAssertEqual(NavTabItem.nameLeading + Theme.navChildIndent, 30, "an indented row starts at 30")
+        XCTAssertEqual(NavTabItem.noCodebaseNameLeading, 30)
+
+        for kind in rowKinds() {
+            let item = makeItem(focus: kind.focus, indented: kind.indented)
+            let indent = kind.indented ? Theme.navChildIndent : 0
+            // Everything lit at once: every bar, the heaviest slot-3 state, then each of the others.
+            item.isActive = true
+            setNeedsYou(item, blocking: 2, waiting: 7)
+            for (label, state) in allStates {
+                show(item, state)
+                let at = "\(kind.name), indented \(kind.indented), \(label)"
+                XCTAssertEqual(item.nameAlignmentFrame.minX, (kind.noCodebase ? 30 : 18) + indent, accuracy: 0.01, at)
+                XCTAssertEqual(item.noCodebaseGlyphFrame != nil, kind.noCodebase, "bubble only on no-codebase rows: \(at)")
+                if !kind.noCodebase { XCTAssertNil(item.noCodebaseGlyphFrame, at) }
+
+                // The only visible views wholly in front of the name's inset are the bars (and the bubble).
+                let limit = (kind.noCodebase ? NavTabItem.noCodebaseNameLeading : NavTabItem.nameLeading) + indent
+                let allowed = item.barSlotFrames + [expectedHalfBar(height: item.bounds.height)] + [item.noCodebaseGlyphFrame].compactMap { $0 }
+                let lead = item.subviews.filter { !$0.isHidden && $0.frame.maxX <= limit + 0.01 && $0.frame.minX < limit - 0.01 }
+                XCTAssertLessThanOrEqual(lead.count, kind.noCodebase ? 5 : 4, "at most the four bars (and the bubble): \(at)")
+                func sameFrame(_ a: NSRect, _ b: NSRect) -> Bool {
+                    abs(a.minX - b.minX) < 0.01 && abs(a.minY - b.minY) < 0.01
+                        && abs(a.width - b.width) < 0.01 && abs(a.height - b.height) < 0.01
+                }
+                for view in lead {
+                    XCTAssertTrue(allowed.contains { sameFrame($0, view.frame) },
+                                  "a view in the leading inset that is not a bar or the bubble: \(view.frame): \(at)")
+                }
+                // No ring, dot or glyph-sized view anywhere in the row other than the bubble.
+                for view in item.subviews where !view.isHidden && view.frame.size == CGSize(width: 8, height: 8) {
+                    XCTAssertEqual(view.frame, item.noCodebaseGlyphFrame, "only the no-codebase bubble is 8 x 8: \(at)")
+                }
+            }
+        }
+        // Regular and built-in rows have no bubble at all.
+        XCTAssertNil(makeItem().noCodebaseGlyphFrame)
+        XCTAssertNil(makeItem(focus: builtIn("mother"), label: "Mother").noCodebaseGlyphFrame)
+    }
+
+    // (M4)
+    func testTheNameStartsAtNameLeadingWhateverTheBarsShow() throws {
         // The name's alignment rect (its frame less the text field's own 2 pt padding) starts at `nameLeading`,
-        // plus the child indent for a nested row, however the mark and the bars are.
+        // plus the child indent for a nested row, however the bars are.
         for (indented, focus) in [(false, Optional<Focus>.none), (true, Optional<Focus>.none),
                                   (false, Optional(builtIn("perri"))), (true, Optional(builtIn("perri")))] {
             let expected = NavTabItem.nameLeading + (indented ? Theme.navChildIndent : 0)
@@ -328,42 +689,55 @@ final class FocusActivityRowDrawingTests: XCTestCase {
         }
     }
 
-    func testTheSlotClearsTheThreeLeadingBarSlotsOnEveryRow() {
-        for indented in [false, true] {
-            let item = makeItem(indented: indented)
-            XCTAssertGreaterThanOrEqual(item.activitySlotFrame.minX, 9, "the three 3 pt bar slots take x < 9 (indented \(indented))")
-            XCTAssertGreaterThanOrEqual(item.activitySlotFrame.minY, 0)
-            XCTAssertLessThanOrEqual(item.activitySlotFrame.maxY, item.bounds.height)
+    // (M4)
+    func testTheNameNeverShiftsWhenUnreadActivityOrProblemComesAndGoes() throws {
+        for kind in rowKinds() {
+            let item = makeItem(focus: kind.focus, indented: kind.indented)
+            let at = "\(kind.name), indented \(kind.indented)"
+            let label = item.labelFrame, aligned = item.nameAlignmentFrame, second = item.secondaryFrame
+            let pill = item.pillFrame, bubble = item.noCodebaseGlyphFrame, frame = item.frame
+            for (name, state) in allStates + allStates.reversed() + [("none", FocusActivityState.none)] {
+                show(item, state)
+                assertSameRect(item.labelFrame, label, "name: \(name), \(at)")
+                assertSameRect(item.nameAlignmentFrame, aligned, "name alignment: \(name), \(at)")
+                assertSameOptionalRect(item.secondaryFrame, second, "second line: \(name), \(at)")
+                assertSameOptionalRect(item.pillFrame, pill, "pill: \(name), \(at)")
+                assertSameOptionalRect(item.noCodebaseGlyphFrame, bubble, "bubble: \(name), \(at)")
+                assertSameRect(item.frame, frame, "row height: \(name), \(at)")
+            }
         }
     }
 
     // MARK: Narrow widths
 
-    func testNarrowRowsNeverLetTheSlotOverlapTheName() {
-        // 120 pt is far narrower than the sidebar is: the bar slots and the mark slot take 22 pt (indented: more) of it.
+    func testNarrowRowsNeverLetTheBarsOverlapTheName() throws {
+        // 120 pt is far narrower than the sidebar is: the four bar slots take 12 pt and the name starts at 18 (indented: more).
         for width in stride(from: CGFloat(200), through: 120, by: -10) {
             for indented in [false, true] {
                 for withBars in [false, true] {
                     let reference = makeItem(width: width, indented: indented)
                     let item = makeItem(width: width, indented: indented)
                     if withBars {
-                        reference.setBadge(FocusBadge.needsYou(blocking: 2, waiting: 7)); relayout(reference)
-                        item.setBadge(FocusBadge.needsYou(blocking: 2, waiting: 7)); relayout(item)
+                        reference.isActive = true; setNeedsYou(reference, blocking: 2, waiting: 7)
+                        item.isActive = true; setNeedsYou(item, blocking: 2, waiting: 7)
                     }
                     let referenceLabel = reference.labelFrame
                     let referenceSecond = reference.secondaryFrame
-                    let referenceSlot = reference.activitySlotFrame
+                    let referenceSlots = reference.barSlotFrames
                     for (label, state) in shownStates + [("none", FocusActivityState.none)] {
                         show(item, state)
                         let at = "\(label), \(Int(width)) pt, indented \(indented), markers \(withBars)"
                         assertSameRect(item.labelFrame, referenceLabel, "the name did not move: \(at)")
                         assertSameOptionalRect(item.secondaryFrame, referenceSecond, "the second line did not move: \(at)")
-                        assertSameRect(item.activitySlotFrame, referenceSlot, "the slot did not move: \(at)")
-                        XCTAssertFalse(item.activitySlotFrame.intersects(item.labelFrame), "slot overlaps the name: \(at)")
-                        XCTAssertLessThan(item.activitySlotFrame.maxX, item.nameAlignmentFrame.minX, at)
-                        XCTAssertGreaterThanOrEqual(item.activitySlotFrame.minX, 0, "slot inside the row: \(at)")
-                        if let second = item.secondaryFrame {
-                            XCTAssertFalse(item.activitySlotFrame.intersects(second), "slot overlaps the second line: \(at)")
+                        assertSameRect(item.frame, reference.frame, "row height: \(at)")
+                        for (a, b) in zip(item.barSlotFrames, referenceSlots) { assertSameRect(a, b, "the slots did not move: \(at)") }
+                        try assertBars(item, active: withBars, blocked: withBars, waiting: withBars, state: state, at)
+                        XCTAssertGreaterThanOrEqual(item.nameAlignmentFrame.minX, 12, "the name starts after the four slots: \(at)")
+                        for frame in item.barFrames.compactMap({ $0 }) {
+                            XCTAssertFalse(frame.intersects(item.labelFrame), "a bar overlaps the name: \(at)")
+                            XCTAssertLessThanOrEqual(frame.maxX, 12.01, "bars stay in the four slots: \(at)")
+                            XCTAssertGreaterThanOrEqual(frame.minX, 0, "bar inside the row: \(at)")
+                            if let second = item.secondaryFrame { XCTAssertFalse(frame.intersects(second), "a bar overlaps the second line: \(at)") }
                         }
                     }
                 }
@@ -373,7 +747,7 @@ final class FocusActivityRowDrawingTests: XCTestCase {
 
     // MARK: Built-in rows keep their own pill
 
-    func testABuiltInRowsMarkSitsBesideItsOwnPillWithoutMovingEitherOrTheName() throws {
+    func testABuiltInRowsBarsSitBesideItsOwnPillWithoutMovingEitherOrTheName() throws {
         for focus in Focus.builtIns {
             let tag = focus.agentTag
             let plain = makeItem(focus: focus, label: tag.capitalized)
@@ -389,9 +763,12 @@ final class FocusActivityRowDrawingTests: XCTestCase {
                 assertSameRect(try XCTUnwrap(item.pillFrame), pill, "own pill of \(tag), \(label)")
                 assertSameRect(item.labelFrame, plain.labelFrame, "name of \(tag), \(label)")
                 assertSameOptionalRect(item.secondaryFrame, plain.secondaryFrame, "second line of \(tag), \(label)")
-                XCTAssertFalse(item.activitySlotFrame.intersects(try XCTUnwrap(item.pillFrame)), "\(tag) \(label)")
-                XCTAssertLessThan(item.activitySlotFrame.maxX, item.pillFrame!.minX, "the mark is at the other end from the pill")
-                XCTAssertNotNil(item.drawnActivityMark, "\(tag) \(label)")
+                assertSameRect(item.frame, plain.frame, "row height of \(tag), \(label)")
+                try assertBars(item, active: false, blocked: false, waiting: false, state: state, "\(tag) \(label)")
+                for bar in item.barFrames.compactMap({ $0 }) {
+                    XCTAssertFalse(bar.intersects(try XCTUnwrap(item.pillFrame)), "\(tag) \(label)")
+                    XCTAssertLessThan(bar.maxX, item.pillFrame!.minX, "the bars are at the other end from the pill")
+                }
             }
         }
     }
@@ -402,47 +779,96 @@ final class FocusActivityRowDrawingTests: XCTestCase {
 
     // MARK: Tooltip
 
-    func testTheTooltipSaysWhatTheMarkMeans() {
-        let cases: [(FocusActivityState, String?)] = [
-            (.none, nil),
-            (.activity, "Activity since you last looked"),
-            (.unread(count: 1), "1 new message"),
-            (.unread(count: 3), "3 new messages"),
-            (.unread(count: 100_000), "100000 new messages"),
-            (.problem(.crashed), "Problem: the session crashed"),
-            (.problem(.rateLimited), "Problem: a turn hit a usage limit"),
-            (.problem(nil), "Problem: something went wrong"),
+    private func needsYou(_ item: NavTabItem, _ blocking: Int, _ waiting: Int) { setNeedsYou(item, blocking: blocking, waiting: waiting) }
+
+    /// The row's tooltip is the counts, then what the state says, then the branch (a regular row has no second
+    /// line, so the tooltip carries it); each present part on its own line.
+    func testTheTooltipJoinsCountsThenTheStateThenTheBranch() {
+        let cases: [(String, Int, Int, FocusActivityState, String?)] = [
+            ("none", 0, 0, .none, "main"),
+            ("blocked", 1, 0, .none, "1 approval blocking\nmain"),
+            ("blocked 2, waiting 7", 2, 7, .none, "2 approvals blocking, 7 items waiting\nmain"),
+            ("problem", 0, 0, .problem(.crashed), "Problem: the session crashed\nmain"),
+            ("blocked and problem", 1, 0, .problem(.crashed), "1 approval blocking\nProblem: the session crashed\nmain"),
+            ("unread", 0, 0, .unread(count: 3), "3 new messages\nmain"),
+            ("unread 1", 0, 0, .unread(count: 1), "1 new message\nmain"),
+            ("activity", 0, 0, .activity, "Activity since you last looked\nmain"),
+            ("everything", 2, 7, .unread(count: 3), "2 approvals blocking, 7 items waiting\n3 new messages\nmain"),
+        ]
+        for (name, blocking, waiting, state, tip) in cases {
+            let item = makeItem()
+            needsYou(item, blocking, waiting)
+            show(item, state)
+            XCTAssertEqual(item.rowToolTip, tip, name)
+        }
+    }
+
+    func testARegularRowWithNoBranchHasATooltipOnlyWhenThereIsSomethingToSay() {
+        let item = makeItem(branch: "")
+        XCTAssertNil(item.rowToolTip, "nothing to say")
+        show(item, .none)
+        XCTAssertNil(item.rowToolTip)
+        show(item, .unread(count: 3))
+        XCTAssertEqual(item.rowToolTip, "3 new messages")
+        show(item, .problem(.crashed))
+        XCTAssertEqual(item.rowToolTip, "Problem: the session crashed")
+        needsYou(item, 1, 0)
+        XCTAssertEqual(item.rowToolTip, "1 approval blocking\nProblem: the session crashed")
+        show(item, .none)
+        needsYou(item, 0, 0)
+        XCTAssertNil(item.rowToolTip)
+    }
+
+    func testTheTooltipSaysWhatTheBarsMean() {
+        let cases: [(FocusActivityState, String)] = [
+            (.none, "main"),
+            (.activity, "Activity since you last looked\nmain"),
+            (.unread(count: 1), "1 new message\nmain"),
+            (.unread(count: 3), "3 new messages\nmain"),
+            (.unread(count: 100_000), "100000 new messages\nmain"),
+            (.problem(.crashed), "Problem: the session crashed\nmain"),
+            (.problem(.rateLimited), "Problem: a turn hit a usage limit\nmain"),
+            (.problem(nil), "Problem: something went wrong\nmain"),
         ]
         for (state, tip) in cases {
             let item = makeItem()
             show(item, state)
-            XCTAssertEqual(item.activityToolTip, tip, "\(state)")
+            XCTAssertEqual(item.rowToolTip, tip, "\(state)")
         }
     }
 
     func testTheTooltipFollowsTheState() {
         let item = makeItem()
         show(item, .unread(count: 3))
-        XCTAssertEqual(item.activityToolTip, "3 new messages")
+        XCTAssertEqual(item.rowToolTip, "3 new messages\nmain")
         show(item, .problem(.crashed))
-        XCTAssertEqual(item.activityToolTip, "Problem: the session crashed")
+        XCTAssertEqual(item.rowToolTip, "Problem: the session crashed\nmain")
         show(item, .unread(count: 4))
-        XCTAssertEqual(item.activityToolTip, "4 new messages")
+        XCTAssertEqual(item.rowToolTip, "4 new messages\nmain")
         show(item, .none)
-        XCTAssertNil(item.activityToolTip)
+        XCTAssertEqual(item.rowToolTip, "main", "back to just the branch")
+    }
+
+    func testABuiltInRowsTooltipHasNoSecondaryLine() {
+        // A built-in draws its own second line, so its tooltip carries only the counts and the state.
+        let item = makeItem(focus: builtIn("perri"), label: "Perri", branch: "main")
+        XCTAssertNil(item.rowToolTip)
+        show(item, .unread(count: 3))
+        XCTAssertEqual(item.rowToolTip, "3 new messages")
+        show(item, .problem(.crashed))
+        XCTAssertEqual(item.rowToolTip, "Problem: the session crashed")
+        needsYou(item, 1, 0)
+        XCTAssertEqual(item.rowToolTip, "1 approval blocking\nProblem: the session crashed")
+        show(item, .activity)
+        XCTAssertEqual(item.rowToolTip, "1 approval blocking\nActivity since you last looked")
+        show(item, .none)
+        needsYou(item, 0, 0)
+        XCTAssertNil(item.rowToolTip)
     }
 
     // MARK: Accessibility
 
     private let attentionBadge = FocusBadge(pill: "1", detail: "1 awaiting", level: .attention, accessibilityLabel: "Mother, 1 awaiting")
-
-    func testTheMarkViewIsNeverItsOwnAccessibilityElement() {
-        let item = makeItem()
-        for (label, state) in allStates {
-            show(item, state)
-            XCTAssertFalse(item.activityMarkIsAccessibilityElement, label)
-        }
-    }
 
     func testARowWithNoBadgeAndNoActivityAddsNothingToItsAccessibility() {
         // A regular focus row is always one element labelled with its name (#448); a built-in row with
@@ -609,9 +1035,10 @@ final class FocusActivityRowSidebarTests: XCTestCase {
         let secondary: NSRect?
         let bars: [NSRect?]
         let slots: [NSRect]
+        let nameAlignment: NSRect
         let ownPill: NSRect?
         let attentionDot: NSRect?
-        let slot: NSRect
+        let bubble: NSRect?
     }
 
     private static let e2eWindowID = 9_000_011
@@ -728,21 +1155,21 @@ final class FocusActivityRowSidebarTests: XCTestCase {
     private func documentHeight(_ sidebar: Sidebar) throws -> CGFloat { try documentView(sidebar).frame.height }
 
     private func shot(_ item: NavTabItem) -> Shot {
-        Shot(frame: item.frame, label: item.labelFrame, secondary: item.secondaryFrame, bars: item.barFrames, slots: item.barSlotFrames, ownPill: item.pillFrame,
-             attentionDot: item.attentionDotFrame, slot: item.activitySlotFrame)
+        Shot(frame: item.frame, label: item.labelFrame, secondary: item.secondaryFrame, bars: item.barFrames, slots: item.barSlotFrames,
+             nameAlignment: item.nameAlignmentFrame, ownPill: item.pillFrame, attentionDot: item.attentionDotFrame,
+             bubble: item.noCodebaseGlyphFrame)
     }
 
     private func assertSameShot(_ a: Shot, _ b: Shot, _ context: String, file: StaticString = #filePath, line: UInt = #line) {
         assertSameRect(a.frame, b.frame, "row frame (height!): \(context)", file: file, line: line)
         assertSameRect(a.label, b.label, "name: \(context)", file: file, line: line)
         assertSameOptionalRect(a.secondary, b.secondary, "second line: \(context)", file: file, line: line)
-        XCTAssertEqual(a.bars.count, b.bars.count, "bar count: \(context)", file: file, line: line)
-        for (index, pair) in zip(a.bars, b.bars).enumerated() {
-            assertSameOptionalRect(pair.0, pair.1, "bar \(index): \(context)", file: file, line: line)
-        }
+        assertSameRect(a.nameAlignment, b.nameAlignment, "name alignment: \(context)", file: file, line: line)
+        // The bars' own frames legitimately differ by state (they are checked against the rules, not the baseline).
+        XCTAssertEqual(a.bars.count, 4, "four bar frames: \(context)", file: file, line: line)
+        assertSameOptionalRect(a.bubble, b.bubble, "bubble: \(context)", file: file, line: line)
         assertSameOptionalRect(a.ownPill, b.ownPill, "own pill: \(context)", file: file, line: line)
         assertSameOptionalRect(a.attentionDot, b.attentionDot, "attention dot: \(context)", file: file, line: line)
-        assertSameRect(a.slot, b.slot, "slot: \(context)", file: file, line: line)
         XCTAssertEqual(a.slots.count, b.slots.count, "slot count: \(context)", file: file, line: line)
         for (x, y) in zip(a.slots, b.slots) { assertSameRect(x, y, "bar slot: \(context)", file: file, line: line) }
     }
@@ -806,7 +1233,7 @@ final class FocusActivityRowSidebarTests: XCTestCase {
 
     // MARK: Nothing moves
 
-    func testFlippingTheMarkNeverMovesAnythingInTheRealRows() throws {
+    func testFlippingTheStateNeverMovesAnythingInTheRealRows() throws {
         for width in [Theme.sidebarWidth, 140, 220] {
             for d in decorations {
                 let sidebar = makeSidebar(width: width)
@@ -826,13 +1253,16 @@ final class FocusActivityRowSidebarTests: XCTestCase {
                     for (item, before) in zip(now, baseline) {
                         assertSameShot(shot(item), before, "\(item.focus.id), \(label), \(d.name), \(Int(width)) pt")
                         XCTAssertEqual(item.activityState, state, "\(item.focus.id) was refreshed in place")
-                        XCTAssertEqual(item.drawnActivityMark != nil, state != FocusActivityState.none, "\(item.focus.id), \(label)")
+                        try assertBars(item, active: item.isActive, blocked: item.blockingPillText != nil,
+                                       waiting: item.waitingPillText != nil, state: state,
+                                       "\(item.focus.id), \(label), \(d.name), \(Int(width)) pt")
                     }
                 }
                 flip(sidebar, to: .none)
                 for (item, before) in zip(try items(sidebar), baseline) {
                     assertSameShot(shot(item), before, "back to none: \(item.focus.id), \(d.name), \(Int(width)) pt")
-                    XCTAssertNil(item.drawnActivityMark)
+                    try assertBars(item, active: item.isActive, blocked: item.blockingPillText != nil,
+                                   waiting: item.waitingPillText != nil, state: .none, "back to none: \(item.focus.id), \(d.name)")
                 }
             }
         }
@@ -856,7 +1286,7 @@ final class FocusActivityRowSidebarTests: XCTestCase {
 
     // MARK: Geometry that a pinned-height helper cannot fake
 
-    func testTheSlotNeverTouchesAnythingElseInARealRow() throws {
+    func testTheBarsNeverTouchAnythingElseInARealRow() throws {
         for width in [Theme.sidebarWidth, 140] {
             for d in decorations {
                 for highlighted in [false, true] {
@@ -870,25 +1300,23 @@ final class FocusActivityRowSidebarTests: XCTestCase {
                         }
                         settle(sidebar.window, turns: 4)
                     }
-                    for (label, state) in shownStates {
+                    for (label, state) in allStates {
                         flip(sidebar, to: state)
                         for item in try items(sidebar) {
                             let at = "\(item.focus.id), \(label), \(d.name), highlighted \(highlighted), \(Int(width)) pt"
-                            let slot = item.activitySlotFrame
-                            XCTAssertEqual(item.activityMarkFrame, slot, "a shown mark is in the slot: \(at)")
-                            XCTAssertTrue(item.bounds.insetBy(dx: -0.01, dy: -0.01).contains(slot), "inside the row: \(at)")
-                            XCTAssertLessThan(slot.maxX, item.labelFrame.minX, "left of the name: \(at)")
-                            XCTAssertLessThan(slot.maxX, item.nameAlignmentFrame.minX, "before the name: \(at)")
-                            XCTAssertEqual(slot.midY, item.nameAlignmentFrame.midY, accuracy: 0.51, "centred on the name line: \(at)")
-                            XCTAssertFalse(slot.intersects(item.labelFrame), "overlaps the name: \(at)")
-                            if let second = item.secondaryFrame { XCTAssertFalse(slot.intersects(second), "overlaps the second line: \(at)") }
-                            if let dot = item.attentionDotFrame { XCTAssertFalse(slot.intersects(dot), "overlaps the attention dot: \(at)") }
-                            for other in (item.barFrames + [item.pillFrame]).compactMap({ $0 }) {
-                                XCTAssertFalse(slot.intersects(other), "overlaps a bar or a pill: \(at)")
+                            try assertBars(item, active: item.isActive, blocked: item.blockingPillText != nil,
+                                           waiting: item.waitingPillText != nil, state: state, at)
+                            for bar in item.barFrames.compactMap({ $0 }) {
+                                XCTAssertTrue(item.bounds.insetBy(dx: -0.01, dy: -0.01).contains(bar), "inside the row: \(at)")
+                                XCTAssertLessThanOrEqual(bar.maxX, 12.01, "inside the four bar slots: \(at)")
+                                XCTAssertLessThan(bar.maxX, item.labelFrame.minX, "left of the name: \(at)")
+                                XCTAssertLessThan(bar.maxX, item.nameAlignmentFrame.minX, "before the name: \(at)")
+                                XCTAssertFalse(bar.intersects(item.labelFrame), "overlaps the name: \(at)")
+                                if let second = item.secondaryFrame { XCTAssertFalse(bar.intersects(second), "overlaps the second line: \(at)") }
+                                if let dot = item.attentionDotFrame { XCTAssertFalse(bar.intersects(dot), "overlaps the attention dot: \(at)") }
+                                if let pill = item.pillFrame { XCTAssertFalse(bar.intersects(pill), "overlaps a pill: \(at)") }
+                                if let bubble = item.noCodebaseGlyphFrame { XCTAssertFalse(bar.intersects(bubble), "overlaps the bubble: \(at)") }
                             }
-                            let bars = NSRect(x: 0, y: 0, width: 9, height: item.bounds.height)
-                            XCTAssertFalse(slot.intersects(bars), "overlaps the leading bar slots: \(at)")
-                            XCTAssertGreaterThanOrEqual(slot.minX, 9, at)
                         }
                     }
                 }
@@ -896,13 +1324,13 @@ final class FocusActivityRowSidebarTests: XCTestCase {
         }
     }
 
-    func testNoMarkMeansNoMarkFrameButTheSlotIsStillReserved() throws {
+    func testWithNoStateTheFourSlotsAreStillReservedAndSlotThreeIsEmpty() throws {
         let sidebar = makeSidebar()
         for item in try items(sidebar) {
-            XCTAssertNil(item.activityMarkFrame, item.focus.id)
-            XCTAssertEqual(item.activitySlotFrame.size, CGSize(width: 8, height: 8), item.focus.id)
-            XCTAssertEqual(item.activitySlotFrame.maxX, item.nameAlignmentFrame.minX - 4, accuracy: 0.01, item.focus.id)
-            XCTAssertLessThan(item.activitySlotFrame.maxX, item.nameAlignmentFrame.minX, item.focus.id)
+            XCTAssertEqual(item.barSlotFrames.count, 4, item.focus.id)
+            XCTAssertNil(item.barFrames[3], "no activity bar: \(item.focus.id)")
+            XCTAssertGreaterThanOrEqual(item.nameAlignmentFrame.minX, NavTabItem.nameLeading, item.focus.id)
+            XCTAssertLessThanOrEqual(item.barSlotFrames[3].maxX, item.nameAlignmentFrame.minX - 6, "the name is 6 pt after the slots: \(item.focus.id)")
         }
     }
 
@@ -919,14 +1347,14 @@ final class FocusActivityRowSidebarTests: XCTestCase {
             switch item.focus.id {
             case "farow-2":
                 XCTAssertEqual(item.activityState, .unread(count: 2))
-                XCTAssertEqual(item.drawnActivityMark?.shape, .dot)
-                XCTAssertEqual(item.activityToolTip, "2 new messages")
+                try assertBars(item, active: item.isActive, blocked: item.blockingPillText != nil, waiting: item.waitingPillText != nil, state: .unread(count: 2), "unread: full bar in slot 3")
+                XCTAssertTrue(item.rowToolTip?.components(separatedBy: "\n").contains("2 new messages") == true, "tooltip carries the count")
             case "perri":
                 XCTAssertEqual(item.activityState, .problem(.apiError))
-                XCTAssertEqual(item.drawnActivityMark?.shape, .warningDot)
+                try assertBars(item, active: item.isActive, blocked: item.blockingPillText != nil, waiting: item.waitingPillText != nil, state: .problem(.apiError), "problem: red bar, slot 3 empty")
             default:
                 XCTAssertEqual(item.activityState, FocusActivityState.none, item.focus.id)
-                XCTAssertNil(item.drawnActivityMark, item.focus.id)
+                try assertBars(item, active: item.isActive, blocked: item.blockingPillText != nil, waiting: item.waitingPillText != nil, state: .none, item.focus.id)
             }
         }
 
@@ -935,7 +1363,7 @@ final class FocusActivityRowSidebarTests: XCTestCase {
         sidebar.tabBar.refreshActivity()
         for item in try items(sidebar) where item.focus.id == "farow-2" {
             XCTAssertEqual(item.activityState, .activity)
-            XCTAssertEqual(item.drawnActivityMark?.shape, .ring)
+            try assertBars(item, active: item.isActive, blocked: item.blockingPillText != nil, waiting: item.waitingPillText != nil, state: .activity, "activity: half bar in slot 3")
         }
         for item in try items(sidebar) where item.focus.id == "perri" {
             XCTAssertEqual(item.activityState, .problem(.apiError))
@@ -980,13 +1408,13 @@ final class FocusActivityRowSidebarTests: XCTestCase {
 
         ingest(counters(7, 5))
         waitUntil { self.settle(sidebar.window, turns: 1); return (try? row().activityState) == .unread(count: 2) }
-        XCTAssertEqual(try row().drawnActivityMark?.shape, .dot, "the row follows the coordinator's change")
-        XCTAssertEqual(try row().activityToolTip, "2 new messages")
+        try assertBars(try row(), active: try row().isActive, blocked: try row().blockingPillText != nil, waiting: try row().waitingPillText != nil, state: .unread(count: 2), "the row follows the coordinator's change")
+        XCTAssertTrue(try row().rowToolTip?.components(separatedBy: "\n").contains("2 new messages") == true)
 
         AppStore.shared.focusActivity.reportWindow(
             id: Self.e2eWindowID, sighting: FocusWindowSighting(tag: tag, isKey: true, isVisible: true))
         waitUntil { self.settle(sidebar.window, turns: 1); return (try? row().activityState) == FocusActivityState.none }
-        XCTAssertNil(try row().drawnActivityMark, "looking at the focus clears its mark")
+        try assertBars(try row(), active: try row().isActive, blocked: try row().blockingPillText != nil, waiting: try row().waitingPillText != nil, state: .none, "looking at the focus clears its bar")
 
         ingest(counters(9, 7))
         settle(sidebar.window, turns: 3)
@@ -996,7 +1424,7 @@ final class FocusActivityRowSidebarTests: XCTestCase {
         ingest(counters(9, 7))      // the refresh that leaving asks for: what was watched stays unflagged
         ingest(counters(10, 7))
         waitUntil { self.settle(sidebar.window, turns: 1); return (try? row().activityState) == .activity }
-        XCTAssertEqual(try row().drawnActivityMark?.shape, .ring)
+        try assertBars(try row(), active: try row().isActive, blocked: try row().blockingPillText != nil, waiting: try row().waitingPillText != nil, state: .activity, "activity is the half bar")
     }
 }
 
@@ -1006,37 +1434,51 @@ final class FocusActivityColorTests: XCTestCase {
 
     private static let nonText = 3.0
 
-    func testTheThreeColoursAreExactlyTheSpecifiedOnes() throws {
-        let mark = try rgba(Theme.focusMark), problem = try rgba(Theme.focusMarkProblem), glyph = try rgba(Theme.focusMarkGlyph)
-        XCTAssertEqual(mark.r, 130 / 255, accuracy: 0.003)
-        XCTAssertEqual(mark.g, 150 / 255, accuracy: 0.003)
-        XCTAssertEqual(mark.b, 190 / 255, accuracy: 0.003)
-        XCTAssertEqual(mark.a, 1, accuracy: 0.001)
-        XCTAssertEqual(problem.r, 204 / 255, accuracy: 0.003)
-        XCTAssertEqual(problem.g, 150 / 255, accuracy: 0.003)
-        XCTAssertEqual(problem.b, 80 / 255, accuracy: 0.003)
-        XCTAssertEqual(problem.a, 1, accuracy: 0.001)
-        let bg = try rgba(Theme.bg)
-        XCTAssertEqual(glyph.r, bg.r, accuracy: 0.003)
-        XCTAssertEqual(glyph.g, bg.g, accuracy: 0.003)
-        XCTAssertEqual(glyph.b, bg.b, accuracy: 0.003)
+    func testTheActivityBarAndTheBubbleAreExactlyTheSpecifiedColours() throws {
+        let bar = try rgba(Theme.focusActivityBar), bubble = try rgba(Theme.focusMark)
+        XCTAssertEqual(bar.r, 210 / 255, accuracy: 0.003)
+        XCTAssertEqual(bar.g, 220 / 255, accuracy: 0.003)
+        XCTAssertEqual(bar.b, 240 / 255, accuracy: 0.003)
+        XCTAssertEqual(bar.a, 1, accuracy: 0.001)
+        XCTAssertEqual(bubble.r, 130 / 255, accuracy: 0.003)
+        XCTAssertEqual(bubble.g, 150 / 255, accuracy: 0.003)
+        XCTAssertEqual(bubble.b, 190 / 255, accuracy: 0.003)
+        XCTAssertEqual(bubble.a, 1, accuracy: 0.001)
     }
 
-    func testTheMarkColoursAreNotAnyOfTheColoursTheRowAlreadyUses() throws {
+    func testTheActivityBarIsNotAnyColourTheRowAlreadyUses() throws {
+        let taken: [(String, NSColor)] = [
+            ("blocking red", Theme.needsYouNow), ("amber", Theme.amber), ("yellow marker", Theme.waitingPillText),
+            ("purple decision dot", Theme.attention),
+        ]
+        let m = try rgba(Theme.focusActivityBar)
+        for (name, other) in taken {
+            let o = try rgba(other)
+            let distance = abs(m.r - o.r) + abs(m.g - o.g) + abs(m.b - o.b)
+            XCTAssertGreaterThan(distance, 0.15, "the activity bar must not read as \(name)")
+        }
+    }
+
+    func testTheNoCodebaseBubbleIsNotAnyColourTheRowAlreadyUses() throws {
         let taken: [(String, NSColor)] = [
             ("blocking red", Theme.needsYouNow), ("amber", Theme.amber), ("yellow marker", Theme.waitingPillText),
             ("purple decision dot", Theme.attention), ("cornflower", Theme.cornflower),
         ]
-        for (mineName, mine) in [("focusMark", Theme.focusMark), ("focusMarkProblem", Theme.focusMarkProblem)] {
-            let m = try rgba(mine)
-            for (name, other) in taken {
-                let o = try rgba(other)
-                let distance = abs(m.r - o.r) + abs(m.g - o.g) + abs(m.b - o.b)
-                XCTAssertGreaterThan(distance, 0.15, "\(mineName) must not read as \(name)")
-            }
+        let m = try rgba(Theme.focusMark)
+        for (name, other) in taken {
+            let o = try rgba(other)
+            XCTAssertGreaterThan(abs(m.r - o.r) + abs(m.g - o.g) + abs(m.b - o.b), 0.15, "the bubble must not read as \(name)")
         }
-        let a = try rgba(Theme.focusMark), b = try rgba(Theme.focusMarkProblem)
-        XCTAssertGreaterThan(abs(a.r - b.r) + abs(a.g - b.g) + abs(a.b - b.b), 0.3, "a problem is not the quiet mark's colour")
+    }
+
+    func testTheActivityBarCannotBeMistakenForTheActiveBar() throws {
+        // Slot 3 sits two slots from slot 0 (cornflower): the two must differ in lightness and in colour.
+        let bar = Theme.focusActivityBar, active = Theme.cornflower
+        let ratio = try contrast(bar, active)
+        XCTAssertGreaterThanOrEqual(ratio, 1.8, "luminance difference between the activity bar and the active bar: \(ratio)")
+        let a = try rgba(bar), c = try rgba(active)
+        let distance = abs(a.r - c.r) + abs(a.g - c.g) + abs(a.b - c.b)
+        XCTAssertGreaterThanOrEqual(distance, 0.5, "RGB distance between the activity bar and the active bar: \(distance)")
     }
 
     private func nonTextRatios() throws -> [String: Double] {
@@ -1048,14 +1490,13 @@ final class FocusActivityColorTests: XCTestCase {
         ]
         var result: [String: Double] = [:]
         for (name, backdrop) in backdrops {
-            result["mark on \(name)"] = try contrast(Theme.focusMark, backdrop)
-            result["problem dot on \(name)"] = try contrast(Theme.focusMarkProblem, backdrop)
+            result["activity bar on \(name)"] = try contrast(Theme.focusActivityBar, backdrop)
+            result["bubble on \(name)"] = try contrast(Theme.focusMark, backdrop)
         }
-        result["glyph on the problem dot"] = try contrast(Theme.focusMarkGlyph, Theme.focusMarkProblem)
         return result
     }
 
-    func testTheMarkMeetsThreeToOneOnEveryRowBackdropInBothAppearances() throws {
+    func testTheActivityBarAndTheBubbleMeetThreeToOneOnEveryRowBackdropInBothAppearances() throws {
         var perAppearance: [NSAppearance.Name: [String: Double]] = [:]
         for name in appearances {
             let appearance = try XCTUnwrap(NSAppearance(named: name))
@@ -1065,7 +1506,7 @@ final class FocusActivityColorTests: XCTestCase {
                 do { computed = try nonTextRatios() } catch { failure = error }
             }
             if let failure { throw failure }
-            XCTAssertEqual(computed.count, 7)
+            XCTAssertEqual(computed.count, 6)
             for (pair, ratio) in computed {
                 XCTAssertGreaterThanOrEqual(ratio, Self.nonText, "\(pair) under \(name.rawValue): \(ratio)")
             }
