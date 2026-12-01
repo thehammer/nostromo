@@ -37,8 +37,6 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use super::acceptances::Standing;
-use crate::approvals::broker::DeviceAnswerResult;
-use crate::approvals::wire::QuestionAnswer;
 use super::activity_log::{is_outcome_reason, ActivityLog, GateClass, RefusalGate};
 use super::clock::ActClock;
 use super::proof::{self, PublicKey};
@@ -47,6 +45,8 @@ use super::{
     loggable, ActKind, ActRefusal, ActState, ActivityEntry, ActivityKind, ACT_DEDUPE_TTL,
     ACT_MAX_STATUS_IDS, LOG_ACTION_ID_MAX, LOG_DEVICE_ID_MAX, LOG_TAG_MAX,
 };
+use crate::approvals::broker::DeviceAnswerResult;
+use crate::approvals::wire::QuestionAnswer;
 use crate::ipc::chat_safe::{self, QUESTION_TEXT_CAP};
 use crate::ipc::devices::{DeviceKind, Egress};
 use crate::ipc::protocol::{ClientMsg, ServerMsg};
@@ -485,7 +485,12 @@ impl ActExecutor {
     fn do_answer(&self, device_id: &str, name: &str, kind: DeviceKind, action: &Action<'_>) {
         let action_id = action.proof.action_id.as_str();
         let Some(a) = action.answer else {
-            return self.settle(device_id, action_id, ActState::Refused, Some(ActRefusal::Malformed));
+            return self.settle(
+                device_id,
+                action_id,
+                ActState::Refused,
+                Some(ActRefusal::Malformed),
+            );
         };
         let tag = action.tag;
         let label = a.option_label;
@@ -549,7 +554,11 @@ impl ActExecutor {
             return refused(ActRefusal::Malformed);
         };
         if card.multi_select
-            || card.options.get(a.option_index as usize).map(String::as_str) != Some(label)
+            || card
+                .options
+                .get(a.option_index as usize)
+                .map(String::as_str)
+                != Some(label)
         {
             return refused(ActRefusal::Malformed);
         }

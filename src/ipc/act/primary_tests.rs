@@ -270,7 +270,8 @@ fn result_msg(host: &str, action_id: &str, state: ActState) -> ServerMsg {
         reason: None,
         at_ms: 1,
         server_time_ms: 2,
-        by: None, choice: None,
+        by: None,
+        choice: None,
     }
 }
 

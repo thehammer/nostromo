@@ -93,8 +93,8 @@ const MAX_PREVIEW_WALKS: usize = 2;
 const RULE_MATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 use super::wire::{
     clean_note, AgentWire, AnswerRefusal, ApprovalDecision, ApprovalFlags, ApprovalOption,
-    ApprovalPreviewWire, ApprovalRequestWire, DecisionKind, PreviewState, RefusalChannel,
-    QuestionAnswer, RuleScopeChoice, SessionRuleCandidateWire, SessionRuleWire, SubagentWire,
+    ApprovalPreviewWire, ApprovalRequestWire, DecisionKind, PreviewState, QuestionAnswer,
+    RefusalChannel, RuleScopeChoice, SessionRuleCandidateWire, SessionRuleWire, SubagentWire,
 };
 use super::ApprovalsPaths;
 use crate::data::work::is_invisible;
@@ -1681,7 +1681,14 @@ impl ApprovalBroker {
                 .pending
                 .iter()
                 .find(|(_, p)| p.held && p.ident.tool_use_id.as_deref() == Some(tool_use_id))
-                .map(|(id, p)| (id.clone(), p.ident.tag.clone(), p.input.clone(), p.wire.clone()));
+                .map(|(id, p)| {
+                    (
+                        id.clone(),
+                        p.ident.tag.clone(),
+                        p.input.clone(),
+                        p.wire.clone(),
+                    )
+                });
             match found {
                 Some(found) => found,
                 None => {
@@ -2319,11 +2326,7 @@ impl Inner {
             lock(&self.state).remember_ended(request_id, outcome.as_str());
         }
         if pending.held {
-            let (tool, target) = pending
-                .wire
-                .as_ref()
-                .map(stall_subject)
-                .unwrap_or_default();
+            let (tool, target) = pending.wire.as_ref().map(stall_subject).unwrap_or_default();
             let answered = outcome == Outcome::Answered;
             let tool_name = pending
                 .wire
@@ -3412,7 +3415,11 @@ pub fn is_answerable_question(wire: &ApprovalRequestWire) -> bool {
 /// The first thing a decision's answers chose: a label, else the free text.
 fn first_choice(answers: &[QuestionAnswer]) -> Option<String> {
     let first = answers.first()?;
-    first.selected.first().cloned().or_else(|| first.other.clone())
+    first
+        .selected
+        .first()
+        .cloned()
+        .or_else(|| first.other.clone())
 }
 
 fn now_ms() -> u64 {

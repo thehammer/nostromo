@@ -37,7 +37,6 @@ use crate::ipc::act::executor::{
     ActExecutor, ActTarget, CardView, HeldQuestion, LaterTurn, StopResult,
 };
 use crate::ipc::chat_safe::{chat_safe, is_chat_safe};
-use crate::ipc::stream_json::TurnBlock;
 use crate::ipc::devices::{Egress, SatelliteAdmin};
 use crate::ipc::peer::{
     outbound, outbound_for_personal_host, redact_for_uplink_metadata, withheld_msg, PeerTrust,
@@ -50,6 +49,7 @@ use crate::ipc::router::{
     ingest_from_satellite, server_msg_host, server_msg_tag, MsgTag, SatelliteRecord,
 };
 use crate::ipc::server::{message_matches_topics, LocalDispatch};
+use crate::ipc::stream_json::TurnBlock;
 use crate::ipc::uplink_wire::UplinkFrame;
 
 use super::ws::FEATURE_UPLINK;
@@ -848,7 +848,12 @@ impl UplinkRelay {
                 closed: store.closed_tags(),
             });
         }
-        for tag in a.present.values().map(|(t, _)| t.clone()).collect::<std::collections::BTreeSet<_>>() {
+        for tag in a
+            .present
+            .values()
+            .map(|(t, _)| t.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+        {
             let _ = tx.send(presence_frame(&a.present, &tag));
         }
     }
@@ -2430,10 +2435,12 @@ fn handle_request_from(
     // A paired device's attach also gets the Act tier's read-only frames; an
     // accepted Act device is shown as present on the focus while it is attached.
     let view = (!refused && attach_tag.is_some())
-        .then(|| device_id.map(|device_id| ActAttach {
-            relay: Arc::clone(&env.relay),
-            device_id,
-        }))
+        .then(|| {
+            device_id.map(|device_id| ActAttach {
+                relay: Arc::clone(&env.relay),
+                device_id,
+            })
+        })
         .flatten();
     let task = tokio::spawn(serve_routed(RoutedRead {
         rx,
@@ -2509,15 +2516,18 @@ async fn serve_routed(read: RoutedRead) {
     // The frames of the Act tier follow the attach: which of them were sent.
     let mut act_view = AttachView::default();
     // Present on the focus while attached, when the device is accepted here.
-    let _present = view.as_ref().zip(attach_tag.as_deref()).and_then(|(v, tag)| {
-        v.relay.is_accepted(&v.device_id)?;
-        let name = v.relay.device_name(&v.device_id)?;
-        v.relay.device_present(&reply_id, tag, &name);
-        Some(PresenceGuard {
-            relay: Arc::clone(&v.relay),
-            id: reply_id.clone(),
-        })
-    });
+    let _present = view
+        .as_ref()
+        .zip(attach_tag.as_deref())
+        .and_then(|(v, tag)| {
+            v.relay.is_accepted(&v.device_id)?;
+            let name = v.relay.device_name(&v.device_id)?;
+            v.relay.device_present(&reply_id, tag, &name);
+            Some(PresenceGuard {
+                relay: Arc::clone(&v.relay),
+                id: reply_id.clone(),
+            })
+        });
     let started = tokio::time::Instant::now();
     // An attach is checked on a timer too, so a focus that turns sensitive
     // while its session is idle stops being served within a tick.
@@ -2587,7 +2597,15 @@ async fn serve_routed(read: RoutedRead) {
         let Some(m) = frame else {
             // A tick: the questions, stalls and gate may have changed with no frame.
             if let (Some(v), Some(tag)) = (&view, attach_tag.as_deref()) {
-                send_act_frames(&mut act_view, &v.relay, &dispatch, &shared, &out, &reply_id, tag);
+                send_act_frames(
+                    &mut act_view,
+                    &v.relay,
+                    &dispatch,
+                    &shared,
+                    &out,
+                    &reply_id,
+                    tag,
+                );
             }
             continue;
         };
@@ -2623,7 +2641,15 @@ async fn serve_routed(read: RoutedRead) {
         // After every frame (so after the snapshot a new attach starts with)
         // and every tick: what changed in the questions, the stalls and the gate.
         if let (Some(v), Some(tag)) = (&view, attach_tag.as_deref()) {
-            send_act_frames(&mut act_view, &v.relay, &dispatch, &shared, &out, &reply_id, tag);
+            send_act_frames(
+                &mut act_view,
+                &v.relay,
+                &dispatch,
+                &shared,
+                &out,
+                &reply_id,
+                tag,
+            );
         }
     }
     dispatch.close_routed(&key);

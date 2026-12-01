@@ -219,9 +219,9 @@ pub fn later_user_turn(turns: &[Turn], turn_index: usize) -> Option<&Turn> {
 
 /// Has the result of tool call `tool_use_id` been recorded?
 pub fn has_result(turns: &[Turn], tool_use_id: &str) -> bool {
-    turns.iter().flat_map(|t| t.blocks.iter()).any(|b| {
-        matches!(b, TurnBlock::ToolResult { tool_use_id: Some(id), .. } if id == tool_use_id)
-    })
+    turns.iter().flat_map(|t| t.blocks.iter()).any(
+        |b| matches!(b, TurnBlock::ToolResult { tool_use_id: Some(id), .. } if id == tool_use_id),
+    )
 }
 
 /// What was last sent on one attach, so only changes are sent again.

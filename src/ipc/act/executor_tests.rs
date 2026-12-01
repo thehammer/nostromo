@@ -38,10 +38,10 @@ use super::acceptances::Standing;
 use super::activity_log::{ActivityLog, MAX_BYTES, MAX_LINE_BYTES};
 use super::clock::ActClock;
 use super::executor::{ActExecutor, ActTarget, CardView, HeldQuestion, OutcomeMsg, StopResult};
-use crate::approvals::broker::DeviceAnswerResult;
-use crate::approvals::wire::QuestionAnswer;
 use super::proof::testing::TestKey;
 use super::{ActKind, ActProof, ActRefusal, ActState, ActivityEntry, ActivityKind};
+use crate::approvals::broker::DeviceAnswerResult;
+use crate::approvals::wire::QuestionAnswer;
 use crate::ipc::devices::{DeviceKind, Egress};
 use crate::ipc::protocol::{ClientMsg, QueueResultCode, ServerMsg};
 use crate::ipc::session_manager::{

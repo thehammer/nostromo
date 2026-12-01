@@ -607,7 +607,10 @@ impl LocalDispatch {
     }
 
     /// The approval requests held for a human on `tag` (read-only).
-    pub(super) fn held_approvals(&self, tag: &str) -> Vec<crate::approvals::wire::ApprovalRequestWire> {
+    pub(super) fn held_approvals(
+        &self,
+        tag: &str,
+    ) -> Vec<crate::approvals::wire::ApprovalRequestWire> {
         self.broker()
             .map(|b| b.held_for_tag(tag))
             .unwrap_or_default()

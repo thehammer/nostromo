@@ -8,8 +8,8 @@
 //! [`activity_log`]; the primary's router of actions is [`primary`].
 
 pub mod acceptances;
-pub mod attach_view;
 pub mod activity_log;
+pub mod attach_view;
 pub mod clock;
 pub mod executor;
 #[cfg(test)]
