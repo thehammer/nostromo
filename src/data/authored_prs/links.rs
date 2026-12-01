@@ -2,8 +2,11 @@
 //! linked to (a picker choice) and which focus was last told about it.
 //!
 //! Persisted at `<state_root>/authored-pr-links.json`, mode 0600, keyed by
-//! lowercased `owner/name#number`. An entry holds a link `{tag, at}` and a
-//! told record `{tag, at, attention_key}` and **nothing else**: no title,
+//! lowercased `owner/name#number`. An entry holds a link `{tag, at}`, a
+//! session claim `claim {tag, at}` (a focus said it opened the PR with
+//! `nostromo.claim_pr`), `withdrawn {tag, at}` (the user removed a session's
+//! claim; sessions may not claim the PR again) and a told record
+//! `{tag, at, attention_key}` and **nothing else**: no title,
 //! branch, check or comment data (SP5). Entries end when the PR is seen merged
 //! or closed, or when nothing has touched them for 30 days and the PR is gone;
 //! there are at most 500, the oldest dropped first.
@@ -15,6 +18,7 @@ use std::sync::Mutex;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::snapshot::Via;
 use crate::mother::origin::{load_json_checked, write_private};
 
 pub const MAX_ENTRIES: usize = 500;
@@ -39,17 +43,43 @@ pub struct Entry {
     pub link: Option<LinkRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub told: Option<ToldRecord>,
+    /// A session's claim (`nostromo.claim_pr`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<LinkRecord>,
+    /// The user removed a session's claim; `tag` is the claimant removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<LinkRecord>,
 }
 
 impl Entry {
     fn newest(&self) -> Option<DateTime<Utc>> {
-        self.link
-            .as_ref()
-            .map(|l| l.at)
+        [&self.link, &self.claim, &self.withdrawn]
             .into_iter()
+            .flatten()
+            .map(|l| l.at)
             .chain(self.told.as_ref().map(|t| t.at))
             .max()
     }
+
+    /// The record that decides the owner: the user's link, else a claim.
+    pub fn owner_record(&self) -> Option<(&LinkRecord, Via)> {
+        match (&self.link, &self.claim) {
+            (Some(l), _) => Some((l, Via::Linked)),
+            (None, Some(c)) => Some((c, Via::Claimed)),
+            _ => None,
+        }
+    }
+}
+
+/// Why a session claim was not taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimRefusal {
+    /// The user linked the PR; `same_tag` when the link is to the claimant.
+    Linked { same_tag: bool },
+    /// The user removed a session's claim.
+    Withdrawn,
+    /// Another focus holds a claim.
+    ClaimedByOther,
 }
 
 /// `owner/name#number`, lowercased.
@@ -88,7 +118,9 @@ impl AuthoredPrStore {
     }
 
     fn persist(&self, entries: &mut BTreeMap<String, Entry>) {
-        entries.retain(|_, e| e.link.is_some() || e.told.is_some());
+        entries.retain(|_, e| {
+            e.link.is_some() || e.told.is_some() || e.claim.is_some() || e.withdrawn.is_some()
+        });
         if entries.len() > MAX_ENTRIES {
             let mut by_age: Vec<(DateTime<Utc>, String)> = entries
                 .iter()
@@ -123,26 +155,102 @@ impl AuthoredPrStore {
         self.lock().get(key).cloned()
     }
 
+    /// The user's link. It replaces any session claim and clears a
+    /// withdrawal: the user always wins.
     pub fn link(&self, key: &str, tag: &str, now: DateTime<Utc>) {
         let mut g = self.lock();
-        g.entry(key.to_owned()).or_default().link = Some(LinkRecord {
+        let e = g.entry(key.to_owned()).or_default();
+        e.link = Some(LinkRecord {
             tag: tag.to_owned(),
             at: now,
         });
+        e.claim = None;
+        e.withdrawn = None;
         self.persist(&mut g);
     }
 
-    /// Remove the link; `true` when there was one.
-    pub fn unlink(&self, key: &str) -> bool {
+    /// The user's unlink: remove the link, or a session's claim (then
+    /// `withdrawn` records whose it was, so a session cannot undo it). `true`
+    /// when a link or a claim was removed.
+    pub fn unlink(&self, key: &str, now: DateTime<Utc>) -> bool {
         let mut g = self.lock();
-        let had = g
-            .get_mut(key)
-            .map(|e| e.link.take().is_some())
-            .unwrap_or(false);
+        let Some(e) = g.get_mut(key) else {
+            return false;
+        };
+        let had_link = e.link.take().is_some();
+        let claim = e.claim.take();
+        if let Some(c) = &claim {
+            e.withdrawn = Some(LinkRecord {
+                tag: c.tag.clone(),
+                at: now,
+            });
+        }
+        let had = had_link || claim.is_some();
         if had {
             self.persist(&mut g);
         }
         had
+    }
+
+    /// Record a session's claim for `tag`, atomically. `replaceable` is the
+    /// tag of a claim held by a closed focus that may be replaced.
+    /// `Ok(true)` when written, `Ok(false)` when `tag` already holds it.
+    pub fn claim(
+        &self,
+        key: &str,
+        tag: &str,
+        now: DateTime<Utc>,
+        replaceable: Option<&str>,
+    ) -> Result<bool, ClaimRefusal> {
+        let mut g = self.lock();
+        let e = g.entry(key.to_owned()).or_default();
+        let refusal = if let Some(l) = &e.link {
+            Some(ClaimRefusal::Linked {
+                same_tag: l.tag == tag,
+            })
+        } else if e.withdrawn.is_some() {
+            Some(ClaimRefusal::Withdrawn)
+        } else {
+            None
+        };
+        let result = match (refusal, &e.claim) {
+            (Some(r), _) => Err(r),
+            (None, Some(c)) if c.tag == tag => Ok(false),
+            (None, Some(c)) if Some(c.tag.as_str()) != replaceable => {
+                Err(ClaimRefusal::ClaimedByOther)
+            }
+            _ => {
+                e.claim = Some(LinkRecord {
+                    tag: tag.to_owned(),
+                    at: now,
+                });
+                Ok(true)
+            }
+        };
+        if matches!(result, Ok(true)) {
+            self.persist(&mut g);
+        } else if g.get(key).is_some_and(|e| *e == Entry::default()) {
+            g.remove(key);
+        }
+        result
+    }
+
+    /// Release `tag`'s own claim. `Ok(true)` when removed, `Ok(false)` when
+    /// there was none, `Err` when another tag holds it (nothing changes).
+    pub fn release_claim(&self, key: &str, tag: &str) -> Result<bool, ()> {
+        let mut g = self.lock();
+        let Some(e) = g.get_mut(key) else {
+            return Ok(false);
+        };
+        match &e.claim {
+            None => Ok(false),
+            Some(c) if c.tag == tag => {
+                e.claim = None;
+                self.persist(&mut g);
+                Ok(true)
+            }
+            Some(_) => Err(()),
+        }
     }
 
     pub fn told(&self, key: &str, tag: &str, now: DateTime<Utc>, attention_key: &str) {
@@ -240,8 +348,8 @@ mod tests {
         let store = AuthoredPrStore::open(dir.path());
         store.link("o/n#1", "a", t(0));
         store.told("o/n#1", "a", t(1), "k");
-        assert!(store.unlink("o/n#1"));
-        assert!(!store.unlink("o/n#1"));
+        assert!(store.unlink("o/n#1", t(2)));
+        assert!(!store.unlink("o/n#1", t(3)));
         let e = store.get("o/n#1").unwrap();
         assert!(e.link.is_none() && e.told.is_some());
         std::fs::write(dir.path().join("authored-pr-links.json"), "{not json").unwrap();

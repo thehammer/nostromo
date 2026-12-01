@@ -212,6 +212,8 @@ pub enum OwnerKind {
 pub enum Via {
     MotherJob,
     Linked,
+    /// A session claimed it with `nostromo.claim_pr`.
+    Claimed,
     OnBranch,
 }
 
@@ -484,6 +486,7 @@ mod tests {
         assert_eq!(word(OwnerKind::MotherJob), "mother_job");
         assert_eq!(word(OwnerKind::OnBranch), "on_branch");
         assert_eq!(word(Via::MotherJob), "mother_job");
+        assert_eq!(word(Via::Claimed), "claimed");
         assert_eq!(word(RelayState::CatchingUp), "catching_up");
         assert_eq!(word(RelayState::NotConfigured), "not_configured");
         assert_eq!(word(PollState::RateLimited), "rate_limited");

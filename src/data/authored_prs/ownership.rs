@@ -1,8 +1,9 @@
 //! Which focus owns a PR. Pure: facts in, an [`Owner`] out.
 //!
 //! Evidence, in order: a Mother job whose verified origin is a focus and whose
-//! PR is this one; a link the user made (slice 3; the map is empty for now);
-//! an open focus whose working copy is on the PR's repo and head branch.
+//! PR is this one; a link the user made, or a claim a session made with
+//! `nostromo.claim_pr` (same rank as a link, but never final: see below); an
+//! open focus whose working copy is on the PR's repo and head branch.
 //! Never guess: two plausible owners are `ambiguous`.
 
 use std::collections::{BTreeMap, HashMap};
@@ -36,12 +37,23 @@ pub struct WorkingCopy {
     pub branch: Option<String>,
 }
 
-/// A link the user made between a PR and a focus (slice 3).
+/// A link the user made between a PR and a focus ([`Via::Linked`]), or a
+/// claim a session made ([`Via::Claimed`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Link {
     pub tag: String,
     pub name: String,
     pub open: bool,
+    pub via: Via,
+}
+
+/// The owner kind a claim of this evidence resolves to.
+pub fn kind_of(via: Via) -> OwnerKind {
+    match via {
+        Via::MotherJob => OwnerKind::MotherJob,
+        Via::Linked | Via::Claimed => OwnerKind::Linked,
+        Via::OnBranch => OwnerKind::OnBranch,
+    }
 }
 
 struct Claim {
@@ -143,7 +155,7 @@ pub fn resolve(
                 tag: link.tag.clone(),
                 name: name_of(&link.name),
                 open: link.open,
-                via: Via::Linked,
+                via: link.via,
                 job_id: None,
             });
         }
@@ -180,14 +192,12 @@ pub fn resolve(
     // would otherwise leave the row ambiguous (PRD 26/36: the operator's
     // decision is final until they unlink). A link to a closed focus is no
     // decision about who works on it now, so it stays an ordinary claim. When
-    // a Mother job names the same focus, that job is the named evidence.
-    if let Some(link) = links.get(key).filter(|l| l.open) {
+    // a Mother job names the same focus, that job is the named evidence. A
+    // session's claim is never final: it is an ordinary claim.
+    if let Some(link) = links.get(key).filter(|l| l.open && l.via == Via::Linked) {
         if let Some(c) = claims.iter().find(|c| c.tag == link.tag) {
             return Owner {
-                kind: match c.via {
-                    Via::Linked => OwnerKind::Linked,
-                    _ => OwnerKind::MotherJob,
-                },
+                kind: kind_of(c.via),
                 tag: Some(c.tag.clone()),
                 name: Some(c.name.clone()),
                 job_id: c.job_id.clone(),
@@ -219,10 +229,7 @@ pub fn resolve(
         }
         if c.open {
             return Owner {
-                kind: match c.via {
-                    Via::Linked => OwnerKind::Linked,
-                    _ => OwnerKind::MotherJob,
-                },
+                kind: kind_of(c.via),
                 tag: Some(c.tag.clone()),
                 name: Some(c.name.clone()),
                 job_id: c.job_id.clone(),
@@ -647,6 +654,7 @@ mod tests {
                 tag: "alpha".into(),
                 name: "Alpha".into(),
                 open: true,
+                via: Via::Linked,
             },
         );
         let o = resolve(
@@ -692,6 +700,7 @@ mod tests {
                 tag: tag.into(),
                 name: tag.into(),
                 open,
+                via: Via::Linked,
             },
         )])
     }
