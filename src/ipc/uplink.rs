@@ -1285,11 +1285,17 @@ fn spawn_with_clock(env: Env, clock: Clock) {
         #[cfg(test)]
         panic_next_publish: false,
     }));
+    // Subscribed here, not in the task: a broadcast right after `spawn` must
+    // not be missed. A restart after a panic subscribes afresh.
+    let mut first_rx = Some(env.tx.subscribe());
     tokio::spawn(supervised_task("filter", {
         let tx = env.tx.clone();
         let shared = Arc::clone(&shared);
         let dispatch = env.dispatch.clone();
-        move || filter_task(tx.subscribe(), Arc::clone(&shared), dispatch.clone())
+        move || {
+            let rx = first_rx.take().unwrap_or_else(|| tx.subscribe());
+            filter_task(rx, Arc::clone(&shared), dispatch.clone())
+        }
     }));
     let live = Liveness::new(clock, env.timings.watchdog_slack);
     tokio::spawn(watchdog(
