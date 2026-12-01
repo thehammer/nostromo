@@ -1147,7 +1147,10 @@ async fn watchdog(live: Arc<Liveness>, tick: Duration, slack: Duration) {
             st.due_by = now + slack;
             stalled
         };
-        warn!("uplink stalled for {}s; forcing a redial", stalled.as_secs());
+        warn!(
+            "uplink stalled for {}s; forcing a redial",
+            stalled.as_secs()
+        );
         live.restart.notify_one();
     }
 }
@@ -3300,6 +3303,251 @@ mod tests {
         let gaps: Vec<u64> = starts.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
         // 1 and 2 (failures), then 1 (reset by the long session), 1, 2.
         assert_eq!(gaps, [1, 2, 1, 1, 2]);
+    }
+
+    // ── the redial after a sleep: watchdog, wall clock, bounded writes ────────
+
+    /// Everything `tracing` logs on this thread while the guard lives (a
+    /// `current_thread` test runtime runs its spawned tasks on the test's thread).
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogBuf;
+
+        fn make_writer(&'a self) -> LogBuf {
+            self.clone()
+        }
+    }
+
+    impl LogBuf {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    fn capture_logs() -> (LogBuf, tracing::subscriber::DefaultGuard) {
+        let buf = LogBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(buf.clone())
+            .finish();
+        (buf, tracing::subscriber::set_default(subscriber))
+    }
+
+    const WATCHDOG_TICK: Duration = Duration::from_secs(15);
+
+    /// A reconnect loop whose first attempt `first` decides what it does and
+    /// whose later ones end at once with `NoUplink` (a ten minute wait), and how
+    /// many attempts it has made.
+    fn loop_with_first_attempt<Fut>(
+        live: &Arc<Liveness>,
+        first: impl FnOnce(Arc<Liveness>) -> Fut + Send + 'static,
+    ) -> (
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    )
+    where
+        Fut: std::future::Future<Output = SessionEnd> + Send + 'static,
+    {
+        use std::sync::atomic::AtomicUsize;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&attempts);
+        let for_attempt = Arc::clone(live);
+        let for_loop = Arc::clone(live);
+        let mut first = Some(first);
+        let task = tokio::spawn(async move {
+            reconnect_loop(
+                move || {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    let first = first.take();
+                    let live = Arc::clone(&for_attempt);
+                    async move {
+                        match first {
+                            Some(f) => f(live).await,
+                            None => SessionEnd::NoUplink,
+                        }
+                    }
+                },
+                &for_loop,
+                TEST_SLACK,
+            )
+            .await
+        });
+        (attempts, task)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_watchdog_forces_a_redial_when_an_attempt_never_finishes() {
+        let (logs, _guard) = capture_logs();
+        let live = paused_live(&Arc::new(AtomicU64::new(0)));
+        // An attempt parked in an await nothing will ever wake.
+        let (attempts, task) =
+            loop_with_first_attempt(&live, |_| std::future::pending::<SessionEnd>());
+        let dog = tokio::spawn(watchdog(Arc::clone(&live), WATCHDOG_TICK, TEST_SLACK));
+
+        // Not yet overdue: the loop said it would be done within TEST_SLACK.
+        tokio::time::sleep(TEST_SLACK - Duration::from_secs(5)).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(!logs.text().contains("stalled"), "{}", logs.text());
+
+        // Overdue at the first watchdog tick past it: a fresh dial.
+        tokio::time::sleep(Duration::from_secs(5) + WATCHDOG_TICK * 2).await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "the watchdog did not make the loop dial again"
+        );
+        let text = logs.text();
+        let stalled: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("uplink stalled for"))
+            .collect();
+        assert_eq!(stalled.len(), 1, "{text}");
+        assert!(stalled[0].contains("WARN"), "{}", stalled[0]);
+        assert!(
+            stalled[0].contains("uplink stalled for 135s; forcing a redial"),
+            "{}",
+            stalled[0]
+        );
+        task.abort();
+        dog.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_watchdog_leaves_a_connected_session_alone_however_long_it_lasts() {
+        let (logs, _guard) = capture_logs();
+        let live = paused_live(&Arc::new(AtomicU64::new(0)));
+        let (attempts, task) = loop_with_first_attempt(&live, |live| async move {
+            live.set_connected(true);
+            std::future::pending::<SessionEnd>().await
+        });
+        let dog = tokio::spawn(watchdog(Arc::clone(&live), WATCHDOG_TICK, TEST_SLACK));
+
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(!logs.text().contains("stalled"), "{}", logs.text());
+        task.abort();
+        dog.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wall_clock_jump_during_the_backoff_does_not_postpone_the_retry() {
+        let jump = Arc::new(AtomicU64::new(0));
+        let live = paused_live(&jump);
+        let starts = Arc::new(Mutex::new(Vec::<tokio::time::Instant>::new()));
+        let seen = Arc::clone(&starts);
+        let looping = Arc::clone(&live);
+        // Every attempt ends `NoUplink`: a ten minute wait, by the clock.
+        let task = tokio::spawn(async move {
+            reconnect_loop(
+                move || {
+                    seen.lock().unwrap().push(tokio::time::Instant::now());
+                    async { SessionEnd::NoUplink }
+                },
+                &looping,
+                TEST_SLACK,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(starts.lock().unwrap().len(), 1, "waiting");
+
+        // The machine sleeps for ten minutes: the wall clock moves, tokio's
+        // monotonic clock does not.
+        jump.store(NO_UPLINK_RETRY.as_secs(), Ordering::SeqCst);
+        tokio::time::sleep(WALL_POLL + Duration::from_secs(1)).await;
+        let starts = starts.lock().unwrap();
+        assert_eq!(
+            starts.len(),
+            2,
+            "ten minutes of sleep passed on the wall clock and the retry was still waiting"
+        );
+        assert!(
+            starts[1] - starts[0] < Duration::from_secs(30),
+            "{starts:?}"
+        );
+        task.abort();
+    }
+
+    /// The Mac's own kernel buffers hold only so much: with the peer's receive
+    /// buffer shrunk, a few MB written to a peer that reads nothing do not fit.
+    async fn wedged_ws() -> (Ws, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let size: libc::c_int = 1;
+        // SAFETY: a plain setsockopt on a descriptor the listener keeps open,
+        // with a pointer to a live c_int of the size passed.
+        unsafe {
+            libc::setsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(&listener),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                std::ptr::addr_of!(size).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        let port = listener.local_addr().unwrap().port();
+        // Upgrades, then reads nothing and closes nothing for as long as it lives.
+        let peer = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let _ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        (ws, peer)
+    }
+
+    fn a_frame_no_socket_buffer_holds() -> UplinkFrame {
+        UplinkFrame::Reply {
+            id: "x".repeat(32 * 1024 * 1024),
+            msg: ServerMsg::Pong,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_to_a_peer_that_reads_nothing_fails_at_its_deadline_instead_of_blocking() {
+        let (mut ws, _peer) = wedged_ws().await;
+        let sent = tokio::time::timeout(
+            Duration::from_secs(10),
+            send_frame(
+                &mut ws,
+                &a_frame_no_socket_buffer_holds(),
+                Duration::from_millis(200),
+            ),
+        )
+        .await
+        .expect("send_frame is still blocked on a peer that reads nothing, 10 s on");
+        assert!(sent.is_err(), "the write cannot have completed: {sent:?}");
+    }
+
+    #[tokio::test]
+    async fn dropping_a_stream_whose_peer_answers_nothing_takes_no_longer_than_its_deadline() {
+        let (mut ws, _peer) = wedged_ws().await;
+        // The big frame is left half written: the close frame cannot follow it.
+        // (Not `send_frame`: this test is about `close_bounded` alone.)
+        let big = serde_json::to_string(&a_frame_no_socket_buffer_holds()).unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(100), ws.send(Message::Text(big))).await;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            close_bounded(ws, Duration::from_millis(200)),
+        )
+        .await
+        .expect("close_bounded is still waiting for a peer that answers nothing, 10 s on");
     }
 
     #[cfg(unix)]
