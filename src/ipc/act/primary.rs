@@ -108,8 +108,11 @@ struct RouterState {
     /// Ids a status read asked a host about: (host, action id) to the device.
     status: HashMap<(String, String), (String, Instant)>,
     limits: HashMap<String, DeviceLimits>,
-    /// Audit notices per device: a flood of refusals is not echoed to the host.
+    /// Refusal lines (and audit notices) per device: a flood is counted, not
+    /// written line by line.
     audits: HashMap<String, Bucket>,
+    /// Refusals of each device counted since its last logged one.
+    suppressed: HashMap<String, u32>,
 }
 
 /// What the router needs from the hub it belongs to.
@@ -272,6 +275,32 @@ impl ActRouter {
                 server_time_ms: now_ms,
             },
         );
+        // Every refusal is counted in the log, and a flood (a copied token
+        // signing nothing) cannot evict other lines: past the rate, refusals
+        // are counted and the next logged line carries how many (`suppressed`).
+        // The echo to the host follows the same rate.
+        let now = self.clock.mono();
+        let (allowed, suppressed) = {
+            let mut st = self.state.lock().unwrap();
+            let allowed = st
+                .audits
+                .entry(device_id.to_string())
+                .or_insert_with(|| {
+                    Bucket::new(1.0, 20.0, Duration::from_secs(u32::MAX as u64), now)
+                })
+                .take(now)
+                == Verdict::Allow;
+            let count = st.suppressed.entry(device_id.to_string()).or_default();
+            if allowed {
+                (true, std::mem::take(count))
+            } else {
+                *count = count.saturating_add(1);
+                (false, 0)
+            }
+        };
+        if !allowed {
+            return;
+        }
         self.log.append(&ActivityEntry {
             ts: self.clock.now_utc(),
             device_id: device_id.to_string(),
@@ -283,22 +312,10 @@ impl ActRouter {
             action_id: bounded(&action_id),
             result: Some(ActState::Refused),
             reason: Some(reason),
+            suppressed,
         });
-        // Every refusal is logged (a flood is bounded by the log's size cap).
-        // The echo to the host is rate-limited per device: a copied token
-        // signing nothing must not make a satellite write without end.
-        let now = self.clock.mono();
-        let echo = self
-            .state
-            .lock()
-            .unwrap()
-            .audits
-            .entry(device_id.to_string())
-            .or_insert_with(|| Bucket::new(1.0, 20.0, Duration::from_secs(u32::MAX as u64), now))
-            .take(now)
-            == Verdict::Allow;
         // The host it named hears it too, if it is a connected personal one.
-        if echo && hub.router().host_egress(action.host) == Some(Egress::Personal) {
+        if hub.router().host_egress(action.host) == Some(Egress::Personal) {
             hub.router().send_server_to_host_if_personal(
                 action.host,
                 ServerMsg::DeviceActAudit {

@@ -564,6 +564,7 @@ impl ActExecutor {
             action_id: action_id.to_string(),
             result,
             reason,
+            suppressed: 0,
         }
     }
 

@@ -288,4 +288,13 @@ pub struct ActivityEntry {
     pub result: Option<ActState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<ActRefusal>,
+    /// On a refusal line: how many more refusals of this device came since
+    /// its last logged line and were counted here instead of one line each
+    /// (a flood never evicts other lines).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub suppressed: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }

@@ -258,6 +258,7 @@ mod tests {
             action_id: action.into(),
             result: Some(ActState::Refused),
             reason: Some(ActRefusal::RateLimited),
+            suppressed: 0,
         }
     }
 
