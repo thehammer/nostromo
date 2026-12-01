@@ -11397,3 +11397,197 @@ mod merged_turns_wire_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod act_send_wire_tests {
+    use super::*;
+    use crate::ipc::act::{ActKind, ActProof, ActRefusal, ActState};
+
+    fn proof() -> ActProof {
+        ActProof {
+            action_id: "6f1b0f6e-6f0c-4a39-8d55-0c4b1f0a9a11".into(),
+            created_at_ms: 1_795_000_000_000,
+            sig: "c2ln".into(),
+        }
+    }
+
+    fn round_trip_client(msg: ClientMsg) -> serde_json::Value {
+        let json = serde_json::to_value(&msg).unwrap();
+        let back: ClientMsg = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&back).unwrap(), json);
+        json
+    }
+
+    fn round_trip_server(msg: ServerMsg) -> serde_json::Value {
+        let json = serde_json::to_value(&msg).unwrap();
+        let back: ServerMsg = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&back).unwrap(), json);
+        json
+    }
+
+    #[test]
+    fn the_device_action_verbs_round_trip_under_their_wire_names() {
+        let send = round_trip_client(ClientMsg::DeviceActSend {
+            host: "kobe".into(),
+            tag: "cody-1".into(),
+            text: "hi".into(),
+            proof: proof(),
+        });
+        assert_eq!(send["type"], "device_act_send");
+        assert_eq!(send["proof"]["created_at_ms"], 1_795_000_000_000u64);
+        let stop = round_trip_client(ClientMsg::DeviceActStop {
+            host: "kobe".into(),
+            tag: "cody-1".into(),
+            turn_id: Some("t3".into()),
+            proof: proof(),
+        });
+        assert_eq!(stop["type"], "device_act_stop");
+        let status = round_trip_client(ClientMsg::DeviceActStatus {
+            host: "kobe".into(),
+            action_ids: vec!["a".into()],
+        });
+        assert_eq!(status["type"], "device_act_status");
+        let q = round_trip_client(ClientMsg::DeviceActivityQuery {
+            request_id: "r".into(),
+            since_ms: None,
+            limit: Some(10),
+            operator_nonce: Some("n".into()),
+        });
+        assert_eq!(q["type"], "device_activity_query");
+    }
+
+    #[test]
+    fn a_stop_without_a_turn_id_decodes() {
+        let stop: ClientMsg = serde_json::from_value(serde_json::json!({
+            "type": "device_act_stop",
+            "host": "kobe",
+            "tag": "cody-1",
+            "proof": {"action_id": "a", "created_at_ms": 1, "sig": "s"},
+        }))
+        .unwrap();
+        assert!(matches!(stop, ClientMsg::DeviceActStop { turn_id: None, .. }));
+    }
+
+    #[test]
+    fn a_result_round_trips_and_an_unknown_reason_decodes_as_unknown() {
+        let r = round_trip_server(ServerMsg::DeviceActResult {
+            action_id: "a".into(),
+            host: "kobe".into(),
+            state: ActState::Refused,
+            reason: Some(ActRefusal::StoppedOnHost),
+            at_ms: 1,
+            server_time_ms: 2,
+        });
+        assert_eq!(r["type"], "device_act_result");
+        assert_eq!(r["state"], "refused");
+        assert_eq!(r["reason"], "stopped_on_host");
+        let future: ServerMsg = serde_json::from_value(serde_json::json!({
+            "type": "device_act_result",
+            "action_id": "a",
+            "host": "kobe",
+            "state": "refused",
+            "reason": "phase_of_the_moon",
+            "at_ms": 1,
+            "server_time_ms": 1,
+        }))
+        .unwrap();
+        assert!(matches!(
+            future,
+            ServerMsg::DeviceActResult {
+                reason: Some(ActRefusal::Unknown),
+                ..
+            }
+        ));
+        let audit = round_trip_server(ServerMsg::DeviceActAudit {
+            device_id: "d".into(),
+            tag: "t".into(),
+            kind: ActKind::Stop,
+            action_id: "a".into(),
+            reason: ActRefusal::NotAct,
+            at_ms: 1,
+        });
+        assert_eq!(audit["kind"], "stop");
+        round_trip_server(ServerMsg::DeviceActivity {
+            request_id: "r".into(),
+            entries: vec![],
+        });
+    }
+
+    #[test]
+    fn every_state_and_reason_has_its_snake_case_name() {
+        for (s, name) in [
+            (ActState::Received, "received"),
+            (ActState::Queued, "queued"),
+            (ActState::Delivered, "delivered"),
+            (ActState::TakenBack, "taken_back"),
+            (ActState::Stopped, "stopped"),
+            (ActState::NotRunning, "not_running"),
+            (ActState::Refused, "refused"),
+            (ActState::Lost, "lost"),
+            (ActState::Unknown, "unknown"),
+        ] {
+            assert_eq!(serde_json::to_value(s).unwrap(), name);
+        }
+        for r in [
+            ActRefusal::NotAct,
+            ActRefusal::Revoked,
+            ActRefusal::NotAccepted,
+            ActRefusal::BadProof,
+            ActRefusal::Expired,
+            ActRefusal::ClockSkew,
+            ActRefusal::RateLimited,
+            ActRefusal::HostUnreachable,
+            ActRefusal::EgressMetadata,
+            ActRefusal::FocusClosed,
+            ActRefusal::TooLong,
+            ActRefusal::SlashCommand,
+            ActRefusal::StoppedOnHost,
+            ActRefusal::SessionEnded,
+            ActRefusal::Malformed,
+        ] {
+            assert_eq!(serde_json::to_value(r).unwrap(), r.as_str());
+        }
+    }
+
+    #[test]
+    fn a_device_queue_entry_names_its_device_and_a_typed_one_carries_no_device_name() {
+        let entry = |kind, device_name: Option<&str>| QueueEntryWire {
+            id: "q1".into(),
+            kind,
+            text: "hi".into(),
+            image_count: 0,
+            command: false,
+            app_label: None,
+            client_ref: None,
+            device_name: device_name.map(String::from),
+            can_take_back: true,
+            merge_group: None,
+        };
+        let device = serde_json::to_value(entry(QueueEntryKindWire::Device, Some("iPhone"))).unwrap();
+        assert_eq!(device["kind"], "device");
+        assert_eq!(device["device_name"], "iPhone");
+        let typed = serde_json::to_value(entry(QueueEntryKindWire::Typed, None)).unwrap();
+        assert!(typed.get("device_name").is_none(), "{typed}");
+    }
+
+    #[test]
+    fn a_local_turn_without_a_device_has_no_sent_from_key() {
+        let turn = crate::ipc::stream_json::Turn {
+            id: "t1".into(),
+            user_input: "x".into(),
+            timestamp: None,
+            blocks: vec![],
+            is_complete: false,
+            origin: None,
+            user_parts: vec![],
+            sent_from: None,
+        };
+        let json = serde_json::to_string(&turn).unwrap();
+        assert!(!json.contains("sent_from"), "{json}");
+        let old: crate::ipc::stream_json::Turn = serde_json::from_str(
+            r#"{"id":"t1","user_input":"x","timestamp":null,"blocks":[],"is_complete":false}"#,
+        )
+        .unwrap();
+        assert!(old.sent_from.is_none());
+    }
+}
