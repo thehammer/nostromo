@@ -576,7 +576,7 @@ mod tests {
     use crate::data::perri_pr::{no_prs, one_pr, PrSnapshot, PrSnapshots};
     use crate::data::perri_queue::PrQueueSnapshot;
     use crate::ipc::pane_registry::{SplitPosition, REPL_PANE_ID};
-    use crate::ipc::protocol::{PaneContentWire, PaneFreshness, ServerMsg};
+    use crate::ipc::protocol::{PaneAuthor, PaneContentWire, PaneFreshness, ServerMsg};
     use crate::mcp::McpSharedState;
 
     // ── test helpers ─────────────────────────────────────────────────────────
@@ -1432,6 +1432,69 @@ mod tests {
         let _ = saw_any; // whether a content push happens at all isn't the point here.
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn the_staleness_repaint_of_a_pane_a_session_bound_keeps_naming_its_author() {
+        let (state, mut bcast, queue_tx, _pr_tx) = make_state();
+        bind_pane(&state, "perri", "queue", "perri.list_pr_queue");
+        let author = PaneAuthor {
+            tag: "teri".into(),
+            local_only: true,
+        };
+        state
+            .daemon
+            .as_ref()
+            .unwrap()
+            .pane_registry
+            .lock()
+            .unwrap()
+            .bind_source_authored(
+                "perri",
+                "queue",
+                "perri.list_pr_queue",
+                None,
+                Some(author.clone()),
+            );
+        queue_tx
+            .send(Some(queue_snapshot(
+                vec![],
+                true,
+                Some(Utc::now() - ChronoDuration::minutes(6)),
+            )))
+            .unwrap();
+        // The last push said "not badly stale"; the source has since aged out.
+        let mut last_sent: LastSent = HashMap::new();
+        last_sent.insert(
+            ("perri".to_string(), "queue".to_string()),
+            (
+                PaneContentWire::Text { text: "old".into() },
+                PaneFreshness {
+                    as_of: None,
+                    stale: false,
+                    badly_stale: false,
+                },
+                None,
+            ),
+        );
+
+        reevaluate_staleness(&state, &mut last_sent);
+
+        match bcast.try_recv().expect("the staleness repaint was sent") {
+            ServerMsg::PaneContent {
+                freshness,
+                author: a,
+                ..
+            } => {
+                assert!(freshness.expect("freshness").badly_stale);
+                assert_eq!(
+                    a,
+                    Some(author),
+                    "a repaint of a pane a session bound must keep that session's audience"
+                );
+            }
+            other => panic!("expected PaneContent, got {other:?}"),
+        }
     }
 
     #[tokio::test]
