@@ -91,7 +91,7 @@ private func attempt(_ progress: AuthoredPrMergeProgress, head: String = "0123ab
 }
 
 private let allCodes: [AuthoredPrMergeCode] = [
-    .notFound, .notOpen, .draft, .notApproved, .checksNotGreen, .notMergeable, .blocked, .behind, .headChanged,
+    .notFound, .notOpen, .draft, .notApproved, .checksNotGreen, .notMergeable, .stillChecking, .blocked, .behind, .headChanged,
     .perriNotApproved, .perriStale, .tokenCannotMerge, .rateLimited, .unreachable, .busy, .notPermitted, .gestureRefused, .unknown,
 ]
 
@@ -560,6 +560,7 @@ final class AuthoredPrsMergeFailureWordsTests: XCTestCase {
             (.notApproved, "No human reviewer has approved it, so it wasn't merged"),
             (.checksNotGreen, "Checks aren't green, so it wasn't merged"),
             (.notMergeable, "GitHub says it can't be merged (conflicts?)"),
+            (.stillChecking, "GitHub is still checking whether it can merge: try again in a moment"),
             (.blocked, "GitHub's branch protection blocked it"),
             (.behind, "The branch is behind its base: update it first"),
             (.headChanged, "The PR changed since you looked: review it again"),
