@@ -749,7 +749,6 @@ final class NeedsYouBarsRowTests: XCTestCase {
             for indented in [false, true] {
                 let expected = Self.nameLeading + (indented ? Theme.navChildIndent : 0)
                 XCTAssertEqual(NavTabItem.nameLeading, Self.nameLeading, "the constant is 22")
-                let baseline = isBuiltIn ? makeItem(focus: builtIn("perri"), label: "Perri", indented: indented) : makeItem(indented: indented)
                 // Per active state: an active row's name is semibold, so its text is wider.
                 let baselines = [false, true].map { active -> NSRect in
                     let row = isBuiltIn ? makeItem(focus: builtIn("perri"), label: "Perri", indented: indented) : makeItem(indented: indented)
@@ -757,7 +756,6 @@ final class NeedsYouBarsRowTests: XCTestCase {
                     relayout(row)
                     return row.labelFrame
                 }
-                _ = baseline
                 for combo in Self.combos {
                     let item = isBuiltIn ? makeItem(focus: builtIn("perri"), label: "Perri", indented: indented) : makeItem(indented: indented)
                     set(combo, on: item)
