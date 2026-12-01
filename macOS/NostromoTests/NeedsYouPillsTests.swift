@@ -713,14 +713,20 @@ final class NeedsYouBarsRowTests: XCTestCase {
                                   : makeItem(width: width, indented: indented)
                     }
                     let context = "built-in \(isBuiltIn), indented \(indented), \(Int(width)) pt"
-                    let baseline = fresh()
-                    let baselineLabel = baseline.labelFrame
+                    // The label's width is its text's width, and an active row's name is semibold (wider), so the
+                    // baseline is per active state; its x, y and height must match across every combination.
+                    let baselines = [false, true].map { active -> NSRect in
+                        let row = fresh()
+                        row.isActive = active
+                        relayout(row)
+                        return row.labelFrame
+                    }
                     // Each combination on a fresh row...
                     for combo in Self.combos {
                         let item = fresh()
                         set(combo, on: item)
                         try assertBarsInTheirSlots(item, combo, "fresh row, \(context)")
-                        assertSameRect(item.labelFrame, baselineLabel, "the name did not move: \(combo.name), \(context)")
+                        assertSameRect(item.labelFrame, baselines[combo.active ? 1 : 0], "the name did not move: \(combo.name), \(context)")
                     }
                     // ...and walked through on ONE row in an order where every bar clears and returns, so a
                     // layout that remembers its last state would show.
@@ -729,7 +735,7 @@ final class NeedsYouBarsRowTests: XCTestCase {
                         let combo = Self.combos[index]
                         set(combo, on: item)
                         try assertBarsInTheirSlots(item, combo, "one row walked through, \(context)")
-                        assertSameRect(item.labelFrame, baselineLabel, "the name did not move: \(combo.name), walked, \(context)")
+                        assertSameRect(item.labelFrame, baselines[combo.active ? 1 : 0], "the name did not move: \(combo.name), walked, \(context)")
                     }
                 }
             }
@@ -744,13 +750,20 @@ final class NeedsYouBarsRowTests: XCTestCase {
                 let expected = Self.nameLeading + (indented ? Theme.navChildIndent : 0)
                 XCTAssertEqual(NavTabItem.nameLeading, Self.nameLeading, "the constant is 22")
                 let baseline = isBuiltIn ? makeItem(focus: builtIn("perri"), label: "Perri", indented: indented) : makeItem(indented: indented)
-                let baselineLabel = baseline.labelFrame
+                // Per active state: an active row's name is semibold, so its text is wider.
+                let baselines = [false, true].map { active -> NSRect in
+                    let row = isBuiltIn ? makeItem(focus: builtIn("perri"), label: "Perri", indented: indented) : makeItem(indented: indented)
+                    row.isActive = active
+                    relayout(row)
+                    return row.labelFrame
+                }
+                _ = baseline
                 for combo in Self.combos {
                     let item = isBuiltIn ? makeItem(focus: builtIn("perri"), label: "Perri", indented: indented) : makeItem(indented: indented)
                     set(combo, on: item)
                     let at = "\(combo.name), built-in \(isBuiltIn), indented \(indented)"
                     XCTAssertEqual(item.nameAlignmentFrame.minX, expected, accuracy: 0.01, "name x: \(at)")
-                    assertSameRect(item.labelFrame, baselineLabel, "label frame: \(at)")
+                    assertSameRect(item.labelFrame, baselines[combo.active ? 1 : 0], "label frame: \(at)")
                     if let second = item.secondaryFrame {
                         XCTAssertEqual(second.minX, item.labelFrame.minX, accuracy: 0.01, "second line lines up with the name: \(at)")
                     }
