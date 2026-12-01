@@ -2702,7 +2702,7 @@ async fn the_primary_numbers_its_rosters_upwards_and_a_restart_has_a_new_boot_an
     .await;
     let dir = TempDir::new().unwrap();
     let registry = Arc::new(
-        nostromo::ipc::devices::DeviceRegistry::load(&dir.path().join("devices.json")).unwrap(),
+        nostromo::ipc::devices::DeviceRegistry::load(dir.path().join("devices.json")).unwrap(),
     );
     let restarted = nostromo::ipc::device_hub::DeviceHub::new(
         registry,
