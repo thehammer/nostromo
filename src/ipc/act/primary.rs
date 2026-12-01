@@ -272,19 +272,8 @@ impl ActRouter {
                 server_time_ms: now_ms,
             },
         );
-        self.log.append(&ActivityEntry {
-            ts: self.clock.now_utc(),
-            device_id: device_id.to_string(),
-            device_name: hub.device_name(device_id).unwrap_or_default(),
-            host: action.host.to_string(),
-            tag: bounded(action.tag),
-            focus_label: None,
-            kind: ActivityKind::RefusedAction,
-            action_id: bounded(&action_id),
-            result: Some(ActState::Refused),
-            reason: Some(reason),
-        });
-        // The host it named hears it too, if it is a connected personal one.
+        // A flood of refusals (a copied token signing nothing) is answered,
+        // but logged and echoed to the host at most at the audit rate.
         let now = self.clock.mono();
         let allowed = self
             .state
@@ -295,7 +284,23 @@ impl ActRouter {
             .or_insert_with(|| Bucket::new(1.0, 20.0, Duration::from_secs(u32::MAX as u64), now))
             .take(now)
             == Verdict::Allow;
-        if allowed && hub.router().host_egress(action.host) == Some(Egress::Personal) {
+        if !allowed {
+            return;
+        }
+        self.log.append(&ActivityEntry {
+            ts: self.clock.now_utc(),
+            device_id: device_id.to_string(),
+            device_name: hub.device_name(device_id).unwrap_or_default(),
+            host: bounded(action.host),
+            tag: bounded(action.tag),
+            focus_label: None,
+            kind: ActivityKind::RefusedAction,
+            action_id: bounded(&action_id),
+            result: Some(ActState::Refused),
+            reason: Some(reason),
+        });
+        // The host it named hears it too, if it is a connected personal one.
+        if hub.router().host_egress(action.host) == Some(Egress::Personal) {
             hub.router().send_server_to_host_if_personal(
                 action.host,
                 ServerMsg::DeviceActAudit {

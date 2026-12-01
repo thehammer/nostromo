@@ -166,15 +166,20 @@ impl ActivityLog {
         }
     }
 
-    /// Drop the oldest whole lines until the file is within the cap.
+    /// Drop the oldest whole lines until the file is down to three quarters
+    /// of the cap (so a full log is not rewritten on every append).
     fn cap_locked(&self, st: &mut State) {
         let Ok(raw) = std::fs::read_to_string(&self.path) else {
             return;
         };
         let lines: Vec<&str> = raw.lines().collect();
         let mut size: u64 = lines.iter().map(|l| l.len() as u64 + 1).sum();
+        if size <= self.max_bytes {
+            return;
+        }
+        let low_water = self.max_bytes / 4 * 3;
         let mut first = 0;
-        while size > self.max_bytes && first < lines.len() {
+        while size > low_water && first < lines.len() {
             size -= lines[first].len() as u64 + 1;
             first += 1;
         }
@@ -300,16 +305,20 @@ mod tests {
     }
 
     #[test]
-    fn past_the_cap_the_oldest_whole_lines_are_dropped() {
+    fn past_the_cap_the_oldest_whole_lines_are_dropped_down_to_three_quarters() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.jsonl");
-        let line = serde_json::to_string(&entry(Utc::now(), "x0")).unwrap().len() as u64 + 1;
-        let log = ActivityLog::with_cap(&path, line * 3 + 10);
-        for i in 0..6 {
-            log.append(&entry(Utc::now(), &format!("x{i}")));
+        let ts = Utc::now();
+        let line = serde_json::to_string(&entry(ts, "x0")).unwrap().len() as u64 + 1;
+        // Room for four lines; three quarters of it holds three.
+        let log = ActivityLog::with_cap(&path, line * 4 + 2);
+        for i in 0..4 {
+            log.append(&entry(ts, &format!("x{i}")));
         }
+        assert_eq!(log.load().len(), 4, "within the cap, nothing is dropped");
+        log.append(&entry(ts, "x4"));
         let ids: Vec<String> = log.load().into_iter().map(|e| e.action_id).collect();
-        assert_eq!(ids, ["x3", "x4", "x5"]);
+        assert_eq!(ids, ["x2", "x3", "x4"]);
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(raw.ends_with('\n') && raw.lines().all(|l| l.starts_with('{')));
     }

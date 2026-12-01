@@ -109,6 +109,10 @@ pub struct ActExecutor {
     log: Arc<ActivityLog>,
     target: Arc<dyn ActTarget>,
     state: Mutex<ExecState>,
+    /// Held for the whole of one `run`: actions never overlap, even across a
+    /// reconnect (whose new worker may start while the old one finishes), so
+    /// the dedupe check and the `received` record are one step.
+    run_lock: Mutex<()>,
     reply: Mutex<Option<ReplyFn>>,
     outcomes: mpsc::UnboundedSender<OutcomeMsg>,
     /// `act` frames dropped because this satellite is a `work` one.
@@ -135,6 +139,7 @@ impl ActExecutor {
             log,
             target,
             state: Mutex::new(ExecState::default()),
+            run_lock: Mutex::new(()),
             reply: Mutex::new(None),
             outcomes,
             work_drops: AtomicU64::new(0),
@@ -243,6 +248,8 @@ impl ActExecutor {
 
     /// Run one `act` frame from the primary, for `device_id`.
     pub fn run(&self, device_id: &str, msg: &ClientMsg) {
+        // A panic in an earlier run (a session write) poisons nothing that matters here.
+        let _one_at_a_time = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
         // 1. A work satellite is never sent one; if it is, it does nothing.
         if self.egress != Egress::Personal {
             self.work_drops.fetch_add(1, Ordering::Relaxed);

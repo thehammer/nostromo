@@ -93,6 +93,8 @@ pub use conversation_history::ResumeOptions;
 #[cfg(test)]
 #[path = "conversation_history_tests.rs"]
 mod conversation_history_tests;
+#[cfg(test)]
+mod device_message_tests;
 mod inject;
 #[cfg(test)]
 mod inject_tests;
