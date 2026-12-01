@@ -104,12 +104,14 @@ enum SidebarClickOutside {
 }
 
 enum SidebarOverlayPolicy {
-    /// An approval card (or its collapsed bar) under an open unpinned panel closes the panel: moving
-    /// the card instead would put an Allow button under the pointer. One place to change that rule.
-    static func shouldYield(panelRect: CGRect, cardRects: [CGRect]) -> Bool {
-        cardRects.contains { rect in
-            guard !rect.isEmpty else { return false }
-            let overlap = rect.intersection(panelRect)
+    /// An approval card (or its collapsed bar) that appeared while the unpinned panel was open, and sits
+    /// under it, closes the panel: moving the card instead would put an Allow button under the pointer.
+    /// A card already showing when the panel opened (`seenAtOpen`) is the operator's choice: the panel
+    /// stays and the card shows through the glass. Empty rects are ignored. One place to change the rule.
+    static func shouldYield(panelRect: CGRect, cards: [(id: String, rect: CGRect)], seenAtOpen: Set<String>) -> Bool {
+        cards.contains { card in
+            guard !seenAtOpen.contains(card.id), !card.rect.isEmpty else { return false }
+            let overlap = card.rect.intersection(panelRect)
             return !overlap.isNull && overlap.width > 0 && overlap.height > 0
         }
     }

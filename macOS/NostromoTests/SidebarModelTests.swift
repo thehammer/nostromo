@@ -168,24 +168,43 @@ final class SidebarModelTests: XCTestCase {
 
     // MARK: Approval cards
 
-    func testACardOverlappingThePanelMakesItYield() {
-        let card = CGRect(x: 100, y: 300, width: 400, height: 200)
-        XCTAssertTrue(SidebarOverlayPolicy.shouldYield(panelRect: panel, cardRects: [card]))
-        XCTAssertTrue(SidebarOverlayPolicy.shouldYield(panelRect: panel,
-                                                       cardRects: [CGRect(x: 500, y: 0, width: 10, height: 10), card]))
+    private func yields(_ cards: [(id: String, rect: CGRect)], seen: Set<String> = []) -> Bool {
+        SidebarOverlayPolicy.shouldYield(panelRect: panel, cards: cards, seenAtOpen: seen)
+    }
+
+    private let overlapping = CGRect(x: 100, y: 300, width: 400, height: 200)
+
+    func testANewCardOverlappingThePanelMakesItYield() {
+        XCTAssertTrue(yields([("a", overlapping)]))
+        XCTAssertTrue(yields([("b", CGRect(x: 500, y: 0, width: 10, height: 10)), ("a", overlapping)]))
+    }
+
+    func testACardSeenWhenThePanelOpenedNeverMakesItYield() {
+        XCTAssertFalse(yields([("a", overlapping)], seen: ["a"]))
+    }
+
+    func testANewCardThatDoesNotOverlapDoesNotMakeItYield() {
+        XCTAssertFalse(yields([("a", CGRect(x: 300, y: 300, width: 400, height: 200))]))
+    }
+
+    func testANewCardAlongsideASeenOneStillMakesItYield() {
+        XCTAssertTrue(yields([("a", overlapping), ("b", overlapping)], seen: ["a"]))
+    }
+
+    func testASeenCardGoingAndANewOneArrivingMakesItYield() {
+        XCTAssertTrue(yields([("b", overlapping)], seen: ["a"]))
     }
 
     func testACardThatOnlyTouchesThePanelEdgeDoesNotMakeItYield() {
-        XCTAssertFalse(SidebarOverlayPolicy.shouldYield(panelRect: panel,
-                                                        cardRects: [CGRect(x: 160, y: 300, width: 400, height: 200)]))
+        XCTAssertFalse(yields([("a", CGRect(x: 160, y: 300, width: 400, height: 200))]))
     }
 
     func testAnEmptyCardRectDoesNotMakeThePanelYield() {
-        XCTAssertFalse(SidebarOverlayPolicy.shouldYield(panelRect: panel, cardRects: [CGRect(x: 50, y: 50, width: 0, height: 0)]))
-        XCTAssertFalse(SidebarOverlayPolicy.shouldYield(panelRect: panel, cardRects: [CGRect(x: 50, y: 50, width: 0, height: 100)]))
+        XCTAssertFalse(yields([("a", CGRect(x: 50, y: 50, width: 0, height: 0))]))
+        XCTAssertFalse(yields([("a", CGRect(x: 50, y: 50, width: 0, height: 100))]))
     }
 
     func testNoCardsMeansNoYield() {
-        XCTAssertFalse(SidebarOverlayPolicy.shouldYield(panelRect: panel, cardRects: []))
+        XCTAssertFalse(yields([]))
     }
 }

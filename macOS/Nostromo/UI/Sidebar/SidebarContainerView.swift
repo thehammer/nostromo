@@ -18,7 +18,9 @@ final class SidebarContainerView: NSView {
     private let tabBar: TabBarView
     private let columnBackground = SidebarContainerView.solidView()
     private let opaqueBackground = SidebarContainerView.solidView()
-    private let glassBackground: NSView
+    /// The material behind the unpinned panel, and the dark scrim that sits in it.
+    let glassBackground: NSView
+    let scrim = SidebarContainerView.solidView(Theme.bgBar.withAlphaComponent(SidebarGlass.scrimAlpha))
     private let trailingBorder = SidebarContainerView.solidView(Theme.borderInactive)
 
     init(tabBar: TabBarView) {
@@ -80,16 +82,20 @@ final class SidebarContainerView: NSView {
 
         // The unpinned panel is dark glass whatever macOS is set to.
         glassBackground.appearance = NSAppearance(named: .darkAqua)
-        let scrim = Self.solidView(Theme.bgBar.withAlphaComponent(SidebarGlass.scrimAlpha))
-        scrim.translatesAutoresizingMaskIntoConstraints = false
         glassBackground.translatesAutoresizingMaskIntoConstraints = false
-        glassBackground.addSubview(scrim)
-        NSLayoutConstraint.activate([
-            scrim.topAnchor.constraint(equalTo: glassBackground.topAnchor),
-            scrim.bottomAnchor.constraint(equalTo: glassBackground.bottomAnchor),
-            scrim.leadingAnchor.constraint(equalTo: glassBackground.leadingAnchor),
-            scrim.trailingAnchor.constraint(equalTo: glassBackground.trailingAnchor),
-        ])
+        if #available(macOS 26.0, *), let glass = glassBackground as? NSGlassEffectView {
+            // The glass lays out its own content view; a plain subview may draw beneath the glass.
+            glass.contentView = scrim
+        } else {
+            scrim.translatesAutoresizingMaskIntoConstraints = false
+            glassBackground.addSubview(scrim)
+            NSLayoutConstraint.activate([
+                scrim.topAnchor.constraint(equalTo: glassBackground.topAnchor),
+                scrim.bottomAnchor.constraint(equalTo: glassBackground.bottomAnchor),
+                scrim.leadingAnchor.constraint(equalTo: glassBackground.leadingAnchor),
+                scrim.trailingAnchor.constraint(equalTo: glassBackground.trailingAnchor),
+            ])
+        }
 
         for v in [opaqueBackground, glassBackground, columnBackground, trailingBorder] {
             v.translatesAutoresizingMaskIntoConstraints = false

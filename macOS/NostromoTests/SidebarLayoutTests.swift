@@ -46,12 +46,29 @@ final class SidebarLayoutTests: XCTestCase {
         var increaseContrast = false
     }
 
+    /// Stands in for the slide animation: the width lands at once, the completion waits for the test.
+    private final class Slides {
+        var completions: [() -> Void] = []
+        lazy var run: (NSLayoutConstraint, CGFloat, @escaping () -> Void) -> Void = { [unowned self] constraint, width, completion in
+            constraint.constant = width
+            self.completions.append(completion)
+        }
+        func finishAll() {
+            let pending = completions
+            completions = []
+            pending.forEach { $0() }
+        }
+    }
+
     private func makeLayout(uuid: String = "sidebar-\(UUID().uuidString)", defaults: UserDefaults? = nil,
-                            flags: Flags = Flags()) -> MainLayout {
-        let env = SidebarController.Environment(defaults: defaults ?? throwawayDefaults(),
+                            flags: Flags = Flags(), approvals: ApprovalStore = ApprovalRecorder().makeStore(),
+                            slides: Slides? = nil) -> MainLayout {
+        var env = SidebarController.Environment(defaults: defaults ?? throwawayDefaults(),
                                                 reduceMotion: { flags.reduceMotion },
                                                 reduceTransparency: { flags.reduceTransparency },
                                                 increaseContrast: { flags.increaseContrast })
+        env.approvals = approvals
+        if let slides { env.slide = slides.run }
         let layout = MainLayout(windowIndex: 0, displayUUID: uuid, focusStore: focusStore, sidebarEnvironment: env)
         let size = NSSize(width: 1440, height: 900)
         let window = FixedWindow(contentRect: NSRect(origin: NSPoint(x: 40, y: 40), size: size),
@@ -295,5 +312,128 @@ final class SidebarLayoutTests: XCTestCase {
 
         let other = makeLayout(uuid: "sidebar-other-\(UUID().uuidString)", defaults: defaults)
         XCTAssertEqual(other.sidebar.state, .firstLaunch, "another display is unaffected")
+    }
+
+    // MARK: Approval cards under the panel
+
+    private func addHost(tag: String, store: ApprovalStore, to layout: MainLayout) -> ApprovalOverlayHost {
+        let content = contentContainer(layout)
+        let host = ApprovalOverlayHost(tag: tag, store: store, windowID: { "w-test" }, permit: ApprovalCardHarness.humanPermit,
+                                       armDelay: 0, isOnScreen: { true }, reduceMotion: { true })
+        host.frame = content.bounds
+        host.autoresizingMask = [.width, .height]
+        content.addSubview(host)
+        return host
+    }
+
+    /// Lets the controller's two main-queue hops after a store change run.
+    private func drainMainQueue() {
+        let done = expectation(description: "main queue drained")
+        DispatchQueue.main.async { DispatchQueue.main.async { DispatchQueue.main.async { done.fulfill() } } }
+        wait(for: [done], timeout: 5)
+    }
+
+    private func openUnpinned(_ layout: MainLayout) {
+        setState(layout, open: false, pinned: false)
+        layout.sidebar.toggle()
+        XCTAssertEqual(layout.sidebar.state.mode, .openUnpinned)
+        settle(layout)
+    }
+
+    func testACardThatAppearsUnderTheOpenPanelClosesItWithoutAnyLayoutFirst() throws {
+        let store = ApprovalRecorder().makeStore()
+        let layout = makeLayout(approvals: store)
+        _ = addHost(tag: "cody-1", store: store, to: layout)
+        openUnpinned(layout)
+
+        store.handle(.request(try ApprovalTestRequests.simpleRm(id: "req-1", tag: "cody-1")))
+
+        waitUntil { !layout.sidebar.isOpen }
+        XCTAssertFalse(layout.sidebar.isOpen, "the new card is not left under the panel")
+    }
+
+    func testAPanelOpenedWhileACardShowsStaysOpenThroughUnrelatedStoreChanges() throws {
+        let store = ApprovalRecorder().makeStore()
+        let layout = makeLayout(approvals: store)
+        let host = addHost(tag: "cody-1", store: store, to: layout)
+        store.handle(.request(try ApprovalTestRequests.simpleRm(id: "req-1", tag: "cody-1")))
+        settle(layout)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertNotNil(host.card)
+
+        openUnpinned(layout)
+        drainMainQueue()
+        XCTAssertTrue(layout.sidebar.isOpen, "the operator opened it on purpose")
+
+        store.setCollapsed("req-1", true)
+        drainMainQueue()
+        XCTAssertTrue(layout.sidebar.isOpen, "collapsing the card")
+        store.setCollapsed("req-1", false)
+        drainMainQueue()
+        XCTAssertTrue(layout.sidebar.isOpen, "expanding it again")
+    }
+
+    func testANewCardUnderAPanelOpenedOnPurposeStillClosesIt() throws {
+        let store = ApprovalRecorder().makeStore()
+        let layout = makeLayout(approvals: store)
+        _ = addHost(tag: "cody-1", store: store, to: layout)
+        _ = addHost(tag: "cody-2", store: store, to: layout)
+        store.handle(.request(try ApprovalTestRequests.simpleRm(id: "req-1", tag: "cody-1")))
+        openUnpinned(layout)
+        drainMainQueue()
+        XCTAssertTrue(layout.sidebar.isOpen)
+
+        store.handle(.request(try ApprovalTestRequests.simpleRm(id: "req-2", tag: "cody-2")))
+
+        waitUntil { !layout.sidebar.isOpen }
+        XCTAssertFalse(layout.sidebar.isOpen)
+    }
+
+    // MARK: Closing slide
+
+    func testAClosingSlideKeepsTheListDrawnUntilItEnds() {
+        let flags = Flags()
+        flags.reduceMotion = false
+        let slides = Slides()
+        let layout = makeLayout(flags: flags, slides: slides)
+        let list = tabBar(layout)
+
+        layout.sidebar.toggle()
+        XCTAssertFalse(list.isHiddenOrHasHiddenAncestor, "still drawn during the slide")
+        XCTAssertTrue(layout.sidebar.container.showsOpaquePanelBackground, "and so is the panel behind it")
+
+        slides.finishAll()
+        XCTAssertTrue(list.isHiddenOrHasHiddenAncestor, "hidden once the slide has ended")
+        XCTAssertFalse(layout.sidebar.container.showsOpaquePanelBackground)
+        assertContentStarts(at: 36, layout)
+        XCTAssertEqual(layout.sidebar.container.frame.width, 36, accuracy: 0.5)
+    }
+
+    func testClosingThenReopeningBeforeTheFirstSlideEndsSettlesOnTheFinalState() {
+        let flags = Flags()
+        flags.reduceMotion = false
+        let slides = Slides()
+        let layout = makeLayout(flags: flags, slides: slides)
+
+        layout.sidebar.toggle()
+        layout.sidebar.toggle()
+        XCTAssertEqual(slides.completions.count, 2)
+        slides.finishAll()
+
+        XCTAssertTrue(layout.sidebar.isOpen)
+        XCTAssertFalse(tabBar(layout).isHiddenOrHasHiddenAncestor)
+        assertContentStarts(at: 160, layout)
+        XCTAssertEqual(layout.sidebar.container.frame.width, 160, accuracy: 0.5)
+    }
+
+    // MARK: Glass
+
+    func testTheScrimIsTheGlassContentViewWhereTheGlassExistsElseASubviewOfTheMaterial() {
+        let container = makeLayout().sidebar.container
+        if #available(macOS 26.0, *), let glass = container.glassBackground as? NSGlassEffectView {
+            XCTAssertTrue(glass.contentView === container.scrim)
+        } else {
+            XCTAssertTrue(container.scrim.superview === container.glassBackground)
+        }
     }
 }

@@ -11,6 +11,17 @@ final class SidebarController {
         var reduceMotion: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
         var reduceTransparency: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency }
         var increaseContrast: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast }
+        /// Whose changes can bring a card under the panel.
+        var approvals: ApprovalStore = .shared
+        /// Animates the container's width constraint to `width`, then calls `completion`. Tests replace it.
+        var slide: (_ constraint: NSLayoutConstraint, _ width: CGFloat, _ completion: @escaping () -> Void) -> Void = { constraint, width, completion in
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = SidebarController.slideDuration
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                context.allowsImplicitAnimation = true
+                constraint.animator().constant = width
+            }, completionHandler: completion)
+        }
     }
 
     static let slideDuration: TimeInterval = 0.18
@@ -30,6 +41,8 @@ final class SidebarController {
     private var clickMonitor: Any?
     private var accessibilityObserver: NSObjectProtocol?
     private var approvalCancellable: AnyCancellable?
+    /// Ids of the approval cards (or bars) that were showing when the unpinned panel opened. Empty otherwise.
+    private var cardsSeenAtOpen: Set<String> = []
 
     init(displayUUID: String, tabBar: TabBarView, contentLeading: NSLayoutConstraint,
          environment: Environment = Environment(), contentRoot: @escaping () -> NSView?) {
@@ -51,7 +64,7 @@ final class SidebarController {
             forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.refreshVisuals() }
 
-        approvalCancellable = ApprovalStore.shared.changes
+        approvalCancellable = environment.approvals.changes
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 DispatchQueue.main.async { self?.yieldToApprovalCardIfNeeded() }
@@ -79,38 +92,44 @@ final class SidebarController {
         guard new != old else { return }
         state = new
         SidebarPersistence.save(new, displayUUID: displayUUID, defaults: environment.defaults)
-        refreshVisuals()
-        updateLayout(from: old, to: new)
+        if new.mode == .openUnpinned {
+            if old.mode != .openUnpinned { cardsSeenAtOpen = Set(visibleCards().map(\.id)) }
+        } else {
+            cardsSeenAtOpen = []
+        }
+        let closingSlide = slides(to: new) && SidebarMetrics.containerWidth(new) < container.widthConstraint.constant
+        // A closing slide keeps the open visuals until it ends, so the panel slides away drawn.
+        if !closingSlide { refreshVisuals() }
+        updateLayout(to: new)
         updateClickMonitor()
     }
 
     // MARK: - Layout
 
+    private func slides(to new: SidebarState) -> Bool {
+        SidebarMetrics.containerWidth(new) != container.widthConstraint.constant
+            && !environment.reduceMotion() && container.window != nil
+    }
+
     /// Panes are never resized frame by frame: the container slides, and the content leading snaps at the
     /// end of an opening slide or the start of a closing one. Reduce Motion (or no window yet) snaps everything.
-    private func updateLayout(from old: SidebarState, to new: SidebarState) {
+    private func updateLayout(to new: SidebarState) {
         let leading = SidebarMetrics.contentLeading(new)
         let width = SidebarMetrics.containerWidth(new)
         let widens = leading > contentLeading.constant
-        let animates = width != container.widthConstraint.constant
-            && !environment.reduceMotion() && container.window != nil
 
-        guard animates else {
+        guard slides(to: new) else {
             container.widthConstraint.constant = width
             contentLeading.constant = leading
             return
         }
         if !widens { contentLeading.constant = leading }
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = Self.slideDuration
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            context.allowsImplicitAnimation = true
-            container.widthConstraint.animator().constant = width
-        }, completionHandler: { [weak self] in
+        environment.slide(container.widthConstraint, width) { [weak self] in
             guard let self else { return }
-            // Whatever state the slide ended in decides where the panes start.
+            // Whatever state the slide ended in decides where the panes start and what the panel shows.
             self.contentLeading.constant = SidebarMetrics.contentLeading(self.state)
-        })
+            self.refreshVisuals()
+        }
     }
 
     private func refreshVisuals() {
@@ -151,16 +170,28 @@ final class SidebarController {
 
     // MARK: - Approval cards
 
-    private func yieldToApprovalCardIfNeeded() {
-        guard state.mode == .openUnpinned, let root = contentRoot(), let space = container.superview else { return }
-        var rects: [CGRect] = []
+    /// The cards and collapsed bars showing in this window, as `(request id, rect in the panel's space)`.
+    /// Frames are set by the host's layout pass, which a new card may not have had yet: force it first.
+    private func visibleCards() -> [(id: String, rect: CGRect)] {
+        guard let root = contentRoot(), let space = container.superview else { return [] }
+        root.layoutSubtreeIfNeeded()
+        var cards: [(id: String, rect: CGRect)] = []
         for host in ApprovalOverlayHost.visibleHosts(in: root) {
-            let views: [NSView?] = [host.card, host.collapsedBar]
-            for case let view? in views where !view.isHiddenOrHasHiddenAncestor && view.alphaValue > 0 {
-                if let parent = view.superview { rects.append(parent.convert(view.frame, to: space)) }
+            let views: [(view: NSView?, id: String?)] = [(host.card, host.card?.request.id),
+                                                         (host.collapsedBar, host.collapsedBar?.requestID)]
+            for case (let view?, let id?) in views where !view.isHiddenOrHasHiddenAncestor && view.alphaValue > 0 {
+                if let parent = view.superview { cards.append((id, parent.convert(view.frame, to: space))) }
             }
         }
-        if SidebarOverlayPolicy.shouldYield(panelRect: container.frame, cardRects: rects) {
+        return cards
+    }
+
+    private func yieldToApprovalCardIfNeeded() {
+        guard state.mode == .openUnpinned else { return }
+        let cards = visibleCards()
+        // A card that has gone is forgotten: a new request for the same pane is new.
+        cardsSeenAtOpen.formIntersection(cards.map(\.id))
+        if SidebarOverlayPolicy.shouldYield(panelRect: container.frame, cards: cards, seenAtOpen: cardsSeenAtOpen) {
             apply(.approvalCardUnderPanel)
         }
     }
