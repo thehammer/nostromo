@@ -1380,7 +1380,11 @@ mod slice2 {
             "{name}: a signature for {HOST} must not verify for another host"
         );
         // The daemon's canonical bytes are the contract's.
-        let kind = if name.contains("send") { "send" } else { "stop" };
+        let kind = if name.contains("send") {
+            "send"
+        } else {
+            "stop"
+        };
         assert_eq!(
             String::from_utf8(signed_bytes(&action, DEVICE, HOST).unwrap()).unwrap(),
             canonical(kind, &action.proof.action_id, action.body())
@@ -1405,7 +1409,10 @@ async fn slice_2_frames_match_their_committed_golden_files() {
     server.extend(slice2::transcript());
     let f = fixtures().await;
     for (from, to) in [
-        ("frame-device-act-state-act.json", "device_act_state.act.json"),
+        (
+            "frame-device-act-state-act.json",
+            "device_act_state.act.json",
+        ),
         ("frame-device-act-offer.json", "device_act_offer.json"),
     ] {
         let m = f

@@ -835,7 +835,9 @@ impl UplinkRelay {
             .unwrap()
             .store
             .as_ref()
-            .map_or(acceptances::Standing::NotAccepted, |s| s.standing(device_id))
+            .map_or(acceptances::Standing::NotAccepted, |s| {
+                s.standing(device_id)
+            })
     }
 
     /// The name this Mac knows a device by, for its activity log.
@@ -1293,9 +1295,9 @@ pub(super) fn spawn(env: Env) {
         shared: Arc::clone(&shared),
         dispatch: env.dispatch.clone(),
     });
-    let log = Arc::new(ActivityLog::open(crate::ipc::act::activity_log::path_beside(
-        &key_path,
-    )));
+    let log = Arc::new(ActivityLog::open(
+        crate::ipc::act::activity_log::path_beside(&key_path),
+    ));
     let (executor, outcomes) = ActExecutor::new(
         env.setup.host.clone(),
         env.setup.uplink.egress,

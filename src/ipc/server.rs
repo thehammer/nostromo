@@ -5198,7 +5198,10 @@ fn activity_query_reply(
         })
     };
     if trust != PeerTrust::OperatorApp || !matches!(answer_check, Some(Ok(()))) {
-        warn!(?trust, "a Device activity query was refused: not the verified operator app");
+        warn!(
+            ?trust,
+            "a Device activity query was refused: not the verified operator app"
+        );
         return refuse("not_permitted");
     }
     let log = match (hub.relay().and_then(|r| r.executor()), hub.get()) {

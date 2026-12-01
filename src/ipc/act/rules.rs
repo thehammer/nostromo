@@ -10,10 +10,10 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 use super::proof::{self, PublicKey};
-use crate::ipc::router::{Bucket, Verdict};
 use super::{ActKind, ActProof, ActRefusal};
 use super::{ACT_EXPIRY, ACT_FORWARD_SKEW, ACT_MAX_TEXT_BYTES, ACT_MAX_TEXT_SCALARS};
 use crate::ipc::protocol::ClientMsg;
+use crate::ipc::router::{Bucket, Verdict};
 
 /// A signed action as both sides read it.
 #[derive(Debug, Clone, Copy)]
@@ -161,7 +161,12 @@ impl DeviceLimits {
         // A sustain window no sender reaches: a device is refused, never closed.
         let never = std::time::Duration::from_secs(u32::MAX as u64);
         Self {
-            messages: Bucket::new(super::ACT_MESSAGE_RATE, super::ACT_MESSAGE_BURST, never, now),
+            messages: Bucket::new(
+                super::ACT_MESSAGE_RATE,
+                super::ACT_MESSAGE_BURST,
+                never,
+                now,
+            ),
             hour: VecDeque::new(),
             status: Bucket::new(super::ACT_STATUS_RATE, super::ACT_STATUS_BURST, never, now),
         }
@@ -229,7 +234,10 @@ mod tests {
         // Stops are not messages: only the hour counts them.
         let mut l = DeviceLimits::new(t0);
         for i in 0..120 {
-            assert!(l.take_action(ActKind::Stop, t0 + std::time::Duration::from_millis(i)), "{i}");
+            assert!(
+                l.take_action(ActKind::Stop, t0 + std::time::Duration::from_millis(i)),
+                "{i}"
+            );
         }
         assert!(!l.take_action(ActKind::Stop, t0 + std::time::Duration::from_secs(10)));
         assert!(!l.take_action(ActKind::Send, t0 + std::time::Duration::from_secs(3599)));

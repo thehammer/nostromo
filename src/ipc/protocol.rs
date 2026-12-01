@@ -11465,7 +11465,10 @@ mod act_send_wire_tests {
             "proof": {"action_id": "a", "created_at_ms": 1, "sig": "s"},
         }))
         .unwrap();
-        assert!(matches!(stop, ClientMsg::DeviceActStop { turn_id: None, .. }));
+        assert!(matches!(
+            stop,
+            ClientMsg::DeviceActStop { turn_id: None, .. }
+        ));
     }
 
     #[test]
@@ -11563,7 +11566,8 @@ mod act_send_wire_tests {
             can_take_back: true,
             merge_group: None,
         };
-        let device = serde_json::to_value(entry(QueueEntryKindWire::Device, Some("iPhone"))).unwrap();
+        let device =
+            serde_json::to_value(entry(QueueEntryKindWire::Device, Some("iPhone"))).unwrap();
         assert_eq!(device["kind"], "device");
         assert_eq!(device["device_name"], "iPhone");
         let typed = serde_json::to_value(entry(QueueEntryKindWire::Typed, None)).unwrap();

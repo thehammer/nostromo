@@ -154,9 +154,7 @@ impl ActivityLog {
         let cutoff = now - chrono::Duration::from_std(RETENTION).unwrap_or(chrono::Duration::MAX);
         let kept: Vec<&str> = raw
             .lines()
-            .filter(|l| {
-                serde_json::from_str::<ActivityEntry>(l).is_ok_and(|e| e.ts >= cutoff)
-            })
+            .filter(|l| serde_json::from_str::<ActivityEntry>(l).is_ok_and(|e| e.ts >= cutoff))
             .collect();
         if kept.len() != raw.lines().count() {
             self.rewrite(&kept);
@@ -216,7 +214,11 @@ impl ActivityLog {
 
 fn read_entries(path: &Path) -> Vec<ActivityEntry> {
     std::fs::read_to_string(path)
-        .map(|s| s.lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
+        .map(|s| {
+            s.lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -272,7 +274,11 @@ mod tests {
         }
         log.append_durable(&entry(now + chrono::Duration::seconds(9), "d"))
             .unwrap();
-        let ids: Vec<String> = log.query(None, 3).into_iter().map(|e| e.action_id).collect();
+        let ids: Vec<String> = log
+            .query(None, 3)
+            .into_iter()
+            .map(|e| e.action_id)
+            .collect();
         assert_eq!(ids, ["a3", "a4", "d"]);
         let since = log.query(Some(now + chrono::Duration::seconds(4)), 100);
         assert_eq!(since.len(), 2);

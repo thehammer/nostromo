@@ -36,8 +36,7 @@ use super::clock::ActClock;
 use super::proof::{self, PublicKey};
 use super::rules::{check_fresh, check_text, Action, DeviceLimits};
 use super::{
-    ActKind, ActRefusal, ActState, ActivityEntry, ActivityKind, ACT_DEDUPE_TTL,
-    ACT_MAX_STATUS_IDS,
+    ActKind, ActRefusal, ActState, ActivityEntry, ActivityKind, ACT_DEDUPE_TTL, ACT_MAX_STATUS_IDS,
 };
 use crate::ipc::devices::{DeviceKind, Egress};
 use crate::ipc::protocol::{ClientMsg, ServerMsg};
@@ -72,8 +71,12 @@ pub trait ActTarget: Send + Sync {
         on_outcome: OutcomeHook,
     ) -> anyhow::Result<()>;
     /// Stop `tag`'s running turn (only `turn_id`'s, when it names one).
-    fn stop(&self, tag: &str, device_name: &str, turn_id: Option<&str>)
-        -> anyhow::Result<StopResult>;
+    fn stop(
+        &self,
+        tag: &str,
+        device_name: &str,
+        turn_id: Option<&str>,
+    ) -> anyhow::Result<StopResult>;
 }
 
 /// Where the executor's answers go: the current uplink connection, if any.
@@ -373,7 +376,12 @@ impl ActExecutor {
                 let text = action.text.unwrap_or_default();
                 if let Err(e) = self.target.send(action.tag, text, sender, hook) {
                     warn!(%action_id, "a device message could not be sent: {e:#}");
-                    self.settle(device_id, action_id, ActState::Refused, Some(ActRefusal::SessionEnded));
+                    self.settle(
+                        device_id,
+                        action_id,
+                        ActState::Refused,
+                        Some(ActRefusal::SessionEnded),
+                    );
                 }
             }
             ActKind::Stop => {
@@ -455,7 +463,12 @@ impl ActExecutor {
             ActState::Refused,
             Some(reason),
         );
-        self.answer(action_id, ActState::Refused, Some(reason), self.clock.wall_ms());
+        self.answer(
+            action_id,
+            ActState::Refused,
+            Some(reason),
+            self.clock.wall_ms(),
+        );
     }
 
     fn refuse_unidentified(&self, device_id: &str, msg: &ClientMsg) {
@@ -471,7 +484,12 @@ impl ActExecutor {
             ActState::Refused,
             Some(ActRefusal::Malformed),
         );
-        self.answer("", ActState::Refused, Some(ActRefusal::Malformed), self.clock.wall_ms());
+        self.answer(
+            "",
+            ActState::Refused,
+            Some(ActRefusal::Malformed),
+            self.clock.wall_ms(),
+        );
     }
 
     /// One `DeviceActResult` per id asked about (at most 20), from this
@@ -490,17 +508,25 @@ impl ActExecutor {
             action_ids
                 .iter()
                 .take(ACT_MAX_STATUS_IDS)
-                .map(|id| {
-                    match st.seen.get(&(device_id.to_string(), id.clone())) {
+                .map(
+                    |id| match st.seen.get(&(device_id.to_string(), id.clone())) {
                         Some(s) => (id.clone(), s.state, s.reason, s.at_ms),
                         None => (id.clone(), ActState::Unknown, None, self.clock.wall_ms()),
-                    }
-                })
+                    },
+                )
                 .collect()
         };
         let _ = host;
         let name = self.target.device_name(device_id).unwrap_or_default();
-        self.log_line(device_id, &name, "", ActivityKind::Status, "", ActState::Unknown, None);
+        self.log_line(
+            device_id,
+            &name,
+            "",
+            ActivityKind::Status,
+            "",
+            ActState::Unknown,
+            None,
+        );
         for (id, state, reason, at_ms) in answers {
             self.answer(&id, state, reason, at_ms);
         }
@@ -599,8 +625,6 @@ fn kind_of(kind: ActivityKind) -> Option<ActKind> {
     match kind {
         ActivityKind::SentMessage => Some(ActKind::Send),
         ActivityKind::StoppedTurn => Some(ActKind::Stop),
-        ActivityKind::RefusedAction | ActivityKind::AnsweredQuestion | ActivityKind::Status => {
-            None
-        }
+        ActivityKind::RefusedAction | ActivityKind::AnsweredQuestion | ActivityKind::Status => None,
     }
 }

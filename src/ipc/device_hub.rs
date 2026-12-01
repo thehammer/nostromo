@@ -1085,9 +1085,15 @@ mod tests {
         let raced = roster_stamp(new_rx.try_recv().unwrap());
         let connected = roster_stamp(new_rx.try_recv().unwrap());
         assert_ne!(raced.0, first.0, "a new boot for the new connection");
-        assert_eq!(raced.0, connected.0, "the raced roster is the new connection's");
+        assert_eq!(
+            raced.0, connected.0,
+            "the raced roster is the new connection's"
+        );
         assert!(second.1 < raced.1 && raced.1 < connected.1);
-        assert!(old_rx.try_recv().is_err(), "nothing more on the old connection");
+        assert!(
+            old_rx.try_recv().is_err(),
+            "nothing more on the old connection"
+        );
 
         // A work host is never sent one.
         let (work_tx, mut work_rx) = mpsc::unbounded_channel();

@@ -206,7 +206,9 @@ impl ActRouter {
         // Known: forwarded again as it is (the satellite says how it stands),
         // without spending a message token.
         if let Some(known) = st.out.get_mut(action_id) {
-            if known.device_id != device_id || known.host != action.host || known.kind != action.kind
+            if known.device_id != device_id
+                || known.host != action.host
+                || known.kind != action.kind
             {
                 return Err(ActRefusal::Malformed);
             }
@@ -372,9 +374,9 @@ impl ActRouter {
             action_ids: ids,
         };
         let _ = msg;
-        if let Err(reason) =
-            hub.router()
-                .send_act(host, new_request_id(), device_id, forwarded)
+        if let Err(reason) = hub
+            .router()
+            .send_act(host, new_request_id(), device_id, forwarded)
         {
             hub.send_to_device(
                 device_id,

@@ -186,7 +186,10 @@ pub enum ActState {
 impl ActState {
     /// Is this the action's last word?
     pub fn is_terminal(self) -> bool {
-        !matches!(self, ActState::Received | ActState::Queued | ActState::Unknown)
+        !matches!(
+            self,
+            ActState::Received | ActState::Queued | ActState::Unknown
+        )
     }
 }
 

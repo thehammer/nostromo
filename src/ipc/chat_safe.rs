@@ -702,7 +702,9 @@ mod tests {
             turns_msg(vec![t])
         };
         let name_of = |m: ServerMsg| match m {
-            ServerMsg::SessionTurns { turns, .. } => turns[0].sent_from.clone().unwrap().device_name,
+            ServerMsg::SessionTurns { turns, .. } => {
+                turns[0].sent_from.clone().unwrap().device_name
+            }
             other => panic!("{other:?}"),
         };
         let safe = chat_safe(labelled("Ada's iPhone"), HOST);
@@ -711,7 +713,10 @@ mod tests {
         let long = chat_safe(labelled(&"x".repeat(200)), HOST);
         assert!(is_chat_safe(&long, HOST));
         let long = name_of(long);
-        assert!(long.len() <= DEVICE_NAME_CAP && long.starts_with("xxxx"), "{long}");
+        assert!(
+            long.len() <= DEVICE_NAME_CAP && long.starts_with("xxxx"),
+            "{long}"
+        );
         let secret = name_of(chat_safe(labelled(GH), HOST));
         assert!(!secret.contains(GH), "{secret}");
     }
