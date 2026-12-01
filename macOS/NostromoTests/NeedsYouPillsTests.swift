@@ -847,16 +847,21 @@ final class NeedsYouBarsRowTests: XCTestCase {
             for indented in [false, true] {
                 for label in ["Cody in Nostromo", Self.longLabel] {
                     for decoration in decorations {
-                        let baseline = makeItem(label: label, width: width, indented: indented)
-                        baseline.environments = decoration.environments
-                        baseline.needsAttention = decoration.attention
-                        relayout(baseline)
+                        // Per active state: an active row's name is semibold, so its text is wider.
+                        let baselines = [false, true].map { active -> NSRect in
+                            let row = makeItem(label: label, width: width, indented: indented)
+                            row.environments = decoration.environments
+                            row.needsAttention = decoration.attention
+                            row.isActive = active
+                            relayout(row)
+                            return row.labelFrame
+                        }
                         for combo in Self.combos {
                             let item = makeItem(label: label, width: width, indented: indented)
                             item.environments = decoration.environments
                             item.needsAttention = decoration.attention
                             set(combo, on: item)
-                            assertSameRect(item.labelFrame, baseline.labelFrame,
+                            assertSameRect(item.labelFrame, baselines[combo.active ? 1 : 0],
                                            "title with \(combo.name), \(decoration.name), \(Int(width)) pt, indented \(indented)")
                         }
                     }
