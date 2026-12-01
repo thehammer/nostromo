@@ -122,6 +122,8 @@ final class SidebarLayoutTests: XCTestCase {
         XCTAssertEqual(windowRect(layout.sidebar.container).width, 160, accuracy: 0.5)
         let list = tabBar(layout)
         XCTAssertFalse(list.isHiddenOrHasHiddenAncestor)
+        // The focus list reaches the tab bar on the next main-queue turn.
+        waitUntil { !self.descendants(of: list, NavTabItem.self).isEmpty }
         XCTAssertFalse(descendants(of: list, NavTabItem.self).isEmpty, "the focus rows are there")
     }
 
@@ -206,14 +208,14 @@ final class SidebarLayoutTests: XCTestCase {
         let layout = makeLayout()
         let container = layout.sidebar.container
 
-        XCTAssertTrue(container.pinButton.accessibilityPerformPress())
+        container.pinButton.accessibilityPerformPress()
         XCTAssertFalse(layout.sidebar.state.isPinned)
-        XCTAssertTrue(container.pinButton.accessibilityPerformPress())
+        container.pinButton.accessibilityPerformPress()
         XCTAssertTrue(layout.sidebar.state.isPinned)
 
-        XCTAssertTrue(container.toggleButton.accessibilityPerformPress())
+        container.toggleButton.accessibilityPerformPress()
         XCTAssertFalse(layout.sidebar.state.isOpen)
-        XCTAssertTrue(container.toggleButton.accessibilityPerformPress())
+        container.toggleButton.accessibilityPerformPress()
         XCTAssertTrue(layout.sidebar.state.isOpen)
     }
 

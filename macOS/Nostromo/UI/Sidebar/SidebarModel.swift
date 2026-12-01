@@ -125,8 +125,11 @@ enum SidebarOverlayPolicy {
 /// there. `needsYouNow`'s bar on a blocking row is 3.03:1.
 enum SidebarGlass {
     static let scrimAlpha: CGFloat = 0.95
+    /// Built from the colour's own components (no colour-space conversion), so the figure is the same on
+    /// every machine; the contrast test does its arithmetic the same way.
     static let worstCaseBackdrop: NSColor = {
-        let base = Theme.selectionBackground.usingColorSpace(.sRGB) ?? Theme.selectionBackground
-        return base.blended(withFraction: 0.1, of: .white) ?? base
+        let c = Theme.selectionBackground.cgColor.components ?? [80/255, 125/255, 215/255]
+        func mixed(_ v: CGFloat) -> CGFloat { v * 0.9 + 0.1 }
+        return NSColor(srgbRed: mixed(c[0]), green: mixed(c[1]), blue: mixed(c[2]), alpha: 1)
     }()
 }

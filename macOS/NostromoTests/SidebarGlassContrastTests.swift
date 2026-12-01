@@ -8,9 +8,13 @@ import AppKit
 
 final class SidebarGlassContrastTests: XCTestCase {
 
+    /// A colour's own components, with no colour-space conversion: the arithmetic below is then the same on
+    /// every machine (a conversion to sRGB shifts the figures by a few hundredths depending on the host).
     private func rgb(_ c: NSColor) -> (Double, Double, Double, Double) {
-        let s = c.usingColorSpace(.sRGB) ?? c
-        return (Double(s.redComponent), Double(s.greenComponent), Double(s.blueComponent), Double(s.alphaComponent))
+        let comps = (c.cgColor.components ?? []).map(Double.init)
+        if comps.count >= 4 { return (comps[0], comps[1], comps[2], comps[3]) }
+        if comps.count == 2 { return (comps[0], comps[0], comps[0], comps[1]) }   // gray + alpha
+        return (0, 0, 0, 1)
     }
 
     /// `top` (with its own alpha) over opaque `bottom`.
@@ -19,6 +23,17 @@ final class SidebarGlassContrastTests: XCTestCase {
         let a = t.3
         return NSColor(srgbRed: t.0 * a + b.0 * (1 - a), green: t.1 * a + b.1 * (1 - a),
                        blue: t.2 * a + b.2 * (1 - a), alpha: 1)
+    }
+
+    /// WCAG contrast ratio (1...21) of two colours' raw components.
+    private func contrast(_ a: NSColor, _ b: NSColor) -> Double {
+        func luminance(_ c: NSColor) -> Double {
+            func lin(_ v: Double) -> Double { v <= 0.03928 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+            let v = rgb(c)
+            return 0.2126 * lin(v.0) + 0.7152 * lin(v.1) + 0.0722 * lin(v.2)
+        }
+        let (hi, lo) = (max(luminance(a), luminance(b)), min(luminance(a), luminance(b)))
+        return (hi + 0.05) / (lo + 0.05)
     }
 
     private func surface(scrimAlpha: Double, fill: NSColor?) -> NSColor {
@@ -38,7 +53,7 @@ final class SidebarGlassContrastTests: XCTestCase {
         var out: [(String, Double, Double)] = []
         func add(_ what: String, _ fg: NSColor, _ row: Row, _ need: Double) {
             let bg = surface(scrimAlpha: alpha, fill: row.fill)
-            out.append(("\(what) on \(row.name) row", TerminalChromeModel.contrastRatio(fg, bg), need))
+            out.append(("\(what) on \(row.name) row", contrast(fg, bg), need))
         }
         add("white label", .white, active, 4.5)
         for row in [plain, blocking] {
