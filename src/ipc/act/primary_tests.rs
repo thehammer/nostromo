@@ -969,6 +969,22 @@ fn another_hosts_answer_to_an_action_is_dropped_as_foreign_host() {
 }
 
 #[test]
+fn the_right_hosts_unknown_for_an_action_nobody_asked_about_is_dropped_as_unknown_not_foreign() {
+    let mut r = rig();
+    let d = forwarded(&mut r, 1); // forwarded to mac-a
+
+    let got = r.reply(
+        MAC_A,
+        Egress::Personal,
+        result_msg(MAC_A, &d.id, ActState::Unknown),
+    );
+
+    assert_eq!(got, Err(ActReplyDrop::Unknown));
+    assert!(r.results().is_empty());
+    assert_eq!(r.router.drops.get(ActReplyDrop::ForeignHost), 0);
+}
+
+#[test]
 fn an_answer_for_an_id_that_was_never_forwarded_is_dropped_as_unknown() {
     let r = rig();
 

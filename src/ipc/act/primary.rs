@@ -448,7 +448,9 @@ impl ActRouter {
                 o.device_id.clone()
             }
             found => {
-                let foreign = found.is_some();
+                // Another host's id; an `unknown` from the right host for an
+                // id nobody asked about is just unknown.
+                let foreign = found.is_some_and(|o| o.host != record.name);
                 match st.status.remove(&(record.name.clone(), action_id.clone())) {
                     Some((device_id, _)) => device_id,
                     None if foreign => return Err(ActReplyDrop::ForeignHost),
