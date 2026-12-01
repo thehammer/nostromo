@@ -25,14 +25,15 @@ fn git(args: &[&str]) -> Option<String> {
 
 /// Ask cargo to rerun when `path` changes. A path that does not exist is
 /// treated by cargo as always changed (a rebuild every time), so a missing
-/// loose ref (git packed it) is watched through its directory instead: the
-/// ref reappearing there is a change.
+/// loose ref (git packed it, and `pack-refs` also removes the then-empty
+/// `refs/heads/fix/` directory) is watched through its nearest EXISTING
+/// ancestor directory instead: cargo scans a watched directory recursively,
+/// so the ref (or its parent directory) reappearing anywhere below is a change.
 fn rerun_if_changed(path: &str) {
     let p = Path::new(path);
-    if p.exists() {
-        println!("cargo:rerun-if-changed={path}");
-    } else if let Some(dir) = p.parent().filter(|d| d.exists()) {
-        println!("cargo:rerun-if-changed={}", dir.display());
+    let watched = p.ancestors().find(|a| !a.as_os_str().is_empty() && a.exists());
+    if let Some(w) = watched {
+        println!("cargo:rerun-if-changed={}", w.display());
     }
 }
 

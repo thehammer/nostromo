@@ -366,3 +366,54 @@ fn a_tree_that_is_not_a_git_checkout_builds_and_says_unknown() {
     let built = tree.build();
     assert_eq!(built.said, "unknown");
 }
+
+// ── a branch with a slash in its name, once git packed refs ──────────────────
+//
+// `git pack-refs --all` (and `git gc`) deletes the then-empty `refs/heads/fix/`
+// directory along with the loose ref. A build script that watches only the ref
+// file or its parent then watches nothing, and the next commit (which writes a
+// new loose ref, leaving HEAD and packed-refs alone) goes unseen.
+
+#[test]
+fn a_commit_on_a_slashed_branch_after_pack_refs_is_still_the_one_named() {
+    let (_root, repo) = scratch_repo(false);
+    repo.git(&["checkout", "-q", "-b", "fix/x"]);
+    repo.build_names_head("on fix/x, loose ref");
+
+    repo.git(&["pack-refs", "--all"]);
+    assert!(
+        !repo.dir.join(".git/refs/heads/fix").exists(),
+        "pack-refs was expected to remove the empty fix/ directory"
+    );
+    repo.build_names_head("fix/x packed away");
+    repo.commit("after packing");
+    repo.build_names_head("a commit on fix/x after pack-refs");
+    repo.commit("and another");
+    repo.build_names_head("a second commit on fix/x after pack-refs");
+}
+
+#[test]
+fn a_linked_worktree_on_a_slashed_branch_names_its_commits_after_pack_refs() {
+    let (root, repo) = scratch_repo(false);
+    let tree = Checkout::new(
+        root.path().join("worktree"),
+        root.path().join("tree-target"),
+    );
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "fix/wt",
+        tree.dir.to_str().unwrap(),
+    ]);
+    tree.build_names_head("the worktree on fix/wt as created");
+
+    repo.git(&["pack-refs", "--all"]);
+    assert!(!repo.dir.join(".git/refs/heads/fix").exists());
+    tree.build_names_head("fix/wt packed away");
+    tree.commit("after packing");
+    tree.build_names_head("a commit in the worktree after pack-refs");
+    tree.commit("and another");
+    tree.build_names_head("a second commit in the worktree after pack-refs");
+}
