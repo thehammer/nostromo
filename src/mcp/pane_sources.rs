@@ -4,7 +4,7 @@
 //!
 //! ## The choke point (D5)
 //!
-//! [`broadcast_pane_content`] is the *only* place a daemon-side
+//! [`broadcast_pane_content_as`] is the *only* place a daemon-side
 //! `ServerMsg::PaneContent` is sent. Every tool handler and this module's own
 //! broadcaster route through it, which is what makes "mark the pane painted"
 //! and "never re-send `Loading` over existing content" true everywhere at
@@ -71,40 +71,15 @@ const STALENESS_TICK: Duration = Duration::from_secs(30);
 // ── the one choke point for every daemon-side PaneContent broadcast (D5) ────
 
 /// Broadcast `content` for `(tag, pane_id)` and mark the pane painted. Every
-/// daemon-side `PaneContent` send goes through this function.
-pub(crate) fn broadcast_pane_content(
-    daemon: &DaemonMcpBackend,
-    tag: &str,
-    pane_id: &str,
-    content: PaneContentWire,
-    freshness: Option<PaneFreshness>,
-) {
-    broadcast_pane_content_with_address(daemon, tag, pane_id, content, freshness, None);
-}
-
-/// [`broadcast_pane_content`] plus an optional [`PaneAddress`] (W1 —
-/// curated-agent-views). Still the one choke point every daemon-side
-/// `PaneContent` send goes through — `broadcast_pane_content` is a thin
-/// `address: None` wrapper over this rather than a second implementation, so
-/// "mark the pane painted" and "never re-send `Loading` over existing
-/// content" can't drift between callers that do and don't address a pane.
-pub(crate) fn broadcast_pane_content_with_address(
-    daemon: &DaemonMcpBackend,
-    tag: &str,
-    pane_id: &str,
-    content: PaneContentWire,
-    freshness: Option<PaneFreshness>,
-    address: Option<PaneAddress>,
-) {
-    broadcast_pane_content_as(daemon, None, tag, pane_id, content, freshness, address);
-}
-
-/// [`broadcast_pane_content_with_address`] for content a session caused to be
-/// shown: `author` is the stamp [`crate::mcp::tools::pane_scope`] decided at
-/// send time from the AUTHOR's focus (T7), carried on the frame so every
-/// stored, replayed and forwarded copy keeps it. `None` is content the daemon
-/// authored itself (a live source's repaint). Still the one place a
-/// daemon-side `PaneContent` is sent.
+/// daemon-side `PaneContent` send goes through this function, and every caller
+/// must say who authored what it sends: the author's audience (T7) cannot be
+/// forgotten by a new call site, because there is no wrapper without one.
+///
+/// `author` is the stamp [`crate::mcp::tools::pane_scope`] decided at send time
+/// from the AUTHOR's focus, carried on the frame so every stored, replayed and
+/// forwarded copy keeps it. `None` is content the daemon authored itself (a live
+/// source's repaint, whose audience is the focus's own). `address` (W1 —
+/// curated-agent-views) says where to look inside the pane.
 pub(crate) fn broadcast_pane_content_as(
     daemon: &DaemonMcpBackend,
     author: Option<&PaneAuthor>,
@@ -716,11 +691,13 @@ mod tests {
             .unwrap()
             .has_been_painted("perri", "queue"));
 
-        broadcast_pane_content(
+        broadcast_pane_content_as(
             daemon,
+            None,
             "perri",
             "queue",
             PaneContentWire::Text { text: "hi".into() },
+            None,
             None,
         );
 
@@ -772,12 +749,14 @@ mod tests {
             stale: true,
             badly_stale: true,
         };
-        broadcast_pane_content(
+        broadcast_pane_content_as(
             daemon,
+            None,
             "perri",
             "queue",
             PaneContentWire::Text { text: "hi".into() },
             Some(freshness.clone()),
+            None,
         );
 
         match bcast.try_recv().unwrap() {
@@ -807,8 +786,9 @@ mod tests {
             emphasis: vec![],
             reason: Some("opened from the queue".into()),
         };
-        broadcast_pane_content_with_address(
+        broadcast_pane_content_as(
             daemon,
+            None,
             "perri",
             "ticket",
             PaneContentWire::Text {

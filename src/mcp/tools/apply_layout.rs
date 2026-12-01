@@ -8,7 +8,7 @@
 //! broadcasts the result: a single `ServerMsg::FocusLayout` followed by one
 //! `ServerMsg::PaneContent` per pane that declares a `source`. Each such pane
 //! is also *bound* to its source (`PaneRegistry::bind_source`) and its pushes
-//! route through `pane_sources::broadcast_pane_content`, rather than
+//! route through `pane_sources::broadcast_pane_content_as`, rather than
 //! `apply_layout` sending `ServerMsg::PaneContent` itself — that's what keeps
 //! the pane's content live (re-pushed on the source's next change) instead of
 //! a one-shot snapshot.

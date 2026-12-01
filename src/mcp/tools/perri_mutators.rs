@@ -686,7 +686,7 @@ fn load_pr_targets(reg: &PaneRegistry, tag: &str) -> Vec<String> {
 /// Delegates the actual send to the D5 choke point: a `Loading` push goes
 /// through [`broadcast_loading_if_first_paint`] (so a pane that's already
 /// showing content never sees a spinner), everything else goes through
-/// [`broadcast_pane_content`] with the given `freshness`.
+/// [`broadcast_pane_content_as`] with the given `freshness`.
 fn push_pane_content(
     daemon: &DaemonMcpBackend,
     author: Option<&PaneAuthor>,

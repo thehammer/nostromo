@@ -83,7 +83,7 @@ pub async fn set_pane_content(state: &McpSharedState, args: &Value, pty_id: Opti
             .unwrap()
             .unbind_source(&view_id, &pane_id);
         // W1 (curated-agent-views): agent-authored content never carries an
-        // address in this wedge — see `pane_sources::broadcast_pane_content`.
+        // address in this wedge — see `pane_sources::broadcast_pane_content_as`.
         broadcast_pane_content_as(daemon, Some(&author), &view_id, &pane_id, wire, None, None);
         return json!({ "ok": true });
     }
