@@ -445,6 +445,26 @@ impl Server {
         perri_state_dir: PathBuf,
         decisions: Arc<Mutex<DecisionRegistry>>,
     ) {
+        self.bind_uplink_with_timings(
+            setup,
+            tag_key_path,
+            session_mgr,
+            perri_state_dir,
+            decisions,
+            super::uplink::UplinkTimings::default(),
+        );
+    }
+
+    /// [`Self::bind_uplink`] with the uplink's deadlines set (tests use short ones).
+    pub fn bind_uplink_with_timings(
+        &self,
+        setup: crate::config::SatelliteSetup,
+        tag_key_path: PathBuf,
+        session_mgr: Arc<Mutex<SessionManager>>,
+        perri_state_dir: PathBuf,
+        decisions: Arc<Mutex<DecisionRegistry>>,
+        timings: super::uplink::UplinkTimings,
+    ) {
         let dispatch = LocalDispatch {
             session_mgr: Arc::clone(&session_mgr),
             perri_state_dir,
@@ -470,6 +490,7 @@ impl Server {
             sensitive: session_mgr.lock().unwrap().sensitive_tags(),
             dispatch,
             relay,
+            timings,
         });
     }
 }

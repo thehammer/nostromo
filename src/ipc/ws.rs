@@ -825,6 +825,8 @@ async fn run_paired(
     heartbeat.tick().await;
     let mut last_pong = tokio::time::Instant::now();
     let mut closing: Option<Message> = None;
+    // Why the connection ended, for the one line logged when it does.
+    let mut why = "peer closed";
     // A satellite must get its `Hello` accepted in the time a WebSocket
     // handshake may take; a silent socket does not hold its slot for ever.
     let hello_deadline = tokio::time::sleep(hello_timeout);
@@ -848,16 +850,21 @@ async fn run_paired(
                 let frame = match inbound {
                     None | Some(Ok(Message::Close(_))) => break,
                     Some(Err(WsError::Capacity(_))) => {
+                        why = "frame too large";
                         closing = Some(close_msg(1009, "frame too large"));
                         break;
                     }
-                    Some(Err(_)) => break,
+                    Some(Err(_)) => {
+                        why = "connection error";
+                        break;
+                    }
                     Some(Ok(frame)) => frame,
                 };
                 if matches!(frame, Message::Pong(_)) {
                     last_pong = tokio::time::Instant::now();
                 }
                 if let Some(close) = close_for_bad_frame(&frame) {
+                    why = "bad frame";
                     closing = Some(close);
                     break;
                 }
@@ -875,12 +882,14 @@ async fn run_paired(
                                     if let Message::Text(body) = refusal {
                                         let body = wrap_server_bytes(&body);
                                         if !send_bounded(&mut sink, Message::Text(body), pong_timeout).await {
+                                            why = "write timed out";
                                             break;
                                         }
                                     }
                                     continue;
                                 }
                                 Inbound::Close => {
+                                    why = "over the rate limit";
                                     closing = Some(close_msg(1008, "over the rate limit"));
                                     break;
                                 }
@@ -895,6 +904,7 @@ async fn run_paired(
                     framed.extend_from_slice(&(body.len() as u32).to_be_bytes());
                     framed.extend_from_slice(body.as_bytes());
                     if bridge_wr.write_all(&framed).await.is_err() {
+                        why = "handler gone";
                         break;
                     }
                 }
@@ -902,12 +912,14 @@ async fn run_paired(
             outbound = out_rx.recv() => {
                 let Some(bytes) = outbound else {
                     // The handler is done (a clean exit, a refused role, or the device removed itself).
+                    why = "closed by this host";
                     closing = Some(ended(&registry, &role_refused));
                     break;
                 };
                 let body = String::from_utf8_lossy(&bytes).into_owned();
                 let body = if uplink.is_some() { wrap_server_bytes(&body) } else { body };
                 if !send_bounded(&mut sink, Message::Text(body), pong_timeout).await {
+                    why = "write timed out";
                     break;
                 }
             }
@@ -922,6 +934,7 @@ async fn run_paired(
                             .as_ref()
                             .is_some_and(|s| hub.router().is_connected(&s.name));
                     if replaced {
+                        why = "replaced by a newer connection";
                         closing = Some(close_msg(1000, "replaced by a newer uplink"));
                         break;
                     }
@@ -929,11 +942,13 @@ async fn run_paired(
                 };
                 let body = serde_json::to_string(&frame).unwrap_or_default();
                 if !send_bounded(&mut sink, Message::Text(body), pong_timeout).await {
+                    why = "write timed out";
                     break;
                 }
             }
             changed = epoch.changed() => {
                 if changed.is_err() {
+                    why = "device registry closed";
                     break;
                 }
                 match registry.standing(&device_id) {
@@ -949,6 +964,7 @@ async fn run_paired(
                             (_, other) => other,
                         };
                         let _ = send_bounded(&mut sink, revoked, pong_timeout).await;
+                        why = "revoked";
                         closing = Some(close_msg(CLOSE_UNAUTHORIZED, "unauthorized"));
                         break;
                     }
@@ -958,6 +974,7 @@ async fn run_paired(
                 if let Some(session) = &uplink {
                     let now = registry.satellite_info(&device_id).map(|r| r.admin);
                     if now.is_some_and(|level| level != session.snapshot) {
+                        why = "level changed";
                         closing = Some(close_msg(1012, "level changed"));
                         break;
                     }
@@ -966,20 +983,40 @@ async fn run_paired(
             _ = touch.tick() => registry.touch(&device_id),
             _ = heartbeat.tick() => {
                 if last_pong.elapsed() >= pong_timeout {
+                    why = "heartbeat timeout";
                     closing = Some(close_msg(1001, "no pong"));
                     break;
                 }
                 if !send_bounded(&mut sink, Message::Ping(Vec::new()), pong_timeout).await {
+                    why = "heartbeat timeout";
                     break;
                 }
             }
             _ = &mut hello_deadline, if hello_deadline_armed(uplink.is_some(), &admitted) => {
+                why = "no hello";
                 closing = Some(close_msg(1008, "no hello"));
                 break;
             }
         }
     }
 
+    // Names only, never content: who, what kind, and why it ended. Logged as the
+    // socket loop ends, before the (unbounded) wait for the handler below.
+    match &satellite {
+        Some(sat) => info!(
+            satellite = %sat.name,
+            device = %device_id,
+            reason = why,
+            "satellite connection ended"
+        ),
+        None => info!(
+            device = %device_id,
+            name = %registry.name_of(&device_id).unwrap_or_default(),
+            kind = %registry.kind_of(&device_id).map(|k| format!("{k:?}")).unwrap_or_default(),
+            reason = why,
+            "device connection ended"
+        ),
+    }
     if let Some(close) = closing {
         let _ = send_bounded(&mut sink, close, pong_timeout).await;
     }
@@ -999,7 +1036,6 @@ async fn run_paired(
             purge_host_retained(&shared.retained, &sat.name);
         }
     }
-    info!(device = %device_id, "device disconnected");
     Ok(())
 }
 

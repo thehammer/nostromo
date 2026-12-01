@@ -84,7 +84,12 @@ async fn main() -> Result<()> {
         .with(file_layer)
         .init();
 
-    info!(pid = std::process::id(), "nostromd starting");
+    info!(
+        pid = std::process::id(),
+        version = env!("CARGO_PKG_VERSION"),
+        commit = nostromo::build_info::GIT_COMMIT,
+        "nostromd starting"
+    );
 
     // ── Config ────────────────────────────────────────────────────────────────
     let config = Config::load(None).context("loading config")?;
