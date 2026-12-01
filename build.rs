@@ -31,7 +31,9 @@ fn git(args: &[&str]) -> Option<String> {
 /// so the ref (or its parent directory) reappearing anywhere below is a change.
 fn rerun_if_changed(path: &str) {
     let p = Path::new(path);
-    let watched = p.ancestors().find(|a| !a.as_os_str().is_empty() && a.exists());
+    let watched = p
+        .ancestors()
+        .find(|a| !a.as_os_str().is_empty() && a.exists());
     if let Some(w) = watched {
         println!("cargo:rerun-if-changed={}", w.display());
     }

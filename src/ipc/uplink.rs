@@ -1099,6 +1099,9 @@ struct Liveness {
 struct LiveState {
     connected: bool,
     progress_at: SystemTime,
+    /// The same moment on the monotonic clock: with `progress_at` it says
+    /// whether a wall-clock jump had already happened when the loop last moved.
+    progress_mono: tokio::time::Instant,
     due_by: SystemTime,
 }
 
@@ -1110,6 +1113,7 @@ impl Liveness {
             state: Mutex::new(LiveState {
                 connected: false,
                 progress_at: now,
+                progress_mono: tokio::time::Instant::now(),
                 due_by: now + slack,
             }),
             restart: tokio::sync::Notify::new(),
@@ -1121,6 +1125,7 @@ impl Liveness {
         let now = self.clock.now();
         let mut st = self.state.lock().unwrap();
         st.progress_at = now;
+        st.progress_mono = tokio::time::Instant::now();
         st.due_by = now + within;
     }
 
@@ -1136,7 +1141,9 @@ impl Liveness {
 ///
 /// A tick that finds the wall clock far ahead of the monotonic one is the
 /// machine waking from sleep, not a stalled loop: it says so (at INFO) and
-/// redials without calling that a stall.
+/// redials without calling that a stall. If the loop itself already redialled
+/// after the jump (its own wait ended on the wall clock), the dial it started is
+/// left alone: cancelling it would be a second dial for one wake.
 async fn watchdog(live: Arc<Liveness>, tick: Duration, slack: Duration) {
     let mut last_wall = live.clock.now();
     let mut last_mono = tokio::time::Instant::now();
@@ -1147,11 +1154,23 @@ async fn watchdog(live: Arc<Liveness>, tick: Duration, slack: Duration) {
             .duration_since(last_wall)
             .unwrap_or_default()
             .saturating_sub(last_mono.elapsed());
+        let (prev_wall, prev_mono) = (last_wall, last_mono);
         last_wall = now;
         last_mono = tokio::time::Instant::now();
         let stalled = {
             let mut st = live.state.lock().unwrap();
             if st.connected {
+                continue;
+            }
+            // The wall clock got ahead of the monotonic one between the last
+            // tick and the loop's last step: the jump came first, so the step
+            // (a dial) is already the redial it would have asked for.
+            let ahead_at_progress = st
+                .progress_at
+                .duration_since(prev_wall)
+                .unwrap_or_default()
+                .saturating_sub(st.progress_mono.saturating_duration_since(prev_mono));
+            if jumped >= tick && ahead_at_progress >= tick {
                 continue;
             }
             if jumped < tick && now <= st.due_by {
@@ -1183,6 +1202,9 @@ struct Shared {
     /// The retained frames as broadcast (unfiltered), by [`cache_key`].
     cache: BTreeMap<String, ServerMsg>,
     publish: Option<mpsc::Sender<UplinkFrame>>,
+    /// A test's way to panic the filter task while it holds the lock.
+    #[cfg(test)]
+    panic_next_publish: bool,
 }
 
 impl Shared {
@@ -1214,9 +1236,28 @@ impl Shared {
     }
 }
 
+/// Lock the shared state, recovering it if a panic poisoned it. A poisoned lock
+/// would otherwise panic every later user: the filter task would die silently
+/// (publishing stops while the session stays "connected") and every restarted
+/// loop would panic again on its first lock. The state is a cache and some
+/// channels; what a panic left half-done is judged again on the next replay.
+fn lock_shared(shared: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
+    shared.lock().unwrap_or_else(|poisoned| {
+        error!("uplink: a panic left the shared forwarder state poisoned; recovering it");
+        shared.clear_poison();
+        poisoned.into_inner()
+    })
+}
+
 /// Start the uplink: a task that filters this daemon's broadcasts as they
 /// happen, and one that keeps a connection to the primary.
 pub(super) fn spawn(env: Env) {
+    spawn_with_clock(env, Clock::system());
+}
+
+/// [`spawn`] with the wall clock a session, the loop and the watchdog read: a
+/// test moves it to make the machine "sleep" while connected.
+fn spawn_with_clock(env: Env, clock: Clock) {
     let key_path = env.tag_key_path.clone();
     let host_key = match load_or_create_tag_key(&key_path) {
         Ok(k) => k,
@@ -1241,13 +1282,15 @@ pub(super) fn spawn(env: Env) {
         forwarder,
         cache: BTreeMap::new(),
         publish: None,
+        #[cfg(test)]
+        panic_next_publish: false,
     }));
-    tokio::spawn(filter_task(
-        env.tx.subscribe(),
-        Arc::clone(&shared),
-        env.dispatch.clone(),
-    ));
-    let clock = Clock::system();
+    tokio::spawn(supervised_task("filter", {
+        let tx = env.tx.clone();
+        let shared = Arc::clone(&shared);
+        let dispatch = env.dispatch.clone();
+        move || filter_task(tx.subscribe(), Arc::clone(&shared), dispatch.clone())
+    }));
     let live = Liveness::new(clock, env.timings.watchdog_slack);
     tokio::spawn(watchdog(
         Arc::clone(&live),
@@ -1269,7 +1312,11 @@ async fn filter_task(
                 // Which tag is which repo's: read from the registry, not guessed
                 // from the frames seen so far. (Never while holding `shared`.)
                 let registry = dispatch.focus_registry();
-                let mut sh = shared.lock().unwrap();
+                let mut sh = lock_shared(&shared);
+                #[cfg(test)]
+                if std::mem::take(&mut sh.panic_next_publish) {
+                    panic!("injected panic under the shared lock");
+                }
                 sh.forwarder.refresh_registry(&registry);
                 // The replay keeps the frame as it was broadcast, not as it was
                 // filtered: it is judged again when it is replayed, against the
@@ -1342,11 +1389,7 @@ where
         else {
             return;
         };
-        let message = panic
-            .downcast_ref::<&str>()
-            .map(|s| (*s).to_string())
-            .or_else(|| panic.downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "(not a string)".to_string());
+        let message = panic_message(&panic);
         live.set_connected(false);
         if started.elapsed() >= STABLE_AFTER {
             backoff = BACKOFF_START;
@@ -1354,6 +1397,44 @@ where
         error!("uplink task panicked: {message}; restarting in {backoff:?}");
         live.expect(backoff + slack);
         wall_sleep(&live.clock, backoff).await;
+        backoff = next_backoff(backoff);
+    }
+}
+
+fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "(not a string)".to_string())
+}
+
+/// [`supervised`] for a task that holds nothing the watchdog watches (the
+/// filter): if it panics, say so, wait a backoff and start it again. It ends
+/// when the task returns.
+async fn supervised_task<F, Fut>(what: &str, mut make_task: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    use futures::FutureExt;
+    let mut backoff = BACKOFF_START;
+    loop {
+        let started = tokio::time::Instant::now();
+        let Err(panic) = std::panic::AssertUnwindSafe(make_task())
+            .catch_unwind()
+            .await
+        else {
+            return;
+        };
+        if started.elapsed() >= STABLE_AFTER {
+            backoff = BACKOFF_START;
+        }
+        error!(
+            "uplink {what} task panicked: {}; restarting in {backoff:?}",
+            panic_message(&panic)
+        );
+        tokio::time::sleep(backoff).await;
         backoff = next_backoff(backoff);
     }
 }
@@ -1484,9 +1565,7 @@ struct Admitted<'a> {
 
 impl Drop for Admitted<'_> {
     fn drop(&mut self) {
-        if let Ok(mut sh) = self.shared.lock() {
-            sh.publish = None;
-        }
+        lock_shared(self.shared).publish = None;
         self.env.relay.set_up(None);
         self.routed.close_all(&self.env.dispatch);
         self.live.set_connected(false);
@@ -1607,7 +1686,7 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
         // Replay what is retained, then go live, atomically.
         // The registry is read before the lock, as everywhere else.
         let registry = env.dispatch.focus_registry();
-        let mut sh = shared.lock().unwrap();
+        let mut sh = lock_shared(shared);
         sh.forwarder.refresh_registry(&registry);
         for msg in sh.replay() {
             let _ = pub_tx.try_send(UplinkFrame::Publish { msg });
@@ -1763,7 +1842,7 @@ fn handle_request(
         _ => None,
     };
     let refuse_attach = |shared: &Arc<Mutex<Shared>>, tag: &str, reason: AttachRefusal| {
-        shared.lock().unwrap().forwarder.attach_refusal(tag, reason)
+        lock_shared(shared).forwarder.attach_refusal(tag, reason)
     };
     if routed.live.len() >= MAX_ROUTED && !routed.live.contains_key(&id) {
         let frame = match &attach_tag {
@@ -1784,7 +1863,7 @@ fn handle_request(
     }
     let refused = {
         let registry = env.dispatch.focus_registry();
-        let mut sh = shared.lock().unwrap();
+        let mut sh = lock_shared(shared);
         sh.forwarder.refresh_registry(&registry);
         match &attach_tag {
             // An attach is refused up front for an unknown, PHI-scoped or
@@ -1899,7 +1978,7 @@ async fn serve_routed(read: RoutedRead) {
             // Still shareable? (Every frame and every tick.)
             let registry = dispatch.focus_registry();
             let withdrawn = {
-                let mut sh = shared.lock().unwrap();
+                let mut sh = lock_shared(&shared);
                 sh.forwarder.refresh_registry(&registry);
                 (!sh.forwarder.attach_allowed(tag))
                     .then(|| sh.forwarder.attach_refusal(tag, AttachRefusal::StaysOnHost))
@@ -1917,7 +1996,7 @@ async fn serve_routed(read: RoutedRead) {
             // for `ROUTED_TTL`, end it without a frame.
             if let Some(since) = gap_since {
                 let sent = {
-                    let sh = shared.lock().unwrap();
+                    let sh = lock_shared(&shared);
                     sh.forwarder.attach_refusal(tag, AttachRefusal::Resync)
                 }
                 .is_none_or(|msg| {
@@ -1937,7 +2016,7 @@ async fn serve_routed(read: RoutedRead) {
         let is_refusal = matches!(m, ServerMsg::Error { .. } | ServerMsg::Withheld { .. });
         let registry = dispatch.focus_registry();
         let filtered = {
-            let mut sh = shared.lock().unwrap();
+            let mut sh = lock_shared(&shared);
             sh.forwarder.refresh_registry(&registry);
             sh.forwarder.reply(m)
         };
@@ -3211,6 +3290,7 @@ mod tests {
             forwarder,
             cache: BTreeMap::new(),
             publish: None,
+            panic_next_publish: false,
         }
     }
 
@@ -5115,5 +5195,268 @@ mod tests {
         )
         .unwrap();
         assert!(is_unsolicited_unreachable(&back), "{back:?}");
+    }
+
+    // ── the session's own idle check, on the wall clock ───────────────────────
+
+    /// A primary that welcomes the satellite, then says nothing and holds the
+    /// socket open for ever. Counts the connections that got as far as the
+    /// satellite's `subscribe` (a live session).
+    async fn silent_primary() -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::AtomicUsize;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/uplink", listener.local_addr().unwrap());
+        let live = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&live);
+        let task = tokio::spawn(async move {
+            let mut held = tokio::task::JoinSet::new();
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let counted = Arc::clone(&counted);
+                held.spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(sock).await else {
+                        return;
+                    };
+                    while let Some(Ok(frame)) = ws.next().await {
+                        let Message::Text(t) = frame else { continue };
+                        let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                        match v["msg"]["type"].as_str() {
+                            Some("hello") => {
+                                let welcome = serde_json::json!({"uplink": "server", "msg": {
+                                    "type": "welcome", "protocol_version": PROTOCOL_VERSION,
+                                    "daemon_pid": 1, "features": ["uplink"],
+                                }});
+                                if ws.send(Message::Text(welcome.to_string())).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Some("subscribe") => {
+                                counted.fetch_add(1, Ordering::SeqCst);
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+        (url, live, task)
+    }
+
+    async fn wait_for_count(
+        what: &str,
+        n: &std::sync::atomic::AtomicUsize,
+        at_least: usize,
+        within: Duration,
+    ) {
+        let started = std::time::Instant::now();
+        while n.load(Ordering::SeqCst) < at_least {
+            assert!(
+                started.elapsed() < within,
+                "{what}: still {} after {within:?}",
+                n.load(Ordering::SeqCst)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connected_session_ends_and_redials_when_the_machine_slept_past_the_idle_limit() {
+        let (url, sessions, primary) = silent_primary().await;
+        let mut rig = RoutedRig::new();
+        let token_path = rig._dir.path().join("uplink-token");
+        crate::uplink_cli::write_token(&token_path, "secret-token").unwrap();
+        rig.env.setup.uplink.url = url;
+        rig.env.setup.uplink.token_path = token_path;
+        // An idle limit the real test never gets near: only the wall clock can
+        // call this session idle.
+        rig.env.timings = UplinkTimings {
+            connect: Duration::from_secs(2),
+            welcome: Duration::from_secs(2),
+            send: Duration::from_secs(2),
+            close: Duration::from_millis(200),
+            idle: Duration::from_secs(30),
+            guard_tick: Duration::from_millis(50),
+            ..UplinkTimings::default()
+        };
+
+        let jump = Arc::new(AtomicU64::new(0));
+        let base = SystemTime::now();
+        let moved = Arc::clone(&jump);
+        let live = Liveness::new(
+            Clock(Arc::new(move || {
+                SystemTime::now().max(base) + Duration::from_secs(moved.load(Ordering::SeqCst))
+            })),
+            TEST_SLACK,
+        );
+
+        let driver = async {
+            wait_for_count("the first session", &sessions, 1, Duration::from_secs(5)).await;
+            // Quiet, and nowhere near idle by the monotonic clock: it stays up.
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert_eq!(
+                sessions.load(Ordering::SeqCst),
+                1,
+                "redialled with no cause"
+            );
+            // The machine sleeps for an hour: the wall clock moves, the
+            // monotonic one barely does.
+            jump.store(3600, Ordering::SeqCst);
+            wait_for_count(
+                "a redial after the machine slept while connected",
+                &sessions,
+                2,
+                Duration::from_secs(5),
+            )
+            .await;
+        };
+        tokio::select! {
+            _ = reconnect_loop(|| run_session(&rig.env, &rig.shared, &live), &live, TEST_SLACK) => {
+                panic!("the reconnect loop ended")
+            }
+            _ = driver => {}
+        }
+        primary.abort();
+    }
+
+    // ── a panic under the shared lock ─────────────────────────────────────────
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panic_under_the_shared_lock_is_logged_and_publishing_resumes() {
+        let (logs, _guard) = capture_logs();
+        let rig = RoutedRig::new();
+        rig.set_registry(vec![focus("cody-b", "/code/blog")]);
+        let (pub_tx, mut pub_rx) = mpsc::channel(8);
+        {
+            let mut sh = lock_shared(&rig.shared);
+            sh.publish = Some(pub_tx);
+            sh.panic_next_publish = true;
+        }
+        let task = tokio::spawn(supervised_task("filter", {
+            let tx = rig.env.tx.clone();
+            let shared = Arc::clone(&rig.shared);
+            let dispatch = rig.env.dispatch.clone();
+            move || filter_task(tx.subscribe(), Arc::clone(&shared), dispatch.clone())
+        }));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        // The first broadcast panics the task while it holds the lock.
+        rig.env.tx.send(pending("cody-b")).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            rig.shared.is_poisoned(),
+            "set-up: the panic poisoned the lock"
+        );
+        assert!(pub_rx.try_recv().is_err(), "set-up: nothing was published");
+
+        // The supervisor restarts the task after its backoff; the next
+        // broadcast is published, through a lock that was recovered.
+        tokio::time::sleep(BACKOFF_START * 2).await;
+        rig.env.tx.send(pending("cody-b")).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        match pub_rx.try_recv() {
+            Ok(UplinkFrame::Publish { .. }) => {}
+            other => panic!("publishing did not resume after a panic under the lock: {other:?}"),
+        }
+        let text = logs.text();
+        assert!(text.contains("uplink filter task panicked"), "{text}");
+        assert!(
+            text.contains("injected panic under the shared lock"),
+            "{text}"
+        );
+        assert!(text.contains("poisoned"), "{text}");
+        task.abort();
+    }
+
+    #[test]
+    fn a_session_start_after_a_panic_under_the_shared_lock_does_not_panic_again() {
+        let tags = SensitiveTags::default();
+        let shared = Arc::new(Mutex::new(shared_for(Egress::Personal, &tags)));
+        let poisoner = Arc::clone(&shared);
+        let _ = std::thread::spawn(move || {
+            let _held = poisoner.lock().unwrap();
+            panic!("a panic under the shared lock");
+        })
+        .join();
+        assert!(shared.is_poisoned(), "set-up");
+        // What `run_session` does at its start, and what `Admitted` does at its end.
+        assert!(lock_shared(&shared).replay().is_empty());
+        lock_shared(&shared).publish = None;
+        assert!(
+            !shared.is_poisoned(),
+            "recovered, so later users lock cleanly"
+        );
+    }
+
+    // ── one dial for one wake ─────────────────────────────────────────────────
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wake_the_loop_already_redialled_for_is_not_redialled_again_by_the_watchdog() {
+        use std::sync::atomic::AtomicUsize;
+        struct Dropped(Arc<AtomicUsize>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let jump = Arc::new(AtomicU64::new(0));
+        let live = paused_live(&jump);
+        let starts = Arc::new(AtomicUsize::new(0));
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        let (seen, gone) = (Arc::clone(&starts), Arc::clone(&cancelled));
+        let looping = Arc::clone(&live);
+        // The first attempt ends `NoUplink` (a ten minute wait by the clock);
+        // every later one hangs in its dial.
+        let task = tokio::spawn(async move {
+            reconnect_loop(
+                move || {
+                    let n = seen.fetch_add(1, Ordering::SeqCst);
+                    let gone = Arc::clone(&gone);
+                    async move {
+                        if n == 0 {
+                            return SessionEnd::NoUplink;
+                        }
+                        let _guard = Dropped(gone);
+                        std::future::pending::<SessionEnd>().await
+                    }
+                },
+                &looping,
+                TEST_SLACK,
+            )
+            .await
+        });
+        // The watchdog's ticks (16 s, 31 s, ..., 106 s) fall between the
+        // loop's own five-second wall polls.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let dog = tokio::spawn(watchdog(Arc::clone(&live), WATCHDOG_TICK, TEST_SLACK));
+        tokio::time::sleep(Duration::from_secs(99)).await;
+        assert_eq!(starts.load(Ordering::SeqCst), 1, "set-up: still waiting");
+
+        // The machine sleeps for an hour. The loop's wait ends on the wall
+        // clock first (at 105 s) and it dials; the watchdog's tick (106 s)
+        // then sees the clock jump.
+        jump.store(3600, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            2,
+            "the loop dialled on waking"
+        );
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(
+            (
+                starts.load(Ordering::SeqCst),
+                cancelled.load(Ordering::SeqCst)
+            ),
+            (2, 0),
+            "the watchdog cancelled the dial the loop had just started for the same wake"
+        );
+        task.abort();
+        dog.abort();
     }
 }
