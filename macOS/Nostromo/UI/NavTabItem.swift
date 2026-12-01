@@ -29,8 +29,10 @@ struct NavRowHighlight: Equatable {
     /// A problem shows in the red slot, so it leaves slot 3 empty (precedence: problem > unread > activity).
     static func style(isActive: Bool, isBlocking: Bool, isWaiting: Bool = false,
                       activity: FocusActivityState = .none) -> NavRowHighlight {
+        var hasProblem0 = false
+        if case .problem = activity { hasProblem0 = true }
         let fill: NSColor?
-        if isBlocking {
+        if isBlocking || hasProblem0 {   // MUTATION M5
             fill = Theme.blockingRowFill
         } else if isActive {
             fill = Theme.cornflower.withAlphaComponent(0.12)
@@ -47,7 +49,7 @@ struct NavRowHighlight: Equatable {
         }
         return NavRowHighlight(fill: fill, slots: [
             isActive ? Theme.cornflower : nil,
-            isBlocking || hasProblem ? Theme.needsYouNow : nil,
+            isBlocking ? Theme.needsYouNow : nil,   // MUTATION M3
             isWaiting ? Theme.waitingPillText : nil,
             extent == nil ? nil : Theme.focusActivityBar,
         ], activityExtent: extent)
@@ -540,6 +542,12 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
     func setActivity(_ state: FocusActivityState) {
         guard state != activityState else { return }
         activityState = state
+        // MUTATION M4: the name shifts when unread appears
+        if let lead = constraints.first(where: { ($0.firstItem as? NSView) === label && $0.firstAttribute == .leading }) {
+            var shift: CGFloat = 0
+            if case .unread = state { shift = 4 }
+            lead.constant = (focus.noCodebase ? Self.noCodebaseNameLeading : Self.nameLeading) + (isTopLevel ? 0 : Theme.navChildIndent) + shift
+        }
         updateAppearance()
         updateToolTip()
         updateAccessibility()
@@ -602,7 +610,11 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
             bar.isHidden = color == nil
             bar.layer?.backgroundColor = color?.cgColor
         }
-        let half = style.activityExtent == .half
+        let half = false   // MUTATION M2
+        // MUTATION M1: slot 3 slides left when other bars clear
+        if let bar3 = bars.last, let lead = constraints.first(where: { ($0.firstItem as? NSView) === bar3 && $0.firstAttribute == .leading }) {
+            lead.constant = CGFloat(style.slots[0..<3].compactMap { $0 }.count) * 3
+        }
         if half {
             NSLayoutConstraint.deactivate(activityBarFull)
             NSLayoutConstraint.activate(activityBarHalf)
