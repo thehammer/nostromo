@@ -6,7 +6,7 @@ import NostromoKit
 // AP3: reaching the person when the card's pane isn't in view.
 //
 // Approvals are a producer into the app-wide "needs you" source (MC4). These tests pin what comes out of
-// it for approvals: the Dock badge (an injected setter), the red sidebar pill (`SidebarBadgeModel`,
+// it for approvals: the Dock badge (an injected setter), the red sidebar marker (`SidebarBadgeModel`,
 // `NavTabItem`), the notification (an injected center, so the real one is never touched), and what a
 // click on the notification does (an injected router). Nothing here uses a window the app owns.
 
@@ -98,7 +98,7 @@ final class ApprovalBadgesTests: XCTestCase {
         XCTAssertEqual(rig.coordinator.dockLabel, "1", "it is pending until the daemon says it ended")
     }
 
-    // MARK: Sidebar pill (37)
+    // MARK: Sidebar marker (37)
 
     func testTheSnapshotCountsPendingPerFocusAndLeavesDecisionsToTheirDot() throws {
         let rig = Rig()
@@ -122,7 +122,7 @@ final class ApprovalBadgesTests: XCTestCase {
         let badge = registry.badge(for: "fred")
 
         XCTAssertEqual(badge?.level, .needsYouNow)
-        XCTAssertEqual(badge?.pill, "12", "the red pill is its own pill now; it never replaces Fred's count")
+        XCTAssertEqual(badge?.pill, "12", "the red marker is separate from the row's own pill; it never replaces Fred's count")
         XCTAssertEqual(badge?.blocking, 2)
         XCTAssertEqual(badge?.detail, "Next: Eng sync")
         XCTAssertEqual(badge?.accessibilityLabel, "Fred, 12 unread, 2 approvals blocking")
@@ -143,7 +143,7 @@ final class ApprovalBadgesTests: XCTestCase {
         XCTAssertNil(model.badge(for: "cody-1"))
     }
 
-    func testThePurpleDecisionDotAndTheRedPillCanShowTogether() {
+    func testThePurpleDecisionDotAndTheRedMarkerCanShowTogether() {
         var model = SidebarBadgeModel()
         model.setNeedsYou(NeedsYouCounts(blocking: ["cody-1": 1]))
         XCTAssertEqual(model.combinedAttentionTags(storeTags: ["cody-1"]), ["cody-1"], "the dot's tag is untouched")
@@ -154,13 +154,13 @@ final class ApprovalBadgesTests: XCTestCase {
         let focus = Focus.builtIns.first { $0.agentTag == "fred" }!
         let item = NavTabItem(focus: focus, label: "Fred", secondary: secondary, indented: false)
         item.frame = NSRect(x: 0, y: 0, width: width,
-                            height: secondary == nil ? Theme.navItemHeight : Theme.navItemSubtitleHeight)
+                            height: Theme.navItemSubtitleHeight)   // a built-in row keeps its second line
         item.layoutSubtreeIfNeeded()
         return item
     }
 
-    func testTheRedPillShowsTheCountHighlightsTheRowAndNeverChangesItsHeight() {
-        // Every focus row has a second line (the git branch), so that is the row under test.
+    func testTheRedMarkerCarriesTheCountHighlightsTheRowAndNeverChangesItsHeight() {
+        // A built-in row (Fred) keeps its second line, so it is the row under test: its height is the subtitle height.
         for attention in [false, true] {
             let item = makeItem(secondary: "base line")
             let fitting = item.fittingSize.height
@@ -169,25 +169,28 @@ final class ApprovalBadgesTests: XCTestCase {
             item.setBadge(FocusBadge.needsYou(blocking: 12, waiting: 0))
             item.layoutSubtreeIfNeeded()
             XCTAssertEqual(item.blockingPillText, "12")
-            XCTAssertNil(item.pillText, "the red pill is not the row's own pill")
+            XCTAssertNotNil(item.barFrames[1], "the red bar is drawn")
+            XCTAssertEqual(item.rowToolTip, "12 approvals blocking")
+            XCTAssertNil(item.pillText, "the red marker is not the row's own pill")
             XCTAssertTrue(item.showsBlockingHighlight)
-            XCTAssertEqual(item.frame.height, Theme.navItemSubtitleHeight, "pill shown (attention dot: \(attention))")
+            XCTAssertEqual(item.frame.height, Theme.navItemSubtitleHeight, "marker shown (attention dot: \(attention))")
             XCTAssertEqual(item.fittingSize.height, fitting)
             XCTAssertEqual(item.accessibilityLabel(), "12 approvals blocking")
-            if attention, let pill = item.blockingPillFrame, let dot = item.attentionDotFrame {
-                XCTAssertFalse(pill.intersects(dot), "the pill never sits on the purple dot")
+            if attention, let bar = item.barFrames[1], let dot = item.attentionDotFrame {
+                XCTAssertFalse(bar.intersects(dot), "the red bar never covers the purple dot")
             }
 
             item.setBadge(nil)
             item.layoutSubtreeIfNeeded()
             XCTAssertNil(item.blockingPillText)
+            XCTAssertNil(item.barFrames[1])
             XCTAssertFalse(item.showsBlockingHighlight)
-            XCTAssertEqual(item.frame.height, Theme.navItemSubtitleHeight, "pill hidden (attention dot: \(attention))")
+            XCTAssertEqual(item.frame.height, Theme.navItemSubtitleHeight, "marker hidden (attention dot: \(attention))")
             XCTAssertEqual(item.fittingSize.height, fitting)
         }
     }
 
-    func testTheRedPillsDigitHasAtLeastAAContrast() throws {
+    func testWhiteTextOnTheBlockingRedHasAtLeastAAContrast() throws {
         func luminance(_ color: NSColor) throws -> Double {
             let c = try XCTUnwrap(color.usingColorSpace(.sRGB))
             func lin(_ v: CGFloat) -> Double { let d = Double(v); return d <= 0.03928 ? d / 12.92 : pow((d + 0.055) / 1.055, 2.4) }
@@ -396,7 +399,7 @@ final class ApprovalBadgesTests: XCTestCase {
                                                     motherViewIsVisible: { false }), true)
     }
 
-    // MARK: Pill in every window
+    // MARK: Marker in every window
 
     private func dynamicFocus(tag: String, agent: String) -> Focus {
         var focus = Focus(id: tag, agentTag: agent, projectPath: "/Users/hammer/Code/nostromo", isBuiltIn: false, org: "Carefeed")
@@ -413,7 +416,8 @@ final class ApprovalBadgesTests: XCTestCase {
             var rows: [String: NavTabItem] = [:]
             for focus in focuses {
                 let item = NavTabItem(focus: focus, label: focus.displayName, secondary: "main", indented: false)
-                item.frame = NSRect(x: 0, y: 0, width: 180, height: Theme.navItemSubtitleHeight)
+                // These focuses are dynamic rows: one line, `Theme.navItemHeight` tall.
+                item.frame = NSRect(x: 0, y: 0, width: 180, height: Theme.navItemHeight)
                 item.layoutSubtreeIfNeeded()
                 rows[focus.sessionTag] = item
             }
@@ -431,7 +435,7 @@ final class ApprovalBadgesTests: XCTestCase {
         func activate(_ tag: String) { rows.forEach { $0.value.isActive = ($0.key == tag) } }
     }
 
-    func testTwoWindowsShowTheSamePillAndSwitchingFocusNeverChangesItOrTheRowHeight() throws {
+    func testTwoWindowsShowTheSameMarkerAndSwitchingFocusNeverChangesItOrTheRowHeight() throws {
         let cody = dynamicFocus(tag: "cody-1", agent: "cody"), perri = dynamicFocus(tag: "perri-1", agent: "perri")
         var left = SidebarWindow(focuses: [cody, perri]), right = SidebarWindow(focuses: [cody, perri])
         let rig = Rig()
@@ -445,17 +449,19 @@ final class ApprovalBadgesTests: XCTestCase {
         for window in [left, right] {
             XCTAssertEqual(window.rows["cody-1"]?.blockingPillText, "2")
             XCTAssertEqual(window.rows["cody-1"]?.showsBlockingHighlight, true)
-            XCTAssertNil(window.rows["perri-1"]?.blockingPillText, "only the focus that is blocked shows a pill")
+            XCTAssertNil(window.rows["perri-1"]?.blockingPillText, "only the focus that is blocked shows a marker")
+            XCTAssertNotNil(window.rows["cody-1"]?.barFrames[1] ?? nil)
+            XCTAssertNil(window.rows["perri-1"]?.barFrames[1] ?? nil)
             XCTAssertNil(window.rows["perri-1"]?.waitingPillText)
             XCTAssertEqual(window.rows["perri-1"]?.showsBlockingHighlight, false)
             for item in window.rows.values {
-                XCTAssertEqual(item.frame.height, Theme.navItemSubtitleHeight)
+                XCTAssertEqual(item.frame.height, Theme.navItemHeight)
             }
         }
         let leftCody = try XCTUnwrap(left.rows["cody-1"])
         let fitting = leftCody.fittingSize.height
 
-        // Each window switches focus: the pill is the same on screen or off it.
+        // Each window switches focus: the marker is the same on screen or off it.
         left.activate("perri-1")
         right.activate("cody-1")
         left.apply(rig.coordinator.snapshot)
@@ -466,7 +472,7 @@ final class ApprovalBadgesTests: XCTestCase {
             XCTAssertEqual(window.rows["cody-1"]?.showsBlockingHighlight, true, "blocked whether or not it is the one on screen")
             XCTAssertNil(window.rows["perri-1"]?.blockingPillText)
             for item in window.rows.values {
-                XCTAssertEqual(item.frame.height, Theme.navItemSubtitleHeight)
+                XCTAssertEqual(item.frame.height, Theme.navItemHeight)
             }
         }
         XCTAssertEqual(leftCody.fittingSize.height, fitting)

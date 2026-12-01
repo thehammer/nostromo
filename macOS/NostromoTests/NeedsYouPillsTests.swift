@@ -2,21 +2,29 @@ import XCTest
 import AppKit
 import NostromoKit
 
-// The sidebar's two "needs you" pills.
+// The sidebar's "needs you" bars.
 //
-// A focus row used to show ONE red count for everything that wanted the operator. It now separates what
-// STOPS an agent from what merely WAITS:
-//   * BLOCKING (an approval is pending, the agent is stopped until the operator decides): a red pill with
-//     a hand glyph, and a red highlight on the whole row;
-//   * WAITING (nothing is stalled, something wants the operator: tracker items, Mother holds, flags): a
-//     quiet amber pill with a list glyph, and no row highlight;
-//   * an open decision is in neither (it keeps the purple attention dot).
-// Both pills sit on the row's SECOND line, right-aligned (blocking left of waiting). The title line keeps
-// the name, the environment tags and a built-in's own pill, and never moves. Nothing here reads the clock.
+// A focus row separates what STOPS an agent from what merely WAITS, and from which row is selected, with three
+// fixed 3 pt full-height bars down its leading edge (x = 0, 3, 6):
+//   * ACTIVE (selected): a cornflower bar in slot 0;
+//   * BLOCKING (an approval is pending, the agent is stopped until the operator decides): a red bar in slot 1,
+//     and a red fill on the whole row (active or not);
+//   * WAITING (nothing is stalled, something wants the operator: tracker items, Mother holds, flags): an amber
+//     bar in slot 2, and no fill;
+//   * an open decision is in none of them (it keeps the purple attention dot).
+// A bar's place depends only on its slot, never on which others show; the bars overlay the leading inset, so
+// the name (at `NavTabItem.nameLeading`, plus the child indent) never shifts and the height never changes. The
+// count is not drawn: it lives in the row's tooltip and spoken label. A regular (dynamic) row is one line
+// (`Theme.navItemHeight`); a built-in keeps its second line (`Theme.navItemSubtitleHeight`) and its own pill.
+// Nothing here reads the clock.
+//
+// (This file kept its name from the pill era, so the project file and the CI shard list need no change.)
 //
 // Sections: the classification of every `NeedsYouReason` (a table that is the single source for the
-// counting tests too), the projection of the counts onto a row's badge, the real row (pills, highlight,
-// layout, narrow widths, clicks, accessibility, built-ins) and the contrast of every colour pair.
+// counting tests too), the projection of the counts onto a row's badge, the real row (bars, fill, fixed slots,
+// heights, clicks, tooltip and accessibility, built-ins) and the contrast of every bar on every backdrop.
+//
+// Mutations caught here are named in a comment above the test that catches them ("Mutation: ...").
 
 // MARK: - Shared helpers
 
@@ -180,7 +188,7 @@ final class NeedsYouClassificationTests: XCTestCase {
         }
     }
 
-    func testAnOpenDecisionIsInNeitherPill() {
+    func testAnOpenDecisionIsInNeitherBar() {
         XCTAssertEqual(SidebarBadgeModel.needsYouClass(of: .decisionOpen), .excluded)
         XCTAssertEqual(nonZero(counts([item(.decisionOpen)])), NeedsYouCounts())
     }
@@ -431,7 +439,7 @@ final class NeedsYouBadgeProjectionTests: XCTestCase {
         XCTAssertEqual(model.badge(for: "perri-1")?.waiting, 2)
     }
 
-    func testTheDecisionDotsTagsAreUntouchedByEitherPill() {
+    func testTheDecisionDotsTagsAreUntouchedByEitherMarker() {
         var model = SidebarBadgeModel()
         model.setNeedsYou(NeedsYouCounts(blocking: ["cody-1": 1], waiting: ["cody-1": 2]))
         XCTAssertEqual(model.combinedAttentionTags(storeTags: ["cody-1"]), ["cody-1"])
@@ -458,12 +466,24 @@ final class NeedsYouBadgeProjectionTests: XCTestCase {
 
 // MARK: - The row
 
-final class NeedsYouPillsRowTests: XCTestCase {
+/// The row's needs-you look is three fixed 3 pt full-height bars down its leading edge (slot 0, x = 0: blue,
+/// active; slot 1, x = 3: red, blocking; slot 2, x = 6: amber, waiting), plus a fill that is red only when
+/// blocked (else cornflower 12% when active, else none, and never anything for waiting). A bar's place depends
+/// only on its slot: an absent bar leaves its slot empty. The bars overlay the leading inset, so they never move
+/// the name or change the height. There is no count pill and no marker cluster on a row: the counts are in the
+/// tooltip and the spoken label. A built-in keeps its own pill and second line. (Retired with the count pills
+/// and the marker cluster, because the behaviour no longer exists: pill fit and 99+ width, the dot / square /
+/// triangle marks and their click targets.)
+final class NeedsYouBarsRowTests: XCTestCase {
 
-    private static let narrowest: CGFloat = 60
-    private static let widest: CGFloat = 200
     private static let longBranch = "feature/sidebar-blocking-vs-waiting-badges"
     private static let longLabel = "A very long focus label that cannot possibly fit in a narrow sidebar row"
+
+    /// Literal on purpose: the product's numbers, so a change to the slot constants fails here instead of
+    /// silently moving every expectation with it.
+    private static let slotX: [CGFloat] = [0, 3, 6]
+    private static let barWidth: CGFloat = 3
+    private static let nameLeading: CGFloat = 22
 
     private var windows: [NSWindow] = []
 
@@ -479,12 +499,13 @@ final class NeedsYouPillsRowTests: XCTestCase {
 
     private func builtIn(_ tag: String) -> Focus { Focus.builtIns.first { $0.agentTag == tag }! }
 
-    /// A row with a second line, hosted pinned as `TabBarView` pins one (required width and height, leading
-    /// and top to its container) in an off-screen window, so the layout is the real one at any width.
+    /// A row hosted pinned as `TabBarView` pins one (required width and height, leading and top to its container)
+    /// in an off-screen window, so the layout is the real one at any width. A dynamic row is one line
+    /// (`Theme.navItemHeight`); a built-in keeps its second line (`Theme.navItemSubtitleHeight`).
     private func makeItem(focus: Focus? = nil, label: String = "Cody in Nostromo", branch: String = "main",
                           width: CGFloat = Theme.sidebarWidth, indented: Bool = false) -> NavTabItem {
         let item = NavTabItem(focus: focus ?? Self.dynamicFocus(), label: label, secondary: branch, indented: indented)
-        let height = Theme.navItemSubtitleHeight
+        let height = item.focus.isBuiltIn ? Theme.navItemSubtitleHeight : Theme.navItemHeight
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height + 20),
                               styleMask: [.borderless], backing: .buffered, defer: false)
@@ -518,81 +539,83 @@ final class NeedsYouPillsRowTests: XCTestCase {
         relayout(item)
     }
 
-    private func inBounds(_ rect: NSRect, of item: NavTabItem) -> Bool {
-        item.bounds.insetBy(dx: -0.5, dy: -0.5).contains(rect)
+    private func allViews(in view: NSView) -> [NSView] {
+        view.subviews.flatMap { [$0] + allViews(in: $0) }
+    }
+
+    private func expectedHeight(_ item: NavTabItem) -> CGFloat {
+        item.focus.isBuiltIn ? 40 : 28
     }
 
     // MARK: What each situation shows
 
-    func testApprovalsOnlyShowsTheRedPillAndHighlightsTheRow() throws {
+    func testApprovalsOnlyShowsTheRedBarAndHighlightsTheRow() throws {
         let item = makeItem()
         apply(item, blocking: 2)
 
         XCTAssertEqual(item.blockingPillText, "2")
         XCTAssertNil(item.waitingPillText)
-        XCTAssertNil(item.pillText, "the needs-you pills are never the row's own pill")
-        XCTAssertNotNil(item.blockingPillFrame)
-        XCTAssertNil(item.waitingPillFrame)
+        XCTAssertNil(item.pillText, "the needs-you counts are never the row's own pill")
+        XCTAssertNil(item.barFrames[0])
+        XCTAssertNotNil(item.barFrames[1])
+        XCTAssertNil(item.barFrames[2])
         XCTAssertTrue(item.showsBlockingHighlight)
-        XCTAssertEqual(item.highlight, NavRowHighlight.style(isActive: false, isBlocking: true))
+        XCTAssertEqual(item.highlight, NavRowHighlight.style(isActive: false, isBlocking: true, isWaiting: false))
     }
 
-    func testTrackerOnlyShowsTheQuietAmberPillAndNoHighlight() throws {
+    func testTrackerOnlyShowsTheAmberBarAndNoHighlight() throws {
         let item = makeItem()
         apply(item, waiting: 7)
 
         XCTAssertEqual(item.waitingPillText, "7")
         XCTAssertNil(item.blockingPillText)
         XCTAssertNil(item.pillText)
-        XCTAssertNotNil(item.waitingPillFrame)
-        XCTAssertNil(item.blockingPillFrame)
+        XCTAssertNil(item.barFrames[0])
+        XCTAssertNil(item.barFrames[1])
+        XCTAssertNotNil(item.barFrames[2])
         XCTAssertFalse(item.showsBlockingHighlight, "nothing is stalled: the row is not highlighted")
-        XCTAssertEqual(item.highlight, NavRowHighlight.style(isActive: false, isBlocking: false))
         XCTAssertNil(item.highlight.fill)
-        XCTAssertTrue(item.highlight.bars.isEmpty)
+        XCTAssertNil(item.drawnFill.flatMap { $0.alpha > 0.001 ? $0 : nil }, "and nothing is drawn behind it")
     }
 
-    func testBothShowBothPillsBlockingLeftOfWaitingAndTheRowIsHighlighted() throws {
+    func testBothShowBothBarsRedLeftOfAmberAndTheRowIsHighlighted() throws {
         let item = makeItem()
         apply(item, blocking: 2, waiting: 7)
 
-        XCTAssertEqual(item.blockingPillText, "2")
-        XCTAssertEqual(item.waitingPillText, "7")
-        let blocking = try XCTUnwrap(item.blockingPillFrame), waiting = try XCTUnwrap(item.waitingPillFrame)
-        XCTAssertLessThan(blocking.maxX, waiting.minX, "blocking sits left of waiting, not overlapping")
+        let red = try XCTUnwrap(item.barFrames[1]), amber = try XCTUnwrap(item.barFrames[2])
+        XCTAssertLessThanOrEqual(red.maxX, amber.minX, "red sits left of amber, not overlapping")
         XCTAssertTrue(item.showsBlockingHighlight)
-        XCTAssertEqual(item.highlight, NavRowHighlight.style(isActive: false, isBlocking: true))
     }
 
-    func testClearingTheBadgeTakesBothPillsAndTheHighlightAway() {
+    func testClearingTheBadgeTakesEveryNeedsYouBarAndTheHighlightAway() {
         let item = makeItem()
+        item.isActive = true
         apply(item, blocking: 2, waiting: 7)
         apply(item)
 
         XCTAssertNil(item.blockingPillText)
         XCTAssertNil(item.waitingPillText)
-        XCTAssertNil(item.blockingPillFrame)
-        XCTAssertNil(item.waitingPillFrame)
-        XCTAssertNil(item.blockingPillToolTip)
-        XCTAssertNil(item.waitingPillToolTip)
+        XCTAssertNotNil(item.barFrames[0], "the active bar stays: the row is still selected")
+        XCTAssertNil(item.barFrames[1])
+        XCTAssertNil(item.barFrames[2])
         XCTAssertFalse(item.showsBlockingHighlight)
-        XCTAssertEqual(item.highlight, NavRowHighlight.style(isActive: false, isBlocking: false))
+        XCTAssertEqual(item.rowToolTip, "main", "only the branch is left in the tooltip")
     }
 
-    func testEachPillGoesAwayOnItsOwnWhenItsCountDrops() {
+    func testEachBarGoesAwayOnItsOwnWhenItsCountDrops() {
         let item = makeItem()
         apply(item, blocking: 2, waiting: 7)
         apply(item, blocking: 0, waiting: 7)
-        XCTAssertNil(item.blockingPillText)
-        XCTAssertEqual(item.waitingPillText, "7")
+        XCTAssertNil(item.barFrames[1])
+        XCTAssertNotNil(item.barFrames[2])
         XCTAssertFalse(item.showsBlockingHighlight)
         apply(item, blocking: 3, waiting: 0)
-        XCTAssertEqual(item.blockingPillText, "3")
-        XCTAssertNil(item.waitingPillText)
+        XCTAssertNotNil(item.barFrames[1])
+        XCTAssertNil(item.barFrames[2])
         XCTAssertTrue(item.showsBlockingHighlight)
     }
 
-    func testPillTextCapsAt99Plus() {
+    func testTheCountTextCapsAt99Plus() {
         let cases: [(Int, String)] = [(1, "1"), (9, "9"), (12, "12"), (99, "99"), (100, "99+"), (150, "99+"), (12345, "99+")]
         for (count, text) in cases {
             let blocking = makeItem()
@@ -612,45 +635,526 @@ final class NeedsYouPillsRowTests: XCTestCase {
         relayout(item)
         XCTAssertEqual(item.blockingPillText, "2")
         XCTAssertEqual(item.waitingPillText, "7")
+        XCTAssertNotNil(item.barFrames[1])
+        XCTAssertNotNil(item.barFrames[2])
         XCTAssertEqual(item.accessibilityLabel(), "2 approvals blocking, 7 items waiting")
 
         model.setNeedsYou(NeedsYouCounts())
         item.setBadge(model.badge(for: "cody-1"))
         relayout(item)
-        XCTAssertNil(item.blockingPillText)
-        XCTAssertNil(item.waitingPillText)
+        XCTAssertNil(item.barFrames[1])
+        XCTAssertNil(item.barFrames[2])
     }
 
-    // MARK: Tooltips
+    // MARK: (a) The three fixed bar slots, in all eight combinations
 
-    func testTheBlockingTooltipSaysTheAgentIsStopped() {
-        let cases: [(Int, String)] = [
-            (1, "1 approval blocking: the agent is stopped until you decide"),
-            (2, "2 approvals blocking: the agent is stopped until you decide"),
-            (12, "12 approvals blocking: the agent is stopped until you decide"),
-        ]
-        for (count, tip) in cases {
-            let item = makeItem()
-            apply(item, blocking: count)
-            XCTAssertEqual(item.blockingPillToolTip, tip)
-            XCTAssertNil(item.waitingPillToolTip)
+    private struct Combo {
+        let active: Bool
+        let blocking: Bool
+        let waiting: Bool
+        var name: String { "active \(active), red \(blocking), amber \(waiting)" }
+        var shown: [Bool] { [active, blocking, waiting] }
+    }
+
+    /// All eight combinations of (active, blocking, waiting).
+    private static let combos: [Combo] = (0..<8).map { Combo(active: $0 & 1 != 0, blocking: $0 & 2 != 0, waiting: $0 & 4 != 0) }
+
+    private func set(_ combo: Combo, on item: NavTabItem) {
+        item.isActive = combo.active
+        item.setBadge(combo.blocking || combo.waiting
+                      ? FocusBadge.needsYou(blocking: combo.blocking ? 2 : 0, waiting: combo.waiting ? 7 : 0) : nil)
+        relayout(item)
+    }
+
+    private func assertBarsInTheirSlots(_ item: NavTabItem, _ combo: Combo, _ context: String,
+                                        file: StaticString = #filePath, line: UInt = #line) throws {
+        let at = "\(combo.name), \(context)"
+        let height = expectedHeight(item)
+        let slots = item.barSlotFrames
+        XCTAssertEqual(slots.count, 3, "three slots: \(at)", file: file, line: line)
+        XCTAssertEqual(item.barFrames.count, 3, "three bars: \(at)", file: file, line: line)
+        XCTAssertEqual(item.drawnBars.count, 3, "three bar views: \(at)", file: file, line: line)
+        guard slots.count == 3, item.barFrames.count == 3, item.drawnBars.count == 3 else { return }
+        let colors: [NSColor] = [Theme.cornflower, Theme.needsYouNow, Theme.waitingPillText]
+        for index in 0..<3 {
+            // The slot itself is a fixed 3 pt full-height column at x = 0 / 3 / 6, whatever shows.
+            assertSameRect(slots[index], NSRect(x: Self.slotX[index], y: 0, width: Self.barWidth, height: height),
+                           "slot \(index): \(at)", file: file, line: line)
+            if combo.shown[index] {
+                let frame = try XCTUnwrap(item.barFrames[index], "bar \(index) shows: \(at)", file: file, line: line)
+                assertSameRect(frame, slots[index], "bar \(index) is exactly in its slot: \(at)", file: file, line: line)
+                XCTAssertEqual(frame.minX, Self.slotX[index], accuracy: 0.01, "bar \(index) x: \(at)", file: file, line: line)
+                XCTAssertEqual(frame.width, Self.barWidth, accuracy: 0.01, "bar \(index) width: \(at)", file: file, line: line)
+                XCTAssertEqual(frame.minY, 0, accuracy: 0.01, "bar \(index) from the row's bottom: \(at)", file: file, line: line)
+                XCTAssertEqual(frame.height, item.bounds.height, accuracy: 0.01, "bar \(index) full height: \(at)", file: file, line: line)
+                XCTAssertFalse(item.drawnBars[index].isHidden, "bar \(index) is shown: \(at)", file: file, line: line)
+                try assertSameColor(item.drawnBars[index].color.flatMap { NSColor(cgColor: $0) }, colors[index],
+                                    "bar \(index) colour: \(at)", file: file, line: line)
+            } else {
+                XCTAssertNil(item.barFrames[index], "bar \(index) is absent and its slot stays empty: \(at)", file: file, line: line)
+                XCTAssertTrue(item.drawnBars[index].isHidden, "bar \(index) is hidden: \(at)", file: file, line: line)
+            }
+        }
+        // Nothing else sits in the 9 pt the bars own: no pill, no marker cluster, no stray mark.
+        let inTheBarStrip = item.subviews.filter { !$0.isHidden && $0.frame.minX < 9 - 0.01 }
+        XCTAssertEqual(inTheBarStrip.count, combo.shown.filter { $0 }.count,
+                       "only the shown bars are in the leading 9 pt: \(at) \(inTheBarStrip.map { String(describing: type(of: $0)) })",
+                       file: file, line: line)
+    }
+
+    // Mutation: a bar positioned by how many other bars show (red slides into slot 0 when blue is absent, amber
+    // into slot 1 when red clears), or a bar that never shows (amber missing), or the wrong colour in a slot.
+    func testEveryBarIsInItsOwnFixedSlotInAllEightCombinationsBuiltInOrDynamicIndentedOrNot() throws {
+        for isBuiltIn in [false, true] {
+            for indented in [false, true] {
+                for width in [CGFloat(180), 320] {
+                    func fresh() -> NavTabItem {
+                        isBuiltIn ? makeItem(focus: builtIn("perri"), label: "Perri", branch: "owner/repo#12", width: width, indented: indented)
+                                  : makeItem(width: width, indented: indented)
+                    }
+                    let context = "built-in \(isBuiltIn), indented \(indented), \(Int(width)) pt"
+                    // The label's width is its text's width, and an active row's name is semibold (wider), so the
+                    // baseline is per active state; its x, y and height must match across every combination.
+                    let baselines = [false, true].map { active -> NSRect in
+                        let row = fresh()
+                        row.isActive = active
+                        relayout(row)
+                        return row.labelFrame
+                    }
+                    // Each combination on a fresh row...
+                    for combo in Self.combos {
+                        let item = fresh()
+                        set(combo, on: item)
+                        try assertBarsInTheirSlots(item, combo, "fresh row, \(context)")
+                        assertSameRect(item.labelFrame, baselines[combo.active ? 1 : 0], "the name did not move: \(combo.name), \(context)")
+                    }
+                    // ...and walked through on ONE row in an order where every bar clears and returns, so a
+                    // layout that remembers its last state would show.
+                    let item = fresh()
+                    for index in [7, 0, 5, 2, 6, 1, 4, 3, 7, 3, 0] {
+                        let combo = Self.combos[index]
+                        set(combo, on: item)
+                        try assertBarsInTheirSlots(item, combo, "one row walked through, \(context)")
+                        assertSameRect(item.labelFrame, baselines[combo.active ? 1 : 0], "the name did not move: \(combo.name), walked, \(context)")
+                    }
+                }
+            }
         }
     }
 
-    func testTheWaitingTooltipSaysNothingIsStalled() {
-        let cases: [(Int, String)] = [
-            (1, "1 item waiting for you: nothing is stalled"),
-            (7, "7 items waiting for you: nothing is stalled"),
-        ]
-        for (count, tip) in cases {
-            let item = makeItem()
-            apply(item, waiting: count)
-            XCTAssertEqual(item.waitingPillToolTip, tip)
-            XCTAssertNil(item.blockingPillToolTip)
+    // Mutation: the name's leading depends on which bars show (it shifts when a bar appears), or is not the
+    // fixed `nameLeading` (+ child indent).
+    func testTheNameStartsAtTheSameXInEveryCombinationForAKindAndIndent() throws {
+        for isBuiltIn in [false, true] {
+            for indented in [false, true] {
+                let expected = Self.nameLeading + (indented ? Theme.navChildIndent : 0)
+                XCTAssertEqual(NavTabItem.nameLeading, Self.nameLeading, "the constant is 22")
+                // Per active state: an active row's name is semibold, so its text is wider.
+                let baselines = [false, true].map { active -> NSRect in
+                    let row = isBuiltIn ? makeItem(focus: builtIn("perri"), label: "Perri", indented: indented) : makeItem(indented: indented)
+                    row.isActive = active
+                    relayout(row)
+                    return row.labelFrame
+                }
+                for combo in Self.combos {
+                    let item = isBuiltIn ? makeItem(focus: builtIn("perri"), label: "Perri", indented: indented) : makeItem(indented: indented)
+                    set(combo, on: item)
+                    let at = "\(combo.name), built-in \(isBuiltIn), indented \(indented)"
+                    XCTAssertEqual(item.nameAlignmentFrame.minX, expected, accuracy: 0.01, "name x: \(at)")
+                    assertSameRect(item.labelFrame, baselines[combo.active ? 1 : 0], "label frame: \(at)")
+                    if let second = item.secondaryFrame {
+                        XCTAssertEqual(second.minX, item.labelFrame.minX, accuracy: 0.01, "second line lines up with the name: \(at)")
+                    }
+                }
+            }
         }
     }
 
-    // MARK: Accessibility
+    // Mutation: a count pill or a marker cluster view is reintroduced on a row.
+    func testNoCountPillViewAndNoMarkerClusterViewExistsOnARowWhateverItsState() {
+        for combo in Self.combos {
+            for focus in [Optional<Focus>.none, Optional(builtIn("fred"))] {
+                let item = makeItem(focus: focus)
+                set(combo, on: item)
+                let names = allViews(in: item).map { String(describing: type(of: $0)) }
+                XCTAssertFalse(names.contains { $0.contains("NeedsYou") || $0.contains("Cluster") || $0.contains("Pill") },
+                               "a pill or marker view is on the row (\(combo.name), built-in \(focus != nil)): \(names)")
+                if focus == nil {
+                    XCTAssertNil(item.pillFrame, "a dynamic row has no pill: \(combo.name)")
+                    XCTAssertNil(item.pillText, "a dynamic row has no pill: \(combo.name)")
+                }
+            }
+        }
+    }
+
+    // MARK: No layout shift: height and name
+
+    private struct Decoration {
+        var name: String
+        var environments: [String] = []
+        var attention = false
+    }
+
+    private let decorations: [Decoration] = [
+        Decoration(name: "plain"),
+        Decoration(name: "environment tag", environments: ["production"]),
+        Decoration(name: "attention dot", attention: true),
+        Decoration(name: "environment tag and attention dot", environments: ["production"], attention: true),
+    ]
+
+    // Mutation: the row's height depends on its summary / branch / PR text or on the bars.
+    func testADynamicRowIsNavItemHeightWithAndWithoutBarsSummaryOrPR() {
+        XCTAssertEqual(Theme.navItemHeight, 28)
+        let texts = ["", "main", Self.longBranch, "owner/repo#12 \u{00B7} Wiring the sidebar \u{00B7} PR 4242 waiting on review"]
+        for width in [Theme.sidebarWidth, 180, 320] {
+            for text in texts {
+                let baseline = makeItem(branch: text, width: width)
+                XCTAssertEqual(baseline.frame.height, 28, "no bars, text \(text.prefix(12)), \(Int(width)) pt")
+                let fitting = baseline.fittingSize.height
+                for combo in Self.combos {
+                    for decoration in decorations {
+                        let item = makeItem(branch: text, width: width)
+                        item.environments = decoration.environments
+                        item.needsAttention = decoration.attention
+                        set(combo, on: item)
+                        let at = "\(combo.name), \(decoration.name), text \(text.prefix(12)), \(Int(width)) pt"
+                        XCTAssertEqual(item.frame.height, 28, at)
+                        XCTAssertEqual(item.fittingSize.height, fitting, at)
+                    }
+                }
+            }
+        }
+    }
+
+    // Mutation: a built-in loses its second line (its height collapses to the one-line height) or a bar adds to it.
+    func testABuiltInRowIsStillFortyPointsWithAndWithoutBars() {
+        XCTAssertEqual(Theme.navItemSubtitleHeight, 40)
+        for tag in ["fred", "mother", "perri", "teri"] {
+            let baseline = makeItem(focus: builtIn(tag), label: tag.capitalized, branch: "owner/repo#12")
+            XCTAssertEqual(baseline.frame.height, 40, tag)
+            let fitting = baseline.fittingSize.height
+            for combo in Self.combos {
+                let item = makeItem(focus: builtIn(tag), label: tag.capitalized, branch: "owner/repo#12")
+                set(combo, on: item)
+                XCTAssertEqual(item.frame.height, 40, "\(tag) \(combo.name)")
+                XCTAssertEqual(item.fittingSize.height, fitting, "\(tag) \(combo.name)")
+            }
+        }
+    }
+
+    func testTheTitleNeverMovesWhateverTheBarsSayAtAnyWidthOrDecoration() {
+        for width in [Theme.sidebarWidth, 180, 320] {
+            for indented in [false, true] {
+                for label in ["Cody in Nostromo", Self.longLabel] {
+                    for decoration in decorations {
+                        // Per active state: an active row's name is semibold, so its text is wider.
+                        let baselines = [false, true].map { active -> NSRect in
+                            let row = makeItem(label: label, width: width, indented: indented)
+                            row.environments = decoration.environments
+                            row.needsAttention = decoration.attention
+                            row.isActive = active
+                            relayout(row)
+                            return row.labelFrame
+                        }
+                        for combo in Self.combos {
+                            let item = makeItem(label: label, width: width, indented: indented)
+                            item.environments = decoration.environments
+                            item.needsAttention = decoration.attention
+                            set(combo, on: item)
+                            assertSameRect(item.labelFrame, baselines[combo.active ? 1 : 0],
+                                           "title with \(combo.name), \(decoration.name), \(Int(width)) pt, indented \(indented)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func testChangingTheCountsOnOneRowNeverMovesTheTitleOrTheBars() throws {
+        for label in ["Cody in Nostromo", Self.longLabel] {
+            let item = makeItem(label: label)
+            apply(item, blocking: 2)
+            let title = item.labelFrame
+            let bar = try XCTUnwrap(item.barFrames[1])
+            for count in [12, 99, 150, 2] {
+                apply(item, blocking: count)
+                assertSameRect(item.labelFrame, title, "blocking \(count)")
+                assertSameRect(try XCTUnwrap(item.barFrames[1]), bar, "red bar at \(count)")
+            }
+            apply(item, blocking: 150, waiting: 150)
+            assertSameRect(item.labelFrame, title, "both bars")
+            assertSameRect(try XCTUnwrap(item.barFrames[1]), bar, "red bar with amber beside it")
+            apply(item)
+            assertSameRect(item.labelFrame, title, "no bars")
+        }
+    }
+
+    func testTheBarsStayPutWhenTheTitleLinesDecorationsChange() throws {
+        let item = makeItem()
+        apply(item, blocking: 2, waiting: 7)
+        let red = try XCTUnwrap(item.barFrames[1]), amber = try XCTUnwrap(item.barFrames[2])
+
+        item.environments = ["production"]
+        item.needsAttention = true
+        relayout(item)
+
+        assertSameRect(try XCTUnwrap(item.barFrames[1]), red, "red bar with an environment tag and the dot")
+        assertSameRect(try XCTUnwrap(item.barFrames[2]), amber, "amber bar with an environment tag and the dot")
+    }
+
+    // The dot, the sweater dot, the activity mark and the built-in pill are where they were before the bars
+    // existed: same trailing geometry, and the mark 4 pt before the name.
+    func testTheTrailingAndLeadingFurnitureDoesNotDependOnTheBars() throws {
+        for focus in [Optional<Focus>.none, Optional(builtIn("fred"))] {
+            func fresh(_ combo: Combo?) -> NavTabItem {
+                let item = makeItem(focus: focus, label: "Fred")
+                item.needsAttention = true
+                item.isActive = combo?.active ?? false
+                let blocking = (combo?.blocking ?? false) ? 2 : 0, waiting = (combo?.waiting ?? false) ? 7 : 0
+                if focus != nil {
+                    item.setBadge(FocusBadge(pill: "12", level: .attention, accessibilityLabel: "Fred, 12", blocking: blocking, waiting: waiting))
+                } else {
+                    item.setBadge(blocking + waiting == 0 ? nil : FocusBadge.needsYou(blocking: blocking, waiting: waiting))
+                }
+                item.setActivity(.unread(count: 2))
+                relayout(item)
+                return item
+            }
+            let plain = fresh(nil)
+            for combo in Self.combos {
+                let item = fresh(combo)
+                let at = "\(combo.name), built-in \(focus != nil)"
+                assertSameRect(item.activitySlotFrame, plain.activitySlotFrame, "activity mark: \(at)")
+                XCTAssertEqual(item.activitySlotFrame.maxX, item.nameAlignmentFrame.minX - 4, accuracy: 0.01, "mark ends 4 pt before the name: \(at)")
+                assertSameRect(try XCTUnwrap(item.attentionDotFrame), try XCTUnwrap(plain.attentionDotFrame), "attention dot: \(at)")
+                if focus != nil {
+                    assertSameRect(try XCTUnwrap(item.pillFrame), try XCTUnwrap(plain.pillFrame), "own pill: \(at)")
+                }
+            }
+        }
+    }
+
+    // MARK: (b) The fill
+
+    private let cornflowerFill = Theme.cornflower.withAlphaComponent(0.12)
+
+    private func expectedFill(active: Bool, blocking: Bool) -> NSColor? {
+        blocking ? Theme.blockingRowFill : (active ? cornflowerFill : nil)
+    }
+
+    // Mutation: an amber (or any) fill for waiting; the fill following waiting at all; blocking not winning
+    // over active.
+    func testTheFillIsOneOfExactlyThreeAndFollowsOnlyActiveAndBlockingNeverWaiting() throws {
+        var seen: [String] = []
+        for active in [false, true] {
+            for blocking in [false, true] {
+                for waiting in [false, true] {
+                    let style = NavRowHighlight.style(isActive: active, isBlocking: blocking, isWaiting: waiting)
+                    let at = "active \(active), blocking \(blocking), waiting \(waiting)"
+                    if let want = expectedFill(active: active, blocking: blocking) {
+                        try assertSameColor(style.fill, want, "fill: \(at)")
+                    } else {
+                        XCTAssertNil(style.fill, "no fill: \(at)")
+                    }
+                    let allowed: [NSColor?] = [nil, cornflowerFill, Theme.blockingRowFill]
+                    var matches = 0
+                    for candidate in allowed {
+                        switch (style.fill, candidate) {
+                        case (nil, nil):
+                            matches += 1
+                        case (let a?, let b?):
+                            let x = try rgba(a), y = try rgba(b)
+                            if abs(x.r - y.r) + abs(x.g - y.g) + abs(x.b - y.b) + abs(x.a - y.a) < 0.02 { matches += 1 }
+                        default:
+                            break
+                        }
+                    }
+                    XCTAssertEqual(matches, 1, "the fill is exactly one of {none, cornflower 12%, blocking fill}: \(at)")
+                    if let fill = style.fill {
+                        let v = try rgba(fill)
+                        seen.append(String(format: "%.3f/%.3f/%.3f/%.3f", v.r, v.g, v.b, v.a))
+                    } else {
+                        seen.append("none")
+                    }
+                    XCTAssertEqual(style.slots.count, 3, "three slots: \(at)")
+                }
+            }
+        }
+        XCTAssertEqual(Set(seen).count, 3, "all three fills occur, no fourth one")
+    }
+
+    func testTheSlotsOfTheStyleAreBlueRedAmberByActiveBlockingWaiting() throws {
+        for active in [false, true] {
+            for blocking in [false, true] {
+                for waiting in [false, true] {
+                    let style = NavRowHighlight.style(isActive: active, isBlocking: blocking, isWaiting: waiting)
+                    let at = "active \(active), blocking \(blocking), waiting \(waiting)"
+                    XCTAssertEqual(style.slots.count, 3, at)
+                    for (index, (on, color)) in zip([active, blocking, waiting], [Theme.cornflower, Theme.needsYouNow, Theme.waitingPillText]).enumerated() {
+                        if on { try assertSameColor(style.slots[index], color, "slot \(index): \(at)") }
+                        else { XCTAssertNil(style.slots[index], "slot \(index) is empty: \(at)") }
+                    }
+                }
+            }
+        }
+    }
+
+    func testTheRowsHighlightIsTheStyleOfItsIndependentInputsInEitherOrder() {
+        for active in [false, true] {
+            for blocked in [false, true] {
+                for waiting in [false, true] {
+                    let want = NavRowHighlight.style(isActive: active, isBlocking: blocked, isWaiting: waiting)
+
+                    let activeFirst = makeItem()
+                    activeFirst.isActive = active
+                    apply(activeFirst, blocking: blocked ? 2 : 0, waiting: waiting ? 5 : 0)
+                    XCTAssertEqual(activeFirst.highlight, want, "active \(active), blocked \(blocked), waiting \(waiting), active set first")
+                    XCTAssertEqual(activeFirst.showsBlockingHighlight, blocked)
+
+                    let badgeFirst = makeItem()
+                    apply(badgeFirst, blocking: blocked ? 2 : 0, waiting: waiting ? 5 : 0)
+                    badgeFirst.isActive = active
+                    XCTAssertEqual(badgeFirst.highlight, want, "active \(active), blocked \(blocked), waiting \(waiting), badge set first")
+                }
+            }
+        }
+    }
+
+    func testSelectingOrClearingNeverLosesTheOtherHalfOfTheHighlight() {
+        let item = makeItem()
+        apply(item, blocking: 1)
+        item.isActive = true
+        XCTAssertEqual(item.highlight, NavRowHighlight.style(isActive: true, isBlocking: true, isWaiting: false))
+        apply(item)
+        XCTAssertEqual(item.highlight, NavRowHighlight.style(isActive: true, isBlocking: false, isWaiting: false), "still selected")
+        apply(item, blocking: 1)
+        item.isActive = false
+        XCTAssertEqual(item.highlight, NavRowHighlight.style(isActive: false, isBlocking: true, isWaiting: false), "still blocked")
+    }
+
+    // MARK: What is actually drawn
+
+    // Mutation: the fill is no longer applied to the row layer, or waiting tints the drawn row.
+    func testTheFillIsActuallyDrawnForEveryCombinationInLightAndDark() throws {
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            for combo in Self.combos {
+                let item = makeItem()
+                item.appearance = try XCTUnwrap(NSAppearance(named: name))
+                set(combo, on: item)
+                let at = "\(combo.name), \(name.rawValue)"
+                let fill = try XCTUnwrap(item.drawnFill, "the row has a layer fill: \(at)")
+                if let want = expectedFill(active: combo.active, blocking: combo.blocking) {
+                    try assertSameColor(NSColor(cgColor: fill), want, "row fill: \(at)")
+                    XCTAssertGreaterThan(fill.alpha, 0.1, "the fill is visible: \(at)")
+                } else {
+                    XCTAssertEqual(fill.alpha, 0, accuracy: 0.001, "no fill: \(at)")
+                }
+            }
+        }
+    }
+
+    func testWaitingAloneDrawsNoFillSelectedOrNotAndOnlyItsOwnBar() throws {
+        for active in [false, true] {
+            let item = makeItem()
+            item.isActive = active
+            apply(item, waiting: 7)
+            XCTAssertEqual(try XCTUnwrap(item.drawnFill).alpha, active ? 0.12 : 0, accuracy: 0.005, "waiting never adds to the fill (active \(active))")
+            XCTAssertEqual(item.drawnBars.filter { !$0.isHidden }.count, active ? 2 : 1)
+        }
+    }
+
+    // MARK: A regular row has no second line
+
+    // Mutation: a dynamic row draws its summary / branch / PR on a second line again.
+    func testARegularRowHasNoSecondLineWhateverItsTextOrCounts() {
+        for (blockingCount, waitingCount) in [(0, 0), (2, 0), (0, 7), (2, 7)] {
+            for branch in ["main", Self.longBranch, ""] {
+                let item = makeItem(branch: branch)
+                apply(item, blocking: blockingCount, waiting: waitingCount)
+                let at = "blocking \(blockingCount), waiting \(waitingCount), branch \(branch.prefix(12))"
+                XCTAssertNil(item.secondaryText, at)
+                XCTAssertNil(item.secondaryFrame, at)
+                XCTAssertFalse(item.secondaryVisible, at)
+            }
+        }
+    }
+
+    func testARegularRowIsAnAccessibilityElementWithItsBranchEvenWithNoBadge() {
+        for branch in ["main", Self.longBranch] {
+            for (blockingCount, waitingCount) in [(0, 0), (2, 0), (0, 7), (2, 7), (0, 0)] {
+                let item = makeItem(label: "Cody in Nostromo", branch: branch)
+                apply(item, blocking: blockingCount, waiting: waitingCount)
+                let at = "blocking \(blockingCount), waiting \(waitingCount)"
+                XCTAssertTrue(item.isAccessibilityElement(), "reachable: \(at)")
+                XCTAssertEqual(item.rowAccessibilityHelp, branch, "branch is the help: \(at)")
+                let spoken = item.rowAccessibilityLabel ?? ""
+                if blockingCount == 0 && waitingCount == 0 {
+                    XCTAssertEqual(spoken, "Cody in Nostromo", "the name when there is no badge")
+                } else {
+                    XCTAssertEqual(spoken, FocusBadge.needsYou(blocking: blockingCount, waiting: waitingCount).accessibilityLabel, at)
+                }
+            }
+        }
+    }
+
+    func testABuiltInRowWithNoBadgeIsStillNotAnElement() {
+        let item = makeItem(focus: builtIn("mother"), label: "Mother", branch: "idle")
+        apply(item)
+        XCTAssertFalse(item.isAccessibilityElement())
+        XCTAssertNil(item.accessibilityLabel())
+    }
+
+    // MARK: (c) Tooltip and accessibility carry the counts
+
+    // Mutation: a tooltip that drops the count, says "1 approvals" (no singular), or drops the secondary text.
+    func testTheTooltipIsTheCountsPhraseThenTheSecondaryTextOnItsOwnLine() {
+        let cases: [(Int, Int, String)] = [
+            (1, 0, "1 approval blocking"),
+            (2, 0, "2 approvals blocking"),
+            (0, 1, "1 item waiting"),
+            (0, 2, "2 items waiting"),
+            (1, 2, "1 approval blocking, 2 items waiting"),
+            (12, 7, "12 approvals blocking, 7 items waiting"),
+        ]
+        for (blocking, waiting, phrase) in cases {
+            for branch in ["main", Self.longBranch] {
+                for active in [false, true] {
+                    let item = makeItem(branch: branch)
+                    item.isActive = active
+                    apply(item, blocking: blocking, waiting: waiting)
+                    XCTAssertEqual(item.rowToolTip, phrase + "\n" + branch, "\(blocking)/\(waiting), active \(active)")
+                    XCTAssertEqual(item.rowAccessibilityLabel, phrase, "VoiceOver says the counts: \(blocking)/\(waiting)")
+                    XCTAssertEqual(item.rowAccessibilityHelp, branch, "and the secondary text is the help: \(blocking)/\(waiting)")
+                    XCTAssertFalse((item.rowAccessibilityLabel ?? "").contains("needs you now"))
+                }
+            }
+            let bare = makeItem(branch: "")
+            apply(bare, blocking: blocking, waiting: waiting)
+            XCTAssertEqual(bare.rowToolTip, phrase, "no secondary text, just the counts: \(blocking)/\(waiting)")
+        }
+    }
+
+    func testWithNoCountsTheTooltipIsJustTheSecondaryTextAndNilWhenThereIsNone() {
+        for branch in ["main", Self.longBranch] {
+            let item = makeItem(branch: branch)
+            XCTAssertEqual(item.rowToolTip, branch, "tooltip, no counts")
+            XCTAssertEqual(item.rowAccessibilityHelp, branch, "accessibility help, no counts")
+            apply(item, blocking: 2, waiting: 7)
+            apply(item)
+            XCTAssertEqual(item.rowToolTip, branch, "back to the secondary text alone once the counts clear")
+        }
+        XCTAssertNil(makeItem(branch: "").rowToolTip, "no text, no tooltip")
+    }
+
+    func testABuiltInsTooltipIsTheCountsAloneBecauseItDrawsItsSecondLine() {
+        let item = makeItem(focus: builtIn("perri"), label: "Perri", branch: "owner/repo#12")
+        apply(item, blocking: 1, waiting: 2)
+        XCTAssertEqual(item.rowToolTip, "1 approval blocking, 2 items waiting")
+        XCTAssertEqual(item.rowAccessibilityLabel, "1 approval blocking, 2 items waiting")
+        XCTAssertEqual(item.secondaryText, "owner/repo#12")
+        apply(item)
+        XCTAssertNil(item.rowToolTip)
+    }
 
     func testTheRowReadsTheCountsAndNeverSaysNeedsYouNow() {
         let cases: [(Int, Int, String)] = [
@@ -687,594 +1191,7 @@ final class NeedsYouPillsRowTests: XCTestCase {
         XCTAssertFalse((item.accessibilityLabel() ?? "").contains("waiting"))
     }
 
-    // MARK: Row highlight
-
-    func testTheFourHighlightStatesAreExactlyAsSpecified() throws {
-        let none = NavRowHighlight.style(isActive: false, isBlocking: false)
-        XCTAssertNil(none.fill)
-        XCTAssertTrue(none.bars.isEmpty)
-
-        let active = NavRowHighlight.style(isActive: true, isBlocking: false)
-        try assertSameColor(active.fill, Theme.cornflower.withAlphaComponent(0.12), "active fill")
-        XCTAssertEqual(active.bars.count, 1)
-        try assertSameColor(active.bars.first, Theme.cornflower, "active bar")
-
-        let blocking = NavRowHighlight.style(isActive: false, isBlocking: true)
-        try assertSameColor(blocking.fill, Theme.blockingRowFill, "blocking fill")
-        XCTAssertEqual(blocking.bars.count, 1)
-        try assertSameColor(blocking.bars.first, Theme.needsYouNow, "blocking bar")
-
-        let both = NavRowHighlight.style(isActive: true, isBlocking: true)
-        try assertSameColor(both.fill, Theme.blockingRowFill, "red fill wins when active and blocked")
-        XCTAssertEqual(both.bars.count, 2, "active keeps its bar and blocking adds a second one")
-        try assertSameColor(both.bars.first, Theme.cornflower, "left bar stays the active cornflower")
-        try assertSameColor(both.bars.last, Theme.needsYouNow, "second bar is the blocking red")
-    }
-
-    func testTheFourHighlightStatesAreDistinguishable() throws {
-        func signature(_ h: NavRowHighlight) throws -> String {
-            func text(_ c: NSColor) throws -> String {
-                let v = try rgba(c)
-                return String(format: "%.3f/%.3f/%.3f/%.3f", v.r, v.g, v.b, v.a)
-            }
-            let fill = try h.fill.map(text) ?? "none"
-            let bars = try h.bars.map(text).joined(separator: ",")
-            return fill + " | " + bars
-        }
-        var seen = Set<String>()
-        for active in [false, true] {
-            for blocking in [false, true] {
-                seen.insert(try signature(NavRowHighlight.style(isActive: active, isBlocking: blocking)))
-            }
-        }
-        XCTAssertEqual(seen.count, 4, "no two of selected / blocked / both / neither may look alike")
-    }
-
-    func testTheRowsHighlightIsTheStyleOfItsTwoIndependentInputs() {
-        for active in [false, true] {
-            for blocked in [false, true] {
-                let want = NavRowHighlight.style(isActive: active, isBlocking: blocked)
-
-                let activeFirst = makeItem()
-                activeFirst.isActive = active
-                apply(activeFirst, blocking: blocked ? 2 : 0, waiting: 5)
-                XCTAssertEqual(activeFirst.highlight, want, "active \(active), blocked \(blocked), active set first")
-                XCTAssertEqual(activeFirst.showsBlockingHighlight, blocked)
-
-                let badgeFirst = makeItem()
-                apply(badgeFirst, blocking: blocked ? 2 : 0, waiting: 5)
-                badgeFirst.isActive = active
-                XCTAssertEqual(badgeFirst.highlight, want, "active \(active), blocked \(blocked), badge set first")
-            }
-        }
-    }
-
-    func testSelectingOrClearingNeverLosesTheOtherHalfOfTheHighlight() {
-        let item = makeItem()
-        apply(item, blocking: 1)
-        item.isActive = true
-        XCTAssertEqual(item.highlight, NavRowHighlight.style(isActive: true, isBlocking: true))
-        apply(item)
-        XCTAssertEqual(item.highlight, NavRowHighlight.style(isActive: true, isBlocking: false), "still selected")
-        apply(item, blocking: 1)
-        item.isActive = false
-        XCTAssertEqual(item.highlight, NavRowHighlight.style(isActive: false, isBlocking: true), "still blocked")
-    }
-
-    func testWaitingAloneNeverHighlightsASelectedOrUnselectedRow() {
-        for active in [false, true] {
-            let item = makeItem()
-            item.isActive = active
-            apply(item, waiting: 7)
-            XCTAssertFalse(item.showsBlockingHighlight)
-            XCTAssertEqual(item.highlight, NavRowHighlight.style(isActive: active, isBlocking: false))
-        }
-    }
-
-    // MARK: No layout shift
-
-    private struct Decoration {
-        var name: String
-        var environments: [String] = []
-        var attention = false
-    }
-
-    private let decorations: [Decoration] = [
-        Decoration(name: "plain"),
-        Decoration(name: "environment tag", environments: ["production"]),
-        Decoration(name: "attention dot", attention: true),
-        Decoration(name: "environment tag and attention dot", environments: ["production"], attention: true),
-    ]
-
-    func testTheRowHeightIsTheSameWithAndWithoutEitherPill() {
-        for width in [Theme.sidebarWidth, 120] {
-            let baseline = makeItem(width: width)
-            let fitting = baseline.fittingSize.height
-            XCTAssertEqual(baseline.frame.height, Theme.navItemSubtitleHeight)
-
-            let states: [(String, Int, Int)] = [
-                ("blocking only", 2, 0), ("waiting only", 0, 7), ("both", 2, 7), ("both, three digits", 150, 150),
-            ]
-            for (name, blocking, waiting) in states {
-                for decoration in decorations {
-                    let item = makeItem(width: width)
-                    item.environments = decoration.environments
-                    item.needsAttention = decoration.attention
-                    apply(item, blocking: blocking, waiting: waiting)
-                    XCTAssertEqual(item.frame.height, Theme.navItemSubtitleHeight, "\(name), \(decoration.name), \(Int(width)) pt")
-                    XCTAssertEqual(item.fittingSize.height, fitting, "\(name), \(decoration.name), \(Int(width)) pt")
-                }
-            }
-
-            // And the same row going from pills back to none.
-            let item = makeItem(width: width)
-            apply(item, blocking: 2, waiting: 7)
-            apply(item)
-            XCTAssertEqual(item.frame.height, Theme.navItemSubtitleHeight)
-            XCTAssertEqual(item.fittingSize.height, fitting)
-        }
-    }
-
-    func testTheTitleNeverMovesWhateverThePillsSay() {
-        let states: [(String, Int, Int)] = [
-            ("blocking", 2, 0), ("waiting", 0, 7), ("both", 2, 7), ("blocking 12", 12, 0),
-            ("blocking 99+", 150, 0), ("both 99+", 150, 150),
-        ]
-        for width in [Theme.sidebarWidth, 120] {
-            for indented in [false, true] {
-                for label in ["Cody in Nostromo", Self.longLabel] {
-                    for decoration in decorations {
-                        let baseline = makeItem(label: label, width: width, indented: indented)
-                        baseline.environments = decoration.environments
-                        baseline.needsAttention = decoration.attention
-                        relayout(baseline)
-                        for (name, blocking, waiting) in states {
-                            let item = makeItem(label: label, width: width, indented: indented)
-                            item.environments = decoration.environments
-                            item.needsAttention = decoration.attention
-                            apply(item, blocking: blocking, waiting: waiting)
-                            assertSameRect(item.labelFrame, baseline.labelFrame,
-                                           "title with \(name), \(decoration.name), \(Int(width)) pt, indented \(indented)")
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    func testChangingTheCountsOnOneRowNeverMovesTheTitle() {
-        for label in ["Cody in Nostromo", Self.longLabel] {
-            let item = makeItem(label: label)
-            apply(item, blocking: 2)
-            let title = item.labelFrame
-            for count in [12, 99, 150, 2] {
-                apply(item, blocking: count)
-                assertSameRect(item.labelFrame, title, "blocking \(count)")
-            }
-            apply(item, blocking: 150, waiting: 150)
-            assertSameRect(item.labelFrame, title, "both pills")
-            apply(item)
-            assertSameRect(item.labelFrame, title, "no pills")
-        }
-    }
-
-    func testThePillsStayPutWhenTheTitleLinesDecorationsChange() throws {
-        let item = makeItem()
-        apply(item, blocking: 2, waiting: 7)
-        let blocking = try XCTUnwrap(item.blockingPillFrame), waiting = try XCTUnwrap(item.waitingPillFrame)
-
-        item.environments = ["production"]
-        item.needsAttention = true
-        relayout(item)
-
-        assertSameRect(try XCTUnwrap(item.blockingPillFrame), blocking, "blocking pill with an environment tag and the dot")
-        assertSameRect(try XCTUnwrap(item.waitingPillFrame), waiting, "waiting pill with an environment tag and the dot")
-    }
-
-    // MARK: What is actually drawn
-
-    private func assertDrawn(_ item: NavTabItem, active: Bool, blocking: Bool, _ context: String,
-                             file: StaticString = #filePath, line: UInt = #line) throws {
-        let want = NavRowHighlight.style(isActive: active, isBlocking: blocking)
-        let fill = try XCTUnwrap(item.drawnFill, "the row has no layer fill: \(context)", file: file, line: line)
-        if let wantFill = want.fill {
-            try assertSameColor(NSColor(cgColor: fill), wantFill, "row fill: \(context)", file: file, line: line)
-            XCTAssertGreaterThan(fill.alpha, 0.1, "the fill is visible: \(context)", file: file, line: line)
-        } else {
-            XCTAssertEqual(fill.alpha, 0, accuracy: 0.001, "no fill: \(context)", file: file, line: line)
-        }
-        let bars = item.drawnBars
-        XCTAssertEqual(bars.count, 2, file: file, line: line)
-        for (index, bar) in bars.enumerated() {
-            if index < want.bars.count {
-                XCTAssertFalse(bar.isHidden, "bar \(index) is shown: \(context)", file: file, line: line)
-                try assertSameColor(bar.color.flatMap { NSColor(cgColor: $0) }, want.bars[index], "bar \(index): \(context)",
-                                    file: file, line: line)
-            } else {
-                XCTAssertTrue(bar.isHidden, "bar \(index) is hidden: \(context)", file: file, line: line)
-            }
-        }
-    }
-
-    func testTheHighlightIsActuallyDrawnInAllFourStatesInLightAndDark() throws {
-        for name in [NSAppearance.Name.aqua, .darkAqua] {
-            let item = makeItem()
-            item.appearance = try XCTUnwrap(NSAppearance(named: name))
-            let context = name.rawValue
-
-            item.isActive = false; apply(item)
-            try assertDrawn(item, active: false, blocking: false, "none, \(context)")
-
-            item.isActive = true
-            try assertDrawn(item, active: true, blocking: false, "active, \(context)")
-
-            apply(item, blocking: 2)
-            try assertDrawn(item, active: true, blocking: true, "active + blocking, \(context)")
-
-            item.isActive = false
-            try assertDrawn(item, active: false, blocking: true, "blocking, \(context)")
-
-            apply(item)
-            try assertDrawn(item, active: false, blocking: false, "cleared again, \(context)")
-        }
-    }
-
-    func testWaitingAloneDrawsNoHighlightSelectedOrNot() throws {
-        let item = makeItem()
-        apply(item, waiting: 7)
-        try assertDrawn(item, active: false, blocking: false, "waiting only")
-        item.isActive = true
-        try assertDrawn(item, active: true, blocking: false, "waiting only, selected")
-        XCTAssertEqual(item.drawnBars.filter { !$0.isHidden }.count, 1, "only the active bar")
-    }
-
-    func testTheRedFillAndBarAreTheBlockingRedAndTheActiveBarIsTheFirst() throws {
-        let item = makeItem()
-        item.isActive = true
-        apply(item, blocking: 1)
-        let bars = item.drawnBars
-        try assertSameColor(bars[0].color.flatMap { NSColor(cgColor: $0) }, Theme.cornflower, "first bar")
-        try assertSameColor(bars[1].color.flatMap { NSColor(cgColor: $0) }, Theme.needsYouNow, "second bar")
-        try assertSameColor(item.drawnFill.flatMap { NSColor(cgColor: $0) }, Theme.blockingRowFill, "fill")
-    }
-
-    // MARK: Where the pills sit
-
-    func testARegularRowsSecondLineHasNoTextWhateverThePillsSay() {
-        for (blockingCount, waitingCount) in [(0, 0), (2, 0), (0, 7), (2, 7)] {
-            for branch in ["main", Self.longBranch] {
-                let item = makeItem(branch: branch)
-                apply(item, blocking: blockingCount, waiting: waitingCount)
-                XCTAssertEqual(item.secondaryText ?? "", "", "blocking \(blockingCount), waiting \(waitingCount), branch \(branch)")
-            }
-        }
-    }
-
-    func testARegularRowsBranchIsInItsTooltipAndAccessibilityHelp() {
-        for branch in ["main", Self.longBranch] {
-            for (blockingCount, waitingCount) in [(0, 0), (2, 7)] {
-                let item = makeItem(branch: branch)
-                apply(item, blocking: blockingCount, waiting: waitingCount)
-                XCTAssertEqual(item.toolTip, branch, "tooltip, blocking \(blockingCount), waiting \(waitingCount)")
-                XCTAssertEqual(item.accessibilityHelp(), branch, "accessibility help, blocking \(blockingCount), waiting \(waitingCount)")
-            }
-        }
-    }
-
-    func testARegularRowIsAnAccessibilityElementWithItsBranchEvenWithNoBadge() {
-        for branch in ["main", Self.longBranch] {
-            for (blockingCount, waitingCount) in [(0, 0), (2, 0), (0, 7), (2, 7), (0, 0)] {
-                let item = makeItem(label: "Cody in Nostromo", branch: branch)
-                apply(item, blocking: blockingCount, waiting: waitingCount)
-                let at = "blocking \(blockingCount), waiting \(waitingCount)"
-                XCTAssertTrue(item.isAccessibilityElement(), "reachable: \(at)")
-                XCTAssertEqual(item.accessibilityHelp(), branch, "branch is the help: \(at)")
-                let spoken = item.accessibilityLabel() ?? ""
-                if blockingCount == 0 && waitingCount == 0 {
-                    XCTAssertEqual(spoken, "Cody in Nostromo", "the name when there is no badge")
-                } else {
-                    XCTAssertEqual(spoken, FocusBadge.needsYou(blocking: blockingCount, waiting: waitingCount).accessibilityLabel, at)
-                }
-            }
-        }
-    }
-
-    func testABuiltInRowWithNoBadgeIsStillNotAnElement() {
-        let item = makeItem(focus: builtIn("mother"), label: "Mother", branch: "idle")
-        apply(item)
-        XCTAssertFalse(item.isAccessibilityElement())
-        XCTAssertNil(item.accessibilityLabel())
-    }
-
-    func testTheRowHeightAndThePillPlacesAreTheSameWhateverThePillsSay() throws {
-        for indented in [false, true] {
-            for (blockingCount, waitingCount) in [(0, 0), (2, 0), (0, 7), (2, 7)] {
-                let item = makeItem(width: Theme.sidebarWidth, indented: indented)
-                apply(item, blocking: blockingCount, waiting: waitingCount)
-                let at = "blocking \(blockingCount), waiting \(waitingCount), indented \(indented)"
-                XCTAssertEqual(item.frame.height, Theme.navItemSubtitleHeight, at)
-                XCTAssertEqual(item.bounds.height, Theme.navItemSubtitleHeight, at)
-                for pill in [item.blockingPillFrame, item.waitingPillFrame].compactMap({ $0 }) {
-                    XCTAssertTrue(inBounds(pill, of: item), "pill inside the row: \(at)")
-                    XCTAssertLessThan(pill.midY, item.labelFrame.minY, "pill on the second line: \(at)")
-                }
-            }
-        }
-    }
-
-    func testThePillsSitOnTheSecondLineRightAligned() throws {
-        let item = makeItem(width: Theme.sidebarWidth)
-        apply(item, blocking: 2, waiting: 7)
-        let blocking = try XCTUnwrap(item.blockingPillFrame), waiting = try XCTUnwrap(item.waitingPillFrame)
-
-        for (name, pill) in [("blocking", blocking), ("waiting", waiting)] {
-            XCTAssertTrue(inBounds(pill, of: item), "\(name) pill is inside the row")
-            XCTAssertLessThan(pill.midY, item.labelFrame.minY, "\(name) pill is below the title line")
-        }
-        XCTAssertLessThan(blocking.maxX, waiting.minX)
-        XCTAssertLessThanOrEqual(waiting.maxX, item.bounds.width - NavTabItem.pillTrailing + 0.5, "right-aligned with the row's trailing inset")
-        XCTAssertGreaterThanOrEqual(waiting.maxX, item.bounds.width - NavTabItem.pillTrailing - 8, "and hugging that edge")
-    }
-
-    func testABuiltInsSecondLineTextStaysAndStaysLeftOfThePills() throws {
-        let item = makeItem(focus: builtIn("perri"), label: "Perri", branch: "owner/repo#12", width: Theme.sidebarWidth)
-        apply(item, blocking: 2, waiting: 7)
-        let blocking = try XCTUnwrap(item.blockingPillFrame), waiting = try XCTUnwrap(item.waitingPillFrame)
-        XCTAssertEqual(item.secondaryText, "owner/repo#12", "the built-in keeps its second line text")
-        XCTAssertTrue(item.secondaryVisible, "there is room for it at the sidebar's width")
-        let line = try XCTUnwrap(item.secondaryFrame)
-        XCTAssertLessThanOrEqual(line.maxX, blocking.minX + 0.5, "the text ends before the first pill")
-        XCTAssertEqual(blocking.midY, line.midY, accuracy: 3, "pills share its line")
-        XCTAssertEqual(waiting.midY, line.midY, accuracy: 3)
-    }
-
-    func testASinglePillIsRightAligned() throws {
-        let blockingOnly = makeItem()
-        apply(blockingOnly, blocking: 2)
-        let blocking = try XCTUnwrap(blockingOnly.blockingPillFrame)
-        XCTAssertLessThanOrEqual(blocking.maxX, blockingOnly.bounds.width - NavTabItem.pillTrailing + 0.5)
-        XCTAssertGreaterThanOrEqual(blocking.maxX, blockingOnly.bounds.width - NavTabItem.pillTrailing - 8)
-        XCTAssertLessThan(blocking.midY, blockingOnly.labelFrame.minY)
-
-        let waitingOnly = makeItem()
-        apply(waitingOnly, waiting: 7)
-        let waiting = try XCTUnwrap(waitingOnly.waitingPillFrame)
-        XCTAssertLessThanOrEqual(waiting.maxX, waitingOnly.bounds.width - NavTabItem.pillTrailing + 0.5)
-        XCTAssertGreaterThanOrEqual(waiting.maxX, waitingOnly.bounds.width - NavTabItem.pillTrailing - 8)
-        XCTAssertLessThan(waiting.midY, waitingOnly.labelFrame.minY)
-    }
-
-    func testTheSecondLineHasNoPillFramesWhenThereAreNoCounts() {
-        let item = makeItem()
-        XCTAssertNil(item.blockingPillFrame)
-        XCTAssertNil(item.waitingPillFrame)
-        XCTAssertEqual(item.secondaryText ?? "", "")
-        XCTAssertEqual(item.frame.height, Theme.navItemSubtitleHeight, "the second line keeps its height with no pills")
-        XCTAssertFalse(item.waitingPillIsCollapsed)
-    }
-
-    func testABuiltInsTextNeverRunsUnderAPillAtTheNormalWidthWithZeroOneOrTwoPills() throws {
-        for branch in ["main", Self.longBranch] {
-            for indented in [false, true] {
-                for (blockingCount, waitingCount) in [(0, 0), (2, 0), (0, 7), (2, 7), (150, 150)] {
-                    let item = makeItem(focus: builtIn("perri"), label: "Perri", branch: branch, width: Theme.sidebarWidth, indented: indented)
-                    apply(item, blocking: blockingCount, waiting: waitingCount)
-                    let at = "branch \(branch), indented \(indented), blocking \(blockingCount), waiting \(waitingCount)"
-                    guard item.secondaryVisible else { continue }
-                    let line = try XCTUnwrap(item.secondaryFrame, at)
-                    let leadingPill = [item.blockingPillFrame, item.waitingPillFrame].compactMap { $0 }.map(\.minX).min()
-                    if let leadingPill {
-                        XCTAssertLessThanOrEqual(line.maxX, leadingPill + 0.5, "branch ends before the slot's leading edge: \(at)")
-                    }
-                    XCTAssertLessThanOrEqual(line.maxX, item.bounds.width, "inside the row: \(at)")
-                }
-            }
-        }
-    }
-
-    func testAPillAppearingOrGoingAwayOnlyTruncatesABuiltInsTextItNeverMovesIt() throws {
-        // A short branch has room at the normal width: its frame must not change at all.
-        let short = makeItem(focus: builtIn("perri"), label: "Perri", branch: "main")
-        let shortBefore = try XCTUnwrap(short.secondaryFrame)
-        for (blockingCount, waitingCount) in [(2, 0), (0, 7), (2, 7)] {
-            apply(short, blocking: blockingCount, waiting: waitingCount)
-            assertSameRect(try XCTUnwrap(short.secondaryFrame), shortBefore, "short branch with \(blockingCount)/\(waitingCount)")
-        }
-        apply(short)
-        assertSameRect(try XCTUnwrap(short.secondaryFrame), shortBefore, "short branch after the pills went away")
-
-        // A long branch is truncated: only its trailing edge moves, and it comes back when the pills go.
-        let long = makeItem(focus: builtIn("perri"), label: "Perri", branch: Self.longBranch)
-        let longBefore = try XCTUnwrap(long.secondaryFrame)
-        var previousMaxX = longBefore.maxX
-        for (blockingCount, waitingCount) in [(2, 0), (2, 7)] {
-            apply(long, blocking: blockingCount, waiting: waitingCount)
-            let now = try XCTUnwrap(long.secondaryFrame)
-            XCTAssertEqual(now.minX, longBefore.minX, accuracy: 0.5, "only the trailing edge moves")
-            XCTAssertEqual(now.minY, longBefore.minY, accuracy: 0.5)
-            XCTAssertEqual(now.height, longBefore.height, accuracy: 0.5)
-            XCTAssertLessThan(now.maxX, previousMaxX + 0.5, "adding a pill never widens the branch")
-            XCTAssertLessThan(now.maxX, longBefore.maxX - 10, "the branch gave way to the pills")
-            previousMaxX = now.maxX
-        }
-        apply(long)
-        assertSameRect(try XCTUnwrap(long.secondaryFrame), longBefore, "long branch after the pills went away")
-    }
-
-    // MARK: Narrow widths
-
-    private struct Sample {
-        let width: CGFloat
-        let secondaryVisible: Bool
-        let secondaryFrame: NSRect?
-        let collapsed: Bool
-        let blocking: NSRect?
-        let waiting: NSRect?
-    }
-
-    private func sample(blocking: Int, waiting: Int, width: CGFloat, indented: Bool, branch: String, builtIn isBuiltIn: Bool = false) -> Sample {
-        let item = isBuiltIn ? makeItem(focus: builtIn("perri"), label: "Perri", branch: branch, width: width, indented: indented)
-                             : makeItem(branch: branch, width: width, indented: indented)
-        defer { item.window?.close() }
-        apply(item, blocking: blocking, waiting: waiting)
-        return Sample(width: width, secondaryVisible: item.secondaryVisible, secondaryFrame: item.secondaryFrame,
-                      collapsed: item.waitingPillIsCollapsed, blocking: item.blockingPillFrame, waiting: item.waitingPillFrame)
-    }
-
-    /// Widths from the widest down to the narrowest, in steps of 10.
-    private var descendingWidths: [CGFloat] {
-        Array(stride(from: Self.widest, through: Self.narrowest, by: -10))
-    }
-
-    func testAsARegularRowNarrowsTheWaitingPillCollapsesAndTheBlockingPillNeverChanges() {
-        assertNarrowing(builtIn: false)
-    }
-
-    func testAsABuiltInRowNarrowsItsTextGoesFirstThenTheWaitingPillCollapsesAndTheBlockingPillNeverChanges() {
-        assertNarrowing(builtIn: true)
-    }
-
-    private func assertNarrowing(builtIn isBuiltIn: Bool) {
-        let scenarios: [(String, Int, Int)] = [("blocking only", 2, 0), ("waiting only", 0, 7), ("both", 2, 7), ("both, 99+", 150, 150)]
-        for (name, blockingCount, waitingCount) in scenarios {
-            for indented in [false, true] {
-                for branch in ["main", Self.longBranch] {
-                    let context = "\(name), indented \(indented), branch \(branch), built-in \(isBuiltIn)"
-                    let reference = sample(blocking: blockingCount, waiting: waitingCount, width: Self.widest,
-                                           indented: indented, branch: branch, builtIn: isBuiltIn)
-                    if isBuiltIn { XCTAssertTrue(reference.secondaryVisible, "text shows at \(Int(Self.widest)) pt: \(context)") }
-                    XCTAssertFalse(reference.collapsed, "nothing collapsed at \(Int(Self.widest)) pt: \(context)")
-
-                    var branchGone = false, collapsedSeen = false
-                    for width in descendingWidths {
-                        let s = sample(blocking: blockingCount, waiting: waitingCount, width: width, indented: indented,
-                                       branch: branch, builtIn: isBuiltIn)
-                        let at = "\(context), \(Int(width)) pt"
-
-                        // The blocking pill is never given up: same size as at the widest, always inside the row.
-                        if blockingCount > 0 {
-                            guard let b = s.blocking, let ref = reference.blocking else { XCTFail("no blocking pill: \(at)"); continue }
-                            XCTAssertEqual(b.width, ref.width, accuracy: 0.5, "blocking pill kept its size: \(at)")
-                            XCTAssertTrue(NSRect(x: -0.5, y: -0.5, width: width + 1, height: Theme.navItemSubtitleHeight + 1).contains(b),
-                                          "blocking pill inside the row: \(at)")
-                            XCTAssertLessThan(b.midY, Theme.navItemSubtitleHeight / 2, "blocking pill on the second line: \(at)")
-                        }
-                        if waitingCount > 0 {
-                            guard let w = s.waiting, let ref = reference.waiting else { XCTFail("no waiting pill: \(at)"); continue }
-                            // Only while both pills physically fit between the row's leading inset and the trailing
-                            // 12 pt. In a row too narrow even for the collapsed pills the waiting pill is cut off at the
-                            // slot's edge (the blocking pill is never the one that is clipped), so it cannot be right-aligned.
-                            let leading: CGFloat = (indented ? 21 : 9) + NavTabItem.activitySlotWidth   // the name starts after the activity mark's slot
-                            let needed = (s.blocking.map { $0.width + 3 } ?? 0) + w.width
-                            if needed <= width - NavTabItem.pillTrailing - leading {
-                                XCTAssertLessThanOrEqual(w.maxX, width - NavTabItem.pillTrailing + 0.5, "waiting pill right-aligned: \(at)")
-                            }
-                            if s.collapsed {
-                                XCTAssertLessThan(w.width, ref.width, "a collapsed waiting pill is narrower: \(at)")
-                            }
-                            XCTAssertLessThan(w.midY, Theme.navItemSubtitleHeight / 2, "waiting pill on the second line: \(at)")
-                            if let b = s.blocking {
-                                XCTAssertLessThan(b.maxX, w.minX, "blocking left of waiting: \(at)")
-                            }
-                        } else {
-                            XCTAssertFalse(s.collapsed, "no waiting pill to collapse: \(at)")
-                        }
-
-                        // The order of giving up: a built-in's text first, the waiting pill second. A regular row has
-                        // no second-line text to give up, but its waiting pill still never expands as the row narrows.
-                        if collapsedSeen { XCTAssertTrue(s.collapsed, "the waiting pill expanded again as the row narrowed: \(at)") }
-                        collapsedSeen = collapsedSeen || s.collapsed
-                        guard isBuiltIn else { continue }
-                        XCTAssertFalse(s.collapsed && s.secondaryVisible, "waiting pill collapsed while the text still shows: \(at)")
-                        if branchGone { XCTAssertFalse(s.secondaryVisible, "the text came back as the row narrowed: \(at)") }
-                        branchGone = branchGone || !s.secondaryVisible
-
-                        // While a built-in's text shows it does not run under a pill.
-                        if s.secondaryVisible, let line = s.secondaryFrame {
-                            let firstPill = [s.blocking, s.waiting].compactMap { $0 }.map(\.minX).min()
-                            if let firstPill {
-                                XCTAssertLessThanOrEqual(line.maxX, firstPill + 0.5, "branch overlaps a pill: \(at)")
-                            }
-                            XCTAssertGreaterThanOrEqual(line.minX, 0, "branch inside the row: \(at)")
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    func testAtTheNarrowestWidthWithBothPillsABuiltInsTextIsGivenUpAndTheWaitingPillIsCollapsed() {
-        for indented in [false, true] {
-            let s = sample(blocking: 2, waiting: 7, width: Self.narrowest, indented: indented, branch: "main", builtIn: true)
-            XCTAssertFalse(s.secondaryVisible, "indented \(indented)")
-            XCTAssertTrue(s.collapsed, "indented \(indented)")
-        }
-    }
-
-    func testAtTheNarrowestWidthARegularRowKeepsItsHeightAndItsPillsOnTheSecondLine() {
-        for indented in [false, true] {
-            let item = makeItem(width: Self.narrowest, indented: indented)
-            apply(item, blocking: 2, waiting: 7)
-            XCTAssertEqual(item.frame.height, Theme.navItemSubtitleHeight, "indented \(indented)")
-            XCTAssertTrue(item.waitingPillIsCollapsed, "indented \(indented)")
-            XCTAssertEqual(item.secondaryText ?? "", "", "indented \(indented)")
-            XCTAssertLessThan(item.blockingPillFrame?.midY ?? .infinity, item.labelFrame.minY, "indented \(indented)")
-        }
-    }
-
-    func testTheWaitingPillCollapsesToItsGlyphAndCountOnly() throws {
-        // Find the first width at which it collapses, then check it is a real shrink and the count is intact.
-        var collapsedItem: NavTabItem?
-        for width in descendingWidths {
-            let item = makeItem(width: width)
-            apply(item, blocking: 2, waiting: 7)
-            if item.waitingPillIsCollapsed { collapsedItem = item; break }
-        }
-        let item = try XCTUnwrap(collapsedItem, "the waiting pill collapses somewhere between \(Int(Self.widest)) and \(Int(Self.narrowest)) pt")
-        let reference = makeItem(width: Self.widest)
-        apply(reference, blocking: 2, waiting: 7)
-        XCTAssertLessThan(try XCTUnwrap(item.waitingPillFrame).width, try XCTUnwrap(reference.waitingPillFrame).width)
-        XCTAssertEqual(item.waitingPillText, "7", "collapsing keeps the count")
-        XCTAssertEqual(item.blockingPillText, "2")
-        XCTAssertEqual(item.waitingPillToolTip, "7 items waiting for you: nothing is stalled", "and the tooltip")
-    }
-
-    // MARK: Clicks
-
-    func testEachPillRoutesItsOwnClickAndNeverTheRowsOrTheOthers() {
-        let item = makeItem()
-        var row = 0, own = 0, blocking = 0, waiting = 0
-        item.onTap = { row += 1 }
-        item.onBadgeTap = { own += 1 }
-        item.onBlockingPillTap = { blocking += 1 }
-        item.onWaitingPillTap = { waiting += 1 }
-
-        item.simulateBlockingPillClick()
-        XCTAssertEqual([row, own, blocking, waiting], [0, 0, 1, 0])
-        item.simulateWaitingPillClick()
-        XCTAssertEqual([row, own, blocking, waiting], [0, 0, 1, 1])
-        item.simulatePillClick()
-        XCTAssertEqual([row, own, blocking, waiting], [0, 1, 1, 1], "the own pill still goes to onBadgeTap")
-        item.simulateRowClick()
-        XCTAssertEqual([row, own, blocking, waiting], [1, 1, 1, 1])
-    }
-
-    func testAPillClickFallsBackToTheRowsTapWhenItHasNoHandlerOfItsOwn() {
-        let item = makeItem()
-        var row = 0
-        item.onTap = { row += 1 }
-        item.simulateBlockingPillClick()
-        XCTAssertEqual(row, 1)
-        item.simulateWaitingPillClick()
-        XCTAssertEqual(row, 2)
-
-        var blocking = 0
-        item.onBlockingPillTap = { blocking += 1 }
-        item.simulateWaitingPillClick()
-        XCTAssertEqual(row, 3, "setting one pill's handler does not capture the other's clicks")
-        item.simulateBlockingPillClick()
-        XCTAssertEqual([row, blocking], [3, 1])
-    }
+    // MARK: (d) Clicks
 
     private func click(at pointInItem: NSPoint, on item: NavTabItem) throws -> NSEvent {
         let window = try XCTUnwrap(item.window)
@@ -1283,40 +1200,60 @@ final class NeedsYouPillsRowTests: XCTestCase {
             windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
     }
 
-    private func center(_ r: NSRect) -> NSPoint { NSPoint(x: r.midX, y: r.midY) }
-
-    func testTheRowRecognizerStandsDownForAClickOnEitherPillButNotElsewhere() throws {
-        let item = makeItem()
-        apply(item, blocking: 2, waiting: 7)
-        let blocking = try XCTUnwrap(item.blockingPillFrame), waiting = try XCTUnwrap(item.waitingPillFrame)
-        let recognizer = NSClickGestureRecognizer()
-
-        XCTAssertFalse(item.gestureRecognizer(recognizer, shouldAttemptToRecognizeWith: try click(at: center(blocking), on: item)),
-                       "a click on the blocking pill is the pill's, not the row's")
-        XCTAssertFalse(item.gestureRecognizer(recognizer, shouldAttemptToRecognizeWith: try click(at: center(waiting), on: item)),
-                       "a click on the waiting pill is the pill's, not the row's")
-
-        let title = try click(at: NSPoint(x: item.labelFrame.minX + 4, y: item.labelFrame.midY), on: item)
-        XCTAssertTrue(item.gestureRecognizer(recognizer, shouldAttemptToRecognizeWith: title))
-        let line = try XCTUnwrap(item.secondaryFrame)
-        let onLine = try click(at: NSPoint(x: line.minX + 2, y: line.midY), on: item)
-        XCTAssertTrue(item.gestureRecognizer(recognizer, shouldAttemptToRecognizeWith: onLine), "the second line's free space is the row's")
-    }
-
-    func testTheRowRecognizerTakesEveryClickOnceThePillsAreGone() throws {
-        let item = makeItem()
-        apply(item, blocking: 2, waiting: 7)
-        let blocking = try XCTUnwrap(item.blockingPillFrame), waiting = try XCTUnwrap(item.waitingPillFrame)
-        apply(item)
-        let recognizer = NSClickGestureRecognizer()
-        for frame in [blocking, waiting] {
-            XCTAssertTrue(item.gestureRecognizer(recognizer, shouldAttemptToRecognizeWith: try click(at: center(frame), on: item)))
+    // Mutation: a built-in row with something waiting stops deep-linking (its click goes to onTap), or a built-in
+    // with nothing waiting starts to.
+    func testABuiltInRowClickWithSomethingWaitingOpensItsDeepLinkOtherwiseItsTap() {
+        for tag in ["fred", "mother", "perri", "teri"] {
+            for (blocking, waiting, deepLink) in [(0, 0, false), (2, 0, false), (0, 3, true), (2, 3, true)] {
+                let item = makeItem(focus: builtIn(tag), label: tag.capitalized)
+                var tap = 0, badge = 0
+                item.onTap = { tap += 1 }
+                item.onBadgeTap = { badge += 1 }
+                apply(item, blocking: blocking, waiting: waiting)
+                item.simulateRowClick()
+                XCTAssertEqual([tap, badge], deepLink ? [0, 1] : [1, 0], "\(tag), blocking \(blocking), waiting \(waiting)")
+            }
         }
     }
 
-    // MARK: Built-ins keep their own pill
+    func testABuiltInRowWithSomethingWaitingFallsBackToTapWhenItHasNoDeepLink() {
+        let item = makeItem(focus: builtIn("mother"), label: "Mother")
+        var tap = 0
+        item.onTap = { tap += 1 }
+        apply(item, waiting: 2)
+        item.simulateRowClick()
+        XCTAssertEqual(tap, 1)
+    }
 
-    func testABuiltInKeepsItsOwnPillOnTheTitleLineAndGainsTheNeedsYouPillOnTheSecondLine() throws {
+    func testADynamicRowClickIsAlwaysItsTapWhateverIsWaiting() {
+        for (blocking, waiting) in [(0, 0), (2, 0), (0, 3), (2, 3)] {
+            let item = makeItem()
+            var tap = 0, badge = 0
+            item.onTap = { tap += 1 }
+            item.onBadgeTap = { badge += 1 }
+            apply(item, blocking: blocking, waiting: waiting)
+            item.simulateRowClick()
+            XCTAssertEqual([tap, badge], [1, 0], "dynamic, blocking \(blocking), waiting \(waiting)")
+        }
+    }
+
+    // The bars are not click targets of their own: a click anywhere on them is the row's.
+    func testTheRowRecognizerTakesAClickOnAnyBarAndOnTheName() throws {
+        let item = makeItem()
+        item.isActive = true
+        apply(item, blocking: 2, waiting: 7)
+        let recognizer = NSClickGestureRecognizer()
+        for (index, slot) in item.barSlotFrames.enumerated() {
+            let event = try click(at: NSPoint(x: slot.midX, y: slot.midY), on: item)
+            XCTAssertTrue(item.gestureRecognizer(recognizer, shouldAttemptToRecognizeWith: event), "bar \(index) is the row's")
+        }
+        let title = try click(at: NSPoint(x: item.labelFrame.minX + 4, y: item.labelFrame.midY), on: item)
+        XCTAssertTrue(item.gestureRecognizer(recognizer, shouldAttemptToRecognizeWith: title), "the name is the row's")
+    }
+
+    // MARK: Built-ins keep their own pill and second line
+
+    func testABuiltInKeepsItsOwnPillAndSecondLineAndGainsTheBars() throws {
         let item = makeItem(focus: builtIn("fred"), label: "Fred")
         item.setBadge(FocusBadge(pill: "12", detail: "Next: Eng sync", level: .needsYouNow,
                                  accessibilityLabel: "Fred, 12 unread, 2 approvals blocking", blocking: 2))
@@ -1326,14 +1263,33 @@ final class NeedsYouPillsRowTests: XCTestCase {
         XCTAssertEqual(item.blockingPillText, "2")
         XCTAssertNil(item.waitingPillText)
         XCTAssertEqual(item.secondaryText, "Next: Eng sync", "the built-in keeps its own second line text")
-        let own = try XCTUnwrap(item.pillFrame), blocking = try XCTUnwrap(item.blockingPillFrame)
-        XCTAssertGreaterThan(own.midY, item.labelFrame.minY, "the own pill stays on the title line")
-        XCTAssertLessThan(blocking.midY, item.labelFrame.minY, "the blocking pill is on the second line")
-        XCTAssertFalse(own.intersects(blocking))
+        XCTAssertTrue(item.secondaryVisible)
+        XCTAssertEqual(item.frame.height, 40)
+        let own = try XCTUnwrap(item.pillFrame), bar = try XCTUnwrap(item.barFrames[1])
+        let second = try XCTUnwrap(item.secondaryFrame)
+        XCTAssertEqual(own.midY, item.labelFrame.midY, accuracy: 0.51, "the own pill stays on the title line")
+        XCTAssertLessThan(second.midY, item.labelFrame.midY, "the second line is below the title")
+        XCTAssertFalse(own.intersects(bar))
+        XCTAssertLessThan(bar.maxX, item.labelFrame.minX, "the bars are left of the name")
         XCTAssertTrue(item.showsBlockingHighlight)
     }
 
-    func testTheOwnPillIsExactlyWhereItWasWithoutTheNeedsYouPills() throws {
+    // Mutation: a bar appearing reflows a built-in's second line.
+    func testABuiltInsSecondLineNeverMovesWhenBarsComeAndGo() throws {
+        for branch in ["main", Self.longBranch] {
+            let item = makeItem(focus: builtIn("perri"), label: "Perri", branch: branch)
+            let before = try XCTUnwrap(item.secondaryFrame)
+            for combo in Self.combos {
+                set(combo, on: item)
+                assertSameRect(try XCTUnwrap(item.secondaryFrame), before, "second line with \(combo.name), branch \(branch.prefix(12))")
+                XCTAssertEqual(item.secondaryText, branch)
+            }
+            apply(item)
+            assertSameRect(try XCTUnwrap(item.secondaryFrame), before, "second line after the bars went away")
+        }
+    }
+
+    func testTheOwnPillIsExactlyWhereItWasWithoutTheNeedsYouBars() throws {
         for tag in ["fred", "mother", "teri", "perri"] {
             let plain = makeItem(focus: builtIn(tag), label: tag.capitalized)
             plain.setBadge(FocusBadge(pill: "12", accessibilityLabel: "\(tag), 12"))
@@ -1350,12 +1306,14 @@ final class NeedsYouPillsRowTests: XCTestCase {
         }
     }
 
-    func testABuiltInWithoutAnOwnBadgeStillGetsThePillsAndKeepsItsBaseLine() {
+    func testABuiltInWithoutAnOwnBadgeStillGetsTheBarsAndKeepsItsBaseLine() {
         let item = makeItem(focus: builtIn("perri"), label: "Perri", branch: "owner/repo#12")
         apply(item, blocking: 1, waiting: 3)
         XCTAssertNil(item.pillText)
         XCTAssertEqual(item.blockingPillText, "1")
         XCTAssertEqual(item.waitingPillText, "3")
+        XCTAssertNotNil(item.barFrames[1])
+        XCTAssertNotNil(item.barFrames[2])
         XCTAssertEqual(item.secondaryText, "owner/repo#12")
 
         apply(item)
@@ -1370,109 +1328,75 @@ final class NeedsYouPillsRowTests: XCTestCase {
                                  accessibilityLabel: "Mother, 5 running, 3 approvals blocking", blocking: 3))
         XCTAssertEqual(item.pillText, "5")
         XCTAssertEqual(item.blockingPillText, "3")
+        XCTAssertNotNil(item.barFrames[1])
         item.setBadge(FocusBadge(pill: "5", detail: "5 running", accessibilityLabel: "Mother, 5 running"))
         XCTAssertEqual(item.pillText, "5")
         XCTAssertNil(item.blockingPillText)
-    }
-
-    // MARK: What is drawn
-
-    /// The horizontal extent, in points, of the ink of `text` drawn alone and unclipped in the pill's font.
-    private func referenceInkWidth(_ text: String, scale: CGFloat) -> CGFloat {
-        let font = NSFont.systemFont(ofSize: 10, weight: .semibold)
-        let str = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.black])
-        let size = NSSize(width: ceil(str.size().width) + 8, height: 20)
-        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * scale), pixelsHigh: Int(size.height * scale),
-                                   bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-                                   colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
-        rep.size = size
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-        str.draw(at: NSPoint(x: 4, y: 5))
-        NSGraphicsContext.restoreGraphicsState()
-        var first = Int.max, last = -1
-        for y in 0..<rep.pixelsHigh {
-            for x in 0..<rep.pixelsWide where (rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.7 {
-                first = min(first, x)
-                last = max(last, x)
-            }
-        }
-        return CGFloat(last - first + 1) / scale
-    }
-
-    /// Renders the row and measures what the count actually drew inside the pill. Frame checks cannot see this:
-    /// the label's cell draws its text inset, so a frame as narrow as the string clips the last glyph.
-    func testTheCountIsDrawnWholeAndInsideThePillForBothKinds() throws {
-        for kind in ["blocking", "waiting"] {
-            for count in [1, 6, 9, 10, 99, 100] {
-                let item = makeItem()
-                apply(item, blocking: kind == "blocking" ? count : 0, waiting: kind == "waiting" ? count : 0)
-                let pill = try XCTUnwrap(kind == "blocking" ? item.blockingPillFrame : item.waitingPillFrame)
-                let text = try XCTUnwrap(kind == "blocking" ? item.blockingPillText : item.waitingPillText)
-                let rep = try XCTUnwrap(item.bitmapImageRepForCachingDisplay(in: item.bounds))
-                item.cacheDisplay(in: item.bounds, to: rep)
-                let scale = CGFloat(rep.pixelsWide) / item.bounds.width
-                // Where the count sits: right of the 10 pt glyph, which is inset by max(8, (width - content) / 2), or 0 when collapsed.
-                let textWidth = ceil((text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 10, weight: .semibold)]).width)
-                let inset = item.waitingPillIsCollapsed && kind == "waiting" ? 0 : max(8, (pill.width - (12 + textWidth)) / 2)
-                let from = pill.minX + inset + 10 + 1   // just right of the glyph
-                let to = pill.maxX - 1.5                 // keep the pill's own 1 pt outline out of the measurement
-                let fill = try rgba(Theme.needsYouNow)
-                var first = Int.max, last = -1
-                for py in 0..<rep.pixelsHigh {
-                    let fromTop = (CGFloat(py) + 0.5) / scale
-                    let y = item.isFlipped ? fromTop : item.bounds.height - fromTop   // bitmap rows run top-down
-                    // Middle rows only, clear of the pill's outline.
-                    guard abs(y - pill.midY) <= 4 else { continue }
-                    for px in Int(from * scale)..<Int(to * scale) {
-                        guard let c = rep.colorAt(x: px, y: py)?.usingColorSpace(.sRGB) else { continue }
-                        // Waiting: amber text on clear (its outline is 60% alpha, under the bar). Blocking: white on red.
-                        let coverage = kind == "waiting" ? Double(c.alphaComponent)
-                                                         : max(0, (Double(c.greenComponent) - fill.g) / (1 - fill.g))
-                        if coverage > 0.7 {
-                            first = min(first, px)
-                            last = max(last, px)
-                        }
-                    }
-                }
-                let name = "\(kind) pill, count \(text)\(item.waitingPillIsCollapsed ? ", collapsed" : "")"
-                XCTAssertGreaterThan(last, -1, "\(name): no count drawn at all")
-                let drawn = CGFloat(last - first + 1) / scale
-                let whole = referenceInkWidth(text, scale: scale)
-                XCTAssertGreaterThanOrEqual(drawn, whole - 0.5, "\(name): the count's last glyph is clipped (ink \(drawn) pt wide, whole is \(whole))")
-                XCTAssertLessThanOrEqual(CGFloat(last + 1) / scale, pill.maxX - 2, "\(name): the count's ink is within 2 pt of the pill's right edge")
-            }
-        }
+        XCTAssertNil(item.barFrames[1])
     }
 }
 
-// MARK: - Contrast
+// MARK: - (e) Contrast
 
 /// The sidebar is always dark: its colours are fixed RGB, so a pair that reads in one appearance reads in
-/// the other. Every ratio is pinned at WCAG AA (4.5:1) and compared across `.aqua` and `.darkAqua`.
-final class NeedsYouPillsContrastTests: XCTestCase {
+/// the other. The three bars are non-text elements (WCAG 1.4.11: 3:1) and are checked on every backdrop each can
+/// actually sit on, derived from `NavRowHighlight.style` over all eight (active, blocking, waiting) combinations:
+/// the bar (`Theme.bgBar`), the active fill over it and the blocking fill over it. Text-like pairs stay at AA (4.5:1).
+final class NeedsYouBarsContrastTests: XCTestCase {
 
     private static let aa = 4.5
+    private static let nonText = 3.0
 
-    /// Every foreground and backdrop pair the two pills and the row's labels can meet, by name.
-    private func ratios() throws -> [String: Double] {
-        let bar = Theme.bgBar
-        let activeBackdrop = try over(Theme.cornflower.withAlphaComponent(0.12), bar)
-        let blockingBackdrop = try over(Theme.blockingRowFill, bar)
-        return [
-            "white on the blocking pill": try contrast(.white, Theme.needsYouNow),
-            "waiting text on the bar": try contrast(Theme.waitingPillText, bar),
-            "waiting text on the selected row": try contrast(Theme.waitingPillText, activeBackdrop),
-            "waiting text on the blocking row": try contrast(Theme.waitingPillText, blockingBackdrop),
-            "selected label (white) on the blocking row": try contrast(.white, blockingBackdrop),
-            "repo label on the blocking row": try contrast(Theme.navRepoColor, blockingBackdrop),
-            "branch and nested label (muted) on the blocking row": try contrast(Theme.fgMuted, blockingBackdrop),
-        ]
+    private func opaque(_ fill: NSColor?) throws -> NSColor {
+        try fill.map { try over($0, Theme.bgBar) } ?? Theme.bgBar
     }
 
-    func testEveryPairMeetsAA() throws {
-        for (name, ratio) in try ratios() {
-            XCTAssertGreaterThanOrEqual(ratio, Self.aa, "\(name): \(ratio)")
+    /// Every (slot, backdrop) pair a row can draw, found by asking the style, not by a hand-kept list.
+    private func occurring() throws -> [String: (bar: NSColor, backdrop: NSColor)] {
+        let slotNames = ["blue active bar", "red blocking bar", "amber waiting bar"]
+        var pairs: [String: (bar: NSColor, backdrop: NSColor)] = [:]
+        for active in [false, true] {
+            for blocking in [false, true] {
+                for waiting in [false, true] {
+                    let style = NavRowHighlight.style(isActive: active, isBlocking: blocking, isWaiting: waiting)
+                    let backdrop = try opaque(style.fill)
+                    let fillName = style.fill == nil ? "the bar" : (blocking ? "the blocking row" : "the active row")
+                    for (index, color) in style.slots.enumerated() {
+                        guard let color else { continue }
+                        pairs["\(slotNames[index]) on \(fillName)"] = (color, backdrop)
+                    }
+                }
+            }
+        }
+        return pairs
+    }
+
+    private func nonTextRatios() throws -> [String: Double] {
+        try occurring().mapValues { try contrast($0.bar, $0.backdrop) }
+    }
+
+    func testTheBackdropsEachBarCanSitOnAreTheExpectedOnes() throws {
+        XCTAssertEqual(Set(try occurring().keys), [
+            "blue active bar on the active row", "blue active bar on the blocking row",
+            "red blocking bar on the blocking row",
+            "amber waiting bar on the bar", "amber waiting bar on the active row", "amber waiting bar on the blocking row",
+        ])
+    }
+
+    // Mutation: a bar colour is darkened (or a row fill brightened) until a bar falls under 3:1 on some backdrop.
+    func testEveryBarMeetsThreeToOneOnEveryBackdropItCanSitOnInBothAppearances() throws {
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            let appearance = try XCTUnwrap(NSAppearance(named: name))
+            var computed: [String: Double] = [:]
+            var failure: Error?
+            appearance.performAsCurrentDrawingAppearance {
+                do { computed = try nonTextRatios() } catch { failure = error }
+            }
+            if let failure { throw failure }
+            XCTAssertEqual(computed.count, 6)
+            for (pair, ratio) in computed {
+                XCTAssertGreaterThanOrEqual(ratio, Self.nonText, "\(pair) under \(name.rawValue): \(String(format: "%.2f", ratio)):1")
+            }
         }
     }
 
@@ -1483,12 +1407,9 @@ final class NeedsYouPillsContrastTests: XCTestCase {
             var computed: [String: Double] = [:]
             var failure: Error?
             appearance.performAsCurrentDrawingAppearance {
-                do { computed = try ratios() } catch { failure = error }
+                do { computed = try nonTextRatios() } catch { failure = error }
             }
             if let failure { throw failure }
-            for (pair, ratio) in computed {
-                XCTAssertGreaterThanOrEqual(ratio, Self.aa, "\(pair) under \(name.rawValue): \(ratio)")
-            }
             perAppearance[name] = computed
         }
         let light = try XCTUnwrap(perAppearance[.aqua]), dark = try XCTUnwrap(perAppearance[.darkAqua])
@@ -1498,47 +1419,17 @@ final class NeedsYouPillsContrastTests: XCTestCase {
         }
     }
 
-    // Non-text contrast (WCAG 1.4.11) is 3:1, measured as drawn: the translucent colour blended over the bar.
-    private static let nonText = 3.0
-
-    private func nonTextRatios() throws -> [String: Double] {
-        let bar = Theme.bgBar
-        let outline = Theme.waitingPillText.withAlphaComponent(0.6)
-        let activeBackdrop = try over(Theme.cornflower.withAlphaComponent(0.12), bar)
-        let blockingBackdrop = try over(Theme.blockingRowFill, bar)
-        return [
-            "waiting outline on the bar": try contrast(try over(outline, bar), bar),
-            "waiting outline on the selected row": try contrast(try over(outline, activeBackdrop), activeBackdrop),
-            "waiting outline on the blocking row": try contrast(try over(outline, blockingBackdrop), blockingBackdrop),
-            "red leading bar on the bar": try contrast(Theme.needsYouNow, bar),
-            "red leading bar on the row's own red fill": try contrast(Theme.needsYouNow, blockingBackdrop),
+    /// The row's labels on the blocking row (text, 4.5:1).
+    func testTheLabelsMeetAAOnTheBlockingRow() throws {
+        let backdrop = try over(Theme.blockingRowFill, Theme.bgBar)
+        let pairs: [String: Double] = [
+            "selected label (white) on the blocking row": try contrast(.white, backdrop),
+            "repo label on the blocking row": try contrast(Theme.navRepoColor, backdrop),
+            "branch and nested label (muted) on the blocking row": try contrast(Theme.fgMuted, backdrop),
         ]
-    }
-
-    func testNonTextElementsMeetThreeToOneInBothAppearances() throws {
-        for name in [NSAppearance.Name.aqua, .darkAqua] {
-            let appearance = try XCTUnwrap(NSAppearance(named: name))
-            var computed: [String: Double] = [:]
-            var failure: Error?
-            appearance.performAsCurrentDrawingAppearance {
-                do { computed = try nonTextRatios() } catch { failure = error }
-            }
-            if let failure { throw failure }
-            XCTAssertEqual(computed.count, 5)
-            for (pair, ratio) in computed {
-                XCTAssertGreaterThanOrEqual(ratio, Self.nonText, "\(pair) under \(name.rawValue): \(ratio)")
-            }
+        for (name, ratio) in pairs {
+            XCTAssertGreaterThanOrEqual(ratio, Self.aa, "\(name): \(ratio)")
         }
-    }
-
-    func testTheOutlineIsTheAmberAtSixtyPercentAsDrawn() throws {
-        let item = NavTabItem(focus: Focus(id: "x", agentTag: "cody", projectPath: "/p", isBuiltIn: false, org: "o"),
-                              label: "L", secondary: "main", indented: false)
-        item.setBadge(FocusBadge.needsYou(blocking: 0, waiting: 3))
-        item.frame = NSRect(x: 0, y: 0, width: Theme.sidebarWidth, height: Theme.navItemSubtitleHeight)
-        item.layoutSubtreeIfNeeded()
-        try assertSameColor(item.waitingPillOutline.flatMap { NSColor(cgColor: $0) },
-                            Theme.waitingPillText.withAlphaComponent(0.6), "the outline the pill draws")
     }
 
     func testTheBlockingFillIsTheRedAtAboutSixteenPercent() throws {
@@ -1549,13 +1440,12 @@ final class NeedsYouPillsContrastTests: XCTestCase {
         XCTAssertEqual(fill.b, red.b, accuracy: 0.01)
     }
 
-    func testTheWaitingTextIsNotTheBlockingRed() throws {
+    func testTheAmberIsNotTheBlockingRed() throws {
         let waiting = try rgba(Theme.waitingPillText), red = try rgba(Theme.needsYouNow)
         let distance = abs(waiting.r - red.r) + abs(waiting.g - red.g) + abs(waiting.b - red.b)
-        XCTAssertGreaterThan(distance, 0.5, "the two pills must not read as the same class")
+        XCTAssertGreaterThan(distance, 0.5, "the two bars must not read as the same class")
     }
 }
-
 
 // MARK: - Row height as TabBarView builds it
 
@@ -1565,39 +1455,49 @@ final class SidebarRowHeightThroughTabBarTests: XCTestCase {
         v.subviews.flatMap { ($0 as? NavTabItem).map { [$0] } ?? [] } + v.subviews.flatMap(navItems(in:))
     }
 
-    func testEveryFocusRowIs40PointsHighWithOrWithoutTextAndWhateverThePillsSay() {
+    // Mutation: TabBarView chooses a row's height from its secondary text (`secondary != nil`) instead of
+    // `focus.isBuiltIn`, or applies the built-in height to every row.
+    func testADynamicRowIsNavItemHeightAndABuiltInIsSubtitleHeightWhateverTheTextOrMarkers() {
         _ = NSApplication.shared
         let withText = Focus(id: "11111111-aaaa", agentTag: "cody", projectPath: "/Users/hammer/Code/nostromo",
                              isBuiltIn: false, org: "Carefeed", sessionSummary: "Wiring the sidebar")
         let noText = Focus(id: "22222222-bbbb", agentTag: "cody", projectPath: nil, isBuiltIn: false, org: "Carefeed")
-        let rows = buildNavRows([withText, noText])
+        let focuses = Focus.builtIns + [withText, noText]
+        let rows = buildNavRows(focuses)
         let secondaries: [String?] = rows.compactMap { if case .focus(_, _, let s, _) = $0 { return s } else { return nil } }
         XCTAssertTrue(secondaries.contains(""), "the fixture has a row with no text")
+        XCTAssertTrue(secondaries.contains { $0?.contains("Wiring the sidebar") == true }, "and a row with a summary")
 
-        let tabBar = TabBarView(frame: NSRect(x: 0, y: 0, width: Theme.sidebarWidth, height: 600))
+        let tabBar = TabBarView(frame: NSRect(x: 0, y: 0, width: Theme.sidebarWidth, height: 900))
         let window = NSWindow(contentRect: tabBar.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.setFrameOrigin(NSPoint(x: -30000, y: -30000))
         window.contentView = tabBar
         defer { window.close() }
-        tabBar.setFocuses([withText, noText])
+        tabBar.setFocuses(focuses)
         tabBar.layoutSubtreeIfNeeded()
 
-        let items = navItems(in: tabBar).filter { !$0.focus.isBuiltIn }
-        XCTAssertEqual(items.count, 2)
+        let items = navItems(in: tabBar)
+        XCTAssertEqual(items.filter { !$0.focus.isBuiltIn }.count, 2)
+        XCTAssertEqual(items.filter { $0.focus.isBuiltIn }.count, Focus.builtIns.count)
         var titleFrames: [Int: [NSRect]] = [:]
+        var slotFrames: [Int: [[NSRect]]] = [:]
         for (blockingCount, waitingCount) in [(0, 0), (2, 0), (0, 7), (2, 7)] {
             for (index, item) in items.enumerated() {
                 item.setBadge(blockingCount == 0 && waitingCount == 0 ? nil
                               : FocusBadge.needsYou(blocking: blockingCount, waiting: waitingCount))
                 tabBar.layoutSubtreeIfNeeded()
-                XCTAssertEqual(item.frame.height, Theme.navItemSubtitleHeight,
-                               "row \(index), blocking \(blockingCount), waiting \(waitingCount)")
+                XCTAssertEqual(item.frame.height, item.focus.isBuiltIn ? Theme.navItemSubtitleHeight : Theme.navItemHeight,
+                               "row \(index) (\(item.focus.id)), blocking \(blockingCount), waiting \(waitingCount)")
                 titleFrames[index, default: []].append(item.labelFrame)
+                slotFrames[index, default: []].append(item.barSlotFrames)
             }
         }
         for (index, frames) in titleFrames {
             XCTAssertEqual(Set(frames.map { "\($0)" }).count, 1, "title frame is identical across states, row \(index): \(frames)")
+        }
+        for (index, frames) in slotFrames {
+            XCTAssertEqual(Set(frames.map { "\($0)" }).count, 1, "bar slots are identical across states, row \(index): \(frames)")
         }
     }
 }

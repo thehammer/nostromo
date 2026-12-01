@@ -125,8 +125,8 @@ final class SidenavAttentionTests: XCTestCase {
         let item = NavTabItem(focus: focus, label: label, secondary: secondary, indented: false)
         item.sweaterColor = sweater
         item.needsAttention = attention
-        // The same fixed row height `TabBarView` pins on every focus row.
-        let height = secondary != nil ? Theme.navItemSubtitleHeight : Theme.navItemHeight
+        // The fixed row height `TabBarView` pins on a regular (dynamic) focus row: one line, whatever the secondary text.
+        let height = Theme.navItemHeight
         item.frame = NSRect(x: 0, y: 0, width: width, height: height)
         item.layoutSubtreeIfNeeded()
         return item

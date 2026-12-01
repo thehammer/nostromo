@@ -93,22 +93,22 @@ final class ResumeTabAppearanceTests: XCTestCase {
         XCTAssertNil(inkColumns(rep, region: sensitive.promptField.frame, bounds: sensitive.bounds), "a sensitive row shows no prompt")
     }
 
-    func testTheResumedLineInARealSidebarRowIsDrawnAndNotClipped() throws {
+    /// A resumed focus's "resumed · <date>" text is part of the row's secondary text. A regular sidebar row is one
+    /// line, so that text is its tooltip and spoken help (nothing is drawn under the name, so nothing can clip).
+    func testTheResumedTextOfARealSidebarRowIsItsTooltipAndHelpOnASingleLineRow() throws {
         var f = Focus(id: "ABCDEF12-0000", agentTag: "cody", projectPath: "/tmp/nostromo", isBuiltIn: false)
         f.resumedAt = F.now
-        let item = NavTabItem(focus: f, label: "Cody in Nostromo", secondary: "main", indented: false)
+        guard case .focus(_, let label, let secondary?, _)? = buildNavRows([f]).first(where: {
+            if case .focus = $0 { return true } else { return false } }) else { return XCTFail("no focus row") }
+        let item = NavTabItem(focus: f, label: label, secondary: secondary, indented: false)
         item.appearance = NSAppearance(named: .darkAqua)
-        item.frame = NSRect(x: 0, y: 0, width: 240, height: 40)
+        item.frame = NSRect(x: 0, y: 0, width: 240, height: Theme.navItemHeight)
         item.layoutSubtreeIfNeeded()
-        XCTAssertTrue(item.secondaryText?.hasPrefix("resumed \u{00B7} ") == true, item.secondaryText ?? "nil")
-        let frame = try XCTUnwrap(item.secondaryFrame)
-        XCTAssertTrue(item.bounds.contains(frame), "second line inside the row: \(frame)")
-        let rep = try render(item)
-        let ink = try XCTUnwrap(inkColumns(rep, region: frame, bounds: item.bounds, flipped: item.isFlipped), "second line drew nothing")
-        let font = Theme.navSubFont
-        let whole = wholeInkWidth(item.secondaryText ?? "", font: font)
-        XCTAssertGreaterThanOrEqual(ink.upperBound - ink.lowerBound, min(whole, frame.width) - 1, "the line is clipped")
-        XCTAssertLessThanOrEqual(ink.upperBound, item.bounds.width - 2)
+        XCTAssertTrue(item.toolTip?.hasPrefix("resumed \u{00B7} ") == true, item.toolTip ?? "nil")
+        XCTAssertTrue(item.accessibilityHelp()?.hasPrefix("resumed \u{00B7} ") == true, item.accessibilityHelp() ?? "nil")
+        XCTAssertNil(item.secondaryFrame, "no second line to draw it on")
+        XCTAssertNil(item.secondaryText)
+        XCTAssertTrue(item.bounds.contains(item.labelFrame), "the name is inside the row")
     }
 
     func testWorktreeGoneAndActiveElsewhereStatusesAreDrawnWholeInsideTheRow() throws {

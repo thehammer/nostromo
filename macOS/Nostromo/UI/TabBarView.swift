@@ -300,10 +300,8 @@ class TabBarView: NSView {
                     self?.onSwitch?(focus)
                     if let target = SidebarBadgeModel.deepLink(for: focus) { FocusDeepLink.post(target) }
                 }
-                // The waiting pill goes where the count pill always went (a built-in's deep link).
-                item.onWaitingPillTap = item.onBadgeTap
-                // A blocking pill on any focus selects that focus, where the approval card is.
-                item.onBlockingPillTap = { [weak self] in self?.onSwitch?(focus) }
+                // The bars are not click targets: a click anywhere on the row selects the focus (a built-in with
+                // something waiting also follows `onBadgeTap`'s deep link, as its waiting pill used to).
 
                 if !focus.isBuiltIn {
                     let menu = NSMenu()
@@ -362,8 +360,9 @@ class TabBarView: NSView {
             switch row {
             case .orgHeader:  height = Theme.navOrgHeaderHeight
             case .repoHeader: height = Theme.navRepoHeaderHeight
-            case .focus(_, _, let secondary, _):
-                height = secondary != nil ? Theme.navItemSubtitleHeight : Theme.navItemHeight
+            case .focus(let focus, _, _, _):
+                // A built-in keeps its detail line; every other focus row is one line, whatever it says.
+                height = focus.isBuiltIn ? Theme.navItemSubtitleHeight : Theme.navItemHeight
             }
 
             NSLayoutConstraint.activate([

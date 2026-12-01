@@ -6,20 +6,33 @@ list.
 
 | Mark | Meaning | Where it comes from | Look |
 |---|---|---|---|
-| **Blocking** pill + row highlight | An agent is stopped until you decide. | A pending approval (`NeedsYouReason.approvalPending`). | Red pill with a hand glyph and the count, on the second line. The row gets a red-tinted fill and a 3 pt red bar on its leading edge. |
-| **Waiting** pill | Nothing is stalled, but something wants you. | Tracker items marked needs-you (`trackerWaiting`, which includes un-run staged commands), Mother holds and awaiting jobs (`motherHold`, `motherAwaiting`, `motherAttention`), one of your open PRs that needs you (`prAttention`: the daemon marks the row `pill`, its owner is a known open focus, it is not a draft, and that focus has not been told about its current state; a notify clears it, a new failing check, change request or comment raises it again) and anything else (`other`). | Quiet amber outlined pill with a list glyph and the count, on the second line. No row highlight. |
-| **Attention dot** | An open decision (AskUserQuestion) is waiting. | `NeedsYouReason.decisionOpen`, via the attention registry. | Purple dot on the title line. Unchanged; open decisions are counted in neither pill. |
+| **Blocking** bar (slot 1) + row fill | An agent is stopped until you decide. | A pending approval (`NeedsYouReason.approvalPending`). | A red 3 pt bar (`Theme.needsYouNow`) at x = 3 on the row's leading edge, and the red-tinted row fill. The count is in the row's tooltip and VoiceOver label. |
+| **Waiting** bar (slot 2) | Nothing is stalled, but something wants you. | Tracker items marked needs-you (`trackerWaiting`, which includes un-run staged commands), Mother holds and awaiting jobs (`motherHold`, `motherAwaiting`, `motherAttention`), one of your open PRs that needs you (`prAttention`: the daemon marks the row `pill`, its owner is a known open focus, it is not a draft, and that focus has not been told about its current state; a notify clears it, a new failing check, change request or comment raises it again) and anything else (`other`). | An amber 3 pt bar (`Theme.waitingPillText`) at x = 6. The count is in the row's tooltip and VoiceOver label. It never changes the row's fill. |
+| **Attention dot** | An open decision (AskUserQuestion) is waiting. | `NeedsYouReason.decisionOpen`, via the attention registry. | Purple dot on the title line. Unchanged; open decisions are counted in neither bar. |
 
-A focus with both shows both pills (blocking first), and still gets the highlight. Each kind of mark
-is also shaped differently (hand vs list, filled vs outlined), so nothing relies on colour alone.
+### The leading bars
+
+Every row has three fixed 3 pt, full-height bar slots at its leading edge (`NavRowHighlight.slots`):
+**slot 0, x = 0, blue** (`Theme.cornflower`: the active focus), **slot 1, x = 3, red** (blocking), **slot 2, x = 6,
+amber** (waiting). A bar's place depends only on its slot, so a bar never moves when another appears or clears
+(red is always at x = 3, amber at x = 6), and an absent bar leaves its slot empty. The three columns line up down
+the list. The bars are not click or hover targets; the row's tooltip and VoiceOver label carry the counts
+(`2 approvals blocking`, `7 items waiting`).
+
+The row's fill is red (`Theme.blockingRowFill`) when blocked, cornflower at 12% when active (and not blocked),
+and none otherwise. It is never yellow: waiting adds only the amber bar.
+
+The name starts at x = 22 (`NavTabItem.nameLeading`: the 9 pt of slots, then room for the activity mark; an
+indented row adds `Theme.navChildIndent`) whatever bars show. Contrast (WCAG, non-text needs 3:1): blue
+`Theme.cornflower` 6.31:1 on the bar, 5.40 on the active fill, 5.65 on the blocked fill; red `Theme.needsYouNow`
+3.57 / 3.05 / 3.19; amber `Theme.waitingPillText` 9.78 / 8.36 / 8.75.
 
 ## Activity mark: something happened since you looked
 
 A second, much quieter question: *has anything happened in this focus since I last looked at it?* It is
-answered by one small mark at the **leading edge** of the row, left of the focus name, in a slot that is
-reserved on every row (the name and the second line sit 10 pt further right than the bars alone would put
-them, `NavTabItem.activitySlotWidth`). A mark appearing or going moves nothing: the row's height, the name's
-frame and the pills are identical in every state. It never animates, never makes a sound, never notifies.
+answered by one small mark at the **leading edge** of the row, left of the focus name, in a slot reserved on
+every row. A mark appearing or going moves nothing: the row's height, the name's frame and the bars are identical
+in every state. It never animates, never makes a sound, never notifies.
 
 | Mark | Meaning | Shape and colour |
 |---|---|---|
@@ -29,10 +42,10 @@ frame and the pills are identical in every state. It never animates, never makes
 | **Problem** | Something went wrong: the session crashed or was stopped, a turn ended in an error, a message was held or could not be sent, a turn finished without a reply. Hover says which (from `last_problem`). | Filled quiet-amber dot with a "!" cut out (`Theme.focusMarkProblem`). |
 
 Precedence: **Problem > Unread > Activity > none**. The shapes differ (ring, dot, dot with a mark), so the
-state never rests on colour alone. The colours are not the red or amber of the pills, not the cornflower of
+state never rests on colour alone. The colours are not the red or amber of the leading bars, not the cornflower of
 the active-focus highlight and not the purple decision dot, and every one is at least 3:1 against the row
 fill in dark and light and in the selected and blocked states (pinned in `FocusActivityRowTests`). A focus
-that also has a blocking or waiting pill shows its mark as well: they answer different questions.
+that also has a blocking or waiting bar shows its mark as well: they answer different questions.
 
 VoiceOver: the row's label gains a phrase, composed after the badge's own (`2 approvals blocking, 7 items
 waiting, 3 unread responses`): `unread response` / `N unread responses`, `activity since you last looked`,
@@ -105,23 +118,15 @@ would remove the refresh timers; it is a candidate follow-up, not part of this s
 
 ## Layout
 
-- **Title line:** the focus name, its environment tags (`PRODUCTION`) and the attention dot. No
-  "needs you" pill ever sits here. A built-in's own count (Fred's unread, Perri's queue) is the one
-  exception: it keeps its place on the title line.
-- **Second line:** a regular focus row shows only the blocking and the waiting pill here, right-aligned;
-  there is no branch or last-message text. That text lives in the row's tooltip and its accessibility
-  help (the visible accessibility label is unchanged). The line keeps its height with no pills
-  (`Theme.navItemSubtitleHeight`, 40 pt, down from 52, the same as `navItemHeight`; built-in rows use it too, so every row in the sidebar is one height), so a row never jumps when a pill appears or
-  goes. A built-in's own subtitle (Fred, Mother, Teri, Perri's PR) stays on the left of the pills, and
-  the pills take room from it only; the title and the row height never move.
-- **Roomy counts:** each full pill has 8 pt of padding either side of its glyph and count (was 5) and a
-  minimum width equal to a `99+` pill, so 9 to 10 never changes its width; the count is centred in it.
-  The pills end 12 pt from the row's right edge (was 8). The pill is still 14 pt tall; colours unchanged.
-- **Narrow rows give up, in order:** a built-in's subtitle (to nothing), then the waiting pill's padding
-  and outline (glyph and count only). The blocking pill is never squeezed.
-- **Highlight when the row is also the active focus:** the cornflower active bar stays at the edge and
-  the red bar sits beside it, and the red fill replaces the cornflower tint. Active, blocked and both
-  are three distinct looks (`NavRowHighlight.style`).
+- **Title line:** the activity mark, the focus name, its environment tags (`PRODUCTION`) and the attention dot
+  (trailing, unchanged). A built-in's own count pill (Fred's unread, Perri's queue) keeps its place on the title line.
+- **No second line on a regular focus row:** it is one line, `Theme.navItemHeight` (28 pt). Its branch / summary /
+  PR text (and a no-codebase row's words) lives in the row's tooltip and accessibility help, so its height never
+  changes when a summary, branch, PR or bar loads or clears.
+- **Built-in rows** (Fred, Mother, Perri, Teri) keep their detail line and are `Theme.navItemSubtitleHeight`
+  (40 pt) tall: mixed heights in the list are intended.
+- **Active and blocked:** both bars show (blue at x = 0, red at x = 3), and the red fill replaces the cornflower
+  tint (`NavRowHighlight.style`).
 
 ## Counts
 
@@ -130,14 +135,14 @@ would remove the refresh timers; it is a candidate follow-up, not part of this s
 it is classified). Only items whose source is a focus count. `approvalPending(n)` counts as `n`; the
 approvals producer raises one `approvalPending(1)` per request.
 
-The pill shows the count up to 99 (`99+` after). VoiceOver reads `2 approvals blocking`,
-`7 items waiting`, or `2 approvals blocking, 7 items waiting`; hovering a pill says what it counts.
+The counts are in the row's tooltip and label (a regular row's tooltip also carries its branch / summary).
+VoiceOver reads `2 approvals blocking`, `7 items waiting`, or `2 approvals blocking, 7 items waiting`.
 
 ## Clicks
 
-- A **blocking** pill, on any focus, selects that focus (where the approval card is).
-- A **waiting** pill on a built-in focus keeps the old deep link (Fred: inbox; Teri: todos); on any
-  other focus it selects the focus.
+- The bars are not buttons. A click anywhere on a row selects its focus. A built-in row (Fred: inbox; Teri: todos)
+  with something waiting also follows its deep link, as its waiting pill used to; so does a click on the built-in's
+  own count pill.
 - The **notification** for a pending approval, when clicked, brings the app forward, selects the
   focus that needs it and expands its card (`ApprovalNotifier.handleClick`, wired in
   `AppDelegate.userNotificationCenter(_:didReceive:)`). It never answers the request.

@@ -31,11 +31,11 @@ final class NavTabItemEnvironmentBadgeTests: XCTestCase {
         var hasCompetingTrailing: Bool { pill != nil || attention }
     }
 
-    // The narrowest stress width was 100 pt. The activity mark's reserved slot (`NavTabItem.activitySlotWidth`,
-    // 10 pt) takes that much from every row, and in the one worst case here (a long label with a count pill,
-    // the attention dot, a sweater dot and two tags) the label then keeps 34 pt at 100 pt. The sidebar is a
-    // fixed `Theme.sidebarWidth`, so the narrowest width is now 110 (the label keeps 44 there).
-    private let widths: [CGFloat] = [Theme.sidebarWidth, 120, 110]
+    // The leading inset (the three bar slots and the activity mark's slot, `NavTabItem.nameLeading` = 22 pt in
+    // all) takes that much from every row. 140 pt is the narrowest stress width here (a long label with a
+    // two-digit count pill, the attention dot, a sweater dot and two tags). The sidebar is a fixed
+    // `Theme.sidebarWidth`.
+    private let widths: [CGFloat] = [Theme.sidebarWidth, 150, 140]
 
     private func dynamicFocus() -> Focus {
         Focus(id: "11111111-aaaa", agentTag: "cody", projectPath: "/Users/hammer/Code/nostromo", isBuiltIn: false, org: "Carefeed")
@@ -59,7 +59,8 @@ final class NavTabItemEnvironmentBadgeTests: XCTestCase {
             item.setBadge(FocusBadge(pill: pill, level: .attention, accessibilityLabel: "\(pill) things"))
         }
         item.environments = scenario.environments
-        let height = secondary != nil ? Theme.navItemSubtitleHeight : Theme.navItemHeight
+        // A dynamic row is one line whatever its secondary text says (it is only the tooltip).
+        let height = Theme.navItemHeight
 
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height + 20),
@@ -323,7 +324,7 @@ final class NavTabItemEnvironmentBadgeTests: XCTestCase {
 
     func testChangingTheEnvironmentsRelaysOutWithoutBreakingAnything() {
         let scenario = Scenario(name: "changed environments", pill: "5", attention: true)
-        let item = makeItem(scenario, width: 120)
+        let item = makeItem(scenario, width: 150)
         item.environments = ["PRODUCTION"]
         item.superview?.layoutSubtreeIfNeeded()
         XCTAssertEqual(violatedRequiredConstraints(in: item), [])

@@ -255,11 +255,14 @@ final class NoCodebaseSidebarTests: XCTestCase {
         XCTAssertEqual(item.accessibilityLabel(), "Memo, no codebase")
     }
 
-    func testTheSecondLineOfANoCodebaseRowIsItsWords() {
+    func testTheWordsOfANoCodebaseRowAreItsTooltipAndHelpNotASecondLine() {
         let item = NavTabItem(focus: noCodebase(), label: "Claudia (no codebase)", secondary: "No codebase", indented: false)
-        XCTAssertEqual(item.secondaryText, "No codebase")
+        XCTAssertNil(item.secondaryText, "a regular row has no second line")
+        XCTAssertEqual(item.toolTip, "No codebase")
+        XCTAssertEqual(item.accessibilityHelp(), "No codebase")
         let repo = NavTabItem(focus: repoFocus(), label: "Cody in Nostromo", secondary: "main", indented: false)
-        XCTAssertEqual(repo.secondaryText, "", "a repo row keeps its second line for the pills")
+        XCTAssertNil(repo.secondaryText, "nor does a repo row: its branch is the tooltip")
+        XCTAssertEqual(repo.toolTip, "main")
     }
 
     // MARK: The real sidebar: rows, and no repo action on them
@@ -303,7 +306,8 @@ final class NoCodebaseSidebarTests: XCTestCase {
         let ncItem = try XCTUnwrap(items.first { $0.focus.id == nc.id })
         let repoItem = try XCTUnwrap(items.first { $0.focus.id == repo.id })
 
-        XCTAssertEqual(ncItem.secondaryText, "No codebase")
+        XCTAssertEqual(ncItem.toolTip, "No codebase", "the words are the row's tooltip")
+        XCTAssertEqual(ncItem.frame.height, Theme.navItemHeight, "one line")
         XCTAssertNotNil(ncItem.noCodebaseGlyphFrame, "the speech bubble shows")
         XCTAssertNil(repoItem.noCodebaseGlyphFrame, "a repo row has none")
 

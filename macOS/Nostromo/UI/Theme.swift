@@ -32,9 +32,9 @@ enum Theme {
     static let needsYouNow = NSColor(red: 205/255, green: 44/255, blue: 44/255, alpha: 1)
     /// The sidebar row of a focus an agent is blocked on (a pending approval): `needsYouNow` at 16% over
     /// the bar. Measured over `bgBar`, the row's label (`navRepoColor`, `fgMuted`) stays above 4.5:1
-    /// and the waiting pill's text above 7:1 (pinned in `NeedsYouPillsTests`).
+    /// and the amber waiting bar above 7:1 (pinned in `NeedsYouPillsTests`).
     static let blockingRowFill = needsYouNow.withAlphaComponent(0.16)
-    /// The glyph and count of the quiet "waiting on you" pill (outlined, amber): `amber` on the bar is
+    /// The amber of the "waiting on you" leading bar (slot 2 of a sidebar row): `amber` on the bar is
     /// about 9.8:1, and above 4.5:1 on every row fill it can sit on.
     static let waitingPillText = amber
     /// A remote (ECS) terminal's frame and header background. White (`hazardText`) on it is 5.7:1,
@@ -253,11 +253,11 @@ enum Theme {
     static let navOrgHeaderHeight:  CGFloat = 28
     /// Height of a repo-group header row (non-clickable; sits above indented agent rows).
     static let navRepoHeaderHeight: CGFloat = 32
-    /// Height of a clickable focus item row.
-    static let navItemHeight:       CGFloat = 40
-    /// Height of a clickable focus item row that carries a second line (a pill slot, or a built-in's status
-    /// text): title line (~16) + second line with a 14 pt pill (~3.5 pt clear above and below). Equal to
-    /// `navItemHeight`, so every row in the sidebar has one height.
+    /// Height of a regular focus row: one line (13 pt title, ~16 pt line, 6 pt above and below). It has no
+    /// second line, so nothing that loads or clears (summary, branch, PR, a marker) can change it.
+    static let navItemHeight:       CGFloat = 28
+    /// Height of a built-in row (Fred, Mother, Perri, Teri), which keeps its detail line: title line (~16)
+    /// plus the second line.
     static let navItemSubtitleHeight: CGFloat = 40
     /// Extra leading inset for agent rows nested under a repo-group header.
     static let navChildIndent:      CGFloat = 12
