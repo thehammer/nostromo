@@ -359,7 +359,7 @@ final class FocusActivityRowDrawingTests: XCTestCase {
     func testTheUnreadCountChangesTheTooltipButNeverTheBar() throws {
         let item = makeItem()
         var seen: [NSRect] = []
-        for count in [1, 4, 99, 100_000] {
+        for count in [UInt64(1), 4, 99, 100_000] {
             show(item, .unread(count: count))
             seen.append(try XCTUnwrap(item.barFrames[3], "\(count)"))
         }
