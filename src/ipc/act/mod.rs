@@ -13,6 +13,8 @@ pub mod activity_log;
 pub mod clock;
 pub mod executor;
 #[cfg(test)]
+mod executor_answer_tests;
+#[cfg(test)]
 mod executor_tests;
 pub mod primary;
 #[cfg(test)]

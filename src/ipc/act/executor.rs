@@ -405,10 +405,8 @@ impl ActExecutor {
         if !self.target.focus_open(action.tag) || !self.target.device_gate(action.tag) {
             return refuse(ActRefusal::FocusClosed);
         }
-        if let Some(text) = action.text {
-            if let Err(reason) = check_text(text) {
-                return refuse(reason);
-            }
+        if let Err(reason) = action.check_shape() {
+            return refuse(reason);
         }
         // 9. Recorded, durably, before anything is done.
         let at_ms = self.clock.wall_ms();
@@ -595,9 +593,25 @@ impl ActExecutor {
             .seen
             .get(&(device_id.to_string(), action_id.to_string()))
             .is_some_and(|s| s.kind == ActKind::Answer);
+        if is_answer && outcome == DeviceOutcome::Delivered {
+            let (name, choice) = {
+                let st = self.state.lock().unwrap();
+                st.seen
+                    .get(&(device_id.to_string(), action_id.to_string()))
+                    .map(|s| (s.device_name.clone(), s.choice.clone()))
+                    .unwrap_or_default()
+            };
+            return self.settle_with(
+                device_id,
+                action_id,
+                ActState::Answered,
+                None,
+                Some(name),
+                choice,
+            );
+        }
         let (state, reason) = match outcome {
             DeviceOutcome::Queued => (ActState::Queued, None),
-            DeviceOutcome::Delivered if is_answer => (ActState::Answered, None),
             DeviceOutcome::Delivered => (ActState::Delivered, None),
             DeviceOutcome::TakenBack => (ActState::TakenBack, None),
             DeviceOutcome::StoppedOnHost => (ActState::Refused, Some(ActRefusal::StoppedOnHost)),
@@ -644,10 +658,10 @@ impl ActExecutor {
             seen.reason = reason;
             seen.at_ms = at_ms;
             seen.changed = self.clock.mono();
-            if by.is_some() {
+            // An answer's own words replace what was filled in on receipt (the
+            // device's pick): `choice` is None when the answer was not one of its labels.
+            if matches!(state, ActState::Answered | ActState::AnsweredElsewhere) {
                 seen.by = by;
-            }
-            if choice.is_some() {
                 seen.choice = choice;
             }
             (

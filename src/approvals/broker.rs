@@ -791,6 +791,38 @@ pub enum DeviceAnswerResult {
     Ended { outcome: String },
 }
 
+/// The first word of a shell command that is not a leading `NAME=value`
+/// assignment (quotes are honoured, so a quoted value with spaces is skipped whole).
+fn first_command_word(command: &str) -> Option<String> {
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let mut words = Vec::new();
+    for c in command.chars() {
+        match quote {
+            Some(q) => {
+                word.push(c);
+                if c == q {
+                    quote = None;
+                }
+            }
+            None if c == '\'' || c == '"' => {
+                word.push(c);
+                quote = Some(c);
+            }
+            None if c.is_whitespace() => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            None => word.push(c),
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words.into_iter().find(|w| !w.contains('='))
+}
+
 /// The tool and target a stall card names: the display name (at most 64
 /// characters), and for `Bash` the first word of the command (a leading
 /// `NAME=value` assignment is skipped: it may hold a secret), for a file tool
@@ -802,9 +834,8 @@ pub fn stall_subject(wire: &ApprovalRequestWire) -> (String, String) {
         wire.input
             .get("command")
             .and_then(Value::as_str)
-            .and_then(|c| c.split_whitespace().find(|w| !w.contains('=')))
+            .and_then(first_command_word)
             .unwrap_or_default()
-            .to_owned()
     } else if let Some(mcp) = &wire.mcp {
         format!("{}:{}", mcp.server, mcp.tool)
     } else {

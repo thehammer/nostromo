@@ -1,0 +1,11 @@
+{
+  "type": "device_act_result",
+  "action_id": "8c93a415-c6d7-4ef2-a041-7f8091a2b324",
+  "host": "studio",
+  "state": "answered_elsewhere",
+  "reason": null,
+  "at_ms": 1795000000000,
+  "server_time_ms": 1795000000000,
+  "by": "studio",
+  "choice": "Postgres"
+}

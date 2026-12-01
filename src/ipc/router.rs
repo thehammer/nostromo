@@ -2838,7 +2838,8 @@ mod tests {
             reason: None,
             at_ms: 1,
             server_time_ms: 2,
-            by: None, choice: None,
+            by: None,
+            choice: None,
         }
     }
 
@@ -2905,5 +2906,276 @@ mod tests {
             host: Some("sendai".into()),
         };
         assert!(refusal_for_trust(PeerTrust::Tcp, &list).is_none());
+    }
+
+    // ── the Act tier's attach frames (slice 3) ───────────────────────────────
+
+    const GH_TOKEN: &str = "ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
+
+    /// The three frames of the Act tier's attach, as `host` stamps them for `tag`.
+    fn act_attach_frames(host: &str, tag: &str) -> Vec<(&'static str, ServerMsg)> {
+        let decoded = |v: serde_json::Value| -> ServerMsg { serde_json::from_value(v).unwrap() };
+        vec![
+            (
+                "session_question_state",
+                decoded(serde_json::json!({
+                    "type": "session_question_state", "tag": tag, "host": host,
+                    "turn_id": "t0", "block_index": 0,
+                    "state": {"kind": "open", "answerable": true}})),
+            ),
+            (
+                "session_approval_stall",
+                decoded(serde_json::json!({
+                    "type": "session_approval_stall", "tag": tag, "host": host,
+                    "stall_id": "abcdefghijklmnop", "tool": "Bash", "target": "git",
+                    "state": "waiting"})),
+            ),
+            (
+                "session_device_gate",
+                decoded(serde_json::json!({
+                    "type": "session_device_gate", "tag": tag, "host": host, "open": false})),
+            ),
+        ]
+    }
+
+    #[test]
+    fn the_attach_frames_of_the_act_tier_answer_a_routed_attach_and_nothing_else() {
+        let frames = act_attach_frames("sendai", "cody-1");
+        for (name, msg) in &frames {
+            assert!(reply_allowed(Verb::SessionAttach, msg), "{name}");
+            for verb in [
+                Verb::SessionList,
+                Verb::FocusList,
+                Verb::SessionModelGet,
+                Verb::ActivitySnapshot,
+                Verb::SessionDetach,
+            ] {
+                assert!(!reply_allowed(verb, msg), "{name} answers {verb:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_personal_host_reaches_the_requester_with_the_attach_frames_of_the_act_tier() {
+        let router = Router::new();
+        let (host_tx, _host_rx) = unbounded_channel();
+        router.register("sendai", Egress::Personal, host_tx);
+        let tags = SensitiveTags::default();
+        let (id, _tx, mut rx) = issue(&router, attach("cody-1", "sendai"), "sendai");
+        let sendai = rec("sendai", Egress::Personal);
+
+        for (name, msg) in act_attach_frames("sendai", "cody-1") {
+            assert_eq!(
+                router.accept_routed_reply(&sendai, &id, msg.clone(), &tags, Instant::now()),
+                Ok(()),
+                "{name}"
+            );
+            assert_eq!(
+                serde_json::to_value(rx.try_recv().unwrap()).unwrap(),
+                serde_json::to_value(&msg).unwrap(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_attach_frames_of_the_act_tier_answer_no_other_routed_read() {
+        let router = Router::new();
+        let (host_tx, _host_rx) = unbounded_channel();
+        router.register("sendai", Egress::Personal, host_tx);
+        let tags = SensitiveTags::default();
+        let (id, _tx, mut rx) = issue(
+            &router,
+            ClientMsg::SessionList {
+                host: Some("sendai".into()),
+            },
+            "sendai",
+        );
+        let sendai = rec("sendai", Egress::Personal);
+
+        for (name, msg) in act_attach_frames("sendai", "cody-1") {
+            assert_eq!(
+                router.accept_routed_reply(&sendai, &id, msg, &tags, Instant::now()),
+                Err(ReplyDrop::WrongVariant),
+                "{name}"
+            );
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_work_host_never_has_one_of_the_attach_frames_accepted() {
+        let router = Router::new();
+        let (host_tx, _host_rx) = unbounded_channel();
+        router.register("sendai", Egress::Personal, host_tx);
+        let tags = SensitiveTags::default();
+        let (id, _tx, mut rx) = issue(&router, attach("cody-1", "sendai"), "sendai");
+
+        for egress_record in [rec("sendai", Egress::Work)] {
+            for (name, msg) in act_attach_frames("sendai", "cody-1") {
+                assert_eq!(
+                    router.accept_routed_reply(&egress_record, &id, msg, &tags, Instant::now()),
+                    Err(ReplyDrop::WorkHost),
+                    "{name}"
+                );
+            }
+        }
+        assert!(rx.try_recv().is_err(), "nothing reached the requester");
+    }
+
+    #[test]
+    fn a_work_hosts_crafted_attach_frames_are_dropped_at_the_door_of_an_attach_it_cannot_hold() {
+        // A work satellite is never routed an attach, so it never has an id; a
+        // crafted reply under any id (a guessed one, or another host's) is dropped.
+        let router = Router::new();
+        let (host_tx, _host_rx) = unbounded_channel();
+        router.register("sendai", Egress::Personal, host_tx);
+        let (work_tx, _work_rx) = unbounded_channel();
+        router.register("kobe", Egress::Work, work_tx);
+        let tags = SensitiveTags::default();
+        let (id, _tx, mut rx) = issue(&router, attach("cody-1", "sendai"), "sendai");
+        let kobe = rec("kobe", Egress::Work);
+
+        for (name, msg) in act_attach_frames("kobe", "cody-1") {
+            for tried in [id.as_str(), "guessed-id"] {
+                assert!(
+                    router
+                        .accept_routed_reply(&kobe, tried, msg.clone(), &tags, Instant::now())
+                        .is_err(),
+                    "{name} under {tried}"
+                );
+            }
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_attach_frame_about_another_focus_or_stamped_for_another_host_is_dropped() {
+        let router = Router::new();
+        let (host_tx, _host_rx) = unbounded_channel();
+        router.register("sendai", Egress::Personal, host_tx);
+        let tags = SensitiveTags::default();
+        let (id, _tx, mut rx) = issue(&router, attach("cody-1", "sendai"), "sendai");
+        let sendai = rec("sendai", Egress::Personal);
+
+        for (name, msg) in act_attach_frames("sendai", "cody-2") {
+            assert_eq!(
+                router.accept_routed_reply(&sendai, &id, msg, &tags, Instant::now()),
+                Err(ReplyDrop::WrongTag),
+                "{name}: another focus"
+            );
+        }
+        for (name, msg) in act_attach_frames("kobe", "cody-1") {
+            assert_eq!(
+                router.accept_routed_reply(&sendai, &id, msg, &tags, Instant::now()),
+                Err(ReplyDrop::WrongHostField),
+                "{name}: another host"
+            );
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_stall_or_a_question_state_the_chat_safe_trimming_would_change_is_not_relayed() {
+        let router = Router::new();
+        let (host_tx, _host_rx) = unbounded_channel();
+        router.register("sendai", Egress::Personal, host_tx);
+        let tags = SensitiveTags::default();
+        let (id, _tx, mut rx) = issue(&router, attach("cody-1", "sendai"), "sendai");
+        let sendai = rec("sendai", Egress::Personal);
+        let stall = |tool: &str, target: &str| ServerMsg::SessionApprovalStall {
+            tag: "cody-1".into(),
+            host: Some("sendai".into()),
+            stall_id: "abcdefghijklmnop".into(),
+            tool: tool.into(),
+            target: target.into(),
+            state: crate::ipc::protocol::StallState::Waiting,
+        };
+        let answered = |by: &str, choice: &str| ServerMsg::SessionQuestionState {
+            tag: "cody-1".into(),
+            host: Some("sendai".into()),
+            tool_use_id: None,
+            turn_id: "t0".into(),
+            block_index: 0,
+            state: crate::ipc::protocol::QuestionState::Answered {
+                by: by.into(),
+                choice: Some(choice.into()),
+            },
+        };
+
+        for (what, msg) in [
+            ("a secret in the target", stall("Bash", GH_TOKEN)),
+            ("a target over its cap", stall("Bash", &"a".repeat(500))),
+            ("a secret in the tool", stall(GH_TOKEN, "git")),
+            ("a secret in who answered", answered(GH_TOKEN, "SQLite")),
+            (
+                "a secret in what was chosen",
+                answered("Rivera iPhone", GH_TOKEN),
+            ),
+            (
+                "a choice over its cap",
+                answered("Rivera iPhone", &"c".repeat(500)),
+            ),
+        ] {
+            assert_eq!(
+                router.accept_routed_reply(&sendai, &id, msg, &tags, Instant::now()),
+                Err(ReplyDrop::NotChatSafe),
+                "{what}"
+            );
+        }
+        assert!(rx.try_recv().is_err(), "nothing unclean was delivered");
+        assert_eq!(
+            router.accept_routed_reply(&sendai, &id, stall("Bash", "git"), &tags, Instant::now()),
+            Ok(()),
+            "a clean one still gets by"
+        );
+    }
+
+    #[test]
+    fn a_satellite_cannot_publish_any_attach_frame_of_the_act_tier() {
+        let tags = SensitiveTags::default();
+        for egress in [Egress::Work, Egress::Personal] {
+            let kobe = rec("kobe", egress);
+            for (name, msg) in act_attach_frames("kobe", "cody-1") {
+                assert_eq!(
+                    ingest_from_satellite(&kobe, msg, &tags).unwrap_err(),
+                    IngestDrop::NeverFromSatellite,
+                    "{name} from a {egress:?} satellite"
+                );
+            }
+            // With no host either.
+            for (name, msg) in act_attach_frames("", "cody-1") {
+                let mut json = serde_json::to_value(&msg).unwrap();
+                json.as_object_mut().unwrap().remove("host");
+                let msg: ServerMsg = serde_json::from_value(json).unwrap();
+                assert_eq!(
+                    ingest_from_satellite(&kobe, msg, &tags).unwrap_err(),
+                    IngestDrop::NeverFromSatellite,
+                    "{name} without a host"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_local_only_frames_of_the_act_tier_are_never_published_by_a_satellite_either() {
+        let tags = SensitiveTags::default();
+        for egress in [Egress::Work, Egress::Personal] {
+            let kobe = rec("kobe", egress);
+            for msg in [
+                ServerMsg::FocusDevicePresence {
+                    tag: "cody-1".into(),
+                    devices: vec!["Rivera iPhone".into()],
+                },
+                ServerMsg::FocusDeviceGates {
+                    closed: vec!["cody-1".into()],
+                },
+            ] {
+                assert!(
+                    ingest_from_satellite(&kobe, msg, &tags).is_err(),
+                    "from a {egress:?} satellite"
+                );
+            }
+        }
     }
 }

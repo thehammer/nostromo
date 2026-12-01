@@ -1,0 +1,6 @@
+{
+  "type": "session_device_gate",
+  "tag": "cody-1",
+  "host": "studio",
+  "open": false
+}
