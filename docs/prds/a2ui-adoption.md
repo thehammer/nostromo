@@ -1,8 +1,8 @@
 # Show composed pane content as A2UI: trust, state, and the first slice
 
 **Status:** agreed by the operator, 2026-11-30 (the four original
-questions at the end are answered); revised the same day after review, with
-two new questions for the operator at the very end. Hudson roadmap step 5
+questions at the end are answered); revised the same day after review. The
+review raised two more questions, which he answered on 2026-12-01. Hudson roadmap step 5
 ("content and ask"), content half only. Direction and spike:
 `docs/plans/hudson-content-a2ui.md` (verdict: adopt, official SwiftUI
 renderer, pinned `v0.12.0+swift`, `0c08d86`, protocol v1.0). This document
@@ -379,9 +379,8 @@ real one exists; the iPhone keeps its swipe and confirmation exactly as
 today. Wiring a working Approve on the Mac is a new capability, and comes in
 its own change, named as such. Rejected: keeping the inert item (it lies to
 the operator), and wiring it inside slice 3 (it widens a parity slice into a
-new consequential action). This removes a visible, if broken, item, so it is
-put to the operator below (open question 1); the criterion is written so
-that either answer is a one-line edit.
+new consequential action). This removes a visible, if broken, item, so it
+was put to the operator, who agreed on 2026-12-01 (review question 1 below).
 
 **Is a custom component that wraps the native text view worth having?** Not
 to replace a document pane: the native pane already works, and wrapping it
@@ -535,11 +534,11 @@ under its repository and versioned.
     never silence; and listed in the host's Device activity log, labelled
     with the device. An intent sent from a device is labelled with that
     device in its notice.
-  - **The one choice left** (open question 2): whether *every* agent intent
-    from a device needs Act (recommended), or only intents that carry text
-    the person typed, with plain taps and choices allowed from Watch. Until
-    the Act tier's sending slice ships, no device sends agent intents under
-    either answer; they view only.
+  - **Every agent intent from a device needs Act**, a plain tap or choice
+    as much as typed text (the operator's answer on 2026-12-01, review
+    question 2 below). Rejected: letting a Watch device send intents that
+    carry no typed text. Until the Act tier's sending slice ships, no device
+    sends agent intents; they view only.
 
   This refines answer 3 below: "any paired device that may see the
   described interface" may see it; sending is bounded by T10. Why: the
@@ -689,18 +688,11 @@ Evidence the spike left open, which slice 1 must measure or close:
 - A `json_snapshot` is drawn inside the frame, naming the session that
   pushed it.
 
-Devices sending intents (T10). Exactly one of the two criteria below holds,
-per open question 2; the choice is a one-line edit:
-- *(Recommended: every intent needs Act.)* A device on Watch, a device the
-  focus's host has not accepted, or a device with no open Act session sees
+Devices sending intents (T10); every intent needs Act:
+- A device on Watch, a device the focus's host has not accepted, or a device with no open Act session sees
   the described interface but its controls are disabled with "Answer it on
   <host>"; any agent intent it sends (by a scripted client too) is refused at
   the host with a reason and never reaches the agent.
-- *(Alternative: only typed text needs Act.)* A device on Watch may send an
-  agent intent that carries no typed text; an intent that carries typed text
-  from a device on Watch, not accepted by the host, or with no open Act
-  session is refused at the host with a reason and never reaches the agent,
-  and its text field shows "Answer it on <host>".
 
 Under either answer:
 - An agent intent sent from a device that is allowed to send arrives at most
@@ -717,10 +709,7 @@ Under either answer:
   GitHub until the confirmation is tapped. The PR approved is the one the
   daemon's queue names for that row, whatever the described interface's
   data says.
-- On the Mac, the queue shows **no** Approve control (open question 1,
-  recommended). *Alternative, if the operator keeps the item:* the Mac's
-  Approve item is shown disabled with a line saying it is not available on
-  the Mac yet, and choosing it does nothing.
+- On the Mac, the queue shows **no** Approve control (review question 1).
 
 ## In scope
 
@@ -745,7 +734,7 @@ Under either answer:
 - Writing our own A2UI renderer, and sizing it (direction doc review note
   8). That is the fallback only if the official one fails, which the spike
   did not show.
-- A working Approve on the Mac (its own change; see open question 1).
+- A working Approve on the Mac (its own change; see review question 1).
 - Restricting which focuses' panes an agent may write into (T7 records
   today's behaviour; changing it is a separate decision).
 - Changing the device Act tier itself. This PRD only says where intents sit
@@ -808,32 +797,34 @@ Hammer answered all four on 2026-11-30, each as recommended.
    through a described interface, so sending an agent intent from a phone or
    tablet is held to the device Act tier (see "Which devices may send
    intents"). This is a privilege boundary, so it is fixed here, not left to
-   the plan. What is still open is only how far Act reaches (open question
-   2 below).
+   the plan. How far Act reaches was then settled: every intent (review
+   question 2 below).
 4. **Is "described interface" the word?** **Answer: yes.** It is the term
    Hudson's prior-art notes already use for A2UI's category, and it cannot be
    mistaken for a layout. "Composed pane" is acceptable in conversation for
    the pane that holds one, never for the tree itself.
 
-## Open questions (raised by the review of 2026-11-30)
+## Questions raised by the review of 2026-11-30, and his answers
+
+Hammer answered both on 2026-12-01, each as recommended.
 
 1. **The Mac's Approve item in slice 3: remove it, or keep it inert?**
    Today the Mac queue's context menu shows Approve and it does nothing.
-   **Recommended: remove it in slice 3** and add a working Mac Approve as
-   its own change, because a consequential control that silently does
-   nothing teaches the operator that buttons lie. The alternative keeps the
-   item, shown disabled and saying it is not available on the Mac yet. Not
-   offered: wiring it inside slice 3, which turns a parity slice into a new
-   consequential action. The slice 3 criterion is written both ways.
+   **Answer: remove it in slice 3,** and add a working Mac Approve as its
+   own change, because a consequential control that silently does nothing
+   teaches the operator that buttons lie. Rejected: keeping the item, shown
+   disabled and saying it is not available on the Mac yet. Not offered:
+   wiring it inside slice 3, which turns a parity slice into a new
+   consequential action.
 2. **Does every agent intent from a phone or tablet need Act, or only one
-   carrying typed text?** **Recommended: every intent.** The Act tier
-   already counts answering a session's own multiple-choice question as an
-   Act verb, and Watch "answers nothing"; a tap on an agent's choice
-   buttons is the same act. The alternative lets Watch devices tap and
-   choose but not submit text: more useful on an un-granted phone, but it
-   makes Watch answer things, and a choice can steer an agent as surely as
-   a sentence. Either way, intents from devices are added to the Act
-   tier's list of what a device may do, which amends
-   `docs/prds/device-chat-and-perri-review.md` ("Watch, plus exactly"
-   five verbs); that edit should be made in the same breath. The slice 2
-   criterion is written both ways.
+   carrying typed text?** **Answer: every intent.** The Act tier already
+   counts answering a session's own multiple-choice question as an Act verb,
+   and Watch "answers nothing"; a tap on an agent's choice buttons is the
+   same act. Rejected: letting Watch devices tap and choose but not submit
+   text. It is more useful on an un-granted phone, but it makes Watch answer
+   things, and a choice can steer an agent as surely as a sentence. Intents
+   from devices are therefore added to the Act tier's list of what a device
+   may do, which amends `docs/prds/device-chat-and-perri-review.md` ("Watch,
+   plus exactly" five verbs). That file is not on `main` yet and belongs to
+   the Act tier work; its owner must make the matching edit, and slice 2 of
+   this PRD does not start until it is made.
