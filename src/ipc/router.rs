@@ -756,6 +756,28 @@ impl Router {
         }
     }
 
+    /// Build a frame for `name`'s current uplink connection and send it, both
+    /// under the host table's lock: `build` is given that connection's id, so
+    /// what it puts in the frame (a roster's boot id) always matches the
+    /// connection the frame goes down. `false` when the host is not connected
+    /// or is a `work` host (`build` is not called then).
+    pub fn send_server_to_personal_host_with(
+        &self,
+        name: &str,
+        build: impl FnOnce(u64) -> ServerMsg,
+    ) -> bool {
+        let inner = self.inner.lock().unwrap();
+        match inner.hosts.get(name) {
+            Some(up) if up.egress == Egress::Personal => up
+                .tx
+                .send(UplinkFrame::Server {
+                    msg: build(up.conn_id),
+                })
+                .is_ok(),
+            _ => false,
+        }
+    }
+
     /// Routed requests currently outstanding (all hosts).
     pub fn outstanding(&self) -> usize {
         self.inner.lock().unwrap().out.len()

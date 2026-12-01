@@ -89,12 +89,9 @@ pub struct DeviceHub {
     accepted_by_host: Mutex<HashMap<String, HashSet<(String, String)>>>,
     /// Acceptance reports dropped because the record is a `work` satellite.
     report_drops: AtomicU64,
-    /// Names this run of the primary (see [`DeviceHub::roster_msg`]).
+    /// Names this run of the primary. A satellite's rosters carry this and
+    /// its uplink connection's id (see `DeviceHub::send_roster_to`).
     roster_boot: String,
-    /// The boot id each connected personal satellite's rosters carry: fresh
-    /// for every uplink connection, so a satellite starts each session afresh
-    /// (a forged huge sequence wedges one session at most).
-    host_boots: Mutex<HashMap<String, String>>,
     /// The next roster's sequence. Starts at the boot's wall-clock
     /// milliseconds so it also rises across restarts. The lock makes the
     /// sequence order match the order the registry was read in.
@@ -178,7 +175,6 @@ impl DeviceHub {
             accepted_by_host: Mutex::new(HashMap::new()),
             report_drops: AtomicU64::new(0),
             roster_boot: super::devices::random_token()[..16].to_string(),
-            host_boots: Mutex::new(HashMap::new()),
             roster_seq: Mutex::new(Utc::now().timestamp_millis().max(0) as u64),
         })
     }
@@ -701,22 +697,22 @@ impl DeviceHub {
     }
 
     /// The devices holding Act and their keys, under this run's own boot id.
-    /// A satellite is sent [`Self::roster_msg_for`], whose boot is its
+    /// A satellite is sent its own (`send_roster_to`), whose boot is its
     /// connection's; both share one rising sequence.
     pub fn roster_msg(&self) -> ServerMsg {
         self.roster_with_boot(self.roster_boot.clone())
     }
 
-    /// The roster for `host`'s current uplink connection.
-    fn roster_msg_for(&self, host: &str) -> ServerMsg {
-        let boot = self
-            .host_boots
-            .lock()
-            .unwrap()
-            .entry(host.to_string())
-            .or_insert_with(|| new_session_boot(&self.roster_boot))
-            .clone();
-        self.roster_with_boot(boot)
+    /// Send `host` its roster, under a boot id fresh for its current uplink
+    /// connection (this run's id and the connection's), so a satellite starts
+    /// each session afresh: a forged huge sequence wedges one session at most.
+    /// The boot is read from the connection the frame is sent down, under one
+    /// lock, so a roster can never reach a newer connection under an older
+    /// connection's boot. Lock order: the router's host table, then the sequence.
+    fn send_roster_to(&self, host: &str) {
+        self.router.send_server_to_personal_host_with(host, |conn| {
+            self.roster_with_boot(format!("{}.{conn}", self.roster_boot))
+        });
     }
 
     fn roster_with_boot(&self, boot: String) -> ServerMsg {
@@ -732,27 +728,19 @@ impl DeviceHub {
     /// Send every connected personal satellite its roster.
     fn send_rosters(&self) {
         for host in self.router.personal_hosts() {
-            self.router
-                .send_server_to_host_if_personal(&host, self.roster_msg_for(&host));
+            self.send_roster_to(&host);
         }
     }
 
-    /// A personal satellite just connected: a new boot id for this connection,
-    /// tell it the roster, and forget any report left by an earlier connection
-    /// of the same host.
+    /// A personal satellite just connected: tell it the roster, and forget any
+    /// report left by an earlier connection of the same host.
     pub fn host_connected(&self, host: &str) {
         self.accepted_by_host.lock().unwrap().remove(host);
-        self.host_boots
-            .lock()
-            .unwrap()
-            .insert(host.to_string(), new_session_boot(&self.roster_boot));
-        self.router
-            .send_server_to_host_if_personal(host, self.roster_msg_for(host));
+        self.send_roster_to(host);
     }
 
     /// A satellite's uplink ended: what it accepted counts for nothing now.
     pub fn host_disconnected(&self, host: &str) {
-        self.host_boots.lock().unwrap().remove(host);
         let had = self.accepted_by_host.lock().unwrap().remove(host).is_some();
         if had {
             self.push_act_state_to_all();
@@ -956,11 +944,6 @@ pub const ACT_CONTESTED_REASON: &str = "act_contested";
 /// an Act raise. Sent before the `Devices` frame that shows it.
 pub const ACT_BAD_PROOFS_REASON: &str = "act_bad_proofs";
 
-/// A boot id for one uplink connection: this run's id and a fresh random part.
-fn new_session_boot(run: &str) -> String {
-    format!("{run}.{}", &super::devices::random_token()[..8])
-}
-
 fn offer_msg(raise: super::devices::ActRaise) -> ServerMsg {
     ServerMsg::DeviceActOffer {
         grant_id: raise.grant_id,
@@ -1001,6 +984,49 @@ mod tests {
         let registry = Arc::new(DeviceRegistry::load(dir.path().join("devices.json")).unwrap());
         let hub = DeviceHub::new(registry, Duration::from_secs(300), "127.0.0.1".into(), 1);
         (dir, hub)
+    }
+
+    fn roster_stamp(frame: crate::ipc::uplink_wire::UplinkFrame) -> (String, u64) {
+        match frame {
+            crate::ipc::uplink_wire::UplinkFrame::Server {
+                msg: ServerMsg::DeviceActRoster { boot, seq, .. },
+            } => (boot, seq),
+            other => panic!("not a roster: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn each_uplink_connection_gets_rosters_under_its_own_boot_and_never_another_connections() {
+        let (_d, hub) = hub();
+        let (old_tx, mut old_rx) = mpsc::unbounded_channel();
+        hub.router().register("kobe", Egress::Personal, old_tx);
+        hub.host_connected("kobe");
+        hub.send_rosters();
+        let first = roster_stamp(old_rx.try_recv().unwrap());
+        let second = roster_stamp(old_rx.try_recv().unwrap());
+        assert_eq!(first.0, second.0, "one boot per connection");
+        assert!(first.1 < second.1);
+
+        // A newer connection of the same host replaces it: whatever is sent
+        // from now on carries the new connection's boot, even a roster for a
+        // change that raced the reconnect (no `host_connected` yet).
+        let (new_tx, mut new_rx) = mpsc::unbounded_channel();
+        hub.router().register("kobe", Egress::Personal, new_tx);
+        hub.send_rosters();
+        hub.host_connected("kobe");
+        let raced = roster_stamp(new_rx.try_recv().unwrap());
+        let connected = roster_stamp(new_rx.try_recv().unwrap());
+        assert_ne!(raced.0, first.0, "a new boot for the new connection");
+        assert_eq!(raced.0, connected.0, "the raced roster is the new connection's");
+        assert!(second.1 < raced.1 && raced.1 < connected.1);
+        assert!(old_rx.try_recv().is_err(), "nothing more on the old connection");
+
+        // A work host is never sent one.
+        let (work_tx, mut work_rx) = mpsc::unbounded_channel();
+        hub.router().register("tokyo-work", Egress::Work, work_tx);
+        hub.host_connected("tokyo-work");
+        hub.send_rosters();
+        assert!(work_rx.try_recv().is_err());
     }
 
     #[test]
