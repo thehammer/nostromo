@@ -243,6 +243,9 @@ enum Theme {
     // The extra width is required: repo names like "Admin Portal" and left-aligned
     // indented labels are not legible at 80px.
     static let sidebarWidth:    CGFloat = 160
+    /// The always-present column the sidebar panel grows from, and the panel's header row height.
+    static let sidebarColumnWidth: CGFloat = 36
+    static let sidebarHeaderHeight: CGFloat = 36
     static let statusBarHeight: CGFloat = 22
     /// Tall enough for 2–3 pace bars (top ~30px) + agent attribution text row (~16px).
     static let paceBarsHeight:  CGFloat = 46

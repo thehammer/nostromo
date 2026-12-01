@@ -81,7 +81,22 @@ class TabBarView: NSView {
     ]
     static let noticeMenuId = NSUserInterfaceItemIdentifier("mother-notices")
 
+    /// When false the owner (the sidebar container) draws the background and trailing border.
+    var drawsChrome: Bool = true {
+        didSet {
+            layer?.backgroundColor = drawsChrome ? Theme.bgBar.cgColor : nil
+            borderView?.isHidden = !drawsChrome
+        }
+    }
+
+    /// Gap between the top edge and the list; the sidebar container sets 0 (its header supplies the space).
+    var listTopInset: CGFloat = 8 {
+        didSet { listTopConstraint?.constant = listTopInset }
+    }
+
     // Layout sub-views managed across reloads
+    private var borderView: NSView?
+    private var listTopConstraint: NSLayoutConstraint?
     private var addButton: NSView?
     private var documentView: FlippedView!
 
@@ -109,6 +124,7 @@ class TabBarView: NSView {
         border.layer?.backgroundColor = Theme.borderInactive.cgColor
         border.translatesAutoresizingMaskIntoConstraints = false
         addSubview(border)
+        borderView = border
         NSLayoutConstraint.activate([
             border.topAnchor.constraint(equalTo: topAnchor),
             border.bottomAnchor.constraint(equalTo: bottomAnchor),
@@ -137,8 +153,10 @@ class TabBarView: NSView {
         sv.horizontalScrollElasticity = .none
         sv.translatesAutoresizingMaskIntoConstraints = false
         addSubview(sv)
+        let listTop = sv.topAnchor.constraint(equalTo: topAnchor, constant: listTopInset)
+        listTopConstraint = listTop
         NSLayoutConstraint.activate([
-            sv.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            listTop,
             sv.leadingAnchor.constraint(equalTo: leadingAnchor),
             sv.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -1),
             sv.bottomAnchor.constraint(equalTo: btn.topAnchor),
