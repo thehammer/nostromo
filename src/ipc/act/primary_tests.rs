@@ -1,1 +1,1156 @@
-//! Tests (Act slice 2).
+//! The primary's router of device actions (`ActRouter`), through its public
+//! surface: a device's frame goes in (`handle`), refusals come out to the
+//! device, accepted actions come out as uplink `act` frames to one host, and
+//! a satellite's answers come back through `accept_act_reply`.
+//!
+//! Contract under test (Act slice 2, the primary's first layer of checks):
+//!
+//! * every refusal is told to the device at once as `refused` with its
+//!   reason, in the documented order, and **no** `act` frame is sent to any
+//!   host;
+//! * an accepted action is forwarded to the one host it names, as it is;
+//! * an id the primary already forwarded is forwarded again (a bounded number
+//!   of times) without spending the device's message budget;
+//! * a refusal that names a connected personal host is also told to that host
+//!   for its Device activity log, never to a work host, and is logged on the
+//!   primary; a flood of refusals is counted, not written line by line;
+//! * a satellite's answer reaches the device only when it is a result, from a
+//!   personal host, for that host's own outstanding action; every other
+//!   answer is dropped and counted by why;
+//! * a status read is forwarded to the host, and only answers to ids it asked
+//!   about are delivered.
+//!
+//! The hub is a fake; the host table is the real `Router`, with channels
+//! standing in for each host's uplink.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use sha2::{Digest, Sha256};
+use tokio::sync::mpsc::{self, UnboundedReceiver};
+
+use super::activity_log::ActivityLog;
+use super::clock::ActClock;
+use super::primary::{ActHub, ActReplyDrop, ActRouter};
+use super::proof::testing::TestKey;
+use super::proof::PublicKey;
+use super::{ActKind, ActProof, ActRefusal, ActState, ActivityKind};
+use crate::ipc::devices::Egress;
+use crate::ipc::protocol::{ClientMsg, ServerMsg};
+use crate::ipc::router::{Router, SatelliteRecord};
+use crate::ipc::uplink_wire::UplinkFrame;
+
+const DEVICE: &str = "dev-1";
+const DEVICE_NAME: &str = "Hammer's iPhone";
+const TAG: &str = "focus-a";
+const MAC_A: &str = "mac-a";
+const MAC_B: &str = "mac-b";
+const WORK: &str = "work-1";
+
+fn id(n: u32) -> String {
+    format!("{n:08x}-2222-4222-8222-222222222222")
+}
+
+/// The bytes a device signs, from the wire contract:
+/// `"nostromo-act/1\n{kind}\n{device_id}\n{host}\n{tag}\n{action_id}\n{created_at_ms}\n{b64url_nopad(sha256(body))}"`.
+fn canonical(
+    kind: &str,
+    device: &str,
+    host: &str,
+    tag: &str,
+    action_id: &str,
+    created_ms: u64,
+    body: &str,
+) -> Vec<u8> {
+    format!(
+        "nostromo-act/1\n{kind}\n{device}\n{host}\n{tag}\n{action_id}\n{created_ms}\n{}",
+        URL_SAFE_NO_PAD.encode(Sha256::digest(body.as_bytes()))
+    )
+    .into_bytes()
+}
+
+// ── the fake hub ──────────────────────────────────────────────────────────────
+
+struct Hub {
+    router: Router,
+    keys: Mutex<HashMap<String, PublicKey>>,
+    names: Mutex<HashMap<String, String>>,
+    accepts: Mutex<HashSet<(String, String)>>,
+    sent: Mutex<Vec<(String, ServerMsg)>>,
+}
+
+impl ActHub for Hub {
+    fn act_key(&self, device_id: &str) -> Option<PublicKey> {
+        self.keys.lock().unwrap().get(device_id).cloned()
+    }
+
+    fn device_name(&self, device_id: &str) -> Option<String> {
+        self.names.lock().unwrap().get(device_id).cloned()
+    }
+
+    fn host_accepts(&self, host: &str, device_id: &str) -> bool {
+        self.accepts
+            .lock()
+            .unwrap()
+            .contains(&(host.to_string(), device_id.to_string()))
+    }
+
+    fn router(&self) -> &Router {
+        &self.router
+    }
+
+    fn send_to_device(&self, device_id: &str, msg: ServerMsg) {
+        self.sent.lock().unwrap().push((device_id.to_string(), msg));
+    }
+}
+
+/// What was sent down one host's uplink.
+#[derive(Default)]
+struct Drained {
+    /// `act` frames: (device id, the device's message).
+    acts: Vec<(String, ClientMsg)>,
+    /// `server` frames.
+    servers: Vec<ServerMsg>,
+    /// Anything else.
+    other: usize,
+}
+
+fn drain(rx: &mut UnboundedReceiver<UplinkFrame>) -> Drained {
+    let mut out = Drained::default();
+    while let Ok(frame) = rx.try_recv() {
+        match frame {
+            UplinkFrame::Act { device_id, msg, .. } => out.acts.push((device_id, msg)),
+            UplinkFrame::Server { msg } => out.servers.push(msg),
+            _ => out.other += 1,
+        }
+    }
+    out
+}
+
+type Answer = (String, ActState, Option<ActRefusal>);
+
+struct Rig {
+    router: ActRouter,
+    hub: Hub,
+    clock: Arc<ActClock>,
+    log: Arc<ActivityLog>,
+    key: TestKey,
+    mac_a: UnboundedReceiver<UplinkFrame>,
+    mac_b: UnboundedReceiver<UplinkFrame>,
+    work: UnboundedReceiver<UplinkFrame>,
+    _dir: tempfile::TempDir,
+}
+
+fn rig() -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ActClock::default());
+    let log = Arc::new(ActivityLog::open(dir.path().join("device-activity.jsonl")));
+    let key = TestKey::new();
+    let hub = Hub {
+        router: Router::new(),
+        keys: Mutex::new(HashMap::from([(DEVICE.to_string(), key.public())])),
+        names: Mutex::new(HashMap::from([(
+            DEVICE.to_string(),
+            DEVICE_NAME.to_string(),
+        )])),
+        accepts: Mutex::new(HashSet::from([
+            (MAC_A.to_string(), DEVICE.to_string()),
+            (MAC_B.to_string(), DEVICE.to_string()),
+            (WORK.to_string(), DEVICE.to_string()),
+        ])),
+        sent: Mutex::new(Vec::new()),
+    };
+    let (tx_a, mac_a) = mpsc::unbounded_channel();
+    let (tx_b, mac_b) = mpsc::unbounded_channel();
+    let (tx_w, work) = mpsc::unbounded_channel();
+    hub.router.register(MAC_A, Egress::Personal, tx_a);
+    hub.router.register(MAC_B, Egress::Personal, tx_b);
+    hub.router.register(WORK, Egress::Work, tx_w);
+    Rig {
+        router: ActRouter::new(Arc::clone(&clock), Arc::clone(&log)),
+        hub,
+        clock,
+        log,
+        key,
+        mac_a,
+        mac_b,
+        work,
+        _dir: dir,
+    }
+}
+
+impl Rig {
+    fn go(&self, d: &Draft) {
+        self.router.handle(&self.hub, &d.device, &d.sign(&self.key));
+    }
+
+    fn go_signed_by(&self, d: &Draft, key: &TestKey) {
+        self.router.handle(&self.hub, &d.device, &d.sign(key));
+    }
+
+    fn send(&self, n: u32, text: &str) -> Draft {
+        Draft::send(self.clock.wall_ms(), n, text)
+    }
+
+    fn stop(&self, n: u32) -> Draft {
+        Draft::stop(self.clock.wall_ms(), n)
+    }
+
+    /// What the primary told `device` so far, as results.
+    fn results_to(&self, device: &str) -> Vec<Answer> {
+        self.hub
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(d, _)| d == device)
+            .filter_map(|(_, m)| match m {
+                ServerMsg::DeviceActResult {
+                    action_id,
+                    state,
+                    reason,
+                    ..
+                } => Some((action_id.clone(), *state, *reason)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn results(&self) -> Vec<Answer> {
+        self.results_to(DEVICE)
+    }
+
+    /// Everything sent down any host's uplink, drained.
+    fn drain_all(&mut self) -> [Drained; 3] {
+        [
+            drain(&mut self.mac_a),
+            drain(&mut self.mac_b),
+            drain(&mut self.work),
+        ]
+    }
+
+    /// How many `act` frames went to any host (drains them).
+    fn acts_forwarded(&mut self) -> usize {
+        self.drain_all().iter().map(|d| d.acts.len()).sum()
+    }
+
+    /// Ask the primary where `ids` stand on `host`.
+    fn status(&self, host: &str, ids: Vec<String>) {
+        self.router.handle(
+            &self.hub,
+            DEVICE,
+            &ClientMsg::DeviceActStatus {
+                host: host.into(),
+                action_ids: ids,
+            },
+        );
+    }
+
+    /// A satellite's answer.
+    fn reply(&self, from: &str, egress: Egress, msg: ServerMsg) -> Result<(), ActReplyDrop> {
+        self.router.accept_act_reply(
+            &self.hub,
+            &SatelliteRecord {
+                name: from.into(),
+                egress,
+            },
+            msg,
+        )
+    }
+}
+
+fn result_msg(host: &str, action_id: &str, state: ActState) -> ServerMsg {
+    ServerMsg::DeviceActResult {
+        action_id: action_id.into(),
+        host: host.into(),
+        state,
+        reason: None,
+        at_ms: 1,
+        server_time_ms: 2,
+    }
+}
+
+#[derive(Clone)]
+struct Draft {
+    device: String,
+    kind: ActKind,
+    frame_host: String,
+    frame_tag: String,
+    text: String,
+    id: String,
+    created_ms: u64,
+    signed_host: String,
+}
+
+impl Draft {
+    fn send(created_ms: u64, n: u32, text: &str) -> Self {
+        Self {
+            device: DEVICE.into(),
+            kind: ActKind::Send,
+            frame_host: MAC_A.into(),
+            frame_tag: TAG.into(),
+            text: text.into(),
+            id: id(n),
+            created_ms,
+            signed_host: MAC_A.into(),
+        }
+    }
+
+    fn stop(created_ms: u64, n: u32) -> Self {
+        Self {
+            kind: ActKind::Stop,
+            ..Self::send(created_ms, n, "")
+        }
+    }
+
+    /// The same action addressed (and signed) for another host.
+    fn addressed_to(mut self, host: &str) -> Self {
+        self.frame_host = host.into();
+        self.signed_host = host.into();
+        self
+    }
+
+    fn sign(&self, key: &TestKey) -> ClientMsg {
+        let kind = match self.kind {
+            ActKind::Send => "send",
+            ActKind::Stop => "stop",
+        };
+        let bytes = canonical(
+            kind,
+            &self.device,
+            &self.signed_host,
+            &self.frame_tag,
+            &self.id,
+            self.created_ms,
+            &self.text,
+        );
+        let proof = ActProof {
+            action_id: self.id.clone(),
+            created_at_ms: self.created_ms,
+            sig: key.sign(&bytes),
+        };
+        match self.kind {
+            ActKind::Send => ClientMsg::DeviceActSend {
+                host: self.frame_host.clone(),
+                tag: self.frame_tag.clone(),
+                text: self.text.clone(),
+                proof,
+            },
+            ActKind::Stop => ClientMsg::DeviceActStop {
+                host: self.frame_host.clone(),
+                tag: self.frame_tag.clone(),
+                turn_id: None,
+                proof,
+            },
+        }
+    }
+}
+
+fn refused(d: &Draft, reason: ActRefusal) -> Answer {
+    (d.id.clone(), ActState::Refused, Some(reason))
+}
+
+/// `d` was refused with `reason`, and no host was sent an `act` frame.
+fn assert_refused(r: &mut Rig, d: &Draft, reason: ActRefusal) {
+    assert_eq!(
+        r.results(),
+        vec![refused(d, reason)],
+        "the device is told refused, with the reason"
+    );
+    assert_eq!(r.acts_forwarded(), 0, "no act frame was sent to any host");
+}
+
+// ── the refusals, in the documented order ────────────────────────────────────
+
+#[test]
+fn a_device_without_act_is_refused_not_act() {
+    let mut r = rig();
+    r.hub.keys.lock().unwrap().clear();
+    let d = r.send(1, "hello");
+
+    r.go(&d);
+
+    assert_refused(&mut r, &d, ActRefusal::NotAct);
+}
+
+#[test]
+fn an_action_for_a_host_that_is_not_connected_is_refused_host_unreachable() {
+    let mut r = rig();
+    let d = r.send(1, "hello").addressed_to("mac-nowhere");
+
+    r.go(&d);
+
+    assert_refused(&mut r, &d, ActRefusal::HostUnreachable);
+}
+
+#[test]
+fn an_action_for_a_work_host_is_refused_egress_metadata_and_the_host_hears_nothing() {
+    let mut r = rig();
+    let d = r.send(1, "hello").addressed_to(WORK);
+
+    r.go(&d);
+
+    assert_eq!(r.results(), vec![refused(&d, ActRefusal::EgressMetadata)]);
+    let [_, _, work] = r.drain_all();
+    assert!(work.acts.is_empty(), "no action");
+    assert!(work.servers.is_empty(), "no audit notice either");
+    assert_eq!(work.other, 0);
+}
+
+#[test]
+fn an_action_for_a_host_that_has_not_accepted_the_device_is_refused_not_accepted() {
+    let mut r = rig();
+    r.hub
+        .accepts
+        .lock()
+        .unwrap()
+        .remove(&(MAC_A.to_string(), DEVICE.to_string()));
+    let d = r.send(1, "hello");
+
+    r.go(&d);
+
+    assert_refused(&mut r, &d, ActRefusal::NotAccepted);
+}
+
+#[test]
+fn a_message_of_8001_scalars_is_refused_too_long() {
+    let mut r = rig();
+    let d = r.send(1, &"a".repeat(8_001));
+
+    r.go(&d);
+
+    assert_refused(&mut r, &d, ActRefusal::TooLong);
+}
+
+#[test]
+fn a_message_with_a_nul_is_refused_malformed() {
+    let mut r = rig();
+    let d = r.send(1, "a\0b");
+
+    r.go(&d);
+
+    assert_refused(&mut r, &d, ActRefusal::Malformed);
+}
+
+#[test]
+fn an_action_id_that_is_not_a_lowercase_uuid_v4_is_refused_malformed() {
+    let mut r = rig();
+    for bad in ["", "not-a-uuid", "0000000A-2222-4222-8222-222222222222"] {
+        let mut d = r.send(1, "hello");
+        d.id = bad.to_string();
+
+        r.go(&d);
+
+        assert_eq!(
+            r.results().last(),
+            Some(&(
+                bad.to_string(),
+                ActState::Refused,
+                Some(ActRefusal::Malformed)
+            )),
+            "id {bad:?}"
+        );
+    }
+    assert_eq!(r.acts_forwarded(), 0);
+}
+
+#[test]
+fn a_slash_command_is_refused_slash_command() {
+    let mut r = rig();
+    let d = r.send(1, "/clear");
+
+    r.go(&d);
+
+    assert_refused(&mut r, &d, ActRefusal::SlashCommand);
+}
+
+#[test]
+fn an_action_signed_by_another_key_is_refused_bad_proof() {
+    let mut r = rig();
+    let d = r.send(1, "hello");
+
+    r.go_signed_by(&d, &TestKey::new());
+
+    assert_refused(&mut r, &d, ActRefusal::BadProof);
+}
+
+#[test]
+fn an_action_signed_for_another_host_than_the_frame_names_is_refused_bad_proof() {
+    let mut r = rig();
+    let mut d = r.send(1, "hello");
+    d.signed_host = MAC_B.into();
+
+    r.go(&d);
+
+    assert_refused(&mut r, &d, ActRefusal::BadProof);
+}
+
+#[test]
+fn an_action_older_than_120_s_is_refused_expired() {
+    let mut r = rig();
+    let d = r.send(1, "hello");
+    r.clock.advance(Duration::from_secs(121));
+
+    r.go(&d);
+
+    assert_refused(&mut r, &d, ActRefusal::Expired);
+}
+
+#[test]
+fn an_action_dated_more_than_10_s_ahead_is_refused_clock_skew() {
+    let mut r = rig();
+    let mut d = r.send(1, "hello");
+    d.created_ms = r.clock.wall_ms() + 11_000;
+
+    r.go(&d);
+
+    assert_refused(&mut r, &d, ActRefusal::ClockSkew);
+}
+
+#[test]
+fn a_second_message_within_2_s_is_refused_rate_limited() {
+    let mut r = rig();
+    let first = r.send(1, "one");
+    let second = r.send(2, "two");
+
+    r.go(&first);
+    r.go(&second);
+
+    assert_eq!(r.results(), vec![refused(&second, ActRefusal::RateLimited)]);
+    assert_eq!(r.acts_forwarded(), 1, "only the first was forwarded");
+}
+
+#[test]
+fn a_message_2_s_after_the_last_is_forwarded() {
+    let mut r = rig();
+    r.go(&r.send(1, "one"));
+    r.clock.advance(Duration::from_millis(2_100));
+
+    r.go(&r.send(2, "two"));
+
+    assert!(r.results().is_empty());
+    assert_eq!(r.acts_forwarded(), 2);
+}
+
+#[test]
+fn the_message_rate_is_one_budget_across_every_host() {
+    let mut r = rig();
+    let to_a = r.send(1, "one");
+    let to_b = r.send(2, "two").addressed_to(MAC_B);
+
+    r.go(&to_a);
+    r.go(&to_b);
+
+    assert_eq!(r.results(), vec![refused(&to_b, ActRefusal::RateLimited)]);
+    let [a, b, _] = r.drain_all();
+    assert_eq!((a.acts.len(), b.acts.len()), (1, 0));
+}
+
+#[test]
+fn another_devices_messages_do_not_spend_this_devices_budget() {
+    let mut r = rig();
+    let other = TestKey::new();
+    r.hub
+        .keys
+        .lock()
+        .unwrap()
+        .insert("dev-2".into(), other.public());
+    r.hub
+        .accepts
+        .lock()
+        .unwrap()
+        .insert((MAC_A.to_string(), "dev-2".to_string()));
+    let mut theirs = r.send(1, "from the iPad");
+    theirs.device = "dev-2".into();
+    r.go_signed_by(&theirs, &other);
+
+    r.go(&r.send(2, "from the iPhone"));
+
+    assert!(r.results().is_empty());
+    assert_eq!(r.acts_forwarded(), 2);
+}
+
+#[test]
+fn a_stop_is_not_held_back_by_the_message_rate() {
+    let mut r = rig();
+    r.go(&r.send(1, "one"));
+
+    r.go(&r.stop(2));
+
+    assert!(r.results().is_empty());
+    assert_eq!(r.acts_forwarded(), 2);
+}
+
+#[test]
+fn the_121st_action_in_an_hour_is_refused_rate_limited() {
+    let mut r = rig();
+    for n in 0..120u32 {
+        r.clock.advance(Duration::from_millis(2_100));
+        r.go(&r.send(n, "hello"));
+    }
+    assert!(r.results().is_empty());
+    assert_eq!(r.acts_forwarded(), 120);
+    r.clock.advance(Duration::from_millis(2_100));
+    let over = r.send(1_000, "one too many");
+
+    r.go(&over);
+
+    assert_refused(&mut r, &over, ActRefusal::RateLimited);
+}
+
+#[test]
+fn the_hourly_limit_counts_actions_across_hosts() {
+    let r = rig();
+    for n in 0..120u32 {
+        r.clock.advance(Duration::from_millis(2_100));
+        let host = if n % 2 == 0 { MAC_A } else { MAC_B };
+        r.go(&r.send(n, "hello").addressed_to(host));
+    }
+    assert!(r.results().is_empty());
+    r.clock.advance(Duration::from_millis(2_100));
+    let over = r.send(1_000, "one too many").addressed_to(MAC_B);
+
+    r.go(&over);
+
+    assert_eq!(r.results(), vec![refused(&over, ActRefusal::RateLimited)]);
+}
+
+// ── forwarding ────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_valid_send_is_forwarded_once_to_the_host_it_names_and_to_no_other() {
+    let mut r = rig();
+    let d = r.send(1, "build the thing");
+    let msg = d.sign(&r.key);
+
+    r.router.handle(&r.hub, DEVICE, &msg);
+
+    assert!(
+        r.results().is_empty(),
+        "no answer yet: the satellite gives it"
+    );
+    let [a, b, work] = r.drain_all();
+    assert_eq!(a.acts.len(), 1);
+    assert!(b.acts.is_empty() && b.servers.is_empty());
+    assert!(work.acts.is_empty() && work.servers.is_empty());
+    let (device, forwarded) = &a.acts[0];
+    assert_eq!(device, DEVICE);
+    // As it was sent, signature and all: the satellite checks it again.
+    assert_eq!(
+        serde_json::to_value(forwarded).unwrap(),
+        serde_json::to_value(&msg).unwrap(),
+        "forwarded unchanged"
+    );
+}
+
+#[test]
+fn a_valid_stop_is_forwarded_once_to_the_host_it_names() {
+    let mut r = rig();
+    let d = r.stop(1);
+
+    r.go(&d);
+
+    let [a, _, _] = r.drain_all();
+    assert_eq!(a.acts.len(), 1);
+    assert!(matches!(a.acts[0].1, ClientMsg::DeviceActStop { .. }));
+}
+
+#[test]
+fn a_re_sent_action_is_forwarded_again_without_spending_the_message_budget() {
+    let mut r = rig();
+    let d = r.send(1, "hello");
+    r.go(&d);
+
+    // Within the 2 s window a new message would be rate limited; the re-send
+    // of a known id is not.
+    r.go(&d);
+
+    assert!(r.results().is_empty(), "the re-send is not refused");
+    assert_eq!(r.acts_forwarded(), 2);
+}
+
+#[test]
+fn re_sends_do_not_count_against_the_hourly_limit() {
+    let mut r = rig();
+    for n in 0..118u32 {
+        r.clock.advance(Duration::from_millis(2_100));
+        r.go(&r.send(n, "hello"));
+    }
+    r.clock.advance(Duration::from_millis(2_100));
+    let last = r.send(118, "hello");
+    r.go(&last);
+    for _ in 0..10 {
+        r.go(&last);
+    }
+    r.clock.advance(Duration::from_millis(2_100));
+    let hundred_and_twentieth = r.send(500, "the 120th new action");
+
+    r.go(&hundred_and_twentieth);
+
+    assert!(r.results().is_empty(), "{:?}", r.results());
+    assert_eq!(r.acts_forwarded(), 119 + 10 + 1);
+}
+
+#[test]
+fn an_id_is_forwarded_again_at_most_10_times_then_refused_rate_limited() {
+    let mut r = rig();
+    let d = r.send(1, "hello");
+    r.go(&d);
+    for _ in 0..10 {
+        r.go(&d);
+    }
+    assert!(r.results().is_empty());
+    assert_eq!(r.acts_forwarded(), 11, "the send and ten re-sends");
+
+    r.go(&d);
+
+    assert_refused(&mut r, &d, ActRefusal::RateLimited);
+}
+
+#[test]
+fn an_id_reused_for_another_host_is_refused_malformed_and_not_forwarded() {
+    let mut r = rig();
+    let d = r.send(1, "hello");
+    r.go(&d);
+    r.clock.advance(Duration::from_millis(2_100));
+    let reused = r.send(1, "hello").addressed_to(MAC_B);
+
+    r.go(&reused);
+
+    assert_eq!(r.results(), vec![refused(&reused, ActRefusal::Malformed)]);
+    let [a, b, _] = r.drain_all();
+    assert_eq!((a.acts.len(), b.acts.len()), (1, 0));
+}
+
+// ── the echo of a refusal to the host, and the primary's own log ─────────────
+
+#[test]
+fn a_refusal_that_names_a_connected_personal_host_is_told_to_that_host_once() {
+    let mut r = rig();
+    r.hub.keys.lock().unwrap().clear();
+    let d = r.send(7, "hello");
+
+    r.go(&d);
+
+    let [a, b, work] = r.drain_all();
+    assert_eq!(a.servers.len(), 1, "{:?}", a.servers);
+    match &a.servers[0] {
+        ServerMsg::DeviceActAudit {
+            device_id,
+            tag,
+            kind,
+            action_id,
+            reason,
+            ..
+        } => {
+            assert_eq!(device_id, DEVICE);
+            assert_eq!(tag, TAG);
+            assert_eq!(*kind, ActKind::Send);
+            assert_eq!(action_id, &d.id);
+            assert_eq!(*reason, ActRefusal::NotAct);
+        }
+        other => panic!("not an audit notice: {other:?}"),
+    }
+    assert!(a.acts.is_empty());
+    assert!(
+        b.servers.is_empty() && b.acts.is_empty(),
+        "another host hears nothing"
+    );
+    assert!(work.servers.is_empty() && work.acts.is_empty());
+}
+
+#[test]
+fn a_refusal_that_names_a_host_that_is_not_connected_is_told_to_nobody_but_the_device() {
+    let mut r = rig();
+    let d = r.send(1, "hello").addressed_to("mac-nowhere");
+
+    r.go(&d);
+
+    for drained in r.drain_all() {
+        assert!(drained.servers.is_empty() && drained.acts.is_empty());
+    }
+    assert_eq!(r.results(), vec![refused(&d, ActRefusal::HostUnreachable)]);
+}
+
+#[test]
+fn a_refusal_that_names_a_work_host_is_never_told_to_it() {
+    let mut r = rig();
+    r.hub.keys.lock().unwrap().clear();
+    let d = r.send(1, "hello").addressed_to(WORK);
+
+    r.go(&d);
+
+    let [_, _, work] = r.drain_all();
+    assert!(work.servers.is_empty() && work.acts.is_empty() && work.other == 0);
+    assert_eq!(r.results(), vec![refused(&d, ActRefusal::NotAct)]);
+}
+
+#[test]
+fn every_refusal_is_logged_on_the_primary_as_a_refused_action() {
+    let r = rig();
+    let d = r.send(1, "hello");
+
+    r.go_signed_by(&d, &TestKey::new());
+
+    let lines = r.log.load();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let line = &lines[0];
+    assert_eq!(line.kind, ActivityKind::RefusedAction);
+    assert_eq!(line.result, Some(ActState::Refused));
+    assert_eq!(line.reason, Some(ActRefusal::BadProof));
+    assert_eq!(line.device_id, DEVICE);
+    assert_eq!(line.device_name, DEVICE_NAME);
+    assert_eq!(line.host, MAC_A);
+    assert_eq!(line.tag, TAG);
+    assert_eq!(line.action_id, d.id);
+}
+
+#[test]
+fn a_refusal_log_line_never_holds_the_message_text() {
+    let r = rig();
+    let d = r.send(1, "/CANARY-text");
+
+    r.go(&d);
+
+    let raw = std::fs::read_to_string(r.log.path()).unwrap();
+    assert!(!raw.is_empty());
+    assert!(!raw.contains("CANARY"), "{raw}");
+}
+
+#[test]
+fn a_flood_of_refusals_is_counted_in_the_next_logged_line_not_logged_one_by_one() {
+    let mut r = rig();
+    r.hub.keys.lock().unwrap().clear();
+
+    for n in 0..25u32 {
+        r.go(&r.send(n, "hello"));
+    }
+
+    // The device is told every time; the log and the host hear the first 20.
+    assert_eq!(r.results().len(), 25);
+    assert!(r.results().iter().all(|a| a.1 == ActState::Refused));
+    assert_eq!(r.log.load().len(), 20, "a flood does not fill the log");
+    let [a, _, _] = r.drain_all();
+    assert_eq!(a.servers.len(), 20, "nor the host");
+
+    // Once the flood subsides, the next line says how many were left out.
+    r.clock.advance(Duration::from_secs(2));
+    r.go(&r.send(100, "hello"));
+
+    let lines = r.log.load();
+    assert_eq!(lines.len(), 21);
+    assert_eq!(lines[20].suppressed, 5);
+    assert!(lines[..20].iter().all(|l| l.suppressed == 0));
+    assert_eq!(r.results().len(), 26);
+    let [a, _, _] = r.drain_all();
+    assert_eq!(a.servers.len(), 1);
+}
+
+// ── a satellite's answers ────────────────────────────────────────────────────
+
+/// An action forwarded to `MAC_A` and not yet answered.
+fn forwarded(r: &mut Rig, n: u32) -> Draft {
+    r.clock.advance(Duration::from_millis(2_100));
+    let d = r.send(n, "hello");
+    r.go(&d);
+    r.drain_all();
+    d
+}
+
+#[test]
+fn an_answer_for_an_outstanding_action_from_its_personal_host_reaches_the_device() {
+    let mut r = rig();
+    let d = forwarded(&mut r, 1);
+
+    let got = r.reply(
+        MAC_A,
+        Egress::Personal,
+        result_msg(MAC_A, &d.id, ActState::Delivered),
+    );
+
+    assert_eq!(got, Ok(()));
+    assert_eq!(r.results(), vec![(d.id.clone(), ActState::Delivered, None)]);
+    let sent = r.hub.sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, DEVICE, "to the device that sent the action");
+    match &sent[0].1 {
+        ServerMsg::DeviceActResult { host, .. } => assert_eq!(host, MAC_A),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn several_answers_to_one_action_all_reach_the_device() {
+    let mut r = rig();
+    let d = forwarded(&mut r, 1);
+
+    for state in [ActState::Received, ActState::Queued, ActState::Delivered] {
+        assert_eq!(
+            r.reply(MAC_A, Egress::Personal, result_msg(MAC_A, &d.id, state)),
+            Ok(())
+        );
+    }
+
+    assert_eq!(
+        r.results().into_iter().map(|a| a.1).collect::<Vec<_>>(),
+        [ActState::Received, ActState::Queued, ActState::Delivered]
+    );
+}
+
+#[test]
+fn an_answer_from_a_work_satellite_is_dropped_as_work_host() {
+    let mut r = rig();
+    let d = forwarded(&mut r, 1);
+
+    let got = r.reply(
+        WORK,
+        Egress::Work,
+        result_msg(WORK, &d.id, ActState::Delivered),
+    );
+
+    assert_eq!(got, Err(ActReplyDrop::WorkHost));
+    assert!(r.results().is_empty());
+    assert_eq!(r.router.drops.get(ActReplyDrop::WorkHost), 1);
+}
+
+#[test]
+fn an_answer_that_is_not_a_result_is_dropped_as_wrong_variant() {
+    let mut r = rig();
+    forwarded(&mut r, 1);
+    let not_a_result = ServerMsg::DeviceActAudit {
+        device_id: DEVICE.into(),
+        tag: TAG.into(),
+        kind: ActKind::Send,
+        action_id: id(1),
+        reason: ActRefusal::NotAct,
+        at_ms: 1,
+    };
+
+    let got = r.reply(MAC_A, Egress::Personal, not_a_result);
+
+    assert_eq!(got, Err(ActReplyDrop::WrongVariant));
+    assert!(r.results().is_empty());
+    assert_eq!(r.router.drops.get(ActReplyDrop::WrongVariant), 1);
+}
+
+#[test]
+fn an_answer_whose_host_field_is_not_the_senders_name_is_dropped_as_wrong_host_field() {
+    let mut r = rig();
+    let d = forwarded(&mut r, 1);
+
+    let got = r.reply(
+        MAC_A,
+        Egress::Personal,
+        result_msg(MAC_B, &d.id, ActState::Delivered),
+    );
+
+    assert_eq!(got, Err(ActReplyDrop::WrongHostField));
+    assert!(r.results().is_empty());
+    assert_eq!(r.router.drops.get(ActReplyDrop::WrongHostField), 1);
+}
+
+#[test]
+fn another_hosts_answer_to_an_action_is_dropped_as_foreign_host() {
+    let mut r = rig();
+    let d = forwarded(&mut r, 1); // forwarded to mac-a
+
+    let got = r.reply(
+        MAC_B,
+        Egress::Personal,
+        result_msg(MAC_B, &d.id, ActState::Delivered),
+    );
+
+    assert_eq!(got, Err(ActReplyDrop::ForeignHost));
+    assert!(r.results().is_empty());
+    assert_eq!(r.router.drops.get(ActReplyDrop::ForeignHost), 1);
+}
+
+#[test]
+fn an_answer_for_an_id_that_was_never_forwarded_is_dropped_as_unknown() {
+    let r = rig();
+
+    let got = r.reply(
+        MAC_A,
+        Egress::Personal,
+        result_msg(MAC_A, &id(55), ActState::Delivered),
+    );
+
+    assert_eq!(got, Err(ActReplyDrop::Unknown));
+    assert!(r.results().is_empty());
+    assert_eq!(r.router.drops.get(ActReplyDrop::Unknown), 1);
+}
+
+#[test]
+fn an_answer_for_an_action_forgotten_after_15_minutes_is_dropped_as_unknown() {
+    let mut r = rig();
+    let d = forwarded(&mut r, 1);
+    r.clock.advance(Duration::from_secs(15 * 60 + 1));
+
+    let got = r.reply(
+        MAC_A,
+        Egress::Personal,
+        result_msg(MAC_A, &d.id, ActState::Delivered),
+    );
+
+    assert_eq!(got, Err(ActReplyDrop::Unknown));
+    assert!(r.results().is_empty());
+}
+
+#[test]
+fn each_dropped_answer_is_counted_under_its_own_reason_only() {
+    let mut r = rig();
+    let d = forwarded(&mut r, 1);
+    let _ = r.reply(
+        WORK,
+        Egress::Work,
+        result_msg(WORK, &d.id, ActState::Delivered),
+    );
+    let _ = r.reply(
+        MAC_A,
+        Egress::Personal,
+        result_msg(MAC_B, &d.id, ActState::Delivered),
+    );
+    let _ = r.reply(
+        MAC_A,
+        Egress::Personal,
+        result_msg(MAC_A, &id(9), ActState::Delivered),
+    );
+    let _ = r.reply(
+        MAC_A,
+        Egress::Personal,
+        result_msg(MAC_A, &id(9), ActState::Delivered),
+    );
+
+    let drops = &r.router.drops;
+
+    assert_eq!(drops.get(ActReplyDrop::WorkHost), 1);
+    assert_eq!(drops.get(ActReplyDrop::WrongHostField), 1);
+    assert_eq!(drops.get(ActReplyDrop::Unknown), 2);
+    assert_eq!(drops.get(ActReplyDrop::ForeignHost), 0);
+    assert_eq!(drops.get(ActReplyDrop::WrongVariant), 0);
+}
+
+// ── status ────────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_status_read_is_forwarded_to_the_host_as_an_act_frame() {
+    let mut r = rig();
+
+    r.status(MAC_A, vec![id(1), id(2)]);
+
+    let [a, b, work] = r.drain_all();
+    assert_eq!(a.acts.len(), 1);
+    assert!(b.acts.is_empty() && work.acts.is_empty());
+    let (device, msg) = &a.acts[0];
+    assert_eq!(device, DEVICE);
+    match msg {
+        ClientMsg::DeviceActStatus { host, action_ids } => {
+            assert_eq!(host, MAC_A);
+            assert_eq!(action_ids, &[id(1), id(2)]);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_status_read_asks_about_at_most_20_ids() {
+    let mut r = rig();
+
+    r.status(MAC_A, (0..25).map(id).collect());
+
+    let [a, _, _] = r.drain_all();
+    match &a.acts[0].1 {
+        ClientMsg::DeviceActStatus { action_ids, .. } => {
+            assert_eq!(action_ids, &(0..20).map(id).collect::<Vec<_>>());
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_device_without_act_gets_no_status_forwarded() {
+    let mut r = rig();
+    r.hub.keys.lock().unwrap().clear();
+
+    r.status(MAC_A, vec![id(1)]);
+
+    assert_eq!(r.acts_forwarded(), 0);
+}
+
+#[test]
+fn status_reads_are_limited_to_a_burst_of_five() {
+    let mut r = rig();
+
+    for _ in 0..8 {
+        r.status(MAC_A, vec![id(1)]);
+    }
+
+    assert_eq!(r.acts_forwarded(), 5);
+}
+
+#[test]
+fn an_unknown_answer_for_an_id_the_device_asked_about_is_delivered() {
+    let mut r = rig();
+    r.status(MAC_A, vec![id(1)]);
+    r.drain_all();
+
+    let got = r.reply(
+        MAC_A,
+        Egress::Personal,
+        result_msg(MAC_A, &id(1), ActState::Unknown),
+    );
+
+    assert_eq!(got, Ok(()));
+    assert_eq!(r.results(), vec![(id(1), ActState::Unknown, None)]);
+}
+
+#[test]
+fn an_unknown_answer_for_an_id_nobody_asked_about_is_dropped() {
+    let mut r = rig();
+    r.status(MAC_A, vec![id(1)]);
+    r.drain_all();
+
+    let got = r.reply(
+        MAC_A,
+        Egress::Personal,
+        result_msg(MAC_A, &id(2), ActState::Unknown),
+    );
+
+    assert_eq!(got, Err(ActReplyDrop::Unknown));
+    assert!(r.results().is_empty());
+}
+
+#[test]
+fn an_answer_to_a_status_read_from_a_host_that_was_not_asked_is_dropped() {
+    let mut r = rig();
+    r.status(MAC_A, vec![id(1)]);
+    r.drain_all();
+
+    let got = r.reply(
+        MAC_B,
+        Egress::Personal,
+        result_msg(MAC_B, &id(1), ActState::Unknown),
+    );
+
+    assert!(got.is_err());
+    assert!(r.results().is_empty());
+}
+
+#[test]
+fn a_status_answer_with_a_state_reaches_the_device_for_an_asked_id() {
+    let mut r = rig();
+    r.status(MAC_A, vec![id(1)]);
+    r.drain_all();
+
+    let got = r.reply(
+        MAC_A,
+        Egress::Personal,
+        result_msg(MAC_A, &id(1), ActState::Lost),
+    );
+
+    assert_eq!(got, Ok(()));
+    assert_eq!(r.results(), vec![(id(1), ActState::Lost, None)]);
+}
