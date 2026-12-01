@@ -4,14 +4,24 @@
 //!
 //! This module holds what every part shares: the limits, the wire types and
 //! (in [`proof`]) the signature primitives. The satellite's acceptance store is
-//! [`acceptances`].
+//! [`acceptances`], its executor of signed actions [`executor`] and its log
+//! [`activity_log`]; the primary's router of actions is [`primary`].
 
 pub mod acceptances;
+pub mod activity_log;
+pub mod clock;
+pub mod executor;
+pub mod primary;
 pub mod proof;
+pub mod rules;
 
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+/// The Welcome feature of a primary that takes device actions: the phone
+/// shows its composer only against one that has it.
+pub const FEATURE_ACT: &str = "act";
 
 /// How long a raise waits for the device's confirm before it lapses.
 pub const ACT_RAISE_TTL: Duration = Duration::from_secs(10 * 60);
@@ -23,6 +33,25 @@ pub const ACT_FORWARD_SKEW: Duration = Duration::from_secs(10);
 pub const ACT_MAX_TEXT_SCALARS: usize = 8_000;
 /// The longest text a device may send, in bytes (slice 2).
 pub const ACT_MAX_TEXT_BYTES: usize = 32 * 1024;
+
+/// How long a satellite and the primary remember an action id after its last
+/// state, to answer a re-send without acting again.
+pub const ACT_DEDUPE_TTL: Duration = Duration::from_secs(10 * 60);
+/// How long the primary waits for a satellite's answer to an action.
+pub const ACT_OUTSTANDING_TTL: Duration = Duration::from_secs(15 * 60);
+/// How many times the primary forwards one action id again.
+pub const ACT_MAX_RESENDS: u32 = 10;
+/// How many ids one `DeviceActStatus` may ask about.
+pub const ACT_MAX_STATUS_IDS: usize = 20;
+/// Per device, across hosts: one message every 2 s (burst 1).
+pub const ACT_MESSAGE_RATE: f64 = 0.5;
+pub const ACT_MESSAGE_BURST: f64 = 1.0;
+/// Per device, across hosts: 120 actions in any rolling hour.
+pub const ACT_HOURLY_ACTIONS: usize = 120;
+pub const ACT_HOUR: Duration = Duration::from_secs(3600);
+/// Status reads per device: 2 a second, burst 5.
+pub const ACT_STATUS_RATE: f64 = 2.0;
+pub const ACT_STATUS_BURST: f64 = 5.0;
 
 /// A signed device action's proof (slice 2 attaches it to each verb).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,4 +153,135 @@ pub struct AcceptedDeviceView {
     /// Who accepted it: `user@host` of the Mac that did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted_by: Option<String>,
+}
+
+/// Where a device action stands, as the device is told (`DeviceActResult`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActState {
+    /// The satellite recorded it and is about to act.
+    Received,
+    /// Waiting in the session's queue behind a turn.
+    Queued,
+    /// Written to the session.
+    Delivered,
+    /// The Mac took it back out of the queue.
+    TakenBack,
+    /// A Stop took effect.
+    Stopped,
+    /// A Stop found no turn running (or not the turn it named).
+    NotRunning,
+    Refused,
+    /// Recorded as received, but the satellite stopped before it could say
+    /// more; never acted on again.
+    Lost,
+    /// Status only: this satellite never received the id.
+    Unknown,
+}
+
+impl ActState {
+    /// Is this the action's last word?
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, ActState::Received | ActState::Queued | ActState::Unknown)
+    }
+}
+
+/// Why a device action was refused. The phone maps each to its own words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActRefusal {
+    NotAct,
+    Revoked,
+    NotAccepted,
+    BadProof,
+    Expired,
+    ClockSkew,
+    RateLimited,
+    HostUnreachable,
+    EgressMetadata,
+    /// Unknown tag, sensitive, PHI-scoped, or a host that shares no transcripts.
+    FocusClosed,
+    TooLong,
+    SlashCommand,
+    /// A Stop on the host dropped the queued message before it was sent.
+    StoppedOnHost,
+    /// The session ended with the message still queued.
+    SessionEnded,
+    Malformed,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ActRefusal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ActRefusal::NotAct => "not_act",
+            ActRefusal::Revoked => "revoked",
+            ActRefusal::NotAccepted => "not_accepted",
+            ActRefusal::BadProof => "bad_proof",
+            ActRefusal::Expired => "expired",
+            ActRefusal::ClockSkew => "clock_skew",
+            ActRefusal::RateLimited => "rate_limited",
+            ActRefusal::HostUnreachable => "host_unreachable",
+            ActRefusal::EgressMetadata => "egress_metadata",
+            ActRefusal::FocusClosed => "focus_closed",
+            ActRefusal::TooLong => "too_long",
+            ActRefusal::SlashCommand => "slash_command",
+            ActRefusal::StoppedOnHost => "stopped_on_host",
+            ActRefusal::SessionEnded => "session_ended",
+            ActRefusal::Malformed => "malformed",
+            ActRefusal::Unknown => "unknown",
+        }
+    }
+}
+
+/// Which signed action a frame is: the `kind` in its canonical bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActKind {
+    Send,
+    Stop,
+}
+
+impl ActKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ActKind::Send => "send",
+            ActKind::Stop => "stop",
+        }
+    }
+}
+
+/// What a Device activity line is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityKind {
+    SentMessage,
+    StoppedTurn,
+    AnsweredQuestion,
+    RefusedAction,
+    Status,
+}
+
+/// One line of a Mac's Device activity log (`device-activity.jsonl`). Never
+/// message text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityEntry {
+    pub ts: chrono::DateTime<chrono::Utc>,
+    pub device_id: String,
+    #[serde(default)]
+    pub device_name: String,
+    pub host: String,
+    #[serde(default)]
+    pub tag: String,
+    /// The focus's label, redacted and at most 80 characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_label: Option<String>,
+    pub kind: ActivityKind,
+    #[serde(default)]
+    pub action_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<ActState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ActRefusal>,
 }

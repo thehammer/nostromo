@@ -229,9 +229,59 @@ struct PendingMessage {
     /// Run once the message has been written to the session's stdin; never run
     /// for a message an interrupt dropped from the queue.
     on_delivered: Option<DeliveredHook>,
+    /// A device message's outcomes (queued, delivered, taken back, dropped by
+    /// a Stop, lost with the session); `None` for every other message.
+    on_outcome: Option<OutcomeHook>,
     /// Set on a merged frame (see `merge`): `text` is then the envelope and the
     /// original messages are here, to go back to the queue if the write fails.
     batch: Option<Box<merge::Batch>>,
+}
+
+/// What became of a message an Act device sent (see
+/// [`SessionManager::send_device_message`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceOutcome {
+    /// Waiting in the queue behind a turn.
+    Queued,
+    /// Written to the session.
+    Delivered,
+    /// The Mac took it back (or removed it) from the queue.
+    TakenBack,
+    /// A Stop dropped it from the queue before it was sent.
+    StoppedOnHost,
+    /// The session ended with it still queued.
+    SessionEnded,
+}
+
+/// Run on each [`DeviceOutcome`] of a device message. It may run under session
+/// locks: it must only hand the outcome on (a channel send), never block.
+#[derive(Clone)]
+pub struct OutcomeHook(Arc<dyn Fn(DeviceOutcome) + Send + Sync>);
+
+impl OutcomeHook {
+    pub fn new(f: impl Fn(DeviceOutcome) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    fn fire(&self, outcome: DeviceOutcome) {
+        (self.0)(outcome)
+    }
+}
+
+impl std::fmt::Debug for OutcomeHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OutcomeHook")
+    }
+}
+
+/// Who sent a device message: from the satellite's own acceptance record,
+/// never from the message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceSender {
+    pub device_id: String,
+    pub device_name: String,
+    pub device_kind: crate::ipc::devices::DeviceKind,
+    pub action_id: String,
 }
 
 /// What to do when a queued message is actually delivered (see
@@ -1754,6 +1804,28 @@ impl SessionManager {
         self.send_message(tag, message).map(|_| ())
     }
 
+    /// A message an Act device sent (see `ipc::act::executor`): queued like a
+    /// typed one, shown in the queue as the device's, never merged, and the
+    /// Mac may take it back. `on_outcome` hears each [`DeviceOutcome`].
+    /// Returns the message's id.
+    pub fn send_device_message(
+        &mut self,
+        tag: &str,
+        text: &str,
+        sender: DeviceSender,
+        on_outcome: OutcomeHook,
+    ) -> Result<String> {
+        let mut message = PendingMessage::user(text, &[]);
+        message.kind = EntryKind::Device {
+            device_id: sender.device_id,
+            device_name: sender.device_name,
+            device_kind: sender.device_kind,
+            action_id: sender.action_id,
+        };
+        message.on_outcome = Some(on_outcome);
+        self.send_message(tag, message)
+    }
+
     fn send_message(&mut self, tag: &str, message: PendingMessage) -> Result<String> {
         let id = message.id.clone();
         let text = message.text.clone();
@@ -1804,6 +1876,9 @@ impl SessionManager {
             }
         };
         if !should_write {
+            if let Some(hook) = &message.on_outcome {
+                hook.fire(DeviceOutcome::Queued);
+            }
             // Queued: the view gains an entry (state is released).
             session
                 .shared
@@ -1911,7 +1986,11 @@ impl SessionManager {
             );
             let discarded = session.shared.login.discard_for_stop();
             let dropped = if running || discarded.is_some() {
-                queue::drain_for_stop(&session.shared, discarded.clone().unwrap_or_default())
+                queue::drain_for_stop(
+                    &session.shared,
+                    discarded.clone().unwrap_or_default(),
+                    DeviceOutcome::StoppedOnHost,
+                )
             } else {
                 DroppedQueue::default()
             };
@@ -1951,6 +2030,45 @@ impl SessionManager {
             serde_json::json!({ "subtype": "interrupt" }),
         );
         (written.map(|()| InterruptOutcome::Requested), dropped)
+    }
+
+    /// An Act device's Stop: what [`interrupt_returning`](Self::interrupt_returning)
+    /// does for the Mac's, then a note "Stopped from <device>" on the stopped
+    /// turn (ledgered, so a rebuild keeps it). When `turn_id` names a turn
+    /// that is not the one running, nothing is written: `NotRunning` (a
+    /// captured Stop cannot stop a later turn). Device entries the Stop drops
+    /// hear `StoppedOnHost`; the typed ones come back in the `DroppedQueue`.
+    pub fn interrupt_from_device(
+        &mut self,
+        tag: &str,
+        device_name: &str,
+        turn_id: Option<&str>,
+    ) -> (Result<InterruptOutcome>, DroppedQueue) {
+        if let (Some(wanted), Some(session)) = (turn_id, self.sessions.get(tag)) {
+            let running = {
+                let transcript = lock_recover(&session.shared.transcript);
+                transcript
+                    .recent_turns(1)
+                    .into_iter()
+                    .next()
+                    .filter(|t| !t.is_complete)
+                    .map(|t| t.id)
+            };
+            if running.as_deref() != Some(wanted) {
+                return (Ok(InterruptOutcome::NotRunning), DroppedQueue::default());
+            }
+        }
+        let (outcome, dropped) = self.interrupt_returning(tag);
+        if matches!(outcome, Ok(InterruptOutcome::Requested)) {
+            if let Some(session) = self.sessions.get(tag) {
+                emit_note(
+                    &session.shared,
+                    NoteKind::StoppedFromDevice,
+                    format!("Stopped from {device_name}"),
+                );
+            }
+        }
+        (outcome, dropped)
     }
 
     // ── attach / detach ─────────────────────────────────────────────────────
@@ -3590,6 +3708,18 @@ fn run_reader(
                             }
                         }
                     }
+                    // A device's message: the turn is labelled with the device
+                    // from the queue entry the daemon wrote, never from text.
+                    if replayed && !is_wake {
+                        if let Some(from) = login::bound_device(&shared) {
+                            let labelled = lock_recover(&shared.transcript)
+                                .set_sent_from(&turn.id, from.clone());
+                            if let Some(labelled) = labelled {
+                                *turn = labelled;
+                            }
+                            model_switch::ledger_sent_from(&shared, &from);
+                        }
+                    }
                     auth.begin_turn();
                     // The transcript read a notice origin from the prompt's
                     // text; only a turn the daemon wrote as a notice keeps it.
@@ -4244,6 +4374,9 @@ fn write_user_message(shared: &Shared, msg: &PendingMessage) -> Result<()> {
         if let Some(hook) = &msg.on_delivered {
             (hook.0)();
         }
+        if let Some(hook) = &msg.on_outcome {
+            hook.fire(DeviceOutcome::Delivered);
+        }
     }
     result
 }
@@ -4280,6 +4413,7 @@ fn write_user_message_framed(shared: &Shared, msg: &PendingMessage) -> Result<()
         shared,
         &PendingMessage {
             on_delivered: None,
+            on_outcome: None,
             ..msg.framed_with(text)
         },
         tracker_note,

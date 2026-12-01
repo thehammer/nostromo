@@ -81,6 +81,18 @@ pub enum RosterRefused {
     BootChanged,
 }
 
+/// Where a device stands on this satellite (see [`AcceptanceStore::standing`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Standing {
+    Accepted {
+        key: PublicKey,
+        name: String,
+        kind: DeviceKind,
+    },
+    NotAccepted,
+    Revoked,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AcceptError {
     /// The latest roster does not list this device (or there is no roster).
@@ -277,6 +289,44 @@ impl AcceptanceStore {
             device_id: r.device_id.clone(),
             key_id: r.key_id.clone(),
         })
+    }
+
+    /// Where a device stands for a signed action: accepted (with the pinned
+    /// key and the name and kind it was accepted under), revoked (a roster is
+    /// in force and does not list it), or not accepted (no roster, never
+    /// accepted, withdrawn here, or re-keyed).
+    pub fn standing(&self, device_id: &str) -> Standing {
+        if let Some((rec, key)) = self
+            .live_record(device_id)
+            .and_then(|r| Some((r, PublicKey::parse(&r.public_key)?)))
+        {
+            return Standing::Accepted {
+                key,
+                name: rec.name.clone(),
+                kind: rec.kind,
+            };
+        }
+        match &self.roster {
+            Some(r) if !r.iter().any(|e| e.device_id == device_id) => Standing::Revoked,
+            _ => Standing::NotAccepted,
+        }
+    }
+
+    /// The name this Mac knows `device_id` by (its acceptance record, else the
+    /// roster), for the activity log.
+    pub fn device_name(&self, device_id: &str) -> Option<String> {
+        self.file
+            .accepted
+            .iter()
+            .find(|r| r.device_id == device_id)
+            .map(|r| r.name.clone())
+            .or_else(|| {
+                self.roster
+                    .iter()
+                    .flatten()
+                    .find(|e| e.device_id == device_id)
+                    .map(|e| e.name.clone())
+            })
     }
 
     /// The key a satellite verifies the device's actions against (slice 2).

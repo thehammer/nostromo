@@ -284,6 +284,7 @@ impl PendingMessage {
             images: images.to_vec(),
             origin: PendingOrigin::User,
             on_delivered: None,
+            on_outcome: None,
             batch: None,
         }
     }
@@ -298,6 +299,7 @@ impl PendingMessage {
             images: Vec::new(),
             origin: PendingOrigin::Injected(injected),
             on_delivered: None,
+            on_outcome: None,
             batch: None,
         }
     }

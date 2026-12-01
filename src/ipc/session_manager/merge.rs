@@ -155,6 +155,7 @@ impl PendingMessage {
             images,
             origin: PendingOrigin::User,
             on_delivered: None,
+            on_outcome: None,
             batch: Some(Box::new(Batch { boundary, parts })),
         }
     }

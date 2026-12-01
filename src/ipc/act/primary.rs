@@ -1,0 +1,456 @@
+//! The primary's side of device actions: the first layer of checks, the
+//! forward to a personal satellite, and the way back.
+//!
+//! A paired device's `DeviceActSend` / `DeviceActStop` is checked here, in
+//! order, each refusal answered to the device at once (`refused` and a
+//! reason): the device holds Act (`not_act`); the host is connected
+//! (`host_unreachable`) and is not a `work` host (`egress_metadata`); the
+//! host accepted the device's current key (`not_accepted`); the text rules
+//! (`too_long`, `malformed`, `slash_command`); the action id (`malformed`);
+//! the signature against the registry's key, for the host named
+//! (`bad_proof`); freshness on the primary's clock (`expired`,
+//! `clock_skew`); and the device's rate limits across every host
+//! (`rate_limited`). An action id already forwarded (and not yet forgotten)
+//! is forwarded again as it is, without spending a message token: the
+//! satellite answers how it stands. The satellite checks everything again.
+//!
+//! A refusal that names a connected personal host is also sent to that host
+//! (`DeviceActAudit`) for its Device activity log, and the primary logs it in
+//! its own.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tracing::{info, warn};
+
+use super::activity_log::ActivityLog;
+use super::clock::ActClock;
+use super::proof;
+use super::rules::{check_fresh, check_text, Action, DeviceLimits};
+use super::{
+    ActKind, ActRefusal, ActState, ActivityEntry, ActivityKind, ACT_DEDUPE_TTL, ACT_MAX_RESENDS,
+    ACT_MAX_STATUS_IDS, ACT_OUTSTANDING_TTL,
+};
+use crate::ipc::devices::Egress;
+use crate::ipc::protocol::{ClientMsg, HostUnavailableReason, ServerMsg};
+use crate::ipc::router::{new_request_id, Bucket, Router, SatelliteRecord, Verdict};
+
+/// How long a status read waits for the satellite's answers.
+const STATUS_TTL: Duration = Duration::from_secs(30);
+
+/// Why an `act_reply` from a satellite was dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActReplyDrop {
+    /// No action of that id is outstanding (or asked about) for any host.
+    Unknown,
+    /// The id is another host's.
+    ForeignHost,
+    /// The record is a `work` satellite: it is never sent an action.
+    WorkHost,
+    /// Not a `DeviceActResult`.
+    WrongVariant,
+    /// Its `host` field is not the record's name.
+    WrongHostField,
+}
+
+/// Counts of dropped replies, by why (never content).
+#[derive(Debug, Default)]
+pub struct ActReplyDrops {
+    pub unknown: AtomicU64,
+    pub foreign_host: AtomicU64,
+    pub work_host: AtomicU64,
+    pub wrong_variant: AtomicU64,
+    pub wrong_host_field: AtomicU64,
+}
+
+impl ActReplyDrops {
+    fn count(&self, why: ActReplyDrop) {
+        let c = match why {
+            ActReplyDrop::Unknown => &self.unknown,
+            ActReplyDrop::ForeignHost => &self.foreign_host,
+            ActReplyDrop::WorkHost => &self.work_host,
+            ActReplyDrop::WrongVariant => &self.wrong_variant,
+            ActReplyDrop::WrongHostField => &self.wrong_host_field,
+        };
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn get(&self, why: ActReplyDrop) -> u64 {
+        match why {
+            ActReplyDrop::Unknown => &self.unknown,
+            ActReplyDrop::ForeignHost => &self.foreign_host,
+            ActReplyDrop::WorkHost => &self.work_host,
+            ActReplyDrop::WrongVariant => &self.wrong_variant,
+            ActReplyDrop::WrongHostField => &self.wrong_host_field,
+        }
+        .load(Ordering::Relaxed)
+    }
+}
+
+/// An action forwarded to a satellite and not yet forgotten.
+#[derive(Debug, Clone)]
+struct ActOutstanding {
+    device_id: String,
+    host: String,
+    kind: ActKind,
+    /// Forgotten after this (15 minutes after the forward, or 10 after its
+    /// last word).
+    expires: Instant,
+    last: Option<ActState>,
+    resends: u32,
+}
+
+#[derive(Default)]
+struct RouterState {
+    out: HashMap<String, ActOutstanding>,
+    /// Ids a status read asked a host about: (host, action id) to the device.
+    status: HashMap<(String, String), (String, Instant)>,
+    limits: HashMap<String, DeviceLimits>,
+    /// Audit notices per device: a flood of refusals is not echoed to the host.
+    audits: HashMap<String, Bucket>,
+}
+
+/// What the router needs from the hub it belongs to.
+pub trait ActHub {
+    /// The key a device holds Act with (`None`: no Act).
+    fn act_key(&self, device_id: &str) -> Option<proof::PublicKey>;
+    /// The device's name, for the log.
+    fn device_name(&self, device_id: &str) -> Option<String>;
+    /// Did `host`'s last report accept `device_id` under its current key?
+    fn host_accepts(&self, host: &str, device_id: &str) -> bool;
+    /// The host table.
+    fn router(&self) -> &Router;
+    /// Send `msg` to every live connection of `device_id`.
+    fn send_to_device(&self, device_id: &str, msg: ServerMsg);
+}
+
+pub struct ActRouter {
+    clock: Arc<ActClock>,
+    log: Arc<ActivityLog>,
+    state: Mutex<RouterState>,
+    pub drops: ActReplyDrops,
+}
+
+impl ActRouter {
+    pub fn new(clock: Arc<ActClock>, log: Arc<ActivityLog>) -> Self {
+        Self {
+            clock,
+            log,
+            state: Mutex::new(RouterState::default()),
+            drops: ActReplyDrops::default(),
+        }
+    }
+
+    pub fn clock(&self) -> &Arc<ActClock> {
+        &self.clock
+    }
+
+    /// The Device activity log it writes.
+    pub fn log(&self) -> &Arc<ActivityLog> {
+        &self.log
+    }
+
+    /// Outstanding actions (tests, diagnostics).
+    pub fn outstanding(&self) -> usize {
+        self.state.lock().unwrap().out.len()
+    }
+
+    /// A paired device's `DeviceActSend`, `DeviceActStop` or `DeviceActStatus`.
+    pub fn handle(&self, hub: &dyn ActHub, device_id: &str, msg: &ClientMsg) {
+        if let ClientMsg::DeviceActStatus { host, action_ids } = msg {
+            return self.status(hub, device_id, host, action_ids, msg);
+        }
+        let Some(action) = Action::of(msg) else {
+            return;
+        };
+        if let Err(reason) = self.check_and_forward(hub, device_id, &action, msg) {
+            self.refuse(hub, device_id, &action, reason);
+        }
+    }
+
+    fn check_and_forward(
+        &self,
+        hub: &dyn ActHub,
+        device_id: &str,
+        action: &Action<'_>,
+        msg: &ClientMsg,
+    ) -> Result<(), ActRefusal> {
+        let key = hub.act_key(device_id).ok_or(ActRefusal::NotAct)?;
+        match hub.router().host_egress(action.host) {
+            None => return Err(ActRefusal::HostUnreachable),
+            Some(Egress::Work) => return Err(ActRefusal::EgressMetadata),
+            Some(Egress::Personal) => {}
+        }
+        if !hub.host_accepts(action.host, device_id) {
+            return Err(ActRefusal::NotAccepted);
+        }
+        if let Some(text) = action.text {
+            check_text(text)?;
+        }
+        action.check_shape()?;
+        if !action.verify(&key, device_id, action.host) {
+            return Err(ActRefusal::BadProof);
+        }
+        check_fresh(action.proof.created_at_ms, self.clock.wall_ms())?;
+
+        let action_id = action.proof.action_id.as_str();
+        let now = self.clock.mono();
+        let mut st = self.state.lock().unwrap();
+        st.out.retain(|_, o| o.expires > now);
+        st.status.retain(|_, (_, due)| *due > now);
+        // Known: forwarded again as it is (the satellite says how it stands),
+        // without spending a message token.
+        if let Some(known) = st.out.get_mut(action_id) {
+            if known.device_id != device_id || known.host != action.host || known.kind != action.kind
+            {
+                return Err(ActRefusal::Malformed);
+            }
+            if known.resends >= ACT_MAX_RESENDS {
+                return Err(ActRefusal::RateLimited);
+            }
+            known.resends += 1;
+            drop(st);
+            info!(%action_id, "a device action sent again: forwarded as it is");
+            return self.forward(hub, device_id, action.host, msg);
+        }
+        st.limits.retain(|_, l| !l.is_idle(now));
+        let limits = st
+            .limits
+            .entry(device_id.to_string())
+            .or_insert_with(|| DeviceLimits::new(now));
+        if !limits.take_action(action.kind, now) {
+            return Err(ActRefusal::RateLimited);
+        }
+        st.out.insert(
+            action_id.to_string(),
+            ActOutstanding {
+                device_id: device_id.to_string(),
+                host: action.host.to_string(),
+                kind: action.kind,
+                expires: now + ACT_OUTSTANDING_TTL,
+                last: None,
+                resends: 0,
+            },
+        );
+        drop(st);
+        let forwarded = self.forward(hub, device_id, action.host, msg);
+        if forwarded.is_err() {
+            self.state.lock().unwrap().out.remove(action_id);
+        }
+        forwarded
+    }
+
+    fn forward(
+        &self,
+        hub: &dyn ActHub,
+        device_id: &str,
+        host: &str,
+        msg: &ClientMsg,
+    ) -> Result<(), ActRefusal> {
+        hub.router()
+            .send_act(host, new_request_id(), device_id, msg.clone())
+            .map_err(|why| match why {
+                HostUnavailableReason::EgressMetadata => ActRefusal::EgressMetadata,
+                _ => ActRefusal::HostUnreachable,
+            })
+    }
+
+    fn refuse(&self, hub: &dyn ActHub, device_id: &str, action: &Action<'_>, reason: ActRefusal) {
+        let action_id = action.proof.action_id.clone();
+        let now_ms = self.clock.wall_ms();
+        warn!(%action_id, host = action.host, reason = reason.as_str(), "a device action was refused on the primary");
+        hub.send_to_device(
+            device_id,
+            ServerMsg::DeviceActResult {
+                action_id: action_id.clone(),
+                host: action.host.to_string(),
+                state: ActState::Refused,
+                reason: Some(reason),
+                at_ms: now_ms,
+                server_time_ms: now_ms,
+            },
+        );
+        self.log.append(&ActivityEntry {
+            ts: self.clock.now_utc(),
+            device_id: device_id.to_string(),
+            device_name: hub.device_name(device_id).unwrap_or_default(),
+            host: action.host.to_string(),
+            tag: bounded(action.tag),
+            focus_label: None,
+            kind: ActivityKind::RefusedAction,
+            action_id: bounded(&action_id),
+            result: Some(ActState::Refused),
+            reason: Some(reason),
+        });
+        // The host it named hears it too, if it is a connected personal one.
+        let now = self.clock.mono();
+        let allowed = self
+            .state
+            .lock()
+            .unwrap()
+            .audits
+            .entry(device_id.to_string())
+            .or_insert_with(|| Bucket::new(1.0, 20.0, Duration::from_secs(u32::MAX as u64), now))
+            .take(now)
+            == Verdict::Allow;
+        if allowed && hub.router().host_egress(action.host) == Some(Egress::Personal) {
+            hub.router().send_server_to_host_if_personal(
+                action.host,
+                ServerMsg::DeviceActAudit {
+                    device_id: device_id.to_string(),
+                    tag: bounded(action.tag),
+                    kind: action.kind,
+                    action_id: bounded(&action_id),
+                    reason,
+                    at_ms: now_ms,
+                },
+            );
+        }
+    }
+
+    /// A device asks where its own actions on `host` stand: forwarded to the
+    /// host (which answers only for that device's ids), at most 20 ids.
+    fn status(
+        &self,
+        hub: &dyn ActHub,
+        device_id: &str,
+        host: &str,
+        action_ids: &[String],
+        msg: &ClientMsg,
+    ) {
+        if hub.act_key(device_id).is_none() {
+            return;
+        }
+        let now = self.clock.mono();
+        let ids: Vec<String> = action_ids
+            .iter()
+            .filter(|id| proof::is_action_id(id))
+            .take(ACT_MAX_STATUS_IDS)
+            .cloned()
+            .collect();
+        {
+            let mut st = self.state.lock().unwrap();
+            let limits = st
+                .limits
+                .entry(device_id.to_string())
+                .or_insert_with(|| DeviceLimits::new(now));
+            if !limits.take_status(now) {
+                return;
+            }
+            st.status.retain(|_, (_, due)| *due > now);
+            for id in &ids {
+                st.status.insert(
+                    (host.to_string(), id.clone()),
+                    (device_id.to_string(), now + STATUS_TTL),
+                );
+            }
+        }
+        let forwarded = ClientMsg::DeviceActStatus {
+            host: host.to_string(),
+            action_ids: ids,
+        };
+        let _ = msg;
+        if let Err(reason) =
+            hub.router()
+                .send_act(host, new_request_id(), device_id, forwarded)
+        {
+            hub.send_to_device(
+                device_id,
+                ServerMsg::HostUnavailable {
+                    host: host.to_string(),
+                    reason,
+                },
+            );
+        }
+    }
+
+    /// A satellite's `act_reply`. Delivered to every live connection of the
+    /// device only when it is a `DeviceActResult` for an action outstanding
+    /// (or asked about) for **that** host, from a personal record, naming the
+    /// record's own host; otherwise dropped and counted.
+    pub fn accept_act_reply(
+        &self,
+        hub: &dyn ActHub,
+        record: &SatelliteRecord,
+        msg: ServerMsg,
+    ) -> Result<(), ActReplyDrop> {
+        let result = self.judge_reply(record, msg);
+        match result {
+            Ok((device_id, msg)) => {
+                hub.send_to_device(&device_id, msg);
+                Ok(())
+            }
+            Err(why) => {
+                self.drops.count(why);
+                Err(why)
+            }
+        }
+    }
+
+    fn judge_reply(
+        &self,
+        record: &SatelliteRecord,
+        msg: ServerMsg,
+    ) -> Result<(String, ServerMsg), ActReplyDrop> {
+        if record.egress != Egress::Personal {
+            return Err(ActReplyDrop::WorkHost);
+        }
+        let ServerMsg::DeviceActResult {
+            action_id,
+            host,
+            state,
+            reason,
+            at_ms,
+            ..
+        } = msg
+        else {
+            return Err(ActReplyDrop::WrongVariant);
+        };
+        if host != record.name {
+            return Err(ActReplyDrop::WrongHostField);
+        }
+        let now = self.clock.mono();
+        let mut st = self.state.lock().unwrap();
+        st.out.retain(|_, o| o.expires > now);
+        st.status.retain(|_, (_, due)| *due > now);
+        let device_id = match st.out.get_mut(&action_id) {
+            Some(o) if o.host == record.name && state != ActState::Unknown => {
+                // Not forwarded again after its last word: kept 10 minutes to
+                // answer a re-send.
+                o.last = Some(state);
+                if state.is_terminal() {
+                    o.expires = now + ACT_DEDUPE_TTL;
+                }
+                o.device_id.clone()
+            }
+            found => {
+                let foreign = found.is_some();
+                match st.status.remove(&(record.name.clone(), action_id.clone())) {
+                    Some((device_id, _)) => device_id,
+                    None if foreign => return Err(ActReplyDrop::ForeignHost),
+                    None => return Err(ActReplyDrop::Unknown),
+                }
+            }
+        };
+        drop(st);
+        Ok((
+            device_id,
+            ServerMsg::DeviceActResult {
+                action_id,
+                host,
+                state,
+                reason,
+                at_ms,
+                server_time_ms: self.clock.wall_ms(),
+            },
+        ))
+    }
+}
+
+/// A device-supplied field as it goes into a log line or an audit: at most
+/// 128 characters, no control characters.
+fn bounded(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).take(128).collect()
+}

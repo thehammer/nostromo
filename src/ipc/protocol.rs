@@ -1179,6 +1179,8 @@ pub enum QueueEntryKindWire {
     Typed,
     /// The app composed it (a Tell notify, a work-item send, a seeded first message).
     App,
+    /// An Act device sent it (`device_name` says which). The Mac may take it back.
+    Device,
 }
 
 /// One queued message the client may show. `text` is exactly what will be written.
@@ -1196,7 +1198,10 @@ pub struct QueueEntryWire {
     /// The opaque `client_ref` the sender gave, echoed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_ref: Option<String>,
-    /// True only for a typed entry.
+    /// For a `device` entry: the device's name, from the daemon's own record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    /// True for a typed or a device entry.
     pub can_take_back: bool,
     /// Present, and equal, on the entries that will be written together as one
     /// frame (two or more typed messages merging); absent otherwise.
@@ -2717,6 +2722,42 @@ pub enum ClientMsg {
     /// A satellite's own verb up its uplink: the devices it has accepted.
     DeviceAcceptancesReport {
         accepted: Vec<crate::ipc::act::AcceptedDevice>,
+    },
+    /// An Act device sends `text` to focus `tag` on `host` (kind `send`, body
+    /// = the text's bytes). Handled by the act pre-dispatch hook for a
+    /// `Paired` peer only; checked on the primary, then by the satellite.
+    DeviceActSend {
+        host: String,
+        tag: String,
+        text: String,
+        proof: crate::ipc::act::ActProof,
+    },
+    /// An Act device stops the running turn of focus `tag` on `host` (kind
+    /// `stop`, body = `turn_id` or nothing: a Stop that names a turn cannot
+    /// stop a later one).
+    DeviceActStop {
+        host: String,
+        tag: String,
+        #[serde(default)]
+        turn_id: Option<String>,
+        proof: crate::ipc::act::ActProof,
+    },
+    /// An Act device asks where its own actions stand on `host` (at most 20
+    /// ids). Not signed and not an action; answered one `DeviceActResult` per id.
+    DeviceActStatus {
+        host: String,
+        action_ids: Vec<String>,
+    },
+    /// This satellite's Device activity log, newest last (operator app only,
+    /// with the connection's nonce). `since_ms` and `limit` narrow it.
+    DeviceActivityQuery {
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
     },
 
     // ── push notifications (W13) ──────────────────────────────────────────────
@@ -4349,6 +4390,34 @@ pub enum ServerMsg {
         pending: Vec<crate::ipc::act::ActRosterEntryView>,
         accepted: Vec<crate::ipc::act::AcceptedDeviceView>,
     },
+    /// To the device that sent it (every live connection of that device, and
+    /// no one else): where action `action_id` on `host` stands. `reason` only
+    /// with `refused`. Also the satellite's answer up its uplink (`act_reply`).
+    DeviceActResult {
+        action_id: String,
+        host: String,
+        state: crate::ipc::act::ActState,
+        #[serde(default)]
+        reason: Option<crate::ipc::act::ActRefusal>,
+        at_ms: u64,
+        server_time_ms: u64,
+    },
+    /// Primary to a personal satellite only (an uplink `server` frame): the
+    /// primary refused an action addressed to this host, for its Device
+    /// activity log. Never text.
+    DeviceActAudit {
+        device_id: String,
+        tag: String,
+        kind: crate::ipc::act::ActKind,
+        action_id: String,
+        reason: crate::ipc::act::ActRefusal,
+        at_ms: u64,
+    },
+    /// A satellite to its own operator app: its Device activity log.
+    DeviceActivity {
+        request_id: String,
+        entries: Vec<crate::ipc::act::ActivityEntry>,
+    },
 
     /// Updates on `topic` between `from` and `to` (inclusive `seq` bounds) were
     /// not delivered to this connection: refresh the topic's state. Never
@@ -4655,6 +4724,7 @@ mod tests {
                 blocks: vec![],
                 is_complete: false,
                 user_parts: Vec::new(),
+                sent_from: None,
                 origin: None,
             }],
             host: None,
@@ -4669,6 +4739,7 @@ mod tests {
                     blocks: vec![],
                     is_complete: false,
                     user_parts: Vec::new(),
+                    sent_from: None,
                     origin: None,
                 },
             },
@@ -10609,6 +10680,7 @@ mod slash_commands_wire_tests {
             blocks: vec![],
             is_complete: true,
             user_parts: Vec::new(),
+            sent_from: None,
             origin: Some(TurnOrigin::LocalCommand {
                 command: "context".into(),
                 args: String::new(),
@@ -11246,6 +11318,7 @@ mod merged_turns_wire_tests {
                         "oh and backfill the rows".into(),
                         "use the new column name".into(),
                     ],
+                    sent_from: None,
                 },
             },
             host: None,

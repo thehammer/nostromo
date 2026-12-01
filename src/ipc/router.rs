@@ -309,6 +309,9 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::DeviceActState { .. }
         | ServerMsg::DeviceActRoster { .. }
         | ServerMsg::DeviceActAcceptances { .. }
+        | ServerMsg::DeviceActResult { .. }
+        | ServerMsg::DeviceActAudit { .. }
+        | ServerMsg::DeviceActivity { .. }
         | ServerMsg::Hosts { .. }
         | ServerMsg::HostUnavailable { .. }
         | ServerMsg::Gap { .. }
@@ -549,6 +552,9 @@ pub struct UplinkLimits {
     /// `client` frames (the satellite's own verbs) per second, and the burst.
     pub client_rate: f64,
     pub client_burst: f64,
+    /// `act_reply` frames (where a device action stands) per second, and the burst.
+    pub act_reply_rate: f64,
+    pub act_reply_burst: f64,
     /// How long over the limit, in a row, closes the uplink with 1008.
     pub sustain: Duration,
 }
@@ -563,6 +569,8 @@ impl Default for UplinkLimits {
             reply_burst: 400.0,
             client_rate: 10.0,
             client_burst: 30.0,
+            act_reply_rate: 50.0,
+            act_reply_burst: 100.0,
             sustain: Duration::from_secs(30),
         }
     }
@@ -778,6 +786,38 @@ impl Router {
         }
     }
 
+    /// The egress of connected host `name`, if it is connected.
+    pub fn host_egress(&self, name: &str) -> Option<Egress> {
+        self.inner.lock().unwrap().hosts.get(name).map(|u| u.egress)
+    }
+
+    /// Send a device's action to connected **personal** host `name`. A `work`
+    /// host is never sent one (`EgressMetadata`); an absent host is
+    /// `NotConnected`.
+    pub fn send_act(
+        &self,
+        name: &str,
+        id: String,
+        device_id: &str,
+        msg: ClientMsg,
+    ) -> Result<(), HostUnavailableReason> {
+        let inner = self.inner.lock().unwrap();
+        let up = inner
+            .hosts
+            .get(name)
+            .ok_or(HostUnavailableReason::NotConnected)?;
+        if up.egress != Egress::Personal {
+            return Err(HostUnavailableReason::EgressMetadata);
+        }
+        up.tx
+            .send(UplinkFrame::Act {
+                id,
+                device_id: device_id.to_string(),
+                msg,
+            })
+            .map_err(|_| HostUnavailableReason::NotConnected)
+    }
+
     /// Routed requests currently outstanding (all hosts).
     pub fn outstanding(&self) -> usize {
         self.inner.lock().unwrap().out.len()
@@ -819,6 +859,20 @@ impl Router {
         requester: &UnboundedSender<ServerMsg>,
         conn_key: &str,
         now: Instant,
+    ) -> Routed {
+        self.route_for_device(host, msg, requester, conn_key, now, None)
+    }
+
+    /// [`Self::route`] for a read a paired device asked: the request carries
+    /// `device_id` (display only, never authorisation).
+    pub fn route_for_device(
+        &self,
+        host: &str,
+        msg: ClientMsg,
+        requester: &UnboundedSender<ServerMsg>,
+        conn_key: &str,
+        now: Instant,
+        device_id: Option<&str>,
     ) -> Routed {
         let Some(verb) = verb_of(&msg) else {
             return Routed::NotRoutable;
@@ -888,6 +942,7 @@ impl Router {
                 inner.out.remove(&id);
                 let _ = host_tx.send(UplinkFrame::Request {
                     id,
+                    device_id: None,
                     msg: without_host(msg),
                 });
             }
@@ -927,6 +982,7 @@ impl Router {
         if host_tx
             .send(UplinkFrame::Request {
                 id: id.clone(),
+                device_id: device_id.map(String::from),
                 msg: without_host(msg),
             })
             .is_err()
@@ -956,6 +1012,7 @@ impl Router {
                 if let (Some(tag), Some(up)) = (o.tag, inner.hosts.get(&o.host)) {
                     let _ = up.tx.send(UplinkFrame::Request {
                         id,
+                        device_id: None,
                         msg: ClientMsg::SessionDetach { tag, host: None },
                     });
                 }
@@ -1084,7 +1141,7 @@ impl Router {
     }
 }
 
-fn new_request_id() -> String {
+pub fn new_request_id() -> String {
     let mut bytes = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
@@ -1267,7 +1324,7 @@ mod tests {
             Routed::Sent
         );
         match pers_rx.try_recv().unwrap() {
-            UplinkFrame::Request { id, msg } => {
+            UplinkFrame::Request { id, msg, .. } => {
                 assert!(!id.is_empty());
                 assert_eq!(client_host(&msg), None, "the host is stripped");
             }
@@ -2366,6 +2423,7 @@ mod tests {
                 is_complete: true,
                 origin: None,
                 user_parts: Vec::new(),
+                sent_from: None,
             }],
             host: host.map(String::from),
         }

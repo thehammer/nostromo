@@ -2160,6 +2160,7 @@ async fn session_transcript_frames_for_a_sensitive_tag_are_never_broadcast_to_a_
         blocks: vec![],
         is_complete: false,
         user_parts: Vec::new(),
+        sent_from: None,
         origin: None,
     };
     for tag in ["fred", "teri", W] {
@@ -7469,6 +7470,7 @@ mod model_switching {
                 kind: NoteKind::ModelChanged,
                 text: "Model changed to Sonnet (from Haiku) by you.".into(),
                 ts: chrono::Utc::now(),
+                device_kind: None,
             },
         )
         .unwrap();

@@ -1446,6 +1446,7 @@ async fn a_primary_cannot_accept_a_device_for_its_satellites_human() {
     for (i, accept) in [true, false].into_iter().enumerate() {
         fake.send(&UplinkFrame::Request {
             id: format!("forged{i}"),
+            device_id: None,
             msg: ClientMsg::DeviceActAccept {
                 request_id: "r".into(),
                 device_id: "dev_crafted".into(),
@@ -1458,6 +1459,7 @@ async fn a_primary_cannot_accept_a_device_for_its_satellites_human() {
     // A real read, answered after the forged ones were handled.
     fake.send(&UplinkFrame::Request {
         id: "read1".into(),
+        device_id: None,
         msg: ClientMsg::SessionList { host: None },
     });
     fake.wait_for("the answer to the read", |f| {

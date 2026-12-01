@@ -384,6 +384,7 @@ fn turn_with(origin: Option<TurnOrigin>) -> Turn {
         blocks: vec![],
         is_complete: false,
         user_parts: Vec::new(),
+        sent_from: None,
         origin,
     }
 }

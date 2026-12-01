@@ -27,16 +27,36 @@ pub enum UplinkFrame {
     Reply { id: String, msg: ServerMsg },
     /// Primary to satellite: anything the primary's handler writes.
     Server { msg: ServerMsg },
-    /// Primary to satellite: a routed read.
-    Request { id: String, msg: ClientMsg },
+    /// Primary to satellite: a routed read. `device_id` names the paired
+    /// device that asked (display only, never authorisation).
+    Request {
+        id: String,
+        msg: ClientMsg,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_id: Option<String>,
+    },
+    /// Primary to a **personal** satellite only: a device's signed action
+    /// (`DeviceActSend`, `DeviceActStop`) or its status read, from
+    /// `device_id`. The satellite checks everything again; `id` is opaque.
+    Act {
+        id: String,
+        device_id: String,
+        msg: ClientMsg,
+    },
+    /// Satellite to primary: where an action stands (`DeviceActResult`).
+    ActReply { msg: ServerMsg },
 }
 
 impl UplinkFrame {
-    /// May a satellite send this frame? Only the first three tags.
+    /// May a satellite send this frame? `client`, `publish`, `reply` and
+    /// `act_reply` only.
     pub fn is_from_satellite(&self) -> bool {
         matches!(
             self,
-            UplinkFrame::Client { .. } | UplinkFrame::Publish { .. } | UplinkFrame::Reply { .. }
+            UplinkFrame::Client { .. }
+                | UplinkFrame::Publish { .. }
+                | UplinkFrame::Reply { .. }
+                | UplinkFrame::ActReply { .. }
         )
     }
 }
@@ -63,8 +83,26 @@ mod tests {
         let down = UplinkFrame::Request {
             id: "x".into(),
             msg: ClientMsg::Ping,
+            device_id: None,
         };
         assert!(!down.is_from_satellite());
+        let json = serde_json::to_string(&down).unwrap();
+        assert!(!json.contains("device_id"), "absent when unset: {json}");
+        let act = UplinkFrame::Act {
+            id: "x".into(),
+            device_id: "dev".into(),
+            msg: ClientMsg::Ping,
+        };
+        assert!(!act.is_from_satellite());
+        let json = serde_json::to_string(&act).unwrap();
+        assert!(json.contains(r#""uplink":"act""#), "{json}");
+        let reply = UplinkFrame::ActReply {
+            msg: ServerMsg::Pong,
+        };
+        assert!(reply.is_from_satellite());
+        assert!(serde_json::to_string(&reply)
+            .unwrap()
+            .contains(r#""uplink":"act_reply""#));
         let down = UplinkFrame::Server {
             msg: ServerMsg::Pong,
         };
