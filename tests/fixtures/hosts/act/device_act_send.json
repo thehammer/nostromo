@@ -1,0 +1,11 @@
+{
+  "type": "device_act_send",
+  "host": "studio",
+  "tag": "cody-1",
+  "text": "Run the tests again, please.",
+  "proof": {
+    "action_id": "6f1b0f6e-6f0c-4a39-8d55-0c4b1f0a9a11",
+    "created_at_ms": 1795000000000,
+    "sig": "MEQCIG-qlmKxjW9Du5pqz2aSQxpYIRpYZTQIW9gsYTxBJSArAiABlxyyl5wdT7ihU2cYQYhNmBrQD0OtR4gvKXoKR598lQ"
+  }
+}

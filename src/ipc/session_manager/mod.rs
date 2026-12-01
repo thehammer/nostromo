@@ -265,7 +265,7 @@ impl OutcomeHook {
         Self(Arc::new(f))
     }
 
-    fn fire(&self, outcome: DeviceOutcome) {
+    pub fn fire(&self, outcome: DeviceOutcome) {
         (self.0)(outcome)
     }
 }

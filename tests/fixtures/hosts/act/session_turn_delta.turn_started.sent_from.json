@@ -1,0 +1,19 @@
+{
+  "type": "session_turn_delta",
+  "tag": "cody-1",
+  "delta": {
+    "delta": "turn_started",
+    "turn": {
+      "id": "t7",
+      "user_input": "Run the tests again, please.",
+      "timestamp": null,
+      "blocks": [],
+      "is_complete": false,
+      "sent_from": {
+        "device_name": "Ada's iPhone",
+        "device_kind": "iphone"
+      }
+    }
+  },
+  "host": "studio"
+}
