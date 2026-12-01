@@ -541,7 +541,8 @@ mod tests {
         let (d, mut s) = store();
         let k = TestKey::new().public();
         apply(&mut s, &[entry("d", &k)]);
-        s.accept("d", &key_id(&k), "ada@studio", Utc::now()).unwrap();
+        s.accept("d", &key_id(&k), "ada@studio", Utc::now())
+            .unwrap();
 
         let (_, accepted) = halves(s.view(None));
         assert_eq!(accepted[0].accepted_by.as_deref(), Some("ada@studio"));
@@ -594,7 +595,9 @@ mod tests {
         );
         let (pending, accepted) = halves(s.view(None));
         assert!(pending.is_empty() && accepted.is_empty());
-        assert!(matches!(s.report(), ClientMsg::DeviceAcceptancesReport { accepted } if accepted.is_empty()));
+        assert!(
+            matches!(s.report(), ClientMsg::DeviceAcceptancesReport { accepted } if accepted.is_empty())
+        );
     }
 
     #[test]
@@ -714,7 +717,10 @@ mod tests {
         );
         let (pending, _) = halves(s.view(None));
         assert_eq!(
-            pending.iter().map(|p| p.device_id.as_str()).collect::<Vec<_>>(),
+            pending
+                .iter()
+                .map(|p| p.device_id.as_str())
+                .collect::<Vec<_>>(),
             ["real"],
             "the off-curve key is not offered to the human"
         );

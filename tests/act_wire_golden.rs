@@ -75,8 +75,7 @@ impl Key {
     fn fixed(pkcs8_b64: &str) -> Self {
         let rng = SystemRandom::new();
         let der = STANDARD.decode(pkcs8_b64).unwrap();
-        let pair =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &der, &rng).unwrap();
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &der, &rng).unwrap();
         Self { pair, rng }
     }
 
@@ -95,7 +94,13 @@ impl Key {
     fn fingerprint(&self) -> String {
         let digest = Sha256::digest(self.public_bytes());
         let hex: String = digest[..8].iter().map(|b| format!("{b:02X}")).collect();
-        format!("{} {} {} {}", &hex[..4], &hex[4..8], &hex[8..12], &hex[12..])
+        format!(
+            "{} {} {} {}",
+            &hex[..4],
+            &hex[4..8],
+            &hex[8..12],
+            &hex[12..]
+        )
     }
 
     fn proof_for(&self, device_id: &str, grant_id: &str, challenge: &str) -> String {
@@ -273,10 +278,10 @@ fn offer_parts(m: &ServerMsg) -> (String, String, DateTime<Utc>) {
         } => {
             assert_eq!(grant_id.len(), 22, "{grant_id}");
             assert_eq!(challenge.len(), 43, "{challenge}");
-            assert!(grant_id.chars().chain(challenge.chars()).all(|c| c
-                .is_ascii_alphanumeric()
-                || c == '-'
-                || c == '_'));
+            assert!(grant_id
+                .chars()
+                .chain(challenge.chars())
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
             (grant_id.clone(), challenge.clone(), *expires_at)
         }
         other => panic!("not an offer: {other:?}"),
@@ -353,12 +358,22 @@ async fn fixtures() -> Fixtures {
         &key_a.proof_for(&ada, &grant, &chal),
     );
     let act_state = take(&mut ada_rx, "the Act state", |m| {
-        matches!(m, ServerMsg::DeviceActState { tier: ActTier::Act, .. })
+        matches!(
+            m,
+            ServerMsg::DeviceActState {
+                tier: ActTier::Act,
+                ..
+            }
+        )
     })
     .await;
     // What a personal satellite is sent now.
     let roster = match w.hub.roster_msg() {
-        ServerMsg::DeviceActRoster { boot: b, seq, devices } => {
+        ServerMsg::DeviceActRoster {
+            boot: b,
+            seq,
+            devices,
+        } => {
             assert_eq!(b.len(), 16, "{b}");
             assert!(seq > 0);
             ServerMsg::DeviceActRoster {
@@ -455,7 +470,13 @@ async fn fixtures() -> Fixtures {
         &key_b.proof_for(&rival, &g, &c),
     );
     let contested = take(&mut rival_rx, "the contest", |m| {
-        matches!(m, ServerMsg::DeviceActState { alert: Some(ActAlert::Contested), .. })
+        matches!(
+            m,
+            ServerMsg::DeviceActState {
+                alert: Some(ActAlert::Contested),
+                ..
+            }
+        )
     })
     .await;
     let contested_notice = take_broadcast(&mut w2.broadcast, "the contested notice", |m| {
@@ -501,7 +522,13 @@ async fn fixtures() -> Fixtures {
         &key_a.proof_for(&late, &g, &c),
     );
     let lapsed = take(&mut reply, "the lapsed answer", |m| {
-        matches!(m, ServerMsg::DeviceActState { alert: Some(ActAlert::Lapsed), .. })
+        matches!(
+            m,
+            ServerMsg::DeviceActState {
+                alert: Some(ActAlert::Lapsed),
+                ..
+            }
+        )
     })
     .await;
 
@@ -611,10 +638,7 @@ async fn fixtures() -> Fixtures {
     ];
 
     let server = vec![
-        (
-            "frame-device-act-offer.json",
-            normalised_offer(offer),
-        ),
+        ("frame-device-act-offer.json", normalised_offer(offer)),
         (
             "frame-device-act-state-watch.json",
             normalised_state(watch_state),
@@ -872,7 +896,9 @@ async fn the_fixtures_carry_the_contracts_own_arithmetic_for_the_fixed_key() {
         other => panic!("{other:?}"),
     }
     match frame("frame-device-act-state-act-hosts-accepted.json") {
-        ServerMsg::DeviceActState { hosts_accepted, .. } => assert_eq!(hosts_accepted.clone(), ["sendai"]),
+        ServerMsg::DeviceActState { hosts_accepted, .. } => {
+            assert_eq!(hosts_accepted.clone(), ["sendai"])
+        }
         other => panic!("{other:?}"),
     }
 }

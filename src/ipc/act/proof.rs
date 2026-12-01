@@ -372,7 +372,8 @@ mod tests {
             assert_eq!(groups.len(), 4, "{fp}");
             assert!(
                 groups.iter().all(|g| g.len() == 4
-                    && g.chars().all(|c| c.is_ascii_digit() || ('A'..='F').contains(&c))),
+                    && g.chars()
+                        .all(|c| c.is_ascii_digit() || ('A'..='F').contains(&c))),
                 "{fp}"
             );
         }

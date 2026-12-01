@@ -831,7 +831,11 @@ impl UplinkRelay {
         };
         if let Err(refused) = store.apply_roster(boot, seq, &devices) {
             // Not applied: what is in force stays, and nothing is reported.
-            tracing::warn!(seq, ?refused, "a stale or foreign device roster was refused");
+            tracing::warn!(
+                seq,
+                ?refused,
+                "a stale or foreign device roster was refused"
+            );
             return;
         }
         let report = store.report();

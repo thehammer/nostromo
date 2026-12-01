@@ -2185,7 +2185,10 @@ async fn once_the_device_confirmed_a_connecting_phone_is_not_offered_the_grant_a
 
     let mut again = reconnect(&primary, &phone).await;
     let (state, offer) = first_frames(&mut again);
-    assert_eq!((state.tier, state.key_id), (ActTier::Act, Some(key.key_id())));
+    assert_eq!(
+        (state.tier, state.key_id),
+        (ActTier::Act, Some(key.key_id()))
+    );
     assert!(offer.is_none(), "a granted raise was offered again");
 }
 
@@ -2453,7 +2456,10 @@ async fn a_paired_phone_and_a_tcp_peer_cannot_raise_or_withdraw_act() {
         (holder.id.clone(), ActTierChange::Watch),
         ("Holder".to_string(), ActTierChange::Watch),
     ];
-    for (who, conn) in [("a paired phone", &mut meddler.conn), ("a TCP peer", &mut tcp)] {
+    for (who, conn) in [
+        ("a paired phone", &mut meddler.conn),
+        ("a TCP peer", &mut tcp),
+    ] {
         for (device, tier) in &attempts {
             conn.send(&ClientMsg::DeviceSetTier {
                 request_id: request_id(),
@@ -2508,7 +2514,9 @@ async fn a_paired_phone_and_a_tcp_peer_cannot_raise_or_withdraw_act() {
         phone.conn.sync().await;
         let frames = phone.conn.take_all();
         assert!(
-            frames.iter().all(|m| !matches!(m, ServerMsg::DeviceActOffer { .. })),
+            frames
+                .iter()
+                .all(|m| !matches!(m, ServerMsg::DeviceActOffer { .. })),
             "{frames:#?}"
         );
         assert!(
@@ -2521,9 +2529,7 @@ async fn a_paired_phone_and_a_tcp_peer_cannot_raise_or_withdraw_act() {
     }
     // The holder still holds Act, with the same key.
     assert_eq!(
-        primary
-            .registry
-            .act_tier(&holder.id, Instant::now()),
+        primary.registry.act_tier(&holder.id, Instant::now()),
         (ActTier::Act, Some(key.key_id()))
     );
 }
@@ -2680,7 +2686,10 @@ async fn the_primary_numbers_its_rosters_upwards_and_a_restart_has_a_new_boot_an
     let stamps: Vec<(String, u64)> = (0..5).map(|_| stamp(primary.hub.roster_msg())).collect();
     let (boot, last) = stamps.last().cloned().unwrap();
     assert!(!boot.is_empty());
-    assert!(stamps.iter().all(|(b, _)| *b == boot), "one boot: {stamps:?}");
+    assert!(
+        stamps.iter().all(|(b, _)| *b == boot),
+        "one boot: {stamps:?}"
+    );
     assert!(
         stamps.windows(2).all(|w| w[0].1 < w[1].1),
         "strictly increasing: {stamps:?}"
@@ -2741,7 +2750,10 @@ async fn every_roster_the_primary_sends_a_personal_satellite_is_numbered_above_t
         rosters.len() >= 3,
         "one on connect, one per change: {rosters:?}"
     );
-    assert!(rosters.iter().all(|(b, _)| *b == rosters[0].0), "{rosters:?}");
+    assert!(
+        rosters.iter().all(|(b, _)| *b == rosters[0].0),
+        "{rosters:?}"
+    );
     assert!(
         rosters.windows(2).all(|w| w[0].1 < w[1].1),
         "strictly increasing: {rosters:?}"
@@ -3115,7 +3127,12 @@ async fn device_act_says_two_devices_answered_when_the_daemon_says_so_before_the
     daemon.say.send(stub_list(ActTier::Watch)).unwrap();
 
     assert_eq!(ended(command, &printed).await, device_cli::EXIT_FAILED);
-    assert_eq!(endings_in(&printed.text()), ["contested"], "{}", printed.text());
+    assert_eq!(
+        endings_in(&printed.text()),
+        ["contested"],
+        "{}",
+        printed.text()
+    );
 }
 
 #[tokio::test]
@@ -3126,7 +3143,12 @@ async fn device_act_says_bad_proofs_when_the_daemon_says_so_before_the_list() {
     daemon.say.send(stub_list(ActTier::Watch)).unwrap();
 
     assert_eq!(ended(command, &printed).await, device_cli::EXIT_FAILED);
-    assert_eq!(endings_in(&printed.text()), ["bad proofs"], "{}", printed.text());
+    assert_eq!(
+        endings_in(&printed.text()),
+        ["bad proofs"],
+        "{}",
+        printed.text()
+    );
 }
 
 #[tokio::test]
@@ -3140,5 +3162,10 @@ async fn a_contest_about_another_device_does_not_become_this_raises_reason() {
     daemon.say.send(stub_list(ActTier::Watch)).unwrap();
 
     assert_eq!(ended(command, &printed).await, device_cli::EXIT_FAILED);
-    assert_eq!(endings_in(&printed.text()), ["cancelled"], "{}", printed.text());
+    assert_eq!(
+        endings_in(&printed.text()),
+        ["cancelled"],
+        "{}",
+        printed.text()
+    );
 }

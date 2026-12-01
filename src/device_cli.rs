@@ -784,7 +784,8 @@ mod tests {
 
     #[test]
     fn only_the_confirmed_line_names_act_as_held() {
-        assert!(act_confirmed_line("iPhone", Some("4F2A 91C3 7B10 E5D2")).contains("4F2A 91C3 7B10 E5D2"));
+        assert!(act_confirmed_line("iPhone", Some("4F2A 91C3 7B10 E5D2"))
+            .contains("4F2A 91C3 7B10 E5D2"));
         assert!(ACT_LAPSED_LINE.contains("Watch"));
         assert!(ACT_CONTESTED_LINE.contains("raise again"));
     }
