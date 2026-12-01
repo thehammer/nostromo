@@ -108,6 +108,8 @@ regex = "1"
 sha2 = "0.10"
 # Device tokens and pairing codes (src/ipc/devices.rs, pairing.rs).
 rand = "0.8"
+# P-256 verification of device Act proofs, src/ipc/act.
+ring = "0.17"
 # The terminal QR printed by `nostromo device pair`.
 qrcode = { version = "0.14", default-features = false }
 

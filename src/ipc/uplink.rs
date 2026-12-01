@@ -30,6 +30,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, error, info, warn};
 
 use crate::config::SatelliteSetup;
+use crate::ipc::act::acceptances::{self, AcceptError, AcceptanceStore};
 use crate::ipc::chat_safe::{chat_safe, is_chat_safe};
 use crate::ipc::devices::{Egress, SatelliteAdmin};
 use crate::ipc::peer::{
@@ -671,6 +672,8 @@ struct RelayedRequest {
     /// For a relayed `DevicePairCancel`: the pairing it cancels. The primary
     /// answers a cancel with the pairing's outcome, not under the request id.
     cancel_of: Option<String>,
+    /// A `DeviceSetTier`: answered by the next `Devices` frame on success.
+    is_tier: bool,
 }
 
 #[derive(Default)]
@@ -720,6 +723,18 @@ fn send_cancel(up: &mpsc::Sender<UplinkFrame>, frame: UplinkFrame) {
 pub struct UplinkRelay {
     local: SatelliteAdmin,
     state: Mutex<RelayState>,
+    /// This satellite's device acceptances (see `ipc::act::acceptances`).
+    /// Lock order: `state`, then this.
+    acceptances: Mutex<Acceptances>,
+}
+
+/// The acceptance store, and the local operator-app connections that follow it.
+/// `store` is `None` on a `work` satellite (it ignores a roster and never
+/// reports) and when the file on disk could not be read.
+#[derive(Default)]
+struct Acceptances {
+    store: Option<AcceptanceStore>,
+    followers: HashMap<String, LocalTx>,
 }
 
 impl UplinkRelay {
@@ -727,7 +742,124 @@ impl UplinkRelay {
         Arc::new(Self {
             local,
             state: Mutex::new(RelayState::default()),
+            acceptances: Mutex::new(Acceptances::default()),
         })
+    }
+
+    /// Give a `personal` satellite its acceptance store. A `work` satellite
+    /// gets none: it ignores the roster and never reports.
+    pub fn enable_acceptances(&self, store: AcceptanceStore) {
+        self.acceptances.lock().unwrap().store = Some(store);
+    }
+
+    /// Accept (or withdraw) a device on this Mac: persist, report up, and show
+    /// the local operator apps. Effective at once.
+    pub fn accept_device(
+        &self,
+        device_id: &str,
+        key_id: &str,
+        accept: bool,
+    ) -> Result<(), &'static str> {
+        let up = self.state.lock().unwrap().up.clone();
+        let mut a = self.acceptances.lock().unwrap();
+        let Some(store) = a.store.as_mut() else {
+            return Err("not_available");
+        };
+        let now = chrono::Utc::now();
+        let done = if accept {
+            store.accept(device_id, key_id, &acceptances::accepted_by_label(), now)
+        } else {
+            store.withdraw(device_id, now)
+        };
+        // A failed save leaves the change in memory (like a revoke): report it anyway.
+        let saved_in_memory = matches!(done, Ok(()) | Err(AcceptError::NotSaved));
+        let report = store.report();
+        let view = store.view(None);
+        if saved_in_memory {
+            for tx in a.followers.values() {
+                let _ = tx.send(view.clone());
+            }
+        }
+        drop(a);
+        if saved_in_memory {
+            if let Some(up) = up {
+                send_cancel(&up, UplinkFrame::Client { msg: report });
+            }
+        }
+        done.map_err(|e| e.reason())
+    }
+
+    /// What this satellite's operator app shows; the asking connection then
+    /// follows later changes.
+    pub fn acceptances_view(&self, request_id: Option<String>) -> ServerMsg {
+        let a = self.acceptances.lock().unwrap();
+        match &a.store {
+            Some(store) => store.view(request_id),
+            None => ServerMsg::DeviceActAcceptances {
+                request_id,
+                pending: vec![],
+                accepted: vec![],
+            },
+        }
+    }
+
+    /// A local operator-app connection follows acceptance changes.
+    pub fn follow_acceptances(&self, conn_key: &str, tx: &LocalTx) {
+        self.acceptances
+            .lock()
+            .unwrap()
+            .followers
+            .insert(conn_key.to_string(), tx.clone());
+    }
+
+    /// Whether `device_id` is accepted on this Mac now (see `AcceptanceStore::is_accepted`).
+    pub fn is_accepted(&self, device_id: &str) -> Option<crate::ipc::act::AcceptedDevice> {
+        self.acceptances
+            .lock()
+            .unwrap()
+            .store
+            .as_ref()
+            .and_then(|s| s.is_accepted(device_id))
+    }
+
+    /// The primary's roster: apply it, report what is accepted, show the apps.
+    fn on_roster(&self, boot: &str, seq: u64, devices: Vec<crate::ipc::act::ActRosterEntry>) {
+        let up = self.state.lock().unwrap().up.clone();
+        let mut a = self.acceptances.lock().unwrap();
+        let Some(store) = a.store.as_mut() else {
+            return;
+        };
+        if let Err(refused) = store.apply_roster(boot, seq, &devices) {
+            // Not applied: what is in force stays, and nothing is reported.
+            tracing::warn!(
+                seq,
+                ?refused,
+                "a stale or foreign device roster was refused"
+            );
+            return;
+        }
+        let report = store.report();
+        let view = store.view(None);
+        for tx in a.followers.values() {
+            let _ = tx.send(view.clone());
+        }
+        drop(a);
+        if let Some(up) = up {
+            send_cancel(&up, UplinkFrame::Client { msg: report });
+        }
+    }
+
+    /// The uplink is gone: nothing is accepted until the next roster.
+    fn acceptances_down(&self) {
+        let mut a = self.acceptances.lock().unwrap();
+        let Some(store) = a.store.as_mut() else {
+            return;
+        };
+        store.clear_roster();
+        let view = store.view(None);
+        for tx in a.followers.values() {
+            let _ = tx.send(view.clone());
+        }
     }
 
     /// The level a verb is judged at: what the primary granted, narrowed by
@@ -743,6 +875,13 @@ impl UplinkRelay {
             ClientMsg::DeviceRevoke { .. } | ClientMsg::DevicePairCancel { .. } => {
                 level.rank() >= SatelliteAdmin::RevokeOnly.rank()
             }
+            // Raising Act needs `full`; withdrawing narrows, so `revoke_only` may.
+            ClientMsg::DeviceSetTier { tier, .. } => match tier {
+                crate::ipc::act::ActTierChange::Act => level == SatelliteAdmin::Full,
+                crate::ipc::act::ActTierChange::Watch => {
+                    level.rank() >= SatelliteAdmin::RevokeOnly.rank()
+                }
+            },
             // A device code needs `full`; an enrolment is never made from a satellite.
             ClientMsg::DevicePairStart { satellite, .. } => {
                 satellite.is_none() && level == SatelliteAdmin::Full
@@ -781,7 +920,8 @@ impl UplinkRelay {
                 *request_id = up_id.clone();
                 *origin = Some(conn_key.to_string());
             }
-            ClientMsg::DeviceRevoke { request_id, .. } => *request_id = up_id.clone(),
+            ClientMsg::DeviceRevoke { request_id, .. }
+            | ClientMsg::DeviceSetTier { request_id, .. } => *request_id = up_id.clone(),
             ClientMsg::DeviceList { .. } => {}
             _ => return refuse(NOT_PERMITTED),
         }
@@ -789,6 +929,7 @@ impl UplinkRelay {
             ClientMsg::DevicePairCancel { pairing_id, .. } => Some(pairing_id.clone()),
             _ => None,
         };
+        let is_tier = matches!(msg, ClientMsg::DeviceSetTier { .. });
         if matches!(msg, ClientMsg::DeviceList { .. }) {
             let now = Instant::now();
             st.lists
@@ -802,6 +943,7 @@ impl UplinkRelay {
                     original_id: original_id.clone(),
                     tx: tx.clone(),
                     cancel_of,
+                    is_tier,
                 },
             );
         }
@@ -830,6 +972,7 @@ impl UplinkRelay {
     /// A local client went away: it follows nothing, and a pairing it started
     /// is cancelled on the primary.
     pub fn drop_connection(&self, conn_key: &str) {
+        self.acceptances.lock().unwrap().followers.remove(conn_key);
         let mut st = self.state.lock().unwrap();
         st.subscribers.remove(conn_key);
         st.lists.retain(|(_, k, _)| k != conn_key);
@@ -864,6 +1007,9 @@ impl UplinkRelay {
     /// waiting is answered `server_unreachable`, and every local `devices`
     /// follower gets an unsolicited `server_unreachable` (see below).
     pub fn set_up(&self, up: Option<mpsc::Sender<UplinkFrame>>) {
+        if up.is_none() {
+            self.acceptances_down();
+        }
         let mut st = self.state.lock().unwrap();
         let connected = up.is_some();
         let was_up = std::mem::replace(&mut st.up, up).is_some();
@@ -906,6 +1052,9 @@ impl UplinkRelay {
     /// A frame the primary wrote to this uplink: deliver it to the one local
     /// client it answers (or to every `devices` follower).
     pub fn from_primary(&self, msg: ServerMsg) {
+        if let ServerMsg::DeviceActRoster { boot, seq, devices } = msg {
+            return self.on_roster(&boot, seq, devices);
+        }
         let mut st = self.state.lock().unwrap();
         match msg {
             ServerMsg::DevicePairing {
@@ -971,6 +1120,8 @@ impl UplinkRelay {
             ServerMsg::Devices { devices, hosts } => {
                 let frame = ServerMsg::Devices { devices, hosts };
                 st.devices = Some(frame.clone());
+                // The change a tier verb asked for is in this list.
+                st.requests.retain(|_, r| !r.is_tier);
                 let mut sent: HashSet<String> = HashSet::new();
                 for (key, tx) in &st.subscribers {
                     let _ = tx.send(frame.clone());
@@ -1007,6 +1158,7 @@ fn admin_request_id(msg: &ClientMsg) -> String {
         | ClientMsg::DevicePairCancel { request_id, .. }
         | ClientMsg::DeviceList { request_id }
         | ClientMsg::DeviceRevoke { request_id, .. }
+        | ClientMsg::DeviceSetTier { request_id, .. }
         | ClientMsg::DeviceSetAdmin { request_id, .. } => request_id.clone(),
         _ => String::new(),
     }

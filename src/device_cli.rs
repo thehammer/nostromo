@@ -13,9 +13,10 @@ use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use tokio::sync::broadcast;
 
+use crate::ipc::act::{ActTier, ActTierChange, ACT_RAISE_TTL};
 use crate::ipc::client::{ConnectionState, DaemonClient};
 use crate::ipc::devices::{DeviceSummary, Egress, PairOutcomeKind, RevokedBy, SatelliteAdmin};
-use crate::ipc::protocol::{default_socket_path, ClientMsg, ServerMsg};
+use crate::ipc::protocol::{default_socket_path, ClientMsg, ServerMsg, Topic};
 
 /// Ada's copy: mail, calendar and todos are not shared in this version.
 pub const MAIL_LINE: &str =
@@ -162,6 +163,7 @@ pub fn format_device_list(
         let mut rows = vec![vec![
             "NAME".to_string(),
             "KIND".to_string(),
+            "TIER".to_string(),
             "PAIRED".to_string(),
             "LAST SEEN".to_string(),
         ]];
@@ -169,6 +171,7 @@ pub fn format_device_list(
             rows.push(vec![
                 d.name.clone(),
                 kind_name(d).to_string(),
+                tier_cell(d),
                 ago(d.paired_at, now),
                 last_seen(d, now),
             ]);
@@ -213,6 +216,76 @@ pub fn format_device_list(
     out
 }
 
+/// `watch`, `pending`, or `act 4F2A 91C3 7B10 E5D2` (the fingerprint, never the key).
+pub fn tier_cell(d: &DeviceSummary) -> String {
+    match d.tier {
+        None | Some(ActTier::Watch) => "watch".to_string(),
+        Some(ActTier::Pending) => "pending".to_string(),
+        Some(ActTier::Unknown) => "unknown".to_string(),
+        Some(ActTier::Act) => match &d.act_key_fingerprint {
+            Some(fp) => format!("act {fp}"),
+            None => "act".to_string(),
+        },
+    }
+}
+
+pub const ACT_LAPSED_LINE: &str =
+    "The raise lapsed. The device is still on Watch. Run the command again.";
+pub const ACT_CONTESTED_LINE: &str =
+    "Two devices answered: raise again. The device is back on Watch.";
+pub const ACT_BAD_PROOFS_LINE: &str =
+    "Three bad proofs voided the raise. The device is back on Watch. Raise again.";
+pub const ACT_CANCELLED_LINE: &str =
+    "The raise ended before the device confirmed (withdrawn or revoked). The device is on Watch.";
+
+/// How close to its deadline a raise that ended counts as having lapsed: the
+/// daemon's timer and this command's clock start a little apart.
+const LAPSE_SLACK: chrono::Duration = chrono::Duration::seconds(5);
+
+/// Why a raise this command was watching ended without the device confirming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaiseEnd {
+    Contested,
+    BadProofs,
+    Lapsed,
+    Cancelled,
+}
+
+impl RaiseEnd {
+    /// What the daemon said first (`reason` of a broadcast admin error), else
+    /// the time: a raise that ends within [`LAPSE_SLACK`] of its deadline
+    /// lapsed; any other end is a withdraw or a revoke.
+    pub fn classify(told: Option<&str>, now: DateTime<Utc>, deadline: DateTime<Utc>) -> Self {
+        match told {
+            Some(r) if r == crate::ipc::device_hub::ACT_CONTESTED_REASON => Self::Contested,
+            Some(r) if r == crate::ipc::device_hub::ACT_BAD_PROOFS_REASON => Self::BadProofs,
+            _ if now >= deadline - LAPSE_SLACK => Self::Lapsed,
+            _ => Self::Cancelled,
+        }
+    }
+
+    pub fn line(self) -> &'static str {
+        match self {
+            Self::Contested => ACT_CONTESTED_LINE,
+            Self::BadProofs => ACT_BAD_PROOFS_LINE,
+            Self::Lapsed => ACT_LAPSED_LINE,
+            Self::Cancelled => ACT_CANCELLED_LINE,
+        }
+    }
+}
+
+/// The line printed when a raise is confirmed.
+pub fn act_confirmed_line(name: &str, fingerprint: Option<&str>) -> String {
+    match fingerprint {
+        Some(fp) => format!(
+            "Confirmed: {name} holds Act (key {fp}). It can act only on a Mac that has accepted it."
+        ),
+        None => {
+            format!("Confirmed: {name} holds Act. It can act only on a Mac that has accepted it.")
+        }
+    }
+}
+
 /// The `device revoke` output.
 pub fn revoke_line(name: &str, was_connected: bool) -> String {
     if was_connected {
@@ -228,6 +301,9 @@ pub fn admin_error_text(reason: &str) -> String {
         "unknown_device" => "No such device.".to_string(),
         "ambiguous_name" => "More than one device has that name; use its id.".to_string(),
         "unknown_pairing" => "No such pairing.".to_string(),
+        "already_act" => "That device already holds Act. Run `nostromo device watch <name>` first to start over.".to_string(),
+        "not_a_device" => "Only a paired phone or iPad can hold Act.".to_string(),
+        "not_permitted_on_this_mac" | "not_permitted" => "This Mac's device-admin level does not allow that.".to_string(),
         "not_saved" => "The change took effect now but could not be saved, so it will be undone when the daemon restarts. Check the disk and the daemon log, then repeat it.".to_string(),
         "devices_unavailable" => {
             "This daemon has no device listener. Set ws_addr (or unset NOSTROMD_WS_ADDR=off) and restart it.".to_string()
@@ -355,6 +431,129 @@ pub async fn set_admin(
     Ok(EXIT_OK)
 }
 
+fn find_device<'a>(devices: &'a [DeviceSummary], who: &str) -> Option<&'a DeviceSummary> {
+    devices.iter().find(|d| d.id == who).or_else(|| {
+        devices
+            .iter()
+            .find(|d| d.revoked_at.is_none() && d.name.eq_ignore_ascii_case(who))
+    })
+}
+
+/// Run `device act`: raise Act, then wait, showing the countdown, until the
+/// device confirms, the raise lapses or it is voided. Exit 0 only on confirmed.
+/// Raising changes nothing by itself: the device stays on Watch until it confirms.
+pub async fn act(client: &DaemonClient, who: &str, out: &mut impl Write) -> Result<i32> {
+    let mut rx = client.subscribe();
+    let mut state = client.connection_state();
+    let request_id = new_request_id();
+    client.send(ClientMsg::DeviceSetTier {
+        request_id: request_id.clone(),
+        device: who.to_string(),
+        tier: ActTierChange::Act,
+    })?;
+    let devices = await_reply(&mut rx, &request_id, |m| match m {
+        ServerMsg::Devices { devices, .. } => Some(devices),
+        _ => None,
+    })
+    .await?;
+    let Some(target) = find_device(&devices, who) else {
+        bail!("{}", admin_error_text("unknown_device"));
+    };
+    let (id, name) = (target.id.clone(), target.name.clone());
+    // `Devices` frames reach only a client that follows the topic. Subscribe
+    // after the raise, then ask for the list: a change before the subscribe is
+    // in the list, one after it is broadcast, so none is missed.
+    client.send(ClientMsg::Subscribe {
+        topics: vec![Topic::Devices],
+        renders_decisions: false,
+        renders_approvals: false,
+        capabilities: vec![],
+        operator_nonce: None,
+        resume: Default::default(),
+        seq_epoch: None,
+    })?;
+    client.send(ClientMsg::DeviceList {
+        request_id: new_request_id(),
+    })?;
+    let deadline = Utc::now()
+        + chrono::Duration::from_std(ACT_RAISE_TTL)
+            .unwrap_or_else(|_| chrono::Duration::minutes(10));
+    writeln!(
+        out,
+        "Raised: confirm on {name} within {}. It stays on Watch until then.",
+        countdown(deadline, Utc::now())
+    )?;
+    out.flush()?;
+
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    // What the daemon said about a raise ending, until the `Devices` frame that
+    // shows whether it was this device's.
+    let mut told: Option<String> = None;
+    loop {
+        tokio::select! {
+            msg = rx.recv() => match msg {
+                Ok(ServerMsg::Devices { devices, .. }) => {
+                    if let Some(d) = devices.iter().find(|d| d.id == id) {
+                        match d.tier {
+                            Some(ActTier::Act) => {
+                                writeln!(out, "\r{}          ", act_confirmed_line(&name, d.act_key_fingerprint.as_deref()))?;
+                                return Ok(EXIT_OK);
+                            }
+                            Some(ActTier::Pending) => told = None,
+                            _ => {
+                                let end = RaiseEnd::classify(told.as_deref(), Utc::now(), deadline);
+                                writeln!(out, "\r{}          ", end.line())?;
+                                return Ok(EXIT_FAILED);
+                            }
+                        }
+                    }
+                }
+                Ok(ServerMsg::DeviceAdminError { request_id, reason })
+                    if request_id.is_empty()
+                        && (reason == crate::ipc::device_hub::ACT_CONTESTED_REASON
+                            || reason == crate::ipc::device_hub::ACT_BAD_PROOFS_REASON) =>
+                {
+                    told = Some(reason);
+                }
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => bail!("the daemon connection closed"),
+            },
+            changed = state.changed() => {
+                if changed.is_err() || !matches!(*state.borrow(), ConnectionState::Connected { .. }) {
+                    bail!("lost the connection to the daemon; the raise still lapses on its own");
+                }
+            }
+            _ = tick.tick() => {
+                if Utc::now() >= deadline + chrono::Duration::seconds(2) {
+                    writeln!(out, "\r{}          ", RaiseEnd::Lapsed.line())?;
+                    return Ok(EXIT_FAILED);
+                }
+                write!(out, "\rWaiting for {name}: {} left  ", countdown(deadline, Utc::now()))?;
+                out.flush()?;
+            }
+        }
+    }
+}
+
+/// Run `device watch`: take Act away (and any open raise), at once.
+pub async fn watch(client: &DaemonClient, who: &str, out: &mut impl Write) -> Result<i32> {
+    let mut rx = client.subscribe();
+    let request_id = new_request_id();
+    client.send(ClientMsg::DeviceSetTier {
+        request_id: request_id.clone(),
+        device: who.to_string(),
+        tier: ActTierChange::Watch,
+    })?;
+    let devices = await_reply(&mut rx, &request_id, |m| match m {
+        ServerMsg::Devices { devices, .. } => Some(devices),
+        _ => None,
+    })
+    .await?;
+    let name = find_device(&devices, who).map_or(who, |d| d.name.as_str());
+    writeln!(out, "{name} is on Watch.")?;
+    Ok(EXIT_OK)
+}
+
 /// `host` and `port` out of the pairing URL.
 fn server_of(url: &str) -> String {
     let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
@@ -462,6 +661,8 @@ mod tests {
 
     fn summary(name: &str, kind: DeviceKind) -> DeviceSummary {
         DeviceSummary {
+            tier: None,
+            act_key_fingerprint: None,
             id: format!("id-{name}"),
             name: name.to_string(),
             kind,
@@ -565,6 +766,31 @@ mod tests {
     }
 
     #[test]
+    fn the_list_shows_each_devices_tier_with_a_fingerprint_only() {
+        let now = Utc::now();
+        let mut act = summary("iPhone", DeviceKind::Iphone);
+        act.tier = Some(ActTier::Act);
+        act.act_key_fingerprint = Some("4F2A 91C3 7B10 E5D2".into());
+        let mut pending = summary("iPad", DeviceKind::Ipad);
+        pending.tier = Some(ActTier::Pending);
+        let watch = summary("Old iPad", DeviceKind::Ipad);
+        let text = format_device_list(&[act, pending, watch], &[], false, now);
+        assert!(text.contains("TIER"), "{text}");
+        assert!(text.contains("act 4F2A 91C3 7B10 E5D2"), "{text}");
+        assert!(text.contains("pending"), "{text}");
+        assert!(text.contains("watch"), "{text}");
+        assert!(!text.to_lowercase().contains("public"), "{text}");
+    }
+
+    #[test]
+    fn only_the_confirmed_line_names_act_as_held() {
+        assert!(act_confirmed_line("iPhone", Some("4F2A 91C3 7B10 E5D2"))
+            .contains("4F2A 91C3 7B10 E5D2"));
+        assert!(ACT_LAPSED_LINE.contains("Watch"));
+        assert!(ACT_CONTESTED_LINE.contains("raise again"));
+    }
+
+    #[test]
     fn no_output_carries_a_token_field() {
         let text = format_device_list(
             &[summary("iPhone", DeviceKind::Iphone)],
@@ -573,5 +799,109 @@ mod tests {
             Utc::now(),
         );
         assert!(!text.to_lowercase().contains("token"));
+    }
+
+    // ── how a raise that did not confirm is reported ────────────────────────
+
+    fn secs(n: i64) -> chrono::Duration {
+        chrono::Duration::seconds(n)
+    }
+
+    #[test]
+    fn the_four_endings_say_four_different_things() {
+        let lines = [
+            ACT_CONTESTED_LINE,
+            ACT_BAD_PROOFS_LINE,
+            ACT_LAPSED_LINE,
+            ACT_CANCELLED_LINE,
+        ];
+        for (i, a) in lines.iter().enumerate() {
+            assert!(a.contains("Watch"), "{a}");
+            for b in &lines[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        assert_eq!(RaiseEnd::Contested.line(), ACT_CONTESTED_LINE);
+        assert_eq!(RaiseEnd::BadProofs.line(), ACT_BAD_PROOFS_LINE);
+        assert_eq!(RaiseEnd::Lapsed.line(), ACT_LAPSED_LINE);
+        assert_eq!(RaiseEnd::Cancelled.line(), ACT_CANCELLED_LINE);
+    }
+
+    #[test]
+    fn what_the_daemon_said_decides_a_contest_or_bad_proofs() {
+        let deadline = Utc::now() + chrono::Duration::minutes(10);
+        let now = Utc::now();
+        assert_eq!(
+            RaiseEnd::classify(Some("act_contested"), now, deadline),
+            RaiseEnd::Contested
+        );
+        assert_eq!(
+            RaiseEnd::classify(Some("act_bad_proofs"), now, deadline),
+            RaiseEnd::BadProofs
+        );
+    }
+
+    #[test]
+    fn a_contest_or_bad_proofs_beat_the_time_even_at_the_deadline() {
+        let deadline = Utc::now();
+        for after in [secs(0), secs(3), secs(60)] {
+            let now = deadline + after;
+            assert_eq!(
+                RaiseEnd::classify(Some("act_contested"), now, deadline),
+                RaiseEnd::Contested,
+                "{after}"
+            );
+            assert_eq!(
+                RaiseEnd::classify(Some("act_bad_proofs"), now, deadline),
+                RaiseEnd::BadProofs,
+                "{after}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_end_at_or_near_the_deadline_is_a_lapse() {
+        let deadline = Utc::now() + chrono::Duration::minutes(10);
+        for offset in [secs(-4), secs(-1), secs(0), secs(2), secs(30)] {
+            assert_eq!(
+                RaiseEnd::classify(None, deadline + offset, deadline),
+                RaiseEnd::Lapsed,
+                "{offset} from the deadline"
+            );
+        }
+    }
+
+    #[test]
+    fn an_end_well_before_the_deadline_is_a_withdraw_or_a_revoke() {
+        let deadline = Utc::now() + chrono::Duration::minutes(10);
+        for offset in [secs(-6), secs(-30), secs(-300), secs(-599)] {
+            assert_eq!(
+                RaiseEnd::classify(None, deadline + offset, deadline),
+                RaiseEnd::Cancelled,
+                "{offset} from the deadline"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reason_the_command_does_not_know_falls_back_to_the_time() {
+        let deadline = Utc::now() + chrono::Duration::minutes(10);
+        assert_eq!(
+            RaiseEnd::classify(Some("unknown_device"), deadline - secs(100), deadline),
+            RaiseEnd::Cancelled
+        );
+        assert_eq!(
+            RaiseEnd::classify(Some("something_new"), deadline, deadline),
+            RaiseEnd::Lapsed
+        );
+    }
+
+    #[test]
+    fn a_tier_this_command_does_not_know_is_not_shown_as_act() {
+        let mut d = summary("iPad", DeviceKind::Ipad);
+        d.tier = Some(ActTier::Unknown);
+        d.act_key_fingerprint = Some("4F2A 91C3 7B10 E5D2".into());
+        let cell = tier_cell(&d);
+        assert!(!cell.starts_with("act"), "{cell}");
     }
 }

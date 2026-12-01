@@ -1,0 +1,6 @@
+{
+  "type": "device_set_tier",
+  "request_id": "r1",
+  "device": "Ada's iPhone",
+  "tier": "act"
+}

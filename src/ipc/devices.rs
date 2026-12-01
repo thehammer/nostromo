@@ -9,8 +9,10 @@
 //! The registry is one small JSON file written atomically (a `.tmp` beside it,
 //! then a rename) with mode 0600.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -20,6 +22,9 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
+
+use super::act::proof::{self, PublicKey};
+use super::act::{ActRosterEntry, ActTier, ACT_RAISE_TTL};
 
 /// Environment variable that overrides the registry's path (tests).
 pub const DEVICES_PATH_ENV: &str = "NOSTROMO_DEVICES_PATH";
@@ -164,6 +169,13 @@ pub struct DeviceSummary {
     /// Satellites only; absent on the wire means `work`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress: Option<Egress>,
+    /// Phones and iPads only: what the device may do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<ActTier>,
+    /// Phones and iPads on Act only: the fingerprint of the key the device
+    /// confirmed with (`4F2A 91C3 7B10 E5D2`). Never the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub act_key_fingerprint: Option<String>,
 }
 
 /// Why a pairing code was refused.
@@ -207,6 +219,18 @@ struct DeviceRecord {
     revoked_at: Option<DateTime<Utc>>,
     #[serde(default)]
     revoked_by: Option<RevokedBy>,
+    /// Phones and iPads only: set when the device confirmed an Act grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    act: Option<ActGrantRecord>,
+}
+
+/// The device-held key a human confirmed for Act (never a satellite record).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ActGrantRecord {
+    /// base64url X9.63 point.
+    public_key: String,
+    key_id: String,
+    granted_at: DateTime<Utc>,
 }
 
 impl DeviceRecord {
@@ -214,7 +238,8 @@ impl DeviceRecord {
         self.revoked_at.is_none()
     }
 
-    fn summary(&self, connected: bool) -> DeviceSummary {
+    fn summary(&self, connected: bool, pending: bool) -> DeviceSummary {
+        let phone = !self.kind.is_satellite();
         DeviceSummary {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -229,9 +254,79 @@ impl DeviceRecord {
                 .kind
                 .is_satellite()
                 .then(|| self.egress.unwrap_or_default()),
+            tier: phone.then_some(match (&self.act, pending) {
+                (Some(_), _) => ActTier::Act,
+                (None, true) => ActTier::Pending,
+                (None, false) => ActTier::Watch,
+            }),
+            act_key_fingerprint: self
+                .act
+                .as_ref()
+                .and_then(|a| PublicKey::parse(&a.public_key))
+                .map(|k| proof::fingerprint(&k)),
         }
     }
 }
+
+/// An open Act raise: in memory only, so a daemon restart drops it and the
+/// device is back on Watch (a raise lapses; nothing about it is on disk).
+///
+/// Expiry is judged on the monotonic clock (`deadline`), so a wall-clock step
+/// cannot extend a raise or end one early. `expires_at` is the wall-clock time
+/// shown to the device and the CLI; it decides nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActRaise {
+    pub grant_id: String,
+    pub challenge: String,
+    pub expires_at: DateTime<Utc>,
+    deadline: Instant,
+    /// The key id of the first good confirm.
+    pub confirmed_key: Option<String>,
+    bad_proofs: u8,
+}
+
+/// Why an Act verb on the registry failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActGrantError {
+    Unknown,
+    Ambiguous,
+    /// Satellites and revoked devices take no Act grant.
+    NotADevice,
+    AlreadyAct,
+    /// No open raise for this grant (never raised, lapsed, voided or replaced).
+    Lapsed,
+    BadProof,
+    /// A second device answered the raise: it is void and Act is cleared.
+    Contested,
+    /// The third bad proof: the raise is void.
+    BadProofsVoided,
+    NotSaved,
+}
+
+impl ActGrantError {
+    pub fn reason(&self) -> &'static str {
+        match self {
+            ActGrantError::Unknown => "unknown_device",
+            ActGrantError::Ambiguous => "ambiguous_name",
+            ActGrantError::NotADevice => "not_a_device",
+            ActGrantError::AlreadyAct => "already_act",
+            ActGrantError::Lapsed => "lapsed",
+            ActGrantError::BadProof => "bad_proof",
+            ActGrantError::Contested => "contested",
+            ActGrantError::BadProofsVoided => "bad_proofs_voided",
+            ActGrantError::NotSaved => "not_saved",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmOutcome {
+    Confirmed { key_id: String },
+    AlreadyConfirmed,
+}
+
+/// Three bad proofs void a raise.
+const MAX_BAD_PROOFS: u8 = 3;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct RegistryFile {
@@ -314,6 +409,10 @@ pub struct DeviceRegistry {
     /// When `last_seen_at` was last written to disk, and how often it may be.
     touch_saved: Mutex<Option<std::time::Instant>>,
     touch_save_every: std::time::Duration,
+    /// Open Act raises by device id. Lock order: `state`, then this.
+    act_raises: Mutex<HashMap<String, ActRaise>>,
+    /// Milliseconds an Act raise waits for the device; tests shorten it.
+    act_raise_ttl_ms: std::sync::atomic::AtomicU64,
 }
 
 /// `last_seen_at` is kept in memory on every connect and disconnect but written
@@ -352,6 +451,8 @@ impl DeviceRegistry {
             epoch,
             touch_saved: Mutex::new(None),
             touch_save_every: TOUCH_SAVE_EVERY,
+            act_raises: Mutex::new(HashMap::new()),
+            act_raise_ttl_ms: std::sync::atomic::AtomicU64::new(ACT_RAISE_TTL.as_millis() as u64),
         };
         if minted {
             registry.save(&registry.state.lock().unwrap())?;
@@ -363,6 +464,20 @@ impl DeviceRegistry {
     pub fn with_touch_save_every(mut self, every: std::time::Duration) -> Self {
         self.touch_save_every = every;
         self
+    }
+
+    /// How long an Act raise waits for the device before it lapses. The
+    /// default is `ACT_RAISE_TTL` (10 minutes); tests shorten it.
+    pub fn set_act_raise_ttl(&self, ttl: std::time::Duration) {
+        self.act_raise_ttl_ms
+            .store(ttl.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn act_raise_ttl(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(
+            self.act_raise_ttl_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     pub fn server_id(&self) -> String {
@@ -439,6 +554,8 @@ impl DeviceRegistry {
                 {
                     rec.revoked_at = Some(now);
                     rec.revoked_by = Some(RevokedBy::Replaced);
+                    rec.act = None;
+                    self.act_raises.lock().unwrap().remove(&rec.id);
                     replaced = true;
                 }
             }
@@ -457,6 +574,7 @@ impl DeviceRegistry {
                 last_seen_at: None,
                 revoked_at: None,
                 revoked_by: None,
+                act: None,
             });
             self.save(&state)?;
             (device_id, final_name, replaced)
@@ -572,6 +690,8 @@ impl DeviceRegistry {
                 rec.revoked_at = Some(Utc::now());
                 rec.revoked_by = Some(by);
             }
+            rec.act = None;
+            self.act_raises.lock().unwrap().remove(&rec.id);
             let revoked = Revoked {
                 id: rec.id.clone(),
                 name: rec.name.clone(),
@@ -680,12 +800,257 @@ impl DeviceRegistry {
         connected: impl Fn(&str) -> bool,
     ) -> (Vec<DeviceSummary>, Vec<DeviceSummary>) {
         let state = self.state.lock().unwrap();
+        let raises = self.act_raises.lock().unwrap();
+        let now = Instant::now();
         let (hosts, devices): (Vec<_>, Vec<_>) = state
             .devices
             .iter()
-            .map(|d| d.summary(connected(&d.id) && d.active()))
+            .map(|d| {
+                let pending = d.active()
+                    && raises
+                        .get(&d.id)
+                        .is_some_and(|r| r.confirmed_key.is_none() && r.deadline > now);
+                d.summary(connected(&d.id) && d.active(), pending)
+            })
             .partition(|d| d.kind.is_satellite());
         (devices, hosts)
+    }
+
+    // ── Act grant ─────────────────────────────────────────────────────────────
+
+    /// Step 1: raise Act on an active phone or iPad that is on Watch. Changes
+    /// nothing about what the device may do; it opens a raise the device must
+    /// confirm before `expires_at`. A repeat raise replaces the open one.
+    pub fn raise_act(
+        &self,
+        selector: &str,
+        now: Instant,
+    ) -> Result<(String, ActRaise), ActGrantError> {
+        let state = self.state.lock().unwrap();
+        let idx = Self::index_of(&state, selector).map_err(|e| match e {
+            RevokeError::Ambiguous => ActGrantError::Ambiguous,
+            _ => ActGrantError::Unknown,
+        })?;
+        let rec = &state.devices[idx];
+        if !rec.active() || rec.kind.is_satellite() {
+            return Err(ActGrantError::NotADevice);
+        }
+        if rec.act.is_some() {
+            return Err(ActGrantError::AlreadyAct);
+        }
+        let ttl = self.act_raise_ttl();
+        let raise = ActRaise {
+            grant_id: random_token()[..22].to_string(),
+            challenge: random_token(),
+            expires_at: Utc::now()
+                + chrono::Duration::from_std(ttl).unwrap_or(chrono::Duration::MAX),
+            deadline: now + ttl,
+            confirmed_key: None,
+            bad_proofs: 0,
+        };
+        self.act_raises
+            .lock()
+            .unwrap()
+            .insert(rec.id.clone(), raise.clone());
+        let id = rec.id.clone();
+        drop(state);
+        self.bump();
+        Ok((id, raise))
+    }
+
+    /// Step 2: the device proves it holds `public_key` by signing the grant.
+    /// The first good proof stores the key (Act); the same key again is
+    /// idempotent; a different key voids the raise and clears Act.
+    pub fn confirm_act(
+        &self,
+        device_id: &str,
+        grant_id: &str,
+        public_key: &str,
+        signature: &str,
+        now: Instant,
+    ) -> Result<ConfirmOutcome, ActGrantError> {
+        let mut state = self.state.lock().unwrap();
+        let mut raises = self.act_raises.lock().unwrap();
+        let idx = state
+            .devices
+            .iter()
+            .position(|d| d.id == device_id && d.active() && !d.kind.is_satellite())
+            .ok_or(ActGrantError::NotADevice)?;
+        let raise = match raises.get_mut(device_id) {
+            Some(r) if r.grant_id == grant_id && r.deadline > now => r,
+            _ => return Err(ActGrantError::Lapsed),
+        };
+        // Proof of possession: the signature covers this grant and this key.
+        let key = PublicKey::parse(public_key);
+        let proved = key.as_ref().is_some_and(|key| {
+            let kid = proof::key_id(key);
+            proof::grant_bytes(device_id, &raise.grant_id, &raise.challenge, &kid)
+                .is_ok_and(|msg| proof::verify(key, &msg, signature))
+        });
+        let Some(key) = key.filter(|_| proved) else {
+            raise.bad_proofs += 1;
+            if raise.bad_proofs >= MAX_BAD_PROOFS {
+                raises.remove(device_id);
+                drop(raises);
+                drop(state);
+                self.bump();
+                return Err(ActGrantError::BadProofsVoided);
+            }
+            return Err(ActGrantError::BadProof);
+        };
+        let key_id = proof::key_id(&key);
+        match raise.confirmed_key.clone() {
+            Some(first) if first == key_id => return Ok(ConfirmOutcome::AlreadyConfirmed),
+            Some(_) => {
+                // Two devices answered one raise: void it and drop to Watch.
+                raises.remove(device_id);
+                state.devices[idx].act = None;
+                let saved = self.save(&state);
+                drop(raises);
+                drop(state);
+                self.bump();
+                if let Err(e) = saved {
+                    tracing::error!("could not save the device registry: {e:#}");
+                }
+                return Err(ActGrantError::Contested);
+            }
+            None => {}
+        }
+        let previous = state.devices[idx].act.replace(ActGrantRecord {
+            public_key: key.to_b64(),
+            key_id: key_id.clone(),
+            granted_at: Utc::now(),
+        });
+        if let Err(e) = self.save(&state) {
+            tracing::error!("could not save the device registry; Act is not granted: {e:#}");
+            state.devices[idx].act = previous;
+            return Err(ActGrantError::NotSaved);
+        }
+        raise.confirmed_key = Some(key_id.clone());
+        drop(raises);
+        drop(state);
+        self.bump();
+        Ok(ConfirmOutcome::Confirmed { key_id })
+    }
+
+    /// Withdraw Act (and any open raise). Allowed on a revoked record too.
+    pub fn withdraw_act(&self, selector: &str) -> Result<String, ActGrantError> {
+        let mut state = self.state.lock().unwrap();
+        let idx = Self::index_of(&state, selector).map_err(|e| match e {
+            RevokeError::Ambiguous => ActGrantError::Ambiguous,
+            _ => ActGrantError::Unknown,
+        })?;
+        if state.devices[idx].kind.is_satellite() {
+            return Err(ActGrantError::NotADevice);
+        }
+        let id = state.devices[idx].id.clone();
+        state.devices[idx].act = None;
+        self.act_raises.lock().unwrap().remove(&id);
+        let saved = self.save(&state);
+        drop(state);
+        self.bump();
+        saved.map_err(|e| {
+            tracing::error!("could not save the device registry; a withdraw is not durable: {e:#}");
+            ActGrantError::NotSaved
+        })?;
+        Ok(id)
+    }
+
+    /// The key an active device holds Act with.
+    pub fn act_key(&self, device_id: &str) -> Option<PublicKey> {
+        let state = self.state.lock().unwrap();
+        state
+            .devices
+            .iter()
+            .find(|d| d.id == device_id && d.active())
+            .and_then(|d| d.act.as_ref())
+            .and_then(|a| PublicKey::parse(&a.public_key))
+    }
+
+    /// The offer a device that connects now should still be given: the open,
+    /// unconfirmed, unexpired raise (the same grant id and challenge), if any.
+    pub fn open_offer(&self, device_id: &str, now: Instant) -> Option<ActRaise> {
+        let state = self.state.lock().unwrap();
+        let raises = self.act_raises.lock().unwrap();
+        let rec = state
+            .devices
+            .iter()
+            .find(|d| d.id == device_id && d.active() && !d.kind.is_satellite())?;
+        raises
+            .get(&rec.id)
+            .filter(|r| r.confirmed_key.is_none() && r.deadline > now)
+            .cloned()
+    }
+
+    /// The tier of a device now, and its key id on Act.
+    pub fn act_tier(&self, device_id: &str, now: Instant) -> (ActTier, Option<String>) {
+        let state = self.state.lock().unwrap();
+        let raises = self.act_raises.lock().unwrap();
+        let Some(rec) = state
+            .devices
+            .iter()
+            .find(|d| d.id == device_id && d.active())
+        else {
+            return (ActTier::Watch, None);
+        };
+        if let Some(act) = &rec.act {
+            return (ActTier::Act, Some(act.key_id.clone()));
+        }
+        let open = raises
+            .get(device_id)
+            .is_some_and(|r| r.confirmed_key.is_none() && r.deadline > now);
+        (
+            if open {
+                ActTier::Pending
+            } else {
+                ActTier::Watch
+            },
+            None,
+        )
+    }
+
+    /// Active phones and iPads holding Act, for the roster sent to personal satellites.
+    pub fn act_roster(&self) -> Vec<ActRosterEntry> {
+        let state = self.state.lock().unwrap();
+        state
+            .devices
+            .iter()
+            .filter(|d| d.active() && !d.kind.is_satellite())
+            .filter_map(|d| {
+                let a = d.act.as_ref()?;
+                Some(ActRosterEntry {
+                    device_id: d.id.clone(),
+                    name: d.name.clone(),
+                    kind: d.kind,
+                    public_key: a.public_key.clone(),
+                    key_id: a.key_id.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Drop raises that are past their time. Returns the devices whose
+    /// *unconfirmed* raise lapsed (they are told).
+    pub fn sweep_raises(&self, now: Instant) -> Vec<String> {
+        let lapsed: Vec<String> = {
+            let mut raises = self.act_raises.lock().unwrap();
+            let due: Vec<(String, bool)> = raises
+                .iter()
+                .filter(|(_, r)| r.deadline <= now)
+                .map(|(id, r)| (id.clone(), r.confirmed_key.is_none()))
+                .collect();
+            for (id, _) in &due {
+                raises.remove(id);
+            }
+            due.into_iter()
+                .filter(|(_, un)| *un)
+                .map(|(id, _)| id)
+                .collect()
+        };
+        if !lapsed.is_empty() {
+            self.bump();
+        }
+        lapsed
     }
 
     fn bump(&self) {
@@ -697,7 +1062,7 @@ impl DeviceRegistry {
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(dir) = path.parent() {
@@ -1228,5 +1593,316 @@ mod tests {
         }
         reg.revoke(&sat.device_id, RevokedBy::Operator).unwrap();
         assert!(reg.admit(&sat.device_id).is_none());
+    }
+
+    // ── Act grant ─────────────────────────────────────────────────────────────
+
+    use crate::ipc::act::proof::testing::TestKey;
+
+    fn phone(reg: &DeviceRegistry) -> String {
+        reg.redeem("iPhone", DeviceKind::Iphone, None, None)
+            .unwrap()
+            .device_id
+    }
+
+    /// The device's confirm for `raise` signed by `key`.
+    fn signed(id: &str, raise: &ActRaise, key: &TestKey) -> (String, String) {
+        let public = key.public();
+        let msg = proof::grant_bytes(
+            id,
+            &raise.grant_id,
+            &raise.challenge,
+            &proof::key_id(&public),
+        )
+        .unwrap();
+        (public.to_b64(), key.sign(&msg))
+    }
+
+    #[test]
+    fn a_raise_alone_leaves_the_device_on_watch_in_the_record_and_lapses() {
+        let (dir, reg) = registry();
+        let id = phone(&reg);
+        let t0 = Instant::now();
+        let (_, raise) = reg.raise_act(&id, t0).unwrap();
+        let shown = raise.expires_at - Utc::now();
+        assert!(
+            shown > chrono::Duration::minutes(9) && shown <= chrono::Duration::minutes(10),
+            "{shown}"
+        );
+        assert_eq!(reg.act_tier(&id, t0).0, ActTier::Pending);
+        assert!(reg.act_roster().is_empty());
+        assert!(reg.act_key(&id).is_none());
+        // In memory only: nothing about it is on disk.
+        let on_disk = std::fs::read_to_string(dir.path().join("devices.json")).unwrap();
+        assert!(!on_disk.contains(&raise.grant_id) && !on_disk.contains("\"act\""));
+        let later = t0 + std::time::Duration::from_secs(10 * 60);
+        assert_eq!(reg.act_tier(&id, later).0, ActTier::Watch);
+        assert_eq!(reg.sweep_raises(later), vec![id.clone()]);
+        let key = TestKey::new();
+        let (pk, sig) = signed(&id, &raise, &key);
+        assert_eq!(
+            reg.confirm_act(&id, &raise.grant_id, &pk, &sig, later),
+            Err(ActGrantError::Lapsed)
+        );
+    }
+
+    #[test]
+    fn a_good_proof_stores_the_key_and_it_survives_a_reload() {
+        let (dir, reg) = registry();
+        let id = phone(&reg);
+        let now = Instant::now();
+        let (_, raise) = reg.raise_act("iPhone", now).unwrap();
+        let key = TestKey::new();
+        let (pk, sig) = signed(&id, &raise, &key);
+        let kid = proof::key_id(&key.public());
+        assert_eq!(
+            reg.confirm_act(&id, &raise.grant_id, &pk, &sig, now),
+            Ok(ConfirmOutcome::Confirmed {
+                key_id: kid.clone()
+            })
+        );
+        assert_eq!(reg.act_tier(&id, now), (ActTier::Act, Some(kid.clone())));
+        assert_eq!(reg.act_roster().len(), 1);
+        // The same key again is idempotent.
+        assert_eq!(
+            reg.confirm_act(&id, &raise.grant_id, &pk, &sig, now),
+            Ok(ConfirmOutcome::AlreadyConfirmed)
+        );
+        // Already on Act: no second raise.
+        assert_eq!(
+            reg.raise_act(&id, now).map(|_| ()),
+            Err(ActGrantError::AlreadyAct)
+        );
+        let again = DeviceRegistry::load(dir.path().join("devices.json")).unwrap();
+        assert_eq!(again.act_tier(&id, now), (ActTier::Act, Some(kid)));
+    }
+
+    #[test]
+    fn a_bad_proof_is_refused_and_three_void_the_raise() {
+        let (_d, reg) = registry();
+        let id = phone(&reg);
+        let now = Instant::now();
+        let (_, raise) = reg.raise_act(&id, now).unwrap();
+        let (pk, _) = signed(&id, &raise, &TestKey::new());
+        let wrong = TestKey::new().sign(b"nope");
+        for _ in 0..2 {
+            assert_eq!(
+                reg.confirm_act(&id, &raise.grant_id, &pk, &wrong, now),
+                Err(ActGrantError::BadProof)
+            );
+        }
+        assert_eq!(reg.act_tier(&id, now).0, ActTier::Pending);
+        assert_eq!(
+            reg.confirm_act(&id, &raise.grant_id, &pk, &wrong, now),
+            Err(ActGrantError::BadProofsVoided)
+        );
+        assert_eq!(reg.act_tier(&id, now).0, ActTier::Watch, "three voided it");
+        // Even a good proof now finds no raise.
+        let key = TestKey::new();
+        let (pk, sig) = signed(&id, &raise, &key);
+        assert_eq!(
+            reg.confirm_act(&id, &raise.grant_id, &pk, &sig, now),
+            Err(ActGrantError::Lapsed)
+        );
+    }
+
+    #[test]
+    fn a_proof_for_another_device_or_grant_is_not_a_proof() {
+        let (_d, reg) = registry();
+        let id = phone(&reg);
+        let other = reg
+            .redeem("iPad", DeviceKind::Ipad, None, None)
+            .unwrap()
+            .device_id;
+        let now = Instant::now();
+        let (_, raise) = reg.raise_act(&id, now).unwrap();
+        let key = TestKey::new();
+        let (pk, sig) = signed(&id, &raise, &key);
+        assert_eq!(
+            reg.confirm_act(&other, &raise.grant_id, &pk, &sig, now),
+            Err(ActGrantError::Lapsed),
+            "the other device has no raise"
+        );
+        assert_eq!(
+            reg.confirm_act(&id, "stale-grant", &pk, &sig, now),
+            Err(ActGrantError::Lapsed)
+        );
+        assert_eq!(reg.act_tier(&other, now).0, ActTier::Watch);
+    }
+
+    #[test]
+    fn a_second_key_voids_the_raise_and_clears_act() {
+        let (_d, reg) = registry();
+        let id = phone(&reg);
+        let now = Instant::now();
+        let (_, raise) = reg.raise_act(&id, now).unwrap();
+        let (a, b) = (TestKey::new(), TestKey::new());
+        let (pk_a, sig_a) = signed(&id, &raise, &a);
+        let (pk_b, sig_b) = signed(&id, &raise, &b);
+        reg.confirm_act(&id, &raise.grant_id, &pk_a, &sig_a, now)
+            .unwrap();
+        assert_eq!(
+            reg.confirm_act(&id, &raise.grant_id, &pk_b, &sig_b, now),
+            Err(ActGrantError::Contested)
+        );
+        assert_eq!(reg.act_tier(&id, now).0, ActTier::Watch);
+        assert!(reg.act_roster().is_empty());
+        assert!(reg.act_key(&id).is_none());
+    }
+
+    #[test]
+    fn revoke_and_withdraw_clear_act_and_the_epoch_moves() {
+        let (_d, reg) = registry();
+        let id = phone(&reg);
+        let now = Instant::now();
+        let grant = |reg: &DeviceRegistry| {
+            let (_, raise) = reg.raise_act(&id, now).unwrap();
+            let (pk, sig) = signed(&id, &raise, &TestKey::new());
+            reg.confirm_act(&id, &raise.grant_id, &pk, &sig, now)
+                .unwrap();
+        };
+        let epoch = reg.subscribe_epoch();
+        grant(&reg);
+        assert!(*epoch.borrow() > 0, "a grant bumps the epoch");
+        let before = *epoch.borrow();
+        reg.withdraw_act("iPhone").unwrap();
+        assert!(*epoch.borrow() > before);
+        assert_eq!(reg.act_tier(&id, now).0, ActTier::Watch);
+        grant(&reg);
+        reg.revoke(&id, RevokedBy::Operator).unwrap();
+        assert!(reg.act_roster().is_empty());
+        assert!(reg.act_key(&id).is_none());
+        // Withdraw is still allowed on a revoked record, and a revoked device cannot be raised.
+        reg.withdraw_act(&id).unwrap();
+        assert_eq!(
+            reg.raise_act(&id, now).map(|_| ()),
+            Err(ActGrantError::NotADevice)
+        );
+    }
+
+    #[test]
+    fn a_satellite_cannot_be_raised_and_the_list_never_carries_a_key() {
+        let (_d, reg) = registry();
+        reg.redeem("kobe", DeviceKind::Satellite, None, None)
+            .unwrap();
+        assert_eq!(
+            reg.raise_act("kobe", Instant::now()).map(|_| ()),
+            Err(ActGrantError::NotADevice)
+        );
+        let id = phone(&reg);
+        let now = Instant::now();
+        let (_, raise) = reg.raise_act(&id, now).unwrap();
+        let key = TestKey::new();
+        let (pk, sig) = signed(&id, &raise, &key);
+        reg.confirm_act(&id, &raise.grant_id, &pk, &sig, now)
+            .unwrap();
+        let (devices, hosts) = reg.summaries(|_| false);
+        assert_eq!(devices[0].tier, Some(ActTier::Act));
+        assert_eq!(
+            devices[0].act_key_fingerprint,
+            Some(proof::fingerprint(&key.public()))
+        );
+        assert!(hosts[0].tier.is_none() && hosts[0].act_key_fingerprint.is_none());
+        let json = serde_json::to_string(&(devices, hosts)).unwrap();
+        assert!(!json.contains(&pk) && !json.contains("token_hash"));
+    }
+
+    // ── the offer a device that connects later is still given ───────────────
+
+    #[test]
+    fn an_open_raise_is_offered_again_with_the_same_grant_until_its_deadline() {
+        let (_d, reg) = registry();
+        let id = phone(&reg);
+        let t0 = Instant::now();
+        let (_, raise) = reg.raise_act(&id, t0).unwrap();
+        let ttl = reg.act_raise_ttl();
+
+        let again = reg.open_offer(&id, t0).expect("the raise is open");
+        assert_eq!(
+            (&again.grant_id, &again.challenge, again.expires_at),
+            (&raise.grant_id, &raise.challenge, raise.expires_at)
+        );
+        assert!(
+            reg.open_offer(&id, t0 + ttl - std::time::Duration::from_millis(1))
+                .is_some(),
+            "still open a moment before the deadline"
+        );
+        assert!(
+            reg.open_offer(&id, t0 + ttl).is_none(),
+            "at the deadline it is over, whether or not the sweep has run"
+        );
+        assert!(reg.open_offer(&id, t0 + ttl * 2).is_none());
+    }
+
+    #[test]
+    fn no_offer_after_the_device_confirmed() {
+        let (_d, reg) = registry();
+        let id = phone(&reg);
+        let now = Instant::now();
+        let (_, raise) = reg.raise_act(&id, now).unwrap();
+        assert!(reg.open_offer(&id, now).is_some());
+        let (pk, sig) = signed(&id, &raise, &TestKey::new());
+        reg.confirm_act(&id, &raise.grant_id, &pk, &sig, now)
+            .unwrap();
+        assert!(reg.open_offer(&id, now).is_none());
+    }
+
+    #[test]
+    fn no_offer_after_a_withdraw_or_three_bad_proofs_or_a_revoke() {
+        let (_d, reg) = registry();
+        let (a, b, c) = (
+            phone(&reg),
+            reg.redeem("iPad", DeviceKind::Ipad, None, None)
+                .unwrap()
+                .device_id,
+            reg.redeem("Old", DeviceKind::Iphone, None, None)
+                .unwrap()
+                .device_id,
+        );
+        let now = Instant::now();
+        let (_, raise_a) = reg.raise_act(&a, now).unwrap();
+        let (_, raise_b) = reg.raise_act(&b, now).unwrap();
+        reg.raise_act(&c, now).unwrap();
+
+        reg.withdraw_act(&a).unwrap();
+        assert!(reg.open_offer(&a, now).is_none(), "withdrawn");
+
+        let (pk, _) = signed(&b, &raise_b, &TestKey::new());
+        let wrong = TestKey::new().sign(b"nope");
+        for _ in 0..3 {
+            let _ = reg.confirm_act(&b, &raise_b.grant_id, &pk, &wrong, now);
+        }
+        assert!(reg.open_offer(&b, now).is_none(), "three bad proofs");
+
+        reg.revoke(&c, RevokedBy::Operator).unwrap();
+        assert!(reg.open_offer(&c, now).is_none(), "revoked");
+        let _ = raise_a;
+    }
+
+    #[test]
+    fn an_offer_is_only_ever_for_the_device_that_was_raised() {
+        let (_d, reg) = registry();
+        let raised = phone(&reg);
+        let other = reg
+            .redeem("iPad", DeviceKind::Ipad, None, None)
+            .unwrap()
+            .device_id;
+        let sat = reg
+            .redeem("kobe", DeviceKind::Satellite, None, None)
+            .unwrap()
+            .device_id;
+        let now = Instant::now();
+        reg.raise_act(&raised, now).unwrap();
+        assert!(reg.open_offer(&raised, now).is_some());
+        assert!(reg.open_offer(&other, now).is_none());
+        assert!(reg.open_offer(&sat, now).is_none());
+        assert!(reg.open_offer("dev_nobody", now).is_none());
+    }
+
+    #[test]
+    fn a_tier_a_newer_daemon_sends_reads_as_unknown_never_as_act() {
+        let tier: ActTier = serde_json::from_str("\"supervised\"").unwrap();
+        assert_eq!(tier, ActTier::Unknown);
+        assert_ne!(tier, ActTier::Act);
     }
 }

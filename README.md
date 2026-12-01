@@ -150,6 +150,53 @@ each device token, in `~/.nostromo/devices.json` (mode 0600); the token itself
 appears only in the phone's pairing reply. Mail, calendar and todos aren't
 shared from your Macs in this version.
 
+#### Act tier: letting a phone send to sessions (grant only)
+
+A paired phone or iPad is **Watch** (read-only) by default. **Act** is a
+three-step human grant; nothing can be done with it yet (no action verb ships in
+this slice), but the trust is built:
+
+1. **Raise** on the primary: `nostromo device act "iPhone"` (or a full-admin Mac
+   app). This alone changes nothing: the device stays on Watch.
+2. **Confirm on the device** with Face ID within 10 minutes, or the raise lapses.
+   The phone creates a key in its Secure Enclave and proves it holds it; a second
+   device answering the same raise with a different key voids it ("Two devices
+   answered: raise again"). A phone that connects after the raise still gets the
+   open offer (the same grant), so raising first and unlocking the phone after
+   works. A raise is held in memory only: if the daemon restarts, the raise
+   lapses and the device stays on Watch. Its 10 minutes run on the monotonic
+   clock, so a clock change cannot stretch or cut it.
+3. **Accept per satellite**, in that satellite's Mac app only ("Let iPhone send
+   to sessions on kobe"). There is no command-line accept. Until a satellite
+   accepts, it refuses the device whatever the primary says. Only `personal`
+   satellites are asked; a `work` satellite never is.
+
+`nostromo device watch "iPhone"` withdraws Act at once; revoking the device does
+too. A satellite unaccepts within one roster round trip, and also whenever its
+uplink is down, the device is re-keyed or it has not yet heard a roster. Each
+satellite pins the key it accepted and records who accepted it (`user@host`).
+`nostromo device list` shows a TIER column (`watch`, `pending`,
+`act 4F2A 91C3 7B10 E5D2`: the key's fingerprint, never the key).
+
+**Compare the fingerprint.** On the satellite's accept screen the human compares
+the fingerprint with the one the phone shows (16 hex digits, 64 bits of the key's
+SHA-256). It is the only defence against a hostile network, a compromised
+primary or an agent on the primary that pairs and confirms its own fake device:
+matching a 64-bit fingerprint takes about 2^64 key generations. Never accept
+one you did not compare.
+
+**Roster freshness, and what it does not cover.** Each roster the primary sends
+a satellite carries the primary's boot id and a sequence number that only goes
+up. A satellite refuses a roster that is not newer than one it already applied
+(for as long as its daemon runs, across uplink reconnects) and a roster from a
+different primary boot inside one connection; it keeps what it had. This stops a
+replayed old roster from bringing back an acceptance after a revoke. It is not
+authentication: the uplink is plain `ws://` until TLS lands, so an attacker on
+that link can still hold a newer roster back (a revoke on the primary then
+reaches the satellite late) or forge frames. **Withdrawing the device on the
+satellite itself is the reliable kill switch**: it takes effect at once and does
+not depend on the link.
+
 The raw TCP listener (`tcp_addr`, port 47100, plus Bonjour) is **deprecated**:
 it has no authentication and is read-only. New clients use the WebSocket
 endpoint.

@@ -235,10 +235,11 @@ async fn the_extensions_sequence_is_answered_with_the_line_for_a_personal_host_i
         .into_iter()
         .take_while(|t| t != "push_detail")
         .collect();
-    assert!(before.len() <= 3, "frames before the reply: {before:?}");
+    // `device_act_state` is the device's Act standing, sent right after `Welcome`.
+    assert!(before.len() <= 4, "frames before the reply: {before:?}");
     for t in &before {
         assert!(
-            ["welcome", "withheld"].contains(&t.as_str()),
+            ["welcome", "withheld", "device_act_state"].contains(&t.as_str()),
             "an unexpected frame before the reply: {before:?}"
         );
     }

@@ -1,0 +1,14 @@
+{
+  "type": "device_act_roster",
+  "boot": "0123456789abcdef",
+  "seq": 7,
+  "devices": [
+    {
+      "device_id": "dev_1",
+      "name": "Ada's iPhone",
+      "kind": "iphone",
+      "public_key": "BLIMq33I6DC11CONULeYvP5CZOYqYgU5IfKKzyxz1PIt36xpMnbG0kR41Ofph4e87FqT5ELR7Us6xzlfZOMqut4",
+      "key_id": "bL6rldU6G9e770ES"
+    }
+  ]
+}
