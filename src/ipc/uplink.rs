@@ -1133,24 +1133,45 @@ impl Liveness {
 
 /// An independent task: when no session is up and the reconnect loop has made no
 /// progress for longer than it said it would, say so and force a fresh dial.
+///
+/// A tick that finds the wall clock far ahead of the monotonic one is the
+/// machine waking from sleep, not a stalled loop: it says so (at INFO) and
+/// redials without calling that a stall.
 async fn watchdog(live: Arc<Liveness>, tick: Duration, slack: Duration) {
+    let mut last_wall = live.clock.now();
+    let mut last_mono = tokio::time::Instant::now();
     loop {
         tokio::time::sleep(tick).await;
         let now = live.clock.now();
+        let jumped = now
+            .duration_since(last_wall)
+            .unwrap_or_default()
+            .saturating_sub(last_mono.elapsed());
+        last_wall = now;
+        last_mono = tokio::time::Instant::now();
         let stalled = {
             let mut st = live.state.lock().unwrap();
-            if st.connected || now <= st.due_by {
+            if st.connected {
+                continue;
+            }
+            if jumped < tick && now <= st.due_by {
                 continue;
             }
             let stalled = now.duration_since(st.progress_at).unwrap_or_default();
             st.progress_at = now;
             st.due_by = now + slack;
-            stalled
+            (jumped >= tick).then_some(jumped).ok_or(stalled)
         };
-        warn!(
-            "uplink stalled for {}s; forcing a redial",
-            stalled.as_secs()
-        );
+        match stalled {
+            Ok(jumped) => info!(
+                "uplink: system clock jumped {}s (sleep?); redialling",
+                jumped.as_secs()
+            ),
+            Err(stalled) => warn!(
+                "uplink stalled for {}s; forcing a redial",
+                stalled.as_secs()
+            ),
+        }
         live.restart.notify_one();
     }
 }
@@ -1294,7 +1315,47 @@ enum SessionEnd {
 
 async fn connection_loop(env: Env, shared: Arc<Mutex<Shared>>, live: Arc<Liveness>) {
     let slack = env.timings.watchdog_slack;
-    reconnect_loop(|| run_session(&env, &shared, &live), &live, slack).await;
+    supervised(
+        || reconnect_loop(|| run_session(&env, &shared, &live), &live, slack),
+        &live,
+        slack,
+    )
+    .await;
+}
+
+/// Keep `make_loop`'s future running: if it panics, say so (a panic goes to
+/// stderr only, and the watchdog would go on saying "forcing a redial" while
+/// nothing redials), wait a backoff and start it again. Whatever the loop held
+/// is released by unwinding (see [`Admitted`]).
+async fn supervised<F, Fut>(mut make_loop: F, live: &Liveness, slack: Duration)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    use futures::FutureExt;
+    let mut backoff = BACKOFF_START;
+    loop {
+        let started = tokio::time::Instant::now();
+        let Err(panic) = std::panic::AssertUnwindSafe(make_loop())
+            .catch_unwind()
+            .await
+        else {
+            return;
+        };
+        let message = panic
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "(not a string)".to_string());
+        live.set_connected(false);
+        if started.elapsed() >= STABLE_AFTER {
+            backoff = BACKOFF_START;
+        }
+        error!("uplink task panicked: {message}; restarting in {backoff:?}");
+        live.expect(backoff + slack);
+        wall_sleep(&live.clock, backoff).await;
+        backoff = next_backoff(backoff);
+    }
 }
 
 /// Run sessions forever, waiting between them. The wait grows after every
@@ -1346,6 +1407,12 @@ where
             _ = live.restart.notified() => {}
         }
     }
+}
+
+/// How long the primary has been silent, by whichever clock says longer: the
+/// monotonic one does not run while the machine sleeps, the wall clock does.
+fn silent_for(clock: &Clock, heard_at: tokio::time::Instant, heard_wall: SystemTime) -> Duration {
+    heard_at.elapsed().max(clock.since(heard_wall))
 }
 
 /// Wait `wait`, by whichever clock gets there first: the monotonic one does not
@@ -1581,7 +1648,7 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
                 if let Err(e) = send_frame(&mut ws, &frame, t.send).await { break Err(e); }
             }
             _ = guard.tick() => {
-                let silent = heard_at.elapsed().max(live.clock.since(heard_wall));
+                let silent = silent_for(&live.clock, heard_at, heard_wall);
                 if silent >= t.idle {
                     break Err(format!(
                         "heartbeat timeout: nothing from the primary for {}s",

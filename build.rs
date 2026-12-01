@@ -1,7 +1,18 @@
 //! Records the git commit the binary is built from (`NOSTROMO_GIT_COMMIT`), so
 //! the daemon can log which build it is. A build without git (a tarball) gets
 //! "unknown"; the build never fails over it.
+//!
+//! The commit is a short sha and nothing else: whether the tree had edits is
+//! not recorded, because cargo has no way to hear about an edit to a tracked
+//! file (it does not touch `.git`), so a `-dirty` flag could not be kept right.
+//!
+//! The script reruns when the commit can have moved: `HEAD` itself (a branch
+//! switch), the branch ref it points at (a commit, a pull, a reset on the
+//! branch) and `packed-refs` (a ref that git packed). Every path comes from
+//! `git rev-parse --git-path`, so a linked worktree (whose `.git` is a file and
+//! whose branch refs live in the common dir) works too.
 
+use std::path::Path;
 use std::process::Command;
 
 fn git(args: &[&str]) -> Option<String> {
@@ -9,6 +20,20 @@ fn git(args: &[&str]) -> Option<String> {
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Ask cargo to rerun when `path` changes. A path that does not exist is
+/// treated by cargo as always changed (a rebuild every time), so a missing
+/// loose ref (git packed it) is watched through its directory instead: the
+/// ref reappearing there is a change.
+fn rerun_if_changed(path: &str) {
+    let p = Path::new(path);
+    if p.exists() {
+        println!("cargo:rerun-if-changed={path}");
+    } else if let Some(dir) = p.parent().filter(|d| d.exists()) {
+        println!("cargo:rerun-if-changed={}", dir.display());
+    }
 }
 
 fn main() {
@@ -16,15 +41,23 @@ fn main() {
     let commit = std::env::var("NOSTROMO_GIT_COMMIT")
         .ok()
         .filter(|c| !c.is_empty())
-        .or_else(|| {
-            let sha = git(&["rev-parse", "--short=10", "HEAD"]).filter(|s| !s.is_empty())?;
-            let dirty = git(&["status", "--porcelain", "--untracked-files=no"])
-                .is_some_and(|s| !s.is_empty());
-            Some(if dirty { format!("{sha}-dirty") } else { sha })
-        })
+        .or_else(|| git(&["rev-parse", "--short=10", "HEAD"]))
         .unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=NOSTROMO_GIT_COMMIT={commit}");
+
+    // Watch what moves the commit, whichever of these this checkout has.
     if let Some(head) = git(&["rev-parse", "--git-path", "HEAD"]) {
-        println!("cargo:rerun-if-changed={head}");
+        rerun_if_changed(&head);
+    }
+    // The branch HEAD points at ("HEAD" itself when it is detached).
+    if let Some(branch) =
+        git(&["rev-parse", "--symbolic-full-name", "HEAD"]).filter(|r| r.starts_with("refs/"))
+    {
+        if let Some(path) = git(&["rev-parse", "--git-path", &branch]) {
+            rerun_if_changed(&path);
+        }
+    }
+    if let Some(packed) = git(&["rev-parse", "--git-path", "packed-refs"]) {
+        rerun_if_changed(&packed);
     }
 }

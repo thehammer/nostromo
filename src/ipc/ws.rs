@@ -1000,6 +1000,23 @@ async fn run_paired(
         }
     }
 
+    // Names only, never content: who, what kind, and why it ended. Logged as the
+    // socket loop ends, before the (unbounded) wait for the handler below.
+    match &satellite {
+        Some(sat) => info!(
+            satellite = %sat.name,
+            device = %device_id,
+            reason = why,
+            "satellite connection ended"
+        ),
+        None => info!(
+            device = %device_id,
+            name = %registry.name_of(&device_id).unwrap_or_default(),
+            kind = %registry.kind_of(&device_id).map(|k| format!("{k:?}")).unwrap_or_default(),
+            reason = why,
+            "device connection ended"
+        ),
+    }
     if let Some(close) = closing {
         let _ = send_bounded(&mut sink, close, pong_timeout).await;
     }
@@ -1019,23 +1036,6 @@ async fn run_paired(
             purge_host_retained(&shared.retained, &sat.name);
         }
     }
-    // Names only, never content: who, what kind, and why it ended.
-    match &satellite {
-        Some(sat) => info!(
-            satellite = %sat.name,
-            device = %device_id,
-            reason = why,
-            "satellite connection ended"
-        ),
-        None => info!(
-            device = %device_id,
-            name = %registry.name_of(&device_id).unwrap_or_default(),
-            kind = ?registry.kind_of(&device_id).map(|k| format!("{k:?}")).unwrap_or_default(),
-            reason = why,
-            "device connection ended"
-        ),
-    }
-    info!(device = %device_id, "device disconnected");
     Ok(())
 }
 
