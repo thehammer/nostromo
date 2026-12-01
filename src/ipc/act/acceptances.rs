@@ -8,16 +8,20 @@
 //! withdraws or revokes the device and after it re-keys, nothing is accepted.
 //! Records stay on disk for audit.
 //!
-//! **Roster freshness.** Each roster carries the primary's boot nonce and a
-//! sequence number that only goes up (it starts at the boot's wall-clock
-//! milliseconds, so it also goes up across primary restarts). The store refuses
-//! a roster whose sequence is not above the last one it applied, for as long as
-//! the satellite process lives (so a roster replayed on a later uplink
-//! connection is refused too), and refuses a roster from a different boot
-//! inside one uplink session. This is **not** authentication: on plain `ws://`
-//! an active attacker can still forge or hold back frames, and a roster held
-//! back keeps the last one in force. The reliable kill switch is to withdraw
-//! the device **on the satellite** (see the README).
+//! **Roster freshness.** Each roster carries a boot id (the primary makes a
+//! fresh one for every uplink connection it accepts) and a sequence number
+//! that only goes up within it. On a **new uplink session** the store applies
+//! a roster whose boot id it has never seen, whatever its sequence, and
+//! refuses one from a boot id it has seen unless the sequence is above the
+//! last it applied from that boot (a replay). Inside one session the boot id
+//! must not change and the sequence must strictly rise. So a forged roster
+//! with `seq = u64::MAX` wedges the store for one session at most, and a
+//! primary whose clock stepped back across a restart is still heard. This is
+//! **not** authentication: on plain `ws://` an active attacker can still forge
+//! or hold back frames, and a roster held back keeps the last one in force
+//! (a satellite's acceptance can outlive a primary-side revoke meanwhile).
+//! The reliable kill switch is to withdraw the device **on the satellite**
+//! (see the README).
 
 use std::path::{Path, PathBuf};
 
@@ -70,7 +74,8 @@ pub fn accepted_by_label() -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RosterRefused {
-    /// Its sequence is not above the last one applied: a replay or a delay.
+    /// Its sequence is not above the last one applied from its boot: a replay
+    /// or a delay.
     Stale,
     /// A different primary boot inside one uplink session.
     BootChanged,
@@ -125,11 +130,17 @@ pub struct AcceptanceStore {
     file: File,
     /// The latest roster of this uplink connection; `None` until one arrives.
     roster: Option<Vec<ActRosterEntry>>,
-    /// The boot nonce of the roster this uplink session started with.
+    /// The boot id of the roster this uplink session started with.
     session_boot: Option<String>,
-    /// The highest roster sequence applied since this process started.
-    last_seq: Option<u64>,
+    /// The highest sequence applied from each boot id seen since this process
+    /// started (bounded: the oldest boot is forgotten first).
+    boots: std::collections::HashMap<String, u64>,
+    boot_order: std::collections::VecDeque<String>,
 }
+
+/// How many boot ids a satellite remembers. A primary makes one per uplink
+/// connection, so this covers far more reconnects than a daemon run sees.
+const MAX_BOOTS: usize = 4096;
 
 impl AcceptanceStore {
     /// Load the store at `path` (empty when absent). No roster yet: nothing is accepted.
@@ -146,7 +157,8 @@ impl AcceptanceStore {
             file,
             roster: None,
             session_boot: None,
-            last_seq: None,
+            boots: Default::default(),
+            boot_order: Default::default(),
         })
     }
 
@@ -166,11 +178,20 @@ impl AcceptanceStore {
         if self.session_boot.as_deref().is_some_and(|b| b != boot) {
             return Err(RosterRefused::BootChanged);
         }
-        if self.last_seq.is_some_and(|last| seq <= last) {
+        // Within a session, and for a boot seen in an earlier session, the
+        // sequence must rise; a boot never seen opens a session at any sequence.
+        if self.boots.get(boot).is_some_and(|last| seq <= *last) {
             return Err(RosterRefused::Stale);
         }
         self.session_boot = Some(boot.to_string());
-        self.last_seq = Some(seq);
+        if self.boots.insert(boot.to_string(), seq).is_none() {
+            self.boot_order.push_back(boot.to_string());
+            if self.boot_order.len() > MAX_BOOTS {
+                if let Some(old) = self.boot_order.pop_front() {
+                    self.boots.remove(&old);
+                }
+            }
+        }
         self.roster = Some(
             roster
                 .iter()
@@ -187,8 +208,8 @@ impl AcceptanceStore {
     /// The uplink is gone: nothing is accepted until the next roster.
     pub fn clear_roster(&mut self) {
         self.roster = None;
-        // A new uplink session may meet a restarted primary; the sequence is
-        // what orders rosters across sessions, so `last_seq` stays.
+        // The next session may start with a new boot; what each boot already
+        // applied stays, so its old rosters remain refused.
         self.session_boot = None;
     }
 
@@ -679,12 +700,55 @@ mod tests {
     }
 
     #[test]
-    fn a_restarted_primary_whose_sequence_is_not_higher_is_still_refused() {
+    fn a_restarted_primary_whose_clock_stepped_back_is_heard_on_the_next_session() {
         let k = TestKey::new().public();
         let (_d, mut s) = accepted_store(&k);
         s.clear_roster();
+        // A new boot with a far lower sequence: its clock went backwards.
+        assert_eq!(s.apply_roster("b2", 3, &[entry("d", &k)]), Ok(()));
+        assert!(s.is_accepted("d").is_some());
+        // Inside that session the sequence must still rise.
+        assert_eq!(s.apply_roster("b2", 3, &[]), Err(RosterRefused::Stale));
+        assert_eq!(s.apply_roster("b2", 4, &[]), Ok(()));
+        assert!(s.is_accepted("d").is_none());
+    }
+
+    #[test]
+    fn a_forged_maximum_sequence_wedges_one_session_only() {
+        let k = TestKey::new().public();
+        let (_d, mut s) = accepted_store(&k);
+        // A forged roster of the session's own boot at u64::MAX.
+        assert_eq!(s.apply_roster("b1", u64::MAX, &[]), Ok(()));
         assert_eq!(
-            s.apply_roster("b2", 3, &[entry("d", &k)]),
+            s.apply_roster("b1", 11, &[entry("d", &k)]),
+            Err(RosterRefused::Stale),
+            "for the rest of this session, the real primary is refused"
+        );
+        // The uplink reconnects: the primary's new connection has a new boot.
+        s.clear_roster();
+        assert_eq!(s.apply_roster("b1-next", 12, &[entry("d", &k)]), Ok(()));
+        assert!(
+            s.is_accepted("d").is_some(),
+            "the wedge ended with the session"
+        );
+        assert_eq!(s.apply_roster("b1-next", 13, &[]), Ok(()), "and it is live");
+    }
+
+    #[test]
+    fn an_old_boot_replayed_on_a_new_session_is_refused() {
+        let k = TestKey::new().public();
+        let (_d, mut s) = accepted_store(&k);
+        s.apply_roster("b1", 11, &[]).unwrap();
+        s.clear_roster();
+        s.apply_roster("b2", 1, &[]).unwrap();
+        s.clear_roster();
+        // A replay of either earlier session's roster opens nothing.
+        assert_eq!(
+            s.apply_roster("b1", 10, &[entry("d", &k)]),
+            Err(RosterRefused::Stale)
+        );
+        assert_eq!(
+            s.apply_roster("b2", 1, &[entry("d", &k)]),
             Err(RosterRefused::Stale)
         );
         assert!(s.is_accepted("d").is_none());

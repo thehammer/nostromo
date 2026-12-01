@@ -89,8 +89,12 @@ pub struct DeviceHub {
     accepted_by_host: Mutex<HashMap<String, HashSet<(String, String)>>>,
     /// Acceptance reports dropped because the record is a `work` satellite.
     report_drops: AtomicU64,
-    /// Names this run of the primary in every roster it sends.
+    /// Names this run of the primary (see [`DeviceHub::roster_msg`]).
     roster_boot: String,
+    /// The boot id each connected personal satellite's rosters carry: fresh
+    /// for every uplink connection, so a satellite starts each session afresh
+    /// (a forged huge sequence wedges one session at most).
+    host_boots: Mutex<HashMap<String, String>>,
     /// The next roster's sequence. Starts at the boot's wall-clock
     /// milliseconds so it also rises across restarts. The lock makes the
     /// sequence order match the order the registry was read in.
@@ -174,6 +178,7 @@ impl DeviceHub {
             accepted_by_host: Mutex::new(HashMap::new()),
             report_drops: AtomicU64::new(0),
             roster_boot: super::devices::random_token()[..16].to_string(),
+            host_boots: Mutex::new(HashMap::new()),
             roster_seq: Mutex::new(Utc::now().timestamp_millis().max(0) as u64),
         })
     }
@@ -695,27 +700,59 @@ impl DeviceHub {
         self.send_to_device(device_id, self.act_state_with(device_id, alert));
     }
 
-    /// The devices holding Act and their keys: what a personal satellite is told.
+    /// The devices holding Act and their keys, under this run's own boot id.
+    /// A satellite is sent [`Self::roster_msg_for`], whose boot is its
+    /// connection's; both share one rising sequence.
     pub fn roster_msg(&self) -> ServerMsg {
+        self.roster_with_boot(self.roster_boot.clone())
+    }
+
+    /// The roster for `host`'s current uplink connection.
+    fn roster_msg_for(&self, host: &str) -> ServerMsg {
+        let boot = self
+            .host_boots
+            .lock()
+            .unwrap()
+            .entry(host.to_string())
+            .or_insert_with(|| new_session_boot(&self.roster_boot))
+            .clone();
+        self.roster_with_boot(boot)
+    }
+
+    fn roster_with_boot(&self, boot: String) -> ServerMsg {
         let mut seq = self.roster_seq.lock().unwrap();
         *seq += 1;
         ServerMsg::DeviceActRoster {
-            boot: self.roster_boot.clone(),
+            boot,
             seq: *seq,
             devices: self.registry.act_roster(),
         }
     }
 
-    /// A personal satellite just connected: tell it the roster, and forget any
-    /// report left by an earlier connection of the same host.
+    /// Send every connected personal satellite its roster.
+    fn send_rosters(&self) {
+        for host in self.router.personal_hosts() {
+            self.router
+                .send_server_to_host_if_personal(&host, self.roster_msg_for(&host));
+        }
+    }
+
+    /// A personal satellite just connected: a new boot id for this connection,
+    /// tell it the roster, and forget any report left by an earlier connection
+    /// of the same host.
     pub fn host_connected(&self, host: &str) {
         self.accepted_by_host.lock().unwrap().remove(host);
+        self.host_boots
+            .lock()
+            .unwrap()
+            .insert(host.to_string(), new_session_boot(&self.roster_boot));
         self.router
-            .send_server_to_host_if_personal(host, self.roster_msg());
+            .send_server_to_host_if_personal(host, self.roster_msg_for(host));
     }
 
     /// A satellite's uplink ended: what it accepted counts for nothing now.
     pub fn host_disconnected(&self, host: &str) {
+        self.host_boots.lock().unwrap().remove(host);
         let had = self.accepted_by_host.lock().unwrap().remove(host).is_some();
         if had {
             self.push_act_state_to_all();
@@ -732,7 +769,7 @@ impl DeviceHub {
     /// Act changed for `device_id` (withdraw, revoke, unpair, contest): the
     /// personal satellites get the new roster at once and the device its state.
     fn act_changed(&self, device_id: &str, alert: Option<ActAlert>) {
-        self.router.send_server_to_personal(self.roster_msg());
+        self.send_rosters();
         self.push_act_state(device_id, alert);
     }
 
@@ -918,6 +955,11 @@ pub const ACT_CONTESTED_REASON: &str = "act_contested";
 /// A broadcast `DeviceAdminError` under no request id: three bad proofs voided
 /// an Act raise. Sent before the `Devices` frame that shows it.
 pub const ACT_BAD_PROOFS_REASON: &str = "act_bad_proofs";
+
+/// A boot id for one uplink connection: this run's id and a fresh random part.
+fn new_session_boot(run: &str) -> String {
+    format!("{run}.{}", &super::devices::random_token()[..8])
+}
 
 fn offer_msg(raise: super::devices::ActRaise) -> ServerMsg {
     ServerMsg::DeviceActOffer {
