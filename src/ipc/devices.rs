@@ -642,6 +642,16 @@ impl DeviceRegistry {
             .map(|d| d.kind)
     }
 
+    /// The name of any record (active or not), for logs.
+    pub fn name_of(&self, device_id: &str) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        state
+            .devices
+            .iter()
+            .find(|d| d.id == device_id)
+            .map(|d| d.name.clone())
+    }
+
     /// Names of the active satellites whose level is `full`.
     pub fn full_hosts(&self) -> Vec<String> {
         let state = self.state.lock().unwrap();
@@ -968,16 +978,6 @@ impl DeviceRegistry {
     /// Where the registry file lives.
     pub fn path(&self) -> &std::path::Path {
         &self.path
-    }
-
-    /// The name of any record (active or not), for logs.
-    pub fn name_of(&self, device_id: &str) -> Option<String> {
-        let state = self.state.lock().unwrap();
-        state
-            .devices
-            .iter()
-            .find(|d| d.id == device_id)
-            .map(|d| d.name.clone())
     }
 
     /// The key an active device holds Act with.

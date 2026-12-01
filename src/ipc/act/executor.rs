@@ -178,9 +178,13 @@ impl ActExecutor {
 
     /// Hand outcomes from the session to the executor, on a task of their own.
     pub fn spawn_outcomes(self: &Arc<Self>, mut rx: mpsc::UnboundedReceiver<OutcomeMsg>) {
-        let exec = Arc::clone(self);
+        // Weak: the executor owns the sender this task listens on, so a strong
+        // handle would keep the executor (and the session manager behind its
+        // target) alive for as long as the runtime lives.
+        let exec = Arc::downgrade(self);
         tokio::spawn(async move {
             while let Some((device_id, action_id, outcome)) = rx.recv().await {
+                let Some(exec) = exec.upgrade() else { break };
                 exec.on_outcome(&device_id, &action_id, outcome);
             }
         });

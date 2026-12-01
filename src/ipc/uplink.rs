@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures::{SinkExt, StreamExt};
 use rand::RngCore;
@@ -56,8 +56,9 @@ const BACKOFF_CAP: Duration = Duration::from_secs(60);
 /// How long a satellite waits before trying a primary that does not advertise
 /// `"uplink"` again.
 const NO_UPLINK_RETRY: Duration = Duration::from_secs(600);
-/// How long the primary may take to answer the `Hello` with a `Welcome`.
-const WELCOME_TIMEOUT: Duration = Duration::from_secs(15);
+/// How often a sleeping reconnect wait looks at the wall clock. A monotonic
+/// timer does not run while the machine sleeps; the wall clock does.
+const WALL_POLL: Duration = Duration::from_secs(5);
 /// Spacing of published frames: 40 a second, under the primary's 50/s bucket.
 const PUBLISH_SPACING: Duration = Duration::from_millis(25);
 /// A single-answer routed read's local connection is dropped after this long.
@@ -1222,6 +1223,175 @@ pub(super) struct Env {
     pub(super) sensitive: SensitiveTags,
     pub(super) dispatch: LocalDispatch,
     pub(super) relay: Arc<UplinkRelay>,
+    pub(super) timings: UplinkTimings,
+}
+
+/// The deadline on every step of dialling, talking to and dropping the primary.
+/// Nothing on the uplink may wait on the peer without one: a peer that went
+/// away mid-sleep never answers, and an await with no deadline on such a socket
+/// is a satellite that never reconnects.
+#[derive(Debug, Clone, Copy)]
+pub struct UplinkTimings {
+    /// TCP connect plus the WebSocket upgrade.
+    pub connect: Duration,
+    /// The primary's `Welcome` after the `Hello`.
+    pub welcome: Duration,
+    /// One frame written to the socket (a peer that stopped reading blocks it).
+    pub send: Duration,
+    /// The close handshake, before the stream is dropped regardless.
+    pub close: Duration,
+    /// Nothing at all from the primary (it pings every 20 s) for this long
+    /// ends the session. Measured on the monotonic and the wall clock, so a
+    /// sleep counts.
+    pub idle: Duration,
+    /// How often a live session checks `idle`.
+    pub guard_tick: Duration,
+    /// How often the watchdog looks.
+    pub watchdog_tick: Duration,
+    /// Past the time the next dial was due by this much, the watchdog forces
+    /// one (about twice the longest backoff).
+    pub watchdog_slack: Duration,
+}
+
+impl Default for UplinkTimings {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(15),
+            welcome: Duration::from_secs(15),
+            send: Duration::from_secs(15),
+            close: Duration::from_secs(2),
+            idle: Duration::from_secs(75),
+            guard_tick: Duration::from_secs(5),
+            watchdog_tick: Duration::from_secs(15),
+            watchdog_slack: BACKOFF_CAP * 2,
+        }
+    }
+}
+
+/// The wall clock, replaceable so a test can jump it.
+#[derive(Clone)]
+struct Clock(Arc<dyn Fn() -> SystemTime + Send + Sync>);
+
+impl Clock {
+    fn system() -> Self {
+        Self(Arc::new(SystemTime::now))
+    }
+
+    fn now(&self) -> SystemTime {
+        (self.0)()
+    }
+
+    fn since(&self, then: SystemTime) -> Duration {
+        self.now().duration_since(then).unwrap_or_default()
+    }
+}
+
+/// What the watchdog reads: is a session up, and by when is the next step of
+/// the reconnect loop (a dial, or the end of a wait) due.
+struct Liveness {
+    clock: Clock,
+    state: Mutex<LiveState>,
+    /// The watchdog's way to abandon the loop's current attempt or wait.
+    restart: tokio::sync::Notify,
+}
+
+struct LiveState {
+    connected: bool,
+    progress_at: SystemTime,
+    /// The same moment on the monotonic clock: with `progress_at` it says
+    /// whether a wall-clock jump had already happened when the loop last moved.
+    progress_mono: tokio::time::Instant,
+    due_by: SystemTime,
+}
+
+impl Liveness {
+    fn new(clock: Clock, slack: Duration) -> Arc<Self> {
+        let now = clock.now();
+        Arc::new(Self {
+            clock,
+            state: Mutex::new(LiveState {
+                connected: false,
+                progress_at: now,
+                progress_mono: tokio::time::Instant::now(),
+                due_by: now + slack,
+            }),
+            restart: tokio::sync::Notify::new(),
+        })
+    }
+
+    /// The loop made progress; the next step is due within `within`.
+    fn expect(&self, within: Duration) {
+        let now = self.clock.now();
+        let mut st = self.state.lock().unwrap();
+        st.progress_at = now;
+        st.progress_mono = tokio::time::Instant::now();
+        st.due_by = now + within;
+    }
+
+    fn set_connected(&self, connected: bool) {
+        if let Ok(mut st) = self.state.lock() {
+            st.connected = connected;
+        }
+    }
+}
+
+/// An independent task: when no session is up and the reconnect loop has made no
+/// progress for longer than it said it would, say so and force a fresh dial.
+///
+/// A tick that finds the wall clock far ahead of the monotonic one is the
+/// machine waking from sleep, not a stalled loop: it says so (at INFO) and
+/// redials without calling that a stall. If the loop itself already redialled
+/// after the jump (its own wait ended on the wall clock), the dial it started is
+/// left alone: cancelling it would be a second dial for one wake.
+async fn watchdog(live: Arc<Liveness>, tick: Duration, slack: Duration) {
+    let mut last_wall = live.clock.now();
+    let mut last_mono = tokio::time::Instant::now();
+    loop {
+        tokio::time::sleep(tick).await;
+        let now = live.clock.now();
+        let jumped = now
+            .duration_since(last_wall)
+            .unwrap_or_default()
+            .saturating_sub(last_mono.elapsed());
+        let (prev_wall, prev_mono) = (last_wall, last_mono);
+        last_wall = now;
+        last_mono = tokio::time::Instant::now();
+        let stalled = {
+            let mut st = live.state.lock().unwrap();
+            if st.connected {
+                continue;
+            }
+            // The wall clock got ahead of the monotonic one between the last
+            // tick and the loop's last step: the jump came first, so the step
+            // (a dial) is already the redial it would have asked for.
+            let ahead_at_progress = st
+                .progress_at
+                .duration_since(prev_wall)
+                .unwrap_or_default()
+                .saturating_sub(st.progress_mono.saturating_duration_since(prev_mono));
+            if jumped >= tick && ahead_at_progress >= tick {
+                continue;
+            }
+            if jumped < tick && now <= st.due_by {
+                continue;
+            }
+            let stalled = now.duration_since(st.progress_at).unwrap_or_default();
+            st.progress_at = now;
+            st.due_by = now + slack;
+            (jumped >= tick).then_some(jumped).ok_or(stalled)
+        };
+        match stalled {
+            Ok(jumped) => info!(
+                "uplink: system clock jumped {}s (sleep?); redialling",
+                jumped.as_secs()
+            ),
+            Err(stalled) => warn!(
+                "uplink stalled for {}s; forcing a redial",
+                stalled.as_secs()
+            ),
+        }
+        live.restart.notify_one();
+    }
 }
 
 /// The live connection's channels and the replay cache, under one lock so a
@@ -1231,6 +1401,9 @@ struct Shared {
     /// The retained frames as broadcast (unfiltered), by [`cache_key`].
     cache: BTreeMap<String, ServerMsg>,
     publish: Option<mpsc::Sender<UplinkFrame>>,
+    /// A test's way to panic the filter task while it holds the lock.
+    #[cfg(test)]
+    panic_next_publish: bool,
 }
 
 impl Shared {
@@ -1262,9 +1435,28 @@ impl Shared {
     }
 }
 
+/// Lock the shared state, recovering it if a panic poisoned it. A poisoned lock
+/// would otherwise panic every later user: the filter task would die silently
+/// (publishing stops while the session stays "connected") and every restarted
+/// loop would panic again on its first lock. The state is a cache and some
+/// channels; what a panic left half-done is judged again on the next replay.
+fn lock_shared(shared: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
+    shared.lock().unwrap_or_else(|poisoned| {
+        error!("uplink: a panic left the shared forwarder state poisoned; recovering it");
+        shared.clear_poison();
+        poisoned.into_inner()
+    })
+}
+
 /// Start the uplink: a task that filters this daemon's broadcasts as they
 /// happen, and one that keeps a connection to the primary.
 pub(super) fn spawn(env: Env) {
+    spawn_with_clock(env, Clock::system());
+}
+
+/// [`spawn`] with the wall clock a session, the loop and the watchdog read: a
+/// test moves it to make the machine "sleep" while connected.
+fn spawn_with_clock(env: Env, clock: Clock) {
     let key_path = env.tag_key_path.clone();
     let host_key = match load_or_create_tag_key(&key_path) {
         Ok(k) => k,
@@ -1289,9 +1481,11 @@ pub(super) fn spawn(env: Env) {
         forwarder,
         cache: BTreeMap::new(),
         publish: None,
+        #[cfg(test)]
+        panic_next_publish: false,
     }));
     let target = Arc::new(SatelliteTarget {
-        relay: Arc::clone(&env.relay),
+        relay: Arc::downgrade(&env.relay),
         shared: Arc::clone(&shared),
         dispatch: env.dispatch.clone(),
     });
@@ -1307,12 +1501,25 @@ pub(super) fn spawn(env: Env) {
     );
     executor.spawn_outcomes(outcomes);
     let _ = env.relay.executor.set(Arc::clone(&executor));
-    tokio::spawn(filter_task(
-        env.tx.subscribe(),
-        Arc::clone(&shared),
-        env.dispatch.clone(),
+    // Subscribed here, not in the task: a broadcast right after `spawn` must
+    // not be missed. A restart after a panic subscribes afresh.
+    let mut first_rx = Some(env.tx.subscribe());
+    tokio::spawn(supervised_task("filter", {
+        let tx = env.tx.clone();
+        let shared = Arc::clone(&shared);
+        let dispatch = env.dispatch.clone();
+        move || {
+            let rx = first_rx.take().unwrap_or_else(|| tx.subscribe());
+            filter_task(rx, Arc::clone(&shared), dispatch.clone())
+        }
+    }));
+    let live = Liveness::new(clock, env.timings.watchdog_slack);
+    tokio::spawn(watchdog(
+        Arc::clone(&live),
+        env.timings.watchdog_tick,
+        env.timings.watchdog_slack,
     ));
-    tokio::spawn(connection_loop(env, shared));
+    tokio::spawn(connection_loop(env, shared, live));
 }
 
 async fn filter_task(
@@ -1327,7 +1534,11 @@ async fn filter_task(
                 // Which tag is which repo's: read from the registry, not guessed
                 // from the frames seen so far. (Never while holding `shared`.)
                 let registry = dispatch.focus_registry();
-                let mut sh = shared.lock().unwrap();
+                let mut sh = lock_shared(&shared);
+                #[cfg(test)]
+                if std::mem::take(&mut sh.panic_next_publish) {
+                    panic!("injected panic under the shared lock");
+                }
                 sh.forwarder.refresh_registry(&registry);
                 // The replay keeps the frame as it was broadcast, not as it was
                 // filtered: it is judged again when it is replayed, against the
@@ -1371,8 +1582,83 @@ enum SessionEnd {
     Failed(String),
 }
 
-async fn connection_loop(env: Env, shared: Arc<Mutex<Shared>>) {
-    reconnect_loop(|| run_session(&env, &shared)).await;
+async fn connection_loop(env: Env, shared: Arc<Mutex<Shared>>, live: Arc<Liveness>) {
+    let slack = env.timings.watchdog_slack;
+    supervised(
+        || reconnect_loop(|| run_session(&env, &shared, &live), &live, slack),
+        &live,
+        slack,
+    )
+    .await;
+}
+
+/// Keep `make_loop`'s future running: if it panics, say so (a panic goes to
+/// stderr only, and the watchdog would go on saying "forcing a redial" while
+/// nothing redials), wait a backoff and start it again. Whatever the loop held
+/// is released by unwinding (see [`Admitted`]).
+async fn supervised<F, Fut>(mut make_loop: F, live: &Liveness, slack: Duration)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    use futures::FutureExt;
+    let mut backoff = BACKOFF_START;
+    loop {
+        let started = tokio::time::Instant::now();
+        let Err(panic) = std::panic::AssertUnwindSafe(make_loop())
+            .catch_unwind()
+            .await
+        else {
+            return;
+        };
+        let message = panic_message(&panic);
+        live.set_connected(false);
+        if started.elapsed() >= STABLE_AFTER {
+            backoff = BACKOFF_START;
+        }
+        error!("uplink task panicked: {message}; restarting in {backoff:?}");
+        live.expect(backoff + slack);
+        wall_sleep(&live.clock, backoff).await;
+        backoff = next_backoff(backoff);
+    }
+}
+
+fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "(not a string)".to_string())
+}
+
+/// [`supervised`] for a task that holds nothing the watchdog watches (the
+/// filter): if it panics, say so, wait a backoff and start it again. It ends
+/// when the task returns.
+async fn supervised_task<F, Fut>(what: &str, mut make_task: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    use futures::FutureExt;
+    let mut backoff = BACKOFF_START;
+    loop {
+        let started = tokio::time::Instant::now();
+        let Err(panic) = std::panic::AssertUnwindSafe(make_task())
+            .catch_unwind()
+            .await
+        else {
+            return;
+        };
+        if started.elapsed() >= STABLE_AFTER {
+            backoff = BACKOFF_START;
+        }
+        error!(
+            "uplink {what} task panicked: {}; restarting in {backoff:?}",
+            panic_message(&panic)
+        );
+        tokio::time::sleep(backoff).await;
+        backoff = next_backoff(backoff);
+    }
 }
 
 /// Run sessions forever, waiting between them. The wait grows after every
@@ -1380,14 +1666,22 @@ async fn connection_loop(env: Env, shared: Arc<Mutex<Shared>>) {
 /// primary that welcomes this satellite and then closes it (a revoked token,
 /// two satellites sharing one) would otherwise be redialled, and the replay
 /// resent, every second.
-async fn reconnect_loop<F, Fut>(mut run: F)
+///
+/// An attempt and a wait are both abandoned when the watchdog says so, and the
+/// loop dials again at once: no future of a dead connection can hold it.
+async fn reconnect_loop<F, Fut>(mut run: F, live: &Liveness, slack: Duration)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = SessionEnd>,
 {
     let mut backoff = BACKOFF_START;
     loop {
-        let wait = match run().await {
+        live.expect(slack);
+        let ended = tokio::select! {
+            out = run() => out,
+            _ = live.restart.notified() => continue,
+        };
+        let wait = match ended {
             SessionEnd::NoUplink => {
                 warn!("the primary does not advertise uplink support; trying again in 10 minutes");
                 NO_UPLINK_RETRY
@@ -1410,7 +1704,32 @@ where
                 w
             }
         };
-        tokio::time::sleep(wait).await;
+        live.expect(wait + slack);
+        tokio::select! {
+            _ = wall_sleep(&live.clock, wait) => {}
+            _ = live.restart.notified() => {}
+        }
+    }
+}
+
+/// How long the primary has been silent, by whichever clock says longer: the
+/// monotonic one does not run while the machine sleeps, the wall clock does.
+fn silent_for(clock: &Clock, heard_at: tokio::time::Instant, heard_wall: SystemTime) -> Duration {
+    heard_at.elapsed().max(clock.since(heard_wall))
+}
+
+/// Wait `wait`, by whichever clock gets there first: the monotonic one does not
+/// run while the machine sleeps, so a wait that spanned a sleep ends on the
+/// wall clock the moment the machine wakes.
+async fn wall_sleep(clock: &Clock, wait: Duration) {
+    let wall_start = clock.now();
+    let mono_start = tokio::time::Instant::now();
+    loop {
+        let elapsed = clock.since(wall_start).max(mono_start.elapsed());
+        if elapsed >= wait {
+            return;
+        }
+        tokio::time::sleep((wait - elapsed).min(WALL_POLL)).await;
     }
 }
 
@@ -1437,14 +1756,54 @@ fn read_token(path: &Path) -> Result<String, String> {
 type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-async fn send_frame(ws: &mut Ws, frame: &UplinkFrame) -> Result<(), String> {
+/// Write one frame, giving up after `limit`: a peer that stopped reading would
+/// otherwise block the write (and everything after it) for ever.
+async fn send_frame(ws: &mut Ws, frame: &UplinkFrame, limit: Duration) -> Result<(), String> {
     let text = serde_json::to_string(frame).map_err(|e| e.to_string())?;
-    ws.send(Message::Text(text))
-        .await
-        .map_err(|e| e.to_string())
+    match tokio::time::timeout(limit, ws.send(Message::Text(text))).await {
+        Ok(sent) => sent.map_err(|e| e.to_string()),
+        Err(_) => Err(format!(
+            "the primary took no data for {}s; dropping the connection",
+            limit.as_secs_f32()
+        )),
+    }
 }
 
-async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>) -> SessionEnd {
+/// Drop the stream without waiting for the peer: the close handshake gets
+/// `limit`, then the stream goes either way.
+async fn close_bounded(mut ws: Ws, limit: Duration) {
+    let _ = tokio::time::timeout(limit, ws.close(None)).await;
+}
+
+/// What a live session holds on the rest of the daemon. Dropping it (however the
+/// session ends, including the future being dropped by the watchdog) takes the
+/// publish channel and the relay's uplink back and closes every routed read.
+struct Admitted<'a> {
+    env: &'a Env,
+    shared: &'a Arc<Mutex<Shared>>,
+    live: &'a Liveness,
+    routed: RoutedReads,
+    /// The queue to this connection's act worker. Dropped with the session,
+    /// after the reply sink is cleared, so the worker ends with the connection.
+    act_tx: Option<mpsc::Sender<(String, ClientMsg)>>,
+}
+
+impl Drop for Admitted<'_> {
+    fn drop(&mut self) {
+        lock_shared(self.shared).publish = None;
+        if let Some(exec) = self.env.relay.executor() {
+            exec.set_reply(None);
+        }
+        self.act_tx = None;
+        self.env.relay.set_up(None);
+        self.routed.close_all(&self.env.dispatch);
+        self.live.set_connected(false);
+        self.live.expect(self.env.timings.watchdog_slack);
+    }
+}
+
+async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) -> SessionEnd {
+    let t = env.timings;
     let token = match read_token(&env.setup.uplink.token_path) {
         Ok(t) => t,
         Err(e) => return SessionEnd::Failed(e),
@@ -1460,9 +1819,17 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>) -> SessionEnd {
         }
         Err(_) => return SessionEnd::Failed("the token is not a valid header value".into()),
     }
-    let mut ws = match tokio_tungstenite::connect_async(req).await {
-        Ok((ws, _)) => ws,
-        Err(e) => return SessionEnd::Failed(e.to_string()),
+    let mut ws = match tokio::time::timeout(t.connect, tokio_tungstenite::connect_async(req)).await
+    {
+        Ok(Ok((ws, _))) => ws,
+        Ok(Err(e)) => return SessionEnd::Failed(e.to_string()),
+        Err(_) => {
+            return SessionEnd::Failed(format!(
+                "no connection to {} after {}s",
+                env.setup.uplink.url,
+                t.connect.as_secs_f32()
+            ))
+        }
     };
 
     let hello = UplinkFrame::Client {
@@ -1478,11 +1845,11 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>) -> SessionEnd {
             }),
         },
     };
-    if let Err(e) = send_frame(&mut ws, &hello).await {
+    if let Err(e) = send_frame(&mut ws, &hello, t.send).await {
         return SessionEnd::Failed(e);
     }
     // The primary's `Welcome`, which says whether it serves uplinks.
-    let welcome = tokio::time::timeout(WELCOME_TIMEOUT, async {
+    let welcome = tokio::time::timeout(t.welcome, async {
         loop {
             match ws.next().await {
                 Some(Ok(Message::Text(t))) => {
@@ -1523,7 +1890,7 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>) -> SessionEnd {
         Ok(Ok(f)) => f,
     };
     if !features.iter().any(|f| f == FEATURE_UPLINK) {
-        let _ = ws.close(None).await;
+        close_bounded(ws, t.close).await;
         return SessionEnd::NoUplink;
     }
     // A satellite publishes; the only thing it follows is the device list.
@@ -1538,7 +1905,7 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>) -> SessionEnd {
             seq_epoch: None,
         },
     };
-    if let Err(e) = send_frame(&mut ws, &subscribe).await {
+    if let Err(e) = send_frame(&mut ws, &subscribe, t.send).await {
         return SessionEnd::Failed(e);
     }
 
@@ -1548,7 +1915,7 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>) -> SessionEnd {
         // Replay what is retained, then go live, atomically.
         // The registry is read before the lock, as everywhere else.
         let registry = env.dispatch.focus_registry();
-        let mut sh = shared.lock().unwrap();
+        let mut sh = lock_shared(shared);
         sh.forwarder.refresh_registry(&registry);
         for msg in sh.replay() {
             let _ = pub_tx.try_send(UplinkFrame::Publish { msg });
@@ -1562,10 +1929,23 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>) -> SessionEnd {
         exec.set_reply(Some(act_reply_sink(out_tx.clone())));
         spawn_act_worker(Arc::clone(exec))
     });
+    let mut session = Admitted {
+        env,
+        shared,
+        live,
+        routed: RoutedReads::default(),
+        act_tx,
+    };
+    live.set_connected(true);
     let admitted_at = tokio::time::Instant::now();
     info!(host = %env.setup.host, "uplink connected");
 
-    let mut routed = RoutedReads::default();
+    let mut guard = tokio::time::interval(t.guard_tick);
+    guard.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The last time the primary said anything at all (its pings count): on the
+    // monotonic clock and the wall clock, so a sleep is silence too.
+    let mut heard_at = tokio::time::Instant::now();
+    let mut heard_wall = live.clock.now();
     let mut pace = tokio::time::interval(PUBLISH_SPACING);
     pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut may_publish = true;
@@ -1576,21 +1956,34 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>) -> SessionEnd {
             frame = pub_rx.recv(), if may_publish => {
                 let Some(frame) = frame else { break Ok(()) };
                 may_publish = false;
-                if let Err(e) = send_frame(&mut ws, &frame).await { break Err(e); }
+                if let Err(e) = send_frame(&mut ws, &frame, t.send).await { break Err(e); }
             }
             frame = out_rx.recv() => {
                 let Some(frame) = frame else { break Ok(()) };
-                if let Err(e) = send_frame(&mut ws, &frame).await { break Err(e); }
+                if let Err(e) = send_frame(&mut ws, &frame, t.send).await { break Err(e); }
+            }
+            _ = guard.tick() => {
+                let silent = silent_for(&live.clock, heard_at, heard_wall);
+                if silent >= t.idle {
+                    break Err(format!(
+                        "heartbeat timeout: nothing from the primary for {}s",
+                        silent.as_secs()
+                    ));
+                }
             }
             incoming = ws.next() => {
+                if matches!(incoming, Some(Ok(_))) {
+                    heard_at = tokio::time::Instant::now();
+                    heard_wall = live.clock.now();
+                }
                 match incoming {
                     Some(Ok(Message::Text(t))) => {
                         match serde_json::from_str::<UplinkFrame>(&t) {
                             Ok(UplinkFrame::Server { msg }) => env.relay.from_primary(msg),
                             Ok(UplinkFrame::Request { id, msg, .. }) => {
-                                handle_request(env, shared, &mut routed, &out_tx, personal, id, msg);
+                                handle_request(env, shared, &mut session.routed, &out_tx, personal, id, msg);
                             }
-                            Ok(UplinkFrame::Act { device_id, msg, .. }) => match &act_tx {
+                            Ok(UplinkFrame::Act { device_id, msg, .. }) => match &session.act_tx {
                                 Some(tx) => {
                                     if tx.try_send((device_id, msg)).is_err() {
                                         note_dropped("a device action (the action queue is full)");
@@ -1611,17 +2004,12 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>) -> SessionEnd {
     };
 
     // Whatever ended it: nothing is published, every pairing is told it is
-    // lost, and every routed read's local connection is closed.
-    shared.lock().unwrap().publish = None;
-    if let Some(exec) = env.relay.executor() {
-        exec.set_reply(None);
-    }
-    drop(act_tx);
-    env.relay.set_up(None);
-    routed.close_all(&env.dispatch);
-    let _ = ws.close(None).await;
+    // lost, and every routed read's local connection is closed (the guard),
+    // and only then the old stream is let go, with a deadline on the goodbye.
+    drop(session);
+    close_bounded(ws, t.close).await;
     if let Err(e) = reason {
-        debug!("uplink ended: {e}");
+        info!("uplink ended: {e}");
     }
     SessionEnd::Ended {
         up_for: admitted_at.elapsed(),
@@ -1682,18 +2070,24 @@ fn act_reply_sink(out: mpsc::Sender<UplinkFrame>) -> crate::ipc::act::executor::
 /// The executor's view of this satellite: its acceptances, the forwarder's
 /// focus rules, and the session manager.
 struct SatelliteTarget {
-    relay: Arc<UplinkRelay>,
+    /// Weak: the relay owns the executor that owns this target, and a strong
+    /// handle would make that a cycle nothing could free.
+    relay: std::sync::Weak<UplinkRelay>,
     shared: Arc<Mutex<Shared>>,
     dispatch: LocalDispatch,
 }
 
 impl ActTarget for SatelliteTarget {
     fn standing(&self, device_id: &str) -> acceptances::Standing {
-        self.relay.standing(device_id)
+        self.relay
+            .upgrade()
+            .map_or(acceptances::Standing::NotAccepted, |r| {
+                r.standing(device_id)
+            })
     }
 
     fn device_name(&self, device_id: &str) -> Option<String> {
-        self.relay.device_name(device_id)
+        self.relay.upgrade()?.device_name(device_id)
     }
 
     fn focus_open(&self, tag: &str) -> bool {
@@ -1805,7 +2199,7 @@ fn handle_request(
         _ => None,
     };
     let refuse_attach = |shared: &Arc<Mutex<Shared>>, tag: &str, reason: AttachRefusal| {
-        shared.lock().unwrap().forwarder.attach_refusal(tag, reason)
+        lock_shared(shared).forwarder.attach_refusal(tag, reason)
     };
     if routed.live.len() >= MAX_ROUTED && !routed.live.contains_key(&id) {
         let frame = match &attach_tag {
@@ -1826,7 +2220,7 @@ fn handle_request(
     }
     let refused = {
         let registry = env.dispatch.focus_registry();
-        let mut sh = shared.lock().unwrap();
+        let mut sh = lock_shared(shared);
         sh.forwarder.refresh_registry(&registry);
         match &attach_tag {
             // An attach is refused up front for an unknown, PHI-scoped or
@@ -1941,7 +2335,7 @@ async fn serve_routed(read: RoutedRead) {
             // Still shareable? (Every frame and every tick.)
             let registry = dispatch.focus_registry();
             let withdrawn = {
-                let mut sh = shared.lock().unwrap();
+                let mut sh = lock_shared(&shared);
                 sh.forwarder.refresh_registry(&registry);
                 (!sh.forwarder.attach_allowed(tag))
                     .then(|| sh.forwarder.attach_refusal(tag, AttachRefusal::StaysOnHost))
@@ -1959,7 +2353,7 @@ async fn serve_routed(read: RoutedRead) {
             // for `ROUTED_TTL`, end it without a frame.
             if let Some(since) = gap_since {
                 let sent = {
-                    let sh = shared.lock().unwrap();
+                    let sh = lock_shared(&shared);
                     sh.forwarder.attach_refusal(tag, AttachRefusal::Resync)
                 }
                 .is_none_or(|msg| {
@@ -1979,7 +2373,7 @@ async fn serve_routed(read: RoutedRead) {
         let is_refusal = matches!(m, ServerMsg::Error { .. } | ServerMsg::Withheld { .. });
         let registry = dispatch.focus_registry();
         let filtered = {
-            let mut sh = shared.lock().unwrap();
+            let mut sh = lock_shared(&shared);
             sh.forwarder.refresh_registry(&registry);
             sh.forwarder.reply(m)
         };
@@ -2013,6 +2407,7 @@ async fn serve_routed(read: RoutedRead) {
 mod tests {
     use super::*;
     use crate::ipc::devices::DeviceSummary;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn relay_pair(
         local: SatelliteAdmin,
@@ -3253,6 +3648,7 @@ mod tests {
             forwarder,
             cache: BTreeMap::new(),
             publish: None,
+            panic_next_publish: false,
         }
     }
 
@@ -3333,18 +3729,40 @@ mod tests {
         assert!(sh.replay().is_empty());
     }
 
+    const TEST_SLACK: Duration = Duration::from_secs(120);
+
+    /// A wall clock that follows tokio's (paused) time, plus `jump` seconds: a
+    /// test moves it by storing into `jump`, as a sleeping machine's does.
+    fn paused_live(jump: &Arc<AtomicU64>) -> Arc<Liveness> {
+        let base = SystemTime::now();
+        let t0 = tokio::time::Instant::now();
+        let jump = Arc::clone(jump);
+        let clock = Clock(Arc::new(move || {
+            base + t0.elapsed() + Duration::from_secs(jump.load(Ordering::SeqCst))
+        }));
+        Liveness::new(clock, TEST_SLACK)
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_reconnect_loop_backs_off_after_sessions_that_close_straight_after_welcome() {
         let starts = Arc::new(Mutex::new(Vec::<tokio::time::Instant>::new()));
         let seen = Arc::clone(&starts);
-        let task = tokio::spawn(reconnect_loop(move || {
-            seen.lock().unwrap().push(tokio::time::Instant::now());
-            async {
-                SessionEnd::Ended {
-                    up_for: Duration::ZERO,
-                }
-            }
-        }));
+        let live = paused_live(&Arc::new(AtomicU64::new(0)));
+        let task = tokio::spawn(async move {
+            reconnect_loop(
+                move || {
+                    seen.lock().unwrap().push(tokio::time::Instant::now());
+                    async {
+                        SessionEnd::Ended {
+                            up_for: Duration::ZERO,
+                        }
+                    }
+                },
+                &live,
+                TEST_SLACK,
+            )
+            .await
+        });
         tokio::time::sleep(Duration::from_secs(20)).await;
         task.abort();
         let starts = starts.lock().unwrap();
@@ -3371,17 +3789,770 @@ mod tests {
                 up_for: Duration::ZERO,
             },
         ])));
-        let task = tokio::spawn(reconnect_loop(move || {
-            seen.lock().unwrap().push(tokio::time::Instant::now());
-            let next = script.lock().unwrap().pop_front();
-            async move { next.unwrap_or(SessionEnd::NoUplink) }
-        }));
+        let live = paused_live(&Arc::new(AtomicU64::new(0)));
+        let task = tokio::spawn(async move {
+            reconnect_loop(
+                move || {
+                    seen.lock().unwrap().push(tokio::time::Instant::now());
+                    let next = script.lock().unwrap().pop_front();
+                    async move { next.unwrap_or(SessionEnd::NoUplink) }
+                },
+                &live,
+                TEST_SLACK,
+            )
+            .await
+        });
         tokio::time::sleep(Duration::from_secs(10)).await;
         task.abort();
         let starts = starts.lock().unwrap();
         let gaps: Vec<u64> = starts.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
         // 1 and 2 (failures), then 1 (reset by the long session), 1, 2.
         assert_eq!(gaps, [1, 2, 1, 1, 2]);
+    }
+
+    // ── the redial after a sleep: watchdog, wall clock, bounded writes ────────
+
+    /// Everything `tracing` logs on this thread while the guard lives (a
+    /// `current_thread` test runtime runs its spawned tasks on the test's thread).
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogBuf;
+
+        fn make_writer(&'a self) -> LogBuf {
+            self.clone()
+        }
+    }
+
+    impl LogBuf {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    fn capture_logs() -> (LogBuf, tracing::subscriber::DefaultGuard) {
+        // A scoped capture alone can miss lines: another test's thread may reach
+        // a callsite first and cache "nobody is interested" (see `test_log`).
+        crate::test_log::install_global_capture();
+        let buf = LogBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(buf.clone())
+            .finish();
+        (buf, tracing::subscriber::set_default(subscriber))
+    }
+
+    const WATCHDOG_TICK: Duration = Duration::from_secs(15);
+
+    /// A reconnect loop whose first attempt `first` decides what it does and
+    /// whose later ones end at once with `NoUplink` (a ten minute wait), and how
+    /// many attempts it has made.
+    fn loop_with_first_attempt<Fut>(
+        live: &Arc<Liveness>,
+        first: impl FnOnce(Arc<Liveness>) -> Fut + Send + 'static,
+    ) -> (
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    )
+    where
+        Fut: std::future::Future<Output = SessionEnd> + Send + 'static,
+    {
+        use std::sync::atomic::AtomicUsize;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&attempts);
+        let for_attempt = Arc::clone(live);
+        let for_loop = Arc::clone(live);
+        let mut first = Some(first);
+        let task = tokio::spawn(async move {
+            reconnect_loop(
+                move || {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    let first = first.take();
+                    let live = Arc::clone(&for_attempt);
+                    async move {
+                        match first {
+                            Some(f) => f(live).await,
+                            None => SessionEnd::NoUplink,
+                        }
+                    }
+                },
+                &for_loop,
+                TEST_SLACK,
+            )
+            .await
+        });
+        (attempts, task)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_watchdog_forces_a_redial_when_an_attempt_never_finishes() {
+        let (logs, _guard) = capture_logs();
+        let live = paused_live(&Arc::new(AtomicU64::new(0)));
+        // An attempt parked in an await nothing will ever wake.
+        let (attempts, task) =
+            loop_with_first_attempt(&live, |_| std::future::pending::<SessionEnd>());
+        let dog = tokio::spawn(watchdog(Arc::clone(&live), WATCHDOG_TICK, TEST_SLACK));
+
+        // Not yet overdue: the loop said it would be done within TEST_SLACK.
+        tokio::time::sleep(TEST_SLACK - Duration::from_secs(5)).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(!logs.text().contains("stalled"), "{}", logs.text());
+
+        // Overdue at the first watchdog tick past it: a fresh dial.
+        tokio::time::sleep(Duration::from_secs(5) + WATCHDOG_TICK * 2).await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "the watchdog did not make the loop dial again"
+        );
+        let text = logs.text();
+        let stalled: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("uplink stalled for"))
+            .collect();
+        assert_eq!(stalled.len(), 1, "{text}");
+        assert!(stalled[0].contains("WARN"), "{}", stalled[0]);
+        assert!(
+            stalled[0].contains("uplink stalled for 135s; forcing a redial"),
+            "{}",
+            stalled[0]
+        );
+        task.abort();
+        dog.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_watchdog_leaves_a_connected_session_alone_however_long_it_lasts() {
+        let (logs, _guard) = capture_logs();
+        let live = paused_live(&Arc::new(AtomicU64::new(0)));
+        let (attempts, task) = loop_with_first_attempt(&live, |live| async move {
+            live.set_connected(true);
+            std::future::pending::<SessionEnd>().await
+        });
+        let dog = tokio::spawn(watchdog(Arc::clone(&live), WATCHDOG_TICK, TEST_SLACK));
+
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(!logs.text().contains("stalled"), "{}", logs.text());
+        task.abort();
+        dog.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wall_clock_jump_during_the_backoff_does_not_postpone_the_retry() {
+        let jump = Arc::new(AtomicU64::new(0));
+        let live = paused_live(&jump);
+        let starts = Arc::new(Mutex::new(Vec::<tokio::time::Instant>::new()));
+        let seen = Arc::clone(&starts);
+        let looping = Arc::clone(&live);
+        // Every attempt ends `NoUplink`: a ten minute wait, by the clock.
+        let task = tokio::spawn(async move {
+            reconnect_loop(
+                move || {
+                    seen.lock().unwrap().push(tokio::time::Instant::now());
+                    async { SessionEnd::NoUplink }
+                },
+                &looping,
+                TEST_SLACK,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(starts.lock().unwrap().len(), 1, "waiting");
+
+        // The machine sleeps for ten minutes: the wall clock moves, tokio's
+        // monotonic clock does not.
+        jump.store(NO_UPLINK_RETRY.as_secs(), Ordering::SeqCst);
+        tokio::time::sleep(WALL_POLL + Duration::from_secs(1)).await;
+        let starts = starts.lock().unwrap();
+        assert_eq!(
+            starts.len(),
+            2,
+            "ten minutes of sleep passed on the wall clock and the retry was still waiting"
+        );
+        assert!(
+            starts[1] - starts[0] < Duration::from_secs(30),
+            "{starts:?}"
+        );
+        task.abort();
+    }
+
+    /// The Mac's own kernel buffers hold only so much: with the peer's receive
+    /// buffer shrunk, a few MB written to a peer that reads nothing do not fit.
+    async fn wedged_ws() -> (Ws, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let size: libc::c_int = 1;
+        // SAFETY: a plain setsockopt on a descriptor the listener keeps open,
+        // with a pointer to a live c_int of the size passed.
+        unsafe {
+            libc::setsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(&listener),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                std::ptr::addr_of!(size).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        let port = listener.local_addr().unwrap().port();
+        // Upgrades, then reads nothing and closes nothing for as long as it lives.
+        let peer = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let _ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        (ws, peer)
+    }
+
+    fn a_frame_no_socket_buffer_holds() -> UplinkFrame {
+        UplinkFrame::Reply {
+            id: "x".repeat(32 * 1024 * 1024),
+            msg: ServerMsg::Pong,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_to_a_peer_that_reads_nothing_fails_at_its_deadline_instead_of_blocking() {
+        let (mut ws, _peer) = wedged_ws().await;
+        let sent = tokio::time::timeout(
+            Duration::from_secs(10),
+            send_frame(
+                &mut ws,
+                &a_frame_no_socket_buffer_holds(),
+                Duration::from_millis(200),
+            ),
+        )
+        .await
+        .expect("send_frame is still blocked on a peer that reads nothing, 10 s on");
+        assert!(sent.is_err(), "the write cannot have completed: {sent:?}");
+    }
+
+    #[tokio::test]
+    async fn dropping_a_stream_whose_peer_answers_nothing_takes_no_longer_than_its_deadline() {
+        let (mut ws, _peer) = wedged_ws().await;
+        // The big frame is left half written: the close frame cannot follow it.
+        // (Not `send_frame`: this test is about `close_bounded` alone.)
+        let big = serde_json::to_string(&a_frame_no_socket_buffer_holds()).unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(100), ws.send(Message::Text(big))).await;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            close_bounded(ws, Duration::from_millis(200)),
+        )
+        .await
+        .expect("close_bounded is still waiting for a peer that answers nothing, 10 s on");
+    }
+
+    // ── the watchdog's restart reaches a loop that is waiting ─────────────────
+
+    #[tokio::test(start_paused = true)]
+    async fn a_watchdog_restart_during_the_wait_between_attempts_dials_at_once() {
+        let live = paused_live(&Arc::new(AtomicU64::new(0)));
+        let starts = Arc::new(Mutex::new(Vec::<tokio::time::Instant>::new()));
+        let seen = Arc::clone(&starts);
+        let looping = Arc::clone(&live);
+        // Every attempt ends `NoUplink`: a ten minute wait.
+        let task = tokio::spawn(async move {
+            reconnect_loop(
+                move || {
+                    seen.lock().unwrap().push(tokio::time::Instant::now());
+                    async { SessionEnd::NoUplink }
+                },
+                &looping,
+                TEST_SLACK,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(starts.lock().unwrap().len(), 1, "in its ten minute wait");
+
+        live.restart.notify_one();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let starts = starts.lock().unwrap();
+        assert_eq!(
+            starts.len(),
+            2,
+            "the watchdog said to redial and the loop sat out its wait"
+        );
+        assert!(
+            starts[1] - starts[0] < Duration::from_secs(10),
+            "{starts:?}"
+        );
+        task.abort();
+    }
+
+    // ── how long the primary has been silent ──────────────────────────────────
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sleep_is_silence_though_the_monotonic_clock_hardly_moved() {
+        let jump = Arc::new(AtomicU64::new(0));
+        let live = paused_live(&jump);
+        let idle = Duration::from_secs(75);
+        let heard_at = tokio::time::Instant::now();
+        let heard_wall = live.clock.now();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(
+            silent_for(&live.clock, heard_at, heard_wall) < idle,
+            "a second of silence is not idle"
+        );
+
+        // The machine sleeps for two minutes: the wall clock runs, tokio's
+        // monotonic clock (which stops with the machine) does not.
+        jump.store(120, Ordering::SeqCst);
+        let silent = silent_for(&live.clock, heard_at, heard_wall);
+        assert!(
+            silent >= idle,
+            "two minutes of sleep counted as only {silent:?} of silence"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_counts_on_the_monotonic_clock_when_the_wall_clock_stands_still() {
+        let frozen = SystemTime::now();
+        let clock = Clock(Arc::new(move || frozen));
+        let heard_at = tokio::time::Instant::now();
+        let heard_wall = clock.now();
+        tokio::time::advance(Duration::from_secs(80)).await;
+        let silent = silent_for(&clock, heard_at, heard_wall);
+        assert!(
+            silent >= Duration::from_secs(80),
+            "80 s of monotonic silence counted as only {silent:?}"
+        );
+    }
+
+    // ── the watchdog and a machine that slept ─────────────────────────────────
+
+    #[tokio::test(start_paused = true)]
+    async fn a_clock_jump_while_disconnected_is_logged_as_a_jump_not_a_stall_and_redials() {
+        let (logs, _guard) = capture_logs();
+        let jump = Arc::new(AtomicU64::new(0));
+        let live = paused_live(&jump);
+        let (attempts, task) =
+            loop_with_first_attempt(&live, |_| std::future::pending::<SessionEnd>());
+        let dog = tokio::spawn(watchdog(Arc::clone(&live), WATCHDOG_TICK, TEST_SLACK));
+
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        // The machine sleeps for 100 s, well inside the loop's own deadline.
+        jump.store(100, Ordering::SeqCst);
+        tokio::time::sleep(WATCHDOG_TICK).await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "the machine woke up and the loop was not told to dial again"
+        );
+        let text = logs.text();
+        let jumped: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("system clock jumped"))
+            .collect();
+        assert_eq!(jumped.len(), 1, "{text}");
+        assert!(
+            jumped[0].contains("INFO"),
+            "a jump is not a fault: {}",
+            jumped[0]
+        );
+        assert!(
+            jumped[0].contains("uplink: system clock jumped 100s (sleep?); redialling"),
+            "{}",
+            jumped[0]
+        );
+        assert!(
+            !text.contains("stalled"),
+            "a sleep is not a stall, and must not be reported as one: {text}"
+        );
+
+        // Nothing more is said about it later.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let text = logs.text();
+        assert!(!text.contains("stalled"), "{text}");
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.contains("system clock jumped"))
+                .count(),
+            1,
+            "{text}"
+        );
+        task.abort();
+        dog.abort();
+    }
+
+    // ── a panic in the loop does not end the uplink ───────────────────────────
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panic_in_the_uplink_loop_is_logged_and_the_loop_runs_again_after_a_growing_wait() {
+        let (logs, _guard) = capture_logs();
+        let live = paused_live(&Arc::new(AtomicU64::new(0)));
+        let starts = Arc::new(Mutex::new(Vec::<tokio::time::Instant>::new()));
+        let seen = Arc::clone(&starts);
+        tokio::time::timeout(
+            Duration::from_secs(600),
+            supervised(
+                || {
+                    let call = {
+                        let mut s = seen.lock().unwrap();
+                        s.push(tokio::time::Instant::now());
+                        s.len()
+                    };
+                    async move {
+                        match call {
+                            1 => panic!("boom one"),
+                            2 => panic!("boom {call}"),
+                            _ => {}
+                        }
+                    }
+                },
+                &live,
+                TEST_SLACK,
+            ),
+        )
+        .await
+        .expect("supervision did not end when the loop finally returned");
+
+        let starts = starts.lock().unwrap();
+        assert_eq!(starts.len(), 3, "{starts:?}");
+        let gaps: Vec<u64> = starts.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
+        assert_eq!(gaps, [1, 2], "the wait after a panic doubles");
+
+        let text = logs.text();
+        let panics: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("uplink task panicked"))
+            .collect();
+        assert_eq!(panics.len(), 2, "{text}");
+        assert!(panics[0].contains("ERROR"), "{}", panics[0]);
+        assert!(panics[0].contains("boom one"), "{}", panics[0]);
+        assert!(panics[0].contains("restarting in 1s"), "{}", panics[0]);
+        assert!(panics[1].contains("ERROR"), "{}", panics[1]);
+        assert!(panics[1].contains("boom 2"), "{}", panics[1]);
+        assert!(panics[1].contains("restarting in 2s"), "{}", panics[1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panic_after_a_long_healthy_run_starts_the_wait_over() {
+        let live = paused_live(&Arc::new(AtomicU64::new(0)));
+        let starts = Arc::new(Mutex::new(Vec::<tokio::time::Instant>::new()));
+        let seen = Arc::clone(&starts);
+        tokio::time::timeout(
+            Duration::from_secs(600),
+            supervised(
+                || {
+                    let call = {
+                        let mut s = seen.lock().unwrap();
+                        s.push(tokio::time::Instant::now());
+                        s.len()
+                    };
+                    async move {
+                        match call {
+                            1 | 2 => panic!("early"),
+                            3 => {
+                                tokio::time::sleep(STABLE_AFTER).await;
+                                panic!("late")
+                            }
+                            _ => {}
+                        }
+                    }
+                },
+                &live,
+                TEST_SLACK,
+            ),
+        )
+        .await
+        .expect("supervision did not end when the loop finally returned");
+
+        let starts = starts.lock().unwrap();
+        let gaps: Vec<u64> = starts.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
+        // Waits of 1 and 2 s after the quick panics; then the third run lasted
+        // 30 s, so its panic waits 1 s again (not 4).
+        assert_eq!(gaps, [1, 2, 31]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_loop_that_returns_ends_supervision_without_a_restart_or_an_error() {
+        let (logs, _guard) = capture_logs();
+        let live = paused_live(&Arc::new(AtomicU64::new(0)));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        tokio::time::timeout(
+            Duration::from_secs(600),
+            supervised(
+                || {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    async {}
+                },
+                &live,
+                TEST_SLACK,
+            ),
+        )
+        .await
+        .expect("supervision did not end when the loop returned");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!logs.text().contains("panicked"), "{}", logs.text());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panic_that_took_a_connected_session_with_it_does_not_hold_the_watchdog_off() {
+        let (logs, _guard) = capture_logs();
+        let live = paused_live(&Arc::new(AtomicU64::new(0)));
+        let for_loop = Arc::clone(&live);
+        let task = tokio::spawn(async move {
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let live_in_loop = Arc::clone(&for_loop);
+            supervised(
+                || {
+                    let call = calls.fetch_add(1, Ordering::SeqCst);
+                    let live = Arc::clone(&live_in_loop);
+                    async move {
+                        if call == 0 {
+                            // Admitted, and then the loop panics.
+                            live.set_connected(true);
+                            panic!("boom while connected");
+                        }
+                        // The restarted loop is stuck in an await nothing wakes.
+                        std::future::pending::<()>().await;
+                    }
+                },
+                &for_loop,
+                TEST_SLACK,
+            )
+            .await
+        });
+        let dog = tokio::spawn(watchdog(Arc::clone(&live), WATCHDOG_TICK, TEST_SLACK));
+
+        // The restarted loop said it would make progress within TEST_SLACK and
+        // did not: with no session up, the watchdog must say so.
+        tokio::time::sleep(TEST_SLACK + WATCHDOG_TICK * 4).await;
+        let text = logs.text();
+        assert!(text.contains("boom while connected"), "{text}");
+        assert!(
+            text.contains("uplink stalled for"),
+            "the session died with the panic, yet the watchdog still counted it as connected: {text}"
+        );
+        task.abort();
+        dog.abort();
+    }
+
+    // ── what a session holds is released however it ends ──────────────────────
+
+    /// A session as `run_session` has it once admitted: the relay's uplink is
+    /// this session's queue and the watchdog has been told it is connected.
+    fn admitted<'a>(
+        env: &'a Env,
+        shared: &'a Arc<Mutex<Shared>>,
+        live: &'a Liveness,
+        queue: &mpsc::Sender<UplinkFrame>,
+    ) -> Admitted<'a> {
+        env.relay.set_up(Some(queue.clone()));
+        live.set_connected(true);
+        Admitted {
+            env,
+            shared,
+            live,
+            routed: RoutedReads::default(),
+            act_tx: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_routed_reads_and_attaches_of_a_session_that_ended_are_closed_with_it() {
+        let rig = RoutedRig::new();
+        rig.set_registry(vec![focus("cody-b", "/code/blog")]);
+        let live = Liveness::new(Clock::system(), TEST_SLACK);
+        let mut session = admitted(&rig.env, &rig.shared, &live, &rig.out);
+        handle_request(
+            &rig.env,
+            &rig.shared,
+            &mut session.routed,
+            &rig.out,
+            true,
+            "read-1".into(),
+            ClientMsg::SessionList { host: None },
+        );
+        handle_request(
+            &rig.env,
+            &rig.shared,
+            &mut session.routed,
+            &rig.out,
+            true,
+            "attach-1".into(),
+            ClientMsg::SessionAttach {
+                tag: "cody-b".into(),
+                host: None,
+            },
+        );
+        assert!(rig.opened("read-1"), "set-up: the read is open");
+        assert!(rig.opened("attach-1"), "set-up: the attach is open");
+
+        drop(session);
+        assert!(
+            !rig.opened("read-1"),
+            "the session ended and its routed read is still open"
+        );
+        assert!(
+            !rig.opened("attach-1"),
+            "the session ended and its routed attach is still open"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_verb_waiting_on_the_primary_when_the_session_ends_is_answered_server_unreachable() {
+        let mut rig = RoutedRig::new();
+        let live = Liveness::new(Clock::system(), TEST_SLACK);
+        let session = admitted(&rig.env, &rig.shared, &live, &rig.out);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let revoke = |id: &str| ClientMsg::DeviceRevoke {
+            request_id: id.into(),
+            device: "a-phone".into(),
+        };
+        rig.env.relay.relay_verb(revoke("mine"), "conn-1", &tx);
+        assert!(
+            matches!(rig.out_rx.try_recv(), Ok(UplinkFrame::Client { .. })),
+            "set-up: the verb went up to the primary"
+        );
+        assert!(rx.try_recv().is_err(), "set-up: nobody has answered it");
+
+        drop(session);
+        match rx.try_recv() {
+            Ok(ServerMsg::DeviceAdminError { request_id, reason }) => {
+                assert_eq!(
+                    (request_id.as_str(), reason.as_str()),
+                    ("mine", SERVER_UNREACHABLE)
+                )
+            }
+            other => panic!("the waiting verb was left unanswered: {other:?}"),
+        }
+
+        // And a verb sent after the session ended is refused, not queued for
+        // a primary that is gone.
+        rig.env.relay.relay_verb(revoke("later"), "conn-1", &tx);
+        match rx.try_recv() {
+            Ok(ServerMsg::DeviceAdminError { request_id, reason }) => {
+                assert_eq!(
+                    (request_id.as_str(), reason.as_str()),
+                    ("later", SERVER_UNREACHABLE)
+                )
+            }
+            other => panic!("a verb after the session ended was not refused: {other:?}"),
+        }
+        assert!(rig.out_rx.try_recv().is_err(), "nothing more went up");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_session_ends_the_watchdog_may_force_the_next_dial() {
+        let (logs, _guard) = capture_logs();
+        let rig = RoutedRig::new();
+        let live = paused_live(&Arc::new(AtomicU64::new(0)));
+        drop(admitted(&rig.env, &rig.shared, &live, &rig.out));
+
+        // The loop's next attempt is stuck in an await nothing wakes.
+        let (attempts, task) =
+            loop_with_first_attempt(&live, |_| std::future::pending::<SessionEnd>());
+        let dog = tokio::spawn(watchdog(Arc::clone(&live), WATCHDOG_TICK, TEST_SLACK));
+        tokio::time::sleep(TEST_SLACK + WATCHDOG_TICK * 4).await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "the ended session still counted as connected, so the watchdog stood down"
+        );
+        assert!(
+            logs.text().contains("uplink stalled for"),
+            "{}",
+            logs.text()
+        );
+        task.abort();
+        dog.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_dropped_mid_flight_by_the_watchdog_releases_everything_it_held() {
+        let (logs, _guard) = capture_logs();
+        let mut rig = RoutedRig::new();
+        let live = paused_live(&Arc::new(AtomicU64::new(0)));
+        // The verb is sent while the session lives, from the test's side.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut out_rx = std::mem::replace(&mut rig.out_rx, mpsc::channel(1).1);
+        let rig = Arc::new(rig);
+        let session_task = tokio::spawn({
+            let rig = Arc::clone(&rig);
+            let live = Arc::clone(&live);
+            async move {
+                let mut session = admitted(&rig.env, &rig.shared, &live, &rig.out);
+                handle_request(
+                    &rig.env,
+                    &rig.shared,
+                    &mut session.routed,
+                    &rig.out,
+                    true,
+                    "read-1".into(),
+                    ClientMsg::SessionList { host: None },
+                );
+                std::future::pending::<()>().await;
+            }
+        });
+        for _ in 0..100 {
+            if rig.opened("read-1") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(rig.opened("read-1"), "set-up: the session opened a read");
+        rig.env.relay.relay_verb(
+            ClientMsg::DeviceRevoke {
+                request_id: "mine".into(),
+                device: "a-phone".into(),
+            },
+            "conn-1",
+            &tx,
+        );
+        let mut went_up = false;
+        // (The read's own reply is in the queue too.)
+        while let Ok(frame) = out_rx.try_recv() {
+            went_up |= matches!(frame, UplinkFrame::Client { .. });
+        }
+        assert!(went_up, "set-up: the verb went up");
+
+        // What the watchdog does to an attempt: drops its future mid-flight.
+        session_task.abort();
+        assert!(session_task.await.unwrap_err().is_cancelled());
+
+        assert!(
+            !rig.opened("read-1"),
+            "the session was dropped and its routed read is still open"
+        );
+        match rx.try_recv() {
+            Ok(ServerMsg::DeviceAdminError { request_id, reason }) => {
+                assert_eq!(
+                    (request_id.as_str(), reason.as_str()),
+                    ("mine", SERVER_UNREACHABLE)
+                )
+            }
+            other => panic!("the waiting verb was left unanswered: {other:?}"),
+        }
+
+        // And the watchdog is free to act on the loop that comes next.
+        let (attempts, task) =
+            loop_with_first_attempt(&live, |_| std::future::pending::<SessionEnd>());
+        let dog = tokio::spawn(watchdog(Arc::clone(&live), WATCHDOG_TICK, TEST_SLACK));
+        tokio::time::sleep(TEST_SLACK + WATCHDOG_TICK * 4).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 2, "{}", logs.text());
+        task.abort();
+        dog.abort();
     }
 
     #[cfg(unix)]
@@ -3594,6 +4765,7 @@ mod tests {
                 sensitive: tags.clone(),
                 dispatch: LocalDispatch::for_test(Arc::clone(&mgr), dir.path().to_path_buf()),
                 relay: UplinkRelay::new(SatelliteAdmin::Full),
+                timings: UplinkTimings::default(),
             };
             let (out, out_rx) = mpsc::channel(OUT_QUEUE);
             Self {
@@ -4382,5 +5554,268 @@ mod tests {
         )
         .unwrap();
         assert!(is_unsolicited_unreachable(&back), "{back:?}");
+    }
+
+    // ── the session's own idle check, on the wall clock ───────────────────────
+
+    /// A primary that welcomes the satellite, then says nothing and holds the
+    /// socket open for ever. Counts the connections that got as far as the
+    /// satellite's `subscribe` (a live session).
+    async fn silent_primary() -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::AtomicUsize;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/uplink", listener.local_addr().unwrap());
+        let live = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&live);
+        let task = tokio::spawn(async move {
+            let mut held = tokio::task::JoinSet::new();
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let counted = Arc::clone(&counted);
+                held.spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(sock).await else {
+                        return;
+                    };
+                    while let Some(Ok(frame)) = ws.next().await {
+                        let Message::Text(t) = frame else { continue };
+                        let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                        match v["msg"]["type"].as_str() {
+                            Some("hello") => {
+                                let welcome = serde_json::json!({"uplink": "server", "msg": {
+                                    "type": "welcome", "protocol_version": PROTOCOL_VERSION,
+                                    "daemon_pid": 1, "features": ["uplink"],
+                                }});
+                                if ws.send(Message::Text(welcome.to_string())).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Some("subscribe") => {
+                                counted.fetch_add(1, Ordering::SeqCst);
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+        (url, live, task)
+    }
+
+    async fn wait_for_count(
+        what: &str,
+        n: &std::sync::atomic::AtomicUsize,
+        at_least: usize,
+        within: Duration,
+    ) {
+        let started = std::time::Instant::now();
+        while n.load(Ordering::SeqCst) < at_least {
+            assert!(
+                started.elapsed() < within,
+                "{what}: still {} after {within:?}",
+                n.load(Ordering::SeqCst)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connected_session_ends_and_redials_when_the_machine_slept_past_the_idle_limit() {
+        let (url, sessions, primary) = silent_primary().await;
+        let mut rig = RoutedRig::new();
+        let token_path = rig._dir.path().join("uplink-token");
+        crate::uplink_cli::write_token(&token_path, "secret-token").unwrap();
+        rig.env.setup.uplink.url = url;
+        rig.env.setup.uplink.token_path = token_path;
+        // An idle limit the real test never gets near: only the wall clock can
+        // call this session idle.
+        rig.env.timings = UplinkTimings {
+            connect: Duration::from_secs(2),
+            welcome: Duration::from_secs(2),
+            send: Duration::from_secs(2),
+            close: Duration::from_millis(200),
+            idle: Duration::from_secs(30),
+            guard_tick: Duration::from_millis(50),
+            ..UplinkTimings::default()
+        };
+
+        let jump = Arc::new(AtomicU64::new(0));
+        let base = SystemTime::now();
+        let moved = Arc::clone(&jump);
+        let live = Liveness::new(
+            Clock(Arc::new(move || {
+                SystemTime::now().max(base) + Duration::from_secs(moved.load(Ordering::SeqCst))
+            })),
+            TEST_SLACK,
+        );
+
+        let driver = async {
+            wait_for_count("the first session", &sessions, 1, Duration::from_secs(5)).await;
+            // Quiet, and nowhere near idle by the monotonic clock: it stays up.
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert_eq!(
+                sessions.load(Ordering::SeqCst),
+                1,
+                "redialled with no cause"
+            );
+            // The machine sleeps for an hour: the wall clock moves, the
+            // monotonic one barely does.
+            jump.store(3600, Ordering::SeqCst);
+            wait_for_count(
+                "a redial after the machine slept while connected",
+                &sessions,
+                2,
+                Duration::from_secs(5),
+            )
+            .await;
+        };
+        tokio::select! {
+            _ = reconnect_loop(|| run_session(&rig.env, &rig.shared, &live), &live, TEST_SLACK) => {
+                panic!("the reconnect loop ended")
+            }
+            _ = driver => {}
+        }
+        primary.abort();
+    }
+
+    // ── a panic under the shared lock ─────────────────────────────────────────
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panic_under_the_shared_lock_is_logged_and_publishing_resumes() {
+        let (logs, _guard) = capture_logs();
+        let rig = RoutedRig::new();
+        rig.set_registry(vec![focus("cody-b", "/code/blog")]);
+        let (pub_tx, mut pub_rx) = mpsc::channel(8);
+        {
+            let mut sh = lock_shared(&rig.shared);
+            sh.publish = Some(pub_tx);
+            sh.panic_next_publish = true;
+        }
+        let task = tokio::spawn(supervised_task("filter", {
+            let tx = rig.env.tx.clone();
+            let shared = Arc::clone(&rig.shared);
+            let dispatch = rig.env.dispatch.clone();
+            move || filter_task(tx.subscribe(), Arc::clone(&shared), dispatch.clone())
+        }));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        // The first broadcast panics the task while it holds the lock.
+        rig.env.tx.send(pending("cody-b")).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            rig.shared.is_poisoned(),
+            "set-up: the panic poisoned the lock"
+        );
+        assert!(pub_rx.try_recv().is_err(), "set-up: nothing was published");
+
+        // The supervisor restarts the task after its backoff; the next
+        // broadcast is published, through a lock that was recovered.
+        tokio::time::sleep(BACKOFF_START * 2).await;
+        rig.env.tx.send(pending("cody-b")).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        match pub_rx.try_recv() {
+            Ok(UplinkFrame::Publish { .. }) => {}
+            other => panic!("publishing did not resume after a panic under the lock: {other:?}"),
+        }
+        let text = logs.text();
+        assert!(text.contains("uplink filter task panicked"), "{text}");
+        assert!(
+            text.contains("injected panic under the shared lock"),
+            "{text}"
+        );
+        assert!(text.contains("poisoned"), "{text}");
+        task.abort();
+    }
+
+    #[test]
+    fn a_session_start_after_a_panic_under_the_shared_lock_does_not_panic_again() {
+        let tags = SensitiveTags::default();
+        let shared = Arc::new(Mutex::new(shared_for(Egress::Personal, &tags)));
+        let poisoner = Arc::clone(&shared);
+        let _ = std::thread::spawn(move || {
+            let _held = poisoner.lock().unwrap();
+            panic!("a panic under the shared lock");
+        })
+        .join();
+        assert!(shared.is_poisoned(), "set-up");
+        // What `run_session` does at its start, and what `Admitted` does at its end.
+        assert!(lock_shared(&shared).replay().is_empty());
+        lock_shared(&shared).publish = None;
+        assert!(
+            !shared.is_poisoned(),
+            "recovered, so later users lock cleanly"
+        );
+    }
+
+    // ── one dial for one wake ─────────────────────────────────────────────────
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wake_the_loop_already_redialled_for_is_not_redialled_again_by_the_watchdog() {
+        use std::sync::atomic::AtomicUsize;
+        struct Dropped(Arc<AtomicUsize>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let jump = Arc::new(AtomicU64::new(0));
+        let live = paused_live(&jump);
+        let starts = Arc::new(AtomicUsize::new(0));
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        let (seen, gone) = (Arc::clone(&starts), Arc::clone(&cancelled));
+        let looping = Arc::clone(&live);
+        // The first attempt ends `NoUplink` (a ten minute wait by the clock);
+        // every later one hangs in its dial.
+        let task = tokio::spawn(async move {
+            reconnect_loop(
+                move || {
+                    let n = seen.fetch_add(1, Ordering::SeqCst);
+                    let gone = Arc::clone(&gone);
+                    async move {
+                        if n == 0 {
+                            return SessionEnd::NoUplink;
+                        }
+                        let _guard = Dropped(gone);
+                        std::future::pending::<SessionEnd>().await
+                    }
+                },
+                &looping,
+                TEST_SLACK,
+            )
+            .await
+        });
+        // The watchdog's ticks (16 s, 31 s, ..., 106 s) fall between the
+        // loop's own five-second wall polls.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let dog = tokio::spawn(watchdog(Arc::clone(&live), WATCHDOG_TICK, TEST_SLACK));
+        tokio::time::sleep(Duration::from_secs(99)).await;
+        assert_eq!(starts.load(Ordering::SeqCst), 1, "set-up: still waiting");
+
+        // The machine sleeps for an hour. The loop's wait ends on the wall
+        // clock first (at 105 s) and it dials; the watchdog's tick (106 s)
+        // then sees the clock jump.
+        jump.store(3600, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            2,
+            "the loop dialled on waking"
+        );
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(
+            (
+                starts.load(Ordering::SeqCst),
+                cancelled.load(Ordering::SeqCst)
+            ),
+            (2, 0),
+            "the watchdog cancelled the dial the loop had just started for the same wake"
+        );
+        task.abort();
+        dog.abort();
     }
 }

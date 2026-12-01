@@ -5,6 +5,7 @@ pub mod activity;
 pub mod agent_bus;
 pub mod agents;
 pub mod approvals;
+pub mod build_info;
 pub mod config;
 pub mod conversations;
 pub mod data;
