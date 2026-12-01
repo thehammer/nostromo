@@ -774,6 +774,147 @@ mod tests {
         assert_eq!(o.kind, OwnerKind::Ambiguous, "an open job and a dead link");
     }
 
+    // ── a session's claim (nostromo.claim_pr) ─────────────────────────────
+
+    /// The claim focus `tag` made, as the engine hands it over.
+    fn claim_of(tag: &str, open: bool) -> HashMap<PrKey, Link> {
+        HashMap::from([(
+            key(),
+            Link {
+                tag: tag.into(),
+                name: format!("{tag} now"),
+                open,
+                via: Via::Claimed,
+            },
+        )])
+    }
+
+    fn resolve_claimed(
+        jobs: &[MotherJob],
+        open: &[&str],
+        copies: &[(&str, WorkingCopy)],
+        claimant_open: bool,
+    ) -> Owner {
+        let copies: HashMap<String, WorkingCopy> = copies
+            .iter()
+            .map(|(t, c)| ((*t).to_owned(), c.clone()))
+            .collect();
+        resolve(
+            &key(),
+            Some("feat"),
+            jobs,
+            &focuses(open),
+            &copies,
+            &claim_of("alpha", claimant_open),
+        )
+    }
+
+    fn candidate_via<'a>(o: &'a Owner, tag: &str) -> Option<&'a Candidate> {
+        o.candidates.iter().find(|c| c.tag == tag)
+    }
+
+    #[test]
+    fn a_claim_by_an_open_focus_with_no_other_evidence_makes_it_linked_via_claimed() {
+        let o = resolve_claimed(&[], &["alpha"], &[], true);
+        assert_eq!(o.kind, OwnerKind::Linked);
+        assert_eq!(o.tag.as_deref(), Some("alpha"));
+        assert_eq!(o.name.as_deref(), Some("alpha now"));
+        assert_eq!(o.via, Some(Via::Claimed));
+        assert!(o.job_id.is_none());
+        assert!(o.candidates.is_empty());
+    }
+
+    #[test]
+    fn a_claim_by_a_closed_focus_with_no_other_evidence_is_closed_via_claimed() {
+        let o = resolve_claimed(&[], &[], &[], false);
+        assert_eq!(o.kind, OwnerKind::Closed);
+        assert_eq!(o.tag.as_deref(), Some("alpha"));
+        assert_eq!(o.via, Some(Via::Claimed));
+        assert!(o.job_id.is_none());
+    }
+
+    #[test]
+    fn a_mother_job_of_the_claimant_outranks_its_claim() {
+        let o = resolve_claimed(&[focus_job("j", "alpha")], &["alpha"], &[], true);
+        assert_eq!(o.kind, OwnerKind::MotherJob);
+        assert_eq!(o.tag.as_deref(), Some("alpha"));
+        assert_eq!(o.via, Some(Via::MotherJob));
+        assert_eq!(o.job_id.as_deref(), Some("j"));
+    }
+
+    #[test]
+    fn a_mother_job_of_another_focus_makes_a_claimed_pr_ambiguous_whether_that_focus_is_open_or_closed(
+    ) {
+        for job_focus_closed in [false, true] {
+            let job = job_with(
+                "j",
+                Some(URL),
+                Some(origin(
+                    OriginKind::Focus,
+                    Some("beta"),
+                    job_focus_closed.then_some(true),
+                )),
+            );
+            let open: &[&str] = if job_focus_closed {
+                &["alpha"]
+            } else {
+                &["alpha", "beta"]
+            };
+            let o = resolve_claimed(&[job], open, &[], true);
+            assert_eq!(
+                o.kind,
+                OwnerKind::Ambiguous,
+                "beta closed: {job_focus_closed}"
+            );
+            assert_eq!(tags(&o), vec!["alpha", "beta"]);
+            assert_eq!(
+                candidate_via(&o, "alpha").map(|c| c.via),
+                Some(Via::Claimed),
+                "the claim is named as a claim"
+            );
+            assert_eq!(
+                candidate_via(&o, "beta").map(|c| c.via),
+                Some(Via::MotherJob)
+            );
+        }
+    }
+
+    #[test]
+    fn the_claimant_on_the_branch_is_still_one_owner_via_claimed() {
+        let o = resolve_claimed(&[], &["alpha"], &[("alpha", copy(REPO, "feat"))], true);
+        assert_eq!(o.kind, OwnerKind::Linked);
+        assert_eq!(o.tag.as_deref(), Some("alpha"));
+        assert_eq!(o.via, Some(Via::Claimed));
+    }
+
+    #[test]
+    fn another_focus_on_the_branch_makes_a_claimed_pr_ambiguous() {
+        let o = resolve_claimed(
+            &[],
+            &["alpha", "beta"],
+            &[("beta", copy(REPO, "feat"))],
+            true,
+        );
+        assert_eq!(o.kind, OwnerKind::Ambiguous);
+        assert_eq!(tags(&o), vec!["alpha", "beta"]);
+        assert_eq!(
+            candidate_via(&o, "alpha").map(|c| c.via),
+            Some(Via::Claimed)
+        );
+        assert_eq!(
+            candidate_via(&o, "beta").map(|c| c.via),
+            Some(Via::OnBranch)
+        );
+    }
+
+    #[test]
+    fn an_evidence_kind_maps_to_the_owner_kind_it_resolves_to() {
+        assert_eq!(kind_of(Via::MotherJob), OwnerKind::MotherJob);
+        assert_eq!(kind_of(Via::Linked), OwnerKind::Linked);
+        assert_eq!(kind_of(Via::Claimed), OwnerKind::Linked);
+        assert_eq!(kind_of(Via::OnBranch), OwnerKind::OnBranch);
+    }
+
     // ── bounds ────────────────────────────────────────────────────────────
 
     #[test]

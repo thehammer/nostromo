@@ -546,6 +546,16 @@ mod tests {
     }
 
     #[test]
+    fn a_candidate_that_came_from_a_claim_round_trips_as_claimed() {
+        let wire = serde_json::json!({"tag": "alpha", "name": "Alpha", "via": "claimed"});
+        let c: Candidate = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(c.via, Via::Claimed);
+        assert_eq!(c.job_id, None);
+        assert!(!c.closed);
+        assert_eq!(serde_json::to_value(&c).unwrap(), wire);
+    }
+
+    #[test]
     fn the_limits_are_the_documented_ones() {
         assert_eq!(MAX_PRS, 100);
         assert_eq!(MAX_TITLE, 300);
