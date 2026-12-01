@@ -694,7 +694,7 @@ Devices sending intents (T10); every intent needs Act:
   <host>"; any agent intent it sends (by a scripted client too) is refused at
   the host with a reason and never reaches the agent.
 
-Under either answer:
+For every device intent:
 - An agent intent sent from a device that is allowed to send arrives at most
   once, counts against the device's Act rate limits, is labelled with the
   device in its notice, and is listed in the host's Device activity log; a
