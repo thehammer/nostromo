@@ -6,6 +6,7 @@
 
 pub mod apply_layout;
 pub mod ask_decision;
+pub mod claim_pr;
 pub mod create_focus;
 pub mod create_pane;
 pub mod daemon_diagnostics;
@@ -591,6 +592,20 @@ pub fn tool_descriptors() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "nostromo.claim_pr",
+            "description": "Claim one of the user's own open pull requests for your focus, so the Mother overview lists it under your focus (\"Claimed by …\") and its reviews, pushes and check results are told to you as PR notices. Call it right after you open a PR by hand (`gh pr create`), especially from a worktree that is not your focus's working copy. Do not call it for a PR a Mother job opened: that PR already belongs to the focus that queued the job. It grants nothing and changes nothing on GitHub: it only says where notices go and how the overview groups the PR. The claimant is always the calling focus. A claim never takes a PR from another owner: the user's own link, a Mother job, or another focus on the PR's branch. The user can remove it from the overview (Unlink), and it ends when the PR merges or closes. `claim: false` releases your own claim. Returns { ok, repo, pr, claimed, already_owner? } or { ok, repo, pr, released }. Refused for a session a network peer is steering. Errors: invalid_args, unidentified_caller (the caller is no registered focus), not_eligible (a built-in or mail/calendar/notes focus), pr_unknown (not one of the user's listed open PRs, or not listed yet: a new PR can take a minute or two to appear), already_owned (owner_via says by what), ambiguous (several focuses could own it; the user chooses in the overview), released_by_user (the user removed a claim on this PR), not_your_claim, not_supported.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": { "type": "string", "description": "Repository in 'owner/repo' format" },
+                    "pr": { "type": "integer", "description": "PR number (> 0)" },
+                    "claim": { "type": "boolean", "description": "false releases your claim; default true" }
+                },
+                "required": ["repo", "pr"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "perri.record_verdict",
             "description": "Record Perri's verdict on one commit of a pull request, so the Mother pane's Overview can tell whether the commit about to be merged is the one Perri approved. It only records: it never merges and never talks to GitHub. A verdict is for `head_sha` exactly; a new push is a new head and the old verdict no longer applies to it. Recording again for the same head replaces the earlier verdict. An `approved` is only recorded for the head the daemon holds for the PR (if it differs, the PR is read once more; a miss is refused), so a commit cannot be approved before it is pushed; `changes_requested` and `comment` are recorded for any head. The caller must be a registered focus. Returns { ok, recorded: { repo, pr, head_sha, verdict }, for_current_head }. Refused for a session a network peer is steering. Errors: invalid_args (bad repo, pr, head_sha, verdict, an over-long note, or an unknown argument), unidentified_caller (the caller is no registered focus), pr_unknown, head_not_current, not_supported.",
             "inputSchema": {
@@ -810,6 +825,8 @@ fn is_network_withheld_tool(name: &str) -> bool {
         || name == TERMINAL_STAGING_TOOL
         // Perri's verdict gates a merge: never recorded on a network peer's say.
         || name == RECORD_VERDICT_TOOL
+        // Where notices go is the operator's business: never on a network peer's say.
+        || name == CLAIM_PR_TOOL
         || ["fred.", "teri.", "mother.", "huey."]
             .iter()
             .any(|prefix| name.starts_with(prefix))
@@ -837,6 +854,8 @@ pub fn cancels_on_disconnect(name: &str) -> bool {
 
 /// The tool that records Perri's verdict on a PR head.
 const RECORD_VERDICT_TOOL: &str = "perri.record_verdict";
+/// The tool that claims an authored PR for the calling focus.
+const CLAIM_PR_TOOL: &str = "nostromo.claim_pr";
 /// The tool that opens a terminal pane.
 const OPEN_TERMINAL_TOOL: &str = "nostromo.open_terminal";
 /// The tool that asks the user for a remote shell.
@@ -1242,6 +1261,10 @@ async fn dispatch_inner(
         "perri.record_verdict" => {
             let args = arguments.cloned().unwrap_or_default();
             perri_verdict::record_verdict(state, &args, pty_id).await
+        }
+        "nostromo.claim_pr" => {
+            let args = arguments.cloned().unwrap_or_default();
+            claim_pr::claim_pr(state, &args, pty_id).await
         }
 
         // ── Phase 3: Mother mutations ──────────────────────────────────────

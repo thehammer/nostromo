@@ -88,7 +88,8 @@ refused (and the snapshot says `refresh_blocked`) while one runs or while paused
 ## Ownership
 
 A PR's owner is, in order: a Mother job whose PR is this one and whose origin is a
-focus the daemon vouches for (`mother_job`); a link the user made from the picker (`linked`); an open focus whose working copy is on the PR's repo and head branch
+focus the daemon vouches for (`mother_job`); a link the user made from the picker (`linked`), or a claim a session made with `nostromo.claim_pr` (also kind
+`linked`, with `via: "claimed"`, shown as "Claimed by <focus>"); an open focus whose working copy is on the PR's repo and head branch
 (`on_branch`). Two plausible owners are `ambiguous`; a vanished owner is `closed`;
 no evidence is `unknown`. Unverified, You and Unknown origins are never owners.
 
@@ -105,6 +106,28 @@ result is always labelled `on_branch`, never stated as fact. A PR from a fork ne
 matches `on_branch` (its head branch is in another repo). Every `.git` file is read
 bounded (256 KiB), regular files only, a final symlink not followed, on a blocking
 thread. Ambiguous candidates say which of them is `closed`.
+
+### A session's claim (`nostromo.claim_pr`)
+
+A session that opened a PR by hand from a side worktree has no evidence of its own, so it can call
+`nostromo.claim_pr { repo, pr, claim? }`. The claimant is the calling focus (registered and tellable). Only a PR the
+list holds open can be claimed; the tool makes no GitHub call. A claim ranks with a user link but, unlike one, is
+never final:
+
+| Evidence besides the claim of focus A | Result |
+|---|---|
+| none, A open | `linked`, A, via `claimed` |
+| none, A closed | `closed`, A, via `claimed` |
+| Mother job of A | `mother_job` |
+| Mother job of B | `ambiguous` [A, B] |
+| A on the branch | `linked`, via `claimed` |
+| B on the branch | `ambiguous` [A, B] |
+
+The tool itself refuses to claim a PR that already has an owner (`already_owned` with `owner_via`, never who), an
+`ambiguous` one, or one the user took back (`released_by_user`). A claim held by a closed focus may be replaced by an
+open focus's claim. **The user wins:** a user link replaces a claim, and Unlink on a claimed row removes it and
+records `withdrawn`, after which sessions cannot claim that PR until it ends or the user links it. A claim ends with
+the PR like a link does.
 
 ## Telling a focus about a PR (`authored_prs_notify_v1`)
 
@@ -126,7 +149,7 @@ All four verbs (`authored_pr_preview_request`, `authored_pr_notify`, `authored_p
 `not_operator_app`, a TCP peer `requires_secure_connection`, and the refusal is logged as verb + code only. The
 Mac passes each through `HumanGesture.permit` first.
 
-Persisted: `<state_root>/authored-pr-links.json` (0600; `owner/name#number` → `link {tag, at}`, `told {tag, at,
+Persisted: `<state_root>/authored-pr-links.json` (0600; `owner/name#number` → `link {tag, at}`, `claim {tag, at}`, `withdrawn {tag, at}`, `told {tag, at,
 attention_key}`; at most 500, dropped when the PR ends or after 30 days unseen) and `focus-memory.json`
 (`tag → {agent_name, project_path, name, last_seen}`, at most 200, 90 days) so a closed owner's agent can be
 offered again. No title, branch, check or comment data is stored or logged. The snapshot gains `told` and `pill`;
@@ -137,7 +160,7 @@ offered again. No title, branch, check or comment data is stored or logged. The 
 
 Off by default. With `authored_prs_auto_tell = true` in `config.toml`, the daemon does what "Tell <focus>"
 does on a click, whenever a row raises a pill and the PR has **one known owner**: the focus that queued the
-Mother job that opened it (`mother_job`), the focus the user linked it to (`linked`), or the one focus on its
+Mother job that opened it (`mother_job`), the focus the user linked it to or a session claimed it for (`linked`), or the one focus on its
 branch (`on_branch`). Code: `auto_tell.rs`.
 
 - **What triggers it** is the pill: needs you, not a draft, open, a known open owner that may be told, and
@@ -147,7 +170,7 @@ branch (`on_branch`). Code: `auto_tell.rs`.
   of six turns an hour and the loop guard.
   - *Through a Mother job:* one more change to the job,
     `<nostromo-mother-job … state="pr_needs_attention" reason="…"/>` (see `docs/mother-focus.md`).
-  - *Opened by the focus itself* (`linked`, `on_branch`): a PR notice,
+  - *Opened by the focus itself* (`linked` including a claim, `on_branch`): a PR notice,
     `<nostromo-pr-notice repo="owner/name" number="7" url="…" reason="…" />`, then one advisory line. Several
     PRs in one window are one message. It is a message of its own kind: never combined with a job notice,
     terminal output or the user's text, with an hourly cap of its own, and drawn in the transcript as a marker
@@ -171,7 +194,7 @@ branch (`on_branch`). Code: `auto_tell.rs`.
 
 ### Claims and per-event updates (same flag)
 
-With the flag on, a focus that owns an open PR it opened itself (`linked`, `on_branch`) also **claims** the PR
+With the flag on, a focus that owns an open PR it opened itself (`linked` including a claim, `on_branch`) also **claims** the PR
 on the event plane, from every authored-PR snapshot (the list need not be on screen, and the claim does not
 depend on the pill or on `FRESH_MS`). Mother-job, ambiguous, closed and unknown owners claim nothing: a job's
 focus already hears its PR through the job. The relay's reviews, pushes and finished checks on a claimed PR

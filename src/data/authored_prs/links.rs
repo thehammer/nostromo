@@ -2,8 +2,11 @@
 //! linked to (a picker choice) and which focus was last told about it.
 //!
 //! Persisted at `<state_root>/authored-pr-links.json`, mode 0600, keyed by
-//! lowercased `owner/name#number`. An entry holds a link `{tag, at}` and a
-//! told record `{tag, at, attention_key}` and **nothing else**: no title,
+//! lowercased `owner/name#number`. An entry holds a link `{tag, at}`, a
+//! session claim `claim {tag, at}` (a focus said it opened the PR with
+//! `nostromo.claim_pr`), `withdrawn {tag, at}` (the user removed a session's
+//! claim; sessions may not claim the PR again) and a told record
+//! `{tag, at, attention_key}` and **nothing else**: no title,
 //! branch, check or comment data (SP5). Entries end when the PR is seen merged
 //! or closed, or when nothing has touched them for 30 days and the PR is gone;
 //! there are at most 500, the oldest dropped first.
@@ -15,6 +18,7 @@ use std::sync::Mutex;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::snapshot::Via;
 use crate::mother::origin::{load_json_checked, write_private};
 
 pub const MAX_ENTRIES: usize = 500;
@@ -39,17 +43,43 @@ pub struct Entry {
     pub link: Option<LinkRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub told: Option<ToldRecord>,
+    /// A session's claim (`nostromo.claim_pr`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<LinkRecord>,
+    /// The user removed a session's claim; `tag` is the claimant removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<LinkRecord>,
 }
 
 impl Entry {
     fn newest(&self) -> Option<DateTime<Utc>> {
-        self.link
-            .as_ref()
-            .map(|l| l.at)
+        [&self.link, &self.claim, &self.withdrawn]
             .into_iter()
+            .flatten()
+            .map(|l| l.at)
             .chain(self.told.as_ref().map(|t| t.at))
             .max()
     }
+
+    /// The record that decides the owner: the user's link, else a claim.
+    pub fn owner_record(&self) -> Option<(&LinkRecord, Via)> {
+        match (&self.link, &self.claim) {
+            (Some(l), _) => Some((l, Via::Linked)),
+            (None, Some(c)) => Some((c, Via::Claimed)),
+            _ => None,
+        }
+    }
+}
+
+/// Why a session claim was not taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimRefusal {
+    /// The user linked the PR; `same_tag` when the link is to the claimant.
+    Linked { same_tag: bool },
+    /// The user removed a session's claim.
+    Withdrawn,
+    /// Another focus holds a claim.
+    ClaimedByOther,
 }
 
 /// `owner/name#number`, lowercased.
@@ -88,7 +118,9 @@ impl AuthoredPrStore {
     }
 
     fn persist(&self, entries: &mut BTreeMap<String, Entry>) {
-        entries.retain(|_, e| e.link.is_some() || e.told.is_some());
+        entries.retain(|_, e| {
+            e.link.is_some() || e.told.is_some() || e.claim.is_some() || e.withdrawn.is_some()
+        });
         if entries.len() > MAX_ENTRIES {
             let mut by_age: Vec<(DateTime<Utc>, String)> = entries
                 .iter()
@@ -123,26 +155,101 @@ impl AuthoredPrStore {
         self.lock().get(key).cloned()
     }
 
+    /// The user's link. It replaces any session claim and clears a
+    /// withdrawal: the user always wins.
     pub fn link(&self, key: &str, tag: &str, now: DateTime<Utc>) {
         let mut g = self.lock();
-        g.entry(key.to_owned()).or_default().link = Some(LinkRecord {
+        let e = g.entry(key.to_owned()).or_default();
+        e.link = Some(LinkRecord {
             tag: tag.to_owned(),
             at: now,
         });
+        e.claim = None;
+        e.withdrawn = None;
         self.persist(&mut g);
     }
 
-    /// Remove the link; `true` when there was one.
-    pub fn unlink(&self, key: &str) -> bool {
+    /// The user's unlink: remove the link, or a session's claim (then
+    /// `withdrawn` records whose it was, so a session cannot undo it). `true`
+    /// when a link or a claim was removed.
+    pub fn unlink(&self, key: &str, now: DateTime<Utc>) -> bool {
         let mut g = self.lock();
-        let had = g
-            .get_mut(key)
-            .map(|e| e.link.take().is_some())
-            .unwrap_or(false);
+        let Some(e) = g.get_mut(key) else {
+            return false;
+        };
+        let had_link = e.link.take().is_some();
+        let claim = e.claim.take();
+        if let Some(c) = &claim {
+            e.withdrawn = Some(LinkRecord {
+                tag: c.tag.clone(),
+                at: now,
+            });
+        }
+        let had = had_link || claim.is_some();
         if had {
             self.persist(&mut g);
         }
         had
+    }
+
+    /// Record a session's claim for `tag`, atomically. `replaceable` is the
+    /// tag of a claim held by a closed focus that may be replaced.
+    /// `Ok(true)` when written, `Ok(false)` when `tag` already holds it.
+    pub fn claim(
+        &self,
+        key: &str,
+        tag: &str,
+        now: DateTime<Utc>,
+        replaceable: Option<&str>,
+    ) -> Result<bool, ClaimRefusal> {
+        let mut g = self.lock();
+        let e = g.entry(key.to_owned()).or_default();
+        let refusal = if let Some(l) = &e.link {
+            Some(ClaimRefusal::Linked {
+                same_tag: l.tag == tag,
+            })
+        } else if e.withdrawn.is_some() {
+            Some(ClaimRefusal::Withdrawn)
+        } else {
+            None
+        };
+        let result = match (refusal, &e.claim) {
+            (Some(r), _) => Err(r),
+            (None, Some(c)) if c.tag == tag => Ok(false),
+            (None, Some(c)) if Some(c.tag.as_str()) != replaceable => {
+                Err(ClaimRefusal::ClaimedByOther)
+            }
+            _ => {
+                e.claim = Some(LinkRecord {
+                    tag: tag.to_owned(),
+                    at: now,
+                });
+                Ok(true)
+            }
+        };
+        // A refusal needs an existing entry, so nothing empty is left behind.
+        if matches!(result, Ok(true)) {
+            self.persist(&mut g);
+        }
+        result
+    }
+
+    /// Release `tag`'s own claim. `Ok(true)` when removed, `Ok(false)` when
+    /// there was none, `Err(ClaimedByOther)` when another tag holds it (nothing changes).
+    pub fn release_claim(&self, key: &str, tag: &str) -> Result<bool, ClaimRefusal> {
+        let mut g = self.lock();
+        let Some(e) = g.get_mut(key) else {
+            return Ok(false);
+        };
+        match &e.claim {
+            None => Ok(false),
+            Some(c) if c.tag == tag => {
+                e.claim = None;
+                self.persist(&mut g);
+                Ok(true)
+            }
+            Some(_) => Err(ClaimRefusal::ClaimedByOther),
+        }
     }
 
     pub fn told(&self, key: &str, tag: &str, now: DateTime<Utc>, attention_key: &str) {
@@ -240,8 +347,8 @@ mod tests {
         let store = AuthoredPrStore::open(dir.path());
         store.link("o/n#1", "a", t(0));
         store.told("o/n#1", "a", t(1), "k");
-        assert!(store.unlink("o/n#1"));
-        assert!(!store.unlink("o/n#1"));
+        assert!(store.unlink("o/n#1", t(2)));
+        assert!(!store.unlink("o/n#1", t(3)));
         let e = store.get("o/n#1").unwrap();
         assert!(e.link.is_none() && e.told.is_some());
         std::fs::write(dir.path().join("authored-pr-links.json"), "{not json").unwrap();
@@ -267,5 +374,269 @@ mod tests {
         assert!(store.lock().len() <= MAX_ENTRIES);
         assert!(store.get("o/n#1000").is_none(), "the oldest went first");
         assert!(store.get("o/n#1519").is_some());
+    }
+
+    // ── a session's claim (nostromo.claim_pr) ─────────────────────────────
+
+    const DAY: i64 = 24 * 3600;
+
+    fn raw_file(dir: &std::path::Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.join("authored-pr-links.json")).unwrap())
+            .unwrap()
+    }
+
+    fn keys_of(v: &serde_json::Value) -> Vec<&str> {
+        let mut k: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        k.sort_unstable();
+        k
+    }
+
+    #[test]
+    fn a_claim_survives_a_reload_and_the_file_holds_only_claim_tag_and_at_at_mode_0600() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AuthoredPrStore::open(dir.path());
+        assert_eq!(store.claim("o/n#1", "cody", t(0), None), Ok(true));
+        drop(store);
+
+        let again = AuthoredPrStore::open(dir.path());
+        let e = again.get("o/n#1").unwrap();
+        assert_eq!(
+            e.claim,
+            Some(LinkRecord {
+                tag: "cody".into(),
+                at: t(0)
+            })
+        );
+        assert!(e.link.is_none() && e.told.is_none() && e.withdrawn.is_none());
+
+        let raw = raw_file(dir.path());
+        assert_eq!(keys_of(&raw["o/n#1"]), ["claim"]);
+        assert_eq!(keys_of(&raw["o/n#1"]["claim"]), ["at", "tag"]);
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.path().join("authored-pr-links.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_file_written_before_claims_existed_reads_with_no_claim_and_is_written_back_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = r#"{
+            "o/n#1": {
+                "link": {"tag": "alpha", "at": "2027-01-15T08:00:00Z"},
+                "told": {"tag": "alpha", "at": "2027-01-15T09:00:00Z", "attention_key": "k"}
+            }
+        }"#;
+        std::fs::write(dir.path().join("authored-pr-links.json"), old).unwrap();
+        let store = AuthoredPrStore::open(dir.path());
+        let e = store.get("o/n#1").unwrap();
+        assert_eq!(e.link.as_ref().unwrap().tag, "alpha");
+        assert!(e.told.is_some());
+        assert!(e.claim.is_none() && e.withdrawn.is_none());
+
+        // Any write persists every entry again.
+        store.told("o/n#2", "beta", t(0), "x");
+        let raw = raw_file(dir.path());
+        let before: serde_json::Value = serde_json::from_str(old).unwrap();
+        assert_eq!(raw["o/n#1"], before["o/n#1"], "no new keys appeared");
+    }
+
+    #[test]
+    fn the_users_link_replaces_a_claim_and_clears_a_withdrawal() {
+        let store = AuthoredPrStore::in_memory();
+        assert_eq!(store.claim("o/n#1", "a", t(0), None), Ok(true));
+        store.link("o/n#1", "b", t(1));
+        let e = store.get("o/n#1").unwrap();
+        assert_eq!(e.link.as_ref().unwrap().tag, "b");
+        assert!(e.claim.is_none() && e.withdrawn.is_none());
+
+        // A withdrawal: the user unlinked a claim, then links the PR.
+        assert_eq!(store.claim("o/n#2", "a", t(0), None), Ok(true));
+        assert!(store.unlink("o/n#2", t(1)));
+        assert!(store.get("o/n#2").unwrap().withdrawn.is_some());
+        store.link("o/n#2", "a", t(2));
+        let e = store.get("o/n#2").unwrap();
+        assert_eq!(e.link.as_ref().unwrap().tag, "a");
+        assert!(e.claim.is_none() && e.withdrawn.is_none());
+    }
+
+    #[test]
+    fn unlinking_a_claim_removes_it_and_records_whose_it_was_as_withdrawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AuthoredPrStore::open(dir.path());
+        assert_eq!(store.claim("o/n#1", "cody", t(0), None), Ok(true));
+        assert!(store.unlink("o/n#1", t(5)), "something was removed");
+        let e = store.get("o/n#1").unwrap();
+        assert!(e.claim.is_none() && e.link.is_none());
+        assert_eq!(
+            e.withdrawn,
+            Some(LinkRecord {
+                tag: "cody".into(),
+                at: t(5)
+            })
+        );
+        // And it is on disk.
+        assert_eq!(
+            AuthoredPrStore::open(dir.path())
+                .get("o/n#1")
+                .unwrap()
+                .withdrawn
+                .unwrap()
+                .tag,
+            "cody"
+        );
+        assert!(!store.unlink("o/n#1", t(6)), "nothing left to remove");
+    }
+
+    #[test]
+    fn an_entry_holding_only_a_withdrawal_survives_every_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AuthoredPrStore::open(dir.path());
+        assert_eq!(store.claim("o/n#1", "cody", t(0), None), Ok(true));
+        assert!(store.unlink("o/n#1", t(1)));
+        store.told("o/n#2", "x", t(2), "k");
+        assert!(store.get("o/n#1").unwrap().withdrawn.is_some());
+        let raw = raw_file(dir.path());
+        assert_eq!(keys_of(&raw["o/n#1"]), ["withdrawn"]);
+        assert_eq!(keys_of(&raw["o/n#1"]["withdrawn"]), ["at", "tag"]);
+    }
+
+    #[test]
+    fn a_claim_is_refused_when_the_user_linked_withdrew_or_another_focus_claimed_and_nothing_changes(
+    ) {
+        let store = AuthoredPrStore::in_memory();
+        store.link("o/n#1", "a", t(0));
+        assert_eq!(
+            store.claim("o/n#1", "a", t(1), None),
+            Err(ClaimRefusal::Linked { same_tag: true })
+        );
+        assert_eq!(
+            store.claim("o/n#1", "b", t(1), None),
+            Err(ClaimRefusal::Linked { same_tag: false })
+        );
+        assert!(store.get("o/n#1").unwrap().claim.is_none());
+
+        assert_eq!(store.claim("o/n#2", "a", t(0), None), Ok(true));
+        assert!(store.unlink("o/n#2", t(1)));
+        for tag in ["a", "b"] {
+            assert_eq!(
+                store.claim("o/n#2", tag, t(2), None),
+                Err(ClaimRefusal::Withdrawn),
+                "{tag}"
+            );
+        }
+        assert!(store.get("o/n#2").unwrap().claim.is_none());
+
+        assert_eq!(store.claim("o/n#3", "a", t(0), None), Ok(true));
+        let before = store.get("o/n#3").unwrap();
+        assert_eq!(
+            store.claim("o/n#3", "b", t(9), None),
+            Err(ClaimRefusal::ClaimedByOther)
+        );
+        assert_eq!(store.get("o/n#3").unwrap(), before);
+    }
+
+    #[test]
+    fn only_the_replaceable_tags_claim_can_be_replaced() {
+        let store = AuthoredPrStore::in_memory();
+        assert_eq!(store.claim("o/n#1", "gone", t(0), None), Ok(true));
+        assert_eq!(
+            store.claim("o/n#1", "b", t(1), Some("someone-else")),
+            Err(ClaimRefusal::ClaimedByOther),
+            "a replaceable tag that does not hold it changes nothing"
+        );
+        assert_eq!(store.get("o/n#1").unwrap().claim.unwrap().tag, "gone");
+
+        assert_eq!(store.claim("o/n#1", "b", t(2), Some("gone")), Ok(true));
+        let c = store.get("o/n#1").unwrap().claim.unwrap();
+        assert_eq!((c.tag.as_str(), c.at), ("b", t(2)));
+
+        // `gone` no longer holds it, so naming it again replaces nothing.
+        assert_eq!(
+            store.claim("o/n#1", "c", t(3), Some("gone")),
+            Err(ClaimRefusal::ClaimedByOther)
+        );
+        assert_eq!(store.get("o/n#1").unwrap().claim.unwrap().tag, "b");
+    }
+
+    #[test]
+    fn claiming_again_for_the_same_tag_writes_nothing_and_keeps_the_first_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AuthoredPrStore::open(dir.path());
+        assert_eq!(store.claim("o/n#1", "a", t(0), None), Ok(true));
+        assert_eq!(store.claim("o/n#1", "a", t(100), None), Ok(false));
+        assert_eq!(store.get("o/n#1").unwrap().claim.unwrap().at, t(0));
+        assert_eq!(
+            AuthoredPrStore::open(dir.path())
+                .get("o/n#1")
+                .unwrap()
+                .claim
+                .unwrap()
+                .at,
+            t(0)
+        );
+    }
+
+    #[test]
+    fn a_session_releases_only_its_own_claim() {
+        let store = AuthoredPrStore::in_memory();
+        assert_eq!(store.release_claim("o/n#9", "a"), Ok(false), "no entry");
+        assert_eq!(store.lock().len(), 0, "and none was made");
+
+        assert_eq!(store.claim("o/n#1", "a", t(0), None), Ok(true));
+        let before = store.get("o/n#1").unwrap();
+        assert_eq!(
+            store.release_claim("o/n#1", "b"),
+            Err(ClaimRefusal::ClaimedByOther)
+        );
+        assert_eq!(store.get("o/n#1").unwrap(), before, "nothing changed");
+
+        assert_eq!(store.release_claim("o/n#1", "a"), Ok(true));
+        assert!(store.get("o/n#1").is_none(), "nothing left to remember");
+        assert_eq!(store.release_claim("o/n#1", "a"), Ok(false));
+
+        // Releasing is not the user's unlink: no withdrawal is recorded, so
+        // the session may claim again.
+        assert_eq!(store.claim("o/n#1", "a", t(5), None), Ok(true));
+    }
+
+    #[test]
+    fn a_release_or_an_unlink_or_a_refusal_never_leaves_an_empty_entry() {
+        let store = AuthoredPrStore::in_memory();
+        assert_eq!(store.release_claim("o/n#1", "a"), Ok(false));
+        assert!(!store.unlink("o/n#2", t(0)));
+        store.link("o/n#3", "a", t(0));
+        assert!(store.claim("o/n#3", "b", t(1), None).is_err());
+        assert_eq!(store.lock().keys().collect::<Vec<_>>(), ["o/n#3"]);
+        assert!(store.get("o/n#1").is_none() && store.get("o/n#2").is_none());
+    }
+
+    #[test]
+    fn a_claim_only_entry_is_dropped_when_its_pr_ended() {
+        let store = AuthoredPrStore::in_memory();
+        assert_eq!(store.claim("o/n#1", "a", t(0), None), Ok(true));
+        assert_eq!(store.claim("o/n#2", "a", t(0), None), Ok(true));
+        store.prune(t(60), |k| k == "o/n#1", |_| true);
+        assert!(store.get("o/n#1").is_none(), "ended");
+        assert!(store.get("o/n#2").is_some(), "still open");
+    }
+
+    #[test]
+    fn a_claims_time_counts_as_the_entrys_newest_for_going_stale() {
+        let store = AuthoredPrStore::in_memory();
+        // A claim made 31 days ago on a PR that is no longer listed: gone.
+        assert_eq!(store.claim("o/n#1", "a", t(0), None), Ok(true));
+        // The same age on a PR still listed: kept.
+        assert_eq!(store.claim("o/n#2", "a", t(0), None), Ok(true));
+        // An old told record beside a recent claim: the claim keeps it.
+        store.told("o/n#3", "a", t(0), "k");
+        assert_eq!(store.claim("o/n#3", "a", t(25 * DAY), None), Ok(true));
+
+        store.prune(t(31 * DAY), |_| false, |k| k == "o/n#2");
+        assert!(store.get("o/n#1").is_none(), "stale and unlisted");
+        assert!(store.get("o/n#2").is_some(), "stale but still listed");
+        assert!(store.get("o/n#3").is_some(), "the claim is 6 days old");
     }
 }

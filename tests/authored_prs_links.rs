@@ -16,6 +16,10 @@
 //!   brings it back.
 //! * The new-comment count starts again from the time the owner was told.
 //! * The agent and folder of open focuses are remembered for later.
+//! * A session's claim (`nostromo.claim_pr`) owns a PR as `linked` via
+//!   `claimed` while its focus is open and `closed` when it is not; the PR
+//!   merging ends it; the user's link replaces it and the user's unlink
+//!   removes it and leaves a `withdrawn` record behind.
 
 #[path = "support/authored_prs_rig.rs"]
 mod rig;
@@ -28,7 +32,7 @@ use nostromo::data::authored_prs::links::AuthoredPrStore;
 use nostromo::data::authored_prs::memory::FocusMemory;
 use nostromo::data::authored_prs::notice::{compose, PrFacts};
 use nostromo::data::authored_prs::ownership::PrKey;
-use nostromo::data::authored_prs::snapshot::{Group, Lifecycle, OwnerKind};
+use nostromo::data::authored_prs::snapshot::{Group, Lifecycle, OwnerKind, Via};
 use nostromo::data::authored_prs::{AuthoredPrActions, FocusInfo, TokioClock};
 use nostromo::mother::origin::{JobAnnotation, OriginKind, OriginView};
 use nostromo::mother::MotherJob;
@@ -741,4 +745,129 @@ async fn the_agent_and_folder_of_open_focuses_are_remembered_across_a_restart() 
         .expect("still remembered once closed, from disk");
     assert_eq!(after.agent_name, "cody");
     assert_eq!(after.project_path.as_deref(), work.to_str());
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// A session's claim
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn a_claim_in_the_store_makes_the_row_linked_via_claimed_to_that_focus() {
+    let (mut rig, _fake) = boot(vec![failing(1)]).await;
+    open_focus(&rig, "alpha", "Alpha");
+    assert_eq!(owner_kind(&rig, 1), OwnerKind::Unknown);
+
+    assert_eq!(rig.store.claim(&key(1), "alpha", t0(), None), Ok(true));
+    poked(&mut rig, 1).await;
+
+    let owner = rig.row(REPO, 1).unwrap().owner;
+    assert_eq!(owner.kind, OwnerKind::Linked);
+    assert_eq!(owner.via, Some(Via::Claimed));
+    assert_eq!(owner.tag.as_deref(), Some("alpha"));
+    assert_eq!(owner.name.as_deref(), Some("Alpha"));
+    assert!(owner.job_id.is_none() && owner.candidates.is_empty());
+}
+
+#[tokio::test]
+async fn a_claimed_pr_that_merges_loses_its_claim_from_the_store_and_the_file() {
+    let (mut rig, fake) = boot(vec![failing(1), failing(2)]).await;
+    open_focus(&rig, "alpha", "Alpha");
+    for n in [1, 2] {
+        assert_eq!(rig.store.claim(&key(n), "alpha", t0(), None), Ok(true));
+    }
+    poked(&mut rig, 1).await;
+    assert!(rig.store.get(&key(1)).is_some());
+
+    fake.edit(REPO, 1, |p| {
+        p.in_search = false;
+        p.state = "MERGED".into();
+        p.merged = true;
+    });
+    rig.run_until(mins(3), Duration::from_millis(500), |r| {
+        r.row(REPO, 1).map(|p| p.lifecycle) == Some(Lifecycle::Merged)
+    })
+    .await
+    .expect("the engine learns it merged");
+    rig.run(secs(5), secs(1)).await;
+
+    assert!(rig.store.get(&key(1)).is_none(), "the claim went");
+    assert!(
+        AuthoredPrStore::open(&rig.state_root)
+            .get(&key(1))
+            .is_none(),
+        "from disk too"
+    );
+    assert!(rig.store.get(&key(2)).is_some(), "the open one's stays");
+}
+
+#[tokio::test]
+async fn when_the_claimant_leaves_the_registry_the_row_is_closed_via_claimed() {
+    let (mut rig, _fake) = boot(vec![failing(1)]).await;
+    open_focus(&rig, "alpha", "Alpha");
+    assert_eq!(rig.store.claim(&key(1), "alpha", t0(), None), Ok(true));
+    poked(&mut rig, 1).await;
+    assert_eq!(owner_kind(&rig, 1), OwnerKind::Linked);
+
+    close_focus(&rig, "alpha");
+    poked(&mut rig, 1).await;
+
+    let owner = rig.row(REPO, 1).unwrap().owner;
+    assert_eq!(owner.kind, OwnerKind::Closed);
+    assert_eq!(owner.via, Some(Via::Claimed));
+    assert_eq!(owner.tag.as_deref(), Some("alpha"));
+    assert_eq!(
+        owner.name.as_deref(),
+        Some("Alpha"),
+        "still called by its name"
+    );
+}
+
+#[tokio::test]
+async fn a_user_link_on_a_claimed_pr_replaces_the_claim() {
+    let (mut rig, _fake) = boot(vec![failing(1)]).await;
+    open_focus(&rig, "alpha", "Alpha");
+    open_focus(&rig, "beta", "Beta");
+    assert_eq!(rig.store.claim(&key(1), "alpha", t0(), None), Ok(true));
+    poked(&mut rig, 1).await;
+    assert_eq!(rig.row(REPO, 1).unwrap().owner.via, Some(Via::Claimed));
+
+    assert!(actions(&rig).set_link(REPO, 1, Some("beta")));
+    poked(&mut rig, 1).await;
+
+    let owner = rig.row(REPO, 1).unwrap().owner;
+    assert_eq!(owner.kind, OwnerKind::Linked);
+    assert_eq!(owner.via, Some(Via::Linked));
+    assert_eq!(owner.tag.as_deref(), Some("beta"));
+    let entry = rig.store.get(&key(1)).unwrap();
+    assert!(entry.claim.is_none(), "the claim is gone");
+    assert_eq!(entry.link.unwrap().tag, "beta");
+}
+
+#[tokio::test]
+async fn a_user_unlink_of_a_claimed_pr_leaves_it_with_no_owner_and_remembers_the_withdrawal() {
+    let (mut rig, _fake) = boot(vec![failing(1)]).await;
+    open_focus(&rig, "alpha", "Alpha");
+    assert_eq!(rig.store.claim(&key(1), "alpha", t0(), None), Ok(true));
+    poked(&mut rig, 1).await;
+    assert_eq!(owner_kind(&rig, 1), OwnerKind::Linked);
+
+    assert!(actions(&rig).set_link(REPO, 1, None));
+    poked(&mut rig, 1).await;
+
+    let owner = rig.row(REPO, 1).unwrap().owner;
+    assert_eq!(owner.kind, OwnerKind::Unknown, "{owner:?}");
+    assert!(owner.tag.is_none() && owner.via.is_none());
+    let entry = rig.store.get(&key(1)).expect("the withdrawal is kept");
+    assert!(entry.claim.is_none() && entry.link.is_none());
+    assert_eq!(entry.withdrawn.unwrap().tag, "alpha");
+    assert_eq!(
+        AuthoredPrStore::open(&rig.state_root)
+            .get(&key(1))
+            .unwrap()
+            .withdrawn
+            .unwrap()
+            .tag,
+        "alpha",
+        "on disk too"
+    );
 }

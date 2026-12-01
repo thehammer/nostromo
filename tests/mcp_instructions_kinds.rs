@@ -48,6 +48,16 @@ fn base_is_byte_identical_to_the_text_before_kind_parts() {
 }
 
 #[test]
+fn every_kind_is_told_to_claim_a_pr_it_opened_by_hand() {
+    for agent in [None, Some("cody"), Some("perri"), Some("claudia"), Some("")] {
+        let t = nostromo_instructions(None, agent);
+        assert!(t.contains("nostromo.claim_pr"), "{agent:?}");
+        assert!(t.contains("gh pr create"), "{agent:?}");
+    }
+    assert!(GOLDEN_BASE.contains("nostromo.claim_pr") && GOLDEN_BASE.contains("gh pr create"));
+}
+
+#[test]
 fn perri_and_claudia_get_exactly_their_part_after_base() {
     let perri = part("perri");
     let claudia = part("claudia");

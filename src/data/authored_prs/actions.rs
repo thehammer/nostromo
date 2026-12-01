@@ -12,12 +12,12 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 use super::github::{ApiError, Target};
-use super::links::{key_string, AuthoredPrStore};
+use super::links::{key_string, AuthoredPrStore, ClaimRefusal};
 use super::memory::FocusMemory;
 use super::merge::MergeBook;
 use super::notice::{compose, digest, PrFacts};
 use super::ownership::PrKey;
-use super::snapshot::{AuthoredPr, AuthoredPrsSnapshot, Lifecycle, OwnerKind, ReviewState};
+use super::snapshot::{AuthoredPr, AuthoredPrsSnapshot, Lifecycle, OwnerKind, ReviewState, Via};
 use super::verdicts::{short_sha, Verdict, VerdictRecord, VerdictStore};
 use super::wire::{AuthoredPrResult, LastTold, StartOk};
 use super::working_copy::{find_transcript, first_cwd, working_copy_at};
@@ -36,6 +36,41 @@ struct SentMark {
     target: String,
     digest: String,
     at: chrono::DateTime<chrono::Utc>,
+}
+
+/// What a session's claim (or release) came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimOutcome {
+    /// The PR is now this focus's by claim (or already was).
+    Claimed,
+    /// The focus already owns it by stronger evidence (`mother_job`, `linked`).
+    AlreadyOwner(&'static str),
+    /// A release: whether there was a claim to remove.
+    Released(bool),
+}
+
+/// Why a claim was refused: a code, and by what kind of evidence another
+/// owner holds the PR (never who).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClaimError {
+    pub code: &'static str,
+    pub owner_via: Option<&'static str>,
+}
+
+impl ClaimError {
+    fn new(code: &'static str) -> Self {
+        ClaimError {
+            code,
+            owner_via: None,
+        }
+    }
+
+    fn owned(via: &'static str) -> Self {
+        ClaimError {
+            code: "already_owned",
+            owner_via: Some(via),
+        }
+    }
 }
 
 pub struct AuthoredPrActions {
@@ -359,11 +394,96 @@ impl AuthoredPrActions {
         match tag {
             Some(tag) => self.store.link(&key, tag, self.clock.now()),
             None => {
-                self.store.unlink(&key);
+                self.store.unlink(&key, self.clock.now());
             }
         }
         self.changed(&row);
         true
+    }
+
+    /// A session's claim on `repo#number` for `tag` (`claim: true`), or its
+    /// release (`claim: false`). Reads nothing from GitHub. A claim never
+    /// takes a PR from another owner and never undoes the user's choice; the
+    /// rules, in order, are in `docs/authored-prs.md`.
+    pub fn claim_pr(
+        &self,
+        repo: &str,
+        number: u64,
+        tag: &str,
+        claim: bool,
+    ) -> Result<ClaimOutcome, ClaimError> {
+        // An excluded owner's repo is not in the list: no write, no echo.
+        if self.exclude.covers_repo(repo) {
+            return Err(ClaimError::new("pr_unknown"));
+        }
+        let key = key_string(repo, number);
+        let pr_key = PrKey {
+            repo: repo.to_ascii_lowercase(),
+            number,
+        };
+        if !claim {
+            return match self.store.release_claim(&key, tag) {
+                Ok(released) => {
+                    if released {
+                        self.board.pr_changed(pr_key);
+                    }
+                    Ok(ClaimOutcome::Released(released))
+                }
+                Err(_) => Err(ClaimError::new("not_your_claim")),
+            };
+        }
+        let row = self
+            .row(repo, number)
+            .ok_or(ClaimError::new("pr_unknown"))?;
+        let entry = self.store.get(&key).unwrap_or_default();
+        let owned = |via| ClaimError::owned(via);
+        if let Some(l) = &entry.link {
+            return if l.tag == tag {
+                Ok(ClaimOutcome::AlreadyOwner("linked"))
+            } else {
+                Err(owned("linked"))
+            };
+        }
+        if entry.withdrawn.is_some() {
+            return Err(ClaimError::new("released_by_user"));
+        }
+        let owner = &row.owner;
+        let same = owner.tag.as_deref() == Some(tag);
+        let mut replaceable = None;
+        match owner.kind {
+            OwnerKind::MotherJob if same => return Ok(ClaimOutcome::AlreadyOwner("mother_job")),
+            OwnerKind::MotherJob => return Err(owned("mother_job")),
+            OwnerKind::Ambiguous => return Err(ClaimError::new("ambiguous")),
+            OwnerKind::OnBranch if !same => return Err(owned("on_branch")),
+            OwnerKind::Closed => match owner.via {
+                Some(Via::Claimed) => replaceable = owner.tag.as_deref(),
+                Some(Via::MotherJob) => return Err(owned("mother_job")),
+                _ => return Err(owned("linked")),
+            },
+            OwnerKind::Linked if owner.via == Some(Via::Claimed) => {
+                return if same {
+                    Ok(ClaimOutcome::Claimed)
+                } else {
+                    Err(owned("claimed"))
+                };
+            }
+            OwnerKind::Linked => return Err(owned("linked")),
+            OwnerKind::OnBranch | OwnerKind::Unknown => {}
+        }
+        match self.store.claim(&key, tag, self.clock.now(), replaceable) {
+            Ok(wrote) => {
+                if wrote {
+                    self.board.pr_changed(pr_key);
+                }
+                Ok(ClaimOutcome::Claimed)
+            }
+            Err(ClaimRefusal::Linked { same_tag: true }) => {
+                Ok(ClaimOutcome::AlreadyOwner("linked"))
+            }
+            Err(ClaimRefusal::Linked { same_tag: false }) => Err(owned("linked")),
+            Err(ClaimRefusal::Withdrawn) => Err(ClaimError::new("released_by_user")),
+            Err(ClaimRefusal::ClaimedByOther) => Err(owned("claimed")),
+        }
     }
 
     /// The result an earlier `start` with this id gave.

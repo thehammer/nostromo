@@ -43,7 +43,7 @@ use crate::data::github_client::GithubClient;
 use crate::data::relay_client::{QueueSignal, RelayStatus};
 use crate::mother::MotherJob;
 
-pub use actions::AuthoredPrActions;
+pub use actions::{AuthoredPrActions, ClaimError, ClaimOutcome};
 pub use budget::Demand;
 pub use snapshot::AuthoredPrsSnapshot;
 
