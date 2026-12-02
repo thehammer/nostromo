@@ -84,10 +84,9 @@ struct Pr {
     conflict: Option<Conflict>,
 }
 
-/// What a conflict check found: for which head and base tip, and when.
+/// What a conflict check found: for which head, and when.
 struct Conflict {
     head: String,
-    base_tip: Option<String>,
     checked_at: DateTime<Utc>,
 }
 
@@ -104,6 +103,9 @@ struct MergeCheck {
     rereads_left: usize,
     /// Scheduled by a merge into the PR's base (the coalescing window applies).
     from_merge: bool,
+    /// When the check now pending was first scheduled by a merge: later merges
+    /// move `due`, but never past this plus the coalescing window.
+    first_scheduled: Instant,
 }
 
 impl MergeCheck {
@@ -112,12 +114,14 @@ impl MergeCheck {
             due,
             rereads_left: MERGEABILITY_WAITS.len(),
             from_merge: false,
+            first_scheduled: due,
         }
     }
 
-    fn after_merge(due: Instant) -> Self {
+    fn after_merge(due: Instant, first_scheduled: Instant) -> Self {
         MergeCheck {
             from_merge: true,
+            first_scheduled,
             ..MergeCheck::fresh(due)
         }
     }
@@ -141,7 +145,6 @@ const CHECK_RETRY_WAIT: Duration = Duration::from_secs(60);
 /// What a conflict check's answer said, kept apart from the detail read.
 struct Answer {
     mergeable: String,
-    base_tip: Option<String>,
 }
 
 /// What the engine shares with the verbs.
@@ -805,10 +808,11 @@ impl Engine {
 
     /// A PR was merged into `base` of `repo` (`None`: a base not known): every
     /// merge-ready PR on that repo and base is checked again after the settle
-    /// delay, a later merge restarting the wait, and never sooner than the
-    /// coalescing window after the last merge-triggered check of that repo and
-    /// base went out (a burst of merges is one pending check, not one each). The
-    /// fact each holds stays until the new answer comes.
+    /// delay, a later merge restarting the wait but never past the coalescing
+    /// window after the first merge that scheduled the pending check, and never
+    /// sooner than the coalescing window after the last merge-triggered check of
+    /// that repo and base went out (a burst of merges is one pending check, not
+    /// one each). The fact each holds stays until the new answer comes.
     fn recheck_after_merge(&mut self, repo: &str, base: Option<&str>, now: Instant) {
         let hit: Vec<PrKey> = self
             .prs
@@ -823,13 +827,22 @@ impl Engine {
         self.check_sent
             .retain(|_, sent| now.saturating_duration_since(*sent) < CHECK_COALESCE);
         for key in hit {
-            let mut due = now + MERGE_SETTLE;
+            // A later merge restarts the settle wait, but a pending check is
+            // never pushed past its first scheduling plus the coalescing
+            // window: a steady stream of merges must not postpone it forever.
+            let first = match self.checks.get(&key) {
+                Some(c) if c.from_merge => c.first_scheduled,
+                _ => now,
+            };
+            let mut due = (now + MERGE_SETTLE).min(first + CHECK_COALESCE);
             if let Some(p) = self.prs.get(&key) {
+                // The window since the last merge-triggered check went out
+                // still holds: that is the request budget, and it wins.
                 if let Some(sent) = self.check_sent.get(&check_group(p)) {
                     due = due.max(*sent + CHECK_COALESCE);
                 }
             }
-            self.checks.insert(key, MergeCheck::after_merge(due));
+            self.checks.insert(key, MergeCheck::after_merge(due, first));
         }
     }
 
@@ -1375,7 +1388,6 @@ impl Engine {
                     .map(|raw| {
                         raw.as_ref().map(|r| Answer {
                             mergeable: r.mergeable.clone(),
-                            base_tip: r.base_tip().map(str::to_owned),
                         })
                     })
                     .collect();
@@ -1419,7 +1431,6 @@ impl Engine {
                     let missing = answer.is_none();
                     let answer = answer.unwrap_or(Answer {
                         mergeable: String::new(),
-                        base_tip: None,
                     });
                     match answer.mergeable.as_str() {
                         "MERGEABLE" => {
@@ -1430,7 +1441,6 @@ impl Engine {
                             conflicting += 1;
                             pr.conflict = Some(Conflict {
                                 head: pr.head_sha.clone().unwrap_or_default(),
-                                base_tip: answer.base_tip,
                                 checked_at: wall,
                             });
                             self.checks.remove(key);
@@ -1448,6 +1458,7 @@ impl Engine {
                                     due: now + wait,
                                     rereads_left: check.rereads_left - 1,
                                     from_merge: false,
+                                    first_scheduled: check.first_scheduled,
                                 },
                             );
                         }
@@ -1896,9 +1907,7 @@ impl Engine {
                     requesters,
                     c.and_then(|c| c.newest_comment),
                     unresolved,
-                    p.conflict
-                        .as_ref()
-                        .map(|c| (c.head.as_str(), c.base_tip.as_deref())),
+                    p.conflict.as_ref().map(|c| c.head.as_str()),
                 );
                 let told_rec = self
                     .store

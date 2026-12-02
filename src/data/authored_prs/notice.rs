@@ -257,16 +257,16 @@ fn hex(bytes: &[u8]) -> String {
 /// What "needs attention" looked like when the owner was told: a hash of the
 /// sorted failing check names, the sorted change-requesting logins, the newest
 /// new-comment time and the unresolved-thread count, and, for a PR that conflicts
-/// with its base, the full head and the base branch's tip (`conflict`; a tip not
-/// known hashes as a zero length). A notify records it; the pill returns only
-/// when it changes. With no conflict the hash is exactly what it was before
+/// with its base, the full head (`conflict`): a conflict is told once per head,
+/// however often the base moves while it lasts. A notify records it; the pill
+/// returns only when it changes. With no conflict the hash is exactly what it was before
 /// conflicts existed, so a record told earlier raises no new pill.
 pub fn attention_key(
     failing: &[String],
     requesters: &[String],
     newest_comment: Option<DateTime<Utc>>,
     unresolved: u32,
-    conflict: Option<(&str, Option<&str>)>,
+    conflict: Option<&str>,
 ) -> String {
     let mut failing: Vec<&str> = failing.iter().map(String::as_str).collect();
     failing.sort_unstable();
@@ -288,12 +288,10 @@ pub fn attention_key(
     );
     h.update(b"u");
     h.update(unresolved.to_le_bytes());
-    if let Some((head, base_tip)) = conflict {
+    if let Some(head) = conflict {
         h.update(b"x");
-        for part in [head, base_tip.unwrap_or("")] {
-            h.update((part.len() as u64).to_le_bytes());
-            h.update(part.as_bytes());
-        }
+        h.update((head.len() as u64).to_le_bytes());
+        h.update(head.as_bytes());
     }
     hex(&h.finalize())
 }
@@ -549,20 +547,13 @@ mod tests {
     }
 
     #[test]
-    fn a_conflict_changes_the_key_with_the_head_and_with_the_base_tip() {
+    fn a_conflict_changes_the_key_with_the_head_and_only_with_the_head() {
         let key = |c| attention_key(&[], &[], None, 0, c);
         let none = key(None);
-        let a = key(Some(("aa", Some("tip1"))));
+        let a = key(Some("aa"));
         assert_ne!(none, a);
-        assert_eq!(a, key(Some(("aa", Some("tip1")))), "stable");
-        assert_ne!(a, key(Some(("bb", Some("tip1")))), "head moved");
-        assert_ne!(a, key(Some(("aa", Some("tip2")))), "base moved");
-        assert_ne!(a, key(Some(("aa", None))), "base tip unknown");
-        assert_ne!(
-            key(Some(("ab", Some("c")))),
-            key(Some(("a", Some("bc")))),
-            "the parts are length-prefixed"
-        );
+        assert_eq!(a, key(Some("aa")), "stable");
+        assert_ne!(a, key(Some("bb")), "head moved");
     }
 
     #[test]

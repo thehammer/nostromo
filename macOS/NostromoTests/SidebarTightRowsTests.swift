@@ -5,13 +5,13 @@ import NostromoKit
 // Sidebar rows are tight, and the "needs you" bars have a fixed place.
 //
 //   * A regular (dynamic) focus row is ONE line, `Theme.navItemHeight` = 28 pt, in every state: no mark, each
-//     activity mark, each bar, all bars, whatever its summary / branch / PR says (that text is only the
+//     activity bar, each bar, all bars, whatever its summary / branch / PR says (that text is only the
 //     tooltip). A built-in row (Fred, Mother, Perri, Teri, Huey) keeps its second line and is
 //     `Theme.navItemSubtitleHeight` = 40 pt. Nothing about a row's state changes its height or where its name sits.
-//   * The blue (active), red (blocking) and amber (waiting) bars are 3 pt wide, full-height, in fixed slots at
-//     x = 0, 3 and 6; a count going from 9 to 10 never changes a bar (the count is in the tooltip and the
+//   * The blue (active), red (blocking or problem) and amber (waiting) bars are 3 pt wide, full-height, in fixed
+//     slots at x = 0, 3 and 6 (the activity bar is slot 3, x = 9); a count going from 9 to 10 never changes a bar (the count is in the tooltip and the
 //     spoken label, not drawn).
-//   * The activity mark and the attention dot sit on the title line.
+//   * The activity bar spans the row (unread) or is centred at half height (activity); the attention dot sits on the title line.
 //
 // Rows here are the real ones: built by `TabBarView` (through `buildNavRows`) and laid out by its own
 // constraints, so the height is whatever the app really pins, never a number the test supplies.
@@ -78,9 +78,9 @@ final class SidebarTightRowsTests: XCTestCase {
 
     private let states: [State] = [
         State(name: "none", activity: .none, blocking: 0, waiting: 0),
-        State(name: "activity ring", activity: .activity, blocking: 0, waiting: 0),
-        State(name: "unread dot", activity: .unread(count: 3), blocking: 0, waiting: 0),
-        State(name: "problem mark", activity: .problem(nil), blocking: 0, waiting: 0),
+        State(name: "activity half bar", activity: .activity, blocking: 0, waiting: 0),
+        State(name: "unread full bar", activity: .unread(count: 3), blocking: 0, waiting: 0),
+        State(name: "problem (red bar)", activity: .problem(nil), blocking: 0, waiting: 0),
         State(name: "red bar", activity: .none, blocking: 2, waiting: 0),
         State(name: "amber bar", activity: .none, blocking: 0, waiting: 7),
         State(name: "both bars", activity: .none, blocking: 2, waiting: 7),
@@ -204,9 +204,11 @@ final class SidebarTightRowsTests: XCTestCase {
         }
     }
 
-    // MARK: 6. The marks sit on the title line
+    // MARK: 6. The activity bar spans the row (unread) or sits centred on it (activity)
 
-    func testTheActivityMarkIsCentredOnTheTitleLineInEveryState() {
+    // Guards: the half-height activity bar anchored to the top or bottom, or drawn full height; the unread bar
+    // not spanning the row; either leaving the row.
+    func testTheActivityBarIsFullHeightForUnreadAndCentredHalfHeightForActivityInEveryState() throws {
         for width in [Theme.sidebarWidth, 140] {
             let (tabBar, rows) = makeSidebar(width: width, focuses: Focus.builtIns + dynamicFocuses())
             for s in states {
@@ -214,9 +216,22 @@ final class SidebarTightRowsTests: XCTestCase {
                 relayout(tabBar)
                 for item in rows {
                     let at = "\(item.focus.id), \(s.name), \(Int(width)) pt"
-                    XCTAssertEqual(item.activitySlotFrame.midY, item.labelFrame.midY, accuracy: 0.51, "mark on the title line: \(at)")
-                    XCTAssertGreaterThanOrEqual(item.activitySlotFrame.minY, 0)
-                    XCTAssertLessThanOrEqual(item.activitySlotFrame.maxY, item.bounds.height)
+                    let bar = item.barFrames[3]
+                    switch s.activity {
+                    case .unread:
+                        let frame = try XCTUnwrap(bar, "unread shows the activity bar: \(at)")
+                        XCTAssertEqual(frame.minY, 0, accuracy: 0.01, "from the row's bottom: \(at)")
+                        XCTAssertEqual(frame.height, item.bounds.height, accuracy: 0.01, "the whole row: \(at)")
+                    case .activity:
+                        let frame = try XCTUnwrap(bar, "activity shows the activity bar: \(at)")
+                        XCTAssertEqual(frame.height, item.bounds.height / 2, accuracy: 0.01, "half the row: \(at)")
+                        XCTAssertEqual(frame.midY, item.bounds.midY, accuracy: 0.01, "centred on the row: \(at)")
+                        XCTAssertGreaterThanOrEqual(frame.minY, 0)
+                        XCTAssertLessThanOrEqual(frame.maxY, item.bounds.height)
+                    case .none, .problem:
+                        XCTAssertNil(bar, "no activity bar: \(at)")
+                    }
+                    XCTAssertEqual(item.nameAlignmentFrame.midY, item.labelFrame.midY, accuracy: 0.51, at)
                 }
             }
         }
