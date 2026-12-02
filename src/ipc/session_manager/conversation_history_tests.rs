@@ -174,8 +174,10 @@ impl Rig {
     /// Wait until the stub has logged `n` spawns.
     async fn wait_spawns(&self, n: usize) -> Vec<String> {
         injected_tests::eventually("the stub's argv", || {
+            // The stub appends argv first and its cwd a moment later, so wait
+            // for both: callers index `cwd_lines()` right after this returns.
             let l = self.argv_lines();
-            (l.len() >= n).then_some(l)
+            (l.len() >= n && self.cwd_lines().len() >= n).then_some(l)
         })
         .await
     }
