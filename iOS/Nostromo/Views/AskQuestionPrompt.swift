@@ -88,54 +88,11 @@ struct HostedQuestionContext {
     let progress: [QuestionKey: ControlProgress]
     /// An Act device on an accepted, open focus: the choices may be tapped.
     let canAnswer: Bool
+    /// Whether an answer to this question is unlocking, signing or waiting (`HostedChatActions.answerInFlight`).
+    let inFlight: (QuestionKey) -> Bool
+    /// The Face ID prompt is up: no choice may be tapped meanwhile.
+    let unlocking: Bool
     let answer: (QuestionKey, QuestionOption) -> Void
-}
-
-/// What a hosted question card shows (PRD A8, A15).
-enum HostedQuestionDisplay: Equatable {
-    /// Open and answerable by this device: the choices can be tapped.
-    case interactive
-    /// An answer of this device is on its way.
-    case sending
-    /// "Answered on <surface>: <choice>": taps do nothing.
-    case answered(String)
-    /// "Answer it on <host>": taps do nothing (Watch device, multi-question or multi-select).
-    case answerOnHost(String)
-    /// This device's answer was refused: the reason; the choices can be tapped again.
-    case failed(String)
-    /// A held question that ended with no answer: nothing to tap, nothing to say.
-    case closed
-
-    static func resolve(state: QuestionState?, progress: ControlProgress?, canAnswer: Bool,
-                        multiSelect: Bool, host: String, device: String) -> HostedQuestionDisplay {
-        let onHost = HostedChatCopy.answerOnHost(host)
-        if multiSelect { return .answerOnHost(onHost) }
-        switch state {
-        case .answered(let by, let choice)?:
-            return .answered(HostedChatCopy.answered(on: by, choice: choice ?? ""))
-        case .closed?:
-            return .closed
-        case .open(answerable: true)?:
-            guard canAnswer else { return .answerOnHost(onHost) }
-            switch progress?.state {
-            case .sending?:
-                return .sending
-            case .answered(let by, let choice)?, .answeredElsewhere(let by, let choice)?:
-                return .answered(HostedChatCopy.answered(on: by, choice: choice ?? ""))
-            case .failed(let reason)?:
-                return .failed(ActCopy.text(for: reason, host: host, device: device))
-            default:
-                return .interactive
-            }
-        case .open(answerable: false)?, .unknown?, nil:
-            return .answerOnHost(onHost)
-        }
-    }
-
-    /// The recommended choice: its label ends "(Recommended)".
-    static func isRecommended(_ option: DaemonAskOption) -> Bool {
-        option.label.trimmingCharacters(in: .whitespaces).hasSuffix("(Recommended)")
-    }
 }
 
 /// An `askQuestion` block in the hosted chat: its choices, the recommended one marked, tappable
@@ -152,7 +109,7 @@ struct HostedQuestionCard: View {
     var body: some View {
         let display = HostedQuestionDisplay.resolve(
             state: context.states[key], progress: context.progress[key], canAnswer: context.canAnswer,
-            multiSelect: multiSelect, host: context.host, device: device)
+            multiSelect: multiSelect, host: context.host, device: device, inFlight: context.inFlight(key))
         VStack(alignment: .leading, spacing: 8) {
             if !header.isEmpty {
                 Text(header).font(.caption).foregroundStyle(.secondary)
@@ -168,7 +125,7 @@ struct HostedQuestionCard: View {
                         optionLabel(option)
                     }
                     .buttonStyle(.plain)
-                    .disabled(!tappable(display))
+                    .disabled(!HostedQuestionDisplay.tappable(display, unlocking: context.unlocking))
                 }
             }
             if let caption = caption(display) {
@@ -196,13 +153,6 @@ struct HostedQuestionCard: View {
         .padding(.vertical, 8)
         .background(Color.accentColor.opacity(recommended ? 0.2 : 0.1))
         .clipShape(RoundedRectangle(cornerRadius: 10))
-    }
-
-    private func tappable(_ display: HostedQuestionDisplay) -> Bool {
-        switch display {
-        case .interactive, .failed: return true
-        case .sending, .answered, .answerOnHost, .closed: return false
-        }
     }
 
     private func caption(_ display: HostedQuestionDisplay) -> String? {

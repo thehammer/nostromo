@@ -97,9 +97,11 @@ private struct HostedChatContent: View {
         let availability = actions.canSend
         if availability == .ok {
             HostedChatComposer(actions: actions, host: host)
-        } else if let notice = ComposerNotice.text(for: availability, deviceName: actStore.deviceName, host: host,
+        } else if let notice = ComposerNotice.text(for: availability, phase: chat.phase,
+                                                   deviceName: actStore.deviceName, host: host,
                                                    actDisabledReason: actStore.actDisabledReason,
-                                                   mismatch: actStore.alert == .keyMismatch) {
+                                                   mismatch: actStore.alert == .keyMismatch,
+                                                   primaryServesAct: actions.primaryServesAct) {
             footerText(notice)
         } else {
             // A Watch device: no box, no Stop, no choices.
@@ -226,6 +228,8 @@ private struct HostedChatContent: View {
     private var questionContext: HostedQuestionContext {
         HostedQuestionContext(host: host, states: chat.questionStates, progress: actions.answerProgress,
                               canAnswer: actions.canSend == .ok,
+                              inFlight: { actions.answerInFlight($0) },
+                              unlocking: actions.isUnlocking,
                               answer: { actions.answer(question: $0, option: $1) })
     }
 
@@ -246,7 +250,7 @@ private struct HostedChatContent: View {
                         TurnCard(turn: turn, canAnswer: false, onAnswer: { _ in }, expandableTools: host,
                                  hostedQuestions: questionContext, ownDeviceName: actStore.deviceName)
                     }
-                    ForEach(OutgoingMessageRow.visible(actions.messages, turns: chat.turns,
+                    ForEach(OutgoingRow.visible(actions.messages, turns: chat.turns,
                                                        deviceName: actStore.deviceName)) { message in
                         OutgoingMessageRow(message: message, actions: actions)
                     }

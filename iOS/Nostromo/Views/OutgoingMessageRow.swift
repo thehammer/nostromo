@@ -2,17 +2,25 @@
 //
 // A message sent from this device: its bubble (his, right-aligned) with the one status the Kit
 // gives it under it: Sending, Queued on <host>, Delivered, Taken back on <host>, or Not sent with a
-// plain reason and Retry. The words come from `HostedChatActions.statusText(for:)`; nothing is
-// re-derived here. A Not sent message has its text back in the box (Kit's rule).
+// plain reason. The words come from `HostedChatActions.statusText(for:)`; which controls a Not sent
+// message has comes from `OutgoingRow.controls` (Kit): Retry only where the Kit's `retry` would do
+// something, Copy always (the only way to the text of a message that may have reached the host),
+// and Dismiss, which asks first for a message that may have reached the host since it discards the
+// text. A change of the status is announced to VoiceOver.
 
 import SwiftUI
 import NostromoKit
+import UIKit
+import UniformTypeIdentifiers
 
 struct OutgoingMessageRow: View {
     let message: OutgoingMessage
     @ObservedObject var actions: HostedChatActions
 
+    @State private var confirmingDismiss = false
+
     var body: some View {
+        let controls = OutgoingRow.controls(for: message, canRetry: actions.canRetry(message))
         VStack(alignment: .trailing, spacing: 4) {
             HStack {
                 Spacer(minLength: 40)
@@ -26,20 +34,39 @@ struct OutgoingMessageRow: View {
                 Text(actions.statusText(for: message))
                     .font(.caption)
                     .foregroundStyle(isNotSent ? Color.red : Color.secondary)
-                if isNotSent {
+                if controls.showsRetry {
                     Button(ActCopy.retry) { actions.retry(id: message.id) }
                         .font(.caption.weight(.semibold))
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
-                    Button("Dismiss") { actions.discard(id: message.id) }
+                }
+                if controls.showsCopy {
+                    Button(ActCopy.copy) { copyText() }
                         .font(.caption)
                         .buttonStyle(.plain)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.accentColor)
+                }
+                if isNotSent {
+                    Button(ActCopy.dismiss) {
+                        if controls.dismissNeedsConfirmation { confirmingDismiss = true } else { actions.discard(id: message.id) }
+                    }
+                    .font(.caption)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
         .accessibilityElement(children: .contain)
+        .onChange(of: message.state) { _, _ in
+            AccessibilityNotification.Announcement(actions.statusText(for: message)).post()
+        }
+        .confirmationDialog(ActCopy.discardTitle, isPresented: $confirmingDismiss, titleVisibility: .visible) {
+            Button(ActCopy.dismiss, role: .destructive) { actions.discard(id: message.id) }
+            Button(ActCopy.keep, role: .cancel) {}
+        } message: {
+            Text(ActCopy.discardMayHaveReached(actions.host))
+        }
     }
 
     private var isNotSent: Bool {
@@ -47,15 +74,10 @@ struct OutgoingMessageRow: View {
         return false
     }
 
-    /// The messages to draw: a delivered one is dropped once the host's transcript shows the turn it
-    /// became (same text, sent from this device), so a message is never on screen twice.
-    static func visible(_ messages: [OutgoingMessage], turns: [DaemonTurn], deviceName: String) -> [OutgoingMessage] {
-        messages.filter { message in
-            guard message.state == .delivered else { return true }
-            return !turns.contains { turn in
-                turn.sentFrom?.deviceName == deviceName
-                    && (turn.userInput == message.text || turn.userParts.contains(message.text))
-            }
-        }
+    /// The explicit Copy action, the only place a message's text goes on the pasteboard. Local to
+    /// this device (no Universal Clipboard) and gone after two minutes.
+    private func copyText() {
+        UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: message.text]],
+                                      options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
     }
 }

@@ -47,7 +47,7 @@ struct TurnCard: View {
                     Text("sent together")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    if let other = otherDeviceName {
+                    if let other = sentFromName {
                         Text("from \(other)").font(.caption2).foregroundStyle(.secondary)
                     }
                 }
@@ -64,7 +64,7 @@ struct TurnCard: View {
                             .background(Color.accentColor.opacity(0.15))
                             .clipShape(RoundedRectangle(cornerRadius: 12))
                     }
-                    if let other = otherDeviceName {
+                    if let other = sentFromName {
                         Text("from \(other)").font(.caption2).foregroundStyle(.secondary)
                     }
                 }
@@ -81,11 +81,13 @@ struct TurnCard: View {
         }
     }
 
-    /// The name of another device this turn's message was sent from; nil for the operator's own
-    /// messages (typed on the Mac, or sent from this device) and outside the hosted chat.
-    private var otherDeviceName: String? {
-        guard let own = ownDeviceName, let from = turn.sentFrom, from.deviceName != own else { return nil }
-        return from.deviceName
+    /// The name of the device this turn's message was sent from, said neutrally: the host names a
+    /// device by name only (no id), so another device with the same name cannot be told from this
+    /// one and is never presented as the operator's own. Nil for a message typed on the host and
+    /// outside the hosted chat.
+    private var sentFromName: String? {
+        guard ownDeviceName != nil else { return nil }
+        return turn.sentFrom?.deviceName
     }
 
     /// Tool calls and their results fold into one row per call; everything else renders as usual.

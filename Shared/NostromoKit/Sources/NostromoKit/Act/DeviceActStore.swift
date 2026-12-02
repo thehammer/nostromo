@@ -61,6 +61,9 @@ public final class DeviceActStore: ObservableObject {
     @Published public private(set) var pendingOffer: PendingOffer?
     /// The key id of this device's own key, nil when it holds none.
     @Published public private(set) var ownKeyId: String?
+    /// The display fingerprint of this device's own key (what a human compares with the Mac's), nil
+    /// when it holds none. Kept while the key is only unreadable. Views read this; none loads a key.
+    @Published public private(set) var keyFingerprint: String?
     /// The key blob exists but could not be read at the last look (the phone is locked: its
     /// Keychain item is `WhenPasscodeSetThisDeviceOnly`). A state of its own: it is never a key
     /// mismatch, never deletes anything, and only disables acting until the key reads again.
@@ -138,6 +141,10 @@ public final class DeviceActStore: ObservableObject {
     /// the key cannot be read: that is not a mismatch and withdrawing would delete the real key.
     public var offersWithdraw: Bool { alert == .keyMismatch }
 
+    /// Whether the screen may offer Withdraw at all: Act is held and the key can be read, or the
+    /// mismatch alarm offers it. Never while the key cannot be read (`withdraw()` does nothing then).
+    public var canWithdraw: Bool { (tier == .act && !keyUnreadable) || offersWithdraw }
+
     public var alert: Alert? {
         if tier == .act, !keyUnreadable, let registeredKeyId, registeredKeyId != ownKeyId, registeredKeyId != deletedOwnKeyId {
             return .keyMismatch
@@ -205,6 +212,7 @@ public final class DeviceActStore: ObservableObject {
             return .failed
         }
         ownKeyId = keyId
+        keyFingerprint = ActFingerprint.display(signer.publicKeyX963)
         awaitingAnswerFor = keyId
         if actClient.confirmGrant(grantId: offer.grantId, publicKey: signer.publicKeyX963,
                                   signature: signature) != nil {
@@ -280,6 +288,7 @@ public final class DeviceActStore: ObservableObject {
         if (try? keyStore.delete()) != nil { keyUnreadable = false }
         if let ownKeyId { deletedOwnKeyId = ownKeyId }
         ownKeyId = nil
+        keyFingerprint = nil
         awaitingAnswerFor = nil
     }
 
@@ -290,6 +299,7 @@ public final class DeviceActStore: ObservableObject {
         do {
             let signer = try keyStore.load(context: LAContext())
             ownKeyId = signer.map { ActFingerprint.keyId($0.publicKeyX963) }
+            keyFingerprint = signer.map { ActFingerprint.display($0.publicKeyX963) }
             keyUnreadable = false
         } catch {
             // The key may be there; `ownKeyId` keeps what was last read.

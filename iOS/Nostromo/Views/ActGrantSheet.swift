@@ -1,59 +1,31 @@
 // Nostromo iOS — ActGrantSheet.swift
 //
-// Grant step 2 on the phone: "Allow this <device> to send to sessions?" with the countdown, this
-// device's key fingerprint and Allow (Face ID) / Not now. Confirming goes through the Kit
-// (`DeviceActStore.confirm`); the sheet signs and sends nothing itself. Also the plain alerts: a
-// contested or lapsed request, and the key-mismatch alarm ("Another device confirmed this grant")
-// with its Withdraw.
+// Grant step 2 on the phone: "Allow this <device> to send to sessions?" with the countdown and
+// Allow (Face ID) / Not now. Confirming goes through the Kit (`DeviceActStore.confirm`); the sheet
+// signs and sends nothing itself, and reads the fingerprint the Kit publishes (no view loads a
+// key). Before Allow no fingerprint is shown (an existing key is about to be replaced); after
+// Allow the sheet stays up with the NEW key's fingerprint and "Waiting for your Mac", until Done.
+// What it shows and which buttons it has come from `ActGrantSheetModel` (Kit). Also the plain
+// alerts: a contested or lapsed request, and the key-mismatch alarm ("Another device confirmed this
+// grant") with its Withdraw, which asks first.
 
 import SwiftUI
-import LocalAuthentication
 import NostromoKit
 
-/// The words of the grant, for the sheet and for Settings.
-enum ActGrantCopy {
-    static func title(device: String) -> String { "Allow this \(device) to send to sessions?" }
-    static let allow = "Allow"
-    static let notNow = "Not now"
-    static let withdraw = "Withdraw"
-    static let lapsedNow = "This request has lapsed. Ask again on your Mac."
-    static let fingerprintLater = "A new key is made on this device when you allow. Its fingerprint appears here; check that it matches on your Mac."
-    static let waitingForMac = "Waiting for your Mac to accept this key. Check that it shows the same fingerprint."
-    static let cancelled = "Not confirmed."
-    static let couldNotConfirm = "Could not confirm. Try again."
+/// Withdraw: deletes this device's key and ends sending, so it asks first.
+struct WithdrawButton: View {
+    @ObservedObject var actStore: DeviceActStore
+    @State private var confirming = false
 
-    static func countdown(_ remaining: TimeInterval) -> String {
-        let seconds = max(0, Int(remaining.rounded(.up)))
-        return String(format: "Expires in %d:%02d", seconds / 60, seconds % 60)
-    }
-
-    static func tier(_ tier: ActTier) -> String { tier == .act ? "Act" : "Watch" }
-
-    /// The plain sentence for an alert.
-    static func alert(_ alert: DeviceActStore.Alert) -> String {
-        switch alert {
-        case .contested:   return ActCopy.grantContested
-        case .lapsed:      return ActCopy.grantLapsed
-        case .keyMismatch: return ActCopy.anotherDeviceConfirmed
-        }
-    }
-
-    static func outcome(_ outcome: DeviceActStore.ConfirmOutcome) -> String? {
-        switch outcome {
-        case .sent:            return waitingForMac
-        case .cancelled:       return cancelled
-        case .expired:         return lapsedNow
-        case .noOffer, .failed: return couldNotConfirm
-        }
-    }
-}
-
-/// This device's own key fingerprint (what a human compares with the Mac's), nil with no key.
-/// Reading the public point asks for nothing.
-enum ActKeyFingerprint {
-    static func current() -> String? {
-        guard let signer = (try? SecureEnclaveActKeyStore().load(context: LAContext())) ?? nil else { return nil }
-        return ActFingerprint.display(signer.publicKeyX963)
+    var body: some View {
+        Button(ActGrantCopy.withdraw, role: .destructive) { confirming = true }
+            .confirmationDialog(ActGrantCopy.withdrawTitle(device: actStore.deviceName), isPresented: $confirming,
+                                titleVisibility: .visible) {
+                Button(ActGrantCopy.withdraw, role: .destructive) { actStore.withdraw() }
+                Button(ActCopy.keep, role: .cancel) {}
+            } message: {
+                Text(ActGrantCopy.withdrawMessage)
+            }
     }
 }
 
@@ -63,39 +35,36 @@ struct ActGrantSheet: View {
     let kindName: String
     let onClose: () -> Void
 
-    @State private var fingerprint: String? = ActKeyFingerprint.current()
     @State private var outcome: DeviceActStore.ConfirmOutcome?
     @State private var working = false
 
+    private var model: ActGrantSheetModel {
+        ActGrantSheetModel(outcome: outcome, working: working,
+                           hadExistingKey: actStore.keyFingerprint != nil,
+                           newFingerprint: actStore.keyFingerprint)
+    }
+
     var body: some View {
+        let model = self.model
         NavigationStack {
-            VStack(alignment: .leading, spacing: 16) {
-                Text(ActGrantCopy.title(device: kindName)).font(.title3.weight(.semibold))
-                if let alert = actStore.alert { alertView(alert) }
-                countdown
-                fingerprintView
-                if let text = outcome.flatMap(ActGrantCopy.outcome) {
-                    Text(text).font(.callout).foregroundStyle(.secondary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text(ActGrantCopy.title(device: kindName)).font(.title3.weight(.semibold))
+                    if let alert = actStore.alert { alertView(alert) }
+                    countdown
+                    keyView(model)
+                    if let text = model.statusText {
+                        Text(text).font(.callout).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                Spacer(minLength: 0)
-                HStack {
-                    Button(ActGrantCopy.notNow, action: onClose)
-                        .buttonStyle(.bordered)
-                    Spacer()
-                    Button(ActGrantCopy.allow) { allow() }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(working || isSent)
-                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
             }
-            .padding()
+            .safeAreaInset(edge: .bottom) { buttons(model) }
             .navigationBarTitleDisplayMode(.inline)
         }
         .presentationDetents([.medium, .large])
-    }
-
-    private var isSent: Bool {
-        if case .sent? = outcome { return true }
-        return false
     }
 
     private var countdown: some View {
@@ -109,15 +78,40 @@ struct ActGrantSheet: View {
         }
     }
 
-    private var fingerprintView: some View {
+    private func keyView(_ model: ActGrantSheetModel) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            if let fingerprint {
+            if let fingerprint = model.fingerprintShown {
                 Text("Key fingerprint").font(.caption).foregroundStyle(.secondary)
-                Text(fingerprint).font(.system(.title3, design: .monospaced)).textSelection(.enabled)
-            } else {
-                Text(ActGrantCopy.fingerprintLater).font(.caption).foregroundStyle(.secondary)
+                // Never truncated, at any Dynamic Type size: it wraps at its spaces instead.
+                Text(fingerprint)
+                    .font(.system(.title3, design: .monospaced))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let note = model.keyNote {
+                Text(note).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+
+    private func buttons(_ model: ActGrantSheetModel) -> some View {
+        HStack {
+            if model.showsNotNow {
+                Button(ActGrantCopy.notNow, action: onClose)
+                    .buttonStyle(.bordered)
+            }
+            Spacer()
+            if model.showsDone {
+                Button(ActGrantCopy.done, action: onClose)
+                    .buttonStyle(.borderedProminent)
+            } else {
+                Button(ActGrantCopy.allow) { allow() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!model.allowEnabled)
+            }
+        }
+        .padding()
+        .background(.bar)
     }
 
     private func alertView(_ alert: DeviceActStore.Alert) -> some View {
@@ -126,7 +120,7 @@ struct ActGrantSheet: View {
                 .font(.callout)
                 .foregroundStyle(.red)
             if actStore.offersWithdraw {
-                Button(ActGrantCopy.withdraw, role: .destructive) { actStore.withdraw() }
+                WithdrawButton(actStore: actStore)
                     .buttonStyle(.bordered)
             }
         }
@@ -137,35 +131,39 @@ struct ActGrantSheet: View {
         Task {
             let result = await actStore.confirm(offer: offer)
             outcome = result
-            fingerprint = ActKeyFingerprint.current()
             working = false
         }
     }
 }
 
 /// Presents the grant sheet whenever an offer is pending, once per grant: "Not now" is remembered,
-/// since the primary may send the same offer again when the device reconnects.
+/// since the primary may send the same offer again when the device reconnects. The sheet stays up
+/// after Allow until Done, although the store drops its offer once the primary answers.
 struct ActGrantPresenter: ViewModifier {
     @ObservedObject var actStore: DeviceActStore
     let kindName: String
     @State private var dismissedGrants: Set<String> = []
+    @State private var shown: DeviceActStore.PendingOffer?
 
     func body(content: Content) -> some View {
-        content.sheet(isPresented: Binding(
-            get: { offer != nil },
-            set: { if !$0, let id = actStore.actionableOffer?.grantId { dismissedGrants.insert(id) } }
-        )) {
-            if let offer {
-                ActGrantSheet(actStore: actStore, offer: offer, kindName: kindName) {
-                    dismissedGrants.insert(offer.grantId)
+        content
+            .sheet(isPresented: Binding(get: { shown != nil }, set: { if !$0 { close() } })) {
+                if let shown {
+                    ActGrantSheet(actStore: actStore, offer: shown, kindName: kindName, onClose: close)
                 }
             }
-        }
+            .onAppear { present() }
+            .onChange(of: actStore.actionableOffer) { _, _ in present() }
     }
 
-    private var offer: DeviceActStore.PendingOffer? {
-        guard let offer = actStore.actionableOffer, !dismissedGrants.contains(offer.grantId) else { return nil }
-        return offer
+    private func present() {
+        guard shown == nil, let offer = actStore.actionableOffer, !dismissedGrants.contains(offer.grantId) else { return }
+        shown = offer
+    }
+
+    private func close() {
+        if let shown { dismissedGrants.insert(shown.grantId) }
+        shown = nil
     }
 }
 
@@ -179,7 +177,7 @@ struct ActAlarmBanner: View {
                 Label(ActCopy.anotherDeviceConfirmed, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption.weight(.semibold))
                 if actStore.offersWithdraw {
-                    Button(ActGrantCopy.withdraw, role: .destructive) { actStore.withdraw() }
+                    WithdrawButton(actStore: actStore)
                         .font(.caption.weight(.semibold))
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -202,7 +200,7 @@ struct SendingSettingsSection: View {
     var body: some View {
         Section("Sending") {
             LabeledContent("Tier", value: ActGrantCopy.tier(actStore.tier))
-            if let fingerprint = ActKeyFingerprint.current() {
+            if let fingerprint = actStore.keyFingerprint {
                 LabeledContent("Key fingerprint") {
                     Text(fingerprint).font(.system(.body, design: .monospaced)).textSelection(.enabled)
                 }
@@ -218,8 +216,8 @@ struct SendingSettingsSection: View {
                 Label(ActGrantCopy.alert(alert), systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.red)
             }
-            if actStore.tier == .act || actStore.offersWithdraw {
-                Button(ActGrantCopy.withdraw, role: .destructive) { actStore.withdraw() }
+            if actStore.canWithdraw {
+                WithdrawButton(actStore: actStore)
             }
         }
     }
