@@ -687,6 +687,55 @@ async fn cf6_ten_merges_thirty_seconds_apart_on_one_repo_and_base_cost_a_few_rea
     );
 }
 
+#[tokio::test]
+async fn cf6_a_merge_every_three_seconds_for_six_minutes_does_not_postpone_the_check_forever() {
+    let mut rig = boot_relay(vec![ready(1, 'a'), ready(2, 'a')]).await;
+    approve_all(&mut rig, &[1, 2], 'a').await;
+
+    let mark = rig.fake.log_len();
+    let start = rig.elapsed;
+    for i in 0..120u64 {
+        rig.relay_event(merged_ev(REPO, 9_000 + i, Some("main")))
+            .await;
+        rig.run(secs(3), secs(1)).await;
+    }
+    let stream_end = rig.elapsed;
+    assert!(stream_end - start >= mins(6), "the stream ran six minutes");
+
+    let sent: Vec<Duration> = rig
+        .check_times_of(REPO, 1)
+        .into_iter()
+        .filter(|t| *t >= start)
+        .collect();
+    assert!(
+        !sent.is_empty(),
+        "no check in six minutes of merges: the stream postponed it forever"
+    );
+    assert!(
+        sent[0] - start <= CHECK_COALESCE + SETTLE,
+        "the first check came {:?} after the first merge: {sent:?}",
+        sent[0] - start
+    );
+    // Still one read per window at most, so the share of the cap holds.
+    for pair in sent.windows(2) {
+        assert!(
+            pair[1] - pair[0] >= secs(115),
+            "two merge-triggered reads only {:?} apart: {sent:?}",
+            pair[1] - pair[0]
+        );
+    }
+    let batches = rig.check_batches_since(mark);
+    assert!(
+        (2..=4).contains(&batches.len()),
+        "{} reads in six minutes of merges: {batches:?}",
+        batches.len()
+    );
+    assert!(
+        batches.iter().all(|b| *b == checked(&[1, 2])),
+        "{batches:?}"
+    );
+}
+
 /// `n` PRs merge into main of the repo, each `gap` after the one before (past
 /// the coalescing window, so each wants a read of its own), with the engine
 /// hidden: the poll cap is 20 an hour, so mergeability reads may use 10.
@@ -1120,7 +1169,7 @@ async fn cf9_a_pr_in_an_excluded_org_is_never_checked_or_told_and_its_merge_cost
 }
 
 #[tokio::test]
-async fn cf9_a_restarted_daemon_does_not_tell_again_for_the_same_head_and_base_tip() {
+async fn cf9_a_restarted_daemon_does_not_tell_again_for_the_same_head() {
     let tip = "1".repeat(40);
     let fake = Fake::new();
     fake.put(ready(1, 'a').conflicting().base_tip(&tip));
@@ -1146,7 +1195,7 @@ async fn cf9_a_restarted_daemon_does_not_tell_again_for_the_same_head_and_base_t
     again.run_telling(&mut tell, mins(2), STEP).await;
 
     let row = again.row(REPO, 1).unwrap();
-    assert!(row.conflicts, "it is still found, at the same head and tip");
+    assert!(row.conflicts, "it is still found, at the same head");
     assert_eq!(row.told.as_ref().map(|t| t.tag.as_str()), Some("alpha"));
     assert!(!row.pill);
     assert_eq!(
@@ -1158,7 +1207,7 @@ async fn cf9_a_restarted_daemon_does_not_tell_again_for_the_same_head_and_base_t
 }
 
 #[tokio::test]
-async fn cf9_a_pr_still_conflicting_after_its_base_moved_is_told_again_and_not_before() {
+async fn cf9_a_pr_still_conflicting_after_its_base_moved_is_not_told_again() {
     let mut rig = boot_relay(vec![ready(1, 'a').conflicting().base_tip(&"1".repeat(40))]).await;
     rig.open_focus("alpha", "Alpha");
     rig.link_to(REPO, 1, "alpha").await;
@@ -1167,14 +1216,15 @@ async fn cf9_a_pr_still_conflicting_after_its_base_moved_is_told_again_and_not_b
     rig.run_telling(&mut tell, secs(10), STEP).await;
     assert_eq!(tell.told_count(), 1);
 
-    // Something merges; the base tip is the same: the same occurrence.
+    // Something merges; the base tip is the same.
     merge_event_and_settle(&mut rig, REPO, 9_001, Some("main")).await;
     rig.run_telling(&mut tell, secs(20), STEP).await;
     assert_eq!(rig.checks_of(REPO, 1), 2, "it was checked again");
     assert!(conflicts_of(&rig, 1));
-    assert_eq!(tell.told_count(), 1, "same head, same base tip: not again");
+    assert_eq!(tell.told_count(), 1, "same head: not again");
 
-    // Something merges and the base tip moves: the PR still conflicts with it.
+    // Something merges and the base tip moves: the PR still conflicts with it,
+    // at the same head. Told once per head, so not again.
     // (Past the coalescing window: a merge inside it shares the earlier read.)
     rig.run_telling(&mut tell, COALESCE_WINDOW_PLUS, secs(5))
         .await;
@@ -1182,15 +1232,51 @@ async fn cf9_a_pr_still_conflicting_after_its_base_moved_is_told_again_and_not_b
     merge_event_and_settle(&mut rig, REPO, 9_002, Some("main")).await;
     rig.run_telling(&mut tell, secs(20), STEP).await;
     assert_eq!(rig.checks_of(REPO, 1), 3);
+    assert!(conflicts_of(&rig, 1));
+    assert!(!rig.row(REPO, 1).unwrap().pill, "no new pill either");
+    assert_eq!(tell.told_count(), 1, "the base moved: not told again");
+
+    // It stops conflicting, and later conflicts again at the same head (the
+    // base moved back and forth): still the same occurrence.
+    rig.run_telling(&mut tell, COALESCE_WINDOW_PLUS, secs(5))
+        .await;
+    rig.fake.edit(REPO, 1, |p| p.set_mergeable("MERGEABLE"));
+    merge_event_and_settle(&mut rig, REPO, 9_003, Some("main")).await;
+    rig.run_telling(&mut tell, secs(20), STEP).await;
+    assert!(!conflicts_of(&rig, 1), "it stopped conflicting");
+    rig.run_telling(&mut tell, COALESCE_WINDOW_PLUS, secs(5))
+        .await;
+    rig.fake.edit(REPO, 1, |p| p.set_mergeable("CONFLICTING"));
+    merge_event_and_settle(&mut rig, REPO, 9_004, Some("main")).await;
+    rig.run_telling(&mut tell, secs(20), STEP).await;
+    assert!(conflicts_of(&rig, 1), "it conflicts again at the same head");
+    rig.run_telling(&mut tell, mins(5), secs(5)).await;
+    assert_eq!(tell.told_count(), 1, "same head: not told again");
+}
+
+#[tokio::test]
+async fn cf9_a_new_head_that_conflicts_is_told() {
+    let mut rig = boot_relay(vec![ready(1, 'a').conflicting()]).await;
+    rig.open_focus("alpha", "Alpha");
+    rig.link_to(REPO, 1, "alpha").await;
+    let mut tell = AutoDriver::new();
+    approve_all(&mut rig, &[1], 'a').await;
+    rig.run_telling(&mut tell, secs(10), STEP).await;
+    assert_eq!(tell.told_count(), 1);
+
+    // The focus pushes a fix that still conflicts; Perri approves the new head.
+    rig.perri_says(REPO, 1, &sha('b'), Verdict::Approved);
+    push_head(&mut rig, 1, 'b', 10).await;
+    rig.run_telling(&mut tell, mins(2), STEP).await;
+    assert!(conflicts_of(&rig, 1), "found again, at the new head");
     assert_eq!(
         told_for_conflicts(&tell),
-        vec![("alpha".to_owned(), key(1)), ("alpha".to_owned(), key(1)),],
-        "a new occurrence is told"
+        vec![("alpha".to_owned(), key(1)), ("alpha".to_owned(), key(1))],
+        "a new head is a new occurrence"
     );
 
-    // And not a third time for that occurrence.
     rig.run_telling(&mut tell, mins(5), secs(5)).await;
-    assert_eq!(tell.told_count(), 2);
+    assert_eq!(tell.told_count(), 2, "and not told a third time");
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
