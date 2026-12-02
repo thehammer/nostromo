@@ -2298,6 +2298,25 @@ impl Inner {
             // that arrives while this one is being written is told what won.
             if pending.held {
                 st.remember_ended(request_id, ending.outcome.as_str());
+                // The ring too, in the same step: a racing answer must find who won.
+                let (tool, target) = pending.wire.as_ref().map(stall_subject).unwrap_or_default();
+                let answered = ending.outcome == Outcome::Answered;
+                let summary = EndingSummary {
+                    request_id: request_id.to_owned(),
+                    tool_use_id: pending.ident.tool_use_id.clone(),
+                    tool_name: pending
+                        .wire
+                        .as_ref()
+                        .map(|w| w.tool_name.clone())
+                        .unwrap_or_default(),
+                    question: pending.wire.as_ref().is_some_and(is_answerable_question),
+                    tool,
+                    target,
+                    outcome: ending.outcome.as_str().to_owned(),
+                    by: ending.by_device.clone().filter(|_| answered),
+                    choice: ending.choice.clone().filter(|_| answered),
+                };
+                st.remember_recent(&pending.ident.tag, summary);
             }
             let held_after = st.held_count(&pending.ident.tag);
             let sink = st
@@ -2325,29 +2344,20 @@ impl Inner {
         if pending.held && outcome != ending.outcome {
             lock(&self.state).remember_ended(request_id, outcome.as_str());
         }
-        if pending.held {
-            let (tool, target) = pending.wire.as_ref().map(stall_subject).unwrap_or_default();
-            let answered = outcome == Outcome::Answered;
-            let tool_name = pending
-                .wire
-                .as_ref()
-                .map(|w| w.tool_name.clone())
-                .unwrap_or_default();
-            let question = pending.wire.as_ref().is_some_and(is_answerable_question);
-            lock(&self.state).remember_recent(
-                &pending.ident.tag,
-                EndingSummary {
-                    request_id: request_id.to_owned(),
-                    tool_use_id: pending.ident.tool_use_id.clone(),
-                    tool_name,
-                    question,
-                    tool,
-                    target,
-                    outcome: outcome.as_str().to_owned(),
-                    by: ending.by_device.clone().filter(|_| answered),
-                    choice: ending.choice.clone().filter(|_| answered),
-                },
-            );
+        if pending.held && outcome != ending.outcome {
+            // The write failed or the session was gone: the ring says how it really ended.
+            let mut st = lock(&self.state);
+            if let Some(ring) = st.recent.get_mut(&pending.ident.tag) {
+                if let Some(r) = ring
+                    .iter_mut()
+                    .rev()
+                    .find(|r| r.summary.request_id == request_id)
+                {
+                    r.summary.outcome = outcome.as_str().to_owned();
+                    r.summary.by = None;
+                    r.summary.choice = None;
+                }
+            }
         }
         // The worker may not have got to this request (it is stuck, or still queued):
         // the record must not hold an outcome without its request.
