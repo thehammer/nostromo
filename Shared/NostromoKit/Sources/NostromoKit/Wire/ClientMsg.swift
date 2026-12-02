@@ -470,3 +470,77 @@ public enum DeviceKindWire: String, Codable, Equatable {
         #endif
     }
 }
+
+// MARK: - Device Act (phase 2)
+//
+// The five verbs a device holding Act sends, handled by the daemon's act pre-dispatch hook for a
+// paired device only. `internal`: only NostromoKit can build them, and only
+// `Act/DeviceActClient.swift` does (`tests/ios_policy/test_ios_hosted_chat_policy.py`).
+
+/// The signature that goes with an action: its id, when the device made it (primary time, ms) and
+/// the DER ECDSA signature over the canonical bytes, base64url.
+struct ActProofWire: Codable, Equatable {
+    let actionId: String
+    let createdAtMs: UInt64
+    let sig: String
+
+    enum CodingKeys: String, CodingKey {
+        case actionId    = "action_id"
+        case createdAtMs = "created_at_ms"
+        case sig
+    }
+}
+
+/// Step 2 of the grant: the device proves it holds the key (`public_key` is the X9.63 point,
+/// `signature` the DER ECDSA over the grant bytes, both base64url).
+struct ClientDeviceActConfirm: Encodable {
+    let type_ = "device_act_confirm"
+    let grantId: String
+    let publicKey: String
+    let signature: String
+    enum CodingKeys: String, CodingKey {
+        case type_ = "type", grantId = "grant_id", publicKey = "public_key", signature
+    }
+}
+
+struct ClientDeviceActSend: Codable, Equatable {
+    var type_ = "device_act_send"
+    let host: String
+    let tag: String
+    let text: String
+    let proof: ActProofWire
+    enum CodingKeys: String, CodingKey { case type_ = "type", host, tag, text, proof }
+}
+
+struct ClientDeviceActAnswer: Codable, Equatable {
+    var type_ = "device_act_answer"
+    let host: String
+    let tag: String
+    let toolUseId: String?
+    let turnId: String
+    let blockIndex: UInt32
+    let optionIndex: UInt32
+    let optionLabel: String
+    let proof: ActProofWire
+    enum CodingKeys: String, CodingKey {
+        case type_ = "type", host, tag, toolUseId = "tool_use_id", turnId = "turn_id"
+        case blockIndex = "block_index", optionIndex = "option_index", optionLabel = "option_label", proof
+    }
+}
+
+struct ClientDeviceActStop: Codable, Equatable {
+    var type_ = "device_act_stop"
+    let host: String
+    let tag: String
+    let turnId: String?
+    let proof: ActProofWire
+    enum CodingKeys: String, CodingKey { case type_ = "type", host, tag, turnId = "turn_id", proof }
+}
+
+/// A read: where the device's own actions stand on `host` (at most 20 ids).
+struct ClientDeviceActStatus: Encodable {
+    let type_ = "device_act_status"
+    let host: String
+    let actionIds: [String]
+    enum CodingKeys: String, CodingKey { case type_ = "type", host, actionIds = "action_ids" }
+}

@@ -27,6 +27,13 @@ W11 fix round 1 adds five more source checks (each with a "bites" test):
   - the controls that change state on the Mac sit behind `canMutate`;
   - the confirmation screen shows the address, port and code.
 
+Act tier slice 4 adds three more checks on the transport's outbound policy (each with "bites" tests):
+  - `OutboundPolicy.actDeviceTypes` equals the daemon's `ACT_DEVICE_VERBS` (`src/ipc/peer.rs`, in its
+    tests module) in wire form: exactly the five signed Act verbs;
+  - `actDeviceTypes` shares nothing with `allowedTypes`, `pairedDeviceTypes` or `NETWORK_ALLOWED`;
+  - `OutboundPolicy.allows(type:)` admits `allowedTypes`, `pairedDeviceTypes` and `actDeviceTypes`
+    and nothing else.
+
 Each check is a plain function over `(path, source)` pairs returning violations (empty == pass),
 with a companion "bites" test on synthetic input. This suite must never report a skip.
 
@@ -153,6 +160,76 @@ def paired_device_violations(rust_source, swift_source):
     for t in ("operator_presence",):
         if t in paired or t in allowed or t in network:
             out.append("%r must be on no list: only the Mac app sends it" % t)
+    return out
+
+
+# Act tier slice 4: the five signed Act verbs the phone may send, and nothing around them.
+RUST_ACT_RE = re.compile(r"const ACT_DEVICE_VERBS: &\[&str\] = &\[(.*?)\];", re.S)
+SWIFT_ACT_RE = re.compile(r"static let actDeviceTypes: Set<String> = \[(.*?)\]", re.S)
+SWIFT_ALLOWS_RE = re.compile(r"static func allows\(type: String\) -> Bool \{(.*?)\}", re.S)
+ALLOWS_SETS = {"allowedTypes", "pairedDeviceTypes", "actDeviceTypes"}
+
+
+def _camel_to_snake(name):
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+
+
+def rust_act_device_verbs(source):
+    """The wire `type` values of the daemon's `ACT_DEVICE_VERBS` (Rust variant names -> snake_case)."""
+    m = RUST_ACT_RE.search(source)
+    if not m:
+        return set()
+    return {_camel_to_snake(n) for n in re.findall(r'"([A-Za-z0-9]+)"', m.group(1))}
+
+
+def swift_act_device_types(source):
+    """The strings in `OutboundPolicy.actDeviceTypes` (comments ignored)."""
+    m = SWIFT_ACT_RE.search(_strip_line_comments(source))
+    if not m:
+        return set()
+    return set(re.findall(r'"([a-z0-9_]+)"', m.group(1)))
+
+
+def act_list_violations(rust_source, swift_source):
+    """`actDeviceTypes` equals the daemon's `ACT_DEVICE_VERBS`, verb for verb."""
+    rust, swift = rust_act_device_verbs(rust_source), swift_act_device_types(swift_source)
+    if not rust:
+        return ["ACT_DEVICE_VERBS was not found in src/ipc/peer.rs"]
+    if not swift:
+        return ["OutboundPolicy.actDeviceTypes was not found in WebSocketClient.swift"]
+    out = ["daemon's ACT_DEVICE_VERBS has %r, the phone does not list it" % t for t in sorted(rust - swift)]
+    out += ["the phone lists %r in actDeviceTypes, the daemon's ACT_DEVICE_VERBS does not" % t
+            for t in sorted(swift - rust)]
+    return out
+
+
+def act_disjoint_violations(rust_source, swift_source):
+    """No Act verb is also an `allowedTypes`, `pairedDeviceTypes` or `NETWORK_ALLOWED` verb."""
+    act = swift_act_device_types(swift_source)
+    if not act:
+        return ["OutboundPolicy.actDeviceTypes was not found in WebSocketClient.swift"]
+    others = (("allowedTypes", swift_allowed_types(swift_source)),
+              ("pairedDeviceTypes", swift_paired_device_types(swift_source)),
+              ("the daemon's NETWORK_ALLOWED", rust_network_allowed(rust_source)))
+    return ["%r is in actDeviceTypes and in %s" % (t, label)
+            for label, other in others for t in sorted(act & other)]
+
+
+def allows_violations(swift_source):
+    """`OutboundPolicy.allows(type:)` is the union of the three sets and nothing else: it names
+    exactly `allowedTypes`, `pairedDeviceTypes` and `actDeviceTypes`, each as `<set>.contains(type)`,
+    joined only by `||`."""
+    m = SWIFT_ALLOWS_RE.search(_strip_line_comments(swift_source))
+    if not m:
+        return ["OutboundPolicy.allows(type:) was not found in WebSocketClient.swift"]
+    body = m.group(1)
+    named = set(re.findall(r"\b(\w+)\.contains\(\s*type\s*\)", body))
+    out = ["allows(type:) does not consult %s" % t for t in sorted(ALLOWS_SETS - named)]
+    out += ["allows(type:) also consults %s" % t for t in sorted(named - ALLOWS_SETS)]
+    rest = re.sub(r"\b\w+\.contains\(\s*type\s*\)", "", body)
+    rest = re.sub(r"\breturn\b|\|\||\s", "", rest)
+    if rest:
+        out.append("allows(type:) has more than a union of the sets: %r" % rest)
     return out
 
 
@@ -299,6 +376,113 @@ class OutboundAllowListTests(unittest.TestCase):
         rust = 'const NETWORK_ALLOWED: &[&str] = &["Hello"];'
         swift = 'static let allowedTypes: Set<String> = [\n"hello",\n// "perri_action",\n]'
         self.assertEqual(allow_list_violations(rust, swift), [])
+
+
+class ActDeviceVerbPolicyTests(unittest.TestCase):
+    RUST = ('const NETWORK_ALLOWED: &[&str] = &["Hello", "SessionList"];\n'
+            'const ACT_DEVICE_VERBS: &[&str] = &[\n"DeviceActAnswer",\n"DeviceActConfirm",\n"DeviceActSend",\n'
+            '"DeviceActStatus",\n"DeviceActStop",\n];')
+    FIVE = ('"device_act_confirm", "device_act_send", "device_act_answer", '
+            '"device_act_stop", "device_act_status"')
+    ALLOWS = ("static func allows(type: String) -> Bool {\n"
+              "    allowedTypes.contains(type) || pairedDeviceTypes.contains(type) || actDeviceTypes.contains(type)\n}")
+
+    def swift(self, act=None, allowed='"hello", "session_list"', paired='"register_push"', allows=None):
+        return ('static let allowedTypes: Set<String> = [%s]\n'
+                'static let pairedDeviceTypes: Set<String> = [%s]\n'
+                'static let actDeviceTypes: Set<String> = [%s]\n%s'
+                % (allowed, paired, self.FIVE if act is None else act, self.ALLOWS if allows is None else allows))
+
+    def test_the_phone_act_set_equals_the_daemons_act_device_verbs(self):
+        self.assertEqual(act_list_violations(_read(PEER_RS), _read(WS_CLIENT)), [])
+        self.assertEqual(swift_act_device_types(_read(WS_CLIENT)),
+                         {"device_act_confirm", "device_act_send", "device_act_answer",
+                          "device_act_stop", "device_act_status"})
+
+    def test_the_rust_act_list_is_found_and_converted_to_wire_names(self):
+        rust = rust_act_device_verbs(_read(PEER_RS))
+        self.assertEqual(len(rust), 5, "the five verbs must have been found")
+        self.assertIn("device_act_send", rust)
+        self.assertIn("device_act_status", rust)
+
+    def test_act_list_accepts_matching_lists(self):
+        self.assertEqual(act_list_violations(self.RUST, self.swift()), [])
+
+    def test_act_list_bites_on_an_extra_verb_a_missing_verb_and_a_renamed_verb(self):
+        self.assertEqual(len(act_list_violations(self.RUST, self.swift(act=self.FIVE + ', "device_act_resume"'))), 1)
+        self.assertEqual(len(act_list_violations(self.RUST, self.swift(
+            act='"device_act_confirm", "device_act_send", "device_act_answer", "device_act_stop"'))), 1)
+        self.assertEqual(len(act_list_violations(self.RUST, self.swift(
+            act=self.FIVE.replace("device_act_stop", "device_act_cancel")))), 2)
+
+    def test_act_list_bites_when_the_rust_list_differs(self):
+        rust = self.RUST.replace('"DeviceActStop",', '"DeviceActStop",\n"DeviceActResume",')
+        self.assertEqual(len(act_list_violations(rust, self.swift())), 1)
+        rust = self.RUST.replace('"DeviceActStatus",', "")
+        self.assertEqual(len(act_list_violations(rust, self.swift())), 1)
+
+    def test_act_list_bites_when_either_list_is_missing(self):
+        self.assertTrue(act_list_violations("", self.swift()))
+        self.assertTrue(act_list_violations(self.RUST, "// gone"))
+
+    def test_a_commented_out_act_verb_does_not_count(self):
+        swift = self.swift(act=self.FIVE + ',\n// "device_act_resume",\n')
+        self.assertEqual(act_list_violations(self.RUST, swift), [])
+
+    def test_act_verbs_are_disjoint_from_the_other_lists_in_the_real_tree(self):
+        self.assertEqual(act_disjoint_violations(_read(PEER_RS), _read(WS_CLIENT)), [])
+        act = swift_act_device_types(_read(WS_CLIENT))
+        self.assertFalse(act & swift_allowed_types(_read(WS_CLIENT)))
+        self.assertFalse(act & swift_paired_device_types(_read(WS_CLIENT)))
+        self.assertFalse(act & rust_network_allowed(_read(PEER_RS)))
+
+    def test_disjoint_accepts_separate_lists(self):
+        self.assertEqual(act_disjoint_violations(self.RUST, self.swift()), [])
+
+    def test_disjoint_bites_on_an_overlap_with_each_list(self):
+        self.assertEqual(len(act_disjoint_violations(
+            self.RUST, self.swift(allowed='"hello", "device_act_send"'))), 1)
+        self.assertEqual(len(act_disjoint_violations(
+            self.RUST, self.swift(paired='"register_push", "device_act_stop"'))), 1)
+        rust = self.RUST.replace('"SessionList"', '"SessionList", "DeviceActAnswer"')
+        self.assertEqual(len(act_disjoint_violations(rust, self.swift())), 1)
+        self.assertEqual(len(act_disjoint_violations(
+            rust, self.swift(allowed='"hello", "device_act_answer"', paired='"device_act_answer"'))), 3)
+
+    def test_disjoint_bites_when_the_act_list_is_missing(self):
+        self.assertTrue(act_disjoint_violations(self.RUST, "// gone"))
+
+    def test_allows_admits_exactly_the_three_sets_in_the_real_tree(self):
+        self.assertEqual(allows_violations(_read(WS_CLIENT)), [])
+
+    def test_allows_accepts_the_union(self):
+        self.assertEqual(allows_violations(self.swift()), [])
+        multi = ("static func allows(type: String) -> Bool {\n    // the three sets\n    return allowedTypes.contains(type)\n"
+                 "        || pairedDeviceTypes.contains(type)\n        || actDeviceTypes.contains(type)\n}")
+        self.assertEqual(allows_violations(self.swift(allows=multi)), [])
+
+    def test_allows_bites_when_a_set_is_dropped(self):
+        for dropped in ("allowedTypes", "pairedDeviceTypes", "actDeviceTypes"):
+            terms = [t for t in ("allowedTypes", "pairedDeviceTypes", "actDeviceTypes") if t != dropped]
+            body = "static func allows(type: String) -> Bool { %s }" % " || ".join(t + ".contains(type)" for t in terms)
+            self.assertEqual(len(allows_violations(self.swift(allows=body))), 1, dropped)
+
+    def test_allows_bites_on_a_fourth_set_a_wider_rule_or_a_narrower_one(self):
+        wide = "static func allows(type: String) -> Bool { allowedTypes.contains(type) || pairedDeviceTypes.contains(type) || actDeviceTypes.contains(type) || otherTypes.contains(type) }"
+        self.assertEqual(len(allows_violations(self.swift(allows=wide))), 1)
+        anything = "static func allows(type: String) -> Bool { allowedTypes.contains(type) || pairedDeviceTypes.contains(type) || actDeviceTypes.contains(type) || true }"
+        self.assertEqual(len(allows_violations(self.swift(allows=anything))), 1)
+        narrow = "static func allows(type: String) -> Bool { allowedTypes.contains(type) || pairedDeviceTypes.contains(type) || actDeviceTypes.contains(type) && type != \"x\" }"
+        self.assertEqual(len(allows_violations(self.swift(allows=narrow))), 1)
+        negated = "static func allows(type: String) -> Bool { allowedTypes.contains(type) || pairedDeviceTypes.contains(type) || !actDeviceTypes.contains(type) }"
+        self.assertEqual(len(allows_violations(self.swift(allows=negated))), 1)
+
+    def test_allows_ignores_a_commented_out_term_and_reports_a_missing_function(self):
+        commented = ("static func allows(type: String) -> Bool {\n"
+                     "    allowedTypes.contains(type) || pairedDeviceTypes.contains(type) || actDeviceTypes.contains(type)\n"
+                     "    // || otherTypes.contains(type)\n}")
+        self.assertEqual(allows_violations(self.swift(allows=commented)), [])
+        self.assertTrue(allows_violations("// gone"))
 
 
 class AppTransportSecurityPolicyTests(unittest.TestCase):

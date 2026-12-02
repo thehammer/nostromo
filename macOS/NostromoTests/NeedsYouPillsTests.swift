@@ -481,9 +481,9 @@ final class NeedsYouBarsRowTests: XCTestCase {
 
     /// Literal on purpose: the product's numbers, so a change to the slot constants fails here instead of
     /// silently moving every expectation with it.
-    private static let slotX: [CGFloat] = [0, 3, 6]
+    private static let slotX: [CGFloat] = [0, 3, 6, 9]
     private static let barWidth: CGFloat = 3
-    private static let nameLeading: CGFloat = 22
+    private static let nameLeading: CGFloat = 18
 
     private var windows: [NSWindow] = []
 
@@ -646,7 +646,7 @@ final class NeedsYouBarsRowTests: XCTestCase {
         XCTAssertNil(item.barFrames[2])
     }
 
-    // MARK: (a) The three fixed bar slots, in all eight combinations
+    // MARK: (a) The fixed bar slots, in all eight combinations of the three needs-you bars (slot 3, the activity bar, has its own table in FocusActivityRowTests)
 
     private struct Combo {
         let active: Bool
@@ -671,16 +671,19 @@ final class NeedsYouBarsRowTests: XCTestCase {
         let at = "\(combo.name), \(context)"
         let height = expectedHeight(item)
         let slots = item.barSlotFrames
-        XCTAssertEqual(slots.count, 3, "three slots: \(at)", file: file, line: line)
-        XCTAssertEqual(item.barFrames.count, 3, "three bars: \(at)", file: file, line: line)
-        XCTAssertEqual(item.drawnBars.count, 3, "three bar views: \(at)", file: file, line: line)
-        guard slots.count == 3, item.barFrames.count == 3, item.drawnBars.count == 3 else { return }
+        XCTAssertEqual(slots.count, 4, "four slots: \(at)", file: file, line: line)
+        XCTAssertEqual(item.barFrames.count, 4, "four bars: \(at)", file: file, line: line)
+        XCTAssertEqual(item.drawnBars.count, 4, "four bar views: \(at)", file: file, line: line)
+        guard slots.count == 4, item.barFrames.count == 4, item.drawnBars.count == 4 else { return }
         let colors: [NSColor] = [Theme.cornflower, Theme.needsYouNow, Theme.waitingPillText]
-        for index in 0..<3 {
-            // The slot itself is a fixed 3 pt full-height column at x = 0 / 3 / 6, whatever shows.
+        // Slot 3 (the activity bar) is empty here: these rows have no activity.
+        XCTAssertNil(item.barFrames[3], "the activity slot is empty without activity: \(at)", file: file, line: line)
+        XCTAssertTrue(item.drawnBars[3].isHidden, "the activity bar is hidden without activity: \(at)", file: file, line: line)
+        for index in 0..<4 {
+            // The slot itself is a fixed 3 pt full-height column at x = 0 / 3 / 6 / 9, whatever shows.
             assertSameRect(slots[index], NSRect(x: Self.slotX[index], y: 0, width: Self.barWidth, height: height),
                            "slot \(index): \(at)", file: file, line: line)
-            if combo.shown[index] {
+            if index < 3 && combo.shown[index] {
                 let frame = try XCTUnwrap(item.barFrames[index], "bar \(index) shows: \(at)", file: file, line: line)
                 assertSameRect(frame, slots[index], "bar \(index) is exactly in its slot: \(at)", file: file, line: line)
                 XCTAssertEqual(frame.minX, Self.slotX[index], accuracy: 0.01, "bar \(index) x: \(at)", file: file, line: line)
@@ -690,15 +693,15 @@ final class NeedsYouBarsRowTests: XCTestCase {
                 XCTAssertFalse(item.drawnBars[index].isHidden, "bar \(index) is shown: \(at)", file: file, line: line)
                 try assertSameColor(item.drawnBars[index].color.flatMap { NSColor(cgColor: $0) }, colors[index],
                                     "bar \(index) colour: \(at)", file: file, line: line)
-            } else {
+            } else if index < 3 {
                 XCTAssertNil(item.barFrames[index], "bar \(index) is absent and its slot stays empty: \(at)", file: file, line: line)
                 XCTAssertTrue(item.drawnBars[index].isHidden, "bar \(index) is hidden: \(at)", file: file, line: line)
             }
         }
-        // Nothing else sits in the 9 pt the bars own: no pill, no marker cluster, no stray mark.
-        let inTheBarStrip = item.subviews.filter { !$0.isHidden && $0.frame.minX < 9 - 0.01 }
+        // Nothing else sits in the 12 pt the bars own: no pill, no marker cluster, no stray mark.
+        let inTheBarStrip = item.subviews.filter { !$0.isHidden && $0.frame.minX < 12 - 0.01 }
         XCTAssertEqual(inTheBarStrip.count, combo.shown.filter { $0 }.count,
-                       "only the shown bars are in the leading 9 pt: \(at) \(inTheBarStrip.map { String(describing: type(of: $0)) })",
+                       "only the shown bars are in the leading 12 pt: \(at) \(inTheBarStrip.map { String(describing: type(of: $0)) })",
                        file: file, line: line)
     }
 
@@ -748,7 +751,7 @@ final class NeedsYouBarsRowTests: XCTestCase {
         for isBuiltIn in [false, true] {
             for indented in [false, true] {
                 let expected = Self.nameLeading + (indented ? Theme.navChildIndent : 0)
-                XCTAssertEqual(NavTabItem.nameLeading, Self.nameLeading, "the constant is 22")
+                XCTAssertEqual(NavTabItem.nameLeading, Self.nameLeading, "the constant is 18")
                 // Per active state: an active row's name is semibold, so its text is wider.
                 let baselines = [false, true].map { active -> NSRect in
                     let row = isBuiltIn ? makeItem(focus: builtIn("perri"), label: "Perri", indented: indented) : makeItem(indented: indented)
@@ -902,8 +905,8 @@ final class NeedsYouBarsRowTests: XCTestCase {
         assertSameRect(try XCTUnwrap(item.barFrames[2]), amber, "amber bar with an environment tag and the dot")
     }
 
-    // The dot, the sweater dot, the activity mark and the built-in pill are where they were before the bars
-    // existed: same trailing geometry, and the mark 4 pt before the name.
+    // The dot, the sweater dot and the built-in pill are where they were before the bars existed: same
+    // trailing geometry, and the name does not move with the bars or an activity bar.
     func testTheTrailingAndLeadingFurnitureDoesNotDependOnTheBars() throws {
         for focus in [Optional<Focus>.none, Optional(builtIn("fred"))] {
             func fresh(_ combo: Combo?) -> NavTabItem {
@@ -924,8 +927,7 @@ final class NeedsYouBarsRowTests: XCTestCase {
             for combo in Self.combos {
                 let item = fresh(combo)
                 let at = "\(combo.name), built-in \(focus != nil)"
-                assertSameRect(item.activitySlotFrame, plain.activitySlotFrame, "activity mark: \(at)")
-                XCTAssertEqual(item.activitySlotFrame.maxX, item.nameAlignmentFrame.minX - 4, accuracy: 0.01, "mark ends 4 pt before the name: \(at)")
+                XCTAssertEqual(item.nameAlignmentFrame.minX, plain.nameAlignmentFrame.minX, accuracy: 0.01, "name x: \(at)")
                 assertSameRect(try XCTUnwrap(item.attentionDotFrame), try XCTUnwrap(plain.attentionDotFrame), "attention dot: \(at)")
                 if focus != nil {
                     assertSameRect(try XCTUnwrap(item.pillFrame), try XCTUnwrap(plain.pillFrame), "own pill: \(at)")
@@ -976,7 +978,7 @@ final class NeedsYouBarsRowTests: XCTestCase {
                     } else {
                         seen.append("none")
                     }
-                    XCTAssertEqual(style.slots.count, 3, "three slots: \(at)")
+                    XCTAssertEqual(style.slots.count, 4, "four slots: \(at)")
                 }
             }
         }
@@ -989,7 +991,9 @@ final class NeedsYouBarsRowTests: XCTestCase {
                 for waiting in [false, true] {
                     let style = NavRowHighlight.style(isActive: active, isBlocking: blocking, isWaiting: waiting)
                     let at = "active \(active), blocking \(blocking), waiting \(waiting)"
-                    XCTAssertEqual(style.slots.count, 3, at)
+                    XCTAssertEqual(style.slots.count, 4, at)
+                    XCTAssertNil(style.slots[3], "slot 3 is empty without activity: \(at)")
+                    XCTAssertNil(style.activityExtent, at)
                     for (index, (on, color)) in zip([active, blocking, waiting], [Theme.cornflower, Theme.needsYouNow, Theme.waitingPillText]).enumerated() {
                         if on { try assertSameColor(style.slots[index], color, "slot \(index): \(at)") }
                         else { XCTAssertNil(style.slots[index], "slot \(index) is empty: \(at)") }
@@ -1339,8 +1343,8 @@ final class NeedsYouBarsRowTests: XCTestCase {
 // MARK: - (e) Contrast
 
 /// The sidebar is always dark: its colours are fixed RGB, so a pair that reads in one appearance reads in
-/// the other. The three bars are non-text elements (WCAG 1.4.11: 3:1) and are checked on every backdrop each can
-/// actually sit on, derived from `NavRowHighlight.style` over all eight (active, blocking, waiting) combinations:
+/// the other. The four bars are non-text elements (WCAG 1.4.11: 3:1) and are checked on every backdrop each can
+/// actually sit on, derived from `NavRowHighlight.style` over all eight (active, blocking, waiting) combinations and every activity state:
 /// the bar (`Theme.bgBar`), the active fill over it and the blocking fill over it. Text-like pairs stay at AA (4.5:1).
 final class NeedsYouBarsContrastTests: XCTestCase {
 
@@ -1353,17 +1357,19 @@ final class NeedsYouBarsContrastTests: XCTestCase {
 
     /// Every (slot, backdrop) pair a row can draw, found by asking the style, not by a hand-kept list.
     private func occurring() throws -> [String: (bar: NSColor, backdrop: NSColor)] {
-        let slotNames = ["blue active bar", "red blocking bar", "amber waiting bar"]
+        let slotNames = ["blue active bar", "red blocking bar", "amber waiting bar", "activity bar"]
         var pairs: [String: (bar: NSColor, backdrop: NSColor)] = [:]
         for active in [false, true] {
             for blocking in [false, true] {
                 for waiting in [false, true] {
-                    let style = NavRowHighlight.style(isActive: active, isBlocking: blocking, isWaiting: waiting)
-                    let backdrop = try opaque(style.fill)
-                    let fillName = style.fill == nil ? "the bar" : (blocking ? "the blocking row" : "the active row")
-                    for (index, color) in style.slots.enumerated() {
-                        guard let color else { continue }
-                        pairs["\(slotNames[index]) on \(fillName)"] = (color, backdrop)
+                    for activity in [FocusActivityState.none, .activity, .unread(count: 1), .problem(nil)] {
+                        let style = NavRowHighlight.style(isActive: active, isBlocking: blocking, isWaiting: waiting, activity: activity)
+                        let backdrop = try opaque(style.fill)
+                        let fillName = style.fill == nil ? "the bar" : (blocking ? "the blocking row" : "the active row")
+                        for (index, color) in style.slots.enumerated() {
+                            guard let color else { continue }
+                            pairs["\(slotNames[index]) on \(fillName)"] = (color, backdrop)
+                        }
                     }
                 }
             }
@@ -1379,6 +1385,8 @@ final class NeedsYouBarsContrastTests: XCTestCase {
         XCTAssertEqual(Set(try occurring().keys), [
             "blue active bar on the active row", "blue active bar on the blocking row",
             "red blocking bar on the blocking row",
+            "red blocking bar on the bar", "red blocking bar on the active row",   // a problem alone: the bar, no fill
+            "activity bar on the bar", "activity bar on the active row", "activity bar on the blocking row",
             "amber waiting bar on the bar", "amber waiting bar on the active row", "amber waiting bar on the blocking row",
         ])
     }
@@ -1393,7 +1401,7 @@ final class NeedsYouBarsContrastTests: XCTestCase {
                 do { computed = try nonTextRatios() } catch { failure = error }
             }
             if let failure { throw failure }
-            XCTAssertEqual(computed.count, 6)
+            XCTAssertEqual(computed.count, 11)
             for (pair, ratio) in computed {
                 XCTAssertGreaterThanOrEqual(ratio, Self.nonText, "\(pair) under \(name.rawValue): \(String(format: "%.2f", ratio)):1")
             }

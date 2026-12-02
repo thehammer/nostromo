@@ -1,0 +1,208 @@
+// NostromoKit — ActSession.swift
+//
+// The Act session: the span in which the operator has passed Face ID or the passcode and the phone
+// may sign and send. Operator decision D3, Ada's definition, exactly:
+//
+//   Starts  when the operator passes Face ID or the passcode. The prompt appears on the first
+//           action attempted while no session is open (Send, Stop, a choice); the action proceeds
+//           once it succeeds and is dropped if it fails or is cancelled. Watching never asks.
+//   Lasts   while the app is in the foreground, with no idle timeout. Control Center, a banner, the
+//           system Face ID sheet, an alert, Split View and Slide Over do not end it: iOS reports
+//           them as `inactive`, not `background`.
+//   Ends    at the first of: the app goes to the background; the screen locks
+//           (`protectedDataWillBecomeUnavailable`); the app terminates (memory only, nothing is
+//           persisted); the device's Act is withdrawn or revoked (`tierChanged(to: .watch)`,
+//           `unpaired()`); the operator taps Lock.
+//
+// The session is an evaluated `LAContext` and the signer loaded with it. Ending the session
+// invalidates the context and drops the signer, so nothing can sign afterwards.
+
+import Foundation
+import SwiftUI
+import LocalAuthentication
+
+/// Asks the operator for Face ID or the passcode. Tests inject a fake.
+public protocol ActAuthenticator {
+    /// An evaluated context when the operator passed, nil when they failed or cancelled.
+    func authenticate(reason: String) async -> LAContext?
+}
+
+/// The system's own prompt: `.deviceOwnerAuthentication`, so the passcode is the fallback.
+public struct LocalAuthenticationAuthenticator: ActAuthenticator {
+    public init() {}
+
+    public func authenticate(reason: String) async -> LAContext? {
+        let context = LAContext()
+        do {
+            let passed = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
+            if passed { return context }
+        } catch {}
+        context.invalidate()
+        return nil
+    }
+}
+
+@MainActor
+public final class ActSession: ObservableObject {
+
+    public enum State: Equatable {
+        case locked
+        case unlocking
+        case unlocked
+    }
+
+    /// Why a session ended.
+    public enum EndReason: Equatable {
+        case background
+        case protectedDataUnavailable
+        case operatorLock
+        case tierWithdrawn
+        /// The primary holds Act for this device under a key that is not this device's own.
+        case keyMismatch
+        /// The key exists but cannot be read now (the phone is locked): not a mismatch.
+        case keyUnreadable
+        case unpaired
+    }
+
+    @Published public private(set) var state: State = .locked
+    /// What ended the last session, for a view that says so. Nil before the first end.
+    @Published public private(set) var lastEndReason: EndReason?
+    /// The app's scene phase as `scenePhaseChanged(to:)` last said. Starts `.inactive`: nothing is
+    /// sent until the app says it is active.
+    @Published public private(set) var scenePhase: ScenePhase = .inactive
+
+    /// "Sending unlocked" is shown exactly while this is true.
+    public var isUnlocked: Bool { state == .unlocked }
+
+    private let authenticator: any ActAuthenticator
+    private let keyStore: any ActKeyStore
+    private var context: LAContext?
+    private var signer: (any ActSigner)?
+    private var waiting: [(any ActSigner) async -> Void] = []
+    /// Bumped on every end, so an authentication that returns after the session was ended is dropped.
+    private var generation = 0
+    /// Callers waiting for the Face ID / passcode sheet to be gone (the app `.inactive` until it is).
+    private var activeWaiters: [CheckedContinuation<Void, Never>] = []
+
+    public init(authenticator: any ActAuthenticator, keyStore: any ActKeyStore) {
+        self.authenticator = authenticator
+        self.keyStore = keyStore
+    }
+
+    // MARK: - Acting
+
+    /// Runs `action` with the signer. Locked: asks once, and runs it only if the operator passes;
+    /// concurrent actions wait for the same prompt and all run or all drop. Unlocked: runs at once.
+    public func perform(_ action: @escaping (any ActSigner) async -> Void) {
+        switch state {
+        case .unlocked:
+            if let signer {
+                let current = generation
+                Task { @MainActor [weak self] in
+                    // Ended between the call and the run: nothing may sign any more.
+                    guard let self, self.generation == current else { return }
+                    await action(signer)
+                }
+            }
+        case .unlocking:
+            waiting.append(action)
+        case .locked:
+            state = .unlocking
+            waiting = [action]
+            let started = generation
+            let authenticator = self.authenticator
+            Task { @MainActor [weak self] in
+                let context = await authenticator.authenticate(reason: ActCopy.unlockReason)
+                await self?.finishUnlock(context, started: started)
+            }
+        }
+    }
+
+    // MARK: - Inputs that end it
+
+    /// Only `.background` ends the session: `.inactive` (Control Center, a banner, the Face ID
+    /// sheet, Split View) does not.
+    public func scenePhaseChanged(to phase: ScenePhase) {
+        scenePhase = phase
+        if phase == .background { lock(reason: .background) }
+        if phase != .inactive { resumeActiveWaiters() }
+    }
+
+    /// Returns once the app is in the foreground: at once when it is, after the system sheet (or a
+    /// banner, Control Center) is gone when it is `.inactive`. False when the app went to the
+    /// background or the session was ended meanwhile. The sheet that unlocks the session leaves the
+    /// app `.inactive` and the action runs the moment it passes, so an action waits here before it
+    /// signs or sends: the phone sends only while `.active`, never because it was not told yet.
+    public func waitUntilActive() async -> Bool {
+        let started = generation
+        if scenePhase == .inactive {
+            await withCheckedContinuation { activeWaiters.append($0) }
+        }
+        return scenePhase == .active && started == generation
+    }
+
+    /// The screen locked (`UIApplication.protectedDataWillBecomeUnavailableNotification`).
+    public func protectedDataWillBecomeUnavailable() {
+        lock(reason: .protectedDataUnavailable)
+    }
+
+    /// The device's Act changed: anything but Act ends the session.
+    public func tierChanged(to tier: ActTier) {
+        if tier != .act { lock(reason: .tierWithdrawn) }
+    }
+
+    /// The device was un-paired or revoked.
+    public func unpaired() {
+        lock(reason: .unpaired)
+    }
+
+    /// Ends the session now: invalidates the context, drops the signer and any action still waiting
+    /// for the prompt. The next action asks again.
+    public func lock(reason: EndReason = .operatorLock) {
+        // A session that was open (or opening) ends: what was waiting on it is void.
+        if state != .locked { generation += 1 }
+        context?.invalidate()
+        context = nil
+        signer = nil
+        waiting = []
+        if state != .locked { lastEndReason = reason }
+        state = .locked
+        resumeActiveWaiters()
+    }
+
+    // MARK: - Private
+
+    private func resumeActiveWaiters() {
+        let resumed = activeWaiters
+        activeWaiters = []
+        for waiter in resumed { waiter.resume() }
+    }
+
+    private func finishUnlock(_ context: LAContext?, started: Int) async {
+        // Ended while the prompt was up: the context (if any) is no one's.
+        guard started == generation, state == .unlocking else {
+            context?.invalidate()
+            return
+        }
+        guard let context else {
+            state = .locked
+            waiting = []
+            return
+        }
+        guard let signer = (try? keyStore.load(context: context)) ?? nil else {
+            context.invalidate()
+            state = .locked
+            waiting = []
+            return
+        }
+        self.context = context
+        self.signer = signer
+        state = .unlocked
+        let queued = waiting
+        waiting = []
+        for action in queued {
+            guard started == generation else { return }
+            await action(signer)
+        }
+    }
+}

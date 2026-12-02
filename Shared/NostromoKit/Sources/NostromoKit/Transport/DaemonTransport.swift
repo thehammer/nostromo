@@ -27,9 +27,13 @@ public protocol DaemonTransport: AnyObject {
     /// Forget what was seen so far, so the next subscription resumes from nothing (the store's
     /// content was wiped). A transport with nothing to resume from does nothing.
     func resetResume()
+    /// `Welcome.features` of the primary on the live connection (`"act"`, ...). Empty for a
+    /// transport that has none.
+    var features: Set<String> { get }
 }
 
 extension DaemonTransport {
+    public var features: Set<String> { [] }
     public func refreshNow() {}
     public func resetResume() {}
 
@@ -53,6 +57,7 @@ extension NetworkClient: DaemonTransport {
 
 extension WebSocketClient: DaemonTransport {
     public var canMutate: Bool { false }
+    public var features: Set<String> { serverFeatures }
 
     public var connectedPublisher: AnyPublisher<Bool, Never> { $connected.eraseToAnyPublisher() }
     public var framePublisher: AnyPublisher<HostedServerMsg, Never> { hostedMessages.eraseToAnyPublisher() }
