@@ -87,9 +87,14 @@ class ChatSession: ObservableObject {
     /// here, or any whole-array subscriber, reintroduces that cost.
     private(set) var turns: [ChatTurn] = []
     @Published private(set) var isRunning:      Bool          = false
-    /// Who last stopped this session from a device (from its "Stopped from <device>" note), for the toast
-    /// when the Mac's own queued messages come back.
-    private var lastStoppedFromDevice: String?
+    /// Who stopped this session from a device (from its "Stopped from <device>" note), for the toast when the
+    /// Mac's own queued messages come back. The note and the returned messages travel different paths, and
+    /// the returned frame is also sent when the Stop found nothing running, so the name is used once and only
+    /// within `deviceStopNameWindow` of its note: otherwise the toast says "a device".
+    private var lastStoppedFromDevice: (name: String, at: Date)?
+    static let deviceStopNameWindow: TimeInterval = 5
+    /// A seam for tests.
+    var deviceStopClock: () -> Date = Date.init
     /// Derived from daemon health events. Drives the sidebar badge and pace-bars status strip.
     @Published private(set) var health:         SessionHealth = .healthy
     /// Fraction of the context window used (0–1), derived from the most recent
@@ -480,7 +485,7 @@ class ChatSession: ObservableObject {
             queue.handle(wire)
 
         case .sessionQueueReturned(let wire) where wire.tag == tag:
-            queue.handle(wire, deviceName: lastStoppedFromDevice)
+            queue.handle(wire, deviceName: takeStoppedFromDevice(for: wire))
 
         case .error(let message):
             handleSendRefusal(message)
@@ -656,12 +661,17 @@ class ChatSession: ObservableObject {
             // A turn the CLI injected (a peer's message, a skill) never adopts an
             // echo: its `userInput` is the daemon's stand-in line, and a human
             // message that happens to read the same is still the human's.
+            //
+            // Nor does a turn a device sent (`sentFrom`): the echo is the operator's own
+            // typing, and adopting it would drop the "from <device>" label (and leave the
+            // operator's own turn, arriving next, as a second plain bubble).
             if turn.userParts.count >= 2 {
                 applyMergedTurnStarted(turn)
                 break
             }
             let searchFloor = max(0, turns.count - TurnReconciler.echoAdoptionWindow)
             let injected: Bool = {
+                if turn.sentFrom != nil { return true }
                 switch turn.origin {
                 case .peerMessage?, .injectedContext?: return true
                 default: return false
@@ -752,7 +762,9 @@ class ChatSession: ObservableObject {
 
         case .note(let turnId, let block):
             guard case .note(let kind, let text, _) = block else { return }
-            if kind == ActNoteKind.stoppedFromDevice { lastStoppedFromDevice = Self.deviceName(inStopNote: text) }
+            if kind == ActNoteKind.stoppedFromDevice {
+                lastStoppedFromDevice = Self.deviceName(inStopNote: text).map { ($0, deviceStopClock()) }
+            }
             if let turnId {
                 // A turn this client does not hold (the attach snapshot has not landed yet):
                 // dropped, because that snapshot carries the note from the daemon's ledger.
@@ -767,6 +779,16 @@ class ChatSession: ObservableObject {
             }
             noteArrived.send(text)
         }
+    }
+
+    /// The device named by the "Stopped from" note that arrived with this Stop, if any. Used once: a later
+    /// returned-messages frame (a Stop that found nothing, a held frame replayed later) never borrows it.
+    private func takeStoppedFromDevice(for wire: SessionQueueReturnedWire) -> String? {
+        let noted = lastStoppedFromDevice
+        lastStoppedFromDevice = nil
+        guard wire.reason == "stopped_from_device", let noted,
+              deviceStopClock().timeIntervalSince(noted.at) <= Self.deviceStopNameWindow else { return nil }
+        return noted.name
     }
 
     private static func isNoteMarker(_ turn: ChatTurn) -> Bool {

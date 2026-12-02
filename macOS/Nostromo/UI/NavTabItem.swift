@@ -97,6 +97,8 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
     /// The "needs you" counts, drawn as the red (slot 1, with a problem) and amber (slot 2) leading bars and
     /// spelled out in the row's tooltip and VoiceOver label. Exposed for tests and `approvals badges`.
     private(set) var blocking = 0
+    /// "iPhone can send here", in the tooltip only (the row draws nothing for it).
+    private var devicePresenceText: String?
     private(set) var waiting = 0
     var blockingPillText: String? { blocking > 0 ? Self.countText(blocking) : nil }
     var waitingPillText: String? { waiting > 0 ? Self.countText(waiting) : nil }
@@ -510,6 +512,7 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
     /// Apply a badge in place: pill text, the blocking and waiting bars, second line (Fred/Mother/Teri
     /// built-ins only) and accessibility label. `nil` clears them. Never changes the row's height.
     func setBadge(_ badge: FocusBadge?) {
+        devicePresenceText = badge?.devicePresence
         if let pill = badge?.pill {
             pillLabel.stringValue = pill
             pillBox.isHidden = false
@@ -583,7 +586,7 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
     private func updateToolTip() {
         let counts = FocusBadge.needsYouPhrase(blocking: blocking, waiting: waiting)
         let secondary = focus.isBuiltIn ? nil : baseSecondary.flatMap { $0.isEmpty ? nil : $0 }
-        let text = [counts, activityState.toolTip, secondary].compactMap { $0 }.joined(separator: "\n")
+        let text = [counts, activityState.toolTip, devicePresenceText, secondary].compactMap { $0 }.joined(separator: "\n")
         toolTip = text.isEmpty ? nil : text
     }
 

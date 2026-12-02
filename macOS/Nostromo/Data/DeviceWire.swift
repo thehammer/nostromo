@@ -64,6 +64,10 @@ struct DeviceSummary: Decodable, Equatable, Identifiable {
 
     /// Only a phone or an iPad can hold Act.
     var canHoldAct: Bool { kind == "iphone" || kind == "ipad" }
+
+    /// Whether the daemon's `devices` frame carried a `tier` for this device. A daemon that predates Act sends
+    /// none, and raising Act there would do nothing.
+    var advertisesTier: Bool { tier != nil }
 }
 
 enum DeviceActTier: Equatable { case watch, pending, act }

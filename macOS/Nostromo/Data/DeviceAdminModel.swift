@@ -107,53 +107,142 @@ enum DeviceAdminCopy {
         }
     }
 
-    /// The result or refusal reason, in words.
+    /// Every result (`ActState`) the daemon can write, in words. The test that reads the daemon's enum fails
+    /// when one is missing here, so a new one cannot fall through to a wrong sentence.
+    static let resultWords: [String: String] = [
+        "received": "Received",
+        "queued": "Queued",
+        "delivered": "Delivered",
+        "taken_back": "Taken back",
+        "stopped": "Stopped",
+        "not_running": "Nothing was running",
+        "refused": "Refused",
+        "answered": "Answered",
+        "answered_elsewhere": "Answered elsewhere",
+        "lost": "Lost: the text may have gone in. Check the session before sending it again",
+        "unknown": "Not known",
+    ]
+
+    /// Every reason (`ActRefusal`) the daemon can write, in words. The result says what happened to the
+    /// action (refused, dropped, lost); the reason says why. `may_have_reached` is NOT a refusal: it comes
+    /// with `lost`, and means the text may have gone in.
+    static let reasonWords: [String: String] = [
+        "not_act": "not allowed to act",
+        "revoked": "device revoked",
+        "not_accepted": "not accepted on this Mac",
+        "bad_proof": "bad signature",
+        "expired": "too old",
+        "clock_skew": "clock off",
+        "rate_limited": "too many",
+        "host_unreachable": "the Mac could not be reached",
+        "egress_metadata": "this Mac may not be driven from a device",
+        "focus_closed": "focus closed to devices",
+        "not_answerable": "not a question a device can answer",
+        "too_long": "too long",
+        "slash_command": "slash command",
+        "file_mention": "file mention",
+        "stopped_on_host": "stopped on this Mac",
+        "session_ended": "session ended",
+        "may_have_reached": "the text may have gone in",
+        "malformed": "not a valid request",
+        "unknown": "a reason this version does not know",
+    ]
+
+    /// The result or refusal reason, in words. The RESULT decides the verb ("Refused", "Dropped", "Lost");
+    /// the reason follows. A `suppressed` count is more refusals on a refusal line, and more reads on a
+    /// status line.
     static func activityResult(_ entry: DeviceActivityEntryWire) -> String {
-        var text: String
-        if let reason = entry.reason {
-            text = reasonText(reason)
-        } else if let result = entry.result {
-            text = resultText(result)
-        } else {
-            text = ""
+        var text = ""
+        let reason = entry.reason.map { reasonWords[$0] ?? $0.replacingOccurrences(of: "_", with: " ") }
+        let result = entry.result.map { resultWords[$0] ?? $0.replacingOccurrences(of: "_", with: " ").capitalized }
+        switch (entry.result, entry.reason) {
+        case ("lost"?, _), (_, "may_have_reached"?):
+            text = resultWords["lost"] ?? ""
+        case (_, let r?) where r == "stopped_on_host" || r == "session_ended":
+            text = "Dropped: " + (reason ?? "")
+        case (_, _?):
+            text = "Refused: " + (reason ?? "")
+        case (_?, nil):
+            text = result ?? ""
+        case (nil, nil):
+            break
         }
-        if entry.suppressed > 0 { text += (text.isEmpty ? "" : " ") + "(+\(entry.suppressed) more refused)" }
+        if entry.suppressed > 0 {
+            let noun = entry.kind == "status" ? "more checks" : "more refused"
+            text += (text.isEmpty ? "" : " ") + "(+\(entry.suppressed) \(noun))"
+        }
         return text
     }
 
-    private static func resultText(_ result: String) -> String {
-        switch result {
-        case "received": return "Received"
-        case "queued": return "Queued"
-        case "delivered": return "Delivered"
-        case "taken_back": return "Taken back"
-        case "stopped": return "Stopped"
-        case "not_running": return "Nothing was running"
-        case "refused": return "Refused"
-        case "answered": return "Answered"
-        case "answered_elsewhere": return "Answered elsewhere"
-        case "lost": return "Lost"
-        default: return result.replacingOccurrences(of: "_", with: " ").capitalized
+    // MARK: Refusals of the acceptance verbs, the focus switch and the activity query
+
+    static func acceptRefused(_ reason: String, name: String) -> String {
+        switch reason {
+        case "key_changed":
+            return "\(name)'s key changed after you looked at it, so nothing was accepted. Check the new key below before you accept."
+        case "not_in_roster":
+            return "\(name) is not on your server's list of devices any more, so nothing was accepted."
+        case "not_accepted":
+            return "\(name) is not accepted on this Mac, so there was nothing to stop."
+        default:
+            return refusedGeneric(reason, doing: "change who this Mac accepts")
         }
     }
 
-    private static func reasonText(_ reason: String) -> String {
+    /// Accepted in memory; the save failed. It holds until the daemon restarts, then the old answer returns.
+    static func acceptNotSaved(name: String, accepting: Bool) -> String {
+        accepting
+            ? "\(name) is accepted, but this Mac could not save that. It holds only until the daemon restarts; after that \(name) must be accepted again."
+            : "\(name) is not accepted right now, but this Mac could not save that. It holds only until the daemon restarts; after that \(name) is accepted again, unless you stop it again once the disk has room."
+    }
+
+    static func focusSwitchRefused(_ reason: String) -> String {
+        refusedGeneric(reason, doing: "switch device messages for this focus")
+    }
+
+    static func focusNotSaved(open: Bool) -> String {
+        open
+            ? "Device messages are on for this focus, but this Mac could not save that. It holds only until the daemon restarts; after that they are off again."
+            : "Device messages are off for this focus, but this Mac could not save that. It holds only until the daemon restarts; after that they are on again unless you switch them off again once the disk has room."
+    }
+
+    static let tryAgain = "Try again"
+    static let stopping = "Stopping\u{2026}"
+
+    /// `4F2A 91C3 7B10 E5D2` with non-breaking spaces, so a narrow window never splits a group of four.
+    static func fingerprintText(_ fingerprint: String) -> String {
+        fingerprint.replacingOccurrences(of: " ", with: "\u{00A0}")
+    }
+
+    /// An accepted device is accepted on THIS Mac only: the next satellite has its own list.
+    static func acceptedOn(host: String) -> String {
+        "Accepted on \(host). Another satellite needs its own acceptance."
+    }
+
+    /// This Mac's short host name, read once from the kernel (`gethostname`, no name lookup), so drawing a
+    /// row never waits on the network.
+    static let thisHostName: String = {
+        var buffer = [CChar](repeating: 0, count: 256)
+        guard gethostname(&buffer, buffer.count) == 0 else { return "this Mac" }
+        let full = String(cString: buffer)
+        return full.split(separator: ".").first.map(String.init).flatMap { $0.isEmpty ? nil : $0 } ?? "this Mac"
+    }()
+    static let activityNotAvailable = "Device activity is not available on this Mac."
+    static let activityCouldNotRead = "Couldn't read the device activity. What is shown may be out of date."
+
+    static func activityRefused(_ reason: String) -> String {
         switch reason {
-        case "not_act": return "Refused: not allowed to act"
-        case "revoked": return "Refused: device revoked"
-        case "not_accepted": return "Refused: not accepted on this Mac"
-        case "bad_proof": return "Refused: bad signature"
-        case "expired": return "Refused: too old"
-        case "clock_skew": return "Refused: clock off"
-        case "rate_limited": return "Refused: too many"
-        case "focus_closed": return "Refused: focus closed to devices"
-        case "not_answerable": return "Refused: not a question a device can answer"
-        case "too_long": return "Refused: too long"
-        case "slash_command": return "Refused: slash command"
-        case "file_mention": return "Refused: file mention"
-        case "stopped_on_host": return "Dropped: stopped on this Mac"
-        case "session_ended": return "Dropped: session ended"
-        default: return "Refused: " + reason.replacingOccurrences(of: "_", with: " ")
+        case "not_available": return activityNotAvailable
+        default: return activityCouldNotRead
+        }
+    }
+
+    private static func refusedGeneric(_ reason: String, doing: String) -> String {
+        switch reason {
+        case "not_permitted": return "This Mac would not let this window \(doing): only Nostromo's own window may. Reopen Nostromo and try again."
+        case "not_a_satellite": return "This Mac is not one of your satellites, so it does not take messages from devices. There is nothing to change here."
+        case "not_available": return "Device messages are not available on this Mac right now, so nothing was changed."
+        default: return "This Mac could not \(doing) (\(reason.replacingOccurrences(of: "_", with: " "))). Nothing was changed."
         }
     }
 
@@ -250,21 +339,57 @@ final class DeviceAdminModel: ObservableObject {
     @Published private(set) var activity: [DeviceActivityEntryWire] = []
     /// Show only this device's activity (a device id); nil shows all.
     @Published var activityFilter: String?
-    /// Focus tags whose device messages are switched off here.
+    /// Focus tags whose device messages are switched off here (as this connection's daemon last said).
     @Published private(set) var closedFocuses: Set<String> = []
+    /// Whether this connection's daemon has sent its `FocusDeviceGates` yet. Until it has, nothing is known
+    /// about which focuses are switched off, and a Mac with no acceptance store (Tokyo, a work Mac, an older
+    /// daemon) never sends one: the per-focus switch is then not offered at all.
+    @Published private(set) var gatesReceived = false
     /// Devices (by name) attached to a focus and accepted here, by focus tag.
     @Published private(set) var presence: [String: [String]] = [:]
     /// Why the last Accept or Stop accepting sent nothing; nil otherwise.
     @Published private(set) var acceptNotice: String?
+    /// What the last Accept or Stop accepting of each device came to when the daemon refused it or could not
+    /// save it, keyed by device id. Cleared by the next attempt for that device, or when the connection drops.
+    @Published private(set) var acceptNotices: [String: ActNotice] = [:]
+    /// The same for the per-focus switch, by focus tag.
+    @Published private(set) var focusNotices: [String: ActNotice] = [:]
+    /// Whether the Device activity list was read, and if not why.
+    @Published private(set) var activityLoad: ActivityLoad = .notAsked
     /// How each device's last raise ended, until it is raised again: lapsed or contested.
     @Published private(set) var raiseOutcome: [String: RaiseOutcome] = [:]
 
     enum RaiseOutcome: Equatable { case lapsed, contested, badProofs }
 
+    /// A refusal, or a change the daemon made but could not save, in words next to its control.
+    struct ActNotice: Equatable {
+        var text: String
+        /// The change holds only until the daemon restarts.
+        var unsaved = false
+        /// Offer "Try again": accept this key of this device once more.
+        var retry: Retry?
+
+        struct Retry: Equatable { let deviceId: String; let keyId: String }
+    }
+
+    enum ActivityLoad: Equatable { case notAsked, loaded, notAvailable, couldNotRead }
+
+    /// What a request id sent for an acceptance verb, the focus switch or the activity query stands for.
+    private enum ActRequest {
+        case accept(deviceId: String, name: String, keyId: String)
+        case stopAccepting(deviceId: String, name: String)
+        case focus(tag: String, open: Bool)
+        case activity
+        /// Asked for on connect or when a window opens: a refusal says nothing a person asked for.
+        case background
+    }
+
     /// What the Devices window says about one phone's or iPad's Act.
     enum ActStatus: Equatable {
         case watch
         case pending(remaining: TimeInterval)
+        /// "Stop <name> acting" was pressed on a raise that has not ended in a frame yet.
+        case stopping
         case act(fingerprint: String?)
         case lapsed
         case contested
@@ -285,6 +410,11 @@ final class DeviceAdminModel: ObservableObject {
     private var pendingPairRequest: String?
     private var cancelledPairRequests = Set<String>()
     private var pendingRevokes: [String: String] = [:]
+    private var actRequests: [String: ActRequest] = [:]
+    private var actRequestOrder: [String] = []
+    /// Devices whose open raise was withdrawn here and whose next `devices` frame has not come yet.
+    private var stoppingRaises = Set<String>()
+    private static let actRequestLimit = 64
 
     init(transport: DeviceAdminTransport?, makeId: @escaping () -> String = { UUID().uuidString },
          now: @escaping () -> Date = Date.init) {
@@ -314,6 +444,9 @@ final class DeviceAdminModel: ObservableObject {
     var canRevoke: Bool { adminAvailability == .available || adminAvailability == .revokeOnly }
     /// Raising Act needs this Mac's admin level to be `full`.
     var canRaise: Bool { adminAvailability == .available }
+    /// Whether "Allow <device> to act" is offered for `device`: this Mac may raise, and the daemon's frame
+    /// carried a `tier` for it (a daemon that predates Act sends none, and a raise there does nothing).
+    func canRaise(_ device: DeviceSummary) -> Bool { canRaise && device.advertisesTier }
     /// Withdrawing Act is allowed from `revoke_only` up, like Revoke.
     var canWithdraw: Bool { canRevoke }
     /// New Code works only while the connection is up and this Mac may pair.
@@ -338,7 +471,27 @@ final class DeviceAdminModel: ObservableObject {
             default: break
             }
             pendingPairRequest = nil
+            forgetThisConnection()
+        } else if self.devicesSupported {
+            // The daemon sends the per-focus gates and who can send here only to a connection that asked.
+            // (A connection is up only after its `welcome` set the operator nonce.)
+            requestAcceptances()
         }
+    }
+
+    /// What a daemon told this connection is its own: a restarted daemon may say something else, and a
+    /// stale "iPhone can send here" or an acceptance it no longer holds must not outlive it.
+    private func forgetThisConnection() {
+        presence = [:]
+        closedFocuses = []
+        gatesReceived = false
+        acceptances = nil
+        acceptNotices = [:]
+        focusNotices = [:]
+        acceptNotice = nil
+        activityLoad = .notAsked
+        actRequests.removeAll()
+        actRequestOrder.removeAll()
     }
 
     // MARK: Pairing
@@ -420,6 +573,7 @@ final class DeviceAdminModel: ObservableObject {
         switch device.actTier {
         case .act: return .act(fingerprint: device.actKeyFingerprint)
         case .pending:
+            if stoppingRaises.contains(device.id) { return .stopping }
             let since = pendingSince[device.id] ?? now()
             let left = Self.raiseWindow - now().timeIntervalSince(since)
             return left > 0 ? .pending(remaining: left) : .lapsed
@@ -451,32 +605,56 @@ final class DeviceAdminModel: ObservableObject {
         gestureNotice = nil
         raiseOutcome[deviceId] = nil
         pendingSince[deviceId] = nil
+        if devices.first(where: { $0.id == deviceId })?.actTier == .pending { stoppingRaises.insert(deviceId) }
         transport?.deviceSetTier(requestId: makeId(), device: deviceId, tier: "watch")
     }
 
+    /// Ask this Mac's daemon for its acceptances. The daemon then also sends the per-focus gates and who can
+    /// send where, and keeps sending them while this connection lasts. A refusal (a Mac that is not a
+    /// satellite) is not shown: nobody pressed anything.
     func requestAcceptances() {
         guard connected else { return }
-        transport?.deviceActAcceptancesGet(requestId: makeId())
+        let id = makeId()
+        track(id, .background)
+        transport?.deviceActAcceptancesGet(requestId: id)
     }
 
     /// Accept exactly the entry the human saw (device id and key id): a key that changed in between is
     /// refused by the daemon (`key_changed`). Sent only with the connection's operator nonce.
     func accept(deviceId: String, keyId: String, gesture: HumanGestureVerdict) {
-        sendAccept(deviceId: deviceId, keyId: keyId, accept: true, gesture: gesture)
+        let name = acceptances?.pending.first { $0.deviceId == deviceId && $0.keyId == keyId }?.name
+            ?? acceptances?.accepted.first { $0.deviceId == deviceId }?.name ?? deviceId
+        sendAccept(deviceId: deviceId, keyId: keyId, accept: true, name: name, gesture: gesture)
     }
 
     /// Withdraw this Mac's acceptance of an accepted device.
     func stopAccepting(deviceId: String, gesture: HumanGestureVerdict) {
         guard let entry = acceptances?.accepted.first(where: { $0.deviceId == deviceId }) else { return }
-        sendAccept(deviceId: deviceId, keyId: entry.keyId, accept: false, gesture: gesture)
+        sendAccept(deviceId: deviceId, keyId: entry.keyId, accept: false, name: entry.name, gesture: gesture)
     }
 
-    private func sendAccept(deviceId: String, keyId: String, accept: Bool, gesture: HumanGestureVerdict) {
+    /// "Try again" after an Accept the daemon could not save.
+    func retryAccept(_ retry: ActNotice.Retry, gesture: HumanGestureVerdict) {
+        accept(deviceId: retry.deviceId, keyId: retry.keyId, gesture: gesture)
+    }
+
+    private func sendAccept(deviceId: String, keyId: String, accept: Bool, name: String, gesture: HumanGestureVerdict) {
         guard case .human = gesture else { return refuseGesture() }
         guard connected else { return }
         gestureNotice = nil
-        let sent = transport?.deviceActAccept(requestId: makeId(), deviceId: deviceId, keyId: keyId, accept: accept) ?? false
+        acceptNotices[deviceId] = nil
+        let id = makeId()
+        track(id, accept ? .accept(deviceId: deviceId, name: name, keyId: keyId)
+                         : .stopAccepting(deviceId: deviceId, name: name))
+        let sent = transport?.deviceActAccept(requestId: id, deviceId: deviceId, keyId: keyId, accept: accept) ?? false
         acceptNotice = sent ? nil : DeviceAdminCopy.cantAcceptHere
+        if !sent { actRequests[id] = nil }
+    }
+
+    private func track(_ id: String, _ request: ActRequest) {
+        actRequests[id] = request
+        actRequestOrder.append(id)
+        while actRequestOrder.count > Self.actRequestLimit { actRequests[actRequestOrder.removeFirst()] = nil }
     }
 
     /// A pending device whose name is close to, but not the same as, another device's: a lookalike a person
@@ -516,7 +694,28 @@ final class DeviceAdminModel: ObservableObject {
 
     func requestActivity() {
         guard connected else { return }
-        transport?.deviceActivityQuery(requestId: makeId())
+        let id = makeId()
+        track(id, .activity)
+        if transport?.deviceActivityQuery(requestId: id) != true {
+            actRequests[id] = nil
+            activityLoad = devicesSupported ? .couldNotRead : .notAvailable
+        }
+    }
+
+    /// The rows the table shows, each with an id that cannot collide with another row's (two refusal or
+    /// status lines can share a time and carry no action id).
+    struct ActivityRow: Identifiable, Equatable {
+        let id: String
+        let entry: DeviceActivityEntryWire
+    }
+
+    var visibleActivityRows: [ActivityRow] {
+        var seen: [String: Int] = [:]
+        return visibleActivity.map { entry in
+            let n = seen[entry.id, default: 0]
+            seen[entry.id] = n + 1
+            return ActivityRow(id: "\(entry.id)#\(n)", entry: entry)
+        }
     }
 
     /// The log as the table shows it: newest first, narrowed to `activityFilter`.
@@ -541,18 +740,35 @@ final class DeviceAdminModel: ObservableObject {
     func isFocusOpenToDevices(_ tag: String) -> Bool { !closedFocuses.contains(tag) }
 
     /// The device names on `tag` ("iPhone can send here"), or nil.
+    /// Nil while the focus is switched off for devices: they cannot send there, whoever is attached.
     func presenceLabel(for tag: String) -> String? {
-        guard let names = presence[tag], !names.isEmpty else { return nil }
+        guard isFocusOpenToDevices(tag), let names = presence[tag], !names.isEmpty else { return nil }
         return DeviceAdminCopy.canSendHere(names)
+    }
+
+    /// The plain line above a focus's composer: what the daemon said about its switch (refused, or not
+    /// saved), then who can send there. Nil when there is nothing to say.
+    func deviceLine(for tag: String) -> String? {
+        let parts = [focusNotices[tag]?.text, presenceLabel(for: tag)].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " \u{00B7} ")
     }
 
     /// Switch device messages on or off for one focus. Switching them **on** is the permissive direction and
     /// needs a human gesture; switching them off never does. Sent only with the operator nonce.
     func setFocusSend(tag: String, open: Bool, gesture: HumanGestureVerdict) {
         if open, case .refused = gesture { return refuseGesture() }
-        guard connected else { return }
-        _ = transport?.focusDeviceSendSet(requestId: makeId(), tag: tag, open: open)
+        guard connected, gatesReceived else { return }
+        focusNotices[tag] = nil
+        let id = makeId()
+        track(id, .focus(tag: tag, open: open))
+        if transport?.focusDeviceSendSet(requestId: id, tag: tag, open: open) != true {
+            actRequests[id] = nil
+            focusNotices[tag] = ActNotice(text: DeviceAdminCopy.cantAcceptHere)
+        }
     }
+
+    /// Whether the per-focus switch is offered: only once this connection's daemon has sent its gates.
+    var canSwitchFocusSend: Bool { connected && gatesReceived }
 
     // MARK: Frames
 
@@ -570,11 +786,23 @@ final class DeviceAdminModel: ObservableObject {
             guard pendingRevokes.removeValue(forKey: w.requestId) != nil else { return }
             revokeStatus[w.deviceId] = w.wasConnected ? DeviceAdminCopy.wasConnected : DeviceAdminCopy.wasNotConnected
         case .deviceAdminError(let w): handleError(w)
-        case .deviceActAcceptances(let w): acceptances = w
-        case .deviceActivity(let w): activity = w.entries.sorted { $0.ts > $1.ts }
+        case .deviceActAcceptances(let w):
+            acceptances = w
+            if let id = w.requestId, let request = actRequests.removeValue(forKey: id) {
+                switch request {
+                case .accept(let deviceId, _, _), .stopAccepting(let deviceId, _): acceptNotices[deviceId] = nil
+                case .focus, .activity, .background: break
+                }
+            }
+        case .deviceActivity(let w):
+            actRequests[w.requestId] = nil
+            activity = w.entries.sorted { $0.ts > $1.ts }
+            activityLoad = .loaded
         case .focusDevicePresence(let w):
             if w.devices.isEmpty { presence[w.tag] = nil } else { presence[w.tag] = w.devices }
-        case .focusDeviceGates(let w): closedFocuses = Set(w.closed)
+        case .focusDeviceGates(let w):
+            closedFocuses = Set(w.closed)
+            gatesReceived = true
         case .deviceAdminLevel(let w):
             level = w
             if lastError == "not_permitted_on_this_mac" || lastError == "server_unreachable" { lastError = nil }
@@ -619,6 +847,10 @@ final class DeviceAdminModel: ObservableObject {
         case "act_bad_proofs": voidReason = .badProofs; return
         default: break
         }
+        if let request = actRequests.removeValue(forKey: w.requestId) {
+            handleActError(request, reason: w.reason)
+            return
+        }
         if w.requestId == pendingPairRequest {
             pendingPairRequest = nil
             switch w.reason {
@@ -649,10 +881,44 @@ final class DeviceAdminModel: ObservableObject {
         if w.reason == "server_unreachable" || w.reason == "connection_lost" { lastError = "server_unreachable" }
     }
 
+    /// A refusal of an acceptance verb, the focus switch or the activity query: said next to its control.
+    /// `not_saved` is not a refusal: the daemon changed its own answer and could not write it down, so the
+    /// change holds only until it restarts. It is never shown as settled.
+    private func handleActError(_ request: ActRequest, reason: String) {
+        switch request {
+        case .background:
+            return
+        case .accept(let deviceId, let name, let keyId):
+            if reason == "not_saved" {
+                acceptNotices[deviceId] = ActNotice(text: DeviceAdminCopy.acceptNotSaved(name: name, accepting: true),
+                                                    unsaved: true,
+                                                    retry: ActNotice.Retry(deviceId: deviceId, keyId: keyId))
+            } else {
+                acceptNotices[deviceId] = ActNotice(text: DeviceAdminCopy.acceptRefused(reason, name: name))
+                // A changed key means the row on screen is stale: ask for the current one.
+                if reason == "key_changed" || reason == "not_in_roster" { requestAcceptances() }
+            }
+        case .stopAccepting(let deviceId, let name):
+            if reason == "not_saved" {
+                acceptNotices[deviceId] = ActNotice(text: DeviceAdminCopy.acceptNotSaved(name: name, accepting: false),
+                                                    unsaved: true)
+            } else {
+                acceptNotices[deviceId] = ActNotice(text: DeviceAdminCopy.acceptRefused(reason, name: name))
+            }
+        case .focus(let tag, let open):
+            focusNotices[tag] = reason == "not_saved"
+                ? ActNotice(text: DeviceAdminCopy.focusNotSaved(open: open), unsaved: true)
+                : ActNotice(text: DeviceAdminCopy.focusSwitchRefused(reason))
+        case .activity:
+            activityLoad = reason == "not_available" ? .notAvailable : .couldNotRead
+        }
+    }
+
     /// A raise that ended without Act: after the window it lapsed; or the primary said it voided it
     /// (a second device answered, or three bad confirmations). A withdraw by this Mac forgets the raise
     /// first, so it shows neither.
     private func trackRaises(to new: [DeviceSummary]) {
+        for device in new where device.actTier != .pending { stoppingRaises.remove(device.id) }
         for device in new {
             switch device.actTier {
             case .pending:

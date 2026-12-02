@@ -132,6 +132,34 @@ final class ChatTurnDeviceLabelTests: XCTestCase {
         XCTAssertNil(turn.sentFrom)
     }
 
+    // MARK: A device turn never takes over the Mac's own echo
+
+    /// The operator types "yes" on an idle session while a phone's "yes" is written first (Perri's repro).
+    /// The phone's turn must not adopt the Mac's echo (which would drop its label and leave the Mac's own
+    /// turn as a second plain bubble).
+    func testADeviceTurnNeverAdoptsTheMacsEcho() throws {
+        for deviceFirst in [true, false] {
+            try connect()
+            defer { bag = []; session = nil; client = nil; daemon?.stop(); daemon = nil }
+            session.send("yes")   // the Mac's own echo, not yet bound to a daemon turn
+            XCTAssertEqual(session.turns.filter { $0.marker == nil }.count, 1, "the Mac's echo is shown")
+
+            let device = daemonTurn("t-device", "yes", second: 1, sentFrom: iphone)
+            let mac = daemonTurn("t-mac", "yes", second: 2)
+            for t in (deviceFirst ? [device, mac] : [mac, device]) {
+                deliver(.sessionTurnDelta(tag: tag, delta: .turnStarted(t)))
+            }
+
+            let turns = session.turns.filter { $0.marker == nil }
+            XCTAssertEqual(turns.count, 2, "deviceFirst=\(deviceFirst): exactly two turns")
+            XCTAssertEqual(turns.first { $0.daemonId == "t-device" }?.sentFrom, iphone,
+                           "deviceFirst=\(deviceFirst): the device turn keeps its label")
+            XCTAssertNil(turns.first { $0.daemonId == "t-mac" }?.sentFrom,
+                         "deviceFirst=\(deviceFirst): the Mac's turn has none")
+            XCTAssertEqual(turns.filter { $0.daemonId == nil }.count, 0, "no echo is left unbound")
+        }
+    }
+
     // MARK: Who stopped it, as the session learns it
 
     func testADeviceStopsTheSessionThenTheDroppedMessagesArriveWithTheDevicesName() throws {
@@ -149,5 +177,90 @@ final class ChatTurnDeviceLabelTests: XCTestCase {
         XCTAssertEqual(returns.count, 1)
         XCTAssertEqual(returns.first?.deviceName, "Ada's iPhone")
         XCTAssertEqual(returns.first?.entries.map(\.text), ["held message"])
+    }
+
+    // MARK: The name on the Stop toast is used once, and only soon after its note
+
+    private func stopNote(_ text: String = "Stopped from Ada's iPhone") {
+        deliver(.sessionTurnDelta(tag: tag, delta: .note(
+            turnId: nil, block: .note(kind: "stopped_from_device", text: text, ts: nil))))
+    }
+
+    private func returnedFrame(reason: String = "stopped_from_device", _ texts: [String] = ["held message"]) throws {
+        let frame: [String: Any] = ["type": "session_queue_returned", "tag": tag, "reason": reason,
+                                    "entries": texts.enumerated().map { ["id": "q-\($0.offset)", "text": $0.element] }]
+        let data = try JSONSerialization.data(withJSONObject: frame)
+        deliver(.sessionQueueReturned(try JSONDecoder().decode(SessionQueueReturnedWire.self, from: data)))
+    }
+
+    private func collectDeviceReturns() -> Box<[SessionQueueDeviceReturn]> {
+        let box = Box<[SessionQueueDeviceReturn]>([])
+        session.queue.deviceStopReturned.sink { box.value.append($0) }.store(in: &bag)
+        return box
+    }
+
+    private final class Box<T> {
+        var value: T
+        init(_ value: T) { self.value = value }
+    }
+
+    func testTheDevicesNameIsUsedOnceASecondReturnedFrameDoesNotBorrowIt() throws {
+        try connect()
+        let returns = collectDeviceReturns()
+
+        stopNote()
+        try returnedFrame(["first"])
+        try returnedFrame(["second"])   // a Stop that found nothing running is also followed by one of these
+
+        XCTAssertEqual(returns.value.count, 2)
+        XCTAssertEqual(returns.value.first?.deviceName, "Ada's iPhone")
+        XCTAssertNil(returns.value.last?.deviceName, "the name was used by the first frame and is gone")
+    }
+
+    func testAReturnedFrameWithNoNoteBeforeItNamesNoDevice() throws {
+        try connect()
+        let returns = collectDeviceReturns()
+
+        try returnedFrame()
+
+        XCTAssertEqual(returns.value.count, 1)
+        XCTAssertNil(returns.value.first?.deviceName)
+    }
+
+    func testANoteThatIsOlderThanFiveSecondsIsNotUsedForALaterReturnedFrame() throws {
+        try connect()
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+        session.deviceStopClock = { now }
+        let returns = collectDeviceReturns()
+
+        stopNote()
+        now = now.addingTimeInterval(6)
+        try returnedFrame()
+
+        XCTAssertEqual(returns.value.count, 1)
+        XCTAssertNil(returns.value.first?.deviceName, "6 seconds after its note, the name is stale")
+    }
+
+    func testAReturnedFrameWithinFiveSecondsOfTheNoteStillGetsTheName() throws {
+        try connect()
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+        session.deviceStopClock = { now }
+        let returns = collectDeviceReturns()
+
+        stopNote()
+        now = now.addingTimeInterval(4)
+        try returnedFrame()
+
+        XCTAssertEqual(returns.value.first?.deviceName, "Ada's iPhone")
+    }
+
+    func testAReturnedFrameForAnotherReasonIsNotADeviceStop() throws {
+        try connect()
+        let returns = collectDeviceReturns()
+
+        stopNote()
+        try returnedFrame(reason: "stopped")
+
+        XCTAssertTrue(returns.value.isEmpty, "only a device's Stop makes a device return")
     }
 }

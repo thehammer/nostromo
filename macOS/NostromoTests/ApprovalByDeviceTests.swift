@@ -17,7 +17,7 @@ final class ApprovalByDeviceTests: XCTestCase {
     func testAQuestionAnsweredFromADeviceEndsWithTheDevicesName() throws {
         let id = uniqueId()
         let store = makeStore()
-        store.handle(.request(try ApprovalTestRequests.simpleRm(id: id)))
+        store.handle(.request(try QuestionTestRequests.ask(id: id)))
         ApprovalDeviceAnswers.shared.record(id, device: "Ada's iPhone")
 
         store.handle(.resolved(try ApprovalTestRequests.resolved(id: id, outcome: "answered")))
@@ -28,7 +28,7 @@ final class ApprovalByDeviceTests: XCTestCase {
     func testAQuestionAnsweredWithoutADeviceEndsAsBefore() throws {
         let id = uniqueId()
         let store = makeStore()
-        store.handle(.request(try ApprovalTestRequests.simpleRm(id: id)))
+        store.handle(.request(try QuestionTestRequests.ask(id: id)))
 
         store.handle(.resolved(try ApprovalTestRequests.resolved(id: id, outcome: "answered")))
 
@@ -38,13 +38,27 @@ final class ApprovalByDeviceTests: XCTestCase {
     func testADeviceNoteForOneRequestDoesNotColourAnother() throws {
         let noted = uniqueId(), other = uniqueId()
         let store = makeStore()
-        store.handle(.request(try ApprovalTestRequests.simpleRm(id: other)))
+        store.handle(.request(try QuestionTestRequests.ask(id: other)))
         ApprovalDeviceAnswers.shared.record(noted, device: "Ada's iPhone")
 
         store.handle(.resolved(try ApprovalTestRequests.resolved(id: other, outcome: "answered")))
 
         XCTAssertEqual(store.entry(id: other)?.state, ApprovalAnswerState.ended("Answered"))
         _ = ApprovalDeviceAnswers.shared.take(noted)
+    }
+
+    /// A device can only ever answer a question: a tool-permission request (here a Bash `rm`) never reads
+    /// "Answered from <device>", even if a device name was noted for it. The name is still consumed.
+    func testARequestThatIsNotAQuestionNeverReadsAnsweredFromADevice() throws {
+        let id = uniqueId()
+        let store = makeStore()
+        store.handle(.request(try ApprovalTestRequests.simpleRm(id: id)))
+        ApprovalDeviceAnswers.shared.record(id, device: "Ada's iPhone")
+
+        store.handle(.resolved(try ApprovalTestRequests.resolved(id: id, outcome: "answered")))
+
+        XCTAssertEqual(store.entry(id: id)?.state, ApprovalAnswerState.ended("Answered"))
+        XCTAssertNil(ApprovalDeviceAnswers.shared.take(id), "the noted name is consumed, not left for a later request")
     }
 
     func testTheDeviceNameIsUsedOnceThenGone() {

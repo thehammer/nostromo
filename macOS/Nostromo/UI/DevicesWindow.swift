@@ -15,6 +15,8 @@ enum DeviceWindowGesture {
 final class DevicesWindowController: NSWindowController {
     private let model: DeviceAdminModel
     private let currentEvent: () -> NSEvent?
+    private let visibility = DevicesWindowState()
+    private var observers: [NSObjectProtocol] = []
 
     /// `currentEvent` is the input behind a control's action; a test supplies its own.
     init(model: DeviceAdminModel, currentEvent: @escaping () -> NSEvent? = { NSApp.currentEvent }) {
@@ -25,11 +27,23 @@ final class DevicesWindowController: NSWindowController {
         window.title = "Devices"
         window.isReleasedWhenClosed = false
         super.init(window: window)
-        window.contentView = NSHostingView(rootView: DevicesView(model: model, gesture: { [weak self] in
+        window.contentView = NSHostingView(rootView: DevicesView(model: model, visibility: visibility, gesture: { [weak self] in
             self?.gesture() ?? .refused(reason: .notAUserEvent)
         }))
         window.center()
+        // The window is never released, so closing it must stop what only matters while it is seen.
+        let center = NotificationCenter.default
+        for name in [NSWindow.willCloseNotification, NSWindow.didMiniaturizeNotification,
+                     NSWindow.didDeminiaturizeNotification, NSWindow.didChangeOcclusionStateNotification] {
+            observers.append(center.addObserver(forName: name, object: window, queue: .main) { [weak self] note in
+                guard let self, let window = self.window else { return }
+                self.visibility.visible = note.name != NSWindow.willCloseNotification
+                    && window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
+            })
+        }
     }
+
+    deinit { observers.forEach(NotificationCenter.default.removeObserver) }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
@@ -45,11 +59,13 @@ final class DevicesWindowController: NSWindowController {
         NSApp.activate(ignoringOtherApps: true)
         ActivationAudit.note("devices:menu-open-front")
         window?.makeKeyAndOrderFront(nil)
+        visibility.visible = true
     }
 }
 
 struct DevicesView: View {
     @ObservedObject var model: DeviceAdminModel
+    @ObservedObject var visibility = DevicesWindowState()
     let gesture: () -> HumanGestureVerdict
     /// The device whose Revoke… was pressed: its row shows the confirmation (inside this window).
     @State private var pendingRevoke: String?
@@ -86,7 +102,7 @@ struct DevicesView: View {
                 .pickerStyle(.segmented).labelsHidden()
                 switch tab {
                 case .devices: list
-                case .activity: DeviceActivityView(model: model)
+                case .activity: DeviceActivityView(model: model, windowVisible: visibility.visible)
                 }
             }
         }
@@ -134,7 +150,8 @@ struct DevicesView: View {
                     if pendingRevoke == device.id { confirmation(for: device) }
                 }
             }
-            if let acceptances = model.acceptances, !(acceptances.pending.isEmpty && acceptances.accepted.isEmpty) {
+            if let acceptances = model.acceptances,
+               !(acceptances.pending.isEmpty && acceptances.accepted.isEmpty && model.acceptNotices.isEmpty) {
                 acceptSection(acceptances)
             }
             if !model.revokedDevices.isEmpty {
@@ -162,6 +179,8 @@ struct DevicesView: View {
             case .pending(let remaining):
                 Text(DeviceAdminCopy.waitingToConfirm(name: device.name, remaining: remaining))
                     .font(.subheadline)
+            case .stopping:
+                Text(DeviceAdminCopy.stopping).font(.subheadline)
             case .act(let fingerprint):
                 Text(DeviceAdminCopy.canAct(fingerprint: fingerprint)).font(.subheadline)
             case .lapsed:
@@ -183,8 +202,10 @@ struct DevicesView: View {
                 model.withdrawAct(deviceId: device.id, gesture: gesture())
             }
             .disabled(!model.canWithdraw)
+        case .stopping:
+            Button(DeviceAdminCopy.stopActing(name: device.name)) {}.disabled(true)
         case .watch, .lapsed, .contested, .badProofs:
-            if model.canRaise {
+            if model.canRaise(device) {
                 Button(DeviceAdminCopy.allowToAct(name: device.name)) {
                     model.raiseAct(deviceId: device.id, gesture: gesture())
                 }
@@ -198,34 +219,99 @@ struct DevicesView: View {
         Section("Devices that want to send here") {
             if let notice = model.acceptNotice { Text(notice).font(.footnote).foregroundColor(.red) }
             ForEach(acceptances.pending) { entry in
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(DeviceAdminCopy.letSend(name: entry.name, host: (ProcessInfo.processInfo.hostName.split(separator: ".").first.map(String.init) ?? "this Mac")))
-                        .font(.headline)
-                    Text(DeviceAdminCopy.key(entry.fingerprint) + ": " + DeviceAdminCopy.checkKey)
-                        .font(.subheadline).foregroundColor(.secondary)
-                    if let other = model.similarDeviceName(for: entry) {
-                        Text(DeviceAdminCopy.similarName(other)).font(.subheadline).foregroundColor(.orange)
-                    }
-                    HStack {
-                        Spacer()
-                        Button("Accept") {
-                            model.accept(deviceId: entry.deviceId, keyId: entry.keyId, gesture: gesture())
-                        }
-                    }
-                }
+                AcceptRow(entry: entry, host: DeviceAdminCopy.thisHostName,
+                          similar: model.similarDeviceName(for: entry),
+                          notice: model.acceptNotices[entry.deviceId],
+                          accept: { model.accept(deviceId: entry.deviceId, keyId: entry.keyId, gesture: gesture()) },
+                          retry: { retry in model.retryAccept(retry, gesture: gesture()) })
+                    // The key is part of the row's identity: a changed key is a different row (and starts disarmed).
+                    .id(entry.id)
             }
             ForEach(acceptances.accepted) { entry in
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
                         Text(entry.name).font(.headline)
-                        Text(DeviceAdminCopy.key(entry.fingerprint)).font(.subheadline).foregroundColor(.secondary)
+                        Spacer()
+                        Button(DeviceAdminCopy.stopAccepting) {
+                            model.stopAccepting(deviceId: entry.deviceId, gesture: gesture())
+                        }
                     }
-                    Spacer()
-                    Button(DeviceAdminCopy.stopAccepting) {
-                        model.stopAccepting(deviceId: entry.deviceId, gesture: gesture())
-                    }
+                    Text(DeviceAdminCopy.key(DeviceAdminCopy.fingerprintText(entry.fingerprint)))
+                        .font(.system(.subheadline, design: .monospaced)).foregroundColor(.secondary)
+                    Text(DeviceAdminCopy.acceptedOn(host: DeviceAdminCopy.thisHostName))
+                        .font(.footnote).foregroundColor(.secondary)
+                    noticeLine(model.acceptNotices[entry.deviceId])
                 }
             }
+            // A change this Mac could not save, or a refusal, for a device that has no row now.
+            ForEach(orphanNotices(acceptances), id: \.key) { _, notice in noticeLine(notice) }
         }
+    }
+
+    private func orphanNotices(_ acceptances: DeviceActAcceptancesWire) -> [(key: String, value: DeviceAdminModel.ActNotice)] {
+        let shown = Set(acceptances.accepted.map(\.deviceId)).union(acceptances.pending.map(\.deviceId))
+        return model.acceptNotices.filter { !shown.contains($0.key) }.sorted { $0.key < $1.key }
+    }
+
+    @ViewBuilder
+    private func noticeLine(_ notice: DeviceAdminModel.ActNotice?) -> some View {
+        if let notice {
+            Text(notice.text).font(.footnote).foregroundColor(.red).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+/// How long an accept row's button stays disabled after the row appears. Rows are replaced when a device's
+/// key changes, and a click aimed at the old row must not land on the new one.
+final class AcceptArming: ObservableObject {
+    static let delay: TimeInterval = 1.0
+    @Published private(set) var armed = false
+
+    /// The row appeared: disarm, and arm again after `delay` (`schedule` is a seam for tests).
+    func appear(schedule: (TimeInterval, @escaping () -> Void) -> Void = { delay, work in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }) {
+        armed = false
+        generation += 1
+        let mine = generation
+        schedule(Self.delay) { [weak self] in
+            guard let self, self.generation == mine else { return }
+            self.armed = true
+        }
+    }
+
+    private var generation = 0
+}
+
+/// One device waiting to be accepted: the key on its own line, and a button that only works a moment after
+/// the row appears.
+struct AcceptRow: View {
+    let entry: DeviceActEntryWire
+    let host: String
+    let similar: String?
+    let notice: DeviceAdminModel.ActNotice?
+    let accept: () -> Void
+    let retry: (DeviceAdminModel.ActNotice.Retry) -> Void
+    @StateObject private var arming = AcceptArming()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(DeviceAdminCopy.letSend(name: entry.name, host: host)).font(.headline)
+            Text(DeviceAdminCopy.key(DeviceAdminCopy.fingerprintText(entry.fingerprint)))
+                .font(.system(.subheadline, design: .monospaced))
+            Text("Check it matches Settings \u{203A} Sending on the iPhone.").font(.subheadline).foregroundColor(.secondary)
+            if let similar {
+                Text(DeviceAdminCopy.similarName(similar)).font(.subheadline).foregroundColor(.orange)
+            }
+            HStack {
+                if let notice {
+                    Text(notice.text).font(.footnote).foregroundColor(.red).fixedSize(horizontal: false, vertical: true)
+                    if let r = notice.retry { Button(DeviceAdminCopy.tryAgain) { retry(r) } }
+                }
+                Spacer()
+                Button("Accept", action: accept).disabled(!arming.armed)
+            }
+        }
+        .onAppear { arming.appear() }
     }
 }

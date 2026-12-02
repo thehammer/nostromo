@@ -99,4 +99,304 @@ final class DeviceActivityViewModelTests: XCTestCase {
         model.activityFilter = "d2"
         XCTAssertEqual(model.visibleActivity.map(\.actionId), ["a40", "a30"])
     }
+
+    // MARK: Result words: what happened, and why
+
+    func testALostActionSaysTheTextMayHaveGoneInAndIsNotCalledRefused() {
+        for e in [entry(kind: "sent_message", result: "lost", reason: "may_have_reached"),
+                  entry(kind: "sent_message", result: "lost"),
+                  entry(kind: "sent_message", reason: "may_have_reached")] {
+            let text = DeviceAdminCopy.activityResult(e)
+            XCTAssertTrue(text.contains("may have gone in"), text)
+            XCTAssertFalse(text.contains("Refused"), text)
+        }
+    }
+
+    func testAnActionDroppedByAStopOrTheEndOfTheSessionReadsDroppedNotRefused() {
+        for result in ["refused", nil] {
+            let stopped = DeviceAdminCopy.activityResult(entry(kind: "sent_message", result: result, reason: "stopped_on_host"))
+            XCTAssertEqual(stopped, "Dropped: stopped on this Mac")
+            let ended = DeviceAdminCopy.activityResult(entry(kind: "sent_message", result: result, reason: "session_ended"))
+            XCTAssertEqual(ended, "Dropped: session ended")
+        }
+    }
+
+    func testARefusalReadsRefusedWithItsReasonInWords() {
+        let text = DeviceAdminCopy.activityResult(entry(kind: "sent_message", result: "refused", reason: "malformed"))
+        XCTAssertEqual(text, "Refused: not a valid request")
+    }
+
+    func testTheCountOnAStatusLineIsMoreChecksNotMoreRefused() {
+        let text = DeviceAdminCopy.activityResult(entry(kind: "status", suppressed: 3))
+        XCTAssertEqual(text, "(+3 more checks)")
+        let withResult = DeviceAdminCopy.activityResult(entry(kind: "status", result: "unknown", suppressed: 2))
+        XCTAssertTrue(withResult.hasSuffix("(+2 more checks)"), withResult)
+        XCTAssertFalse(withResult.lowercased().contains("refused"), withResult)
+    }
+
+    func testTheCountOnARefusalLineIsStillMoreRefused() {
+        XCTAssertEqual(DeviceAdminCopy.activityResult(entry(kind: "refused_action", reason: "rate_limited", suppressed: 4)),
+                       "Refused: too many (+4 more refused)")
+    }
+
+    // MARK: The line above the table
+
+    func testTheLineAboveTheTableSaysWhyThereAreNoRowsOnlyWhenTheLogWasNotRead() {
+        XCTAssertNil(DeviceActivityFormat.statusLine(for: .notAsked))
+        XCTAssertNil(DeviceActivityFormat.statusLine(for: .loaded))
+        XCTAssertEqual(DeviceActivityFormat.statusLine(for: .notAvailable), "Device activity is not available on this Mac.")
+        let couldNot = DeviceActivityFormat.statusLine(for: .couldNotRead)
+        XCTAssertEqual(couldNot, "Couldn't read the device activity. What is shown may be out of date.")
+    }
+
+    func testTheLineAboveTheTableFollowsWhatTheModelLoaded() {
+        let model = DeviceAdminModel(transport: nil, makeId: { "r1" })
+        model.connectionChanged(connected: true, devicesSupported: true)
+        model.requestActivity()
+        XCTAssertEqual(model.activityLoad, .couldNotRead, "a transport that sends nothing")
+        XCTAssertNotNil(DeviceActivityFormat.statusLine(for: model.activityLoad))
+        model.handle(.deviceActivity(DeviceActivityWire(requestId: "r1", entries: [])))
+        XCTAssertNil(DeviceActivityFormat.statusLine(for: model.activityLoad))
+    }
+}
+
+// MARK: - The daemon's own words for results and reasons
+
+/// The daemon's enums are read from its source (`src/ipc/act/mod.rs`), so a result or reason added there
+/// cannot reach this table as a wrong or generic sentence without a test failing.
+final class DeviceActivityDaemonEnumTests: XCTestCase {
+
+    private func repoRoot() -> URL {
+        URL(fileURLWithPath: #filePath)          // .../macOS/NostromoTests/DeviceActivityViewModelTests.swift
+            .deletingLastPathComponent()          // .../macOS/NostromoTests
+            .deletingLastPathComponent()          // .../macOS
+            .deletingLastPathComponent()          // repo root
+    }
+
+    private func daemonActSource() throws -> String {
+        try String(contentsOf: repoRoot().appendingPathComponent("src/ipc/act/mod.rs"), encoding: .utf8)
+    }
+
+    private func snake(_ camel: String) -> String {
+        var out = ""
+        for (i, ch) in camel.enumerated() {
+            if ch.isUppercase, i > 0 { out.append("_") }
+            out.append(contentsOf: String(ch).lowercased())
+        }
+        return out
+    }
+
+    /// The `"snake"` strings of the `ActRefusal::X => "snake"` arms.
+    private func daemonRefusals() throws -> [String] {
+        let source = try daemonActSource()
+        let regex = try NSRegularExpression(pattern: #"ActRefusal::[A-Za-z0-9]+\s*=>\s*"([a-z_]+)""#)
+        let range = NSRange(source.startIndex..., in: source)
+        return regex.matches(in: source, range: range).compactMap { m in
+            Range(m.range(at: 1), in: source).map { String(source[$0]) }
+        }
+    }
+
+    /// The variants of `enum ActState`, as serde's `snake_case` writes them.
+    private func daemonStates() throws -> [String] {
+        let source = try daemonActSource()
+        guard let start = source.range(of: "pub enum ActState {") else { return [] }
+        let body = source[start.upperBound...]
+        guard let end = body.range(of: "\n}") else { return [] }
+        let regex = try NSRegularExpression(pattern: #"^\s*([A-Z][A-Za-z0-9]*),\s*$"#, options: .anchorsMatchLines)
+        let block = String(body[..<end.lowerBound])
+        return regex.matches(in: block, range: NSRange(block.startIndex..., in: block)).compactMap { m in
+            Range(m.range(at: 1), in: block).map { snake(String(block[$0])) }
+        }
+    }
+
+    private func entry(result: String?, reason: String?) -> DeviceActivityEntryWire {
+        DeviceActivityEntryWire(ts: Date(timeIntervalSince1970: 1_800_000_000), deviceId: "d1", deviceName: "Ada's iPhone",
+                                kind: "refused_action", actionId: "a1", result: result, reason: reason)
+    }
+
+    func testTheParsersFindTheDaemonsEnumsSoTheChecksBelowAreNotVacuous() throws {
+        let refusals = try daemonRefusals(), states = try daemonStates()
+        XCTAssertGreaterThanOrEqual(refusals.count, 19, "refusals read: \(refusals)")
+        XCTAssertGreaterThanOrEqual(states.count, 9, "states read: \(states)")
+        XCTAssertTrue(refusals.contains("may_have_reached"))
+        XCTAssertTrue(states.contains("answered_elsewhere"))
+        XCTAssertTrue(states.contains("taken_back"))
+    }
+
+    func testEveryReasonTheDaemonCanWriteHasWordsHere() throws {
+        for reason in try daemonRefusals() {
+            XCTAssertNotNil(DeviceAdminCopy.reasonWords[reason], "no words for the daemon's reason `\(reason)`")
+        }
+    }
+
+    func testEveryResultTheDaemonCanWriteHasWordsHere() throws {
+        for state in try daemonStates() {
+            XCTAssertNotNil(DeviceAdminCopy.resultWords[state], "no words for the daemon's result `\(state)`")
+        }
+    }
+
+    func testNoReasonTheDaemonCanWriteFallsThroughToTheGenericSentence() throws {
+        for reason in try daemonRefusals() {
+            let generic = "Refused: " + reason.replacingOccurrences(of: "_", with: " ")
+            let explicit = DeviceAdminCopy.reasonWords[reason].map { "Refused: " + $0 }
+            for result in [nil, "refused"] {
+                let text = DeviceAdminCopy.activityResult(entry(result: result, reason: reason))
+                if explicit != generic {
+                    XCTAssertNotEqual(text, generic, "`\(reason)` (result \(result ?? "none")) reads as the generic fallback")
+                }
+                XCTAssertFalse(text.isEmpty, reason)
+            }
+        }
+    }
+}
+
+// MARK: - Timers, the host's name, the accept button's delay
+
+final class DeviceWindowHygieneTests: XCTestCase {
+
+    // MARK: ActivityPoller
+
+    private var timers: [Timer] = []
+    private var intervals: [TimeInterval] = []
+    private var ticks = 0
+
+    private func makePoller() -> ActivityPoller {
+        ActivityPoller(makeTimer: { [unowned self] interval, work in
+            let timer = Timer(timeInterval: interval, repeats: true) { _ in work() }
+            timers.append(timer)
+            intervals.append(interval)
+            return timer
+        }, tick: { [unowned self] in ticks += 1 })
+    }
+
+    func testThePollerIsNotPollingUntilTheWindowIsVisible() {
+        let poller = makePoller()
+        XCTAssertFalse(poller.isPolling)
+        XCTAssertTrue(timers.isEmpty)
+    }
+
+    func testBecomingVisibleStartsExactlyOneTimerEvenIfToldTwice() {
+        let poller = makePoller()
+        poller.setVisible(true)
+        poller.setVisible(true)
+        XCTAssertTrue(poller.isPolling)
+        XCTAssertEqual(timers.count, 1)
+        XCTAssertEqual(intervals, [10])
+    }
+
+    func testEachTickReadsTheLogWhileVisible() {
+        let poller = makePoller()
+        poller.setVisible(true)
+        timers[0].fire()
+        timers[0].fire()
+        XCTAssertEqual(ticks, 2)
+        XCTAssertTrue(timers[0].isValid)
+    }
+
+    func testHidingStopsThePollingAndTheTimerIsInvalidated() {
+        let poller = makePoller()
+        poller.setVisible(true)
+        poller.setVisible(false)
+        XCTAssertFalse(poller.isPolling)
+        XCTAssertFalse(timers[0].isValid)
+        poller.setVisible(false)   // harmless twice
+        XCTAssertFalse(poller.isPolling)
+    }
+
+    func testBeingVisibleAgainResumesWithAFreshTimer() {
+        let poller = makePoller()
+        poller.setVisible(true)
+        poller.setVisible(false)
+        poller.setVisible(true)
+        XCTAssertTrue(poller.isPolling)
+        XCTAssertEqual(timers.count, 2)
+        XCTAssertTrue(timers[1].isValid)
+    }
+
+    func testAPollerThatGoesAwayLeavesNoTimerRunning() {
+        var poller: ActivityPoller? = makePoller()
+        poller?.setVisible(true)
+        poller = nil
+        XCTAssertFalse(timers[0].isValid)
+    }
+
+    // MARK: The host's name
+
+    func testThisHostNameIsAShortNameWithNoDotsOrSpaces() {
+        let name = DeviceAdminCopy.thisHostName
+        XCTAssertFalse(name.isEmpty)
+        XCTAssertFalse(name.contains("."), name)
+        XCTAssertFalse(name.contains(" ") && name != "this Mac", name)
+    }
+
+    // MARK: Source
+
+    private func source(_ relative: String) throws -> String {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        return try String(contentsOf: root.appendingPathComponent(relative), encoding: .utf8)
+    }
+
+    func testTheDevicesWindowNoLongerAsksTheNetworkStackForTheHostsName() throws {
+        let window = try source("Nostromo/UI/DevicesWindow.swift")
+        XCTAssertFalse(window.isEmpty)
+        XCTAssertFalse(window.contains("ProcessInfo.processInfo.hostName"),
+                       "hostName can wait on a name lookup while a row draws")
+    }
+
+    func testTheActivityViewHasNoAlwaysOnTimerPublisher() throws {
+        let view = try source("Nostromo/UI/DeviceActivityView.swift")
+        XCTAssertFalse(view.isEmpty)
+        XCTAssertFalse(view.contains("Timer.publish"), "a static publisher keeps polling after the window closes")
+    }
+
+    // MARK: AcceptArming
+
+    func testTheAcceptButtonStartsDisarmed() {
+        XCTAssertFalse(AcceptArming().armed)
+    }
+
+    func testAnAppearingRowIsDisarmedAndArmsOnlyAfterItsDelay() {
+        let arming = AcceptArming()
+        var work: [() -> Void] = []
+        var delays: [TimeInterval] = []
+
+        arming.appear { delay, w in delays.append(delay); work.append(w) }
+
+        XCTAssertFalse(arming.armed, "right after the row appears")
+        XCTAssertEqual(delays, [1.0])
+        XCTAssertEqual(AcceptArming.delay, 1.0)
+        XCTAssertEqual(work.count, 1)
+        work[0]()
+        XCTAssertTrue(arming.armed)
+    }
+
+    func testAppearingAgainDisarmsAndAStaleClosureDoesNotArm() {
+        let arming = AcceptArming()
+        var work: [() -> Void] = []
+        arming.appear { _, w in work.append(w) }
+        work[0]()
+        XCTAssertTrue(arming.armed)
+
+        arming.appear { _, w in work.append(w) }
+        XCTAssertFalse(arming.armed, "a replaced row starts disarmed again")
+
+        work[0]()   // the first appearance's timer fires late
+        XCTAssertFalse(arming.armed, "a click aimed at the old row must not land on the new one")
+
+        work[1]()
+        XCTAssertTrue(arming.armed)
+    }
+
+    // MARK: AcceptRow's wiring
+    //
+    // The row's button cannot be found in a hosting view reliably (SwiftUI builds no accessibility tree without
+    // an assistive client, and a real click would race the one-second delay), so the wiring is pinned by a scan:
+    // the Accept button is disabled until `AcceptArming` says armed, and the row tells it when it appears.
+
+    func testTheAcceptRowsButtonIsWiredToTheArmingAndTheRowTellsItWhenItAppears() throws {
+        let window = try source("Nostromo/UI/DevicesWindow.swift")
+        XCTAssertTrue(window.contains(".disabled(!arming.armed)"), "Accept must stay disabled until armed")
+        XCTAssertTrue(window.contains("arming.appear()"), "the row must disarm and re-arm when it appears")
+        XCTAssertTrue(window.contains("Button(\"Accept\""), "the row still has its Accept button")
+    }
 }

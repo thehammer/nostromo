@@ -82,14 +82,27 @@ final class DeviceAdminModelTests: XCTestCase {
         model = makeModel(transport)
     }
 
+    /// Connecting asks the daemon for its acceptances, which takes a request id. That ask gets an id of its own
+    /// ("connect-ask"), so the tests' `r1`, `r2`, ... are still their own requests and never collide with it.
+    private final class IdCounter { var n = 0; var connecting = false }
+    private var counters: [ObjectIdentifier: IdCounter] = [:]
+
     private func makeModel(_ t: DeviceAdminTransport) -> DeviceAdminModel {
-        var n = 0
-        return DeviceAdminModel(transport: t, makeId: { n += 1; return "r\(n)" })
+        let counter = IdCounter()
+        let model = DeviceAdminModel(transport: t, makeId: {
+            if counter.connecting { return "connect-ask" }
+            counter.n += 1
+            return "r\(counter.n)"
+        })
+        counters[ObjectIdentifier(model)] = counter
+        return model
     }
 
     private func connect(_ m: DeviceAdminModel? = nil, level: String? = nil, pairFrom: [String] = []) {
         let m = m ?? model!
+        counters[ObjectIdentifier(m)]?.connecting = true
         m.connectionChanged(connected: true, devicesSupported: true)
+        counters[ObjectIdentifier(m)]?.connecting = false
         if let level { m.handle(.deviceAdminLevel(DeviceAdminLevelWire(level: level, pairFrom: pairFrom))) }
     }
 
@@ -396,10 +409,13 @@ final class DeviceAdminModelTests: XCTestCase {
         }
         let daemon = Daemon(expiry: expiry)
         var n = 0
-        let a = DeviceAdminModel(transport: daemon, makeId: { n += 1; return "a\(n)" })
-        let b = DeviceAdminModel(transport: daemon, makeId: { n += 1; return "b\(n)" })
+        var connecting = false   // connecting asks for acceptances, with an id that is not a pairing's
+        let a = DeviceAdminModel(transport: daemon, makeId: { if connecting { return "a-connect" }; n += 1; return "a\(n)" })
+        let b = DeviceAdminModel(transport: daemon, makeId: { if connecting { return "b-connect" }; n += 1; return "b\(n)" })
         daemon.onFrame = { a.handle($0); b.handle($0) }
+        connecting = true
         connect(a); connect(b)
+        connecting = false
         a.beginPairing(gesture: human)
         b.beginPairing(gesture: human)
         XCTAssertNotNil(showingCode(a))

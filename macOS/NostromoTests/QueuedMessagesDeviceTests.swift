@@ -220,3 +220,74 @@ final class QueuedMessagesDeviceTests: MouseQueueTestCase {
         XCTAssertNil(ChatSession.deviceName(inStopNote: ""))
     }
 }
+
+// The line above a focus's composer, as the pane wires it: it follows what the device model says about THIS
+// focus (who can send here), and goes when they cannot.
+
+final class ReplDeviceLineTests: XCTestCase {
+
+    private var tag = ""
+    private var repl: ReplView!
+    private var window: NSWindow!
+
+    override func setUp() {
+        super.setUp()
+        tag = "devline-\(UUID().uuidString)"
+        let world = FV4StoreWorld(self)
+        repl = ReplView(tag: tag, foldStore: world.store)
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 500), styleMask: [.titled],
+                          backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.animationBehavior = .none
+        repl.frame = NSRect(x: 0, y: 0, width: 700, height: 500)
+        window.contentView = repl
+        repl.layoutSubtreeIfNeeded()
+        modelFlushMain()
+    }
+
+    override func tearDown() {
+        window.orderOut(nil)
+        window.contentView = nil
+        AppStore.shared.session(for: tag).detach()
+        repl = nil
+        window = nil
+        super.tearDown()
+    }
+
+    func testTheLineAppearsWhenADeviceAttachesToThisFocusAndGoesWhenItLeaves() {
+        let model = DeviceAdminModel(transport: nil)
+        repl.bindDeviceLine(to: model)
+        modelFlushMain()
+        XCTAssertNil(repl.queuedView.deviceLineText)
+
+        model.handle(.focusDevicePresence(FocusDevicePresenceWire(tag: tag, devices: ["iPhone"])))
+        modelFlushMain()
+        XCTAssertEqual(repl.queuedView.deviceLineText, "iPhone can send here")
+        XCTAssertGreaterThan(repl.queuedView.preferredHeight, 0)
+
+        model.handle(.focusDevicePresence(FocusDevicePresenceWire(tag: tag, devices: [])))
+        modelFlushMain()
+        XCTAssertNil(repl.queuedView.deviceLineText)
+        XCTAssertEqual(repl.queuedView.preferredHeight, 0)
+    }
+
+    func testAnotherFocusesDeviceDoesNotShowHere() {
+        let model = DeviceAdminModel(transport: nil)
+        repl.bindDeviceLine(to: model)
+        model.handle(.focusDevicePresence(FocusDevicePresenceWire(tag: "someone-else-1", devices: ["iPhone"])))
+        modelFlushMain()
+        XCTAssertNil(repl.queuedView.deviceLineText)
+    }
+
+    func testSwitchingDeviceMessagesOffForThisFocusTakesTheLineAway() {
+        let model = DeviceAdminModel(transport: nil)
+        repl.bindDeviceLine(to: model)
+        model.handle(.focusDevicePresence(FocusDevicePresenceWire(tag: tag, devices: ["iPhone"])))
+        modelFlushMain()
+        XCTAssertNotNil(repl.queuedView.deviceLineText)
+
+        model.handle(.focusDeviceGates(FocusDeviceGatesWire(closed: [tag])))
+        modelFlushMain()
+        XCTAssertNil(repl.queuedView.deviceLineText, "they cannot send here while it is switched off")
+    }
+}

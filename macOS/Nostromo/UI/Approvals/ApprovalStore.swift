@@ -200,8 +200,13 @@ final class ApprovalStore {
             } else if frame.outcome == "allowed_by_your_rule", let toolUseId = frame.toolUseId {
                 setStatus(.allowedByYourRule, toolUseId: toolUseId, tag: frame.tag)
             }
-            end(frame.requestId, text: ApprovalDeviceAnswers.shared.take(frame.requestId)
-                .map(ApprovalDeviceText.answeredFrom) ?? Self.outcomeText(frame.outcome))
+            // A device can only ever answer a QUESTION (D2: no approval verb exists), and the daemon sets `by_device`
+            // on that path alone. Defence in depth: for any other request the name is dropped, so a tool-permission
+            // request never reads "Answered from <device>".
+            let isQuestion = entries[frame.requestId]?.request.toolName == ApprovalKinds.askUserQuestionTool
+            let device = ApprovalDeviceAnswers.shared.take(frame.requestId)
+            end(frame.requestId, text: (isQuestion ? device.map(ApprovalDeviceText.answeredFrom) : nil)
+                ?? Self.outcomeText(frame.outcome))
         case .preview(let frame):
             setPreview(frame)
         case .answerRefused(let frame):

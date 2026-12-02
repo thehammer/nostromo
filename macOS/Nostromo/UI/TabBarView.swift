@@ -183,6 +183,21 @@ class TabBarView: NSView {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.updateBadges() }
             .store(in: &cancellables)
+        AppStore.shared.deviceAdmin.$closedFocuses
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.updateBadges() }
+            .store(in: &cancellables)
+
+        // The daemon refused the per-focus switch, or could not save it: the menu cannot say so afterwards.
+        AppStore.shared.deviceAdmin.$focusNotices
+            .receive(on: DispatchQueue.main)
+            .scan((old: [String: DeviceAdminModel.ActNotice](), new: [String: DeviceAdminModel.ActNotice]())) { ($0.new, $1) }
+            .sink { change in
+                for (_, notice) in change.new where change.old.values.contains(notice) == false {
+                    AppStore.shared.onNotification?(notice.text, .warning)
+                }
+            }
+            .store(in: &cancellables)
 
         // Session health badges — update dots when any session's health changes
         AppStore.shared.$sessionHealth
@@ -506,7 +521,7 @@ class TabBarView: NSView {
         item.identifier = Self.deviceSendMenuId
         item.target = self
         item.representedObject = focus
-        item.state = AppStore.shared.deviceAdmin.isFocusOpenToDevices(focus.sessionTag) ? .off : .on
+        DeviceSendMenu.configure(item, tag: focus.sessionTag, model: AppStore.shared.deviceAdmin)
         return item
     }
 
@@ -734,12 +749,22 @@ private class RepoGroupView: NSView {
 }
 
 
+/// The focus menu's "Stop accepting messages from devices". Offered only once THIS connection's daemon has
+/// sent its gates: a Mac with no acceptance store (Tokyo, a work Mac, an older daemon) never does, and the
+/// item would do nothing there. The checkmark is the daemon's state, never the last click.
+enum DeviceSendMenu {
+    static func configure(_ item: NSMenuItem, tag: String, model: DeviceAdminModel) {
+        item.isHidden = !model.canSwitchFocusSend
+        item.state = model.isFocusOpenToDevices(tag) ? .off : .on
+    }
+}
+
 extension TabBarView: NSMenuDelegate {
     /// Refresh the Mother Notices checkmarks from the daemon's state each time a focus menu opens.
     func menuNeedsUpdate(_ menu: NSMenu) {
         if let deviceItem = menu.items.first(where: { $0.identifier == Self.deviceSendMenuId }),
            let focus = deviceItem.representedObject as? Focus {
-            deviceItem.state = AppStore.shared.deviceAdmin.isFocusOpenToDevices(focus.sessionTag) ? .off : .on
+            DeviceSendMenu.configure(deviceItem, tag: focus.sessionTag, model: AppStore.shared.deviceAdmin)
         }
         guard let item = menu.items.first(where: { $0.identifier == Self.noticeMenuId }),
               let sub = item.submenu, let focus = item.representedObject as? Focus else { return }

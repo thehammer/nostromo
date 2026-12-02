@@ -62,7 +62,7 @@ struct SidebarBadgeModel {
         }
         for (tag, label) in presence {
             registry.publish(tag: tag, sourceKey: Self.devicePresenceSource,
-                             badge: FocusBadge(detail: label, level: .info, accessibilityLabel: label))
+                             badge: FocusBadge(detail: label, level: .info, accessibilityLabel: label, devicePresence: label))
         }
         devicePresenceTags = Set(presence.keys)
     }
