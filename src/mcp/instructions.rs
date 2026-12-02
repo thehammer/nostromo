@@ -16,13 +16,16 @@
 //! Budget: BASE alone stays within 25 lines; with a kind part and the tracker
 //! line, at most 32 lines (`MAX_INSTRUCTIONS_LINES`, raised from 25 only as far
 //! as the kind parts need). Characters: `MAX_INSTRUCTIONS_CHARS` without a kind
-//! part, `MAX_KIND_INSTRUCTIONS_CHARS` with one (BASE is already 3.0k, so a part
+//! part, `MAX_KIND_INSTRUCTIONS_CHARS` with one (BASE is already 3.2k, so a part
 //! cannot fit under the old ceiling).
 
-/// Hard ceiling on the text without a kind part, dynamic line included.
-pub const MAX_INSTRUCTIONS_CHARS: usize = 3_200;
+/// Hard ceiling on the text without a kind part, dynamic line included. BASE
+/// alone is now 3,195 characters and the longest dynamic-line case is 3,323.
+/// Raised from 3,200 only as far as needed (to the next round 50): #611's
+/// `claim_pr` line and #615's own-focus pane line together.
+pub const MAX_INSTRUCTIONS_CHARS: usize = 3_350;
 
-/// Hard ceiling on the text when a kind part is present. BASE alone is 3,054
+/// Hard ceiling on the text when a kind part is present. BASE alone is 3,195
 /// characters and must stay byte-identical, so a part cannot fit under
 /// [`MAX_INSTRUCTIONS_CHARS`] together with the dynamic line; this is the
 /// smallest round ceiling that holds the parts.
