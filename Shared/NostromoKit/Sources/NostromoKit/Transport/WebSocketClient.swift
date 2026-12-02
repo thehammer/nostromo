@@ -14,8 +14,9 @@
 //   `Unauthorized` frame or close code 4001 → `.notPaired`, and stop: a revoked token will not come
 //   back, so reconnecting would only hammer the daemon.
 //
-// The phone never answers or changes anything over this transport: `OutboundPolicy` drops those
-// verbs before they are encoded onto the socket (B10, Q4, Q7).
+// The phone answers and changes nothing over this transport except through five signed Act verbs
+// (`OutboundPolicy.actDeviceTypes`, only for a device the Mac's human granted Act); `OutboundPolicy`
+// drops every other such verb before it is encoded onto the socket (B10, Q4, Q7).
 
 import Foundation
 import Combine
@@ -29,6 +30,7 @@ private let log = Logger(subsystem: "com.hammer.nostromo.ios", category: "WebSoc
 /// (approve, answer, Mother actions, the message queue, Perri actions, session send/interrupt,
 /// close pane, model set, ...) is dropped before it is encoded onto the socket (B10, Q4, Q7); the
 /// daemon would refuse it anyway, so the views hide the controls that would send it (`canMutate`).
+/// The one exception is the five signed Act verbs below, which are not network verbs.
 public enum OutboundPolicy {
     /// Wire `type` values the WebSocket transport may send (snake_case of the Rust variant names).
     public static let allowedTypes: Set<String> = [
@@ -60,8 +62,22 @@ public enum OutboundPolicy {
         "push_detail",
     ]
 
+    /// The Act verbs (phase 2): a paired device's, handled by the daemon's act pre-dispatch hook
+    /// for a paired device only (like `pairedDeviceTypes`), never for a network peer in general. They
+    /// are not network verbs, so they stay out of `allowedTypes` (which must equal `NETWORK_ALLOWED`).
+    /// Four are signed with the device's Secure Enclave key and refused by the daemon unless the
+    /// Mac's human granted Act; `device_act_status` is a read. Exactly these five;
+    /// `tests/ios_policy` pins the set against the daemon's `ACT_DEVICE_VERBS`.
+    public static let actDeviceTypes: Set<String> = [
+        "device_act_confirm",
+        "device_act_send",
+        "device_act_answer",
+        "device_act_stop",
+        "device_act_status",
+    ]
+
     public static func allows(type: String) -> Bool {
-        allowedTypes.contains(type) || pairedDeviceTypes.contains(type)
+        allowedTypes.contains(type) || pairedDeviceTypes.contains(type) || actDeviceTypes.contains(type)
     }
 }
 

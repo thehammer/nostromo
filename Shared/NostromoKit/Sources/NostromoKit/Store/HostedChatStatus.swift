@@ -7,8 +7,16 @@ import Foundation
 
 public enum HostedChatStatus {
 
-    public static func statusText(state: SessionState?, turns: [DaemonTurn], hasPendingDecision: Bool) -> String? {
-        if state == .awaitingPermission || hasPendingDecision { return HostedChatCopy.waitingForYou }
+    /// `waitingStallHost`: the host, when a tool-permission prompt waits on it (`ApprovalStall`); it
+    /// takes precedence, since only the host can answer it. `hasOpenQuestion`: an open question a
+    /// device may answer. "Waiting for you" is for the operator's own move: such a question, or
+    /// (from a daemon that tells no stalls) a permission awaited or a decision pending.
+    public static func statusText(state: SessionState?, turns: [DaemonTurn], hasPendingDecision: Bool,
+                                  waitingStallHost: String? = nil, hasOpenQuestion: Bool = false) -> String? {
+        if let waitingStallHost { return HostedChatCopy.waitingForApproval(waitingStallHost) }
+        if hasOpenQuestion || state == .awaitingPermission || hasPendingDecision {
+            return HostedChatCopy.waitingForYou
+        }
         switch state {
         case .midTurn:
             if let name = runningToolName(in: turns) { return HostedChatCopy.runningTool(name) }

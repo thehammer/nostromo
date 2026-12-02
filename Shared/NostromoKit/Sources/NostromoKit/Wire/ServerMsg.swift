@@ -192,6 +192,21 @@ public enum ServerMsg {
     /// The answer to `push_detail` (W16): whether an item still waits and, for a personal item, its first line.
     case pushDetail(PushDetailWire)
 
+    // ── device Act (phase 2): the grant and where this device's own actions stand ────────────
+    /// A human raised Act for this device: sign the grant and confirm it before `expiresAt`.
+    case deviceActOffer(DeviceActOfferWire)
+    /// Where this device's Act grant stands.
+    case deviceActState(DeviceActStateWire)
+    /// Where one of this device's actions stands on a host.
+    case deviceActResult(DeviceActResultWire)
+    // ── routed-attach frames (host-carrying, like `session_state`) ────────────────────────────
+    /// Where one of the attached focus's questions stands.
+    case sessionQuestionState(SessionQuestionStateWire)
+    /// A tool-permission prompt waits on the host, or was answered there. Read-only.
+    case sessionApprovalStall(SessionApprovalStallWire)
+    /// Whether the attached focus takes device messages right now.
+    case sessionDeviceGate(tag: String, open: Bool)
+
     case unknown
 }
 
@@ -459,9 +474,14 @@ public struct DaemonTurn: Codable {
     /// joined by a blank line, so a client that ignores this shows one readable bubble. Empty for
     /// an ordinary turn and for an older daemon.
     public let userParts:   [String]
+    /// The device (an iPhone, an iPad) the message of this turn was sent from, when one with Act
+    /// sent it. Nil for a turn typed on the host, for an older daemon and for a value that is not
+    /// a device description: it never costs the turn.
+    public let sentFrom:    SentFrom?
 
     public init(id: String, userInput: String, timestamp: String?, blocks: [DaemonTurnBlock],
-                isComplete: Bool, origin: TurnOriginWire? = nil, userParts: [String] = []) {
+                isComplete: Bool, origin: TurnOriginWire? = nil, userParts: [String] = [],
+                sentFrom: SentFrom? = nil) {
         self.id = id
         self.userInput = userInput
         self.timestamp = timestamp
@@ -469,6 +489,7 @@ public struct DaemonTurn: Codable {
         self.isComplete = isComplete
         self.origin = origin
         self.userParts = userParts
+        self.sentFrom = sentFrom
     }
 
     enum CodingKeys: String, CodingKey {
@@ -479,6 +500,7 @@ public struct DaemonTurn: Codable {
         case isComplete = "is_complete"
         case origin
         case userParts  = "user_parts"
+        case sentFrom   = "sent_from"
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -490,6 +512,7 @@ public struct DaemonTurn: Codable {
         try c.encode(isComplete, forKey: .isComplete)
         try c.encodeIfPresent(origin, forKey: .origin)
         try c.encode(userParts, forKey: .userParts)
+        try c.encodeIfPresent(sentFrom, forKey: .sentFrom)
     }
 
     public init(from decoder: Decoder) throws {
@@ -500,7 +523,8 @@ public struct DaemonTurn: Codable {
                   blocks: try c.decode([DaemonTurnBlock].self, forKey: .blocks),
                   isComplete: try c.decode(Bool.self, forKey: .isComplete),
                   origin: (try? c.decodeIfPresent(TurnOriginWire.self, forKey: .origin)) ?? nil,
-                  userParts: (try? c.decodeIfPresent([String].self, forKey: .userParts)) ?? [])
+                  userParts: (try? c.decodeIfPresent([String].self, forKey: .userParts)) ?? [],
+                  sentFrom: (try? c.decodeIfPresent(SentFrom.self, forKey: .sentFrom)) ?? nil)
     }
 }
 
@@ -509,13 +533,14 @@ extension DaemonTurn {
     func appending(_ block: DaemonTurnBlock) -> DaemonTurn {
         DaemonTurn(id: id, userInput: userInput, timestamp: timestamp,
                    blocks: blocks + [block], isComplete: isComplete, origin: origin,
-                   userParts: userParts)
+                   userParts: userParts, sentFrom: sentFrom)
     }
 
     /// Return a copy with `isComplete` set to `true`.
     func completed() -> DaemonTurn {
         DaemonTurn(id: id, userInput: userInput, timestamp: timestamp,
-                   blocks: blocks, isComplete: true, origin: origin, userParts: userParts)
+                   blocks: blocks, isComplete: true, origin: origin, userParts: userParts,
+                   sentFrom: sentFrom)
     }
 }
 
@@ -1106,6 +1131,7 @@ extension ServerMsg {
 
         if let pairing = decodePairingFrame(type_: type_, data: data) { return pairing }
         if let push = decodePushFrame(type_: type_, data: data) { return push }
+        if let act = decodeActFrame(type_: type_, data: data) { return act }
 
         switch type_ {
         case "welcome":
