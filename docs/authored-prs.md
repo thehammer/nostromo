@@ -512,9 +512,10 @@ required. Only a PR in the set is ever sent a check; a PR outside it costs nothi
   event facts; a claim covering the PR may hold them in a pending item, and what it holds is that cleaned,
   bounded name. It is never logged), the poll finding a held PR merged (a search departure included), and a successful **direct** Merge verb
   (an enqueue is not a merge; the queue's later merge arrives by relay or poll). A later merge restarts the wait, but a repo and base is re-checked **at most once per 2 minutes**
-  (`CHECK_COALESCE`): merges inside the window move the one pending check to the end of the window instead of
-  adding checks, so the fact is at most 2 minutes (plus the settle delay) stale. Ten merges 30 seconds apart cost
-  three or four reads, not ten.
+  (`CHECK_COALESCE`): merges inside the window move the one pending check instead of adding checks, and the
+  pending check is never pushed later than 2 minutes after the first merge that scheduled it, however steady
+  the stream (a merge every 3 seconds still gets a read every 2 minutes). So a merge reaches the fact within about 2 minutes
+  (plus the settle delay), however steady the stream. Ten merges 30 seconds apart cost three or four reads, not ten.
 - A moved head takes the PR out of the set anyway (Perri's verdict is for the old head): the fact is cleared and
   nothing else is needed.
 
@@ -544,10 +545,13 @@ stays READY).
 **The notice.** When a PR turns conflicting its linked focus is told through the auto-tell path above (opt-in
 `authored_prs_auto_tell`, one known owner, dedupe, the freshness rule, excluded organisations, no repeat after a
 restart). The conflict is folded into the PR's `attention_key` and pill: the pill is now
-`(needs you or conflicts) && …`. The key adds the full head and the base branch's tip, so a conflict is told once
-per (head, base tip) occurrence: a restart re-checks the set, finds the same head and tip and the told record, and
-says nothing; a further merge that moves the base while the PR still conflicts at the same head is a new occurrence
-and is told again. A PR with no conflict hashes exactly as before, so existing told records raise no new pills. The
+`(needs you or conflicts) && …`. The key adds the full head only, so a conflict is told once
+per head: a restart re-checks the set, finds the same head and the told record, and says nothing. A further merge
+that moves the base while the PR still conflicts at that head is not told again, and neither is a PR that stops
+conflicting and later conflicts again at the same head; a new head that conflicts is a new occurrence and is told.
+A PR with no conflict hashes exactly as before, so existing told records raise no new pills. (Records told before
+this rule hold a key that included the base's tip: a PR that is conflicting right now may be told once more under
+its new key after an upgrade.) The
 reason starts `conflicts with its base branch "<base>": update the branch and resolve the conflicts`, then any
 other facts; the base name is one cleaned line, defanged like a check name, capped. The message's line says the
 same. Freshness runs from the later of `updated_at` and `conflicts_checked_at`: GitHub does not move `updated_at`
