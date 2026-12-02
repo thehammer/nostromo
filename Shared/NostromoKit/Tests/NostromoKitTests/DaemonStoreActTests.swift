@@ -100,6 +100,7 @@ final class DaemonStoreActTests: XCTestCase {
         let actions = rig.store.hostedChatActions(host: "studio", tag: "cody-1")
         await unlock(rig)
         actions.draft = "unsent words"
+        rig.drafts.flush()
         XCTAssertTrue(rig.keyStore.hasKey)
         XCTAssertTrue(FileManager.default.fileExists(atPath: rig.draftsURL.path))
 

@@ -15,6 +15,11 @@
 // Retry re-sends the identical signed envelope (same action id, same `created_at_ms`); after 110
 // seconds it puts the text back as a new draft instead.
 //
+// A message "may have reached" the host when the host recorded it and stopped before it said how it
+// ended: its text is NOT put back in the box (sending from the box would make a new action id and
+// lose at-most-once); it stays in the list, and only a retry of the same envelope is offered.
+// A message with no answer 110 seconds after the tap is in doubt too, link up or not.
+//
 // A message that was sent when the link dropped is in doubt. On reconnect the phone asks the host
 // where it stands (one status read for the in-doubt ids): the answer is Delivered, Queued, Taken
 // back or Not sent, or "never received", which allows Retry under 110 s and says Expired after.
@@ -24,6 +29,9 @@
 
 import Foundation
 import Combine
+import os
+
+private let log = Logger(subsystem: "com.hammer.nostromo.ios", category: "ActActions")
 
 @MainActor
 public final class HostedChatActions: ObservableObject {
@@ -72,6 +80,13 @@ public final class HostedChatActions: ObservableObject {
     private var controls: [String: ControlTarget] = [:]
     /// Stops and answers that were sent and not answered when the link dropped.
     private var controlsInDoubt: Set<String> = []
+    /// When each control (Stop, answer) was tapped, on the monotonic clock.
+    private var controlTapped: [String: ContinuousClock.Instant] = [:]
+    /// Ids already asked about because no answer came in time (asked once, not every check).
+    private var overdueAsked: Set<String> = []
+    private var overdueTask: Task<Void, Never>?
+    /// How often the overdue check runs while something is waiting for an answer.
+    static let overdueCheckInterval: Duration = .seconds(5)
 
     private enum ControlTarget {
         case stop
@@ -175,6 +190,7 @@ public final class HostedChatActions: ObservableObject {
     /// about when the link is back.
     public func didBecomeActive() {
         guard !retired else { return }
+        checkOverdue()
         for i in messages.indices where !messages[i].state.isTerminal && !messages[i].transmitted {
             fail(at: i, clock.isWithinWindow(since: messages[i].tappedAt) ? .noConnection : .expired)
         }
@@ -202,7 +218,15 @@ public final class HostedChatActions: ObservableObject {
     public func retry(id: String) {
         guard let index = messages.firstIndex(where: { $0.id == id }),
               case .notSent = messages[index].state else { return }
+        // A stale timestamp cannot succeed on resend: after `expired` / `clock_skew` the text is a new
+        // draft (a refused action is not recorded as seen, so a new id is safe).
+        if case .notSent(.expired) = messages[index].state {
+            fail(at: index, .expired)
+            return
+        }
         guard clock.isWithinWindow(since: messages[index].tappedAt) else {
+            // "May have reached" is never turned into a new draft: only the same envelope may go.
+            if case .notSent(.mayHaveReached) = messages[index].state { return }
             fail(at: index, .expired)
             return
         }
@@ -246,11 +270,55 @@ public final class HostedChatActions: ObservableObject {
         }
     }
 
+    // MARK: - Overdue
+
+    /// Whether anything is still waiting for a first answer: a message or a control that was put on
+    /// the wire and nothing came back (the transport does not say whether a frame left).
+    public var hasUnfinished: Bool {
+        messages.contains { !$0.state.isTerminal } || !controls.isEmpty
+    }
+
+    /// Whether this object holds anything worth keeping when the operator opens another chat.
+    var hasState: Bool { !messages.isEmpty || stopProgress != nil || !answerProgress.isEmpty }
+
+    /// A message (or Stop, or answer) with no answer 110 seconds after the tap is in doubt, whether
+    /// or not the link is up: ask the host where it stands. Runs every few seconds by itself while
+    /// something waits; public so it can be driven by hand.
+    public func checkOverdue() {
+        guard !retired else { return }
+        var asked = false
+        for i in messages.indices where messages[i].state == .sending && messages[i].transmitted
+            && !overdueAsked.contains(messages[i].id) && !clock.isWithinWindow(since: messages[i].tappedAt) {
+            overdueAsked.insert(messages[i].id)
+            messages[i].inDoubt = true
+            asked = true
+        }
+        for (id, tapped) in controlTapped where !overdueAsked.contains(id)
+            && !clock.isWithinWindow(since: tapped) {
+            overdueAsked.insert(id)
+            controlsInDoubt.insert(id)
+            asked = true
+        }
+        if asked { askAboutDoubtful() }
+    }
+
+    private func scheduleOverdueCheck() {
+        guard overdueTask == nil else { return }
+        overdueTask = Task { @MainActor [weak self] in
+            while let self, !Task.isCancelled, self.hasUnfinished {
+                try? await Task.sleep(for: Self.overdueCheckInterval)
+                self.checkOverdue()
+            }
+            self?.overdueTask = nil
+        }
+    }
+
     // MARK: - End
 
     /// Ends this object: it hears nothing more and sends nothing more.
     func retire() {
         retired = true
+        overdueTask?.cancel()
         cancellables.removeAll()
     }
 
@@ -261,6 +329,8 @@ public final class HostedChatActions: ObservableObject {
         answerProgress = [:]
         controls = [:]
         controlsInDoubt = []
+        controlTapped = [:]
+        overdueAsked = []
         // A draft set to blank would remove its entry; the file itself is the store's to wipe.
         draft = ""
     }
@@ -288,8 +358,8 @@ public final class HostedChatActions: ObservableObject {
         guard let first = messages.first(where: { $0.id == id }) else { return }
         guard await mayProceed(tappedAt: first.tappedAt) else {
             // Too late (or no longer allowed) after the prompt: past 110 s the text comes back.
-            if let index = messages.firstIndex(where: { $0.id == id }), case .notSent = messages[index].state,
-               !clock.isWithinWindow(since: messages[index].tappedAt) {
+            if let index = messages.firstIndex(where: { $0.id == id }), case .notSent(let why) = messages[index].state,
+               why != .mayHaveReached, !clock.isWithinWindow(since: messages[index].tappedAt) {
                 fail(at: index, .expired)
             }
             return
@@ -307,6 +377,7 @@ public final class HostedChatActions: ObservableObject {
         guard let index = messages.firstIndex(where: { $0.id == id }) else { return }
         if actClient.transmit(envelope) == nil {
             messages[index].transmitted = true
+            scheduleOverdueCheck()
         } else {
             fail(at: index, .noConnection)
         }
@@ -316,6 +387,8 @@ public final class HostedChatActions: ObservableObject {
     private func fail(at index: Int, _ reason: NotSentReason) {
         messages[index].state = .notSent(reason)
         messages[index].inDoubt = false
+        // "May have reached": the message may already be in. Its text stays out of the box.
+        guard reason != .mayHaveReached else { return }
         if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { draft = messages[index].text }
     }
 
@@ -343,15 +416,30 @@ public final class HostedChatActions: ObservableObject {
             messages[index].state = .takenBack
             messages[index].inDoubt = false
         case .refused:
+            logRefusal(result.reason)
             fail(at: index, NotSentReason(refusal: result.reason))
         case .lost:
             fail(at: index, result.reason == .mayHaveReached ? .mayHaveReached : .couldNotDeliver)
-        case .unknown:
+        case .neverReceived:
             // Status only: the host never received it. Asked about, it is for a tap to re-send.
             guard messages[index].inDoubt else { return }
             fail(at: index, clock.isWithinWindow(since: messages[index].tappedAt) ? .noConnection : .expired)
+        case .unrecognized:
+            // A state this build does not know is not "never received": the message stays in doubt.
+            break
         case .stopped, .notRunning, .answered, .answeredElsewhere:
             break
+        }
+    }
+
+    /// `bad_proof` reads to the operator as "has not accepted this device" (the plan's words), but
+    /// it is a different fault: the host could not verify the signature. The log tells them apart.
+    /// No text, ids or keys in the line.
+    private func logRefusal(_ reason: ActRefusalReason?) {
+        if reason == .badProof {
+            log.error("act refused by host: bad_proof (signature not verified)")
+        } else if reason == .notAccepted {
+            log.info("act refused by host: not_accepted (host has not accepted this device)")
         }
     }
 
@@ -367,18 +455,23 @@ public final class HostedChatActions: ObservableObject {
 
     private func begin(control envelope: ActEnvelope, target: ControlTarget) {
         controls[envelope.actionId] = target
+        controlTapped[envelope.actionId] = clock.now()
         let progress = ControlProgress(actionId: envelope.actionId, state: .sending)
         switch target {
         case .stop:               stopProgress = progress
         case .answer(let key):    answerProgress[key] = progress
         }
-        if actClient.transmit(envelope) != nil { finish(control: envelope.actionId, .failed(.noConnection)) }
+        if actClient.transmit(envelope) != nil {
+            finish(control: envelope.actionId, .failed(.noConnection))
+        } else {
+            scheduleOverdueCheck()
+        }
     }
 
     private func applyControl(_ result: DeviceActResultWire, target: ControlTarget) {
         let state: ControlState
         switch result.state {
-        case .unknown:
+        case .neverReceived:
             // Status only: the host never received it.
             guard controlsInDoubt.contains(result.actionId) else { return }
             state = .failed(.noConnection)
@@ -386,7 +479,9 @@ public final class HostedChatActions: ObservableObject {
         case .notRunning:         state = .notRunning
         case .answered:           state = .answered(by: result.by ?? "", choice: result.choice)
         case .answeredElsewhere:  state = .answeredElsewhere(by: result.by ?? "", choice: result.choice)
-        case .refused:            state = .failed(NotSentReason(refusal: result.reason))
+        case .refused:
+            logRefusal(result.reason)
+            state = .failed(NotSentReason(refusal: result.reason))
         case .lost:               state = .failed(result.reason == .mayHaveReached ? .mayHaveReached : .couldNotDeliver)
         default:                  return
         }
@@ -396,6 +491,7 @@ public final class HostedChatActions: ObservableObject {
     private func finish(control actionId: String, _ state: ControlState) {
         guard let target = controls[actionId] else { return }
         controls[actionId] = nil
+        controlTapped[actionId] = nil
         controlsInDoubt.remove(actionId)
         switch target {
         case .stop:

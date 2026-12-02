@@ -68,10 +68,12 @@ public enum ActResultState: String, Equatable {
     case answered
     case answeredElsewhere = "answered_elsewhere"
     case lost
-    /// Status only: the satellite never received this id.
-    case unknown
+    /// Status only: the satellite never received this id. The literal wire value `"unknown"`.
+    case neverReceived = "unknown"
+    /// A state this build does not know. The message stays IN DOUBT: it is not "never received".
+    case unrecognized
 
-    init(wire: String) { self = ActResultState(rawValue: wire) ?? .unknown }
+    init(wire: String) { self = ActResultState(rawValue: wire) ?? .unrecognized }
 }
 
 /// `ActRefusal`: why an action was refused (or, with `lost`, why it is in doubt).
@@ -244,7 +246,7 @@ extension ServerMsg {
         let host: String?
         let tool_use_id: String?
         let turn_id: String
-        let block_index: Int
+        let block_index: UInt32
         let state: QuestionStateBody
 
         enum CodingKeys: String, CodingKey { case tag, host, tool_use_id, turn_id, block_index, state }
@@ -255,7 +257,8 @@ extension ServerMsg {
             host = try c.decodeIfPresent(String.self, forKey: .host)
             tool_use_id = try c.decodeIfPresent(String.self, forKey: .tool_use_id)
             turn_id = try c.decode(String.self, forKey: .turn_id)
-            block_index = try c.decode(Int.self, forKey: .block_index)
+            // A negative or oversized index fails this frame's decoding; it must not trap later.
+            block_index = try c.decode(UInt32.self, forKey: .block_index)
             // A state of a shape this client does not know is `unknown`, not a failed frame.
             state = (try? c.decode(QuestionStateBody.self, forKey: .state)) ?? QuestionStateBody()
         }
@@ -328,7 +331,7 @@ extension ServerMsg {
             }
             return .sessionQuestionState(SessionQuestionStateWire(
                 tag: m.tag, host: m.host,
-                key: QuestionKey(toolUseId: m.tool_use_id, turnId: m.turn_id, blockIndex: m.block_index),
+                key: QuestionKey(toolUseId: m.tool_use_id, turnId: m.turn_id, blockIndex: Int(m.block_index)),
                 state: state))
         case "session_approval_stall":
             guard let m = try? dec.decode(StallWrapper.self, from: data) else { return .unknown }

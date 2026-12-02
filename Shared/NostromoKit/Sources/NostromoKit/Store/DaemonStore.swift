@@ -326,6 +326,15 @@ public final class DaemonStore: ObservableObject {
     private let chatCache: HostedChatCache?
     /// The one hosted chat that may be attached at a time, with its link/roster subscription.
     private var hostedChat: (store: HostedChatStore, actions: HostedChatActions, links: [AnyCancellable])?
+    /// The outgoing state of chats the operator has moved away from, oldest first, so a message still
+    /// in flight gets its final state (a late refusal returns the text to that chat's draft, a late
+    /// delivery shows when the operator comes back). Only chats that hold something are kept, and at
+    /// most `maxRetainedChats` of them (each holds at most `HostedChatActions.maxMessages` messages):
+    /// past that the oldest is let go, in-flight or not.
+    private var retainedActions: [HostedChatActions] = []
+    public static let maxRetainedChats = 4
+    /// How many left-behind chats are kept now.
+    var retainedChatCount: Int { retainedActions.count }
     /// The on-disk unsent drafts of the Act tier, or `nil`.
     private let actDrafts: ActDraftStore?
     private let deviceActClient: DeviceActClient
@@ -602,6 +611,11 @@ public final class DaemonStore: ObservableObject {
         hostedChat?.actions.wipe()
         hostedChat?.actions.retire()
         hostedChat = nil
+        for kept in retainedActions {
+            kept.wipe()
+            kept.retire()
+        }
+        retainedActions = []
         chatCache?.wipe()
         // Nothing of Act survives a wipe: the key, the session, the unsent drafts.
         deviceActStore.unpaired()
@@ -1117,7 +1131,11 @@ extension DaemonStore {
     /// coming back to `.active` settles what never went out.
     public func scenePhaseChanged(to phase: ScenePhase) {
         actSession.scenePhaseChanged(to: phase)
-        if phase == .active { hostedChat?.actions.didBecomeActive() }
+        if phase == .background { actDrafts?.flush() }
+        if phase == .active {
+            hostedChat?.actions.didBecomeActive()
+            for kept in retainedActions { kept.didBecomeActive() }
+        }
     }
 
     /// The screen locked (`protectedDataWillBecomeUnavailableNotification`): the Act session ends.
@@ -1131,11 +1149,16 @@ extension DaemonStore {
             return (current.store, current.actions)
         }
         hostedChat?.store.retire()
-        hostedChat?.actions.retire()
+        if let previous = hostedChat?.actions { retain(previous) }
         let created = HostedChatStore(host: host, tag: tag, client: client, cache: chatCache)
-        let actions = HostedChatActions(host: host, tag: tag, transport: client, client: deviceActClient,
+        let actions: HostedChatActions
+        if let index = retainedActions.firstIndex(where: { $0.host == host && $0.tag == tag }) {
+            actions = retainedActions.remove(at: index)
+        } else {
+            actions = HostedChatActions(host: host, tag: tag, transport: client, client: deviceActClient,
                                         store: deviceActStore, session: actSession,
                                         clock: deviceActStore.clock, drafts: actDrafts)
+        }
         let link = Publishers.CombineLatest($connected, $hostRoster)
             .sink { [weak created] connected, roster in
                 created?.update(connected: connected, hostPresent: roster.records[host]?.connected == true)
@@ -1146,6 +1169,19 @@ extension DaemonStore {
             }
         hostedChat = (created, actions, [link, feed])
         return (created, actions)
+    }
+
+    /// Keeps the outgoing state of a chat the operator left, when it holds anything; lets go of the
+    /// oldest kept chat beyond the bound.
+    private func retain(_ actions: HostedChatActions) {
+        guard actions.hasState else {
+            actions.retire()
+            return
+        }
+        retainedActions.append(actions)
+        while retainedActions.count > Self.maxRetainedChats {
+            retainedActions.removeFirst().retire()
+        }
     }
 
     /// Record `paneId`'s scroll-restore key for `tag`.

@@ -45,6 +45,8 @@ public enum ActTransmitRefusal: Equatable {
 public enum ActSignError: Error, Equatable {
     /// This device has no credential (so no device id to sign for).
     case noIdentity
+    /// A question index that does not fit the wire (never from a decoded frame).
+    case badQuestion
 }
 
 @MainActor
@@ -100,6 +102,8 @@ public final class DeviceActClient {
 
     func signAnswer(host: String, tag: String, question: QuestionKey, option: QuestionOption,
                     signer: any ActSigner) throws -> ActEnvelope {
+        guard let wireBlock = UInt32(exactly: question.blockIndex),
+              let wireOption = UInt32(exactly: option.index) else { throw ActSignError.badQuestion }
         let body = ActProof.answerBody(toolUseId: question.toolUseId, turnId: question.turnId,
                                        blockIndex: question.blockIndex, optionIndex: option.index,
                                        optionLabel: option.label)
@@ -107,7 +111,7 @@ public final class DeviceActClient {
         let proof = ActProofWire(actionId: id, createdAtMs: at, sig: sig)
         let message = ClientDeviceActAnswer(
             host: host, tag: tag, toolUseId: question.toolUseId, turnId: question.turnId,
-            blockIndex: UInt32(question.blockIndex), optionIndex: UInt32(option.index),
+            blockIndex: wireBlock, optionIndex: wireOption,
             optionLabel: option.label, proof: proof)
         return ActEnvelope(kind: .answer, host: host, tag: tag, actionId: id, createdAtMs: at,
                            message: .answer(message))

@@ -276,7 +276,7 @@ final class HostedChatActionsTests: XCTestCase {
         feed(setup, id, .delivered)
         let later: [(ActResultState, ActRefusalReason?)] = [
             (.queued, nil), (.takenBack, nil), (.refused, .rateLimited), (.lost, nil), (.lost, .mayHaveReached),
-            (.unknown, nil),
+            (.neverReceived, nil), (.unrecognized, nil),
         ]
 
         for (next, reason) in later {
@@ -1083,6 +1083,7 @@ final class HostedChatActionsTests: XCTestCase {
     func testWipingTheDraftStoreRemovesTheFile() async throws {
         let (setup, drafts, url) = try await draftSetup(self)
         setup.actions.draft = "something"
+        drafts.flush()
         XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
 
         drafts.wipe()
@@ -1092,9 +1093,10 @@ final class HostedChatActionsTests: XCTestCase {
     }
 
     func testTheDraftFileIsExcludedFromBackup() async throws {
-        let (setup, _, url) = try await draftSetup(self)
+        let (setup, drafts, url) = try await draftSetup(self)
 
         setup.actions.draft = "something"
+        drafts.flush()
 
         let values = try url.resourceValues(forKeys: [.isExcludedFromBackupKey])
         XCTAssertEqual(values.isExcludedFromBackup, true)

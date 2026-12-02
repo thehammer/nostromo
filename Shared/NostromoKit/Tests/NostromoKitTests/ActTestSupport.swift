@@ -162,6 +162,8 @@ final class ActRig {
     static let serverTimeMs: UInt64 = 1_795_000_000_000
 
     let privateKey: P256.Signing.PrivateKey
+    /// `UIApplication.protectedDataDidBecomeAvailableNotification`, by hand.
+    let protectedData: PassthroughSubject<Void, Never>
     let transport: ActFakeTransport
     let keyStore: SoftwareActKeyStore
     let authenticator: FakeAuthenticator
@@ -175,9 +177,10 @@ final class ActRig {
     /// `hasKey`: the key store holds this device's key (otherwise it is empty). `active`: the app's
     /// scene phase is `.active` (otherwise it is left at the session's `.inactive` default).
     init(hasKey: Bool = true, connected: Bool = true, features: Set<String> = ["act"], active: Bool = true,
-         deviceName: String = "Ada's iPhone", hasCredential: Bool = true) {
+         deviceName: String = "Ada's iPhone", hasCredential: Bool = true, keyReadable: Bool = true) {
         let key = P256.Signing.PrivateKey()
         let keys = SoftwareActKeyStore(key: hasKey ? key : nil)
+        keys.failLoad = !keyReadable
         let transport = ActFakeTransport()
         transport.connectedSubject.send(connected)
         transport.features = features
@@ -189,11 +192,14 @@ final class ActRig {
                                           serverId: "srv-1", name: deviceName)
         let client = DeviceActClient(transport: transport, session: session, clock: clock,
                                      deviceId: { hasCredential ? credential.deviceId : nil })
+        let protectedData = PassthroughSubject<Void, Never>()
         let store = DeviceActStore(transport: transport, client: client, session: session, keyStore: keys,
                                    authenticator: authenticator, clock: clock,
                                    credential: { hasCredential ? credential : nil },
+                                   protectedDataAvailable: protectedData.eraseToAnyPublisher(),
                                    now: { [time] in time.date })
         if active { session.scenePhaseChanged(to: .active) }
+        self.protectedData = protectedData
         self.privateKey = key
         self.transport = transport
         self.keyStore = keys

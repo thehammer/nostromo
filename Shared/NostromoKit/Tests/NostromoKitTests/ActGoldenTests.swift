@@ -176,7 +176,7 @@ final class ActGoldenTests: XCTestCase {
             ("device_act_result.stopped.json", .stopped, nil),
             ("device_act_result.answered.json", .answered, nil),
             ("device_act_result.answered_elsewhere.json", .answeredElsewhere, nil),
-            ("device_act_result.unknown.json", .unknown, nil),
+            ("device_act_result.unknown.json", .neverReceived, nil),
             ("device_act_result.lost.json", .lost, .mayHaveReached),
             ("device_act_result.refused.expired.json", .refused, .expired),
             ("device_act_result.refused.file_mention.json", .refused, .fileMention),
