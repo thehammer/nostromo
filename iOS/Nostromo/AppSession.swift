@@ -130,7 +130,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
     }
 
     /// `Application Support/Nostromo/act-drafts.json`, beside the content cache.
-    static func actDraftsURL() -> URL {
+    nonisolated static func actDraftsURL() -> URL {
         ContentCache.defaultURL().deletingLastPathComponent().appendingPathComponent("act-drafts.json")
     }
 
