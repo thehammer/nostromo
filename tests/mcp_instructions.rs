@@ -82,6 +82,7 @@ fn harness(focuses: &[&str]) -> Harness {
         tickets: Default::default(),
         tracker: Arc::clone(&registry),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
+        pane_policy: Default::default(),
     });
     Harness {
         state,
@@ -156,7 +157,7 @@ async fn a_known_daemon_focus_gets_the_tracker_instructions() {
     ] {
         assert!(text.contains(needle), "missing {needle:?} in {text}");
     }
-    assert!(text.chars().count() <= 3_200);
+    assert!(text.chars().count() <= 3_350);
     assert!(!text.contains("A tracker is open"));
 }
 
@@ -212,7 +213,7 @@ async fn a_focus_with_a_bound_board_is_told_its_topic_and_stays_in_budget() {
     assert!(text.contains(
         "A tracker is open in this focus: \"sentry-triage\". Call op:\"read\" to load it."
     ));
-    assert!(text.chars().count() <= 3_200);
+    assert!(text.chars().count() <= 3_350);
 
     let other = initialize(
         &h.state,

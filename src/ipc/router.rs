@@ -2389,6 +2389,7 @@ mod tests {
             content,
             freshness: None,
             address: None,
+            author: None,
         };
         // A routed attach is a chat: neither a document pane (local-only) nor
         // plain text pane content is carried.

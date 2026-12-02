@@ -142,6 +142,7 @@ async fn reconnecting_client_gets_layout_and_live_pane_content_replayed() {
         tickets: Default::default(),
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
+        pane_policy: Default::default(),
     };
     let state = McpSharedState::for_daemon(backend);
 
@@ -273,6 +274,7 @@ async fn a_pane_bound_to_get_file_does_not_deadlock_a_reconnecting_client() {
         tickets: Default::default(),
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
+        pane_policy: Default::default(),
     };
     let state = McpSharedState::for_daemon(backend);
 
@@ -383,6 +385,7 @@ async fn fresh_registry_after_simulated_restart_has_bound_pane_content_ready_wit
         tickets: Default::default(),
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
+        pane_policy: Default::default(),
     };
     let state = McpSharedState::for_daemon(backend);
 

@@ -1094,6 +1094,34 @@ pub struct PaneAddress {
     pub reason: Option<String>,
 }
 
+/// Who authored the content of a `ServerMsg::PaneContent`, and whether that
+/// author's focus keeps it off the network (A2UI PRD rule T7: the audience is
+/// the stricter of the pane's focus and the author's).
+///
+/// Stamped by the daemon at send time, from the AUTHOR's focus: the focus the
+/// calling session is placed in. That placement is the `pty_id` the MCP client
+/// sends in its hello line, which a session can choose today (see
+/// `.claude/bugs/open/2026-12-01-mcp-caller-identity-is-self-declared-a-session-can-claim-another-focus-s-pty-id.md`),
+/// so the stamp is as honest as that identity: it is never taken from a tool
+/// argument, but a session that claims another focus's `pty_id` is stamped as
+/// that focus. `local_only` is the classification as it was
+/// then and travels with every stored or replayed copy of the frame: it does
+/// not relax when the author's focus later becomes ordinary. (A focus that
+/// becomes sensitive later still tightens it: see `peer::may_receive`.)
+///
+/// `None` on the frame means the daemon itself authored the content (a live
+/// source's repaint), which the target focus's own classification covers. A
+/// caller the daemon cannot place at all is stamped with an empty `tag` and
+/// `local_only: true`, never `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneAuthor {
+    /// The focus tag of the session that wrote the content.
+    pub tag: String,
+    /// The author's focus was sensitive, PHI-scoped or on a work-egress host
+    /// when this was sent: a network peer never receives the content.
+    pub local_only: bool,
+}
+
 // ── ambient activity (activity-path wedge) ───────────────────────────────────
 
 /// Wire projection of one `activity::store::ActivityStream` — a focus's main
@@ -3539,6 +3567,12 @@ pub enum ServerMsg {
         /// to point at.
         #[serde(skip_serializing_if = "Option::is_none", default)]
         address: Option<PaneAddress>,
+        /// Who wrote the content and what their focus allows (T7). `None`
+        /// for content the daemon authored itself and for frames from an
+        /// older daemon; a network peer's audience for a frame that has one
+        /// is the stricter of this and the pane's own focus.
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        author: Option<PaneAuthor>,
     },
 
     /// The daemon announces an agent-spawned focus (via `create_focus`) so every
@@ -5316,6 +5350,7 @@ mod tests {
             },
             freshness: None,
             address: None,
+            author: None,
         });
         round_trip_server(ServerMsg::PaneContent {
             tag: "mother".into(),
@@ -5325,6 +5360,7 @@ mod tests {
             },
             freshness: None,
             address: None,
+            author: None,
         });
         round_trip_server(ServerMsg::FocusCreated {
             meta: FocusMeta {
@@ -5365,6 +5401,7 @@ mod tests {
                 badly_stale: true,
             }),
             address: None,
+            author: None,
         });
     }
 
@@ -5378,6 +5415,7 @@ mod tests {
             },
             freshness: None,
             address: None,
+            author: None,
         });
     }
 
@@ -5401,6 +5439,7 @@ mod tests {
                 content,
                 freshness,
                 address,
+                ..
             } => {
                 assert_eq!(tag, "perri");
                 assert_eq!(pane_id, "queue");
@@ -5674,6 +5713,7 @@ mod tests {
                 emphasis: vec![],
                 reason: Some("opened from the queue".into()),
             }),
+            author: None,
         });
     }
 
@@ -6024,6 +6064,7 @@ mod tests {
             },
             freshness: None,
             address: None,
+            author: None,
         });
     }
 
@@ -6865,6 +6906,7 @@ mod tests {
             },
             freshness: None,
             address: None,
+            author: None,
         });
 
         round_trip_server(ServerMsg::PaneContent {
@@ -6896,6 +6938,7 @@ mod tests {
             },
             freshness: None,
             address: None,
+            author: None,
         });
 
         // The too_large gate: empty files, changed_files carried separately.
@@ -6911,6 +6954,7 @@ mod tests {
             },
             freshness: None,
             address: None,
+            author: None,
         });
     }
 
@@ -9985,6 +10029,7 @@ mod terminal_wire_tests {
             },
             freshness: None,
             address: None,
+            author: None,
         });
         assert_eq!(v["content"]["kind"], "terminal");
         assert!(v["content"].get("environment").is_none(), "{v}");
@@ -10383,6 +10428,7 @@ mod huey_document_wire_tests {
             content: full_document(),
             freshness: None,
             address: None,
+            author: None,
         };
         let v = serde_json::to_value(&msg).unwrap();
         assert_eq!(v["type"], "pane_content");

@@ -160,9 +160,10 @@ fn a_phi_scope_is_built_only_by_the_satellite_forwarder_and_the_push_detail_from
     let sources = non_test_sources();
     assert_eq!(
         files_containing(&sources, "PhiScope::new("),
-        ["ipc/uplink.rs", "push/detail.rs"],
+        ["ipc/uplink.rs", "mcp/tools/pane_scope.rs", "push/detail.rs"],
         "a new place that builds a PhiScope must take its list from the config's resolution, \
-         and be added here on purpose"
+         and be added here on purpose (`pane_scope.rs` judges an agent-authored pane's author \
+         with the satellite's resolved list, `PaneWritePolicy::phi_repos`)"
     );
     for (rel, code) in &sources {
         for arg in call_arguments(code, "PhiScope::new(") {

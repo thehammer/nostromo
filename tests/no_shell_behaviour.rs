@@ -179,6 +179,7 @@ impl World {
             tickets: Default::default(),
             tracker: Arc::clone(&registry),
             terminals: TerminalAgentApi::new(Arc::clone(&terminals)),
+            pane_policy: Default::default(),
         });
         registry.set_caller_facts(
             TAG,

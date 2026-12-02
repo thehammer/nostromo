@@ -20,7 +20,7 @@ use crate::mcp::state::McpSharedState;
 // which made that rule decide *which PR a request resolves against*; two
 // copies of a rule that load-bearing is a drift waiting to happen.
 use crate::mcp::tools::apply_layout::target_tag;
-use crate::mcp::tools::terminal;
+use crate::mcp::tools::{pane_scope, terminal};
 
 /// Handle `nostromo.create_pane`.
 pub async fn create_pane(state: &McpSharedState, args: &Value, pty_id: Option<&str>) -> Value {
@@ -51,6 +51,10 @@ pub async fn create_pane(state: &McpSharedState, args: &Value, pty_id: Option<&s
         return json!({ "error": "unidentified_caller" });
     };
     let tag = tag.to_string();
+    // Own focus only (unless QA allows more), before the registry is touched.
+    if let Err(refusal) = pane_scope::authorize(daemon, "nostromo.create_pane", pty_id, &tag) {
+        return refusal;
+    }
 
     let result = {
         let mut reg = daemon.pane_registry.lock().unwrap();
@@ -87,6 +91,10 @@ pub async fn reset_panes(state: &McpSharedState, args: &Value, pty_id: Option<&s
         return json!({ "error": "unidentified_caller" });
     };
     let tag = tag.to_string();
+    // Own focus only (unless QA allows more), before the registry is touched.
+    if let Err(refusal) = pane_scope::authorize(daemon, "nostromo.reset_panes", pty_id, &tag) {
+        return refusal;
+    }
 
     let result = {
         let mut reg = daemon.pane_registry.lock().unwrap();

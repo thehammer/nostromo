@@ -1759,6 +1759,7 @@ impl Mcp {
                 tickets: TicketRegistryState::default(),
                 tracker: Default::default(),
                 terminals: w.api.clone(),
+                pane_policy: Default::default(),
             }),
             rt: tokio::runtime::Builder::new_current_thread()
                 .build()

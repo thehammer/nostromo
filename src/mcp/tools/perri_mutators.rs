@@ -33,11 +33,12 @@ use tracing::warn;
 
 use crate::data::{perri_current_pr, perri_pr::PrSnapshots};
 use crate::ipc::pane_registry::PaneRegistry;
-use crate::ipc::protocol::{PaneContentWire, PaneFreshness};
-use crate::mcp::pane_sources::{broadcast_loading_if_first_paint, broadcast_pane_content};
+use crate::ipc::protocol::{PaneAuthor, PaneContentWire, PaneFreshness};
+use crate::mcp::pane_sources::{broadcast_loading_if_first_paint_as, broadcast_pane_content_as};
 use crate::mcp::state::DaemonMcpBackend;
 use crate::mcp::state::McpSharedState;
 use crate::mcp::tools::apply_layout::{self, SOURCE_CURRENT_PR, SOURCE_PR_QUEUE};
+use crate::mcp::tools::pane_scope;
 use crate::mcp::tools::show;
 
 // ── handlers ─────────────────────────────────────────────────────────────────
@@ -166,6 +167,23 @@ async fn load_pr_daemon(
             "detail": "perri.load_pr pins the PR under review to a focus; pass `view_id` or connect with a pty_id",
         });
     };
+    // Perri's own tools keep working across focuses (the coordinator loads a PR
+    // in Perri's focus): never refused for it. What this causes to be shown is
+    // still stamped with the caller as its author (T7).
+    //
+    // `highlights` is the exception: it is free text the caller wrote, pushed
+    // as pane content into whatever focus `view_id` names, so it is agent-
+    // authored pane content like `set_pane_content`'s and takes the same
+    // own-focus rule (or the QA flag). Refused before anything is written,
+    // unbound or sent. An unidentified caller is refused `unidentified_caller`.
+    let author = if highlights.is_some() {
+        match pane_scope::authorize(daemon, "perri.load_pr", pty_id, &tag) {
+            Ok(author) => Some(author),
+            Err(refusal) => return refusal,
+        }
+    } else {
+        Some(pane_scope::author_of_caller(daemon, pty_id))
+    };
 
     if let Err(e) = perri_current_pr::write_pointer(&state_dir, &tag, number, repo, highlights) {
         // A tag that isn't a safe filename is the caller's error, not an I/O
@@ -214,7 +232,7 @@ async fn load_pr_daemon(
     // conversation, diff or ticket from the queue row.
     let perri_focus = show::is_perri_focus(daemon, &tag);
     if !perri_focus && had_review_tabs && !show::has_review_tabs(daemon, &tag) {
-        show::recreate_detail_region_for_pr(daemon, &tag, repo, number);
+        show::recreate_detail_region_for_pr(daemon, author.as_ref(), &tag, repo, number);
     }
 
     // D1/D2: resolve which of the focus's *live* panes load_pr may push its
@@ -247,6 +265,7 @@ async fn load_pr_daemon(
             // D3: highlights are the pane's final content — no fetch, no wait.
             push_content_to_all(
                 daemon,
+                author.as_ref(),
                 &tag,
                 &targets,
                 PaneContentWire::Text {
@@ -262,11 +281,12 @@ async fn load_pr_daemon(
             {
                 let mut reg = daemon.pane_registry.lock().unwrap();
                 for pane in &targets {
-                    reg.bind_source(&tag, pane, SOURCE_CURRENT_PR);
+                    reg.bind_source_authored(&tag, pane, SOURCE_CURRENT_PR, None, author.clone());
                 }
             }
             push_content_to_all(
                 daemon,
+                author.as_ref(),
                 &tag,
                 &targets,
                 PaneContentWire::Loading,
@@ -297,6 +317,7 @@ async fn load_pr_daemon(
                         let fr = apply_layout::freshness(SOURCE_CURRENT_PR, state, Some(&tag));
                         push_content_to_all(
                             daemon,
+                            author.as_ref(),
                             &tag,
                             &targets,
                             content,
@@ -310,6 +331,7 @@ async fn load_pr_daemon(
                         }
                         push_content_to_all(
                             daemon,
+                            author.as_ref(),
                             &tag,
                             &targets,
                             PaneContentWire::Error {
@@ -327,6 +349,7 @@ async fn load_pr_daemon(
                 pending = Some(matched);
                 push_content_to_all(
                     daemon,
+                    author.as_ref(),
                     &tag,
                     &targets,
                     PaneContentWire::Text {
@@ -435,6 +458,8 @@ async fn clear_current_pr_daemon(
             "detail": "perri.clear_current_pr clears one focus's PR under review; pass `view_id` or connect with a pty_id",
         });
     };
+    // As in `load_pr`: not refused across focuses, but stamped with its author.
+    let author = Some(pane_scope::author_of_caller(daemon, pty_id));
 
     if let Err(e) = perri_current_pr::clear_pointer(&state_dir, &tag) {
         return json!({ "error": e.code(), "detail": e.to_string() });
@@ -492,16 +517,17 @@ async fn clear_current_pr_daemon(
         let mut reg = daemon.pane_registry.lock().unwrap();
         for pane in &pr_panes {
             if reg.source_for(&tag, pane).is_none() {
-                reg.bind_source(&tag, pane, SOURCE_CURRENT_PR);
+                reg.bind_source_authored(&tag, pane, SOURCE_CURRENT_PR, None, author.clone());
             }
         }
         for pane in &queue_panes {
-            reg.bind_source(&tag, pane, SOURCE_PR_QUEUE);
+            reg.bind_source_authored(&tag, pane, SOURCE_PR_QUEUE, None, author.clone());
         }
     }
 
     push_content_to_all(
         daemon,
+        author.as_ref(),
         &tag,
         &pr_panes,
         PaneContentWire::Text {
@@ -514,6 +540,7 @@ async fn clear_current_pr_daemon(
     if !queue_panes.is_empty() {
         push_content_to_all(
             daemon,
+            author.as_ref(),
             &tag,
             &queue_panes,
             PaneContentWire::Loading,
@@ -526,13 +553,22 @@ async fn clear_current_pr_daemon(
         match apply_layout::fetch(SOURCE_PR_QUEUE, state, apply_layout::FetchArgs::default()) {
             Ok(content) => {
                 let fr = apply_layout::freshness(SOURCE_PR_QUEUE, state, Some(&tag));
-                push_content_to_all(daemon, &tag, &queue_panes, content, Some(fr), &mut warnings);
+                push_content_to_all(
+                    daemon,
+                    author.as_ref(),
+                    &tag,
+                    &queue_panes,
+                    content,
+                    Some(fr),
+                    &mut warnings,
+                );
             }
             Err(e) => {
                 for pane in &queue_panes {
                     warnings.push(json!({ "pane_id": pane, "error": e.code() }));
                     push_pane_content(
                         daemon,
+                        author.as_ref(),
                         &tag,
                         pane,
                         PaneContentWire::Error {
@@ -663,9 +699,10 @@ fn load_pr_targets(reg: &PaneRegistry, tag: &str) -> Vec<String> {
 /// Delegates the actual send to the D5 choke point: a `Loading` push goes
 /// through [`broadcast_loading_if_first_paint`] (so a pane that's already
 /// showing content never sees a spinner), everything else goes through
-/// [`broadcast_pane_content`] with the given `freshness`.
+/// [`broadcast_pane_content_as`] with the given `freshness`.
 fn push_pane_content(
     daemon: &DaemonMcpBackend,
+    author: Option<&PaneAuthor>,
     tag: &str,
     pane_id: &str,
     content: PaneContentWire,
@@ -682,9 +719,9 @@ fn push_pane_content(
 
     if known {
         if matches!(content, PaneContentWire::Loading) {
-            broadcast_loading_if_first_paint(daemon, tag, pane_id);
+            broadcast_loading_if_first_paint_as(daemon, author, tag, pane_id);
         } else {
-            broadcast_pane_content(daemon, tag, pane_id, content, freshness);
+            broadcast_pane_content_as(daemon, author, tag, pane_id, content, freshness, None);
         }
     } else if !warnings
         .iter()
@@ -700,6 +737,7 @@ fn push_pane_content(
 /// `clear_current_pr_daemon`'s placeholder/queue pushes.
 fn push_content_to_all(
     daemon: &DaemonMcpBackend,
+    author: Option<&PaneAuthor>,
     tag: &str,
     targets: &[String],
     content: PaneContentWire,
@@ -709,6 +747,7 @@ fn push_content_to_all(
     for pane in targets {
         push_pane_content(
             daemon,
+            author,
             tag,
             pane,
             content.clone(),
@@ -844,6 +883,7 @@ mod tests {
             tickets: Default::default(),
             tracker: Default::default(),
             terminals: crate::terminal::TerminalAgentApi::in_memory(),
+            pane_policy: Default::default(),
         };
         (McpSharedState::for_daemon(backend), broadcast_tx)
     }
@@ -1265,6 +1305,7 @@ mod tests {
             tickets: Default::default(),
             tracker: Default::default(),
             terminals: crate::terminal::TerminalAgentApi::in_memory(),
+            pane_policy: Default::default(),
         };
         let state = McpSharedState::for_daemon(backend);
 
@@ -1559,7 +1600,8 @@ mod tests {
             "number": 42, "repo": "acme/web", "highlights": "notes",
             "view_id": "no-diff-here"
         });
-        let result = load_pr(&state, &args, None).await;
+        // `highlights` is a pane write: the caller is in that focus itself.
+        let result = load_pr(&state, &args, Some("no-diff-here")).await;
         assert_eq!(result["ok"], true);
         let warnings = result["warnings"].as_array().expect("warnings array");
         assert!(warnings
@@ -2112,6 +2154,7 @@ mod tests {
             tickets: Default::default(),
             tracker: Default::default(),
             terminals: crate::terminal::TerminalAgentApi::in_memory(),
+            pane_policy: Default::default(),
         };
         let state = McpSharedState::for_daemon(backend);
 
@@ -2194,7 +2237,7 @@ mod tests {
         let res = apply_layout::apply_layout(
             state,
             &json!({ "name": "perri-standard", "view_id": tag }),
-            None,
+            Some(tag),
         )
         .await;
         assert_eq!(res["error"], Value::Null, "failed to seed `{tag}`: {res}");

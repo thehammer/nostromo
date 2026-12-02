@@ -41,14 +41,14 @@ use crate::data::perri_current_pr::BUILTIN_PERRI_TAG;
 use crate::ipc::pane_registry::PaneError;
 use crate::ipc::peer::is_perri_agent;
 use crate::ipc::protocol::ReplLeaf;
-use crate::ipc::protocol::{Anchor, Emphasis, PaneContentWire, ServerMsg};
-use crate::mcp::pane_sources::{broadcast_pane_content, broadcast_pane_content_with_address};
+use crate::ipc::protocol::{Anchor, Emphasis, PaneAuthor, PaneContentWire, ServerMsg};
+use crate::mcp::pane_sources::broadcast_pane_content_as;
 use crate::mcp::state::{DaemonMcpBackend, McpSharedState};
 use crate::mcp::tools::apply_layout::{
     address, fetch_async, freshness, pin_for_request, target_tag, ApplyLayoutError, FetchArgs,
     SOURCE_FILE, SOURCE_PR_CONVERSATION, SOURCE_PR_DIFF, SOURCE_PR_QUEUE, SOURCE_TICKET,
 };
-use crate::mcp::tools::terminal;
+use crate::mcp::tools::{pane_scope, terminal};
 use crate::mcp::views::{
     self, config as views_config, derive, placement, tree as view_tree, PlacementError,
     ShowRequest, ViewIdentity, ViewType,
@@ -136,6 +136,19 @@ async fn show_from(
         return json!({ "error": "unidentified_caller" });
     };
     let tag = tag.to_string();
+
+    // Own focus only (unless QA allows more), before anything is placed,
+    // fetched, bound or broadcast. A user's own click (a tracker link) is the
+    // operator acting in the focus they are looking at: never a cross-focus
+    // write.
+    let author = if origin == Origin::Agent {
+        match pane_scope::authorize(daemon, "nostromo.show", pty_id, &tag) {
+            Ok(author) => Some(author),
+            Err(refusal) => return refusal,
+        }
+    } else {
+        None
+    };
 
     // In a Perri focus the user opens PR views from the queue row; an agent's
     // show is a polite no-op, before any placement, fetch or mutation.
@@ -294,7 +307,13 @@ async fn show_from(
             // pane the new tree no longer has, which is exactly what an
             // eviction and an R8 reset each need — no separate unbind pass.
             Ok(t) => {
-                reg.bind_source_with_params(&tag, &placement.pane_id, source, Some(params.clone()));
+                reg.bind_source_authored(
+                    &tag,
+                    &placement.pane_id,
+                    source,
+                    Some(params.clone()),
+                    author.clone(),
+                );
                 reg.touch_view_focus(&tag, &placement.tab_order, &placement.pane_id);
                 t
             }
@@ -316,8 +335,9 @@ async fn show_from(
         focused_pane: Some(placement.pane_id.clone()),
     });
 
-    broadcast_pane_content_with_address(
+    broadcast_pane_content_as(
         daemon,
+        author.as_ref(),
         &tag,
         &placement.pane_id,
         content,
@@ -514,6 +534,7 @@ pub fn has_review_tabs(daemon: &DaemonMcpBackend, tag: &str) -> bool {
 /// to guard against.
 pub fn recreate_detail_region_for_pr(
     daemon: &DaemonMcpBackend,
+    author: Option<&PaneAuthor>,
     tag: &str,
     repo: &str,
     number: u64,
@@ -550,11 +571,12 @@ pub fn recreate_detail_region_for_pr(
                 continue;
             };
             tree = t;
-            reg.bind_source_with_params(
+            reg.bind_source_authored(
                 tag,
                 &placement.pane_id,
                 source_for(view_type),
                 Some(params.clone()),
+                author.cloned(),
             );
             reg.touch_view_focus(tag, &placement.tab_order, &placement.pane_id);
             placed_panes.push(placement.pane_id);
@@ -571,7 +593,15 @@ pub fn recreate_detail_region_for_pr(
         focused_pane: Some(frontmost),
     });
     for pane_id in &placed_panes {
-        broadcast_pane_content(daemon, tag, pane_id, PaneContentWire::Loading, None);
+        broadcast_pane_content_as(
+            daemon,
+            author,
+            tag,
+            pane_id,
+            PaneContentWire::Loading,
+            None,
+            None,
+        );
     }
 }
 
@@ -930,7 +960,8 @@ pub fn descriptor() -> Value {
     deliberate attention-directing surface: name a view type from the closed vocabulary, \
     say which one, optionally say where to look and why, and the placement engine decides \
     where it lands. Returns where it landed so you can refer to it in conversation \
-    (\"the File tab\") rather than guessing.\n\n\
+    (\"the File tab\") rather than guessing. It acts on YOUR OWN focus only: a view \
+    aimed at another focus is refused with not_your_focus.\n\n\
     Types and their targets:\n\
     review_queue    — the PR review queue. No target. anchor/emphasis: a queue row.\n\
     pr_conversation — a PR's description and comment threads. target {repo, number}.\n\
@@ -1004,7 +1035,7 @@ pub fn descriptor() -> Value {
                 },
                 "view_id": {
                     "type": "string",
-                    "description": "Target focus tag. Defaults to the caller's own focus."
+                    "description": "Your own focus (the default). Another focus is refused with not_your_focus."
                 }
             },
             "required": ["type"]
@@ -1067,6 +1098,7 @@ mod tests {
             tickets: TicketRegistryState::default(),
             tracker: Default::default(),
             terminals: crate::terminal::TerminalAgentApi::in_memory(),
+            pane_policy: Default::default(),
         };
         (McpSharedState::for_daemon(backend), rx)
     }

@@ -211,6 +211,24 @@ The raw TCP listener (`tcp_addr`, port 47100, plus Bonjour) is **deprecated**:
 it has no authentication and is read-only. New clients use the WebSocket
 endpoint.
 
+### QA switches (`[qa]`)
+
+Capabilities that exist for QA only, never for daily use. All are off by default
+and are read from `config.toml` at daemon start: no MCP tool, environment variable
+or network peer can set one. (A session that can edit that file and wait for a
+restart is outside this rule.)
+
+```toml
+[qa]
+allow_cross_focus_pane_writes = false   # true: the pane tools may target another focus
+```
+
+Agents change panes in their **own focus only** (`not_your_focus` otherwise). With
+`allow_cross_focus_pane_writes = true` the daemon logs a warning at startup naming
+the key and the config path, and an INFO line per cross-focus write; what a network
+peer receives is still judged by the stricter of the target and the author's
+focus. See `docs/mcp/panes.md`.
+
 ### Satellite mode
 
 A satellite is a `nostromd` on a Mac that owns agent sessions and Mother
