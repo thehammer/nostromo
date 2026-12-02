@@ -1037,9 +1037,11 @@ final class HostedChatActionsTests: XCTestCase {
     func testABlankDraftRemovesTheStoredOne() async throws {
         let (setup, drafts, url) = try await draftSetup(self)
         setup.actions.draft = "half a thought"
+        drafts.flush()
         XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
 
         setup.actions.draft = "   \n"
+        drafts.flush()
 
         XCTAssertNil(drafts.load(host: "studio", tag: "cody-1"))
         let again = await setup.rig.makeActions(drafts: drafts)
