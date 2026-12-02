@@ -72,6 +72,8 @@ pub struct HeldQuestion {
 pub struct CardView {
     pub options: Vec<String>,
     pub multi_select: bool,
+    /// The card's own tool-use id, when it is a tool call.
+    pub tool_use_id: Option<String>,
     /// The first user turn after the card's turn, if there is one.
     pub later: Option<LaterTurn>,
 }
@@ -496,55 +498,8 @@ impl ActExecutor {
         let label = a.option_label;
         let refused = |reason| self.settle(device_id, action_id, ActState::Refused, Some(reason));
         if let Some(tool_use_id) = a.tool_use_id {
-            let held = self.target.held_question(tag, tool_use_id);
-            let question = match &held {
-                Some(HeldQuestion {
-                    question: Some((question, options)),
-                }) => {
-                    if options.get(a.option_index as usize).map(String::as_str) != Some(label) {
-                        return refused(ActRefusal::Malformed);
-                    }
-                    question.clone()
-                }
-                // Not a question (or no held request): the broker decides, and
-                // refuses anything that is not an answerable `AskUserQuestion`.
-                _ => String::new(),
-            };
-            let answers = vec![QuestionAnswer {
-                question,
-                selected: vec![label.to_string()],
-                other: None,
-            }];
-            match self.target.answer_held(tag, tool_use_id, answers, name) {
-                DeviceAnswerResult::Applied { outcome } if outcome == "answered" => {
-                    return self.settle_with(
-                        device_id,
-                        action_id,
-                        ActState::Answered,
-                        None,
-                        Some(name.to_string()),
-                        Some(label.to_string()),
-                    );
-                }
-                DeviceAnswerResult::Applied { .. } | DeviceAnswerResult::Ended { .. } => {
-                    return refused(ActRefusal::SessionEnded);
-                }
-                DeviceAnswerResult::AlreadyAnswered { by, choice } => {
-                    return self.settle_with(
-                        device_id,
-                        action_id,
-                        ActState::AnsweredElsewhere,
-                        None,
-                        Some(by.unwrap_or_else(|| self.host.clone())),
-                        choice,
-                    );
-                }
-                DeviceAnswerResult::InvalidAnswer => return refused(ActRefusal::Malformed),
-                DeviceAnswerResult::NotAQuestion
-                | DeviceAnswerResult::NotAnswerable
-                | DeviceAnswerResult::WrongTag => return refused(ActRefusal::FocusClosed),
-                // No held request: the card in the transcript, below.
-                DeviceAnswerResult::NotFound => {}
+            if self.answer_through_broker(device_id, name, action, tool_use_id) {
+                return;
             }
         }
         let Some(turn_id) = action.turn_id else {
@@ -561,6 +516,14 @@ impl ActExecutor {
                 != Some(label)
         {
             return refused(ActRefusal::Malformed);
+        }
+        // The card's own tool-use id decides, never the device's: a question
+        // still held on this Mac goes through the question path, whatever the
+        // device said (or left out), so its rules cannot be skipped.
+        if let Some(card_id) = card.tool_use_id.as_deref() {
+            if self.answer_through_broker(device_id, name, action, card_id) {
+                return;
+            }
         }
         if let Some(later) = card.later {
             let choice = card.options.contains(&later.text).then_some(later.text);
@@ -590,6 +553,85 @@ impl ActExecutor {
         if let Err(e) = self.target.send(tag, label, sender, hook) {
             warn!(%action_id, "a card answer could not be sent: {e:#}");
             refused(ActRefusal::SessionEnded);
+        }
+    }
+
+    /// The question path: the broker's questions-only answer for the held
+    /// request `tool_use_id`, with the single-question, single-select and
+    /// own-option rules. Returns false when nothing is held under that id.
+    fn answer_through_broker(
+        &self,
+        device_id: &str,
+        name: &str,
+        action: &Action<'_>,
+        tool_use_id: &str,
+    ) -> bool {
+        let action_id = action.proof.action_id.as_str();
+        let Some(a) = action.answer else {
+            return false;
+        };
+        let tag = action.tag;
+        let label = a.option_label;
+        let refused = |reason| self.settle(device_id, action_id, ActState::Refused, Some(reason));
+        let held = self.target.held_question(tag, tool_use_id);
+        let question = match &held {
+            Some(HeldQuestion {
+                question: Some((question, options)),
+            }) => {
+                if options.get(a.option_index as usize).map(String::as_str) != Some(label) {
+                    refused(ActRefusal::Malformed);
+                    return true;
+                }
+                question.clone()
+            }
+            // Not a question (or no held request): the broker decides, and
+            // refuses anything that is not an answerable `AskUserQuestion`.
+            _ => String::new(),
+        };
+        let answers = vec![QuestionAnswer {
+            question,
+            selected: vec![label.to_string()],
+            other: None,
+        }];
+        match self.target.answer_held(tag, tool_use_id, answers, name) {
+            DeviceAnswerResult::Applied { outcome } if outcome == "answered" => {
+                self.settle_with(
+                    device_id,
+                    action_id,
+                    ActState::Answered,
+                    None,
+                    Some(name.to_string()),
+                    Some(label.to_string()),
+                );
+                true
+            }
+            DeviceAnswerResult::Applied { .. } | DeviceAnswerResult::Ended { .. } => {
+                refused(ActRefusal::SessionEnded);
+                true
+            }
+            DeviceAnswerResult::AlreadyAnswered { by, choice } => {
+                self.settle_with(
+                    device_id,
+                    action_id,
+                    ActState::AnsweredElsewhere,
+                    None,
+                    Some(by.unwrap_or_else(|| self.host.clone())),
+                    choice,
+                );
+                true
+            }
+            DeviceAnswerResult::InvalidAnswer => {
+                refused(ActRefusal::Malformed);
+                true
+            }
+            DeviceAnswerResult::NotAQuestion
+            | DeviceAnswerResult::NotAnswerable
+            | DeviceAnswerResult::WrongTag => {
+                refused(ActRefusal::FocusClosed);
+                true
+            }
+            // No held request: the card in the transcript, if any.
+            DeviceAnswerResult::NotFound => false,
         }
     }
 

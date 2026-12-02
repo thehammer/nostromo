@@ -96,6 +96,8 @@ struct Target {
     gate_open: Mutex<bool>,
     held: Mutex<HashMap<String, HeldQuestion>>,
     answer_result: Mutex<DeviceAnswerResult>,
+    /// What the broker says for one particular tool-use id, over the default.
+    answer_results: Mutex<HashMap<String, DeviceAnswerResult>>,
     cards: Mutex<HashMap<(String, u32), CardView>>,
     calls: Mutex<Vec<Call>>,
     hooks: Mutex<HashMap<String, OutcomeHook>>,
@@ -150,7 +152,12 @@ impl ActTarget for Target {
             answers,
             device_name: device_name.into(),
         });
-        self.answer_result.lock().unwrap().clone()
+        self.answer_results
+            .lock()
+            .unwrap()
+            .get(tool_use_id)
+            .cloned()
+            .unwrap_or_else(|| self.answer_result.lock().unwrap().clone())
     }
 
     fn card(&self, _tag: &str, turn_id: &str, block_index: u32) -> Option<CardView> {
@@ -222,6 +229,7 @@ fn build(egress: Egress) -> Rig {
         gate_open: Mutex::new(true),
         held: Mutex::new(HashMap::new()),
         answer_result: Mutex::new(DeviceAnswerResult::NotFound),
+        answer_results: Mutex::new(HashMap::new()),
         cards: Mutex::new(HashMap::new()),
         calls: Mutex::new(Vec::new()),
         hooks: Mutex::new(HashMap::new()),
@@ -280,6 +288,15 @@ impl Rig {
         *self.target.answer_result.lock().unwrap() = result;
     }
 
+    /// What the broker says for this one tool-use id (the default otherwise).
+    fn broker_says(&self, tool_use_id: &str, result: DeviceAnswerResult) {
+        self.target
+            .answer_results
+            .lock()
+            .unwrap()
+            .insert(tool_use_id.into(), result);
+    }
+
     fn card(
         &self,
         turn: &str,
@@ -288,11 +305,25 @@ impl Rig {
         multi: bool,
         later: Option<LaterTurn>,
     ) {
+        self.card_of(turn, block, options, multi, None, later);
+    }
+
+    /// A card that carries its own tool-use id (the tool call it is).
+    fn card_of(
+        &self,
+        turn: &str,
+        block: u32,
+        options: &[&str],
+        multi: bool,
+        tool_use_id: Option<&str>,
+        later: Option<LaterTurn>,
+    ) {
         self.target.cards.lock().unwrap().insert(
             (turn.into(), block),
             CardView {
                 options: options.iter().map(|o| (*o).to_string()).collect(),
                 multi_select: multi,
+                tool_use_id: tool_use_id.map(str::to_string),
                 later,
             },
         );
@@ -347,6 +378,14 @@ impl Rig {
             signed_body: None,
             signed_tag: TAG.into(),
         }
+    }
+
+    /// An answer that leaves the tool-use id out: all a card names is the turn
+    /// and block.
+    fn card_only(&self, n: u32) -> Draft {
+        let mut d = self.draft(n);
+        d.tool_use_id = None;
+        d
     }
 
     fn lines_of_log(&self) -> Vec<ActivityEntry> {
@@ -866,6 +905,453 @@ fn a_card_answer_taken_back_by_the_mac_is_told_taken_back() {
     r.fire(&d, DeviceOutcome::TakenBack);
 
     assert_eq!(r.last().0, ActState::TakenBack);
+}
+
+// ── a card whose question is still held: the question path, whatever the device said ──
+
+fn applied_answered() -> DeviceAnswerResult {
+    DeviceAnswerResult::Applied {
+        outcome: "answered".into(),
+    }
+}
+
+fn broker_ids(r: &Rig) -> Vec<String> {
+    broker_calls(r)
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::AnswerHeld { tool_use_id, .. } => Some(tool_use_id),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_answer_with_no_tool_use_id_for_a_card_whose_question_is_still_held_goes_through_the_broker_never_as_a_message(
+) {
+    let mut r = rig();
+    r.held_question(TOOL_USE_ID, &["Postgres", "SQLite"]);
+    r.card_of(
+        TURN,
+        0,
+        &["Postgres", "SQLite"],
+        false,
+        Some(TOOL_USE_ID),
+        None,
+    );
+    r.result_of_broker(applied_answered());
+    let d = r.card_only(1);
+
+    r.go(&d);
+
+    assert_eq!(
+        r.target.calls(),
+        vec![Call::AnswerHeld {
+            tag: TAG.into(),
+            tool_use_id: TOOL_USE_ID.into(),
+            answers: expected_answer("SQLite"),
+            device_name: DEVICE_NAME.into(),
+        }],
+        "the broker is asked with the card's own id and the label, and nothing is sent"
+    );
+    assert!(sent_texts(&r).is_empty(), "never a device message");
+    assert!(
+        r.target.hooks.lock().unwrap().is_empty(),
+        "the session was never written to"
+    );
+    assert_eq!(
+        r.told(),
+        vec![
+            (ActState::Received, None, None, None),
+            (
+                ActState::Answered,
+                None,
+                Some(DEVICE_NAME.into()),
+                Some("SQLite".into())
+            ),
+        ]
+    );
+    r.apply();
+    assert_eq!(r.told().len(), 2, "no queued or delivered follows");
+}
+
+#[test]
+fn a_card_answer_with_no_tool_use_id_the_mac_answered_first_is_answered_elsewhere_and_nothing_is_delivered(
+) {
+    let mut r = rig();
+    r.held_question(TOOL_USE_ID, &["Postgres", "SQLite"]);
+    r.card_of(
+        TURN,
+        0,
+        &["Postgres", "SQLite"],
+        false,
+        Some(TOOL_USE_ID),
+        None,
+    );
+    r.result_of_broker(DeviceAnswerResult::AlreadyAnswered {
+        by: None,
+        choice: Some("Postgres".into()),
+    });
+
+    r.go(&r.card_only(1));
+    r.apply();
+
+    assert_eq!(
+        r.last(),
+        (
+            ActState::AnsweredElsewhere,
+            None,
+            Some(HOST.into()),
+            Some("Postgres".into())
+        )
+    );
+    assert!(sent_texts(&r).is_empty());
+    assert!(r.target.hooks.lock().unwrap().is_empty());
+    assert!(
+        r.told().iter().all(|t| t.0 != ActState::Answered
+            && t.0 != ActState::Queued
+            && t.0 != ActState::Delivered),
+        "{:?}",
+        r.told()
+    );
+    assert_eq!(broker_ids(&r), [TOOL_USE_ID]);
+}
+
+#[test]
+fn a_card_answer_with_no_tool_use_id_maps_every_broker_result_as_the_question_path_does() {
+    let cases = [
+        (
+            DeviceAnswerResult::NotAQuestion,
+            refused(ActRefusal::FocusClosed),
+        ),
+        (
+            DeviceAnswerResult::NotAnswerable,
+            refused(ActRefusal::FocusClosed),
+        ),
+        (
+            DeviceAnswerResult::WrongTag,
+            refused(ActRefusal::FocusClosed),
+        ),
+        (
+            DeviceAnswerResult::InvalidAnswer,
+            refused(ActRefusal::Malformed),
+        ),
+        (
+            DeviceAnswerResult::Ended {
+                outcome: "denied".into(),
+            },
+            refused(ActRefusal::SessionEnded),
+        ),
+        (
+            DeviceAnswerResult::Applied {
+                outcome: "cancelled".into(),
+            },
+            refused(ActRefusal::SessionEnded),
+        ),
+    ];
+    for (result, expected) in cases {
+        let r = rig();
+        r.held_question(TOOL_USE_ID, &["Postgres", "SQLite"]);
+        r.card_of(
+            TURN,
+            0,
+            &["Postgres", "SQLite"],
+            false,
+            Some(TOOL_USE_ID),
+            None,
+        );
+        r.result_of_broker(result.clone());
+
+        r.go(&r.card_only(1));
+
+        assert_eq!(r.last(), expected, "{result:?}");
+        assert!(sent_texts(&r).is_empty(), "{result:?}: nothing is sent");
+        assert_eq!(broker_ids(&r), [TOOL_USE_ID], "{result:?}");
+    }
+}
+
+#[test]
+fn a_card_whose_held_question_does_not_offer_the_label_at_that_index_is_refused_malformed_before_the_broker(
+) {
+    // The card and the held request disagree: the held request's own options rule.
+    let r = rig();
+    r.held_question(TOOL_USE_ID, &["SQLite", "Postgres"]);
+    r.card_of(
+        TURN,
+        0,
+        &["Postgres", "SQLite"],
+        false,
+        Some(TOOL_USE_ID),
+        None,
+    );
+    r.result_of_broker(applied_answered());
+
+    r.go(&r.card_only(1));
+
+    assert_eq!(r.last(), refused(ActRefusal::Malformed));
+    assert!(broker_calls(&r).is_empty());
+    assert!(sent_texts(&r).is_empty());
+}
+
+#[test]
+fn a_card_for_a_held_request_that_is_not_one_single_select_question_is_refused_and_never_sent() {
+    // A two-question request: the card shows one single-select question, the
+    // broker finds the request is not exactly one question.
+    let r = rig();
+    r.held_other(TOOL_USE_ID);
+    r.card_of(
+        TURN,
+        0,
+        &["Postgres", "SQLite"],
+        false,
+        Some(TOOL_USE_ID),
+        None,
+    );
+    r.result_of_broker(DeviceAnswerResult::NotAnswerable);
+
+    r.go(&r.card_only(1));
+
+    assert_eq!(r.last(), refused(ActRefusal::FocusClosed), "two questions");
+    assert!(sent_texts(&r).is_empty(), "two questions: nothing is sent");
+    assert_eq!(broker_ids(&r), [TOOL_USE_ID]);
+
+    // A multi-select question whose card says so: refused before anything runs.
+    let r = rig();
+    r.held_other(TOOL_USE_ID);
+    r.card_of(
+        TURN,
+        0,
+        &["Postgres", "SQLite"],
+        true,
+        Some(TOOL_USE_ID),
+        None,
+    );
+    r.result_of_broker(DeviceAnswerResult::NotAnswerable);
+
+    r.go(&r.card_only(1));
+
+    assert_eq!(
+        r.last(),
+        refused(ActRefusal::Malformed),
+        "multi-select card"
+    );
+    assert!(
+        sent_texts(&r).is_empty(),
+        "multi-select card: nothing is sent"
+    );
+
+    // A multi-select held request behind a card that does not say so: the
+    // broker refuses it, and still nothing is sent.
+    let r = rig();
+    r.held_other(TOOL_USE_ID);
+    r.card_of(
+        TURN,
+        0,
+        &["Postgres", "SQLite"],
+        false,
+        Some(TOOL_USE_ID),
+        None,
+    );
+    r.result_of_broker(DeviceAnswerResult::NotAnswerable);
+
+    r.go(&r.card_only(1));
+
+    assert_eq!(
+        r.last(),
+        refused(ActRefusal::FocusClosed),
+        "multi-select held"
+    );
+    assert!(
+        sent_texts(&r).is_empty(),
+        "multi-select held: nothing is sent"
+    );
+}
+
+#[test]
+fn a_card_for_a_held_tool_permission_prompt_is_never_answered_with_a_message() {
+    let r = rig();
+    r.held_other(TOOL_USE_ID);
+    r.card_of(
+        TURN,
+        0,
+        &["Allow once", "Deny"],
+        false,
+        Some(TOOL_USE_ID),
+        None,
+    );
+    r.result_of_broker(DeviceAnswerResult::NotAQuestion);
+    let mut d = r.card_only(1);
+    d.label = "Allow once".into();
+    d.option_index = 0;
+
+    r.go(&d);
+
+    assert_eq!(r.last(), refused(ActRefusal::FocusClosed));
+    assert!(sent_texts(&r).is_empty());
+}
+
+#[test]
+fn a_wrong_tool_use_id_cannot_turn_a_live_question_card_into_a_message() {
+    // An id nothing holds, on a card whose own question is live: the card's id
+    // is asked next, and the answer goes through the broker.
+    let r = rig();
+    r.held_question(TOOL_USE_ID, &["Postgres", "SQLite"]);
+    r.card_of(
+        TURN,
+        0,
+        &["Postgres", "SQLite"],
+        false,
+        Some(TOOL_USE_ID),
+        None,
+    );
+    r.broker_says("toolu_unknown", DeviceAnswerResult::NotFound);
+    r.broker_says(TOOL_USE_ID, applied_answered());
+    let mut d = r.draft(1);
+    d.tool_use_id = Some("toolu_unknown".into());
+
+    r.go(&d);
+
+    assert_eq!(r.last().0, ActState::Answered, "unknown id");
+    assert!(sent_texts(&r).is_empty(), "unknown id: nothing is sent");
+    assert!(
+        broker_ids(&r).contains(&TOOL_USE_ID.to_string()),
+        "the card's own id is asked: {:?}",
+        broker_ids(&r)
+    );
+
+    // Another request that is held, but is no question: refused, nothing sent.
+    let r = rig();
+    r.held_question(TOOL_USE_ID, &["Postgres", "SQLite"]);
+    r.held_other("toolu_other");
+    r.card_of(
+        TURN,
+        0,
+        &["Postgres", "SQLite"],
+        false,
+        Some(TOOL_USE_ID),
+        None,
+    );
+    r.broker_says("toolu_other", DeviceAnswerResult::NotAQuestion);
+    r.broker_says(TOOL_USE_ID, applied_answered());
+    let mut d = r.draft(1);
+    d.tool_use_id = Some("toolu_other".into());
+
+    r.go(&d);
+
+    assert_eq!(
+        r.last(),
+        refused(ActRefusal::FocusClosed),
+        "another held id"
+    );
+    assert!(
+        sent_texts(&r).is_empty(),
+        "another held id: nothing is sent"
+    );
+
+    // Another question that is held and already answered by someone else.
+    let r = rig();
+    r.held_question(TOOL_USE_ID, &["Postgres", "SQLite"]);
+    r.held_question("toolu_other", &["Postgres", "SQLite"]);
+    r.card_of(
+        TURN,
+        0,
+        &["Postgres", "SQLite"],
+        false,
+        Some(TOOL_USE_ID),
+        None,
+    );
+    r.broker_says(
+        "toolu_other",
+        DeviceAnswerResult::AlreadyAnswered {
+            by: None,
+            choice: Some("Postgres".into()),
+        },
+    );
+    let mut d = r.draft(1);
+    d.tool_use_id = Some("toolu_other".into());
+
+    r.go(&d);
+
+    assert_eq!(
+        r.last().0,
+        ActState::AnsweredElsewhere,
+        "another held question"
+    );
+    assert!(sent_texts(&r).is_empty());
+}
+
+#[test]
+fn a_card_that_carries_an_id_nothing_holds_and_has_a_later_turn_is_answered_elsewhere() {
+    let r = rig();
+    r.card_of(
+        TURN,
+        0,
+        &["Postgres", "SQLite"],
+        false,
+        Some(TOOL_USE_ID),
+        Some(LaterTurn {
+            device: Some("Okafor iPad".into()),
+            text: "Postgres".into(),
+        }),
+    );
+    r.result_of_broker(DeviceAnswerResult::NotFound);
+
+    r.go(&r.card_only(1));
+
+    assert_eq!(
+        r.last(),
+        (
+            ActState::AnsweredElsewhere,
+            None,
+            Some("Okafor iPad".into()),
+            Some("Postgres".into())
+        )
+    );
+    assert!(sent_texts(&r).is_empty(), "nothing is sent");
+    assert_eq!(
+        broker_ids(&r),
+        [TOOL_USE_ID],
+        "the card's id was asked first"
+    );
+}
+
+#[test]
+fn a_card_that_carries_an_id_nothing_holds_and_is_unanswered_is_answered_by_sending_the_label() {
+    let mut r = rig();
+    r.card_of(
+        TURN,
+        0,
+        &["Postgres", "SQLite"],
+        false,
+        Some(TOOL_USE_ID),
+        None,
+    );
+    r.result_of_broker(DeviceAnswerResult::NotFound);
+    let d = r.card_only(1);
+
+    r.go(&d);
+
+    assert_eq!(sent_texts(&r), ["SQLite"]);
+    assert_eq!(
+        broker_ids(&r),
+        [TOOL_USE_ID],
+        "the card's id was asked first"
+    );
+    r.fire(&d, DeviceOutcome::Delivered);
+    assert_eq!(r.last().0, ActState::Answered);
+}
+
+#[test]
+fn a_plain_card_with_no_tool_use_id_anywhere_still_sends_the_label_and_asks_no_broker() {
+    let r = rig();
+    // Something else is held on this Mac; it has nothing to do with this card.
+    r.held_question("toolu_elsewhere", &["Postgres", "SQLite"]);
+    r.card(TURN, 0, &["Postgres", "SQLite"], false, None);
+    r.result_of_broker(applied_answered());
+
+    r.go(&r.card_only(1));
+
+    assert_eq!(sent_texts(&r), ["SQLite"]);
+    assert!(broker_calls(&r).is_empty());
 }
 
 /// A way to spoil a draft, and what it is called.

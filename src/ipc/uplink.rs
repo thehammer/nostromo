@@ -2255,6 +2255,7 @@ impl ActTarget for SatelliteTarget {
         Some(CardView {
             options: options.iter().map(|o| o.label.clone()).collect(),
             multi_select: *multi_select,
+            tool_use_id: tool_use_id.clone(),
             later,
         })
     }
