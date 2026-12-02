@@ -1163,4 +1163,303 @@ final class HostedChatStoreTests: XCTestCase {
         XCTAssertEqual(transport.sends("session_attach").count, 1)
         XCTAssertEqual(chat.phase, .loading)
     }
+
+    // MARK: - Act tier: questions, stalls and the device gate (slice 4, K4-7)
+    //
+    // The same read-only store learns where the focus's questions and approval stalls stand and whether
+    // it takes device messages. It still sends only `session_attach` and `session_detach` (the
+    // `tearDownWithError` check above covers every rig these tests make).
+
+    /// One of the Rust daemon's own frames about the Act tier.
+    private func actFrame(_ file: String) throws -> HostedServerMsg {
+        var url = URL(fileURLWithPath: "\(#filePath)")
+        for _ in 0..<5 { url.deleteLastPathComponent() }
+        url.appendPathComponent("tests/fixtures/hosts/act/\(file)")
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            XCTFail("fixture not found at \(url.path)")
+            throw CocoaError(.fileNoSuchFile)
+        }
+        return ServerMsg.decodeHosted(from: try Data(contentsOf: url))
+    }
+
+    private func deliver(_ frame: HostedServerMsg, _ rig: Rig) async {
+        rig.transport.frames.send(frame)
+        await pump()
+    }
+
+    private func stallFrame(host: String? = "studio", tag: String = "cody-1", id: String,
+                            state: StallState) -> HostedServerMsg {
+        HostedServerMsg(host: host, msg: .sessionApprovalStall(
+            SessionApprovalStallWire(tag: tag, host: host, stallId: id, tool: "Bash", target: "git", state: state)))
+    }
+
+    private func questionFrame(host: String? = "studio", tag: String = "cody-1",
+                               state: QuestionState) -> HostedServerMsg {
+        HostedServerMsg(host: host, msg: .sessionQuestionState(
+            SessionQuestionStateWire(tag: tag, host: host,
+                                     key: QuestionKey(toolUseId: "toolu_01AskDb", turnId: "t7", blockIndex: 1),
+                                     state: state)))
+    }
+
+    private let askDb = QuestionKey(toolUseId: "toolu_01AskDb", turnId: "t7", blockIndex: 1)
+
+    func testAQuestionIsOpenAndAnswerableThenAnsweredByTheDeviceThatAnsweredIt() async throws {
+        let rig = makeRig()
+        rig.store.open()
+        XCTAssertTrue(rig.store.questionStates.isEmpty)
+
+        await deliver(try actFrame("session_question_state.open.json"), rig)
+        XCTAssertEqual(rig.store.questionStates[askDb], .open(answerable: true))
+
+        await deliver(try actFrame("session_question_state.answered.json"), rig)
+        XCTAssertEqual(rig.store.questionStates[askDb], .answered(by: "Ada's iPhone", choice: "SQLite"))
+        XCTAssertEqual(rig.store.questionStates.count, 1)
+        XCTAssertEqual(rig.transport.sentTypes, ["session_attach"], "it only reads")
+    }
+
+    func testAQuestionThatIsClosedOrNotAnswerableIsSaidSo() async {
+        let rig = makeRig()
+        rig.store.open()
+
+        await deliver(questionFrame(state: .open(answerable: false)), rig)
+        XCTAssertEqual(rig.store.questionStates[askDb], .open(answerable: false))
+
+        await deliver(questionFrame(state: .closed), rig)
+        XCTAssertEqual(rig.store.questionStates[askDb], .closed)
+    }
+
+    func testWaitingStallsAreListedNewestFirst() async {
+        let rig = makeRig()
+        rig.store.open()
+
+        await deliver(stallFrame(id: "stall-a", state: .waiting), rig)
+        rig.clock.advance(1)
+        await deliver(stallFrame(id: "stall-b", state: .waiting), rig)
+        rig.clock.advance(1)
+        await deliver(stallFrame(id: "stall-c", state: .waiting), rig)
+
+        XCTAssertEqual(rig.store.stalls.map(\.stallId), ["stall-c", "stall-b", "stall-a"])
+        XCTAssertEqual(rig.store.stalls.map(\.state), [.waiting, .waiting, .waiting])
+        XCTAssertEqual(rig.store.stalls.first?.tool, "Bash")
+        XCTAssertEqual(rig.store.stalls.first?.target, "git")
+    }
+
+    func testTheGoldenStallFramesWaitThenApproveThenDeny() async throws {
+        let rig = makeRig()
+        rig.store.open()
+
+        await deliver(try actFrame("session_approval_stall.waiting.json"), rig)
+        XCTAssertEqual(rig.store.stalls.map(\.stallId), ["dmb6pXEgaNHPuwj8"])
+        XCTAssertEqual(rig.store.stalls.map(\.state), [.waiting])
+
+        rig.clock.advance(1)
+        await deliver(try actFrame("session_approval_stall.approved.json"), rig)
+        rig.clock.advance(1)
+        await deliver(try actFrame("session_approval_stall.denied.json"), rig)
+
+        let byId = Dictionary(uniqueKeysWithValues: rig.store.stalls.map { ($0.stallId, $0.state) })
+        XCTAssertEqual(byId["dmb6pXEgaNHPuwj8"], .waiting, "still waiting: no outcome for it")
+        XCTAssertEqual(byId["oLpl9ZWImEffii_5"], .denied, "the newest outcome is kept")
+    }
+
+    func testAnApprovedOrDeniedOutcomeStaysForThirtySecondsAndThenGoes() async {
+        let rig = makeRig()
+        rig.store.open()
+        await deliver(ChatFrames.snapshot(turns: []).asHostedFrame, rig)   // a snapshot: the answer deadline is cancelled
+        await deliver(stallFrame(id: "stall-a", state: .approved), rig)
+        XCTAssertEqual(rig.store.stalls.map(\.state), [.approved])
+
+        rig.clock.advance(29)
+        rig.scheduler.fire()
+        XCTAssertEqual(rig.store.stalls.map(\.stallId), ["stall-a"], "29 s: still there")
+
+        rig.clock.advance(1)
+        rig.scheduler.fire()
+        XCTAssertTrue(rig.store.stalls.isEmpty, "30 s: gone")
+    }
+
+    func testADeniedOutcomeGoesAtThirtySecondsToo() async {
+        let rig = makeRig()
+        rig.store.open()
+        await deliver(ChatFrames.snapshot(turns: []).asHostedFrame, rig)
+        await deliver(stallFrame(id: "stall-a", state: .denied), rig)
+
+        rig.clock.advance(29)
+        rig.scheduler.fire()
+        XCTAssertEqual(rig.store.stalls.map(\.state), [.denied])
+
+        rig.clock.advance(1)
+        rig.scheduler.fire()
+        XCTAssertTrue(rig.store.stalls.isEmpty)
+    }
+
+    func testAWaitingStallStaysUntilItsOutcomeAndTheOutcomeReplacesIt() async {
+        let rig = makeRig()
+        rig.store.open()
+        await deliver(ChatFrames.snapshot(turns: []).asHostedFrame, rig)
+        await deliver(stallFrame(id: "stall-a", state: .waiting), rig)
+
+        rig.clock.advance(3_600)
+        rig.scheduler.fire()
+        XCTAssertEqual(rig.store.stalls.map(\.state), [.waiting], "an hour on, it is still waiting")
+
+        await deliver(stallFrame(id: "stall-a", state: .approved), rig)
+        XCTAssertEqual(rig.store.stalls.map(\.stallId), ["stall-a"], "one row, not two")
+        XCTAssertEqual(rig.store.stalls.map(\.state), [.approved])
+
+        rig.clock.advance(30)
+        rig.scheduler.fire()
+        XCTAssertTrue(rig.store.stalls.isEmpty)
+    }
+
+    func testAWaitingStallSurvivesAnotherStallsOutcomeExpiring() async {
+        let rig = makeRig()
+        rig.store.open()
+        await deliver(ChatFrames.snapshot(turns: []).asHostedFrame, rig)
+        await deliver(stallFrame(id: "stall-waits", state: .waiting), rig)
+        await deliver(stallFrame(id: "stall-done", state: .approved), rig)
+
+        rig.clock.advance(30)
+        rig.scheduler.fire()
+
+        XCTAssertEqual(rig.store.stalls.map(\.stallId), ["stall-waits"])
+    }
+
+    func testTheDeviceGateIsOpenByDefaultAndClosesWhenTheHostSaysSo() async throws {
+        let rig = makeRig()
+        XCTAssertTrue(rig.store.deviceGateOpen, "open until the host says otherwise")
+        rig.store.open()
+        XCTAssertTrue(rig.store.deviceGateOpen)
+
+        await deliver(try actFrame("session_device_gate.closed.json"), rig)
+        XCTAssertFalse(rig.store.deviceGateOpen)
+
+        await deliver(HostedServerMsg(host: "studio", msg: .sessionDeviceGate(tag: "cody-1", open: true)), rig)
+        XCTAssertTrue(rig.store.deviceGateOpen)
+    }
+
+    func testActFramesForAnotherHostOrTagOrThePrimaryAreIgnored() async {
+        let rig = makeRig(host: "studio", tag: "cody-1")
+        rig.store.open()
+
+        await deliver(questionFrame(host: "kobe", state: .open(answerable: true)), rig)
+        await deliver(questionFrame(host: nil, state: .open(answerable: true)), rig)
+        await deliver(questionFrame(tag: "cody-2", state: .open(answerable: true)), rig)
+        await deliver(stallFrame(host: "kobe", id: "x1", state: .waiting), rig)
+        await deliver(stallFrame(host: nil, id: "x2", state: .waiting), rig)
+        await deliver(stallFrame(tag: "cody-2", id: "x3", state: .waiting), rig)
+        await deliver(HostedServerMsg(host: "kobe", msg: .sessionDeviceGate(tag: "cody-1", open: false)), rig)
+        await deliver(HostedServerMsg(host: nil, msg: .sessionDeviceGate(tag: "cody-1", open: false)), rig)
+        await deliver(HostedServerMsg(host: "studio", msg: .sessionDeviceGate(tag: "cody-2", open: false)), rig)
+
+        XCTAssertTrue(rig.store.questionStates.isEmpty)
+        XCTAssertTrue(rig.store.stalls.isEmpty)
+        XCTAssertTrue(rig.store.deviceGateOpen)
+    }
+
+    func testAnUnknownStallStateIsNotListed() async {
+        let rig = makeRig()
+        rig.store.open()
+
+        await deliver(stallFrame(id: "stall-a", state: .unknown), rig)
+
+        XCTAssertTrue(rig.store.stalls.isEmpty)
+    }
+
+    /// Opens a store that holds a question, a waiting stall and a closed gate.
+    private func makeRigHoldingActState() async throws -> Rig {
+        let rig = makeRig()
+        rig.store.open()
+        await deliver(ChatFrames.snapshot(turns: []).asHostedFrame, rig)
+        await deliver(try actFrame("session_question_state.open.json"), rig)
+        await deliver(try actFrame("session_approval_stall.waiting.json"), rig)
+        await deliver(try actFrame("session_device_gate.closed.json"), rig)
+        XCTAssertEqual(rig.store.questionStates.count, 1)
+        XCTAssertEqual(rig.store.stalls.count, 1)
+        XCTAssertFalse(rig.store.deviceGateOpen)
+        return rig
+    }
+
+    private func assertActStateReset(_ rig: Rig, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(rig.store.questionStates.isEmpty, "questions are forgotten", file: file, line: line)
+        XCTAssertTrue(rig.store.stalls.isEmpty, "stalls are forgotten", file: file, line: line)
+        XCTAssertTrue(rig.store.deviceGateOpen, "the gate is open again until the host says otherwise",
+                      file: file, line: line)
+    }
+
+    func testAReAttachResetsQuestionsStallsAndTheGate() async throws {
+        let rig = try await makeRigHoldingActState()
+
+        rig.store.retry()   // asks again: a fresh attach
+
+        XCTAssertEqual(rig.transport.sends("session_attach").count, 2)
+        assertActStateReset(rig)
+    }
+
+    func testALinkThatDropsAndComesBackResetsQuestionsStallsAndTheGate() async throws {
+        let rig = try await makeRigHoldingActState()
+
+        rig.store.update(connected: false, hostPresent: true)
+        rig.store.update(connected: true, hostPresent: true)
+
+        XCTAssertEqual(rig.transport.sends("session_attach").count, 2)
+        assertActStateReset(rig)
+    }
+
+    func testAFocusThatStaysOnTheHostResetsQuestionsStallsAndTheGate() async throws {
+        let rig = try await makeRigHoldingActState()
+
+        await deliver(ServerMsg.decodeHosted(from: Data(ChatFrames.refused(reason: "stays_on_host").utf8)), rig)
+
+        XCTAssertEqual(rig.store.phase, .staysOnHost)
+        assertActStateReset(rig)
+    }
+
+    func testRetiringTheStoreResetsQuestionsStallsAndTheGate() async throws {
+        let rig = try await makeRigHoldingActState()
+
+        rig.store.retire()
+
+        assertActStateReset(rig)
+    }
+
+    func testAcrossAllOfTheActFramesTheStoreSendsOnlyAttachAndDetach() async throws {
+        let rig = try await makeRigHoldingActState()
+        await deliver(try actFrame("session_approval_stall.approved.json"), rig)
+        await deliver(try actFrame("session_question_state.answered.json"), rig)
+        await deliver(try actFrame("session_turn_delta.turn_started.sent_from.json"), rig)
+        await deliver(try actFrame("session_turn_delta.note.stopped_from_device.json"), rig)
+        await deliver(try actFrame("device_act_result.delivered.json"), rig)
+        await deliver(try actFrame("device_act_state.act.json"), rig)
+        rig.store.retry()
+        rig.store.close()
+        await hop()
+
+        XCTAssertFalse(rig.transport.sentTypes.isEmpty)
+        XCTAssertTrue(Set(rig.transport.sentTypes).isSubset(of: ["session_attach", "session_detach"]),
+                      "sent \(rig.transport.sentTypes)")
+    }
+
+    func testATurnSentFromADeviceKeepsItsSentFromInTheStore() async throws {
+        let rig = makeRig()
+        rig.store.open()
+        await deliver(ChatFrames.snapshot(turns: []).asHostedFrame, rig)
+
+        await deliver(try actFrame("session_turn_delta.turn_started.sent_from.json"), rig)
+
+        XCTAssertEqual(rig.store.turns.map(\.id), ["t7"])
+        XCTAssertEqual(rig.store.turns.first?.sentFrom, SentFrom(deviceName: "Ada's iPhone", deviceKind: .iphone))
+
+        await deliver(try actFrame("session_turn_delta.note.stopped_from_device.json"), rig)
+        let notes = rig.store.turns[0].blocks.compactMap { block -> String? in
+            if case let .note(kind, text, _) = block, kind == ActNoteKind.stoppedFromDevice { return text }
+            return nil
+        }
+        XCTAssertEqual(notes, ["Stopped from Ada's iPhone"])
+    }
+}
+
+private extension String {
+    /// A JSON frame as the hosted frame the transport publishes.
+    var asHostedFrame: HostedServerMsg { ServerMsg.decodeHosted(from: Data(self.utf8)) }
 }

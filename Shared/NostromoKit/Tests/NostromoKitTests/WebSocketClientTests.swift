@@ -679,6 +679,95 @@ final class WebSocketClientTests: XCTestCase {
         XCTAssertFalse((client as any DaemonTransport).canMutate, "Through the protocol too, not just the concrete type")
     }
 
+    // MARK: - The Act verbs (slice 4)
+
+    /// The five verbs a paired device holding Act may send. Not network verbs: they are not in
+    /// `allowedTypes`, which stays the daemon's thirteen.
+    private let actWireTypes = [
+        "device_act_confirm", "device_act_send", "device_act_answer", "device_act_stop", "device_act_status",
+    ]
+
+    func testTheActVerbsAreExactlyTheFiveTheDaemonHandlesForAPairedDevice() {
+        XCTAssertEqual(OutboundPolicy.actDeviceTypes, Set(actWireTypes))
+        XCTAssertEqual(OutboundPolicy.actDeviceTypes.count, 5)
+    }
+
+    func testTheActVerbsAreApartFromTheNetworkVerbsAndThePushVerbs() {
+        XCTAssertTrue(OutboundPolicy.actDeviceTypes.isDisjoint(with: OutboundPolicy.allowedTypes))
+        XCTAssertTrue(OutboundPolicy.actDeviceTypes.isDisjoint(with: OutboundPolicy.pairedDeviceTypes))
+        XCTAssertEqual(OutboundPolicy.allowedTypes, Set(allowedWireTypes), "the network list did not move")
+        XCTAssertEqual(OutboundPolicy.allowedTypes.count, 13)
+    }
+
+    func testThePolicyAllowsEachActVerb() {
+        for type in actWireTypes {
+            XCTAssertTrue(OutboundPolicy.allows(type: type), "\(type)")
+        }
+    }
+
+    func testThePolicyStillRefusesEveryOtherStateChangingVerbAndTheActVerbsTheDeviceNeverSends() {
+        let stillRefused = [
+            "session_send", "session_interrupt", "approval_answer", "session_answer_permission", "perri_action",
+            "mother_resume", "device_act_accept", "device_act_roster",
+        ]
+        let client = makeClient(port: 1)
+        for type in stillRefused {
+            XCTAssertFalse(OutboundPolicy.allows(type: type), "\(type) must be refused")
+            XCTAssertNil(client.encodeForSend(WireStandIn(type: type)), "\(type) must not be encoded for the socket")
+        }
+    }
+
+    func testEveryActVerbIsEncodedForSendingWithItsType() {
+        let client = makeClient(port: 1)
+        let proof = ActProofWire(actionId: "6f1b0f6e-6f0c-4a39-8d55-0c4b1f0a9a11", createdAtMs: 1, sig: "sig")
+
+        XCTAssertEqual(encodedType(client.encodeForSend(
+            ClientDeviceActStatus(host: "studio", actionIds: ["6f1b0f6e-6f0c-4a39-8d55-0c4b1f0a9a11"]))),
+                       "device_act_status")
+        XCTAssertEqual(encodedType(client.encodeForSend(
+            ClientDeviceActConfirm(grantId: "g", publicKey: "k", signature: "s"))), "device_act_confirm")
+        XCTAssertEqual(encodedType(client.encodeForSend(
+            ClientDeviceActSend(host: "studio", tag: "cody-1", text: "hi", proof: proof))), "device_act_send")
+        XCTAssertEqual(encodedType(client.encodeForSend(
+            ClientDeviceActStop(host: "studio", tag: "cody-1", turnId: "t7", proof: proof))), "device_act_stop")
+        XCTAssertEqual(encodedType(client.encodeForSend(
+            ClientDeviceActAnswer(host: "studio", tag: "cody-1", toolUseId: nil, turnId: "t7", blockIndex: 0,
+                                  optionIndex: 0, optionLabel: "Yes", proof: proof))), "device_act_answer")
+    }
+
+    func testTheTransportReportsTheFeaturesOfTheWelcomeIncludingAct() async throws {
+        let actWelcome = #"{"type":"welcome","protocol_version":4,"daemon_pid":4242,"features":["ws","pair","hosts","act"]}"#
+        let server = try await startServer(onReady: { $0.send(actWelcome) })
+        let client = makeClient(port: server.port)
+        XCTAssertTrue((client as any DaemonTransport).features.isEmpty, "none before the first Welcome")
+
+        client.start()
+
+        await assertEventually("the client connects") { client.state == .connected }
+        XCTAssertEqual((client as any DaemonTransport).features, ["ws", "pair", "hosts", "act"])
+        XCTAssertTrue((client as any DaemonTransport).features.contains("act"))
+    }
+
+    func testAPrimaryThatDoesNotListActIsNotReportedAsServingIt() async throws {
+        let server = try await startServer()
+        let client = makeClient(port: server.port)
+
+        client.start()
+
+        await assertEventually("the client connects") { client.state == .connected }
+        XCTAssertFalse((client as any DaemonTransport).features.contains("act"))
+    }
+
+    func testAnEncodedActStatusCarriesItsHostAndIds() throws {
+        let client = makeClient(port: 1)
+
+        let body = try XCTUnwrap(client.encodeForSend(ClientDeviceActStatus(host: "studio", actionIds: ["a", "b"])))
+
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(object["host"] as? String, "studio")
+        XCTAssertEqual(object["action_ids"] as? [String], ["a", "b"])
+    }
+
     // MARK: - Reconfiguration
 
     func testChangingThePortWhileRunningReconnectsToTheNewAddress() async throws {

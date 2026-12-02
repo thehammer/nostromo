@@ -261,7 +261,7 @@ public final class HostedChatStore: ObservableObject {
         // Newest change first.
         stalls = stallLog.enumerated()
             .sorted { ($0.element.since, $0.offset) > ($1.element.since, $1.offset) }
-            .map(\.element.stall)
+            .map { $0.element.stall }
         if let newestOutcome {
             let remaining = Self.stallOutcomeLifetime - now().timeIntervalSince(newestOutcome.since)
             stallExpiry = schedule(max(remaining, 0)) { [weak self] in self?.refreshStalls() }

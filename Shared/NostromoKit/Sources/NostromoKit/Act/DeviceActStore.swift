@@ -2,7 +2,7 @@
 //
 // Where this device's own Act grant stands, and the grant's confirmation (step 2 of three):
 //
-//   1. a human on the Mac raises Act for this device → `device_act_offer` (grant id, challenge,
+//   1. a human on the Mac raises Act for this device → an offer frame (grant id, challenge,
 //      expiry); the primary sends it again when the device connects, so the same offer may arrive
 //      more than once and one that arrives while Act is already held must not disturb it;
 //   2. here: the operator passes Face ID or the passcode (this is the grant's prompt, it does not
