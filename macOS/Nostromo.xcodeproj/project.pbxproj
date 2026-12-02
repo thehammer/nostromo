@@ -244,6 +244,9 @@
 		FT0000000000000000000019 /* FollowTailController.swift in TestSources */ = {isa = PBXBuildFile; fileRef = FT0000000000000000000006 /* FollowTailController.swift */; };
 		EE00000000000000000000A1 /* QuickActionStripView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE00000000000000000000A0 /* QuickActionStripView.swift */; };
 		EE00000000000000000000C1 /* MarkdownCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE00000000000000000000C0 /* MarkdownCardView.swift */; };
+		LK0000000000000000000101 /* TranscriptLinkPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = LK0000000000000000000100 /* TranscriptLinkPolicy.swift */; };
+		LK0000000000000000000111 /* LinkMismatchSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = LK0000000000000000000110 /* LinkMismatchSheet.swift */; };
+		LK0000000000000000000121 /* TranscriptLinkHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = LK0000000000000000000120 /* TranscriptLinkHandler.swift */; };
 		EE00000000000000000000D1 /* DynamicFocusView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE00000000000000000000D0 /* DynamicFocusView.swift */; };
 		EE00000000000000000000E1 /* PaneContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE00000000000000000000E0 /* PaneContentView.swift */; };
 		AA0000020000000000000130 /* ChatModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000020000000000000030 /* ChatModels.swift */; };
@@ -447,6 +450,9 @@
 		ZZ0000000000000000TF0601 /* ToolGroupViewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000TF0600 /* ToolGroupViewTests.swift */; };
 		ZZ0000000000000000TF0701 /* ToolGroupAppearanceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000TF0700 /* ToolGroupAppearanceTests.swift */; };
 		ZZ0000000000000000FC0101 /* MarkdownCodeBlockTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000FC0100 /* MarkdownCodeBlockTests.swift */; };
+		LK0000000000000000000131 /* TranscriptLinkPolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = LK0000000000000000000130 /* TranscriptLinkPolicyTests.swift */; };
+		LK0000000000000000000141 /* TranscriptLinkClickTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = LK0000000000000000000140 /* TranscriptLinkClickTests.swift */; };
+		LK0000000000000000000151 /* TranscriptLinkAccessibilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = LK0000000000000000000150 /* TranscriptLinkAccessibilityTests.swift */; };
 		ZZ0000000000000000FC0201 /* CodeCopyButtonTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000FC0200 /* CodeCopyButtonTests.swift */; };
 		ZZ0000000000000000FC0211 /* InlineCodeCopyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000FC0210 /* InlineCodeCopyTests.swift */; };
 		ZZ0000000000000000TF0801 /* ToolFoldScrollTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000TF0800 /* ToolFoldScrollTests.swift */; };
@@ -465,6 +471,9 @@
 		TT000000000000000000021 /* MarkdownTableView.swift in Sources */ = {isa = PBXBuildFile; fileRef = TT000000000000000000020 /* MarkdownTableView.swift */; };
 		TT000000000000000000022 /* MarkdownTableView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = TT000000000000000000020 /* MarkdownTableView.swift */; };
 		TT000000000000000000032 /* MarkdownCardView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = EE00000000000000000000C0 /* MarkdownCardView.swift */; };
+		LK0000000000000000000102 /* TranscriptLinkPolicy.swift in TestSources */ = {isa = PBXBuildFile; fileRef = LK0000000000000000000100 /* TranscriptLinkPolicy.swift */; };
+		LK0000000000000000000112 /* LinkMismatchSheet.swift in TestSources */ = {isa = PBXBuildFile; fileRef = LK0000000000000000000110 /* LinkMismatchSheet.swift */; };
+		LK0000000000000000000122 /* TranscriptLinkHandler.swift in TestSources */ = {isa = PBXBuildFile; fileRef = LK0000000000000000000120 /* TranscriptLinkHandler.swift */; };
 		II000000000000000000041 /* LoadHarnessTargeting.swift in Sources */ = {isa = PBXBuildFile; fileRef = II000000000000000000040 /* LoadHarnessTargeting.swift */; };
 		II000000000000000000042 /* LoadHarnessTargeting.swift in TestSources */ = {isa = PBXBuildFile; fileRef = II000000000000000000040 /* LoadHarnessTargeting.swift */; };
 		II000000000000000000102 /* TurnInteractionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = II000000000000000000100 /* TurnInteractionTests.swift */; };
@@ -1119,6 +1128,9 @@
 		FT0000000000000000000006 /* FollowTailController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FollowTailController.swift; sourceTree = "<group>"; };
 		EE00000000000000000000A0 /* QuickActionStripView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickActionStripView.swift; sourceTree = "<group>"; };
 		EE00000000000000000000C0 /* MarkdownCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownCardView.swift; sourceTree = "<group>"; };
+		LK0000000000000000000100 /* TranscriptLinkPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptLinkPolicy.swift; sourceTree = "<group>"; };
+		LK0000000000000000000110 /* LinkMismatchSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkMismatchSheet.swift; sourceTree = "<group>"; };
+		LK0000000000000000000120 /* TranscriptLinkHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptLinkHandler.swift; sourceTree = "<group>"; };
 		EE00000000000000000000D0 /* DynamicFocusView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DynamicFocusView.swift; sourceTree = "<group>"; };
 		EE00000000000000000000E0 /* PaneContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaneContentView.swift; sourceTree = "<group>"; };
 		AA0000020000000000000030 /* ChatModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatModels.swift; sourceTree = "<group>"; };
@@ -1258,6 +1270,9 @@
 		ZZ0000000000000000TF0600 /* ToolGroupViewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolGroupViewTests.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000TF0700 /* ToolGroupAppearanceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolGroupAppearanceTests.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000FC0100 /* MarkdownCodeBlockTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownCodeBlockTests.swift; sourceTree = "<group>"; };
+		LK0000000000000000000130 /* TranscriptLinkPolicyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptLinkPolicyTests.swift; sourceTree = "<group>"; };
+		LK0000000000000000000140 /* TranscriptLinkClickTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptLinkClickTests.swift; sourceTree = "<group>"; };
+		LK0000000000000000000150 /* TranscriptLinkAccessibilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptLinkAccessibilityTests.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000FC0200 /* CodeCopyButtonTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodeCopyButtonTests.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000FC0210 /* InlineCodeCopyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InlineCodeCopyTests.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000TF0800 /* ToolFoldScrollTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolFoldScrollTests.swift; sourceTree = "<group>"; };
@@ -1959,6 +1974,9 @@
 				ZZ0000000000000000FV0100 /* ActivityRowView.swift */,
 				TT000000000000000000020 /* MarkdownTableView.swift */,
 				EE00000000000000000000C0 /* MarkdownCardView.swift */,
+				LK0000000000000000000100 /* TranscriptLinkPolicy.swift */,
+				LK0000000000000000000110 /* LinkMismatchSheet.swift */,
+				LK0000000000000000000120 /* TranscriptLinkHandler.swift */,
 				EE00000000000000000000D0 /* DynamicFocusView.swift */,
 				EE00000000000000000000E0 /* PaneContentView.swift */,
 				KK0000000000000000000002 /* TabRegionView.swift */,
@@ -2045,6 +2063,9 @@
 				ZZ0000000000000000TF0600 /* ToolGroupViewTests.swift */,
 				ZZ0000000000000000TF0700 /* ToolGroupAppearanceTests.swift */,
 				ZZ0000000000000000FC0100 /* MarkdownCodeBlockTests.swift */,
+				LK0000000000000000000130 /* TranscriptLinkPolicyTests.swift */,
+				LK0000000000000000000140 /* TranscriptLinkClickTests.swift */,
+				LK0000000000000000000150 /* TranscriptLinkAccessibilityTests.swift */,
 				ZZ0000000000000000FC0200 /* CodeCopyButtonTests.swift */,
 				ZZ0000000000000000FC0210 /* InlineCodeCopyTests.swift */,
 				ZZ0000000000000000TF0800 /* ToolFoldScrollTests.swift */,
@@ -2725,6 +2746,9 @@
 				FT0000000000000000000013 /* JumpToLatestOverlay.swift in Sources */,
 				FT0000000000000000000018 /* FollowTailController.swift in Sources */,
 				EE00000000000000000000C1 /* MarkdownCardView.swift in Sources */,
+				LK0000000000000000000101 /* TranscriptLinkPolicy.swift in Sources */,
+				LK0000000000000000000111 /* LinkMismatchSheet.swift in Sources */,
+				LK0000000000000000000121 /* TranscriptLinkHandler.swift in Sources */,
 				EE00000000000000000000D1 /* DynamicFocusView.swift in Sources */,
 				EE00000000000000000000E1 /* PaneContentView.swift in Sources */,
 				AA0000020000000000000130 /* ChatModels.swift in Sources */,
@@ -3179,6 +3203,9 @@
 				ZZ0000000000000000TF0601 /* ToolGroupViewTests.swift in Sources */,
 				ZZ0000000000000000TF0701 /* ToolGroupAppearanceTests.swift in Sources */,
 				ZZ0000000000000000FC0101 /* MarkdownCodeBlockTests.swift in Sources */,
+				LK0000000000000000000131 /* TranscriptLinkPolicyTests.swift in Sources */,
+				LK0000000000000000000141 /* TranscriptLinkClickTests.swift in Sources */,
+				LK0000000000000000000151 /* TranscriptLinkAccessibilityTests.swift in Sources */,
 				ZZ0000000000000000FC0201 /* CodeCopyButtonTests.swift in Sources */,
 				ZZ0000000000000000FC0211 /* InlineCodeCopyTests.swift in Sources */,
 				ZZ0000000000000000TF0801 /* ToolFoldScrollTests.swift in Sources */,
@@ -3208,6 +3235,9 @@
 				RD00000000000000000000A2 /* ToastBannerView.swift in TestSources */,
 				TT000000000000000000022 /* MarkdownTableView.swift in TestSources */,
 				TT000000000000000000032 /* MarkdownCardView.swift in TestSources */,
+				LK0000000000000000000102 /* TranscriptLinkPolicy.swift in TestSources */,
+				LK0000000000000000000112 /* LinkMismatchSheet.swift in TestSources */,
+				LK0000000000000000000122 /* TranscriptLinkHandler.swift in TestSources */,
 				II000000000000000000042 /* LoadHarnessTargeting.swift in TestSources */,
 				II000000000000000000102 /* TurnInteractionTests.swift in Sources */,
 				II000000000000000000112 /* ChatSessionCompactionTests.swift in Sources */,

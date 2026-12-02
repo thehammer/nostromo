@@ -51,6 +51,13 @@ enum MarkdownRenderer {
     /// spans never coalesce into one run when read back.
     private static let inlineSpanKey = NSAttributedString.Key("nostromo.inlineCodeSpan")
 
+    /// Marks every inline code span, copyable or not: code never carries a link.
+    private static let codeSpanKey = NSAttributedString.Key("nostromo.codeSpan")
+
+    /// A run that is to become a link: the raw target. Turned into `.link` (a URL) once the inline
+    /// spans are done, so the span pass can carry it across bold and italic.
+    private static let linkTargetKey = NSAttributedString.Key("nostromo.linkTarget")
+
     /// `textColor`: every run's text colour, code included (code keeps its block background).
     /// `Theme.fg` is the conversation; a folded message in an activity lane passes
     /// `Theme.foldedProse`. Colour never changes the height, so measuring ignores it.
@@ -296,6 +303,7 @@ enum MarkdownRenderer {
                 str.replaceCharacters(in: m.range, with: code)
             }
         }
+        applyMarkdownLinks(to: str)
         let full = NSRange(location: 0, length: str.length)
         let text = str.string
 
@@ -311,6 +319,15 @@ enum MarkdownRenderer {
         linkRegex?.enumerateMatches(in: text, range: full) { m, _, _ in
             if let m { linkRanges.append(m.range) }
         }
+        // Links already made from Markdown: code inside one is not copyable either.
+        str.enumerateAttribute(linkTargetKey, in: full) { value, range, _ in
+            if value != nil { linkRanges.append(range) }
+        }
+        // A `_` or `*` inside a bare URL is part of the URL, not emphasis.
+        let bareRanges = TranscriptLinkPolicy.detect(in: text).map(\.range)
+        func delimitedInsideBareURL(_ range: NSRange) -> Bool {
+            bareRanges.contains { NSLocationInRange(range.location, $0) || NSLocationInRange(NSMaxRange(range) - 1, $0) }
+        }
         var spanCounter = 0
 
         if let rx = inlineCodeRegex {
@@ -323,7 +340,8 @@ enum MarkdownRenderer {
             rx.enumerateMatches(in: text, range: full) { m, _, _ in
                 guard let m = m else { return }
                 // Skip if already covered by a code span
-                if !spans.contains(where: { NSIntersectionRange($0.range, m.range).length > 0 }) {
+                if !spans.contains(where: { NSIntersectionRange($0.range, m.range).length > 0 }),
+                   !delimitedInsideBareURL(m.range) {
                     spans.append(Span(range: m.range, kind: .bold))
                 }
             }
@@ -331,7 +349,8 @@ enum MarkdownRenderer {
         if let rx = italicRegex {
             rx.enumerateMatches(in: text, range: full) { m, _, _ in
                 guard let m = m else { return }
-                if !spans.contains(where: { NSIntersectionRange($0.range, m.range).length > 0 }) {
+                if !spans.contains(where: { NSIntersectionRange($0.range, m.range).length > 0 }),
+                   !delimitedInsideBareURL(m.range) {
                     spans.append(Span(range: m.range, kind: .italic))
                 }
             }
@@ -355,6 +374,7 @@ enum MarkdownRenderer {
                     .foregroundColor: Theme.fg,
                     .ligature: 0,
                     .backgroundColor: NSColor.white.withAlphaComponent(0.12),
+                    codeSpanKey: true,
                 ]
                 let copyable = !inner.unicodeScalars.allSatisfy({ Self.isBlankOrInvisible($0) })
                     && inner.count <= maxCopyableInlineSpan
@@ -369,13 +389,12 @@ enum MarkdownRenderer {
                 guard let contentRange = boldRegex?
                     .firstMatch(in: text, range: span.range)?
                     .range(at: 1) else { continue }
-                let inner = nsText.substring(with: contentRange)
                 let boldFont = NSFontManager.shared.convert(baseFont, toHaveTrait: .boldFontMask)
                 let attrs: [NSAttributedString.Key: Any] = [
                     .font: boldFont,
                     .foregroundColor: Theme.fg,
                 ]
-                str.replaceCharacters(in: span.range, with: NSAttributedString(string: inner, attributes: attrs))
+                str.replaceCharacters(in: span.range, with: styled(attrs, keepingLinkFrom: str, at: contentRange))
 
             case .italic:
                 let match = italicRegex?.firstMatch(in: text, range: span.range)
@@ -383,15 +402,103 @@ enum MarkdownRenderer {
                     ? match?.range(at: 1)
                     : match?.range(at: 2)
                 guard let contentRange = contentRange, contentRange.location != NSNotFound else { continue }
-                let inner = nsText.substring(with: contentRange)
                 let italicFont = NSFontManager.shared.convert(baseFont, toHaveTrait: .italicFontMask)
                 let attrs: [NSAttributedString.Key: Any] = [
                     .font: italicFont,
                     .foregroundColor: Theme.fg,
                 ]
-                str.replaceCharacters(in: span.range, with: NSAttributedString(string: inner, attributes: attrs))
+                str.replaceCharacters(in: span.range, with: styled(attrs, keepingLinkFrom: str, at: contentRange))
             }
         }
+        linkBareAddresses(in: str)
+        for (range, target) in linkTargets(in: str) {
+            str.removeAttribute(linkTargetKey, range: range)
+            if case .open(let url) = TranscriptLinkPolicy.disposition(for: target) {
+                str.addAttribute(.link, value: url, range: range)
+            }
+        }
+    }
+
+    // MARK: - Links
+
+    /// `[text](target)`, one level of balanced parentheses in the target, no spaces in it.
+    private static let markdownLinkRegex = try? NSRegularExpression(
+        pattern: #"\[([^\]\n]*)\]\(((?:[^()\s]|\([^()\s]*\))*)\)"#)
+
+    /// Replace each `[text](target)` whose target the policy allows with `text`, marked as a link.
+    /// A disallowed target leaves the Markdown as literal text, and so does a link written inside
+    /// inline code.
+    private static func applyMarkdownLinks(to str: NSMutableAttributedString) {
+        guard let rx = markdownLinkRegex else { return }
+        let text = str.string
+        let ns = text as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        let codeRanges = inlineCodeRegex?.matches(in: text, range: full).map(\.range) ?? []
+        for match in rx.matches(in: text, range: full).reversed() {
+            let label = match.range(at: 1)
+            let target = match.range(at: 2)
+            guard label.length > 0, !isImage(match.range, in: ns) else { continue }
+            if codeRanges.contains(where: { NSLocationInRange(match.range.location, $0)
+                                            || NSIntersectionRange($0, target).length > 0 }) { continue }
+            let targetText = ns.substring(with: target)
+            guard case .open = TranscriptLinkPolicy.disposition(for: targetText) else { continue }
+            let linked = NSMutableAttributedString(attributedString: str.attributedSubstring(from: label))
+            linked.addAttribute(linkTargetKey, value: targetText, range: NSRange(location: 0, length: linked.length))
+            str.replaceCharacters(in: match.range, with: linked)
+        }
+    }
+
+    /// Whether `text` has a link the renderer would make clickable (outside the question of code,
+    /// which the renderer settles itself): a bare URL or address, or a `[text](target)` with an allowed target.
+    static func containsLink(_ text: String) -> Bool {
+        if !TranscriptLinkPolicy.detect(in: text).isEmpty { return true }
+        guard text.contains("]("), let rx = markdownLinkRegex else { return false }
+        let ns = text as NSString
+        return rx.matches(in: text, range: NSRange(location: 0, length: ns.length)).contains { match in
+            if case .open = TranscriptLinkPolicy.disposition(for: ns.substring(with: match.range(at: 2))) { return true }
+            return false
+        }
+    }
+
+    private static func isImage(_ range: NSRange, in text: NSString) -> Bool {
+        range.location > 0 && text.character(at: range.location - 1) == 0x21   // "!"
+    }
+
+    /// Mark bare URLs and email addresses, in the stretches that are neither code nor already a link.
+    private static func linkBareAddresses(in str: NSMutableAttributedString) {
+        var stretches: [NSRange] = []
+        str.enumerateAttributes(in: NSRange(location: 0, length: str.length)) { attrs, range, _ in
+            if attrs[codeSpanKey] != nil || attrs[linkTargetKey] != nil { return }
+            if let last = stretches.last, NSMaxRange(last) == range.location {
+                stretches[stretches.count - 1] = NSUnionRange(last, range)
+            } else {
+                stretches.append(range)
+            }
+        }
+        for stretch in stretches {
+            let piece = (str.string as NSString).substring(with: stretch)
+            for found in TranscriptLinkPolicy.detect(in: piece) {
+                let range = NSRange(location: stretch.location + found.range.location, length: found.range.length)
+                str.addAttribute(linkTargetKey, value: found.target, range: range)
+            }
+        }
+    }
+
+    private static func linkTargets(in str: NSAttributedString) -> [(NSRange, String)] {
+        var runs: [(NSRange, String)] = []
+        str.enumerateAttribute(linkTargetKey, in: NSRange(location: 0, length: str.length)) { value, range, _ in
+            if let target = value as? String { runs.append((range, target)) }
+        }
+        return runs
+    }
+
+    /// The text of `source` at `range` in `attrs`, keeping the link mark it carries.
+    private static func styled(_ attrs: [NSAttributedString.Key: Any],
+                               keepingLinkFrom source: NSAttributedString, at range: NSRange) -> NSAttributedString {
+        let result = NSMutableAttributedString(attributedString: source.attributedSubstring(from: range))
+        let whole = NSRange(location: 0, length: result.length)
+        result.addAttributes(attrs, range: whole)
+        return result
     }
 }
 
@@ -423,12 +530,12 @@ enum MarkdownRenderer {
 /// shared `NSTextStorage`/`NSLayoutManager`/`NSTextContainer` (one per app, not
 /// one per card), memoised in an `NSCache`. `layout()` now only sizes the text
 /// container; it touches no constraint.
-final class MarkdownCardView: NSView {
+final class MarkdownCardView: NSView, NSTextViewDelegate {
 
     // TextKit 1 on purpose: the card is measured by an `NSLayoutManager` stack and
     // `NSTextBlock` (code block background) is TextKit 1 only; render and measure
     // must use the same engine.
-    private let textView = NSTextView(usingTextLayoutManager: false)
+    private let textView = TranscriptLinkTextView(usingTextLayoutManager: false)
     private let markdown: String
     private let padding: CGFloat = 12
     /// Width the current `intrinsicContentSize` was computed for.
@@ -448,6 +555,12 @@ final class MarkdownCardView: NSView {
     private var inlineButton: CodeCopyButton?
     private var hoveredSpan: Int?
     private var inlineTrackingArea: NSTrackingArea?
+
+    // Links (see "Links" below).
+    /// What a click on a link does; tests replace its opener and gate seams.
+    let linkHandler = TranscriptLinkHandler()
+    private var linkHoverLabel: NSTextField?
+    private(set) var hoveredLinkText: String?
 
     /// `textColor`: see `MarkdownRenderer.render`. `pasteboard` is where the code
     /// blocks' copy buttons write; tests inject their own.
@@ -560,6 +673,17 @@ final class MarkdownCardView: NSView {
         textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.lineFragmentPadding = 0
         textView.translatesAutoresizingMaskIntoConstraints = true
+        textView.delegate = self
+        textView.linkTextAttributes = [
+            .foregroundColor: Theme.cornflower,
+            .underlineStyle: NSUnderlineStyle.single.rawValue,
+            .cursor: NSCursor.pointingHand,
+        ]
+        textView.onReturnOnLink = { [weak self] index, event in
+            guard let self, let link = self.textView.textStorage?.attribute(.link, at: index, effectiveRange: nil)
+            else { return }
+            self.activateLink(link, at: index, event: event)
+        }
         addSubview(textView)
     }
 
@@ -629,6 +753,7 @@ final class MarkdownCardView: NSView {
             blockRects = nil
             updateCopyButtons()
             if window == nil {
+                updateLinkHover(at: nil)
                 setHoveredSpan(nil)
                 removeInlineTrackingArea()
             }
@@ -793,7 +918,7 @@ final class MarkdownCardView: NSView {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         removeInlineTrackingArea()
-        guard !inlineSpans.isEmpty, window != nil else { return }
+        guard window != nil, !inlineSpans.isEmpty || textView.hasLinks else { return }
         let area = NSTrackingArea(rect: .zero,
                                   options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
                                   owner: self, userInfo: nil)
@@ -802,10 +927,15 @@ final class MarkdownCardView: NSView {
     }
 
     override func mouseMoved(with event: NSEvent) {
-        updateInlineHover(at: convert(event.locationInWindow, from: nil))
+        let point = convert(event.locationInWindow, from: nil)
+        updateInlineHover(at: point)
+        updateLinkHover(at: point)
     }
 
-    override func mouseExited(with event: NSEvent) { setHoveredSpan(nil) }
+    override func mouseExited(with event: NSEvent) {
+        setHoveredSpan(nil)
+        updateLinkHover(at: nil)
+    }
 
     private func setHoveredSpan(_ index: Int?) {
         guard index != hoveredSpan else { return }
@@ -856,6 +986,111 @@ final class MarkdownCardView: NSView {
             rects.append(last.union(button.frame).insetBy(dx: -4, dy: -4))
         }
         return InlineHoverArea(rects: rects)
+    }
+
+    // MARK: - Links
+
+    /// The rendered text, with its `.link` runs. Exists for tests.
+    var renderedText: NSAttributedString { textView.attributedString() }
+
+    /// The link runs' ranges, in order. Exists for tests.
+    var linkRanges: [NSRange] { textView.linkRanges }
+
+    /// The text view, so tests can drive keyboard focus. Exists for tests.
+    var linkTextView: TranscriptLinkTextView { textView }
+
+    /// A point inside link `index`'s first line fragment, in card coordinates. Exists for tests.
+    func pointInLink(_ index: Int) -> NSPoint? {
+        guard linkRanges.indices.contains(index) else { return nil }
+        return linkFragmentRect(linkRanges[index]).map { NSPoint(x: $0.minX + 2, y: $0.midY) }
+    }
+
+    func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+        activateLink(link, at: charIndex, event: NSApp.currentEvent)
+    }
+
+    /// A click (or Return) on the link at `index`: the handler gates it, checks the text against the
+    /// target and opens it.
+    @discardableResult
+    func activateLink(_ link: Any, at index: Int, event: NSEvent?) -> Bool {
+        let visible = textView.textStorage.flatMap { TranscriptLinkHandler.link(in: $0, at: index)?.text }
+        return linkHandler.activate(link: link, visibleText: visible, in: textView, event: event)
+    }
+
+    /// Show the real target under a hovered link, host emphasised (`nil` hides it).
+    func updateLinkHover(at pointInCard: NSPoint?) {
+        guard let point = pointInCard, let hit = linkHit(atCardPoint: point),
+              let url = hit.value as? URL else {
+            linkHoverLabel?.removeFromSuperview()
+            hoveredLinkText = nil
+            return
+        }
+        let target = TranscriptLinkPolicy.displayTarget(url)
+        guard target.text != hoveredLinkText || linkHoverLabel?.superview == nil else { return }
+        hoveredLinkText = target.text
+        let label = linkHoverLabel ?? Self.makeLinkHoverLabel()
+        linkHoverLabel = label
+        label.attributedStringValue = Self.hoverText(target.text, hostRange: target.hostRange)
+        label.sizeToFit()
+        let size = NSSize(width: min(label.frame.width + 12, max(bounds.width, 1)), height: label.frame.height + 6)
+        let x = min(max(hit.rect.minX, 0), max(bounds.width - size.width, 0))
+        // Below the link's line; above it when that would leave the card.
+        let below = hit.rect.minY - size.height - 2
+        label.frame = NSRect(x: x, y: below >= 0 ? below : hit.rect.maxY + 2, width: size.width, height: size.height)
+        if label.superview == nil { addSubview(label) }
+    }
+
+    /// What the hover label says: the target in muted text, the host bold and bright.
+    static func hoverText(_ text: String, hostRange: NSRange?) -> NSAttributedString {
+        let result = NSMutableAttributedString(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: 11),
+            .foregroundColor: Theme.fgMuted,
+        ])
+        if let hostRange, NSMaxRange(hostRange) <= result.length {
+            result.addAttributes([.font: NSFont.systemFont(ofSize: 11, weight: .bold),
+                                  .foregroundColor: Theme.fg], range: hostRange)
+        }
+        return result
+    }
+
+    private static func makeLinkHoverLabel() -> NSTextField {
+        let label = NSTextField(labelWithString: "")
+        label.lineBreakMode = .byTruncatingMiddle
+        label.alignment = .center
+        label.wantsLayer = true
+        label.layer?.backgroundColor = Theme.bgBar.cgColor
+        label.layer?.borderColor = Theme.borderInactive.cgColor
+        label.layer?.borderWidth = 1
+        label.layer?.cornerRadius = 4
+        // The link itself is what VoiceOver reads; the label only repeats it.
+        label.setAccessibilityElement(false)
+        return label
+    }
+
+    /// The link under `point` (card coordinates): its value and its line fragment's rect in card coordinates.
+    private func linkHit(atCardPoint point: NSPoint) -> (value: Any, rect: NSRect)? {
+        guard let layoutManager = textView.layoutManager, let container = textView.textContainer,
+              let storage = textView.textStorage, storage.length > 0 else { return nil }
+        let inText = textView.convert(point, from: self)
+        let origin = textView.textContainerOrigin
+        let local = NSPoint(x: inText.x - origin.x, y: inText.y - origin.y)
+        let glyph = layoutManager.glyphIndex(for: local, in: container, fractionOfDistanceThroughGlyph: nil)
+        guard glyph < layoutManager.numberOfGlyphs else { return nil }
+        let glyphRect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
+        guard glyphRect.contains(local) else { return nil }
+        let index = layoutManager.characterIndexForGlyph(at: glyph)
+        guard index < storage.length,
+              let value = storage.attribute(.link, at: index, effectiveRange: nil) else { return nil }
+        return (value, convert(glyphRect.offsetBy(dx: origin.x, dy: origin.y), from: textView))
+    }
+
+    private func linkFragmentRect(_ range: NSRange) -> NSRect? {
+        guard let layoutManager = textView.layoutManager, let container = textView.textContainer else { return nil }
+        let glyphs = layoutManager.glyphRange(forCharacterRange: NSRange(location: range.location, length: 1),
+                                              actualCharacterRange: nil)
+        let origin = textView.textContainerOrigin
+        let rect = layoutManager.boundingRect(forGlyphRange: glyphs, in: container)
+        return convert(rect.offsetBy(dx: origin.x, dy: origin.y), from: textView)
     }
 
     // MARK: - Appearance
@@ -1008,5 +1243,68 @@ final class CodeCopyButton: NSButton {
         image = NSImage(systemSymbolName: symbol, accessibilityDescription: Self.copyLabel)?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 14, weight: .regular))
         toolTip = tip
+    }
+}
+
+// MARK: - TranscriptLinkTextView
+
+/// The card's text view, with keyboard access to its links: Tab and Shift-Tab step through them (the
+/// selection marks the one in focus) and Return opens it, through the same gate and sheet as a click.
+final class TranscriptLinkTextView: NSTextView {
+
+    /// Return pressed with a link in focus: its first character's index, and the key event.
+    var onReturnOnLink: ((Int, NSEvent) -> Void)?
+
+    /// The ranges carrying `.link`, in order.
+    var linkRanges: [NSRange] {
+        guard let storage = textStorage else { return [] }
+        var ranges: [NSRange] = []
+        storage.enumerateAttribute(.link, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+            if value != nil { ranges.append(range) }
+        }
+        return ranges
+    }
+
+    var hasLinks: Bool { !linkRanges.isEmpty }
+
+    /// Move the focus to the next (or previous) link. False when there is none that way, so the Tab
+    /// goes on to the next view.
+    @discardableResult
+    func focusLink(backwards: Bool) -> Bool {
+        let links = linkRanges
+        guard !links.isEmpty else { return false }
+        let current = links.firstIndex { NSEqualRanges($0, selectedRange()) }
+        let next = backwards ? (current ?? links.count) - 1 : (current ?? -1) + 1
+        guard links.indices.contains(next) else { return false }
+        setSelectedRange(links[next])
+        scrollRangeToVisible(links[next])
+        return true
+    }
+
+    /// The link in focus, if the selection is exactly one.
+    var focusedLink: NSRange? { linkRanges.first { NSEqualRanges($0, selectedRange()) } }
+
+    override func keyDown(with event: NSEvent) {
+        switch event.keyCode {
+        case 48 where focusLink(backwards: event.modifierFlags.contains(.shift)):   // Tab
+            return
+        case 36, 76:   // Return, Enter
+            if let link = focusedLink {
+                onReturnOnLink?(link.location, event)
+                return
+            }
+        default:
+            break
+        }
+        super.keyDown(with: event)
+    }
+
+    /// Arriving by Tab or Shift-Tab lands on the first (or last) link at once.
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted, let direction = window?.keyViewSelectionDirection, direction != .directSelection {
+            focusLink(backwards: direction == .selectingPrevious)
+        }
+        return accepted
     }
 }

@@ -61,6 +61,9 @@ arrives. If a `nostromo-app` call times out, that is the likely cause; one real
 click in the app window releases it. (`AppControlMouse` in
 `AppControlProtocol.swift` is the implementation and is unit-tested.)
 
+A `click` on a link in the conversation opens nothing outside the QA instance: links open only for a person
+(`HumanGesture.permit`; see `docs/transcript-links.md`).
+
 Select text with `drag`, e.g. across a paragraph, then `key c --mod cmd` to copy:
 
     bin/nostromo-app drag 300 400 --to 700 420

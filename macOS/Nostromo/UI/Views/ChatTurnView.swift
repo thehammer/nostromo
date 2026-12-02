@@ -1516,6 +1516,10 @@ class UserBubbleView: NSView {
 
     var shownText: String { label.stringValue }
     var imageCount: Int { imageURLs.count }
+    /// The label's text with its link runs. Exists for tests.
+    var shownAttributedText: NSAttributedString { label.attributedStringValue }
+    /// What a click on a link in the message does; nil when the message has no link. Exists for tests.
+    var linkHandler: TranscriptLinkHandler? { label.linkHandler }
 
     init(text: String, imageURLs: [URL] = []) {
         self.imageURLs = imageURLs
@@ -1530,6 +1534,12 @@ class UserBubbleView: NSView {
         // and, ultimately, the whole window past the screen edge).
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         label.translatesAutoresizingMaskIntoConstraints = false
+        // Bare URLs and addresses in what the operator wrote are links. Plain text stays a plain string.
+        let detected = TranscriptLinkPolicy.detect(in: text)
+        if !detected.isEmpty {
+            label.attributedStringValue = Self.linkedText(text, detected)
+            label.linkHandler = TranscriptLinkHandler()
+        }
 
         super.init(frame: .zero)
         wantsLayer = true
@@ -1558,6 +1568,24 @@ class UserBubbleView: NSView {
             stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
         ])
+    }
+
+    /// `text` as the label shows it, with a `.link` on each detected URL or address.
+    private static func linkedText(_ text: String, _ detected: [TranscriptLinkPolicy.Detected]) -> NSAttributedString {
+        let wrapping = NSMutableParagraphStyle()
+        wrapping.lineBreakMode = .byWordWrapping
+        let result = NSMutableAttributedString(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: 13),
+            .foregroundColor: Theme.fg,
+            .paragraphStyle: wrapping,
+        ])
+        for found in detected {
+            guard case .open(let url) = TranscriptLinkPolicy.disposition(for: found.target) else { continue }
+            result.addAttributes([.link: url,
+                                  .foregroundColor: Theme.cornflower,
+                                  .underlineStyle: NSUnderlineStyle.single.rawValue], range: found.range)
+        }
+        return result
     }
 
     private func makeImageView(_ url: URL) -> NSImageView {
@@ -1710,7 +1738,9 @@ class TextBlockView: NSView, WidthPresettable {
                 || line.hasPrefix("- ") || line.hasPrefix("* ")
                 || line.range(of: #"^\d+\.\s"#, options: .regularExpression) != nil
         }
-        return lineMarker || s.contains("`") || s.contains("**") || s.contains("\n---")
+        // A link needs the markdown card, the one prose view whose text can carry links.
+        let hasLink = MarkdownRenderer.containsLink(s)
+        return lineMarker || s.contains("`") || s.contains("**") || s.contains("\n---") || hasLink
     }
 
     /// Splits text on bare `---` separator lines into one or more markdown segments.
@@ -1866,6 +1896,9 @@ class CopyMenuTextField: NSTextField {
     /// The menu to show; nil falls back to AppKit's own.
     var menuProvider: (() -> NSMenu)?
 
+    /// Set when the text carries `.link` runs: what a click on one does (the field editor asks it).
+    var linkHandler: TranscriptLinkHandler?
+
     override func menu(for event: NSEvent) -> NSMenu? {
         menuProvider?() ?? super.menu(for: event)
     }
@@ -1876,6 +1909,9 @@ final class CopyMenuTextFieldCell: NSTextFieldCell {
     private lazy var editor: CopyMenuFieldEditor = {
         let editor = CopyMenuFieldEditor(frame: .zero)
         editor.isFieldEditor = true
+        editor.linkTextAttributes = [.foregroundColor: Theme.cornflower,
+                                     .underlineStyle: NSUnderlineStyle.single.rawValue,
+                                     .cursor: NSCursor.pointingHand]
         editor.isRichText = false
         editor.importsGraphics = false
         return editor
@@ -1928,6 +1964,14 @@ extension NSTextView {
 /// Field editor whose context menu is the owning label's, with a plain "Copy" of
 /// the selection ahead of the label's own items.
 final class CopyMenuFieldEditor: NSTextView {
+
+    /// A click on a link goes through the label's link handler (scheme allowlist, person-only gate),
+    /// never to AppKit's own open. A label with no handler opens nothing.
+    override func clicked(onLink link: Any, at charIndex: Int) {
+        guard let handler = ((delegate as AnyObject?) as? CopyMenuTextField)?.linkHandler else { return }
+        let visible = textStorage.flatMap { TranscriptLinkHandler.link(in: $0, at: charIndex)?.text }
+        handler.activate(link: link, visibleText: visible, in: self, event: NSApp.currentEvent)
+    }
 
     override func menu(for event: NSEvent) -> NSMenu? {
         guard let custom = ((delegate as AnyObject?) as? CopyMenuTextField)?.menuProvider?() else { return super.menu(for: event) }
