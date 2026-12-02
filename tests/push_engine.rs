@@ -1274,8 +1274,10 @@ async fn nothing_is_posted_in_quiet_hours_but_withdrawals_and_the_morning_summar
     // The scenario's hours are Chicago wall-clock: it starts at 20:00 two local
     // days ago and runs to 07:00 the next morning. They are derived from today
     // (the real `Utc::now()` that `PushSentLog` reads must stay inside the
-    // log's 7-day retention) and converted through the zone, so daylight-saving
-    // time cannot move them. `t(h, m)` keeps the old UTC-hour names: t(2, 0) is
+    // log's 7-day retention) and converted through the zone, so the local hours
+    // are fixed; elapsed time across the night can be an hour shorter or longer
+    // on a daylight-saving weekend, so the summary's "oldest" label is computed
+    // below. `t(h, m)` keeps the old UTC-hour names: t(2, 0) is
     // 20:00, t(4, 30) 22:30, t(6, 0) midnight, t(13, 0) 07:00.
     let chicago = chrono_tz::America::Chicago;
     let day0 = (Utc::now() - Duration::days(2))
@@ -1338,7 +1340,11 @@ async fn nothing_is_posted_in_quiet_hours_but_withdrawals_and_the_morning_summar
     let posts = rig.posts().await;
     assert_eq!(posts.len(), 2, "{posts:#?}");
     assert_eq!(posts[1]["title"], "Waiting for you");
-    assert_eq!(posts[1]["body"], "1 item · 1 on kobe · oldest 8 h");
+    let oldest_h = (t(13, 0) - t(4, 30)).num_minutes() / 60;
+    assert_eq!(
+        posts[1]["body"],
+        format!("1 item · 1 on kobe · oldest {oldest_h} h")
+    );
 }
 
 // ── W13-16: per-kind switches ────────────────────────────────────────────────
