@@ -9,7 +9,7 @@
 //! The source deals in instants; the **reader** turns a local date into a UTC
 //! range.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, Utc};
 
@@ -44,6 +44,9 @@ pub struct AccountView {
     pub upcoming: ReadState,
     /// By raw series id.
     pub series: BTreeMap<String, ReadState>,
+    /// Raw ids of the watched series beyond the monitor's watch limit: they
+    /// are not read.
+    pub over_limit: BTreeSet<String>,
 }
 
 /// The last **successful** read of a source, and how the latest try went.
@@ -52,6 +55,10 @@ pub struct ReadState {
     pub status: ReadStatus,
     pub covers: Option<(DateTime<Utc>, DateTime<Utc>)>,
     pub instances: Vec<InstanceFacts>,
+    /// How many items of that read were skipped (left out because they could
+    /// not be understood). 0: the read is complete. A read with skipped items
+    /// never answers for its range: an instance may be missing.
+    pub skipped: usize,
 }
 
 impl ReadState {
@@ -60,6 +67,7 @@ impl ReadState {
             status: ReadStatus::NeverRead,
             covers: None,
             instances: Vec::new(),
+            skipped: 0,
         }
     }
 }
@@ -126,7 +134,16 @@ pub enum UnknownWhy {
     UnknownAccount,
     NeverRead,
     Unavailable(UnavailableWhy),
-    Stale { since: DateTime<Utc> },
+    Stale {
+        since: DateTime<Utc>,
+    },
+    /// The read covers the range but skipped items, so it cannot say the
+    /// range holds nothing.
+    Incomplete {
+        skipped: usize,
+    },
+    /// The series is watched beyond the monitor's limit, so it is not read.
+    OverWatchLimit,
     OutOfRange,
 }
 
@@ -159,6 +176,7 @@ impl CalendarView {
             (acct.series.get(series_id), SERIES_FRESH),
         ];
         let mut stale: Option<DateTime<Utc>> = None;
+        let mut incomplete: Option<usize> = None;
         let mut failing: Option<UnavailableWhy> = None;
         let mut read_something = false;
         for (state, max_age) in sources {
@@ -171,8 +189,11 @@ impl CalendarView {
             let usable =
                 last_good.filter(|_| state.covers.is_some_and(|(a, b)| a <= from && to <= b));
             match (usable, &state.status) {
-                (Some(at), _) if now - at <= max_age => {
+                (Some(at), _) if now - at <= max_age && state.skipped == 0 => {
                     return Lookup::Known(pick(state, series_id, from, to));
+                }
+                (Some(at), _) if now - at <= max_age => {
+                    incomplete = incomplete.max(Some(state.skipped));
                 }
                 (Some(at), _) => stale = stale.max(Some(at)),
                 (None, ReadStatus::Failing { why, .. }) => {
@@ -185,8 +206,14 @@ impl CalendarView {
         if let Some(since) = stale {
             return Lookup::Unknown(UnknownWhy::Stale { since });
         }
+        if let Some(skipped) = incomplete {
+            return Lookup::Unknown(UnknownWhy::Incomplete { skipped });
+        }
         if let Some(why) = failing {
             return Lookup::Unknown(UnknownWhy::Unavailable(why));
+        }
+        if acct.over_limit.contains(series_id) {
+            return Lookup::Unknown(UnknownWhy::OverWatchLimit);
         }
         if read_something {
             return Lookup::Unknown(UnknownWhy::OutOfRange);
@@ -241,6 +268,7 @@ mod tests {
             status: ReadStatus::Fresh { read_at: at },
             covers: Some(covers),
             instances: i,
+            skipped: 0,
         }
     }
 
@@ -251,6 +279,7 @@ mod tests {
                 account: "work".into(),
                 upcoming,
                 series: series.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+                over_limit: BTreeSet::new(),
             }],
         }
     }
@@ -334,6 +363,7 @@ mod tests {
             },
             covers: None,
             instances: vec![],
+            skipped: 0,
         };
         assert_eq!(
             ask(&view(failing, vec![]), "work"),
@@ -363,5 +393,54 @@ mod tests {
             why: UnavailableWhy::Error,
         };
         assert!(matches!(ask(&view(r, vec![]), "work"), Lookup::Known(v) if v.len() == 1));
+    }
+
+    #[test]
+    fn a_read_with_skipped_items_is_not_known_for_its_range() {
+        let mut r = fresh(t(9, 59), (t(0, 0), t(23, 0)), vec![]);
+        r.skipped = 2;
+        assert_eq!(
+            ask(&view(r.clone(), vec![]), "work"),
+            Lookup::Unknown(UnknownWhy::Incomplete { skipped: 2 })
+        );
+        // Another complete source still answers.
+        let series = fresh(t(9, 0), (t(0, 0), t(23, 0)), vec![]);
+        assert_eq!(
+            ask(&view(r.clone(), vec![("S", series)]), "work"),
+            Lookup::Known(vec![])
+        );
+        // It ranks after Stale and before Unavailable.
+        let old = fresh(t(7, 0), (t(0, 0), t(23, 0)), vec![]);
+        assert_eq!(
+            ask(&view(r.clone(), vec![("S", old)]), "work"),
+            Lookup::Unknown(UnknownWhy::Stale { since: t(7, 0) })
+        );
+        let failing = ReadState {
+            status: ReadStatus::Failing {
+                last_good: None,
+                why: UnavailableWhy::Error,
+            },
+            ..ReadState::never_read()
+        };
+        assert_eq!(
+            ask(&view(r, vec![("S", failing)]), "work"),
+            Lookup::Unknown(UnknownWhy::Incomplete { skipped: 2 })
+        );
+    }
+
+    #[test]
+    fn a_series_beyond_the_watch_limit_is_unknown_for_that_reason() {
+        let narrow = fresh(t(9, 59), (t(9, 30), t(12, 0)), vec![]);
+        let mut v = view(narrow, vec![]);
+        v.accounts[0].over_limit.insert("S".into());
+        assert_eq!(ask(&v, "work"), Lookup::Unknown(UnknownWhy::OverWatchLimit));
+        // Another series is only out of range.
+        assert_eq!(
+            v.series_instances("work", "O", t(9, 0), t(18, 0), t(10, 0)),
+            Lookup::Unknown(UnknownWhy::OutOfRange)
+        );
+        // The upcoming read still answers for it when it covers.
+        v.accounts[0].upcoming = fresh(t(9, 59), (t(0, 0), t(23, 0)), vec![]);
+        assert_eq!(ask(&v, "work"), Lookup::Known(vec![]));
     }
 }

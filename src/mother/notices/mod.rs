@@ -456,16 +456,22 @@ impl NoticeEngine {
     }
 
     /// A fresh read of an account's calendar (Fred's calendar monitor).
-    /// Announces what it makes due to observers; returns the subjects of
-    /// announced instances it shows cancelled, declined or gone (nobody acts
-    /// on them yet). A no-op while the monitor is off.
-    pub fn calendar_read(&self, read: calendar_source::CalendarRead) -> Vec<String> {
+    /// Announces what it makes due to observers; returns what it takes back:
+    /// the subjects of announced instances it shows cancelled, declined or gone
+    /// (`withdrawn`) or at another start (`moved`); nobody acts on them yet. The
+    /// take-back set is computed before anything is announced; a consumer must
+    /// apply it before routing this call's announcements. A no-op while the
+    /// monitor is off.
+    pub fn calendar_read(
+        &self,
+        read: calendar_source::CalendarRead,
+    ) -> calendar_source::ReadOutcome {
         let now = self.now();
         let mut st = self.lock();
-        let (shown, withdrawn) = st.calendar_read(read, now);
+        let (shown, outcome) = st.calendar_read(read, now);
         self.finish(st, Vec::new());
         self.show(shown);
-        withdrawn
+        outcome
     }
 
     /// One event from the github-relay: observers are shown it, and a PR's

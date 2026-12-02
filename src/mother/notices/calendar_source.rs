@@ -20,17 +20,36 @@
 //!
 //! The rule, per instance and evaluation (`now` is the engine clock): all-day,
 //! cancelled and declined instances are skipped; so is every instance of an
-//! account whose last read is older than [`FRESH_READ_MS`]; one that has
-//! started stays silent; one inside its lead whose key is not in the announced
-//! set is announced now, and the key is recorded. The set is kept in the store
-//! (hashed keys only), so a restart announces nothing twice.
+//! account whose last read is older than [`FRESH_READ_MS`] (or taken after
+//! `now`: a clock that went backwards); one that has started stays silent; one
+//! inside its lead whose key is not in the announced set is announced now, and
+//! the key is recorded. The set is kept in the store (hashed keys only), so a
+//! restart announces nothing twice. It holds at most [`ANNOUNCED_MAX`]
+//! entries: only started ones are evicted, and a full set of future entries
+//! announces nothing new (one count-only warning) rather than forgetting one.
+//!
+//! **Take-backs.** [`CalendarSource::read`] returns a [`ReadOutcome`]:
+//! *withdrawn* are announced, not yet started instances now cancelled,
+//! declined, or gone from a complete read (`skipped == 0`) that covers their
+//! old start; *moved* are announced, not yet started instances now present,
+//! not cancelled or declined, at a different start. The two are disjoint.
+//! An entry taken back is kept in the set marked `retracted`: it is not
+//! reported again, and when the same `(instance, start, lead)` is due again it
+//! is announced once more (`round + 1`, event id suffix `/r<round>`).
+//!
+//! **Order contract.** Within one `calendar_read` call the take-back set
+//! (`withdrawn` and `moved`) is computed **before** anything is announced. A
+//! consumer that routes announcements must apply the take-backs of a call
+//! strictly before routing that call's announcements, so for a move it ends up
+//! holding exactly one announcement, for the new time.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Utc};
 use jonesy_core::{Event, Facts};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tracing::warn;
 
 /// The event's source.
 pub const SOURCE: &str = "calendar";
@@ -44,6 +63,8 @@ pub const SINGLE: &str = "single";
 pub const FRESH_READ_MS: i64 = 150_000;
 /// The announced set never holds more than this many entries.
 pub const ANNOUNCED_MAX: usize = 512;
+/// At most this many series are watched (and read) per account.
+pub const MAX_WATCHED_SERIES: usize = 32;
 /// An announced entry whose start is further in the past than this is pruned.
 pub const ANNOUNCED_KEEP_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -142,6 +163,19 @@ pub struct CalendarRead {
     /// The window the read covered, `[from, to)` in epoch ms.
     pub covers: (i64, i64),
     pub instances: Vec<CalendarInstance>,
+    /// How many items of the read were left out because they could not be
+    /// understood. 0: the read is complete.
+    pub skipped: usize,
+}
+
+/// What a read took back: subjects of announced, not yet started instances.
+/// The two lists are disjoint (see the module doc).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadOutcome {
+    /// Now cancelled, declined, or gone from a complete read.
+    pub withdrawn: Vec<String>,
+    /// Present, not cancelled or declined, at a different start.
+    pub moved: Vec<String>,
 }
 
 /// A series the monitor is asked to keep history of.
@@ -170,6 +204,29 @@ pub struct Announced {
     pub instance: String,
     pub start_ms: i64,
     pub lead_minutes: u32,
+    /// Taken back (withdrawn or moved) and not announced again since.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub retracted: bool,
+    /// How many times it was announced again after a take-back.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub round: u32,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+impl Announced {
+    fn is(&self, account: &str, instance: &str, start_ms: i64, lead: u32) -> bool {
+        self.account == account
+            && self.instance == instance
+            && self.start_ms == start_ms
+            && self.lead_minutes == lead
+    }
 }
 
 /// The source's memory: the last read of each account and the announced set.
@@ -177,8 +234,11 @@ pub struct CalendarSource {
     lead_minutes: u32,
     reads: BTreeMap<String, CalendarRead>,
     announced: Vec<Announced>,
-    /// Withdrawals already reported (not stored).
-    withdrawn: BTreeSet<(String, String, i64)>,
+    /// The subject of each announced `(account, instance key)` as this
+    /// process announced it (not stored).
+    subjects: HashMap<(String, String), String>,
+    /// Whether the full-set warning was logged (re-armed below the cap).
+    warned_full: bool,
     dirty: bool,
 }
 
@@ -188,49 +248,62 @@ impl CalendarSource {
             lead_minutes,
             reads: BTreeMap::new(),
             announced,
-            withdrawn: BTreeSet::new(),
+            subjects: HashMap::new(),
+            warned_full: false,
             dirty: false,
         };
         source.announced.retain(|a| valid_account(&a.account));
         source
     }
 
-    /// Take a fresh read. Returns the subjects of announced, not yet started
-    /// instances that are now cancelled, declined or gone from it.
-    pub fn read(&mut self, read: CalendarRead) -> Vec<String> {
+    /// Take a fresh read. Returns what it takes back: the subjects of
+    /// announced, not yet started instances that are now cancelled, declined
+    /// or gone (`withdrawn`, "gone" only from a complete read) and those now
+    /// at another start (`moved`). Call [`CalendarSource::due`] after it.
+    pub fn read(&mut self, read: CalendarRead) -> ReadOutcome {
         let now = read.read_at_ms;
-        let mut out = Vec::new();
-        for a in self
-            .announced
+        let by_key: HashMap<String, &CalendarInstance> = read
+            .instances
             .iter()
-            .filter(|a| a.account == read.account && a.lead_minutes == self.lead_minutes)
-        {
-            if a.start_ms <= now || a.start_ms < read.covers.0 || a.start_ms >= read.covers.1 {
+            .map(|i| (key_of(&i.instance_id), i))
+            .collect();
+        let mut out = ReadOutcome::default();
+        let mut changed = false;
+        for a in self.announced.iter_mut().filter(|a| {
+            !a.retracted && a.account == read.account && a.lead_minutes == self.lead_minutes
+        }) {
+            if a.start_ms <= now {
                 continue;
             }
-            let matching = |i: &&CalendarInstance| {
-                key_of(&i.instance_id) == a.instance && i.start_ms == a.start_ms
+            let subject_key = (a.account.clone(), a.instance.clone());
+            let (list, subject) = match by_key.get(&a.instance) {
+                Some(i) if i.cancelled || i.declined => (
+                    &mut out.withdrawn,
+                    instance_subject(&read.account, i.series_id.as_deref(), &i.instance_id),
+                ),
+                Some(i) if i.start_ms != a.start_ms => (
+                    &mut out.moved,
+                    instance_subject(&read.account, i.series_id.as_deref(), &i.instance_id),
+                ),
+                Some(_) => continue,
+                None if read.skipped == 0
+                    && a.start_ms >= read.covers.0
+                    && a.start_ms < read.covers.1 =>
+                {
+                    (&mut out.withdrawn, self.subjects.get(&subject_key).cloned())
+                }
+                None => continue,
             };
-            let current = read.instances.iter().find(matching);
-            if current.is_some_and(|i| !i.cancelled && !i.declined) {
-                continue;
-            }
-            let id = (a.account.clone(), a.instance.clone(), a.start_ms);
-            if self.withdrawn.contains(&id) {
-                continue;
-            }
-            let known = current.or_else(|| {
-                self.reads
-                    .get(&read.account)
-                    .and_then(|old| old.instances.iter().find(matching))
-            });
-            if let Some(subject) = known.and_then(|i| {
-                instance_subject(&read.account, i.series_id.as_deref(), &i.instance_id)
-            }) {
-                self.withdrawn.insert(id);
-                out.push(subject);
+            if let Some(subject) = subject {
+                a.retracted = true;
+                changed = true;
+                if !list.contains(&subject) {
+                    list.push(subject);
+                }
             }
         }
+        out.moved.retain(|m| !out.withdrawn.contains(m));
+        self.dirty |= changed;
         self.reads.insert(read.account.clone(), read);
         out
     }
@@ -239,9 +312,9 @@ impl CalendarSource {
     pub fn due(&mut self, now: i64) -> Vec<Event> {
         let lead = self.lead_minutes;
         let mut events = Vec::new();
-        let mut fresh = Vec::new();
         for read in self.reads.values() {
-            if now - read.read_at_ms > FRESH_READ_MS {
+            let age = now - read.read_at_ms;
+            if !(0..=FRESH_READ_MS).contains(&age) {
                 continue;
             }
             for inst in &read.instances {
@@ -251,25 +324,53 @@ impl CalendarSource {
                 if now < inst.start_ms - i64::from(lead) * MINUTE_MS {
                     continue;
                 }
-                let key = Announced {
-                    account: read.account.clone(),
-                    instance: key_of(&inst.instance_id),
-                    start_ms: inst.start_ms,
-                    lead_minutes: lead,
+                let instance = key_of(&inst.instance_id);
+                let known = self
+                    .announced
+                    .iter()
+                    .position(|a| a.is(&read.account, &instance, inst.start_ms, lead));
+                let round = match known {
+                    Some(at) if !self.announced[at].retracted => continue,
+                    Some(at) => self.announced[at].round + 1,
+                    None => 0,
                 };
-                if self.announced.contains(&key) || fresh.contains(&key) {
+                if known.is_none() && !room_for_one(&mut self.announced, now) {
+                    if !self.warned_full {
+                        self.warned_full = true;
+                        warn!(
+                            limit = ANNOUNCED_MAX,
+                            "calendar source: announced set full; not announcing"
+                        );
+                    }
                     continue;
                 }
-                if let Some(event) = event_of(&read.account, inst, lead, now) {
-                    events.push(event);
-                    fresh.push(key);
+                let Some(event) = event_of(&read.account, inst, lead, now, round) else {
+                    continue;
+                };
+                self.subjects.insert(
+                    (read.account.clone(), instance.clone()),
+                    event.subject.clone(),
+                );
+                match known {
+                    Some(at) => {
+                        self.announced[at].retracted = false;
+                        self.announced[at].round = round;
+                    }
+                    None => self.announced.push(Announced {
+                        account: read.account.clone(),
+                        instance,
+                        start_ms: inst.start_ms,
+                        lead_minutes: lead,
+                        retracted: false,
+                        round: 0,
+                    }),
                 }
+                self.dirty = true;
+                events.push(event);
             }
         }
-        if !fresh.is_empty() {
-            self.announced.extend(fresh);
-            self.trim();
-            self.dirty = true;
+        if self.announced.len() < ANNOUNCED_MAX {
+            self.warned_full = false;
         }
         events
     }
@@ -280,9 +381,13 @@ impl CalendarSource {
         let before = self.announced.len();
         self.announced
             .retain(|a| now - a.start_ms <= ANNOUNCED_KEEP_MS);
-        self.withdrawn
-            .retain(|(_, _, start)| now - start <= ANNOUNCED_KEEP_MS);
-        self.trim();
+        trim(&mut self.announced, now, ANNOUNCED_MAX);
+        let announced = &self.announced;
+        self.subjects.retain(|(account, instance), _| {
+            announced
+                .iter()
+                .any(|a| a.account == *account && a.instance == *instance)
+        });
         let changed = self.announced.len() != before;
         self.dirty |= changed;
         changed
@@ -296,14 +401,34 @@ impl CalendarSource {
     pub fn take_dirty(&mut self) -> bool {
         std::mem::take(&mut self.dirty)
     }
+}
 
-    fn trim(&mut self) {
-        if self.announced.len() > ANNOUNCED_MAX {
-            self.announced.sort_by_key(|a| a.start_ms);
-            let excess = self.announced.len() - ANNOUNCED_MAX;
-            self.announced.drain(..excess);
-        }
+/// Evict the oldest entries that have started (`start_ms <= now`) until at most
+/// `keep` remain, or none that started are left. A future entry is never
+/// evicted: it would be due again.
+fn trim(announced: &mut Vec<Announced>, now: i64, keep: usize) {
+    let Some(excess) = announced.len().checked_sub(keep).filter(|n| *n > 0) else {
+        return;
+    };
+    let mut started: Vec<(i64, usize)> = announced
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.start_ms <= now)
+        .map(|(i, a)| (a.start_ms, i))
+        .collect();
+    started.sort();
+    let mut drop: Vec<usize> = started.into_iter().take(excess).map(|(_, i)| i).collect();
+    drop.sort_unstable();
+    for i in drop.into_iter().rev() {
+        announced.remove(i);
     }
+}
+
+/// Make room for one more entry if the set is at the cap; false when it
+/// cannot (every entry is still to come).
+fn room_for_one(announced: &mut Vec<Announced>, now: i64) -> bool {
+    trim(announced, now, ANNOUNCED_MAX - 1);
+    announced.len() < ANNOUNCED_MAX
 }
 
 fn instant(ms: i64) -> Option<String> {
@@ -311,7 +436,13 @@ fn instant(ms: i64) -> Option<String> {
 }
 
 /// The event announcing `inst`, at `now`; `None` when an id is invalid.
-fn event_of(account: &str, inst: &CalendarInstance, lead: u32, now: i64) -> Option<Event> {
+fn event_of(
+    account: &str,
+    inst: &CalendarInstance,
+    lead: u32,
+    now: i64,
+    round: u32,
+) -> Option<Event> {
     let subject = instance_subject(account, inst.series_id.as_deref(), &inst.instance_id)?;
     let mut facts = Facts::new();
     facts.insert(F_ACCOUNT.to_owned(), account.into());
@@ -322,13 +453,17 @@ fn event_of(account: &str, inst: &CalendarInstance, lead: u32, now: i64) -> Opti
     facts.insert(F_START.to_owned(), instant(inst.start_ms)?.into());
     facts.insert(F_END.to_owned(), instant(inst.end_ms)?.into());
     facts.insert(F_LEAD_MINUTES.to_owned(), lead.into());
+    let mut id = format!(
+        "{account}/{}/{}/{lead}",
+        key_of(&inst.instance_id),
+        inst.start_ms
+    );
+    if round > 0 {
+        id.push_str(&format!("/r{round}"));
+    }
     Some(Event {
         source: SOURCE.to_owned(),
-        id: Some(format!(
-            "{account}/{}/{}/{lead}",
-            key_of(&inst.instance_id),
-            inst.start_ms
-        )),
+        id: Some(id),
         kind: STARTING_SOON.to_owned(),
         subject,
         time_ms: now,
@@ -419,6 +554,8 @@ mod tests {
                     instance: key_of(&n.to_string()),
                     start_ms: 1_000_000_000 + n,
                     lead_minutes: 15,
+                    retracted: false,
+                    round: 0,
                 })
                 .collect(),
         );
@@ -438,9 +575,127 @@ mod tests {
             read_at_ms: start - 10 * MINUTE_MS,
             covers: (0, i64::MAX),
             instances: vec![inst("I1", start)],
+            skipped: 0,
         });
         assert_eq!(s.due(start - 10 * MINUTE_MS).len(), 1);
         assert!(s.due(start - 9 * MINUTE_MS).is_empty());
         assert_eq!(s.announced().len(), 1);
+    }
+
+    fn entry(n: i64, start_ms: i64) -> Announced {
+        Announced {
+            account: "work".into(),
+            instance: key_of(&n.to_string()),
+            start_ms,
+            lead_minutes: 15,
+            retracted: false,
+            round: 0,
+        }
+    }
+
+    #[test]
+    fn trim_only_evicts_started_entries() {
+        let now = 1_000_000_000;
+        // 300 started (oldest first by number) and 300 still to come: 600 > cap.
+        let started = |n: i64| entry(n, now - 10_000 + n);
+        let future = |n: i64| entry(1_000 + n, now + 10_000 + n);
+        let mut s = CalendarSource::new(
+            15,
+            (0..300).map(started).chain((0..300).map(future)).collect(),
+        );
+        s.prune(now);
+        assert_eq!(s.announced().len(), ANNOUNCED_MAX);
+        let kept: Vec<_> = s.announced().iter().map(|a| a.instance.clone()).collect();
+        for n in 0..300 {
+            assert!(kept.contains(&future(n).instance), "future {n} was evicted");
+        }
+        // 88 had to go: the 88 oldest of the started ones.
+        for n in 0..88 {
+            assert!(!kept.contains(&started(n).instance), "started {n} stayed");
+        }
+        for n in 88..300 {
+            assert!(kept.contains(&started(n).instance), "started {n} went");
+        }
+
+        // Nothing started: nothing is evicted, however many there are.
+        let mut s = CalendarSource::new(15, (0..600).map(|n| entry(n, now + 10_000 + n)).collect());
+        s.prune(now);
+        let kept: Vec<_> = s.announced().iter().map(|a| a.instance.clone()).collect();
+        for n in 0..600 {
+            assert!(
+                kept.contains(&entry(n, 0).instance),
+                "future {n} was evicted"
+            );
+        }
+    }
+
+    #[test]
+    fn a_full_set_of_future_entries_refuses_a_new_announcement_without_recording() {
+        let now = 1_000_000_000;
+        let mut s = CalendarSource::new(
+            15,
+            (0..ANNOUNCED_MAX as i64)
+                .map(|n| entry(n, now + 10 * MINUTE_MS + n))
+                .collect(),
+        );
+        let mut instances: Vec<_> = (0..ANNOUNCED_MAX as i64)
+            .map(|n| inst(&n.to_string(), now + 10 * MINUTE_MS + n))
+            .collect();
+        instances.push(inst("New", now + 5 * MINUTE_MS));
+        s.read(CalendarRead {
+            account: "work".into(),
+            read_at_ms: now,
+            covers: (0, i64::MAX),
+            instances,
+            skipped: 0,
+        });
+        s.take_dirty();
+        for k in 0..5 {
+            assert!(s.due(now + k).is_empty());
+        }
+        assert!(!s.take_dirty());
+        assert_eq!(s.announced().len(), ANNOUNCED_MAX);
+        assert!(s.announced().iter().all(|a| a.instance != key_of("New")));
+    }
+
+    #[test]
+    fn a_never_retracted_entry_serialises_without_retracted_or_round() {
+        let json = serde_json::to_value(entry(7, 123)).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "account": "work",
+                "instance": key_of("7"),
+                "start_ms": 123,
+                "lead_minutes": 15,
+            })
+        );
+        // A store written before retraction existed still reads.
+        let back: Announced = serde_json::from_value(json).unwrap();
+        assert_eq!(back, entry(7, 123));
+    }
+
+    #[test]
+    fn a_retracted_entry_round_trips_with_its_round() {
+        let a = Announced {
+            retracted: true,
+            round: 1,
+            ..entry(7, 123)
+        };
+        let json = serde_json::to_value(&a).unwrap();
+        assert_eq!(json["retracted"], serde_json::json!(true));
+        assert_eq!(json["round"], serde_json::json!(1));
+        let back: Announced = serde_json::from_value(json).unwrap();
+        assert_eq!(back, a);
+        // Announced again after a retraction: not retracted, but the round stays.
+        let again = Announced {
+            retracted: false,
+            round: 2,
+            ..entry(7, 123)
+        };
+        let json = serde_json::to_value(&again).unwrap();
+        assert!(json.get("retracted").is_none());
+        assert_eq!(json["round"], serde_json::json!(2));
+        assert_eq!(serde_json::from_value::<Announced>(json).unwrap(), again);
     }
 }

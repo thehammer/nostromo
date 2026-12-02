@@ -118,17 +118,21 @@ pub fn instance_of(g: &GraphInstance) -> Result<CalendarInstance, Skip> {
     })
 }
 
-/// Parse every instance; returns them with the number skipped.
-pub fn instances_of(raw: &[GraphInstance]) -> (Vec<CalendarInstance>, usize) {
+/// Parse every raw page item; returns the instances with the number skipped.
+/// An item that does not even deserialize (a number where a time object
+/// belongs, say) is counted with the ones [`instance_of`] rejects.
+pub fn instances_of_values(raw: &[serde_json::Value]) -> (Vec<CalendarInstance>, usize) {
     let mut skipped = 0;
     let out = raw
         .iter()
-        .filter_map(|g| match instance_of(g) {
-            Ok(i) => Some(i),
-            Err(_) => {
+        .filter_map(|v| {
+            let parsed = serde_json::from_value::<GraphInstance>(v.clone())
+                .ok()
+                .and_then(|g| instance_of(&g).ok());
+            if parsed.is_none() {
                 skipped += 1;
-                None
             }
+            parsed
         })
         .collect();
     (out, skipped)
@@ -224,5 +228,18 @@ mod tests {
             }
         }
         assert!(series_path("A+/=", t, t).starts_with("/me/events/A%2B%2F%3D/instances?"));
+    }
+
+    #[test]
+    fn an_undeserializable_item_is_counted_as_skipped() {
+        let good = base(json!({}));
+        let number_start = base(json!({"start": 5}));
+        let bad_zone =
+            base(json!({"start": {"dateTime": "2026-10-20T10:00:00", "timeZone": "Pacific"}}));
+        let (got, skipped) =
+            instances_of_values(&[good.clone(), number_start, json!("junk"), bad_zone, good]);
+        assert_eq!(got.len(), 2);
+        assert_eq!(skipped, 3);
+        assert_eq!(instances_of_values(&[]), (vec![], 0));
     }
 }

@@ -4,6 +4,8 @@
 //! `enabled` belongs to [`crate::agents::resolve`]. A bad value warns (naming
 //! the key, never the value) and falls back to its default.
 
+use super::view::NotSetUpWhy;
+
 /// The default lead, in minutes.
 pub const DEFAULT_LEAD_MINUTES: u32 = 15;
 
@@ -21,6 +23,16 @@ impl Default for MonitorConfig {
             enabled: false,
             lead_minutes: DEFAULT_LEAD_MINUTES,
         }
+    }
+}
+
+/// Why the monitor must not run, given its switch and whether Fred is enabled;
+/// `None` when both are on. The switch is checked first.
+pub fn not_set_up_why(switch: bool, fred: bool) -> Option<NotSetUpWhy> {
+    match (switch, fred) {
+        (false, _) => Some(NotSetUpWhy::MonitorOff),
+        (true, false) => Some(NotSetUpWhy::FredOff),
+        (true, true) => None,
     }
 }
 
@@ -65,6 +77,14 @@ mod tests {
     fn r(src: &str) -> (MonitorConfig, Vec<String>) {
         let v: toml::Value = toml::from_str(src).unwrap();
         resolve(v.get("agents"))
+    }
+
+    #[test]
+    fn the_reason_the_monitor_does_not_run() {
+        assert_eq!(not_set_up_why(false, false), Some(NotSetUpWhy::MonitorOff));
+        assert_eq!(not_set_up_why(false, true), Some(NotSetUpWhy::MonitorOff));
+        assert_eq!(not_set_up_why(true, false), Some(NotSetUpWhy::FredOff));
+        assert_eq!(not_set_up_why(true, true), None);
     }
 
     #[test]

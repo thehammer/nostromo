@@ -760,24 +760,30 @@ async fn main() -> Result<()> {
         work_hub,
         huey,
         huey_rx,
-        parked,
+        mut parked,
     } = nostromo::agents::wire_agents(enabled_agents, &mut spawner);
-    // Keep the parked senders of disabled agents alive for the daemon's lifetime.
-    let _parked = parked;
     // Fred's calendar monitor. Nothing feeds its watched-series set yet (a
     // parked, empty channel). The Stand-up tab's reader takes a clone of
-    // `calendar_view_rx`; until then nothing reads it.
+    // `calendar_view_rx`; until then nothing reads it. With the switch off or
+    // Fred disabled no task runs: the view is a parked channel saying why.
     let (_watched_series_tx, watched_series_rx) =
         tokio::sync::watch::channel(std::collections::BTreeSet::new());
-    let calendar_view_rx = nostromo::data::calendar_monitor::spawn(
-        &config,
-        nostromo::data::calendar_monitor::MonitorConfig {
-            enabled: calendar_monitor_on,
-            ..fred_monitor
-        },
-        Arc::clone(&notice_engine),
-        watched_series_rx,
-    );
+    let calendar_view_rx = match nostromo::data::calendar_monitor::config::not_set_up_why(
+        fred_monitor.enabled,
+        enabled_agents.fred,
+    ) {
+        Some(why) => parked.channel(Arc::new(
+            nostromo::data::calendar_monitor::view::CalendarView::not_set_up(why),
+        )),
+        None => nostromo::data::calendar_monitor::spawn(
+            &config,
+            fred_monitor,
+            Arc::clone(&notice_engine),
+            watched_series_rx,
+        ),
+    };
+    // Keep the parked senders of disabled agents alive for the daemon's lifetime.
+    let _parked = parked;
     let _calendar_view_rx = calendar_view_rx;
     let perri_queue_rx_for_mcp = perri_queue_rx.clone();
     let perri_pr_rx_for_mcp = perri_pr_rx.clone();

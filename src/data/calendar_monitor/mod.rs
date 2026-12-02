@@ -29,7 +29,7 @@ use tokio::sync::watch;
 use tracing::{debug, warn};
 
 pub use self::config::MonitorConfig;
-use self::graph::{instances_of, series_path, upcoming_path, GraphInstance};
+use self::graph::{instances_of_values, series_path, upcoming_path};
 use self::view::{
     AccountView, CalendarView, InstanceFacts, MonitorState, NotSetUpWhy, ReadState, ReadStatus,
     UnavailableWhy,
@@ -37,7 +37,9 @@ use self::view::{
 use crate::config::{Config, FredAccounts, FredProvider};
 use crate::data::fred_mailbox_native::{shared_graph_client, UnavailableGraph};
 use crate::data::graph_client::{GraphClient, ThrottleBackoff};
-use crate::mother::notices::calendar_source::{CalendarInstance, CalendarRead, SeriesRef};
+use crate::mother::notices::calendar_source::{
+    CalendarInstance, CalendarRead, SeriesRef, MAX_WATCHED_SERIES,
+};
 use crate::mother::notices::NoticeEngine;
 
 /// How often the upcoming window is read.
@@ -46,8 +48,26 @@ const POLL: ChronoDuration = ChronoDuration::seconds(60);
 const STEP: Duration = Duration::from_secs(10);
 /// How often each watched series is read.
 const SERIES_EVERY: ChronoDuration = ChronoDuration::hours(1);
-/// At most this many watched series are read.
-const WATCHED_MAX: usize = 16;
+
+/// Is the monitor holding off Graph (a throttle's wait has not passed)?
+fn quiet(now: DateTime<Utc>, quiet_until: Option<DateTime<Utc>>) -> bool {
+    quiet_until.is_some_and(|until| now < until)
+}
+
+/// Is a read due, `every` after the last one? A clock that went backwards
+/// (`now` before the last read) counts as due: waiting for it to catch up
+/// would stall the reads.
+fn read_due(now: DateTime<Utc>, last: Option<DateTime<Utc>>, every: ChronoDuration) -> bool {
+    last.is_none_or(|at| now < at || now - at >= every)
+}
+
+fn upcoming_due(now: DateTime<Utc>, last: Option<DateTime<Utc>>) -> bool {
+    read_due(now, last, POLL)
+}
+
+fn series_due(now: DateTime<Utc>, last: Option<DateTime<Utc>>, watched_changed: bool) -> bool {
+    watched_changed || read_due(now, last, SERIES_EVERY)
+}
 
 /// The account label of the one Microsoft calendar, or why there is none.
 fn account_of(config: &Config) -> Result<String, NotSetUpWhy> {
@@ -90,6 +110,7 @@ pub fn spawn(
             account: account.clone(),
             upcoming: ReadState::never_read(),
             series: BTreeMap::new(),
+            over_limit: BTreeSet::new(),
         }],
     }));
     let config = config.clone();
@@ -127,6 +148,8 @@ struct Monitor {
     backoff: ThrottleBackoff,
     upcoming: ReadState,
     series: BTreeMap<String, ReadState>,
+    /// Raw ids of the watched series beyond [`MAX_WATCHED_SERIES`].
+    over_limit: BTreeSet<String>,
     last_upcoming: Option<DateTime<Utc>>,
     last_series: Option<DateTime<Utc>>,
     quiet_until: Option<DateTime<Utc>>,
@@ -151,6 +174,7 @@ impl Monitor {
             backoff: ThrottleBackoff::default(),
             upcoming: ReadState::never_read(),
             series: BTreeMap::new(),
+            over_limit: BTreeSet::new(),
             last_upcoming: None,
             last_series: None,
             quiet_until: None,
@@ -161,12 +185,16 @@ impl Monitor {
         debug!(lead_minutes = self.lead_minutes, "calendar monitor started");
         loop {
             let now = Utc::now();
-            if self.quiet_until.is_none_or(|until| now >= until) {
-                if self.last_upcoming.is_none_or(|at| now - at >= POLL) {
+            if !quiet(now, self.quiet_until) {
+                if upcoming_due(now, self.last_upcoming) {
                     self.read_upcoming(now).await;
                 }
+                // A throttled upcoming read sets `quiet_until`: no series
+                // read in this iteration.
                 let watched_changed = self.watched.has_changed().unwrap_or(false);
-                if watched_changed || self.last_series.is_none_or(|at| now - at >= SERIES_EVERY) {
+                if !quiet(now, self.quiet_until)
+                    && series_due(now, self.last_series, watched_changed)
+                {
                     self.read_series(now).await;
                 }
             }
@@ -185,19 +213,25 @@ impl Monitor {
             Ok((instances, skipped)) => {
                 self.backoff.succeeded();
                 debug!(count = instances.len(), skipped, "calendar monitor read");
-                let withdrawn = self.engine.calendar_read(CalendarRead {
+                let outcome = self.engine.calendar_read(CalendarRead {
                     account: self.account.clone(),
                     read_at_ms: now.timestamp_millis(),
                     covers: (covers.0.timestamp_millis(), covers.1.timestamp_millis()),
                     instances: instances.clone(),
+                    skipped,
                 });
-                if !withdrawn.is_empty() {
-                    debug!(count = withdrawn.len(), "calendar monitor withdrawn");
+                if !outcome.withdrawn.is_empty() || !outcome.moved.is_empty() {
+                    debug!(
+                        withdrawn = outcome.withdrawn.len(),
+                        moved = outcome.moved.len(),
+                        "calendar monitor took back announcements"
+                    );
                 }
                 self.upcoming = ReadState {
                     status: ReadStatus::Fresh { read_at: now },
                     covers: Some(covers),
                     instances: facts_of(&instances),
+                    skipped,
                 };
             }
             Err(why) => self.upcoming = failing(&self.upcoming, why, &mut self.quiet_until, now),
@@ -207,14 +241,27 @@ impl Monitor {
 
     async fn read_series(&mut self, now: DateTime<Utc>) {
         self.last_series = Some(now);
-        let wanted: Vec<SeriesRef> = self
+        let mut wanted: Vec<SeriesRef> = self
             .watched
             .borrow_and_update()
             .iter()
             .filter(|s| s.account == self.account)
-            .take(WATCHED_MAX)
             .cloned()
             .collect();
+        let watched = wanted.len();
+        let over: BTreeSet<String> = wanted
+            .split_off(watched.min(MAX_WATCHED_SERIES))
+            .into_iter()
+            .map(|s| s.series_id)
+            .collect();
+        if !over.is_empty() && over != self.over_limit {
+            warn!(
+                watched,
+                limit = MAX_WATCHED_SERIES,
+                "calendar monitor: more series watched than are read"
+            );
+        }
+        self.over_limit = over;
         self.series
             .retain(|id, _| wanted.iter().any(|s| &s.series_id == id));
         let covers = (
@@ -240,6 +287,7 @@ impl Monitor {
                         status: ReadStatus::Fresh { read_at: now },
                         covers: Some(covers),
                         instances: facts_of(&instances),
+                        skipped,
                     }
                 }
                 Err(why) => failing(&previous, why, &mut self.quiet_until, now),
@@ -259,8 +307,10 @@ impl Monitor {
             Ok(None) => {}
             Err(e) => return Err(self.fail_of(&e)),
         }
-        match self.graph.get_paged::<GraphInstance>(path).await {
-            Ok(raw) => Ok(instances_of(&raw)),
+        // Raw JSON: an item that does not deserialize is counted as skipped
+        // here, not dropped silently by the client.
+        match self.graph.get_paged::<serde_json::Value>(path).await {
+            Ok(raw) => Ok(instances_of_values(&raw)),
             Err(e) => Err(self.fail_of(&e)),
         }
     }
@@ -279,6 +329,7 @@ impl Monitor {
                 account: self.account.clone(),
                 upcoming: self.upcoming.clone(),
                 series: self.series.clone(),
+                over_limit: self.over_limit.clone(),
             }],
         });
         self.tx.send_if_modified(|current| {
@@ -326,6 +377,7 @@ fn failing(
         status: ReadStatus::Failing { last_good, why },
         covers: previous.covers,
         instances: previous.instances.clone(),
+        skipped: previous.skipped,
     }
 }
 
@@ -345,4 +397,61 @@ fn facts_of(instances: &[CalendarInstance]) -> Vec<InstanceFacts> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn t(secs: i64) -> DateTime<Utc> {
+        Utc.timestamp_opt(1_800_000_000 + secs, 0).unwrap()
+    }
+
+    #[test]
+    fn the_upcoming_read_is_due_every_60_s() {
+        assert!(upcoming_due(t(0), None));
+        assert!(!upcoming_due(t(59), Some(t(0))));
+        assert!(upcoming_due(t(60), Some(t(0))));
+    }
+
+    #[test]
+    fn a_clock_that_went_backwards_reads_again() {
+        assert!(upcoming_due(t(-30), Some(t(0))));
+        assert!(series_due(t(-30), Some(t(0)), false));
+        assert!(!series_due(t(3599), Some(t(0)), false));
+        assert!(series_due(t(3600), Some(t(0)), false));
+    }
+
+    #[test]
+    fn a_change_of_the_watched_set_reads_the_series_at_once() {
+        assert!(series_due(t(1), Some(t(0)), true));
+        assert!(series_due(t(0), None, false));
+    }
+
+    #[test]
+    fn quiet_holds_until_the_instant_and_not_after() {
+        assert!(!quiet(t(0), None));
+        assert!(quiet(t(59), Some(t(60))));
+        assert!(!quiet(t(60), Some(t(60))));
+        assert!(!quiet(t(61), Some(t(60))));
+    }
+
+    #[test]
+    fn a_throttled_upcoming_read_skips_the_series_reads_of_that_iteration() {
+        // `failing` sets `quiet_until` (never less than one POLL away); the
+        // loop re-checks `quiet` with the same `now` before the series read.
+        let now = t(0);
+        let mut quiet_until = None;
+        assert!(!quiet(now, quiet_until));
+        let previous = ReadState::never_read();
+        failing(
+            &previous,
+            FailKind::Throttled(Duration::from_secs(1)),
+            &mut quiet_until,
+            now,
+        );
+        assert!(quiet(now, quiet_until));
+        assert!(series_due(now, None, true), "it would be due, if not quiet");
+    }
 }

@@ -44,7 +44,7 @@ use jonesy_core::{
 };
 use jonesy_github::{PullOutcome, Pulls};
 
-use super::calendar_source::{self, CalendarRead, CalendarSource};
+use super::calendar_source::{self, CalendarRead, CalendarSource, ReadOutcome};
 use super::detect::JobEvent;
 use super::element::{self, job_id_of};
 use super::pr_claims::{
@@ -1141,18 +1141,21 @@ impl State {
     }
 
     /// A fresh read of an account's calendar: what it makes due is announced
-    /// to observers now. Returns the subjects of announced instances it shows
-    /// withdrawn. A no-op while the monitor is off.
+    /// to observers now. Returns what it takes back (withdrawn and moved
+    /// subjects). The take-back set is complete before anything is announced
+    /// (`source.read` runs first, then `calendar_due`): a consumer routing
+    /// announcements must apply the take-backs of this call before routing the
+    /// announcements of the same call. A no-op while the monitor is off.
     pub(super) fn calendar_read(
         &mut self,
         read: CalendarRead,
         now: i64,
-    ) -> (Vec<(ObserverId, Observed)>, Vec<String>) {
+    ) -> (Vec<(ObserverId, Observed)>, ReadOutcome) {
         let Some(source) = self.calendar.as_mut() else {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), ReadOutcome::default());
         };
-        let withdrawn = source.read(read);
-        (self.calendar_due(now), withdrawn)
+        let outcome = source.read(read);
+        (self.calendar_due(now), outcome)
     }
 
     /// Announce what is due: observers only (nobody claims `calendar://`).
