@@ -104,6 +104,25 @@ final class DeviceActStoreBrokenKeyTests: XCTestCase {
         XCTAssertFalse(rig.store.keyUnreadable)
     }
 
+    // Guard: only the read made on the next run-loop turn is the second look. A second trigger in the
+    // same turn (the app becomes active and protected data becomes available together, at the unlock)
+    // is not a second failure, so a race with the unlock cannot show broken through two triggers.
+    func testASecondTriggerInTheSameTurnIsNotTheConfirmingRead() async {
+        let rig = ActRig()
+        rig.putAtAct()
+
+        rig.keyStore.loadError = authFailed
+        rig.store.refreshOwnKey()
+        rig.store.refreshOwnKey()
+
+        XCTAssertFalse(rig.store.keyBroken, "two triggers in one turn are one doubt")
+        XCTAssertTrue(rig.store.keyUnreadable)
+
+        await actPump()
+
+        XCTAssertTrue(rig.store.keyBroken, "the read on the next turn is the verdict")
+    }
+
     // MARK: - Broken
 
     // Guard: a non-lock failure on an unlocked phone with the app active is BROKEN: acting off with its
