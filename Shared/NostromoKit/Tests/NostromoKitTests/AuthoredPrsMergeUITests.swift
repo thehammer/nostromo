@@ -983,3 +983,76 @@ final class AuthoredPrsRecorderTests: XCTestCase {
         }
     }
 }
+
+// MARK: - Merge conflicts
+
+final class AuthoredPrsMergeConflictsTests: XCTestCase {
+
+    private let reason = "Has merge conflicts: update the branch"
+
+    private func conflicting(via: AuthoredPrMergeVia? = nil) -> AuthoredPr {
+        var p = pr()
+        p.conflicts = true
+        p.mergeVia = via
+        return p
+    }
+
+    func testAnOtherwiseReadyRowWithConflictsIsNotReadyAndSaysWhy() throws {
+        XCTAssertEqual(AuthoredPrsPresentation.mergeReadiness(conflicting()), .hasConflicts)
+        let b = try XCTUnwrap(button(conflicting()))
+        XCTAssertEqual(b.state, .unavailable)
+        XCTAssertFalse(b.isEnabled)
+        XCTAssertEqual(b.title, "Merge")
+        XCTAssertEqual(b.reason, reason)
+        XCTAssertEqual(b.tooltip, reason)
+        XCTAssertEqual(b.accessibilityLabel, "Merge, unavailable: \(reason)")
+        XCTAssertNil(b.confirmation, "a conflicting row can never lead to a merge request")
+        XCTAssertNil(AuthoredPrsPresentation.mergeConfirmation(conflicting()))
+    }
+
+    func testTheReviewLineEndsWithTheConflictReason() {
+        let base = AuthoredPrsPresentation.row(conflicting(), now: t0, perri: false, merge: false).reviewLine
+        XCTAssertEqual(row(conflicting()).reviewLine, base + " · " + reason)
+        XCTAssertTrue(row(conflicting()).reviewLine.hasSuffix(" · Has merge conflicts: update the branch"))
+    }
+
+    func testAMergeQueueRowWithConflictsIsNotReadyEvenWhenTheQueueIsSupported() throws {
+        let p = conflicting(via: .queue)
+        XCTAssertEqual(AuthoredPrsPresentation.mergeReadiness(p, queueSupported: true), .hasConflicts)
+        let b = try XCTUnwrap(AuthoredPrsPresentation.mergeButton(p, queueSupported: true))
+        XCTAssertFalse(b.isEnabled)
+        XCTAssertEqual(b.reason, reason)
+        XCTAssertNil(b.confirmation)
+        let model = AuthoredPrsPresentation.row(p, now: t0, perri: true, merge: true, mergeQueue: true)
+        XCTAssertTrue(model.reviewLine.hasSuffix(" · " + reason), model.reviewLine)
+    }
+
+    func testADraftWithConflictsSaysDraft() throws {
+        var p = pr(draft: true)
+        p.conflicts = true
+        XCTAssertEqual(AuthoredPrsPresentation.mergeReadiness(p), .draft)
+        XCTAssertEqual(try XCTUnwrap(button(p)).reason, "Draft")
+    }
+
+    func testConflictsOutrankChecksReviewAndPerri() throws {
+        var p = pr(checks: AuthoredPrChecks(state: .failing, failed: 1), review: AuthoredPrReview(state: .none), perri: nil)
+        p.conflicts = true
+        XCTAssertEqual(try XCTUnwrap(button(p)).reason, reason)
+    }
+
+    func testAMergedRowWithConflictsHasNoButton() {
+        var p = pr(lifecycle: .merged)
+        p.conflicts = true
+        XCTAssertNil(button(p))
+    }
+
+    func testWithoutConflictsTheReadyRowIsUnchanged() throws {
+        var p = pr()
+        p.conflicts = false
+        XCTAssertEqual(AuthoredPrsPresentation.mergeReadiness(p), .ready)
+        let b = try XCTUnwrap(button(p))
+        XCTAssertTrue(b.isEnabled)
+        XCTAssertNil(b.reason)
+        XCTAssertFalse(row(p).reviewLine.contains("conflicts"))
+    }
+}

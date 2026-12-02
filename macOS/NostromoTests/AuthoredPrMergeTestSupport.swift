@@ -76,11 +76,14 @@ enum MF {
                         checks: AuthoredPrChecks = AuthoredPrChecks(state: .passing, passed: 3),
                         review: AuthoredPrReview = AuthoredPrReview(state: .approved, logins: ["dana"]),
                         perri: AuthoredPrPerri? = MF.verdict(),
-                        owner: AuthoredPrOwner = .unknown) -> AuthoredPr {
+                        owner: AuthoredPrOwner = .unknown,
+                        conflicts: Bool = false, conflictsCheckedAt: Date? = nil) -> AuthoredPr {
         var p = APT.pr(number, repo: repo, title: title, group: group, lifecycle: lifecycle, draft: draft,
                        baseRef: baseRef, checks: checks, review: review, owner: owner)
         p.headShaShort = head
         p.perri = perri
+        p.conflicts = conflicts
+        p.conflictsCheckedAt = conflicts ? conflictsCheckedAt : nil
         return p
     }
 

@@ -659,4 +659,98 @@ final class AuthoredPrMergeAppearanceTests: XCTestCase {
         XCTAssertTrue(r.model.reviewLine.contains("Update Nostromo to merge into a merge queue"), r.model.reviewLine)
         XCTAssertTrue((r.row.accessibilityCustomActions() ?? []).allSatisfy { $0.name != "Merge" && $0.name != "Add to merge queue" })
     }
+
+    // MARK: - Merge conflicts
+
+    private static let conflictsReason = "Has merge conflicts: update the branch"
+
+    private static func conflictingModel(conflicts: Bool = true, checked: Date? = APT.t0.addingTimeInterval(-300)) -> AuthoredPrRowModel {
+        var pr = MF.readyPr(123, title: title, baseRef: "slash-commands-0",
+                            checks: AuthoredPrChecks(state: .passing, passed: 9),
+                            review: AuthoredPrReview(state: .approved, logins: (1...10).map { "reviewer-login-\($0)" }),
+                            owner: APT.motherOwner(), conflicts: conflicts, conflictsCheckedAt: checked)
+        pr.newComments = 1234
+        pr.unresolvedThreads = 12
+        return AuthoredPrsPresentation.row(pr, chip: "owner/name", now: APT.t0, perri: true, merge: true)
+    }
+
+    private func eachConflictRendering(_ model: AuthoredPrRowModel, _ body: (Rendered) -> Void) {
+        for appearance in Self.appearances {
+            for width in Self.widths {
+                guard let r = render(.ready, width: width, appearance: appearance, model: model) else { continue }
+                body(r)
+            }
+        }
+    }
+
+    func testTheConflictsBadgeShowsItsTextAndToolTipAndIsDrawnWholeInsideTheRow() throws {
+        let model = Self.conflictingModel()
+        let badge = try XCTUnwrap(model.conflictsBadge, "precondition")
+        eachConflictRendering(model) { r in
+            XCTAssertFalse(r.row.conflictsLabel.isHidden, r.context)
+            XCTAssertEqual(r.row.conflictsLabel.stringValue, "Conflicts", r.context)
+            XCTAssertEqual(r.row.conflictsLabel.toolTip, badge.tooltip, r.context)
+            XCTAssertEqual(r.row.conflictsLabel.accessibilityLabel(), "Has merge conflicts", r.context)
+            assertWhole(r, r.row.conflictsLabel, "the Conflicts badge")
+            let frame = r.rect(r.row.conflictsLabel)
+            XCTAssertLessThanOrEqual(frame.maxX, r.width - AuthoredPrRowView.sidePadding + 0.5, "\(r.context): inside the row's padding")
+            XCTAssertGreaterThanOrEqual(frame.minX, 0, r.context)
+        }
+    }
+
+    func testTheConflictsBadgeAndPerriBadgeShareTheLineWithoutOverlapping() {
+        eachConflictRendering(Self.conflictingModel()) { r in
+            XCTAssertFalse(r.row.perriLabel.isHidden, "\(r.context): the verdict is still shown")
+            let conflicts = r.rect(r.row.conflictsLabel)
+            XCTAssertFalse(conflicts.intersects(r.rect(r.row.perriLabel)), "\(r.context): the badges overlap")
+            var others: [(String, NSView)] = [("status", r.row.statusLabel), ("number", r.row.numberLabel), ("title", r.row.titleLabel),
+                                              ("repo chip", r.row.repoChip), ("age", r.row.ageLabel)]
+            if !r.row.mergeButton.isHidden { others.append(("Merge button", r.row.mergeButton)) }
+            for (name, view) in others {
+                XCTAssertFalse(conflicts.intersects(r.rect(view)), "\(r.context): the badge overlaps the \(name)")
+            }
+        }
+    }
+
+    func testAConflictingRowsMergeButtonIsOffAndSaysWhy() {
+        let model = Self.conflictingModel()
+        eachConflictRendering(model) { r in
+            XCTAssertFalse(r.row.mergeButton.isHidden, r.context)
+            XCTAssertFalse(r.row.mergeButton.isEnabled, "\(r.context): a conflicting PR cannot be merged")
+            XCTAssertEqual(r.row.mergeButton.title, "Merge", r.context)
+            XCTAssertEqual(r.row.mergeButton.toolTip, Self.conflictsReason, r.context)
+            XCTAssertTrue(r.model.reviewLine.hasSuffix(" · " + Self.conflictsReason), "\(r.context): \(r.model.reviewLine)")
+        }
+    }
+
+    func testTheBadgeDoesNotChangeTheRowsHeight() {
+        for conflicts in [false, true] {
+            eachConflictRendering(Self.conflictingModel(conflicts: conflicts)) { r in
+                let what = "\(r.context), conflicts \(conflicts)"
+                XCTAssertEqual(r.row.frame.height, AuthoredPrRowView.rowHeight, accuracy: 0.5, "\(what): laid out")
+                XCTAssertEqual(r.row.fittingSize.height, AuthoredPrRowView.rowHeight, accuracy: 0.5, "\(what): fitting")
+            }
+        }
+    }
+
+    func testARowFromAnOlderDaemonHasNoConflictsBadge() {
+        let model = Self.conflictingModel(conflicts: false)
+        XCTAssertNil(model.conflictsBadge, "precondition")
+        eachConflictRendering(model) { r in
+            XCTAssertTrue(r.row.conflictsLabel.isHidden, r.context)
+            XCTAssertEqual(r.row.conflictsLabel.stringValue, "", r.context)
+            XCTAssertNil(r.row.conflictsLabel.toolTip, r.context)
+            XCTAssertFalse(r.row.perriLabel.isHidden, "\(r.context): the verdict is as before")
+            XCTAssertTrue(r.row.mergeButton.isEnabled, "\(r.context): the button is as before")
+        }
+    }
+
+    func testTheBadgeGoesWhenTheRowIsReconfiguredWithoutConflicts() {
+        guard let r = render(.ready, width: 380, appearance: Self.appearances[0], model: Self.conflictingModel()) else { return }
+        XCTAssertFalse(r.row.conflictsLabel.isHidden, "precondition")
+        r.row.configure(Self.conflictingModel(conflicts: false))
+        r.host.layoutSubtreeIfNeeded()
+        XCTAssertTrue(r.row.conflictsLabel.isHidden)
+        XCTAssertNil(r.row.conflictsLabel.toolTip)
+    }
 }

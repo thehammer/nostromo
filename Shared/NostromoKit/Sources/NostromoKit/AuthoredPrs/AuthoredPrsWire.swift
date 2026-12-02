@@ -379,6 +379,10 @@ public struct AuthoredPr: Equatable, Sendable, Identifiable {
     public var mergeVia: AuthoredPrMergeVia?
     /// Present while the PR is in its merge queue (`authored_prs_merge_queue_v1`).
     public var queue: AuthoredPrQueue?
+    /// GitHub reported the PR conflicts with its base (`authored_prs_conflicts_v1`); false when absent or malformed.
+    public var conflicts: Bool
+    /// When GitHub gave that answer; only ever set together with `conflicts`.
+    public var conflictsCheckedAt: Date?
 
     public var id: String { "\(repo)#\(number)" }
 
@@ -390,8 +394,10 @@ public struct AuthoredPr: Equatable, Sendable, Identifiable {
                 newComments: Int = 0, unresolvedThreads: Int = 0, threadsTruncated: Bool = false,
                 owner: AuthoredPrOwner = .unknown, told: AuthoredPrTold? = nil, pill: Bool = false,
                 headShaShort: String? = nil, perri: AuthoredPrPerri? = nil,
-                mergeVia: AuthoredPrMergeVia? = nil, queue: AuthoredPrQueue? = nil) {
+                mergeVia: AuthoredPrMergeVia? = nil, queue: AuthoredPrQueue? = nil,
+                conflicts: Bool = false, conflictsCheckedAt: Date? = nil) {
         self.mergeVia = mergeVia; self.queue = queue
+        self.conflicts = conflicts; self.conflictsCheckedAt = conflicts ? conflictsCheckedAt : nil
         self.told = told; self.pill = pill; self.headShaShort = headShaShort; self.perri = perri
         self.repo = repo; self.number = number; self.url = url; self.title = title; self.draft = draft
         self.updatedAt = updatedAt; self.group = group; self.lifecycle = lifecycle; self.endedAt = endedAt
@@ -406,6 +412,7 @@ extension AuthoredPr: Decodable {
         case baseRef = "base_ref", detailsUnavailable = "details_unavailable", checks, review
         case newComments = "new_comments", unresolvedThreads = "unresolved_threads", threadsTruncated = "threads_truncated", owner
         case told, pill, headShaShort = "head_sha_short", perri, mergeVia = "merge_via", queue
+        case conflicts, conflictsCheckedAt = "conflicts_checked_at"
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: K.self)
@@ -441,6 +448,8 @@ extension AuthoredPr: Decodable {
             mergeVia = via.flatMap(AuthoredPrMergeVia.init(rawValue:)) ?? .unknown
         }
         queue = (try? c.decodeIfPresent(AuthoredPrQueue.self, forKey: .queue)).flatMap { $0 }
+        conflicts = c.flag(.conflicts)
+        conflictsCheckedAt = conflicts ? c.date(.conflictsCheckedAt) : nil
     }
 }
 

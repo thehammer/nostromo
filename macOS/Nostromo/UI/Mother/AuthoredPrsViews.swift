@@ -295,6 +295,9 @@ final class AuthoredPrRowView: NSView {
     let tellButton = NSButton()
     /// `Perri ✓`: Perri's verdict, never truncated, at the end of the review line.
     let perriLabel = plainLabel(font: .systemFont(ofSize: 11, weight: .semibold), color: AuthoredPrsPalette.muted, truncates: false)
+    let conflictsLabel = plainLabel(font: .systemFont(ofSize: 11, weight: .semibold), color: AuthoredPrsPalette.warning, truncates: false)
+    /// The verdict and the conflicts badge, side by side after the review text; a hidden one takes no room.
+    private let badgeStack = NSStackView()
     /// Merge (or Merging…, Merged): only on an open READY row, and only when the daemon can merge. Its width is
     /// the same in every state, so the row does not shift as the state changes.
     let mergeButton = NSButton()
@@ -357,6 +360,17 @@ final class AuthoredPrRowView: NSView {
         perriLabel.setContentCompressionResistancePriority(.init(999), for: .horizontal)
         perriLabel.setContentHuggingPriority(.required, for: .horizontal)
         perriLabel.isHidden = true
+        conflictsLabel.setContentCompressionResistancePriority(.init(999), for: .horizontal)
+        conflictsLabel.setContentHuggingPriority(.required, for: .horizontal)
+        conflictsLabel.isHidden = true
+        badgeStack.orientation = .horizontal
+        badgeStack.spacing = 8
+        badgeStack.detachesHiddenViews = true
+        badgeStack.translatesAutoresizingMaskIntoConstraints = false
+        badgeStack.setContentHuggingPriority(.required, for: .horizontal)
+        badgeStack.setContentCompressionResistancePriority(.init(999), for: .horizontal)
+        badgeStack.addArrangedSubview(perriLabel)
+        badgeStack.addArrangedSubview(conflictsLabel)
         mergeButton.bezelStyle = .rounded
         mergeButton.controlSize = .small
         mergeButton.font = .systemFont(ofSize: 11)
@@ -406,7 +420,7 @@ final class AuthoredPrRowView: NSView {
         noticeStack.isHidden = true
         addSubview(checksLabel)
         addSubview(reviewLabel)
-        addSubview(perriLabel)
+        addSubview(badgeStack)
         addSubview(tellButton)
         addSubview(mergeButton)
 
@@ -427,8 +441,8 @@ final class AuthoredPrRowView: NSView {
             reviewLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: indent),
             reviewLabel.heightAnchor.constraint(equalToConstant: Self.lineHeight),
             // The verdict follows the review text and never truncates: the review line gives way to it.
-            perriLabel.leadingAnchor.constraint(equalTo: reviewLabel.trailingAnchor, constant: 8),
-            perriLabel.centerYAnchor.constraint(equalTo: reviewLabel.centerYAnchor),
+            badgeStack.leadingAnchor.constraint(equalTo: reviewLabel.trailingAnchor, constant: 8),
+            badgeStack.centerYAnchor.constraint(equalTo: reviewLabel.centerYAnchor),
 
             last.topAnchor.constraint(equalTo: reviewLabel.bottomAnchor),
             last.leadingAnchor.constraint(equalTo: leadingAnchor, constant: indent),
@@ -507,6 +521,7 @@ final class AuthoredPrRowView: NSView {
         }
 
         configurePerri(model.perriBadge)
+        configureConflicts(model.conflictsBadge)
         configureMerge(model.mergeButton)
         configureNotice(model.mergeNotice)
         // Never both: Tell is on a row that needs you, Merge on one that is ready. A model that somehow carries
@@ -561,6 +576,19 @@ final class AuthoredPrRowView: NSView {
         perriLabel.setAccessibilityLabel(badge.accessibilityLabel)
     }
 
+    private func configureConflicts(_ badge: AuthoredPrConflictsBadge?) {
+        guard let badge else {
+            conflictsLabel.isHidden = true
+            conflictsLabel.stringValue = ""
+            conflictsLabel.toolTip = nil
+            return
+        }
+        conflictsLabel.isHidden = false
+        conflictsLabel.stringValue = badge.text
+        conflictsLabel.toolTip = badge.tooltip
+        conflictsLabel.setAccessibilityLabel(badge.accessibilityLabel)
+    }
+
     private static func perriColor(_ badge: AuthoredPrPerriBadge) -> NSColor {
         switch badge.kind {
         case .approved: return AuthoredPrsPalette.perriApproved
@@ -605,10 +633,10 @@ final class AuthoredPrRowView: NSView {
             lastStack.trailingAnchor.constraint(equalTo: edge, constant: gap),
             noticeStack.trailingAnchor.constraint(equalTo: edge, constant: gap),
         ]
-        if perriLabel.isHidden {
+        if perriLabel.isHidden && conflictsLabel.isHidden {
             constraints.append(reviewLabel.trailingAnchor.constraint(equalTo: edge, constant: gap))
         } else {
-            constraints.append(perriLabel.trailingAnchor.constraint(lessThanOrEqualTo: edge, constant: gap))
+            constraints.append(badgeStack.trailingAnchor.constraint(lessThanOrEqualTo: edge, constant: gap))
         }
         trailingEdge = constraints
         NSLayoutConstraint.activate(constraints)
