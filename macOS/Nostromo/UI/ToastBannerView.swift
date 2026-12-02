@@ -208,6 +208,8 @@ class ToastBannerView: NSView {
         var labelGap: CGFloat = -4
         if let action {
             let button = ToastActionButton(frame: .zero)
+            button.refusesFirstResponder = true   // chrome never takes the keyboard or draws a ring
+            button.focusRingType = .none
             button.title = action.title
             button.bezelStyle = .rounded
             button.controlSize = .small
