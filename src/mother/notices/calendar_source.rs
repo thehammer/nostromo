@@ -276,21 +276,30 @@ impl CalendarSource {
                 continue;
             }
             let subject_key = (a.account.clone(), a.instance.clone());
+            // A take-back names the subject the instance was announced on,
+            // which a consumer's item sits under. An instance may have changed
+            // series since, so its present subject is only the fallback (after
+            // a restart, when the announced subject is not remembered).
+            let announced_on = self.subjects.get(&subject_key).cloned();
             let (list, subject) = match by_key.get(&a.instance) {
                 Some(i) if i.cancelled || i.declined => (
                     &mut out.withdrawn,
-                    instance_subject(&read.account, i.series_id.as_deref(), &i.instance_id),
+                    announced_on.or_else(|| {
+                        instance_subject(&read.account, i.series_id.as_deref(), &i.instance_id)
+                    }),
                 ),
                 Some(i) if i.start_ms != a.start_ms => (
                     &mut out.moved,
-                    instance_subject(&read.account, i.series_id.as_deref(), &i.instance_id),
+                    announced_on.or_else(|| {
+                        instance_subject(&read.account, i.series_id.as_deref(), &i.instance_id)
+                    }),
                 ),
                 Some(_) => continue,
                 None if read.skipped == 0
                     && a.start_ms >= read.covers.0
                     && a.start_ms < read.covers.1 =>
                 {
-                    (&mut out.withdrawn, self.subjects.get(&subject_key).cloned())
+                    (&mut out.withdrawn, announced_on)
                 }
                 None => continue,
             };
