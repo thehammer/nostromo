@@ -414,7 +414,7 @@ final class HostedChatActionsTests: XCTestCase {
         setup.actions.retry(id: id)
         await actSettle()
         XCTAssertEqual(try state(setup, id), .notSent(.expired))
-        XCTAssertEqual(sendFrames(setup).count, 2)
+        XCTAssertEqual(sendFrames(setup).count, 3, "the original, its one retry and the later message: nothing for the expired retry")
     }
 
     func testRetryAfterTheSessionEndedPromptsAgain() async throws {
@@ -570,16 +570,42 @@ final class HostedChatActionsTests: XCTestCase {
         XCTAssertEqual(setup.rig.authenticator.callCount, 1, "and no prompt without a tap either")
     }
 
-    func testNothingIsTransmittedWhileTheAppIsInactiveAndTheMessageIsNotSent() async throws {
+    /// The Face ID sheet that unlocks the session leaves the app `.inactive` until it is gone, so a
+    /// send waits for `.active`: nothing is signed or sent while the app is not in the foreground,
+    /// and it goes once the app is back.
+    func testASendWaitsForTheAppToBeActiveAndNothingIsTransmittedBefore() async throws {
         let setup = await makeSetup()
         await setup.rig.unlock()
         setup.rig.session.scenePhaseChanged(to: .inactive)
+        setup.actions.draft = text
 
-        let id = try await sendOne(setup)
+        XCTAssertEqual(setup.actions.send(text: text), .started)
+        await actSettle()
 
-        XCTAssertEqual(try state(setup, id), .notSent(.noConnection))
-        XCTAssertFalse(try message(setup, id).transmitted)
+        XCTAssertTrue(setup.actions.messages.isEmpty, "nothing is signed while the app is inactive")
         XCTAssertTrue(setup.rig.transport.sent.isEmpty)
+        XCTAssertEqual(setup.actions.draft, text)
+
+        setup.rig.session.scenePhaseChanged(to: .active)
+        await actEventually("it goes once the app is active") { self.sendFrames(setup).count == 1 }
+        XCTAssertEqual(setup.actions.messages.count, 1)
+    }
+
+    func testASendWaitingForTheAppIsDroppedWhenTheAppGoesToTheBackground() async throws {
+        let setup = await makeSetup()
+        await setup.rig.unlock()
+        setup.rig.session.scenePhaseChanged(to: .inactive)
+        setup.actions.draft = text
+        XCTAssertEqual(setup.actions.send(text: text), .started)
+        await actSettle()
+
+        setup.rig.session.scenePhaseChanged(to: .background)
+        await actSettle()
+        setup.rig.session.scenePhaseChanged(to: .active)
+        await actSettle()
+
+        XCTAssertTrue(setup.actions.messages.isEmpty)
+        XCTAssertTrue(setup.rig.transport.sent.isEmpty, "never sent, not even when the app is back")
         XCTAssertEqual(setup.actions.draft, text)
     }
 
@@ -1098,5 +1124,237 @@ final class HostedChatActionsTests: XCTestCase {
 
         XCTAssertEqual(setup.actions.draft, "")
         XCTAssertNil(drafts.load(host: "studio", tag: "cody-1"))
+    }
+
+    // MARK: - Review fixes: Retry is held to canSend
+
+    func testRetryTransmitsNothingAndPromptsNothingWhenAnotherKeyHasBeenConfirmed() async throws {
+        let setup = await makeSetup()
+        let id = try await sendOne(setup)
+        feed(setup, id, .refused, reason: .rateLimited)
+        let prompts = setup.rig.authenticator.callCount
+
+        setup.rig.feedState(tier: .act, keyId: "someoneElsesKey01", hostsAccepted: ["studio"])
+        XCTAssertEqual(setup.rig.store.alert, .keyMismatch)
+        XCTAssertEqual(setup.actions.canSend, .noAct)
+        setup.actions.retry(id: id)
+        await actSettle()
+
+        XCTAssertEqual(sendFrames(setup).count, 1, "no second device_act_send")
+        XCTAssertEqual(setup.rig.authenticator.callCount, prompts, "no prompt")
+        XCTAssertEqual(try state(setup, id), .notSent(.rateLimited), "the message stays Not sent")
+    }
+
+    func testRetryTransmitsNothingAndPromptsNothingWhenTheFocusIsClosedToDevices() async throws {
+        let setup = await makeSetup()
+        let id = try await sendOne(setup)
+        feed(setup, id, .refused, reason: .rateLimited)
+        let prompts = setup.rig.authenticator.callCount
+
+        setup.actions.update(chatCurrent: true, gateOpen: false)
+        XCTAssertEqual(setup.actions.canSend, .focusClosed)
+        setup.actions.retry(id: id)
+        await actSettle()
+
+        XCTAssertEqual(sendFrames(setup).count, 1)
+        XCTAssertEqual(setup.rig.authenticator.callCount, prompts)
+        XCTAssertEqual(try state(setup, id), .notSent(.rateLimited))
+    }
+
+    func testRetryWorksAgainOnceTheBoxIsOkAgain() async throws {
+        let setup = await makeSetup()
+        let id = try await sendOne(setup)
+        feed(setup, id, .refused, reason: .rateLimited)
+        setup.actions.update(chatCurrent: true, gateOpen: false)
+        setup.actions.retry(id: id)
+        await actSettle()
+        XCTAssertEqual(sendFrames(setup).count, 1)
+
+        setup.actions.update(chatCurrent: true, gateOpen: true)
+        setup.actions.retry(id: id)
+
+        await actEventually("the envelope goes again") { self.sendFrames(setup).count == 2 }
+    }
+
+    // MARK: - Review fixes: Retry clears the box
+
+    func testASuccessfulRetryClearsTheTextItPutBackInTheBox() async throws {
+        let setup = await makeSetup()
+        let id = try await sendOne(setup)
+        feed(setup, id, .refused, reason: .rateLimited)
+        XCTAssertEqual(setup.actions.draft, text, "Not sent put the text back")
+
+        setup.actions.retry(id: id)
+
+        await actEventually("the envelope goes again") { self.sendFrames(setup).count == 2 }
+        XCTAssertEqual(setup.actions.draft, "", "it is going again: it cannot be sent twice from the box")
+    }
+
+    func testARetryDoesNotClearADifferentDraft() async throws {
+        let setup = await makeSetup()
+        let id = try await sendOne(setup)
+        feed(setup, id, .refused, reason: .rateLimited)
+        setup.actions.draft = "something new"
+
+        setup.actions.retry(id: id)
+
+        await actEventually("the envelope goes again") { self.sendFrames(setup).count == 2 }
+        XCTAssertEqual(setup.actions.draft, "something new")
+    }
+
+    // MARK: - Review fixes: Stop and answer are bounded by 110 s from the tap
+
+    func testAStopWhosePromptOutlastsOneHundredAndTenSecondsIsNotSent() async throws {
+        let setup = await makeSetup()
+        setup.rig.authenticator.mode = .suspend
+
+        setup.actions.stop(turnId: "t7")
+        await actEventually("the prompt is up") { setup.rig.authenticator.pendingCount == 1 }
+        setup.rig.time.advance(seconds: 111)
+        setup.rig.authenticator.resumePending(with: SpyContext())
+
+        await actEventually("the session opens") { setup.rig.session.isUnlocked }
+        await actSettle()
+        XCTAssertTrue(setup.rig.transport.sends("device_act_stop").isEmpty, "too late: nothing goes")
+        XCTAssertNil(setup.actions.stopProgress)
+    }
+
+    func testAStopWhosePromptTakesUnderOneHundredAndTenSecondsGoes() async throws {
+        let setup = await makeSetup()
+        setup.rig.authenticator.mode = .suspend
+
+        setup.actions.stop(turnId: "t7")
+        await actEventually("the prompt is up") { setup.rig.authenticator.pendingCount == 1 }
+        setup.rig.time.advance(milliseconds: 109_000)
+        setup.rig.authenticator.resumePending(with: SpyContext())
+
+        await actEventually("the stop goes out") { setup.actions.stopProgress != nil }
+        XCTAssertEqual(setup.rig.transport.sends("device_act_stop").count, 1)
+    }
+
+    func testAnAnswerWhosePromptOutlastsOneHundredAndTenSecondsIsNotSentAndOneUnderGoes() async throws {
+        let late = await makeSetup()
+        late.rig.authenticator.mode = .suspend
+        late.actions.answer(question: question, option: sqlite)
+        await actEventually("the prompt is up") { late.rig.authenticator.pendingCount == 1 }
+        late.rig.time.advance(seconds: 111)
+        late.rig.authenticator.resumePending(with: SpyContext())
+        await actEventually("the session opens") { late.rig.session.isUnlocked }
+        await actSettle()
+        XCTAssertTrue(late.rig.transport.sends("device_act_answer").isEmpty)
+        XCTAssertNil(late.actions.answerProgress[question])
+
+        let prompt = await makeSetup()
+        prompt.rig.authenticator.mode = .suspend
+        prompt.actions.answer(question: question, option: sqlite)
+        await actEventually("the prompt is up") { prompt.rig.authenticator.pendingCount == 1 }
+        prompt.rig.time.advance(milliseconds: 109_000)
+        prompt.rig.authenticator.resumePending(with: SpyContext())
+        await actEventually("the answer goes out") { prompt.actions.answerProgress[self.question] != nil }
+        XCTAssertEqual(prompt.rig.transport.sends("device_act_answer").count, 1)
+    }
+
+    // MARK: - Review fixes: Stop and answer in doubt
+
+    func testAStopSentWhenTheLinkDropsIsAskedAboutOnReconnectAndNeverReSent() async throws {
+        let setup = await makeSetup()
+        setup.actions.stop(turnId: "t7")
+        await actEventually("the stop goes out") { setup.actions.stopProgress != nil }
+        let id = try XCTUnwrap(setup.actions.stopProgress?.actionId)
+
+        await setup.rig.setConnected(false)
+        await setup.rig.setConnected(true)
+
+        let reads = setup.rig.transport.sends("device_act_status")
+        XCTAssertEqual(reads.count, 1, "exactly one status read")
+        XCTAssertEqual(reads[0]["action_ids"] as? [String], [id], "listing the stop's action id")
+        XCTAssertEqual(reads[0]["host"] as? String, "studio")
+        XCTAssertEqual(setup.rig.transport.sends("device_act_stop").count, 1, "the stop is never re-sent")
+    }
+
+    func testAStatusAnswerOfNeverReceivedFailsAStopThatWasInDoubtWithNoConnection() async throws {
+        let setup = await makeSetup()
+        setup.actions.stop(turnId: "t7")
+        await actEventually("the stop goes out") { setup.actions.stopProgress != nil }
+        let id = try XCTUnwrap(setup.actions.stopProgress?.actionId)
+        await setup.rig.setConnected(false)
+        await setup.rig.setConnected(true)
+
+        feed(setup, id, .unknown)
+
+        XCTAssertEqual(setup.actions.stopProgress?.state, .failed(.noConnection))
+    }
+
+    func testAStatusAnswerOfStoppedSettlesAStopThatWasInDoubt() async throws {
+        let setup = await makeSetup()
+        setup.actions.stop(turnId: "t7")
+        await actEventually("the stop goes out") { setup.actions.stopProgress != nil }
+        let id = try XCTUnwrap(setup.actions.stopProgress?.actionId)
+        await setup.rig.setConnected(false)
+        await setup.rig.setConnected(true)
+
+        feed(setup, id, .stopped)
+
+        XCTAssertEqual(setup.actions.stopProgress?.state, .stopped)
+    }
+
+    func testAfterAFinalStateALaterResultForAStopIsIgnored() async throws {
+        let setup = await makeSetup()
+        setup.actions.stop(turnId: "t7")
+        await actEventually("the stop goes out") { setup.actions.stopProgress != nil }
+        let id = try XCTUnwrap(setup.actions.stopProgress?.actionId)
+        await setup.rig.setConnected(false)
+        await setup.rig.setConnected(true)
+        feed(setup, id, .unknown)
+        XCTAssertEqual(setup.actions.stopProgress?.state, .failed(.noConnection))
+
+        feed(setup, id, .stopped)
+        feed(setup, id, .refused, reason: .rateLimited)
+
+        XCTAssertEqual(setup.actions.stopProgress?.state, .failed(.noConnection))
+    }
+
+    func testAStatusAnswerOfNeverReceivedForAStopThatWasNotInDoubtIsIgnored() async throws {
+        let setup = await makeSetup()
+        setup.actions.stop(turnId: "t7")
+        await actEventually("the stop goes out") { setup.actions.stopProgress != nil }
+        let id = try XCTUnwrap(setup.actions.stopProgress?.actionId)
+
+        feed(setup, id, .unknown)
+
+        XCTAssertEqual(setup.actions.stopProgress?.state, .sending)
+    }
+
+    func testAnAnswerSentWhenTheLinkDropsIsAskedAboutAndSettledByTheStatusAnswer() async throws {
+        let setup = await makeSetup()
+        setup.actions.answer(question: question, option: sqlite)
+        await actEventually("the answer goes out") { setup.actions.answerProgress[self.question] != nil }
+        let id = try XCTUnwrap(setup.actions.answerProgress[question]?.actionId)
+
+        await setup.rig.setConnected(false)
+        await setup.rig.setConnected(true)
+
+        let reads = setup.rig.transport.sends("device_act_status")
+        XCTAssertEqual(reads.count, 1)
+        XCTAssertEqual(reads[0]["action_ids"] as? [String], [id])
+        XCTAssertEqual(setup.rig.transport.sends("device_act_answer").count, 1, "never re-sent")
+
+        feed(setup, id, .unknown)
+        XCTAssertEqual(setup.actions.answerProgress[question]?.state, .failed(.noConnection))
+    }
+
+    func testAMessageAndAStopInDoubtAreAskedAboutInOneRead() async throws {
+        let setup = await makeSetup()
+        let messageId = try await sendOne(setup)
+        setup.actions.stop(turnId: "t7")
+        await actEventually("the stop goes out") { setup.actions.stopProgress != nil }
+        let stopId = try XCTUnwrap(setup.actions.stopProgress?.actionId)
+
+        await setup.rig.setConnected(false)
+        await setup.rig.setConnected(true)
+
+        let reads = setup.rig.transport.sends("device_act_status")
+        XCTAssertEqual(reads.count, 1)
+        XCTAssertEqual(Set(reads[0]["action_ids"] as? [String] ?? []), [messageId, stopId])
     }
 }

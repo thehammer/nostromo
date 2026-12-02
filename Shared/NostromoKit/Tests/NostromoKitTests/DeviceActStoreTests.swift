@@ -530,4 +530,195 @@ final class DeviceActStoreTests: XCTestCase {
     func testTheDeviceNameComesFromTheCredential() {
         XCTAssertEqual(ActRig(deviceName: "Ada's iPad").store.deviceName, "Ada's iPad")
     }
+
+    // MARK: - Key mismatch locks the session
+
+    func testActUnderAnotherKeyLocksAnOpenSessionAndInvalidatesItsContext() async {
+        let rig = ActRig()
+        rig.putAtAct()
+        await rig.unlock()
+        let context = rig.authenticator.contexts[0]
+        XCTAssertTrue(rig.session.isUnlocked)
+
+        rig.feedState(tier: .act, keyId: foreignKeyId, hostsAccepted: ["studio"])
+
+        XCTAssertFalse(rig.session.isUnlocked, "nothing may sign under a key that is not this device's own")
+        XCTAssertEqual(rig.session.lastEndReason, .keyMismatch)
+        XCTAssertEqual(context.invalidateCount, 1)
+        XCTAssertEqual(rig.store.alert, .keyMismatch)
+    }
+
+    func testActUnderThisDevicesOwnKeyLeavesAnOpenSessionAlone() async {
+        let rig = ActRig()
+        rig.putAtAct()
+        await rig.unlock()
+
+        rig.putAtAct()
+
+        XCTAssertTrue(rig.session.isUnlocked)
+        XCTAssertNil(rig.session.lastEndReason)
+    }
+
+    // MARK: - Withdrawing
+
+    func testWithdrawingOnADeviceThatHoldsActDeletesTheKeyWithoutRaisingAKeyMismatch() {
+        let rig = ActRig()
+        rig.putAtAct()
+        XCTAssertTrue(rig.store.canAct)
+
+        rig.store.withdraw()
+
+        XCTAssertFalse(rig.keyStore.hasKey)
+        XCTAssertNil(rig.store.ownKeyId)
+        XCTAssertEqual(rig.store.registeredKeyId, rig.keyId, "the primary still names the key that was just deleted")
+        XCTAssertNil(rig.store.alert, "that is this device's own withdrawal, not another device's key")
+        XCTAssertFalse(rig.store.canAct)
+    }
+
+    func testAfterAWithdrawalAStateNamingADifferentKeyIsTheKeyMismatchAlarm() {
+        let rig = ActRig()
+        rig.putAtAct()
+        rig.store.withdraw()
+
+        rig.putAtAct()   // the primary still names the deleted key
+        XCTAssertNil(rig.store.alert)
+
+        rig.feedState(tier: .act, keyId: foreignKeyId, hostsAccepted: ["studio"])
+
+        XCTAssertEqual(rig.store.alert, .keyMismatch)
+        XCTAssertFalse(rig.store.canAct)
+    }
+
+    // MARK: - Confirming waits for the sheet to be gone
+
+    private final class OutcomeBox {
+        var value: DeviceActStore.ConfirmOutcome?
+    }
+
+    private func startConfirming(_ rig: ActRig, _ offer: DeviceActStore.PendingOffer) -> OutcomeBox {
+        let box = OutcomeBox()
+        _ = Task { @MainActor in box.value = await rig.store.confirm(offer: offer) }
+        return box
+    }
+
+    func testConfirmingWhileTheAppIsInactiveCreatesNoKeyAndSendsNothingUntilItIsActive() async throws {
+        let rig = ActRig(hasKey: false)
+        rig.session.scenePhaseChanged(to: .inactive)   // the sheet of the prompt leaves the app inactive
+        rig.feedOffer()
+        let offer = try XCTUnwrap(rig.store.actionableOffer)
+
+        let box = startConfirming(rig, offer)
+        await actEventually("the prompt passed") { rig.authenticator.callCount == 1 }
+        await actSettle()
+
+        XCTAssertNil(box.value, "still waiting for the app to be active")
+        XCTAssertEqual(rig.keyStore.createCount, 0, "no key yet")
+        XCTAssertTrue(rig.transport.sent.isEmpty, "nothing sent yet")
+
+        rig.session.scenePhaseChanged(to: .active)
+
+        await actEventually("the confirmation goes") { box.value != nil }
+        let keyId = try XCTUnwrap(rig.store.ownKeyId)
+        XCTAssertEqual(box.value, .sent(keyId: keyId))
+        XCTAssertEqual(rig.keyStore.createCount, 1)
+        XCTAssertEqual(rig.transport.sentTypes, ["device_act_confirm"], "exactly one confirmation")
+        XCTAssertEqual(rig.authenticator.callCount, 1)
+    }
+
+    func testConfirmingFailsWithNoKeyWhenTheAppGoesToTheBackgroundMeanwhile() async throws {
+        let rig = ActRig(hasKey: false)
+        rig.session.scenePhaseChanged(to: .inactive)
+        rig.feedOffer()
+        let offer = try XCTUnwrap(rig.store.actionableOffer)
+
+        let box = startConfirming(rig, offer)
+        await actEventually("the prompt passed") { rig.authenticator.callCount == 1 }
+        await actSettle()
+        XCTAssertNil(box.value)
+
+        rig.session.scenePhaseChanged(to: .background)
+
+        await actEventually("the confirmation ends") { box.value != nil }
+        XCTAssertEqual(box.value, .failed)
+        XCTAssertFalse(rig.keyStore.hasKey)
+        XCTAssertEqual(rig.keyStore.createCount, 0)
+        XCTAssertNil(rig.store.ownKeyId)
+        XCTAssertTrue(rig.transport.sent.isEmpty)
+        XCTAssertEqual(rig.authenticator.contexts.first?.invalidateCount, 1, "the sheet's context is released")
+    }
+
+    func testTwoOverlappingConfirmationsPromptOnceAndTheSecondFailsAtOnce() async throws {
+        let rig = ActRig(hasKey: false)
+        rig.authenticator.mode = .suspend
+        rig.feedOffer()
+        let offer = try XCTUnwrap(rig.store.actionableOffer)
+
+        let first = startConfirming(rig, offer)
+        await actEventually("the prompt is up") { rig.authenticator.pendingCount == 1 }
+
+        let second = await rig.store.confirm(offer: offer)
+
+        XCTAssertEqual(second, .failed, "the second returns at once")
+        XCTAssertEqual(rig.authenticator.callCount, 1, "one prompt only")
+        XCTAssertNil(first.value)
+
+        rig.authenticator.resumePending(with: SpyContext())
+
+        await actEventually("the first confirmation finishes") { first.value != nil }
+        let keyId = try XCTUnwrap(rig.store.ownKeyId)
+        XCTAssertEqual(first.value, .sent(keyId: keyId))
+        XCTAssertEqual(rig.transport.sends("device_act_confirm").count, 1)
+        XCTAssertEqual(rig.keyStore.createCount, 1)
+    }
+
+    func testAConfirmationCanBeStartedAgainOnceTheLastOneHasEnded() async throws {
+        let rig = ActRig(hasKey: false)
+        rig.authenticator.mode = .fail
+        rig.feedOffer()
+        let offer = try XCTUnwrap(rig.store.actionableOffer)
+        let cancelled = await rig.store.confirm(offer: offer)
+        XCTAssertEqual(cancelled, .cancelled)
+
+        rig.authenticator.mode = .succeed
+        let again = await rig.store.confirm(offer: offer)
+
+        guard case .sent = again else { return XCTFail("the second try must go: \(again)") }
+        XCTAssertEqual(rig.authenticator.callCount, 2)
+    }
+
+    func testAnOfferThatExpiresDuringThePromptIsExpiredAndNothingIsCreatedOrSent() async throws {
+        let rig = ActRig(hasKey: false)
+        rig.authenticator.mode = .suspend
+        rig.feedOffer(expiresIn: 600)
+        let offer = try XCTUnwrap(rig.store.actionableOffer)
+
+        let box = startConfirming(rig, offer)
+        await actEventually("the prompt is up") { rig.authenticator.pendingCount == 1 }
+        rig.time.date = rig.time.date.addingTimeInterval(601)
+        let context = SpyContext()
+        rig.authenticator.resumePending(with: context)
+
+        await actEventually("the confirmation ends") { box.value != nil }
+        XCTAssertEqual(box.value, .expired)
+        XCTAssertEqual(rig.keyStore.createCount, 0)
+        XCTAssertFalse(rig.keyStore.hasKey)
+        XCTAssertNil(rig.store.ownKeyId)
+        XCTAssertTrue(rig.transport.sent.isEmpty)
+        XCTAssertEqual(context.invalidateCount, 1, "the sheet's context is released")
+    }
+
+    func testAFailedKeyCreationLeavesNoOwnKeyId() async throws {
+        let rig = ActRig(hasKey: true)
+        XCTAssertNotNil(rig.store.ownKeyId, "the device held a key before")
+        rig.keyStore.failNextCreate = true
+        rig.feedOffer()
+        let offer = try XCTUnwrap(rig.store.pendingOffer)
+
+        let outcome = await rig.store.confirm(offer: offer)
+
+        XCTAssertEqual(outcome, .failed)
+        XCTAssertNil(rig.store.ownKeyId, "no key id for a key that does not exist")
+        XCTAssertFalse(rig.keyStore.hasKey)
+        XCTAssertTrue(rig.transport.sent.isEmpty)
+    }
 }

@@ -337,4 +337,94 @@ final class ActSessionTests: XCTestCase {
         XCTAssertNil(fresh.lastEndReason)
         XCTAssertEqual(fresh.scenePhase, .inactive)
     }
+
+    // MARK: - Waiting for the foreground (the sheet that unlocks leaves the app inactive)
+
+    private final class Answer {
+        var value: Bool?
+    }
+
+    /// Starts a `waitUntilActive()` and lets it reach its suspension.
+    private func startWaiting(_ rig: Rig) async -> Answer {
+        let answer = Answer()
+        _ = Task { @MainActor in answer.value = await rig.session.waitUntilActive() }
+        await actSettle()
+        return answer
+    }
+
+    func testWaitUntilActiveReturnsTrueAtOnceWhenTheAppIsActive() async {
+        let rig = makeRig()
+        rig.session.scenePhaseChanged(to: .active)
+
+        let active = await rig.session.waitUntilActive()
+
+        XCTAssertTrue(active)
+    }
+
+    func testWaitUntilActiveWaitsWhileInactiveAndReturnsTrueWhenTheAppBecomesActive() async {
+        let rig = makeRig()
+        XCTAssertEqual(rig.session.scenePhase, .inactive)
+
+        let answer = await startWaiting(rig)
+        XCTAssertNil(answer.value, "still waiting: the app is inactive")
+        rig.session.scenePhaseChanged(to: .inactive)
+        await actSettle()
+        XCTAssertNil(answer.value, "another inactive does not release it")
+
+        rig.session.scenePhaseChanged(to: .active)
+
+        await actEventually("the wait ends") { answer.value != nil }
+        XCTAssertEqual(answer.value, true)
+    }
+
+    func testWaitUntilActiveReturnsFalseWhenTheAppGoesToTheBackground() async {
+        let rig = makeRig()
+        let answer = await startWaiting(rig)
+
+        rig.session.scenePhaseChanged(to: .background)
+
+        await actEventually("the wait ends") { answer.value != nil }
+        XCTAssertEqual(answer.value, false)
+    }
+
+    func testWaitUntilActiveReturnsFalseWhenTheSessionWasEndedMeanwhile() async {
+        let rig = makeRig()
+        await unlock(rig)
+        let answer = await startWaiting(rig)
+        XCTAssertNil(answer.value)
+
+        rig.session.lock()
+
+        await actEventually("the wait ends") { answer.value != nil }
+        XCTAssertEqual(answer.value, false)
+    }
+
+    func testWaitUntilActiveReturnsFalseWhenTheSessionEndedEvenIfTheAppIsActiveByThen() async {
+        let rig = makeRig()
+        await unlock(rig)
+        let answer = await startWaiting(rig)
+
+        // Active and ended in the same breath: the session the caller waited on is gone.
+        rig.session.scenePhaseChanged(to: .active)
+        rig.session.lock()
+
+        await actEventually("the wait ends") { answer.value != nil }
+        XCTAssertEqual(answer.value, false)
+    }
+
+    func testEveryWaiterIsReleasedByTheSameChange() async {
+        let rig = makeRig()
+        let first = await startWaiting(rig)
+        let second = await startWaiting(rig)
+
+        rig.session.scenePhaseChanged(to: .active)
+
+        await actEventually("both waits end") { first.value != nil && second.value != nil }
+        XCTAssertEqual(first.value, true)
+        XCTAssertEqual(second.value, true)
+    }
+
+    func testAKeyMismatchEndsTheSessionLikeAnyOtherEnd() async {
+        await assertEnds(by: .keyMismatch) { $0.lock(reason: .keyMismatch) }
+    }
 }
