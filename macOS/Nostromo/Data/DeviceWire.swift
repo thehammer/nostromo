@@ -15,6 +15,11 @@ struct DeviceSummary: Decodable, Equatable, Identifiable {
     let revokedAt: Date?
     /// `operator`, `device` or `replaced`.
     let revokedBy: String?
+    /// Phones and iPads: `watch`, `pending`, `act`. Absent (an older daemon, or a satellite) and any
+    /// value this build does not know read as `watch`: never as Act.
+    let tier: String?
+    /// With `act`: the fingerprint of the key the device confirmed with (`4F2A 91C3 7B10 E5D2`).
+    let actKeyFingerprint: String?
 
     var isRevoked: Bool { revokedAt != nil }
 
@@ -22,13 +27,16 @@ struct DeviceSummary: Decodable, Equatable, Identifiable {
         case id, name, kind, connected
         case pairedAt = "paired_at", lastSeenAt = "last_seen_at"
         case revokedAt = "revoked_at", revokedBy = "revoked_by"
+        case tier, actKeyFingerprint = "act_key_fingerprint"
     }
 
     init(id: String, name: String, kind: String, pairedAt: Date, lastSeenAt: Date? = nil,
-         connected: Bool = false, revokedAt: Date? = nil, revokedBy: String? = nil) {
+         connected: Bool = false, revokedAt: Date? = nil, revokedBy: String? = nil,
+         tier: String? = nil, actKeyFingerprint: String? = nil) {
         self.id = id; self.name = name; self.kind = kind; self.pairedAt = pairedAt
         self.lastSeenAt = lastSeenAt; self.connected = connected
         self.revokedAt = revokedAt; self.revokedBy = revokedBy
+        self.tier = tier; self.actKeyFingerprint = actKeyFingerprint
     }
 
     init(from decoder: Decoder) throws {
@@ -41,8 +49,24 @@ struct DeviceSummary: Decodable, Equatable, Identifiable {
         connected = try c.decodeIfPresent(Bool.self, forKey: .connected) ?? false
         revokedAt = try c.decodeIfPresent(Date.self, forKey: .revokedAt)
         revokedBy = try c.decodeIfPresent(String.self, forKey: .revokedBy)
+        tier = try c.decodeIfPresent(String.self, forKey: .tier)
+        actKeyFingerprint = try c.decodeIfPresent(String.self, forKey: .actKeyFingerprint)
     }
+
+    /// What the device may do, as this build reads it.
+    var actTier: DeviceActTier {
+        switch tier {
+        case "act": return .act
+        case "pending": return .pending
+        default: return .watch
+        }
+    }
+
+    /// Only a phone or an iPad can hold Act.
+    var canHoldAct: Bool { kind == "iphone" || kind == "ipad" }
 }
+
+enum DeviceActTier: Equatable { case watch, pending, act }
 
 /// `devices`: phones and iPads in `devices` (satellite Macs, in `hosts`, are not shown).
 struct DevicesWire: Decodable, Equatable {
@@ -141,6 +165,108 @@ struct DeviceAdminLevelWire: Decodable, Equatable {
     }
 }
 
+// MARK: - Act (device actions on this Mac)
+
+/// A device waiting for this Mac's acceptance, or one accepted: the fingerprint, never the key. An accept
+/// is built from the exact entry the human saw (`deviceId` + `keyId`).
+struct DeviceActEntryWire: Decodable, Equatable, Identifiable {
+    let deviceId: String
+    let name: String
+    let kind: String
+    let fingerprint: String
+    let keyId: String
+    let acceptedAt: String?
+    let acceptedBy: String?
+    var id: String { deviceId + "/" + keyId }
+    enum CodingKeys: String, CodingKey {
+        case deviceId = "device_id", name, kind, fingerprint, keyId = "key_id"
+        case acceptedAt = "accepted_at", acceptedBy = "accepted_by"
+    }
+    init(deviceId: String, name: String, kind: String = "iphone", fingerprint: String, keyId: String,
+         acceptedAt: String? = nil, acceptedBy: String? = nil) {
+        self.deviceId = deviceId; self.name = name; self.kind = kind; self.fingerprint = fingerprint
+        self.keyId = keyId; self.acceptedAt = acceptedAt; self.acceptedBy = acceptedBy
+    }
+}
+
+/// `device_act_acceptances`: this satellite's devices waiting for acceptance, and those accepted.
+struct DeviceActAcceptancesWire: Decodable, Equatable {
+    let requestId: String?
+    let pending: [DeviceActEntryWire]
+    let accepted: [DeviceActEntryWire]
+    enum CodingKeys: String, CodingKey { case requestId = "request_id", pending, accepted }
+    init(requestId: String? = nil, pending: [DeviceActEntryWire], accepted: [DeviceActEntryWire]) {
+        self.requestId = requestId; self.pending = pending; self.accepted = accepted
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        requestId = try c.decodeIfPresent(String.self, forKey: .requestId)
+        pending = try c.decodeIfPresent([DeviceActEntryWire].self, forKey: .pending) ?? []
+        accepted = try c.decodeIfPresent([DeviceActEntryWire].self, forKey: .accepted) ?? []
+    }
+}
+
+/// One line of the Device activity log. Never message text.
+struct DeviceActivityEntryWire: Decodable, Equatable, Identifiable {
+    let ts: Date
+    let deviceId: String
+    let deviceName: String
+    let host: String
+    let tag: String
+    let focusLabel: String?
+    /// `sent_message`, `stopped_turn`, `answered_question`, `refused_action`, `status`; an unknown kind
+    /// is shown as it came.
+    let kind: String
+    let actionId: String
+    let result: String?
+    let reason: String?
+    let suppressed: Int
+    var id: String { "\(ts.timeIntervalSince1970)/\(deviceId)/\(actionId)/\(kind)" }
+    enum CodingKeys: String, CodingKey {
+        case ts, host, tag, kind, result, reason, suppressed
+        case deviceId = "device_id", deviceName = "device_name", focusLabel = "focus_label"
+        case actionId = "action_id"
+    }
+    init(ts: Date, deviceId: String, deviceName: String, host: String = "", tag: String = "",
+         focusLabel: String? = nil, kind: String, actionId: String = "", result: String? = nil,
+         reason: String? = nil, suppressed: Int = 0) {
+        self.ts = ts; self.deviceId = deviceId; self.deviceName = deviceName; self.host = host
+        self.tag = tag; self.focusLabel = focusLabel; self.kind = kind; self.actionId = actionId
+        self.result = result; self.reason = reason; self.suppressed = suppressed
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ts = try c.decode(Date.self, forKey: .ts)
+        deviceId = try c.decode(String.self, forKey: .deviceId)
+        deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName) ?? ""
+        host = try c.decodeIfPresent(String.self, forKey: .host) ?? ""
+        tag = try c.decodeIfPresent(String.self, forKey: .tag) ?? ""
+        focusLabel = try c.decodeIfPresent(String.self, forKey: .focusLabel)
+        kind = try c.decode(String.self, forKey: .kind)
+        actionId = try c.decodeIfPresent(String.self, forKey: .actionId) ?? ""
+        result = try c.decodeIfPresent(String.self, forKey: .result)
+        reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        suppressed = try c.decodeIfPresent(Int.self, forKey: .suppressed) ?? 0
+    }
+}
+
+struct DeviceActivityWire: Decodable, Equatable {
+    let requestId: String
+    let entries: [DeviceActivityEntryWire]
+    enum CodingKeys: String, CodingKey { case requestId = "request_id", entries }
+}
+
+/// `focus_device_presence`: the devices (by name) attached to a focus and accepted here.
+struct FocusDevicePresenceWire: Decodable, Equatable {
+    let tag: String
+    let devices: [String]
+}
+
+/// `focus_device_gates`: the focuses whose device messages this Mac has switched off.
+struct FocusDeviceGatesWire: Decodable, Equatable {
+    let closed: [String]
+}
+
 // MARK: - Client verbs
 
 struct ClientDevicePairStart: Encodable {
@@ -173,4 +299,55 @@ struct ClientOperatorPresence: Encodable {
     let type_ = "operator_presence"
     let state: String
     enum CodingKeys: String, CodingKey { case type_ = "type", state }
+}
+
+/// Step 1 of the Act grant (`act`) or its withdrawal (`watch`). Goes to the primary; no nonce.
+struct ClientDeviceSetTier: Encodable {
+    let type_ = "device_set_tier"
+    let requestId: String
+    let device: String
+    /// `act` or `watch`.
+    let tier: String
+    enum CodingKeys: String, CodingKey { case type_ = "type", requestId = "request_id", device, tier }
+}
+
+// The four verbs below are answered only for the verified app, so each echoes the connection's
+// `operator_nonce`; the client builds them only when it has one.
+
+struct ClientDeviceActAccept: Encodable {
+    let type_ = "device_act_accept"
+    let requestId: String
+    let deviceId: String
+    let keyId: String
+    let accept: Bool
+    let operatorNonce: String
+    enum CodingKeys: String, CodingKey {
+        case type_ = "type", requestId = "request_id", deviceId = "device_id", keyId = "key_id"
+        case accept, operatorNonce = "operator_nonce"
+    }
+}
+
+struct ClientDeviceActAcceptancesGet: Encodable {
+    let type_ = "device_act_acceptances_get"
+    let requestId: String
+    let operatorNonce: String
+    enum CodingKeys: String, CodingKey { case type_ = "type", requestId = "request_id", operatorNonce = "operator_nonce" }
+}
+
+struct ClientDeviceActivityQuery: Encodable {
+    let type_ = "device_activity_query"
+    let requestId: String
+    let operatorNonce: String
+    enum CodingKeys: String, CodingKey { case type_ = "type", requestId = "request_id", operatorNonce = "operator_nonce" }
+}
+
+struct ClientFocusDeviceSendSet: Encodable {
+    let type_ = "focus_device_send_set"
+    let requestId: String
+    let tag: String
+    let open: Bool
+    let operatorNonce: String
+    enum CodingKeys: String, CodingKey {
+        case type_ = "type", requestId = "request_id", tag, open, operatorNonce = "operator_nonce"
+    }
 }
