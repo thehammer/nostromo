@@ -43,6 +43,7 @@ struct KeyShortcut: Codable, Equatable {
             return unmodified.lowercased()
         }
         guard let ignoring, !ignoring.isEmpty else { return nil }
+        if ignoring == "\u{19}" { return "\t" }   // back-tab (⇧Tab); Shift stays in the modifiers
         return ignoring.lowercased()
     }
 
@@ -94,6 +95,10 @@ struct KeyShortcut: Codable, Equatable {
         String(UnicodeScalar(NSRightArrowFunctionKey)!): "→",
         String(UnicodeScalar(NSUpArrowFunctionKey)!): "↑",
         String(UnicodeScalar(NSDownArrowFunctionKey)!): "↓",
+        String(UnicodeScalar(NSHomeFunctionKey)!): "Home",
+        String(UnicodeScalar(NSEndFunctionKey)!): "End",
+        String(UnicodeScalar(NSPageUpFunctionKey)!): "Page Up",
+        String(UnicodeScalar(NSPageDownFunctionKey)!): "Page Down",
     ]
 
     private static func keyName(_ key: String) -> String {

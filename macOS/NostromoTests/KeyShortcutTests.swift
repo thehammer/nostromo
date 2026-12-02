@@ -173,10 +173,11 @@ final class KeyShortcutCanonicalFormTests: XCTestCase {
 
     // `characters(byApplyingModifiers: [])` yields a control character for function and arrow keys (U+0010 for
     // F1, U+001D for the right arrow), so these keep AppKit's function-key character (U+F700...U+F8FF) instead.
+    // The key code (96, 126) drives the unmodified-character lookup; `characters` is never read.
     func testF5AndTheUpArrowRoundTrip() throws {
         let f5 = T.functionKey(NSF5FunctionKey), up = T.functionKey(NSUpArrowFunctionKey)
-        try assertRoundTrip(T.key(f5, [.option], code: 96, produced: "\u{14}"), key: f5, mods: [.option])
-        try assertRoundTrip(T.key(up, [.command, .shift], code: 126, produced: "\u{1E}"), key: up, mods: [.command, .shift])
+        try assertRoundTrip(T.key(f5, [.option], code: 96), key: f5, mods: [.option])
+        try assertRoundTrip(T.key(up, [.command, .shift], code: 126), key: up, mods: [.command, .shift])
     }
 
     func testFunctionKeyMenuEquivalentMaskAndDisplay() {
@@ -189,15 +190,43 @@ final class KeyShortcutCanonicalFormTests: XCTestCase {
         XCTAssertEqual(left.displayString, "\u{21E7}\u{2318}\u{2190}")
     }
 
+    // Each event carries the real virtual key code of the key it names: `characters(byApplyingModifiers:)` is
+    // computed by AppKit from the key code and layout, not from the strings the helper sets.
     func testNamedKeysKeepTheirCanonicalForm() throws {
-        let cases: [(String, String, String)] = [   // (characters, produced, canonical key)
-            ("\r", "\r", "\r"), ("\t", "\t", "\t"), (" ", " ", " "), ("\u{1b}", "\u{1b}", "\u{1b}"),
-            ("\u{7f}", "\u{7f}", "\u{7f}"), ("\u{8}", "\u{8}", "\u{8}"),
-            (T.functionKey(NSDeleteFunctionKey), "\u{7f}", "\u{7f}"),
+        let cases: [(String, UInt16, String, String)] = [   // (name, key code, charactersIgnoringModifiers, canonical key)
+            ("Return", 36, "\r", "\r"), ("Tab", 48, "\t", "\t"), ("Space", 49, " ", " "),
+            ("Escape", 53, "\u{1b}", "\u{1b}"), ("Delete", 51, "\u{7f}", "\u{7f}"),
+            ("Forward Delete", 117, T.functionKey(NSDeleteFunctionKey), "\u{7f}"),
+            ("Keypad Enter", 76, "\u{3}", "\u{3}"),
         ]
-        for (chars, produced, expected) in cases {
-            let s = try XCTUnwrap(KeyShortcut(event: T.key(chars, [.command], produced: produced)))
-            XCTAssertEqual(s.key, expected, "for \(chars.unicodeScalars.map(\.value))")
+        for (name, code, chars, expected) in cases {
+            let s = try XCTUnwrap(KeyShortcut(event: T.key(chars, [.command], code: code)), name)
+            XCTAssertEqual(s.key, expected, name)
+        }
+    }
+
+    // No real key reports U+0008 (the Delete key reports U+007F), so this is a unit case on the function.
+    func testABackspaceControlCharacterIsKeptByTheKeyCharacterFunction() {
+        XCTAssertEqual(KeyShortcut.keyCharacter(ignoring: "\u{8}", unmodified: "\u{8}"), "\u{8}")
+    }
+
+    func testShiftTabIsRecordedAsTabWithShiftWhicheverCharacterAppKitReports() throws {
+        for chars in ["\t", "\u{19}"] {
+            let s = try XCTUnwrap(KeyShortcut(event: T.key(chars, [.command, .shift], code: 48)))
+            XCTAssertEqual(s.key, "\t", "charactersIgnoringModifiers \(chars.unicodeScalars.map(\.value))")
+            XCTAssertEqual(s.modifierFlags, [.command, .shift])
+            let menu = MainMenu.make(target: nil)
+            if case .refusedReserved = ShortcutRules.validate(s, mainMenu: menu, excluding: nil) {} else {
+                XCTFail("shift-command-Tab must be refused as reserved")
+            }
+        }
+    }
+
+    func testHomeEndAndPageKeysHaveNames() {
+        let names: [(Int, String)] = [(NSHomeFunctionKey, "Home"), (NSEndFunctionKey, "End"),
+                                      (NSPageUpFunctionKey, "Page Up"), (NSPageDownFunctionKey, "Page Down")]
+        for (code, name) in names {
+            XCTAssertEqual(T.shortcut(T.functionKey(code), [.command]).displayString, "\u{2318}" + name)
         }
     }
 
