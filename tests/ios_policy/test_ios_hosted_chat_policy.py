@@ -297,15 +297,23 @@ COMPOSER_ALLOWED = re.compile(r'Button\(\s*"Send"|\.send\(')
 INPUT_NAMES = re.compile(r"\bTextField\b|\bTextEditor\b|\.onSubmit\b|\bSecureField\b")
 # A tool-permission card has no control of any kind.
 CONTROL_NAMES = re.compile(r"\bButton\b|\bonTapGesture\b|\bToggle\b|\bMenu\b|\bLink\b|\bNavigationLink\b"
-                           r"|\.onLongPressGesture\b|\.gesture\(|\bStepper\b|\bPicker\b|\bSlider\b")
-ACTIONS_CALL = re.compile(r"\bactions\.(\w+)\s*\(")
-# The `HostedChatActions` methods each view may call, by file name. A question card (in
-# TranscriptBlocks / AskQuestionPrompt) is handed a closure and calls none; the chat view wires that
-# closure to `answer` and Stop to `stop`.
+                           r"|\.onLongPressGesture\b|\.gesture\(|\bStepper\b|\bPicker\b|\bSlider\b"
+                           r"|\bShareLink\b|\bEditButton\b|\bDisclosureGroup\b|\.contextMenu\b"
+                           r"|\.accessibilityAction\b|\.accessibilityAdjustableAction\b|\.swipeActions\b"
+                           r"|\.keyboardShortcut\b|\.onKeyPress\b|\.simultaneousGesture\b|\.highPriorityGesture\b"
+                           r"|\.onTapGesture\b|\.onCommand\b|\.onExitCommand\b|\.confirmationDialog\b|\.alert\b"
+                           r"|\.sheet\b|\.popover\b|\.onSubmit\b|\.draggable\b|\.onDrop\b|\.dropDestination\b")
+# Every use of a `HostedChatActions` member (a call, a read or a `$actions.` binding): the structure
+# of what a view does with it (what disables a button, what gates a control) is test_ios_act_view_rules.
+ACTIONS_MEMBER = re.compile(r"\bactions\.(\w+)")
+# The `HostedChatActions` members each view may use, by file name. A question card (in
+# TranscriptBlocks / AskQuestionPrompt) is handed closures and uses none; the chat view wires them
+# to `answer` / `answerInFlight` and Stop to `stop`.
 ACTIONS_ALLOWED = {
-    "HostedChatView.swift": {"stop", "answer"},
-    "HostedChatComposer.swift": {"send"},
-    "OutgoingMessageRow.swift": {"retry", "discard", "statusText"},
+    "HostedChatView.swift": {"stop", "answer", "answerInFlight", "canSend", "stopProgress", "answerProgress",
+                             "messages", "isUnlocking", "primaryServesAct"},
+    "HostedChatComposer.swift": {"send", "draft", "sendInFlight", "isUnlocking"},
+    "OutgoingMessageRow.swift": {"retry", "discard", "statusText", "canRetry", "host"},
     "TranscriptBlocks.swift": set(),
     "AskQuestionPrompt.swift": set(),
     "ApprovalStallCard.swift": set(),
@@ -361,12 +369,9 @@ def act_view_violations(name, source):
         out += ["%s: a question card names %r (it may only call the `answer` closure it is handed)"
                 % (name, m.group(0)) for m in QUESTION_FILE_FORBIDDEN.finditer(code)]
     allowed = ACTIONS_ALLOWED[name]
-    out += ["%s calls actions.%s" % (name, m.group(1)) for m in ACTIONS_CALL.finditer(code)
+    out += ["%s uses actions.%s" % (name, m.group(1)) for m in ACTIONS_MEMBER.finditer(code)
             if m.group(1) not in allowed]
-    # Stop is the chat view's alone and only while Claude is mid-turn, for a device that may send.
-    if name == "HostedChatView.swift" and re.search(r"\bactions\.stop\(", code):
-        if not (".midTurn" in code and re.search(r"canSend\s*==\s*\.ok", code)):
-            out.append("Stop is not gated on .midTurn and canSend == .ok")
+    # (Stop's gating, Send's disabled state and the like are test_ios_act_view_rules.py.)
     return out
 
 
@@ -540,20 +545,15 @@ class ActViewPolicyTests(unittest.TestCase):
         for bad in ("actions.retry(id: i)", "actions.discard(id: i)", "actions.send(text: t)", "actions.wipe()"):
             self.assertTrue(chat_view_violations(real + "\n" + bad), bad)
 
-    def test_stop_is_gated_on_mid_turn_and_on_the_device_being_allowed_to_send(self):
-        real = self.real("HostedChatView.swift")
-        self.assertEqual(chat_view_violations(real), [])
-        self.assertNotEqual(real.replace(".midTurn", ".idle"), real)
-        self.assertTrue(chat_view_violations(real.replace(".midTurn", ".idle")))
-        self.assertTrue(chat_view_violations(real.replace("canSend == .ok", "canSend != .watch")))
-        # Stop named in another view is a call outside the chat view
+    def test_stop_is_named_only_by_the_chat_view(self):
+        # (its gating is pinned in test_ios_act_view_rules.py, StopBitesTests)
         for name in ("HostedChatComposer.swift", "OutgoingMessageRow.swift", "ApprovalStallCard.swift",
                      "SendingUnlockedBar.swift", "ActGrantSheet.swift"):
             self.assertTrue(act_view_violations(name, self.real(name) + "\nactions.stop(turnId: nil)"), name)
 
     def test_the_outgoing_row_calls_only_retry_discard_and_the_kits_status_text(self):
         row = self.real("OutgoingMessageRow.swift")
-        for ok in ("actions.retry(id: i)", "actions.discard(id: i)", "actions.statusText(for: m)"):
+        for ok in ("actions.retry(id: i)", "actions.discard(id: i)", "actions.statusText(for: m)", "actions.canRetry(m)"):
             self.assertEqual(act_view_violations("OutgoingMessageRow.swift", row + "\n" + ok), [], ok)
         for bad in ("actions.send(text: t)", "actions.answer(question: q, option: o)", "actions.stop(turnId: nil)"):
             self.assertTrue(act_view_violations("OutgoingMessageRow.swift", row + "\n" + bad), bad)
@@ -570,7 +570,6 @@ class ActViewPolicyTests(unittest.TestCase):
         real = self.real("HostedChatView.swift")
         for view in ("HostedChatComposer(", "OutgoingMessageRow(", "ApprovalStallCard("):
             self.assertIn(view, real)
-            self.assertEqual(chat_view_violations(real + "\nlet _ = %s)" % view), [], view)
         for name in ACT_VIEW_FILES:
             self.assertTrue(act_view_violations(name, self.real(name) + "\nTranscriptView(tag: t)"), name)
 
@@ -579,9 +578,11 @@ class ActViewPolicyTests(unittest.TestCase):
         self.assertIn("isUnlocked", bar)
         self.assertIn("HostedChatCopy.sendingUnlocked", bar)
         self.assertIn("session.lock()", bar)
-        sheet = self.real("GRANT_SHEET".replace("GRANT_SHEET", "ActGrantSheet.swift"))
+        sheet = self.real("ActGrantSheet.swift")
         self.assertIn("actStore.confirm(offer:", sheet)
-        self.assertIn("ActFingerprint.display", sheet)
+        # the fingerprint is the Kit's (DeviceActStore.keyFingerprint), never loaded by a view
+        self.assertIn("ActGrantSheetModel(", sheet)
+        self.assertIn("actStore.keyFingerprint", sheet)
 
     def test_face_id_usage_description_is_in_the_info_plist(self):
         plist = _read(os.path.join(REPO_ROOT, "iOS", "Nostromo", "Info.plist"))

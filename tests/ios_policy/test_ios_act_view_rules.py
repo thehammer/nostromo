@@ -1,0 +1,929 @@
+"""Act tier, iPhone and iPad views: structural rules a plain regex over a file cannot express.
+
+`test_ios_hosted_chat_policy.py` scans the Act views for names (the wire, approval verbs, text
+inputs) and for which `HostedChatActions` members each view may use. This module pins what the
+views DO with the buttons they have: which condition shows each control, what disables it, what it
+sends, and which hidden gesture, shortcut, log line or pasteboard write must never appear. Every
+rule is a plain function over source text returning violations (empty == pass), with a "bites" test
+that mutates the REAL file (each mutation asserted to change the text) and proves the rule fails.
+
+The scanner is small and Swift-aware where it has to be: it strips `//` comments, skips string
+literals when matching braces, reads a SwiftUI expression (a call, its trailing closures and its
+modifier chain) as one unit, and answers "which `{ ... }` headers enclose this index".
+
+Where a rule is about a decision rather than wiring (Send's enabled state, which controls a Not sent
+row has, what the grant sheet shows) the decision lives in `NostromoKit` (`ActViewModels.swift`) and
+is pinned by `swift test`; these rules pin that the view asks the Kit and obeys it.
+
+This suite must never report a skip (CI greps for skips); SuiteNeverSkipsTests guards it.
+
+Run with:
+    python3 -I -m unittest discover -s tests/ios_policy -v
+"""
+
+import ast
+import os
+import re
+import unittest
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+APP_DIR = os.path.join(REPO_ROOT, "iOS", "Nostromo")
+VIEWS = os.path.join(APP_DIR, "Views")
+CHAT_VIEW = os.path.join(VIEWS, "HostedChatView.swift")
+COMPOSER = os.path.join(VIEWS, "HostedChatComposer.swift")
+ROW = os.path.join(VIEWS, "OutgoingMessageRow.swift")
+STALL = os.path.join(VIEWS, "ApprovalStallCard.swift")
+ASK = os.path.join(VIEWS, "AskQuestionPrompt.swift")
+GRANT = os.path.join(VIEWS, "ActGrantSheet.swift")
+BLOCKS = os.path.join(VIEWS, "TranscriptBlocks.swift")
+
+# Hidden ways to act on a view that are not a visible control.
+HIDDEN_ACTIONS = re.compile(
+    r"\.contextMenu\b|\.accessibilityAction\b|\.accessibilityAdjustableAction\b|\.swipeActions\b"
+    r"|\.keyboardShortcut\b|\.onKeyPress\b|\.onExitCommand\b|\.onCommand\b|\.onTapGesture\b"
+    r"|\.onLongPressGesture\b|\.simultaneousGesture\b|\.highPriorityGesture\b|\.gesture\("
+    r"|\.onDrop\b|\.dropDestination\b|\.draggable\b|\.copyable\b|\.onSubmit\b")
+LOGGING = re.compile(r"\bprint\(|\bdebugPrint\(|\bNSLog\(|\bos_log\(|\bLogger\(|\bdump\(|\bos\.Logger\b")
+PASTEBOARD = re.compile(r"\bUIPasteboard\b|\bNSPasteboard\b|\.pasteboard\b|\bUIMenuController\b"
+                        r"|\bUIActivityViewController\b|\bShareLink\b|\.copyable\b")
+KEY_LOADING = re.compile(r"\bSecureEnclaveActKeyStore\b|\bActKeyStore\b|\bLAContext\b|\bkeyStore\b")
+
+
+# --------------------------------------------------------------------------
+# A small Swift-aware scanner
+# --------------------------------------------------------------------------
+
+def _read(path):
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read()
+
+
+def code_of(source):
+    """The source without `//` comments (a `//` inside a string literal is kept)."""
+    out = []
+    for line in source.splitlines():
+        in_string, i = False, 0
+        while i < len(line):
+            c = line[i]
+            if c == "\\" and in_string:
+                i += 2
+                continue
+            if c == '"':
+                in_string = not in_string
+            elif c == "/" and not in_string and line.startswith("//", i):
+                line = line[:i]
+                break
+            i += 1
+        out.append(line)
+    return "\n".join(out)
+
+
+def _skip_string(code, i):
+    """`code[i]` is a quote: the index just past the literal."""
+    i += 1
+    while i < len(code):
+        if code[i] == "\\":
+            i += 2
+            continue
+        if code[i] == '"':
+            return i + 1
+        i += 1
+    return len(code)
+
+
+def balanced(code, start):
+    """`code[start]` opens `(` or `{`: the index just past its match, -1 when unbalanced."""
+    pairs = {"(": ")", "{": "}"}
+    stack = []
+    i = start
+    while i < len(code):
+        c = code[i]
+        if c == '"':
+            i = _skip_string(code, i)
+            continue
+        if c in pairs:
+            stack.append(pairs[c])
+        elif c in ")}":
+            if not stack or stack.pop() != c:
+                return -1
+            if not stack:
+                return i + 1
+        i += 1
+    return -1
+
+
+_IDENT = re.compile(r"[A-Za-z_][\w.]*")
+_LABEL_CLOSURE = re.compile(r"[ \t]*[A-Za-z_]\w*[ \t]*:[ \t]*\{")
+
+
+def expression_end(code, start):
+    """The end of the SwiftUI expression that begins at `start`: an identifier, its argument list,
+    its trailing closures (`label:` ones too) and its `.modifier(...)` chain across lines."""
+    m = _IDENT.match(code, start)
+    if not m:
+        return start
+    i = m.end()
+    while True:
+        j = i
+        while j < len(code) and code[j] in " \t":
+            j += 1
+        if j < len(code) and code[j] in "({":
+            end = balanced(code, j)
+            if end < 0:
+                return len(code)
+            i = end
+            continue
+        lm = _LABEL_CLOSURE.match(code, i)
+        if lm:
+            end = balanced(code, lm.end() - 1)
+            if end < 0:
+                return len(code)
+            i = end
+            continue
+        k = j
+        while k < len(code) and code[k] in " \t\r\n":
+            k += 1
+        if k < len(code) and code[k] == "." and _IDENT.match(code, k + 1):
+            i = _IDENT.match(code, k + 1).end()
+            continue
+        return i
+
+
+def statement_start(code, i):
+    """Where the statement whose `{` is at `i` begins (the `if ... {`, `Button { `, `ForEach(...) {`)."""
+    depth = 0
+    j = i - 1
+    while j >= 0:
+        c = code[j]
+        if c == ")":
+            depth += 1
+        elif c == "(":
+            depth -= 1
+        elif depth <= 0 and c in "{};":
+            return j + 1
+        elif depth <= 0 and c == "\n":
+            before = code[:j].rstrip()
+            after = code[j + 1:].lstrip()
+            cont_prev = before.endswith((",", "(", "&&", "||", "=", "?", ":", "+", "-", "else"))
+            cont_next = after.startswith((".", "&&", "||", "?", ":", "else"))
+            if not (cont_prev or cont_next):
+                return j + 1
+        j -= 1
+    return 0
+
+
+def enclosing_headers(code, index):
+    """The statement heads of the `{ ... }` blocks that enclose `index`, outermost first."""
+    stack = []
+    i = 0
+    while i < index:
+        c = code[i]
+        if c == '"':
+            i = _skip_string(code, i)
+            continue
+        if c == "{":
+            stack.append(" ".join(code[statement_start(code, i):i].split()))
+        elif c == "}" and stack:
+            stack.pop()
+        i += 1
+    return stack
+
+
+def calls(code, name, openers="({"):
+    """Indices of every `name(` / `name {` use of an identifier (not a longer identifier)."""
+    return [m.start() for m in re.finditer(r"(?<![\w.])%s(?=[ \t]*[%s])" % (re.escape(name), re.escape(openers)), code)]
+
+
+def expression_at(code, start):
+    return code[start:expression_end(code, start)]
+
+
+def trailing_chain(code, brace_open):
+    """The modifier chain written after the `{ ... }` block that opens at `brace_open`."""
+    end = balanced(code, brace_open)
+    if end < 0:
+        return ""
+    start = statement_start(code, brace_open)
+    while start < brace_open and code[start] in " \t\r\n":
+        start += 1
+    m = _IDENT.match(code, start)
+    full_end = expression_end(code, start) if m else end
+    return code[end:max(end, full_end)]
+
+
+def button_around(code, index):
+    """The `Button ...` expression that contains `index`, '' when none."""
+    for start in reversed(calls(code[:index], "Button")):
+        text = expression_at(code, start)
+        if start + len(text) > index:
+            return text
+    return ""
+
+
+OK_GATE = re.compile(r"(?<![!=<>])==\s*\.ok\b")
+
+
+# --------------------------------------------------------------------------
+# Rules
+# --------------------------------------------------------------------------
+
+def hidden_action_violations(name, source):
+    return ["%s: hidden action %r" % (name, m.group(0)) for m in HIDDEN_ACTIONS.finditer(code_of(source))]
+
+
+def stall_card_use_violations(source):
+    """Wherever the chat view draws an `ApprovalStallCard`, nothing on the card or on any block
+    around it (a `ForEach`, a stack) adds a gesture, menu, shortcut or accessibility action."""
+    code = code_of(source)
+    uses = calls(code, "ApprovalStallCard")
+    if not uses:
+        return ["the chat view draws no ApprovalStallCard: the scan is stale"]
+    out = []
+    for use in uses:
+        for m in HIDDEN_ACTIONS.finditer(expression_at(code, use)):
+            out.append("the stall card is drawn with %r" % m.group(0))
+        i = 0
+        while i < use:
+            if code[i] == '"':
+                i = _skip_string(code, i)
+                continue
+            if code[i] == "{":
+                end = balanced(code, i)
+                if end > use:
+                    out += ["a block around the stall card has %r" % m.group(0)
+                            for m in HIDDEN_ACTIONS.finditer(trailing_chain(code, i))]
+            i += 1
+    return out
+
+
+def composer_gating_violations(source):
+    """The message box is drawn only inside a branch that tests `... == .ok`."""
+    code = code_of(source)
+    uses = calls(code, "HostedChatComposer")
+    if not uses:
+        return ["the chat view draws no HostedChatComposer: the scan is stale"]
+    return ["HostedChatComposer is drawn outside an `== .ok` branch" for use in uses
+            if not any(OK_GATE.search(h) for h in enclosing_headers(code, use))]
+
+
+def notice_violations(source):
+    """What stands in the box's place is the Kit's `ComposerNotice`, handed the chat phase."""
+    code = code_of(source)
+    uses = calls(code, "ComposerNotice.text")
+    if len(uses) != 1:
+        return ["expected one ComposerNotice.text call, found %d" % len(uses)]
+    text = expression_at(code, uses[0])
+    return ["ComposerNotice.text is not passed %s" % arg
+            for arg in ("phase: chat.phase", "primaryServesAct: actions.primaryServesAct",
+                        "actDisabledReason: actStore.actDisabledReason", "mismatch: actStore.alert == .keyMismatch")
+            if arg not in text]
+
+
+def stop_violations(source):
+    """Stop is one button, drawn only under `if showsStop`, which is `canSend == .ok` AND mid-turn."""
+    code = code_of(source)
+    out = []
+    stops = [i for i in calls(code, "Button") if re.match(r'Button\(\s*"Stop"', code[i:])]
+    if len(stops) != 1:
+        return ["expected one Stop button, found %d" % len(stops)]
+    heads = enclosing_headers(code, stops[0])
+    if not any(re.fullmatch(r"(?:else )?if showsStop", h) for h in heads):
+        out.append("the Stop button is not drawn under `if showsStop`")
+    body = re.search(r"var showsStop: Bool\s*\{(.*?)\}", code, re.S)
+    if not body:
+        out.append("showsStop is not defined")
+    else:
+        if not OK_GATE.search(body.group(1)):
+            out.append("showsStop does not require canSend == .ok")
+        if not re.search(r"(?<![!=<>])==\s*\.midTurn\b", body.group(1)):
+            out.append("showsStop does not require .midTurn")
+    stop_button = expression_at(code, stops[0])
+    out += ["the Stop button has %r" % m.group(0) for m in HIDDEN_ACTIONS.finditer(stop_button)]
+    if len(re.findall(r"\bactions\.stop\(", code)) != 1 or "actions.stop(" not in stop_button:
+        out.append("actions.stop( is called outside the Stop button, or not once")
+    return out
+
+
+def question_wiring_violations(source):
+    """The chat view hands each question card the Kit's own gates and the one `answer` call."""
+    code = code_of(source)
+    uses = calls(code, "HostedQuestionContext", "(")
+    if len(uses) != 1:
+        return ["expected one HostedQuestionContext, found %d" % len(uses)]
+    text = expression_at(code, uses[0])
+    return ["HostedQuestionContext is not given %s" % arg for arg in (
+        "canAnswer: actions.canSend == .ok", "inFlight: { actions.answerInFlight($0) }",
+        "unlocking: actions.isUnlocking", "answer: { actions.answer(question: $0, option: $1) }")
+        if arg not in text]
+
+
+def composer_violations(source):
+    """Send: one button, disabled by the Kit's `sendEnabled(draft:sendInFlight:unlocking:)`; its
+    shortcut is ⌘Return only, only while the box has focus; the draft is bound, never assigned."""
+    code = code_of(source)
+    out = []
+    sends = [m.start() for m in re.finditer(r"\bactions\.send\(", code)]
+    if len(sends) != 1:
+        return ["expected one actions.send( call, found %d" % len(sends)]
+    button = button_around(code, sends[0])
+    if not button:
+        return ["actions.send( is not inside a Button"]
+    if not re.search(r"\.disabled\(\s*!sendEnabled\s*\)", button):
+        out.append("the Send button is not disabled by sendEnabled")
+    definition = re.search(r"let sendEnabled\s*=\s*ComposerRules\.sendEnabled\((.*?)\)\s*\n", code, re.S)
+    if not definition:
+        out.append("sendEnabled is not ComposerRules.sendEnabled(...)")
+    else:
+        args = re.sub(r"\s+", " ", definition.group(1))
+        for arg in ("draft: actions.draft", "sendInFlight: actions.sendInFlight", "unlocking: actions.isUnlocking"):
+            if arg not in args:
+                out.append("sendEnabled is not given %s" % arg)
+    shortcuts = re.findall(r"\.keyboardShortcut\(", code)
+    if len(shortcuts) != 1:
+        out.append("expected one keyboard shortcut (⌘Return), found %d" % len(shortcuts))
+    else:
+        shortcut = re.search(r"\.keyboardShortcut\((.*)\)", button)
+        if not shortcut:
+            out.append("the shortcut is not on the Send button")
+        else:
+            arg = shortcut.group(1)
+            if not (re.match(r"\s*focused\s*\?", arg) and ".return" in arg and ".command" in arg):
+                out.append("the shortcut is not ⌘Return gated on focus: %r" % arg)
+            if re.search(r"\.escape|\.cancelAction|\.defaultAction|\.delete", arg):
+                out.append("the shortcut is a different key: %r" % arg)
+    if "@FocusState" not in code or not re.search(r"\.focused\(\$focused\)", code):
+        out.append("the field is not tied to the focus the shortcut waits for")
+    out += ["the composer writes %r" % m.group(0) for m in
+            re.finditer(r"\bactions\.\w+(?:\.\w+)*\s*(?:=(?!=)|\+=|-=)", code)]
+    out += ["the composer binds %r" % m.group(0) for m in re.finditer(r"\$actions\.(?!draft\b)\w+", code)]
+    out += ["the composer logs %r" % m.group(0) for m in LOGGING.finditer(code)]
+    return out
+
+
+def writes_to_actions_violations(name, source):
+    """No view assigns to a `HostedChatActions` property, and only the composer binds one (`draft`)."""
+    code = code_of(source)
+    out = ["%s writes %r" % (name, m.group(0)) for m in
+           re.finditer(r"\bactions\.\w+(?:\.\w+)*\s*(?:=(?!=)|\+=|-=|\*=)", code)]
+    if name != "HostedChatComposer.swift":
+        out += ["%s binds %r" % (name, m.group(0)) for m in re.finditer(r"\$actions\.\w+", code)]
+    return out
+
+
+def logging_violations(name, source):
+    return ["%s logs with %r" % (name, m.group(0)) for m in LOGGING.finditer(code_of(source))]
+
+
+def question_card_violations(source):
+    """A choice sends the card's own index and label, and is disabled by the Kit's `tappable`."""
+    code = code_of(source)
+    out = []
+    answers = [m.start() for m in re.finditer(r"\bcontext\.answer\(", code)]
+    if len(answers) != 1:
+        return ["expected one context.answer( call, found %d" % len(answers)]
+    call = expression_at(code, answers[0])
+    if not re.fullmatch(r"context\.answer\(\s*key\s*,\s*QuestionOption\(\s*index:\s*index\s*,\s*label:\s*option\.label\s*\)\s*\)", call):
+        out.append("a choice is sent as %r, not the card's own index and label" % call)
+    if not re.search(r"ForEach\(Array\(options\.enumerated\(\)\),\s*id:\s*\\\.offset\)\s*\{\s*index,\s*option\s+in", code):
+        out.append("`index` and `option` are not the enumerated choice of this card")
+    button = button_around(code, answers[0])
+    if not re.search(r"\.disabled\(\s*!HostedQuestionDisplay\.tappable\(\s*display\s*,\s*unlocking:\s*context\.unlocking\s*\)\s*\)", button):
+        out.append("a choice button is not disabled by HostedQuestionDisplay.tappable(display, unlocking:)")
+    resolve = [expression_at(code, i) for i in calls(code, "HostedQuestionDisplay.resolve")]
+    if len(resolve) != 1 or not re.search(r"inFlight:\s*context\.inFlight\(key\)", resolve[0]):
+        out.append("the card is not resolved with inFlight: context.inFlight(key)")
+    out += ["a choice button has %r" % m.group(0) for m in HIDDEN_ACTIONS.finditer(button)]
+    return out
+
+
+def card_use_violations(source):
+    """Where the hosted question card is drawn (TranscriptBlocks), no gesture or menu is added."""
+    code = code_of(source)
+    uses = calls(code, "HostedQuestionCard")
+    if not uses:
+        return ["no HostedQuestionCard use: the scan is stale"]
+    return ["the question card is drawn with %r" % m.group(0) for use in uses
+            for m in HIDDEN_ACTIONS.finditer(expression_at(code, use))]
+
+
+def row_violations(source):
+    """The Not sent row: Retry only if the Kit says it works, Copy always, Dismiss asks first for a
+    message that may have reached the host; the pasteboard is touched only by the explicit Copy."""
+    code = code_of(source)
+    out = []
+    if not re.search(r"OutgoingRow\.controls\(for: message, canRetry: actions\.canRetry\(message\)\)", code):
+        out.append("the row does not ask the Kit which controls it has")
+    for title, flag in (("ActCopy.retry", "showsRetry"), ("ActCopy.copy", "showsCopy")):
+        buttons = [i for i in calls(code, "Button") if code[i:].startswith("Button(%s)" % title)]
+        if len(buttons) != 1:
+            out.append("expected one %s button, found %d" % (title, len(buttons)))
+        elif not any(re.fullmatch(r"if controls\.%s" % flag, h) for h in enclosing_headers(code, buttons[0])):
+            out.append("the %s button is not under `if controls.%s`" % (title, flag))
+    if not re.search(r"if controls\.dismissNeedsConfirmation\s*\{\s*confirmingDismiss = true\s*\}\s*else\s*\{\s*actions\.discard\(id: message\.id\)\s*\}", code):
+        out.append("Dismiss does not ask first for a message that may have reached the host")
+    if len(re.findall(r"actions\.discard\(", code)) != 2:
+        out.append("actions.discard( is called somewhere other than the Dismiss branch and its confirmation")
+    if len(re.findall(r"actions\.retry\(", code)) != 1:
+        out.append("actions.retry( is not called exactly once")
+    out += hidden_action_violations("OutgoingMessageRow.swift", source)
+    return out
+
+
+def pasteboard_violations(files):
+    """`files`: (name, source). The pasteboard is named only in OutgoingMessageRow.swift, inside
+    `copyText()`, which only the Copy button calls."""
+    out = []
+    for name, source in files:
+        code = code_of(source)
+        hits = list(PASTEBOARD.finditer(code))
+        if not hits:
+            continue
+        if name != "OutgoingMessageRow.swift":
+            out += ["%s names %r" % (name, m.group(0)) for m in hits]
+            continue
+        func = re.search(r"func copyText\(\)\s*\{", code)
+        if not func:
+            out.append("OutgoingMessageRow.swift names the pasteboard with no copyText()")
+            continue
+        body_end = balanced(code, func.end() - 1)
+        for m in hits:
+            if not (func.end() <= m.start() < body_end):
+                out.append("the pasteboard is named outside copyText(): %r" % m.group(0))
+        users = [m.start() for m in re.finditer(r"\bcopyText\(\)", code) if m.start() != func.start() + len("func ")]
+        if len(users) != 1 or "Button(ActCopy.copy)" not in button_around(code, users[0]):
+            out.append("copyText() is called other than from the Copy button")
+    return out
+
+
+def key_loading_violations(files):
+    """No view or app file loads, creates or names the key store: the fingerprint comes from the Kit."""
+    return ["%s names %r" % (name, m.group(0)) for name, source in files for m in KEY_LOADING.finditer(code_of(source))]
+
+
+def grant_violations(source):
+    code = code_of(source)
+    out = []
+    allow = [i for i in calls(code, "Button") if code[i:].startswith("Button(ActGrantCopy.allow)")]
+    if len(allow) != 1:
+        out.append("expected one Allow button, found %d" % len(allow))
+    elif not re.search(r"\.disabled\(\s*!model\.allowEnabled\s*\)", expression_at(code, allow[0])):
+        out.append("Allow is not disabled by model.allowEnabled")
+    done = [i for i in calls(code, "Button") if code[i:].startswith("Button(ActGrantCopy.done")]
+    if len(done) != 1 or not any(re.fullmatch(r"if model\.showsDone", h) for h in enclosing_headers(code, done[0])):
+        out.append("Done is not drawn under `if model.showsDone`")
+    not_now = [i for i in calls(code, "Button") if code[i:].startswith("Button(ActGrantCopy.notNow")]
+    if len(not_now) != 1 or not any(re.fullmatch(r"if model\.showsNotNow", h) for h in enclosing_headers(code, not_now[0])):
+        out.append("Not now is not drawn under `if model.showsNotNow`")
+    model = [expression_at(code, i) for i in calls(code, "ActGrantSheetModel", "(")]
+    if len(model) != 1 or not all(a in re.sub(r"\s+", " ", model[0]) for a in
+                                  ("outcome: outcome", "working: working", "hadExistingKey: actStore.keyFingerprint != nil",
+                                   "newFingerprint: actStore.keyFingerprint")):
+        out.append("the sheet's model is not built from the outcome, working and the Kit's fingerprint")
+    # a fingerprint is drawn only from the model (so never before Allow), wrapped, never truncated
+    fp = re.search(r"if let fingerprint = model\.fingerprintShown\s*\{(.*?)\}\s*else", code, re.S)
+    if not fp or not re.search(r"Text\(fingerprint\)[^}]*\.fixedSize\(horizontal: false, vertical: true\)", fp.group(1), re.S):
+        out.append("the fingerprint is not drawn from model.fingerprintShown with fixedSize(horizontal: false, vertical: true)")
+    if len(re.findall(r"keyFingerprint", code)) != 3:   # the model's two arguments, and Settings once
+        out.append("keyFingerprint is read somewhere other than the model and Settings")
+    if "ScrollView" not in code:
+        out.append("the sheet's content is not in a ScrollView")
+    if not re.search(r"\.presentationDetents\(\[[^\]]*\.large[^\]]*\]\)", code):
+        out.append("the sheet cannot grow to the .large detent")
+    if not re.search(r"\.safeAreaInset\(edge: \.bottom\)\s*\{\s*buttons\(model\)", code):
+        out.append("the buttons are not pinned below the scrolling content")
+    return out
+
+
+def withdraw_violations(files):
+    """Withdraw is one tap behind a confirmation, and Settings offers it only where the Kit does."""
+    out = []
+    sources = {n: code_of(s) for n, s in files}
+    grant = sources.get("ActGrantSheet.swift", "")
+    calls_of = [(n, m.start()) for n, c in sources.items() for m in re.finditer(r"\.withdraw\(\)", c)]
+    if len(calls_of) != 1 or calls_of[0][0] != "ActGrantSheet.swift":
+        out.append("withdraw() is called %d times, or outside ActGrantSheet.swift" % len(calls_of))
+    else:
+        if not re.search(r"\.confirmationDialog\(.*?\)\s*\{[^{}]*actStore\.withdraw\(\)", grant, re.S):
+            out.append("withdraw() is not called from a confirmation dialog")
+    settings = re.search(r"struct SendingSettingsSection.*", grant, re.S)
+    if not settings:
+        out.append("no SendingSettingsSection")
+    else:
+        uses = calls(settings.group(0), "WithdrawButton")
+        if len(uses) != 1 or not any(re.fullmatch(r"if actStore\.canWithdraw", h)
+                                     for h in enclosing_headers(settings.group(0), uses[0])):
+            out.append("Settings does not offer Withdraw only under `if actStore.canWithdraw`")
+    return out
+
+
+# --------------------------------------------------------------------------
+# The real tree
+# --------------------------------------------------------------------------
+
+def app_files():
+    out = []
+    for dirpath, _dirs, names in os.walk(APP_DIR):
+        out.extend((n, os.path.join(dirpath, n)) for n in names if n.endswith(".swift"))
+    return sorted((n, _read(p)) for n, p in out)
+
+
+class RealTreeTests(unittest.TestCase):
+    def test_the_stall_card_has_no_hidden_action_and_is_drawn_with_none(self):
+        self.assertEqual(hidden_action_violations("ApprovalStallCard.swift", _read(STALL)), [])
+        self.assertEqual(stall_card_use_violations(_read(CHAT_VIEW)), [])
+
+    def test_the_composer_is_drawn_only_when_the_device_may_send(self):
+        self.assertEqual(composer_gating_violations(_read(CHAT_VIEW)), [])
+        self.assertEqual(notice_violations(_read(CHAT_VIEW)), [])
+
+    def test_stop_is_one_button_shown_only_mid_turn_for_a_device_that_may_send(self):
+        self.assertEqual(stop_violations(_read(CHAT_VIEW)), [])
+
+    def test_question_cards_are_handed_the_kits_gates(self):
+        self.assertEqual(question_wiring_violations(_read(CHAT_VIEW)), [])
+        self.assertEqual(question_card_violations(_read(ASK)), [])
+        self.assertEqual(card_use_violations(_read(BLOCKS)), [])
+
+    def test_the_composer_sends_through_the_kits_gate(self):
+        self.assertEqual(composer_violations(_read(COMPOSER)), [])
+
+    def test_no_view_writes_to_the_actions_or_logs(self):
+        for name, path in (("HostedChatView.swift", CHAT_VIEW), ("HostedChatComposer.swift", COMPOSER),
+                           ("OutgoingMessageRow.swift", ROW), ("AskQuestionPrompt.swift", ASK),
+                           ("TranscriptBlocks.swift", BLOCKS), ("ApprovalStallCard.swift", STALL),
+                           ("ActGrantSheet.swift", GRANT)):
+            self.assertEqual(writes_to_actions_violations(name, _read(path)), [], name)
+            self.assertEqual(logging_violations(name, _read(path)), [], name)
+
+    def test_the_row_offers_only_what_the_kit_says(self):
+        self.assertEqual(row_violations(_read(ROW)), [])
+
+    def test_the_pasteboard_is_touched_only_by_the_explicit_copy_action(self):
+        files = app_files()
+        self.assertTrue(any("UIPasteboard" in s for _n, s in files), "the scan is stale: no pasteboard use found")
+        self.assertEqual(pasteboard_violations(files), [])
+
+    def test_no_view_loads_the_key(self):
+        self.assertEqual(key_loading_violations(app_files()), [])
+
+    def test_the_grant_sheet_waits_for_the_mac_and_never_shows_an_old_fingerprint(self):
+        self.assertEqual(grant_violations(_read(GRANT)), [])
+
+    def test_withdraw_asks_first_and_is_offered_only_where_it_works(self):
+        self.assertEqual(withdraw_violations(app_files()), [])
+
+
+# --------------------------------------------------------------------------
+# Bites: each rule fails on a mutation of the real file
+# --------------------------------------------------------------------------
+
+def mutate(path, old, new, count=1):
+    real = _read(path)
+    assert old in real, "stale mutation: %r not in %s" % (old, path)
+    mutated = real.replace(old, new, count)
+    assert mutated != real
+    return mutated
+
+
+class ScannerTests(unittest.TestCase):
+    def test_expression_reads_a_call_closures_and_the_modifier_chain(self):
+        code = 'Button("a") {\n  x()\n} label: {\n  Text("b")\n}\n.font(.caption)\n.disabled(!ok)\nlet next = 1'
+        self.assertTrue(expression_at(code, 0).endswith(".disabled(!ok)"))
+
+    def test_enclosing_headers_name_the_if_and_the_else(self):
+        code = "if a == .ok {\n  X()\n} else if b {\n  Y()\n} else {\n  Z()\n}"
+        self.assertEqual(enclosing_headers(code, code.index("X(")), ["if a == .ok"])
+        self.assertEqual(enclosing_headers(code, code.index("Y(")), ["else if b"])
+        self.assertEqual(enclosing_headers(code, code.index("Z(")), ["else"])
+
+    def test_braces_in_strings_do_not_count(self):
+        code = 'if a == .ok {\n  Text("}")\n  X()\n}'
+        self.assertEqual(enclosing_headers(code, code.index("X(")), ["if a == .ok"])
+
+    def test_comments_are_dropped_but_urls_in_strings_are_kept(self):
+        self.assertEqual(code_of('a // b\nlet u = "http://x"'), 'a \nlet u = "http://x"')
+
+
+class StallCardBitesTests(unittest.TestCase):
+    def test_bites_on_each_hidden_action_added_to_the_card(self):
+        real = _read(STALL)
+        for bad in (".contextMenu { }", '.accessibilityAction(named: "Approve") { }', ".swipeActions { }",
+                    ".keyboardShortcut(.return)", ".onTapGesture { }", ".onLongPressGesture { }",
+                    ".simultaneousGesture(g)", ".onKeyPress(.return) { .handled }", ".onExitCommand { }"):
+            mutated = real.replace(".accessibilityElement(children: .combine)",
+                                   ".accessibilityElement(children: .combine)\n        " + bad)
+            self.assertNotEqual(mutated, real)
+            self.assertTrue(hidden_action_violations("ApprovalStallCard.swift", mutated), bad)
+
+    def test_a_comment_naming_one_is_not_one(self):
+        self.assertEqual(hidden_action_violations("ApprovalStallCard.swift", _read(STALL) + "\n// no .contextMenu\n"), [])
+
+    def test_bites_on_a_hidden_action_where_the_chat_view_draws_the_card(self):
+        for bad in (".onTapGesture { }", ".contextMenu { }", '.accessibilityAction(named: "x") { }', ".swipeActions { }"):
+            mutated = mutate(CHAT_VIEW, "ApprovalStallCard(stall: stall, host: host)",
+                             "ApprovalStallCard(stall: stall, host: host)\n                        " + bad)
+            self.assertTrue(stall_card_use_violations(mutated), bad)
+
+    def test_bites_on_a_hidden_action_on_the_block_around_the_card(self):
+        real = _read(CHAT_VIEW)
+        anchor = "ApprovalStallCard(stall: stall, host: host)\n                    }"
+        self.assertIn(anchor, real)
+        for bad in (".onTapGesture { }", ".contextMenu { }"):
+            mutated = real.replace(anchor, anchor + "\n                    " + bad)
+            self.assertNotEqual(mutated, real)
+            self.assertTrue(stall_card_use_violations(mutated), bad)
+
+    def test_bites_when_the_card_is_no_longer_drawn(self):
+        self.assertTrue(stall_card_use_violations("let x = 1"))
+
+
+class ComposerGatingBitesTests(unittest.TestCase):
+    def test_bites_when_the_composer_is_drawn_regardless_of_can_send(self):
+        real = _read(CHAT_VIEW)
+        mutated = real.replace("if availability == .ok {", "if true {")
+        self.assertNotEqual(mutated, real)
+        self.assertTrue(composer_gating_violations(mutated))
+
+    def test_bites_when_the_composer_moves_out_of_the_branch(self):
+        mutated = mutate(CHAT_VIEW, "        let availability = actions.canSend\n        if availability == .ok {\n            HostedChatComposer(actions: actions, host: host)\n        }",
+                         "        let availability = actions.canSend\n        HostedChatComposer(actions: actions, host: host)\n        if availability == .ok {\n        }")
+        self.assertTrue(composer_gating_violations(mutated))
+
+    def test_bites_when_the_composer_is_in_the_else_branch_or_the_test_is_inverted(self):
+        real = _read(CHAT_VIEW)
+        self.assertTrue(composer_gating_violations(real.replace("if availability == .ok {", "if availability != .ok {")))
+        self.assertTrue(composer_gating_violations(
+            real.replace("availability == .ok {\n            HostedChatComposer(actions: actions, host: host)\n        } else if",
+                         "availability == .ok {\n        } else if availability == .watch { HostedChatComposer(actions: actions, host: host)\n        } else if")))
+
+    def test_bites_on_a_notice_that_loses_the_phase_or_the_serves_act_flag(self):
+        real = _read(CHAT_VIEW)
+        for old in ("phase: chat.phase,", "primaryServesAct: actions.primaryServesAct", "actDisabledReason: actStore.actDisabledReason,"):
+            self.assertIn(old, real)
+            self.assertTrue(notice_violations(real.replace(old, "", 1)), old)
+
+
+class StopBitesTests(unittest.TestCase):
+    def test_bites_on_a_stop_that_is_always_drawn(self):
+        real = _read(CHAT_VIEW)
+        self.assertTrue(stop_violations(real.replace("if showsStop {", "if true {")))
+        self.assertTrue(stop_violations(real.replace("if showsStop {", "if showsStop || true {")))
+
+    def test_bites_when_mid_turn_is_dropped_from_the_gate_even_if_it_is_named_elsewhere(self):
+        real = _read(CHAT_VIEW)
+        self.assertIn("chat.sessionState == .midTurn", real)
+        mutated = real.replace("actions.canSend == .ok && chat.sessionState == .midTurn", "actions.canSend == .ok")
+        self.assertNotEqual(mutated, real)
+        self.assertTrue(stop_violations(mutated + "\n    private var elsewhere: Bool { chat.sessionState == .midTurn }\n"))
+        self.assertTrue(stop_violations(mutated.replace("chat.sessionState == .midTurn", "chat.sessionState != .midTurn")))
+
+    def test_bites_when_can_send_is_dropped_from_the_gate(self):
+        real = _read(CHAT_VIEW)
+        self.assertTrue(stop_violations(real.replace("actions.canSend == .ok && chat.sessionState == .midTurn", "chat.sessionState == .midTurn")))
+        self.assertTrue(stop_violations(real.replace("actions.canSend == .ok &&", "actions.canSend != .watch &&")))
+
+    def test_bites_on_an_escape_or_any_shortcut_on_stop(self):
+        real = _read(CHAT_VIEW)
+        for bad in (".keyboardShortcut(.escape, modifiers: [])", ".keyboardShortcut(.cancelAction)", ".onKeyPress(.escape) { .handled }",
+                    ".contextMenu { }", '.accessibilityAction(named: "Stop") { }'):
+            mutated = real.replace("""Button("Stop") { actions.stop(turnId: runningTurnId) }""",
+                                   """Button("Stop") { actions.stop(turnId: runningTurnId) }\n                        """ + bad)
+            self.assertNotEqual(mutated, real)
+            self.assertTrue(stop_violations(mutated), bad)
+
+    def test_bites_on_a_second_stop_call_outside_the_button(self):
+        self.assertTrue(stop_violations(_read(CHAT_VIEW) + "\nfunc f() { actions.stop(turnId: nil) }\n"))
+
+
+class QuestionBitesTests(unittest.TestCase):
+    def test_bites_when_the_chat_view_hands_the_cards_a_literal_or_drops_a_gate(self):
+        real = _read(CHAT_VIEW)
+        for old, new in (("canAnswer: actions.canSend == .ok,", "canAnswer: true,"),
+                         ("inFlight: { actions.answerInFlight($0) },", "inFlight: { _ in false },"),
+                         ("unlocking: actions.isUnlocking,", "unlocking: false,")):
+            self.assertIn(old, real)
+            self.assertTrue(question_wiring_violations(real.replace(old, new)), old)
+
+    def test_bites_on_choice_buttons_that_are_never_disabled(self):
+        real = _read(ASK)
+        old = ".disabled(!HostedQuestionDisplay.tappable(display, unlocking: context.unlocking))"
+        self.assertIn(old, real)
+        self.assertTrue(question_card_violations(real.replace(old, "")))
+        self.assertTrue(question_card_violations(real.replace(old, ".disabled(false)")))
+        self.assertTrue(question_card_violations(real.replace("unlocking: context.unlocking", "unlocking: false")))
+
+    def test_bites_on_an_answer_sent_with_a_different_index_or_label(self):
+        real = _read(ASK)
+        old = "context.answer(key, QuestionOption(index: index, label: option.label))"
+        self.assertIn(old, real)
+        for new in ("context.answer(key, QuestionOption(index: 0, label: option.label))",
+                    "context.answer(key, QuestionOption(index: index + 1, label: option.label))",
+                    "context.answer(key, QuestionOption(index: index, label: options[0].label))",
+                    "context.answer(key, QuestionOption(index: index, label: \"Yes\"))"):
+            self.assertTrue(question_card_violations(real.replace(old, new)), new)
+
+    def test_bites_when_the_index_is_not_the_cards_enumeration(self):
+        real = _read(ASK)
+        old = "ForEach(Array(options.enumerated()), id: \\.offset) { index, option in"
+        self.assertIn(old, real)
+        self.assertTrue(question_card_violations(real.replace(old, "ForEach(options, id: \\.label) { option in\n                    let index = 0")))
+
+    def test_bites_when_the_card_loses_the_in_flight_state(self):
+        real = _read(ASK)
+        self.assertTrue(question_card_violations(real.replace(", inFlight: context.inFlight(key)", "")))
+
+    def test_bites_on_a_gesture_or_menu_on_a_choice_or_on_the_card(self):
+        real = _read(ASK)
+        old = ".disabled(!HostedQuestionDisplay.tappable(display, unlocking: context.unlocking))"
+        for bad in (".onTapGesture { }", ".contextMenu { }", ".keyboardShortcut(.return)"):
+            self.assertTrue(question_card_violations(real.replace(old, old + "\n                    " + bad)), bad)
+        blocks = _read(BLOCKS)
+        self.assertIn("HostedQuestionCard(", blocks)
+        mutated = blocks.replace("context: hosted, device: ownDeviceName ?? \"device\")",
+                                 "context: hosted, device: ownDeviceName ?? \"device\")\n                    .onTapGesture { }")
+        self.assertNotEqual(mutated, blocks)
+        self.assertTrue(card_use_violations(mutated))
+
+
+class ComposerBitesTests(unittest.TestCase):
+    def test_bites_on_a_send_that_is_never_disabled(self):
+        real = _read(COMPOSER)
+        old = ".disabled(!sendEnabled)"
+        self.assertIn(old, real)
+        self.assertTrue(composer_violations(real.replace(old, "")))
+        self.assertTrue(composer_violations(real.replace(old, ".disabled(false)")))
+
+    def test_bites_when_send_ignores_in_flight_or_the_prompt(self):
+        real = _read(COMPOSER)
+        for old, new in (("sendInFlight: actions.sendInFlight", "sendInFlight: false"),
+                         ("unlocking: actions.isUnlocking", "unlocking: false"),
+                         ("draft: actions.draft", 'draft: "x"')):
+            self.assertIn(old, real)
+            self.assertTrue(composer_violations(real.replace(old, new)), old)
+        self.assertTrue(composer_violations(real.replace("ComposerRules.sendEnabled(", "ComposerRules.canSend(")))
+
+    def test_bites_on_a_wrong_or_ungated_shortcut(self):
+        real = _read(COMPOSER)
+        old = ".keyboardShortcut(focused ? KeyboardShortcut(.return, modifiers: .command) : nil)"
+        self.assertIn(old, real)
+        for new in (".keyboardShortcut(.return, modifiers: .command)",
+                    ".keyboardShortcut(focused ? KeyboardShortcut(.escape, modifiers: .command) : nil)",
+                    ".keyboardShortcut(focused ? KeyboardShortcut(.return, modifiers: []) : nil)",
+                    ".keyboardShortcut(.defaultAction)", ""):
+            self.assertTrue(composer_violations(real.replace(old, new)), new)
+        self.assertTrue(composer_violations(real.replace(".focused($focused)", "")))
+        self.assertTrue(composer_violations(real + "\n.keyboardShortcut(.escape)\n"))
+
+    def test_bites_on_print_of_the_draft_and_on_writes(self):
+        real = _read(COMPOSER)
+        for bad in ("print(actions.draft)", "NSLog(\"%@\", actions.draft)", "Logger().info(\"\\(actions.draft)\")", "dump(actions)"):
+            self.assertTrue(composer_violations(real + "\nfunc f() { %s }\n" % bad), bad)
+            self.assertTrue(logging_violations("HostedChatView.swift", "func f() { %s }" % bad), bad)
+        self.assertTrue(composer_violations(real + "\nfunc f() { actions.draft = \"x\" }\n"))
+        self.assertTrue(composer_violations(real + "\nfunc f() { _ = $actions.messages }\n"))
+
+    def test_property_writes_in_other_views_are_found(self):
+        for bad in ("actions.draft = message.text", "actions.draft += message.text", "actions.stopProgress = nil",
+                    "_ = $actions.draft"):
+            self.assertTrue(writes_to_actions_violations("OutgoingMessageRow.swift", _read(ROW) + "\nfunc f() { %s }\n" % bad), bad)
+        self.assertEqual(writes_to_actions_violations("OutgoingMessageRow.swift", _read(ROW) + "\nfunc f() { if actions.draft == \"\" { } }\n"), [])
+
+
+class RowBitesTests(unittest.TestCase):
+    def test_bites_on_retry_or_copy_shown_regardless(self):
+        real = _read(ROW)
+        for flag in ("showsRetry", "showsCopy"):
+            old = "if controls.%s {" % flag
+            self.assertIn(old, real)
+            self.assertTrue(row_violations(real.replace(old, "if true {")), flag)
+
+    def test_bites_when_retry_ignores_the_kit(self):
+        real = _read(ROW)
+        self.assertTrue(row_violations(real.replace("canRetry: actions.canRetry(message)", "canRetry: true")))
+
+    def test_bites_when_dismiss_discards_without_asking(self):
+        real = _read(ROW)
+        old = "if controls.dismissNeedsConfirmation { confirmingDismiss = true } else { actions.discard(id: message.id) }"
+        self.assertIn(old, real)
+        self.assertTrue(row_violations(real.replace(old, "actions.discard(id: message.id)")))
+        self.assertTrue(row_violations(real.replace("controls.dismissNeedsConfirmation", "false")))
+
+    def test_bites_on_the_row_reading_the_draft_or_a_hidden_action(self):
+        real = _read(ROW)
+        self.assertTrue(row_violations(real + "\nextension X { func f() { actions.retry(id: message.id) } }\n"))
+        self.assertTrue(row_violations(real.replace(".accessibilityElement(children: .contain)",
+                                                    ".accessibilityElement(children: .contain)\n        .contextMenu { }")))
+
+
+class PasteboardBitesTests(unittest.TestCase):
+    def files(self, **overrides):
+        base = dict(app_files())
+        base.update(overrides)
+        return sorted(base.items())
+
+    def test_the_real_copy_action_passes_and_is_found(self):
+        self.assertEqual(pasteboard_violations(self.files()), [])
+
+    def test_bites_on_the_pasteboard_in_another_file(self):
+        for name, source in (("HostedChatComposer.swift", _read(COMPOSER)), ("HostedChatView.swift", _read(CHAT_VIEW)),
+                             ("AskQuestionPrompt.swift", _read(ASK))):
+            self.assertTrue(pasteboard_violations(self.files(**{name: source + "\nfunc f() { UIPasteboard.general.string = actions.draft }\n"})), name)
+
+    def test_bites_on_the_pasteboard_outside_the_copy_function(self):
+        mutated = _read(ROW) + "\nextension OutgoingMessageRow { func leak() { UIPasteboard.general.string = message.text } }\n"
+        self.assertTrue(pasteboard_violations(self.files(**{"OutgoingMessageRow.swift": mutated})))
+
+    def test_bites_when_copy_is_called_from_something_else(self):
+        real = _read(ROW)
+        self.assertTrue(pasteboard_violations(self.files(**{"OutgoingMessageRow.swift": real.replace(
+            "Button(ActCopy.copy) { copyText() }", "Button(ActCopy.copy) { }")})))
+        self.assertTrue(pasteboard_violations(self.files(**{"OutgoingMessageRow.swift": real.replace(
+            "Button(ActCopy.retry) { actions.retry(id: message.id) }", "Button(ActCopy.retry) { copyText() }")})))
+        self.assertTrue(pasteboard_violations(self.files(**{"OutgoingMessageRow.swift": real.replace(
+            "        .confirmationDialog(", "        .onAppear { copyText() }\n        .confirmationDialog(")})))
+
+    def test_bites_on_other_ways_to_share_the_text(self):
+        for bad in ("ShareLink(item: message.text)", "x.copyable([message.text])", "UIActivityViewController(activityItems: [t], applicationActivities: nil)"):
+            self.assertTrue(pasteboard_violations(self.files(**{"OutgoingMessageRow.swift": _read(ROW) + "\nlet v = %s\n" % bad})), bad)
+
+
+class KeyLoadingBitesTests(unittest.TestCase):
+    def test_bites_on_a_view_that_loads_the_key(self):
+        for bad in ("SecureEnclaveActKeyStore().load(context: LAContext())", "let s: ActKeyStore", "import LocalAuthentication\nlet c = LAContext()"):
+            self.assertTrue(key_loading_violations([("ActGrantSheet.swift", _read(GRANT) + "\n" + bad)]), bad)
+
+    def test_a_comment_naming_the_store_is_not_a_use(self):
+        self.assertEqual(key_loading_violations([("A.swift", "// the ActKeyStore lives in the Kit\n")]), [])
+
+
+class GrantBitesTests(unittest.TestCase):
+    def test_bites_on_allow_that_is_always_enabled(self):
+        real = _read(GRANT)
+        old = ".disabled(!model.allowEnabled)"
+        self.assertIn(old, real)
+        self.assertTrue(grant_violations(real.replace(old, "")))
+        self.assertTrue(grant_violations(real.replace(old, ".disabled(false)")))
+        self.assertTrue(grant_violations(real.replace("!model.allowEnabled", "working")))
+
+    def test_bites_when_done_or_not_now_ignore_the_model(self):
+        real = _read(GRANT)
+        self.assertTrue(grant_violations(real.replace("if model.showsDone {", "if true {")))
+        self.assertTrue(grant_violations(real.replace("if model.showsNotNow {", "if true {")))
+
+    def test_bites_when_an_existing_fingerprint_can_be_shown_before_allow(self):
+        real = _read(GRANT)
+        self.assertTrue(grant_violations(real.replace("if let fingerprint = model.fingerprintShown {",
+                                                      "if let fingerprint = actStore.keyFingerprint {")))
+        self.assertTrue(grant_violations(real.replace("newFingerprint: actStore.keyFingerprint", "newFingerprint: nil")))
+        self.assertTrue(grant_violations(real.replace("hadExistingKey: actStore.keyFingerprint != nil", "hadExistingKey: false")))
+
+    def test_bites_when_the_fingerprint_can_be_truncated_or_the_sheet_cannot_scroll_or_grow(self):
+        real = _read(GRANT)
+        self.assertTrue(grant_violations(real.replace("""                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)""", """                    .textSelection(.enabled)""")))
+        self.assertTrue(grant_violations(real.replace("ScrollView {", "VStack {", 1)))
+        self.assertTrue(grant_violations(real.replace(".presentationDetents([.medium, .large])", ".presentationDetents([.medium])")))
+        self.assertTrue(grant_violations(real.replace(".safeAreaInset(edge: .bottom) { buttons(model) }", "")))
+
+
+class WithdrawBitesTests(unittest.TestCase):
+    def test_bites_on_a_withdraw_that_does_not_ask(self):
+        files = dict(app_files())
+        real = files["ActGrantSheet.swift"]
+        mutated = real.replace("Button(ActGrantCopy.withdraw, role: .destructive) { confirming = true }",
+                               "Button(ActGrantCopy.withdraw, role: .destructive) { actStore.withdraw() }")
+        self.assertNotEqual(mutated, real)
+        files["ActGrantSheet.swift"] = mutated
+        self.assertTrue(withdraw_violations(sorted(files.items())))
+
+    def test_bites_on_a_second_caller_or_one_outside_the_sheet_file(self):
+        files = dict(app_files())
+        files["HostedChatView.swift"] = files["HostedChatView.swift"] + "\nfunc f() { actStore.withdraw() }\n"
+        self.assertTrue(withdraw_violations(sorted(files.items())))
+
+    def test_bites_when_settings_offers_withdraw_regardless(self):
+        files = dict(app_files())
+        real = files["ActGrantSheet.swift"]
+        mutated = real.replace("if actStore.canWithdraw {", "if actStore.tier == .act {")
+        self.assertNotEqual(mutated, real)
+        files["ActGrantSheet.swift"] = mutated
+        self.assertTrue(withdraw_violations(sorted(files.items())))
+
+
+class SuiteNeverSkipsTests(unittest.TestCase):
+    """Source-level guard (via ast, so this docstring may name what it forbids) that this module
+    defines no skip decorator and makes no skipTest call."""
+
+    def test_this_module_defines_no_skip_decorator_or_skipTest_call(self):
+        tree = ast.parse(_read(__file__))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                for dec in node.decorator_list:
+                    self.assertNotIn("skip", ast.dump(dec).lower(), f"{node.name} has a skip decorator")
+            if isinstance(node, ast.Call):
+                name = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+                self.assertNotEqual(name, "skipTest", "a skipTest(...) call was found")
+
+
+if __name__ == "__main__":
+    unittest.main()
