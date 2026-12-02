@@ -400,4 +400,34 @@ final class ActPerriRound1Tests: XCTestCase {
             XCTAssertEqual($0 as? ActSignError, .badQuestion)
         }
     }
+
+    // MARK: - The draft file is not rewritten on every keystroke
+
+    func testTypingDoesNotRewriteTheDraftFileUntilTheDelayOrAFlush() async throws {
+        let directory = try actTemporaryDirectory(for: self)
+        let url = directory.appendingPathComponent("act-drafts.json")
+        let drafts = ActDraftStore(url: url)
+
+        for step in 1...20 { drafts.save(host: "studio", tag: "cody-1", text: String(repeating: "a", count: step)) }
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path), "twenty keystrokes, no write yet")
+        XCTAssertEqual(drafts.load(host: "studio", tag: "cody-1")?.count, 20, "the latest text is what is held")
+
+        await actEventually("the file is written after the delay", timeout: 5) {
+            FileManager.default.fileExists(atPath: url.path)
+        }
+        let again = ActDraftStore(url: url)
+        XCTAssertEqual(again.load(host: "studio", tag: "cody-1")?.count, 20)
+    }
+
+    func testFlushWritesAtOnce() throws {
+        let directory = try actTemporaryDirectory(for: self)
+        let url = directory.appendingPathComponent("act-drafts.json")
+        let drafts = ActDraftStore(url: url)
+
+        drafts.save(host: "studio", tag: "cody-1", text: "half a thought")
+        drafts.flush()
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+    }
 }
