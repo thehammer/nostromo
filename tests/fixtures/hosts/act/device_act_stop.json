@@ -1,0 +1,11 @@
+{
+  "type": "device_act_stop",
+  "host": "studio",
+  "tag": "cody-1",
+  "turn_id": "t7",
+  "proof": {
+    "action_id": "0d6c1a52-3b7e-4c1f-9a0e-2f5d8b6c4e21",
+    "created_at_ms": 1795000000000,
+    "sig": "MEQCIAqvBEuYhwgrnz8PHZ1F36VF-bcsNmvvruj3kLboQkgqAiAevF-O9SE_HBBFWJm53BcgZmWXdh-IrMMwALi1PC_tKw"
+  }
+}

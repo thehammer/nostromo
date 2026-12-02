@@ -212,6 +212,18 @@ pub struct Turn {
     /// [`SessionTranscript::adopt_batch`]), never read from text alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_parts: Vec<String>,
+    /// The turn answers a message an Act device sent ("from iPhone"). Set only
+    /// from the daemon's own record of the queue entry it wrote (and, after a
+    /// rebuild, from the notes ledger), never read from the prompt's text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_from: Option<SentFrom>,
+}
+
+/// Which Act device sent the message a turn answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentFrom {
+    pub device_name: String,
+    pub device_kind: crate::ipc::devices::DeviceKind,
 }
 
 /// Where a turn's prompt came from when the daemon wrote it (see
@@ -2204,15 +2216,35 @@ impl SessionTranscript {
         let first_retained = self.prompt_count.saturating_sub(counted_retained) + 1;
         // Index of the last turn of each retained prompt's group.
         let mut group_last: Vec<usize> = Vec::new();
+        // Index of each retained prompt's own (counted) turn.
+        let mut counted_index: Vec<usize> = Vec::new();
         for (index, turn) in self.turns.iter().enumerate() {
             if is_counted(turn) {
                 group_last.push(index);
+                counted_index.push(index);
             } else if let Some(last) = group_last.last_mut() {
                 *last = index;
             }
         }
         let mut leading = 0usize;
         for note in notes {
+            // Not a block: it labels the turn of the prompt after `after_prompt`.
+            if note.kind == NoteKind::SentFromDevice {
+                let prompt = note.after_prompt + 1;
+                if prompt < first_retained {
+                    continue;
+                }
+                let Some(&index) = counted_index.get((prompt - first_retained) as usize) else {
+                    continue;
+                };
+                if let (Some(turn), Some(kind)) = (self.turns.get_mut(index), note.device_kind) {
+                    turn.sent_from = Some(SentFrom {
+                        device_name: note.text.clone(),
+                        device_kind: kind,
+                    });
+                }
+                continue;
+            }
             let block = TurnBlock::Note {
                 note_kind: note.kind,
                 text: note.text.clone(),
@@ -2478,6 +2510,7 @@ impl SessionTranscript {
                     is_complete: false,
                     origin,
                     user_parts: Vec::new(),
+                    sent_from: None,
                 };
                 self.retained_bytes += turn_bytes(&turn);
                 self.turns.push(turn.clone());
@@ -2624,6 +2657,7 @@ impl SessionTranscript {
             is_complete: false,
             origin: Some(origin),
             user_parts: Vec::new(),
+            sent_from: None,
         };
         self.retained_bytes += turn_bytes(&turn);
         self.turns.push(turn.clone());
@@ -2667,6 +2701,20 @@ impl SessionTranscript {
         {
             self.first_user_input = Some(turn.user_input.clone());
         }
+        Some(turn.clone())
+    }
+
+    /// Turn `turn_id` answers a message an Act device sent (from the daemon's
+    /// own queue record). Returns the turn as it now is, or `None` if it is gone.
+    pub fn set_sent_from(&mut self, turn_id: &str, from: SentFrom) -> Option<Turn> {
+        let idx = self.turns.iter().position(|t| t.id == turn_id)?;
+        let turn = &mut self.turns[idx];
+        let before = turn_bytes(turn);
+        turn.sent_from = Some(from);
+        self.retained_bytes = self
+            .retained_bytes
+            .saturating_sub(before)
+            .saturating_add(turn_bytes(turn));
         Some(turn.clone())
     }
 
@@ -2774,6 +2822,7 @@ impl SessionTranscript {
             is_complete: false,
             origin: Some(TurnOrigin::TaskWake { items, omitted }),
             user_parts: Vec::new(),
+            sent_from: None,
         };
         self.retained_bytes += turn_bytes(&turn);
         self.turns.push(turn.clone());
@@ -2849,6 +2898,7 @@ impl SessionTranscript {
             is_complete: false,
             origin: Some(origin),
             user_parts: Vec::new(),
+            sent_from: None,
         };
         self.retained_bytes += turn_bytes(&turn);
         self.turns.push(turn.clone());
@@ -4190,6 +4240,7 @@ mod tests {
                     blocks: vec![],
                     is_complete: false,
                     user_parts: Vec::new(),
+                    sent_from: None,
                     origin: None,
                 },
             },

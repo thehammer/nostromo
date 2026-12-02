@@ -233,6 +233,7 @@ fn frames_that_belong_to_no_topic_are_not_numbered() {
         is_complete: false,
         user_parts,
         origin: None,
+        sent_from: None,
     };
     let unnumbered = [
         ServerMsg::Pong,

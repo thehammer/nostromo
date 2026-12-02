@@ -1,0 +1,6 @@
+{
+  "type": "device_act_offer",
+  "grant_id": "grant-0000000000000000",
+  "challenge": "challenge-000000000000000000000000000000000",
+  "expires_at": "2026-11-30T12:10:00Z"
+}

@@ -126,6 +126,7 @@ fn turn(id: &str, user_input: &str, blocks: Vec<TurnBlock>, is_complete: bool) -
         is_complete,
         origin: None,
         user_parts: Vec::new(),
+        sent_from: None,
     }
 }
 

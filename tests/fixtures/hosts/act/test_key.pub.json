@@ -1,0 +1,9 @@
+{
+  "device_id": "dev_0000000000000000000000",
+  "fingerprint": "6CBE AB95 D53A 1BD7",
+  "host": "studio",
+  "key_id": "bL6rldU6G9e770ES",
+  "public_key": "BLIMq33I6DC11CONULeYvP5CZOYqYgU5IfKKzyxz1PIt36xpMnbG0kR41Ofph4e87FqT5ELR7Us6xzlfZOMqut4",
+  "send_canonical": "nostromo-act/1\nsend\ndev_0000000000000000000000\nstudio\ncody-1\n6f1b0f6e-6f0c-4a39-8d55-0c4b1f0a9a11\n1795000000000\nfk3z5f-tuirmawYCDK1labR8m1lX-XncLt8xONnWvH0",
+  "stop_canonical": "nostromo-act/1\nstop\ndev_0000000000000000000000\nstudio\ncody-1\n0d6c1a52-3b7e-4c1f-9a0e-2f5d8b6c4e21\n1795000000000\nPmVY0MuX-b0-iiWuRC9-99ld4m5Wtv1p3xC-l-iiFWM"
+}

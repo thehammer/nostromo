@@ -27,7 +27,7 @@ use super::login::LoginLink;
 use super::merge;
 use super::task_runtime::daemon_epoch;
 use super::{advance, local_command, lock_recover, SessionManager, SessionState};
-use super::{PendingMessage, Shared, WRITE_WAIT_LIMIT};
+use super::{DeviceOutcome, PendingMessage, Shared, WRITE_WAIT_LIMIT};
 use crate::ipc::protocol::{
     HeldEntryWire, QueueChangeReason, QueueChangeWire, QueueEntryKindWire, QueueEntryWire,
     QueueResultCode, QueueReturnedEntry, ServerMsg,
@@ -67,6 +67,13 @@ pub(super) enum EntryKind {
     App { label: AppLabel },
     /// The daemon wrote it (terminal output, Mother notices). Never shown.
     Injected,
+    /// An Act device sent it. The Mac may take it back; it never merges.
+    Device {
+        device_id: String,
+        device_name: String,
+        device_kind: crate::ipc::devices::DeviceKind,
+        action_id: String,
+    },
 }
 
 impl EntryKind {
@@ -264,6 +271,7 @@ impl QueueSnapshot {
 pub(super) type Change = (QueueChangeReason, Vec<String>);
 
 fn entry_wire(m: &PendingMessage) -> Option<QueueEntryWire> {
+    let mut device_name = None;
     let (kind, app_label, client_ref, can_take_back) = match &m.kind {
         EntryKind::Typed { client_ref } => {
             (QueueEntryKindWire::Typed, None, client_ref.clone(), true)
@@ -274,6 +282,12 @@ fn entry_wire(m: &PendingMessage) -> Option<QueueEntryWire> {
             None,
             false,
         ),
+        EntryKind::Device {
+            device_name: name, ..
+        } => {
+            device_name = Some(name.clone());
+            (QueueEntryKindWire::Device, None, None, true)
+        }
         EntryKind::Injected => return None,
     };
     Some(QueueEntryWire {
@@ -284,6 +298,7 @@ fn entry_wire(m: &PendingMessage) -> Option<QueueEntryWire> {
         command: local_command::split_typed_command(&m.text).is_some(),
         app_label,
         client_ref,
+        device_name,
         can_take_back,
         merge_group: None,
     })
@@ -529,6 +544,10 @@ pub(super) fn answer_verb(shared: &Shared, id: &str, verb: QueueVerb) -> QueueAn
             }
             let m = pending.remove(pos).expect("position is in range");
             drop(pending);
+            // A device's message taken back or removed at the Mac: its sender hears it.
+            if let Some(hook) = &m.on_outcome {
+                hook.fire(DeviceOutcome::TakenBack);
+            }
             let answer = match verb {
                 QueueVerb::TakeBack => QueueAnswer {
                     code: QueueResultCode::TakenBack,
@@ -610,8 +629,14 @@ pub(super) fn answer_verb(shared: &Shared, id: &str, verb: QueueVerb) -> QueueAn
 
 /// Take everything out of a session's queue for a Stop (or a user stop), with
 /// the held typed message (already taken out of the hold) first. The caller
-/// holds `state`, so a writer that pops afterwards finds nothing.
-pub(super) fn drain_for_stop(shared: &Shared, held: Vec<QueueReturnedEntry>) -> DroppedQueue {
+/// holds `state`, so a writer that pops afterwards finds nothing. Each device
+/// entry's sender hears `device_outcome` (a Stop: `StoppedOnHost`; the session
+/// ending: `SessionEnded`).
+pub(super) fn drain_for_stop(
+    shared: &Shared,
+    held: Vec<QueueReturnedEntry>,
+    device_outcome: DeviceOutcome,
+) -> DroppedQueue {
     let mut dropped = DroppedQueue::default();
     for held in held {
         dropped.ids.push(held.id.clone());
@@ -628,6 +653,12 @@ pub(super) fn drain_for_stop(shared: &Shared, held: Vec<QueueReturnedEntry>) -> 
                 });
             }
             EntryKind::App { .. } => dropped.ids.push(m.id),
+            EntryKind::Device { .. } => {
+                if let Some(hook) = &m.on_outcome {
+                    hook.fire(device_outcome);
+                }
+                dropped.ids.push(m.id);
+            }
             EntryKind::Injected => {}
         }
     }
@@ -660,7 +691,38 @@ impl SessionManager {
             self.send_to_client(client, snap.to_msg(tag));
         });
         info!(tag, client_id = client, "queue watch");
+        // The Mac app opening this queue gets back the typed messages a
+        // device's Stop dropped while it was away.
+        if self.conv.operator_conns.contains(client) {
+            for (reason, entries) in self.take_held_returns(tag) {
+                self.send_to_client(
+                    client,
+                    ServerMsg::SessionQueueReturned {
+                        tag: tag.to_owned(),
+                        reason,
+                        entries,
+                    },
+                );
+            }
+        }
         Ok(())
+    }
+
+    /// The typed messages held for `tag` (by reason), taken out.
+    fn take_held_returns(&self, tag: &str) -> Vec<(String, Vec<QueueReturnedEntry>)> {
+        let mut held = lock_recover(&self.conv.held_returns);
+        let reasons: Vec<String> = held
+            .keys()
+            .filter(|(t, _)| t == tag)
+            .map(|(_, r)| r.clone())
+            .collect();
+        reasons
+            .into_iter()
+            .filter_map(|r| {
+                held.remove(&(tag.to_owned(), r.clone()))
+                    .map(|entries| (r, entries))
+            })
+            .collect()
     }
 
     /// Answer a take-back or remove of entry `id` of `tag`'s queue. Anything
@@ -670,6 +732,49 @@ impl SessionManager {
             Some(session) => answer_verb(&session.shared, id, verb),
             None => QueueAnswer::code(QueueResultCode::NotFound),
         }
+    }
+
+    /// Hand `entries` (typed messages a Stop dropped) back to every verified
+    /// operator-app connection that watches `tag`'s queue, with `reason`.
+    /// Nobody else gets the texts. Returns how many connections were told.
+    /// When none watches (the Mac app is closed, or showing another focus) the
+    /// entries are held for `tag` and handed to the first operator app that
+    /// next watches its queue, so a Stop from a device never loses text typed
+    /// at the Mac.
+    pub fn return_to_operator_apps(
+        &self,
+        tag: &str,
+        reason: &str,
+        entries: Vec<QueueReturnedEntry>,
+    ) -> usize {
+        if entries.is_empty() {
+            return 0;
+        }
+        let watchers: Vec<String> = self
+            .conv
+            .operator_conns
+            .iter()
+            .filter(|c| self.queue_watching(tag, c))
+            .cloned()
+            .collect();
+        if watchers.is_empty() {
+            lock_recover(&self.conv.held_returns)
+                .entry((tag.to_owned(), reason.to_owned()))
+                .or_default()
+                .extend(entries);
+            return 0;
+        }
+        for client in &watchers {
+            self.send_to_client(
+                client,
+                ServerMsg::SessionQueueReturned {
+                    tag: tag.to_owned(),
+                    reason: reason.to_owned(),
+                    entries: entries.clone(),
+                },
+            );
+        }
+        watchers.len()
     }
 
     /// Does `client` watch `tag`'s queue?
@@ -689,7 +794,7 @@ impl SessionManager {
         let shared = &session.shared;
         let state = lock_recover(&shared.state);
         let held = shared.login.take_held_entries();
-        let dropped = drain_for_stop(shared, held);
+        let dropped = drain_for_stop(shared, held, DeviceOutcome::SessionEnded);
         drop(state);
         shared.candidate_left(&dropped.ids);
         // Nothing is queued now, and the held message goes with the session.

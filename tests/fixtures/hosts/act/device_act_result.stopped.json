@@ -1,0 +1,9 @@
+{
+  "type": "device_act_result",
+  "action_id": "0d6c1a52-3b7e-4c1f-9a0e-2f5d8b6c4e21",
+  "host": "studio",
+  "state": "stopped",
+  "reason": null,
+  "at_ms": 1795000000000,
+  "server_time_ms": 1795000000000
+}

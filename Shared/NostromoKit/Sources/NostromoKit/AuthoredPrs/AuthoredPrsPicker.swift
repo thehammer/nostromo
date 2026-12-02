@@ -66,6 +66,7 @@ public enum AuthoredPrsPicker {
         case .motherJob: return c.jobId.map { "Mother job \($0)" } ?? "Mother job"
         case .onBranch: return "On branch"
         case .linked: return "Linked"
+        case .claimed: return "Claimed"
         case .unknown: return nil
         }
     }

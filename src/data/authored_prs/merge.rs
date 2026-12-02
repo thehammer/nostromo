@@ -7,7 +7,11 @@
 //! 1. The PR is in the daemon's list. It is read from GitHub **right now** and
 //!    must be open, not a draft, mergeable, approved by a human reviewer with
 //!    its checks passing (or none), and GitHub's own `mergeStateStatus` must be
-//!    `CLEAN` or `HAS_HOOKS`.
+//!    `CLEAN` or `HAS_HOOKS`. GitHub computes mergeability lazily: after
+//!    anything merges into the base it answers `UNKNOWN` until asked, and this
+//!    read is often the first to ask. So an `UNKNOWN` is read again a few
+//!    times, a moment apart (`MERGEABILITY_WAITS`); one that outlasts them is
+//!    `still_checking` ("try again"), never `not_mergeable` (a conflict).
 //! 2. The live head's first eight hex digits equal what the app was showing.
 //! 3. Perri approved the **full** live head. A verdict for another head never
 //!    counts.
@@ -34,10 +38,13 @@
 //! a PR whose merge is still in flight is refused `busy`. The one log line, on
 //! success, names the repo, the number and the short head: the audit trail of
 //! an irreversible action (no token, title or body). A refused attempt gets one
-//! audit line too, with its code and who asked (`operator-app:<client_id>`).
+//! audit line too, with its code and who asked (`operator-app:<client_id>`),
+//! and GitHub's two mergeability words when they are the plain enum words they
+//! must be (`other` otherwise), so a refusal can be explained afterwards.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use super::actions::AuthoredPrActions;
 use super::classify::{classify, is_human, RawPr};
@@ -57,8 +64,16 @@ const REMEMBERED_MERGES: usize = 64;
 /// (a hostile or mistaken `Retry-After` of a day must not lock them out).
 pub(super) const MAX_READ_WAIT_MINUTES: i64 = 15;
 
+/// How long to wait before each further read of a PR whose mergeability GitHub
+/// has not computed yet (`UNKNOWN`). It usually has within a second or two.
+pub const MERGEABILITY_WAITS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(3),
+];
+
 /// Every answer code the verb gives.
-pub const CODES: [&str; 22] = [
+pub const CODES: [&str; 23] = [
     "ok",
     "queued",
     "already_queued",
@@ -71,6 +86,7 @@ pub const CODES: [&str; 22] = [
     "not_approved",
     "checks_not_green",
     "not_mergeable",
+    "still_checking",
     "blocked",
     "behind",
     "head_changed",
@@ -167,7 +183,8 @@ enum BeginOutcome<'a> {
 /// the head the app showed (short), who asked and the code. What the client sent
 /// is shown only when it is the shape it must be (a client cannot put text in a
 /// log line); never a token, title or anything GitHub said.
-fn log_refusal(repo: &str, number: u64, head_short: &str, by: &str, code: &str, via: &str) {
+fn log_refusal(repo: &str, number: u64, head_short: &str, by: &str, code: &str, audit: &Audit) {
+    let via = audit.via;
     let head = Some(head_short)
         .filter(|h| h.len() == 8 && h.bytes().all(|b| b.is_ascii_hexdigit()))
         .unwrap_or("invalid");
@@ -179,8 +196,63 @@ fn log_refusal(repo: &str, number: u64, head_short: &str, by: &str, code: &str, 
         by = %plain_text(by, 80),
         code,
         via,
+        mergeable = audit.mergeable,
+        merge_state = audit.merge_state,
         "authored-pr merge refused"
     );
+}
+
+/// What an attempt learned, for its audit line.
+struct Audit {
+    via: &'static str,
+    /// GitHub's `mergeable` and `mergeStateStatus` as last read (`unread`
+    /// before any read).
+    mergeable: &'static str,
+    merge_state: &'static str,
+}
+
+impl Audit {
+    fn new() -> Self {
+        Audit {
+            via: "unknown",
+            mergeable: "unread",
+            merge_state: "unread",
+        }
+    }
+
+    fn saw(&mut self, live: &RawPr) {
+        self.mergeable = enum_word(&live.mergeable);
+        self.merge_state = enum_word(&live.merge_state_status);
+    }
+}
+
+/// One of GitHub's mergeability words as a log may carry it: a word of this
+/// closed list, or `other`. Nothing GitHub chose the text of is logged.
+fn enum_word(s: &str) -> &'static str {
+    const WORDS: [&str; 11] = [
+        "MERGEABLE",
+        "CONFLICTING",
+        "UNKNOWN",
+        "CLEAN",
+        "HAS_HOOKS",
+        "BEHIND",
+        "BLOCKED",
+        "UNSTABLE",
+        "DIRTY",
+        "DRAFT",
+        "",
+    ];
+    WORDS
+        .iter()
+        .find(|w| **w == s)
+        .map_or("other", |w| if w.is_empty() { "none" } else { w })
+}
+
+/// GitHub has not finished computing whether this open PR can merge.
+fn still_computing(live: &RawPr) -> bool {
+    !live.is_draft
+        && classify(live, None).lifecycle == Lifecycle::Open
+        && (live.mergeable == "UNKNOWN" || live.merge_state_status == "UNKNOWN")
 }
 
 fn refuse<T>(code: &'static str) -> Result<T, &'static str> {
@@ -213,12 +285,12 @@ impl AuthoredPrActions {
             BeginOutcome::Again(first) => return first,
             // Not remembered: it is not the first answer to anything.
             BeginOutcome::Busy => {
-                log_refusal(repo, number, expected_head_short, by, "busy", "unknown");
+                log_refusal(repo, number, expected_head_short, by, "busy", &Audit::new());
                 return AuthoredPrResult::err("busy");
             }
             BeginOutcome::Go(guard) => guard,
         };
-        let mut via = "unknown";
+        let mut audit = Audit::new();
         let result = match self
             .merge_once(
                 repo,
@@ -226,7 +298,7 @@ impl AuthoredPrActions {
                 expected_head_short,
                 expected_via,
                 by,
-                &mut via,
+                &mut audit,
             )
             .await
         {
@@ -235,7 +307,7 @@ impl AuthoredPrActions {
                 code: Some("queued".to_owned()),
             }),
             Err(code) => {
-                log_refusal(repo, number, expected_head_short, by, code, via);
+                log_refusal(repo, number, expected_head_short, by, code, &audit);
                 AuthoredPrResult::err(code)
             }
         };
@@ -250,7 +322,7 @@ impl AuthoredPrActions {
         expected_head_short: &str,
         expected_via: Option<MergeVia>,
         by: &str,
-        via_label: &mut &'static str,
+        audit: &mut Audit,
     ) -> Result<Outcome, &'static str> {
         if !valid_repo(repo) || number == 0 {
             return refuse("not_found");
@@ -272,23 +344,36 @@ impl AuthoredPrActions {
             repo: row.repo.clone(),
             number,
         };
-        let live = match api.detail_for_merge(&target).await {
-            Ok(Some(raw)) => raw,
-            Ok(None) => return refuse("not_found"),
-            Err(f) => {
-                if matches!(f.error, ApiError::RateLimited { .. }) {
-                    self.remember_rate_limit(&f);
+        // GitHub may still be computing mergeability (see the module doc): read
+        // again, a moment apart, while it says so.
+        let mut waits = self.mergeability_waits.iter();
+        let live = loop {
+            let raw = match api.detail_for_merge(&target).await {
+                Ok(Some(raw)) => raw,
+                Ok(None) => return refuse("not_found"),
+                Err(f) => {
+                    if matches!(f.error, ApiError::RateLimited { .. }) {
+                        self.remember_rate_limit(&f);
+                    }
+                    return refuse(match f.error {
+                        ApiError::RateLimited { .. } => "rate_limited",
+                        ApiError::Unauthorized | ApiError::Forbidden => "token_cannot_merge",
+                        _ => "unreachable",
+                    });
                 }
-                return refuse(match f.error {
-                    ApiError::RateLimited { .. } => "rate_limited",
-                    ApiError::Unauthorized | ApiError::Forbidden => "token_cannot_merge",
-                    _ => "unreachable",
-                });
+            };
+            audit.saw(&raw);
+            if !still_computing(&raw) {
+                break raw;
+            }
+            match waits.next() {
+                Some(wait) => tokio::time::sleep(*wait).await,
+                None => break raw,
             }
         };
         // Already waiting in the queue: nothing to send, and nothing to gate.
         if live.is_in_merge_queue && classify(&live, None).lifecycle == Lifecycle::Open {
-            *via_label = "queue";
+            audit.via = "queue";
             return refuse("already_queued");
         }
         check_live_state(&live)?;
@@ -309,10 +394,10 @@ impl AuthoredPrActions {
         // The queue decision was made for the live base branch: it must be the
         // one the row showed, or the person confirmed something else.
         if classify(&live, None).base_ref != row.base_ref {
-            *via_label = via_word(via);
+            audit.via = via_word(via);
             return refuse("via_changed");
         }
-        *via_label = via_word(via);
+        audit.via = via_word(via);
         if expected_via.unwrap_or(MergeVia::Direct) != via {
             return refuse("via_changed");
         }
@@ -467,6 +552,9 @@ fn check_live_state(live: &RawPr) -> Result<(), &'static str> {
     if live.is_draft {
         return refuse("draft");
     }
+    if live.mergeable == "UNKNOWN" {
+        return refuse("still_checking");
+    }
     if live.mergeable != "MERGEABLE" {
         return refuse("not_mergeable");
     }
@@ -483,6 +571,7 @@ fn check_live_state(live: &RawPr) -> Result<(), &'static str> {
         "BLOCKED" => refuse("blocked"),
         "UNSTABLE" => refuse("checks_not_green"),
         "DRAFT" => refuse("draft"),
+        "UNKNOWN" => refuse("still_checking"),
         _ => refuse("not_mergeable"),
     }
 }

@@ -145,6 +145,11 @@ pub(super) struct ConversationState {
     pub nudged_at: Option<Instant>,
     pub background_running: Arc<AtomicBool>,
     pub operator_conns: std::collections::HashSet<String>,
+    /// Typed messages a device's Stop dropped while no operator app was
+    /// watching the focus's queue, by (tag, reason): kept (in memory, like
+    /// the queue itself) until an operator app next watches that queue.
+    pub held_returns:
+        std::sync::Mutex<HashMap<(String, String), Vec<crate::ipc::protocol::QueueReturnedEntry>>>,
     /// When the last terminal-conversation scan started.
     pub outside_scanned_at: Option<Instant>,
 }

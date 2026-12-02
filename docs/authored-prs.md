@@ -88,7 +88,8 @@ refused (and the snapshot says `refresh_blocked`) while one runs or while paused
 ## Ownership
 
 A PR's owner is, in order: a Mother job whose PR is this one and whose origin is a
-focus the daemon vouches for (`mother_job`); a link the user made from the picker (`linked`); an open focus whose working copy is on the PR's repo and head branch
+focus the daemon vouches for (`mother_job`); a link the user made from the picker (`linked`), or a claim a session made with `nostromo.claim_pr` (also kind
+`linked`, with `via: "claimed"`, shown as "Claimed by <focus>"); an open focus whose working copy is on the PR's repo and head branch
 (`on_branch`). Two plausible owners are `ambiguous`; a vanished owner is `closed`;
 no evidence is `unknown`. Unverified, You and Unknown origins are never owners.
 
@@ -105,6 +106,28 @@ result is always labelled `on_branch`, never stated as fact. A PR from a fork ne
 matches `on_branch` (its head branch is in another repo). Every `.git` file is read
 bounded (256 KiB), regular files only, a final symlink not followed, on a blocking
 thread. Ambiguous candidates say which of them is `closed`.
+
+### A session's claim (`nostromo.claim_pr`)
+
+A session that opened a PR by hand from a side worktree has no evidence of its own, so it can call
+`nostromo.claim_pr { repo, pr, claim? }`. The claimant is the calling focus (registered and tellable). Only a PR the
+list holds open can be claimed; the tool makes no GitHub call. A claim ranks with a user link but, unlike one, is
+never final:
+
+| Evidence besides the claim of focus A | Result |
+|---|---|
+| none, A open | `linked`, A, via `claimed` |
+| none, A closed | `closed`, A, via `claimed` |
+| Mother job of A | `mother_job` |
+| Mother job of B | `ambiguous` [A, B] |
+| A on the branch | `linked`, via `claimed` |
+| B on the branch | `ambiguous` [A, B] |
+
+The tool itself refuses to claim a PR that already has an owner (`already_owned` with `owner_via`, never who), an
+`ambiguous` one, or one the user took back (`released_by_user`). A claim held by a closed focus may be replaced by an
+open focus's claim. **The user wins:** a user link replaces a claim, and Unlink on a claimed row removes it and
+records `withdrawn`, after which sessions cannot claim that PR until it ends or the user links it. A claim ends with
+the PR like a link does.
 
 ## Telling a focus about a PR (`authored_prs_notify_v1`)
 
@@ -126,7 +149,7 @@ All four verbs (`authored_pr_preview_request`, `authored_pr_notify`, `authored_p
 `not_operator_app`, a TCP peer `requires_secure_connection`, and the refusal is logged as verb + code only. The
 Mac passes each through `HumanGesture.permit` first.
 
-Persisted: `<state_root>/authored-pr-links.json` (0600; `owner/name#number` → `link {tag, at}`, `told {tag, at,
+Persisted: `<state_root>/authored-pr-links.json` (0600; `owner/name#number` → `link {tag, at}`, `claim {tag, at}`, `withdrawn {tag, at}`, `told {tag, at,
 attention_key}`; at most 500, dropped when the PR ends or after 30 days unseen) and `focus-memory.json`
 (`tag → {agent_name, project_path, name, last_seen}`, at most 200, 90 days) so a closed owner's agent can be
 offered again. No title, branch, check or comment data is stored or logged. The snapshot gains `told` and `pill`;
@@ -137,7 +160,7 @@ offered again. No title, branch, check or comment data is stored or logged. The 
 
 Off by default. With `authored_prs_auto_tell = true` in `config.toml`, the daemon does what "Tell <focus>"
 does on a click, whenever a row raises a pill and the PR has **one known owner**: the focus that queued the
-Mother job that opened it (`mother_job`), the focus the user linked it to (`linked`), or the one focus on its
+Mother job that opened it (`mother_job`), the focus the user linked it to or a session claimed it for (`linked`), or the one focus on its
 branch (`on_branch`). Code: `auto_tell.rs`.
 
 - **What triggers it** is the pill: needs you, not a draft, open, a known open owner that may be told, and
@@ -147,7 +170,7 @@ branch (`on_branch`). Code: `auto_tell.rs`.
   of six turns an hour and the loop guard.
   - *Through a Mother job:* one more change to the job,
     `<nostromo-mother-job … state="pr_needs_attention" reason="…"/>` (see `docs/mother-focus.md`).
-  - *Opened by the focus itself* (`linked`, `on_branch`): a PR notice,
+  - *Opened by the focus itself* (`linked` including a claim, `on_branch`): a PR notice,
     `<nostromo-pr-notice repo="owner/name" number="7" url="…" reason="…" />`, then one advisory line. Several
     PRs in one window are one message. It is a message of its own kind: never combined with a job notice,
     terminal output or the user's text, with an hourly cap of its own, and drawn in the transcript as a marker
@@ -171,7 +194,7 @@ branch (`on_branch`). Code: `auto_tell.rs`.
 
 ### Claims and per-event updates (same flag)
 
-With the flag on, a focus that owns an open PR it opened itself (`linked`, `on_branch`) also **claims** the PR
+With the flag on, a focus that owns an open PR it opened itself (`linked` including a claim, `on_branch`) also **claims** the PR
 on the event plane, from every authored-PR snapshot (the list need not be on screen, and the claim does not
 depend on the pill or on `FRESH_MS`). Mother-job, ambiguous, closed and unknown owners claim nothing: a job's
 focus already hears its PR through the job. The relay's reviews, pushes and finished checks on a claimed PR
@@ -303,10 +326,15 @@ failure has its own code:
 
 1. The PR is in the daemon's list (`not_found`), and the engine is not paused on a rate limit (`rate_limited`).
 2. The PR is **read from GitHub now** (one GraphQL read, never the cached row): `not_open`, `draft`,
-   `not_mergeable` (`mergeable` is not `MERGEABLE`), `not_approved` (the review state is not approved, or no
+   `still_checking` (`mergeable` is `UNKNOWN`, see below), `not_mergeable` (`mergeable` is otherwise not
+   `MERGEABLE`), `not_approved` (the review state is not approved, or no
    *human* approved: a bot's approval does not count), `checks_not_green` (not passing or none), and then GitHub's
    own `mergeStateStatus` has the last word: `CLEAN` or `HAS_HOOKS` pass; `BEHIND` is `behind`, `BLOCKED` is
-   `blocked`, `UNSTABLE` is `checks_not_green`, `DIRTY`/`UNKNOWN` are `not_mergeable`.
+   `blocked`, `UNSTABLE` is `checks_not_green`, `DIRTY` is `not_mergeable`, `UNKNOWN` is `still_checking`.
+   GitHub computes mergeability lazily: after anything merges into the base branch, every other open PR answers
+   `UNKNOWN` until someone asks, and this read is often the first to ask. So while an open, non-draft PR answers
+   `UNKNOWN` in either field the daemon reads it again after 1 s, 2 s and 3 s; one that is still `UNKNOWN` then
+   is `still_checking` and nothing is sent (the app says "try again in a moment", not "conflicts").
 3. The live head's first 8 hex digits must equal `expected_head_sha_short` (`head_changed`), and a stored Perri
    verdict `approved` must exist for the **full** live head: `perri_not_approved` when there is none, or it is a
    changes-requested or comment verdict; `perri_stale` when verdicts exist only for other heads.
@@ -324,7 +352,7 @@ a new request), and a request for a PR whose merge is still running is refused `
 running request's own id (`busy` is not remembered, so retrying after it finishes returns the first answer). On success the daemon logs one line (repo,
 number, short head, who asked; no token, title or body), a refused attempt logs one too (the same plus the code), and it asks the engine to read that PR again, so the row
 turns merged without waiting for the next poll. The codes: `ok`, `not_found`, `not_open`, `draft`,
-`not_approved`, `checks_not_green`, `not_mergeable`, `blocked`, `behind`, `head_changed`, `perri_not_approved`,
+`not_approved`, `checks_not_green`, `not_mergeable`, `still_checking`, `blocked`, `behind`, `head_changed`, `perri_not_approved`,
 `perri_stale`, `token_cannot_merge`, `rate_limited`, `unreachable`, `busy`, `not_permitted`, and for the queue `queued`, `already_queued`, `queue_refused`, `queue_unknown`, `via_changed`.
 
 Not verified by tests, because it needs the real thing: a merge on a real PR, and whether a real token's scope
@@ -420,7 +448,7 @@ and the enqueue is never called on the direct path. `expectedHeadOid` keeps the 
 
 **`mergeStateStatus` on a queue repo.** Read on `Carefeed/admin-portal` on 2026-11-21: approved PRs with passing
 checks report `CLEAN` (5 of 60 open PRs; 8 more `CLEAN` with no review decision), others `BLOCKED`, `DIRTY` or a
-transient `UNKNOWN` (which the verb refuses `not_mergeable`; retry a moment later). `HAS_HOOKS` was not seen;
+transient `UNKNOWN` (which the verb reads again, then refuses `still_checking`). `HAS_HOOKS` was not seen;
 it stays accepted. No PR was in the queue at the time, so a queued PR's own `mergeStateStatus` is unobserved: a
 PR already in the queue answers `already_queued` before that gate.
 
@@ -512,7 +540,8 @@ Counts, durations, error classes and posture changes only. Never a title, branch
 check name, login, repo, PR number, URL or token. The relay client's event line is
 `github-relay: event {type}`. The head branch and the full SHA stay in memory. The one exception is the audit line
 of a merge attempt, `authored-pr merged` or `authored-pr merge refused` (with its code), which names the repo, the number, the first 8 hex of the head and who
-asked (no token, title or body). Nothing logs a Perri note, or a verdict's repo, number or SHA.
+asked (no token, title or body). A refusal also carries GitHub's `mergeable` and `mergeStateStatus` as last read,
+each one of GitHub's own enum words or `other`, so a refusal can be explained afterwards. Nothing logs a Perri note, or a verdict's repo, number or SHA.
 
 ## Wire
 

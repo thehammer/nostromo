@@ -1446,6 +1446,7 @@ async fn a_primary_cannot_accept_a_device_for_its_satellites_human() {
     for (i, accept) in [true, false].into_iter().enumerate() {
         fake.send(&UplinkFrame::Request {
             id: format!("forged{i}"),
+            device_id: None,
             msg: ClientMsg::DeviceActAccept {
                 request_id: "r".into(),
                 device_id: "dev_crafted".into(),
@@ -1458,6 +1459,7 @@ async fn a_primary_cannot_accept_a_device_for_its_satellites_human() {
     // A real read, answered after the forged ones were handled.
     fake.send(&UplinkFrame::Request {
         id: "read1".into(),
+        device_id: None,
         msg: ClientMsg::SessionList { host: None },
     });
     fake.wait_for("the answer to the read", |f| {
@@ -2176,12 +2178,13 @@ async fn the_offer_a_late_connection_gets_is_the_grant_the_raise_made() {
 }
 
 #[tokio::test]
-async fn once_the_device_confirmed_a_connecting_phone_is_not_offered_the_grant_again() {
+async fn once_the_device_confirmed_a_connecting_phone_is_still_offered_the_grant_until_the_deadline(
+) {
     let primary = Rig::new().await;
     let mut admin = primary.unix(vec![Topic::Devices], false).await;
     let mut phone = Phone::new(&primary, "Phone").await;
     let key = DeviceKey::new();
-    grant_act(&mut admin, &mut phone, &key).await;
+    let live = grant_act(&mut admin, &mut phone, &key).await;
 
     let mut again = reconnect(&primary, &phone).await;
     let (state, offer) = first_frames(&mut again);
@@ -2189,7 +2192,67 @@ async fn once_the_device_confirmed_a_connecting_phone_is_not_offered_the_grant_a
         (state.tier, state.key_id),
         (ActTier::Act, Some(key.key_id()))
     );
-    assert!(offer.is_none(), "a granted raise was offered again");
+    let offer = offer.expect("the open raise is offered again after the confirm");
+    assert_eq!(
+        (&offer.grant_id, &offer.challenge),
+        (&live.grant_id, &live.challenge),
+        "the same grant"
+    );
+    // The phone that holds Act with its own key confirms again: nothing changes.
+    again.confirm(&key, &offer).await;
+    let same = again.state("Act again", |s| s.tier == ActTier::Act).await;
+    assert_eq!(same.key_id, Some(key.key_id()));
+    assert!(record_holds_act(&primary, &phone.id));
+}
+
+#[tokio::test]
+async fn a_token_holder_who_confirms_first_cannot_keep_the_real_phone_from_voiding_the_grant() {
+    let primary = Rig::new().await;
+    let mut admin = primary.unix(vec![Topic::Devices], false).await;
+    let minted = primary.mint_device("Phone");
+    raise_unconnected(&mut admin, &minted.device_id).await;
+
+    // An attacker holding the copied token connects, takes the offer and confirms with its key.
+    let mut attacker = connect(&primary, &minted).await;
+    let (_, offer) = first_frames(&mut attacker);
+    let stolen = offer.expect("the attacker is offered the grant");
+    let attacker_key = DeviceKey::new();
+    attacker.confirm(&attacker_key, &stolen).await;
+    attacker
+        .state("the attacker's Act", |s| s.tier == ActTier::Act)
+        .await;
+
+    // The real phone connects inside the window: it is still offered the grant,
+    // and sees Act under a key that is not its own.
+    let mut real = connect(&primary, &minted).await;
+    let (state, offer) = first_frames(&mut real);
+    assert_eq!(
+        (state.tier, state.key_id.clone()),
+        (ActTier::Act, Some(attacker_key.key_id()))
+    );
+    let offer = offer.expect("the real phone is offered the open grant");
+    assert_eq!(offer.grant_id, stolen.grant_id);
+
+    // Its confirm with its own key voids the grant; both connections hear why.
+    let real_key = DeviceKey::new();
+    real.confirm(&real_key, &offer).await;
+    for (who, conn) in [("real phone", &mut real), ("attacker", &mut attacker)] {
+        let voided = conn
+            .state(who, |s| s.alert == Some(ActAlert::Contested))
+            .await;
+        assert_eq!(
+            (voided.tier, voided.key_id),
+            (ActTier::Watch, None),
+            "{who}"
+        );
+    }
+    let broadcast = admin
+        .next_matching("the contested notice", |m| {
+            refusal(m) == Some("act_contested")
+        })
+        .await;
+    assert_eq!(refusal(&broadcast), Some("act_contested"));
+    assert!(!record_holds_act(&primary, &minted.device_id));
 }
 
 #[tokio::test]

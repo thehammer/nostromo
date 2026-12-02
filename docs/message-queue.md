@@ -19,6 +19,7 @@ epoch (`q<epoch8>-<n>`).
 |---|---|---|---|
 | `typed` | a person typed it into a client (`session_send`) | yes, with the sender's `client_ref` | yes |
 | `app` | the app composed it | yes, with an `app_label` | no (`not_allowed`) |
+| `device` | an Act phone or iPad sent it (Device Act, see below) | yes, with its `device_name` | yes, at the Mac |
 | injected | the daemon (terminal output, Mother notices) | never | no |
 
 `app_label` is one of `mother_overview` (Tell notify), `work_item` (a work-item send, Fred's seed) or `agent_seed`
@@ -50,9 +51,10 @@ All three frames are `LocalOnly`: never sent to a network peer.
 ```
 
 * `entries`: the queued typed and app messages, oldest first. Each is
-  `{id, kind: "typed"|"app", text, image_count, command, app_label?, client_ref?, can_take_back}`.
-  `text` is exactly what will be written. `command` is true for a typed slash command (the same rule the writer
-  uses). `can_take_back` is true only for `typed`.
+  `{id, kind: "typed"|"app"|"device", text, image_count, command, app_label?, client_ref?, device_name?,
+  can_take_back}`. `text` is exactly what will be written. `command` is true for a typed slash command (the same rule
+  the writer uses). `can_take_back` is true for `typed` and `device`. `device_name` is present only on a `device`
+  entry.
 * `held`: present when a typed message of the session is held for a Claude sign-in: `{id, hold_id, can_take_back}`.
   It carries no text: the sign-in card owns it. It is not in `entries`.
 * `rev`: strictly increasing for a session within one `daemon_epoch`. A client ignores a snapshot whose `rev` is not
@@ -113,6 +115,39 @@ When the user stops a session (`session_control: stop`) or starts a new one, the
 and every watcher gets a final `session_queue` with `change.reason = session_stopped`, empty `entries`, no `held`, and
 the typed ids lost in `change.ids`. A restart or crash recovery does not do this: it carries the queue (and a held
 message) to the new process with the same ids in the same order.
+
+### Device entries (Device Act, slice 2)
+
+A message an Act device sends to a focus on a personal satellite (`device_act_send`, checked by the primary and
+again by the satellite, see `src/ipc/act/`) is queued exactly like a typed one: written at once to an idle session,
+otherwise queued behind the running turn in the same FIFO as Mac-typed messages, in the order messages reached the
+host. A concurrent Mac draft is untouched.
+
+* **Kind and label.** The entry's kind is `device` and it carries `device_name`, taken from the satellite's own
+  acceptance record of the device, never from the message. The turn that answers it carries
+  `sent_from: {device_name, device_kind}` (set from the queue entry the daemon wrote when its echo binds, never read
+  from text), and the notes ledger records a `sent_from_device` note so a transcript rebuilt from the CLI's JSONL
+  labels that turn again (it is never shown as a block).
+* **Take back.** The Mac may take a device entry back or remove it, like a typed one; the device is told
+  `taken_back`. App-composed entries still cannot be.
+* **Never merged.** Merging needs `typed` entries only, so a device entry is always its own frame and its own turn.
+* **Outcomes.** The device hears each step: `queued`, then `delivered` when written; `taken_back`; `refused` with
+  `stopped_on_host` when a Stop drops it; `refused` with `session_ended` when the session ends with it queued.
+  The satellite keeps a message that has no last word yet (queued behind a long turn) for as long as it has none,
+  not only 10 minutes, so its fate still reaches the device and the Device activity log. A `lost` result (the
+  daemon stopped after recording the action and before saying how it ended: the text may have gone in) carries
+  `reason: "may_have_reached"`; the phone says "It may have reached <host>. Check there before sending again."
+* **What is refused before it reaches the session.** Text that starts with `/` after anything the CLI's
+  `text.trim()` strips, or after any invisible character (`slash_command`, "Slash commands stay on <host>"), and
+  text with an `@` mention the CLI would expand into a file, directory or resource read (`file_mention`, "File
+  mentions stay on <host>": the CLI expands `@path` in stream-json input with no permission prompt, so it stays at
+  the Mac, where approvals are decided).
+* **Stop from a device.** `device_act_stop` does what Stop at the Mac does: interrupts the running turn (only the
+  turn it names when it carries `turn_id`, else `not_running`), drops the queue (device entries end
+  `stopped_on_host`; Mac-typed entries go back to every verified operator-app connection that watches the tag as
+  `session_queue_returned` with `reason: "stopped_from_device"`; when no operator app watches the tag they are held,
+  in memory like the queue, and handed to the first operator app that next watches it), and adds a note "Stopped from <device>" to the
+  stopped turn (`note_kind: stopped_from_device`, ledgered, shown to every client).
 
 ## Who may call what
 

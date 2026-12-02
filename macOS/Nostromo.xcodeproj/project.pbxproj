@@ -188,6 +188,18 @@
 		AA0000020000000000000106 /* TabBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000020000000000000006 /* TabBarView.swift */; };
 		NT0000000000000000000002 /* NavTabItem.swift in Sources */ = {isa = PBXBuildFile; fileRef = NT0000000000000000000001 /* NavTabItem.swift */; };
 		NT0000000000000000000003 /* NavTabItem.swift in TestSources */ = {isa = PBXBuildFile; fileRef = NT0000000000000000000001 /* NavTabItem.swift */; };
+		SBA000000000000000000B01 /* SidebarModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBA000000000000000000F01 /* SidebarModel.swift */; };
+		SBA000000000000000000T01 /* SidebarModel.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBA000000000000000000F01 /* SidebarModel.swift */; };
+		SBA000000000000000000B02 /* SidebarContainerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBA000000000000000000F02 /* SidebarContainerView.swift */; };
+		SBA000000000000000000T02 /* SidebarContainerView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBA000000000000000000F02 /* SidebarContainerView.swift */; };
+		SBA000000000000000000B03 /* SidebarController.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBA000000000000000000F03 /* SidebarController.swift */; };
+		SBA000000000000000000T03 /* SidebarController.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBA000000000000000000F03 /* SidebarController.swift */; };
+		SBA000000000000000000B04 /* SidebarMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBA000000000000000000F04 /* SidebarMenu.swift */; };
+		SBA000000000000000000T04 /* SidebarMenu.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBA000000000000000000F04 /* SidebarMenu.swift */; };
+		SBA000000000000000000B11 /* SidebarModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBA000000000000000000F11 /* SidebarModelTests.swift */; };
+		SBA000000000000000000B12 /* SidebarLayoutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBA000000000000000000F12 /* SidebarLayoutTests.swift */; };
+		SBA000000000000000000B13 /* SidebarGlassContrastTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBA000000000000000000F13 /* SidebarGlassContrastTests.swift */; };
+		SBA000000000000000000B14 /* SidebarMenuTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBA000000000000000000F14 /* SidebarMenuTests.swift */; };
 		AA0000020000000000000107 /* StatusBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000020000000000000007 /* StatusBarView.swift */; };
 		AA0000020000000000000108 /* PaceBarsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000020000000000000008 /* PaceBarsView.swift */; };
 		AA0000020000000000000109 /* MainLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000020000000000000009 /* MainLayout.swift */; };
@@ -1043,6 +1055,14 @@
 		AA0000020000000000000005 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		AA0000020000000000000006 /* TabBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabBarView.swift; sourceTree = "<group>"; };
 		NT0000000000000000000001 /* NavTabItem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NavTabItem.swift; sourceTree = "<group>"; };
+		SBA000000000000000000F01 /* SidebarModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarModel.swift; sourceTree = "<group>"; };
+		SBA000000000000000000F02 /* SidebarContainerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarContainerView.swift; sourceTree = "<group>"; };
+		SBA000000000000000000F03 /* SidebarController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarController.swift; sourceTree = "<group>"; };
+		SBA000000000000000000F04 /* SidebarMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarMenu.swift; sourceTree = "<group>"; };
+		SBA000000000000000000F11 /* SidebarModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarModelTests.swift; sourceTree = "<group>"; };
+		SBA000000000000000000F12 /* SidebarLayoutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarLayoutTests.swift; sourceTree = "<group>"; };
+		SBA000000000000000000F13 /* SidebarGlassContrastTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarGlassContrastTests.swift; sourceTree = "<group>"; };
+		SBA000000000000000000F14 /* SidebarMenuTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarMenuTests.swift; sourceTree = "<group>"; };
 		AA0000020000000000000007 /* StatusBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusBarView.swift; sourceTree = "<group>"; };
 		AA0000020000000000000008 /* PaceBarsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaceBarsView.swift; sourceTree = "<group>"; };
 		AA0000020000000000000009 /* MainLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainLayout.swift; sourceTree = "<group>"; };
@@ -1707,6 +1727,17 @@
 			path = Security;
 			sourceTree = "<group>";
 		};
+		SBA000000000000000000G01 /* Sidebar */ = {
+			isa = PBXGroup;
+			children = (
+				SBA000000000000000000F01 /* SidebarModel.swift */,
+				SBA000000000000000000F02 /* SidebarContainerView.swift */,
+				SBA000000000000000000F03 /* SidebarController.swift */,
+				SBA000000000000000000F04 /* SidebarMenu.swift */,
+			);
+			path = Sidebar;
+			sourceTree = "<group>";
+		};
 		AP0000000000000000002001 /* Approvals */ = {
 			isa = PBXGroup;
 			children = (
@@ -1765,6 +1796,7 @@
 				AA0000020000000000000005 /* Theme.swift */,
 				AA0000020000000000000006 /* TabBarView.swift */,
 				NT0000000000000000000001 /* NavTabItem.swift */,
+				SBA000000000000000000G01 /* Sidebar */,
 				AA0000020000000000000007 /* StatusBarView.swift */,
 				AA0000020000000000000008 /* PaceBarsView.swift */,
 				AA0000020000000000000009 /* MainLayout.swift */,
@@ -2047,6 +2079,10 @@
 				RT0000000000000000000017 /* PerriFocusContainerLayoutTests.swift */,
 				RT0000000000000000000019 /* ReviewPaneRedactionTests.swift */,
 				RT0000000000000000000021 /* ReviewPaneAccessibilityTests.swift */,
+				SBA000000000000000000F11 /* SidebarModelTests.swift */,
+				SBA000000000000000000F12 /* SidebarLayoutTests.swift */,
+				SBA000000000000000000F13 /* SidebarGlassContrastTests.swift */,
+				SBA000000000000000000F14 /* SidebarMenuTests.swift */,
 				SS0000000000000000000011 /* SplitViewSwapTests.swift */,
 				QQ0000000000000000000003 /* PaneRenderPlanTests.swift */,
 				QQ0000000000000000000004 /* RatioSolverTests.swift */,
@@ -2587,6 +2623,10 @@
 				AA0000020000000000000105 /* Theme.swift in Sources */,
 				AA0000020000000000000106 /* TabBarView.swift in Sources */,
 				NT0000000000000000000002 /* NavTabItem.swift in Sources */,
+				SBA000000000000000000B01 /* SidebarModel.swift in Sources */,
+				SBA000000000000000000B02 /* SidebarContainerView.swift in Sources */,
+				SBA000000000000000000B03 /* SidebarController.swift in Sources */,
+				SBA000000000000000000B04 /* SidebarMenu.swift in Sources */,
 				AA0000020000000000000107 /* StatusBarView.swift in Sources */,
 				AA0000020000000000000108 /* PaceBarsView.swift in Sources */,
 				AA0000020000000000000109 /* MainLayout.swift in Sources */,
@@ -3119,6 +3159,10 @@
 				RT0000000000000000000018 /* PerriFocusContainerLayoutTests.swift in Sources */,
 				RT0000000000000000000020 /* ReviewPaneRedactionTests.swift in Sources */,
 				RT0000000000000000000022 /* ReviewPaneAccessibilityTests.swift in Sources */,
+				SBA000000000000000000B11 /* SidebarModelTests.swift in Sources */,
+				SBA000000000000000000B12 /* SidebarLayoutTests.swift in Sources */,
+				SBA000000000000000000B13 /* SidebarGlassContrastTests.swift in Sources */,
+				SBA000000000000000000B14 /* SidebarMenuTests.swift in Sources */,
 				SS0000000000000000000012 /* SplitViewSwapTests.swift in Sources */,
 				QQ0000000000000000000102 /* HudsonSplitAliases.swift in TestSources */,
 				QQ0000000000000000000301 /* PaneRenderPlanTests.swift in Sources */,
@@ -3138,6 +3182,10 @@
 				DP0000000000000000000015 /* AttentionRegistryTests.swift in Sources */,
 				DP0000000000000000000017 /* SidenavAttentionTests.swift in Sources */,
 				NT0000000000000000000003 /* NavTabItem.swift in TestSources */,
+				SBA000000000000000000T01 /* SidebarModel.swift in TestSources */,
+				SBA000000000000000000T02 /* SidebarContainerView.swift in TestSources */,
+				SBA000000000000000000T03 /* SidebarController.swift in TestSources */,
+				SBA000000000000000000T04 /* SidebarMenu.swift in TestSources */,
 				MD0000000000000000000B1 /* MotherDaemonStatusTests.swift in Sources */,
 				MG0000000000000000000B1 /* MotherJobGroupingTests.swift in Sources */,
 				SH00000000000000000000B2 /* MotherJobReconcilerTests.swift in TestSources */,

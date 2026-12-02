@@ -155,6 +155,10 @@ enum DisplayFocusKeys {
 
     static func activeTabKey(displayUUID: String) -> String { "nostromo.display.\(displayUUID).activeTab" }
 
+    /// Whether the sidebar panel is open on display X, and whether it is pinned there.
+    static func sidebarOpenKey(displayUUID: String) -> String { "nostromo.display.\(displayUUID).sidebarOpen" }
+    static func sidebarPinnedKey(displayUUID: String) -> String { "nostromo.display.\(displayUUID).sidebarPinned" }
+
     /// Migration of the legacy per-index keys onto display UUIDs. Safe to call every
     /// time displays are (re)enumerated: idempotent.
     ///

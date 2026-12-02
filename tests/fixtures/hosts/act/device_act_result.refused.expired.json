@@ -1,0 +1,9 @@
+{
+  "type": "device_act_result",
+  "action_id": "3d4e5f60-7182-4c9d-aebf-2a3b4c5d6e7f",
+  "host": "studio",
+  "state": "refused",
+  "reason": "expired",
+  "at_ms": 1795000000000,
+  "server_time_ms": 1795000000000
+}

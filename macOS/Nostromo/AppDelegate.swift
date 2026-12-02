@@ -238,6 +238,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMe
         MotherView.requestShowOverview { AppStore.shared.focusSelectionRequests.send(mother) }
     }
 
+    @objc func showSidebar(_ sender: Any?) {
+        (NSApp.keyWindow?.contentView as? MainLayout)?.showSidebarFromMenu()
+    }
+
+    @objc func toggleSidebarPin(_ sender: Any?) {
+        (NSApp.keyWindow?.contentView as? MainLayout)?.toggleSidebarPin()
+    }
+
     @objc func copyDaemonDiagnostics() {
         DaemonDiagnostics.copyReportToPasteboard()
     }
@@ -554,6 +562,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMe
         }
         if menuItem.action == TranscriptViewMenu.focusAction || menuItem.action == TranscriptViewMenu.allActivityAction {
             return TranscriptViewMenu.validate(menuItem, target: TranscriptViewMenu.target(in: NSApp.keyWindow))
+        }
+        if menuItem.action == #selector(showSidebar(_:)) || menuItem.action == #selector(toggleSidebarPin(_:)) {
+            return SidebarMenu.validate(menuItem, layout: NSApp.keyWindow?.contentView as? MainLayout)
         }
         if menuItem.action == #selector(terminalFind(_:)) {
             let responder = NSApp.keyWindow?.firstResponder

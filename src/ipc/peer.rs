@@ -979,11 +979,21 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         // (never broadcast), and carrying its own tier, key id, accepting host
         // names and a clock reading.
         ServerMsg::DeviceActOffer { .. } | ServerMsg::DeviceActState { .. } => ServerClass::Open,
+        // Where one of its own actions stands: written only to the device that
+        // sent it (every live connection of that device), never broadcast, and
+        // carrying an action id, a host name, a state and a reason. Never text.
+        ServerMsg::DeviceActResult { .. } => ServerClass::Open,
 
         // The roster holds device keys and the acceptance view names devices:
         // never to a network peer. The roster reaches a satellite only as an
         // uplink `server` frame the primary writes itself.
         ServerMsg::DeviceActRoster { .. } | ServerMsg::DeviceActAcceptances { .. } => {
+            ServerClass::LocalOnly
+        }
+        // A primary's audit notice reaches a personal satellite only as an
+        // uplink `server` frame; the activity log is the satellite's operator
+        // app's alone.
+        ServerMsg::DeviceActAudit { .. } | ServerMsg::DeviceActivity { .. } => {
             ServerClass::LocalOnly
         }
 
@@ -1390,6 +1400,15 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         // A satellite's uplink report, judged in `dispatch_satellite`; no other
         // network peer may send it.
         | ClientMsg::DeviceAcceptancesReport { .. }
+        // Act tier (slice 2): a paired phone's signed send and stop and its
+        // status read, handled by `DeviceHub::act_dispatch` for
+        // `(Paired, Some(device_id))` only; every other peer is refused (and
+        // `handle_client_msg` refuses them for every peer that reaches it).
+        | ClientMsg::DeviceActSend { .. }
+        | ClientMsg::DeviceActStop { .. }
+        | ClientMsg::DeviceActStatus { .. }
+        // A satellite's Device activity log: its operator app's alone.
+        | ClientMsg::DeviceActivityQuery { .. }
         // The four push verbs are a paired phone's, scoped to its own device
         // record, and are handled by the push engine's pre-dispatch hook for
         // `(Paired, Some(device_id))` only (W13); `OperatorPresence` is the
@@ -1461,6 +1480,12 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::DeviceActAccept { .. }
         | ClientMsg::DeviceActAcceptancesGet { .. }
         | ClientMsg::DeviceAcceptancesReport { .. }
+        // A device's action names a focus on a satellite, which judges it
+        // (`Forwarder::attach_allowed`); the query names none.
+        | ClientMsg::DeviceActSend { .. }
+        | ClientMsg::DeviceActStop { .. }
+        | ClientMsg::DeviceActStatus { .. }
+        | ClientMsg::DeviceActivityQuery { .. }
         | ClientMsg::RegisterPush { .. }
         | ClientMsg::SetPushPrefs { .. }
         | ClientMsg::PushSentLog
@@ -1581,7 +1606,7 @@ const UNSTABLE_TEXT_MARKER: &str = "[redacted: unstable-text]";
 /// it then redacts again, growing each pass) the text is replaced by
 /// [`UNSTABLE_TEXT_MARKER`], a fixed point, rather than sent in a form the
 /// primary would refuse; the frame carrying it then survives.
-fn disclosable_text(text: &str, max: usize) -> Option<String> {
+pub fn disclosable_text(text: &str, max: usize) -> Option<String> {
     const MAX_PASSES: usize = 6;
     let mut current = text.to_owned();
     for _ in 0..MAX_PASSES {
@@ -3152,6 +3177,36 @@ mod tests {
                 operator_nonce: None,
             },
             ClientMsg::DeviceAcceptancesReport { accepted: vec![] },
+            ClientMsg::DeviceActSend {
+                host: "h".into(),
+                tag: "t".into(),
+                text: "x".into(),
+                proof: crate::ipc::act::ActProof {
+                    action_id: "a".into(),
+                    created_at_ms: 0,
+                    sig: "s".into(),
+                },
+            },
+            ClientMsg::DeviceActStop {
+                host: "h".into(),
+                tag: "t".into(),
+                turn_id: None,
+                proof: crate::ipc::act::ActProof {
+                    action_id: "a".into(),
+                    created_at_ms: 0,
+                    sig: "s".into(),
+                },
+            },
+            ClientMsg::DeviceActStatus {
+                host: "h".into(),
+                action_ids: vec![],
+            },
+            ClientMsg::DeviceActivityQuery {
+                request_id: "r".into(),
+                since_ms: None,
+                limit: None,
+                operator_nonce: None,
+            },
             ClientMsg::RegisterPush {
                 apns_token: "t".into(),
                 environment: crate::push::wire::PushEnvironment::Sandbox,
@@ -3397,7 +3452,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 117;
+    const CLIENT_MSG_VARIANTS: usize = 121;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -3519,6 +3574,10 @@ mod tests {
             ClientMsg::DeviceActAccept { .. } => 114,
             ClientMsg::DeviceActAcceptancesGet { .. } => 115,
             ClientMsg::DeviceAcceptancesReport { .. } => 116,
+            ClientMsg::DeviceActSend { .. } => 117,
+            ClientMsg::DeviceActStop { .. } => 118,
+            ClientMsg::DeviceActStatus { .. } => 119,
+            ClientMsg::DeviceActivityQuery { .. } => 120,
         }
     }
 
@@ -3567,9 +3626,10 @@ mod tests {
         // 106 with the seven pairing and device-admin verbs (W9) and `DeviceSetAdmin`;
         // 111 with the four push verbs and `OperatorPresence` (W13);
         // 112 with `PushDetail` (W16);
-        // 117 with the five Act-tier verbs.
-        assert_eq!(CLIENT_MSG_VARIANTS, 117);
-        assert_eq!(every_client_msg().len(), 117);
+        // 117 with the five Act-tier verbs;
+        // 121 with send, stop, status and the Device activity query (Act slice 2).
+        assert_eq!(CLIENT_MSG_VARIANTS, 121);
+        assert_eq!(every_client_msg().len(), 121);
     }
 
     #[test]
@@ -3622,7 +3682,12 @@ mod tests {
 
     /// The verbs `DeviceHub::act_dispatch` takes, for a `Paired` peer with a
     /// device id, written out independently of the hook (slices 2 and 3 extend it).
-    const ACT_DEVICE_VERBS: &[&str] = &["DeviceActConfirm"];
+    const ACT_DEVICE_VERBS: &[&str] = &[
+        "DeviceActConfirm",
+        "DeviceActSend",
+        "DeviceActStatus",
+        "DeviceActStop",
+    ];
 
     #[test]
     fn the_act_hook_takes_exactly_the_device_act_verbs_for_a_paired_device_only() {

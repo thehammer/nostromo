@@ -163,9 +163,13 @@ this slice), but the trust is built:
    device answering the same raise with a different key voids it ("Two devices
    answered: raise again"). A phone that connects after the raise still gets the
    open offer (the same grant), so raising first and unlocking the phone after
-   works. A raise is held in memory only: if the daemon restarts, the raise
-   lapses and the device stays on Watch. Its 10 minutes run on the monotonic
-   clock, so a clock change cannot stretch or cut it.
+   works, and the offer is still sent until the 10 minutes are up even after
+   someone confirmed it, so a phone that finds another key already confirmed
+   can still void the grant by confirming with its own. A raise is held in
+   memory only: if the daemon restarts, the raise lapses and the device stays
+   on Watch. It ends when either the monotonic clock or the wall clock says
+   its 10 minutes are up, so a raise that spans a Mac's sleep ends on time and
+   a clock change can cut it short but never stretch it.
 3. **Accept per satellite**, in that satellite's Mac app only ("Let iPhone send
    to sessions on kobe"). There is no command-line accept. Until a satellite
    accepts, it refuses the device whatever the primary says. Only `personal`
@@ -186,16 +190,22 @@ matching a 64-bit fingerprint takes about 2^64 key generations. Never accept
 one you did not compare.
 
 **Roster freshness, and what it does not cover.** Each roster the primary sends
-a satellite carries the primary's boot id and a sequence number that only goes
-up. A satellite refuses a roster that is not newer than one it already applied
-(for as long as its daemon runs, across uplink reconnects) and a roster from a
-different primary boot inside one connection; it keeps what it had. This stops a
-replayed old roster from bringing back an acceptance after a revoke. It is not
-authentication: the uplink is plain `ws://` until TLS lands, so an attacker on
-that link can still hold a newer roster back (a revoke on the primary then
-reaches the satellite late) or forge frames. **Withdrawing the device on the
-satellite itself is the reliable kill switch**: it takes effect at once and does
-not depend on the link.
+a satellite carries a boot id, fresh for every uplink connection the primary
+accepts, and a sequence number that only goes up. On a new connection a
+satellite applies a roster whose boot id it has never seen, whatever its
+sequence (so a primary whose clock stepped back across a restart is still
+heard), and refuses one from a boot id it has seen unless its sequence is
+above the last it applied from that boot (a replay). Inside one connection the
+boot id must not change and the sequence must rise. A forged roster with a huge
+sequence can therefore wedge a satellite for one connection at most. This stops
+a replayed old roster from bringing back an acceptance after a revoke. It is
+not authentication: the uplink is plain `ws://` until TLS lands, so an attacker
+on that link can still hold a newer roster back (a revoke on the primary then
+reaches the satellite late, and the satellite's acceptance outlives the revoke
+meanwhile) or forge frames. **Withdrawing the device on the satellite itself is
+the reliable kill switch**: it takes effect at once, does not depend on the
+link, and a satellite refuses every signed action from a device whose own
+acceptance record is absent or withdrawn, whatever the primary says.
 
 The raw TCP listener (`tcp_addr`, port 47100, plus Bonjour) is **deprecated**:
 it has no authentication and is read-only. New clients use the WebSocket

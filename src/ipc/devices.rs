@@ -271,9 +271,11 @@ impl DeviceRecord {
 /// An open Act raise: in memory only, so a daemon restart drops it and the
 /// device is back on Watch (a raise lapses; nothing about it is on disk).
 ///
-/// Expiry is judged on the monotonic clock (`deadline`), so a wall-clock step
-/// cannot extend a raise or end one early. `expires_at` is the wall-clock time
-/// shown to the device and the CLI; it decides nothing.
+/// A raise is over when **either** clock says so: the monotonic `deadline`
+/// (a wall-clock step back cannot extend it) or the wall-clock `expires_at`
+/// shown to the device and the CLI (the monotonic clock does not advance while
+/// a Mac sleeps, so a raise spanning a sleep would otherwise outlive the time
+/// it displayed). A clock change can cut a raise short, never stretch it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActRaise {
     pub grant_id: String,
@@ -283,6 +285,13 @@ pub struct ActRaise {
     /// The key id of the first good confirm.
     pub confirmed_key: Option<String>,
     bad_proofs: u8,
+}
+
+impl ActRaise {
+    /// Is the raise still open at `now`? Both clocks must agree (see the type).
+    fn open_at(&self, now: Instant) -> bool {
+        self.deadline > now && self.expires_at > Utc::now()
+    }
 }
 
 /// Why an Act verb on the registry failed.
@@ -819,7 +828,7 @@ impl DeviceRegistry {
                 let pending = d.active()
                     && raises
                         .get(&d.id)
-                        .is_some_and(|r| r.confirmed_key.is_none() && r.deadline > now);
+                        .is_some_and(|r| r.confirmed_key.is_none() && r.open_at(now));
                 d.summary(connected(&d.id) && d.active(), pending)
             })
             .partition(|d| d.kind.is_satellite());
@@ -887,7 +896,7 @@ impl DeviceRegistry {
             .position(|d| d.id == device_id && d.active() && !d.kind.is_satellite())
             .ok_or(ActGrantError::NotADevice)?;
         let raise = match raises.get_mut(device_id) {
-            Some(r) if r.grant_id == grant_id && r.deadline > now => r,
+            Some(r) if r.grant_id == grant_id && r.open_at(now) => r,
             _ => return Err(ActGrantError::Lapsed),
         };
         // Proof of possession: the signature covers this grant and this key.
@@ -966,6 +975,11 @@ impl DeviceRegistry {
         Ok(id)
     }
 
+    /// Where the registry file lives.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
     /// The key an active device holds Act with.
     pub fn act_key(&self, device_id: &str) -> Option<PublicKey> {
         let state = self.state.lock().unwrap();
@@ -978,7 +992,11 @@ impl DeviceRegistry {
     }
 
     /// The offer a device that connects now should still be given: the open,
-    /// unconfirmed, unexpired raise (the same grant id and challenge), if any.
+    /// unexpired raise (the same grant id and challenge), if any, **even after
+    /// a confirm**. A token holder who confirmed first must not keep the real
+    /// phone from seeing the offer: the phone's confirm with its own key then
+    /// voids the grant (`Contested`), and a repeat confirm with the confirmed
+    /// key stays `AlreadyConfirmed`.
     pub fn open_offer(&self, device_id: &str, now: Instant) -> Option<ActRaise> {
         let state = self.state.lock().unwrap();
         let raises = self.act_raises.lock().unwrap();
@@ -986,10 +1004,7 @@ impl DeviceRegistry {
             .devices
             .iter()
             .find(|d| d.id == device_id && d.active() && !d.kind.is_satellite())?;
-        raises
-            .get(&rec.id)
-            .filter(|r| r.confirmed_key.is_none() && r.deadline > now)
-            .cloned()
+        raises.get(&rec.id).filter(|r| r.open_at(now)).cloned()
     }
 
     /// The tier of a device now, and its key id on Act.
@@ -1008,7 +1023,7 @@ impl DeviceRegistry {
         }
         let open = raises
             .get(device_id)
-            .is_some_and(|r| r.confirmed_key.is_none() && r.deadline > now);
+            .is_some_and(|r| r.confirmed_key.is_none() && r.open_at(now));
         (
             if open {
                 ActTier::Pending
@@ -1046,7 +1061,7 @@ impl DeviceRegistry {
             let mut raises = self.act_raises.lock().unwrap();
             let due: Vec<(String, bool)> = raises
                 .iter()
-                .filter(|(_, r)| r.deadline <= now)
+                .filter(|(_, r)| !r.open_at(now))
                 .map(|(id, r)| (id.clone(), r.confirmed_key.is_none()))
                 .collect();
             for (id, _) in &due {
@@ -1845,16 +1860,54 @@ mod tests {
     }
 
     #[test]
-    fn no_offer_after_the_device_confirmed() {
+    fn the_offer_is_still_made_after_a_confirm_until_the_deadline() {
         let (_d, reg) = registry();
         let id = phone(&reg);
         let now = Instant::now();
         let (_, raise) = reg.raise_act(&id, now).unwrap();
-        assert!(reg.open_offer(&id, now).is_some());
         let (pk, sig) = signed(&id, &raise, &TestKey::new());
         reg.confirm_act(&id, &raise.grant_id, &pk, &sig, now)
             .unwrap();
-        assert!(reg.open_offer(&id, now).is_none());
+        let again = reg
+            .open_offer(&id, now)
+            .expect("offered again after the confirm");
+        assert_eq!(
+            (&again.grant_id, &again.challenge),
+            (&raise.grant_id, &raise.challenge)
+        );
+        assert!(
+            reg.open_offer(&id, now + reg.act_raise_ttl()).is_none(),
+            "not past the deadline"
+        );
+    }
+
+    #[test]
+    fn a_raise_whose_wall_clock_time_is_up_is_over_though_the_monotonic_clock_lags() {
+        // A Mac that slept: `Instant` stood still, the wall clock did not.
+        let (_d, reg) = registry();
+        let id = phone(&reg);
+        let now = Instant::now();
+        let (_, raise) = reg.raise_act(&id, now).unwrap();
+        reg.act_raises
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .expires_at = Utc::now() - chrono::Duration::seconds(1);
+
+        assert!(reg.open_offer(&id, now).is_none(), "no offer");
+        assert_eq!(reg.act_tier(&id, now).0, ActTier::Watch, "not pending");
+        let (pk, sig) = signed(&id, &raise, &TestKey::new());
+        assert_eq!(
+            reg.confirm_act(&id, &raise.grant_id, &pk, &sig, now),
+            Err(ActGrantError::Lapsed),
+            "a confirm is too late"
+        );
+        assert_eq!(
+            reg.sweep_raises(now),
+            vec![id.clone()],
+            "the sweep lapses it"
+        );
     }
 
     #[test]

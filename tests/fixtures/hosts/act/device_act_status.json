@@ -1,0 +1,8 @@
+{
+  "type": "device_act_status",
+  "host": "studio",
+  "action_ids": [
+    "6f1b0f6e-6f0c-4a39-8d55-0c4b1f0a9a11",
+    "9a3e2b10-5c4d-4e6f-8a7b-1c2d3e4f5a6b"
+  ]
+}
