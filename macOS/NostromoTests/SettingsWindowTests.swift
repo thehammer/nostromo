@@ -278,11 +278,33 @@ final class SettingsPanelBehaviourTests: XCTestCase {
         XCTAssertTrue(panel.isVisible)
     }
 
-    func testAVisiblePanelOnAnotherScreenMovesAndCentresThere() {
-        controller.show(in: screenFrame)
-        let other = screenFrame.offsetBy(dx: screenFrame.width + 200, dy: 0)
-        controller.show(in: other)
-        XCTAssertEqual(panel.frame.origin, centre(of: panel.frame, in: other))
+    // The placement rule is tested on the pure function: a real window cannot be put on a screen that
+    // does not exist, and a one-display machine cannot show the "other screen" case.
+
+    func testPlacementCentresAVisiblePanelOnAnotherScreen() {
+        let a = NSRect(x: 0, y: 0, width: 1000, height: 800)
+        let b = NSRect(x: 1200, y: 100, width: 600, height: 400)
+        let origin = SettingsWindowController.placement(
+            isVisible: true, currentScreenFrame: a, target: b, panelSize: NSSize(width: 100, height: 60))
+        XCTAssertEqual(origin, NSPoint(x: 1450, y: 270))
+    }
+
+    func testPlacementLeavesAVisiblePanelOnTheTargetScreenAlone() {
+        let a = NSRect(x: 0, y: 0, width: 1000, height: 800)
+        XCTAssertNil(SettingsWindowController.placement(
+            isVisible: true, currentScreenFrame: a, target: a, panelSize: NSSize(width: 100, height: 60)))
+    }
+
+    func testPlacementCentresAHiddenPanel() {
+        let a = NSRect(x: 0, y: 0, width: 1000, height: 800)
+        let origin = SettingsWindowController.placement(
+            isVisible: false, currentScreenFrame: a, target: a, panelSize: NSSize(width: 100, height: 60))
+        XCTAssertEqual(origin, NSPoint(x: 450, y: 370))
+    }
+
+    func testPlacementWithNoTargetDoesNothing() {
+        XCTAssertNil(SettingsWindowController.placement(
+            isVisible: false, currentScreenFrame: nil, target: nil, panelSize: NSSize(width: 100, height: 60)))
     }
 
     // MARK: Stale recording

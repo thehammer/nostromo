@@ -73,14 +73,22 @@ final class SettingsWindowController {
         show(in: (keyWindow?.screen ?? NSScreen.main)?.visibleFrame)
     }
 
+    /// Where to put the panel's origin, or nil to leave it where it is: centred in `target` when the panel is
+    /// hidden or on a different screen from it, nil when it is already visible there or there is no target.
+    static func placement(isVisible: Bool, currentScreenFrame: NSRect?, target: NSRect?,
+                          panelSize: NSSize) -> NSPoint? {
+        guard let target, !isVisible || currentScreenFrame != target else { return nil }
+        return NSPoint(x: target.midX - panelSize.width / 2, y: target.midY - panelSize.height / 2)
+    }
+
     /// Centres in `target` (a screen's visible frame) only when the panel is hidden or sits on another
     /// screen; an already-visible panel on that screen keeps where the operator put it.
     func show(in target: NSRect?) {
         let panel = self.panel
-        let needsPlacing = !panel.isVisible || panel.screen?.visibleFrame != target
-        if needsPlacing, let visible = target {
+        if let origin = Self.placement(isVisible: panel.isVisible, currentScreenFrame: panel.screen?.visibleFrame,
+                                       target: target, panelSize: panel.frame.size) {
             var frame = panel.frame
-            frame.origin = NSPoint(x: visible.midX - frame.width / 2, y: visible.midY - frame.height / 2)
+            frame.origin = origin
             panel.setFrame(frame, display: false)
         }
         ActivationAudit.note("settings:open")
