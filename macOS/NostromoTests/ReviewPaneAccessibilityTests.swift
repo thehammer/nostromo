@@ -477,10 +477,11 @@ final class MainMenuKeyEquivalentsUnchangedTests: XCTestCase {
     /// The side pane adds no shortcut anywhere (criterion 41): the main menu's set is the one main had,
     /// plus ⌘0 Show My PRs, which came from main (#465), not from the pane, and the File menu's
     /// ⌘N New Focus… and ⇧⌘N Resume Conversation… (session history 4, approved 2026-11-16), and
-    /// ⌘; Show Sidebar, which comes from the sidebar PRD (docs/prds/sidebar-appearance.md), not from the pane.
+    /// ⌘; Show Sidebar and ⌘, Settings…, which come from the sidebar PRD (docs/prds/sidebar-appearance.md), not from the pane.
     func testTheMainMenuHasExactlyTheKeyEquivalentsItHadBeforeTheSidePane() {
         let actual = equivalents(MainMenu.make(target: nil)).sorted()
         XCTAssertEqual(actual, [
+            "1048576|,|Settings…",
             "1048576|0|Show My PRs",
             "1048576|;|Show Sidebar",
             "1048576|Z|Redo",

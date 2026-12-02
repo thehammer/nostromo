@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import NostromoKit
 import UserNotifications
 import os
@@ -498,8 +499,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMe
     // MARK: - Private
 
     private func setupMenu() {
-        NSApplication.shared.mainMenu = MainMenu.make(target: self)
+        let menu = MainMenu.make(target: self)
+        NSApplication.shared.mainMenu = menu
+        // The Show Sidebar shortcut is a user setting: apply it now and on every change.
+        SidebarMenu.applyShortcut(ShortcutSettings.shared.showSidebar, to: menu)
+        shortcutSubscription = ShortcutSettings.shared.$showSidebar.dropFirst().sink { shortcut in
+            if let current = NSApplication.shared.mainMenu { SidebarMenu.applyShortcut(shortcut, to: current) }
+        }
     }
+
+    private var shortcutSubscription: AnyCancellable?
 
     /// ⌥⌘A: keyboard focus goes into the key window's visible approval card, on its initial key view
     /// (Deny for a default-to-no request). A person's act, so it may change first responder; nothing
@@ -510,6 +519,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMe
 
     private lazy var pairDeviceWindow = PairDeviceWindowController(model: AppStore.shared.deviceAdmin)
     private lazy var devicesWindow = DevicesWindowController(model: AppStore.shared.deviceAdmin)
+
+    /// App menu ▸ Settings… (⌘,). Opens over the key window's display; no app activation.
+    @objc func showSettings(_ sender: Any?) {
+        SettingsWindowController.shared.show(over: NSApp.keyWindow)
+    }
 
     /// App menu ▸ Pair a Device…: no shortcut. The menu pick is the human gesture behind the code.
     @objc func showPairDevice(_ sender: Any?) { pairDeviceWindow.present() }
