@@ -94,9 +94,21 @@ fn queue_titled(title: &str) -> nostromo::data::perri_queue::PrQueueSnapshot {
 }
 
 async fn net(allow_cross_focus: bool) -> Net {
+    net_with(
+        PaneWritePolicy {
+            allow_cross_focus,
+            ..Default::default()
+        },
+        PaneRegistry::in_memory(),
+    )
+    .await
+}
+
+/// A daemon with `policy`, over `registry` (a store-backed one to model a restart).
+async fn net_with(policy: PaneWritePolicy, registry: PaneRegistry) -> Net {
     isolate_home();
     let rig = Rig::new().await;
-    let panes = Arc::new(Mutex::new(PaneRegistry::in_memory()));
+    let panes = Arc::new(Mutex::new(registry));
     let backend = DaemonMcpBackend {
         pane_registry: Arc::clone(&panes),
         session_mgr: Arc::clone(&rig.session_mgr),
@@ -110,10 +122,7 @@ async fn net(allow_cross_focus: bool) -> Net {
         tickets: Default::default(),
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
-        pane_policy: PaneWritePolicy {
-            allow_cross_focus,
-            ..Default::default()
-        },
+        pane_policy: policy,
     };
     let mut state = McpSharedState::for_daemon(backend);
     let (queue_tx, queue_rx) = watch::channel(Some(queue_titled(QUEUE_TITLE)));
@@ -667,6 +676,347 @@ async fn the_startup_repaint_of_a_pane_a_sensitive_author_bound_names_its_author
     p.settle(&net).await;
 
     assert_repaint_audience(&p);
+}
+
+// ── the author stored with a binding survives what stores it ─────────────────
+
+fn focus_meta(tag: &str, path: &str) -> nostromo::ipc::protocol::FocusMeta {
+    serde_json::from_value(json!({
+        "tag": tag, "display_name": tag, "agent_name": "cody",
+        "is_built_in": false, "project_path": path,
+    }))
+    .unwrap()
+}
+
+/// Did any network peer read a `pane_content` frame for `tag` carrying `needle`?
+fn network_saw_repaint(p: &Peers, tag: &str, pane: &str, needle: &str) -> bool {
+    p.network_ones().iter().any(|(_, conn)| {
+        pane_content_for(conn, tag)
+            .iter()
+            .any(|f| f["pane_id"] == pane && f.to_string().contains(needle))
+    })
+}
+
+/// The `author` of the last frame for `tag`/`pane` carrying `needle` that
+/// BOTH local peers read (they must agree), `None` if some local peer read none.
+fn local_repaint_author(p: &Peers, tag: &str, pane: &str, needle: &str) -> Option<Value> {
+    let mut found: Option<Value> = None;
+    for (kind, conn) in p.local_ones() {
+        let frame = pane_content_for(conn, tag)
+            .into_iter()
+            .filter(|f| f["pane_id"] == pane && f.to_string().contains(needle))
+            .last()?;
+        let author = frame.get("author").cloned().unwrap_or(Value::Null);
+        if let Some(prev) = &found {
+            assert_eq!(*prev, author, "{kind} read a different author");
+        }
+        found = Some(author);
+    }
+    found
+}
+
+/// Publish a new queue title and repaint every bound pane once, as a daemon
+/// restart does, then have every peer read all of it.
+async fn repaint_everything(net: &Net, p: &mut Peers) {
+    net.queue_tx.send(Some(queue_titled(REPAINTED))).unwrap();
+    repaint_bound_panes(&net.state);
+    p.settle(net).await;
+}
+
+#[tokio::test]
+async fn a_local_only_stamp_saved_in_the_pane_store_survives_a_daemon_restart_and_the_repaint_stays_off_the_network(
+) {
+    let store = TempDir::new().unwrap();
+    let path = store.path().join("panes.json");
+    {
+        // The daemon before the restart: a sensitive author and an ordinary
+        // one bound a pane each; the sensitive author's focus is ordinary again
+        // by the time the daemon comes back (nothing marks it sensitive below).
+        let mut before = PaneRegistry::with_store_path(path.clone());
+        for tag in ["aud-ordinary", "aud-ordinary-2"] {
+            before.init_focus(tag);
+            before
+                .create_pane(tag, "notes", SplitPosition::Right, "repl")
+                .unwrap();
+        }
+        let by = |tag: &str, local_only: bool| {
+            Some(PaneAuthor {
+                tag: tag.into(),
+                local_only,
+            })
+        };
+        before.bind_source_authored(
+            "aud-ordinary",
+            "notes",
+            "perri.list_pr_queue",
+            None,
+            by("aud-sensitive", true),
+        );
+        before.bind_source_authored(
+            "aud-ordinary-2",
+            "notes",
+            "perri.list_pr_queue",
+            None,
+            by("aud-plain", false),
+        );
+    } // dropped: only the file is left
+
+    let after = PaneRegistry::with_store_path(path);
+    assert_eq!(
+        after
+            .binding_for("aud-ordinary", "notes")
+            .and_then(|b| b.author.clone()),
+        Some(PaneAuthor {
+            tag: "aud-sensitive".into(),
+            local_only: true
+        }),
+        "the stamp is in what the store read back"
+    );
+
+    let net = net_with(PaneWritePolicy::default(), after).await;
+    let mut p = peers(&net).await;
+    repaint_everything(&net, &mut p).await;
+
+    assert_repaint_audience(&p);
+}
+
+/// `caller` shows the review queue in `target` through `nostromo.show`.
+async fn show_queue(net: &Net, caller: &str, target: &str) {
+    let out = net
+        .call(
+            caller,
+            "nostromo.show",
+            json!({ "type": "review_queue", "view_id": target }),
+        )
+        .await;
+    assert_eq!(out["ok"], true, "{out}");
+}
+
+/// What `show` bound, repainted: the author is named and the network never
+/// reads it, while an ordinary author's `show` in an ordinary focus is read.
+async fn assert_show_repaint_is_local_only(net: &Net, author_tag: &str) {
+    net.panes.lock().unwrap().init_focus("aud-shown");
+    net.panes.lock().unwrap().init_focus("aud-shown-2");
+    show_queue(net, author_tag, "aud-shown").await;
+    let mut p = peers(net).await;
+    repaint_everything(net, &mut p).await;
+
+    assert_eq!(
+        local_repaint_author(&p, "aud-shown", "queue", REPAINTED),
+        Some(json!({ "tag": author_tag, "local_only": true })),
+        "the repaint of a pane `show` bound names its author"
+    );
+    assert!(
+        !network_saw_repaint(&p, "aud-shown", "queue", REPAINTED),
+        "the repaint of a pane `show` bound reached the network: {:?}",
+        p.network_ones().map(|(k, c)| (k, &c.raw)).to_vec()
+    );
+}
+
+#[tokio::test]
+async fn a_pane_show_bound_for_a_sensitive_author_is_repainted_locally_and_never_to_the_network() {
+    let net = net(true).await;
+    net.mark_sensitive("aud-sensitive");
+    assert_show_repaint_is_local_only(&net, "aud-sensitive").await;
+
+    // Control: an ordinary author's show in an ordinary focus is repainted
+    // for the network, so what withheld the first is the stamp.
+    net.panes.lock().unwrap().init_focus("aud-shown-2");
+    show_queue(&net, "aud-plain", "aud-shown-2").await;
+    let mut p = peers(&net).await;
+    repaint_everything(&net, &mut p).await;
+    assert!(
+        network_saw_repaint(&p, "aud-shown-2", "queue", REPAINTED),
+        "control: an ordinary author's pane is repainted for the network"
+    );
+}
+
+#[tokio::test]
+async fn a_pane_show_bound_for_a_phi_scoped_author_is_repainted_locally_and_never_to_the_network() {
+    let net = net_with(
+        PaneWritePolicy {
+            allow_cross_focus: true,
+            phi_repos: vec!["admin-portal".into()],
+            ..Default::default()
+        },
+        PaneRegistry::in_memory(),
+    )
+    .await;
+    net.rig
+        .session_mgr
+        .lock()
+        .unwrap()
+        .set_focus_registry(vec![focus_meta("aud-phi", "/code/admin-portal")]);
+    assert_show_repaint_is_local_only(&net, "aud-phi").await;
+}
+
+#[tokio::test]
+async fn a_pane_show_bound_on_a_work_egress_host_is_repainted_locally_and_never_to_the_network() {
+    let net = net_with(
+        PaneWritePolicy {
+            work_egress: true,
+            ..Default::default()
+        },
+        PaneRegistry::in_memory(),
+    )
+    .await;
+    // Its own focus: no QA flag needed.
+    net.panes.lock().unwrap().init_focus("aud-work");
+    show_queue(&net, "aud-work", "aud-work").await;
+    let mut p = peers(&net).await;
+    repaint_everything(&net, &mut p).await;
+
+    assert_eq!(
+        local_repaint_author(&p, "aud-work", "queue", REPAINTED),
+        Some(json!({ "tag": "aud-work", "local_only": true }))
+    );
+    assert!(!network_saw_repaint(&p, "aud-work", "queue", REPAINTED));
+}
+
+#[tokio::test]
+async fn a_pane_show_bound_by_an_author_who_later_became_ordinary_stays_off_the_network() {
+    let net = net(true).await;
+    net.panes.lock().unwrap().init_focus("aud-shown");
+    let hold = net.tags.hold_sensitive("aud-held");
+    show_queue(&net, "aud-held", "aud-shown").await;
+    drop(hold);
+    assert!(
+        !net.tags.tag_is_sensitive("aud-held"),
+        "sanity: ordinary again"
+    );
+
+    let mut p = peers(&net).await;
+    repaint_everything(&net, &mut p).await;
+
+    assert_eq!(
+        local_repaint_author(&p, "aud-shown", "queue", REPAINTED),
+        Some(json!({ "tag": "aud-held", "local_only": true })),
+        "the stamp from when it bound the pane"
+    );
+    assert!(!network_saw_repaint(&p, "aud-shown", "queue", REPAINTED));
+}
+
+// ── Perri's pins bind their author: the repaint that follows stays local ─────
+
+/// A Perri focus with the standard layout, set up by Perri itself.
+async fn perri_focus_named(net: &Net, tag: &str) {
+    net.panes.lock().unwrap().get_or_init(tag);
+    let out = net
+        .call(
+            tag,
+            "nostromo.apply_layout",
+            json!({ "name": "perri-standard" }),
+        )
+        .await;
+    assert_eq!(out["ok"], true, "{out}");
+}
+
+/// Repaint every bound pane and have each peer read all of it. The PR panes
+/// (`diff`) and the queue pane have no distinctive text here, so the audience
+/// is judged by whether a frame for that pane reached the peer at all after
+/// the peer attached.
+async fn repaint_perri(net: &Net, p: &mut Peers) {
+    repaint_bound_panes(&net.state);
+    p.settle(net).await;
+}
+
+fn network_read_pane(p: &Peers, tag: &str, pane: &str) -> bool {
+    p.network_ones().iter().any(|(_, c)| {
+        pane_content_for(c, tag)
+            .iter()
+            .any(|f| f["pane_id"] == pane)
+    })
+}
+
+#[tokio::test]
+async fn after_a_sensitive_coordinator_loads_a_pr_the_bound_live_repaint_stays_off_the_network() {
+    let net = net(false).await;
+    perri_focus_named(&net, "perri").await;
+    perri_focus_named(&net, "perri-ordinary").await;
+    net.mark_sensitive("coordinator");
+
+    for (caller, view) in [
+        ("coordinator", "perri"),
+        ("coordinator-plain", "perri-ordinary"),
+    ] {
+        let out = net
+            .call(
+                caller,
+                "perri.load_pr",
+                json!({ "number": 42, "repo": "acme/web", "view_id": view }),
+            )
+            .await;
+        assert_eq!(out["ok"], true, "{out}");
+    }
+    let mut p = peers(&net).await;
+    repaint_perri(&net, &mut p).await;
+
+    for (kind, conn) in p.local_ones() {
+        let frames: Vec<_> = pane_content_for(conn, "perri")
+            .into_iter()
+            .filter(|f| f["pane_id"] == "diff")
+            .collect();
+        assert!(!frames.is_empty(), "{kind}: the operator sees the pane");
+        for f in frames {
+            assert_eq!(
+                f["author"],
+                json!({ "tag": "coordinator", "local_only": true }),
+                "{kind}: the repaint of the bound pane names the sensitive coordinator"
+            );
+        }
+    }
+    assert!(
+        !network_read_pane(&p, "perri", "diff"),
+        "the repaint of a pane a sensitive coordinator loaded reached the network"
+    );
+    assert!(
+        network_read_pane(&p, "perri-ordinary", "diff"),
+        "control: an ordinary coordinator's load is repainted for the network"
+    );
+}
+
+#[tokio::test]
+async fn after_a_sensitive_coordinator_clears_the_pr_the_bound_queue_repaint_stays_off_the_network()
+{
+    let net = net(false).await;
+    perri_focus_named(&net, "perri").await;
+    perri_focus_named(&net, "perri-ordinary").await;
+    net.mark_sensitive("coordinator");
+
+    for (caller, view) in [
+        ("coordinator", "perri"),
+        ("coordinator-plain", "perri-ordinary"),
+    ] {
+        let out = net
+            .call(caller, "perri.clear_current_pr", json!({ "view_id": view }))
+            .await;
+        assert_eq!(out["ok"], true, "{out}");
+    }
+    let mut p = peers(&net).await;
+    repaint_perri(&net, &mut p).await;
+
+    for (kind, conn) in p.local_ones() {
+        let frames: Vec<_> = pane_content_for(conn, "perri")
+            .into_iter()
+            .filter(|f| f["pane_id"] == "queue")
+            .collect();
+        assert!(!frames.is_empty(), "{kind}: the operator sees the pane");
+        for f in frames {
+            assert_eq!(
+                f["author"],
+                json!({ "tag": "coordinator", "local_only": true }),
+                "{kind}"
+            );
+        }
+    }
+    assert!(
+        !network_read_pane(&p, "perri", "queue"),
+        "the repaint of the queue a sensitive coordinator re-bound reached the network"
+    );
+    assert!(
+        network_read_pane(&p, "perri-ordinary", "queue"),
+        "control: an ordinary coordinator's clear is repainted for the network"
+    );
 }
 
 // ── the replay ring a resuming client reads ───────────────────────────────────
