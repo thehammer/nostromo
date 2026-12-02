@@ -21,15 +21,19 @@ final class TranscriptLinkHandler {
     var allowsSynthetic: () -> Bool = { SyntheticInputGate.allowsSynthetic }
     var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
 
-    /// Act on a link in `view`. `visibleText` is the text the reader saw (nil when unknown); for a
-    /// link whose text is itself the address it can never mismatch. Always reports the click as
+    /// Act on a link in `view`. `visibleText` is the link's own text and `readAs` that text with the
+    /// characters touching it (nil when unknown); a link whose text is itself the address never mismatches. Always reports the click as
     /// handled so the text view never opens anything itself.
     @discardableResult
-    func activate(link: Any, visibleText: String?, in view: NSView, event: NSEvent? = NSApp.currentEvent) -> Bool {
+    func activate(link: Any, visibleText: String?, readAs: String? = nil, in view: NSView,
+                  event: NSEvent? = NSApp.currentEvent) -> Bool {
         guard case .open(let url) = TranscriptLinkPolicy.disposition(forLink: link),
               isPerson(event, control: view) else { return true }
-        if let visibleText,
-           TranscriptLinkPolicy.mismatch(visibleText: visibleText, target: url.absoluteString) {
+        // The link's own text, then the text read around it: either one claiming another place asks first.
+        let deceptive = [visibleText, readAs].compactMap { $0 }.first {
+            TranscriptLinkPolicy.mismatch(visibleText: $0, target: url.absoluteString)
+        }
+        if let visibleText = deceptive {
             // No window to hang the sheet on: nothing opens.
             guard let window = view.window else { return true }
             let prompt = LinkMismatchSheet.Prompt(visibleText: visibleText, target: url.absoluteString)
@@ -44,10 +48,10 @@ final class TranscriptLinkHandler {
         return true
     }
 
-    /// The link under `index` in `storage` and what the reader sees as its text: the `.link` run plus
-    /// any non-space characters touching it, so a URL written across two adjacent links, or a link
+    /// The link under `index` in `storage`, its own text, and the text read around it: the `.link` run
+    /// plus any non-space characters touching it, so a URL written across two adjacent links, or a link
     /// followed directly by more of an address, is read whole.
-    static func link(in storage: NSAttributedString, at index: Int) -> (value: Any, text: String)? {
+    static func link(in storage: NSAttributedString, at index: Int) -> (value: Any, text: String, readAs: String)? {
         guard index >= 0, index < storage.length else { return nil }
         var range = NSRange(location: 0, length: 0)
         guard let value = storage.attribute(.link, at: index, longestEffectiveRange: &range,
@@ -60,7 +64,7 @@ final class TranscriptLinkHandler {
         var end = NSMaxRange(range)
         while start > 0, !isSpace(text.character(at: start - 1)) { start -= 1 }
         while end < text.length, !isSpace(text.character(at: end)) { end += 1 }
-        return (value, text.substring(with: NSRange(location: start, length: end - start)))
+        return (value, text.substring(with: range), text.substring(with: NSRange(location: start, length: end - start)))
     }
 
     private func isPerson(_ event: NSEvent?, control: NSView) -> Bool {

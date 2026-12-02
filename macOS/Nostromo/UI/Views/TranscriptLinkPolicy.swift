@@ -91,7 +91,10 @@ enum TranscriptLinkPolicy {
     /// Visible text that parses as a URL, a bare host or an email address and names a different host
     /// (case-insensitive, IDN-normalised, a leading `www.` ignored) or address than `target`.
     static func mismatch(visibleText: String, target: String) -> Bool {
-        // What the reader sees: no zero-width or bidi characters, no wrapping punctuation.
+        // Text that reorders itself (bidi override, embedding or isolate) can read as an address the
+        // characters do not spell: the operator is asked.
+        if visibleText.unicodeScalars.contains(where: { reorders($0) }) { return true }
+        // What the reader sees: no zero-width characters, no wrapping punctuation.
         let visible = String(String.UnicodeScalarView(visibleText.unicodeScalars.filter { $0.properties.generalCategory != .format }))
         let text = visible.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(wrappingPunctuation))
         // The whole text as one claim, else any URL or address inside it (`[https://a.com/x ›](...)`).
@@ -107,6 +110,10 @@ enum TranscriptLinkPolicy {
                 return comparableHost(host) != comparableHost(said)
             }
         }
+    }
+
+    private static func reorders(_ scalar: Unicode.Scalar) -> Bool {
+        (0x202A...0x202E).contains(scalar.value) || (0x2066...0x2069).contains(scalar.value) || scalar.value == 0x61C
     }
 
     private static let wrappingPunctuation = CharacterSet(charactersIn: ".,;:!?()[]{}<>'\"\u{2018}\u{2019}\u{201C}\u{201D}")
@@ -166,13 +173,14 @@ enum TranscriptLinkPolicy {
         pattern: #"^((?:[\p{L}\p{N}\-]+\.)+[\p{L}\p{N}\-]+)(?::\d+)?(?:[/?#].*)?$"#)
 
     /// Endings that make `name.ext` a file name rather than a web address (`README.md`, `main.rs`).
-    /// Any other alphabetic ending is taken as a top-level domain.
+    /// Any other alphabetic ending is taken as a top-level domain. Endings that are real top-level
+    /// domains people run sites on (`app`, `zip`, `mov`, `so`) are deliberately not here.
     private static let fileExtensions: Set<String> = [
         "md", "rs", "py", "js", "ts", "tsx", "jsx", "txt", "json", "yml", "yaml", "swift", "go", "rb", "php",
         "css", "sh", "toml", "lock", "log", "png", "jpg", "jpeg", "gif", "svg", "pdf", "csv", "xml", "java",
         "kt", "c", "h", "cpp", "hpp", "m", "mm", "cs", "sql", "ini", "cfg", "conf", "env", "bak", "tmp",
-        "zip", "gz", "tar", "dmg", "app", "pkg", "exe", "dll", "so", "a", "o", "pl", "lua", "vue", "mjs", "cjs",
-        "rst", "tex", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "html", "htm", "wav", "mp3", "mp4", "mov",
+        "gz", "tar", "dmg", "exe", "dll", "a", "o", "pl", "lua", "vue", "mjs", "cjs",
+        "rst", "tex", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "html", "htm", "wav", "mp3", "mp4",
     ]
 
     private static func claim(in text: String) -> Claim? {

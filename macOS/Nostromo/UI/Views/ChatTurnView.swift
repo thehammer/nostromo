@@ -1969,8 +1969,8 @@ final class CopyMenuFieldEditor: NSTextView {
     /// never to AppKit's own open. A label with no handler opens nothing.
     override func clicked(onLink link: Any, at charIndex: Int) {
         guard let handler = ((delegate as AnyObject?) as? CopyMenuTextField)?.linkHandler else { return }
-        let visible = textStorage.flatMap { TranscriptLinkHandler.link(in: $0, at: charIndex)?.text }
-        handler.activate(link: link, visibleText: visible, in: self, event: NSApp.currentEvent)
+        let found = textStorage.flatMap { TranscriptLinkHandler.link(in: $0, at: charIndex) }
+        handler.activate(link: link, visibleText: found?.text, readAs: found?.readAs, in: self, event: NSApp.currentEvent)
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {

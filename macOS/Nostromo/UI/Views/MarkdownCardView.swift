@@ -1013,8 +1013,8 @@ final class MarkdownCardView: NSView, NSTextViewDelegate {
     /// target and opens it.
     @discardableResult
     func activateLink(_ link: Any, at index: Int, event: NSEvent?) -> Bool {
-        let visible = textView.textStorage.flatMap { TranscriptLinkHandler.link(in: $0, at: index)?.text }
-        return linkHandler.activate(link: link, visibleText: visible, in: textView, event: event)
+        let found = textView.textStorage.flatMap { TranscriptLinkHandler.link(in: $0, at: index) }
+        return linkHandler.activate(link: link, visibleText: found?.text, readAs: found?.readAs, in: textView, event: event)
     }
 
     /// Show the real target under a hovered link, host emphasised (`nil` hides it).
