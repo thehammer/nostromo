@@ -378,7 +378,7 @@ final class ActGoldenTests: XCTestCase {
         guard case let .deviceActResult(odd) = ServerMsg.decodeHosted(from: state).msg else {
             return XCTFail("the frame must still decode")
         }
-        XCTAssertEqual(odd.state, .unknown)
+        XCTAssertEqual(odd.state, .unrecognized)
 
         let reason = try edited("device_act_result.refused.expired.json") { $0["reason"] = "moon_phase" }
         guard case let .deviceActResult(refused) = ServerMsg.decodeHosted(from: reason).msg else {
