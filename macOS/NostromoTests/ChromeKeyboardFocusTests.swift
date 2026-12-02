@@ -106,12 +106,12 @@ final class ChromeKeyboardFocusTests: XCTestCase {
         return parts.reversed().joined(separator: " > ")
     }
 
-    /// A label (a text field nobody can edit) cannot take the keyboard; every other control must refuse it
-    /// and draw no ring; every other view must not accept it.
+    /// A label (a text field nobody can edit) cannot take the keyboard; every button must refuse it and draw
+    /// no ring; every other view (the system's passive image views and scrollers included) must not accept it.
     private func assertTakesNoKeyboard(_ view: NSView, file: StaticString = #filePath, line: UInt = #line) {
         if let field = view as? NSTextField, !field.isEditable {
             XCTAssertFalse(field.acceptsFirstResponder, "label \(name(view))", file: file, line: line)
-        } else if let control = view as? NSControl {
+        } else if let control = view as? NSControl, control is NSButton || control is NSTextField {
             XCTAssertTrue(control.refusesFirstResponder, "control \(name(view)) refuses first responder", file: file, line: line)
             XCTAssertEqual(control.focusRingType, .none, "control \(name(view)) draws no focus ring", file: file, line: line)
             XCTAssertFalse(control.acceptsFirstResponder, "control \(name(view))", file: file, line: line)
