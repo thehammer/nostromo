@@ -69,6 +69,7 @@
 //! focus name or a session id (SR8).
 
 pub mod batch;
+pub mod calendar_source;
 pub mod detect;
 pub mod element;
 pub mod limits;
@@ -312,6 +313,18 @@ pub struct NoticeConfig {
     /// (`perri_review_wake`). Off: no review lane, nothing stored under
     /// `review_focuses`.
     pub review_wake: bool,
+    /// Fred's calendar monitor (`[agents.fred] starting_soon`): the lead in
+    /// minutes, `None` when off. Off: no calendar state, nothing stored under
+    /// `calendar_announced`.
+    pub calendar_lead_minutes: Option<u32>,
+}
+
+/// Where an observer of the plane is shown what it watches.
+enum ObserverTx {
+    /// The GitHub relay's events, as the relay's own signals.
+    Github(mpsc::UnboundedSender<QueueSignal>),
+    /// Calendar announcements, as they are.
+    Calendar(mpsc::UnboundedSender<jonesy_core::Event>),
 }
 
 /// The notice engine. See the module docs.
@@ -326,7 +339,7 @@ pub struct NoticeEngine {
     port: RwLock<Option<Arc<dyn SessionPort>>>,
     /// Where each observer of the plane is shown what it watches. A leaf
     /// lock: taken only with the engine lock released.
-    observers: Mutex<HashMap<ObserverId, mpsc::UnboundedSender<QueueSignal>>>,
+    observers: Mutex<HashMap<ObserverId, ObserverTx>>,
     changes: watch::Sender<u64>,
     /// Runs just before the store is written (tests hold the write here).
     #[cfg(test)]
@@ -348,6 +361,7 @@ impl NoticeEngine {
                 now,
                 config.pr_routing,
                 config.review_wake,
+                config.calendar_lead_minutes,
             )),
             clock: config.clock,
             audit: config.audit,
@@ -419,7 +433,7 @@ impl NoticeEngine {
         self.observers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id, tx);
+            .insert(id, ObserverTx::Github(tx));
     }
 
     /// [`observe_github`](Self::observe_github), returning the receiving end.
@@ -427,6 +441,37 @@ impl NoticeEngine {
         let (tx, rx) = mpsc::unbounded_channel();
         self.observe_github(tx);
         rx
+    }
+
+    /// Every calendar announcement (`calendar.starting_soon`), as it is.
+    /// Production does not call this; tests do.
+    pub fn calendar_events(&self) -> mpsc::UnboundedReceiver<jonesy_core::Event> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let id = self.lock().observe_calendar();
+        self.observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, ObserverTx::Calendar(tx));
+        rx
+    }
+
+    /// A fresh read of an account's calendar (Fred's calendar monitor).
+    /// Announces what it makes due to observers; returns what it takes back:
+    /// the subjects of announced instances it shows cancelled, declined or gone
+    /// (`withdrawn`) or at another start (`moved`); nobody acts on them yet. The
+    /// take-back set is computed before anything is announced; a consumer must
+    /// apply it before routing this call's announcements. A no-op while the
+    /// monitor is off.
+    pub fn calendar_read(
+        &self,
+        read: calendar_source::CalendarRead,
+    ) -> calendar_source::ReadOutcome {
+        let now = self.now();
+        let mut st = self.lock();
+        let (shown, outcome) = st.calendar_read(read, now);
+        self.finish(st, Vec::new());
+        self.show(shown);
+        outcome
     }
 
     /// One event from the github-relay: observers are shown it, and a PR's
@@ -456,17 +501,24 @@ impl NoticeEngine {
         }
         let mut observers = self.observers.lock().unwrap_or_else(|e| e.into_inner());
         for (id, seen) in shown {
-            let signal = match seen {
-                Observed::Gap { .. } => QueueSignal::Reconnected,
-                Observed::Event(event) => match relay_event_of(&event) {
-                    Some(ev) => QueueSignal::Event(ev),
-                    None => continue,
+            let gone = match observers.get(&id) {
+                Some(ObserverTx::Github(tx)) => {
+                    let signal = match seen {
+                        Observed::Gap { .. } => QueueSignal::Reconnected,
+                        Observed::Event(event) => match relay_event_of(&event) {
+                            Some(ev) => QueueSignal::Event(ev),
+                            None => continue,
+                        },
+                    };
+                    tx.send(signal).is_err()
+                }
+                Some(ObserverTx::Calendar(tx)) => match seen {
+                    Observed::Event(event) => tx.send(event).is_err(),
+                    Observed::Gap { .. } => false,
                 },
+                None => false,
             };
-            if observers
-                .get(&id)
-                .is_some_and(|tx| tx.send(signal).is_err())
-            {
+            if gone {
                 observers.remove(&id);
             }
         }
@@ -604,8 +656,9 @@ impl NoticeEngine {
     pub fn tick(&self) {
         let now = self.now();
         let mut st = self.lock();
-        let effects = st.tick(now);
+        let (effects, shown) = st.tick(now);
         self.finish(st, effects);
+        self.show(shown);
     }
 
     /// Apply the app's `MotherNoticeSettingsSet`.

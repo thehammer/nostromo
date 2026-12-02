@@ -43,6 +43,8 @@ use crate::mother::MotherJob;
 
 #[path = "audit_tests.rs"]
 mod audit_tests;
+#[path = "calendar_source_tests.rs"]
+mod calendar_source_tests;
 #[path = "concurrency_tests.rs"]
 mod concurrency_tests;
 #[path = "element_tests.rs"]
@@ -189,6 +191,8 @@ struct Rig {
     /// The user's login, told to the engine (`set_review_login`) each time it
     /// is built; `None`: the engine is never told.
     review_login: Option<&'static str>,
+    /// `NoticeConfig::calendar_lead_minutes`, kept across a [`Rig::restart`].
+    calendar_lead: Option<u32>,
 }
 
 /// The user's GitHub login in the review-request rigs.
@@ -239,9 +243,33 @@ impl Rig {
         Self::build(true, false, None)
     }
 
+    /// [`Rig::new`] with Fred's calendar monitor on, announcing `lead` minutes
+    /// before an entry starts.
+    fn with_calendar(lead: u32) -> Rig {
+        Self::build_with_calendar(false, Some(lead))
+    }
+
+    /// [`Rig::with_calendar`] with a store file.
+    fn with_calendar_and_store(lead: u32) -> Rig {
+        Self::build_with_calendar(true, Some(lead))
+    }
+
     /// `review`: `None` keeps the review lane off; `Some(login)` turns it on
     /// and tells the engine `login`, when there is one.
     fn build(persist: bool, pr_routing: bool, review: Option<Option<&'static str>>) -> Rig {
+        Self::build_all(persist, pr_routing, review, None)
+    }
+
+    fn build_with_calendar(persist: bool, calendar_lead: Option<u32>) -> Rig {
+        Self::build_all(persist, false, None, calendar_lead)
+    }
+
+    fn build_all(
+        persist: bool,
+        pr_routing: bool,
+        review: Option<Option<&'static str>>,
+        calendar_lead: Option<u32>,
+    ) -> Rig {
         let dir = tempfile::tempdir().expect("tempdir");
         let clock = ManualClock::new(T0);
         let store_path = persist.then(|| dir.path().join("mother-notices.json"));
@@ -254,6 +282,7 @@ impl Rig {
             pr_routing,
             review_wake,
             review_login,
+            calendar_lead,
         );
         Rig {
             dir,
@@ -264,6 +293,7 @@ impl Rig {
             pr_routing,
             review_wake,
             review_login,
+            calendar_lead,
         }
     }
 
@@ -274,6 +304,7 @@ impl Rig {
         pr_routing: bool,
         review_wake: bool,
         review_login: Option<&'static str>,
+        calendar_lead: Option<u32>,
     ) -> (Arc<NoticeEngine>, Arc<FakePort>) {
         let audit = MotherAudit::open(&dir.path().join("audit").join("mother.jsonl"))
             .expect("open the mother audit");
@@ -283,6 +314,7 @@ impl Rig {
             clock: Arc::new(clock.clone()),
             pr_routing,
             review_wake,
+            calendar_lead_minutes: calendar_lead,
         });
         if let Some(login) = review_login {
             engine.set_review_login(login);
@@ -304,6 +336,7 @@ impl Rig {
             pr_routing,
             review_wake,
             review_login,
+            calendar_lead,
         } = self;
         drop(engine);
         let (engine, port) = Self::engine(
@@ -313,6 +346,7 @@ impl Rig {
             pr_routing,
             review_wake,
             review_login,
+            calendar_lead,
         );
         Rig {
             dir,
@@ -323,6 +357,7 @@ impl Rig {
             pr_routing,
             review_wake,
             review_login,
+            calendar_lead,
         }
     }
 
