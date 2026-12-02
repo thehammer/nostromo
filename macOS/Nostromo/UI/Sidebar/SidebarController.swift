@@ -48,6 +48,8 @@ final class SidebarController {
     private var approvalCancellable: AnyCancellable?
     /// Ids of the approval cards (or bars) that were showing when the unpinned panel opened. Empty otherwise.
     private var cardsSeenAtOpen: Set<String> = []
+    /// Whether `cardsSeenAtOpen` has been taken for the current open-unpinned stretch (reset when the mode leaves it).
+    private var cardsSeenSeeded = false
 
     /// Switch to the focus with this id, the keyboard having been in the given responder (`MainLayout`).
     var switchToFocus: ((_ focusId: String, _ outgoingResponder: NSResponder?) -> Void)?
@@ -71,12 +73,14 @@ final class SidebarController {
 
         container.addSubview(listKeyView)
         listKeyView.onMove = { [weak self] delta in self?.moveHighlight(by: delta) }
-        listKeyView.onCommit = { [weak self] in self?.commitHighlight() }
+        listKeyView.onCommit = { [weak self] keyCode in self?.commitHighlight(keyCode: keyCode) }
         listKeyView.onEscape = { [weak self] in self?.escapeFromList() }
         listKeyView.onLostKeyboard = { [weak self] in self?.keyboardWasTaken() }
         container.onDidMoveToWindow = { [weak self] in
             // A window restored with the unpinned panel open: the cards already showing are the operator's.
-            guard let self, self.state.mode == .openUnpinned, self.container.window != nil else { return }
+            // Once per open: a re-parent while open must not relabel a card that arrived since as seen.
+            guard let self, self.state.mode == .openUnpinned, self.container.window != nil, !self.cardsSeenSeeded else { return }
+            self.cardsSeenSeeded = true
             self.cardsSeenAtOpen = Set(self.visibleCards().map(\.id))
         }
         container.onToggle = { [weak self] in self?.toggle() }
@@ -140,9 +144,13 @@ final class SidebarController {
         state = new
         SidebarPersistence.save(new, displayUUID: displayUUID, defaults: environment.defaults)
         if new.mode == .openUnpinned {
-            if old.mode != .openUnpinned { cardsSeenAtOpen = Set(visibleCards().map(\.id)) }
+            if old.mode != .openUnpinned {
+                cardsSeenAtOpen = Set(visibleCards().map(\.id))
+                cardsSeenSeeded = container.window != nil
+            }
         } else {
             cardsSeenAtOpen = []
+            cardsSeenSeeded = false
         }
         let closingSlide = slides(to: new) && SidebarMetrics.containerWidth(new) < container.widthConstraint.constant
         // A closing slide keeps the open visuals until it ends, so the panel slides away drawn.
@@ -177,7 +185,9 @@ final class SidebarController {
         showHighlight()
     }
 
-    private func commitHighlight() {
+    private func commitHighlight(keyCode: UInt16) {
+        // The keyboard is about to be handed to a pane: a held Return must not auto-repeat into it.
+        (container.window as? NostromoWindow)?.swallowKeyRepeats(of: keyCode)
         let ids = tabBar.focusRowIds
         guard let index = highlightIndex, ids.indices.contains(index) else { return }
         let id = ids[index]
@@ -198,8 +208,8 @@ final class SidebarController {
         let saved = responderBeforeList
         responderBeforeList = nil
         disengageList()
-        if let window = container.window, let saved, saved is NSView,
-           (saved as? NSView)?.window === window, contentContains(saved), window.makeFirstResponder(saved) {
+        if let window = container.window, let saved, let view = saved as? NSView, view.window === window, view.canTakeRestoredKeyboard,
+           contentContains(saved), window.makeFirstResponder(saved) {
             return
         }
         placeKeyboard?()

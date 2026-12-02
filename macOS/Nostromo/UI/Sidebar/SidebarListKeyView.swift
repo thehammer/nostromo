@@ -7,7 +7,8 @@ final class SidebarListKeyView: NSView {
 
     var isEngaged = false
     var onMove: ((Int) -> Void)?
-    var onCommit: (() -> Void)?
+    /// Return or Enter, with the key code (the controller silences that key's auto-repeat).
+    var onCommit: ((UInt16) -> Void)?
     var onEscape: (() -> Void)?
     /// The keyboard left while engaged (a click in a pane, a sheet, the window resigning key).
     var onLostKeyboard: (() -> Void)?
@@ -24,10 +25,11 @@ final class SidebarListKeyView: NSView {
     override var canBecomeKeyView: Bool { false }
 
     override func keyDown(with event: NSEvent) {
-        switch SidebarKeyboard.classify(keyCode: event.keyCode, modifiers: event.modifierFlags) {
+        switch SidebarKeyboard.classify(keyCode: event.keyCode, modifiers: event.modifierFlags,
+                                           isRepeat: event.isARepeat) {
         case .up: onMove?(-1)
         case .down: onMove?(1)
-        case .commit: onCommit?()
+        case .commit: onCommit?(event.keyCode)
         case .escape: onEscape?()
         case .swallow: break
         }

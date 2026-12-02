@@ -21,6 +21,31 @@ final class SidebarKeyboardClassifyTests: XCTestCase {
         XCTAssertEqual(SidebarKeyboard.classify(keyCode: 53, modifiers: []), .escape)
     }
 
+    func testARepeatOfReturnEnterOrEscapeIsSwallowedButArrowsMayRepeat() {
+        for code: UInt16 in [36, 76, 53] {
+            XCTAssertEqual(SidebarKeyboard.classify(keyCode: code, modifiers: [], isRepeat: true), .swallow, "key code \(code)")
+        }
+        XCTAssertEqual(SidebarKeyboard.classify(keyCode: 126, modifiers: [], isRepeat: true), .up)
+        XCTAssertEqual(SidebarKeyboard.classify(keyCode: 125, modifiers: [], isRepeat: true), .down)
+    }
+
+    func testCommandOptionOrControlMakesEveryKeySwallowed() {
+        for code in used.keys {
+            for modifiers: NSEvent.ModifierFlags in [.command, .option, .control, [.command, .shift], [.option, .control]] {
+                XCTAssertEqual(SidebarKeyboard.classify(keyCode: code, modifiers: modifiers), .swallow,
+                               "key code \(code) with \(modifiers.rawValue)")
+            }
+        }
+    }
+
+    func testShiftAloneIsIgnoredForArrowsAndSwallowsReturnAndEscape() {
+        XCTAssertEqual(SidebarKeyboard.classify(keyCode: 126, modifiers: .shift), .up)
+        XCTAssertEqual(SidebarKeyboard.classify(keyCode: 125, modifiers: .shift), .down)
+        for code: UInt16 in [36, 76, 53] {
+            XCTAssertEqual(SidebarKeyboard.classify(keyCode: code, modifiers: .shift), .swallow, "Shift with key code \(code)")
+        }
+    }
+
     func testLettersAndDigitsAreSwallowedWithAndWithoutModifiers() {
         // ANSI key codes: the letter and digit keys.
         let letters: [UInt16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 31, 32, 34, 35, 37, 38, 40, 45, 46]

@@ -423,6 +423,25 @@ final class SidebarLayoutTests: XCTestCase {
         XCTAssertFalse(layout.sidebar.isOpen, "a new card is not left under the panel")
     }
 
+    func testACardThatArrivedBeforeTheContainerIsReparentedStillCountsAsNew() throws {
+        let store = ApprovalRecorder().makeStore()
+        let layout = makeLayout(approvals: store)
+        _ = addHost(tag: "cody-1", store: store, to: layout)
+        _ = addHost(tag: "cody-2", store: store, to: layout)
+        store.handle(.request(try ApprovalTestRequests.simpleRm(id: "req-1", tag: "cody-1")))
+        openUnpinned(layout)
+        drainMainQueue()
+        XCTAssertTrue(layout.sidebar.isOpen)
+
+        // A new card arrives; the controller has not looked yet (its hops run after this block). Meanwhile the
+        // container gets a window again while open (what a re-parent does): that must not mark the card as seen.
+        store.handle(.request(try ApprovalTestRequests.simpleRm(id: "req-2", tag: "cody-2")))
+        layout.sidebar.container.viewDidMoveToWindow()
+
+        waitUntil { !layout.sidebar.isOpen }
+        XCTAssertFalse(layout.sidebar.isOpen, "the card that arrived unseen is still new on the next store change")
+    }
+
     // MARK: Closing slide
 
     func testAClosingSlideKeepsTheListDrawnUntilItEnds() {

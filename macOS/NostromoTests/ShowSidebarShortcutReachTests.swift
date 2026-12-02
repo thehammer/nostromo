@@ -7,8 +7,13 @@ import AppKit
 // text view holding a selection, a terminal.
 //
 // The real terminal view (`NostromoTerminalView`) links SwiftTerm, which this test bundle does not, so it
-// cannot be built here. What is checked for it is the nearest seam: neither it nor its pane host overrides
-// `performKeyEquivalent` (SwiftTerm's `TerminalView` does not either), so a ⌘ key falls through to the menu.
+// cannot be built here.
+//
+// Checked in SwiftTerm v1.18.0 (the version Package.resolved pins, revision 7691f85b), by searching the
+// package's `Sources` for `performKeyEquivalent`: there are no matches anywhere, so neither
+// `Sources/SwiftTerm/Mac/MacTerminalView.swift` (`TerminalView`) nor any other file overrides it. It handles
+// keys in `keyDown`/`flagsChanged` only. No ⌘ combination is claimed there, ⌘; included. What is checked for it is the nearest seam: neither it nor its pane host overrides
+// `performKeyEquivalent` (SwiftTerm's `TerminalView` does not either: see below), so a ⌘ key falls through to the menu.
 
 final class ShowSidebarShortcutReachTests: XCTestCase {
 

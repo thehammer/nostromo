@@ -183,4 +183,54 @@ final class SidebarEscapeCoexistenceTests: XCTestCase {
         XCTAssertTrue(rig.window.firstResponder === rig.terminal)
         XCTAssertFalse(ApprovalStore.shared.isCollapsed(id))
     }
+
+    // MARK: Through AppKit's dispatch
+
+    /// A stub for the main menu's target: View > Show Sidebar runs the key window's layout, as the app delegate does.
+    private final class MenuTarget: NSObject {
+        let layout: MainLayout
+        init(_ layout: MainLayout) { self.layout = layout }
+        @objc func showSidebar(_ sender: Any?) { layout.showSidebarFromMenu() }
+    }
+
+    private func key(_ type: NSEvent.EventType, _ code: UInt16, _ characters: String, flags: NSEvent.ModifierFlags = [],
+                     in rig: Rig) throws -> NSEvent {
+        try XCTUnwrap(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: 0,
+                                       windowNumber: rig.window.windowNumber, context: nil, characters: characters,
+                                       charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+    }
+
+    func testTheCoreFlowThroughSendEventOnARealWindow() throws {
+        let rig = try makeRig(state: SidebarState(isOpen: true, isPinned: true))
+        let target = MenuTarget(rig.layout)
+        let menu = MainMenu.make(target: target)
+
+        // ⌘; is a key equivalent: the menu takes it, the terminal stand-in's performKeyEquivalent did not.
+        XCTAssertFalse(rig.terminal.performKeyEquivalent(with: try key(.keyDown, 41, ";", flags: .command, in: rig)))
+        XCTAssertTrue(menu.performKeyEquivalent(with: try key(.keyDown, 41, ";", flags: .command, in: rig)))
+        XCTAssertTrue(rig.layout.sidebar.listHasKeyboard)
+        XCTAssertTrue(rig.window.firstResponder === rig.list)
+
+        rig.window.sendEvent(try key(.keyDown, 125, "\u{F701}", in: rig))   // ↓
+        rig.window.sendEvent(try key(.keyDown, 0, "a", in: rig))
+        XCTAssertTrue(rig.terminal.keyCodes.isEmpty, "nothing reached the pane")
+
+        rig.window.sendEvent(try key(.keyDown, escapeKey, "\u{1B}", in: rig))
+        XCTAssertFalse(rig.layout.sidebar.listHasKeyboard)
+        XCTAssertTrue(rig.window.firstResponder === rig.terminal, "Esc restored the keyboard")
+        XCTAssertTrue(rig.terminal.keyCodes.isEmpty)
+    }
+
+    func testAnEscapeThroughSendEventWithTheListNotEngagedStillReachesTheWindowsCancelOperation() throws {
+        let rig = try makeRig(state: SidebarState(isOpen: true, isPinned: true))
+        // A pane that does not handle Esc itself passes it up the chain, as a text view does.
+        let plain = NSTextView(frame: NSRect(x: 20, y: 80, width: 300, height: 40))
+        rig.terminal.superview?.addSubview(plain)
+        XCTAssertTrue(rig.window.makeFirstResponder(plain))
+        let id = try cardJustLeftWithEscape(at: Date())
+
+        rig.window.sendEvent(try key(.keyDown, escapeKey, "\u{1B}", in: rig))
+
+        XCTAssertTrue(ApprovalStore.shared.isCollapsed(id), "the second Esc collapsed the card: it reached NostromoWindow.cancelOperation")
+    }
 }

@@ -95,7 +95,8 @@ final class SidebarKeyboardFlowTests: XCTestCase {
         contentContainer(layout).subviews.first { $0 is DynamicFocusView }
     }
 
-    private func makeRig(state: SidebarState = .firstLaunch, terminalHoldsKeyboard: Bool = true) throws -> Rig {
+    private func makeRig(state: SidebarState = .firstLaunch, terminalHoldsKeyboard: Bool = true,
+                         nostromoWindow: Bool = false) throws -> Rig {
         let uuid = "kbflow-\(UUID().uuidString)"
         let activeKey = DisplayFocusKeys.activeTabKey(displayUUID: uuid)
         UserDefaults.standard.set(focusA.id, forKey: activeKey)
@@ -111,8 +112,10 @@ final class SidebarKeyboardFlowTests: XCTestCase {
         env.approvals = ApprovalRecorder().makeStore()
         let layout = MainLayout(windowIndex: 0, displayUUID: uuid, focusStore: focusStore, sidebarEnvironment: env)
         let size = NSSize(width: 1440, height: 900)
-        let window = FixedWindow(contentRect: NSRect(origin: NSPoint(x: 40, y: 40), size: size),
-                                 styleMask: [.titled], backing: .buffered, defer: false)
+        let frame = NSRect(origin: NSPoint(x: 40, y: 40), size: size)
+        let window: NSWindow = nostromoWindow
+            ? NostromoWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+            : FixedWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .darkAqua)
         window.contentView = layout
@@ -148,6 +151,15 @@ final class SidebarKeyboardFlowTests: XCTestCase {
                                      windowNumber: rig.window.windowNumber, context: nil, characters: characters,
                                      charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)!
         rig.window.firstResponder?.keyDown(with: event)
+    }
+
+    /// A key through AppKit's window dispatch (`sendEvent`), as the event loop delivers it.
+    private func send(_ type: NSEvent.EventType, _ code: UInt16, _ characters: String = "", flags: NSEvent.ModifierFlags = [],
+                      isRepeat: Bool = false, in rig: Rig) throws {
+        let event = try XCTUnwrap(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: 0,
+                                                   windowNumber: rig.window.windowNumber, context: nil, characters: characters,
+                                                   charactersIgnoringModifiers: characters, isARepeat: isRepeat, keyCode: code))
+        rig.window.sendEvent(event)
     }
 
     /// The focus row the list's keyboard highlight is drawn over (nil: no highlight). The highlight is one overlay
@@ -553,6 +565,107 @@ final class SidebarKeyboardFlowTests: XCTestCase {
 
         press(0, "a", in: rig)
         XCTAssertEqual(other.keyCodes, [0])
+        XCTAssertTrue(rig.terminal.keyCodes.isEmpty)
+    }
+
+    // MARK: A saved pane that is no longer visible
+
+    func testEscapeDoesNotPutTheKeyboardInASavedPaneOnADeselectedTab() throws {
+        let rig = try makeRig(state: SidebarState(isOpen: true, isPinned: true))
+        rig.layout.showSidebarFromMenu()
+        XCTAssertTrue(rig.window.firstResponder === rig.list)
+        rig.terminal.isHidden = true   // what TabRegionView does to a tab that was deselected meanwhile
+
+        press(escapeKey, in: rig)
+
+        XCTAssertFalse(rig.window.firstResponder === rig.terminal, "not an invisible pane")
+        try assertKeyboardIsInTheMessageInput(of: rig)
+    }
+
+    func testASwitchBackToAFocusWhoseSavedPaneIsNowHiddenPlacesTheKeyboardInAVisibleChoice() throws {
+        let rig = try makeRig(state: SidebarState(isOpen: true, isPinned: true))
+        rig.layout.showSidebarFromMenu()
+        press(downKey, in: rig)
+        press(returnKey, in: rig)
+        XCTAssertEqual(rig.layout.activeFocusTag, focusB.sessionTag)
+        rig.terminal.isHidden = true   // A's saved pane sits on a tab that has been deselected since
+
+        rig.layout.showSidebarFromMenu()
+        press(upKey, in: rig)
+        press(returnKey, in: rig)
+
+        XCTAssertEqual(rig.layout.activeFocusTag, focusA.sessionTag)
+        XCTAssertFalse(rig.window.firstResponder === rig.terminal, "not an invisible pane")
+        try assertKeyboardIsInTheMessageInput(of: rig)
+    }
+
+    // MARK: Held Return
+
+    func testAHeldReturnDoesNotAutoRepeatIntoThePaneTheCommitHandedTheKeyboardTo() throws {
+        let rig = try makeRig(state: SidebarState(isOpen: true, isPinned: true), nostromoWindow: true)
+        // B has a stand-in terminal with the keyboard; A (where the list starts) is reached from B, then B again.
+        try item(focusB, in: rig).simulateRowClick()
+        let terminalB = TerminalStandIn(frame: NSRect(x: 20, y: 20, width: 300, height: 40))
+        try XCTUnwrap(currentContent(rig.layout)).addSubview(terminalB)
+        XCTAssertTrue(rig.window.makeFirstResponder(terminalB))
+        rig.layout.showSidebarFromMenu()
+        press(upKey, in: rig)
+        press(returnKey, in: rig)
+        XCTAssertEqual(rig.layout.activeFocusTag, focusA.sessionTag)
+        rig.layout.showSidebarFromMenu()
+        press(downKey, in: rig)
+
+        try send(.keyDown, returnKey, "\r", in: rig)
+        XCTAssertEqual(rig.layout.activeFocusTag, focusB.sessionTag)
+        XCTAssertTrue(rig.window.firstResponder === terminalB, "the commit handed the keyboard over")
+
+        try send(.keyDown, returnKey, "\r", isRepeat: true, in: rig)
+        try send(.keyDown, returnKey, "\r", isRepeat: true, in: rig)
+        XCTAssertTrue(terminalB.keyCodes.isEmpty, "the held key's repeats never reach the pane")
+
+        try send(.keyUp, returnKey, "\r", in: rig)
+        try send(.keyDown, 0, "a", in: rig)
+        XCTAssertEqual(terminalB.keyCodes, [0], "after the key-up keys reach the pane again")
+    }
+
+    func testARepeatOfReturnOnTheListDoesNothing() throws {
+        let rig = try makeRig(state: SidebarState(isOpen: true, isPinned: true))
+        rig.layout.showSidebarFromMenu()
+        press(downKey, in: rig)
+        let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                                   windowNumber: rig.window.windowNumber, context: nil, characters: "\r",
+                                                   charactersIgnoringModifiers: "\r", isARepeat: true, keyCode: returnKey))
+        rig.window.firstResponder?.keyDown(with: event)
+
+        XCTAssertEqual(rig.layout.activeFocusTag, focusA.sessionTag, "no switch")
+        XCTAssertTrue(rig.layout.sidebar.listHasKeyboard)
+    }
+
+    func testCommandOptionAndControlArrowsAndReturnAreNotPlainOnes() throws {
+        let rig = try makeRig(state: SidebarState(isOpen: true, isPinned: true))
+        rig.layout.showSidebarFromMenu()
+        let start = highlightedFocusId(rig)
+        for flags: NSEvent.ModifierFlags in [.command, .option, .control] {
+            press(downKey, flags: flags, in: rig)
+            press(returnKey, flags: flags, in: rig)
+        }
+        XCTAssertEqual(highlightedFocusId(rig), start)
+        XCTAssertEqual(rig.layout.activeFocusTag, focusA.sessionTag)
+        XCTAssertTrue(rig.layout.sidebar.listHasKeyboard)
+    }
+
+    // MARK: A programmatic switch does not move the keyboard (SB-9)
+
+    func testAProgrammaticFocusSwitchDoesNotPlaceTheKeyboard() throws {
+        let rig = try makeRig(state: SidebarState(isOpen: true, isPinned: true))
+        XCTAssertTrue(rig.window.firstResponder === rig.terminal)
+
+        XCTAssertTrue(rig.layout.showFocus(tag: focusB.sessionTag))   // the entry point notices and MCP show use
+
+        XCTAssertEqual(rig.layout.activeFocusTag, focusB.sessionTag)
+        XCTAssertFalse(rig.layout.sidebar.listHasKeyboard)
+        XCTAssertFalse(rig.window.firstResponder === rig.list)
+        XCTAssertFalse(firstResponder(of: rig, isInside: currentContent(rig.layout)), "nothing was placed in the new focus")
         XCTAssertTrue(rig.terminal.keyCodes.isEmpty)
     }
 }

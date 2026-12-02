@@ -20,6 +20,14 @@ enum KeyboardPlacement: Equatable {
     case saved, keepCurrent, replInput, firstTerminal, none
 }
 
+extension NSView {
+    /// Whether the keyboard may be put back in this view: in a window, takes the keyboard, and on screen
+    /// (a pane on a deselected tab is hidden and still accepts it).
+    var canTakeRestoredKeyboard: Bool {
+        window != nil && acceptsFirstResponder && !isHiddenOrHasHiddenAncestor
+    }
+}
+
 /// A terminal pane that can take the keyboard. A protocol because the test bundle cannot link SwiftTerm
 /// (`TerminalPaneHostView` conforms in its own file).
 protocol TerminalKeyboardTarget: NSView {
@@ -27,15 +35,22 @@ protocol TerminalKeyboardTarget: NSView {
 }
 
 enum SidebarKeyboard {
-    static func classify(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> SidebarListKey {
+    /// ⌘, ⌥ or ⌃ held makes any key a swallowed one; Shift alone does not change an arrow, but Shift-Return
+    /// and Shift-Esc are not Return and Esc. Arrows may auto-repeat; a repeat of Return or Esc never acts.
+    static func classify(keyCode: UInt16, modifiers: NSEvent.ModifierFlags, isRepeat: Bool = false) -> SidebarListKey {
+        let relevant = modifiers.intersection(.deviceIndependentFlagsMask)
+        if !relevant.isDisjoint(with: [.command, .option, .control]) { return .swallow }
         switch keyCode {
         case 126: return .up
         case 125: return .down
-        case 36, 76: return .commit
-        case 53: return .escape
+        case 36, 76: return isRepeat || relevant.contains(.shift) ? .swallow : .commit
+        case 53: return isRepeat || relevant.contains(.shift) ? .swallow : .escape
         default: return .swallow
         }
     }
+
+    /// Return and keypad Enter: the keys whose auto-repeat must not follow a commit into the new pane.
+    static func isCommitKeyCode(_ keyCode: UInt16) -> Bool { keyCode == 36 || keyCode == 76 }
 
     /// The shortcut (⌘;): from collapsed it opens and takes the keyboard; open, it takes the keyboard;
     /// with the list holding the keyboard it is an Esc.

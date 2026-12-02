@@ -436,7 +436,7 @@ class MainLayout: NSView {
     func placeKeyboardInActiveFocus() {
         guard let window, let content = currentContentView else { return }
         let saved = savedResponderByFocusId[activeFocus.id]?.value as? NSView
-        let savedIsUsable = saved.map { $0.window === window && $0.isDescendant(of: content) && $0.acceptsFirstResponder } ?? false
+        let savedIsUsable = saved.map { $0.window === window && $0.isDescendant(of: content) && $0.canTakeRestoredKeyboard } ?? false
         let repl = Self.firstReplView(in: content)
         let terminal = Self.firstTerminalHost(in: content)
         switch SidebarKeyboard.choose(savedIsUsable: savedIsUsable,
