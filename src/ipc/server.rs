@@ -45,7 +45,8 @@ use super::{
     protocol::{
         ActivityStreamWire, ClaudeLoginActionKind, ClientMsg, GapReason, HelloRole,
         HostUnavailableReason, MotherActionKind, QueueResultCode, QueueReturnedEntry, ServerMsg,
-        SessionAction, Topic, TrackerEditError, FEATURE_AUTHORED_PRS, FEATURE_AUTHORED_PRS_MERGE,
+        SessionAction, Topic, TrackerEditError, FEATURE_AUTHORED_PRS,
+        FEATURE_AUTHORED_PRS_CONFLICTS, FEATURE_AUTHORED_PRS_MERGE,
         FEATURE_AUTHORED_PRS_MERGE_QUEUE, FEATURE_AUTHORED_PRS_NOTIFY, FEATURE_AUTHORED_PRS_PERRI,
         FEATURE_CONVERSATION_HISTORY, FEATURE_FOCUS_ACTIVITY, FEATURE_LOGIN, FEATURE_MERGED_TURNS,
         FEATURE_SESSION_MCP, FEATURE_SESSION_QUEUE, FEATURE_SLASH_COMMANDS,
@@ -1062,6 +1063,7 @@ fn welcome_msg(mgr: &SessionManager, operator_nonce: Option<String>) -> ServerMs
     if mgr.authored_prs().is_some() {
         features.push(FEATURE_AUTHORED_PRS.to_string());
         features.push(FEATURE_AUTHORED_PRS_PERRI.to_string());
+        features.push(FEATURE_AUTHORED_PRS_CONFLICTS.to_string());
         if mgr.authored_pr_actions().is_some() {
             features.push(FEATURE_AUTHORED_PRS_NOTIFY.to_string());
             features.push(FEATURE_AUTHORED_PRS_MERGE.to_string());
@@ -7432,7 +7434,12 @@ mod authored_prs_tests {
         for f in &before {
             assert!(after.contains(f), "{f} went missing");
         }
-        assert_eq!(after.len(), before.len() + 2);
+        assert!(
+            after.iter().any(|f| f == "authored_prs_conflicts_v1"),
+            "{after:?}"
+        );
+        // The list itself, Perri's verdict and the conflicts fields.
+        assert_eq!(after.len(), before.len() + 3);
     }
 
     #[test]

@@ -703,16 +703,15 @@ final class ToolsOfflineBadgeClickTests: XCTestCase {
         XCTAssertEqual(badge.toolTip, ToolsOfflinePolicy.legacyTooltip)
     }
 
-    func testWithTheFeatureItIsAFocusableButtonWithTheNewTooltip() throws {
+    func testWithTheFeatureItIsAPressableNonFocusableButtonWithTheNewTooltip() {
         let badge = makeBadge()
         XCTAssertEqual(badge.accessibilityRole(), .button)
-        XCTAssertTrue(badge.acceptsFirstResponder)
+        // Chrome never takes the keyboard (the sidebar PRD's "no focus on chrome"); VoiceOver can still press it.
+        XCTAssertFalse(badge.acceptsFirstResponder)
+        XCTAssertFalse(badge.canBecomeKeyView)
         XCTAssertEqual(badge.toolTip, ToolsOfflinePolicy.tooltip)
         XCTAssertTrue(ToolsOfflinePolicy.tooltip.contains("Click to reconnect"))
-        let space = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
-                                                   context: nil, characters: " ", charactersIgnoringModifiers: " ",
-                                                   isARepeat: false, keyCode: 49))
-        badge.keyDown(with: space)
+        XCTAssertTrue(badge.accessibilityPerformPress())
         XCTAssertEqual(harness.sender.sent.count, 1)
     }
 

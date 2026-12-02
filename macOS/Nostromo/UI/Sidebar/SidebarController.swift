@@ -38,21 +38,51 @@ final class SidebarController {
     private let contentLeading: NSLayoutConstraint
     /// The view whose subtree holds the approval cards.
     private let contentRoot: () -> NSView?
+    private let tabBar: TabBarView
+    private let listKeyView = SidebarListKeyView()
+    /// Where the keyboard was when the list took it; Esc puts it back there.
+    private weak var responderBeforeList: NSResponder?
+    private var highlightIndex: Int?
     private var clickMonitor: Any?
     private var accessibilityObserver: NSObjectProtocol?
     private var approvalCancellable: AnyCancellable?
     /// Ids of the approval cards (or bars) that were showing when the unpinned panel opened. Empty otherwise.
     private var cardsSeenAtOpen: Set<String> = []
+    /// Whether `cardsSeenAtOpen` has been taken for the current open-unpinned stretch (reset when the mode leaves it).
+    private var cardsSeenSeeded = false
+
+    /// Switch to the focus with this id, the keyboard having been in the given responder (`MainLayout`).
+    var switchToFocus: ((_ focusId: String, _ outgoingResponder: NSResponder?) -> Void)?
+    /// Put the keyboard in the shown focus: its last pane, else its input (`MainLayout`).
+    var placeKeyboard: (() -> Void)?
+    /// Whether a responder is inside the shown focus's content (`MainLayout`).
+    var contentContains: (NSResponder?) -> Bool = { _ in false }
+
+    /// Whether the list holds the keyboard.
+    var listHasKeyboard: Bool { listKeyView.isEngaged }
 
     init(displayUUID: String, tabBar: TabBarView, contentLeading: NSLayoutConstraint,
          environment: Environment = Environment(), contentRoot: @escaping () -> NSView?) {
         self.displayUUID = displayUUID
+        self.tabBar = tabBar
         self.environment = environment
         self.contentLeading = contentLeading
         self.contentRoot = contentRoot
         self.state = SidebarPersistence.load(displayUUID: displayUUID, defaults: environment.defaults)
         self.container = SidebarContainerView(tabBar: tabBar)
 
+        container.addSubview(listKeyView)
+        listKeyView.onMove = { [weak self] delta in self?.moveHighlight(by: delta) }
+        listKeyView.onCommit = { [weak self] keyCode in self?.commitHighlight(keyCode: keyCode) }
+        listKeyView.onEscape = { [weak self] in self?.escapeFromList() }
+        listKeyView.onLostKeyboard = { [weak self] in self?.keyboardWasTaken() }
+        container.onDidMoveToWindow = { [weak self] in
+            // A window restored with the unpinned panel open: the cards already showing are the operator's.
+            // Once per open: a re-parent while open must not relabel a card that arrived since as seen.
+            guard let self, self.state.mode == .openUnpinned, self.container.window != nil, !self.cardsSeenSeeded else { return }
+            self.cardsSeenSeeded = true
+            self.cardsSeenAtOpen = Set(self.visibleCards().map(\.id))
+        }
         container.onToggle = { [weak self] in self?.toggle() }
         container.onPin = { [weak self] in self?.togglePin() }
         container.widthConstraint.constant = SidebarMetrics.containerWidth(state)
@@ -83,25 +113,121 @@ final class SidebarController {
     func rowWasClicked() { apply(.rowClicked) }
     func sidebarSheetWillOpen() { apply(.sidebarSheetOpening) }
 
-    /// View ▸ Show Sidebar. For now the same as a click on the toggle.
-    func showSidebarMenuAction() { toggle() }
+    /// View ▸ Show Sidebar (⌘;): opens the panel and gives the list the keyboard; with the list holding it, Esc.
+    func showSidebarMenuAction() {
+        switch SidebarKeyboard.onShortcut(state: state, listHasKeyboard: listHasKeyboard) {
+        case .openAndEngage:
+            apply(.toggleClicked)
+            engageList()
+        case .engage: engageList()
+        case .escape: escapeFromList()
+        }
+    }
+
+    /// A row click is about to switch focus: hands back where the keyboard was before the list took it
+    /// (nil when the list does not hold it) and lets the list go without restoring anything.
+    func takeOutgoingResponderForSwitch() -> NSResponder? {
+        guard listKeyView.isEngaged else { return nil }
+        let outgoing = responderBeforeList
+        responderBeforeList = nil
+        disengageList()
+        return outgoing
+    }
 
     func apply(_ event: SidebarEvent) {
         let old = state
         let new = SidebarState.reduce(old, event)
         guard new != old else { return }
+        // Closing while the list holds the keyboard: give it back first, before whatever closed the panel
+        // goes on, so the keyboard is never left in a hidden list.
+        if old.isOpen && !new.isOpen { releaseList() }
         state = new
         SidebarPersistence.save(new, displayUUID: displayUUID, defaults: environment.defaults)
         if new.mode == .openUnpinned {
-            if old.mode != .openUnpinned { cardsSeenAtOpen = Set(visibleCards().map(\.id)) }
+            if old.mode != .openUnpinned {
+                cardsSeenAtOpen = Set(visibleCards().map(\.id))
+                cardsSeenSeeded = container.window != nil
+            }
         } else {
             cardsSeenAtOpen = []
+            cardsSeenSeeded = false
         }
         let closingSlide = slides(to: new) && SidebarMetrics.containerWidth(new) < container.widthConstraint.constant
         // A closing slide keeps the open visuals until it ends, so the panel slides away drawn.
         if !closingSlide { refreshVisuals() }
         updateLayout(to: new)
         updateClickMonitor()
+    }
+
+    // MARK: - The list's keyboard
+
+    private func engageList() {
+        guard let window = container.window, !listKeyView.isEngaged else { return }
+        let before = window.firstResponder
+        listKeyView.isEngaged = true
+        guard window.makeFirstResponder(listKeyView) else {
+            listKeyView.isEngaged = false
+            return
+        }
+        responderBeforeList = before === listKeyView ? nil : before
+        highlightIndex = SidebarListNavigator(ids: tabBar.focusRowIds).start(activeId: tabBar.activeFocus?.id)
+        showHighlight()
+    }
+
+    private func showHighlight() {
+        let ids = tabBar.focusRowIds
+        tabBar.setKeyboardHighlight(focusId: highlightIndex.flatMap { ids.indices.contains($0) ? ids[$0] : nil })
+    }
+
+    private func moveHighlight(by delta: Int) {
+        guard let index = highlightIndex else { return }
+        highlightIndex = SidebarListNavigator(ids: tabBar.focusRowIds).move(index, by: delta)
+        showHighlight()
+    }
+
+    private func commitHighlight(keyCode: UInt16) {
+        // The keyboard is about to be handed to a pane: a held Return must not auto-repeat into it.
+        (container.window as? NostromoWindow)?.swallowKeyRepeats(of: keyCode)
+        let ids = tabBar.focusRowIds
+        guard let index = highlightIndex, ids.indices.contains(index) else { return }
+        let id = ids[index]
+        if id == tabBar.activeFocus?.id { escapeFromList(); return }
+        let outgoing = takeOutgoingResponderForSwitch()
+        switchToFocus?(id, outgoing)
+        apply(.rowClicked)   // closes the unpinned panel; the pinned one stays
+    }
+
+    private func escapeFromList() {
+        releaseList()
+        apply(.clickOutside)   // closes the unpinned panel; the pinned one stays
+    }
+
+    /// The list stops holding the keyboard and it goes back to where it was.
+    private func releaseList() {
+        guard listKeyView.isEngaged else { return }
+        let saved = responderBeforeList
+        responderBeforeList = nil
+        disengageList()
+        if let window = container.window, let saved, let view = saved as? NSView, view.window === window, view.canTakeRestoredKeyboard,
+           contentContains(saved), window.makeFirstResponder(saved) {
+            return
+        }
+        placeKeyboard?()
+    }
+
+    private func disengageList() {
+        listKeyView.isEngaged = false
+        highlightIndex = nil
+        tabBar.setKeyboardHighlight(focusId: nil)
+        if let window = container.window, window.firstResponder === listKeyView { window.makeFirstResponder(nil) }
+    }
+
+    /// The operator clicked a pane (or something else took the keyboard): nothing to restore.
+    private func keyboardWasTaken() {
+        listKeyView.isEngaged = false
+        responderBeforeList = nil
+        highlightIndex = nil
+        tabBar.setKeyboardHighlight(focusId: nil)
     }
 
     // MARK: - Layout

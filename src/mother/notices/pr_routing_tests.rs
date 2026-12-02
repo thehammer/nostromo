@@ -547,7 +547,10 @@ fn linked_row(number: u64, tag: &str) -> AuthoredPr {
         perri: None,
         merge_via: None,
         queue: None,
+        conflicts: false,
+        conflicts_checked_at: None,
         attention_key: "k1".to_owned(),
+        base_name: String::new(),
     }
 }
 

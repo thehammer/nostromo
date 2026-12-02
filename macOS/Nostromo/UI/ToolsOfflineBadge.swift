@@ -128,8 +128,9 @@ final class ToolsOfflineBadgeView: NSView {
 
     /// A click does something only against a daemon that takes `session_mcp`.
     var isClickable: Bool { requests.isAvailable }
-    override var acceptsFirstResponder: Bool { !isHidden && isClickable }
-    override var canBecomeKeyView: Bool { acceptsFirstResponder }
+    /// Chrome never takes the keyboard (click and VoiceOver's press still work).
+    override var acceptsFirstResponder: Bool { false }
+    override var canBecomeKeyView: Bool { false }
 
     override init(frame: NSRect) {
         super.init(frame: frame)

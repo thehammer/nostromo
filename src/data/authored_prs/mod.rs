@@ -97,12 +97,21 @@ pub struct DemandBoard {
     tx: watch::Sender<Demand>,
     refresh_tx: mpsc::UnboundedSender<()>,
     told_tx: mpsc::UnboundedSender<PrKey>,
+    merged_tx: mpsc::UnboundedSender<MergedInto>,
+}
+
+/// A PR was merged into `base` of `repo` by the Merge verb: the engine
+/// re-checks the merge-ready PRs on that repo and base for conflicts.
+pub(crate) struct MergedInto {
+    pub repo: String,
+    pub base: String,
 }
 
 pub(crate) struct DemandInputs {
     pub demand_rx: watch::Receiver<Demand>,
     pub refresh_rx: mpsc::UnboundedReceiver<()>,
     pub told_rx: mpsc::UnboundedReceiver<PrKey>,
+    pub merged_rx: mpsc::UnboundedReceiver<MergedInto>,
 }
 
 impl DemandBoard {
@@ -110,17 +119,20 @@ impl DemandBoard {
         let (tx, demand_rx) = watch::channel(Demand::Idle);
         let (refresh_tx, refresh_rx) = mpsc::unbounded_channel();
         let (told_tx, told_rx) = mpsc::unbounded_channel();
+        let (merged_tx, merged_rx) = mpsc::unbounded_channel();
         (
             Arc::new(DemandBoard {
                 levels: Mutex::new(HashMap::new()),
                 tx,
                 refresh_tx,
                 told_tx,
+                merged_tx,
             }),
             DemandInputs {
                 demand_rx,
                 refresh_rx,
                 told_rx,
+                merged_rx,
             },
         )
     }
@@ -159,6 +171,15 @@ impl DemandBoard {
     /// publishes now.
     pub fn pr_changed(&self, key: PrKey) {
         let _ = self.told_tx.send(key);
+    }
+
+    /// A PR was merged into `base` of `repo` (the Merge verb's direct merge):
+    /// the engine re-checks the merge-ready PRs there for conflicts.
+    pub fn merged_into(&self, repo: &str, base: &str) {
+        let _ = self.merged_tx.send(MergedInto {
+            repo: repo.to_owned(),
+            base: base.to_owned(),
+        });
     }
 
     pub fn current(&self) -> Demand {
