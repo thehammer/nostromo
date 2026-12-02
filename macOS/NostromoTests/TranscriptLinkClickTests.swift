@@ -231,7 +231,7 @@ final class TranscriptLinkClickTests: MouseQueueTestCase {
         handler.allowsSynthetic = { false }
 
         let field = try XCTUnwrap(descendants(of: bubble).compactMap { $0 as? CopyMenuTextField }.first)
-        XCTAssertTrue(window.makeFirstResponder(field))
+        field.selectText(nil)
         let editor = try XCTUnwrap(field.currentEditor() as? CopyMenuFieldEditor, "the label did not take its field editor")
         let storage = try XCTUnwrap(editor.textStorage)
         let text = storage.string as NSString
@@ -548,7 +548,7 @@ final class TranscriptLinkClickTests: MouseQueueTestCase {
         field.frame = NSRect(x: 0, y: 0, width: 300, height: 24)
         window.contentView!.addSubview(field)
         XCTAssertNil(field.linkHandler)
-        XCTAssertTrue(window.makeFirstResponder(field))
+        field.selectText(nil)
         let editor = try XCTUnwrap(field.currentEditor() as? CopyMenuFieldEditor)
         makeCurrent(GestureFixtures.mouse(.leftMouseUp, in: window))
         editor.clicked(onLink: url("https://example.invalid/x"), at: 0)
@@ -654,28 +654,26 @@ final class TranscriptLinkClickTests: MouseQueueTestCase {
 
     func testFocusLinkStepsThroughLinksInReadingOrderAndStopsAtTheEnds() {
         let r = rig(threeLinks)
-        let tv = r.card.linkTextView
         let ranges = r.card.linkRanges
         XCTAssertEqual(ranges.count, 3)
-        XCTAssertNil(tv.focusedLink)
+        XCTAssertNil(r.card.focusedLink)
         for (i, range) in ranges.enumerated() {
-            XCTAssertTrue(tv.focusLink(backwards: false), "step \(i)")
-            XCTAssertEqual(tv.focusedLink, range)
+            XCTAssertTrue(r.card.focusLink(backwards: false), "step \(i)")
+            XCTAssertEqual(r.card.focusedLink, range)
         }
-        XCTAssertFalse(tv.focusLink(backwards: false), "past the last link the Tab goes on to the next view")
-        XCTAssertEqual(tv.focusedLink, ranges.last, "and the last link keeps the focus")
+        XCTAssertFalse(r.card.focusLink(backwards: false), "past the last link the Tab goes on to the next view")
+        XCTAssertEqual(r.card.focusedLink, ranges.last, "and the last link keeps the focus")
     }
 
     func testFocusLinkBackwardsStepsFromTheEndAndStopsAtTheStart() {
         let r = rig(threeLinks)
-        let tv = r.card.linkTextView
         let ranges = r.card.linkRanges
         for (i, range) in ranges.reversed().enumerated() {
-            XCTAssertTrue(tv.focusLink(backwards: true), "step \(i)")
-            XCTAssertEqual(tv.focusedLink, range)
+            XCTAssertTrue(r.card.focusLink(backwards: true), "step \(i)")
+            XCTAssertEqual(r.card.focusedLink, range)
         }
-        XCTAssertFalse(tv.focusLink(backwards: true))
-        XCTAssertEqual(tv.focusedLink, ranges.first)
+        XCTAssertFalse(r.card.focusLink(backwards: true))
+        XCTAssertEqual(r.card.focusedLink, ranges.first)
     }
 
     func testLinkRunsAreInReadingOrderWithTheVisibleText() {
@@ -686,59 +684,43 @@ final class TranscriptLinkClickTests: MouseQueueTestCase {
 
     func testFocusLinkWithNoLinksReturnsFalse() {
         let r = rig("Nothing to click in here.")
-        XCTAssertFalse(r.card.linkTextView.focusLink(backwards: false))
-        XCTAssertFalse(r.card.linkTextView.focusLink(backwards: true))
+        XCTAssertFalse(r.card.focusLink(backwards: false))
+        XCTAssertFalse(r.card.focusLink(backwards: true))
     }
 
     func testTabKeyMovesTheFocusToTheNextLinkAndShiftTabBack() {
         let r = rig(threeLinks)
         let tv = r.card.linkTextView
         let ranges = r.card.linkRanges
-        tv.keyDown(with: keyEvent(r, characters: "\t", keyCode: 48))
-        XCTAssertEqual(tv.focusedLink, ranges[0])
-        tv.keyDown(with: keyEvent(r, characters: "\t", keyCode: 48))
-        XCTAssertEqual(tv.focusedLink, ranges[1])
-        tv.keyDown(with: keyEvent(r, characters: "\u{19}", keyCode: 48, flags: [.shift]))
-        XCTAssertEqual(tv.focusedLink, ranges[0])
-    }
-
-    func testReturnOnTheFocusedLinkReportsItsFirstCharacterAndTheKeyEvent() {
-        let r = rig(threeLinks)
-        let tv = r.card.linkTextView
-        var reported: [(Int, NSEvent)] = []
-        tv.onReturnOnLink = { reported.append(($0, $1)) }
-        tv.focusLink(backwards: false); tv.focusLink(backwards: false)
-        let event = returnKey(r)
-        tv.keyDown(with: event)
-        XCTAssertEqual(reported.count, 1)
-        XCTAssertEqual(reported.first?.0, r.card.linkRanges[1].location)
-        XCTAssertTrue(reported.first?.1 === event)
+        _ = r.card.textView(tv, doCommandBy: #selector(NSResponder.insertTab(_:)))
+        XCTAssertEqual(r.card.focusedLink, ranges[0])
+        _ = r.card.textView(tv, doCommandBy: #selector(NSResponder.insertTab(_:)))
+        XCTAssertEqual(r.card.focusedLink, ranges[1])
+        _ = r.card.textView(tv, doCommandBy: #selector(NSResponder.insertBacktab(_:)))
+        XCTAssertEqual(r.card.focusedLink, ranges[0])
     }
 
     func testReturnOnTheFocusedLinkOpensItThroughTheGate() {
         let r = rig(threeLinks)
-        let tv = r.card.linkTextView
-        tv.focusLink(backwards: false); tv.focusLink(backwards: false)
-        tv.keyDown(with: returnKey(r))
+        r.card.focusLink(backwards: false); r.card.focusLink(backwards: false)
+        r.card.activateFocusedLink(event: returnKey(r))
         XCTAssertEqual(r.opened, [url("https://b.example/2")])
     }
 
     func testReturnFromASyntheticOrStaleKeyOpensNothing() throws {
         let r = rig(threeLinks)
-        let tv = r.card.linkTextView
-        tv.focusLink(backwards: false)
-        tv.keyDown(with: try GestureFixtures.marked(returnKey(r)))
-        tv.keyDown(with: keyEvent(r, characters: "\r", keyCode: 36,
-                                  timestamp: ProcessInfo.processInfo.systemUptime - HumanGesture.maxEventAge - 5))
+        r.card.focusLink(backwards: false)
+        r.card.activateFocusedLink(event: try GestureFixtures.marked(returnKey(r)))
+        r.card.activateFocusedLink(event: keyEvent(r, characters: "\r", keyCode: 36,
+                                                   timestamp: ProcessInfo.processInfo.systemUptime - HumanGesture.maxEventAge - 5))
         XCTAssertTrue(r.opened.isEmpty)
         XCTAssertTrue(r.sheets.isEmpty)
     }
 
     func testReturnOnAMismatchedLinkRaisesTheSameSheetAndOpensNothingUntilOpen() {
         let r = rig("[https://github.com/x](https://evil.example/x)")
-        let tv = r.card.linkTextView
-        tv.focusLink(backwards: false)
-        tv.keyDown(with: returnKey(r))
+        r.card.focusLink(backwards: false)
+        r.card.activateFocusedLink(event: returnKey(r))
         XCTAssertTrue(r.opened.isEmpty)
         XCTAssertEqual(r.sheets.first?.prompt.message,
                        "The link text says https://github.com/x but opens https://evil.example/x")

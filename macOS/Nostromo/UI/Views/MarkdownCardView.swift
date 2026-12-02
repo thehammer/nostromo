@@ -492,12 +492,15 @@ enum MarkdownRenderer {
         return runs
     }
 
-    /// The text of `source` at `range` in `attrs`, keeping the link mark it carries.
+    /// The text of `source` at `range` in exactly `attrs` (the span's own look, as before links existed),
+    /// plus the link mark `source` carries over it.
     private static func styled(_ attrs: [NSAttributedString.Key: Any],
                                keepingLinkFrom source: NSAttributedString, at range: NSRange) -> NSAttributedString {
-        let result = NSMutableAttributedString(attributedString: source.attributedSubstring(from: range))
-        let whole = NSRange(location: 0, length: result.length)
-        result.addAttributes(attrs, range: whole)
+        let piece = source.attributedSubstring(from: range)
+        let result = NSMutableAttributedString(string: piece.string, attributes: attrs)
+        piece.enumerateAttribute(linkTargetKey, in: NSRange(location: 0, length: piece.length)) { value, run, _ in
+            if let value { result.addAttribute(linkTargetKey, value: value, range: run) }
+        }
         return result
     }
 }
@@ -535,7 +538,7 @@ final class MarkdownCardView: NSView, NSTextViewDelegate {
     // TextKit 1 on purpose: the card is measured by an `NSLayoutManager` stack and
     // `NSTextBlock` (code block background) is TextKit 1 only; render and measure
     // must use the same engine.
-    private let textView = TranscriptLinkTextView(usingTextLayoutManager: false)
+    private let textView = NSTextView(usingTextLayoutManager: false)
     private let markdown: String
     private let padding: CGFloat = 12
     /// Width the current `intrinsicContentSize` was computed for.
@@ -679,11 +682,6 @@ final class MarkdownCardView: NSView, NSTextViewDelegate {
             .underlineStyle: NSUnderlineStyle.single.rawValue,
             .cursor: NSCursor.pointingHand,
         ]
-        textView.onReturnOnLink = { [weak self] index, event in
-            guard let self, let link = self.textView.textStorage?.attribute(.link, at: index, effectiveRange: nil)
-            else { return }
-            self.activateLink(link, at: index, event: event)
-        }
         addSubview(textView)
     }
 
@@ -918,7 +916,7 @@ final class MarkdownCardView: NSView, NSTextViewDelegate {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         removeInlineTrackingArea()
-        guard window != nil, !inlineSpans.isEmpty || textView.hasLinks else { return }
+        guard window != nil, !inlineSpans.isEmpty || !linkRanges.isEmpty else { return }
         let area = NSTrackingArea(rect: .zero,
                                   options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
                                   owner: self, userInfo: nil)
@@ -994,10 +992,54 @@ final class MarkdownCardView: NSView, NSTextViewDelegate {
     var renderedText: NSAttributedString { textView.attributedString() }
 
     /// The link runs' ranges, in order. Exists for tests.
-    var linkRanges: [NSRange] { textView.linkRanges }
+    var linkRanges: [NSRange] {
+        guard let storage = textView.textStorage else { return [] }
+        var ranges: [NSRange] = []
+        storage.enumerateAttribute(.link, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+            if value != nil { ranges.append(range) }
+        }
+        return ranges
+    }
 
-    /// The text view, so tests can drive keyboard focus. Exists for tests.
-    var linkTextView: TranscriptLinkTextView { textView }
+    /// The text view. Exists for tests.
+    var linkTextView: NSTextView { textView }
+
+    /// The link in keyboard focus: the one the selection is exactly.
+    var focusedLink: NSRange? { linkRanges.first { NSEqualRanges($0, textView.selectedRange()) } }
+
+    /// Move the focus (the selection) to the next or previous link. False when there is none that
+    /// way, so the Tab goes on to the next view.
+    @discardableResult
+    func focusLink(backwards: Bool) -> Bool {
+        let links = linkRanges
+        guard !links.isEmpty else { return false }
+        let current = links.firstIndex { NSEqualRanges($0, textView.selectedRange()) }
+        let next = backwards ? (current ?? links.count) - 1 : (current ?? -1) + 1
+        guard links.indices.contains(next) else { return false }
+        textView.setSelectedRange(links[next])
+        textView.scrollRangeToVisible(links[next])
+        return true
+    }
+
+    /// Return on the link in focus: the same path as a click (gate, sheet, open). False when no link is in focus.
+    @discardableResult
+    func activateFocusedLink(event: NSEvent?) -> Bool {
+        guard let link = focusedLink,
+              let value = textView.textStorage?.attribute(.link, at: link.location, effectiveRange: nil)
+        else { return false }
+        activateLink(value, at: link.location, event: event)
+        return true
+    }
+
+    /// Tab and Shift-Tab step through the links, Return opens the one in focus; anything else is the text view's.
+    func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        switch commandSelector {
+        case #selector(NSResponder.insertTab(_:)): return focusLink(backwards: false)
+        case #selector(NSResponder.insertBacktab(_:)): return focusLink(backwards: true)
+        case #selector(NSResponder.insertNewline(_:)): return activateFocusedLink(event: NSApp.currentEvent)
+        default: return false
+        }
+    }
 
     /// A point inside link `index`'s first line fragment, in card coordinates. Exists for tests.
     func pointInLink(_ index: Int) -> NSPoint? {
@@ -1243,68 +1285,5 @@ final class CodeCopyButton: NSButton {
         image = NSImage(systemSymbolName: symbol, accessibilityDescription: Self.copyLabel)?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 14, weight: .regular))
         toolTip = tip
-    }
-}
-
-// MARK: - TranscriptLinkTextView
-
-/// The card's text view, with keyboard access to its links: Tab and Shift-Tab step through them (the
-/// selection marks the one in focus) and Return opens it, through the same gate and sheet as a click.
-final class TranscriptLinkTextView: NSTextView {
-
-    /// Return pressed with a link in focus: its first character's index, and the key event.
-    var onReturnOnLink: ((Int, NSEvent) -> Void)?
-
-    /// The ranges carrying `.link`, in order.
-    var linkRanges: [NSRange] {
-        guard let storage = textStorage else { return [] }
-        var ranges: [NSRange] = []
-        storage.enumerateAttribute(.link, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
-            if value != nil { ranges.append(range) }
-        }
-        return ranges
-    }
-
-    var hasLinks: Bool { !linkRanges.isEmpty }
-
-    /// Move the focus to the next (or previous) link. False when there is none that way, so the Tab
-    /// goes on to the next view.
-    @discardableResult
-    func focusLink(backwards: Bool) -> Bool {
-        let links = linkRanges
-        guard !links.isEmpty else { return false }
-        let current = links.firstIndex { NSEqualRanges($0, selectedRange()) }
-        let next = backwards ? (current ?? links.count) - 1 : (current ?? -1) + 1
-        guard links.indices.contains(next) else { return false }
-        setSelectedRange(links[next])
-        scrollRangeToVisible(links[next])
-        return true
-    }
-
-    /// The link in focus, if the selection is exactly one.
-    var focusedLink: NSRange? { linkRanges.first { NSEqualRanges($0, selectedRange()) } }
-
-    override func keyDown(with event: NSEvent) {
-        switch event.keyCode {
-        case 48 where focusLink(backwards: event.modifierFlags.contains(.shift)):   // Tab
-            return
-        case 36, 76:   // Return, Enter
-            if let link = focusedLink {
-                onReturnOnLink?(link.location, event)
-                return
-            }
-        default:
-            break
-        }
-        super.keyDown(with: event)
-    }
-
-    /// Arriving by Tab or Shift-Tab lands on the first (or last) link at once.
-    override func becomeFirstResponder() -> Bool {
-        let accepted = super.becomeFirstResponder()
-        if accepted, let direction = window?.keyViewSelectionDirection, direction != .directSelection {
-            focusLink(backwards: direction == .selectingPrevious)
-        }
-        return accepted
     }
 }

@@ -77,15 +77,14 @@ final class TranscriptLinkAccessibilityTests: MouseQueueTestCase {
 
     func testTabOrderMatchesReadingOrder() {
         let card = attachedCard(sample)
-        let tv = card.linkTextView
         var visited: [String] = []
         let text = card.renderedText.string as NSString
-        while tv.focusLink(backwards: false), let focused = tv.focusedLink {
+        while card.focusLink(backwards: false), let focused = card.focusedLink {
             visited.append(text.substring(with: focused))
         }
         XCTAssertEqual(visited, sampleTexts)
         var back: [String] = []
-        while tv.focusLink(backwards: true), let focused = tv.focusedLink {
+        while card.focusLink(backwards: true), let focused = card.focusedLink {
             back.append(text.substring(with: focused))
         }
         XCTAssertEqual(back, Array(sampleTexts.reversed().dropFirst()), "Shift-Tab walks back from the last link")
@@ -94,7 +93,7 @@ final class TranscriptLinkAccessibilityTests: MouseQueueTestCase {
     func testTheFocusedLinkIsTheSelection() {
         let card = attachedCard(sample)
         let tv = card.linkTextView
-        XCTAssertTrue(tv.focusLink(backwards: false))
+        XCTAssertTrue(card.focusLink(backwards: false))
         XCTAssertEqual(tv.selectedRange(), card.linkRanges[0], "the selection is what marks the link in focus")
     }
 
