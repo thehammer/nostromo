@@ -1824,6 +1824,13 @@ where
 
             // Targeted messages (session replies, refusals, errors).
             Some(msg) = targeted_rx.recv() => {
+                // A run frame queued for this connection is never written once
+                // its cap is gone (a failed re-check revokes it): the output,
+                // the command and the records are the operator app's alone. A
+                // refusal is the one run frame any local peer is answered with.
+                if cap.is_none() && is_operator_only_run_frame(&msg) {
+                    continue;
+                }
                 // A broadcast frame published before this reply was produced (a
                 // spawn broadcasts `FocusCreated`, then answers) is written first,
                 // as it was when frames went straight from the channel to this
@@ -2669,6 +2676,22 @@ fn frame_type(bytes: &[u8]) -> String {
         .ok()
         .and_then(|v| v.get("type").and_then(|t| t.as_str().map(log_safe)))
         .unwrap_or_else(|| "unreadable".to_owned())
+}
+
+/// A run frame only a connection that holds the operator cap may be written
+/// (everything of Run Command but `RunCommandRefused`, the answer a peer
+/// without the cap gets).
+fn is_operator_only_run_frame(msg: &ServerMsg) -> bool {
+    matches!(
+        msg,
+        ServerMsg::RunCommandStarted { .. }
+            | ServerMsg::RunCommandOutput { .. }
+            | ServerMsg::RunCommandFinished { .. }
+            | ServerMsg::RunCommandSnapshotBegin { .. }
+            | ServerMsg::RunCommandSnapshotRun { .. }
+            | ServerMsg::RunCommandSnapshotEnd { .. }
+            | ServerMsg::RunCommandRunError { .. }
+    )
 }
 
 /// Write one server frame. A frame over [`MAX_FRAME_LEN`] cannot be carried:
@@ -4980,22 +5003,13 @@ fn handle_run_msg(
             }
         }
         ClientMsg::RunCommandStop { run_id } => {
-            lock_terminals(terminals).run_stop(cap, &run_id);
+            lock_terminals(terminals).run_stop(cap, conn_key, &run_id);
         }
-        ClientMsg::RunCommandRefusalReport { op, channel } => {
-            // `op` is a closed set; anything else is not audited.
-            if matches!(op.as_str(), "run" | "menu" | "stop") {
-                let channel = TerminalRefusalChannel::parse(&channel)
-                    .unwrap_or(TerminalRefusalChannel::AppControl);
-                lock_terminals(terminals).audit_run_refused(
-                    channel,
-                    None,
-                    &format!("person_only_gate_{op}"),
-                    None,
-                    None,
-                    None,
-                );
-            }
+        // The `channel` the app names is not used: the app witnesses only its
+        // own gate, so the daemon audits it as `app_control` (see
+        // `TerminalManager::run_refusal_report`).
+        ClientMsg::RunCommandRefusalReport { op, .. } => {
+            lock_terminals(terminals).run_refusal_report(cap, &op);
         }
         _ => {}
     }

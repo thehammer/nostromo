@@ -1,0 +1,20 @@
+{
+  "type": "run_command_snapshot_run",
+  "run": {
+    "run_id": "6c1f2c0e-8a53-4a61-9f0e-3f3c5f1d2a10",
+    "tag": "cody-fixture",
+    "script": "false",
+    "cwd": "/Users/example",
+    "started_at": "2026-12-02T15:04:05Z",
+    "source": "typed",
+    "gesture": "modal",
+    "outcome": "exit",
+    "exit_code": 1,
+    "duration_ms": 12,
+    "output": {
+      "head": "first line\nsecond line\n",
+      "tail": "last line\n",
+      "omitted_lines": 98000
+    }
+  }
+}

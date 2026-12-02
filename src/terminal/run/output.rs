@@ -2,9 +2,11 @@
 //! the number of lines between them. Memory is bounded by the budget whatever
 //! the command prints, and each byte is touched once (O(bytes)).
 //!
-//! Output is kept as raw bytes (lines end at `\n`) and decoded lossily as
-//! UTF-8 only for display. A line longer than the per-line cap keeps its first
-//! bytes (the rest is dropped, and still counted in `raw_bytes`).
+//! The buffer holds what [`super::sanitize::Sanitizer`] let through (plain UTF-8
+//! text, lines ending at `\n`), so every count here is of the clean text. The
+//! sanitiser cuts a long line with a visible marker; the per-line cap here is
+//! the memory bound that holds whatever is pushed (a line over it keeps its
+//! first bytes; the rest is dropped and still counted in `raw_bytes`).
 
 use std::collections::VecDeque;
 
@@ -35,7 +37,7 @@ impl OutputBuffer {
     /// all, half for the head and half for the tail.
     pub fn new(max_lines: usize, max_bytes: usize) -> Self {
         let half_bytes = (max_bytes / 2).max(1);
-        let max_line = (max_bytes / 8).max(1);
+        let max_line = line_cap(max_bytes);
         Self {
             head_max_lines: (max_lines / 2).max(1) as u64,
             // A line is accepted while the head is under this, so the head
@@ -95,13 +97,12 @@ impl OutputBuffer {
         self.lines - self.head_lines
     }
 
-    /// Raw bytes pushed (every byte, kept or not).
+    /// Bytes pushed (every byte, kept or not).
     pub fn raw_bytes(&self) -> u64 {
         self.raw_bytes
     }
 
-    /// Bytes held now (for tests: the bound).
-    #[cfg(test)]
+    /// Bytes held now (the bound the memory cap counts).
     pub fn held_bytes(&self) -> usize {
         self.head.len() + self.tail_bytes + self.open.len()
     }
@@ -153,13 +154,24 @@ impl OutputBuffer {
     }
 }
 
+/// The longest line the output keeps, for a total of `max_bytes`.
+pub fn line_cap(max_bytes: usize) -> usize {
+    (max_bytes / 8).max(1)
+}
+
 /// How many leading bytes of `buf` can be decoded now: all of them, unless
-/// the end is the start of a multi-byte character the next read completes.
+/// the end is the start of a multi-byte character the next read completes
+/// (an invalid byte earlier in `buf` does not hide that: it is skipped).
 pub fn decodable_prefix(buf: &[u8]) -> usize {
-    match std::str::from_utf8(buf) {
-        Ok(_) => buf.len(),
-        Err(e) if e.error_len().is_none() => e.valid_up_to(),
-        Err(_) => buf.len(),
+    let mut at = 0;
+    loop {
+        match std::str::from_utf8(&buf[at..]) {
+            Ok(_) => return buf.len(),
+            Err(e) => match e.error_len() {
+                None => return at + e.valid_up_to(),
+                Some(bad) => at += e.valid_up_to() + bad,
+            },
+        }
     }
 }
 
@@ -222,5 +234,15 @@ mod tests {
         assert_eq!(decodable_prefix(&bytes[..1]), 0);
         assert_eq!(decodable_prefix(bytes), 2);
         assert_eq!(decodable_prefix(b"a\xffb"), 3);
+    }
+
+    #[test]
+    fn a_split_character_is_held_back_even_after_an_invalid_byte() {
+        let mut buf = b"a\xffb".to_vec();
+        buf.extend_from_slice(&"é".as_bytes()[..1]);
+        assert_eq!(decodable_prefix(&buf), 3);
+        let mut buf = b"\xff\xfe".to_vec();
+        buf.extend_from_slice(&"€".as_bytes()[..2]);
+        assert_eq!(decodable_prefix(&buf), 2);
     }
 }

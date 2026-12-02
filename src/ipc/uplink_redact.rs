@@ -713,7 +713,10 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::RunCommandOutput { .. }
         | ServerMsg::RunCommandFinished { .. }
         | ServerMsg::RunCommandRefused { .. }
-        | ServerMsg::RunCommandSnapshot { .. }
+        | ServerMsg::RunCommandSnapshotBegin { .. }
+        | ServerMsg::RunCommandSnapshotRun { .. }
+        | ServerMsg::RunCommandSnapshotEnd { .. }
+        | ServerMsg::RunCommandRunError { .. }
         | ServerMsg::RemoteShellTargets { .. }
         | ServerMsg::RemoteShellConfirmRequest { .. }
         | ServerMsg::RemoteShellResolved { .. }

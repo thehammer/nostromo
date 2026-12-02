@@ -11,18 +11,33 @@
 //! never to `broadcast_tx`, a session, the activity feed, a log or the audit
 //! trail (which gets counts and a SHA-256 of the command).
 //!
-//! Threads per run: a **reader** (pipe to the output buffer), a **waiter**
-//! (waits for the shell without reaping it, reaps under the signal lock, then
-//! finishes the record) and a **ticker** (live flushes, stop and timeout).
+//! Threads per run: a **reader** (pipe to the sanitiser and the output buffer),
+//! a **waiter** (waits for the shell without reaping it, reaps under the signal
+//! lock, then finishes the record) and a **ticker** (live flushes, stop and
+//! timeout).
+//!
+//! **What Stop and the timeout reach.** The shell and its process group. A
+//! process that deliberately leaves the group (`setsid`, a double fork) is not
+//! followed, exactly as in a terminal. Once the shell is reaped and the drain
+//! wait has passed the reader lets go of the pipe, so such a process holding
+//! it costs no thread and no descriptor (see `process::spawn`).
+//!
+//! **What leaves the runner.** Output is sanitised first ([`sanitize`]); the
+//! byte counts and the caps apply to the clean text. Every frame is checked
+//! against [`RunLimits::frame_budget`] by its encoded size; a frame that would
+//! not fit is replaced by a small `RunCommandRunError` naming the run, never
+//! dropped silently. The reconnect snapshot is one bounded frame per run.
 
+mod audit_close;
 mod output;
 mod process;
+mod sanitize;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::Read;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -37,15 +52,25 @@ use super::access::OperatorCap;
 use super::audit::{AuditEvent, AuditLog};
 use super::session::SignalOps;
 use crate::ipc::protocol::{
-    RunGesture, RunInfoWire, RunOutcome, RunOutputWire, RunSource, ServerMsg,
+    RunGesture, RunInfoWire, RunOutcome, RunOutputWire, RunSource, ServerMsg, MAX_FRAME_LEN,
 };
-use output::{decodable_prefix, OutputBuffer};
+use output::{decodable_prefix, line_cap, OutputBuffer};
 use process::Proc;
+use sanitize::Sanitizer;
+
+pub use audit_close::close_unfinished_runs;
 
 /// How long the waiter lets the reader drain once the shell has exited.
 const DRAIN_WAIT: Duration = Duration::from_secs(1);
-/// Bytes per blocking read of the output pipe.
+/// Bytes per read of the output pipe.
 const READ_CHUNK: usize = 8 * 1024;
+/// How often the reader looks up from an idle pipe to see if it was let go.
+const READER_POLL_MS: i32 = 50;
+/// What a frame's encoded size may be below [`MAX_FRAME_LEN`]: room for the
+/// fields that are not text and for the framing.
+const FRAME_MARGIN: usize = 64 * 1024;
+/// The `code` of a `RunCommandRunError` for a frame that would not fit.
+pub const FRAME_TOO_LARGE: &str = "frame_too_large";
 
 /// Every limit of a run. Tests build one with short values; the daemon uses
 /// [`RunLimits::default`].
@@ -71,6 +96,13 @@ pub struct RunLimits {
     pub max_frame_bytes: usize,
     /// At daemon shutdown: how long after SIGHUP before SIGKILL.
     pub shutdown_grace: Duration,
+    /// The most bytes of text and output all runs hold together (every focus).
+    /// When a run starts or finishes and the total is over this, the oldest
+    /// FINISHED runs are dropped until it is not; a running run never is.
+    pub total_bytes: usize,
+    /// The most bytes a run frame's encoded JSON may take. Under
+    /// [`MAX_FRAME_LEN`], which the connection enforces by dropping.
+    pub frame_budget: usize,
 }
 
 impl Default for RunLimits {
@@ -86,6 +118,8 @@ impl Default for RunLimits {
             flush_every: Duration::from_millis(250),
             max_frame_bytes: 64 * 1024,
             shutdown_grace: Duration::from_secs(2),
+            total_bytes: 64 * 1024 * 1024,
+            frame_budget: MAX_FRAME_LEN - FRAME_MARGIN,
         }
     }
 }
@@ -146,7 +180,11 @@ impl RunRefusal {
             Self::EmptyCommand => "There is no command to run.".into(),
             Self::CommandTooLong => "The command is longer than 64 KiB.".into(),
             Self::RemoteShellCommand => {
-                "A command that opens a remote or production shell cannot be run here.".into()
+                "This command matches the list of container-shell helpers Nostromo reminds you \
+                 about (aws ecs execute-command, aws ssm start-session, the session-manager \
+                 plugin, the ecs_connect helpers, a command word built from expansions). It is \
+                 a reminder of your own rule, not a security control: open a terminal for these."
+                    .into()
             }
             Self::LimitReached { per_focus } => {
                 format!("{per_focus} commands are already running in this focus")
@@ -186,6 +224,8 @@ enum StopKind {
 
 struct Active {
     proc: Arc<Proc>,
+    /// Raw output becomes clean text here, once, before anything else sees it.
+    sanitizer: Sanitizer,
     buffer: OutputBuffer,
     live: Live,
     stop: Option<StopKind>,
@@ -196,7 +236,7 @@ struct Active {
 
 /// What of the output the live view still shows.
 struct Live {
-    /// Raw bytes not yet sent.
+    /// Clean text (valid UTF-8) not yet sent.
     pending: Vec<u8>,
     sent: usize,
     budget: usize,
@@ -207,6 +247,8 @@ struct Live {
 }
 
 struct Done {
+    /// Which finish this was (oldest first): the order the memory cap evicts.
+    finished_seq: u64,
     outcome: RunOutcome,
     exit_code: Option<i32>,
     duration_ms: u64,
@@ -259,11 +301,23 @@ impl Run {
     fn is_running(&self) -> bool {
         matches!(self.state, State::Running(_))
     }
+
+    /// Bytes this record holds, as the memory cap counts them.
+    fn retained_bytes(&self) -> usize {
+        let output = match &self.state {
+            State::Running(a) => a.buffer.held_bytes() + a.live.pending.len(),
+            State::Finished(d) => d.output.head.len() + d.output.tail.len(),
+        };
+        self.script.len() + self.cwd.len() + self.tag.len() + output
+    }
 }
 
 #[derive(Default)]
 struct Inner {
     next_seq: u64,
+    next_finished: u64,
+    /// See [`RunLimits::frame_budget`].
+    frame_budget: usize,
     runs: BTreeMap<u64, Run>,
     /// The operator connections that declared `run_command_ui`: the only
     /// place a run frame is ever sent.
@@ -273,6 +327,7 @@ struct Inner {
 
 impl Inner {
     fn send(&self, msg: ServerMsg) {
+        let msg = within_budget(msg, self.frame_budget);
         for tx in self.conns.values() {
             // A closed channel is skipped.
             if !tx.is_closed() {
@@ -306,6 +361,38 @@ impl Inner {
         }
     }
 
+    /// Drop the oldest FINISHED runs (all focuses) until the records hold at
+    /// most `limit` bytes. A running run is never dropped, so the total can
+    /// stay over `limit` while runs are in progress.
+    fn enforce_total(&mut self, limit: usize) {
+        let mut total: usize = self.runs.values().map(Run::retained_bytes).sum();
+        if total <= limit {
+            return;
+        }
+        let mut finished: Vec<(u64, u64)> = self
+            .runs
+            .iter()
+            .filter_map(|(seq, r)| match &r.state {
+                State::Finished(d) => Some((d.finished_seq, *seq)),
+                State::Running(_) => None,
+            })
+            .collect();
+        finished.sort_unstable();
+        for (_, seq) in finished {
+            if total <= limit {
+                break;
+            }
+            if let Some(run) = self.runs.remove(&seq) {
+                total -= run.retained_bytes();
+            }
+        }
+    }
+
+    fn next_finished_seq(&mut self) -> u64 {
+        self.next_finished += 1;
+        self.next_finished
+    }
+
     /// Send every run's pending live output.
     fn flush_all(&mut self, max_frame: usize) {
         let ids: Vec<String> = self
@@ -331,12 +418,9 @@ impl Inner {
             };
             let mut frames = Vec::new();
             loop {
+                // The pending text is clean UTF-8: cut a frame between characters.
                 let cap = a.live.pending.len().min(max_frame.max(4));
-                let mut take = decodable_prefix(&a.live.pending[..cap]);
-                if take == 0 && a.live.closed {
-                    // The view is over: no later byte completes a character.
-                    take = cap;
-                }
+                let take = decodable_prefix(&a.live.pending[..cap]);
                 let omitted = if a.live.closed {
                     a.buffer.lines_after_head()
                 } else {
@@ -373,6 +457,9 @@ struct Shared {
     signals: SignalOps,
     audit: AuditLog,
     inner: Mutex<Inner>,
+    /// Output readers still running (see `process::spawn`: one per run until
+    /// its pipe is let go).
+    readers: AtomicUsize,
 }
 
 impl Shared {
@@ -397,11 +484,15 @@ impl RunManager {
     pub fn new(audit: AuditLog, limits: RunLimits, shell: Shell, signals: SignalOps) -> Self {
         Self {
             shared: Arc::new(Shared {
-                limits,
                 shell,
                 signals,
                 audit,
-                inner: Mutex::new(Inner::default()),
+                inner: Mutex::new(Inner {
+                    frame_budget: limits.frame_budget,
+                    ..Inner::default()
+                }),
+                readers: AtomicUsize::new(0),
+                limits,
             }),
         }
     }
@@ -490,6 +581,7 @@ impl RunManager {
             source: req.source,
             gesture: req.gesture,
             state: State::Finished(Done {
+                finished_seq: inner.next_finished_seq(),
                 outcome: RunOutcome::CouldNotStart,
                 exit_code: None,
                 duration_ms: 0,
@@ -522,11 +614,12 @@ impl RunManager {
                     output: RunOutputWire::default(),
                 });
                 inner.trim_finished(&req.tag, limits.kept_per_focus);
+                inner.enforce_total(limits.total_bytes);
                 drop(inner);
                 sh.record(AuditEvent::RunFinished {
                     run_id: id.clone(),
                     tag: req.audit_tag,
-                    outcome: RunOutcome::CouldNotStart,
+                    outcome: RunOutcome::CouldNotStart.into(),
                     exit_code: None,
                     duration_ms: 0,
                     output_bytes: 0,
@@ -543,6 +636,7 @@ impl RunManager {
         let proc = Arc::new(proc);
         run.state = State::Running(Box::new(Active {
             proc: Arc::clone(&proc),
+            sanitizer: Sanitizer::new(line_cap(limits.max_bytes)),
             buffer: OutputBuffer::new(limits.max_lines, limits.max_bytes),
             live: Live {
                 pending: Vec::new(),
@@ -559,6 +653,7 @@ impl RunManager {
         }));
         inner.runs.insert(seq, run);
         inner.send(started_frame);
+        inner.enforce_total(limits.total_bytes);
         drop(inner);
 
         spawn_threads(&self.shared, id.clone(), proc, child, reader, wake_rx);
@@ -566,9 +661,13 @@ impl RunManager {
     }
 
     /// Stop a running command: SIGINT to its group, SIGKILL after the grace.
+    /// Like `start`, only from a connection that declared `run_command_ui`.
     /// A run that is not running (or unknown) changes nothing.
-    pub fn stop(&self, _cap: &OperatorCap, run_id: &str) -> bool {
+    pub fn stop(&self, _cap: &OperatorCap, conn_key: &str, run_id: &str) -> bool {
         let mut inner = self.shared.lock();
+        if !inner.conns.contains_key(conn_key) {
+            return false;
+        }
         let Some(run) = inner.find_mut(run_id) else {
             return false;
         };
@@ -581,7 +680,15 @@ impl RunManager {
     }
 
     /// An operator connection that declared `run_command_ui` is here: it gets
-    /// every run (running and finished) once, and every frame from now on.
+    /// every run (running and finished) once, then every frame from now on.
+    ///
+    /// The snapshot is `RunCommandSnapshotBegin {runs}`, then exactly `runs`
+    /// frames (running runs first, so Stop is there at once; then finished
+    /// ones, oldest first), each one run whole as a `RunCommandSnapshotRun`, or,
+    /// for a run whose frame would not fit [`RunLimits::frame_budget`], a small
+    /// `RunCommandRunError` naming it; then `RunCommandSnapshotEnd`. All of it
+    /// is queued under the lock before the connection can receive any live
+    /// frame, so nothing is interleaved.
     pub fn attach_conn(&self, conn_key: &str, tx: UnboundedSender<ServerMsg>) {
         let max_frame = self.shared.limits.max_frame_bytes;
         let mut inner = self.shared.lock();
@@ -590,8 +697,23 @@ impl RunManager {
         }
         // What others have not been sent yet would arrive twice here.
         inner.flush_all(max_frame);
-        let runs: Vec<RunInfoWire> = inner.runs.values().map(Run::info).collect();
-        let _ = tx.send(ServerMsg::RunCommandSnapshot { runs });
+        let budget = inner.frame_budget;
+        let running = inner.runs.values().filter(|r| r.is_running());
+        let finished = inner.runs.values().filter(|r| !r.is_running());
+        let order: Vec<&Run> = running.chain(finished).collect();
+        let _ = tx.send(ServerMsg::RunCommandSnapshotBegin {
+            runs: order.len() as u64,
+        });
+        let (mut delivered, mut failed) = (0u64, 0u64);
+        for run in order {
+            let frame = within_budget(ServerMsg::RunCommandSnapshotRun { run: run.info() }, budget);
+            match frame {
+                ServerMsg::RunCommandSnapshotRun { .. } => delivered += 1,
+                _ => failed += 1,
+            }
+            let _ = tx.send(frame);
+        }
+        let _ = tx.send(ServerMsg::RunCommandSnapshotEnd { delivered, failed });
         inner.conns.insert(conn_key.to_string(), tx);
     }
 
@@ -609,9 +731,17 @@ impl RunManager {
         self.shared.lock().conns.contains_key(conn_key)
     }
 
-    /// Every run, as a connection that declares `run_command_ui` is shown them.
+    /// Every run (tests: what the records hold now).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn snapshot(&self) -> Vec<RunInfoWire> {
         self.shared.lock().runs.values().map(Run::info).collect()
+    }
+
+    /// Output readers still running (tests: none is left once a run's pipe is
+    /// let go).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_readers(&self) -> usize {
+        self.shared.readers.load(Ordering::SeqCst)
     }
 
     /// Daemon shutdown: SIGHUP every run's group, SIGKILL what is still there
@@ -659,25 +789,34 @@ fn spawn_threads(
     wake_rx: mpsc::Receiver<()>,
 ) {
     let (done_tx, done_rx) = mpsc::channel::<()>();
+    // Set by the waiter when the drain wait passed with the pipe still held
+    // (by a process that left the group): the reader lets go.
+    let abandon = Arc::new(AtomicBool::new(false));
 
     // Reader.
     let for_reader = Arc::clone(shared);
     let reader_id = id.clone();
+    let reader_abandon = Arc::clone(&abandon);
+    for_reader.readers.fetch_add(1, Ordering::SeqCst);
     let spawned = std::thread::Builder::new()
         .name("run-reader".into())
         .spawn(move || {
+            let _alive = ReaderGuard(Arc::clone(&for_reader));
             let mut buf = vec![0u8; READ_CHUNK];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => on_output(&for_reader, &reader_id, &buf[..n]),
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(_) => break,
+            while !reader_abandon.load(Ordering::SeqCst) {
+                match process::read_some(&mut reader, &mut buf, READER_POLL_MS) {
+                    Ok(process::Read1::Data(n)) => on_output(&for_reader, &reader_id, &buf[..n]),
+                    Ok(process::Read1::Idle) => {}
+                    Ok(process::Read1::Eof) | Err(_) => break,
                 }
             }
+            // Leaving drops `reader`: our end of the pipe is closed.
             let _ = done_tx.send(());
         });
     let reader_ok = spawned.is_ok();
+    if !reader_ok {
+        shared.readers.fetch_sub(1, Ordering::SeqCst);
+    }
 
     // Waiter: reaps the shell, then finishes the record.
     let for_waiter = Arc::clone(shared);
@@ -687,8 +826,8 @@ fn spawn_threads(
         .name("run-waiter".into())
         .spawn(move || {
             let code = waiter_proc.wait_and_reap(&mut child);
-            if reader_ok {
-                let _ = done_rx.recv_timeout(DRAIN_WAIT);
+            if reader_ok && done_rx.recv_timeout(DRAIN_WAIT).is_err() {
+                abandon.store(true, Ordering::SeqCst);
             }
             finish(&for_waiter, &waiter_id, code);
             waiter_proc.wake();
@@ -713,6 +852,15 @@ fn spawn_threads(
     }
 }
 
+/// Counts a reader thread while it lives.
+struct ReaderGuard(Arc<Shared>);
+
+impl Drop for ReaderGuard {
+    fn drop(&mut self) {
+        self.0.readers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn on_output(shared: &Arc<Shared>, id: &str, bytes: &[u8]) {
     let max_frame = shared.limits.max_frame_bytes;
     let mut inner = shared.lock();
@@ -722,13 +870,17 @@ fn on_output(shared: &Arc<Shared>, id: &str, bytes: &[u8]) {
     let State::Running(a) = &mut run.state else {
         return;
     };
+    // Everything past here, the live view included, sees clean text only.
+    let clean = a.sanitizer.push(bytes);
+    let bytes = clean.as_bytes();
     a.buffer.push(bytes);
     if !a.live.closed {
         let room = a
             .live
             .budget
             .saturating_sub(a.live.sent + a.live.pending.len());
-        let take = bytes.len().min(room);
+        // Cut between characters: the live view is text.
+        let take = decodable_prefix(&bytes[..bytes.len().min(room)]);
         a.live.pending.extend_from_slice(&bytes[..take]);
         if a.buffer.head_full() || take < bytes.len() || room == take {
             a.live.closed = true;
@@ -800,10 +952,13 @@ fn finish(shared: &Arc<Shared>, id: &str, code: Option<i32>) {
         else {
             return;
         };
+        let finished_seq = inner.next_finished_seq();
         let run = inner.runs.get_mut(&seq).expect("run found above");
         let State::Running(a) = &mut run.state else {
             return;
         };
+        let rest = a.sanitizer.finish();
+        a.buffer.push(rest.as_bytes());
         a.buffer.finish();
         let outcome = match a.stop {
             None => RunOutcome::Exit,
@@ -815,7 +970,7 @@ fn finish(shared: &Arc<Shared>, id: &str, code: Option<i32>) {
         let audit = AuditEvent::RunFinished {
             run_id: id.to_string(),
             tag: run.audit_tag.clone(),
-            outcome,
+            outcome: outcome.into(),
             exit_code: code,
             duration_ms,
             output_bytes: a.buffer.raw_bytes(),
@@ -823,6 +978,7 @@ fn finish(shared: &Arc<Shared>, id: &str, code: Option<i32>) {
         };
         let tag = run.tag.clone();
         run.state = State::Finished(Done {
+            finished_seq,
             outcome,
             exit_code: code,
             duration_ms,
@@ -836,6 +992,7 @@ fn finish(shared: &Arc<Shared>, id: &str, code: Option<i32>) {
             output,
         });
         inner.trim_finished(&tag, limits.kept_per_focus);
+        inner.enforce_total(limits.total_bytes);
         audit
     };
     shared.record(audit);
@@ -844,4 +1001,61 @@ fn finish(shared: &Arc<Shared>, id: &str, code: Option<i32>) {
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `msg`, or, when its encoded JSON could be over `budget`, a small
+/// `RunCommandRunError` naming the run: a run frame is never left to the
+/// connection's silent drop. The size is the text's exact encoded length (a
+/// control byte costs six, a quote or a newline two) plus a fixed allowance
+/// for the other fields, so nothing is serialised to check it.
+fn within_budget(msg: ServerMsg, budget: usize) -> ServerMsg {
+    let (run_id, size) = match &msg {
+        ServerMsg::RunCommandStarted {
+            run_id,
+            tag,
+            script,
+            cwd,
+            ..
+        } => (run_id, json_len(tag) + json_len(script) + json_len(cwd)),
+        ServerMsg::RunCommandOutput { run_id, text, .. } => (run_id, json_len(text)),
+        ServerMsg::RunCommandFinished { run_id, output, .. } => {
+            (run_id, json_len(&output.head) + json_len(&output.tail))
+        }
+        ServerMsg::RunCommandSnapshotRun { run } => (&run.run_id, run_info_len(run)),
+        _ => return msg,
+    };
+    if size + FRAME_OTHER_FIELDS <= budget {
+        return msg;
+    }
+    warn!(run_id = %run_id, "run frame over the frame budget; sending an error frame");
+    ServerMsg::RunCommandRunError {
+        run_id: run_id.clone(),
+        code: FRAME_TOO_LARGE.into(),
+    }
+}
+
+/// What the fields of a run frame that are not the text can take, encoded:
+/// ids, the timestamp, the enums, the counts and the keys.
+const FRAME_OTHER_FIELDS: usize = 4 * 1024;
+
+fn run_info_len(run: &RunInfoWire) -> usize {
+    json_len(&run.run_id)
+        + json_len(&run.tag)
+        + json_len(&run.script)
+        + json_len(&run.cwd)
+        + json_len(&run.output.head)
+        + json_len(&run.output.tail)
+}
+
+/// The bytes `s` takes as a JSON string's content (`serde_json`): a quote, a
+/// backslash and `\n \r \t \b \f` take two, any other control character
+/// six, everything else (non-ASCII included) its own length.
+pub fn json_len(s: &str) -> usize {
+    s.bytes()
+        .map(|b| match b {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+            0..=0x1f => 6,
+            _ => 1,
+        })
+        .sum()
 }

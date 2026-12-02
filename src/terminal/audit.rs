@@ -70,6 +70,30 @@ impl RefusalChannel {
     }
 }
 
+/// How a run ended, as the audit names it: the wire's [`RunOutcome`], and
+/// `daemon_restarted` for a run the daemon lost track of (written by the next
+/// daemon's start, for a `run_started` that never got its `run_finished`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunAuditOutcome {
+    Exit,
+    Stopped,
+    TimedOut,
+    CouldNotStart,
+    DaemonRestarted,
+}
+
+impl From<RunOutcome> for RunAuditOutcome {
+    fn from(o: RunOutcome) -> Self {
+        match o {
+            RunOutcome::Exit => Self::Exit,
+            RunOutcome::Stopped => Self::Stopped,
+            RunOutcome::TimedOut => Self::TimedOut,
+            RunOutcome::CouldNotStart => Self::CouldNotStart,
+        }
+    }
+}
+
 /// Who asked for a remote shell: `user` or `focus` (with the focus `tag`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AuditRequester {
@@ -359,7 +383,7 @@ pub enum AuditEvent {
     RunFinished {
         run_id: String,
         tag: String,
-        outcome: RunOutcome,
+        outcome: RunAuditOutcome,
         exit_code: Option<i32>,
         duration_ms: u64,
         output_bytes: u64,
@@ -491,6 +515,31 @@ impl AuditLog {
     /// The live file, if this log records anything.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// The files a restart looks back over, oldest first: the newest rotated
+    /// file (a run can start just before a rotation) and the live one. Only
+    /// those that exist.
+    pub fn recent_files(&self) -> Vec<PathBuf> {
+        let Some(path) = &self.path else {
+            return Vec::new();
+        };
+        let stem = stem_of(path);
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let newest = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                rotated_order(&stem, &name).map(|key| (key, e.path()))
+            })
+            .max();
+        newest
+            .map(|(_, p)| p)
+            .into_iter()
+            .chain(path.exists().then(|| path.clone()))
+            .collect()
     }
 
     /// Append one event as one line, rotating first if the line would push

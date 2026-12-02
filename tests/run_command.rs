@@ -136,8 +136,26 @@ fn the_run_frames_are_tagged_snake_case_like_the_terminal_frames() {
             "run_command_refused",
         ),
         (
-            ServerMsg::RunCommandSnapshot { runs: vec![info] },
-            "run_command_snapshot",
+            ServerMsg::RunCommandSnapshotBegin { runs: 1 },
+            "run_command_snapshot_begin",
+        ),
+        (
+            ServerMsg::RunCommandSnapshotRun { run: info },
+            "run_command_snapshot_run",
+        ),
+        (
+            ServerMsg::RunCommandSnapshotEnd {
+                delivered: 1,
+                failed: 0,
+            },
+            "run_command_snapshot_end",
+        ),
+        (
+            ServerMsg::RunCommandRunError {
+                run_id: "r".into(),
+                code: "frame_too_large".into(),
+            },
+            "run_command_run_error",
         ),
     ];
     for (frame, want) in frames {
@@ -683,9 +701,12 @@ async fn an_operator_connection_that_did_not_declare_run_command_ui_cannot_start
     assert_eq!(audited[0]["code"], "run_command_forbidden");
     assert_eq!(audited[0]["channel"], "ipc");
     assert!(
-        !app.log
-            .iter()
-            .any(|m| matches!(m, ServerMsg::RunCommandSnapshot { .. })),
+        !app.log.iter().any(|m| matches!(
+            m,
+            ServerMsg::RunCommandSnapshotBegin { .. }
+                | ServerMsg::RunCommandSnapshotRun { .. }
+                | ServerMsg::RunCommandSnapshotEnd { .. }
+        )),
         "a connection that did not declare run_command_ui is sent no run snapshot"
     );
 }
@@ -1132,4 +1153,171 @@ async fn a_second_ui_connection_gets_the_same_run_frames_as_the_first() {
         .log
         .iter()
         .any(|m| matches!(m, ServerMsg::RunCommandRefused { .. })));
+}
+
+// ── the remote-shell refusal: a reminder, matched across a continuation ──────
+
+/// `aws ecs execute-command` over two lines, built from pieces so this file
+/// never holds the whole command on one line.
+fn split_ecs_command() -> String {
+    let (service, verb) = ("aws ecs", "execute");
+    format!("{service} \\\n{verb}-command --cluster c --task t --interactive --command /bin/sh")
+}
+
+#[tokio::test]
+async fn a_remote_shell_command_split_by_a_backslash_continuation_is_refused_and_nothing_starts() {
+    let d = Daemon::start(&[Peer::App]).await;
+    let mut app = d.app().await;
+    let req = app.start(TAG, &split_ecs_command(), Some(&d.work)).await;
+    let (code, detail) = app.refusal(&req).await;
+    assert_eq!(code, "remote_shell_command");
+    let detail = detail.to_lowercase();
+    assert!(detail.contains("reminder"), "{detail}");
+    assert!(detail.contains("not a security control"), "{detail}");
+    app.sync().await;
+    assert_eq!(d.invocation_count(), 0, "nothing started");
+    assert!(d.terminals.lock().unwrap().runs().snapshot().is_empty());
+    let audited = refusal_lines(&d);
+    assert_eq!(audited.len(), 1);
+    assert_eq!(audited[0]["code"], "remote_shell_command");
+}
+
+#[tokio::test]
+async fn ssh_and_docker_exec_are_started_the_remote_shell_check_is_a_guard_rail() {
+    let d = Daemon::start(&[Peer::App]).await;
+    let mut app = d.app().await;
+    // Functions stand in for the programs, so nothing leaves the machine.
+    let (_, fin) = app
+        .run(
+            "ssh() { echo \"would ssh $*\"; }\nssh prod-host\ndocker() { echo \"would docker $*\"; }\ndocker exec -it web sh",
+            Some(&d.work),
+        )
+        .await;
+    assert_eq!(fin.outcome, RunOutcome::Exit);
+    assert_eq!(
+        fin.output.head,
+        "would ssh prod-host\nwould docker exec -it web sh\n"
+    );
+}
+
+// ── Stop is for the connection that declared run_command_ui ──────────────────
+
+#[tokio::test]
+async fn a_stop_from_an_operator_connection_that_did_not_declare_run_command_ui_does_nothing() {
+    let d = Daemon::start(&[Peer::App, Peer::App]).await;
+    let mut viewer = d.app().await;
+    let mut other = d.app_without_run_ui().await;
+    let req = viewer.start(TAG, "echo up\nsleep 600", Some(&d.work)).await;
+    let id = viewer.started(&req).await;
+    viewer
+        .wait_since(0, "the run's first output", |m| {
+            matches!(m, ServerMsg::RunCommandOutput { run_id, text, .. } if *run_id == id && text.contains("up"))
+        })
+        .await;
+
+    other.stop(&id).await;
+    other.sync().await;
+    viewer.settle_ms(800).await;
+    assert!(
+        !viewer
+            .log
+            .iter()
+            .any(|m| matches!(m, ServerMsg::RunCommandFinished { .. })),
+        "the run was stopped by a connection that did not declare run_command_ui"
+    );
+    let records = d.terminals.lock().unwrap().runs().snapshot();
+    assert_eq!(records.len(), 1);
+    assert!(records[0].outcome.is_none(), "it keeps running");
+
+    // The connection that declared it can stop it.
+    viewer.stop(&id).await;
+    assert_eq!(viewer.finished(&id).await.outcome, RunOutcome::Stopped);
+}
+
+// ── refusal reports and budgets ──────────────────────────────────────────────
+
+async fn report(app: &mut Unix, op: &str, channel: &str, times: usize) {
+    for _ in 0..times {
+        app.send(&ClientMsg::RunCommandRefusalReport {
+            op: op.into(),
+            channel: channel.into(),
+        })
+        .await;
+    }
+}
+
+fn written(d: &Daemon, code: &str, channel: &str) -> usize {
+    d.audit()
+        .iter()
+        .filter(|l| l["event"] == "run_refused" && l["code"] == code && l["channel"] == channel)
+        .count()
+}
+
+#[tokio::test]
+async fn a_refusal_report_naming_another_channel_is_audited_as_app_control() {
+    let d = Daemon::start(&[Peer::App]).await;
+    let mut app = d.app().await;
+    for channel in ["tcp", "mcp", "ipc", "app_control", "nonsense"] {
+        report(&mut app, "run", channel, 1).await;
+    }
+    app.sync().await;
+    assert_eq!(
+        written(&d, "person_only_gate_run", "app_control"),
+        5,
+        "every report is the app's own: audited app_control whatever channel it names"
+    );
+    for other in ["tcp", "mcp", "ipc"] {
+        assert_eq!(
+            written(&d, "person_only_gate_run", other),
+            0,
+            "a report must not be audited as {other}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn neither_a_flood_of_other_peers_refusals_nor_of_reports_hides_the_apps_own_refusal() {
+    let d = Daemon::start(&[Peer::App, Peer::Script]).await;
+    let mut app = d.app().await;
+    let mut script = d.script().await;
+    let flood = MAX_REFUSALS_PER_WINDOW as usize + 30;
+
+    // A local process that is not the app is refused over and over.
+    for _ in 0..flood {
+        script.start(TAG, "echo hi", Some(&d.work)).await;
+    }
+    script.sync().await;
+    assert_eq!(
+        written(&d, "run_command_forbidden", "ipc"),
+        MAX_REFUSALS_PER_WINDOW as usize,
+        "its refusals are capped"
+    );
+
+    // The app's own refused start is still written.
+    let req = app.start(TAG, "  ", Some(&d.work)).await;
+    assert_eq!(app.refusal(&req).await.0, "empty_command");
+    app.sync().await;
+    assert_eq!(
+        written(&d, "empty_command", "ipc"),
+        1,
+        "the flood from the other peer did not use up the app's budget"
+    );
+
+    // Reports that name the ipc channel do not use it up either.
+    report(&mut app, "run", "ipc", flood).await;
+    app.sync().await;
+    assert_eq!(
+        written(&d, "person_only_gate_run", "app_control"),
+        MAX_REFUSALS_PER_WINDOW as usize,
+        "reports are capped in their own budget"
+    );
+    assert_eq!(written(&d, "person_only_gate_run", "ipc"), 0);
+    let req = app.start(TAG, "\n", Some(&d.work)).await;
+    assert_eq!(app.refusal(&req).await.0, "empty_command");
+    app.sync().await;
+    assert_eq!(
+        written(&d, "empty_command", "ipc"),
+        2,
+        "the app's refusal is written after a flood of reports"
+    );
 }

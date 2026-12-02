@@ -9,7 +9,9 @@
 //! 1. the verified operator connection that started it (`run_command_ui`):
 //!    the only one that may see the canary;
 //! 2. a second verified operator connection that did not declare `run_command_ui`;
-//! 3. a plain local peer, and one that merely claims to be the app;
+//! 3. a plain local peer, and one that merely claims to be the app, and a
+//!    verified app connection whose capability was revoked by a failed
+//!    re-check (the queued-frames case is `tests/run_command_revoked.rs`);
 //! 4. a TCP peer;
 //! 5. a paired phone over the WebSocket listener;
 //! 6. a live session in the same focus (a stub whose stdin is captured);
@@ -47,6 +49,10 @@ mod rig;
 mod ws;
 use rig::*;
 
+/// The pid the revoked connection is accepted with (the others share the
+/// app's own).
+const REVOKED_PID: i32 = 9001;
+
 /// Everything one run left behind, and where.
 struct Observed {
     d: Daemon,
@@ -63,6 +69,10 @@ struct Observed {
     nonui: Unix,
     plain: Unix,
     pretender: Unix,
+    /// A verified app connection that declared `run_command_ui` and then
+    /// failed its re-check; `revoked_at` is where its log stood after that.
+    revoked: Unix,
+    revoked_at: usize,
     tcp: Tcp,
     paired: ws::Conn,
     /// The JSON of every frame on the daemon's broadcast channel from before
@@ -118,9 +128,16 @@ async fn connect_paired(d: &Daemon) -> ws::Conn {
 /// was going to arrive has.
 async fn scenario() -> Observed {
     ws::install_log_capture();
-    // Peers in connect order: the starter, a second app, two plain processes.
+    // Peers in connect order: the starter, a second app, two plain processes,
+    // and an app that will fail its re-check.
     let d = Daemon::start_with(
-        &[Peer::App, Peer::App, Peer::Script, Peer::Script],
+        &[
+            Peer::App,
+            Peer::App,
+            Peer::Script,
+            Peer::Script,
+            Peer::AppPid(REVOKED_PID),
+        ],
         Opts {
             ws: true,
             ..Opts::default()
@@ -131,6 +148,14 @@ async fn scenario() -> Observed {
     let mut nonui = d.app_without_run_ui().await;
     let mut plain = d.script().await;
     let mut pretender = d.script_claiming_app_and_run_ui().await;
+    // The verified app, declaring `run_command_ui`, until it fails the check
+    // the daemon makes before acting on a start or stop: its capability is
+    // revoked, and it must see nothing of what runs from then on.
+    let mut revoked = d.app().await;
+    d.verifier.fail(REVOKED_PID);
+    revoked.stop("no-such-run").await;
+    revoked.sync().await;
+    let revoked_at = revoked.mark();
     let mut tcp = d.tcp().await;
     let mut paired = connect_paired(&d).await;
     let mut broadcast_rx = d.server.tx.subscribe();
@@ -190,7 +215,8 @@ async fn scenario() -> Observed {
             Err(_) => break,
         }
     }
-    for c in [&mut nonui, &mut plain, &mut pretender] {
+    revoked.sync().await;
+    for c in [&mut nonui, &mut plain, &mut pretender, &mut revoked] {
         c.settle_ms(150).await;
     }
     tcp.settle_ms(150).await;
@@ -209,6 +235,8 @@ async fn scenario() -> Observed {
         nonui,
         plain,
         pretender,
+        revoked,
+        revoked_at,
         tcp,
         paired,
         broadcast,
@@ -338,8 +366,9 @@ async fn the_network_peer_filter_withholds_a_run_frame_even_if_one_were_broadcas
             code: inject.clone(),
             detail: inject.clone(),
         },
-        ServerMsg::RunCommandSnapshot {
-            runs: vec![RunInfoWire {
+        ServerMsg::RunCommandSnapshotBegin { runs: 1 },
+        ServerMsg::RunCommandSnapshotRun {
+            run: RunInfoWire {
                 run_id: "injected".into(),
                 tag: TAG.into(),
                 script: inject.clone(),
@@ -351,7 +380,16 @@ async fn the_network_peer_filter_withholds_a_run_frame_even_if_one_were_broadcas
                 exit_code: Some(0),
                 duration_ms: Some(1),
                 output,
-            }],
+            },
+        },
+        ServerMsg::RunCommandSnapshotEnd {
+            delivered: 1,
+            failed: 0,
+        },
+        ServerMsg::RunCommandRunError {
+            // The id is the one text field of this frame.
+            run_id: inject.clone(),
+            code: "frame_too_large".into(),
         },
     ] {
         d.server.broadcast(frame);
@@ -378,8 +416,9 @@ async fn the_network_peer_filter_withholds_a_run_frame_even_if_one_were_broadcas
             .iter()
             .filter(|r| contains(r, &inject))
             .count(),
-        5,
-        "all five injected frames reach a local subscriber"
+        // Eight frames are injected; the snapshot's begin and end carry no text.
+        6,
+        "every injected frame that carries the marker reaches a local subscriber"
     );
     assert!(
         !tcp.raw[tcp_from..].iter().any(|r| contains(r, &inject)),
@@ -424,8 +463,9 @@ fn every_run_frame_is_local_only_and_withheld_from_every_network_trust() {
             code: "run_command_forbidden".into(),
             detail: "no".into(),
         },
-        ServerMsg::RunCommandSnapshot {
-            runs: vec![RunInfoWire {
+        ServerMsg::RunCommandSnapshotBegin { runs: 1 },
+        ServerMsg::RunCommandSnapshotRun {
+            run: RunInfoWire {
                 run_id: "r".into(),
                 tag: "ordinary-focus".into(),
                 script: "ls".into(),
@@ -441,7 +481,15 @@ fn every_run_frame_is_local_only_and_withheld_from_every_network_trust() {
                     tail: String::new(),
                     omitted_lines: 0,
                 },
-            }],
+            },
+        },
+        ServerMsg::RunCommandSnapshotEnd {
+            delivered: 1,
+            failed: 0,
+        },
+        ServerMsg::RunCommandRunError {
+            run_id: "r".into(),
+            code: "frame_too_large".into(),
         },
     ];
     let tags = SensitiveTags::in_memory();
@@ -537,6 +585,18 @@ async fn a_plain_local_peer_never_sees_a_run() {
         );
         o.assert_clean(who, &c.raw);
     }
+}
+
+#[tokio::test]
+async fn an_operator_connection_that_failed_its_re_check_never_sees_a_run() {
+    let o = scenario().await;
+    assert!(
+        !o.revoked.log[o.revoked_at..].iter().any(is_run_frame),
+        "a revoked operator connection was sent a run frame: {}",
+        o.revoked.summary()
+    );
+    // Nothing of the run is anywhere in what it was sent, from the start.
+    o.assert_clean("the revoked operator connection", &o.revoked.raw);
 }
 
 // ── the session in the focus ─────────────────────────────────────────────────
@@ -697,8 +757,8 @@ async fn a_finished_run_reaches_a_later_connection_only_through_its_own_snapshot
     );
     assert_eq!(
         late.log.iter().filter(|m| is_run_frame(m)).count(),
-        1,
-        "only the snapshot: {}",
+        3,
+        "only the snapshot (begin, one run, end): {}",
         late.summary()
     );
 

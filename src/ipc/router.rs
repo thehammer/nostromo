@@ -292,7 +292,10 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::RunCommandOutput { .. }
         | ServerMsg::RunCommandFinished { .. }
         | ServerMsg::RunCommandRefused { .. }
-        | ServerMsg::RunCommandSnapshot { .. }
+        | ServerMsg::RunCommandSnapshotBegin { .. }
+        | ServerMsg::RunCommandSnapshotRun { .. }
+        | ServerMsg::RunCommandSnapshotEnd { .. }
+        | ServerMsg::RunCommandRunError { .. }
         | ServerMsg::RemoteShellTargets { .. }
         | ServerMsg::RemoteShellResolved { .. }
         | ServerMsg::DaemonReconnected

@@ -182,36 +182,57 @@ fn server_frames() -> Vec<(&'static str, ServerMsg)> {
             },
         ),
         (
-            "frame-run-command-snapshot.json",
-            ServerMsg::RunCommandSnapshot {
-                runs: vec![
-                    RunInfoWire {
-                        run_id: OTHER_RUN.into(),
-                        tag: "cody-fixture".into(),
-                        script: "sleep 600".into(),
-                        cwd: "/Users/example".into(),
-                        started_at: started_at(),
-                        source: RunSource::Typed,
-                        gesture: RunGesture::Modal,
-                        outcome: None,
-                        exit_code: None,
-                        duration_ms: None,
-                        output: RunOutputWire::default(),
-                    },
-                    RunInfoWire {
-                        run_id: RUN.into(),
-                        tag: "cody-fixture".into(),
-                        script: "false".into(),
-                        cwd: "/Users/example".into(),
-                        started_at: started_at(),
-                        source: RunSource::Typed,
-                        gesture: RunGesture::Modal,
-                        outcome: Some(RunOutcome::Exit),
-                        exit_code: Some(1),
-                        duration_ms: Some(12),
-                        output: output(),
-                    },
-                ],
+            "frame-run-command-snapshot-begin.json",
+            ServerMsg::RunCommandSnapshotBegin { runs: 2 },
+        ),
+        (
+            "frame-run-command-snapshot-run-running.json",
+            ServerMsg::RunCommandSnapshotRun {
+                run: RunInfoWire {
+                    run_id: OTHER_RUN.into(),
+                    tag: "cody-fixture".into(),
+                    script: "sleep 600".into(),
+                    cwd: "/Users/example".into(),
+                    started_at: started_at(),
+                    source: RunSource::Typed,
+                    gesture: RunGesture::Modal,
+                    outcome: None,
+                    exit_code: None,
+                    duration_ms: None,
+                    output: RunOutputWire::default(),
+                },
+            },
+        ),
+        (
+            "frame-run-command-snapshot-run-finished.json",
+            ServerMsg::RunCommandSnapshotRun {
+                run: RunInfoWire {
+                    run_id: RUN.into(),
+                    tag: "cody-fixture".into(),
+                    script: "false".into(),
+                    cwd: "/Users/example".into(),
+                    started_at: started_at(),
+                    source: RunSource::Typed,
+                    gesture: RunGesture::Modal,
+                    outcome: Some(RunOutcome::Exit),
+                    exit_code: Some(1),
+                    duration_ms: Some(12),
+                    output: output(),
+                },
+            },
+        ),
+        (
+            "frame-run-command-snapshot-end.json",
+            ServerMsg::RunCommandSnapshotEnd {
+                delivered: 1,
+                failed: 1,
+            },
+        ),
+        (
+            "frame-run-command-run-error.json",
+            ServerMsg::RunCommandRunError {
+                run_id: OTHER_RUN.into(),
+                code: "frame_too_large".into(),
             },
         ),
     ]

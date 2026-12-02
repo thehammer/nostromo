@@ -932,7 +932,10 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         | ServerMsg::RunCommandOutput { .. }
         | ServerMsg::RunCommandFinished { .. }
         | ServerMsg::RunCommandRefused { .. }
-        | ServerMsg::RunCommandSnapshot { .. } => ServerClass::LocalOnly,
+        | ServerMsg::RunCommandSnapshotBegin { .. }
+        | ServerMsg::RunCommandSnapshotRun { .. }
+        | ServerMsg::RunCommandSnapshotEnd { .. }
+        | ServerMsg::RunCommandRunError { .. } => ServerClass::LocalOnly,
 
         // Remote shells: the vocabulary names clusters' projects and services,
         // and the confirm request and its outcome name a production target and
@@ -6200,9 +6203,13 @@ mod tests {
                 },
             ),
             (
-                "run_command_snapshot",
-                ServerMsg::RunCommandSnapshot {
-                    runs: vec![RunInfoWire {
+                "run_command_snapshot_begin",
+                ServerMsg::RunCommandSnapshotBegin { runs: 1 },
+            ),
+            (
+                "run_command_snapshot_run",
+                ServerMsg::RunCommandSnapshotRun {
+                    run: RunInfoWire {
                         run_id: "r1".into(),
                         tag: "x1".into(),
                         script: "ls".into(),
@@ -6214,7 +6221,21 @@ mod tests {
                         exit_code: None,
                         duration_ms: None,
                         output: RunOutputWire::default(),
-                    }],
+                    },
+                },
+            ),
+            (
+                "run_command_snapshot_end",
+                ServerMsg::RunCommandSnapshotEnd {
+                    delivered: 1,
+                    failed: 0,
+                },
+            ),
+            (
+                "run_command_run_error",
+                ServerMsg::RunCommandRunError {
+                    run_id: "r1".into(),
+                    code: "frame_too_large".into(),
                 },
             ),
         ]
@@ -6224,7 +6245,7 @@ mod tests {
     fn every_run_command_server_frame_is_local_only_and_never_reaches_a_network_peer() {
         let tags = SensitiveTags::in_memory();
         let frames = run_command_server_frames();
-        assert_eq!(frames.len(), 5, "one fixture per RunCommand server frame");
+        assert_eq!(frames.len(), 8, "one fixture per RunCommand server frame");
         for (name, msg) in frames {
             assert_eq!(classify_server_msg(&msg), ServerClass::LocalOnly, "{name}");
             for trust in [PeerTrust::Tcp, PeerTrust::Paired, PeerTrust::Routed] {

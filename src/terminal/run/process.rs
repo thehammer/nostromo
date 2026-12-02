@@ -1,6 +1,7 @@
 //! Spawning a run's shell and signalling it safely.
 
-use std::io::{self, PipeReader};
+use std::io::{self, PipeReader, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -90,6 +91,9 @@ pub(super) fn spawn(
     wake: Sender<()>,
 ) -> io::Result<Spawned> {
     let (reader, writer) = io::pipe()?;
+    // Our end never blocks: the reader polls it, so it can let go of the pipe
+    // while a process that left the group still holds the other end.
+    set_nonblocking(&reader)?;
     let mut cmd = Command::new(shell);
     cmd.arg("-l").arg("-c").arg(script);
     cmd.current_dir(cwd);
@@ -115,4 +119,66 @@ pub(super) fn spawn(
         child,
         reader,
     })
+}
+
+fn set_nonblocking(reader: &PipeReader) -> io::Result<()> {
+    let fd = reader.as_raw_fd();
+    // SAFETY: `fd` is a descriptor `reader` owns for the whole call.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: as above; this changes only the descriptor's own status flags.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// What one look at the output pipe found.
+pub(super) enum Read1 {
+    Data(usize),
+    /// Every writer is gone and everything was read.
+    Eof,
+    /// Nothing arrived in the wait.
+    Idle,
+}
+
+/// Wait up to `wait_ms` for the pipe to have something, and read it.
+pub(super) fn read_some(
+    reader: &mut PipeReader,
+    buf: &mut [u8],
+    wait_ms: i32,
+) -> io::Result<Read1> {
+    let mut fds = libc::pollfd {
+        fd: reader.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid `pollfd` for the one descriptor counted.
+    let ready = unsafe { libc::poll(&mut fds, 1, wait_ms) };
+    if ready < 0 {
+        let e = io::Error::last_os_error();
+        return if e.kind() == io::ErrorKind::Interrupted {
+            Ok(Read1::Idle)
+        } else {
+            Err(e)
+        };
+    }
+    if ready == 0 {
+        return Ok(Read1::Idle);
+    }
+    match reader.read(buf) {
+        Ok(0) => Ok(Read1::Eof),
+        Ok(n) => Ok(Read1::Data(n)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(Read1::Idle)
+        }
+        Err(e) => Err(e),
+    }
 }

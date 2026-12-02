@@ -15,17 +15,19 @@
 
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::os::fd::BorrowedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use nostromo::ipc::codec::{read_frame, write_frame};
 use nostromo::ipc::decisions::DecisionRegistry;
 use nostromo::ipc::pane_registry::PaneRegistry;
 use nostromo::ipc::peer_verify::testing::{app_info, script_info, FakePeerVerifier};
-use nostromo::ipc::peer_verify::PeerInfo;
+use nostromo::ipc::peer_verify::{PeerInfo, PeerVerifier};
 use nostromo::ipc::protocol::{
     ClientMsg, RunGesture, RunOutcome, RunOutputWire, ServerMsg, Topic, PROTOCOL_VERSION,
 };
@@ -217,7 +219,10 @@ pub fn is_run_frame(m: &ServerMsg) -> bool {
             | ServerMsg::RunCommandOutput { .. }
             | ServerMsg::RunCommandFinished { .. }
             | ServerMsg::RunCommandRefused { .. }
-            | ServerMsg::RunCommandSnapshot { .. }
+            | ServerMsg::RunCommandSnapshotBegin { .. }
+            | ServerMsg::RunCommandSnapshotRun { .. }
+            | ServerMsg::RunCommandSnapshotEnd { .. }
+            | ServerMsg::RunCommandRunError { .. }
     )
 }
 
@@ -512,21 +517,81 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Client<S> {
         self.log.iter().filter(|m| is_run_frame(m)).collect()
     }
 
-    /// The first `run_command_snapshot` at or after `from`.
+    /// The first whole snapshot (`Begin` .. `End`) at or after log index
+    /// `from`, waiting for it. Checks the count contract: exactly `Begin.runs`
+    /// run-or-error frames between the two, no other run frame among them, and
+    /// `End` adding up (`delivered + failed == runs`, both true).
+    pub async fn snapshot_whole_since(&mut self, from: usize) -> WholeSnapshot {
+        let (begin_at, begin) = self
+            .wait_since(from, "run_command_snapshot_begin", |m| {
+                matches!(m, ServerMsg::RunCommandSnapshotBegin { .. })
+            })
+            .await;
+        let ServerMsg::RunCommandSnapshotBegin { runs: promised } = begin else {
+            unreachable!()
+        };
+        let (end_at, end) = self
+            .wait_since(begin_at + 1, "run_command_snapshot_end", |m| {
+                matches!(m, ServerMsg::RunCommandSnapshotEnd { .. })
+            })
+            .await;
+        let ServerMsg::RunCommandSnapshotEnd { delivered, failed } = end else {
+            unreachable!()
+        };
+        let mut snap = WholeSnapshot {
+            promised,
+            begin_at,
+            end_at,
+            runs: Vec::new(),
+            failed: Vec::new(),
+        };
+        for m in &self.log[begin_at + 1..end_at] {
+            match m {
+                ServerMsg::RunCommandSnapshotRun { run } => snap.runs.push(run.clone()),
+                ServerMsg::RunCommandRunError { run_id, code } => {
+                    assert_eq!(code, "frame_too_large", "the only reason a run is missing");
+                    snap.failed.push(run_id.clone());
+                }
+                other => assert!(
+                    !is_run_frame(other),
+                    "a run frame was interleaved in the snapshot: {}",
+                    msg_type(other)
+                ),
+            }
+        }
+        assert_eq!(
+            snap.runs.len() + snap.failed.len(),
+            promised as usize,
+            "Begin promised {promised} frames; frames: [{}]",
+            self.summary()
+        );
+        assert_eq!(delivered, snap.runs.len() as u64, "End.delivered is true");
+        assert_eq!(failed, snap.failed.len() as u64, "End.failed is true");
+        assert_eq!(delivered + failed, promised, "End adds up to Begin");
+        snap
+    }
+
+    /// The runs of the first whole snapshot at or after `from` (the contract
+    /// of [`Self::snapshot_whole_since`] is checked on the way).
     pub async fn snapshot_since(
         &mut self,
         from: usize,
     ) -> Vec<nostromo::ipc::protocol::RunInfoWire> {
-        let (_, m) = self
-            .wait_since(from, "run_command_snapshot", |m| {
-                matches!(m, ServerMsg::RunCommandSnapshot { .. })
-            })
-            .await;
-        match m {
-            ServerMsg::RunCommandSnapshot { runs } => runs,
-            _ => unreachable!(),
-        }
+        self.snapshot_whole_since(from).await.runs
     }
+}
+
+/// A snapshot as one connection received it, `Begin` to `End`.
+#[derive(Debug, Clone)]
+pub struct WholeSnapshot {
+    /// What `Begin` said.
+    pub promised: u64,
+    pub begin_at: usize,
+    pub end_at: usize,
+    /// The runs delivered whole, in the order sent.
+    pub runs: Vec<nostromo::ipc::protocol::RunInfoWire>,
+    /// The ids a `RunCommandRunError` named instead.
+    pub failed: Vec<String>,
 }
 
 pub type Unix = Client<UnixStream>;
@@ -539,6 +604,10 @@ pub type Tcp = Client<TcpStream>;
 pub enum Peer {
     /// The genuine, pinned Mac app (still needs the `mac_app` claim).
     App,
+    /// The genuine app, but a process with this pid: the verifier's
+    /// answer-time re-inspection can then be switched for this connection
+    /// alone (see [`SwitchVerifier`]).
+    AppPid(i32),
     /// An ordinary local process (an agent's script).
     Script,
 }
@@ -549,11 +618,91 @@ pub fn peer_verifier(peers: &[Peer]) -> FakePeerVerifier {
         .map(|p| {
             Some(match p {
                 Peer::App => app_info(),
+                Peer::AppPid(pid) => PeerInfo {
+                    pid: *pid,
+                    ..app_info()
+                },
                 Peer::Script => script_info(),
             })
         })
         .collect();
     FakePeerVerifier::scripted(script, Some(script_info()))
+}
+
+/// The scripted verifier, plus control over the answer-time re-inspection of
+/// an operator connection (`PeerOrigin::still_the_operator`, which the daemon
+/// runs before it acts on a start or a stop): it passes unless the test says
+/// otherwise, per connection (by the pid it was accepted with), and it can be
+/// made to wait until the test lets it answer.
+pub struct SwitchVerifier {
+    inner: FakePeerVerifier,
+    failing: Mutex<HashSet<i32>>,
+    holding: Mutex<HashSet<i32>>,
+    released: Condvar,
+    blocked: AtomicUsize,
+}
+
+impl SwitchVerifier {
+    pub fn new(peers: &[Peer]) -> Self {
+        Self {
+            inner: peer_verifier(peers),
+            failing: Mutex::new(HashSet::new()),
+            holding: Mutex::new(HashSet::new()),
+            released: Condvar::new(),
+            blocked: AtomicUsize::new(0),
+        }
+    }
+
+    /// From now on the connection accepted with `pid` fails its re-inspection:
+    /// it is no longer the process that was verified.
+    pub fn fail(&self, pid: i32) {
+        self.failing.lock().unwrap().insert(pid);
+    }
+
+    /// The connection accepted with `pid` passes its re-inspection again.
+    pub fn pass(&self, pid: i32) {
+        self.failing.lock().unwrap().remove(&pid);
+    }
+
+    /// Re-inspections of `pid` wait until [`Self::release`].
+    pub fn hold(&self, pid: i32) {
+        self.holding.lock().unwrap().insert(pid);
+    }
+
+    /// Let held re-inspections of `pid` answer (pass, or fail if [`Self::fail`]
+    /// was called for it).
+    pub fn release(&self, pid: i32) {
+        self.holding.lock().unwrap().remove(&pid);
+        self.released.notify_all();
+    }
+
+    /// How many re-inspections are waiting to be released.
+    pub fn blocked(&self) -> usize {
+        self.blocked.load(Ordering::SeqCst)
+    }
+}
+
+impl PeerVerifier for SwitchVerifier {
+    fn inspect(&self, fd: BorrowedFd<'_>, verify_code: bool) -> Option<PeerInfo> {
+        self.inner.inspect(fd, verify_code)
+    }
+
+    fn reinspect(&self, _fd: BorrowedFd<'_>, accepted: &PeerInfo) -> Option<PeerInfo> {
+        let mut held = self.holding.lock().unwrap();
+        if held.contains(&accepted.pid) {
+            self.blocked.fetch_add(1, Ordering::SeqCst);
+            while held.contains(&accepted.pid) {
+                held = self.released.wait(held).unwrap();
+            }
+            self.blocked.fetch_sub(1, Ordering::SeqCst);
+        }
+        drop(held);
+        if self.failing.lock().unwrap().contains(&accepted.pid) {
+            None
+        } else {
+            Some(accepted.clone())
+        }
+    }
 }
 
 pub struct Opts {
@@ -582,6 +731,9 @@ pub struct Daemon {
     pub terminals: Arc<Mutex<TerminalManager>>,
     pub panes: Arc<Mutex<PaneRegistry>>,
     pub session_mgr: Arc<Mutex<SessionManager>>,
+    /// Who each Unix connection is, and whether it still passes the daemon's
+    /// answer-time re-inspection.
+    pub verifier: Arc<SwitchVerifier>,
     pub audit_path: PathBuf,
     pub invocations: PathBuf,
     /// Canonical path of the directory scripts run in.
@@ -643,12 +795,13 @@ impl Daemon {
             root.join("sessions.json"),
         )));
         let decisions = Arc::new(Mutex::new(DecisionRegistry::new()));
+        let verifier = Arc::new(SwitchVerifier::new(peers));
         let server = Server::bind(
             &socket_path,
             Arc::clone(&session_mgr),
             root.join("perri-state"),
             Arc::clone(&decisions),
-            Arc::new(peer_verifier(peers)),
+            Arc::clone(&verifier) as Arc<dyn PeerVerifier>,
             false,
             Arc::clone(&terminals),
         )
@@ -700,6 +853,7 @@ impl Daemon {
             terminals,
             panes,
             session_mgr,
+            verifier,
             audit_path,
             invocations,
             work,

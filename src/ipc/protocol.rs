@@ -1735,7 +1735,7 @@ pub struct RunOutputWire {
     pub omitted_lines: u64,
 }
 
-/// One run in a `RunCommandSnapshot`. A running one has no outcome and shows
+/// One run in a `RunCommandSnapshotRun`. A running one has no outcome and shows
 /// the output so far.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunInfoWire {
@@ -4376,11 +4376,33 @@ pub enum ServerMsg {
         code: String,
         detail: String,
     },
-    /// Every run the daemon holds (running and finished, every focus), sent to
-    /// a connection that declares `run_command_ui` when it connects. Same
-    /// routing as `RunCommandStarted`.
-    RunCommandSnapshot {
-        runs: Vec<RunInfoWire>,
+    /// Begins the snapshot a connection that declares `run_command_ui` is sent
+    /// when it connects: every run the daemon holds (running and finished,
+    /// every focus). Exactly `runs` frames follow, each a
+    /// `RunCommandSnapshotRun` or a `RunCommandRunError` (running runs first,
+    /// then finished ones oldest first), then one `RunCommandSnapshotEnd`. No
+    /// other run frame is interleaved: live frames start after the end. A
+    /// `Begin` resets what the app holds from an earlier snapshot of the same
+    /// connection. Same routing as `RunCommandStarted`.
+    RunCommandSnapshotBegin {
+        runs: u64,
+    },
+    /// One run of the snapshot, whole. Its encoded size is bounded well under
+    /// `MAX_FRAME_LEN` (see `docs/terminal.md`).
+    RunCommandSnapshotRun {
+        run: RunInfoWire,
+    },
+    /// The snapshot is complete: `delivered + failed` equals the `Begin`'s
+    /// `runs`. A run named by a `RunCommandRunError` is missing, not absent.
+    RunCommandSnapshotEnd {
+        delivered: u64,
+        failed: u64,
+    },
+    /// A run frame could not be sent (it would have been over the frame
+    /// limit): small, and naming the run. Never a silent drop.
+    RunCommandRunError {
+        run_id: String,
+        code: String,
     },
 
     // ── remote shells (2a; all `LocalOnly`) ───────────────────────────────────

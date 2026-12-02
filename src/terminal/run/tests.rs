@@ -22,7 +22,9 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 use super::{RunLimits, RunManager, RunRefusal, RunStart, Shell};
 use crate::ipc::orphans::Target;
-use crate::ipc::protocol::{RunGesture, RunOutcome, RunOutputWire, RunSource, ServerMsg};
+use crate::ipc::protocol::{
+    RunGesture, RunInfoWire, RunOutcome, RunOutputWire, RunSource, ServerMsg,
+};
 use crate::terminal::access::tests::cap;
 use crate::terminal::audit::AuditLog;
 use crate::terminal::session::SignalOps;
@@ -131,6 +133,50 @@ fn fin_of(log: &[ServerMsg], id: &str) -> Option<Fin> {
         }),
         _ => None,
     })
+}
+
+/// A whole snapshot as a connection receives it: the `runs` it delivered (in
+/// the order sent), and the ids a `RunCommandRunError` named instead.
+#[derive(Debug)]
+struct Snap {
+    runs: Vec<RunInfoWire>,
+    failed: Vec<String>,
+}
+
+/// Read the snapshot at the front of `rx`: `Begin {runs: N}`, exactly N run or
+/// error frames, then `End {delivered, failed}` with `delivered + failed == N`
+/// and the counts true. Panics on anything else in between (nothing may be
+/// interleaved).
+fn read_snapshot(rx: &mut UnboundedReceiver<ServerMsg>) -> Snap {
+    let begin = rx
+        .try_recv()
+        .expect("a snapshot begins as a connection attaches");
+    let ServerMsg::RunCommandSnapshotBegin { runs: n } = begin else {
+        panic!("expected RunCommandSnapshotBegin first, got {begin:?}");
+    };
+    let mut snap = Snap {
+        runs: Vec::new(),
+        failed: Vec::new(),
+    };
+    for i in 0..n {
+        match rx.try_recv() {
+            Ok(ServerMsg::RunCommandSnapshotRun { run }) => snap.runs.push(run),
+            Ok(ServerMsg::RunCommandRunError { run_id, code }) => {
+                assert_eq!(code, "frame_too_large");
+                snap.failed.push(run_id);
+            }
+            other => panic!("snapshot frame {i} of {n}: expected a run or an error, got {other:?}"),
+        }
+    }
+    match rx.try_recv() {
+        Ok(ServerMsg::RunCommandSnapshotEnd { delivered, failed }) => {
+            assert_eq!(delivered, snap.runs.len() as u64, "End.delivered is true");
+            assert_eq!(failed, snap.failed.len() as u64, "End.failed is true");
+            assert_eq!(delivered + failed, n, "End adds up to Begin");
+        }
+        other => panic!("expected RunCommandSnapshotEnd after {n} frames, got {other:?}"),
+    }
+    snap
 }
 
 #[derive(Default)]
@@ -245,7 +291,7 @@ impl Rig {
     }
 
     fn stop(&self, id: &str) -> bool {
-        self.mgr.stop(&cap(), id)
+        self.mgr.stop(&cap(), CONN, id)
     }
 
     fn pump(&mut self) {
@@ -278,7 +324,10 @@ impl Rig {
                 ServerMsg::RunCommandOutput { .. } => "output",
                 ServerMsg::RunCommandFinished { .. } => "finished",
                 ServerMsg::RunCommandRefused { .. } => "refused",
-                ServerMsg::RunCommandSnapshot { .. } => "snapshot",
+                ServerMsg::RunCommandSnapshotBegin { .. } => "snapshot_begin",
+                ServerMsg::RunCommandSnapshotRun { .. } => "snapshot_run",
+                ServerMsg::RunCommandSnapshotEnd { .. } => "snapshot_end",
+                ServerMsg::RunCommandRunError { .. } => "run_error",
                 _ => "other",
             })
             .collect::<Vec<_>>()
@@ -885,8 +934,19 @@ fn one_endless_line_is_bounded_and_counted() {
         .into_iter()
         .find(|l| l["event"] == "run_finished")
         .unwrap();
-    assert_eq!(finished["output_bytes"], 2_000_000);
+    // The counts are of what the sanitiser let through: the line is cut at the
+    // line cap (a eighth of the byte budget), the marker included in it, and
+    // the rest of the 2,000,000 bytes is dropped, not counted.
+    let line_cap = limits.max_bytes / 8;
+    assert_eq!(finished["output_bytes"], line_cap);
     assert_eq!(finished["output_lines"], 1);
+    let kept = format!("{}{}", fin.output.head, fin.output.tail);
+    assert_eq!(kept.len(), line_cap);
+    assert!(
+        kept.ends_with("… [line cut]"),
+        "{:?}",
+        &kept[kept.len() - 20..]
+    );
 }
 
 // ── R1-9: three at a time per focus ──────────────────────────────────────────
@@ -1331,21 +1391,17 @@ fn the_last_connection_going_away_drops_every_finished_record_and_keeps_running_
     // hears only what comes after (no repeat of "early").
     let (tx, mut rx2) = unbounded_channel();
     rig.mgr.attach_conn("ui-2", tx);
-    let first = rx2.try_recv().expect("a snapshot arrives as it attaches");
-    match first {
-        ServerMsg::RunCommandSnapshot { runs } => {
-            assert_eq!(runs.len(), 1);
-            assert_eq!(runs[0].run_id, running);
-            assert!(runs[0].outcome.is_none());
-            assert!(
-                format!("{}{}", runs[0].output.head, runs[0].output.tail).contains("early"),
-                "the snapshot shows the output so far: {:?}",
-                runs[0].output
-            );
-            assert!(!runs[0].output.head.contains("late"));
-        }
-        other => panic!("expected a snapshot first, got {other:?}"),
-    }
+    let snap = read_snapshot(&mut rx2);
+    assert_eq!(snap.runs.len(), 1);
+    let runs = snap.runs;
+    assert_eq!(runs[0].run_id, running);
+    assert!(runs[0].outcome.is_none());
+    assert!(
+        format!("{}{}", runs[0].output.head, runs[0].output.tail).contains("early"),
+        "the snapshot shows the output so far: {:?}",
+        runs[0].output
+    );
+    assert!(!runs[0].output.head.contains("late"));
     fs::write(&gate, "").unwrap();
     let mut live = String::new();
     wait_until("the late output on the new connection", || {
@@ -1360,7 +1416,12 @@ fn the_last_connection_going_away_drops_every_finished_record_and_keeps_running_
         !live.contains("early"),
         "output already in the snapshot was sent again: {live:?}"
     );
-    assert!(rig.stop(&running));
+    // CONN is gone: the run is stopped from the connection that is attached.
+    assert!(
+        !rig.stop(&running),
+        "a connection that is not attached cannot stop a run"
+    );
+    assert!(rig.mgr.stop(&cap(), "ui-2", &running));
 }
 
 #[test]
@@ -1368,10 +1429,8 @@ fn with_two_connections_one_going_away_drops_nothing() {
     let mut rig = Rig::new();
     let (tx, mut rx2) = unbounded_channel();
     rig.mgr.attach_conn("ui-2", tx);
-    assert!(matches!(
-        rx2.try_recv(),
-        Ok(ServerMsg::RunCommandSnapshot { runs }) if runs.is_empty()
-    ));
+    let snap = read_snapshot(&mut rx2);
+    assert!(snap.runs.is_empty() && snap.failed.is_empty());
     let done = rig.run("echo kept");
     assert_eq!(done.output.head, "kept\n");
     rig.mgr.detach_conn("ui-2");
@@ -1389,28 +1448,20 @@ fn a_connection_attached_late_is_sent_every_run_once_and_not_the_old_frames() {
     assert_eq!(b.exit_code, Some(0));
     let (tx, mut rx2) = unbounded_channel();
     rig.mgr.attach_conn("ui-2", tx);
-    let mut frames = Vec::new();
-    while let Ok(m) = rx2.try_recv() {
-        frames.push(m);
-    }
-    assert_eq!(
-        frames.len(),
-        1,
-        "one snapshot and nothing replayed: {frames:?}"
+    let snap = read_snapshot(&mut rx2);
+    assert!(
+        rx2.try_recv().is_err(),
+        "the snapshot is all: no old frame is replayed"
     );
-    match &frames[0] {
-        ServerMsg::RunCommandSnapshot { runs } => {
-            assert_eq!(runs.len(), 2);
-            assert_eq!(runs[0].output.head, "first\n");
-            assert_eq!(runs[1].output.head, "second\n");
-            assert_eq!(runs[0].outcome, Some(RunOutcome::Exit));
-            assert_eq!(runs[0].exit_code, Some(0));
-            assert!(runs[0].duration_ms.is_some());
-            assert_eq!(runs[0].script, "echo first");
-            assert_eq!(runs[0].cwd, rig.work.display().to_string());
-        }
-        other => panic!("expected a snapshot, got {other:?}"),
-    }
+    let runs = snap.runs;
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].output.head, "first\n");
+    assert_eq!(runs[1].output.head, "second\n");
+    assert_eq!(runs[0].outcome, Some(RunOutcome::Exit));
+    assert_eq!(runs[0].exit_code, Some(0));
+    assert!(runs[0].duration_ms.is_some());
+    assert_eq!(runs[0].script, "echo first");
+    assert_eq!(runs[0].cwd, rig.work.display().to_string());
 }
 
 #[test]
@@ -1460,4 +1511,634 @@ fn shutdown_leaves_no_run_process_alive_even_one_that_ignores_hangups() {
         .start(TAG, "echo late")
         .expect_err("a stopping daemon starts nothing");
     assert_eq!(refusal.code(), "shutting_down");
+}
+
+// ── the reconnect snapshot: Begin, one frame per run, End ────────────────────
+
+/// A second connection, attached now: what it is sent is its snapshot.
+fn attach(rig: &Rig, key: &str) -> UnboundedReceiver<ServerMsg> {
+    let (tx, rx) = unbounded_channel();
+    rig.mgr.attach_conn(key, tx);
+    rx
+}
+
+/// `echo`es `n` bytes (and a newline) of text.
+fn printing(n: usize) -> String {
+    format!("awk 'BEGIN {{ for (i = 0; i < {n}; i++) printf \"x\"; print \"\" }}'")
+}
+
+#[test]
+fn a_daemon_with_no_runs_sends_an_empty_snapshot_begin_zero_then_end_zero() {
+    let rig = Rig::new();
+    let mut rx = attach(&rig, "ui-2");
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(ServerMsg::RunCommandSnapshotBegin { runs: 0 })
+    ));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(ServerMsg::RunCommandSnapshotEnd {
+            delivered: 0,
+            failed: 0
+        })
+    ));
+    assert!(rx.try_recv().is_err(), "nothing else is sent");
+}
+
+#[test]
+fn a_snapshot_lists_running_runs_first_then_finished_ones_in_start_order() {
+    let mut rig = Rig::new();
+    let gate = rig.file("go-a");
+    let r1 = rig.start_ok("echo r1; sleep 600");
+    let a = rig.start_ok(&format!(
+        "while [ ! -e '{}' ]; do sleep 0.02; done; echo a",
+        gate.display()
+    ));
+    let b = rig.start_ok("echo b");
+    // B finishes before A, though A started first.
+    rig.finished(&b);
+    fs::write(&gate, "").unwrap();
+    rig.finished(&a);
+    // A running run that started after the finished ones.
+    let r2 = rig.start_ok("echo r2; sleep 600");
+
+    let mut rx = attach(&rig, "ui-2");
+    let snap = read_snapshot(&mut rx);
+    assert!(snap.failed.is_empty());
+    let ids: Vec<&str> = snap.runs.iter().map(|r| r.run_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [r1.as_str(), r2.as_str(), a.as_str(), b.as_str()],
+        "running runs first (start order), then finished ones (start order)"
+    );
+    assert!(snap.runs[0].outcome.is_none() && snap.runs[1].outcome.is_none());
+    assert!(snap.runs[2].outcome.is_some() && snap.runs[3].outcome.is_some());
+    assert!(rx.try_recv().is_err(), "nothing is interleaved or repeated");
+
+    // The connection that attached while they ran can stop them: the Stop in
+    // its snapshot works from it.
+    assert!(rig.mgr.stop(&cap(), "ui-2", &r1));
+    assert!(rig.mgr.stop(&cap(), "ui-2", &r2));
+    let mut seen = Vec::new();
+    wait_until("both runs to finish on the new connection", || {
+        while let Ok(m) = rx.try_recv() {
+            seen.push(m);
+        }
+        fin_of(&seen, &r1).is_some() && fin_of(&seen, &r2).is_some()
+    });
+    assert_eq!(fin_of(&seen, &r1).unwrap().outcome, RunOutcome::Stopped);
+}
+
+#[test]
+fn a_connection_that_attaches_mid_run_gets_the_snapshot_whole_then_only_live_frames_without_gap_or_repeat(
+) {
+    let mut rig = Rig::new();
+    let id = rig.start_ok("i=1; while [ $i -le 400 ]; do echo $i; i=$((i+1)); sleep 0.005; done");
+    rig.wait("some output", |log| {
+        log.iter()
+            .any(|m| matches!(m, ServerMsg::RunCommandOutput { text, .. } if !text.is_empty()))
+    });
+    let mut late = Vec::new();
+    for n in 0..5 {
+        std::thread::sleep(Duration::from_millis(120));
+        late.push(attach(&rig, &format!("late-{n}")));
+    }
+    let fin = rig.finished(&id);
+    assert!(
+        fin.output.tail.is_empty(),
+        "the whole output is in the head"
+    );
+
+    for (n, rx) in late.iter_mut().enumerate() {
+        // The snapshot is the first thing and is whole.
+        let snap = read_snapshot(rx);
+        assert_eq!(snap.runs.len(), 1, "late-{n}");
+        let from_snapshot = format!("{}{}", snap.runs[0].output.head, snap.runs[0].output.tail);
+        // Everything after it is a live frame of the run, nothing but.
+        let mut rest = Vec::new();
+        wait_until("the run's finish on the late connection", || {
+            while let Ok(m) = rx.try_recv() {
+                rest.push(m);
+            }
+            fin_of(&rest, &id).is_some()
+        });
+        let mut live = String::new();
+        for m in &rest {
+            match m {
+                ServerMsg::RunCommandOutput { run_id, text, .. } => {
+                    assert_eq!(*run_id, id);
+                    live.push_str(text);
+                }
+                ServerMsg::RunCommandFinished { .. } => {}
+                other => panic!("late-{n}: a non-live frame after the snapshot's end: {other:?}"),
+            }
+        }
+        // The finished frame carries the whole output, so the last of it may
+        // not have been sent live: what the connection got before it must be
+        // the start of that output, with no gap and no repeat.
+        let before_finish = format!("{from_snapshot}{live}");
+        assert!(
+            fin.output.head.starts_with(&before_finish),
+            "late-{n}: the snapshot and the live frames after it are not the start of the output, once: {before_finish:?}"
+        );
+        assert!(
+            !from_snapshot.is_empty(),
+            "late-{n}: the snapshot of a running run shows its output so far"
+        );
+    }
+}
+
+// ── a frame over the frame budget becomes an error naming the run ────────────
+
+#[test]
+fn a_frame_over_the_frame_budget_is_replaced_by_a_run_error_naming_the_run_and_never_dropped() {
+    let budget = 12_000;
+    let mut rig = Rig::with_limits(RunLimits {
+        frame_budget: budget,
+        ..quick_limits()
+    });
+    // Output far over the budget (11 KB of text), a trivial run, and a run
+    // whose own script is over the budget (the `Started` frame carries it).
+    let big = rig.start_ok(&printing(11_000));
+    rig.finished_or_error(&big);
+    let small = rig.start_ok("echo hi");
+    let fin = rig.finished(&small);
+    assert_eq!(
+        fin.output.head, "hi\n",
+        "a frame within the budget is sent as usual"
+    );
+    let long_script = format!(": '{}'", "z".repeat(11_900));
+    let long = rig.start_ok(&long_script);
+    rig.finished(&long);
+    rig.pump();
+
+    let errors = |id: &str| {
+        rig.log
+            .iter()
+            .filter(|m| {
+                matches!(m, ServerMsg::RunCommandRunError { run_id, code }
+                    if run_id == id && code == "frame_too_large")
+            })
+            .count()
+    };
+    assert!(
+        errors(&big) >= 1,
+        "the big run's output frame became an error"
+    );
+    assert!(
+        !rig.log
+            .iter()
+            .any(|m| fin_of(std::slice::from_ref(m), &big).is_some()),
+        "the over-budget finished frame was sent anyway"
+    );
+    assert!(
+        errors(&long) >= 1,
+        "the started frame with the long script became an error"
+    );
+    assert!(
+        !rig.log.iter().any(|m| matches!(
+            m,
+            ServerMsg::RunCommandStarted { run_id, .. } if *run_id == long
+        )),
+        "the over-budget started frame was sent anyway"
+    );
+    assert_eq!(
+        errors(&small),
+        0,
+        "a frame within the budget is never an error"
+    );
+    // No run frame of any kind is over the budget once encoded.
+    for m in &rig.log {
+        if let Ok(v) = serde_json::to_vec(m) {
+            assert!(v.len() <= budget, "a {} byte frame went out", v.len());
+        }
+    }
+
+    // The snapshot is one frame per run: the two that do not fit are errors
+    // naming them, the one that does is delivered, and End adds up.
+    let mut rx = attach(&rig, "ui-2");
+    let snap = read_snapshot(&mut rx);
+    let delivered: Vec<&str> = snap.runs.iter().map(|r| r.run_id.as_str()).collect();
+    assert_eq!(delivered, [small.as_str()]);
+    assert_eq!(snap.failed, [big.clone(), long.clone()]);
+}
+
+impl Rig {
+    /// Wait for the run's `Finished` frame, or, when the frame was too big to
+    /// send, for the error that stands for it.
+    fn finished_or_error(&mut self, id: &str) {
+        let id = id.to_string();
+        self.wait("a finished frame or its error", |log| {
+            fin_of(log, &id).is_some()
+                || log.iter().any(
+                    |m| matches!(m, ServerMsg::RunCommandRunError { run_id, .. } if *run_id == id),
+                )
+        });
+        // The error that stands for the finished frame comes after any error
+        // for output frames: wait for the run to be a record too.
+        wait_until("the run to be recorded as finished", || {
+            self.mgr
+                .snapshot()
+                .iter()
+                .any(|r| r.run_id == id && r.outcome.is_some())
+        });
+        self.pump();
+    }
+}
+
+// ── the memory cap over every focus ──────────────────────────────────────────
+
+/// Limits under which two runs that each hold about 2 KB fit and three do not.
+fn cap_limits(total: usize) -> RunLimits {
+    RunLimits {
+        total_bytes: total,
+        ..quick_limits()
+    }
+}
+
+fn ids_on_record(rig: &Rig) -> Vec<String> {
+    rig.mgr.snapshot().into_iter().map(|r| r.run_id).collect()
+}
+
+#[test]
+fn over_the_total_cap_the_oldest_finished_run_of_any_focus_is_dropped_first() {
+    let mut rig = Rig::with_limits(cap_limits(5_000));
+    let first = rig.start(TAG, &printing(2_000)).unwrap();
+    rig.finished(&first);
+    let second = rig.start(OTHER_TAG, &printing(2_000)).unwrap();
+    rig.finished(&second);
+    assert_eq!(
+        ids_on_record(&rig),
+        [first.clone(), second.clone()],
+        "two fit"
+    );
+    // A third, in the first focus again, takes the total over the cap. The
+    // oldest finished run goes, though the focus holds far fewer than its
+    // per-focus limit.
+    let third = rig.start(TAG, &printing(2_000)).unwrap();
+    rig.finished(&third);
+    assert_eq!(ids_on_record(&rig), [second.clone(), third.clone()]);
+
+    // A later snapshot does not have it either.
+    let mut rx = attach(&rig, "ui-2");
+    let snap = read_snapshot(&mut rx);
+    let ids: Vec<String> = snap.runs.into_iter().map(|r| r.run_id).collect();
+    assert_eq!(ids, [second, third]);
+}
+
+#[test]
+fn the_cap_drops_by_finish_order_not_by_start_order() {
+    let mut rig = Rig::with_limits(cap_limits(5_000));
+    let gate = rig.file("go");
+    // A starts first but finishes second; B starts second and finishes first.
+    let a = rig
+        .start(
+            TAG,
+            &format!(
+                "while [ ! -e '{}' ]; do sleep 0.02; done; {}",
+                gate.display(),
+                printing(2_000)
+            ),
+        )
+        .unwrap();
+    let b = rig.start(TAG, &printing(2_000)).unwrap();
+    rig.finished(&b);
+    fs::write(&gate, "").unwrap();
+    rig.finished(&a);
+    assert_eq!(ids_on_record(&rig), [a.clone(), b.clone()], "two fit");
+
+    let c = rig.start(TAG, &printing(2_000)).unwrap();
+    rig.finished(&c);
+    assert_eq!(
+        ids_on_record(&rig),
+        [a, c],
+        "B finished first, so B is the oldest finished run and goes (A started first but is newer)"
+    );
+}
+
+#[test]
+fn a_running_run_is_never_dropped_by_the_cap_even_when_it_alone_is_over_it() {
+    let mut rig = Rig::with_limits(cap_limits(1_000));
+    let running = rig.start_ok(&format!("{}; sleep 600", printing(3_000)));
+    wait_until("its 3 KB of output", || {
+        rig.mgr
+            .snapshot()
+            .iter()
+            .any(|r| r.run_id == running && r.output.head.len() >= 3_000)
+    });
+    // It holds more than the cap and is still here, running.
+    let held: usize = rig.mgr.snapshot().iter().map(|r| r.output.head.len()).sum();
+    assert!(held > 1_000);
+    assert_eq!(ids_on_record(&rig), std::slice::from_ref(&running));
+
+    // A finished run is not exempt: the one that finishes while the total is
+    // over the cap goes at once, the running one stays.
+    let short = rig.run("echo small");
+    assert_eq!(short.outcome, RunOutcome::Exit);
+    let records = rig.mgr.snapshot();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].run_id, running);
+    assert!(records[0].outcome.is_none(), "still running");
+
+    // Once it finishes it is just another finished run, over the cap.
+    assert!(rig.stop(&running));
+    rig.finished(&running);
+    assert!(rig.mgr.snapshot().is_empty());
+}
+
+#[test]
+fn a_run_that_starts_over_the_cap_pushes_out_the_oldest_finished_run() {
+    let mut rig = Rig::with_limits(cap_limits(5_000));
+    let done = rig.start(TAG, &printing(2_000)).unwrap();
+    rig.finished(&done);
+    assert_eq!(ids_on_record(&rig), std::slice::from_ref(&done), "it fits alone");
+    // The new run's script alone (8 KB) is over the cap: eviction is on the
+    // start, before anything has finished.
+    let big_script = format!("# {}\nsleep 600", "z".repeat(8_000));
+    let next = rig.start(OTHER_TAG, &big_script).unwrap();
+    assert_eq!(
+        ids_on_record(&rig),
+        std::slice::from_ref(&next),
+        "the finished run was dropped as the new one started"
+    );
+    assert!(rig.stop(&next));
+}
+
+// ── Stop is for a connection that attached (declared run_command_ui) ─────────
+
+#[test]
+fn a_stop_from_a_connection_that_never_attached_does_nothing() {
+    let rig = Rig::new();
+    let id = rig.start_ok("sleep 600");
+    assert!(!rig.mgr.stop(&cap(), "never-attached", &id));
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(rig.running(), 1, "the run keeps running");
+    assert!(rig.stop(&id), "the attached connection can stop it");
+}
+
+// ── the remote-shell refusal is a reminder, and says so ──────────────────────
+
+/// `aws ecs execute-command` over two lines, built from pieces so this file
+/// never holds the whole command on one line.
+fn split_ecs_command() -> String {
+    let (service, verb) = ("aws ecs", "execute");
+    format!("{service} \\\n{verb}-command --cluster c --task t --interactive --command /bin/sh")
+}
+
+fn split_ssm_command() -> String {
+    let (service, verb) = ("aws ssm", "start");
+    format!("echo before\n{service} \\\n  {verb}-session --target i-0123456789")
+}
+
+#[test]
+fn a_matched_command_split_over_two_lines_by_a_backslash_continuation_is_refused() {
+    let rig = Rig::new();
+    for script in [split_ecs_command(), split_ssm_command()] {
+        let refusal = rig
+            .start(TAG, &script)
+            .expect_err(&format!("{script:?} must be refused"));
+        assert_eq!(refusal.code(), "remote_shell_command", "{script:?}");
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(rig.invocation_count(), 0, "nothing started");
+    assert!(rig.mgr.snapshot().is_empty());
+}
+
+#[test]
+fn the_remote_shell_refusal_says_it_is_a_reminder_and_not_a_security_control() {
+    let rig = Rig::new();
+    let refusal = rig.start(TAG, &split_ecs_command()).unwrap_err();
+    let detail = refusal.detail().to_lowercase();
+    assert!(detail.contains("reminder"), "{detail}");
+    assert!(detail.contains("not a security control"), "{detail}");
+}
+
+#[test]
+fn ssh_and_docker_exec_are_not_refused_the_check_is_a_guard_rail_not_a_filter() {
+    let mut rig = Rig::new();
+    // Defined as functions so that nothing leaves the machine; the lines are
+    // the commands a person would type.
+    let fin = rig.run(
+        "ssh() { echo \"would ssh $*\"; }\nssh prod-host\ndocker() { echo \"would docker $*\"; }\ndocker exec -it web sh",
+    );
+    assert_eq!(fin.outcome, RunOutcome::Exit);
+    assert_eq!(
+        fin.output.head,
+        "would ssh prod-host\nwould docker exec -it web sh\n"
+    );
+}
+
+// ── the audit's books after a crash ──────────────────────────────────────────
+
+use crate::terminal::audit::{RefusalChannel, RunAuditOutcome};
+
+fn started_line(id: &str, tag: &str) -> crate::terminal::audit::AuditEvent {
+    crate::terminal::audit::AuditEvent::RunStarted {
+        run_id: id.into(),
+        tag: tag.into(),
+        gesture: RunGesture::Modal,
+        source: RunSource::Typed,
+        sha256: "ab".repeat(32),
+        bytes: 10,
+        lines: 1,
+    }
+}
+
+fn finished_line(id: &str, tag: &str) -> crate::terminal::audit::AuditEvent {
+    crate::terminal::audit::AuditEvent::RunFinished {
+        run_id: id.into(),
+        tag: tag.into(),
+        outcome: RunAuditOutcome::Exit,
+        exit_code: Some(0),
+        duration_ms: 5,
+        output_bytes: 3,
+        output_lines: 1,
+    }
+}
+
+/// A fresh audit file in a temp dir.
+fn audit_in(dir: &TempDir) -> (AuditLog, PathBuf) {
+    let path = fs::canonicalize(dir.path())
+        .unwrap()
+        .join("audit")
+        .join("terminal.jsonl");
+    (AuditLog::open(&path).expect("open the audit log"), path)
+}
+
+fn events_of(path: &Path, id: &str) -> Vec<Value> {
+    audit_lines(path)
+        .into_iter()
+        .filter(|l| l["run_id"] == id)
+        .collect()
+}
+
+#[test]
+fn a_run_started_with_no_run_finished_is_closed_once_as_daemon_restarted_with_zero_counts() {
+    let dir = TempDir::new().unwrap();
+    let (audit, path) = audit_in(&dir);
+    audit.append(&started_line("lost-1", "focus-x")).unwrap();
+    audit.append(&started_line("done-1", "focus-y")).unwrap();
+    audit.append(&finished_line("done-1", "focus-y")).unwrap();
+
+    assert_eq!(super::close_unfinished_runs(&audit), 1);
+
+    let lost = events_of(&path, "lost-1");
+    assert_eq!(lost.len(), 2, "started, then the closing line: {lost:#?}");
+    let closing = &lost[1];
+    assert_eq!(closing["event"], "run_finished");
+    assert_eq!(closing["outcome"], "daemon_restarted");
+    assert_eq!(closing["tag"], "focus-x", "the same tag as the start");
+    assert_eq!(closing["run_id"], "lost-1");
+    assert!(closing["exit_code"].is_null());
+    assert_eq!(closing["duration_ms"], 0);
+    assert_eq!(closing["output_bytes"], 0);
+    assert_eq!(closing["output_lines"], 0);
+    assert!(
+        closing["ts"].is_string(),
+        "it is a line like any other: {closing}"
+    );
+}
+
+#[test]
+fn closing_the_unfinished_runs_twice_closes_nothing_the_second_time() {
+    let dir = TempDir::new().unwrap();
+    let (audit, path) = audit_in(&dir);
+    audit.append(&started_line("lost-1", "t")).unwrap();
+    audit.append(&started_line("lost-2", "t")).unwrap();
+    assert_eq!(super::close_unfinished_runs(&audit), 2);
+    let after_first = fs::read_to_string(&path).unwrap();
+    assert_eq!(super::close_unfinished_runs(&audit), 0);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        after_first,
+        "the second call appended nothing"
+    );
+}
+
+#[test]
+fn runs_that_finished_are_left_alone_by_the_close() {
+    let dir = TempDir::new().unwrap();
+    let (audit, path) = audit_in(&dir);
+    for id in ["a", "b"] {
+        audit.append(&started_line(id, "t")).unwrap();
+        audit.append(&finished_line(id, "t")).unwrap();
+    }
+    let before = fs::read_to_string(&path).unwrap();
+    assert_eq!(super::close_unfinished_runs(&audit), 0);
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+}
+
+#[test]
+fn a_run_started_in_the_newest_rotated_audit_file_is_closed_too() {
+    let dir = TempDir::new().unwrap();
+    let (audit, path) = audit_in(&dir);
+    let audit = audit.with_rotation(1_500, 3);
+    audit.append(&started_line("lost-rotated", "t")).unwrap();
+    // A line bigger than the rotation threshold: the file with the start in
+    // it is moved aside.
+    audit
+        .append(&crate::terminal::audit::AuditEvent::RunRefused {
+            tag: Some("p".repeat(2_000)),
+            code: "padding".into(),
+            gesture: None,
+            channel: RefusalChannel::Ipc,
+            peer_pid: None,
+            peer_exe: None,
+        })
+        .unwrap();
+    assert_eq!(
+        audit.recent_files().len(),
+        2,
+        "one rotated file and the live one"
+    );
+    assert!(
+        !fs::read_to_string(&path).unwrap().contains("lost-rotated"),
+        "the start is in the rotated file, not the live one"
+    );
+
+    assert_eq!(super::close_unfinished_runs(&audit), 1);
+    let events = events_of(&path, "lost-rotated");
+    assert_eq!(events.len(), 2, "{events:#?}");
+    assert_eq!(events[1]["outcome"], "daemon_restarted");
+}
+
+#[test]
+fn the_close_reads_only_run_ids_and_tags_and_skips_lines_it_cannot_read() {
+    let dir = TempDir::new().unwrap();
+    let (audit, path) = audit_in(&dir);
+    // A start line as another version might have written it, with more in it
+    // than ids and a tag; lines that are not JSON; a start with no id.
+    let hand_written = [
+        r#"{"ts":"2026-01-01T00:00:00.000Z","event":"run_started","run_id":"hand-1","tag":"focus-h","script":"SECRETSCRIPT-1","cwd":"/secret/dir","sha256":"cafebabe","bytes":9,"lines":1}"#,
+        "this is not json at all",
+        r#"{"ts":"2026-01-01T00:00:00.000Z","event":"run_started","tag":"no-id"}"#,
+        r#"{"ts":"2026-01-01T00:00:00.000Z","event":"run_started","run_id":"hand-2"}"#,
+        r#"{"event":"run_started","run_id":42,"tag":"numeric-id"}"#,
+        r#"{"ts":"2026-01-01T00:00:00.000Z","event":"refused","run_id":"hand-3","tag":"not-a-run"}"#,
+    ];
+    fs::write(&path, hand_written.join("\n") + "\n").unwrap();
+
+    assert_eq!(super::close_unfinished_runs(&audit), 2, "hand-1 and hand-2");
+    let closing_h1 = events_of(&path, "hand-1").pop().unwrap();
+    assert_eq!(closing_h1["outcome"], "daemon_restarted");
+    assert_eq!(closing_h1["tag"], "focus-h");
+    let closing_h2 = events_of(&path, "hand-2").pop().unwrap();
+    assert_eq!(
+        closing_h2["tag"], "",
+        "a start without a tag closes with an empty one"
+    );
+    let text = fs::read_to_string(&path).unwrap();
+    let appended = text
+        .lines()
+        .skip(hand_written.len())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for secret in ["SECRETSCRIPT-1", "/secret/dir", "cafebabe"] {
+        assert!(
+            !appended.contains(secret),
+            "the closing lines carry {secret}: {appended}"
+        );
+    }
+}
+
+#[test]
+fn a_log_that_records_nothing_has_nothing_to_close() {
+    assert_eq!(super::close_unfinished_runs(&AuditLog::disabled()), 0);
+    assert_eq!(super::close_unfinished_runs(&AuditLog::unavailable()), 0);
+}
+
+#[test]
+fn reconciling_at_daemon_start_closes_the_runs_the_last_daemon_left_open() {
+    use crate::terminal::{TerminalConfig, TerminalManager};
+    let dir = TempDir::new().unwrap();
+    let (audit, path) = audit_in(&dir);
+    audit.append(&started_line("crashed-1", "focus-c")).unwrap();
+    audit.append(&started_line("fine-1", "focus-c")).unwrap();
+    audit.append(&finished_line("fine-1", "focus-c")).unwrap();
+
+    let mgr = TerminalManager::new(TerminalConfig {
+        audit: audit.clone(),
+        ..TerminalConfig::in_memory()
+    });
+    assert_eq!(
+        events_of(&path, "crashed-1").len(),
+        1,
+        "building the manager does not touch the audit's books"
+    );
+    mgr.lock().unwrap().reconcile();
+
+    let crashed = events_of(&path, "crashed-1");
+    assert_eq!(crashed.len(), 2, "{crashed:#?}");
+    assert_eq!(crashed[1]["event"], "run_finished");
+    assert_eq!(crashed[1]["outcome"], "daemon_restarted");
+    assert_eq!(crashed[1]["tag"], "focus-c");
+    assert_eq!(
+        events_of(&path, "fine-1").len(),
+        2,
+        "a finished run is left alone"
+    );
+
+    // Another start finds nothing more to close.
+    mgr.lock().unwrap().reconcile();
+    assert_eq!(events_of(&path, "crashed-1").len(), 2);
 }

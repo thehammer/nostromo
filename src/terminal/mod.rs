@@ -407,8 +407,14 @@ enum RefusalKey {
         event: String,
     },
     /// A refused run (its own budget, so run refusals and terminal refusals
-    /// cannot hide each other).
-    Run(RefusalChannel),
+    /// cannot hide each other). `app`: the refusal is of the verified app's own
+    /// request, which has a budget apart from other local peers' (a flood from
+    /// an agent's shell cannot push the app's refusals into "counted, not
+    /// written").
+    Run {
+        channel: RefusalChannel,
+        app: bool,
+    },
 }
 
 impl RefusalKey {
@@ -437,7 +443,7 @@ impl RefusalKey {
             Self::Channel(channel) => *channel,
             Self::Read { .. } | Self::Staging { .. } => RefusalChannel::Mcp,
             Self::StagingUi { .. } => RefusalChannel::Ipc,
-            Self::Run(channel) => *channel,
+            Self::Run { channel, .. } => *channel,
         }
     }
 
@@ -533,6 +539,8 @@ impl TerminalManager {
     /// Settle what a previous daemon left (see [`store::reconcile`]). Call
     /// once, at daemon start, before anything connects.
     pub fn reconcile(&mut self) {
+        // A run the last daemon died under: the audit must not show it going.
+        run::close_unfinished_runs(&self.audit);
         let records = self.store.load();
         let mut panes = self.lock_panes();
         let reconciled = store::reconcile(records, panes.as_deref_mut());
@@ -715,7 +723,9 @@ impl TerminalManager {
 
     // ── run one command (no terminal) ────────────────────────────────────────
 
-    /// The commands run with no terminal.
+    /// The commands run with no terminal (tests only: it can list every
+    /// script and its output, which nothing else may reach).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn runs(&self) -> &run::RunManager {
         &self.runs
     }
@@ -745,8 +755,12 @@ impl TerminalManager {
         };
         let result = self.runs.start(cap, conn_key, focus_known, start);
         if let Err(refusal) = &result {
-            self.audit_run_refused(
-                RefusalChannel::Ipc,
+            // The verified app's own refusal: its own budget.
+            self.audit_run_refused_as(
+                RefusalKey::Run {
+                    channel: RefusalChannel::Ipc,
+                    app: true,
+                },
                 Some(&tag),
                 refusal.code(),
                 Some(gesture),
@@ -757,9 +771,31 @@ impl TerminalManager {
         result
     }
 
-    /// The operator app stops a run.
-    pub fn run_stop(&mut self, cap: &OperatorCap, run_id: &str) -> bool {
-        self.runs.stop(cap, run_id)
+    /// The operator app stops a run (from a connection that declared
+    /// `run_command_ui`, as for a start).
+    pub fn run_stop(&mut self, cap: &OperatorCap, conn_key: &str, run_id: &str) -> bool {
+        self.runs.stop(cap, conn_key, run_id)
+    }
+
+    /// The operator app reports a gesture its person-only gate refused. The
+    /// app can only witness its own gate, so this is always audited as
+    /// `app_control`, whatever channel the report names: a report cannot spend
+    /// another channel's refusal budget.
+    pub fn run_refusal_report(&self, _cap: &OperatorCap, op: &str) {
+        // `op` is a closed set; anything else is not audited.
+        if matches!(op, "run" | "menu" | "stop") {
+            self.audit_run_refused_as(
+                RefusalKey::Run {
+                    channel: RefusalChannel::AppControl,
+                    app: true,
+                },
+                None,
+                &format!("person_only_gate_{op}"),
+                None,
+                None,
+                None,
+            );
+        }
     }
 
     /// Record a refused run request (no cap: refusals come from anyone). The
@@ -775,7 +811,30 @@ impl TerminalManager {
         peer_pid: Option<i32>,
         peer_exe: Option<String>,
     ) {
-        if !self.take_refusal_budget(RefusalKey::Run(channel)) {
+        self.audit_run_refused_as(
+            RefusalKey::Run {
+                channel,
+                app: false,
+            },
+            tag,
+            code,
+            gesture,
+            peer_pid,
+            peer_exe,
+        );
+    }
+
+    fn audit_run_refused_as(
+        &self,
+        key: RefusalKey,
+        tag: Option<&str>,
+        code: &str,
+        gesture: Option<crate::ipc::protocol::RunGesture>,
+        peer_pid: Option<i32>,
+        peer_exe: Option<String>,
+    ) {
+        let channel = key.channel();
+        if !self.take_refusal_budget(key) {
             return;
         }
         self.record(AuditEvent::RunRefused {
@@ -2161,7 +2220,7 @@ impl TerminalManager {
     fn refusal_key_fields(&self, key: &RefusalKey) -> (Option<String>, Option<String>) {
         match key {
             RefusalKey::Channel(_) => (None, None),
-            RefusalKey::Run(_) => (Some("run_refused".into()), None),
+            RefusalKey::Run { .. } => (Some("run_refused".into()), None),
             RefusalKey::StagingUi { event, .. } => (Some(event.clone()), None),
             RefusalKey::Read { focus, code } | RefusalKey::Staging { focus, code } => (
                 Some(code.clone()),
