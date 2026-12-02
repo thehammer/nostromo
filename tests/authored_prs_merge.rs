@@ -358,7 +358,7 @@ async fn each_state_of_the_pr_that_forbids_a_merge_answers_its_own_code() {
     run_cases(vec![
         case("a draft", "draft").pr(|p| p.draft()),
         case("conflicting", "not_mergeable").pr(|p| p.mergeable("CONFLICTING")),
-        case("mergeability not yet known", "not_mergeable").pr(|p| p.mergeable("UNKNOWN")),
+        case("mergeability not yet known", "still_checking").pr(|p| p.mergeable("UNKNOWN")),
         case("nobody has reviewed", "not_approved").pr(without_reviews),
         case("a review is only requested", "not_approved")
             .pr(|p| without_reviews(p).review_requested_of("bob")),
@@ -376,7 +376,7 @@ async fn each_state_of_the_pr_that_forbids_a_merge_answers_its_own_code() {
         case("GitHub says blocked", "blocked").pr(|p| p.merge_state("BLOCKED")),
         case("GitHub says unstable", "checks_not_green").pr(|p| p.merge_state("UNSTABLE")),
         case("GitHub says dirty", "not_mergeable").pr(|p| p.merge_state("DIRTY")),
-        case("GitHub says unknown", "not_mergeable").pr(|p| p.merge_state("UNKNOWN")),
+        case("GitHub says unknown", "still_checking").pr(|p| p.merge_state("UNKNOWN")),
         case("GitHub says draft", "draft").pr(|p| p.merge_state("DRAFT")),
         case("a state GitHub added later", "not_mergeable").pr(|p| p.merge_state("SOMETHING_NEW")),
         case("a closed PR", "not_open").then_on_github(|p| p.state = "CLOSED".into()),
@@ -386,6 +386,165 @@ async fn each_state_of_the_pr_that_forbids_a_merge_answers_its_own_code() {
         }),
     ])
     .await;
+}
+
+/// A paused timer fires on the tick after its deadline.
+const TICK: Duration = Duration::from_millis(5);
+
+/// A rig whose Merge verb waits, as the daemon does, before reading again a PR
+/// whose mergeability GitHub has not computed.
+async fn waiting_rig(pr: FakePr) -> Rig {
+    drop(logs());
+    let fake = Fake::new();
+    fake.put(pr);
+    let opts = RigOpts {
+        mergeability_waits: vec![secs(1), secs(2)],
+        ..RigOpts::default()
+    };
+    let mut rig = Rig::start(fake, opts).await;
+    rig.visible_and_settled().await;
+    record(&mut rig, N, &sha('a'), Verdict::Approved).await;
+    rig
+}
+
+fn merge_reads_since(rig: &Rig, mark: usize) -> usize {
+    rig.since(mark)
+        .iter()
+        .filter(|r| r.kind() == Kind::Graphql && r.graphql_query().contains("mergeStateStatus"))
+        .count()
+}
+
+/// GitHub computes mergeability lazily: right after something merges into the
+/// base, the first read of every other PR says UNKNOWN. That is not a conflict:
+/// the verb reads again and merges once GitHub knows.
+async fn read_again_then_merged(name: &str, unknown: fn(&mut FakePr)) {
+    let mut rig = waiting_rig(ready_pr(N)).await;
+    rig.fake.edit(REPO, N, unknown);
+    let mark = rig.fake.log_len();
+    let task = rig.spawn_merge("req-1", REPO, N, &short('a'));
+    rig.settle().await;
+    assert!(!task.is_finished(), "{name}: it waits, it does not refuse");
+    assert_eq!(merge_reads_since(&rig, mark), 1, "{name}");
+    assert!(rig.fake.merges().is_empty(), "{name}: nothing sent yet");
+
+    // GitHub finishes; the second read, a second later, sees it.
+    rig.fake.edit(REPO, N, |p| {
+        p.mergeable = "MERGEABLE".into();
+        p.merge_state_status = "CLEAN".into();
+    });
+    rig.advance(secs(1) + TICK).await;
+    let answer = rig.drive(task).await;
+    assert_eq!(code_of(&answer), "ok", "{name}: {answer:?}");
+    assert_eq!(merge_reads_since(&rig, mark), 2, "{name}");
+    assert_eq!(merge_requests_for(&rig, N).len(), 1, "{name}");
+}
+
+#[tokio::test]
+async fn a_pr_whose_mergeable_field_github_is_still_computing_is_read_again_and_merged() {
+    read_again_then_merged("mergeable", |p| p.mergeable = "UNKNOWN".into()).await;
+}
+
+#[tokio::test]
+async fn a_pr_whose_merge_state_github_is_still_computing_is_read_again_and_merged() {
+    read_again_then_merged("merge state", |p| p.merge_state_status = "UNKNOWN".into()).await;
+}
+
+#[tokio::test]
+async fn mergeability_that_stays_unknown_answers_still_checking_after_the_waits_and_sends_nothing()
+{
+    let (log, _guard) = logs();
+    let mut rig = waiting_rig(ready_pr(N)).await;
+    rig.fake.edit(REPO, N, |p| p.mergeable = "UNKNOWN".into());
+    let mark = rig.fake.log_len();
+    let task = rig.spawn_merge("req-1", REPO, N, &short('a'));
+    rig.settle().await;
+    rig.advance(secs(1) + TICK).await;
+    assert!(!task.is_finished(), "one more wait to go");
+    rig.advance(secs(2) + TICK).await;
+    let answer = rig.drive(task).await;
+    assert_eq!(code_of(&answer), "still_checking", "{answer:?}");
+    assert_eq!(
+        merge_reads_since(&rig, mark),
+        3,
+        "one read, then one per wait"
+    );
+    assert!(rig.fake.merges().is_empty());
+
+    // The audit line says what GitHub answered, so the refusal can be explained.
+    let text = log.text();
+    let line = text
+        .lines()
+        .find(|l| l.contains("authored-pr merge refused"))
+        .unwrap_or_else(|| panic!("no refusal line in {text}"));
+    assert!(line.contains("still_checking"), "{line}");
+    assert!(line.contains("UNKNOWN"), "{line}");
+}
+
+/// What the PR's state really is decides the code once GitHub knows: a conflict
+/// found on the second read is a conflict.
+#[tokio::test]
+async fn a_conflict_github_reports_after_computing_is_not_mergeable() {
+    let mut rig = waiting_rig(ready_pr(N)).await;
+    rig.fake.edit(REPO, N, |p| p.mergeable = "UNKNOWN".into());
+    let task = rig.spawn_merge("req-1", REPO, N, &short('a'));
+    rig.settle().await;
+    rig.fake.edit(REPO, N, |p| {
+        p.mergeable = "CONFLICTING".into();
+        p.merge_state_status = "DIRTY".into();
+    });
+    rig.advance(secs(1) + TICK).await;
+    let answer = rig.drive(task).await;
+    assert_eq!(code_of(&answer), "not_mergeable", "{answer:?}");
+    assert!(rig.fake.merges().is_empty());
+}
+
+/// Every gate runs on the LAST read. The head moves during the wait, to one
+/// Perri also approved: it is still not the head the app showed.
+#[tokio::test]
+async fn a_head_that_moves_while_github_is_computing_is_head_changed_and_nothing_is_sent() {
+    let mut rig = waiting_rig(ready_pr(N)).await;
+    record(&mut rig, N, &sha('d'), Verdict::Approved).await;
+    rig.fake.edit(REPO, N, |p| p.mergeable = "UNKNOWN".into());
+    let task = rig.spawn_merge("req-1", REPO, N, &short('a'));
+    rig.settle().await;
+    rig.fake.edit(REPO, N, |p| {
+        p.head_sha = "d".repeat(40);
+        p.mergeable = "MERGEABLE".into();
+    });
+    rig.advance(secs(1) + TICK).await;
+    let answer = rig.drive(task).await;
+    assert_eq!(code_of(&answer), "head_changed", "{answer:?}");
+    assert!(rig.fake.merges().is_empty());
+}
+
+/// A PR closed during the wait stops the waiting and answers for what it is.
+#[tokio::test]
+async fn a_pr_closed_while_github_is_computing_is_not_open_without_further_waits() {
+    let mut rig = waiting_rig(ready_pr(N)).await;
+    rig.fake.edit(REPO, N, |p| p.mergeable = "UNKNOWN".into());
+    let mark = rig.fake.log_len();
+    let task = rig.spawn_merge("req-1", REPO, N, &short('a'));
+    rig.settle().await;
+    rig.fake.edit(REPO, N, |p| p.state = "CLOSED".into());
+    rig.advance(secs(1) + TICK).await;
+    let answer = rig.drive(task).await;
+    assert_eq!(code_of(&answer), "not_open", "{answer:?}");
+    assert_eq!(merge_reads_since(&rig, mark), 2, "no third read");
+    assert!(rig.fake.merges().is_empty());
+}
+
+/// A draft or closed PR is answered at once: there is nothing to wait for.
+#[tokio::test]
+async fn a_draft_whose_mergeability_is_unknown_is_refused_without_waiting() {
+    let mut rig = waiting_rig(ready_pr(N)).await;
+    rig.fake.edit(REPO, N, |p| {
+        p.draft = true;
+        p.mergeable = "UNKNOWN".into();
+    });
+    let mark = rig.fake.log_len();
+    let answer = rig.merge("req-1", REPO, N, &short('a')).await;
+    assert_eq!(code_of(&answer), "draft", "{answer:?}");
+    assert_eq!(merge_reads_since(&rig, mark), 1);
 }
 
 #[tokio::test]
@@ -1565,7 +1724,7 @@ async fn every_rule_that_stops_a_direct_merge_stops_an_enqueue_the_same_way() {
         case("a failing check", "checks_not_green").pr(|p| p.failing("lint")),
         case("not clean: blocked", "blocked").pr(|p| p.merge_state("BLOCKED")),
         case("not clean: behind", "behind").pr(|p| p.merge_state("BEHIND")),
-        case("not clean: unknown", "not_mergeable").pr(|p| p.merge_state("UNKNOWN")),
+        case("not clean: unknown", "still_checking").pr(|p| p.merge_state("UNKNOWN")),
         case("conflicting", "not_mergeable").pr(|p| p.mergeable("CONFLICTING")),
         case("Perri has said nothing", "perri_not_approved").verdicts(&[]),
         case("Perri asked for changes", "perri_not_approved").verdicts(&[('a', ChangesRequested)]),

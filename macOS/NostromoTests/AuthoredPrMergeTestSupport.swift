@@ -126,6 +126,7 @@ enum MF {
         ("not_approved", "No human reviewer has approved it, so it wasn't merged"),
         ("checks_not_green", "Checks aren't green, so it wasn't merged"),
         ("not_mergeable", "GitHub says it can't be merged (conflicts?)"),
+        ("still_checking", "GitHub is still checking whether it can merge: try again in a moment"),
         ("blocked", "GitHub's branch protection blocked it"),
         ("behind", "The branch is behind its base: update it first"),
         ("head_changed", "The PR changed since you looked: review it again"),

@@ -92,6 +92,9 @@ pub struct AuthoredPrActions {
     exclude: super::exclude::ExcludedOrgs,
     /// Merges in flight and answered.
     pub(super) merges: MergeBook,
+    /// The waits before each further read of a PR whose mergeability GitHub
+    /// is still computing (`merge::MERGEABILITY_WAITS`).
+    pub(super) mergeability_waits: Vec<std::time::Duration>,
     /// Until when the verbs' own live reads stay quiet: GitHub answered one
     /// with a rate limit and said to wait (see `remember_rate_limit`).
     pub(super) read_wait: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
@@ -153,6 +156,13 @@ impl AuthoredPrActions {
         self
     }
 
+    /// Other waits for a PR whose mergeability is still being computed (none:
+    /// read once).
+    pub fn with_mergeability_waits(mut self, waits: Vec<std::time::Duration>) -> Self {
+        self.mergeability_waits = waits;
+        self
+    }
+
     /// The same from its parts, for a test that feeds the snapshot itself.
     pub fn from_parts(
         board: Arc<DemandBoard>,
@@ -176,6 +186,7 @@ impl AuthoredPrActions {
             heads: None,
             exclude: super::exclude::ExcludedOrgs::default(),
             merges: MergeBook::default(),
+            mergeability_waits: super::merge::MERGEABILITY_WAITS.to_vec(),
             read_wait: Mutex::new(None),
             starts: Mutex::new(VecDeque::new()),
             sent: Mutex::new(VecDeque::new()),

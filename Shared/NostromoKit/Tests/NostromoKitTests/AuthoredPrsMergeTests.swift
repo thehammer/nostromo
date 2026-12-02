@@ -211,12 +211,13 @@ final class AuthoredPrsMergeWireTests: XCTestCase {
         let table: [(String, AuthoredPrMergeCode)] = [
             ("not_found", .notFound), ("not_open", .notOpen), ("draft", .draft), ("not_approved", .notApproved),
             ("checks_not_green", .checksNotGreen), ("not_mergeable", .notMergeable), ("blocked", .blocked),
+            ("still_checking", .stillChecking),
             ("behind", .behind), ("head_changed", .headChanged), ("perri_not_approved", .perriNotApproved),
             ("perri_stale", .perriStale), ("token_cannot_merge", .tokenCannotMerge), ("rate_limited", .rateLimited),
             ("unreachable", .unreachable), ("busy", .busy), ("not_permitted", .notPermitted),
         ]
-        XCTAssertEqual(table.count, 16, "the daemon has 17 codes, `ok` is the success")
-        XCTAssertEqual(Set(table.map { $0.1.hashable }).count, 16, "each code is its own case")
+        XCTAssertEqual(table.count, 17, "the merge codes this table covers")
+        XCTAssertEqual(Set(table.map { $0.1.hashable }).count, 17, "each code is its own case")
         for (wire, want) in table {
             let a = try XCTUnwrap(try answer(err(wire)), wire)
             XCTAssertEqual(a, .failed(code: wire))
@@ -288,7 +289,7 @@ final class AuthoredPrsMergeWireTests: XCTestCase {
 
     func testEveryCodeHasItsOwnNonEmptyWords() {
         let all: [AuthoredPrMergeCode] = [
-            .notFound, .notOpen, .draft, .notApproved, .checksNotGreen, .notMergeable, .blocked, .behind,
+            .notFound, .notOpen, .draft, .notApproved, .checksNotGreen, .notMergeable, .stillChecking, .blocked, .behind,
             .headChanged, .perriNotApproved, .perriStale, .tokenCannotMerge, .rateLimited, .unreachable, .busy,
             .notPermitted, .unknown,
         ]
@@ -298,7 +299,7 @@ final class AuthoredPrsMergeWireTests: XCTestCase {
             XCTAssertFalse(words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "\(code)")
             XCTAssertTrue(seen.insert(words).inserted, "\(code) shares its words with another code: \(words)")
         }
-        XCTAssertEqual(seen.count, 17)
+        XCTAssertEqual(seen.count, 18)
     }
 
     func testTheWordsNeverCarryTheDaemonsCodeOrAnything() {
