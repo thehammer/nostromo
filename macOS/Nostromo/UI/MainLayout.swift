@@ -15,6 +15,11 @@ class MainLayout: NSView {
     // MARK: - Chrome
 
     private let tabBar    = TabBarView()
+    /// The 36 pt column and the panel that grows from it; holds `tabBar`.
+    private(set) var sidebar: SidebarController!
+    private let sidebarEnvironment: SidebarController.Environment
+    /// Where panes, usage bars and the status bar start (driven by `sidebar`).
+    private let contentGuide = NSLayoutGuide()
     private let paceBars  = PaceBarsView()
     private let statusBar = StatusBarView()
     /// Toast overlay — renders above all content, passes through non-toast clicks.
@@ -170,10 +175,14 @@ class MainLayout: NSView {
     // MARK: - Init
 
     /// `focusStore` is the app's (`FocusStore.shared`) except in tests, which pass one backed by a temp file.
-    init(windowIndex: Int, displayUUID: String, focusStore: FocusStore = .shared) {
+    /// `sidebarEnvironment` carries the defaults the sidebar's open/pinned state is kept in and the
+    /// accessibility settings it reads; tests replace it.
+    init(windowIndex: Int, displayUUID: String, focusStore: FocusStore = .shared,
+         sidebarEnvironment: SidebarController.Environment = .init()) {
         self.windowIndex = windowIndex
         self.displayUUID = displayUUID
         self.focusStore = focusStore
+        self.sidebarEnvironment = sidebarEnvironment
         // Restore active focus by ID from UserDefaults; fall back to mother
         let savedId = UserDefaults.standard.string(forKey: DisplayFocusKeys.activeTabKey(displayUUID: displayUUID))
         let allFocuses = focusStore.focuses
@@ -183,6 +192,12 @@ class MainLayout: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    // MARK: - Sidebar (for the View menu)
+
+    var sidebarIsPinned: Bool { sidebar.isPinned }
+    func showSidebarFromMenu() { sidebar.showSidebarMenuAction() }
+    func toggleSidebarPin() { sidebar.togglePin() }
 
     /// A transient, non-modal banner (e.g. the one-time "separate Spaces is off" warning).
     func showBanner(message: String, severity: ToastSeverity) {
@@ -195,22 +210,29 @@ class MainLayout: NSView {
         wantsLayer = true
         layer?.backgroundColor = Theme.bg.cgColor
 
-        // Pin all chrome views explicitly
-        for v in [tabBar, contentContainer, paceBars, statusBar] as [NSView] {
+        // Pin all chrome views explicitly. Back to front: content, usage bars, status bar, activity
+        // ticker, the sidebar, then toasts. The ticker sits below the sidebar (its 22 pt line is where an
+        // unpinned panel's "+" is, and the panel must win clicks there); toasts stay above it, so a toast
+        // is never hidden. Both overlay the content area's top / bottom edges, so swapping them changes nothing visible.
+        for v in [contentContainer, paceBars, statusBar] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             addSubview(v)
         }
 
+        // Panes, usage bars and the status bar start at `contentGuide`; the sidebar moves it (160 pinned, else 36).
+        addLayoutGuide(contentGuide)
+        let contentLeading = contentGuide.leadingAnchor.constraint(equalTo: leadingAnchor)
+        sidebar = SidebarController(displayUUID: displayUUID, tabBar: tabBar, contentLeading: contentLeading,
+                                    environment: sidebarEnvironment, contentRoot: { [weak self] in self?.contentContainer })
+        let sidebarView = sidebar.container
+
         NSLayoutConstraint.activate([
-            // Sidebar — full height, left edge, fixed width
-            tabBar.topAnchor.constraint(equalTo: topAnchor),
-            tabBar.leadingAnchor.constraint(equalTo: leadingAnchor),
-            tabBar.bottomAnchor.constraint(equalTo: bottomAnchor),
-            tabBar.widthAnchor.constraint(equalToConstant: Theme.sidebarWidth),
+            contentLeading,
+            contentGuide.trailingAnchor.constraint(equalTo: trailingAnchor),
 
             // Status bar — bottom of right column
             statusBar.bottomAnchor.constraint(equalTo: bottomAnchor),
-            statusBar.leadingAnchor.constraint(equalTo: tabBar.trailingAnchor),
+            statusBar.leadingAnchor.constraint(equalTo: contentGuide.leadingAnchor),
             statusBar.trailingAnchor.constraint(equalTo: trailingAnchor),
             statusBar.heightAnchor.constraint(equalToConstant: Theme.statusBarHeight),
 
@@ -220,49 +242,64 @@ class MainLayout: NSView {
             // between pace bars and the status bar, instead of its 22pt line
             // drawing on top of the bottom of the pace bars (F1 / D1).
             paceBars.bottomAnchor.constraint(equalTo: statusBar.topAnchor, constant: -ActivityTickerView.lineHeight),
-            paceBars.leadingAnchor.constraint(equalTo: tabBar.trailingAnchor),
+            paceBars.leadingAnchor.constraint(equalTo: contentGuide.leadingAnchor),
             paceBars.trailingAnchor.constraint(equalTo: trailingAnchor),
             paceBars.heightAnchor.constraint(equalToConstant: Theme.paceBarsHeight),
 
             // Content — right column, top to pace bars
             contentContainer.topAnchor.constraint(equalTo: topAnchor),
-            contentContainer.leadingAnchor.constraint(equalTo: tabBar.trailingAnchor),
+            contentContainer.leadingAnchor.constraint(equalTo: contentGuide.leadingAnchor),
             contentContainer.trailingAnchor.constraint(equalTo: trailingAnchor),
             contentContainer.bottomAnchor.constraint(equalTo: paceBars.topAnchor),
         ])
 
-        // Toast overlay — covers content + pace bars, above all other subviews.
+        // Ambient-activity ticker overlay — spans the content area (so it draws over content without
+        // shrinking it); hitTest passthrough means clicks reach views below everywhere except the
+        // ticker's own line (and its expanded panel when open).
+        activityTicker.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(activityTicker)
+        NSLayoutConstraint.activate([
+            activityTicker.topAnchor.constraint(equalTo: topAnchor),
+            activityTicker.leadingAnchor.constraint(equalTo: contentGuide.leadingAnchor),
+            activityTicker.trailingAnchor.constraint(equalTo: trailingAnchor),
+            activityTicker.bottomAnchor.constraint(equalTo: statusBar.topAnchor),
+        ])
+
+        // Sidebar — full height at the leading edge; width driven by the controller.
+        addSubview(sidebarView)
+        NSLayoutConstraint.activate([
+            sidebarView.topAnchor.constraint(equalTo: topAnchor),
+            sidebarView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            sidebarView.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+
+        // Toast overlay — covers content + pace bars, above everything including the sidebar.
         // hitTest passthrough means clicks reach views below for non-toast areas.
         toastView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(toastView)   // added last → draws on top
         NSLayoutConstraint.activate([
             toastView.topAnchor.constraint(equalTo: topAnchor),
-            toastView.leadingAnchor.constraint(equalTo: tabBar.trailingAnchor),
+            toastView.leadingAnchor.constraint(equalTo: contentGuide.leadingAnchor),
             toastView.trailingAnchor.constraint(equalTo: trailingAnchor),
             toastView.bottomAnchor.constraint(equalTo: statusBar.topAnchor),
-        ])
-
-        // Ambient-activity ticker overlay — same content-area span as the
-        // toast overlay (so it draws over content without shrinking it), and
-        // added after it so it's always on top. hitTest passthrough means
-        // clicks reach views below everywhere except the ticker's own line
-        // (and its expanded panel when open).
-        activityTicker.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(activityTicker)   // added last → draws on top of the toast overlay too
-        NSLayoutConstraint.activate([
-            activityTicker.topAnchor.constraint(equalTo: topAnchor),
-            activityTicker.leadingAnchor.constraint(equalTo: tabBar.trailingAnchor),
-            activityTicker.trailingAnchor.constraint(equalTo: trailingAnchor),
-            activityTicker.bottomAnchor.constraint(equalTo: statusBar.topAnchor),
         ])
 
         contentContainer.wantsLayer = true
         contentContainer.layer?.backgroundColor = Theme.bg.cgColor
 
         // Wire TabBarView callbacks
-        tabBar.onSwitch      = { [weak self] focus in self?.switchFocus(focus) }
-        tabBar.onAdd         = { [weak self] in self?.presentCreateFocusSheet() }
-        tabBar.onRename      = { [weak self] focus in self?.presentRenameSheet(for: focus) }
+        tabBar.onSwitch      = { [weak self] focus in
+            self?.switchFocus(focus)
+            self?.sidebar.rowWasClicked()
+        }
+        tabBar.onAdd         = { [weak self] in
+            self?.sidebar.sidebarSheetWillOpen()
+            self?.presentCreateFocusSheet()
+        }
+        tabBar.onRename      = { [weak self] focus in
+            self?.sidebar.sidebarSheetWillOpen()
+            self?.presentRenameSheet(for: focus)
+        }
         tabBar.onRemove      = { [weak self] focus in self?.removeFocus(focus) }
         tabBar.onShowJobs    = { [weak self] focus in self?.showJobs(of: focus) }
         tabBar.onForceStart  = { [weak self] focus in self?.forceStart(focus) }
