@@ -115,7 +115,10 @@ fn failing_pr() -> AuthoredPr {
         perri: None,
         merge_via: None,
         queue: None,
+        conflicts: false,
+        conflicts_checked_at: None,
         attention_key: "attention-1".into(),
+        base_name: String::new(),
     }
 }
 
