@@ -497,8 +497,10 @@ read at most 1 + 3 times per trigger. A PR whose answer stays `UNKNOWN` shows no
 poll's own query never asks for `mergeable`, and the Merge verb's query is unchanged.
 
 **Cost.** One batched read per trigger per 20 set PRs, at most 1 + 3 re-reads while `UNKNOWN`, on the poll
-bucket; zero for PRs outside the set. A failed check keeps its place and is tried again after a minute; it does not
-use up a re-read, and a rate limit pauses it with everything else.
+bucket; zero for PRs outside the set. A failed check keeps its place and goes out again once the engine's usual back-off
+for a failed request has passed (and in any case not within a minute); it does not use up a re-read, and a rate limit
+pauses it with everything else. A read that succeeds but has no answer for a PR (GitHub gave none) asks again for that
+PR after a minute, counted like `UNKNOWN`, so it too stops after 1 + 3 reads.
 
 **The fact.** Row fields `conflicts: true` and `conflicts_checked_at`, absent otherwise. Cleared when the PR
 leaves the set, when its head moves, when a later check says `MERGEABLE`, and when a re-check ends `UNKNOWN`. The

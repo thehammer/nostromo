@@ -497,6 +497,12 @@ pub struct State {
     /// by the engine's conflict check only: each read takes the next one and
     /// the last repeats. A PR with no script answers its own `mergeable`.
     pub mergeable_scripts: HashMap<(String, u64), std::collections::VecDeque<String>>,
+    /// PRs (`(lowercase repo, number)`) the engine's conflict check gets `null`
+    /// for (GitHub gave no answer for them in a batch that otherwise succeeds);
+    /// the poll's and the verb's reads still see them.
+    pub mergeability_hidden: std::collections::HashSet<(String, u64)>,
+    /// The next conflict-check requests fail with these statuses, one each.
+    pub check_failures: std::collections::VecDeque<u16>,
 }
 
 #[derive(Clone)]
@@ -775,6 +781,11 @@ fn respond(state: &Arc<Mutex<State>>, req: &Request) -> ResponseTemplate {
                 ResponseTemplate::new(200).set_body_json(v)
             }
         }
+        "graphql" if entry.kind() == Kind::Mergeability && !st.check_failures.is_empty() => {
+            let code = st.check_failures.pop_front().unwrap_or(500);
+            entry.status = code;
+            ResponseTemplate::new(code).set_body_json(json!({"message": "scripted check failure"}))
+        }
         "graphql" if st.graphql_script.front().is_some_and(|c| *c != 200) => {
             let code = st.graphql_script.pop_front().unwrap_or(500);
             let retry = st.graphql_script_retry.pop_front().flatten();
@@ -849,6 +860,12 @@ fn respond(state: &Arc<Mutex<State>>, req: &Request) -> ResponseTemplate {
                         p.repo.eq_ignore_ascii_case(&repo) && p.number == number && p.accessible
                     })
                     .cloned();
+                let found = found.filter(|_| {
+                    !(is_mergeability
+                        && st
+                            .mergeability_hidden
+                            .contains(&(repo.to_ascii_lowercase(), number)))
+                });
                 if found
                     .as_ref()
                     .is_some_and(|p| p.base_queue_error && p.base_ref == p.default_branch)
@@ -988,6 +1005,8 @@ impl Fake {
                 merge_marks_merged: true,
                 enqueue_reply: None,
                 mergeable_scripts: HashMap::new(),
+                mergeability_hidden: std::collections::HashSet::new(),
+                check_failures: std::collections::VecDeque::new(),
             })),
         }
     }
@@ -1089,6 +1108,24 @@ impl Fake {
             (repo.to_ascii_lowercase(), number),
             answers.iter().map(|a| (*a).to_owned()).collect(),
         );
+    }
+
+    /// The next conflict-check requests (and only those: not the poll's or the
+    /// verb's reads) fail with `statuses`, one each, in order.
+    pub fn fail_next_checks(&self, statuses: &[u16]) {
+        self.lock().check_failures = statuses.iter().copied().collect();
+    }
+
+    /// The engine's conflict check gets `pullRequest: null` for `repo#number`
+    /// (`hidden`), or its answer again (`!hidden`). Other reads are unaffected.
+    pub fn hide_from_checks(&self, repo: &str, number: u64, hidden: bool) {
+        let key = (repo.to_ascii_lowercase(), number);
+        let mut st = self.lock();
+        if hidden {
+            st.mergeability_hidden.insert(key);
+        } else {
+            st.mergeability_hidden.remove(&key);
+        }
     }
 
     /// Answer every GraphQL request `200` with `body` (`None`: back to normal).

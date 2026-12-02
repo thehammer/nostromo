@@ -119,6 +119,10 @@ enum Source {
     Relay,
 }
 
+/// How long a conflict check waits after its request failed, or when GitHub
+/// gave no answer for its PR in a read that otherwise succeeded.
+const CHECK_RETRY_WAIT: Duration = Duration::from_secs(60);
+
 /// What a conflict check's answer said, kept apart from the detail read.
 struct Answer {
     mergeable: String,
@@ -636,6 +640,9 @@ impl Engine {
 
         if self.publish_at.is_some_and(|t| now >= t) {
             self.publish_at = None;
+            // What a read in `work` just changed (a moved head, checks gone red)
+            // must not be published with the old conflict.
+            self.refresh_conflict_set(now);
             let (infos, copies) = self.owner_inputs(now).await;
             self.publish(now, wall, &infos, &copies);
         }
@@ -1337,27 +1344,41 @@ impl Engine {
                         })
                     })
                     .collect();
+                // The checks as they were sent: applying the answer as a detail
+                // read may start a new one (a merge seen in it), which an answer
+                // read before that merge must not delete.
+                let sent: Vec<Option<MergeCheck>> =
+                    keys.iter().map(|k| self.checks.get(k).copied()).collect();
                 self.apply_detail(&keys, &targets, batch.prs, now);
                 let (mut checked, mut conflicting, mut unknown) = (0, 0, 0);
-                for (key, answer) in keys.iter().zip(answers) {
-                    let Some(check) = self.checks.get(key).copied() else {
+                for ((key, answer), check) in keys.iter().zip(answers).zip(sent) {
+                    let Some(check) = check else {
                         continue;
                     };
-                    let usable = answer.filter(|_| {
-                        self.prs.get(key).is_some_and(|p| {
-                            self.in_merge_ready_set(p) && p.checked_head == p.head_sha
-                        })
+                    if self.checks.get(key).is_some_and(|c| c.due > now) {
+                        // Superseded by a later merge's check: that one decides.
+                        continue;
+                    }
+                    let still_current = self.prs.get(key).is_some_and(|p| {
+                        self.in_merge_ready_set(p) && p.checked_head == p.head_sha
                     });
-                    let Some(answer) = usable else {
+                    if !still_current {
                         // Left the set, moved its head or is gone: the next
                         // refresh clears, or checks the new head.
                         self.checks.remove(key);
                         continue;
-                    };
+                    }
                     checked += 1;
                     let Some(pr) = self.prs.get_mut(key) else {
                         continue;
                     };
+                    // No answer for this PR (GitHub gave none): like `UNKNOWN`,
+                    // asked again after a minute.
+                    let missing = answer.is_none();
+                    let answer = answer.unwrap_or(Answer {
+                        mergeable: String::new(),
+                        base_tip: None,
+                    });
                     match answer.mergeable.as_str() {
                         "MERGEABLE" => {
                             pr.conflict = None;
@@ -1374,8 +1395,11 @@ impl Engine {
                         }
                         _ if check.rereads_left > 0 => {
                             unknown += 1;
-                            let wait =
-                                MERGEABILITY_WAITS[MERGEABILITY_WAITS.len() - check.rereads_left];
+                            let wait = if missing {
+                                CHECK_RETRY_WAIT
+                            } else {
+                                MERGEABILITY_WAITS[MERGEABILITY_WAITS.len() - check.rereads_left]
+                            };
                             self.checks.insert(
                                 key.clone(),
                                 MergeCheck {
@@ -1399,7 +1423,7 @@ impl Engine {
             Err(f) => {
                 self.on_failure(f, Source::Poll);
                 // Pending, not used up: tried again after a minute.
-                let retry = Instant::now() + Duration::from_secs(60);
+                let retry = Instant::now() + CHECK_RETRY_WAIT;
                 for k in &keys {
                     if let Some(c) = self.checks.get_mut(k) {
                         c.due = retry;

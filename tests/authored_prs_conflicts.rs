@@ -1101,3 +1101,203 @@ async fn cf14_a_pr_the_row_says_is_clean_is_refused_when_github_says_it_conflict
         "the verb does not write the conflict fact"
     );
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Edge cases: a check that fails, a PR GitHub gives no answer for, a merge seen
+// inside a check's own answer, and an engine nobody is looking at
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// How long a check waits after its request failed, or GitHub gave no answer for it.
+const RETRY: Duration = Duration::from_secs(60);
+
+#[tokio::test]
+async fn edge_a_check_whose_request_fails_is_asked_again_after_a_minute_with_its_rereads_intact() {
+    let mut rig = boot(vec![ready(1, 'a').conflicting()]).await;
+    // Three UNKNOWNs, then the answer: all of 1 + 3 reads are needed to see it.
+    rig.fake
+        .script_mergeable(REPO, 1, &["UNKNOWN", "UNKNOWN", "UNKNOWN", "CONFLICTING"]);
+    rig.fake.fail_next_checks(&[500]);
+    rig.perri_says(REPO, 1, &sha('a'), Verdict::Approved);
+    rig.run_until(secs(10), STEP, |r| {
+        r.of_kind(Kind::Mergeability)
+            .iter()
+            .any(|(_, q)| q.status == 500)
+    })
+    .await
+    .expect("the first check is sent and fails");
+    let failed_at = rig.elapsed;
+    assert_eq!(rig.of_kind(Kind::Mergeability).len(), 1);
+
+    rig.run(RETRY - secs(5), secs(1)).await;
+    assert_eq!(
+        rig.of_kind(Kind::Mergeability).len(),
+        1,
+        "not asked again before the minute is up"
+    );
+    assert!(!conflicts_of(&rig, 1));
+
+    // (A failed request also starts the engine's general error back-off, which
+    // may hold the retry longer than a minute; it is never sooner.)
+    rig.run_until(mins(5), STEP, |r| r.checks_of(REPO, 1) > 1)
+        .await
+        .expect("the check is asked again");
+    let again_at = rig.check_times_of(REPO, 1)[1];
+    assert!(
+        again_at >= failed_at + RETRY - secs(1),
+        "asked again {:?} after the failure",
+        again_at - failed_at
+    );
+    rig.run(secs(30), STEP).await;
+    let times = rig.check_times_of(REPO, 1);
+    assert_eq!(
+        times.len(),
+        1 + 4,
+        "the failed request used up none of the three re-reads: {times:?}"
+    );
+    assert!(conflicts_of(&rig, 1), "and the answer shows");
+}
+
+#[tokio::test]
+async fn edge_a_pr_githubs_answer_leaves_out_is_asked_again_each_minute_and_four_times_at_most() {
+    let mut rig = boot_relay(vec![ready(1, 'a'), ready(2, 'a')]).await;
+    approve_all(&mut rig, &[1, 2], 'a').await;
+    // Both conflict as far as the engine knows.
+    rig.fake.edit(REPO, 1, |p| p.set_mergeable("CONFLICTING"));
+    rig.fake.edit(REPO, 2, |p| p.set_mergeable("CONFLICTING"));
+    merge_event_and_settle(&mut rig, REPO, 9_001, Some("main")).await;
+    rig.run(secs(5), STEP).await;
+    assert!(conflicts_of(&rig, 1) && conflicts_of(&rig, 2));
+
+    // From now on GitHub gives nothing for #1 in the check, and #2 is fixed.
+    rig.fake.hide_from_checks(REPO, 1, true);
+    rig.fake.edit(REPO, 2, |p| p.set_mergeable("MERGEABLE"));
+    let mark = rig.fake.log_len();
+    merge_event_and_settle(&mut rig, REPO, 9_002, Some("main")).await;
+    let first = rig.check_batches_since(mark);
+    assert_eq!(first, vec![checked(&[1, 2])], "one batch of the two");
+    assert!(
+        !conflicts_of(&rig, 2),
+        "the PR that was answered is applied as usual"
+    );
+
+    rig.run(mins(6), secs(5)).await;
+    let batches = rig.check_batches_since(mark);
+    assert_eq!(
+        batches,
+        vec![
+            checked(&[1, 2]),
+            checked(&[1]),
+            checked(&[1]),
+            checked(&[1]),
+        ],
+        "the missing PR alone, three more times, and then no more"
+    );
+    let times = rig.check_times_of(REPO, 1);
+    for pair in times[times.len() - 4..].windows(2) {
+        assert!(pair[1] - pair[0] >= RETRY - secs(1), "{times:?}");
+    }
+    assert!(
+        !conflicts_of(&rig, 1),
+        "a PR that never answered shows nothing, whatever it showed before"
+    );
+}
+
+#[tokio::test]
+async fn edge_a_merge_seen_inside_a_checks_own_answer_still_rechecks_the_others_afterwards() {
+    let mut rig = boot_relay(vec![ready(1, 'a'), ready(2, 'a')]).await;
+    approve_all(&mut rig, &[1, 2], 'a').await;
+    assert!(!conflicts_of(&rig, 2));
+
+    // #1 merges on GitHub, unheard. The next check of both finds that out in its
+    // answer; #2's answer in that same read is from before the merge.
+    rig.fake.edit(REPO, 1, |p| {
+        p.state = "MERGED".into();
+        p.merged = true;
+        p.in_search = false;
+    });
+    rig.fake
+        .script_mergeable(REPO, 2, &["MERGEABLE", "CONFLICTING"]);
+    let mark = rig.fake.log_len();
+    // Something else merging into main is what starts the check of the pair.
+    merge_event_and_settle(&mut rig, REPO, 9_001, Some("main")).await;
+    assert_eq!(rig.check_batches_since(mark), vec![checked(&[1, 2])]);
+    // (The list is published a quarter of a second after the read.)
+    let half = Duration::from_millis(500);
+    rig.advance(half).await;
+    assert_eq!(
+        rig.row(REPO, 1).map(|r| r.lifecycle),
+        Some(Lifecycle::Merged),
+        "the read showed the merge"
+    );
+    assert!(!conflicts_of(&rig, 2), "the stale answer said mergeable");
+
+    // The merge #1 just turned out to be is a reason to look at #2 again.
+    rig.advance(SETTLE - half + TICK).await;
+    assert_eq!(
+        rig.check_batches_since(mark),
+        vec![checked(&[1, 2]), checked(&[2])],
+        "a further check of the PR that remains, after the settle delay"
+    );
+    rig.run(secs(1), STEP).await;
+    assert!(
+        conflicts_of(&rig, 2),
+        "and its later answer is the one shown"
+    );
+    rig.run(secs(30), secs(1)).await;
+    assert_eq!(rig.check_batches_since(mark).len(), 2);
+}
+
+#[tokio::test]
+async fn edge_nothing_is_sent_while_idle_and_a_pr_that_became_merge_ready_then_is_checked_once_active(
+) {
+    let mut rig = boot(vec![ready(1, 'a')]).await;
+    rig.set_demand("idle").await;
+    rig.run(secs(5), secs(1)).await;
+
+    let mark = rig.fake.log_len();
+    rig.perri_says(REPO, 1, &sha('a'), Verdict::Approved);
+    rig.run(mins(3), secs(5)).await;
+    assert_eq!(
+        rig.fake.log_len(),
+        mark,
+        "nothing at all is sent while nobody is looking: {:?}",
+        rig.since(mark)
+    );
+
+    rig.set_demand("visible").await;
+    rig.run(secs(30), STEP).await;
+    assert_eq!(
+        rig.checks_of(REPO, 1),
+        1,
+        "checked once, now that it is active"
+    );
+    rig.run(mins(3), secs(5)).await;
+    assert_eq!(rig.checks_of(REPO, 1), 1);
+}
+
+#[tokio::test]
+async fn edge_a_merge_heard_while_idle_is_checked_once_the_app_is_back() {
+    let mut rig = boot_relay(vec![ready(1, 'a'), ready(2, 'a')]).await;
+    approve_all(&mut rig, &[1, 2], 'a').await;
+    rig.set_demand("idle").await;
+    rig.run(secs(5), secs(1)).await;
+
+    let mark = rig.fake.log_len();
+    merge_event_and_settle(&mut rig, REPO, 9_001, Some("main")).await;
+    rig.run(mins(3), secs(5)).await;
+    assert!(
+        rig.check_batches_since(mark).is_empty(),
+        "no check is sent while idle: {:?}",
+        rig.since(mark)
+    );
+
+    rig.set_demand("visible").await;
+    rig.run(secs(30), STEP).await;
+    assert_eq!(
+        rig.check_batches_since(mark),
+        vec![checked(&[1, 2])],
+        "the check the merge asked for goes out once, as soon as the app is back"
+    );
+    rig.run(mins(2), secs(5)).await;
+    assert_eq!(rig.check_batches_since(mark).len(), 1);
+}
