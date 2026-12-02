@@ -22,14 +22,28 @@ struct KeyShortcut: Codable, Equatable {
     init?(event: NSEvent) {
         // `charactersIgnoringModifiers` throws on a flagsChanged event, so check the type first.
         guard event.type == .keyDown || event.type == .keyUp else { return nil }
-        // The key's own character with no modifiers applied, so ⇧⌘4 reads as "4", not "$".
-        let unmodified = event.characters(byApplyingModifiers: [])
-        let chars = [unmodified, event.charactersIgnoringModifiers]
-            .compactMap { $0?.lowercased() }.first { !$0.isEmpty }
-        guard let chars else { return nil }
+        guard let chars = Self.keyCharacter(ignoring: event.charactersIgnoringModifiers,
+                                            unmodified: event.characters(byApplyingModifiers: []))
+        else { return nil }
         let mods = event.modifierFlags.intersection(Self.relevantModifiers)
         let (key, flags) = Self.canonicalForm(key: chars, modifiers: mods)
         self.init(key: key, modifiers: flags.rawValue)
+    }
+
+    /// Picks the key's character. Function-key characters (arrows, F1-F35, Home, Forward Delete, ...) are kept
+    /// as AppKit reports them, because `characters(byApplyingModifiers:)` yields a control character for them.
+    /// Otherwise the unmodified character wins (so ⇧⌘4 reads as "4", not "$"), unless it is a control character.
+    static func keyCharacter(ignoring: String?, unmodified: String?) -> String? {
+        if let ignoring, let first = ignoring.unicodeScalars.first, (0xF700...0xF8FF).contains(first.value) {
+            // Forward Delete keeps the DEL form it was always recorded as, which the reserved-key table matches.
+            if first.value == UInt32(NSDeleteFunctionKey) { return "\u{7f}" }
+            return ignoring
+        }
+        if let unmodified, let first = unmodified.unicodeScalars.first, first.value >= 0x20, first.value != 0x7F {
+            return unmodified.lowercased()
+        }
+        guard let ignoring, !ignoring.isEmpty else { return nil }
+        return ignoring.lowercased()
     }
 
     private static let shiftedSymbols: [Character: String] = {

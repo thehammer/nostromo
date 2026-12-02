@@ -171,6 +171,36 @@ final class KeyShortcutCanonicalFormTests: XCTestCase {
         try assertRoundTrip(T.key(right, [.command, .shift], code: T.Code.rightArrow), key: right, mods: [.command, .shift])
     }
 
+    // `characters(byApplyingModifiers: [])` yields a control character for function and arrow keys (U+0010 for
+    // F1, U+001D for the right arrow), so these keep AppKit's function-key character (U+F700...U+F8FF) instead.
+    func testF5AndTheUpArrowRoundTrip() throws {
+        let f5 = T.functionKey(NSF5FunctionKey), up = T.functionKey(NSUpArrowFunctionKey)
+        try assertRoundTrip(T.key(f5, [.option], code: 96, produced: "\u{14}"), key: f5, mods: [.option])
+        try assertRoundTrip(T.key(up, [.command, .shift], code: 126, produced: "\u{1E}"), key: up, mods: [.command, .shift])
+    }
+
+    func testFunctionKeyMenuEquivalentMaskAndDisplay() {
+        let f1 = T.shortcut(T.functionKey(NSF1FunctionKey), [.command])
+        XCTAssertEqual(f1.menuKeyEquivalent, T.functionKey(NSF1FunctionKey))
+        XCTAssertEqual(f1.displayString, "\u{2318}F1")
+        let left = T.shortcut(T.functionKey(NSLeftArrowFunctionKey), [.command, .shift])
+        XCTAssertEqual(left.menuKeyEquivalent, T.functionKey(NSLeftArrowFunctionKey))
+        XCTAssertEqual(left.menuModifierMask, [.command, .shift])
+        XCTAssertEqual(left.displayString, "\u{21E7}\u{2318}\u{2190}")
+    }
+
+    func testNamedKeysKeepTheirCanonicalForm() throws {
+        let cases: [(String, String, String)] = [   // (characters, produced, canonical key)
+            ("\r", "\r", "\r"), ("\t", "\t", "\t"), (" ", " ", " "), ("\u{1b}", "\u{1b}", "\u{1b}"),
+            ("\u{7f}", "\u{7f}", "\u{7f}"), ("\u{8}", "\u{8}", "\u{8}"),
+            (T.functionKey(NSDeleteFunctionKey), "\u{7f}", "\u{7f}"),
+        ]
+        for (chars, produced, expected) in cases {
+            let s = try XCTUnwrap(KeyShortcut(event: T.key(chars, [.command], produced: produced)))
+            XCTAssertEqual(s.key, expected, "for \(chars.unicodeScalars.map(\.value))")
+        }
+    }
+
     func testMenuSpellingsOfAShiftedShortcutReduceToTheCanonicalForm() {
         let upper = KeyShortcut.canonicalForm(key: "K", modifiers: [.command])
         XCTAssertEqual(upper.0, "k"); XCTAssertEqual(upper.1, [.command, .shift])
