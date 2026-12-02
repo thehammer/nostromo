@@ -29,6 +29,7 @@ public final class ActDraftStore {
     private let now: () -> Date
     private let lock = NSLock()
 
+    /// `url`: the file (the app puts it in Application Support, as it does the content cache).
     public init(url: URL, now: @escaping () -> Date = Date.init) {
         self.url = url
         self.now = now
@@ -37,14 +38,6 @@ public final class ActDraftStore {
     /// How the file is written: atomically, and on iOS with the `complete` data-protection class
     /// (the file is unreadable while the phone is locked). Exposed so a test can pin it.
     public static var writeOptions: Data.WritingOptions { ContentCache.writeOptions }
-
-    /// `Application Support/Nostromo/act-drafts.json`.
-    public static func defaultURL() -> URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        return base.appendingPathComponent("Nostromo", isDirectory: true)
-            .appendingPathComponent("act-drafts.json")
-    }
 
     /// The draft for `(host, tag)`, nil when there is none or it is older than 24 hours.
     public func load(host: String, tag: String) -> String? {
