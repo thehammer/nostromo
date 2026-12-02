@@ -185,7 +185,7 @@ public final class SoftwareActKeyStore: ActKeyStore {
 
     public func load(context: LAContext) throws -> ActSigner? {
         if failLoad { throw ActKeyError.keychain(errSecInteractionNotAllowed) }
-        key.map { SoftwareSigner(key: $0) }
+        return key.map { SoftwareSigner(key: $0) }
     }
 
     public func delete() throws {

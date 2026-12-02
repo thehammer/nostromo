@@ -496,7 +496,7 @@ final class HostedChatActionsTests: XCTestCase {
         await setup.rig.setConnected(true)
         setup.rig.time.advance(seconds: 30)
 
-        feed(setup, id, .unknown)
+        feed(setup, id, .neverReceived)
 
         XCTAssertEqual(try state(setup, id), .notSent(.noConnection))
         XCTAssertEqual(sendFrames(setup).count, 1, "nothing is re-sent without a tap")
@@ -514,7 +514,7 @@ final class HostedChatActionsTests: XCTestCase {
         await setup.rig.setConnected(true)
         setup.rig.time.advance(seconds: 111)
 
-        feed(setup, id, .unknown)
+        feed(setup, id, .neverReceived)
 
         XCTAssertEqual(try state(setup, id), .notSent(.expired))
         XCTAssertEqual(try status(setup, id), "Expired, send again")
@@ -528,7 +528,7 @@ final class HostedChatActionsTests: XCTestCase {
         let setup = await makeSetup()
         let id = try await sendOne(setup)
 
-        feed(setup, id, .unknown)
+        feed(setup, id, .neverReceived)
 
         XCTAssertEqual(try state(setup, id), .sending)
     }
@@ -559,7 +559,7 @@ final class HostedChatActionsTests: XCTestCase {
         setup.rig.session.scenePhaseChanged(to: .background)
         setup.rig.session.scenePhaseChanged(to: .active)
         setup.actions.didBecomeActive()
-        feed(setup, id, .unknown)
+        feed(setup, id, .neverReceived)
         await setup.rig.setConnected(false)
         await setup.rig.setConnected(true)
         await actSettle()
@@ -1282,7 +1282,7 @@ final class HostedChatActionsTests: XCTestCase {
         await setup.rig.setConnected(false)
         await setup.rig.setConnected(true)
 
-        feed(setup, id, .unknown)
+        feed(setup, id, .neverReceived)
 
         XCTAssertEqual(setup.actions.stopProgress?.state, .failed(.noConnection))
     }
@@ -1307,7 +1307,7 @@ final class HostedChatActionsTests: XCTestCase {
         let id = try XCTUnwrap(setup.actions.stopProgress?.actionId)
         await setup.rig.setConnected(false)
         await setup.rig.setConnected(true)
-        feed(setup, id, .unknown)
+        feed(setup, id, .neverReceived)
         XCTAssertEqual(setup.actions.stopProgress?.state, .failed(.noConnection))
 
         feed(setup, id, .stopped)
@@ -1322,7 +1322,7 @@ final class HostedChatActionsTests: XCTestCase {
         await actEventually("the stop goes out") { setup.actions.stopProgress != nil }
         let id = try XCTUnwrap(setup.actions.stopProgress?.actionId)
 
-        feed(setup, id, .unknown)
+        feed(setup, id, .neverReceived)
 
         XCTAssertEqual(setup.actions.stopProgress?.state, .sending)
     }
@@ -1341,7 +1341,7 @@ final class HostedChatActionsTests: XCTestCase {
         XCTAssertEqual(reads[0]["action_ids"] as? [String], [id])
         XCTAssertEqual(setup.rig.transport.sends("device_act_answer").count, 1, "never re-sent")
 
-        feed(setup, id, .unknown)
+        feed(setup, id, .neverReceived)
         XCTAssertEqual(setup.actions.answerProgress[question]?.state, .failed(.noConnection))
     }
 
