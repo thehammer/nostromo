@@ -573,6 +573,10 @@ jobs:
           swift --version
           sw_vers
 
+      - name: release build of the Kit
+        if: needs.changes.outputs.swift == 'true'
+        run: swift build -c release --package-path Shared/NostromoKit
+
       # The same command a developer runs locally.
       - name: make kit-test
         if: needs.changes.outputs.swift == 'true'
