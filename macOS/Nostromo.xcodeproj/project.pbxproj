@@ -7,6 +7,15 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		CDF12BA8D3E4B8902F70485A /* SidebarBadgeDevicePresenceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD5D72BF6F3097CC12BE9D09 /* SidebarBadgeDevicePresenceTests.swift */; };
+		CD753129A3045748FD67DDD9 /* ApprovalByDeviceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CDD1E810CCCF2AE7B9930E6A /* ApprovalByDeviceTests.swift */; };
+		CD2C56B246CB50F357A5F9C8 /* ChatTurnDeviceLabelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CDDEB4F9721557B0C0219ECA /* ChatTurnDeviceLabelTests.swift */; };
+		CDA6820D9F40E6CADE0D9C4E /* QueuedMessagesDeviceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CDCE4D5A6A42E330C664481E /* QueuedMessagesDeviceTests.swift */; };
+		CD2CA5F44351EDFB738DE9FE /* DeviceActivityViewModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD79D4EC34925A5547C30651 /* DeviceActivityViewModelTests.swift */; };
+		CD54C24FE153795BAB71D91E /* DeviceActWireDecodingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CDEB97B22AD1D5BAB08B54DB /* DeviceActWireDecodingTests.swift */; };
+		CDC6CF63AE28EC82B61E1250 /* DeviceAdminModelActTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD33D483749F4CD152345CAF /* DeviceAdminModelActTests.swift */; };
+		CDD4F38C11D443F3461C6D62 /* DeviceActivityView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD2362A0B4C7A366FAE6BC1C /* DeviceActivityView.swift */; };
+		CDBDCD2D822A575BB131A8D7 /* DeviceActivityView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = CD2362A0B4C7A366FAE6BC1C /* DeviceActivityView.swift */; };
 		ZZ0000000000000000SH0405 /* OutsideConversationsAppearanceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000SH0404 /* OutsideConversationsAppearanceTests.swift */; };
 		ZZ0000000000000000SH0403 /* OutsideConversationsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000SH0402 /* OutsideConversationsTests.swift */; };
 		ZZ0000000000000000SH0401 /* NewFocusShortcutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000SH0400 /* NewFocusShortcutTests.swift */; };
@@ -966,6 +975,14 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		CD5D72BF6F3097CC12BE9D09 /* SidebarBadgeDevicePresenceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarBadgeDevicePresenceTests.swift; sourceTree = "<group>"; };
+		CDD1E810CCCF2AE7B9930E6A /* ApprovalByDeviceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalByDeviceTests.swift; sourceTree = "<group>"; };
+		CDDEB4F9721557B0C0219ECA /* ChatTurnDeviceLabelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatTurnDeviceLabelTests.swift; sourceTree = "<group>"; };
+		CDCE4D5A6A42E330C664481E /* QueuedMessagesDeviceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueuedMessagesDeviceTests.swift; sourceTree = "<group>"; };
+		CD79D4EC34925A5547C30651 /* DeviceActivityViewModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceActivityViewModelTests.swift; sourceTree = "<group>"; };
+		CDEB97B22AD1D5BAB08B54DB /* DeviceActWireDecodingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceActWireDecodingTests.swift; sourceTree = "<group>"; };
+		CD33D483749F4CD152345CAF /* DeviceAdminModelActTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceAdminModelActTests.swift; sourceTree = "<group>"; };
+		CD2362A0B4C7A366FAE6BC1C /* DeviceActivityView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceActivityView.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000SH0404 /* OutsideConversationsAppearanceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutsideConversationsAppearanceTests.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000SH0402 /* OutsideConversationsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutsideConversationsTests.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000SH0400 /* NewFocusShortcutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NewFocusShortcutTests.swift; sourceTree = "<group>"; };
@@ -1868,6 +1885,7 @@
 				AA0000020000000000000041 /* SessionHealthStatusView.swift */,
 				AA0000020000000000000024 /* CreateFocusSheet.swift */,
 				BP0000000000000000000013 /* DevicesWindow.swift */,
+				CD2362A0B4C7A366FAE6BC1C /* DeviceActivityView.swift */,
 				BP0000000000000000000010 /* PairDeviceWindow.swift */,
 				BP0000000000000000000007 /* PairQR.swift */,
 				ZZ0000000000000000CH0400 /* ResumeTabView.swift */,
@@ -2257,6 +2275,13 @@
 				BP0000000000000000000023 /* PairQRTests.swift */,
 				BP0000000000000000000021 /* DeviceWireDecodingTests.swift */,
 				BP0000000000000000000019 /* DeviceAdminModelTests.swift */,
+				CD5D72BF6F3097CC12BE9D09 /* SidebarBadgeDevicePresenceTests.swift */,
+				CDD1E810CCCF2AE7B9930E6A /* ApprovalByDeviceTests.swift */,
+				CDDEB4F9721557B0C0219ECA /* ChatTurnDeviceLabelTests.swift */,
+				CDCE4D5A6A42E330C664481E /* QueuedMessagesDeviceTests.swift */,
+				CD79D4EC34925A5547C30651 /* DeviceActivityViewModelTests.swift */,
+				CDEB97B22AD1D5BAB08B54DB /* DeviceActWireDecodingTests.swift */,
+				CD33D483749F4CD152345CAF /* DeviceAdminModelActTests.swift */,
 				BP0000000000000000000029 /* DeviceAdminClientTests.swift */,
 				BP0000000000000000000027 /* DeviceWindowGestureTests.swift */,
 				QH0000000000000000000004 /* NostromoHomeTests.swift */,
@@ -2732,6 +2757,7 @@
 				AA0000020000000000000132 /* FocusStore.swift in Sources */,
 				AA0000020000000000000124 /* CreateFocusSheet.swift in Sources */,
 				BP0000000000000000000014 /* DevicesWindow.swift in Sources */,
+				CDD4F38C11D443F3461C6D62 /* DeviceActivityView.swift in Sources */,
 				BP0000000000000000000011 /* PairDeviceWindow.swift in Sources */,
 				BP0000000000000000000008 /* PairQR.swift in Sources */,
 				ZZ0000000000000000CH0401 /* ResumeTabView.swift in Sources */,
@@ -2978,6 +3004,13 @@
 				BP0000000000000000000024 /* PairQRTests.swift in Sources */,
 				BP0000000000000000000022 /* DeviceWireDecodingTests.swift in Sources */,
 				BP0000000000000000000020 /* DeviceAdminModelTests.swift in Sources */,
+				CDF12BA8D3E4B8902F70485A /* SidebarBadgeDevicePresenceTests.swift in Sources */,
+				CD753129A3045748FD67DDD9 /* ApprovalByDeviceTests.swift in Sources */,
+				CD2C56B246CB50F357A5F9C8 /* ChatTurnDeviceLabelTests.swift in Sources */,
+				CDA6820D9F40E6CADE0D9C4E /* QueuedMessagesDeviceTests.swift in Sources */,
+				CD2CA5F44351EDFB738DE9FE /* DeviceActivityViewModelTests.swift in Sources */,
+				CD54C24FE153795BAB71D91E /* DeviceActWireDecodingTests.swift in Sources */,
+				CDC6CF63AE28EC82B61E1250 /* DeviceAdminModelActTests.swift in Sources */,
 				BP0000000000000000000030 /* DeviceAdminClientTests.swift in Sources */,
 				BP0000000000000000000028 /* DeviceWindowGestureTests.swift in Sources */,
 				QH0000000000000000000005 /* NostromoHomeTests.swift in Sources */,
@@ -3144,6 +3177,7 @@
 				RO00000000000000000000A3 /* RepoOrg.swift in TestSources */,
 				RO00000000000000000000A6 /* CreateFocusSheet.swift in TestSources */,
 				BP0000000000000000000015 /* DevicesWindow.swift in TestSources */,
+				CDBDCD2D822A575BB131A8D7 /* DeviceActivityView.swift in TestSources */,
 				BP0000000000000000000012 /* PairDeviceWindow.swift in TestSources */,
 				BP0000000000000000000009 /* PairQR.swift in TestSources */,
 				ZZ0000000000000000CH0402 /* ResumeTabView.swift in TestSources */,
