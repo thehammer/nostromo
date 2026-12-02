@@ -14,6 +14,7 @@
 
 import Foundation
 import Combine
+import SwiftUI
 
 @MainActor
 public final class DaemonStore: ObservableObject {
@@ -305,6 +306,13 @@ public final class DaemonStore: ObservableObject {
 
     public let client: any DaemonTransport
 
+    // MARK: - Act (phase 2)
+
+    /// The Act session: "Sending unlocked" while `isUnlocked`. Memory only.
+    public let actSession: ActSession
+    /// Where this device's Act grant stands, and the grant's confirmation.
+    public let deviceActStore: DeviceActStore
+
     /// The legacy TCP client, when that is the transport (Settings → Advanced → Local network).
     public var legacyClient: NetworkClient? { client as? NetworkClient }
 
@@ -317,7 +325,19 @@ public final class DaemonStore: ObservableObject {
     /// The on-disk copy of the last few hosted conversations opened (read-only chat), or `nil`.
     private let chatCache: HostedChatCache?
     /// The one hosted chat that may be attached at a time, with its link/roster subscription.
-    private var hostedChat: (store: HostedChatStore, link: AnyCancellable)?
+    private var hostedChat: (store: HostedChatStore, actions: HostedChatActions, links: [AnyCancellable])?
+    /// The outgoing state of chats the operator has moved away from, oldest first, so a message still
+    /// in flight gets its final state (a late refusal returns the text to that chat's draft, a late
+    /// delivery shows when the operator comes back). Only chats that hold something are kept, and at
+    /// most `maxRetainedChats` of them (each holds at most `HostedChatActions.maxMessages` messages):
+    /// past that the oldest is let go, in-flight or not.
+    private var retainedActions: [HostedChatActions] = []
+    public static let maxRetainedChats = 4
+    /// How many left-behind chats are kept now.
+    var retainedChatCount: Int { retainedActions.count }
+    /// The on-disk unsent drafts of the Act tier, or `nil`.
+    private let actDrafts: ActDraftStore?
+    private let deviceActClient: DeviceActClient
     /// Where the scope selection is kept: `UserDefaults.standard` in the app, a throwaway suite in tests.
     private let scopeDefaults: UserDefaults
     static let scopeDefaultsKey = "nostromo.hostScope"
@@ -332,11 +352,27 @@ public final class DaemonStore: ObservableObject {
 
     /// `cache` non-nil is the backplane mode: the cached collections survive a drop (marked
     /// `isStale`), and a relaunch starts from the saved snapshot.
+    /// The Act arguments default to the real thing with no credential (so no Act): the iOS app passes
+    /// its credential and the drafts file; tests pass a software key store and a fake authenticator.
     public init(client: any DaemonTransport, cache: ContentCache? = nil,
-                chatCache: HostedChatCache? = nil, scopeDefaults: UserDefaults = .standard) {
+                chatCache: HostedChatCache? = nil, scopeDefaults: UserDefaults = .standard,
+                actKeyStore: any ActKeyStore = SecureEnclaveActKeyStore(),
+                actAuthenticator: any ActAuthenticator = LocalAuthenticationAuthenticator(),
+                actCredential: @escaping () -> DeviceCredential? = { nil },
+                actDrafts: ActDraftStore? = nil) {
         self.client = client
         self.cache = cache
         self.chatCache = chatCache
+        self.actDrafts = actDrafts
+        let clock = ActClock()
+        let session = ActSession(authenticator: actAuthenticator, keyStore: actKeyStore)
+        let actClient = DeviceActClient(transport: client, session: session, clock: clock,
+                                        deviceId: { actCredential()?.deviceId })
+        self.actSession = session
+        self.deviceActClient = actClient
+        self.deviceActStore = DeviceActStore(transport: client, client: actClient, session: session,
+                                             keyStore: actKeyStore, authenticator: actAuthenticator,
+                                             clock: clock, credential: actCredential)
         self.scopeDefaults = scopeDefaults
         self.scopeSelection = HostScope(storageValue: scopeDefaults.string(forKey: Self.scopeDefaultsKey))
         bind()
@@ -572,8 +608,18 @@ public final class DaemonStore: ObservableObject {
         missedUpdates = []
         cache?.wipe()
         hostedChat?.store.retire()
+        hostedChat?.actions.wipe()
+        hostedChat?.actions.retire()
         hostedChat = nil
+        for kept in retainedActions {
+            kept.wipe()
+            kept.retire()
+        }
+        retainedActions = []
         chatCache?.wipe()
+        // Nothing of Act survives a wipe: the key, the session, the unsent drafts.
+        deviceActStore.unpaired()
+        actDrafts?.wipe()
         clearLastKnownContent()
         focusLayouts = [:]
         focusRegionStates = [:]
@@ -1072,15 +1118,70 @@ extension DaemonStore {
     /// returned store. The store hears about the link and the host roster from here, and attaches
     /// and detaches by itself (it sends nothing else).
     public func hostedChatStore(host: String, tag: String) -> HostedChatStore {
-        if let current = hostedChat, current.store.host == host, current.store.tag == tag { return current.store }
+        openHostedChat(host: host, tag: tag).store
+    }
+
+    /// What the operator sends into the chat of `tag` on `host` from this device, and where each
+    /// message stands. Replaced together with the chat store.
+    public func hostedChatActions(host: String, tag: String) -> HostedChatActions {
+        openHostedChat(host: host, tag: tag).actions
+    }
+
+    /// The app's scene phase, as SwiftUI reports it: only `.background` ends the Act session, and
+    /// coming back to `.active` settles what never went out.
+    public func scenePhaseChanged(to phase: ScenePhase) {
+        actSession.scenePhaseChanged(to: phase)
+        if phase == .background { actDrafts?.flush() }
+        if phase == .active {
+            hostedChat?.actions.didBecomeActive()
+            for kept in retainedActions { kept.didBecomeActive() }
+        }
+    }
+
+    /// The screen locked (`protectedDataWillBecomeUnavailableNotification`): the Act session ends.
+    public func protectedDataWillBecomeUnavailable() {
+        actSession.protectedDataWillBecomeUnavailable()
+    }
+
+    private func openHostedChat(host: String, tag: String)
+        -> (store: HostedChatStore, actions: HostedChatActions) {
+        if let current = hostedChat, current.store.host == host, current.store.tag == tag {
+            return (current.store, current.actions)
+        }
         hostedChat?.store.retire()
+        if let previous = hostedChat?.actions { retain(previous) }
         let created = HostedChatStore(host: host, tag: tag, client: client, cache: chatCache)
+        let actions: HostedChatActions
+        if let index = retainedActions.firstIndex(where: { $0.host == host && $0.tag == tag }) {
+            actions = retainedActions.remove(at: index)
+        } else {
+            actions = HostedChatActions(host: host, tag: tag, transport: client, client: deviceActClient,
+                                        store: deviceActStore, session: actSession,
+                                        clock: deviceActStore.clock, drafts: actDrafts)
+        }
         let link = Publishers.CombineLatest($connected, $hostRoster)
             .sink { [weak created] connected, roster in
                 created?.update(connected: connected, hostPresent: roster.records[host]?.connected == true)
             }
-        hostedChat = (created, link)
-        return created
+        let feed = Publishers.CombineLatest(created.$phase, created.$deviceGateOpen)
+            .sink { [weak actions] phase, gate in
+                actions?.update(chatCurrent: phase == .live, gateOpen: gate)
+            }
+        hostedChat = (created, actions, [link, feed])
+        return (created, actions)
+    }
+
+    /// Keeps the outgoing state of a chat the operator left, when it holds anything; lets go of the
+    /// oldest kept chat beyond the bound.
+    private func retain(_ actions: HostedChatActions) {
+        guard actions.hasState else {
+            actions.retire()
+            return
+        }
+        retainedActions.append(actions)
+        while retainedActions.count > Self.maxRetainedChats {
+            retainedActions.removeFirst().retire()
+        }
     }
 
     /// Record `paneId`'s scroll-restore key for `tag`.

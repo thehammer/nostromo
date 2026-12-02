@@ -32,6 +32,27 @@ public enum HostedChatCopy {
     public static let waitingForYou = "Waiting for you"
     public static let idle = "Idle"
     public static let stopped = "Stopped unexpectedly"
+    public static func waitingForApproval(_ host: String) -> String { "Waiting for approval on \(host)" }
+
+    // MARK: Approval stalls and answers (read-only)
+
+    public static func stallBody(tool: String, target: String, host: String) -> String {
+        "Claude wants to run \(tool): \(target). Approve it on \(host)."
+    }
+    public static func approvedOnHost(_ host: String) -> String { "Approved on \(host)" }
+    public static func deniedOnHost(_ host: String) -> String { "Denied on \(host)" }
+    /// `surface`: who or where answered (a device's name, or the host's own); `choice`: what was chosen.
+    public static func answered(on surface: String, choice: String) -> String { "Answered on \(surface): \(choice)" }
+
+    // MARK: Sending from this device
+
+    public static let sendingUnlocked = ActCopy.sendingUnlocked
+    public static let lock = ActCopy.lock
+    /// `device`: this device's own name.
+    public static func hostNotAccepted(_ host: String, device: String) -> String {
+        "\(host) has not accepted this \(device)"
+    }
+    public static func stoppedFrom(_ device: String) -> String { "Stopped from \(device)" }
 
     // MARK: Private
 

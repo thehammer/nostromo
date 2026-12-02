@@ -38,6 +38,8 @@ public final class HostedChatStore: ObservableObject {
     public static let maxBlocksPerTurn = 400
     public static let maxResyncsPerMinute = 3
     public static let retryInterval: TimeInterval = 2
+    /// How long the last approved or denied prompt stays in `stalls`.
+    public static let stallOutcomeLifetime: TimeInterval = 30
 
     @Published public private(set) var turns: [DaemonTurn] = []
     @Published public private(set) var phase: Phase = .loading
@@ -45,6 +47,14 @@ public final class HostedChatStore: ObservableObject {
     @Published public private(set) var sessionState: SessionState?
     /// True once `DaemonStore` replaced or wiped this store. A view holding it must ask for the current one.
     @Published public private(set) var isRetired = false
+    /// Where each of the focus's questions stands (Open and answerable, Answered by whom, Closed). Read
+    /// only: the answer itself goes through `HostedChatActions`.
+    @Published public private(set) var questionStates: [QuestionKey: QuestionState] = [:]
+    /// Tool-permission prompts waiting on the host, newest first, and the last outcome for 30 s. Read
+    /// only: no device can answer one.
+    @Published public private(set) var stalls: [ApprovalStall] = []
+    /// Whether the focus takes device messages right now. Open until the host says otherwise.
+    @Published public private(set) var deviceGateOpen = true
 
     public let host: String
     public let tag: String
@@ -67,6 +77,9 @@ public final class HostedChatStore: ObservableObject {
     private var retired = false
     private var resyncTimes: [Date] = []
     private var lastRetry: Date?
+    /// Every stall seen this attach, in the order it first arrived, and when it last changed.
+    private var stallLog: [(stall: ApprovalStall, since: Date)] = []
+    private var stallExpiry: AnyCancellable?
 
     public init(host: String, tag: String, client: any DaemonTransport, cache: HostedChatCache?,
                 connected: Bool = true, hostPresent: Bool = true,
@@ -140,6 +153,7 @@ public final class HostedChatStore: ObservableObject {
         turns = []
         lastUpdated = nil
         sessionState = nil
+        resetAttachState()
         isRetired = true
     }
 
@@ -200,9 +214,15 @@ public final class HostedChatStore: ObservableObject {
             let old = turns[i]
             turns[i] = DaemonTurn(id: old.id, userInput: old.userInput, timestamp: old.timestamp,
                                   blocks: old.blocks, isComplete: old.isComplete, origin: origin,
-                                  userParts: old.userParts)
+                                  userParts: old.userParts, sentFrom: old.sentFrom)
         case .sessionState(let t, let state) where frame.host == host && t == tag:
             sessionState = state
+        case .sessionQuestionState(let wire) where frame.host == host && wire.tag == tag:
+            questionStates[wire.key] = wire.state
+        case .sessionApprovalStall(let wire) where frame.host == host && wire.tag == tag:
+            apply(wire)
+        case .sessionDeviceGate(let t, let open) where frame.host == host && t == tag:
+            deviceGateOpen = open
         case .sessionAttachRefused(let t, let reason) where frame.host == host && t == tag:
             attached = false
             cancelDeadline()
@@ -214,6 +234,47 @@ public final class HostedChatStore: ObservableObject {
         default:
             break
         }
+    }
+
+    /// A stall is told as it happens, each time its state changes; the list keeps the waiting ones
+    /// and the newest outcome for `stallOutcomeLifetime`.
+    private func apply(_ wire: SessionApprovalStallWire) {
+        guard wire.state != .unknown else { return }
+        let stall = ApprovalStall(stallId: wire.stallId, tool: wire.tool, target: wire.target, state: wire.state)
+        if let i = stallLog.firstIndex(where: { $0.stall.stallId == stall.stallId }) {
+            stallLog[i] = (stall, now())
+        } else {
+            stallLog.append((stall, now()))
+        }
+        refreshStalls()
+    }
+
+    private func refreshStalls() {
+        stallExpiry?.cancel()
+        stallExpiry = nil
+        let cutoff = now().addingTimeInterval(-Self.stallOutcomeLifetime)
+        let newestOutcome = stallLog
+            .filter { $0.stall.state != .waiting && $0.since > cutoff }
+            .max { $0.since < $1.since }
+        // Only the waiting ones and the newest outcome are kept at all.
+        stallLog.removeAll { $0.stall.state != .waiting && $0.stall.stallId != newestOutcome?.stall.stallId }
+        // Newest change first.
+        stalls = stallLog.enumerated()
+            .sorted { ($0.element.since, $0.offset) > ($1.element.since, $1.offset) }
+            .map { $0.element.stall }
+        if let newestOutcome {
+            let remaining = Self.stallOutcomeLifetime - now().timeIntervalSince(newestOutcome.since)
+            stallExpiry = schedule(max(remaining, 0)) { [weak self] in self?.refreshStalls() }
+        }
+    }
+
+    private func resetAttachState() {
+        questionStates = [:]
+        stallLog = []
+        stallExpiry?.cancel()
+        stallExpiry = nil
+        stalls = []
+        deviceGateOpen = true
     }
 
     private func hostUnavailable(_ reason: HostUnavailableReason) {
@@ -233,6 +294,7 @@ public final class HostedChatStore: ObservableObject {
         turns = []
         lastUpdated = nil
         sessionState = nil
+        resetAttachState()
         phase = .staysOnHost
         cache?.remove(host: host, tag: tag)
     }
@@ -254,6 +316,7 @@ public final class HostedChatStore: ObservableObject {
 
     private func sendAttach() {
         haveSnapshot = false
+        resetAttachState()
         client.send(ClientSessionAttach(tag: tag, host: host))
         attached = true
         cancelDeadline()
@@ -296,7 +359,8 @@ public final class HostedChatStore: ObservableObject {
         if turn.blocks.count > Self.maxBlocksPerTurn {
             turn = DaemonTurn(id: turn.id, userInput: turn.userInput, timestamp: turn.timestamp,
                               blocks: Array(turn.blocks.suffix(Self.maxBlocksPerTurn)),
-                              isComplete: turn.isComplete, origin: turn.origin, userParts: turn.userParts)
+                              isComplete: turn.isComplete, origin: turn.origin, userParts: turn.userParts,
+                              sentFrom: turn.sentFrom)
         }
         turns[i] = turn
     }
@@ -311,4 +375,13 @@ public final class HostedChatStore: ObservableObject {
         }
         return AnyCancellable { task.cancel() }
     }
+}
+
+/// A tool-permission prompt of the attached focus, as the host told it. Read-only.
+public struct ApprovalStall: Equatable, Identifiable {
+    public let stallId: String
+    public let tool: String
+    public let target: String
+    public let state: StallState
+    public var id: String { stallId }
 }

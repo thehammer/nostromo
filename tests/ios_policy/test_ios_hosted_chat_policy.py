@@ -25,6 +25,18 @@ Slice 3 (the iOS view) adds, over `iOS/Nostromo/Views/`:
 7. focus_list_chat_violations: `FocusListView.swift` chooses the chat only behind one
    `egress == .personal` check inside the satellite branch, and still presents `HostedFocusSheet`.
 
+Act tier slice 4 adds two scans over every Swift file in `Shared/NostromoKit/Sources` and the iOS app
+targets (`iOS/Nostromo`, `iOS/NostromoNotificationService`; not Tests, not macOS):
+
+8. act_wire_violations: `ClientDeviceAct*` and `device_act_*` (raw text, comments included) appear
+   only in `Act/DeviceActClient.swift`, plus the narrowly allow-listed files that define or list the
+   wire names rather than send them (`ACT_WIRE_ALLOWLIST`). A new home fails.
+9. mutating_name_violations: no file names an approval answer, a session permission answer, a
+   decision answer, a Perri action, a Mother action or resume, an authored-PR merge, a session send
+   or a session interrupt, except the files that name one today (`MUTATING_NAME_ALLOWLIST`: the
+   legacy TCP client and its shared wire types). Only a NEW file naming one fails; a stale allowlist
+   entry fails too, so the list can only shrink.
+
 This suite must never report a skip (CI greps for skips); SuiteNeverSkipsTests guards it.
 
 Run with:
@@ -394,6 +406,321 @@ class ChatViewPolicyTests(unittest.TestCase):
         dropped = real.replace("HostedFocusSheet(selection: selection)", "EmptyView()", 1)
         self.assertNotEqual(dropped, real)
         self.assertTrue(focus_list_chat_violations(dropped))
+
+
+# --------------------------------------------------------------------------
+# Act tier slice 4: where the Act wire names and the mutating verbs may be named
+# --------------------------------------------------------------------------
+
+KIT_SOURCES = os.path.join(REPO_ROOT, "Shared", "NostromoKit", "Sources")
+IOS_APP_DIRS = (os.path.join(REPO_ROOT, "iOS", "Nostromo"),
+                os.path.join(REPO_ROOT, "iOS", "NostromoNotificationService"))
+KIT = "Shared/NostromoKit/Sources/NostromoKit/"
+
+ACT_CLIENT_NAME = re.compile(r"ClientDeviceAct\w*")
+ACT_WIRE_NAME = re.compile(r"device_act_\w+")
+ACT_CLIENT_HOME = KIT + "Act/DeviceActClient.swift"
+
+# The ONLY homes of `ClientDeviceAct*` and `device_act_*` (comments included). Each entry is the set
+# of name kinds that file may carry: "client" = ClientDeviceAct\w*, "wire" = device_act_\w+.
+#   - Act/DeviceActClient.swift: the one place that builds and sends the signed Act frames.
+#   - Wire/ClientMsg.swift: DEFINES the ClientDeviceAct* types (and ActProofWire); it sends nothing.
+#   - Transport/WebSocketClient.swift: `OutboundPolicy.actDeviceTypes` LISTS the type strings the
+#     transport lets through. The ClientDeviceAct* types are not named there.
+#   - Wire/ActWire.swift: DECODES the server's inbound frames (device_act_offer / _state / _result).
+# Everything else (the stores, HostedChatStore, HostedChatActions, the views) reaches Act only
+# through DeviceActClient and so names neither.
+ACT_WIRE_ALLOWLIST = {
+    ACT_CLIENT_HOME: frozenset({"client", "wire"}),
+    KIT + "Wire/ClientMsg.swift": frozenset({"client", "wire"}),
+    KIT + "Transport/WebSocketClient.swift": frozenset({"wire"}),
+    KIT + "Wire/ActWire.swift": frozenset({"wire"}),
+}
+
+
+def _swift_files(root):
+    out = []
+    for dirpath, _dirs, names in os.walk(root):
+        out.extend(os.path.join(dirpath, n) for n in names if n.endswith(".swift"))
+    return sorted(out)
+
+
+def kit_and_ios_sources():
+    """(repo-relative path, source) for every Kit source file and iOS app source file."""
+    roots = (KIT_SOURCES,) + IOS_APP_DIRS
+    return [(os.path.relpath(p, REPO_ROOT).replace(os.sep, "/"), _read(p))
+            for root in roots for p in _swift_files(root)]
+
+
+def act_wire_violations(files):
+    """An Act wire name (`ClientDeviceAct*` or `device_act_*`, comments included) in a file whose
+    allowlist entry does not carry that kind. Files with no entry carry neither."""
+    out = []
+    for path, source in files:
+        kinds = ACT_WIRE_ALLOWLIST.get(path, frozenset())
+        if "client" not in kinds:
+            out += ["%s names %r" % (path, m.group(0)) for m in ACT_CLIENT_NAME.finditer(source)]
+        if "wire" not in kinds:
+            out += ["%s names %r" % (path, m.group(0)) for m in ACT_WIRE_NAME.finditer(source)]
+    return out
+
+
+def stale_act_wire_entries(files, allowlist=None):
+    """Allowlisted files that no longer exist or no longer name any kind they are allowed."""
+    allowlist = ACT_WIRE_ALLOWLIST if allowlist is None else allowlist
+    sources = dict(files)
+    pattern = {"client": ACT_CLIENT_NAME, "wire": ACT_WIRE_NAME}
+    out = []
+    for path, kinds in sorted(allowlist.items()):
+        if path not in sources:
+            out.append("%s is allow-listed but not in the scanned tree" % path)
+        elif not any(pattern[k].search(sources[path]) for k in kinds):
+            out.append("%s is allow-listed for %s but names none" % (path, sorted(kinds)))
+    return out
+
+
+# The verbs that change state on a Mac. The Act tier reaches state only through the five signed
+# `device_act_*` verbs, so none of these may be named by NEW code (comments are not scanned; a
+# comment that says "unlike session_send" is not a sender). Each group lists the names and, below,
+# the files that name one TODAY. The allowlist is exactly that set and may only shrink.
+MUTATING_NAME_GROUPS = {
+    "approval answer": re.compile(r"ApprovalAnswer|approval_answer"),
+    "session permission answer": re.compile(r"SessionAnswerPermission|session_answer_permission"),
+    "decision answer": re.compile(r"DecisionAnswer|decision_answer"),
+    "perri action": re.compile(r"PerriAction|perri_action"),
+    "mother action or resume": re.compile(r"[Mm]otherAction|[Mm]otherResume|mother_action|mother_resume"),
+    "authored pr merge": re.compile(r"AuthoredPrMerge|authored_pr_merge"),
+    "session send": re.compile(r"SessionSend|session_send"),
+    "session interrupt": re.compile(r"SessionInterrupt|session_interrupt"),
+}
+
+MUTATING_NAME_ALLOWLIST = {
+    # The Mac approvals wire, shared with the macOS app: `ClientApprovalAnswer`, the
+    # `approval_answer_refused` frame and its refusal codes. The phone's transport does not send it.
+    "approval answer": frozenset({
+        KIT + "Approvals/ApprovalWire.swift",
+        KIT + "Approvals/PersistedRulesText.swift",
+    }),
+    # Named nowhere today.
+    "session permission answer": frozenset(),
+    # Legacy TCP client: the wire type and the store's answer path.
+    "decision answer": frozenset({
+        KIT + "Wire/ClientMsg.swift",
+        KIT + "Store/DaemonStore.swift",
+    }),
+    "perri action": frozenset({
+        KIT + "Wire/ClientMsg.swift",
+        KIT + "Store/DaemonStore.swift",
+    }),
+    # Legacy TCP client (wire types, `DaemonStore.motherAction`/`motherResume`) and the two iOS
+    # Mother views that call them (the legacy transport only; hidden unless the device can mutate).
+    "mother action or resume": frozenset({
+        KIT + "Wire/ClientMsg.swift",
+        KIT + "Store/DaemonStore.swift",
+        "iOS/Nostromo/Views/MotherQueueView.swift",
+        "iOS/Nostromo/Views/MotherJobDetailView.swift",
+    }),
+    # The authored-PR merge button, its wire (`ClientAuthoredPrMerge`, the result frame) and the
+    # presentation of an attempt: shared with the macOS app, legacy TCP only.
+    "authored pr merge": frozenset({
+        KIT + "AuthoredPrs/AuthoredPrsMerge.swift",
+        KIT + "AuthoredPrs/AuthoredPrsHandoffWire.swift",
+        KIT + "AuthoredPrs/AuthoredPrsWire.swift",
+        KIT + "AuthoredPrs/AuthoredPrsPresentation.swift",
+    }),
+    # Legacy TCP client: the wire type and the primary transcript's composer (`ClientSessionSend`).
+    "session send": frozenset({
+        KIT + "Wire/ClientMsg.swift",
+        KIT + "Store/TranscriptStore.swift",
+    }),
+    # Legacy TCP client: the wire type only.
+    "session interrupt": frozenset({
+        KIT + "Wire/ClientMsg.swift",
+    }),
+}
+
+
+def mutating_name_violations(files, allowlist=None):
+    """A file naming one of the mutating verbs in code, where that group's allowlist does not list it."""
+    allowlist = MUTATING_NAME_ALLOWLIST if allowlist is None else allowlist
+    out = []
+    for path, source in files:
+        code = _strip_line_comments(source)
+        for group, pattern in MUTATING_NAME_GROUPS.items():
+            if path in allowlist.get(group, frozenset()):
+                continue
+            out += ["%s names %r (%s)" % (path, m.group(0), group) for m in pattern.finditer(code)]
+    return out
+
+
+def stale_mutating_name_entries(files, allowlist=None):
+    """Allowlisted files that no longer exist or no longer name any name of their group."""
+    allowlist = MUTATING_NAME_ALLOWLIST if allowlist is None else allowlist
+    sources = {path: _strip_line_comments(source) for path, source in files}
+    out = []
+    for group, paths in sorted(allowlist.items()):
+        for path in sorted(paths):
+            if path not in sources:
+                out.append("%s (%s) is allow-listed but not in the scanned tree" % (path, group))
+            elif not MUTATING_NAME_GROUPS[group].search(sources[path]):
+                out.append("%s (%s) is allow-listed but names none of the group" % (path, group))
+    return out
+
+
+class ActWireNamePolicyTests(unittest.TestCase):
+    def test_the_scan_covers_the_kit_and_the_ios_app_and_finds_the_act_client(self):
+        paths = [p for p, _ in kit_and_ios_sources()]
+        self.assertGreater(len(paths), 50, "the scan must not pass over an empty tree")
+        self.assertIn(ACT_CLIENT_HOME, paths)
+        self.assertTrue(any(p.startswith("iOS/Nostromo/") for p in paths))
+        self.assertFalse(any("Tests/" in p or "NostromoTests/" in p or p.startswith("macOS/") for p in paths))
+
+    def test_act_wire_names_live_only_in_the_act_client_and_the_allowlisted_homes(self):
+        self.assertEqual(act_wire_violations(kit_and_ios_sources()), [])
+
+    def test_the_act_client_names_the_wire_types_it_sends(self):
+        source = dict(kit_and_ios_sources())[ACT_CLIENT_HOME]
+        self.assertTrue(ACT_CLIENT_NAME.search(source), "the scan is stale: the client no longer names its frames")
+
+    def test_the_allowlist_has_no_stale_entries(self):
+        self.assertEqual(stale_act_wire_entries(kit_and_ios_sources()), [])
+
+    def test_the_allowlist_is_small_and_names_no_store_or_view(self):
+        self.assertEqual(set(ACT_WIRE_ALLOWLIST), {
+            ACT_CLIENT_HOME, KIT + "Wire/ClientMsg.swift",
+            KIT + "Transport/WebSocketClient.swift", KIT + "Wire/ActWire.swift"})
+        self.assertEqual(ACT_WIRE_ALLOWLIST[KIT + "Transport/WebSocketClient.swift"], frozenset({"wire"}))
+        self.assertEqual(ACT_WIRE_ALLOWLIST[KIT + "Wire/ActWire.swift"], frozenset({"wire"}))
+
+    def test_bites_on_a_new_device_act_string_in_any_other_file(self):
+        for path in (KIT + "Store/HostedChatStore.swift", KIT + "Act/DeviceActStore.swift",
+                     KIT + "Store/HostedChatActions.swift", "iOS/Nostromo/Views/HostedChatView.swift",
+                     KIT + "Store/DaemonStore.swift"):
+            bad = [(path, 'let t = "device_act_send"')]
+            self.assertEqual(len(act_wire_violations(bad)), 1, path)
+
+    def test_bites_on_a_new_client_device_act_type_in_any_other_file(self):
+        for path in (KIT + "Store/HostedChatStore.swift", KIT + "Act/DeviceActStore.swift",
+                     "iOS/Nostromo/Views/TranscriptView.swift"):
+            bad = [(path, "client.send(ClientDeviceActSend(host: h, tag: t))")]
+            self.assertEqual(len(act_wire_violations(bad)), 1, path)
+
+    def test_bites_on_a_comment_too(self):
+        bad = [(KIT + "Act/DeviceActStore.swift", "// 1. the Mac raises Act -> `device_act_offer`\nlet a = 1")]
+        self.assertEqual(len(act_wire_violations(bad)), 1)
+        bad = [(KIT + "Store/HostedChatStore.swift", "/// never ClientDeviceActSend here")]
+        self.assertEqual(len(act_wire_violations(bad)), 1)
+
+    def test_the_allowlisted_homes_are_not_reported_for_what_they_may_carry(self):
+        both = 'struct ClientDeviceActSend { var type_ = "device_act_send" }'
+        self.assertEqual(act_wire_violations([(ACT_CLIENT_HOME, both)]), [])
+        self.assertEqual(act_wire_violations([(KIT + "Wire/ClientMsg.swift", both)]), [])
+        self.assertEqual(act_wire_violations([(KIT + "Transport/WebSocketClient.swift", '"device_act_status",')]), [])
+        self.assertEqual(act_wire_violations([(KIT + "Wire/ActWire.swift", 'case "device_act_offer":')]), [])
+
+    def test_the_narrow_homes_are_reported_for_the_kind_they_may_not_carry(self):
+        # The transport lists type strings; it must not build a ClientDeviceAct* value.
+        bad = [(KIT + "Transport/WebSocketClient.swift", "send(ClientDeviceActStop(host: h))")]
+        self.assertEqual(len(act_wire_violations(bad)), 1)
+        bad = [(KIT + "Wire/ActWire.swift", "let m = ClientDeviceActConfirm(grantId: g)")]
+        self.assertEqual(len(act_wire_violations(bad)), 1)
+
+    def test_a_similar_name_is_not_an_act_wire_name(self):
+        ok = [(KIT + "Store/HostedChatStore.swift", "let a = DeviceActClient(); let b = actDeviceTypes; let c = deviceAct")]
+        self.assertEqual(act_wire_violations(ok), [])
+
+    def test_stale_check_bites_on_a_missing_file_and_a_file_that_names_nothing(self):
+        files = [(ACT_CLIENT_HOME, "final class DeviceActClient {}"),
+                 (KIT + "Wire/ClientMsg.swift", "struct ClientDeviceActSend {}"),
+                 (KIT + "Transport/WebSocketClient.swift", '"device_act_send"')]
+        stale = stale_act_wire_entries(files)
+        self.assertEqual(len(stale), 2, stale)  # DeviceActClient names nothing, ActWire.swift is gone
+        self.assertEqual(stale_act_wire_entries(files, {KIT + "Wire/ClientMsg.swift": frozenset({"client"})}), [])
+
+
+class MutatingNamePolicyTests(unittest.TestCase):
+    SAMPLES = {
+        "approval answer": ("ClientApprovalAnswer", "approval_answer", "ApprovalAnswerRefusedFrame"),
+        "session permission answer": ("ClientSessionAnswerPermission", "session_answer_permission"),
+        "decision answer": ("ClientDecisionAnswer", "decision_answer"),
+        "perri action": ("ClientPerriAction", "perri_action"),
+        "mother action or resume": ("ClientMotherAction", "ClientMotherResume", "store.motherAction(j)",
+                                    "store.motherResume(j)", "mother_action", "mother_resume"),
+        "authored pr merge": ("ClientAuthoredPrMerge", "authored_pr_merge", "AuthoredPrMergeButton"),
+        "session send": ("ClientSessionSend", "session_send"),
+        "session interrupt": ("ClientSessionInterrupt", "session_interrupt"),
+    }
+    NEW_FILE = KIT + "Act/DeviceActFutureThing.swift"
+
+    def test_the_groups_and_the_allowlist_agree_and_the_samples_match_their_group(self):
+        self.assertEqual(set(MUTATING_NAME_GROUPS), set(MUTATING_NAME_ALLOWLIST))
+        self.assertEqual(set(MUTATING_NAME_GROUPS), set(self.SAMPLES))
+        for group, samples in self.SAMPLES.items():
+            for sample in samples:
+                self.assertTrue(MUTATING_NAME_GROUPS[group].search(sample), (group, sample))
+
+    def test_no_kit_or_ios_file_outside_the_allowlist_names_a_mutating_verb(self):
+        files = kit_and_ios_sources()
+        self.assertGreater(len(files), 50, "the scan must not pass over an empty tree")
+        self.assertEqual(mutating_name_violations(files), [])
+
+    def test_the_act_tier_files_name_none_of_them(self):
+        act = [(p, s) for p, s in kit_and_ios_sources() if "/Act/" in p]
+        self.assertTrue(act, "the Act tier files must have been found")
+        self.assertEqual(mutating_name_violations(act, {g: frozenset() for g in MUTATING_NAME_GROUPS}), [])
+
+    def test_the_allowlist_has_no_stale_entries(self):
+        self.assertEqual(stale_mutating_name_entries(kit_and_ios_sources()), [])
+
+    def test_bites_on_each_name_in_a_new_file(self):
+        for group, samples in self.SAMPLES.items():
+            for sample in samples:
+                bad = [(self.NEW_FILE, "let x = %s\n" % sample)]
+                self.assertTrue(mutating_name_violations(bad), (group, sample))
+
+    def test_bites_on_a_new_ios_view_naming_one(self):
+        bad = [("iOS/Nostromo/Views/NewView.swift", "Button { store.motherAction(jobId: j, action: a) } label: {}")]
+        self.assertEqual(len(mutating_name_violations(bad)), 1)
+        bad = [("iOS/Nostromo/Views/NewView.swift", 'let t = "session_send"')]
+        self.assertEqual(len(mutating_name_violations(bad)), 1)
+
+    def test_bites_on_the_act_stores_and_hosted_chat_code_too(self):
+        for path in (KIT + "Act/DeviceActStore.swift", KIT + "Store/HostedChatStore.swift",
+                     KIT + "Store/HostedChatActions.swift"):
+            self.assertEqual(len(mutating_name_violations([(path, "client.send(ClientSessionSend(tag: t))")])), 1, path)
+
+    def test_a_group_allowlist_does_not_excuse_another_group(self):
+        # TranscriptStore may name ClientSessionSend; it may not also name a Perri action.
+        path = KIT + "Store/TranscriptStore.swift"
+        self.assertEqual(mutating_name_violations([(path, "client.send(ClientSessionSend(tag: t))")]), [])
+        self.assertEqual(len(mutating_name_violations([(path, "client.send(ClientPerriAction(a: a))")])), 1)
+
+    def test_the_allowlisted_homes_are_not_reported_for_their_own_group(self):
+        for group, paths in MUTATING_NAME_ALLOWLIST.items():
+            for path in paths:
+                for sample in self.SAMPLES[group]:
+                    own = [(path, "let x = %s\n" % sample)]
+                    self.assertEqual([v for v in mutating_name_violations(own) if "(%s)" % group in v], [],
+                                     (path, sample))
+
+    def test_a_comment_naming_a_verb_is_not_a_violation(self):
+        ok = [(self.NEW_FILE, "// unlike session_send, a device_act_send is signed\n/// no ClientPerriAction here\nlet a = 1")]
+        self.assertEqual(mutating_name_violations(ok), [])
+
+    def test_a_similar_name_is_not_a_violation(self):
+        ok = [(self.NEW_FILE, "let a = DeviceActClient(); let b = sessionSendLimit; let c = ActionRow")]
+        self.assertEqual(mutating_name_violations(ok), [])
+
+    def test_stale_check_bites_on_a_file_that_stopped_naming_its_group_and_on_a_missing_file(self):
+        allow = {g: frozenset() for g in MUTATING_NAME_GROUPS}
+        allow["session send"] = frozenset({KIT + "Store/TranscriptStore.swift", KIT + "Store/Gone.swift"})
+        files = [(KIT + "Store/TranscriptStore.swift", "client.send(ClientPing())")]
+        self.assertEqual(len(stale_mutating_name_entries(files, allow)), 2)
+        files = [(KIT + "Store/TranscriptStore.swift", "client.send(ClientSessionSend(tag: t))")]
+        self.assertEqual(len(stale_mutating_name_entries(files, allow)), 1)
+        # a name that only appears in a comment does not keep an entry alive
+        files = [(KIT + "Store/TranscriptStore.swift", "// session_send")]
+        self.assertEqual(len(stale_mutating_name_entries(files, allow)), 2)
 
 
 class SuiteNeverSkipsTests(unittest.TestCase):

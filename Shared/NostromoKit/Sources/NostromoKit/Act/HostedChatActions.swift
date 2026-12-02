@@ -1,0 +1,505 @@
+// NostromoKit — HostedChatActions.swift
+//
+// What the operator sends into one hosted focus from this device, and where each message stands:
+// the outgoing side of the chat, kept apart from `HostedChatStore`, which stays read-only. One
+// per `(host, tag)`; `DaemonStore` replaces it together with the chat store.
+//
+// Each message goes through (A10-A12):
+//
+//   Sending → (Queued on <host>) → Delivered | Taken back on <host> | Not sent
+//
+// and ends in exactly one terminal state. A Not sent message puts its text back in the box and
+// can be retried. The phone never sends on its own: a message is transmitted because the operator
+// tapped Send (or Retry), only while the app is in the foreground, and never later than 110
+// seconds after the tap, by the monotonic clock (so a changed wall clock cannot revive or kill it).
+// Retry re-sends the identical signed envelope (same action id, same `created_at_ms`); after 110
+// seconds it puts the text back as a new draft instead.
+//
+// A message "may have reached" the host when the host recorded it and stopped before it said how it
+// ended: its text is NOT put back in the box (sending from the box would make a new action id and
+// lose at-most-once); it stays in the list, and only a retry of the same envelope is offered.
+// A message with no answer 110 seconds after the tap is in doubt too, link up or not.
+//
+// A message that was sent when the link dropped is in doubt. On reconnect the phone asks the host
+// where it stands (one status read for the in-doubt ids): the answer is Delivered, Queued, Taken
+// back or Not sent, or "never received", which allows Retry under 110 s and says Expired after.
+// Nothing is re-sent for it without a tap.
+//
+// Unsent text is the draft, persisted per `(host, tag)` by `ActDraftStore` (24 hours at most).
+
+import Foundation
+import Combine
+import os
+
+private let log = Logger(subsystem: "com.hammer.nostromo.ios", category: "ActActions")
+
+@MainActor
+public final class HostedChatActions: ObservableObject {
+
+    /// The most a message may be, in Unicode scalars.
+    public static let maxScalars = 8_000
+    /// How many messages are kept in the list (the oldest terminal ones go first).
+    public static let maxMessages = 20
+
+    /// What `send(text:)` did.
+    public enum SendStart: Equatable {
+        /// The send is under way: the operator is asked for Face ID or the passcode first if no
+        /// Act session is open, and the message appears once that passes.
+        case started
+        /// The text itself cannot be sent.
+        case invalid(NotSentReason)
+        case unavailable(SendAvailability)
+    }
+
+    @Published public private(set) var messages: [OutgoingMessage] = []
+    /// The unsent text of the box. Setting it keeps it (per `(host, tag)`).
+    @Published public var draft: String {
+        didSet { if draft != oldValue { drafts?.save(host: host, tag: tag, text: draft) } }
+    }
+    /// The Stop of this focus that is under way or last finished.
+    @Published public private(set) var stopProgress: ControlProgress?
+    /// Where each answer sent from here stands.
+    @Published public private(set) var answerProgress: [QuestionKey: ControlProgress] = [:]
+    /// Whether the focus's device gate is open and what is shown is current: fed by `DaemonStore`.
+    @Published public private(set) var gateOpen = true
+    @Published public private(set) var chatCurrent = true
+
+    public let host: String
+    public let tag: String
+
+    private let actClient: DeviceActClient
+    private let actStore: DeviceActStore
+    private let session: ActSession
+    private let clock: ActClock
+    private let transport: any DaemonTransport
+    private let drafts: ActDraftStore?
+    private var connected: Bool
+    private var cancellables = Set<AnyCancellable>()
+    private var retired = false
+    /// What each control action (Stop, answer) was for.
+    private var controls: [String: ControlTarget] = [:]
+    /// Stops and answers that were sent and not answered when the link dropped.
+    private var controlsInDoubt: Set<String> = []
+    /// When each control (Stop, answer) was tapped, on the monotonic clock.
+    private var controlTapped: [String: ContinuousClock.Instant] = [:]
+    /// Ids already asked about because no answer came in time (asked once, not every check).
+    private var overdueAsked: Set<String> = []
+    private var overdueTask: Task<Void, Never>?
+    /// How often the overdue check runs while something is waiting for an answer.
+    static let overdueCheckInterval: Duration = .seconds(5)
+
+    private enum ControlTarget {
+        case stop
+        case answer(QuestionKey)
+    }
+
+    public init(host: String, tag: String, transport: any DaemonTransport, client: DeviceActClient,
+                store: DeviceActStore, session: ActSession, clock: ActClock, drafts: ActDraftStore?) {
+        self.host = host
+        self.tag = tag
+        self.transport = transport
+        self.actClient = client
+        self.actStore = store
+        self.session = session
+        self.clock = clock
+        self.drafts = drafts
+        self.connected = transport.connected
+        self.draft = drafts?.load(host: host, tag: tag) ?? ""
+        transport.framePublisher
+            .receive(on: RunLoop.main)
+            .sink { [weak self] frame in MainActor.assumeIsolated { self?.handle(frame) } }
+            .store(in: &cancellables)
+        transport.connectedPublisher
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] up in MainActor.assumeIsolated { self?.connectionChanged(up) } }
+            .store(in: &cancellables)
+        // The box follows the grant: a change in the Act store is a change here.
+        store.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+    }
+
+    // MARK: - Availability
+
+    public var canSend: SendAvailability {
+        if actStore.tier != .act { return .watch }
+        if !actStore.canAct || !actClient.primaryServesAct { return .noAct }
+        if !actStore.hostsAccepted.contains(host) { return .notAccepted(host: host) }
+        if !gateOpen { return .focusClosed }
+        if !chatCurrent { return .notCurrent }
+        return .ok
+    }
+
+    /// The reason a text cannot be sent as it is, nil when it can: not blank, at most 8,000
+    /// Unicode scalars, and not a slash command (those stay on the host).
+    public static func problem(with text: String) -> NotSentReason? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return .empty }
+        if text.unicodeScalars.count > maxScalars { return .tooLong }
+        if trimmed.hasPrefix("/") { return .slashCommand }
+        return nil
+    }
+
+    /// What a message's status line says.
+    public func statusText(for message: OutgoingMessage) -> String {
+        switch message.state {
+        case .sending:               return ActCopy.sending
+        case .queued:                return ActCopy.queued(host: host)
+        case .delivered:             return ActCopy.delivered
+        case .takenBack:             return ActCopy.takenBack(host: host)
+        case .notSent(let reason):   return ActCopy.text(for: reason, host: host, device: actStore.deviceName)
+        }
+    }
+
+    // MARK: - Feeding
+
+    /// `DaemonStore` tells whether the chat is current and its device gate open.
+    public func update(chatCurrent: Bool, gateOpen: Bool) {
+        if self.chatCurrent != chatCurrent { self.chatCurrent = chatCurrent }
+        if self.gateOpen != gateOpen { self.gateOpen = gateOpen }
+    }
+
+    public func handle(_ frame: HostedServerMsg) {
+        guard !retired, case .deviceActResult(let result) = frame.msg else { return }
+        clock.sync(serverTimeMs: result.serverTimeMs)
+        if let target = controls[result.actionId] {
+            applyControl(result, target: target)
+        } else if let index = messages.firstIndex(where: { $0.id == result.actionId }) {
+            applyMessage(result, at: index)
+        }
+    }
+
+    /// The link went up or down. Down: what was sent and not answered is in doubt. Up: ask the
+    /// host where those stand.
+    public func connectionChanged(_ up: Bool) {
+        guard !retired else { return }
+        connected = up
+        if !up {
+            for i in messages.indices where !messages[i].state.isTerminal && messages[i].transmitted {
+                messages[i].inDoubt = true
+            }
+            controlsInDoubt.formUnion(controls.keys)
+        } else {
+            askAboutDoubtful()
+        }
+    }
+
+    /// The app is in the foreground again: a message that never went out is Not sent (Expired when
+    /// it is past 110 s) at once, and nothing is sent for it. What went and is in doubt is asked
+    /// about when the link is back.
+    public func didBecomeActive() {
+        guard !retired else { return }
+        checkOverdue()
+        for i in messages.indices where !messages[i].state.isTerminal && !messages[i].transmitted {
+            fail(at: i, clock.isWithinWindow(since: messages[i].tappedAt) ? .noConnection : .expired)
+        }
+        askAboutDoubtful()
+    }
+
+    // MARK: - Send
+
+    /// The operator tapped Send. Asks for Face ID or the passcode when no Act session is open; the
+    /// message appears once that passes and is dropped (the text stays in the box) when it fails.
+    @discardableResult
+    public func send(text: String) -> SendStart {
+        let availability = canSend
+        guard availability == .ok else { return .unavailable(availability) }
+        if let problem = Self.problem(with: text) { return .invalid(problem) }
+        let tapped = clock.now()
+        session.perform { [weak self] signer in
+            await self?.transmitNew(text: text, tappedAt: tapped, signer: signer)
+        }
+        return .started
+    }
+
+    /// The operator tapped Retry on a Not sent message: its identical envelope goes again while it
+    /// is under 110 s old; after that the text comes back as a new draft.
+    public func retry(id: String) {
+        guard let index = messages.firstIndex(where: { $0.id == id }),
+              case .notSent = messages[index].state else { return }
+        // A stale timestamp cannot succeed on resend: after `expired` / `clock_skew` the text is a new
+        // draft (a refused action is not recorded as seen, so a new id is safe).
+        if case .notSent(.expired) = messages[index].state {
+            fail(at: index, .expired)
+            return
+        }
+        guard clock.isWithinWindow(since: messages[index].tappedAt) else {
+            // "May have reached" is never turned into a new draft: only the same envelope may go.
+            if case .notSent(.mayHaveReached) = messages[index].state { return }
+            fail(at: index, .expired)
+            return
+        }
+        // Retry is held to the same availability as Send: with the grant gone, another key
+        // confirmed, the focus switched off or the host not accepting, nothing is signed or sent.
+        guard canSend == .ok else { return }
+        session.perform { [weak self] _ in await self?.resend(id: id) }
+    }
+
+    /// Removes a message from the list (the operator dismisses it).
+    public func discard(id: String) {
+        messages.removeAll { $0.id == id }
+    }
+
+    // MARK: - Stop and answer
+
+    /// The operator tapped Stop for the running turn (`turnId`, when it is known).
+    public func stop(turnId: String?) {
+        guard canSend == .ok else { return }
+        let tapped = clock.now()
+        session.perform { [weak self] signer in
+            guard let self, await self.mayProceed(tappedAt: tapped) else { return }
+            do {
+                let envelope = try self.actClient.signStop(host: self.host, tag: self.tag, turnId: turnId, signer: signer)
+                self.begin(control: envelope, target: .stop)
+            } catch {}
+        }
+    }
+
+    /// The operator chose `option` of `question`.
+    public func answer(question: QuestionKey, option: QuestionOption) {
+        guard canSend == .ok else { return }
+        let tapped = clock.now()
+        session.perform { [weak self] signer in
+            guard let self, await self.mayProceed(tappedAt: tapped) else { return }
+            do {
+                let envelope = try self.actClient.signAnswer(host: self.host, tag: self.tag, question: question,
+                                                             option: option, signer: signer)
+                self.begin(control: envelope, target: .answer(question))
+            } catch {}
+        }
+    }
+
+    // MARK: - Overdue
+
+    /// Whether anything is still waiting for a first answer: a message or a control that was put on
+    /// the wire and nothing came back (the transport does not say whether a frame left).
+    public var hasUnfinished: Bool {
+        messages.contains { !$0.state.isTerminal } || !controls.isEmpty
+    }
+
+    /// Whether this object holds anything worth keeping when the operator opens another chat.
+    var hasState: Bool { !messages.isEmpty || stopProgress != nil || !answerProgress.isEmpty }
+
+    /// A message (or Stop, or answer) with no answer 110 seconds after the tap is in doubt, whether
+    /// or not the link is up: ask the host where it stands. Runs every few seconds by itself while
+    /// something waits; public so it can be driven by hand.
+    public func checkOverdue() {
+        guard !retired else { return }
+        var asked = false
+        for i in messages.indices where messages[i].state == .sending && messages[i].transmitted
+            && !overdueAsked.contains(messages[i].id) && !clock.isWithinWindow(since: messages[i].tappedAt) {
+            overdueAsked.insert(messages[i].id)
+            messages[i].inDoubt = true
+            asked = true
+        }
+        for (id, tapped) in controlTapped where !overdueAsked.contains(id)
+            && !clock.isWithinWindow(since: tapped) {
+            overdueAsked.insert(id)
+            controlsInDoubt.insert(id)
+            asked = true
+        }
+        if asked { askAboutDoubtful() }
+    }
+
+    private func scheduleOverdueCheck() {
+        guard overdueTask == nil else { return }
+        overdueTask = Task { @MainActor [weak self] in
+            while let self, !Task.isCancelled, self.hasUnfinished {
+                try? await Task.sleep(for: Self.overdueCheckInterval)
+                self.checkOverdue()
+            }
+            self?.overdueTask = nil
+        }
+    }
+
+    // MARK: - End
+
+    /// Ends this object: it hears nothing more and sends nothing more.
+    func retire() {
+        retired = true
+        overdueTask?.cancel()
+        cancellables.removeAll()
+    }
+
+    /// Forgets every message and the draft (revoke, un-pair).
+    func wipe() {
+        messages = []
+        stopProgress = nil
+        answerProgress = [:]
+        controls = [:]
+        controlsInDoubt = []
+        controlTapped = [:]
+        overdueAsked = []
+        // A draft set to blank would remove its entry; the file itself is the store's to wipe.
+        draft = ""
+    }
+
+    // MARK: - Private: sending
+
+    /// After the unlock sheet is gone: the app is in the foreground, the session is still open, this
+    /// object is live, the tap is under 110 s old and the grant still allows it.
+    private func mayProceed(tappedAt: ContinuousClock.Instant) async -> Bool {
+        guard await session.waitUntilActive() else { return false }
+        return !retired && session.isUnlocked && clock.isWithinWindow(since: tappedAt) && canSend == .ok
+    }
+
+    private func transmitNew(text: String, tappedAt: ContinuousClock.Instant, signer: any ActSigner) async {
+        guard await mayProceed(tappedAt: tappedAt) else { return }
+        guard let envelope = try? actClient.signSend(host: host, tag: tag, text: text, signer: signer) else { return }
+        messages.append(OutgoingMessage(id: envelope.actionId, text: text, tappedAt: tappedAt,
+                                        envelope: envelope, state: .sending, transmitted: false, inDoubt: false))
+        trimMessages()
+        if draft == text { draft = "" }
+        transmit(envelope, id: envelope.actionId)
+    }
+
+    private func resend(id: String) async {
+        guard let first = messages.first(where: { $0.id == id }) else { return }
+        guard await mayProceed(tappedAt: first.tappedAt) else {
+            // Too late (or no longer allowed) after the prompt: past 110 s the text comes back.
+            if let index = messages.firstIndex(where: { $0.id == id }), case .notSent(let why) = messages[index].state,
+               why != .mayHaveReached, !clock.isWithinWindow(since: messages[index].tappedAt) {
+                fail(at: index, .expired)
+            }
+            return
+        }
+        guard let index = messages.firstIndex(where: { $0.id == id }),
+              case .notSent = messages[index].state else { return }
+        messages[index].state = .sending
+        messages[index].inDoubt = false
+        // It is going again: the text is no longer waiting in the box.
+        if draft == messages[index].text { draft = "" }
+        transmit(messages[index].envelope, id: id)
+    }
+
+    private func transmit(_ envelope: ActEnvelope, id: String) {
+        guard let index = messages.firstIndex(where: { $0.id == id }) else { return }
+        if actClient.transmit(envelope) == nil {
+            messages[index].transmitted = true
+            scheduleOverdueCheck()
+        } else {
+            fail(at: index, .noConnection)
+        }
+    }
+
+    /// Ends a message as Not sent and puts its text back in the box when the box is empty.
+    private func fail(at index: Int, _ reason: NotSentReason) {
+        messages[index].state = .notSent(reason)
+        messages[index].inDoubt = false
+        // "May have reached": the message may already be in. Its text stays out of the box.
+        guard reason != .mayHaveReached else { return }
+        if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { draft = messages[index].text }
+    }
+
+    private func trimMessages() {
+        while messages.count > Self.maxMessages, let old = messages.firstIndex(where: { $0.state.isTerminal }) {
+            messages.remove(at: old)
+        }
+    }
+
+    // MARK: - Private: results
+
+    private func applyMessage(_ result: DeviceActResultWire, at index: Int) {
+        let current = messages[index].state
+        guard !current.isTerminal else { return }
+        switch result.state {
+        case .received:
+            messages[index].inDoubt = false
+        case .queued:
+            messages[index].state = .queued
+            messages[index].inDoubt = false
+        case .delivered:
+            messages[index].state = .delivered
+            messages[index].inDoubt = false
+        case .takenBack:
+            messages[index].state = .takenBack
+            messages[index].inDoubt = false
+        case .refused:
+            logRefusal(result.reason)
+            fail(at: index, NotSentReason(refusal: result.reason))
+        case .lost:
+            fail(at: index, result.reason == .mayHaveReached ? .mayHaveReached : .couldNotDeliver)
+        case .neverReceived:
+            // Status only: the host never received it. Asked about, it is for a tap to re-send.
+            guard messages[index].inDoubt else { return }
+            fail(at: index, clock.isWithinWindow(since: messages[index].tappedAt) ? .noConnection : .expired)
+        case .unrecognized:
+            // A state this build does not know is not "never received": the message stays in doubt.
+            break
+        case .stopped, .notRunning, .answered, .answeredElsewhere:
+            break
+        }
+    }
+
+    /// `bad_proof` reads to the operator as "has not accepted this device" (the plan's words), but
+    /// it is a different fault: the host could not verify the signature. The log tells them apart.
+    /// No text, ids or keys in the line.
+    private func logRefusal(_ reason: ActRefusalReason?) {
+        if reason == .badProof {
+            log.error("act refused by host: bad_proof (signature not verified)")
+        } else if reason == .notAccepted {
+            log.info("act refused by host: not_accepted (host has not accepted this device)")
+        }
+    }
+
+    private func askAboutDoubtful() {
+        guard connected else { return }
+        let ids = messages.filter { $0.inDoubt && !$0.state.isTerminal }.map(\.id)
+            + controlsInDoubt.sorted()
+        guard !ids.isEmpty else { return }
+        actClient.requestStatus(host: host, actionIds: ids)
+    }
+
+    // MARK: - Private: controls
+
+    private func begin(control envelope: ActEnvelope, target: ControlTarget) {
+        controls[envelope.actionId] = target
+        controlTapped[envelope.actionId] = clock.now()
+        let progress = ControlProgress(actionId: envelope.actionId, state: .sending)
+        switch target {
+        case .stop:               stopProgress = progress
+        case .answer(let key):    answerProgress[key] = progress
+        }
+        if actClient.transmit(envelope) != nil {
+            finish(control: envelope.actionId, .failed(.noConnection))
+        } else {
+            scheduleOverdueCheck()
+        }
+    }
+
+    private func applyControl(_ result: DeviceActResultWire, target: ControlTarget) {
+        let state: ControlState
+        switch result.state {
+        case .neverReceived:
+            // Status only: the host never received it.
+            guard controlsInDoubt.contains(result.actionId) else { return }
+            state = .failed(.noConnection)
+        case .stopped:            state = .stopped
+        case .notRunning:         state = .notRunning
+        case .answered:           state = .answered(by: result.by ?? "", choice: result.choice)
+        case .answeredElsewhere:  state = .answeredElsewhere(by: result.by ?? "", choice: result.choice)
+        case .refused:
+            logRefusal(result.reason)
+            state = .failed(NotSentReason(refusal: result.reason))
+        case .lost:               state = .failed(result.reason == .mayHaveReached ? .mayHaveReached : .couldNotDeliver)
+        default:                  return
+        }
+        finish(control: result.actionId, state)
+    }
+
+    private func finish(control actionId: String, _ state: ControlState) {
+        guard let target = controls[actionId] else { return }
+        controls[actionId] = nil
+        controlTapped[actionId] = nil
+        controlsInDoubt.remove(actionId)
+        switch target {
+        case .stop:
+            if stopProgress?.actionId == actionId, stopProgress?.state == .sending { stopProgress?.state = state }
+        case .answer(let key):
+            if answerProgress[key]?.actionId == actionId, answerProgress[key]?.state == .sending {
+                answerProgress[key]?.state = state
+            }
+        }
+    }
+}
