@@ -29,9 +29,9 @@ notifications.
 | Actor | A focus (its tag) |
 | Session | The `claude` CLI the daemon hosts for a focus |
 | Presence | The session manager's state: idle, mid-turn, stopped, no session |
-| Subject | `mother://job/<id>`, `github://owner/repo/pull/N`, later a terminal, a ticket, a thread |
+| Subject | `mother://job/<id>`, `github://owner/repo/pull/N`, `calendar://<account>/<series>/<instance>`, later a terminal, a ticket, a thread |
 | Claim | "This focus queued this job" (the verified origin), and its PR about the job |
-| Source | The job feed (`src/mother/notices/source.rs`); the github-relay (`src/data/relay_source.rs`); the `gh` poll, through Jonesy's GitHub source |
+| Source | The job feed (`src/mother/notices/source.rs`); the github-relay (`src/data/relay_source.rs`); the `gh` poll, through Jonesy's GitHub source; Fred's calendar monitor (`src/mother/notices/calendar_source.rs`) |
 | Observer | A view that wants every event under a prefix, with no batching or caps: Perri's PR queue, the authored-PR list |
 | Sink | `SessionManager::inject_notice`: written now to an idle session, queued behind a turn otherwise |
 | Level | `NotifyLevel`: wake, quiet, off, per focus and per job |
@@ -55,6 +55,7 @@ Nostromo keeps its own vocabulary on the wire and in the audit log. The mapping 
 | The same for PRs a focus opened itself | A PR notice in a hub lane of its own (`pr`): its own message kind, hourly cap and loop guard, drawn as the daemon's in the transcript. Same flag | Done |
 | Raw relay events (reviews, new commits, checks) to a focus | Routed by claims on PR subjects, in the PR lane | Done (relay-covered repos; Linked/OnBranch PRs) |
 | A review request to Perri | The `review` lane: `pr.review_requested` naming the user, told to the built-in Perri focus behind `perri_review_wake` (off by default) | Done (relay-covered repos; direct requests) |
+| Calendar entries starting soon | Fred's calendar monitor announces `calendar.starting_soon` per instance, lead from `[agents.fred]`, off by default; nobody claims it yet | Done (Microsoft calendars) |
 | The `gh` poller deciding what to probe | Driven by claims on PR subjects | Later |
 | The tracker's CI poller, authored-PR list | GitHub source events (checks, reviews) | Later |
 | Terminal follow | On a hub lane of its own (`terminal`). Follow still decides what is sent and when (its line handling, redaction, caps and flood pause are the terminal's digester); the lane writes it into the session. Behaviour unchanged (see "Followed surfaces") | Done |
@@ -219,11 +220,54 @@ Each step adds one new kind of difficulty. The existing agents are where an uncl
 4. **Tickets and time:** Jira (new assignments to Archie), timers, and silence (no review in two
    days). Huey's morning report reads the night's event log.
 5. **People:** Slack, mail and calendar (Fred), meeting transcripts. Most untrusted text, so last,
-   with "prepare, then the operator approves" as the default.
+   with "prepare, then the operator approves" as the default. The calendar arrived first, as facts
+   only (ids and instants, no title), so it carries no untrusted text; see "The calendar source".
 6. **The workstation:** working tree, local services, operator presence, Bishop's posture.
 
 PHI: Sentry payloads and mail from the Carefeed side are classed sensitive by default. They stay on
 Kobe and out of every log.
+
+### The calendar source
+
+Fred's calendar monitor (`[agents.fred] starting_soon = true`, off by default; `starting_soon_lead_minutes`,
+1 to 120, default 15) announces each upcoming calendar instance a lead time before it starts, as an event
+of kind `calendar.starting_soon` from source `calendar`. The source is agnostic: it knows no consumer and
+writes into no consumer's folder. Nobody claims `calendar://` yet, so an announcement reaches observers
+only and costs nothing. Code: `src/mother/notices/calendar_source.rs` (the pure source) and
+`src/data/calendar_monitor/` (the Graph read and the view).
+
+**Subject.** `calendar://<account>/<series_key>/<instance_key>`, or `calendar://<account>/single/<instance_key>`
+for a non-recurring entry. `<account>` is the Fred account label (`default` in legacy mode); the keys are
+the first 32 hex characters of SHA-256 over the raw Graph id (Graph ids hold `/`, `+`, `=`, which would
+break prefix claims). Claims that work: `calendar://work/*`, `calendar://work/<series_key>/*`,
+`calendar://work/single/*`, and the exact subject. `series_claim(account, series_id)` and
+`instance_subject(...)` hash for a caller who knows the Graph id.
+
+**Facts**, exactly: `account`, `series_id` (absent for a single entry), `instance_id` (the raw Graph ids),
+`start` and `end` (RFC 3339 UTC, `%Y-%m-%dT%H:%M:%SZ`), `lead_minutes` (a number). The event id is
+`<account>/<instance_key>/<start_ms>/<lead>`. No title: it is never read.
+
+**Rules.** The monitor reads Graph `calendarView` for `[now - 24 h, now + 26 h]` every 60 s, with
+`$select=id,seriesMasterId,type,start,end,isCancelled,responseStatus,isAllDay`, through the Graph client
+Fred shares. The engine's 1 s tick evaluates the last read against the wall clock. All-day, cancelled and
+declined instances are skipped; so is every instance when the last read is older than 150 s. An instance
+that has started is silent; one inside its lead that is not yet announced is announced now (so a lead that
+passed while down or asleep, before the start, is announced at once).
+
+**The announced set.** `(account, hashed instance, start, lead)` is kept in `mother-notices.json` under
+`calendar_announced` (absent while empty, and not loaded with the monitor off), so a restart announces
+nothing twice. Entries whose start is over 24 h old are pruned; at most 512. A moved meeting has a new key
+and is announced again at its new lead. An announced instance that is later cancelled, declined or gone
+(from a read covering its start) is reported as withdrawn by `NoticeEngine::calendar_read`; nobody acts on
+it yet.
+
+**Sleep.** While the Mac sleeps nothing runs. The monitor decides by wall clock in steps of at most 10 s,
+so after a wake it reads again within about 10 s and the announcement follows that read.
+
+**The view.** The monitor publishes a read-only `CalendarView` (ids, instants and flags; Fred data of class
+`Sensitive`, no `Serialize`) for other daemon readers: the upcoming window, and an hourly read of each
+watched series' past 31 days (nothing feeds the watched set yet). `CalendarView::series_instances` answers
+`Known` or says why not.
 
 ## What the Mac app becomes
 
@@ -275,6 +319,10 @@ they happen. What is left:
 - Per-event notices from the poll (diffing snapshots into review, commit and check events for
   personal-account repositories), and telling an owner that its PR merged or closed.
 - Review and comment bodies, drawn fenced as untrusted content. The relay sends none.
+
+- **Calendar subscriptions** (`focus-subscriptions-lane`): user-configured subscriptions that act on
+  `calendar.starting_soon`, retract waiting items on a withdrawn announcement, and feed the monitor's
+  watched-series set. A scheduler (a `time://` source) is a follow-up on the same plane.
 
 After that, in the order above: peer messages observed, significance and expectations for the
 terminal, the browser.
@@ -351,6 +399,18 @@ As of 2026-11-30.
   `id`, but none of Nostromo's sources sets one yet (follow-up: id-based dedupe); there is still no
   verification record or data class (Jonesy's `docs/design.md`, "Planned additions").
 
+**Calendar source (known gaps).**
+
+- Microsoft only; Google calendars (different ids, a second auth path) come later.
+- One Microsoft calendar per daemon: the shared Graph client.
+- No title is carried.
+- An occurrence the organizer deleted reads as no instance, not as cancelled.
+- A withdrawn announcement is reported but nobody acts on it yet.
+- The announced set keeps 24 h, so an instance moved more than a day ahead and back is announced again.
+- While the Mac sleeps nothing runs; after a wake an announcement waits for a fresh read (about 10 s).
+- The default (non-immutable) Graph ids are used, matching what Fred's tools show, so an id can change if
+  an item moves folders.
+
 Tried on a host (Kobe): job notices through Jonesy, the relay as a source, the authored-PR list as
 an observer, and auto-tell for a job's PR. Not yet tried on a host: Perri's queue refreshing from
 the plane, PR notices for a PR a focus opened itself, per-event routing of relay reviews, pushes and
@@ -386,3 +446,20 @@ transcript and `~/.nostromo/audit/mother.jsonl`.
   turn. The other account pushes and re-requests: one new turn.
 - **H6, the owner side is unchanged.** With `authored_prs_auto_tell = true`, a review on a PR a focus owns
   is told to that focus exactly as before, and not to Perri.
+
+### Fred's calendar monitor
+
+Not yet run. On the chosen host after merge and install. Preconditions: Fred signed in,
+`[agents.fred] starting_soon = true`, `starting_soon_lead_minutes = 2` for the test, daemon restarted.
+Evidence: `RUST_LOG=nostromo::mother::notices=debug,nostromo::data::calendar_monitor=debug` output (counts
+only) and `~/.nostromo/mother-notices.json`.
+
+- **C1** Create a meeting starting in 5 minutes. Within 3 min 10 s after it is 2 minutes out, one
+  `calendar_announced` entry appears in the store (hashed instance, start, lead 2). Nothing reaches any
+  focus.
+- **C2** Restart the daemon before that meeting starts: no second entry, nothing new.
+- **C3** Decline (or cancel) another meeting 5 minutes out: no entry for it.
+- **C4** Sleep the Mac across a meeting's lead time, wake before it starts: an entry appears within about
+  20 s of wake. Repeat waking after it started: no entry.
+- **C5** With the switch off (default), the store has no `calendar_announced` key and the debug log shows
+  no calendar read.

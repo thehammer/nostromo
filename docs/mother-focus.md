@@ -520,7 +520,7 @@ the log and the audit file.
 notice engine: `source` is the job feed as a Jonesy source, `detect` what changed, `state` the edge to
 Jonesy's hub, `element` the notice text, `store`, `pr_state`; routing by claim, batching, holds, the cap and
 the loop guard are Jonesy's, the `jonesy-core` and `jonesy-github` crates from
-<https://github.com/thehammer/jonesy>, pinned by revision in `Cargo.toml`), `src/data/relay_client.rs` (the relay subscriber and status), `src/data/relay_source.rs` (the relay as a Jonesy source: every relay event goes into the plane, and the PR queue and the authored-PR list observe it), `src/mcp/tools/mother_mutators.rs`
+<https://github.com/thehammer/jonesy>, pinned by revision in `Cargo.toml`), `src/data/relay_client.rs` (the relay subscriber and status), `src/data/relay_source.rs` (the relay as a Jonesy source: every relay event goes into the plane, and the PR queue and the authored-PR list observe it), `src/mother/notices/calendar_source.rs` (Fred's calendar monitor as a source: `calendar.starting_soon` on `calendar://` subjects, observers only; its Graph read is `src/data/calendar_monitor/`), `src/mcp/tools/mother_mutators.rs`
 and `create_focus.rs` (stamping), `src/ipc/session_manager/mod.rs` (the session id in the environment, the
 history), `src/ipc/peer.rs` (network redaction), Kit `Wire/MotherJobAnnotation.swift`, Kit
 `Wire/MotherNoticeItemWire.swift` and `Transcript/WakeMarkerText.swift`, Mac `UI/Background/WakeMarkerView.swift`.

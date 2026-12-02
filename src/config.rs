@@ -677,6 +677,14 @@ impl Config {
         crate::huey::config::resolve(self.agents.as_ref())
     }
 
+    /// Fred's calendar monitor switch and lead (`[agents.fred] starting_soon`,
+    /// `starting_soon_lead_minutes`), plus warnings naming keys only.
+    pub fn resolve_fred_monitor(
+        &self,
+    ) -> (crate::data::calendar_monitor::MonitorConfig, Vec<String>) {
+        crate::data::calendar_monitor::config::resolve(self.agents.as_ref())
+    }
+
     /// The owners `authored_prs_exclude_orgs` names, lowercased and de-duplicated,
     /// plus warnings for the caller to log. An entry is trimmed; an empty one is
     /// dropped; one that is not a GitHub login (`[A-Za-z0-9-]`, 1 to 39) is

@@ -105,6 +105,7 @@ async fn env(verifier: FakePeerVerifier) -> Env {
         clock: Arc::new(ManualClock::new(1_793_000_000_000)),
         pr_routing: false,
         review_wake: false,
+        calendar_lead_minutes: None,
     });
     attach(&engine, &session_mgr);
     let _publisher = spawn_publisher(

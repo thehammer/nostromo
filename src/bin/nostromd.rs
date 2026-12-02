@@ -98,6 +98,12 @@ async fn main() -> Result<()> {
         warn!("{w}");
     }
     let (huey_config, huey_warnings) = config.resolve_huey();
+    // Fred's calendar monitor: on only with its switch and with Fred enabled.
+    let (fred_monitor, fred_monitor_warnings) = config.resolve_fred_monitor();
+    for w in &fred_monitor_warnings {
+        warn!("{w}");
+    }
+    let calendar_monitor_on = fred_monitor.enabled && enabled_agents.fred;
     if enabled_agents.huey {
         for w in &huey_warnings {
             warn!("{w}");
@@ -666,6 +672,9 @@ async fn main() -> Result<()> {
             pr_routing: config.authored_prs_auto_tell,
             // A review requested of the user wakes the built-in Perri focus.
             review_wake: config.perri_review_wake,
+            // Fred's calendar monitor announces upcoming entries (observers
+            // only for now); off by default.
+            calendar_lead_minutes: calendar_monitor_on.then_some(fred_monitor.lead_minutes),
         });
     nostromo::mother::notices::attach(&notice_engine, &session_mgr);
     if config.perri_review_wake {
@@ -755,6 +764,21 @@ async fn main() -> Result<()> {
     } = nostromo::agents::wire_agents(enabled_agents, &mut spawner);
     // Keep the parked senders of disabled agents alive for the daemon's lifetime.
     let _parked = parked;
+    // Fred's calendar monitor. Nothing feeds its watched-series set yet (a
+    // parked, empty channel). The Stand-up tab's reader takes a clone of
+    // `calendar_view_rx`; until then nothing reads it.
+    let (_watched_series_tx, watched_series_rx) =
+        tokio::sync::watch::channel(std::collections::BTreeSet::new());
+    let calendar_view_rx = nostromo::data::calendar_monitor::spawn(
+        &config,
+        nostromo::data::calendar_monitor::MonitorConfig {
+            enabled: calendar_monitor_on,
+            ..fred_monitor
+        },
+        Arc::clone(&notice_engine),
+        watched_series_rx,
+    );
+    let _calendar_view_rx = calendar_view_rx;
     let perri_queue_rx_for_mcp = perri_queue_rx.clone();
     let perri_pr_rx_for_mcp = perri_pr_rx.clone();
     let perri_pr_refresh_tx_for_mcp = perri_pr_refresh_tx.clone();
