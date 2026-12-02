@@ -10,7 +10,7 @@ enum ShortcutTestSupport {
     enum Code {
         static let a: UInt16 = 0, k: UInt16 = 40, n: UInt16 = 45, semicolon: UInt16 = 41
         static let comma: UInt16 = 43, space: UInt16 = 49, tab: UInt16 = 48, returnKey: UInt16 = 36
-        static let escape: UInt16 = 53, rightArrow: UInt16 = 124, leftArrow: UInt16 = 123
+        static let four: UInt16 = 21, f1: UInt16 = 122, escape: UInt16 = 53, rightArrow: UInt16 = 124, leftArrow: UInt16 = 123
     }
 
     static let command = NSEvent.ModifierFlags.command
@@ -120,5 +120,61 @@ final class KeyShortcutTests: XCTestCase {
             let data = try JSONEncoder().encode(original)
             XCTAssertEqual(try JSONDecoder().decode(KeyShortcut.self, from: data), original)
         }
+    }
+}
+
+// The canonical form: the unshifted character plus the full modifier set, Shift included.
+final class KeyShortcutCanonicalFormTests: XCTestCase {
+
+    private typealias T = ShortcutTestSupport
+
+    private func menuItem(for shortcut: KeyShortcut) -> NSMenuItem {
+        let item = NSMenuItem(title: "Probe", action: nil, keyEquivalent: "")
+        item.keyEquivalent = shortcut.menuKeyEquivalent
+        item.keyEquivalentModifierMask = shortcut.menuModifierMask
+        return item
+    }
+
+    /// Event -> shortcut -> menu item -> canonical form again: nothing is lost on the way.
+    private func assertRoundTrip(_ event: NSEvent, key: String, mods: NSEvent.ModifierFlags,
+                                 file: StaticString = #filePath, line: UInt = #line) throws {
+        let s = try XCTUnwrap(KeyShortcut(event: event), file: file, line: line)
+        XCTAssertEqual(s, T.shortcut(key, mods), file: file, line: line)
+        let item = menuItem(for: s)
+        let (k, m) = KeyShortcut.canonicalForm(key: item.keyEquivalent,
+                                               modifiers: item.keyEquivalentModifierMask.intersection(KeyShortcut.relevantModifiers))
+        XCTAssertEqual(k, key, file: file, line: line)
+        XCTAssertEqual(m, mods, file: file, line: line)
+    }
+
+    func testALetterRoundTripsWithAndWithoutShift() throws {
+        try assertRoundTrip(T.key("k", [.command], code: T.Code.k), key: "k", mods: [.command])
+        try assertRoundTrip(T.key("K", [.command, .shift], code: T.Code.k), key: "k", mods: [.command, .shift])
+        XCTAssertEqual(T.shortcut("k", [.command, .shift]).menuKeyEquivalent, "K")
+        XCTAssertEqual(T.shortcut("k", [.command]).menuKeyEquivalent, "k")
+    }
+
+    func testAShiftedDigitIsRecordedAsTheDigitWithShift() throws {
+        try assertRoundTrip(T.key("$", [.command, .shift], code: T.Code.four), key: "4", mods: [.command, .shift])
+        XCTAssertEqual(T.shortcut("4", [.command, .shift]).menuKeyEquivalent, "4")
+        XCTAssertEqual(T.shortcut("4", [.command, .shift]).displayString, "\u{21E7}\u{2318}4")
+    }
+
+    func testSemicolonAndColonAreTheSameKeyDistinguishedByShift() throws {
+        try assertRoundTrip(T.key(";", [.command], code: T.Code.semicolon), key: ";", mods: [.command])
+        try assertRoundTrip(T.key(":", [.command, .shift], code: T.Code.semicolon), key: ";", mods: [.command, .shift])
+    }
+
+    func testAFunctionKeyAndAnArrowRoundTrip() throws {
+        let f1 = T.functionKey(NSF1FunctionKey), right = T.functionKey(NSRightArrowFunctionKey)
+        try assertRoundTrip(T.key(f1, [.command], code: T.Code.f1), key: f1, mods: [.command])
+        try assertRoundTrip(T.key(right, [.command, .shift], code: T.Code.rightArrow), key: right, mods: [.command, .shift])
+    }
+
+    func testMenuSpellingsOfAShiftedShortcutReduceToTheCanonicalForm() {
+        let upper = KeyShortcut.canonicalForm(key: "K", modifiers: [.command])
+        XCTAssertEqual(upper.0, "k"); XCTAssertEqual(upper.1, [.command, .shift])
+        let symbol = KeyShortcut.canonicalForm(key: "$", modifiers: [.command])
+        XCTAssertEqual(symbol.0, "4"); XCTAssertEqual(symbol.1, [.command, .shift])
     }
 }

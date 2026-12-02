@@ -74,11 +74,8 @@ enum ShortcutRules {
         return nil
     }
 
-    /// An uppercase key equivalent means ⇧.
     private static func normalised(_ item: NSMenuItem) -> (String, NSEvent.ModifierFlags) {
-        var mods = item.keyEquivalentModifierMask.intersection(KeyShortcut.relevantModifiers)
-        let key = item.keyEquivalent
-        if key != key.lowercased() { mods.insert(.shift) }
-        return (key.lowercased(), mods)
+        KeyShortcut.canonicalForm(key: item.keyEquivalent,
+                                  modifiers: item.keyEquivalentModifierMask.intersection(KeyShortcut.relevantModifiers))
     }
 }

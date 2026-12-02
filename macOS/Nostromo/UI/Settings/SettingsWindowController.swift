@@ -8,6 +8,40 @@ final class SettingsPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
+    /// Esc closes Settings; while recording it only cancels the recording.
+    override func cancelOperation(_ sender: Any?) {
+        if keyboardRecorder?.isRecording == true { keyboardRecorder?.cancelRecording() } else { close() }
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { cancelOperation(nil) } else { super.keyDown(with: event) }
+    }
+
+    override func resignKey() {
+        keyboardRecorder?.cancelRecording()
+        super.resignKey()
+    }
+
+    override func close() {
+        keyboardRecorder?.cancelRecording()
+        super.close()
+    }
+
+    /// A click anywhere but the recorder ends a recording left open.
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown, keyboardRecorder?.isRecording == true,
+           !clickLandsOnRecorder(event) {
+            keyboardRecorder?.cancelRecording()
+        }
+        super.sendEvent(event)
+    }
+
+    private func clickLandsOnRecorder(_ event: NSEvent) -> Bool {
+        guard let recorder = keyboardRecorder, let content = contentView else { return false }
+        let hit = content.hitTest(content.convert(event.locationInWindow, from: nil))
+        return hit?.isDescendant(of: recorder) ?? false
+    }
+
     /// ⌘W closes the panel (the app has no File ▸ Close), except while the recorder is capturing keys.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let mods = event.modifierFlags.intersection(KeyShortcut.relevantModifiers)
@@ -33,10 +67,18 @@ final class SettingsWindowController {
     }
 
     /// Centres the panel on the display the operator is on and brings it forward. No app activation:
-    /// the panel is `.fullScreenAuxiliary`, so it opens over a full-screen window without a Space switch.
+    /// the panel is `.fullScreenAuxiliary` (opens over a full-screen window) and `.moveToActiveSpace` (an existing
+    /// panel comes to the Space the operator is in).
     func show(over keyWindow: NSWindow?) {
+        show(in: (keyWindow?.screen ?? NSScreen.main)?.visibleFrame)
+    }
+
+    /// Centres in `target` (a screen's visible frame) only when the panel is hidden or sits on another
+    /// screen; an already-visible panel on that screen keeps where the operator put it.
+    func show(in target: NSRect?) {
         let panel = self.panel
-        if let visible = (keyWindow?.screen ?? NSScreen.main)?.visibleFrame {
+        let needsPlacing = !panel.isVisible || panel.screen?.visibleFrame != target
+        if needsPlacing, let visible = target {
             var frame = panel.frame
             frame.origin = NSPoint(x: visible.midX - frame.width / 2, y: visible.midY - frame.height / 2)
             panel.setFrame(frame, display: false)
@@ -56,7 +98,7 @@ final class SettingsWindowController {
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.animationBehavior = .none
-        panel.collectionBehavior = [.fullScreenAuxiliary]
+        panel.collectionBehavior = [.fullScreenAuxiliary, .moveToActiveSpace]
         panel.appearance = NSAppearance(named: .darkAqua)
         panel.isRestorable = false
         panel.tabbingMode = .disallowed

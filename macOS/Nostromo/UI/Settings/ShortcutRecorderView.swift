@@ -15,6 +15,7 @@ final class ShortcutRecorderView: NSView {
         wantsLayer = true
         layer?.cornerRadius = 6
         layer?.borderWidth = 1
+        focusRingType = .exterior
         label.alignment = .center
         label.translatesAutoresizingMaskIntoConstraints = false
         addSubview(label)
@@ -33,6 +34,12 @@ final class ShortcutRecorderView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     override var acceptsFirstResponder: Bool { true }
+
+    override var focusRingMaskBounds: NSRect { bounds }
+
+    override func drawFocusRingMask() {
+        NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+    }
 
     func beginRecording() {
         isRecording = true
@@ -62,7 +69,12 @@ final class ShortcutRecorderView: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
-        guard isRecording else { super.keyDown(with: event); return }
+        guard isRecording else {
+            // Space or Return on the focused field starts recording, like pressing a button.
+            let plain = event.modifierFlags.intersection(KeyShortcut.relevantModifiers).isEmpty
+            if plain, [49, 36, 76].contains(event.keyCode) { beginRecording() } else { super.keyDown(with: event) }
+            return
+        }
         handle(event)
     }
 

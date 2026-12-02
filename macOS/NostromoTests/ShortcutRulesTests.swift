@@ -50,6 +50,14 @@ final class ShortcutRulesTests: XCTestCase {
         assertReserved(verdict("m", [.command]), "command-M (Minimize)")
     }
 
+    func testTheScreenshotShortcutsAreRefusedAsRecordedFromARealEvent() throws {
+        for (shifted, code, base) in [("#", UInt16(20), "3"), ("$", UInt16(21), "4"), ("%", UInt16(23), "5")] {
+            let s = try XCTUnwrap(KeyShortcut(event: T.key(shifted, [.shift, .command], code: code)))
+            XCTAssertEqual(s.key, base)
+            assertReserved(ShortcutRules.validate(s, mainMenu: menu, excluding: nil), "shift-command-\(base)")
+        }
+    }
+
     func testEscapeReturnTabAndDeleteAreReservedWhateverTheModifiers() {
         for key in ["\u{1b}", "\r", "\u{3}", "\t", "\u{7f}"] {
             assertReserved(verdict(key, [.control, .command]), "key \(key.unicodeScalars.map { $0.value })")

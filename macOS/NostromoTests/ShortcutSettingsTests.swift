@@ -84,4 +84,10 @@ final class ShortcutSettingsTests: XCTestCase {
 
         XCTAssertEqual(seen, [chosen, nil, KeyShortcut.showSidebarDefault])
     }
+
+    func testAValueStoredInTheOldShiftedSymbolFormLoadsInTheCanonicalForm() throws {
+        let old = KeyShortcut(key: "$", modifiers: NSEvent.ModifierFlags([.command, .shift]).rawValue)
+        defaults.set(try JSONEncoder().encode(old), forKey: storageKey)
+        XCTAssertEqual(ShortcutSettings(defaults: defaults).showSidebar, T.shortcut("4", [.command, .shift]))
+    }
 }

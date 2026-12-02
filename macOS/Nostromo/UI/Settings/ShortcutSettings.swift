@@ -37,7 +37,9 @@ final class ShortcutSettings: ObservableObject {
         guard let stored = defaults.object(forKey: showSidebarKey) else { return .showSidebarDefault }
         if let text = stored as? String, text == noneMarker { return nil }
         if let data = stored as? Data, let shortcut = try? JSONDecoder().decode(KeyShortcut.self, from: data) {
-            return shortcut
+            // A value stored before the canonical form (e.g. "$" with ⇧⌘) is brought into it.
+            let (key, mods) = KeyShortcut.canonicalForm(key: shortcut.key, modifiers: shortcut.modifierFlags)
+            return KeyShortcut(key: key, modifiers: mods.rawValue)
         }
         log.error("Unreadable Show Sidebar shortcut setting; using the default")
         return .showSidebarDefault

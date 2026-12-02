@@ -14,6 +14,8 @@ final class SettingsPanelTests: XCTestCase {
         XCTAssertFalse(panel.canBecomeMain)
         XCTAssertFalse(panel.hidesOnDeactivate)
         XCTAssertTrue(panel.collectionBehavior.contains(.fullScreenAuxiliary))
+        XCTAssertTrue(panel.collectionBehavior.contains(.moveToActiveSpace),
+                      "an existing panel comes to the Space the operator is in")
     }
 
     func testCreatingThePanelShowsNothing() {
@@ -185,5 +187,148 @@ final class KeyboardSettingsTests: XCTestCase {
         XCTAssertEqual(confirmations, [T.shortcut("a", [.control])])
         XCTAssertEqual(settings.showSidebar, KeyShortcut.showSidebarDefault, "declining keeps what was there")
         XCTAssertNil(defaults.object(forKey: storageKey))
+    }
+}
+
+// MARK: - Recorder: keyboard start and focus ring
+
+@MainActor
+final class ShortcutRecorderKeyboardTests: XCTestCase {
+
+    private typealias T = ShortcutTestSupport
+
+    func testSpaceStartsRecordingWhenIdle() {
+        let recorder = ShortcutRecorderView()
+        recorder.keyDown(with: T.key(" ", [], code: T.Code.space))
+        XCTAssertTrue(recorder.isRecording)
+    }
+
+    func testReturnStartsRecordingWhenIdle() {
+        let recorder = ShortcutRecorderView()
+        recorder.keyDown(with: T.key("\r", [], code: T.Code.returnKey))
+        XCTAssertTrue(recorder.isRecording)
+    }
+
+    func testAnyOtherKeyWhenIdleDoesNotStartOrRecord() {
+        let recorder = ShortcutRecorderView()
+        var captured: [KeyShortcut] = []
+        recorder.onCapture = { captured.append($0) }
+        recorder.keyDown(with: T.key("k", [.command], code: T.Code.k))
+        recorder.keyDown(with: T.key("a", [], code: T.Code.a))
+        XCTAssertFalse(recorder.isRecording)
+        XCTAssertTrue(captured.isEmpty)
+    }
+
+    func testTheRecorderDrawsTheStandardFocusRing() {
+        let recorder = ShortcutRecorderView()
+        XCTAssertEqual(recorder.focusRingType, .exterior)
+        XCTAssertEqual(recorder.focusRingMaskBounds, recorder.bounds)
+        XCTAssertTrue(recorder.acceptsFirstResponder)
+    }
+}
+
+// MARK: - Panel: placement, stale recording, Esc
+
+@MainActor
+final class SettingsPanelBehaviourTests: XCTestCase {
+
+    private typealias T = ShortcutTestSupport
+
+    private var controller: SettingsWindowController { .shared }
+    private var panel: SettingsPanel { controller.panel }
+
+    override func setUp() {
+        super.setUp()
+        panel.close()
+    }
+
+    override func tearDown() {
+        panel.close()
+        super.tearDown()
+    }
+
+    private var screenFrame: NSRect { (NSScreen.main ?? NSScreen.screens[0]).visibleFrame }
+
+    private func centre(of frame: NSRect, in visible: NSRect) -> NSPoint {
+        NSPoint(x: visible.midX - frame.width / 2, y: visible.midY - frame.height / 2)
+    }
+
+    // MARK: Placement
+
+    func testFirstShowCentresThePanelOnTheTargetScreen() {
+        controller.show(in: screenFrame)
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertEqual(panel.frame.origin, centre(of: panel.frame, in: screenFrame))
+    }
+
+    func testShowAfterCloseCentresAgain() {
+        controller.show(in: screenFrame)
+        panel.setFrameOrigin(NSPoint(x: screenFrame.minX + 3, y: screenFrame.minY + 3))
+        panel.close()
+        controller.show(in: screenFrame)
+        XCTAssertEqual(panel.frame.origin, centre(of: panel.frame, in: screenFrame))
+    }
+
+    func testASecondShowOnTheSameScreenLeavesAPlacedPanelWhereItIs() {
+        controller.show(in: screenFrame)
+        let placed = NSPoint(x: screenFrame.minX + 40, y: screenFrame.minY + 60)
+        panel.setFrameOrigin(placed)
+        controller.show(in: panel.screen?.visibleFrame ?? screenFrame)
+        XCTAssertEqual(panel.frame.origin, placed)
+        XCTAssertTrue(panel.isVisible)
+    }
+
+    func testAVisiblePanelOnAnotherScreenMovesAndCentresThere() {
+        controller.show(in: screenFrame)
+        let other = screenFrame.offsetBy(dx: screenFrame.width + 200, dy: 0)
+        controller.show(in: other)
+        XCTAssertEqual(panel.frame.origin, centre(of: panel.frame, in: other))
+    }
+
+    // MARK: Stale recording
+
+    private func startRecording() {
+        controller.show(in: screenFrame)
+        panel.keyboardRecorder?.beginRecording()
+        XCTAssertEqual(panel.keyboardRecorder?.isRecording, true)
+    }
+
+    func testClosingThePanelCancelsRecording() {
+        startRecording()
+        panel.close()
+        XCTAssertEqual(panel.keyboardRecorder?.isRecording, false)
+    }
+
+    func testThePanelLosingKeyCancelsRecording() {
+        startRecording()
+        panel.resignKey()
+        XCTAssertEqual(panel.keyboardRecorder?.isRecording, false)
+    }
+
+    func testClickingEmptySpaceInThePanelCancelsRecording() throws {
+        startRecording()
+        let content = try XCTUnwrap(panel.contentView)
+        content.layoutSubtreeIfNeeded()
+        let point = content.convert(NSPoint(x: content.bounds.maxX - 5, y: 5), to: nil)
+        let click = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: point, modifierFlags: [], timestamp: 0,
+            windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        panel.sendEvent(click)
+        XCTAssertEqual(panel.keyboardRecorder?.isRecording, false)
+    }
+
+    // MARK: Esc
+
+    func testEscapeWhileIdleClosesThePanel() {
+        controller.show(in: screenFrame)
+        panel.keyDown(with: T.key("\u{1b}", [], code: T.Code.escape))
+        XCTAssertFalse(panel.isVisible)
+    }
+
+    func testEscapeWhileRecordingCancelsRecordingAndKeepsThePanelOpen() {
+        startRecording()
+        panel.cancelOperation(nil)
+        XCTAssertEqual(panel.keyboardRecorder?.isRecording, false)
+        XCTAssertTrue(panel.isVisible)
     }
 }
