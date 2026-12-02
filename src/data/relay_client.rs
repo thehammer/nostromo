@@ -201,7 +201,7 @@ enum RelayMsg {
 /// Keep a branch name only when it is plausible: non-empty, at most 255 bytes,
 /// no control or whitespace characters. Anything else is dropped to `None`
 /// (the consumer then treats the base as unknown).
-fn plausible_branch(raw: Option<String>) -> Option<String> {
+pub(crate) fn plausible_branch(raw: Option<String>) -> Option<String> {
     raw.filter(|b| {
         !b.is_empty() && b.len() <= 255 && !b.chars().any(|c| c.is_control() || c.is_whitespace())
     })

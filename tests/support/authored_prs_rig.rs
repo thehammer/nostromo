@@ -1224,6 +1224,10 @@ pub struct RigOpts {
     /// GitHub is still computing. None by default: it reads once (a test that
     /// drives the verb to its answer does not move the clock).
     pub mergeability_waits: Vec<Duration>,
+    /// Feed the engine the way the daemon does: relay events go into a notice
+    /// engine's event plane (`ingest_relay`) and the engine reads what the plane
+    /// shows its observer (`github_events`), not a channel the test fills.
+    pub plane: bool,
 }
 
 impl Default for RigOpts {
@@ -1235,6 +1239,7 @@ impl Default for RigOpts {
             token_resolver: None,
             exclude_orgs: Vec::new(),
             mergeability_waits: Vec::new(),
+            plane: false,
         }
     }
 }
@@ -1344,6 +1349,9 @@ pub struct Rig {
     pub state_root: PathBuf,
     pub snap: watch::Receiver<Option<AuthoredPrsSnapshot>>,
     pub relay_tx: mpsc::UnboundedSender<QueueSignal>,
+    /// The event plane the relay events go through, when the rig runs the
+    /// daemon's path (`RigOpts::plane`).
+    plane: Option<Arc<nostromo::mother::notices::NoticeEngine>>,
     pub relay_status: Arc<RelayStatus>,
     pub jobs_tx: watch::Sender<Vec<MotherJob>>,
     pub focuses: Arc<Mutex<Vec<FocusInfo>>>,
@@ -1417,7 +1425,22 @@ impl Rig {
             tokio::time::pause();
         }
 
-        let (relay_tx, relay_rx) = mpsc::unbounded_channel();
+        let (relay_tx, mut relay_rx) = mpsc::unbounded_channel();
+        let plane = opts.plane.then(|| {
+            let engine = nostromo::mother::notices::NoticeEngine::new(
+                nostromo::mother::notices::NoticeConfig {
+                    store_path: None,
+                    audit: nostromo::mother::audit::MotherAudit::disabled(),
+                    clock: Arc::new(nostromo::mother::notices::ManualClock::new(
+                        1_792_497_600_000,
+                    )),
+                    pr_routing: false,
+                    review_wake: false,
+                },
+            );
+            relay_rx = engine.github_events();
+            engine
+        });
         let relay_status = Arc::new(RelayStatus::new());
         let (jobs_tx, jobs_rx) = watch::channel(Vec::<MotherJob>::new());
         let focuses: Arc<Mutex<Vec<FocusInfo>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1478,6 +1501,7 @@ impl Rig {
             state_root,
             snap: handle.snapshot,
             relay_tx,
+            plane,
             relay_status,
             jobs_tx,
             focuses,
@@ -1707,18 +1731,26 @@ impl Rig {
     }
 
     pub async fn relay_event(&mut self, ev: RelayEvent) {
-        self.relay_tx
-            .send(QueueSignal::Event(ev))
-            .expect("engine listening");
+        match &self.plane {
+            Some(plane) => plane.ingest_relay(&ev),
+            None => self
+                .relay_tx
+                .send(QueueSignal::Event(ev))
+                .expect("engine listening"),
+        }
         self.settle().await;
     }
 
     /// The relay connects: the status flips and `Reconnected` is sent.
     pub async fn relay_up(&mut self) {
         self.relay_status.set_connected(true);
-        self.relay_tx
-            .send(QueueSignal::Reconnected)
-            .expect("engine listening");
+        match &self.plane {
+            Some(plane) => plane.relay_reconnected(),
+            None => self
+                .relay_tx
+                .send(QueueSignal::Reconnected)
+                .expect("engine listening"),
+        }
         self.settle().await;
     }
 

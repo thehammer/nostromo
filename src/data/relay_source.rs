@@ -25,12 +25,20 @@ use chrono::{DateTime, Utc};
 use jonesy_core::{Content, Event, Facts, Signal, Source, Trust};
 use jonesy_github::fact;
 
-use super::relay_client::RelayEvent;
+use super::relay_client::{plausible_branch, RelayEvent};
 
 /// The relay's own name for the event (`pr.merged`), kept as a fact so an
 /// observer gets back exactly what the relay sent.
 const RELAY_TYPE: &str = "relay_type";
 const EVENT_ID: &str = "event_id";
+/// The branch a pull request targets (the relay's `base_ref`), a local key like
+/// [`RELAY_TYPE`]. Cleaned by [`plausible_branch`] before it enters the plane
+/// and again on the way out, so only a bounded, whitespace-free name is ever a
+/// fact. The plane itself neither logs nor persists event facts; a claim that
+/// covers the PR's subject may hold the event's facts as a pending item (so
+/// the name can sit in a focus's notice state or its `<facts>` block), and
+/// that is the cleaned value.
+const BASE_REF: &str = "relay_base_ref";
 /// RFC 3339, to the precision the relay sent.
 const DELIVERED_AT: &str = "delivered_at";
 
@@ -91,6 +99,7 @@ pub fn event_of(ev: &RelayEvent, now: i64) -> Event {
     text(fact::URL, &ev.url);
     text(fact::CHECK, &ev.name);
     text(DELIVERED_AT, &ev.delivered_at.map(|t| t.to_rfc3339()));
+    text(BASE_REF, &plausible_branch(ev.base_ref.clone()));
     facts.insert(RELAY_TYPE.to_owned(), ev.event_type.as_str().into());
     if let Some(number) = ev.number {
         facts.insert(fact::NUMBER.to_owned(), number.into());
@@ -168,7 +177,7 @@ pub fn relay_event_of(event: &Event) -> Option<RelayEvent> {
         title: event.content.as_ref().map(|c| c.text.clone()),
         url: text(fact::URL),
         name: text(fact::CHECK),
-        base_ref: None,
+        base_ref: plausible_branch(text(BASE_REF)),
     })
 }
 
@@ -212,7 +221,7 @@ mod tests {
             title: Some("Fix <the> \"export\"".into()),
             url: Some("https://github.com/Acme/App/pull/7".into()),
             name: Some("build".into()),
-            base_ref: None,
+            base_ref: Some("release/1.x".into()),
         }
     }
 
@@ -245,6 +254,30 @@ mod tests {
         };
         let back = relay_event_of(&event_of(&bare, 5)).expect("a relay event");
         assert!(same(&bare, &back), "{bare:?} != {back:?}");
+    }
+
+    #[test]
+    fn the_base_branch_is_a_fact_only_when_it_is_a_plausible_branch_name() {
+        for bad in ["", "has space", "new\nline", &"x".repeat(256)] {
+            let ev = RelayEvent {
+                base_ref: Some(bad.to_owned()),
+                ..full("pr.merged")
+            };
+            let event = event_of(&ev, 5);
+            assert!(!event.facts.contains_key(BASE_REF), "{bad:?} is kept");
+            assert_eq!(relay_event_of(&event).unwrap().base_ref, None);
+        }
+        // A fact some other writer put there is cleaned on the way out too.
+        let mut event = event_of(&full("pr.merged"), 5);
+        event.facts.insert(BASE_REF.to_owned(), "a b".into());
+        assert_eq!(relay_event_of(&event).unwrap().base_ref, None);
+        assert_eq!(
+            relay_event_of(&event_of(&full("pr.merged"), 5))
+                .unwrap()
+                .base_ref
+                .as_deref(),
+            Some("release/1.x")
+        );
     }
 
     #[test]

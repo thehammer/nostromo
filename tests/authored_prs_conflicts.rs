@@ -35,6 +35,9 @@ use nostromo::mother::origin::{JobAnnotation, OriginKind, OriginView};
 use nostromo::mother::MotherJob;
 use rig::*;
 
+/// Past the coalescing window, so the next merge's check is not folded into an earlier one.
+const COALESCE_WINDOW_PLUS: Duration = Duration::from_secs(150);
+
 const REPO: &str = "Carefeed/app";
 /// How the repo is named in a request or a list of checks (lower case).
 const REPO_LC: &str = "carefeed/app";
@@ -362,6 +365,47 @@ async fn cf3_a_merge_with_no_base_named_rechecks_the_repos_set_prs_on_any_base()
         vec![checked(&[1, 2])],
         "every base of that repo, nothing of the other repo"
     );
+}
+
+/// The daemon's path: a relay event goes into the event plane and the engine
+/// reads what the plane shows it, so the base branch must survive that trip.
+#[tokio::test]
+async fn cf3_through_the_event_plane_the_base_branch_scopes_the_recheck_as_it_does_direct() {
+    let mut rig = boot_relay_with(
+        vec![ready(1, 'a'), ready(2, 'a').on_base("release/1")],
+        RigOpts {
+            plane: true,
+            ..RigOpts::default()
+        },
+    )
+    .await;
+    approve_all(&mut rig, &[1, 2], 'a').await;
+
+    let mark = rig.fake.log_len();
+    // A base nothing in the set is on: nothing is re-checked.
+    merge_event_and_settle(&mut rig, REPO, 9_001, Some("hotfix/9")).await;
+    rig.run(secs(20), secs(1)).await;
+    assert!(
+        rig.check_batches_since(mark).is_empty(),
+        "{:?}",
+        rig.since(mark)
+    );
+
+    // The base of #1: only #1 is re-checked.
+    merge_event_and_settle(&mut rig, REPO, 9_002, Some("main")).await;
+    assert_eq!(rig.check_batches_since(mark), vec![checked(&[1])]);
+
+    // The base of #2: only #2.
+    rig.run(COALESCE_WINDOW_PLUS, secs(5)).await;
+    let mark = rig.fake.log_len();
+    merge_event_and_settle(&mut rig, REPO, 9_003, Some("release/1")).await;
+    assert_eq!(rig.check_batches_since(mark), vec![checked(&[2])]);
+
+    // No base on the event: every base of the repo.
+    rig.run(COALESCE_WINDOW_PLUS, secs(5)).await;
+    let mark = rig.fake.log_len();
+    merge_event_and_settle(&mut rig, REPO, 9_004, None).await;
+    assert_eq!(rig.check_batches_since(mark), vec![checked(&[1, 2])]);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -814,7 +858,10 @@ async fn cf8_a_conflict_notice_for_a_claimed_pr_goes_to_the_claiming_focus_and_o
     rig.run_telling(&mut tell, secs(10), STEP).await;
 
     let row = rig.row(REPO, 1).unwrap();
-    assert_eq!(row.owner.via, Some(nostromo::data::authored_prs::snapshot::Via::Claimed));
+    assert_eq!(
+        row.owner.via,
+        Some(nostromo::data::authored_prs::snapshot::Via::Claimed)
+    );
     assert!(row.conflicts);
     assert_eq!(
         told_for_conflicts(&tell),
