@@ -59,6 +59,8 @@ public final class ActSession: ObservableObject {
         case tierWithdrawn
         /// The primary holds Act for this device under a key that is not this device's own.
         case keyMismatch
+        /// The key exists but cannot be read now (the phone is locked): not a mismatch.
+        case keyUnreadable
         case unpaired
     }
 

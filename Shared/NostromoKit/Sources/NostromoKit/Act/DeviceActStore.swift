@@ -21,6 +21,9 @@
 import Foundation
 import Combine
 import LocalAuthentication
+#if canImport(UIKit)
+import UIKit
+#endif
 
 @MainActor
 public final class DeviceActStore: ObservableObject {
@@ -61,6 +64,10 @@ public final class DeviceActStore: ObservableObject {
     @Published public private(set) var pendingOffer: PendingOffer?
     /// The key id of this device's own key, nil when it holds none.
     @Published public private(set) var ownKeyId: String?
+    /// The key blob exists but could not be read at the last look (the phone is locked: its
+    /// Keychain item is `WhenPasscodeSetThisDeviceOnly`). A state of its own: it is never a key
+    /// mismatch, never deletes anything, and only disables acting until the key reads again.
+    @Published public private(set) var keyUnreadable = false
     @Published private var serverAlert: ActAlert?
 
     /// The primary's time, for stamping actions. Fed from `server_time_ms` of every frame that has it.
@@ -75,6 +82,7 @@ public final class DeviceActStore: ObservableObject {
     private let now: () -> Date
     private let keyPolicy: ActKeyPolicy
     private var subscription: AnyCancellable?
+    private var keyRetries: [AnyCancellable] = []
     /// Set while a confirmation is out: the id of the key it carries.
     private var awaitingAnswerFor: String?
     /// The id of the last key of this device that was deleted: the primary may still name it for a
@@ -85,6 +93,7 @@ public final class DeviceActStore: ObservableObject {
     public init(transport: any DaemonTransport, client: DeviceActClient, session: ActSession,
                 keyStore: any ActKeyStore, authenticator: any ActAuthenticator, clock: ActClock,
                 credential: @escaping () -> DeviceCredential?, keyPolicy: ActKeyPolicy = .current,
+                protectedDataAvailable: AnyPublisher<Void, Never> = DeviceActStore.systemProtectedDataAvailable,
                 now: @escaping () -> Date = Date.init) {
         self.transport = transport
         self.actClient = client
@@ -96,6 +105,14 @@ public final class DeviceActStore: ObservableObject {
         self.keyPolicy = keyPolicy
         self.now = now
         refreshOwnKey()
+        // A key the phone could not read (locked) is read again when the app is active, and when
+        // protected data becomes available.
+        keyRetries = [
+            session.$scenePhase.removeDuplicates().filter { $0 == .active }
+                .sink { [weak self] _ in MainActor.assumeIsolated { self?.refreshOwnKey() } },
+            protectedDataAvailable.receive(on: RunLoop.main)
+                .sink { [weak self] in MainActor.assumeIsolated { self?.refreshOwnKey() } },
+        ]
         subscription = transport.framePublisher
             .receive(on: RunLoop.main)
             .sink { [weak self] frame in
@@ -112,10 +129,20 @@ public final class DeviceActStore: ObservableObject {
     public var keyMatches: Bool { registeredKeyId != nil && registeredKeyId == ownKeyId }
 
     /// Whether this device may act: Act is held and under its own key.
-    public var canAct: Bool { tier == .act && keyMatches }
+    public var canAct: Bool { tier == .act && keyMatches && !keyUnreadable }
+
+    /// Why acting is off for a reason that is not an alarm: nil unless Act is held and the key
+    /// cannot be read now.
+    public var actDisabledReason: String? {
+        tier == .act && keyUnreadable ? ActCopy.unlockToSend(device: deviceName) : nil
+    }
+
+    /// Whether the screen may offer to withdraw this device's Act because of a mismatch. Never while
+    /// the key cannot be read: that is not a mismatch and withdrawing would delete the real key.
+    public var offersWithdraw: Bool { alert == .keyMismatch }
 
     public var alert: Alert? {
-        if tier == .act, let registeredKeyId, registeredKeyId != ownKeyId, registeredKeyId != deletedOwnKeyId {
+        if tier == .act, !keyUnreadable, let registeredKeyId, registeredKeyId != ownKeyId, registeredKeyId != deletedOwnKeyId {
             return .keyMismatch
         }
         switch serverAlert {
@@ -195,6 +222,7 @@ public final class DeviceActStore: ObservableObject {
     /// The operator withdraws this device's Act from here: the key goes and the session ends. The
     /// grant itself is ended on the Mac (or by revoking the device there).
     public func withdraw() {
+        guard !keyUnreadable else { return }
         deleteKey()
         pendingOffer = nil
         session.tierChanged(to: .watch)
@@ -225,7 +253,9 @@ public final class DeviceActStore: ObservableObject {
         switch state.tier {
         case .act:
             if let confirmedKeyId, state.keyId != confirmedKeyId { deleteKey() }
-            if keyMatches {
+            if keyUnreadable {
+                session.lock(reason: .keyUnreadable)
+            } else if keyMatches {
                 pendingOffer = nil
             } else {
                 // Act is held under a key that is not this device's own: nothing may sign.
@@ -250,14 +280,41 @@ public final class DeviceActStore: ObservableObject {
     }
 
     private func deleteKey() {
-        try? keyStore.delete()
+        if (try? keyStore.delete()) != nil { keyUnreadable = false }
         if let ownKeyId { deletedOwnKeyId = ownKeyId }
         ownKeyId = nil
         awaitingAnswerFor = nil
     }
 
-    private func refreshOwnKey() {
-        let signer = (try? keyStore.load(context: LAContext())) ?? nil
-        ownKeyId = signer.map { ActFingerprint.keyId($0.publicKeyX963) }
+    /// Reads the key: "none" and "cannot read it now" are different. Public so a test (and the
+    /// app, if it ever needs to) can look again; the store itself looks at launch, when the app
+    /// becomes active and when protected data becomes available.
+    public func refreshOwnKey() {
+        do {
+            let signer = try keyStore.load(context: LAContext())
+            ownKeyId = signer.map { ActFingerprint.keyId($0.publicKeyX963) }
+            keyUnreadable = false
+        } catch {
+            // The key may be there; `ownKeyId` keeps what was last read.
+            keyUnreadable = true
+        }
+        guard tier == .act else { return }
+        if keyUnreadable {
+            session.lock(reason: .keyUnreadable)
+        } else if !keyMatches {
+            session.lock(reason: .keyMismatch)
+        }
+    }
+
+    /// Protected data becoming available (the phone was unlocked); never fires where there is no
+    /// such notion (the Mac build).
+    public static var systemProtectedDataAvailable: AnyPublisher<Void, Never> {
+        #if canImport(UIKit) && !os(macOS)
+        return NotificationCenter.default
+            .publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)
+            .map { _ in () }.eraseToAnyPublisher()
+        #else
+        return Empty<Void, Never>(completeImmediately: false).eraseToAnyPublisher()
+        #endif
     }
 }

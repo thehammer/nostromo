@@ -51,8 +51,10 @@ public protocol ActSigner {
 public protocol ActKeyStore {
     /// Makes a new key (replacing any old one), bound to `context` for use.
     func create(policy: ActKeyPolicy, context: LAContext) throws -> ActSigner
-    /// The key, usable with `context`; nil when there is none. Reading the public point asks for
-    /// nothing; a signature asks unless `context` was evaluated.
+    /// The key, usable with `context`; nil when there is none (and only then). Reading the public
+    /// point asks for nothing; a signature asks unless `context` was evaluated. A key that exists
+    /// but cannot be read now (the phone is locked: `errSecInteractionNotAllowed`; any other
+    /// status) THROWS: "no key" and "cannot read it now" are different answers.
     func load(context: LAContext) throws -> ActSigner?
     /// Deletes the key and what refers to it. Not an error when there is none.
     func delete() throws
@@ -148,7 +150,9 @@ public final class SecureEnclaveActKeyStore: ActKeyStore {
     }
 }
 
-// MARK: - Software (tests, previews)
+// MARK: - Software (tests)
+
+#if DEBUG
 
 /// A software P-256 key in memory, standing in for the enclave. It records how it was made so a
 /// test can see the policy and the context the grant used.
@@ -160,6 +164,8 @@ public final class SoftwareActKeyStore: ActKeyStore {
     public private(set) var deleteCount = 0
     /// Set to make the next `create` fail.
     public var failNextCreate = false
+    /// Set to make `load` throw, as a locked phone's Keychain does; the key is still there.
+    public var failLoad = false
 
     public init(key: P256.Signing.PrivateKey? = nil) { self.key = key }
 
@@ -178,6 +184,7 @@ public final class SoftwareActKeyStore: ActKeyStore {
     }
 
     public func load(context: LAContext) throws -> ActSigner? {
+        if failLoad { throw ActKeyError.keychain(errSecInteractionNotAllowed) }
         key.map { SoftwareSigner(key: $0) }
     }
 
@@ -193,3 +200,4 @@ public final class SoftwareActKeyStore: ActKeyStore {
         func sign(_ bytes: Data) throws -> Data { try key.signature(for: bytes).derRepresentation }
     }
 }
+#endif
