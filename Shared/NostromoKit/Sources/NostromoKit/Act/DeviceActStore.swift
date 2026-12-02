@@ -21,9 +21,6 @@
 import Foundation
 import Combine
 import LocalAuthentication
-#if canImport(UIKit)
-import UIKit
-#endif
 
 @MainActor
 public final class DeviceActStore: ObservableObject {
@@ -306,15 +303,12 @@ public final class DeviceActStore: ObservableObject {
         }
     }
 
-    /// Protected data becoming available (the phone was unlocked); never fires where there is no
-    /// such notion (the Mac build).
-    public static var systemProtectedDataAvailable: AnyPublisher<Void, Never> {
-        #if canImport(UIKit) && !os(macOS)
-        return NotificationCenter.default
-            .publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)
-            .map { _ in () }.eraseToAnyPublisher()
-        #else
-        return Empty<Void, Never>(completeImmediately: false).eraseToAnyPublisher()
-        #endif
+    /// `UIApplication.protectedDataDidBecomeAvailableNotification`, by its raw name so the Kit needs no
+    /// UIKit (and builds for the Mac, where it is simply never posted).
+    public nonisolated static var systemProtectedDataAvailable: AnyPublisher<Void, Never> {
+        NotificationCenter.default
+            .publisher(for: Notification.Name("UIApplicationProtectedDataDidBecomeAvailable"))
+            .map { _ in () }
+            .eraseToAnyPublisher()
     }
 }
