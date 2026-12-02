@@ -2324,6 +2324,7 @@ impl Inner {
                 .map(|r| Arc::clone(&r.sink));
             (pending, sink, held_after)
         };
+        let recorded = ending.outcome;
         let mut ending = ending;
         let mut outcome = ending.outcome;
         let mut wrote = false;
@@ -2344,7 +2345,7 @@ impl Inner {
         if pending.held && outcome != ending.outcome {
             lock(&self.state).remember_ended(request_id, outcome.as_str());
         }
-        if pending.held && outcome != ending.outcome {
+        if pending.held && outcome != recorded {
             // The write failed or the session was gone: the ring says how it really ended.
             let mut st = lock(&self.state);
             if let Some(ring) = st.recent.get_mut(&pending.ident.tag) {
