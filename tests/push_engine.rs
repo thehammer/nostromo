@@ -592,6 +592,38 @@ async fn a_review_is_posted_at_the_end_of_its_grace_delay_with_the_waiting_count
     }
 }
 
+/// Drive one skipped-in-grace item starting at `t0` and return how many sent-log
+/// entries the device can read back (the read uses the real clock).
+async fn sent_log_len_for_an_item_driven_at(t0: DateTime<Utc>) -> usize {
+    let mut rig = Rig::new().await;
+    rig.register("dev-1", &token_a());
+    rig.start(&["kobe"], t0).await;
+    rig.engine
+        .ingest(jobs_frame(Some("kobe"), vec![awaiting("3f9a1c2e", t0)]), t0);
+    rig.engine.step_at(t0).await;
+    rig.engine.ingest(
+        jobs_frame(Some("kobe"), vec![running("3f9a1c2e")]),
+        t0 + secs(119),
+    );
+    rig.engine.step_at(t0 + secs(119)).await;
+    rig.engine.step_at(t0 + secs(120)).await;
+    rig.sent_log("dev-1").len()
+}
+
+#[tokio::test]
+async fn the_sent_log_read_drops_a_30_day_old_entry_and_keeps_a_recent_one() {
+    // The read is as of the real clock, so the retention rule is exercised on
+    // purpose: an entry stamped 30 days ago is gone, one stamped minutes ago stays.
+    assert_eq!(
+        sent_log_len_for_an_item_driven_at(Utc::now() - Duration::days(30)).await,
+        0
+    );
+    assert_eq!(
+        sent_log_len_for_an_item_driven_at(Utc::now() - Duration::minutes(5)).await,
+        1
+    );
+}
+
 #[tokio::test]
 async fn an_item_resolved_before_its_grace_delay_ends_is_never_posted_and_the_skip_is_logged() {
     let mut rig = Rig::new().await;
@@ -1239,8 +1271,28 @@ async fn nothing_is_posted_in_quiet_hours_but_withdrawals_and_the_morning_summar
         "America/Chicago",
         PushCapabilities::default(),
     );
-    let t = |h, m| Utc.with_ymd_and_hms(2026, 11, 25, h, m, 0).unwrap();
-    // 02:00 UTC is 20:00 CST on the 24th.
+    // The scenario's hours are Chicago wall-clock: it starts at 20:00 two local
+    // days ago and runs to 07:00 the next morning. They are derived from today
+    // (the real `Utc::now()` that `PushSentLog` reads must stay inside the
+    // log's 7-day retention) and converted through the zone, so daylight-saving
+    // time cannot move them. `t(h, m)` keeps the old UTC-hour names: t(2, 0) is
+    // 20:00, t(4, 30) 22:30, t(6, 0) midnight, t(13, 0) 07:00.
+    let chicago = chrono_tz::America::Chicago;
+    let day0 = (Utc::now() - Duration::days(2))
+        .with_timezone(&chicago)
+        .date_naive();
+    let t = |h: u32, m: u32| {
+        let minutes = h * 60 + m + 18 * 60; // UTC hour 2 is 20:00 local
+        let day = day0 + Duration::days(i64::from(minutes / (24 * 60)));
+        let local = day
+            .and_hms_opt((minutes % (24 * 60)) / 60, minutes % 60, 0)
+            .unwrap();
+        chicago
+            .from_local_datetime(&local)
+            .single()
+            .unwrap()
+            .with_timezone(&Utc)
+    };
     rig.start(&["kobe"], t(2, 0)).await;
 
     // 22:30 CST: an awaiting job and a decision (away: due at once). Both held.
