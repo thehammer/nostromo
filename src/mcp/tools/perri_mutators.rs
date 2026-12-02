@@ -170,7 +170,20 @@ async fn load_pr_daemon(
     // Perri's own tools keep working across focuses (the coordinator loads a PR
     // in Perri's focus): never refused for it. What this causes to be shown is
     // still stamped with the caller as its author (T7).
-    let author = pane_scope::author_of_caller(daemon, pty_id);
+    //
+    // `highlights` is the exception: it is free text the caller wrote, pushed
+    // as pane content into whatever focus `view_id` names, so it is agent-
+    // authored pane content like `set_pane_content`'s and takes the same
+    // own-focus rule (or the QA flag). Refused before anything is written,
+    // unbound or sent. An unidentified caller is refused `unidentified_caller`.
+    let author = if highlights.is_some() {
+        match pane_scope::authorize(daemon, "perri.load_pr", pty_id, &tag) {
+            Ok(author) => Some(author),
+            Err(refusal) => return refusal,
+        }
+    } else {
+        Some(pane_scope::author_of_caller(daemon, pty_id))
+    };
 
     if let Err(e) = perri_current_pr::write_pointer(&state_dir, &tag, number, repo, highlights) {
         // A tag that isn't a safe filename is the caller's error, not an I/O
@@ -446,7 +459,7 @@ async fn clear_current_pr_daemon(
         });
     };
     // As in `load_pr`: not refused across focuses, but stamped with its author.
-    let author = pane_scope::author_of_caller(daemon, pty_id);
+    let author = Some(pane_scope::author_of_caller(daemon, pty_id));
 
     if let Err(e) = perri_current_pr::clear_pointer(&state_dir, &tag) {
         return json!({ "error": e.code(), "detail": e.to_string() });

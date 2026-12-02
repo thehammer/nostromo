@@ -1553,7 +1553,7 @@ async fn an_explicit_view_id_drives_that_focus_even_when_the_caller_is_a_differe
         "perri.load_pr",
         json!({
             "number": 4526, "repo": "Carefeed/admin-portal",
-            "highlights": "for B", "view_id": "focus-b"
+            "view_id": "focus-b"
         }),
         BOUND,
     )
@@ -2538,7 +2538,7 @@ async fn load_pr_in_one_focus_rebuilds_only_that_focus_s_detail_region() {
         &mut wa,
         7,
         "perri.load_pr",
-        json!({ "number": 99, "repo": "acme/web", "highlights": "check auth", "view_id": "focus-b" }),
+        json!({ "number": 99, "repo": "acme/web", "view_id": "focus-b" }),
         BOUND,
     )
     .await;

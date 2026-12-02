@@ -98,18 +98,21 @@ pub(crate) fn author_for(daemon: &DaemonMcpBackend, tag: &str) -> PaneAuthor {
     }
 }
 
-/// The author stamp for a caller that is placed in a focus, else `None` (a
-/// daemon-internal caller with no session behind it). For tools that keep
-/// working across focuses (Perri, Huey, the tracker): they are never refused,
-/// but what they cause to be broadcast as pane content still carries the
-/// author, so rule T7 applies to it.
-pub(crate) fn author_of_caller(
-    daemon: &DaemonMcpBackend,
-    pty_id: Option<&str>,
-) -> Option<PaneAuthor> {
-    pty_id
-        .filter(|t| !t.is_empty())
-        .map(|tag| author_for(daemon, tag))
+/// The author stamp for tools that keep working across focuses (Perri, Huey):
+/// they are never refused, but what they cause to be broadcast as pane content
+/// still carries the author, so rule T7 applies to it.
+///
+/// A caller the daemon cannot place (no `pty_id`, or an empty one) is stamped
+/// as an unknown author that is **local only**: its content is never judged by
+/// the target focus alone, which is the shape of the original bug.
+pub(crate) fn author_of_caller(daemon: &DaemonMcpBackend, pty_id: Option<&str>) -> PaneAuthor {
+    match pty_id.filter(|t| !t.is_empty()) {
+        Some(tag) => author_for(daemon, tag),
+        None => PaneAuthor {
+            tag: String::new(),
+            local_only: true,
+        },
+    }
 }
 
 /// The refusal for `nostromo.ask_decision` aimed at a focus that is not the

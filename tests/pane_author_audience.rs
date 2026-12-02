@@ -359,7 +359,9 @@ async fn an_ordinary_sessions_content_in_a_sensitive_focus_reaches_the_operator_
 #[tokio::test]
 async fn a_sensitive_coordinators_pr_content_in_perris_focus_is_withheld_from_the_network_and_an_ordinary_ones_is_not(
 ) {
-    let net = net(false).await;
+    // `highlights` cross-focus is a QA-flag-only write now; with it on, rule 3
+    // still decides who may see what it put there.
+    let net = net(true).await;
     // Perri's own focus, set up by Perri itself (own focus: no flag needed).
     net.panes.lock().unwrap().get_or_init("perri");
     let out = net
@@ -381,7 +383,7 @@ async fn a_sensitive_coordinators_pr_content_in_perris_focus_is_withheld_from_th
             load("COORDINATOR-HIGHLIGHT-ONE"),
         )
         .await;
-    assert_eq!(out["ok"], true, "no flag, and never not_your_focus: {out}");
+    assert_eq!(out["ok"], true, "{out}");
     p.settle(&net).await;
     assert_local_sees(&p, "COORDINATOR-HIGHLIGHT-ONE", "the highlights");
     for (kind, conn) in p.network_ones() {

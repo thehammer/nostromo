@@ -1029,6 +1029,24 @@ async fn perri_focus(w: &mut World) {
     let _ = w.frames();
 }
 
+/// `perri.load_pr` without `highlights` for `view_id: perri` (nothing but the
+/// PR's identity: the caller's text is not in it).
+fn load_without_highlights() -> Value {
+    json!({ "number": 42, "repo": "acme/web", "view_id": "perri" })
+}
+
+/// `perri.load_pr` with `highlights`: free text the caller wrote.
+fn load_with_highlights(text: &str) -> Value {
+    json!({ "number": 42, "repo": "acme/web", "highlights": text, "view_id": "perri" })
+}
+
+fn coordinator() -> PaneAuthor {
+    PaneAuthor {
+        tag: "coordinator".into(),
+        local_only: false,
+    }
+}
+
 #[tokio::test]
 async fn the_coordinator_loads_a_pr_into_perris_focus_with_no_flag_and_is_named_as_the_author() {
     let mut w = world();
@@ -1037,32 +1055,153 @@ async fn the_coordinator_loads_a_pr_into_perris_focus_with_no_flag_and_is_named_
     let out = call(
         &w.state,
         "perri.load_pr",
-        json!({ "number": 42, "repo": "acme/web", "highlights": MARKER, "view_id": "perri" }),
+        load_without_highlights(),
         Some("coordinator"),
     )
     .await;
 
     assert_eq!(
         out["ok"], true,
-        "never not_your_focus for Perri's own tool: {out}"
+        "never not_your_focus for Perri's own tool without highlights: {out}"
     );
+    let frames = w.frames();
+    let content = pane_content_frames(&frames);
+    assert!(
+        content.iter().any(|(t, _, _, _)| *t == "perri"),
+        "the load repainted Perri's focus: {frames:?}"
+    );
+    for (_, pane, _, author) in &content {
+        assert_eq!(*author, Some(&coordinator()), "pane {pane}");
+    }
+}
+
+#[tokio::test]
+async fn highlights_into_another_focus_are_refused_with_no_flag_and_nothing_happens() {
+    let mut w = world();
+    perri_focus(&mut w).await;
+    let before = w.snapshot("perri");
+
+    let out = call(
+        &w.state,
+        "perri.load_pr",
+        load_with_highlights(MARKER),
+        Some("coordinator"),
+    )
+    .await;
+
+    assert_eq!(out, not_your_focus());
+    assert!(w.nothing_was_broadcast(), "a refused load sent a frame");
+    assert_eq!(w.snapshot("perri"), before, "Perri's focus changed");
+    let pinned = call(
+        &w.state,
+        "perri.get_current_pr",
+        json!({ "view_id": "perri" }),
+        Some("perri"),
+    )
+    .await;
+    assert!(pinned.is_null(), "a refused load pinned a PR: {pinned}");
+    assert_eq!(
+        log_lines("WARN", &["perri.load_pr", "coordinator", "perri"]).len(),
+        1,
+        "one WARN naming tool, author and target"
+    );
+    assert!(!all_logs().contains(MARKER), "content reached the logs");
+}
+
+#[tokio::test]
+async fn highlights_from_a_caller_the_daemon_cannot_place_are_refused_flag_or_no_flag() {
+    for qa in [false, true] {
+        let mut w = if qa { world_qa() } else { world() };
+        perri_focus(&mut w).await;
+        let before = w.snapshot("perri");
+        for caller in [None, Some("")] {
+            let out = call(
+                &w.state,
+                "perri.load_pr",
+                load_with_highlights(MARKER),
+                caller,
+            )
+            .await;
+            assert_eq!(
+                out,
+                json!({ "error": "unidentified_caller" }),
+                "caller {caller:?}, qa flag {qa}"
+            );
+            assert!(w.nothing_was_broadcast(), "caller {caller:?}, qa flag {qa}");
+            assert_eq!(
+                w.snapshot("perri"),
+                before,
+                "caller {caller:?}, qa flag {qa}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn highlights_into_the_callers_own_focus_land_and_are_named_as_the_author() {
+    let mut w = world();
+    perri_focus(&mut w).await;
+
+    let out = call(
+        &w.state,
+        "perri.load_pr",
+        load_with_highlights(MARKER),
+        Some("perri"),
+    )
+    .await;
+
+    assert_eq!(out["ok"], true, "{out}");
+    let frames = w.frames();
+    let content = pane_content_frames(&frames);
+    assert!(
+        content.iter().any(|(t, _, c, a)| *t == "perri"
+            && matches!(c, PaneContentWire::Text { text } if text == MARKER)
+            && *a
+                == Some(&PaneAuthor {
+                    tag: "perri".into(),
+                    local_only: false
+                })),
+        "the highlights landed in the caller's own focus: {frames:?}"
+    );
+}
+
+#[tokio::test]
+async fn with_the_qa_flag_on_highlights_may_cross_focuses_and_rule_3_still_applies() {
+    let mut w = world_qa();
+    perri_focus(&mut w).await;
+    w.mark_sensitive("coordinator");
+
+    let out = call(
+        &w.state,
+        "perri.load_pr",
+        load_with_highlights(MARKER),
+        Some("coordinator"),
+    )
+    .await;
+
+    assert_eq!(out["ok"], true, "{out}");
     let frames = w.frames();
     let content = pane_content_frames(&frames);
     assert!(
         content.iter().any(|(t, _, c, _)| *t == "perri"
             && matches!(c, PaneContentWire::Text { text } if text == MARKER)),
-        "the highlights landed in Perri's focus: {frames:?}"
+        "{frames:?}"
     );
     for (_, pane, _, author) in &content {
         assert_eq!(
             *author,
             Some(&PaneAuthor {
                 tag: "coordinator".into(),
-                local_only: false
+                local_only: true
             }),
             "pane {pane}"
         );
     }
+    assert_eq!(
+        log_lines("INFO", &["perri.load_pr", "coordinator", "perri"]).len(),
+        1
+    );
+    assert!(!all_logs().contains(MARKER), "content reached the logs");
 }
 
 #[tokio::test]
@@ -1074,7 +1213,7 @@ async fn a_sensitive_coordinator_loading_a_pr_stamps_its_content_local_only() {
     let out = call(
         &w.state,
         "perri.load_pr",
-        json!({ "number": 42, "repo": "acme/web", "highlights": MARKER, "view_id": "perri" }),
+        load_without_highlights(),
         Some("coordinator"),
     )
     .await;
@@ -1096,13 +1235,62 @@ async fn a_sensitive_coordinator_loading_a_pr_stamps_its_content_local_only() {
 }
 
 #[tokio::test]
+async fn a_load_or_clear_from_a_caller_the_daemon_cannot_place_is_stamped_local_only_never_unstamped(
+) {
+    // They keep working (a view_id names the focus), but the content is not
+    // judged by the target focus alone: an unknown author is local only.
+    for caller in [None, Some("")] {
+        let mut w = world();
+        perri_focus(&mut w).await;
+
+        let loaded = call(&w.state, "perri.load_pr", load_without_highlights(), caller).await;
+        assert_eq!(loaded["ok"], true, "caller {caller:?}: {loaded}");
+        let frames = w.frames();
+        let content = pane_content_frames(&frames);
+        assert!(!content.is_empty(), "{frames:?}");
+        for (_, pane, _, author) in &content {
+            assert_eq!(
+                *author,
+                Some(&PaneAuthor {
+                    tag: String::new(),
+                    local_only: true
+                }),
+                "load_pr, caller {caller:?}, pane {pane}"
+            );
+        }
+
+        let cleared = call(
+            &w.state,
+            "perri.clear_current_pr",
+            json!({ "view_id": "perri" }),
+            caller,
+        )
+        .await;
+        assert_eq!(cleared["ok"], true, "caller {caller:?}: {cleared}");
+        let frames = w.frames();
+        let content = pane_content_frames(&frames);
+        assert!(!content.is_empty(), "{frames:?}");
+        for (_, pane, _, author) in &content {
+            assert_eq!(
+                *author,
+                Some(&PaneAuthor {
+                    tag: String::new(),
+                    local_only: true
+                }),
+                "clear_current_pr, caller {caller:?}, pane {pane}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn the_coordinator_clears_the_pr_under_review_in_perris_focus_with_no_flag() {
     let mut w = world();
     perri_focus(&mut w).await;
     let loaded = call(
         &w.state,
         "perri.load_pr",
-        json!({ "number": 42, "repo": "acme/web", "highlights": "h", "view_id": "perri" }),
+        load_without_highlights(),
         Some("coordinator"),
     )
     .await;
@@ -1125,14 +1313,7 @@ async fn the_coordinator_clears_the_pr_under_review_in_perris_focus_with_no_flag
     let content = pane_content_frames(&frames);
     assert!(!content.is_empty(), "the panes were re-pushed: {frames:?}");
     for (_, pane, _, author) in &content {
-        assert_eq!(
-            *author,
-            Some(&PaneAuthor {
-                tag: "coordinator".into(),
-                local_only: false
-            }),
-            "pane {pane}"
-        );
+        assert_eq!(*author, Some(&coordinator()), "pane {pane}");
     }
 }
 

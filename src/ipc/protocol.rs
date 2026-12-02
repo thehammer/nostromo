@@ -1098,14 +1098,21 @@ pub struct PaneAddress {
 /// author's focus keeps it off the network (A2UI PRD rule T7: the audience is
 /// the stricter of the pane's focus and the author's).
 ///
-/// Stamped by the daemon at send time, from the AUTHOR's focus, never from
-/// anything the agent supplied. `local_only` is the classification as it was
+/// Stamped by the daemon at send time, from the AUTHOR's focus: the focus the
+/// calling session is placed in. That placement is the `pty_id` the MCP client
+/// sends in its hello line, which a session can choose today (see
+/// `.claude/bugs/open/2026-12-01-mcp-caller-identity-is-self-declared-a-session-can-claim-another-focus-s-pty-id.md`),
+/// so the stamp is as honest as that identity: it is never taken from a tool
+/// argument, but a session that claims another focus's `pty_id` is stamped as
+/// that focus. `local_only` is the classification as it was
 /// then and travels with every stored or replayed copy of the frame: it does
 /// not relax when the author's focus later becomes ordinary. (A focus that
 /// becomes sensitive later still tightens it: see `peer::may_receive`.)
 ///
 /// `None` on the frame means the daemon itself authored the content (a live
-/// source's repaint), which the target focus's own classification covers.
+/// source's repaint), which the target focus's own classification covers. A
+/// caller the daemon cannot place at all is stamped with an empty `tag` and
+/// `local_only: true`, never `None`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaneAuthor {
     /// The focus tag of the session that wrote the content.
