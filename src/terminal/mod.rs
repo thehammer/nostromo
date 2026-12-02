@@ -24,6 +24,7 @@ pub mod launcher;
 pub mod redact;
 pub mod remote_request;
 pub mod restart_guard;
+pub mod run;
 pub mod session;
 pub mod staging;
 pub mod store;
@@ -130,6 +131,11 @@ pub const TERMINAL_FOLLOW_UI: &str = "terminal_follow_ui";
 /// staging drawer: the only connections `terminal_staging_list` frames go to,
 /// and one must be connected before an agent may stage.
 pub const TERMINAL_STAGING_UI: &str = "terminal_staging_ui";
+
+/// The capability an operator connection declares when it can show a run's
+/// sheet and result card: the only connections run frames go to, and the only
+/// ones that may start a run.
+pub const RUN_COMMAND_UI: &str = "run_command_ui";
 
 /// The capability an operator connection declares when it can show a
 /// staging-only follow (no output to the agent) and grant one. Together with
@@ -314,6 +320,16 @@ impl IdleState {
     }
 }
 
+/// A run request as the operator app sent it.
+#[derive(Debug, Clone)]
+pub struct RunRequest {
+    pub client_request_id: String,
+    pub tag: String,
+    pub script: String,
+    pub cwd: Option<String>,
+    pub gesture: crate::ipc::protocol::RunGesture,
+}
+
 pub struct TerminalManager {
     me: Weak<Mutex<TerminalManager>>,
     terminals: BTreeMap<String, Terminal>,
@@ -343,6 +359,8 @@ pub struct TerminalManager {
     idle_policy: IdlePolicy,
     /// Each terminal's staging list (memory only; see [`staging`]).
     staging: Arc<StagingStore>,
+    /// Commands run with no terminal (memory only; see [`run`]).
+    runs: run::RunManager,
 }
 
 impl Terminal {
@@ -388,6 +406,9 @@ enum RefusalKey {
         terminal_id: String,
         event: String,
     },
+    /// A refused run (its own budget, so run refusals and terminal refusals
+    /// cannot hide each other).
+    Run(RefusalChannel),
 }
 
 impl RefusalKey {
@@ -416,6 +437,7 @@ impl RefusalKey {
             Self::Channel(channel) => *channel,
             Self::Read { .. } | Self::Staging { .. } => RefusalChannel::Mcp,
             Self::StagingUi { .. } => RefusalChannel::Ipc,
+            Self::Run(channel) => *channel,
         }
     }
 
@@ -437,6 +459,12 @@ struct RefusalBudget {
 
 impl TerminalManager {
     pub fn new(cfg: TerminalConfig) -> Arc<Mutex<TerminalManager>> {
+        let runs = run::RunManager::new(
+            cfg.audit.clone(),
+            run::RunLimits::default(),
+            run::Shell::Login,
+            SignalOps::real(),
+        );
         Arc::new_cyclic(|me| {
             Mutex::new(TerminalManager {
                 me: me.clone(),
@@ -458,6 +486,7 @@ impl TerminalManager {
                 follow: None,
                 idle_policy: IdlePolicy::default(),
                 staging: StagingStore::new(),
+                runs,
             })
         })
     }
@@ -637,6 +666,7 @@ impl TerminalManager {
 
     pub fn register_conn(&mut self, _cap: &OperatorCap, conn_key: &str, conn: OperatorConn) {
         self.operator_conns.insert(conn_key.to_string(), conn);
+        self.sync_run_conn(conn_key);
         self.replay_staging_to(conn_key);
     }
 
@@ -644,6 +674,7 @@ impl TerminalManager {
         if let Some(conn) = self.operator_conns.get_mut(conn_key) {
             conn.capabilities = caps;
         }
+        self.sync_run_conn(conn_key);
         self.end_remote_request_if_unanswerable();
         self.replay_staging_to(conn_key);
     }
@@ -662,10 +693,118 @@ impl TerminalManager {
         }
         let before = self.staging_global();
         self.operator_conns.remove(conn_key);
+        self.runs.detach_conn(conn_key);
         self.end_remote_request_if_unanswerable();
         // The last enabled app went and others stay off: nothing may be staged.
         if before == StagingGlobal::On && self.staging_global() == StagingGlobal::Off {
             self.staging_global_changed(before);
+        }
+    }
+
+    /// Keep the run manager's connections in step with the operator
+    /// connection `conn_key`: it receives run frames only while it declares
+    /// [`RUN_COMMAND_UI`].
+    fn sync_run_conn(&self, conn_key: &str) {
+        match self.operator_conns.get(conn_key) {
+            Some(c) if c.capabilities.iter().any(|cap| cap == RUN_COMMAND_UI) => {
+                self.runs.attach_conn(conn_key, c.targeted.clone());
+            }
+            _ => self.runs.detach_conn(conn_key),
+        }
+    }
+
+    // ── run one command (no terminal) ────────────────────────────────────────
+
+    /// The commands run with no terminal.
+    pub fn runs(&self) -> &run::RunManager {
+        &self.runs
+    }
+
+    /// The operator app runs a command in focus `tag`. A refusal is audited
+    /// (`run_refused`, channel `ipc`) and returned; nothing started.
+    pub fn run_start(
+        &mut self,
+        cap: &OperatorCap,
+        conn_key: &str,
+        req: RunRequest,
+    ) -> Result<String, run::RunRefusal> {
+        let focus_known = match self.lock_panes() {
+            Some(panes) => panes.contains(&req.tag),
+            None => true,
+        };
+        let gesture = req.gesture;
+        let tag = req.tag.clone();
+        let start = run::RunStart {
+            client_request_id: Some(req.client_request_id),
+            audit_tag: self.audit_tag(&req.tag),
+            tag: req.tag,
+            script: req.script,
+            cwd: req.cwd,
+            gesture,
+            source: crate::ipc::protocol::RunSource::Typed,
+        };
+        let result = self.runs.start(cap, conn_key, focus_known, start);
+        if let Err(refusal) = &result {
+            self.audit_run_refused(
+                RefusalChannel::Ipc,
+                Some(&tag),
+                refusal.code(),
+                Some(gesture),
+                None,
+                None,
+            );
+        }
+        result
+    }
+
+    /// The operator app stops a run.
+    pub fn run_stop(&mut self, cap: &OperatorCap, run_id: &str) -> bool {
+        self.runs.stop(cap, run_id)
+    }
+
+    /// Record a refused run request (no cap: refusals come from anyone). The
+    /// tag is whatever the peer sent, so it is audited only when it is shaped
+    /// like a tag; past [`MAX_REFUSALS_PER_WINDOW`] lines in a window the rest
+    /// are counted, not written. Never the command.
+    pub fn audit_run_refused(
+        &self,
+        channel: RefusalChannel,
+        tag: Option<&str>,
+        code: &str,
+        gesture: Option<crate::ipc::protocol::RunGesture>,
+        peer_pid: Option<i32>,
+        peer_exe: Option<String>,
+    ) {
+        if !self.take_refusal_budget(RefusalKey::Run(channel)) {
+            return;
+        }
+        self.record(AuditEvent::RunRefused {
+            tag: tag.filter(|t| is_tag_shaped(t)).map(|t| self.audit_tag(t)),
+            code: code.to_string(),
+            gesture,
+            channel,
+            peer_pid,
+            peer_exe,
+        });
+    }
+
+    /// Test seam: replace the runner's limits and shell.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn configure_runs_for_test(&mut self, limits: run::RunLimits, shell: std::path::PathBuf) {
+        let attached: Vec<(String, mpsc::UnboundedSender<ServerMsg>)> = self
+            .operator_conns
+            .iter()
+            .filter(|(_, c)| c.capabilities.iter().any(|cap| cap == RUN_COMMAND_UI))
+            .map(|(k, c)| (k.clone(), c.targeted.clone()))
+            .collect();
+        self.runs = run::RunManager::new(
+            self.audit.clone(),
+            limits,
+            run::Shell::Fixed(shell),
+            SignalOps::real(),
+        );
+        for (key, tx) in attached {
+            self.runs.attach_conn(&key, tx);
         }
     }
 
@@ -2022,6 +2161,7 @@ impl TerminalManager {
     fn refusal_key_fields(&self, key: &RefusalKey) -> (Option<String>, Option<String>) {
         match key {
             RefusalKey::Channel(_) => (None, None),
+            RefusalKey::Run(_) => (Some("run_refused".into()), None),
             RefusalKey::StagingUi { event, .. } => (Some(event.clone()), None),
             RefusalKey::Read { focus, code } | RefusalKey::Staging { focus, code } => (
                 Some(code.clone()),
@@ -2219,6 +2359,7 @@ impl TerminalManager {
             t.fanout.close();
             t.fail_connecting("daemon_stopping", "The daemon is stopping.");
         }
+        self.runs.shutdown();
     }
 
     fn persist(&self) {
@@ -2333,13 +2474,22 @@ fn is_id_shaped(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
+/// A focus tag as audited: short, ASCII letters, digits, `-`, `_`, `.`.
+fn is_tag_shaped(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 64
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 fn home_dir() -> PathBuf {
     dirs_next::home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }
 
 /// The requested working directory (absolute, an existing directory), or
 /// `$HOME` when none was given.
-fn resolve_cwd(cwd: Option<&str>) -> Result<PathBuf, TerminalError> {
+pub(crate) fn resolve_cwd(cwd: Option<&str>) -> Result<PathBuf, TerminalError> {
     match cwd {
         None => Ok(home_dir()),
         Some(c) => {

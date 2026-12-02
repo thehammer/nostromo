@@ -924,6 +924,16 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         // Command staging: commands the agent proposes for a local shell.
         | ServerMsg::TerminalStagingList { .. } => ServerClass::LocalOnly,
 
+        // Run Command: the command text, its directory and its output (which
+        // can be production data). Never any network peer; and the daemon
+        // only ever sends them targeted, to `run_command_ui` operator
+        // connections (the class alone would also admit any local peer).
+        ServerMsg::RunCommandStarted { .. }
+        | ServerMsg::RunCommandOutput { .. }
+        | ServerMsg::RunCommandFinished { .. }
+        | ServerMsg::RunCommandRefused { .. }
+        | ServerMsg::RunCommandSnapshot { .. } => ServerClass::LocalOnly,
+
         // Remote shells: the vocabulary names clusters' projects and services,
         // and the confirm request and its outcome name a production target and
         // the agent's stated reason. Local clients only.
@@ -1370,6 +1380,11 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         | ClientMsg::TerminalStagingSetEnabled { .. }
         | ClientMsg::TerminalStagingSetGlobal { .. }
         | ClientMsg::TerminalStagingUiEvent { .. }
+        // Run Command: run a command on this Mac, stop one, report a refused
+        // gesture. The verified app only; a network peer never.
+        | ClientMsg::RunCommandStart { .. }
+        | ClientMsg::RunCommandStop { .. }
+        | ClientMsg::RunCommandRefusalReport { .. }
         // Mother notice switches decide what wakes the user's sessions: the
         // operator app only.
         | ClientMsg::MotherNoticeSettingsSet { .. }
@@ -1571,6 +1586,9 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::TerminalStagingSetEnabled { .. }
         | ClientMsg::TerminalStagingSetGlobal { .. }
         | ClientMsg::TerminalStagingUiEvent { .. }
+        | ClientMsg::RunCommandStart { .. }
+        | ClientMsg::RunCommandStop { .. }
+        | ClientMsg::RunCommandRefusalReport { .. }
         // Names a focus tag, but is refused for a network peer whatever it names.
         | ClientMsg::MotherNoticeSettingsSet { .. }
         // Name a conversation id, never a session; refused for a network peer anyway.
@@ -3451,6 +3469,20 @@ mod tests {
                 request_id: "r".into(),
                 operator_nonce: None,
             },
+            ClientMsg::RunCommandStart {
+                client_request_id: "c1".into(),
+                tag: "x1".into(),
+                script: "true".into(),
+                cwd: None,
+                gesture: crate::ipc::protocol::RunGesture::Modal,
+            },
+            ClientMsg::RunCommandStop {
+                run_id: "r1".into(),
+            },
+            ClientMsg::RunCommandRefusalReport {
+                op: "run".into(),
+                channel: "app_control".into(),
+            },
         ]
     }
 
@@ -3489,7 +3521,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 123;
+    const CLIENT_MSG_VARIANTS: usize = 126;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -3617,6 +3649,9 @@ mod tests {
             ClientMsg::DeviceActivityQuery { .. } => 120,
             ClientMsg::DeviceActAnswer { .. } => 121,
             ClientMsg::FocusDeviceSendSet { .. } => 122,
+            ClientMsg::RunCommandStart { .. } => 123,
+            ClientMsg::RunCommandStop { .. } => 124,
+            ClientMsg::RunCommandRefusalReport { .. } => 125,
         }
     }
 
@@ -3667,9 +3702,10 @@ mod tests {
         // 112 with `PushDetail` (W16);
         // 117 with the five Act-tier verbs;
         // 121 with send, stop, status and the Device activity query (Act slice 2);
-        // 123 with the answer and the per-focus switch (Act slice 3).
-        assert_eq!(CLIENT_MSG_VARIANTS, 123);
-        assert_eq!(every_client_msg().len(), 123);
+        // 123 with the answer and the per-focus switch (Act slice 3);
+        // 126 with the three Run Command verbs.
+        assert_eq!(CLIENT_MSG_VARIANTS, 126);
+        assert_eq!(every_client_msg().len(), 126);
     }
 
     #[test]
@@ -6117,6 +6153,104 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Every Run Command frame the daemon can send (R1-15).
+    fn run_command_server_frames() -> Vec<(&'static str, ServerMsg)> {
+        use crate::ipc::protocol::{RunGesture, RunInfoWire, RunOutcome, RunOutputWire, RunSource};
+        let started_at = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        vec![
+            (
+                "run_command_started",
+                ServerMsg::RunCommandStarted {
+                    run_id: "r1".into(),
+                    client_request_id: Some("c1".into()),
+                    tag: "x1".into(),
+                    script: "ls".into(),
+                    cwd: "/tmp".into(),
+                    started_at,
+                    source: RunSource::Typed,
+                    gesture: RunGesture::Modal,
+                },
+            ),
+            (
+                "run_command_output",
+                ServerMsg::RunCommandOutput {
+                    run_id: "r1".into(),
+                    text: "out".into(),
+                    omitted_lines: 0,
+                },
+            ),
+            (
+                "run_command_finished",
+                ServerMsg::RunCommandFinished {
+                    run_id: "r1".into(),
+                    outcome: RunOutcome::Exit,
+                    exit_code: Some(0),
+                    duration_ms: 5,
+                    output: RunOutputWire::default(),
+                },
+            ),
+            (
+                "run_command_refused",
+                ServerMsg::RunCommandRefused {
+                    client_request_id: "c1".into(),
+                    code: "empty_command".into(),
+                    detail: "d".into(),
+                },
+            ),
+            (
+                "run_command_snapshot",
+                ServerMsg::RunCommandSnapshot {
+                    runs: vec![RunInfoWire {
+                        run_id: "r1".into(),
+                        tag: "x1".into(),
+                        script: "ls".into(),
+                        cwd: "/tmp".into(),
+                        started_at,
+                        source: RunSource::Typed,
+                        gesture: RunGesture::Modal,
+                        outcome: None,
+                        exit_code: None,
+                        duration_ms: None,
+                        output: RunOutputWire::default(),
+                    }],
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_run_command_server_frame_is_local_only_and_never_reaches_a_network_peer() {
+        let tags = SensitiveTags::in_memory();
+        let frames = run_command_server_frames();
+        assert_eq!(frames.len(), 5, "one fixture per RunCommand server frame");
+        for (name, msg) in frames {
+            assert_eq!(classify_server_msg(&msg), ServerClass::LocalOnly, "{name}");
+            for trust in [PeerTrust::Tcp, PeerTrust::Paired, PeerTrust::Routed] {
+                assert!(!may_receive(trust, &msg, &tags), "{name} {trust:?}");
+                assert!(outbound(trust, msg.clone(), &tags).is_none(), "{name}");
+            }
+            assert!(
+                !may_receive(PeerTrust::Satellite { admin: SatelliteAdmin::ReadOnly }, &msg, &tags),
+                "{name} satellite"
+            );
+        }
+    }
+
+    #[test]
+    fn every_run_command_client_frame_is_refused_for_a_network_peer() {
+        for msg in every_client_msg() {
+            if variant_name(&msg).starts_with("RunCommand") {
+                assert_eq!(network_policy(&msg), NetworkPolicy::Refused);
+                assert!(refused_for_network(&msg));
+            }
+        }
+        let count = every_client_msg()
+            .iter()
+            .filter(|m| variant_name(m).starts_with("RunCommand"))
+            .count();
+        assert_eq!(count, 3);
     }
 
     #[test]

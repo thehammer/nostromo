@@ -119,8 +119,18 @@ impl SignalOps {
         }
     }
 
+    /// Is `pid` still an unreaped child of ours? Never reaps.
+    pub(crate) fn is_unreaped(&self, pid: u32) -> bool {
+        (self.unreaped)(pid)
+    }
+
+    /// Deliver `sig` to `target`.
+    pub(crate) fn deliver(&self, target: Target, sig: i32) {
+        (self.send)(target, sig)
+    }
+
     /// Custom probe and delivery (tests).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
     pub(crate) fn with(
         unreaped: fn(u32) -> bool,
         send: impl Fn(Target, i32) + Send + Sync + 'static,
@@ -766,7 +776,7 @@ fn write_loop(
 }
 
 /// Block until `pid` (our child) has exited, without reaping it.
-fn wait_until_exited(pid: u32) {
+pub(crate) fn wait_until_exited(pid: u32) {
     loop {
         // SAFETY: `waitid` fills a zeroed `siginfo_t` we own; `WNOWAIT` leaves
         // the child's state untouched, so it can still be waited for.

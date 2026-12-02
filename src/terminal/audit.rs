@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
-use crate::ipc::protocol::{TerminalKind, TerminalTarget};
+use crate::ipc::protocol::{RunGesture, RunOutcome, RunSource, TerminalKind, TerminalTarget};
 
 /// Rotate the live file once it would grow past this.
 pub const ROTATE_BYTES: u64 = 10 * 1024 * 1024;
@@ -342,6 +342,40 @@ pub enum AuditEvent {
         tag: String,
         op: String,
         code: String,
+    },
+    /// A command was started with no terminal (Run Command). `sha256` is the
+    /// lowercase hex digest of the script; `bytes` and `lines` are its size.
+    /// Never the script, the directory or any output.
+    RunStarted {
+        run_id: String,
+        tag: String,
+        gesture: RunGesture,
+        source: RunSource,
+        sha256: String,
+        bytes: usize,
+        lines: usize,
+    },
+    /// A run ended. Counts only.
+    RunFinished {
+        run_id: String,
+        tag: String,
+        outcome: RunOutcome,
+        exit_code: Option<i32>,
+        duration_ms: u64,
+        output_bytes: u64,
+        output_lines: u64,
+    },
+    /// A run was refused (or the app reported a gesture its person-only gate
+    /// refused: `channel: "app_control"`). `code` is from a fixed set.
+    RunRefused {
+        tag: Option<String>,
+        code: String,
+        gesture: Option<RunGesture>,
+        channel: RefusalChannel,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        peer_pid: Option<i32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        peer_exe: Option<String>,
     },
 }
 
