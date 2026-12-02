@@ -418,6 +418,68 @@ A person's `terminal_input` with `via: "stage_insert"` counts as activity (`rese
 
 Debug ▸ **Copy Terminal Staging Stats** (Mac, no key equivalent) copies counts computed from the audit file and its rotated siblings, read-only: lists used (distinct terminal + owner with a stage), inserts per list, the share of staged entries inserted at least once (`first` inserts / staged), entries removed or cleared unused (sum of `unused`), archived manual vs auto, `list_full` and `rate_limited` refusals, destructive confirms inserted (`staging_inserted` with `confirmed`) vs cancelled (`confirm_cancelled`), and `just_changed` counts. Malformed lines are skipped and counted. Counts only, never text.
 
+## Run Command (no terminal)
+
+Terminal ▸ Run Command… runs one short command without a terminal: the daemon starts it in the focus's working directory, output streams into the app's sheet, and a result card stays in the focus's conversation. The session in that focus never learns anything about it. This is the daemon half (`src/terminal/run/`); the sheet and cards are the app's.
+
+**Who may start one.** Only the verified Mac app, on the local Unix socket, from a connection that holds an `OperatorCap` *and* declared the capability `run_command_ui` (`RUN_COMMAND_UI`). Not a TCP peer, a paired phone or tablet, a satellite uplink, the MCP side or any agent. A local peer that is not the verified app (an agent's shell can connect to the socket) is refused `run_command_forbidden`. Starting and stopping re-inspect the peer (code signing) like open and close. A command that would open a remote or production shell is refused.
+
+**The spawn.**
+
+| | |
+|---|---|
+| Shell | the user's login shell, resolved as ⌘T resolves it (`CommandBuilder::new_default_prog`, i.e. `$SHELL`, then the passwd entry) |
+| Command line | `<shell> -l -c <script>`; the script is one argv element, byte for byte. A login shell, not an interactive one: with no terminal `-i` warns and runs `.zshrc` tty setup. `.zprofile`, `.profile` and `.zshenv` load; a variable set only in `.zshrc` is missing |
+| Directory | the request's `cwd` (absolute, an existing directory: the `resolve_cwd` ⌘T uses); `$HOME` when none |
+| Environment | the daemon's, minus `SCRUBBED_ENV` (the same constant terminals use), with `TERM=dumb`, `TERM_PROGRAM=Nostromo`, `LANG` defaulted to `en_US.UTF-8` |
+| stdin | `/dev/null` (a `read` finishes at once) |
+| stdout, stderr | one pipe for both, so the card shows them in the order printed |
+| Process group | its own (`process_group(0)`); signals go to the group |
+
+When the shell exits, whatever it left in its group is killed (SIGKILL), so a run never leaves a process behind that no card shows.
+
+**Limits** (`RunLimits`; tests build one with short values).
+
+| Limit | Value |
+|---|---|
+| Timeout | 30 minutes, then the run is stopped (`timed_out`) |
+| Stop | SIGINT to the group; SIGKILL to the group 5 s later if it is still running |
+| Output kept | head and tail within 2,000 lines and 256 KiB in all (half each), with an exact omitted-lines count between them; decoded lossily as UTF-8; byte and line counts are of the raw bytes. One line keeps its first 32 KiB. A 100,000-line flood costs O(bytes) and bounded memory |
+| In progress | 3 per focus (`run_limit_reached`, detail `3 commands are already running in this focus`) |
+| Script | 64 KiB (`command_too_long`) |
+| Finished records | 20 per focus, oldest dropped |
+| Live frames | output is coalesced and sent at least every 250 ms while it flows, at most 64 KiB per frame. The live view holds half the output budget; after that `text` is empty and `omitted_lines` counts what it is not showing. `run_command_finished` always carries the final head and tail |
+
+**Stop and reap.** The same discipline as terminals (see Lifecycle): the waiter waits for the shell without reaping it, reaps under `signal_lock`, and every signal takes that lock and checks the reaped flag first, so nothing is sent to a pid the kernel may have given to a stranger. Signals go through `SignalOps`, so tests fake a reused pid. Daemon shutdown sends SIGHUP to every run's group, then SIGKILL after 2 s, and waits for the shells to be reaped.
+
+**Frames.** Additive; `PROTOCOL_VERSION` is unchanged; advertised as `run_command_v1`. An older app never sends them and ignores the replies.
+
+| Client → daemon | Fields |
+|---|---|
+| `run_command_start`* | `client_request_id, tag, script, cwd?, gesture` (`modal`, `shift_review`, `cmd_run`) |
+| `run_command_stop`* | `run_id` |
+| `run_command_refusal_report`* | `op` (`run`, `menu`, `stop`), `channel` (the app reports a gesture its person-only gate refused) |
+
+`*` operator app only. Every one is refused over TCP (`requires_secure_connection`, audited `channel: "tcp"`) before dispatch.
+
+| Daemon → client | Routing | Fields |
+|---|---|---|
+| `run_command_started` | targeted | `run_id, client_request_id?, tag, script, cwd, started_at, source, gesture` |
+| `run_command_output` | targeted | `run_id, text, omitted_lines` |
+| `run_command_finished` | targeted | `run_id, outcome, exit_code?, duration_ms, output: {head, tail, omitted_lines}` |
+| `run_command_refused` | targeted, to the sender only | `client_request_id, code, detail` |
+| `run_command_snapshot` | targeted, to a connection that declares `run_command_ui` as it connects | `runs: [{run_id, tag, script, cwd, started_at, source, gesture, outcome?, exit_code?, duration_ms?, output}]` |
+
+`outcome` is `exit`, `stopped`, `timed_out` or `could_not_start`; `source` is `typed` (slice 2 adds `offer`). Every run frame is classified `LocalOnly` (`src/ipc/peer.rs`), and the daemon sends it **only** through the targeted channels of the `run_command_ui` operator connections held by the `RunManager`: never on `broadcast_tx`, never to a session, a non-operator local peer, an operator connection that did not declare `run_command_ui`, a TCP peer, a paired device or a satellite, the activity feed, a log or the audit trail. `LocalOnly` keeps the network out; the targeting keeps every other local peer out.
+
+**Refusal codes** (`run_command_refused.code`), checked in this order and each audited `run_refused`: `run_command_forbidden`, `unknown_focus` (no such focus in the local registry), `invalid_working_directory`, `empty_command` (whitespace only), `command_too_long`, `remote_shell_command` (`remote_shell_marker` on the whole script and on each line: the guard staging uses), `run_limit_reached`, `run_audit_unavailable`. (`shutting_down` is sent when the daemon is stopping.)
+
+**Memory only.** Run records (script, cwd, output) are never written to disk. A run finished while no app was connected is in the next connection's snapshot. When the last `run_command_ui` operator connection goes away (the app quit), every finished record is dropped; running ones keep running and appear, with their output so far, in the next connection's snapshot. A daemon restart drops everything.
+
+**Audit** (counts only; see Audit): `run_started {run_id, tag, gesture, source, sha256, bytes, lines}` (written before the process starts; `sha256` is the lowercase hex digest of the script), `run_finished {run_id, tag, outcome, exit_code|null, duration_ms, output_bytes, output_lines}`, `run_refused {tag|null, code, gesture|null, channel, peer_pid?, peer_exe?}`. Never the script, the directory or any output. The audit fails closed: with the log unavailable a start is refused `run_audit_unavailable` and nothing is spawned.
+
+**Proofs** (`tests/run_command_privacy.rs`, `tests/run_command.rs`, `src/ipc/peer.rs`). One run prints a unique canary on stdout and stderr while these are attached: the starting connection, a second operator connection that did not declare `run_command_ui`, a plain local peer, a TCP peer, a live session in the same focus (its stdin is captured), a `broadcast_tx` subscriber, the activity store, a TRACE capture of every log line and the audit file. The canary reaches only the starting connection. Each guard was shown to bite by a temporary mutation (see the PR).
+
 ## Network peers (FND-1)
 
 Every `terminal_*` client frame is `NetworkPolicy::Refused` (`src/ipc/peer.rs`): over TCP it is answered with `requires_secure_connection` before dispatch and audited with `channel: "tcp"`. Every terminal server frame is `ServerClass::LocalOnly`: a TCP peer receives none of them, not even metadata.
@@ -455,11 +517,11 @@ Output is coalesced. A chunk goes out at once if nothing was sent in the last 8 
 
 ## Audit
 
-`~/.nostromo/audit/terminal.jsonl` (directory `0700`, file `0600`), appended only by the daemon. It rotates at 10 MiB to `terminal-<UTC yyyymmddThhmmss>.jsonl` and keeps 12 rotated files. Events: `opened`, `closed`, `ended`, `daemon_stopped`, `restarted`, `refused`, the remote-shell and follow events above, `idle_warning`, `idle_kept_open`, `idle_closed`, the command-staging events (`staging_changed`, `staging_inserted`, `staging_refused`: counts only, see Command staging), plus `refusal_limit_reached` and `refusals_suppressed`. The next daemon's start writes the stop's ending: `daemon_stopped` for each local terminal that was left `ended`, and `closed` (reason `daemon_stopped`, or `pane_missing`) for each terminal whose pane is gone. A sensitive focus appears by its opaque tag, never by name. `AuditEvent` is a closed enum with no field that can hold keystrokes or output.
+`~/.nostromo/audit/terminal.jsonl` (directory `0700`, file `0600`), appended only by the daemon. It rotates at 10 MiB to `terminal-<UTC yyyymmddThhmmss>.jsonl` and keeps 12 rotated files. Events: `opened`, `closed`, `ended`, `daemon_stopped`, `restarted`, `refused`, the remote-shell and follow events above, `idle_warning`, `idle_kept_open`, `idle_closed`, the command-staging events (`staging_changed`, `staging_inserted`, `staging_refused`: counts only, see Command staging), the Run Command events (`run_started`, `run_finished`, `run_refused`: counts and a SHA-256 of the command only, see Run Command), plus `refusal_limit_reached` and `refusals_suppressed`. The next daemon's start writes the stop's ending: `daemon_stopped` for each local terminal that was left `ended`, and `closed` (reason `daemon_stopped`, or `pane_missing`) for each terminal whose pane is gone. A sensitive focus appears by its opaque tag, never by name. `AuditEvent` is a closed enum with no field that can hold keystrokes or output.
 
 Refused lines are capped at 120 a minute per channel (one budget for the whole MCP channel, not one per focus), so a flood over TCP neither fills the log quickly nor silences local refusals. The exception is a follower's screen-read refusals on MCP: each (focus, code) has its own 120-a-minute budget (at most 64 at once, then they use the channel's), so the first refusal of every pair in a window is always written and a looping read cannot hide a different refusal. A capped read budget's `refusal_limit_reached` and `refusals_suppressed` lines name its `code` and `focus`. A peer-supplied `terminal_id` is recorded only if it is shaped like an id.
 
-**The audit trail fails closed.** `AuditLog::open` creates the file at once, and each open checks the file can still be appended to. If it cannot (at start `nostromd` logs an error and runs with an unavailable log), `terminal_open_local` is refused with `terminal_audit_unavailable` and no process, pane or record is created. Terminals that already exist keep running.
+**The audit trail fails closed.** `AuditLog::open` creates the file at once, and each open checks the file can still be appended to. If it cannot (at start `nostromd` logs an error and runs with an unavailable log), `terminal_open_local` is refused with `terminal_audit_unavailable` (and `run_command_start` with `run_audit_unavailable`) and no process, pane or record is created. Terminals that already exist keep running.
 
 ## The Mac pane (slice 1d)
 

@@ -130,7 +130,7 @@ impl SignalOps {
     }
 
     /// Custom probe and delivery (tests).
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn with(
         unreaped: fn(u32) -> bool,
         send: impl Fn(Target, i32) + Send + Sync + 'static,

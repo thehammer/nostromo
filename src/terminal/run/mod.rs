@@ -114,7 +114,9 @@ pub enum RunRefusal {
     EmptyCommand,
     CommandTooLong,
     RemoteShellCommand,
-    LimitReached { per_focus: usize },
+    LimitReached {
+        per_focus: usize,
+    },
     AuditUnavailable,
     ShuttingDown,
 }
@@ -722,7 +724,10 @@ fn on_output(shared: &Arc<Shared>, id: &str, bytes: &[u8]) {
     };
     a.buffer.push(bytes);
     if !a.live.closed {
-        let room = a.live.budget.saturating_sub(a.live.sent + a.live.pending.len());
+        let room = a
+            .live
+            .budget
+            .saturating_sub(a.live.sent + a.live.pending.len());
         let take = bytes.len().min(room);
         a.live.pending.extend_from_slice(&bytes[..take]);
         if a.buffer.head_full() || take < bytes.len() || room == take {

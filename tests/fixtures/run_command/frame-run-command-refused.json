@@ -1,0 +1,6 @@
+{
+  "type": "run_command_refused",
+  "client_request_id": "req-3",
+  "code": "run_limit_reached",
+  "detail": "3 commands are already running in this focus"
+}

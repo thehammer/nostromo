@@ -6232,7 +6232,13 @@ mod tests {
                 assert!(outbound(trust, msg.clone(), &tags).is_none(), "{name}");
             }
             assert!(
-                !may_receive(PeerTrust::Satellite { admin: SatelliteAdmin::ReadOnly }, &msg, &tags),
+                !may_receive(
+                    PeerTrust::Satellite {
+                        admin: SatelliteAdmin::ReadOnly
+                    },
+                    &msg,
+                    &tags
+                ),
                 "{name} satellite"
             );
         }

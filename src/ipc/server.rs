@@ -49,8 +49,8 @@ use super::{
         FEATURE_AUTHORED_PRS_CONFLICTS, FEATURE_AUTHORED_PRS_MERGE,
         FEATURE_AUTHORED_PRS_MERGE_QUEUE, FEATURE_AUTHORED_PRS_NOTIFY, FEATURE_AUTHORED_PRS_PERRI,
         FEATURE_CONVERSATION_HISTORY, FEATURE_FOCUS_ACTIVITY, FEATURE_LOGIN, FEATURE_MERGED_TURNS,
-        FEATURE_SESSION_MCP, FEATURE_SESSION_QUEUE, FEATURE_SLASH_COMMANDS,
-        FEATURE_RUN_COMMAND, FEATURE_TERMINAL_STAGING_ONLY, FEATURE_TRACKER_ACK_DROPPED, FEATURE_TRACKER_CONFLICT_IDS,
+        FEATURE_RUN_COMMAND, FEATURE_SESSION_MCP, FEATURE_SESSION_QUEUE, FEATURE_SLASH_COMMANDS,
+        FEATURE_TERMINAL_STAGING_ONLY, FEATURE_TRACKER_ACK_DROPPED, FEATURE_TRACKER_CONFLICT_IDS,
         FEATURE_TRACKER_EDIT, MAX_FRAME_LEN, MIN_CLIENT_VERSION, PROTOCOL_VERSION,
     },
     router::{client_host, Routed},
@@ -4919,10 +4919,17 @@ fn handle_run_msg(
                 gesture,
                 client_request_id,
                 ..
-            } => (Some(tag.clone()), Some(*gesture), Some(client_request_id.clone())),
+            } => (
+                Some(tag.clone()),
+                Some(*gesture),
+                Some(client_request_id.clone()),
+            ),
             ClientMsg::RunCommandStop { .. } => (None, None, None),
             _ => {
-                debug!(conn_key, "run_command_refusal_report from a non-operator peer ignored");
+                debug!(
+                    conn_key,
+                    "run_command_refusal_report from a non-operator peer ignored"
+                );
                 return;
             }
         };
