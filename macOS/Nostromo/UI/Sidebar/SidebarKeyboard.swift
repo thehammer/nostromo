@@ -20,6 +20,12 @@ enum KeyboardPlacement: Equatable {
     case saved, keepCurrent, replInput, firstTerminal, none
 }
 
+/// A terminal pane that can take the keyboard. A protocol because the test bundle cannot link SwiftTerm
+/// (`TerminalPaneHostView` conforms in its own file).
+protocol TerminalKeyboardTarget: NSView {
+    func focusTerminal()
+}
+
 enum SidebarKeyboard {
     static func classify(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> SidebarListKey {
         switch keyCode {

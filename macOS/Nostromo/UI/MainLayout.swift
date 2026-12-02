@@ -564,8 +564,8 @@ class MainLayout: NSView {
         return repl.focusInput()
     }
 
-    private static func firstTerminalHost(in view: NSView) -> TerminalPaneHostView? {
-        if let host = view as? TerminalPaneHostView { return host }
+    private static func firstTerminalHost(in view: NSView) -> TerminalKeyboardTarget? {
+        if let host = view as? TerminalKeyboardTarget { return host }
         for sub in view.subviews { if let found = firstTerminalHost(in: sub) { return found } }
         return nil
     }
