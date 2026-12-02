@@ -135,6 +135,10 @@ struct Record {
 struct File {
     #[serde(default)]
     accepted: Vec<Record>,
+    /// Focuses whose device messages the Mac switched off. Persisted here so
+    /// a restart does not reopen them.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    closed_tags: std::collections::BTreeSet<String>,
 }
 
 pub struct AcceptanceStore {
@@ -255,6 +259,30 @@ impl AcceptanceStore {
         self.file.accepted.retain(|r| r.device_id != device_id);
         self.file.accepted.push(record);
         self.save()
+    }
+
+    /// The Mac switches device messages on (`open`) or off for focus `tag`;
+    /// effective at once, and kept across a restart.
+    pub fn set_focus_gate(&mut self, tag: &str, open: bool) -> Result<(), AcceptError> {
+        let changed = if open {
+            self.file.closed_tags.remove(tag)
+        } else {
+            self.file.closed_tags.insert(tag.to_string())
+        };
+        if changed {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// Does focus `tag` take device messages? (Open unless switched off.)
+    pub fn device_gate(&self, tag: &str) -> bool {
+        !self.file.closed_tags.contains(tag)
+    }
+
+    /// The focuses switched off, sorted.
+    pub fn closed_tags(&self) -> Vec<String> {
+        self.file.closed_tags.iter().cloned().collect()
     }
 
     /// The human withdraws acceptance; effective at once.
@@ -473,6 +501,31 @@ mod tests {
             s.accept("d", &key_id(&k1), "me@mac", Utc::now()),
             Err(AcceptError::KeyChanged)
         );
+    }
+
+    #[test]
+    fn a_focus_switched_off_stays_off_across_a_restart_and_switching_on_is_kept_too() {
+        let (d, mut s) = store();
+        assert!(s.device_gate("cody-1"), "open until switched off");
+        s.set_focus_gate("cody-1", false).unwrap();
+        s.set_focus_gate("cody-2", false).unwrap();
+        assert!(!s.device_gate("cody-1"));
+        drop(s);
+
+        let mut s = AcceptanceStore::load(d.path().join("acc.json")).unwrap();
+        assert!(!s.device_gate("cody-1"), "still off after a restart");
+        assert!(!s.device_gate("cody-2"));
+        assert!(s.device_gate("cody-3"), "an untouched focus is open");
+        assert_eq!(s.closed_tags(), ["cody-1", "cody-2"]);
+
+        s.set_focus_gate("cody-1", true).unwrap();
+        drop(s);
+        let s = AcceptanceStore::load(d.path().join("acc.json")).unwrap();
+        assert!(
+            s.device_gate("cody-1"),
+            "switched back on, and that is kept"
+        );
+        assert!(!s.device_gate("cody-2"));
     }
 
     #[test]

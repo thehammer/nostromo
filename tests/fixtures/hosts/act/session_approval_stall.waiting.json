@@ -1,0 +1,9 @@
+{
+  "type": "session_approval_stall",
+  "tag": "cody-1",
+  "host": "studio",
+  "stall_id": "dmb6pXEgaNHPuwj8",
+  "tool": "Bash",
+  "target": "git",
+  "state": "waiting"
+}

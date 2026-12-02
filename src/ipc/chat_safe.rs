@@ -17,7 +17,7 @@
 //! The function is idempotent: every cap lands at or under its limit and every
 //! replacement text is a fixed string, so a second pass changes nothing.
 
-use crate::ipc::protocol::ServerMsg;
+use crate::ipc::protocol::{QuestionState, ServerMsg};
 use crate::ipc::stream_json::{AskOption, SentFrom, Turn, TurnBlock, TurnDelta, TurnOrigin};
 use crate::terminal::redact::Redactor;
 
@@ -109,8 +109,14 @@ impl Marker {
     }
 }
 
+/// The longest target a stall card names.
+pub const STALL_TARGET_CAP: usize = 120;
+/// The longest option label or device name a question's state carries.
+pub const QUESTION_TEXT_CAP: usize = 200;
+
 /// `msg` as a phone may be sent it. The identity for every variant except the
-/// three transcript ones.
+/// three transcript ones and the three attach frames of the Act tier
+/// (`tool`, `target`, `by` and `choice` are short, redacted and capped).
 pub fn chat_safe(msg: ServerMsg, host: &str) -> ServerMsg {
     match msg {
         ServerMsg::SessionTurns {
@@ -142,8 +148,50 @@ pub fn chat_safe(msg: ServerMsg, host: &str) -> ServerMsg {
             origin: origin_safe(origin, host),
             host: stamped,
         },
+        ServerMsg::SessionApprovalStall {
+            tag,
+            host: stamped,
+            stall_id,
+            tool,
+            target,
+            state,
+        } => ServerMsg::SessionApprovalStall {
+            tag,
+            host: stamped,
+            stall_id,
+            tool: name(tool, TOOL_NAME_CAP, host),
+            target: name(target, STALL_TARGET_CAP, host),
+            state,
+        },
+        ServerMsg::SessionQuestionState {
+            tag,
+            host: stamped,
+            tool_use_id,
+            turn_id,
+            block_index,
+            state,
+        } => ServerMsg::SessionQuestionState {
+            tag,
+            host: stamped,
+            tool_use_id,
+            turn_id,
+            block_index,
+            state: match state {
+                QuestionState::Answered { by, choice } => QuestionState::Answered {
+                    by: name(by, DEVICE_NAME_CAP, host),
+                    choice: choice.map(|c| name(c, QUESTION_TEXT_CAP, host)),
+                },
+                other => other,
+            },
+        },
         other => other,
     }
+}
+
+/// A short free-form field (a device's name, an option label) as a phone may
+/// be sent it: redacted and capped at `limit` bytes, ending in `…` when cut.
+pub fn redacted_name(text: String, limit: usize, host: &str) -> String {
+    name(text, limit, host)
 }
 
 /// Would [`chat_safe`] leave `msg` as it is?
@@ -1555,5 +1603,180 @@ mod tests {
             json(&once).len()
         );
         assert_settled(&once, "huge turn started");
+    }
+
+    // ── the Act tier's attach frames ─────────────────────────────────────────
+
+    fn stall(tool: &str, target: &str) -> ServerMsg {
+        ServerMsg::SessionApprovalStall {
+            tag: "cody-1".into(),
+            host: None,
+            stall_id: "abcdefghijklmnop".into(),
+            tool: tool.into(),
+            target: target.into(),
+            state: crate::ipc::protocol::StallState::Waiting,
+        }
+    }
+
+    fn answered(by: &str, choice: Option<&str>) -> ServerMsg {
+        ServerMsg::SessionQuestionState {
+            tag: "cody-1".into(),
+            host: None,
+            tool_use_id: Some("toolu_q".into()),
+            turn_id: "t1".into(),
+            block_index: 0,
+            state: QuestionState::Answered {
+                by: by.into(),
+                choice: choice.map(str::to_owned),
+            },
+        }
+    }
+
+    #[test]
+    fn a_stall_with_a_short_clean_tool_and_target_is_already_chat_safe() {
+        let msg = stall("Bash", "git");
+
+        assert!(is_chat_safe(&msg, HOST));
+        assert_eq!(json(&chat_safe(msg.clone(), HOST)), json(&msg));
+    }
+
+    #[test]
+    fn a_stall_target_loses_its_secrets_and_is_capped_at_120_bytes() {
+        let secret = chat_safe(stall("Bash", GH), HOST);
+        let long = chat_safe(stall("Bash", &format!("/work/{}", "a".repeat(500))), HOST);
+
+        let ServerMsg::SessionApprovalStall { target, .. } = &secret else {
+            panic!()
+        };
+        assert!(!target.contains(GH), "{target}");
+        let ServerMsg::SessionApprovalStall { target, .. } = &long else {
+            panic!()
+        };
+        assert!(target.len() <= STALL_TARGET_CAP, "{}", target.len());
+        assert!(
+            !is_chat_safe(&stall("Bash", GH), HOST),
+            "the router would drop it"
+        );
+        assert!(!is_chat_safe(&stall("Bash", &"a".repeat(500)), HOST));
+    }
+
+    #[test]
+    fn a_stall_tool_name_loses_its_secrets_and_is_capped_at_64_bytes() {
+        let msg = chat_safe(stall(&format!("{GH}{}", "T".repeat(200)), "ls"), HOST);
+
+        let ServerMsg::SessionApprovalStall { tool, .. } = &msg else {
+            panic!()
+        };
+        assert!(!tool.contains(GH), "{tool}");
+        assert!(tool.len() <= TOOL_NAME_CAP, "{}", tool.len());
+    }
+
+    #[test]
+    fn a_stalls_id_tag_and_state_are_left_alone() {
+        let msg = chat_safe(stall(GH, GH), HOST);
+
+        let ServerMsg::SessionApprovalStall {
+            tag,
+            stall_id,
+            state,
+            ..
+        } = msg
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (tag.as_str(), stall_id.as_str(), state),
+            (
+                "cody-1",
+                "abcdefghijklmnop",
+                crate::ipc::protocol::StallState::Waiting
+            )
+        );
+    }
+
+    #[test]
+    fn an_answered_question_loses_secrets_in_who_and_what_and_both_are_capped() {
+        let msg = chat_safe(
+            answered(
+                &format!("{GH} {}", "d".repeat(200)),
+                Some(&format!("{AWS} {}", "c".repeat(600))),
+            ),
+            HOST,
+        );
+
+        let ServerMsg::SessionQuestionState {
+            state: QuestionState::Answered { by, choice },
+            ..
+        } = &msg
+        else {
+            panic!()
+        };
+        let choice = choice.as_ref().unwrap();
+        assert!(!by.contains(GH) && !choice.contains(AWS), "{by} / {choice}");
+        assert!(by.len() <= DEVICE_NAME_CAP, "{}", by.len());
+        assert!(choice.len() <= QUESTION_TEXT_CAP, "{}", choice.len());
+    }
+
+    #[test]
+    fn a_short_answer_is_chat_safe_as_it_is_and_open_and_closed_states_are_untouched() {
+        assert!(is_chat_safe(
+            &answered("Rivera iPhone", Some("SQLite")),
+            HOST
+        ));
+        assert!(is_chat_safe(&answered("Rivera iPhone", None), HOST));
+        for state in [
+            QuestionState::Open { answerable: true },
+            QuestionState::Closed,
+        ] {
+            let msg = ServerMsg::SessionQuestionState {
+                tag: "t".into(),
+                host: None,
+                tool_use_id: None,
+                turn_id: "t1".into(),
+                block_index: 2,
+                state,
+            };
+            assert_eq!(json(&chat_safe(msg.clone(), HOST)), json(&msg));
+        }
+    }
+
+    #[test]
+    fn the_device_gate_frame_is_never_changed() {
+        let msg = ServerMsg::SessionDeviceGate {
+            tag: "cody-1".into(),
+            host: None,
+            open: false,
+        };
+
+        assert_eq!(json(&chat_safe(msg.clone(), HOST)), json(&msg));
+        assert!(is_chat_safe(&msg, HOST));
+    }
+
+    #[test]
+    fn chat_safe_is_idempotent_on_the_attach_frames_whatever_they_hold() {
+        let nasty = [
+            GH.to_string(),
+            format!("password={GH}"),
+            format!("Bearer {GH}"),
+            "a".repeat(5_000),
+            format!("{AWS}{}", "é".repeat(300)),
+            "[redacted: api-token]".to_string(),
+            format!("Bearer [redacted: bearer-token] {GH}"),
+            "\u{202e}\u{200b}tricky\n\n".to_string(),
+        ];
+        for text in &nasty {
+            for msg in [
+                stall(text, text),
+                answered(text, Some(text)),
+                answered(text, None),
+            ] {
+                let once = chat_safe(msg, HOST);
+
+                let twice = chat_safe(once.clone(), HOST);
+
+                assert_eq!(json(&once), json(&twice), "{text:?}");
+                assert!(is_chat_safe(&once, HOST), "{text:?}");
+            }
+        }
     }
 }

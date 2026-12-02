@@ -326,6 +326,149 @@ async fn a_stop_drops_a_queued_device_message_as_stopped_on_host_and_returns_the
     }
 }
 
+// ── the Mac switches device messages off for the focus ──────────────────────
+
+#[tokio::test]
+async fn switching_device_messages_off_drops_every_queued_device_message_as_stopped_on_host_and_leaves_the_rest(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut reap, shared, out) = busy_session(&dir);
+    let (hook_a, heard_a) = recorder();
+    let (hook_b, heard_b) = recorder();
+    reap.0
+        .send_typed_message("t", "typed before", &[], None)
+        .unwrap();
+    reap.0
+        .send_device_message("t", "phone says one", sender(PHONE), hook_a)
+        .unwrap();
+    reap.0
+        .send_app_message("t", "from the app", &[], AppLabel::MotherOverview)
+        .unwrap();
+    reap.0
+        .send_device_message("t", "tablet says two", sender("Okafor iPad"), hook_b)
+        .unwrap();
+    reap.0
+        .send_typed_message("t", "typed after", &[], None)
+        .unwrap();
+
+    let dropped = reap.0.drop_queued_device_messages("t");
+
+    assert_eq!(dropped, 2);
+    for (who, heard_by) in [("phone", &heard_a), ("tablet", &heard_b)] {
+        assert_eq!(
+            heard(heard_by),
+            [DeviceOutcome::Queued, DeviceOutcome::StoppedOnHost],
+            "{who} hears it was stopped on the host, once"
+        );
+    }
+    let snap = shared.queue_view().current();
+    let left: Vec<(QueueEntryKindWire, &str)> = snap
+        .entries
+        .iter()
+        .map(|e| (e.kind, e.text.as_str()))
+        .collect();
+    assert_eq!(
+        left,
+        [
+            (QueueEntryKindWire::Typed, "typed before"),
+            (QueueEntryKindWire::App, "from the app"),
+            (QueueEntryKindWire::Typed, "typed after"),
+        ],
+        "the Mac's and the app's messages stay, in order"
+    );
+
+    // The turn ends: what stayed is written, the device's messages never are.
+    advance(&shared);
+    let written = wait_for_contents(&out, 1).await.join("\n");
+    assert!(written.contains("typed before"), "{written}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let everything = contents(&out).join("\n");
+    assert!(!everything.contains("phone says one"), "{everything}");
+    assert!(!everything.contains("tablet says two"), "{everything}");
+    assert_eq!(heard(&heard_a).len(), 2, "no further word");
+    assert_eq!(heard(&heard_b).len(), 2, "no further word");
+}
+
+#[tokio::test]
+async fn switching_device_messages_off_with_none_queued_or_on_an_unknown_focus_drops_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut reap, shared, _out) = busy_session(&dir);
+    reap.0.send_typed_message("t", "typed", &[], None).unwrap();
+
+    assert_eq!(reap.0.drop_queued_device_messages("t"), 0, "only typed");
+    assert_eq!(
+        reap.0.drop_queued_device_messages("nope"),
+        0,
+        "no such focus"
+    );
+    assert_eq!(shared.queue_view().current().entries.len(), 1);
+}
+
+#[tokio::test]
+async fn switching_device_messages_off_for_one_focus_leaves_another_focus_queue_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut reap, _shared, _out) = busy_session(&dir);
+    let other_out = dir.path().join("other.log");
+    spawn_stub(&mut reap.0, "u", &recording_stub(&other_out));
+    let other = reap.0.sessions["u"].shared.clone();
+    *lock_recover(&other.state) = SessionState::MidTurn;
+    let (hook_t, heard_t) = recorder();
+    let (hook_u, heard_u) = recorder();
+    reap.0
+        .send_device_message("t", "for t", sender(PHONE), hook_t)
+        .unwrap();
+    reap.0
+        .send_device_message("u", "for u", sender(PHONE), hook_u)
+        .unwrap();
+
+    assert_eq!(reap.0.drop_queued_device_messages("t"), 1);
+
+    assert_eq!(
+        heard(&heard_t),
+        [DeviceOutcome::Queued, DeviceOutcome::StoppedOnHost]
+    );
+    assert_eq!(heard(&heard_u), [DeviceOutcome::Queued], "u is untouched");
+    assert_eq!(other.queue_view().current().entries.len(), 1);
+}
+
+#[tokio::test]
+async fn a_device_message_already_written_is_not_touched_by_the_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut reap, _shared, out) = session(&dir, "t", &Arc::new(Offer::default()));
+    let (hook, heard_by) = recorder();
+    reap.0
+        .send_device_message("t", "already gone", sender(PHONE), hook)
+        .unwrap();
+    wait_for_contents(&out, 1).await;
+
+    assert_eq!(reap.0.drop_queued_device_messages("t"), 0);
+
+    assert_eq!(heard(&heard_by), [DeviceOutcome::Delivered]);
+}
+
+#[tokio::test]
+async fn the_typed_texts_waiting_in_the_queue_are_the_ones_a_person_typed_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut reap, _shared, _out) = busy_session(&dir);
+    let (hook, _) = recorder();
+    assert!(reap.0.queued_typed_texts("t").is_empty());
+    reap.0
+        .send_typed_message("t", "Postgres", &[], None)
+        .unwrap();
+    reap.0
+        .send_device_message("t", "SQLite", sender(PHONE), hook)
+        .unwrap();
+    reap.0
+        .send_app_message("t", "from the app", &[], AppLabel::MotherOverview)
+        .unwrap();
+    reap.0
+        .send_typed_message("t", "then this", &[], None)
+        .unwrap();
+
+    assert_eq!(reap.0.queued_typed_texts("t"), ["Postgres", "then this"]);
+    assert!(reap.0.queued_typed_texts("nope").is_empty());
+}
+
 #[tokio::test]
 async fn a_device_message_still_queued_when_the_session_ends_is_session_ended() {
     let dir = tempfile::tempdir().unwrap();

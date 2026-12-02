@@ -606,6 +606,56 @@ impl LocalDispatch {
         })
     }
 
+    /// Typed messages waiting in `tag`'s queue (read-only).
+    pub(super) fn queued_typed_texts(&self, tag: &str) -> Vec<String> {
+        self.session_mgr.lock().unwrap().queued_typed_texts(tag)
+    }
+
+    /// The approval requests held for a human on `tag` (read-only).
+    pub(super) fn held_approvals(
+        &self,
+        tag: &str,
+    ) -> Vec<crate::approvals::wire::ApprovalRequestWire> {
+        self.broker()
+            .map(|b| b.held_for_tag(tag))
+            .unwrap_or_default()
+    }
+
+    /// How the held requests of `tag` recently ended.
+    pub(super) fn recent_endings(&self, tag: &str) -> Vec<crate::approvals::broker::EndingSummary> {
+        self.broker()
+            .map(|b| b.recent_endings(tag))
+            .unwrap_or_default()
+    }
+
+    /// The newest `max` turns of `tag`'s transcript.
+    pub(super) fn recent_turns(&self, tag: &str, max: usize) -> Vec<crate::ipc::stream_json::Turn> {
+        self.session_mgr
+            .lock()
+            .unwrap()
+            .recent_turns_of(tag, max)
+            .unwrap_or_default()
+    }
+
+    /// The questions-only answer from a device (never `ApprovalBroker::answer`).
+    pub(super) fn answer_from_device(
+        &self,
+        tag: &str,
+        tool_use_id: &str,
+        answers: Vec<crate::approvals::wire::QuestionAnswer>,
+        device_name: &str,
+    ) -> crate::approvals::broker::DeviceAnswerResult {
+        use crate::approvals::broker::DeviceAnswerResult;
+        match self.broker() {
+            Some(b) => b.answer_questions_from_device(tag, tool_use_id, answers, device_name),
+            None => DeviceAnswerResult::NotFound,
+        }
+    }
+
+    fn broker(&self) -> Option<ApprovalBroker> {
+        self.session_mgr.lock().unwrap().approvals().cloned()
+    }
+
     /// The daemon's focus registry: which tag belongs to which project.
     pub(super) fn focus_registry(&self) -> Vec<crate::ipc::protocol::FocusMeta> {
         self.session_mgr.lock().unwrap().focus_registry()
@@ -1987,6 +2037,7 @@ where
                             | ClientMsg::TrackerEdit { operator_nonce: sent, .. }
                             | ClientMsg::DeviceActAccept { operator_nonce: sent, .. }
                             | ClientMsg::DeviceActAcceptancesGet { operator_nonce: sent, .. }
+                            | ClientMsg::FocusDeviceSendSet { operator_nonce: sent, .. }
                             | ClientMsg::DeviceActivityQuery { operator_nonce: sent, .. }
                                 if trust == PeerTrust::OperatorApp =>
                             {
@@ -2055,6 +2106,15 @@ where
                             &conn_key,
                             &targeted_tx,
                         ) {
+                            // Switching a focus off also drops the device messages
+                            // queued there (they end "stopped on host").
+                            if let (
+                                ClientMsg::FocusDeviceSendSet { tag, open: false, .. },
+                                ServerMsg::FocusDeviceGates { .. },
+                            ) = (&msg, &reply)
+                            {
+                                session_mgr.lock().unwrap().drop_queued_device_messages(tag);
+                            }
                             let _ = targeted_tx.send(reply);
                             continue;
                         }
@@ -4556,6 +4616,7 @@ fn handle_client_msg(
         // (`act_local_reply`); a peer that reaches here was refused above.
         ClientMsg::DeviceActAccept { .. }
         | ClientMsg::DeviceActAcceptancesGet { .. }
+        | ClientMsg::FocusDeviceSendSet { .. }
         | ClientMsg::DeviceActivityQuery { .. } => {
             debug!(?trust, "act acceptance verb ignored on this connection");
         }
@@ -4567,6 +4628,7 @@ fn handle_client_msg(
         // nothing is written.
         ClientMsg::DeviceActSend { .. }
         | ClientMsg::DeviceActStop { .. }
+        | ClientMsg::DeviceActAnswer { .. }
         | ClientMsg::DeviceActStatus { .. } => {
             warn!(?trust, "a device action from a local or routed peer was refused");
             let _ = targeted_tx.send(ServerMsg::Error {
@@ -5146,7 +5208,8 @@ fn act_local_reply(
 ) -> Option<ServerMsg> {
     let request_id = match msg {
         ClientMsg::DeviceActAccept { request_id, .. }
-        | ClientMsg::DeviceActAcceptancesGet { request_id, .. } => request_id,
+        | ClientMsg::DeviceActAcceptancesGet { request_id, .. }
+        | ClientMsg::FocusDeviceSendSet { request_id, .. } => request_id,
         _ => return None,
     };
     if trust.is_network() {
@@ -5182,6 +5245,18 @@ fn act_local_reply(
                 reason: reason.to_string(),
             },
         },
+        // The Mac's per-focus switch: effective at once, answered with the
+        // focuses now switched off (the requester follows later changes).
+        ClientMsg::FocusDeviceSendSet { tag, open, .. } => {
+            relay.follow_acceptances(conn_key, tx);
+            match relay.set_focus_gate(tag, *open) {
+                Ok(closed) => ServerMsg::FocusDeviceGates { closed },
+                Err(reason) => ServerMsg::DeviceAdminError {
+                    request_id: request_id.clone(),
+                    reason: reason.to_string(),
+                },
+            }
+        }
         _ => {
             relay.follow_acceptances(conn_key, tx);
             relay.acceptances_view(Some(request_id.clone()))

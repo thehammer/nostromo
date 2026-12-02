@@ -17,7 +17,7 @@
 //! # Invariants
 //!
 //! - **Never auto-approve (T-INV-3).** `"behavior":"allow"` is written by exactly
-//!   six endings, and only they set [`Ending::allow`]. Four are the human's answer
+//!   seven endings, and only they set [`Ending::allow`]. Four are the human's answer
 //!   to that very request ([`ApprovalBroker::answer`], which the server calls only
 //!   for the verified app's connection): `allow_once` (`allowed_once`),
 //!   `answer_questions` (`answered`; the answers fit the held `AskUserQuestion`
@@ -25,7 +25,11 @@
 //!   creates the session rule the human chose from that request's own candidates) and
 //!   `allow_always` (`allowed_always`; it also writes the persisted rule the human chose
 //!   from that request's own candidates, after the daemon re-checked the guard and the
-//!   protected lists). The other two are matches of a rule such an answer created:
+//!   protected lists). One is an `answered` from an Act device
+//!   ([`ApprovalBroker::answer_questions_from_device`]): only for an `AskUserQuestion`
+//!   request, with the one option label validated against that request's own single,
+//!   single-select question (no free text); it never creates a rule and never applies to
+//!   any other tool. The last two are matches of a rule such an answer created:
 //!   `allowed_by_session_rule` and `allowed_by_your_rule`. [`Inner::process`] answers a later
 //!   request itself, after the guard, only when it matches a session rule (same session
 //!   process (tag + generation) and requester) or a persisted rule (its scope covers the
@@ -89,8 +93,8 @@ const MAX_PREVIEW_WALKS: usize = 2;
 const RULE_MATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 use super::wire::{
     clean_note, AgentWire, AnswerRefusal, ApprovalDecision, ApprovalFlags, ApprovalOption,
-    ApprovalPreviewWire, ApprovalRequestWire, DecisionKind, PreviewState, RefusalChannel,
-    RuleScopeChoice, SessionRuleCandidateWire, SessionRuleWire, SubagentWire,
+    ApprovalPreviewWire, ApprovalRequestWire, DecisionKind, PreviewState, QuestionAnswer,
+    RefusalChannel, RuleScopeChoice, SessionRuleCandidateWire, SessionRuleWire, SubagentWire,
 };
 use super::ApprovalsPaths;
 use crate::data::work::is_invisible;
@@ -231,6 +235,10 @@ struct Ending {
     interrupt: bool,
     /// The window that answered.
     by_window: Option<String>,
+    /// The Act device that answered (its name), for an answer from a device.
+    by_device: Option<String>,
+    /// The option chosen, for an answered question.
+    choice: Option<String>,
 }
 
 impl Ending {
@@ -243,6 +251,8 @@ impl Ending {
             allow: None,
             interrupt: false,
             by_window: None,
+            by_device: None,
+            choice: None,
         }
     }
 
@@ -720,9 +730,131 @@ struct State {
     /// The session rules the human created, by the process they were created in
     /// `(tag, generation)`: a rule can never match another process.
     session_rules: HashMap<(String, u64), Vec<SessionRule>>,
+    /// The last endings of held requests per tag (memory only), for the
+    /// stall and question projection on a device's attach.
+    recent: HashMap<String, VecDeque<RecentEnding>>,
+}
+
+/// How many endings per tag are remembered, and for how long.
+const RECENT_ENDINGS_PER_TAG: usize = 32;
+const RECENT_ENDINGS_TTL: Duration = Duration::from_secs(600);
+
+#[derive(Clone)]
+struct RecentEnding {
+    at: Instant,
+    summary: EndingSummary,
+}
+
+/// How a held request ended, as a device's attach is told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndingSummary {
+    pub request_id: String,
+    pub tool_use_id: Option<String>,
+    /// The tool's own name (`Bash`, `AskUserQuestion`, ...).
+    pub tool_name: String,
+    /// The request was an answerable `AskUserQuestion`, not a tool-permission prompt.
+    pub question: bool,
+    /// The tool's display name, at most 64 characters.
+    pub tool: String,
+    /// What the card names (see [`stall_subject`]); not yet redacted.
+    pub target: String,
+    /// The audit name of the outcome (`allowed_once`, `answered`, `denied`, ...).
+    pub outcome: String,
+    /// The Act device that answered (its name); `None`: not a device (the Mac).
+    pub by: Option<String>,
+    /// The option chosen, for an answered question.
+    pub choice: Option<String>,
+}
+
+/// What [`ApprovalBroker::answer_questions_from_device`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceAnswerResult {
+    /// The device's answer ended the request (`outcome` is `answered`, or
+    /// `cancelled` / `deny_write_failed` if the session was gone).
+    Applied { outcome: String },
+    /// No held request has this tool-use id.
+    NotFound,
+    /// The held request belongs to another focus.
+    WrongTag,
+    /// The held request is not an answerable `AskUserQuestion`.
+    NotAQuestion,
+    /// Not exactly one single-select question.
+    NotAnswerable,
+    /// The option does not fit the request's own question.
+    InvalidAnswer,
+    /// Someone else answered first: who (a device's name; `None`: the Mac) and what.
+    AlreadyAnswered {
+        by: Option<String>,
+        choice: Option<String>,
+    },
+    /// The request ended some other way (denied, timed out, session gone).
+    Ended { outcome: String },
+}
+
+/// The first word of a shell command that is not a leading `NAME=value`
+/// assignment (quotes are honoured, so a quoted value with spaces is skipped whole).
+fn first_command_word(command: &str) -> Option<String> {
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let mut words = Vec::new();
+    for c in command.chars() {
+        match quote {
+            Some(q) => {
+                word.push(c);
+                if c == q {
+                    quote = None;
+                }
+            }
+            None if c == '\'' || c == '"' => {
+                word.push(c);
+                quote = Some(c);
+            }
+            None if c.is_whitespace() => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            None => word.push(c),
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words.into_iter().find(|w| !w.contains('='))
+}
+
+/// The tool and target a stall card names: the display name (at most 64
+/// characters), and for `Bash` the first word of the command (a leading
+/// `NAME=value` assignment is skipped: it may hold a secret), for a file tool
+/// its path, for an MCP tool the server and tool names, otherwise nothing.
+/// At most 400 characters; callers redact and cap it further.
+pub fn stall_subject(wire: &ApprovalRequestWire) -> (String, String) {
+    let tool: String = wire.display_name.chars().take(64).collect();
+    let target = if wire.tool_name == "Bash" {
+        wire.input
+            .get("command")
+            .and_then(Value::as_str)
+            .and_then(first_command_word)
+            .unwrap_or_default()
+    } else if let Some(mcp) = &wire.mcp {
+        format!("{}:{}", mcp.server, mcp.tool)
+    } else {
+        crate::ipc::stream_json::target_of(&wire.tool_name, &wire.input).unwrap_or_default()
+    };
+    (tool, target.chars().take(400).collect())
 }
 
 impl State {
+    fn remember_recent(&mut self, tag: &str, summary: EndingSummary) {
+        let now = Instant::now();
+        let ring = self.recent.entry(tag.to_owned()).or_default();
+        ring.retain(|r| now.saturating_duration_since(r.at) < RECENT_ENDINGS_TTL);
+        ring.push_back(RecentEnding { at: now, summary });
+        while ring.len() > RECENT_ENDINGS_PER_TAG {
+            ring.pop_front();
+        }
+    }
+
     /// `tag`'s current session's rules, oldest first.
     fn rules_wire(&self, tag: &str) -> Vec<SessionRuleWire> {
         let Some(generation) = self.sessions.get(tag).map(|r| r.generation) else {
@@ -1404,6 +1536,19 @@ impl ApprovalBroker {
         kept
     }
 
+    /// The requests held for a human on `tag`, oldest first: a read-only
+    /// view for a device's attach (it ends nothing, unlike [`Self::snapshot`]).
+    pub fn held_for_tag(&self, tag: &str) -> Vec<ApprovalRequestWire> {
+        let mut wires: Vec<ApprovalRequestWire> = lock(&self.inner.state)
+            .pending
+            .values()
+            .filter(|p| p.held && p.ident.tag == tag)
+            .filter_map(|p| p.wire.clone())
+            .collect();
+        wires.sort_by_key(|w| w.created_at_ms);
+        wires
+    }
+
     /// The human's answer to held request `request_id`, from window `window_id`
     /// of connection `conn_key` (the server has already checked the connection is
     /// the verified app). The first answer ends the request and is the only one
@@ -1482,7 +1627,11 @@ impl ApprovalBroker {
                     _ => Err(questions::AnswerError::NotAnswerable),
                 };
                 match built {
-                    Ok(updated) => Ending::answered(updated, window_id),
+                    Ok(updated) => {
+                        let mut ending = Ending::answered(updated, window_id);
+                        ending.choice = decision.answers.as_deref().and_then(first_choice);
+                        ending
+                    }
                     Err(why) => {
                         debug!(
                             conn_key,
@@ -1511,6 +1660,135 @@ impl ApprovalBroker {
             // the look above and the removal.
             None => lock(&self.inner.state).answer_to_ended(request_id),
         }
+    }
+
+    /// An Act device's answer to the held `AskUserQuestion` request with
+    /// `tool_use_id` on `tag`: `answers` must fit its one single-select
+    /// question. The only path from a device to an allow, and it builds the
+    /// answer itself: a device never names a decision kind, and a held request
+    /// of any other tool is refused (`NotAQuestion`) and stays held. The first
+    /// answer wins, as in [`Self::answer`]; a late one is told who answered.
+    pub fn answer_questions_from_device(
+        &self,
+        tag: &str,
+        tool_use_id: &str,
+        answers: Vec<QuestionAnswer>,
+        device_name: &str,
+    ) -> DeviceAnswerResult {
+        let held = {
+            let st = lock(&self.inner.state);
+            let found = st
+                .pending
+                .iter()
+                .find(|(_, p)| p.held && p.ident.tool_use_id.as_deref() == Some(tool_use_id))
+                .map(|(id, p)| {
+                    (
+                        id.clone(),
+                        p.ident.tag.clone(),
+                        p.input.clone(),
+                        p.wire.clone(),
+                    )
+                });
+            match found {
+                Some(found) => found,
+                None => {
+                    return match st
+                        .recent
+                        .get(tag)
+                        .and_then(|r| {
+                            r.iter()
+                                .rev()
+                                .find(|r| r.summary.tool_use_id.as_deref() == Some(tool_use_id))
+                        })
+                        .map(|r| r.summary.clone())
+                    {
+                        Some(done) if done.outcome == Outcome::Answered.as_str() => {
+                            DeviceAnswerResult::AlreadyAnswered {
+                                by: done.by,
+                                choice: done.choice,
+                            }
+                        }
+                        Some(done) => DeviceAnswerResult::Ended {
+                            outcome: done.outcome,
+                        },
+                        None => DeviceAnswerResult::NotFound,
+                    };
+                }
+            }
+        };
+        let (request_id, held_tag, input, wire) = held;
+        if held_tag != tag {
+            return DeviceAnswerResult::WrongTag;
+        }
+        let is_question = wire.as_ref().is_some_and(is_answerable_question);
+        let parsed = input.as_ref().and_then(questions::parse_questions);
+        let (true, Some(input), Some(parsed)) = (is_question, input.as_ref(), parsed) else {
+            return DeviceAnswerResult::NotAQuestion;
+        };
+        if parsed.len() != 1 || parsed[0].multi_select {
+            return DeviceAnswerResult::NotAnswerable;
+        }
+        // One choice from the question's own options; no free text.
+        let fits = answers.len() == 1
+            && answers[0].other.is_none()
+            && answers[0].question == parsed[0].question
+            && answers[0].selected.len() == 1;
+        if !fits {
+            return DeviceAnswerResult::InvalidAnswer;
+        }
+        let choice = answers[0].selected[0].clone();
+        let Ok(updated) = questions::updated_input(input, &answers) else {
+            return DeviceAnswerResult::InvalidAnswer;
+        };
+        let name = sanitize_string(device_name);
+        let mut ending = Ending::answered(updated, &format!("device:{name}"));
+        ending.by_device = Some(name.clone());
+        ending.choice = Some(choice);
+        match self.inner.finish(&request_id, ending) {
+            Some(done) => DeviceAnswerResult::Applied {
+                outcome: done.outcome.as_str().to_owned(),
+            },
+            // Another answer got there between the look above and the removal.
+            None => {
+                let st = lock(&self.inner.state);
+                match st.ended.get(&request_id) {
+                    Some(outcome) if outcome == Outcome::Answered.as_str() => st
+                        .recent
+                        .get(tag)
+                        .and_then(|r| r.iter().rev().find(|r| r.summary.request_id == request_id))
+                        .map_or(
+                            DeviceAnswerResult::AlreadyAnswered {
+                                by: None,
+                                choice: None,
+                            },
+                            |r| DeviceAnswerResult::AlreadyAnswered {
+                                by: r.summary.by.clone(),
+                                choice: r.summary.choice.clone(),
+                            },
+                        ),
+                    Some(outcome) => DeviceAnswerResult::Ended {
+                        outcome: outcome.clone(),
+                    },
+                    None => DeviceAnswerResult::NotFound,
+                }
+            }
+        }
+    }
+
+    /// The last endings of held requests on `tag` (at most 32 from the last 10
+    /// minutes, oldest first), kept in memory only.
+    pub fn recent_endings(&self, tag: &str) -> Vec<EndingSummary> {
+        let now = Instant::now();
+        lock(&self.inner.state)
+            .recent
+            .get(tag)
+            .map(|ring| {
+                ring.iter()
+                    .filter(|r| now.saturating_duration_since(r.at) < RECENT_ENDINGS_TTL)
+                    .map(|r| r.summary.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// End the request with `allow_session`; the rule exists only if the allow was written
@@ -2020,6 +2298,25 @@ impl Inner {
             // that arrives while this one is being written is told what won.
             if pending.held {
                 st.remember_ended(request_id, ending.outcome.as_str());
+                // The ring too, in the same step: a racing answer must find who won.
+                let (tool, target) = pending.wire.as_ref().map(stall_subject).unwrap_or_default();
+                let answered = ending.outcome == Outcome::Answered;
+                let summary = EndingSummary {
+                    request_id: request_id.to_owned(),
+                    tool_use_id: pending.ident.tool_use_id.clone(),
+                    tool_name: pending
+                        .wire
+                        .as_ref()
+                        .map(|w| w.tool_name.clone())
+                        .unwrap_or_default(),
+                    question: pending.wire.as_ref().is_some_and(is_answerable_question),
+                    tool,
+                    target,
+                    outcome: ending.outcome.as_str().to_owned(),
+                    by: ending.by_device.clone().filter(|_| answered),
+                    choice: ending.choice.clone().filter(|_| answered),
+                };
+                st.remember_recent(&pending.ident.tag, summary);
             }
             let held_after = st.held_count(&pending.ident.tag);
             let sink = st
@@ -2027,6 +2324,7 @@ impl Inner {
                 .map(|r| Arc::clone(&r.sink));
             (pending, sink, held_after)
         };
+        let recorded = ending.outcome;
         let mut ending = ending;
         let mut outcome = ending.outcome;
         let mut wrote = false;
@@ -2046,6 +2344,21 @@ impl Inner {
         }
         if pending.held && outcome != ending.outcome {
             lock(&self.state).remember_ended(request_id, outcome.as_str());
+        }
+        if pending.held && outcome != recorded {
+            // The write failed or the session was gone: the ring says how it really ended.
+            let mut st = lock(&self.state);
+            if let Some(ring) = st.recent.get_mut(&pending.ident.tag) {
+                if let Some(r) = ring
+                    .iter_mut()
+                    .rev()
+                    .find(|r| r.summary.request_id == request_id)
+                {
+                    r.summary.outcome = outcome.as_str().to_owned();
+                    r.summary.by = None;
+                    r.summary.choice = None;
+                }
+            }
         }
         // The worker may not have got to this request (it is stuck, or still queued):
         // the record must not hold an outcome without its request.
@@ -2069,9 +2382,13 @@ impl Inner {
                 tag: pending.ident.tag.clone(),
                 request_id: request_id.to_owned(),
                 outcome: outcome.as_str().to_owned(),
-                by_window: ending.by_window.clone(),
+                by_window: ending
+                    .by_window
+                    .clone()
+                    .filter(|_| ending.by_device.is_none()),
                 at_ms: now_ms(),
                 tool_use_id: pending.ident.tool_use_id.clone(),
+                by_device: ending.by_device.clone(),
             });
         }
         if pending.held {
@@ -3098,6 +3415,22 @@ fn preview_targets(
 /// The serialized size of the frame that shows `wire`.
 fn wire_len(wire: &ApprovalRequestWire) -> usize {
     serde_json::to_vec(wire).map_or(usize::MAX, |v| v.len())
+}
+
+/// Is this held request an `AskUserQuestion` the Mac can answer (so not a
+/// tool-permission prompt)?
+pub fn is_answerable_question(wire: &ApprovalRequestWire) -> bool {
+    wire.tool_name == "AskUserQuestion" && wire.options.contains(&ApprovalOption::AnswerQuestions)
+}
+
+/// The first thing a decision's answers chose: a label, else the free text.
+fn first_choice(answers: &[QuestionAnswer]) -> Option<String> {
+    let first = answers.first()?;
+    first
+        .selected
+        .first()
+        .cloned()
+        .or_else(|| first.other.clone())
 }
 
 fn now_ms() -> u64 {

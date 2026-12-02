@@ -743,6 +743,13 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::DeviceActResult { .. }
         | ServerMsg::DeviceActAudit { .. }
         | ServerMsg::DeviceActivity { .. }
+        // The attach frames of the Act tier answer a routed attach, which a
+        // work satellite never gets; its presence and gate reports are local.
+        | ServerMsg::SessionQuestionState { .. }
+        | ServerMsg::SessionApprovalStall { .. }
+        | ServerMsg::SessionDeviceGate { .. }
+        | ServerMsg::FocusDevicePresence { .. }
+        | ServerMsg::FocusDeviceGates { .. }
         | ServerMsg::Hosts { .. }
         | ServerMsg::HostUnavailable { .. }
         | ServerMsg::Gap { .. }

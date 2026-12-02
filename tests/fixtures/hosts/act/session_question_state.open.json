@@ -1,0 +1,12 @@
+{
+  "type": "session_question_state",
+  "tag": "cody-1",
+  "host": "studio",
+  "tool_use_id": "toolu_01AskDb",
+  "turn_id": "t7",
+  "block_index": 1,
+  "state": {
+    "kind": "open",
+    "answerable": true
+  }
+}
