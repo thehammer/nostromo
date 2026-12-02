@@ -802,6 +802,33 @@ async fn cf8_a_pr_that_turns_conflicting_is_told_once_to_the_focus_it_is_linked_
 }
 
 #[tokio::test]
+async fn cf8_a_conflict_notice_for_a_claimed_pr_goes_to_the_claiming_focus_and_only_there() {
+    let mut rig = boot(vec![ready(1, 'a').conflicting(), ready(2, 'a')]).await;
+    rig.open_focus("alpha", "Alpha");
+    rig.open_focus("beta", "Beta");
+    assert_eq!(rig.store.claim(&key(1), "alpha", t0(), None), Ok(true));
+    assert_eq!(rig.store.claim(&key(2), "beta", t0(), None), Ok(true));
+
+    let mut tell = AutoDriver::new();
+    approve_all(&mut rig, &[1, 2], 'a').await;
+    rig.run_telling(&mut tell, secs(10), STEP).await;
+
+    let row = rig.row(REPO, 1).unwrap();
+    assert_eq!(row.owner.via, Some(nostromo::data::authored_prs::snapshot::Via::Claimed));
+    assert!(row.conflicts);
+    assert_eq!(
+        told_for_conflicts(&tell),
+        vec![("alpha".to_owned(), key(1))],
+        "{:?}",
+        tell.told_prs()
+    );
+    assert!(tell.told_jobs().is_empty());
+    assert_eq!(row.told.as_ref().map(|t| t.tag.as_str()), Some("alpha"));
+    rig.run_telling(&mut tell, mins(3), secs(5)).await;
+    assert_eq!(tell.told_count(), 1, "{:?}", tell.told_prs());
+}
+
+#[tokio::test]
 async fn cf8_the_pill_comes_up_for_a_conflict_whether_or_not_auto_tell_is_on() {
     let mut rig = boot(vec![ready(1, 'a').conflicting()]).await;
     rig.open_focus("alpha", "Alpha");

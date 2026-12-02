@@ -760,6 +760,39 @@ Source: `src/mcp/tools/perri_mutators.rs`
 
 ---
 
+### `nostromo.claim_pr`
+
+Claim one of the user's own open pull requests for the calling focus, so the Mother overview lists it under that
+focus ("Claimed by …") and the PR lane tells the focus its reviews, pushes and finished checks. For a PR opened by
+hand (`gh pr create`), typically from a side worktree. It **only records** a claim in the link store (see "A
+session's claim" in `docs/authored-prs.md`): no GitHub read or write, nothing granted. Requires `nostromd` with the
+authored-PR list on. The session `instructions` mention it in one line.
+
+**Input**: `{ "repo": "owner/name", "pr": 123, "claim"?: true | false }`. No other argument is accepted (there is
+no argument naming a focus: the claimant is the caller). `claim: false` releases the caller's own claim.
+
+**Output**: `{ "ok": true, "repo", "pr", "claimed": true }`; `{ "ok": true, …, "claimed": false, "already_owner":
+"mother_job" | "linked" }` when the focus already owns the PR by stronger evidence; `{ "ok": true, …, "released":
+true | false }` for a release. Claiming again is idempotent.
+
+**Rules** (first match answers): the user's link (`already_owned`/`linked`, or ok for the caller); the user having
+removed a claim (`released_by_user`); a Mother job (`already_owned`/`mother_job`, ok for the caller's own);
+ambiguous owner (`ambiguous`); another focus on the branch (`already_owned`/`on_branch`); a closed owner (a claim by
+a closed focus may be replaced, any other is `already_owned`); another focus's claim (`already_owned`/`claimed`).
+Refusals say by what (`owner_via`), never by whom. The PR must be in the daemon's list of the user's open PRs
+(`pr_unknown` otherwise, also for an excluded owner's repo, with no echo); a new PR can take a minute or two to
+appear.
+
+**Who may call it**: a registered focus that is not a built-in or a mail/calendar/notes focus. A session a network
+peer is steering does not see the tool and is refused at dispatch (`Forbidden`).
+
+**Errors**: `invalid_args`, `unidentified_caller`, `not_eligible`, `pr_unknown`, `already_owned`, `ambiguous`,
+`released_by_user`, `not_your_claim`, `not_supported`.
+
+Source: `src/mcp/tools/claim_pr.rs`
+
+---
+
 ### `perri.record_verdict`
 
 Record Perri's verdict on one commit of a pull request, so the Mother pane's Overview can tell whether the

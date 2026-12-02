@@ -212,6 +212,8 @@ pub enum OwnerKind {
 pub enum Via {
     MotherJob,
     Linked,
+    /// A session claimed it with `nostromo.claim_pr`.
+    Claimed,
     OnBranch,
 }
 
@@ -496,6 +498,7 @@ mod tests {
         assert_eq!(word(OwnerKind::MotherJob), "mother_job");
         assert_eq!(word(OwnerKind::OnBranch), "on_branch");
         assert_eq!(word(Via::MotherJob), "mother_job");
+        assert_eq!(word(Via::Claimed), "claimed");
         assert_eq!(word(RelayState::CatchingUp), "catching_up");
         assert_eq!(word(RelayState::NotConfigured), "not_configured");
         assert_eq!(word(PollState::RateLimited), "rate_limited");
@@ -555,6 +558,16 @@ mod tests {
         assert_eq!(obj["owner"], serde_json::json!({"kind": "unknown"}));
         // The head branch and SHA are not a field of the row at all.
         assert!(!v.to_string().contains("head"), "{v}");
+    }
+
+    #[test]
+    fn a_candidate_that_came_from_a_claim_round_trips_as_claimed() {
+        let wire = serde_json::json!({"tag": "alpha", "name": "Alpha", "via": "claimed"});
+        let c: Candidate = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(c.via, Via::Claimed);
+        assert_eq!(c.job_id, None);
+        assert!(!c.closed);
+        assert_eq!(serde_json::to_value(&c).unwrap(), wire);
     }
 
     #[test]

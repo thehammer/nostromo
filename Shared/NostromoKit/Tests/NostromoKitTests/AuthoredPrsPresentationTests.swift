@@ -351,6 +351,15 @@ final class AuthoredPrsRowTests: XCTestCase {
         XCTAssertEqual(r.ownerText, "Mother job a1b2c3 · Cody")
     }
 
+    func testClaimedOwnerIsSaidAsClaimed() {
+        func text(_ owner: AuthoredPrOwner) -> String { row(pr(owner: owner)).ownerText }
+        XCTAssertEqual(text(AuthoredPrOwner(kind: .linked, name: "Widgets", via: .claimed)), "Claimed by Widgets")
+        XCTAssertEqual(text(AuthoredPrOwner(kind: .linked, via: .claimed)), "Claimed")
+        XCTAssertEqual(text(AuthoredPrOwner(kind: .linked, name: "Widgets")), "Linked to Widgets")
+        let label = row(pr(owner: AuthoredPrOwner(kind: .linked, name: "Widgets", via: .claimed))).accessibilityLabel
+        XCTAssertTrue(label.contains("owner Widgets, claimed"), label)
+    }
+
     func testOwnerTextForEveryOtherKind() {
         func text(_ owner: AuthoredPrOwner) -> String { row(pr(owner: owner)).ownerText }
         XCTAssertEqual(text(AuthoredPrOwner(kind: .onBranch, name: "Widgets")), "On branch in Widgets")

@@ -1763,13 +1763,14 @@ impl Engine {
         }
     }
 
-    /// The links the user made, for the PRs listed: open when the tag is in the
+    /// The links the user made (else the claims sessions made), for the PRs listed: open when the tag is in the
     /// registry, and named from it (or from the focus memory once closed).
     fn links(&self, infos: &[FocusInfo]) -> HashMap<PrKey, Link> {
         self.prs
             .keys()
             .filter_map(|k| {
-                let link = self.store.get(&key_string(&k.repo, k.number))?.link?;
+                let entry = self.store.get(&key_string(&k.repo, k.number))?;
+                let (link, via) = entry.owner_record()?;
                 let open = infos.iter().find(|f| f.tag == link.tag);
                 let name = open
                     .map(|f| f.name.clone())
@@ -1778,9 +1779,10 @@ impl Engine {
                 Some((
                     k.clone(),
                     Link {
-                        tag: link.tag,
+                        tag: link.tag.clone(),
                         name,
                         open: open.is_some(),
+                        via,
                     },
                 ))
             })

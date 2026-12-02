@@ -453,3 +453,31 @@ final class AuthoredPrsWireTests: XCTestCase {
         XCTAssertEqual(s.relay.org.count, AuthoredPrsBounds.orgName)
     }
 }
+
+// MARK: - A session's claim (`via: "claimed"`)
+
+final class AuthoredPrsClaimedWireTests: XCTestCase {
+    func testClaimedOwnerDecodesItsVia() throws {
+        let p = try decodeOnePr(["owner": ["kind": "linked", "via": "claimed", "tag": "t", "name": "N"]])
+        XCTAssertEqual(p.owner.kind, .linked)
+        XCTAssertEqual(p.owner.via, .claimed)
+    }
+
+    func testAnUnknownViaDecodesAsUnknownAndKeepsTheKind() throws {
+        let p = try decodeOnePr(["owner": ["kind": "linked", "via": "something_new"]])
+        XCTAssertEqual(p.owner.kind, .linked)
+        XCTAssertEqual(p.owner.via, .unknown)
+    }
+
+    func testAnOwnerWithoutViaDecodesAsUnknown() throws {
+        let p = try decodeOnePr(["owner": ["kind": "linked", "tag": "t"]])
+        XCTAssertEqual(p.owner.via, .unknown)
+    }
+
+    func testClaimedCandidateDecodes() throws {
+        let p = try decodeOnePr(["owner": ["kind": "ambiguous", "candidates": [
+            ["tag": "a", "name": "A", "via": "claimed"], ["tag": "b", "name": "B", "via": "mother_job"],
+        ]]])
+        XCTAssertEqual(p.owner.candidates.map(\.via), [.claimed, .motherJob])
+    }
+}

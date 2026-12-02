@@ -23,6 +23,8 @@ import AppKit
     func copyMotherNoticeStats()
     func copyGitHubUsage()
     func showMyPrs(_ sender: Any?)
+    func showSidebar(_ sender: Any?)
+    func toggleSidebarPin(_ sender: Any?)
     func copyTerminalStagingStats()
     func openSecondWindowQA(_ sender: Any?)
     func showApprovalsLog(_ sender: Any?)
@@ -115,6 +117,7 @@ enum MainMenu {
             let showPrs = NSMenuItem(title: "Show My PRs", action: #selector(MainMenuActions.showMyPrs(_:)), keyEquivalent: "0")
             showPrs.target = target
             viewMenu.addItem(showPrs)
+            SidebarMenu.install(in: viewMenu, target: target)
         }
 
         // Terminal menu: ⌘T opens a shell in the key window's focus; ⇧⌘W closes the terminal pane that
