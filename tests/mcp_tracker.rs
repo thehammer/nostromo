@@ -1850,6 +1850,23 @@ async fn a_call_with_no_pty_id_is_an_unidentified_caller() {
 }
 
 #[tokio::test]
+async fn a_call_with_an_empty_pty_id_is_an_unidentified_caller_too() {
+    let fx = Fx::new();
+    // Even if the daemon somehow held a working directory for the empty tag,
+    // an empty `pty_id` names no focus: nothing is opened for it.
+    fx.seat("", "sess-empty");
+    let res = fx
+        .call_as(
+            Some(""),
+            &fx.state,
+            json!({"op": "open", "topic": "nobody"}),
+        )
+        .await;
+    is_err(&res, "unidentified_caller");
+    assert!(!fx.repo.join(".claude").exists());
+}
+
+#[tokio::test]
 async fn an_open_from_a_focus_with_no_known_working_directory_is_refused_and_creates_nothing() {
     // The repo root, and so every path a board may live at, comes from the
     // focus's working directory: never from the daemon's own.

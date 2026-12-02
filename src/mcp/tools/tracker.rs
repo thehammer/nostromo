@@ -96,7 +96,7 @@ pub fn descriptor() -> Value {
 
 /// Handles one `nostromo.tracker` call.
 pub async fn handle(state: &McpSharedState, args: &Value, pty_id: Option<&str>) -> Value {
-    let Some(tag) = pty_id else {
+    let Some(tag) = pty_id.filter(|t| !t.is_empty()) else {
         return json!({ "ok": false, "error": "unidentified_caller", "reason": "no pty_id in Hello frame" });
     };
     let Some(daemon) = &state.daemon else {
