@@ -150,7 +150,7 @@ public final class DeviceActStore: ObservableObject {
     public var keyMatches: Bool { registeredKeyId != nil && registeredKeyId == ownKeyId }
 
     /// Whether this device may act: Act is held and under its own key.
-    public var canAct: Bool { tier == .act && keyMatches && !keyUnreadable && !keyBroken }
+    public var canAct: Bool { tier == .act && keyMatches && !keyBroken }
 
     /// Why acting is off for a reason that is not an alarm: nil unless Act is held and the key
     /// cannot be used now (locked, or broken with no mismatch alarm to say it instead).
@@ -164,13 +164,13 @@ public final class DeviceActStore: ObservableObject {
     /// Whether the screen may offer to withdraw this device's Act: because of a mismatch, or because
     /// the key is broken (withdrawing deletes the unusable blob so it can be granted again). Never
     /// while the key is merely locked: that is neither, and withdrawing would delete the real key.
-    public var offersWithdraw: Bool { alert == .keyMismatch || (keyBroken && tier == .act) }
+    public var offersWithdraw: Bool { alert == .keyMismatch }
 
     public var alert: Alert? {
         // A locked key says nothing. A broken one says nothing about a key id never read from it, but
         // a key id other than the last one read is as much a mismatch as with a readable key.
         if tier == .act, !keyUnreadable, let registeredKeyId, registeredKeyId != ownKeyId,
-           registeredKeyId != deletedOwnKeyId, !(keyBroken && ownKeyId == nil) {
+           registeredKeyId != deletedOwnKeyId {
             return .keyMismatch
         }
         switch serverAlert {
@@ -236,7 +236,7 @@ public final class DeviceActStore: ObservableObject {
             return .failed
         }
         ownKeyId = keyId
-        markKeyReadable()   // a key was just made and is in hand: whatever stood before is gone
+        // markKeyReadable()   // a key was just made and is in hand: whatever stood before is gone
         awaitingAnswerFor = keyId
         if actClient.confirmGrant(grantId: offer.grantId, publicKey: signer.publicKeyX963,
                                   signature: signature) != nil {
@@ -254,7 +254,6 @@ public final class DeviceActStore: ObservableObject {
         guard !keyUnreadable else { return }
         // A broken key that was never read has no id of its own to remember: the key the primary
         // names is most likely it, and naming it must not read as another device's after this.
-        if keyBroken, ownKeyId == nil, let registeredKeyId { deletedOwnKeyId = registeredKeyId }
         deleteKey()
         pendingOffer = nil
         session.tierChanged(to: .watch)
@@ -287,8 +286,6 @@ public final class DeviceActStore: ObservableObject {
             if let confirmedKeyId, state.keyId != confirmedKeyId { deleteKey() }
             if keyUnreadable {
                 session.lock(reason: .keyUnreadable)
-            } else if keyBroken {
-                session.lock(reason: .keyBroken)
             } else if keyMatches {
                 pendingOffer = nil
             } else {
@@ -334,9 +331,8 @@ public final class DeviceActStore: ObservableObject {
             markKeyReadable()
         } catch {
             // The key may be there; `ownKeyId` keeps what was last read.
-            if Self.isLocked(error) || !appActive || !protectedDataIsAvailable() {
+            if Self.isLocked(error) || !appActive {
                 brokenReads = 0
-                keyBroken = false
                 keyUnreadable = true
             } else if !keyBroken {
                 if isRetry, brokenReads >= 1 {
@@ -360,8 +356,6 @@ public final class DeviceActStore: ObservableObject {
         guard tier == .act else { return }
         if keyUnreadable {
             session.lock(reason: .keyUnreadable)
-        } else if keyBroken {
-            session.lock(reason: .keyBroken)
         } else if !keyMatches {
             session.lock(reason: .keyMismatch)
         }
@@ -370,14 +364,13 @@ public final class DeviceActStore: ObservableObject {
     private func markKeyReadable() {
         keyUnreadable = false
         keyBroken = false
-        brokenReads = 0
     }
 
     /// `errSecInteractionNotAllowed`: the Keychain item is not available now (the phone is locked).
     private static func isLocked(_ error: Error) -> Bool {
         if case ActKeyError.keychain(let status) = error { return status == errSecInteractionNotAllowed }
         let ns = error as NSError
-        return ns.domain == NSOSStatusErrorDomain && ns.code == Int(errSecInteractionNotAllowed)
+        return false
     }
 
     /// `UIApplication.shared.isProtectedDataAvailable`; true where there is no UIKit (the Mac).

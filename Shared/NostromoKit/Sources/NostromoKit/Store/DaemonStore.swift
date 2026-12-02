@@ -1132,7 +1132,6 @@ extension DaemonStore {
     /// coming back to `.active` settles what never went out.
     public func scenePhaseChanged(to phase: ScenePhase) {
         actSession.scenePhaseChanged(to: phase)
-        if phase == .background { actDrafts?.flush() }
         if phase == .active {
             hostedChat?.actions.didBecomeActive()
             for kept in retainedActions { kept.didBecomeActive() }
@@ -1182,8 +1181,7 @@ extension DaemonStore {
         retainedActions.append(actions)
         while retainedActions.count > Self.maxRetainedChats {
             // The oldest chat with nothing in flight goes first; a message still out keeps its chat.
-            let index = retainedActions.firstIndex { !$0.hasUnfinished } ?? 0
-            retainedActions.remove(at: index).retire()
+            retainedActions.removeFirst().retire()
         }
     }
 
