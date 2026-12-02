@@ -272,11 +272,53 @@ TRANSCRIPT_BLOCKS = os.path.join(VIEWS_DIR, "TranscriptBlocks.swift")
 TRANSCRIPT_VIEW = os.path.join(VIEWS_DIR, "TranscriptView.swift")
 FOCUS_LIST = os.path.join(VIEWS_DIR, "FocusListView.swift")
 
+COMPOSER_VIEW = os.path.join(VIEWS_DIR, "HostedChatComposer.swift")
+OUTGOING_ROW = os.path.join(VIEWS_DIR, "OutgoingMessageRow.swift")
+STALL_CARD = os.path.join(VIEWS_DIR, "ApprovalStallCard.swift")
+UNLOCKED_BAR = os.path.join(VIEWS_DIR, "SendingUnlockedBar.swift")
+GRANT_SHEET = os.path.join(VIEWS_DIR, "ActGrantSheet.swift")
+ASK_QUESTION = os.path.join(VIEWS_DIR, "AskQuestionPrompt.swift")
+
+# Phase 2 (Act tier, slice 6) deliberately revises the phase-1 view rules. What stays forbidden in the
+# chat view and the new Act views: the wire (`ClientSession*`, `ClientDeviceAct*`, `device_act_*`),
+# the primary's own machinery, any approval / decision / permission verb, and a send that does not go
+# through `HostedChatActions`. What is now allowed: a text input, but ONLY in HostedChatComposer.swift
+# (INPUT_NAMES); a Stop button in the chat view, only mid-turn; a Send in the composer.
 CHAT_VIEW_FORBIDDEN = re.compile(
-    r"\bTextField\b|\bTextEditor\b|\.onSubmit\b|\bClientSession\w*|\bstore\.client\b|\bcanMutate\b"
-    r'|Button\(\s*"Stop"|Button\(\s*"Send"|\.send\('
+    r"\bClientSession\w*|\bClientDeviceAct\w*|\bdevice_act_\w+|\bstore\.client\b|\bcanMutate\b"
+    r"|\bsession_(?:send|interrupt|control|answer_permission)\b"
+    r'|Button\(\s*"Send"|\.send\('
+    # approval, decision and permission verbs: the phone never answers a tool-permission prompt
+    r"|\b(?:approve(?!dOnHost)|deny|decide|resolveStall|answerPermission)\w*\s*\("
     # the primary's own transcript or pane machinery: a tag collides across Macs (see FocusListView)
     r"|\bTranscriptView\b|\bDynamicFocusView\b|transcriptStore\(|selectPane\(")
+# What the composer alone may name beyond that: the send and the field.
+COMPOSER_ALLOWED = re.compile(r'Button\(\s*"Send"|\.send\(')
+INPUT_NAMES = re.compile(r"\bTextField\b|\bTextEditor\b|\.onSubmit\b|\bSecureField\b")
+# A tool-permission card has no control of any kind.
+CONTROL_NAMES = re.compile(r"\bButton\b|\bonTapGesture\b|\bToggle\b|\bMenu\b|\bLink\b|\bNavigationLink\b"
+                           r"|\.onLongPressGesture\b|\.gesture\(|\bStepper\b|\bPicker\b|\bSlider\b")
+ACTIONS_CALL = re.compile(r"\bactions\.(\w+)\s*\(")
+# The `HostedChatActions` methods each view may call, by file name. A question card (in
+# TranscriptBlocks / AskQuestionPrompt) is handed a closure and calls none; the chat view wires that
+# closure to `answer` and Stop to `stop`.
+ACTIONS_ALLOWED = {
+    "HostedChatView.swift": {"stop", "answer"},
+    "HostedChatComposer.swift": {"send"},
+    "OutgoingMessageRow.swift": {"retry", "discard", "statusText"},
+    "TranscriptBlocks.swift": set(),
+    "AskQuestionPrompt.swift": set(),
+    "ApprovalStallCard.swift": set(),
+    "SendingUnlockedBar.swift": set(),
+    "ActGrantSheet.swift": set(),
+}
+QUESTION_FILE_FORBIDDEN = re.compile(r"\bHostedChatActions\b|\bactions\b|\.(?:send|stop|retry|discard|confirm|withdraw)\(")
+ACT_VIEW_FILES = {
+    "HostedChatView.swift": CHAT_VIEW, "TranscriptBlocks.swift": TRANSCRIPT_BLOCKS,
+    "AskQuestionPrompt.swift": ASK_QUESTION, "HostedChatComposer.swift": COMPOSER_VIEW,
+    "OutgoingMessageRow.swift": OUTGOING_ROW, "ApprovalStallCard.swift": STALL_CARD,
+    "SendingUnlockedBar.swift": UNLOCKED_BAR, "ActGrantSheet.swift": GRANT_SHEET,
+}
 
 
 def _call_text(code, start):
@@ -304,9 +346,33 @@ def _brace_end(code, open_index):
     return -1
 
 
+def act_view_violations(name, source):
+    """The Act-tier rules for one view file, by its file name (see ACTIONS_ALLOWED)."""
+    code = _strip_line_comments(source)
+    out = []
+    forbidden = CHAT_VIEW_FORBIDDEN.finditer(code)
+    out += ["%s names %r" % (name, m.group(0)) for m in forbidden
+            if not (name == "HostedChatComposer.swift" and COMPOSER_ALLOWED.search(m.group(0)))]
+    if name != "HostedChatComposer.swift":
+        out += ["%s names the text input %r" % (name, m.group(0)) for m in INPUT_NAMES.finditer(code)]
+    if name == "ApprovalStallCard.swift":
+        out += ["the stall card has a control: %r" % m.group(0) for m in CONTROL_NAMES.finditer(code)]
+    if name in ("TranscriptBlocks.swift", "AskQuestionPrompt.swift"):
+        out += ["%s: a question card names %r (it may only call the `answer` closure it is handed)"
+                % (name, m.group(0)) for m in QUESTION_FILE_FORBIDDEN.finditer(code)]
+    allowed = ACTIONS_ALLOWED[name]
+    out += ["%s calls actions.%s" % (name, m.group(1)) for m in ACTIONS_CALL.finditer(code)
+            if m.group(1) not in allowed]
+    # Stop is the chat view's alone and only while Claude is mid-turn, for a device that may send.
+    if name == "HostedChatView.swift" and re.search(r"\bactions\.stop\(", code):
+        if not (".midTurn" in code and re.search(r"canSend\s*==\s*\.ok", code)):
+            out.append("Stop is not gated on .midTurn and canSend == .ok")
+    return out
+
+
 def chat_view_violations(source):
     code = _strip_line_comments(source)
-    out = ["names %r" % m.group(0) for m in CHAT_VIEW_FORBIDDEN.finditer(code)]
+    out = act_view_violations("HostedChatView.swift", source)
     cards = list(re.finditer(r"\bTurnCard\(", code))
     if not cards:
         out.append("renders no TurnCard: the scan is stale")
@@ -352,6 +418,8 @@ def focus_list_chat_violations(source):
 class ChatViewPolicyTests(unittest.TestCase):
     def test_the_real_files_pass(self):
         self.assertEqual(chat_view_violations(_read(CHAT_VIEW)), [])
+        for name, path in ACT_VIEW_FILES.items():
+            self.assertEqual(act_view_violations(name, _read(path)), [], name)
         self.assertEqual(transcript_view_violations(_read(TRANSCRIPT_VIEW)), [])
         self.assertEqual(question_prompt_violations(_read(TRANSCRIPT_BLOCKS)), [])
         self.assertEqual(focus_list_chat_violations(_read(FOCUS_LIST)), [])
@@ -359,8 +427,9 @@ class ChatViewPolicyTests(unittest.TestCase):
     def test_chat_view_bites_on_each_forbidden_name(self):
         real = _read(CHAT_VIEW)
         for bad in ('TextField("m", text: $t)', "TextEditor(text: $t)", "x.onSubmit { }", "ClientSessionSend(tag: t)",
-                    "_ = store.client", "if chat.canMutate { }", 'Button("Stop") { }', 'Button("Send") { }',
-                    "client.send(m)"):
+                    "_ = store.client", "if chat.canMutate { }", 'Button("Send") { }',
+                    "client.send(m)", "x = ClientDeviceActSend(host: h)", 'let t = "device_act_stop"',
+                    "store.approve(stall)", "store.denyStall(s)", "actions.send(text: t)", "actions.retry(id: i)"):
             self.assertTrue(chat_view_violations(real + "\n" + bad), bad)
 
     def test_chat_view_bites_on_the_primarys_transcript_and_pane_machinery(self):
@@ -373,7 +442,7 @@ class ChatViewPolicyTests(unittest.TestCase):
     def test_question_prompt_bites_on_a_literal_can_answer(self):
         # Mutation: the shared AskQuestionPrompt call changed to `canAnswer: true`.
         real = _read(TRANSCRIPT_BLOCKS)
-        mutated = real.replace("canAnswer: canAnswer\n            )", "canAnswer: true\n            )")
+        mutated = real.replace("canAnswer: canAnswer\n                )", "canAnswer: true\n                )")
         self.assertNotEqual(mutated, real)
         self.assertTrue(question_prompt_violations(mutated))
         self.assertTrue(question_prompt_violations("// AskQuestionPrompt(canAnswer: canAnswer)"))
@@ -406,6 +475,133 @@ class ChatViewPolicyTests(unittest.TestCase):
         dropped = real.replace("HostedFocusSheet(selection: selection)", "EmptyView()", 1)
         self.assertNotEqual(dropped, real)
         self.assertTrue(focus_list_chat_violations(dropped))
+
+
+class ActViewPolicyTests(unittest.TestCase):
+    """Act tier slice 6: what the iPhone and iPad views may now do, each rule with a bites-on case."""
+
+    def real(self, name):
+        return _read(ACT_VIEW_FILES[name])
+
+    def test_every_act_view_exists_and_has_a_rule(self):
+        self.assertEqual(set(ACT_VIEW_FILES), set(ACTIONS_ALLOWED))
+        for name, path in ACT_VIEW_FILES.items():
+            self.assertTrue(os.path.exists(path), name)
+        self.assertIn("TextField", self.real("HostedChatComposer.swift"), "the composer scan is stale")
+
+    def test_text_input_is_allowed_only_in_the_composer(self):
+        self.assertEqual(act_view_violations("HostedChatComposer.swift", self.real("HostedChatComposer.swift")), [])
+        for name in ACT_VIEW_FILES:
+            if name == "HostedChatComposer.swift":
+                continue
+            for bad in ('TextField("m", text: $t)', "TextEditor(text: $t)", "x.onSubmit { }", 'SecureField("p", text: $t)'):
+                self.assertTrue(act_view_violations(name, self.real(name) + "\n" + bad), (name, bad))
+
+    def test_send_is_the_composers_alone_and_it_calls_nothing_else(self):
+        composer = self.real("HostedChatComposer.swift")
+        self.assertIn("actions.send(", composer)
+        for bad in ("actions.retry(id: i)", "actions.stop(turnId: nil)", "actions.answer(question: q, option: o)",
+                    "actions.discard(id: i)", "store.approve(s)", "ClientDeviceActSend(host: h)",
+                    "let x = ClientSessionSend(tag: t)", 'let t = "session_send"'):
+            self.assertTrue(act_view_violations("HostedChatComposer.swift", composer + "\n" + bad), bad)
+        # the other views may not send
+        for name in ACT_VIEW_FILES:
+            if name != "HostedChatComposer.swift":
+                self.assertTrue(act_view_violations(name, self.real(name) + "\nactions.send(text: t)"), name)
+
+    def test_the_stall_card_has_no_control_of_any_kind(self):
+        card = self.real("ApprovalStallCard.swift")
+        self.assertEqual(act_view_violations("ApprovalStallCard.swift", card), [])
+        for bad in ('Button("Approve") { }', "x.onTapGesture { }", "Toggle(isOn: $b) { }", "Menu { } label: { }",
+                    'Link("a", destination: u)', "NavigationLink(value: v) { }", "x.onLongPressGesture { }",
+                    "x.gesture(g)", "Picker(selection: $s) { }"):
+            self.assertTrue(act_view_violations("ApprovalStallCard.swift", card + "\n" + bad), bad)
+        # a comment that names a control is not one
+        self.assertEqual(act_view_violations("ApprovalStallCard.swift", card + "\n// no Button here\n"), [])
+
+    def test_the_stall_card_reads_its_words_from_the_kit_and_names_tool_target_and_host(self):
+        card = self.real("ApprovalStallCard.swift")
+        for name in ("stallBody(tool:", "approvedOnHost", "deniedOnHost"):
+            self.assertIn(name, card)
+
+    def test_a_question_card_may_only_call_the_answer_closure_it_is_given(self):
+        for name in ("TranscriptBlocks.swift", "AskQuestionPrompt.swift"):
+            real = self.real(name)
+            self.assertEqual(act_view_violations(name, real), [], name)
+            for bad in ("actions.answer(question: q, option: o)", "actions.send(text: t)", "actions.stop(turnId: nil)",
+                        "let a: HostedChatActions", "chat.send(text)", "x.retry(id: i)", "x.withdraw()",
+                        "store.deviceActStore.confirm(offer: o)", "store.approve(s)"):
+                self.assertTrue(act_view_violations(name, real + "\n" + bad), (name, bad))
+
+    def test_the_chat_view_calls_only_stop_and_answer(self):
+        real = self.real("HostedChatView.swift")
+        self.assertIn("actions.stop(", real)
+        self.assertIn("actions.answer(", real)
+        for bad in ("actions.retry(id: i)", "actions.discard(id: i)", "actions.send(text: t)", "actions.wipe()"):
+            self.assertTrue(chat_view_violations(real + "\n" + bad), bad)
+
+    def test_stop_is_gated_on_mid_turn_and_on_the_device_being_allowed_to_send(self):
+        real = self.real("HostedChatView.swift")
+        self.assertEqual(chat_view_violations(real), [])
+        self.assertNotEqual(real.replace(".midTurn", ".idle"), real)
+        self.assertTrue(chat_view_violations(real.replace(".midTurn", ".idle")))
+        self.assertTrue(chat_view_violations(real.replace("canSend == .ok", "canSend != .watch")))
+        # Stop named in another view is a call outside the chat view
+        for name in ("HostedChatComposer.swift", "OutgoingMessageRow.swift", "ApprovalStallCard.swift",
+                     "SendingUnlockedBar.swift", "ActGrantSheet.swift"):
+            self.assertTrue(act_view_violations(name, self.real(name) + "\nactions.stop(turnId: nil)"), name)
+
+    def test_the_outgoing_row_calls_only_retry_discard_and_the_kits_status_text(self):
+        row = self.real("OutgoingMessageRow.swift")
+        for ok in ("actions.retry(id: i)", "actions.discard(id: i)", "actions.statusText(for: m)"):
+            self.assertEqual(act_view_violations("OutgoingMessageRow.swift", row + "\n" + ok), [], ok)
+        for bad in ("actions.send(text: t)", "actions.answer(question: q, option: o)", "actions.stop(turnId: nil)"):
+            self.assertTrue(act_view_violations("OutgoingMessageRow.swift", row + "\n" + bad), bad)
+
+    def test_no_act_view_names_the_wire_or_a_verb_the_phone_does_not_have(self):
+        for name in ACT_VIEW_FILES:
+            real = self.real(name)
+            for bad in ("ClientDeviceActAnswer(host: h)", 'let t = "device_act_answer"', "store.approve(stall)",
+                        "x.denyStall(s)", "x.decide(d)", "x.answerPermission(p)", "ClientSessionInterrupt(tag: t)",
+                        "ClientSessionAnswerPermission(tag: t)"):
+                self.assertTrue(act_view_violations(name, real + "\n" + bad), (name, bad))
+
+    def test_the_chat_view_may_reference_the_new_views_and_none_may_embed_the_primarys_transcript(self):
+        real = self.real("HostedChatView.swift")
+        for view in ("HostedChatComposer(", "OutgoingMessageRow(", "ApprovalStallCard("):
+            self.assertIn(view, real)
+            self.assertEqual(chat_view_violations(real + "\nlet _ = %s)" % view), [], view)
+        for name in ACT_VIEW_FILES:
+            self.assertTrue(act_view_violations(name, self.real(name) + "\nTranscriptView(tag: t)"), name)
+
+    def test_the_marker_and_the_grant_sheet_are_wired_to_the_kit(self):
+        bar = self.real("SendingUnlockedBar.swift")
+        self.assertIn("isUnlocked", bar)
+        self.assertIn("HostedChatCopy.sendingUnlocked", bar)
+        self.assertIn("session.lock()", bar)
+        sheet = self.real("GRANT_SHEET".replace("GRANT_SHEET", "ActGrantSheet.swift"))
+        self.assertIn("actStore.confirm(offer:", sheet)
+        self.assertIn("ActFingerprint.display", sheet)
+
+    def test_face_id_usage_description_is_in_the_info_plist(self):
+        plist = _read(os.path.join(REPO_ROOT, "iOS", "Nostromo", "Info.plist"))
+        self.assertRegex(plist, r"<key>NSFaceIDUsageDescription</key>\s*<string>[^<]+</string>")
+        self.assertIn("Face ID unlocks sending to your Claude sessions until you leave the app.", plist)
+
+    def test_only_background_and_protected_data_end_the_session_never_inactive(self):
+        app = _read(os.path.join(REPO_ROOT, "iOS", "Nostromo", "AppSession.swift"))
+        self.assertIn("store?.scenePhaseChanged(phase)", app)
+        self.assertIn("protectedDataWillBecomeUnavailableNotification", app)
+        self.assertIn("protectedDataWillBecomeUnavailable()", app)
+        # nothing in the app target ends the session by hand on `.inactive`
+        for path in _swift_files(os.path.join(REPO_ROOT, "iOS", "Nostromo")):
+            code = _strip_line_comments(_read(path))
+            self.assertFalse(re.search(r"\.inactive[^\n]*\block\(", code), path)
+
+    def test_unpair_and_revoke_wipe_the_drafts_and_the_key_through_the_store(self):
+        app = _read(os.path.join(REPO_ROOT, "iOS", "Nostromo", "AppSession.swift"))
+        self.assertGreaterEqual(len(re.findall(r"store\?\.wipeAll\(\)", app)), 2)
+        self.assertEqual(len(re.findall(r"actDrafts\.wipe\(\)", app)), 3)  # revoke, un-pair, cold launch
 
 
 # --------------------------------------------------------------------------
