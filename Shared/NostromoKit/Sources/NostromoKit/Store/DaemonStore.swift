@@ -330,7 +330,8 @@ public final class DaemonStore: ObservableObject {
     /// in flight gets its final state (a late refusal returns the text to that chat's draft, a late
     /// delivery shows when the operator comes back). Only chats that hold something are kept, and at
     /// most `maxRetainedChats` of them (each holds at most `HostedChatActions.maxMessages` messages):
-    /// past that the oldest is let go, in-flight or not.
+    /// past that the oldest chat with nothing in flight is let go, the oldest of all only when every
+    /// one has something in flight.
     private var retainedActions: [HostedChatActions] = []
     public static let maxRetainedChats = 4
     /// How many left-behind chats are kept now.
@@ -1180,7 +1181,9 @@ extension DaemonStore {
         }
         retainedActions.append(actions)
         while retainedActions.count > Self.maxRetainedChats {
-            retainedActions.removeFirst().retire()
+            // The oldest chat with nothing in flight goes first; a message still out keeps its chat.
+            let index = retainedActions.firstIndex { !$0.hasUnfinished } ?? 0
+            retainedActions.remove(at: index).retire()
         }
     }
 
