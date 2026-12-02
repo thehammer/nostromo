@@ -80,6 +80,26 @@ pub enum MotherAuditEvent {
     /// Review requests for a focus were thrown away (the words of
     /// `JobNoticeDropped`).
     ReviewRequestDropped { focus: String, reason: &'static str },
+    /// A subscription message (an event a focus subscribed to in the user's
+    /// configuration) reached its agent.
+    SubscriptionDelivered {
+        focus: String,
+        wake: bool,
+        /// How many events the message carried.
+        combined: usize,
+    },
+    /// A due subscription message for a focus waits. Audited when the reason
+    /// changes.
+    SubscriptionHeld { focus: String, reason: NoticeReason },
+    /// Subscription messages for a focus were thrown away (the words of
+    /// `JobNoticeDropped`, and `stale`: a restored one a read did not confirm).
+    SubscriptionDropped { focus: String, reason: &'static str },
+    /// A subscription's message about an event was not sent: a fact failed its
+    /// placeholder's check. Counts only.
+    SubscriptionRefused { focus: String, refused: usize },
+    /// The daemon applied the configured subscriptions: how many are in force
+    /// and how many were rejected.
+    SubscriptionsLoaded { count: usize, rejected: usize },
     /// The operator app changed a notice switch.
     MotherNoticeSettingsChanged {
         scope: NoticeScope,

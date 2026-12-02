@@ -247,6 +247,60 @@ pub fn parse_review_request_origin(text: &str) -> Option<TurnOrigin> {
     Some(injected(PR_NOTICE_KIND, title, &lines.join("\n")))
 }
 
+/// A subscription message starts with this
+/// (`mother::notices::subscription`).
+pub const SUBSCRIPTION_ELEMENT_PREFIX: &str = "<nostromo-subscription ";
+/// [`TurnOrigin::InjectedContext::kind`] of a subscription turn.
+pub const SUBSCRIPTION_KIND: &str = "subscription";
+
+/// The origin of a subscription message the daemon wrote: one line per leading
+/// `<nostromo-subscription …/>` element (`name: kind`), titled
+/// `Subscription: {name}` for one event or `Subscriptions: {n} events` (at most
+/// 20 elements are read). The
+/// `Standing instruction …` line after each element is skipped; any other line
+/// ends the elements. `None` unless `text` starts with
+/// [`SUBSCRIPTION_ELEMENT_PREFIX`], or when an element lacks `name` or `kind`.
+///
+/// Shape only, like the PR notice: the session manager keeps it on a turn the
+/// notice engine wrote (a `subscription:` key) and takes it back from any other.
+pub fn parse_subscription_origin(text: &str) -> Option<TurnOrigin> {
+    if !text.starts_with(SUBSCRIPTION_ELEMENT_PREFIX) {
+        return None;
+    }
+    let mut names = Vec::new();
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_end();
+        if line.starts_with("Standing instruction") {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix(SUBSCRIPTION_ELEMENT_PREFIX) else {
+            break;
+        };
+        if names.len() >= MAX_PR_NOTICE_ITEMS {
+            break;
+        }
+        let head = rest.trim_end().strip_suffix("/>")?;
+        let attrs = parse_attributes(head)?;
+        let attr = |key: &str| {
+            attrs
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| one_line(v, 200))
+                .filter(|v| !v.is_empty())
+        };
+        let (name, kind) = (attr("name")?, attr("kind")?);
+        lines.push(format!("{name}: {kind}"));
+        names.push(name);
+    }
+    let title = match names.as_slice() {
+        [] => return None,
+        [one] => format!("Subscription: {one}"),
+        many => format!("Subscriptions: {} events", many.len()),
+    };
+    Some(injected(SUBSCRIPTION_KIND, title, &lines.join("\n")))
+}
+
 /// The generic origin for injected text of no known shape.
 pub fn other_injected_origin(text: &str) -> TurnOrigin {
     injected("other", "Injected context".to_owned(), text)

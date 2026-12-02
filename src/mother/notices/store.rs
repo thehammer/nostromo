@@ -14,6 +14,10 @@
 //! What waits in the review lane (a review requested of the user, told to the
 //! built-in Perri focus) is kept per focus under `review_focuses`, likewise
 //! absent while empty and only ever written with `perri_review_wake` on.
+//! What waits in the subscription lane (an event a focus subscribed to in the
+//! user's configuration) is kept per focus under `subscription_focuses`,
+//! likewise absent while empty and only ever written with `focus_subscriptions`
+//! on.
 //! The calendar entries already announced as starting soon (`calendar_announced`,
 //! hashed instance keys only, never a Graph id) are kept the same way: absent
 //! while empty and only ever written with Fred's calendar monitor on.
@@ -62,6 +66,11 @@ pub struct Store {
     /// switch is `focuses`' own.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub review_focuses: BTreeMap<String, FocusRecord>,
+    /// What waits for each focus in the subscription lane, and that lane's cap
+    /// and loop-guard counters. Written only with `focus_subscriptions` on; the
+    /// switch is `focuses`' own.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub subscription_focuses: BTreeMap<String, FocusRecord>,
     /// The PRs a focus claimed (it opened them itself), by PR subject.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pr_claims: BTreeMap<String, PrClaimRecord>,
@@ -79,6 +88,7 @@ impl Default for Store {
             focuses: BTreeMap::new(),
             pr_focuses: BTreeMap::new(),
             review_focuses: BTreeMap::new(),
+            subscription_focuses: BTreeMap::new(),
             pr_claims: BTreeMap::new(),
             calendar_announced: Vec::new(),
             jobs: BTreeMap::new(),
@@ -172,6 +182,8 @@ struct StoreFile {
     #[serde(default)]
     review_focuses: BTreeMap<String, FocusRecord>,
     #[serde(default)]
+    subscription_focuses: BTreeMap<String, FocusRecord>,
+    #[serde(default)]
     pr_claims: BTreeMap<String, PrClaimRecord>,
     #[serde(default)]
     calendar_announced: Vec<Announced>,
@@ -186,6 +198,7 @@ impl Default for StoreFile {
             focuses: BTreeMap::new(),
             pr_focuses: BTreeMap::new(),
             review_focuses: BTreeMap::new(),
+            subscription_focuses: BTreeMap::new(),
             pr_claims: BTreeMap::new(),
             calendar_announced: Vec::new(),
             jobs: BTreeMap::new(),
@@ -207,6 +220,7 @@ pub fn load(path: &Path) -> (Store, bool) {
             .collect(),
         pr_focuses: file.pr_focuses,
         review_focuses: file.review_focuses,
+        subscription_focuses: file.subscription_focuses,
         pr_claims: file.pr_claims,
         calendar_announced: file.calendar_announced,
         jobs: file.jobs,

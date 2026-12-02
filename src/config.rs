@@ -471,6 +471,17 @@ pub struct Config {
     /// as awaiting the user's review. Off: nothing is told and nothing is
     /// stored for it.
     pub perri_review_wake: bool,
+    /// Let a focus subscribe to events with a standing instruction (default:
+    /// `false`). `focus_subscriptions = true` in `config.toml` turns on the
+    /// subscription lane: each `[[subscriptions]]` table names a focus, a
+    /// subject (`calendar = { … }` or `subject = "calendar://…"`) and an
+    /// action, and the focus is told each matching event with that action.
+    /// Read at daemon start; the subscriptions themselves are re-read while
+    /// the daemon runs. See `docs/mother-focus.md`, "Subscriptions".
+    pub focus_subscriptions: bool,
+    /// The `[[subscriptions]]` tables, raw so a malformed entry never fails
+    /// the whole file; see [`Config::resolve_subscriptions`].
+    pub subscriptions: Option<toml::Value>,
     /// GitHub owner logins whose PRs the author's PR list leaves out
     /// (`authored_prs_exclude_orgs = ["some-org"]`). Kept raw so a value of
     /// the wrong type never fails the load; see
@@ -596,6 +607,8 @@ impl Default for Config {
             authored_prs_enabled: true,
             authored_prs_auto_tell: false,
             perri_review_wake: false,
+            focus_subscriptions: false,
+            subscriptions: None,
             authored_prs_exclude_orgs: None,
             vip_senders: Vec::new(),
             jira_site: None,
@@ -683,6 +696,19 @@ impl Config {
         &self,
     ) -> (crate::data::calendar_monitor::MonitorConfig, Vec<String>) {
         crate::data::calendar_monitor::config::resolve(self.agents.as_ref())
+    }
+
+    /// The `[[subscriptions]]` that are valid (see
+    /// [`crate::mother::notices::subscription::resolve`]) and one warning per
+    /// rejected entry, naming `subscriptions[<i>].<key>` and the rule, never a
+    /// value.
+    pub fn resolve_subscriptions(
+        &self,
+    ) -> (
+        crate::mother::notices::subscription::SubscriptionSet,
+        Vec<String>,
+    ) {
+        crate::mother::notices::subscription::resolve(self.subscriptions.as_ref())
     }
 
     /// The owners `authored_prs_exclude_orgs` names, lowercased and de-duplicated,
@@ -1692,6 +1718,57 @@ mod perri_review_wake_tests {
         assert!(on.perri_review_wake);
         let off: Config = toml::from_str("perri_review_wake = false\n").unwrap();
         assert!(!off.perri_review_wake);
+    }
+}
+
+#[cfg(test)]
+mod focus_subscriptions_tests {
+    use super::*;
+
+    #[test]
+    fn subscriptions_are_off_unless_the_config_says_so() {
+        let absent: Config = toml::from_str("").unwrap();
+        assert!(!absent.focus_subscriptions);
+        assert!(absent.subscriptions.is_none());
+        assert!(!Config::default().focus_subscriptions);
+        assert!(Config::default().subscriptions.is_none());
+    }
+
+    #[test]
+    fn focus_subscriptions_true_parses_and_false_stays_off() {
+        let on: Config = toml::from_str("focus_subscriptions = true\n").unwrap();
+        assert!(on.focus_subscriptions);
+        let off: Config = toml::from_str("focus_subscriptions = false\n").unwrap();
+        assert!(!off.focus_subscriptions);
+    }
+
+    #[test]
+    fn the_subscriptions_table_array_is_kept_raw_for_the_notice_engine_to_resolve() {
+        let config: Config = toml::from_str(
+            r#"
+focus_subscriptions = true
+
+[[subscriptions]]
+name = "standup"
+focus = "teri"
+calendar = { account = "work", series_id = "S1" }
+action = "/standup-report --instance {instance_id}"
+"#,
+        )
+        .unwrap();
+        let raw = config.subscriptions.expect("the subscriptions key is kept");
+        let list = raw.as_array().expect("an array of tables");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["name"].as_str(), Some("standup"));
+        assert_eq!(list[0]["focus"].as_str(), Some("teri"));
+        assert_eq!(list[0]["calendar"]["account"].as_str(), Some("work"));
+    }
+
+    #[test]
+    fn a_subscriptions_value_of_the_wrong_type_never_fails_the_load() {
+        let config: Config = toml::from_str("subscriptions = \"nope\"\n").unwrap();
+        assert!(config.subscriptions.is_some());
+        assert!(!config.focus_subscriptions);
     }
 }
 

@@ -55,6 +55,10 @@ use super::pr_state::{self, PrCandidate};
 use super::review_request::{self, REVIEW_CLAIM, REVIEW_LANE, REVIEW_SUBJECT_PREFIX};
 use super::source::{self, MotherSource};
 use super::store::{JobRecord, Store};
+use super::subscription::{
+    self, Subscription, SubscriptionSet, SUBJECT_PREFIX as SUBSCRIPTION_SUBJECT_PREFIX,
+    SUBSCRIPTION_LANE,
+};
 use super::terminal_lane::{self, TERMINAL_LANE};
 use super::{
     gen_of, FocusNoticeState, HeldSummary, NoticeHistoryEntry, NoticeReason, NoticeScope,
@@ -160,6 +164,7 @@ fn began_by(event: &TurnEvent) -> Option<&'static str> {
         TurnEvent::Started { author } if author.is_pr_notice() => Some(PR_LANE),
         TurnEvent::Started { author } if author.is_terminal_follow() => Some(TERMINAL_LANE),
         TurnEvent::Started { author } if author.is_review_request() => Some(REVIEW_LANE),
+        TurnEvent::Started { author } if author.is_subscription() => Some(SUBSCRIPTION_LANE),
         _ => None,
     }
 }
@@ -207,6 +212,31 @@ fn review_audit_of(audit: Audit) -> Option<MotherAuditEvent> {
             reason: reason.into(),
         },
         Audit::Dropped { actor, why } => MotherAuditEvent::ReviewRequestDropped {
+            focus: actor,
+            reason: drop_word(why),
+        },
+        Audit::ActorModeSet { .. } | Audit::EnabledSet { .. } => return None,
+    })
+}
+
+/// The audit line for something the subscription lane did (its switches are
+/// the job lane's, audited once, there).
+fn subscription_audit_of(audit: Audit) -> Option<MotherAuditEvent> {
+    Some(match audit {
+        Audit::Delivered {
+            subjects,
+            actor,
+            wake,
+        } => MotherAuditEvent::SubscriptionDelivered {
+            focus: actor,
+            wake,
+            combined: subjects.len(),
+        },
+        Audit::Held { actor, reason } => MotherAuditEvent::SubscriptionHeld {
+            focus: actor,
+            reason: reason.into(),
+        },
+        Audit::Dropped { actor, why } => MotherAuditEvent::SubscriptionDropped {
             focus: actor,
             reason: drop_word(why),
         },
@@ -374,6 +404,13 @@ impl Host<EventItem> for Jobs<'_> {
         {
             return review_request::render_message(items);
         }
+        // The subscription lane's is its own pairs of lines.
+        if items
+            .iter()
+            .any(|i| i.subject.starts_with(SUBSCRIPTION_SUBJECT_PREFIX))
+        {
+            return subscription::render_message(items);
+        }
         // The terminal lane's message is follow's own text, and only that.
         if items
             .iter()
@@ -432,8 +469,28 @@ pub(super) struct State {
     calendar: Option<CalendarSource>,
     /// The announced set changed in a way the store file must record.
     calendar_dirty: bool,
+    /// The subscriptions in force; `None` while `focus_subscriptions` is off
+    /// (no lane, no claims).
+    subscriptions: Option<Vec<Subscription>>,
+    /// Subscriptions whose closed focus was already logged this run.
+    inert_logged: BTreeSet<String>,
+    /// What waited in the subscription lane through a restart: never delivered
+    /// until a read of the calendar confirms it (see `confirm_restored`).
+    unconfirmed: Vec<Unconfirmed>,
+    /// Audit lines the delivery engine does not write (refusals, loads, drops
+    /// of restored items).
+    extra_audits: Vec<MotherAuditEvent>,
     /// Store snapshots taken, so a write can tell it is stale.
     pub(super) saves: u64,
+}
+
+/// A subscription item restored from the store, waiting for a read to confirm
+/// it. Kept in memory only.
+struct Unconfirmed {
+    tag: String,
+    item: EventItem,
+    /// When it last changed (the lane's hold is measured from here).
+    since_ms: i64,
 }
 
 // ── construction and hand-off to the engine ─────────────────────────────────
@@ -447,6 +504,7 @@ impl State {
         pr_routing: bool,
         review_wake: bool,
         calendar_lead_minutes: Option<u32>,
+        subscriptions: bool,
     ) -> Self {
         let mut mother = MotherSource::new(store.jobs, existed);
         // Messages in flight died with the previous daemon's queue: the
@@ -472,6 +530,45 @@ impl State {
                 }
             }
         }
+        // The subscription lane's too, when there is one. What waited through the
+        // restart is taken out of the lane and kept apart (`unconfirmed`): a read
+        // of the calendar must confirm it before it can be delivered. The lane
+        // keeps its counters.
+        let mut subscription_focuses = if subscriptions {
+            store.subscription_focuses
+        } else {
+            BTreeMap::new()
+        };
+        let mut unconfirmed = Vec::new();
+        if subscriptions {
+            for (tag, focus) in &store.focuses {
+                if focus.mode.is_some() || subscription_focuses.contains_key(tag) {
+                    subscription_focuses.entry(tag.clone()).or_default().mode = focus.mode;
+                }
+            }
+            for (tag, focus) in subscription_focuses.iter_mut() {
+                let bucket = &mut focus.bucket;
+                for pending in std::mem::take(&mut bucket.items) {
+                    unconfirmed.push(Unconfirmed {
+                        tag: tag.clone(),
+                        item: pending.item,
+                        since_ms: pending.updated_ms,
+                    });
+                }
+                // A message already written to an idle session was told.
+                for flying in std::mem::take(&mut bucket.inflight) {
+                    if !flying.told {
+                        unconfirmed.push(Unconfirmed {
+                            tag: tag.clone(),
+                            item: flying.item,
+                            since_ms: flying.at_ms,
+                        });
+                    }
+                }
+                bucket.window = None;
+                bucket.hold = None;
+            }
+        }
         let mut hub = Hub::new(store.enabled, store.focuses, now);
         hub.add_lane(
             PR_LANE,
@@ -488,6 +585,16 @@ impl State {
                 store.enabled,
                 review_focuses,
                 Policy::default(),
+                now,
+            );
+        }
+        if subscriptions {
+            hub.add_lane(
+                SUBSCRIPTION_LANE,
+                SUBSCRIPTION_SUBJECT_PREFIX,
+                store.enabled,
+                subscription_focuses,
+                subscription::policy(),
                 now,
             );
         }
@@ -568,6 +675,10 @@ impl State {
             calendar: calendar_lead_minutes
                 .map(|lead| CalendarSource::new(lead, store.calendar_announced)),
             calendar_dirty: false,
+            subscriptions: subscriptions.then(Vec::new),
+            inert_logged: BTreeSet::new(),
+            unconfirmed,
+            extra_audits: Vec::new(),
             saves: 0,
         }
     }
@@ -591,6 +702,17 @@ impl State {
             review_focuses: self
                 .hub
                 .lane(REVIEW_LANE)
+                .map(|lane| {
+                    lane.actors()
+                        .iter()
+                        .filter(|(_, focus)| !focus.bucket.is_empty() || !focus.limits.is_empty())
+                        .map(|(tag, focus)| (tag.clone(), focus.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            subscription_focuses: self
+                .hub
+                .lane(SUBSCRIPTION_LANE)
                 .map(|lane| {
                     lane.actors()
                         .iter()
@@ -634,13 +756,17 @@ impl State {
             .hub
             .lane_mut(REVIEW_LANE)
             .is_some_and(|lane| lane.take_dirty());
+        let subscription = self
+            .hub
+            .lane_mut(SUBSCRIPTION_LANE)
+            .is_some_and(|lane| lane.take_dirty());
         // Nothing of the terminal lane is stored.
         if let Some(lane) = self.hub.lane_mut(TERMINAL_LANE) {
             lane.take_dirty();
         }
         let claims = std::mem::take(&mut self.claims_dirty);
         let calendar = std::mem::take(&mut self.calendar_dirty);
-        self.mother.take_dirty() | delivery | prs | review | claims | calendar
+        self.mother.take_dirty() | delivery | prs | review | subscription | claims | calendar
     }
 
     /// Did something the app or the feed shows change? Clears the flag.
@@ -654,11 +780,15 @@ impl State {
             .hub
             .lane_mut(REVIEW_LANE)
             .is_some_and(|lane| lane.take_changed());
+        let subscription = self
+            .hub
+            .lane_mut(SUBSCRIPTION_LANE)
+            .is_some_and(|lane| lane.take_changed());
         // Nor shown: the terminal's own state says who follows it.
         if let Some(lane) = self.hub.lane_mut(TERMINAL_LANE) {
             lane.take_changed();
         }
-        self.mother.take_changed() | delivery | prs | review
+        self.mother.take_changed() | delivery | prs | review | subscription
     }
 
     /// The audit events recorded since the last call.
@@ -676,6 +806,14 @@ impl State {
         if let Some(lane) = self.hub.lane_mut(REVIEW_LANE) {
             audits.extend(lane.take_audits().into_iter().filter_map(review_audit_of));
         }
+        if let Some(lane) = self.hub.lane_mut(SUBSCRIPTION_LANE) {
+            audits.extend(
+                lane.take_audits()
+                    .into_iter()
+                    .filter_map(subscription_audit_of),
+            );
+        }
+        audits.append(&mut self.extra_audits);
         // Follow audits itself (`terminal::audit`).
         if let Some(lane) = self.hub.lane_mut(TERMINAL_LANE) {
             lane.take_audits();
@@ -986,6 +1124,7 @@ impl State {
         let drawable: fn(&EventItem) -> bool = match lane {
             PR_LANE => pr_notice::is_drawable,
             REVIEW_LANE => review_request::is_drawable,
+            SUBSCRIPTION_LANE => subscription::is_drawable,
             _ => return Vec::new(),
         };
         let subjects: Vec<String> = self
@@ -1108,11 +1247,12 @@ impl State {
     }
 
     pub(super) fn tick(&mut self, now: i64) -> (Vec<LaneEffect>, Vec<(ObserverId, Observed)>) {
-        let shown = self.calendar_due(now);
-        let mut effects = self.hub.tick(
+        self.confirm_restored(None, now);
+        let (mut effects, shown) = self.calendar_due(now);
+        effects.extend(self.hub.tick(
             &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
             now,
-        );
+        ));
         let forgotten = self.mother.forget_absent(now);
         effects.extend(self.apply(forgotten, now));
         self.prs.retain(|_, pr| now - pr.at_ms <= PR_RECORD_MAX_MS);
@@ -1141,27 +1281,38 @@ impl State {
     }
 
     /// A fresh read of an account's calendar: what it makes due is announced
-    /// to observers now. Returns what it takes back (withdrawn and moved
-    /// subjects). The take-back set is complete before anything is announced
-    /// (`source.read` runs first, then `calendar_due`): a consumer routing
-    /// announcements must apply the take-backs of this call before routing the
-    /// announcements of the same call. A no-op while the monitor is off.
+    /// to observers now, and routed to the subscriptions that match. Returns
+    /// the effects of what it takes back and the take-backs themselves
+    /// (withdrawn and moved subjects).
+    ///
+    /// Order (the source's contract): what waited through a restart is
+    /// confirmed against the read, the source reads, **then** the take-backs
+    /// are applied to the subscription lane, and only then is anything
+    /// announced, so a moved meeting leaves one message, for the new time. A
+    /// no-op while the monitor is off.
     pub(super) fn calendar_read(
         &mut self,
         read: CalendarRead,
         now: i64,
-    ) -> (Vec<(ObserverId, Observed)>, ReadOutcome) {
+    ) -> (Vec<LaneEffect>, Vec<(ObserverId, Observed)>, ReadOutcome) {
+        if self.calendar.is_none() {
+            return (Vec::new(), Vec::new(), ReadOutcome::default());
+        }
+        self.confirm_restored(Some(&read), now);
         let Some(source) = self.calendar.as_mut() else {
-            return (Vec::new(), ReadOutcome::default());
+            return (Vec::new(), Vec::new(), ReadOutcome::default());
         };
         let outcome = source.read(read);
-        (self.calendar_due(now), outcome)
+        let mut effects = self.take_back_subscriptions(&outcome, now);
+        let (due_effects, shown) = self.calendar_due(now);
+        effects.extend(due_effects);
+        (effects, shown, outcome)
     }
 
-    /// Announce what is due: observers only (nobody claims `calendar://`).
-    fn calendar_due(&mut self, now: i64) -> Vec<(ObserverId, Observed)> {
+    /// Announce what is due: observers, and the subscriptions that match.
+    fn calendar_due(&mut self, now: i64) -> (Vec<LaneEffect>, Vec<(ObserverId, Observed)>) {
         let Some(source) = self.calendar.as_mut() else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         source.prune(now);
         let events = source.due(now);
@@ -1170,9 +1321,10 @@ impl State {
         for event in events {
             if self.hub.first_report(&event) {
                 shown.extend(self.hub.observed(&event));
+                self.route_subscriptions(&event, now);
             }
         }
-        shown
+        (Vec::new(), shown)
     }
 
     /// The switches are one set: the PR and review lanes follow the job lane's.
@@ -1191,7 +1343,7 @@ impl State {
                 let (Some(tag), Some(mode)) = (tag.filter(|t| is_tag_like(t)), mode) else {
                     return Err(SettingsError::FocusNeedsTagAndMode);
                 };
-                for lane in [MAIN_LANE, PR_LANE, REVIEW_LANE] {
+                for lane in [MAIN_LANE, PR_LANE, REVIEW_LANE, SUBSCRIPTION_LANE] {
                     let Some(delivery) = self.hub.lane_mut(lane) else {
                         continue;
                     };
@@ -1207,7 +1359,7 @@ impl State {
                 let Some(enabled) = enabled else {
                     return Err(SettingsError::GlobalNeedsEnabled);
                 };
-                for lane in [MAIN_LANE, PR_LANE, REVIEW_LANE] {
+                for lane in [MAIN_LANE, PR_LANE, REVIEW_LANE, SUBSCRIPTION_LANE] {
                     let Some(delivery) = self.hub.lane_mut(lane) else {
                         continue;
                     };
@@ -1518,6 +1670,341 @@ impl State {
             &subject,
             now,
         )
+    }
+}
+
+// ── subscriptions: claims the user configured ──────────────────────────────
+
+/// The instant of a calendar fact (`%Y-%m-%dT%H:%M:%SZ`), in epoch ms.
+fn instant_ms(facts: &jonesy_core::Facts, name: &str) -> Option<i64> {
+    let text = facts.get(name)?.as_str()?;
+    chrono::DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|t| t.timestamp_millis())
+}
+
+impl State {
+    /// The set of subscriptions the user configured is `set` (`rejected` entries
+    /// of the file were refused): a removed or changed subscription (by name and
+    /// definition) has its claim released and what waits for it taken back (a
+    /// message already handed to a busy session is withdrawn); a new or changed
+    /// one is claimed. A no-op while `focus_subscriptions` is off.
+    pub(super) fn set_subscriptions(
+        &mut self,
+        set: &SubscriptionSet,
+        rejected: usize,
+        now: i64,
+    ) -> Vec<LaneEffect> {
+        let Some(current) = self.subscriptions.take() else {
+            return Vec::new();
+        };
+        let new = set.subscriptions();
+        let unchanged =
+            |a: &Subscription, b: &Subscription| a.name == b.name && a.definition == b.definition;
+        let mut effects = Vec::new();
+        for old in current
+            .iter()
+            .filter(|o| !new.iter().any(|n| unchanged(o, n)))
+        {
+            let released = Signal::Release {
+                actor: old.focus.clone(),
+                subject: subscription::claim_of(old),
+                about: None,
+            };
+            effects.extend(self.apply(vec![released], now));
+            effects.extend(self.retract_subscription_items(&old.focus, &old.name, now));
+        }
+        let claims: Vec<Signal> = new
+            .iter()
+            .filter(|n| !current.iter().any(|o| unchanged(o, n)))
+            .map(|n| Signal::Claim(Claim::new(&n.focus, subscription::claim_of(n))))
+            .collect();
+        effects.extend(self.apply(claims, now));
+        self.subscriptions = Some(new.to_vec());
+        self.extra_audits
+            .push(MotherAuditEvent::SubscriptionsLoaded {
+                count: new.len(),
+                rejected,
+            });
+        // What waited through a restart under a subscription that is gone, or
+        // that changed, is never going to be confirmed.
+        self.drop_unconfirmed();
+        effects
+    }
+
+    /// Does `subs` hold the subscription (by name and definition) `item` was
+    /// routed for?
+    fn has_definition(item: &EventItem, subs: &[Subscription]) -> bool {
+        let text = |key: &str| item.facts.get(key).and_then(|v| v.as_str());
+        match (
+            text(subscription::FACT_SUBSCRIPTION),
+            text(subscription::FACT_DEFINITION),
+        ) {
+            (Some(name), Some(definition)) => subs
+                .iter()
+                .any(|s| s.name == name && s.definition == definition),
+            _ => false,
+        }
+    }
+
+    /// Take back everything that waits (or was handed to a session and not
+    /// yet written) in the subscription lane for `focus` under subscription
+    /// `name`.
+    fn retract_subscription_items(&mut self, focus: &str, name: &str, now: i64) -> Vec<LaneEffect> {
+        let prefix = subscription::derived_subject(name, "");
+        let subjects: Vec<String> = self
+            .hub
+            .lane(SUBSCRIPTION_LANE)
+            .and_then(|lane| lane.actors().get(focus))
+            .map(|actor| {
+                let bucket = &actor.bucket;
+                let waiting = bucket.items.iter().map(|p| &p.item);
+                waiting
+                    .chain(bucket.inflight.iter().map(|f| &f.item))
+                    .map(|item| item.subject.clone())
+                    .filter(|subject| subject.starts_with(&prefix))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
+            })
+            .unwrap_or_default();
+        subjects
+            .iter()
+            .flat_map(|subject| {
+                self.hub.retract(
+                    &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+                    focus,
+                    subject,
+                    now,
+                )
+            })
+            .collect()
+    }
+
+    /// An event of a subscribable source was first reported: each subscription
+    /// whose pattern matches it hears it, with its standing instruction filled
+    /// from the event's validated facts. A fact that fails its check refuses
+    /// that subscription's message (audited by count; no value is kept). A
+    /// subscription whose focus is closed publishes nothing.
+    fn route_subscriptions(&mut self, event: &Event, now: i64) {
+        let matched: Vec<Subscription> = self
+            .subscriptions
+            .iter()
+            .flatten()
+            .filter(|s| s.matches(&event.subject))
+            .cloned()
+            .collect();
+        for sub in matched {
+            if self.hub.delivery().is_closed(&sub.focus) {
+                if self.inert_logged.insert(sub.name.clone()) {
+                    tracing::info!(
+                        config_index = sub.index,
+                        "subscription inert: its focus is closed"
+                    );
+                }
+                continue;
+            }
+            let Ok(instruction) = sub.action.fill(&event.facts) else {
+                self.extra_audits
+                    .push(MotherAuditEvent::SubscriptionRefused {
+                        focus: sub.focus.clone(),
+                        refused: 1,
+                    });
+                tracing::warn!(
+                    config_index = sub.index,
+                    "subscription refused: a fact failed validation"
+                );
+                continue;
+            };
+            let mut facts = event.facts.clone();
+            facts.insert(
+                subscription::FACT_SUBSCRIPTION.to_owned(),
+                sub.name.clone().into(),
+            );
+            facts.insert(
+                subscription::FACT_INSTRUCTION.to_owned(),
+                instruction.into(),
+            );
+            facts.insert(
+                subscription::FACT_DEFINITION.to_owned(),
+                sub.definition.clone().into(),
+            );
+            let derived = Event {
+                // The source event's id already passed `first_report`.
+                id: None,
+                source: event.source.clone(),
+                kind: event.kind.clone(),
+                subject: subscription::derived_subject(&sub.name, &event.subject),
+                time_ms: event.time_ms,
+                facts,
+                content: None,
+                waking: event.waking,
+                stage: None,
+                append: false,
+            };
+            self.note_subscription_record(&derived.subject, &sub.focus, now);
+            self.hub.publish(
+                &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+                &derived,
+                now,
+            );
+        }
+    }
+
+    /// The hub's record of what became of a subscription item.
+    fn note_subscription_record(&mut self, subject: &str, focus: &str, now: i64) {
+        self.prs.insert(
+            subject.to_owned(),
+            PrRecord {
+                tag: focus.to_owned(),
+                status: Status::None,
+                at_ms: now,
+            },
+        );
+    }
+
+    /// A read took back announced instances (`outcome`): what waits about
+    /// them, in every subscription that matches, is retracted (a message
+    /// already handed to a busy session is withdrawn). The subjects are the
+    /// ones the instances were announced on, as the source gives them.
+    fn take_back_subscriptions(&mut self, outcome: &ReadOutcome, now: i64) -> Vec<LaneEffect> {
+        let mut effects = Vec::new();
+        let subjects = outcome.withdrawn.iter().chain(outcome.moved.iter());
+        for subject in subjects {
+            let matched: Vec<Subscription> = self
+                .subscriptions
+                .iter()
+                .flatten()
+                .filter(|s| s.matches(subject))
+                .cloned()
+                .collect();
+            for sub in matched {
+                effects.extend(self.hub.retract(
+                    &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+                    &sub.focus,
+                    &subscription::derived_subject(&sub.name, subject),
+                    now,
+                ));
+            }
+        }
+        effects
+    }
+
+    /// What waited through a restart is confirmed before it can be delivered
+    /// (the source cannot say what changed while the daemon was down). `read`
+    /// is the calendar read just taken, when there is one. For each restored
+    /// item:
+    ///
+    /// * its meeting has started, or it is older than the lane's hold: dropped;
+    /// * `read` is of its account and contains its instance at the same start,
+    ///   not cancelled or declined: routed into the lane again, as it was;
+    /// * `read` contains it cancelled, declined or at another start, or is
+    ///   complete and covers its start without it: dropped (a moved instance is
+    ///   announced again by the source at its new time);
+    /// * otherwise (no read, or an incomplete one that lacks it): it waits.
+    fn confirm_restored(&mut self, read: Option<&CalendarRead>, now: i64) {
+        if self.unconfirmed.is_empty() {
+            return;
+        }
+        let hold_ms = subscription::policy().hold_max_ms;
+        let waiting = std::mem::take(&mut self.unconfirmed);
+        for u in waiting {
+            let start = instant_ms(&u.item.facts, calendar_source::F_START);
+            let text = |key: &str| u.item.facts.get(key).and_then(|v| v.as_str());
+            let (Some(start), Some(account), Some(instance)) = (
+                start,
+                text(calendar_source::F_ACCOUNT),
+                text(calendar_source::F_INSTANCE_ID),
+            ) else {
+                self.drop_restored(&u);
+                continue;
+            };
+            if start <= now || now - u.since_ms > hold_ms {
+                self.drop_restored(&u);
+                continue;
+            }
+            let found = read
+                .filter(|r| r.account == account)
+                .map(|r| (r, r.instances.iter().find(|i| i.instance_id == instance)));
+            match found {
+                Some((_, Some(i))) if !i.cancelled && !i.declined && i.start_ms == start => {
+                    self.confirm(u, now);
+                }
+                Some((_, Some(_))) => self.drop_restored(&u),
+                Some((r, None)) if r.skipped == 0 && r.covers.0 <= start && start < r.covers.1 => {
+                    self.drop_restored(&u);
+                }
+                _ => self.unconfirmed.push(u),
+            }
+        }
+    }
+
+    /// A restored item a read confirmed goes back into the lane, as it was
+    /// (its subscription must still exist: see `set_subscriptions`).
+    fn confirm(&mut self, u: Unconfirmed, now: i64) {
+        let still_there =
+            Self::has_definition(&u.item, self.subscriptions.as_deref().unwrap_or(&[]));
+        if !still_there {
+            // Its subscription is not in force (yet): wait for the load.
+            self.unconfirmed.push(u);
+            return;
+        }
+        let kind = u
+            .item
+            .states
+            .last()
+            .cloned()
+            .unwrap_or_else(|| calendar_source::STARTING_SOON.to_owned());
+        let subject = u.item.subject.clone();
+        let item = EventItem {
+            facts: u.item.facts,
+            ..EventItem::new(subject.clone())
+        };
+        self.note_subscription_record(&subject, &u.tag, now);
+        let Some(lane) = self.hub.lane_mut(SUBSCRIPTION_LANE) else {
+            return;
+        };
+        lane.route(
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            &subject,
+            &u.tag,
+            None,
+            item,
+            kind,
+            true,
+            now,
+        );
+    }
+
+    /// A restored item a read did not confirm is dropped (audited by count).
+    fn drop_restored(&mut self, u: &Unconfirmed) {
+        self.extra_audits
+            .push(MotherAuditEvent::SubscriptionDropped {
+                focus: u.tag.clone(),
+                reason: "stale",
+            });
+    }
+
+    /// Drop every restored item whose subscription (by name and definition)
+    /// is not in force.
+    fn drop_unconfirmed(&mut self) {
+        let subs = self.subscriptions.clone().unwrap_or_default();
+        for u in std::mem::take(&mut self.unconfirmed) {
+            if Self::has_definition(&u.item, &subs) {
+                self.unconfirmed.push(u);
+            } else {
+                self.drop_restored(&u);
+            }
+        }
+    }
+
+    /// Route `event` to the subscriptions that match it, without the source's
+    /// own validation (tests only).
+    #[cfg(test)]
+    pub(super) fn publish_raw(&mut self, event: Event, now: i64) {
+        if self.hub.first_report(&event) {
+            self.route_subscriptions(&event, now);
+        }
     }
 }
 
