@@ -157,6 +157,11 @@ struct ExecState {
     /// last 10 minutes (reloaded from the log when the daemon starts).
     seen: HashMap<(String, String), Seen>,
     limits: HashMap<String, DeviceLimits>,
+    /// The card answers sent as messages, by (tag, turn id, block index): the
+    /// (device id, action id) of the answer, whose own record says how it
+    /// stands. A second answer to the same card is told that state. Pruned with
+    /// the `seen` record it points at, so never while that has no last word.
+    answered_cards: HashMap<(String, String, u32), (String, String)>,
     /// Which refusal and status lines are written: a flood is counted.
     gate: RefusalGate,
 }
@@ -378,9 +383,21 @@ impl ActExecutor {
             st.seen.retain(|_, s| {
                 !s.state.is_terminal() || now.saturating_duration_since(s.changed) < ACT_DEDUPE_TTL
             });
+            let ExecState {
+                seen,
+                answered_cards,
+                ..
+            } = &mut *st;
+            answered_cards.retain(|_, k| seen.contains_key(k));
             if let Some(seen) = st.seen.get(&key_seen) {
                 let (state, reason, at_ms) = (seen.state, seen.reason, seen.at_ms);
-                let (by, choice) = (seen.by.clone(), seen.choice.clone());
+                // Who answered and what only with an answer's own states.
+                let (by, choice) = match seen.state {
+                    ActState::Answered | ActState::AnsweredElsewhere => {
+                        (seen.by.clone(), seen.choice.clone())
+                    }
+                    _ => (None, None),
+                };
                 drop(st);
                 info!(%action_id, ?state, "a device action seen before: answered, not run");
                 return self.answer_with(action_id, state, reason, at_ms, by, choice);
@@ -536,6 +553,18 @@ impl ActExecutor {
                 choice,
             );
         }
+        // Answered already through this daemon (queued behind a busy turn, so
+        // the transcript does not show it yet): the first answer stands.
+        if let Some((by, choice)) = self.card_answered(tag, turn_id, a.block_index) {
+            return self.settle_with(
+                device_id,
+                action_id,
+                ActState::AnsweredElsewhere,
+                None,
+                Some(by),
+                choice,
+            );
+        }
         if let Err(reason) = check_text(label) {
             return refused(reason);
         }
@@ -550,9 +579,17 @@ impl ActExecutor {
             device_kind: kind,
             action_id: action_id.to_string(),
         };
-        if let Err(e) = self.target.send(tag, label, sender, hook) {
-            warn!(%action_id, "a card answer could not be sent: {e:#}");
-            refused(ActRefusal::SessionEnded);
+        match self.target.send(tag, label, sender, hook) {
+            Ok(()) => {
+                self.state.lock().unwrap().answered_cards.insert(
+                    (tag.to_string(), turn_id.to_string(), a.block_index),
+                    (device_id.to_string(), action_id.to_string()),
+                );
+            }
+            Err(e) => {
+                warn!(%action_id, "a card answer could not be sent: {e:#}");
+                refused(ActRefusal::SessionEnded);
+            }
         }
     }
 
@@ -624,14 +661,48 @@ impl ActExecutor {
                 refused(ActRefusal::Malformed);
                 true
             }
-            DeviceAnswerResult::NotAQuestion
-            | DeviceAnswerResult::NotAnswerable
-            | DeviceAnswerResult::WrongTag => {
+            DeviceAnswerResult::NotAQuestion | DeviceAnswerResult::NotAnswerable => {
+                refused(ActRefusal::NotAnswerable);
+                true
+            }
+            DeviceAnswerResult::WrongTag => {
                 refused(ActRefusal::FocusClosed);
                 true
             }
             // No held request: the card in the transcript, if any.
             DeviceAnswerResult::NotFound => false,
+        }
+    }
+
+    /// Who answered card (`tag`, `turn_id`, `block_index`) through this
+    /// executor and with what, while that answer still stands (queued,
+    /// delivered). An answer that did not go in (taken back, stopped, refused,
+    /// lost) frees the card again.
+    fn card_answered(
+        &self,
+        tag: &str,
+        turn_id: &str,
+        block_index: u32,
+    ) -> Option<(String, Option<String>)> {
+        let mut st = self.state.lock().unwrap();
+        let key = (tag.to_string(), turn_id.to_string(), block_index);
+        let first = st.answered_cards.get(&key)?.clone();
+        let standing = st.seen.get(&first).filter(|s| {
+            matches!(
+                s.state,
+                ActState::Received
+                    | ActState::Queued
+                    | ActState::Delivered
+                    | ActState::Answered
+                    | ActState::AnsweredElsewhere
+            )
+        });
+        match standing {
+            Some(s) => Some((s.device_name.clone(), s.choice.clone())),
+            None => {
+                st.answered_cards.remove(&key);
+                None
+            }
         }
     }
 

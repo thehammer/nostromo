@@ -1612,6 +1612,10 @@ pub enum QuestionState {
     },
     /// A held question ended without an answer.
     Closed,
+    /// A state this build does not know (a newer host's): the decode
+    /// fallback. A client reads it as "answer it on the host".
+    #[serde(other)]
+    Unknown,
 }
 
 /// Where a tool-permission prompt stands, as a device's attach is told. There
@@ -1622,6 +1626,9 @@ pub enum StallState {
     Waiting,
     Approved,
     Denied,
+    /// A state this build does not know: the decode fallback.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Why a routed `session_attach` was refused or ended. A client must treat a
@@ -11653,6 +11660,7 @@ mod act_send_wire_tests {
             ActRefusal::HostUnreachable,
             ActRefusal::EgressMetadata,
             ActRefusal::FocusClosed,
+            ActRefusal::NotAnswerable,
             ActRefusal::TooLong,
             ActRefusal::SlashCommand,
             ActRefusal::FileMention,

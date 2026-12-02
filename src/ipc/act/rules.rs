@@ -137,12 +137,19 @@ impl<'a> Action<'a> {
         if self.tag.is_empty() || self.tag.len() > 256 {
             return Err(ActRefusal::Malformed);
         }
-        if self.turn_id.is_some_and(|t| t.is_empty() || t.len() > 128) {
+        // `turn_id` and `tool_use_id` sit before the last field of an answer's
+        // signed body, which splits on `\n`: neither may hold a line break or
+        // any other control character, so the body can be split one way only.
+        if self
+            .turn_id
+            .is_some_and(|t| t.is_empty() || t.len() > 128 || t.chars().any(char::is_control))
+        {
             return Err(ActRefusal::Malformed);
         }
         if let Some(a) = &self.answer {
             // Bounded: the label is one option's own text, never a message.
-            if a.tool_use_id.is_some_and(|t| t.is_empty() || t.len() > 128)
+            if a.tool_use_id
+                .is_some_and(|t| t.is_empty() || t.len() > 128 || t.chars().any(char::is_control))
                 || a.option_label.is_empty()
                 || a.option_label.chars().count() > 200
                 || a.option_label.contains('\0')
@@ -341,7 +348,8 @@ impl DeviceLimits {
         if self.hour.len() >= super::ACT_HOURLY_ACTIONS {
             return false;
         }
-        if kind == ActKind::Send && self.messages.take(now) != Verdict::Allow {
+        // An answer sent as a message spends the same allowance as a send.
+        if kind != ActKind::Stop && self.messages.take(now) != Verdict::Allow {
             return false;
         }
         self.hour.push_back(now);

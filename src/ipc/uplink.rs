@@ -2241,6 +2241,15 @@ impl ActTarget for SatelliteTarget {
                 device: t.sent_from.as_ref().map(|s| s.device_name.clone()),
                 text: t.user_input.clone(),
             })
+            // A reply typed on the Mac that still waits in the queue is an
+            // answer too (it will be the next turn).
+            .or_else(|| {
+                self.dispatch
+                    .queued_typed_texts(tag)
+                    .into_iter()
+                    .find(|text| options.iter().any(|o| &o.label == text))
+                    .map(|text| LaterTurn { device: None, text })
+            })
             // A card that is a tool call whose result is already in was answered
             // (on the Mac, in the approval form): nothing is left to answer.
             .or_else(|| {
@@ -2538,6 +2547,10 @@ async fn serve_routed(read: RoutedRead) {
     // Set when a reply of this attach could not be queued: the phone's copy has
     // a gap, so the attach ends with `resync` instead.
     let mut gap_since: Option<tokio::time::Instant> = None;
+    // When the Act frames were last worked out. A streamed frame triggers it
+    // only if the last was long enough ago (the first, and every tick, always
+    // do): working it out copies the transcript and reads the broker.
+    let mut act_looked: Option<tokio::time::Instant> = None;
     loop {
         let frame: Option<ServerMsg> = if attach {
             tokio::select! {
@@ -2598,6 +2611,7 @@ async fn serve_routed(read: RoutedRead) {
         let Some(m) = frame else {
             // A tick: the questions, stalls and gate may have changed with no frame.
             if let (Some(v), Some(tag)) = (&view, attach_tag.as_deref()) {
+                act_looked = Some(tokio::time::Instant::now());
                 send_act_frames(
                     &mut act_view,
                     &v.relay,
@@ -2639,9 +2653,14 @@ async fn serve_routed(read: RoutedRead) {
         if is_refusal || is_refused {
             break;
         }
-        // After every frame (so after the snapshot a new attach starts with)
-        // and every tick: what changed in the questions, the stalls and the gate.
+        // After the snapshot a new attach starts with, then at most once per
+        // `ACT_FRAMES_MIN_GAP` of streamed frames, and every tick: what changed
+        // in the questions, the stalls and the gate.
         if let (Some(v), Some(tag)) = (&view, attach_tag.as_deref()) {
+            if act_looked.is_some_and(|t| t.elapsed() < ACT_FRAMES_MIN_GAP) {
+                continue;
+            }
+            act_looked = Some(tokio::time::Instant::now());
             send_act_frames(
                 &mut act_view,
                 &v.relay,
@@ -2655,6 +2674,10 @@ async fn serve_routed(read: RoutedRead) {
     }
     dispatch.close_routed(&key);
 }
+
+/// The least time between two workings-out of the Act frames that streamed
+/// frames trigger (a tick always does).
+const ACT_FRAMES_MIN_GAP: Duration = Duration::from_millis(500);
 
 /// Send the Act tier's attach frames that changed since the last time: each
 /// goes through the forwarder like any reply (redacted, capped, stamped).

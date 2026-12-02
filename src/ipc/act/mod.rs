@@ -239,6 +239,10 @@ pub enum ActRefusal {
     EgressMetadata,
     /// Unknown tag, sensitive, PHI-scoped, or a host that shares no transcripts.
     FocusClosed,
+    /// An answer named a held request that is not an answerable question (a
+    /// tool-permission prompt, a multi-question or multi-select one). Tool
+    /// permissions are decided on the host only.
+    NotAnswerable,
     TooLong,
     SlashCommand,
     /// The text holds an `@` mention the Claude CLI would expand into a file,
@@ -270,6 +274,7 @@ impl ActRefusal {
             ActRefusal::HostUnreachable => "host_unreachable",
             ActRefusal::EgressMetadata => "egress_metadata",
             ActRefusal::FocusClosed => "focus_closed",
+            ActRefusal::NotAnswerable => "not_answerable",
             ActRefusal::TooLong => "too_long",
             ActRefusal::SlashCommand => "slash_command",
             ActRefusal::FileMention => "file_mention",

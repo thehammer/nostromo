@@ -606,6 +606,11 @@ impl LocalDispatch {
         })
     }
 
+    /// Typed messages waiting in `tag`'s queue (read-only).
+    pub(super) fn queued_typed_texts(&self, tag: &str) -> Vec<String> {
+        self.session_mgr.lock().unwrap().queued_typed_texts(tag)
+    }
+
     /// The approval requests held for a human on `tag` (read-only).
     pub(super) fn held_approvals(
         &self,
@@ -2101,6 +2106,15 @@ where
                             &conn_key,
                             &targeted_tx,
                         ) {
+                            // Switching a focus off also drops the device messages
+                            // queued there (they end "stopped on host").
+                            if let (
+                                ClientMsg::FocusDeviceSendSet { tag, open: false, .. },
+                                ServerMsg::FocusDeviceGates { .. },
+                            ) = (&msg, &reply)
+                            {
+                                session_mgr.lock().unwrap().drop_queued_device_messages(tag);
+                            }
                             let _ = targeted_tx.send(reply);
                             continue;
                         }

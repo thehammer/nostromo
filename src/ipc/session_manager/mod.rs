@@ -963,6 +963,20 @@ impl SessionManager {
         Some(turns)
     }
 
+    /// The texts of the messages a person typed on the Mac that wait in
+    /// `tag`'s queue (not yet a turn in the transcript).
+    pub fn queued_typed_texts(&self, tag: &str) -> Vec<String> {
+        let Some(session) = self.sessions.get(tag) else {
+            return Vec::new();
+        };
+        let pending = lock_recover(&session.shared.pending);
+        pending
+            .iter()
+            .filter(|m| matches!(m.kind, queue::EntryKind::Typed { .. }))
+            .map(|m| m.text.clone())
+            .collect()
+    }
+
     /// The approval broker, if one is configured.
     pub fn approvals(&self) -> Option<&ApprovalBroker> {
         self.approvals.as_ref()
@@ -2048,6 +2062,33 @@ impl SessionManager {
             serde_json::json!({ "subtype": "interrupt" }),
         );
         (written.map(|()| InterruptOutcome::Requested), dropped)
+    }
+
+    /// The Mac switched device messages off for `tag`: drop the device-origin
+    /// messages still queued there (they end as "stopped on host"). Typed and
+    /// app entries are untouched. Returns how many were dropped.
+    pub fn drop_queued_device_messages(&mut self, tag: &str) -> usize {
+        let Some(session) = self.sessions.get(tag) else {
+            return 0;
+        };
+        let ids = {
+            // Under `state`, as a Stop's drain is: a writer that pops after it
+            // finds the entries gone.
+            let _state = lock_recover(&session.shared.state);
+            queue::drain_device_entries(&session.shared)
+        };
+        if !ids.is_empty() {
+            session.shared.candidate_left(&ids);
+            session
+                .shared
+                .publish_queue(Some((QueueChangeReason::Stopped, ids.clone())));
+            info!(
+                tag,
+                dropped = ids.len(),
+                "queued device messages dropped: device messages switched off"
+            );
+        }
+        ids.len()
     }
 
     /// An Act device's Stop: what [`interrupt_returning`](Self::interrupt_returning)
