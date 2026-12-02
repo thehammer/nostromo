@@ -296,8 +296,6 @@ final class AuthoredPrRowView: NSView {
     /// `Perri ✓`: Perri's verdict, never truncated, at the end of the review line.
     let perriLabel = plainLabel(font: .systemFont(ofSize: 11, weight: .semibold), color: AuthoredPrsPalette.muted, truncates: false)
     let conflictsLabel = plainLabel(font: .systemFont(ofSize: 11, weight: .semibold), color: AuthoredPrsPalette.warning, truncates: false)
-    /// The verdict and the conflicts badge, side by side after the review text; a hidden one takes no room.
-    private let badgeStack = NSStackView()
     /// Merge (or Merging…, Merged): only on an open READY row, and only when the daemon can merge. Its width is
     /// the same in every state, so the row does not shift as the state changes.
     let mergeButton = NSButton()
@@ -363,14 +361,6 @@ final class AuthoredPrRowView: NSView {
         conflictsLabel.setContentCompressionResistancePriority(.init(999), for: .horizontal)
         conflictsLabel.setContentHuggingPriority(.required, for: .horizontal)
         conflictsLabel.isHidden = true
-        badgeStack.orientation = .horizontal
-        badgeStack.spacing = 8
-        badgeStack.detachesHiddenViews = true
-        badgeStack.translatesAutoresizingMaskIntoConstraints = false
-        badgeStack.setContentHuggingPriority(.required, for: .horizontal)
-        badgeStack.setContentCompressionResistancePriority(.init(999), for: .horizontal)
-        badgeStack.addArrangedSubview(perriLabel)
-        badgeStack.addArrangedSubview(conflictsLabel)
         mergeButton.bezelStyle = .rounded
         mergeButton.controlSize = .small
         mergeButton.font = .systemFont(ofSize: 11)
@@ -420,7 +410,8 @@ final class AuthoredPrRowView: NSView {
         noticeStack.isHidden = true
         addSubview(checksLabel)
         addSubview(reviewLabel)
-        addSubview(badgeStack)
+        addSubview(perriLabel)
+        addSubview(conflictsLabel)
         addSubview(tellButton)
         addSubview(mergeButton)
 
@@ -441,8 +432,9 @@ final class AuthoredPrRowView: NSView {
             reviewLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: indent),
             reviewLabel.heightAnchor.constraint(equalToConstant: Self.lineHeight),
             // The verdict follows the review text and never truncates: the review line gives way to it.
-            badgeStack.leadingAnchor.constraint(equalTo: reviewLabel.trailingAnchor, constant: 8),
-            badgeStack.centerYAnchor.constraint(equalTo: reviewLabel.centerYAnchor),
+            perriLabel.leadingAnchor.constraint(equalTo: reviewLabel.trailingAnchor, constant: 8),
+            perriLabel.centerYAnchor.constraint(equalTo: reviewLabel.centerYAnchor),
+            conflictsLabel.centerYAnchor.constraint(equalTo: reviewLabel.centerYAnchor),
 
             last.topAnchor.constraint(equalTo: reviewLabel.bottomAnchor),
             last.leadingAnchor.constraint(equalTo: leadingAnchor, constant: indent),
@@ -633,10 +625,16 @@ final class AuthoredPrRowView: NSView {
             lastStack.trailingAnchor.constraint(equalTo: edge, constant: gap),
             noticeStack.trailingAnchor.constraint(equalTo: edge, constant: gap),
         ]
-        if perriLabel.isHidden && conflictsLabel.isHidden {
+        // The conflicts badge follows the verdict when there is one, else the review text.
+        let last: NSView = !conflictsLabel.isHidden ? conflictsLabel : perriLabel
+        if conflictsLabel.isHidden && perriLabel.isHidden {
             constraints.append(reviewLabel.trailingAnchor.constraint(equalTo: edge, constant: gap))
         } else {
-            constraints.append(badgeStack.trailingAnchor.constraint(lessThanOrEqualTo: edge, constant: gap))
+            constraints.append(last.trailingAnchor.constraint(lessThanOrEqualTo: edge, constant: gap))
+        }
+        if !conflictsLabel.isHidden {
+            let anchor = perriLabel.isHidden ? reviewLabel.trailingAnchor : perriLabel.trailingAnchor
+            constraints.append(conflictsLabel.leadingAnchor.constraint(equalTo: anchor, constant: 8))
         }
         trailingEdge = constraints
         NSLayoutConstraint.activate(constraints)
