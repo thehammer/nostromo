@@ -1,6 +1,6 @@
 //! The MCP `instructions` a Nostromo-spawned session gets carry one line about
 //! Mother job notices (MF2a-10, SR4), and the whole text stays within its
-//! budget: at most 25 lines and `MAX_INSTRUCTIONS_CHARS` (3,200) characters,
+//! budget: at most 25 lines and `MAX_INSTRUCTIONS_CHARS` (3,350) characters,
 //! with or without the dynamic tracker line.
 
 use nostromo::mcp::instructions::{nostromo_instructions, MAX_INSTRUCTIONS_CHARS};
@@ -42,8 +42,8 @@ fn the_instructions_carry_the_notice_line_on_one_line() {
 }
 
 #[test]
-fn the_budget_is_3200_characters() {
-    assert_eq!(MAX_INSTRUCTIONS_CHARS, 3_200);
+fn the_budget_is_3350_characters() {
+    assert_eq!(MAX_INSTRUCTIONS_CHARS, 3_350);
 }
 
 #[test]

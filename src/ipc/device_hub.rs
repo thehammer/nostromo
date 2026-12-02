@@ -862,6 +862,7 @@ impl DeviceHub {
             msg,
             ClientMsg::DeviceActSend { .. }
                 | ClientMsg::DeviceActStop { .. }
+                | ClientMsg::DeviceActAnswer { .. }
                 | ClientMsg::DeviceActStatus { .. }
         ) {
             self.act.handle(self, device_id, msg);

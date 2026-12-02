@@ -462,6 +462,19 @@ impl PaneRegistry {
         source: &str,
         params: Option<serde_json::Value>,
     ) {
+        self.bind_source_authored(tag, pane_id, source, params, None);
+    }
+
+    /// [`bind_source_with_params`](Self::bind_source_with_params) recording
+    /// who bound it (see [`SourceBinding::author`]).
+    pub fn bind_source_authored(
+        &mut self,
+        tag: &str,
+        pane_id: &str,
+        source: &str,
+        params: Option<serde_json::Value>,
+        author: Option<crate::ipc::protocol::PaneAuthor>,
+    ) {
         if pane_id == REPL_PANE_ID {
             debug!(tag, pane_id, "bind_source: refusing to bind the repl pane");
             return;
@@ -478,6 +491,7 @@ impl PaneRegistry {
             SourceBinding {
                 source: source.to_string(),
                 params,
+                author,
             },
         );
         self.persist();
@@ -1282,6 +1296,14 @@ pub struct SourceBinding {
     pub source: String,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub params: Option<serde_json::Value>,
+    /// Who bound the pane, with their audience as it was when they did (T7):
+    /// every repaint of this pane (the broadcaster, a restart repaint, an
+    /// attach replay) carries it on the frame, so content an agent in a
+    /// sensitive focus caused to be shown never reaches a network peer, and
+    /// the author's focus becoming ordinary later does not release it.
+    /// `None`: the daemon bound it itself.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub author: Option<crate::ipc::protocol::PaneAuthor>,
 }
 
 impl SourceBinding {
@@ -1290,6 +1312,7 @@ impl SourceBinding {
         Self {
             source: source.into(),
             params: None,
+            author: None,
         }
     }
 }
@@ -2725,6 +2748,7 @@ mod tests {
             Some(&SourceBinding {
                 source: "some.source".to_string(),
                 params: Some(serde_json::json!({ "path": "a.rs" })),
+                author: None,
             }),
             "a V3 binding's params must round-trip, not just its source"
         );

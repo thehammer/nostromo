@@ -19,6 +19,20 @@ pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
 pub const MIN_SEARCH_GAP: Duration = Duration::from_secs(60);
 /// Relay events for one PR inside this window become one read.
 pub const RELAY_COALESCE: Duration = Duration::from_secs(2);
+/// After a merge into a base branch, merge-ready PRs on it are checked for
+/// conflicts this long later: GitHub recomputes `mergeable` lazily and a read
+/// at once mostly says `UNKNOWN`.
+pub const MERGE_SETTLE: Duration = Duration::from_secs(5);
+/// At most one merge-triggered re-check of a repo and base goes out per this
+/// long; a merge inside the window moves the pending check to its end rather
+/// than adding one. The conflict fact is at most this stale (plus the settle).
+pub const CHECK_COALESCE: Duration = Duration::from_secs(120);
+
+/// How many of a posture's hourly poll requests mergeability reads may use;
+/// the rest stays for discovery and detail reads.
+pub fn check_cap(poll_cap: usize) -> usize {
+    poll_cap / 2
+}
 /// A merged or closed PR stays in the list this long.
 pub const LINGER: Duration = Duration::from_secs(60);
 /// A rejected token is retried after this long, or sooner if demand changes.
@@ -581,6 +595,10 @@ mod tests {
     fn the_documented_constants_hold() {
         assert_eq!(MIN_SEARCH_GAP, Duration::from_secs(60));
         assert_eq!(RELAY_COALESCE, Duration::from_secs(2));
+        assert_eq!(MERGE_SETTLE, Duration::from_secs(5));
+        assert_eq!(CHECK_COALESCE, Duration::from_secs(120));
+        assert_eq!(check_cap(120), 60);
+        assert_eq!(check_cap(20), 10);
         assert_eq!(LINGER, Duration::from_secs(60));
         assert_eq!(TOKEN_RETRY, Duration::from_secs(1800));
         assert_eq!(HOUR, Duration::from_secs(3600));

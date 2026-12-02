@@ -48,6 +48,13 @@ public struct AuthoredPrPerriBadge: Equatable, Sendable {
     public var isMuted: Bool
 }
 
+/// The "Conflicts" badge on an open row GitHub reports as conflicting with its base.
+public struct AuthoredPrConflictsBadge: Equatable, Sendable {
+    public var text: String
+    public var tooltip: String
+    public var accessibilityLabel: String
+}
+
 // MARK: - Merge button
 
 /// What one attempt to merge a row has come to. `head` is the head short sha of the row the person saw.
@@ -129,6 +136,15 @@ extension AuthoredPrsPresentation {
 
     /// Perri's verdict on `pr` as a badge; nil when there is none worth showing (no verdict, one this build does not
     /// know, a non-approval of an older version, or a PR that is not open).
+    public static func conflictsBadge(_ pr: AuthoredPr, timeZone: TimeZone = .current) -> AuthoredPrConflictsBadge {
+        let base = pr.baseRef ?? "the base branch"
+        let checked = pr.conflictsCheckedAt.map { " (checked \(clock($0, timeZone: timeZone)))" } ?? ""
+        return AuthoredPrConflictsBadge(
+            text: "Conflicts",
+            tooltip: "GitHub reports merge conflicts with \(base)\(checked). Update the branch to resolve them.",
+            accessibilityLabel: "Has merge conflicts")
+    }
+
     public static func perriBadge(_ pr: AuthoredPr, now: Date) -> AuthoredPrPerriBadge? {
         guard pr.lifecycle == .open, let perri = pr.perri else { return nil }
         let when = perri.at.map { " \(age(from: $0, now: now)) ago" } ?? ""
@@ -258,6 +274,7 @@ extension AuthoredPrsPresentation {
         switch mergeReadiness(pr, queueSupported: queueSupported) {
         case .ready: return nil
         case .draft: return "Draft"
+        case .hasConflicts: return "Has merge conflicts: update the branch"
         case .checksNotGreen: return "Checks not green"
         case .humanApprovalMissing: return "Waiting for human approval"
         case .perriNotApproved(.none): return "Needs Perri's review"

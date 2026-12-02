@@ -18,6 +18,7 @@ pub mod list_views;
 pub mod mother;
 pub mod mother_mutators;
 pub mod nostromo_meta;
+pub mod pane_scope;
 pub mod perri;
 pub mod perri_mutators;
 pub mod perri_verdict;
@@ -382,12 +383,12 @@ pub fn tool_descriptors() -> Vec<Value> {
         // ── Phase 3: pane / view mutations ────────────────────────────────
         json!({
             "name": "nostromo.set_pane_content",
-            "description": "Set the content of a named pane within a view. Errors: unknown_view, unknown_pane, readonly_pane, not_supported.",
+            "description": "Set the content of a named pane in your own focus. Acts on YOUR OWN focus only: `view_id` must be your own focus (get_self returns it); another focus is refused with not_your_focus and nothing changes. Errors: not_your_focus, unidentified_caller, unknown_view, unknown_pane, readonly_pane, not_supported.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "view_id": { "type": "string", "description": "View id (e.g. 'perri', 'fred')" },
-                    "pane_id": { "type": "string", "description": "Pane id within the view (e.g. 'diff', 'mailbox')" },
+                    "view_id": { "type": "string", "description": "Your own focus (the view id get_self returns). Another focus is refused with not_your_focus." },
+                    "pane_id": { "type": "string", "description": "Pane id within your focus (e.g. 'diff', 'mailbox')" },
                     "content": {
                         "type": "object",
                         "description": "{ type: 'text', text: '...' } or { type: 'json_snapshot', value: ... }"
@@ -398,11 +399,11 @@ pub fn tool_descriptors() -> Vec<Value> {
         }),
         json!({
             "name": "nostromo.set_pane_layout",
-            "description": "Update a view's pane-split ratios. Ratios are view-specific JSON (e.g. { top_row: 0.6, queue: 0.4 } for Perri).",
+            "description": "Update your own focus's pane-split ratios. Ratios are view-specific JSON (e.g. { top_row: 0.6, queue: 0.4 }). Acts on YOUR OWN focus only: another focus is refused with not_your_focus.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "view_id": { "type": "string" },
+                    "view_id": { "type": "string", "description": "Your own focus; another focus is refused with not_your_focus" },
                     "ratios": { "type": "object", "description": "View-specific ratio keys and values (0.1–0.9)" }
                 },
                 "required": ["view_id", "ratios"]
@@ -411,11 +412,11 @@ pub fn tool_descriptors() -> Vec<Value> {
         // ── agent-driven pane layout (Phase 1) ─────────────────────────────
         json!({
             "name": "nostromo.create_pane",
-            "description": "Add a named pane to the calling focus by splitting an existing pane in a stated direction. The new pane becomes addressable by its agent-chosen pane_id in subsequent content/layout/focus calls. Errors: unknown_view, unknown_pane, duplicate_pane, invalid_position.",
+            "description": "Add a named pane to the calling focus by splitting an existing pane in a stated direction. The new pane becomes addressable by its agent-chosen pane_id in subsequent content/layout/focus calls. Acts on YOUR OWN focus only. Errors: not_your_focus, unknown_view, unknown_pane, duplicate_pane, invalid_position.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "view_id":     { "type": "string", "description": "Focus/view id (e.g. 'mother'); omit to target the caller's own focus" },
+                    "view_id":     { "type": "string", "description": "Your own focus; omit it. Another focus is refused with not_your_focus." },
                     "pane_id":     { "type": "string", "description": "Agent-chosen id for the new pane (e.g. 'jobs', 'diff')" },
                     "position":    { "type": "string", "enum": ["split_left", "split_right", "split_above", "split_below"], "description": "Direction to split relative_to" },
                     "relative_to": { "type": "string", "description": "Existing pane id to split (e.g. 'repl')" }
@@ -425,18 +426,18 @@ pub fn tool_descriptors() -> Vec<Value> {
         }),
         json!({
             "name": "nostromo.reset_panes",
-            "description": "Tear the calling focus back down to a single REPL pane. Used by a restarting agent before rebuilding its workspace from scratch. Error: unknown_view.",
+            "description": "Tear the calling focus back down to a single REPL pane. Used by a restarting agent before rebuilding its workspace from scratch. Acts on YOUR OWN focus only. Errors: not_your_focus, unknown_view.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "view_id": { "type": "string", "description": "Focus/view id; omit to target the caller's own focus" }
+                    "view_id": { "type": "string", "description": "Your own focus; omit it. Another focus is refused with not_your_focus." }
                 },
                 "required": []
             }
         }),
         json!({
             "name": "nostromo.apply_layout",
-            "description": "Resolve a declarative pane-layout schema — named (with on-disk override precedence at ~/.nostromo/layouts/<name>.yaml, else a compiled-in default) or inline (tree + panes) — build the pane tree, fetch each pane's bound data source server-side (no LLM involvement), and broadcast the result in one round trip: one FocusLayout plus one PaneContent per non-repl pane. Provide either `name` or `tree`+`panes`, not both. Errors: unknown_layout, unknown_source, invalid_content_kind, invalid_schema, invalid_args, unidentified_caller, not_supported, plus PaneRegistry codes (unknown_view, invalid_layout).",
+            "description": "Resolve a declarative pane-layout schema — named (with on-disk override precedence at ~/.nostromo/layouts/<name>.yaml, else a compiled-in default) or inline (tree + panes) — build the pane tree, fetch each pane's bound data source server-side (no LLM involvement), and broadcast the result in one round trip: one FocusLayout plus one PaneContent per non-repl pane. Provide either `name` or `tree`+`panes`, not both. Acts on YOUR OWN focus only. Errors: not_your_focus, unknown_layout, unknown_source, invalid_content_kind, invalid_schema, invalid_args, unidentified_caller, not_supported, plus PaneRegistry codes (unknown_view, invalid_layout).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -449,14 +450,14 @@ pub fn tool_descriptors() -> Vec<Value> {
                         "type": "object",
                         "description": "Inline per-pane bindings: { <pane_id>: { source?, content_kind, placeholder? } }. Used with `tree`."
                     },
-                    "view_id": { "type": "string", "description": "Focus/view id to apply the layout to; omit to target the caller's own focus" }
+                    "view_id": { "type": "string", "description": "Your own focus; omit it. Another focus is refused with not_your_focus." }
                 },
                 "required": []
             }
         }),
         json!({
             "name": "nostromo.refresh_pane_content",
-            "description": "Refresh one pane's content from a registered server-side data source — the daemon fetches and shapes the data itself, so you never hand-build the payload. Use this to pull a known source (e.g. perri.list_pr_queue) into your own pane; use set_pane_content instead to push content you authored yourself (freeform text, an error, an explicit loading state). Content only: emits one PaneContent broadcast, never re-declares geometry, so an operator's dragged split ratios survive. Shows a transient Loading state then the fetched content in one call. A refusal (a line past EOF, a path that does not exist, an unresolvable revision) leaves a pane that already has content untouched. Errors: unknown_source, fetch_failed, invalid_params, unknown_path, path_escapes_root, not_utf8, anchor_beyond_eof, invalid_emphasis_range, unresolvable_revision, unidentified_caller, invalid_args, not_supported.",
+            "description": "Refresh one pane's content from a registered server-side data source — the daemon fetches and shapes the data itself, so you never hand-build the payload. Use this to pull a known source (e.g. perri.list_pr_queue) into a pane of your own focus; use set_pane_content instead to push content you authored yourself (freeform text, an error, an explicit loading state). Content only: emits one PaneContent broadcast, never re-declares geometry, so an operator's dragged split ratios survive. Shows a transient Loading state then the fetched content in one call. A refusal (a line past EOF, a path that does not exist, an unresolvable revision) leaves a pane that already has content untouched. Acts on YOUR OWN focus only. Errors: not_your_focus, unknown_source, fetch_failed, invalid_params, unknown_path, path_escapes_root, not_utf8, anchor_beyond_eof, invalid_emphasis_range, unresolvable_revision, unidentified_caller, invalid_args, not_supported.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -464,7 +465,7 @@ pub fn tool_descriptors() -> Vec<Value> {
                     "source":      { "type": "string", "description": "Registered fetcher name from the same closed registry apply_layout uses: 'perri.list_pr_queue', 'perri.get_current_pr', 'perri.get_pr_diff', 'nostromo.get_file'" },
                     "params":      { "type": "object", "description": "Source-specific arguments, persisted with the binding so a daemon restart repaints the same thing. nostromo.get_file: { path (required, repo-relative), revision? ('working', a git rev, or omit for the PR-under-review head SHA), anchor_line?, emphasis?: [{start,end}], reason? }. perri.get_pr_diff: { anchor?: {kind:'line', path?, line}, emphasis?: [{kind:'line_range', path?, start, end}], reason? }. The other two sources take none." },
                     "placeholder": { "type": "string", "description": "Shown as text when the source yields empty/null data (e.g. no PR currently loaded)" },
-                    "view_id":     { "type": "string", "description": "Focus/view id owning the pane; omit to target the caller's own focus" }
+                    "view_id":     { "type": "string", "description": "Your own focus; omit it. Another focus is refused with not_your_focus." }
                 },
                 "required": ["pane_id", "source"]
             }
@@ -557,13 +558,13 @@ pub fn tool_descriptors() -> Vec<Value> {
         // ── Phase 3: Perri mutations ───────────────────────────────────────
         json!({
             "name": "perri.load_pr",
-            "description": "Pin a pull request as *one focus's* PR under review (W7), not the machine's: the queue marks its row. In a Perri focus it opens no view (no tab, no pane; the reply carries `views_opened: false`) — the user opens Conversation, Diff or Ticket from the queue row. Writes that focus's pin file and triggers the native watcher. Pushes the diff pane's content itself (your `highlights`, if given, become the pane's final content; otherwise a Loading state followed by a server-rendered PR summary once the refetch catches up — bounded by a settle timeout), and moves the agent-scoped selected index to this PR if it's in the current queue. If the refetch does not settle, the result carries BOTH `pending` and `retryable` plus a human-readable `detail` — branch on `retryable`, not on `pending`: `{ \"pending\": true, \"retryable\": true }` means the settle timeout elapsed and the fetch may yet land (asking again later is reasonable), while `{ \"pending\": false, \"retryable\": false }` means the PR source task is gone, so nothing is in flight and retrying can never help — stop. A settled refetch (the normal case) has neither field. `ok` is true in every one of those cases: the pin was written and the panes were painted. Errors: invalid_args, unidentified_caller (no `view_id` and no usable pty_id; a pin belonging to no focus would paint nothing while reporting success), not_supported (no daemon, or Perri's state dir isn't configured), io_error.",
+            "description": "Pin a pull request as *one focus's* PR under review (W7), not the machine's: the queue marks its row. In a Perri focus it opens no view (no tab, no pane; the reply carries `views_opened: false`) — the user opens Conversation, Diff or Ticket from the queue row. Writes that focus's pin file and triggers the native watcher. Pushes the diff pane's content itself (your `highlights`, if given, become the pane's final content, which makes it a pane write: it is allowed only in your own focus, else refused `not_your_focus`, and `unidentified_caller` when the daemon cannot place you; without `highlights` any focus may be loaded; otherwise a Loading state followed by a server-rendered PR summary once the refetch catches up — bounded by a settle timeout), and moves the agent-scoped selected index to this PR if it's in the current queue. If the refetch does not settle, the result carries BOTH `pending` and `retryable` plus a human-readable `detail` — branch on `retryable`, not on `pending`: `{ \"pending\": true, \"retryable\": true }` means the settle timeout elapsed and the fetch may yet land (asking again later is reasonable), while `{ \"pending\": false, \"retryable\": false }` means the PR source task is gone, so nothing is in flight and retrying can never help — stop. A settled refetch (the normal case) has neither field. `ok` is true in every one of those cases: the pin was written and the panes were painted. Errors: invalid_args, unidentified_caller (no `view_id` and no usable pty_id; a pin belonging to no focus would paint nothing while reporting success), not_supported (no daemon, or Perri's state dir isn't configured), io_error.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "number": { "type": "integer", "description": "PR number (> 0)" },
                     "repo": { "type": "string", "description": "Repository in 'owner/repo' format" },
-                    "highlights": { "type": "string", "description": "Optional review notes or highlight context" },
+                    "highlights": { "type": "string", "description": "Optional review notes or highlight context. Becomes the pane's content, so it is accepted only when the target is your own focus (not_your_focus otherwise)" },
                     "view_id": { "type": "string", "description": "Daemon-hosted only: focus/view id owning the diff pane; omit to target the caller's own focus" }
                 },
                 "required": ["number", "repo"]
@@ -694,7 +695,7 @@ pub fn tool_descriptors() -> Vec<Value> {
         // ── decision modals (W6) ────────────────────────────────────────────
         json!({
             "name": "nostromo.ask_decision",
-            "description": "Pose a decision as a modal over the window and block until the operator answers, dismisses it, or the call times out. Not a content channel: there is no free-form content field — only a bounded prompt, an optional bounded detail string, and 2+ labelled choices. Returns { ok: true, choice_id } when the operator picks an option, or { ok: true, outcome: \"dismissed\" } when the modal is dismissed without choosing (a distinct outcome, not a default choice). Errors: invalid_args (fewer than two choices, duplicate choice ids, an empty/over-long prompt, detail, or label), no_operator (no client is subscribed to receive it — returned immediately rather than blocking), timeout (nobody answered within timeout_secs), cancelled (the asking session died while this call was outstanding), not_supported (no daemon).",
+            "description": "Pose a decision as a modal over the window and block until the operator answers, dismisses it, or the call times out. Not a content channel: there is no free-form content field — only a bounded prompt, an optional bounded detail string, and 2+ labelled choices. Returns { ok: true, choice_id } when the operator picks an option, or { ok: true, outcome: \"dismissed\" } when the modal is dismissed without choosing (a distinct outcome, not a default choice). Errors: invalid_args (fewer than two choices, duplicate choice ids, an empty/over-long prompt, detail, or label), no_operator (no client is subscribed to receive it — returned immediately rather than blocking), timeout (nobody answered within timeout_secs), cancelled (the asking session died while this call was outstanding), not_your_focus (the modal is always asked in your own focus), not_supported (no daemon).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -714,7 +715,7 @@ pub fn tool_descriptors() -> Vec<Value> {
                         }
                     },
                     "context_pane_id": { "type": "string", "description": "Optional reference to a pane already showing relevant context — never content itself" },
-                    "view_id": { "type": "string", "description": "Focus/view id to attach the modal to; omit to target the caller's own focus" },
+                    "view_id": { "type": "string", "description": "Your own focus; omit it. A modal for another focus is refused with not_your_focus." },
                     "timeout_secs": { "type": "integer", "description": "Seconds to wait for an answer before returning timeout (default 300, capped at 3600)" }
                 },
                 "required": ["prompt", "choices"]

@@ -665,6 +665,27 @@ pub(super) fn drain_for_stop(
     dropped
 }
 
+/// Take the device-origin entries out of a session's queue (the Mac switched
+/// that focus's device messages off): each sender hears `StoppedOnHost`, the
+/// same as under a Stop. Typed and app entries stay. Returns the dropped ids.
+pub(super) fn drain_device_entries(shared: &Shared) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut pending = lock_recover(&shared.pending);
+    let mut kept = std::collections::VecDeque::with_capacity(pending.len());
+    for m in pending.drain(..) {
+        if matches!(m.kind, EntryKind::Device { .. }) {
+            if let Some(hook) = &m.on_outcome {
+                hook.fire(DeviceOutcome::StoppedOnHost);
+            }
+            ids.push(m.id);
+        } else {
+            kept.push_back(m);
+        }
+    }
+    *pending = kept;
+    ids
+}
+
 // ── the manager's side ────────────────────────────────────────────────────────
 
 impl SessionManager {

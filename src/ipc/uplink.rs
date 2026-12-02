@@ -32,7 +32,10 @@ use tracing::{debug, error, info, warn};
 use crate::config::SatelliteSetup;
 use crate::ipc::act::acceptances::{self, AcceptError, AcceptanceStore};
 use crate::ipc::act::activity_log::ActivityLog;
-use crate::ipc::act::executor::{ActExecutor, ActTarget, StopResult};
+use crate::ipc::act::attach_view::{self, AttachView, ViewInput};
+use crate::ipc::act::executor::{
+    ActExecutor, ActTarget, CardView, HeldQuestion, LaterTurn, StopResult,
+};
 use crate::ipc::chat_safe::{chat_safe, is_chat_safe};
 use crate::ipc::devices::{Egress, SatelliteAdmin};
 use crate::ipc::peer::{
@@ -46,6 +49,7 @@ use crate::ipc::router::{
     ingest_from_satellite, server_msg_host, server_msg_tag, MsgTag, SatelliteRecord,
 };
 use crate::ipc::server::{message_matches_topics, LocalDispatch};
+use crate::ipc::stream_json::TurnBlock;
 use crate::ipc::uplink_wire::UplinkFrame;
 
 use super::ws::FEATURE_UPLINK;
@@ -198,6 +202,13 @@ impl PhiScope {
         self.known.contains(tag)
     }
 
+    /// Is this tag's focus PHI-scoped, by what the registry says? Unlike
+    /// [`PhiScope::tag_is_shareable`] a tag the registry does not hold is not
+    /// PHI here: this answers "is it known to be PHI", for stamping an author.
+    pub fn tag_is_phi(&self, tag: &str) -> bool {
+        self.phi.contains(tag)
+    }
+
     pub fn tag_is_shareable(&self, tag: &str) -> bool {
         self.known.contains(tag) && !self.phi.contains(tag)
     }
@@ -264,6 +275,18 @@ impl PhiScope {
                 host,
             }),
             other => {
+                // Pane content is as private as the stricter of its pane's
+                // focus and its author's (T7): an author the registry does not
+                // hold, or whose focus is PHI-scoped, keeps the frame home.
+                if let ServerMsg::PaneContent {
+                    author: Some(author),
+                    ..
+                } = &other
+                {
+                    if !self.tag_is_shareable(&author.tag) {
+                        return None;
+                    }
+                }
                 match server_msg_tag(&other) {
                     MsgTag::Tag(tag) if !self.tag_is_shareable(tag) => return None,
                     // A focus-scoped frame with no tag cannot be classified.
@@ -520,6 +543,15 @@ impl Forwarder {
         } else {
             msg
         };
+        // The Act tier's attach frames are held to the same trimming: one that
+        // `chat_safe` would still change is withheld, never sent.
+        if matches!(
+            msg,
+            ServerMsg::SessionApprovalStall { .. } | ServerMsg::SessionQuestionState { .. }
+        ) && !is_chat_safe(&msg, &self.host)
+        {
+            return None;
+        }
         // The primary drops a transcript frame `chat_safe` would still change.
         // Never send one: say the phone's copy must start over instead.
         if let Some(tag) = transcript_tag {
@@ -733,6 +765,19 @@ pub struct UplinkRelay {
     executor: std::sync::OnceLock<Arc<ActExecutor>>,
 }
 
+/// `FocusDevicePresence` for `tag`: the names of the devices present on it.
+fn presence_frame(present: &HashMap<String, (String, String)>, tag: &str) -> ServerMsg {
+    let devices: std::collections::BTreeSet<String> = present
+        .values()
+        .filter(|(t, _)| t == tag)
+        .map(|(_, name)| name.clone())
+        .collect();
+    ServerMsg::FocusDevicePresence {
+        tag: tag.to_string(),
+        devices: devices.into_iter().collect(),
+    }
+}
+
 /// The acceptance store, and the local operator-app connections that follow it.
 /// `store` is `None` on a `work` satellite (it ignores a roster and never
 /// reports) and when the file on disk could not be read.
@@ -740,6 +785,9 @@ pub struct UplinkRelay {
 struct Acceptances {
     store: Option<AcceptanceStore>,
     followers: HashMap<String, LocalTx>,
+    /// The accepted Act devices attached to a focus, by routed attach id:
+    /// `(tag, device name)`. Display only, never authorisation.
+    present: HashMap<String, (String, String)>,
 }
 
 impl UplinkRelay {
@@ -809,13 +857,75 @@ impl UplinkRelay {
         }
     }
 
-    /// A local operator-app connection follows acceptance changes.
+    /// A local operator-app connection follows acceptance changes (and the
+    /// per-focus switch and device presence, which it is sent as they are now).
     pub fn follow_acceptances(&self, conn_key: &str, tx: &LocalTx) {
+        let mut a = self.acceptances.lock().unwrap();
+        a.followers.insert(conn_key.to_string(), tx.clone());
+        if let Some(store) = &a.store {
+            let _ = tx.send(ServerMsg::FocusDeviceGates {
+                closed: store.closed_tags(),
+            });
+        }
+        for tag in a
+            .present
+            .values()
+            .map(|(t, _)| t.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            let _ = tx.send(presence_frame(&a.present, &tag));
+        }
+    }
+
+    /// Does focus `tag` take device messages right now? (The Mac's per-focus
+    /// switch; open unless switched off.)
+    pub fn device_gate(&self, tag: &str) -> bool {
         self.acceptances
             .lock()
             .unwrap()
-            .followers
-            .insert(conn_key.to_string(), tx.clone());
+            .store
+            .as_ref()
+            .is_none_or(|s| s.device_gate(tag))
+    }
+
+    /// The Mac switches device messages on or off for `tag`: in effect at once,
+    /// kept across a restart, and shown to the local operator apps. Answers the
+    /// focuses now switched off.
+    pub fn set_focus_gate(&self, tag: &str, open: bool) -> Result<Vec<String>, &'static str> {
+        let mut a = self.acceptances.lock().unwrap();
+        let Some(store) = a.store.as_mut() else {
+            return Err("not_available");
+        };
+        // A failed save leaves the change in memory (like a withdrawal).
+        let saved = store.set_focus_gate(tag, open);
+        let closed = store.closed_tags();
+        for tx in a.followers.values() {
+            let _ = tx.send(ServerMsg::FocusDeviceGates {
+                closed: closed.clone(),
+            });
+        }
+        match saved {
+            Ok(()) | Err(AcceptError::NotSaved) => Ok(closed),
+            Err(e) => Err(e.reason()),
+        }
+    }
+
+    /// An accepted Act device attached to `tag` through routed attach `id`.
+    fn device_present(&self, id: &str, tag: &str, device_name: &str) {
+        let mut a = self.acceptances.lock().unwrap();
+        a.present
+            .insert(id.to_string(), (tag.to_string(), device_name.to_string()));
+        let frame = presence_frame(&a.present, tag);
+        a.followers.retain(|_, tx| tx.send(frame.clone()).is_ok());
+    }
+
+    /// Routed attach `id` ended: its device is no longer present.
+    fn device_gone(&self, id: &str) {
+        let mut a = self.acceptances.lock().unwrap();
+        if let Some((tag, _)) = a.present.remove(id) {
+            let frame = presence_frame(&a.present, &tag);
+            a.followers.retain(|_, tx| tx.send(frame.clone()).is_ok());
+        }
     }
 
     /// Whether `device_id` is accepted on this Mac now (see `AcceptanceStore::is_accepted`).
@@ -1980,8 +2090,8 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
                     Some(Ok(Message::Text(t))) => {
                         match serde_json::from_str::<UplinkFrame>(&t) {
                             Ok(UplinkFrame::Server { msg }) => env.relay.from_primary(msg),
-                            Ok(UplinkFrame::Request { id, msg, .. }) => {
-                                handle_request(env, shared, &mut session.routed, &out_tx, personal, id, msg);
+                            Ok(UplinkFrame::Request { id, msg, device_id }) => {
+                                handle_request_from(env, shared, &mut session.routed, &out_tx, personal, id, msg, device_id);
                             }
                             Ok(UplinkFrame::Act { device_id, msg, .. }) => match &session.act_tx {
                                 Some(tx) => {
@@ -2098,6 +2208,86 @@ impl ActTarget for SatelliteTarget {
         sh.forwarder.attach_allowed(tag)
     }
 
+    fn device_gate(&self, tag: &str) -> bool {
+        self.relay.upgrade().is_some_and(|r| r.device_gate(tag))
+    }
+
+    fn held_question(&self, tag: &str, tool_use_id: &str) -> Option<HeldQuestion> {
+        let held = self
+            .dispatch
+            .held_approvals(tag)
+            .into_iter()
+            .find(|w| w.tool_use_id == tool_use_id)?;
+        let question = crate::approvals::broker::is_answerable_question(&held)
+            .then(|| crate::approvals::questions::parse_questions(&held.input))
+            .flatten()
+            .and_then(|mut q| {
+                (q.len() == 1 && !q[0].multi_select).then(|| {
+                    let q = q.remove(0);
+                    (q.question, q.options.into_iter().map(|o| o.label).collect())
+                })
+            });
+        Some(HeldQuestion { question })
+    }
+
+    fn answer_held(
+        &self,
+        tag: &str,
+        tool_use_id: &str,
+        answers: Vec<crate::approvals::wire::QuestionAnswer>,
+        device_name: &str,
+    ) -> crate::approvals::broker::DeviceAnswerResult {
+        self.dispatch
+            .answer_from_device(tag, tool_use_id, answers, device_name)
+    }
+
+    fn card(&self, tag: &str, turn_id: &str, block_index: u32) -> Option<CardView> {
+        let turns = self
+            .dispatch
+            .recent_turns(tag, crate::ipc::stream_json::SCROLLBACK_TURNS);
+        let at = turns.iter().position(|t| t.id == turn_id)?;
+        let TurnBlock::AskQuestion {
+            options,
+            multi_select,
+            tool_use_id,
+            ..
+        } = turns[at].blocks.get(block_index as usize)?
+        else {
+            return None;
+        };
+        let later = attach_view::later_user_turn(&turns, at)
+            .map(|t| LaterTurn {
+                device: t.sent_from.as_ref().map(|s| s.device_name.clone()),
+                text: t.user_input.clone(),
+            })
+            // A reply typed on the Mac that still waits in the queue is an
+            // answer too (it will be the next turn).
+            .or_else(|| {
+                self.dispatch
+                    .queued_typed_texts(tag)
+                    .into_iter()
+                    .find(|text| options.iter().any(|o| &o.label == text))
+                    .map(|text| LaterTurn { device: None, text })
+            })
+            // A card that is a tool call whose result is already in was answered
+            // (on the Mac, in the approval form): nothing is left to answer.
+            .or_else(|| {
+                tool_use_id
+                    .as_deref()
+                    .filter(|id| attach_view::has_result(&turns, id))
+                    .map(|_| LaterTurn {
+                        device: None,
+                        text: String::new(),
+                    })
+            });
+        Some(CardView {
+            options: options.iter().map(|o| o.label.clone()).collect(),
+            multi_select: *multi_select,
+            tool_use_id: tool_use_id.clone(),
+            later,
+        })
+    }
+
     fn focus_label(&self, tag: &str) -> Option<String> {
         self.dispatch
             .focus_registry()
@@ -2169,6 +2359,8 @@ impl RoutedReads {
     }
 }
 
+/// [`handle_request_from`] for a request that names no device.
+#[cfg(test)]
 fn handle_request(
     env: &Env,
     shared: &Arc<Mutex<Shared>>,
@@ -2177,6 +2369,21 @@ fn handle_request(
     personal: bool,
     id: String,
     msg: ClientMsg,
+) {
+    handle_request_from(env, shared, routed, out, personal, id, msg, None);
+}
+
+/// Run one routed read, from paired device `device_id` when the primary names one.
+#[allow(clippy::too_many_arguments)]
+fn handle_request_from(
+    env: &Env,
+    shared: &Arc<Mutex<Shared>>,
+    routed: &mut RoutedReads,
+    out: &mpsc::Sender<UplinkFrame>,
+    personal: bool,
+    id: String,
+    msg: ClientMsg,
+    device_id: Option<String>,
 ) {
     // Only a `personal` satellite answers, and only the six read verbs. A
     // `DecisionAnswer`, `ApprovalAnswer`, `MotherResume`, ... is never run.
@@ -2254,6 +2461,16 @@ fn handle_request(
     if !refused {
         env.dispatch.run_routed(msg, &key, &tx);
     }
+    // A paired device's attach also gets the Act tier's read-only frames; an
+    // accepted Act device is shown as present on the focus while it is attached.
+    let view = (!refused && attach_tag.is_some())
+        .then(|| {
+            device_id.map(|device_id| ActAttach {
+                relay: Arc::clone(&env.relay),
+                device_id,
+            })
+        })
+        .flatten();
     let task = tokio::spawn(serve_routed(RoutedRead {
         rx,
         attach_tag,
@@ -2263,6 +2480,7 @@ fn handle_request(
         shared,
         dispatch,
         key: key_for_task,
+        view,
     }));
     if let Some(old) = routed.live.insert(id, task) {
         old.abort();
@@ -2283,6 +2501,26 @@ struct RoutedRead {
     shared: Arc<Mutex<Shared>>,
     dispatch: LocalDispatch,
     key: String,
+    /// Set for an attach from a paired device: what the Act tier's frames need.
+    view: Option<ActAttach>,
+}
+
+/// The paired device behind a routed attach.
+struct ActAttach {
+    relay: Arc<UplinkRelay>,
+    device_id: String,
+}
+
+/// An accepted Act device is present on a focus for as long as this lives.
+struct PresenceGuard {
+    relay: Arc<UplinkRelay>,
+    id: String,
+}
+
+impl Drop for PresenceGuard {
+    fn drop(&mut self) {
+        self.relay.device_gone(&self.id);
+    }
 }
 
 /// Carry one routed read's frames up the uplink, each through the forwarder,
@@ -2301,8 +2539,24 @@ async fn serve_routed(read: RoutedRead) {
         shared,
         dispatch,
         key,
+        view,
     } = read;
     let attach = attach_tag.is_some();
+    // The frames of the Act tier follow the attach: which of them were sent.
+    let mut act_view = AttachView::default();
+    // Present on the focus while attached, when the device is accepted here.
+    let _present = view
+        .as_ref()
+        .zip(attach_tag.as_deref())
+        .and_then(|(v, tag)| {
+            v.relay.is_accepted(&v.device_id)?;
+            let name = v.relay.device_name(&v.device_id)?;
+            v.relay.device_present(&reply_id, tag, &name);
+            Some(PresenceGuard {
+                relay: Arc::clone(&v.relay),
+                id: reply_id.clone(),
+            })
+        });
     let started = tokio::time::Instant::now();
     // An attach is checked on a timer too, so a focus that turns sensitive
     // while its session is idle stops being served within a tick.
@@ -2312,6 +2566,10 @@ async fn serve_routed(read: RoutedRead) {
     // Set when a reply of this attach could not be queued: the phone's copy has
     // a gap, so the attach ends with `resync` instead.
     let mut gap_since: Option<tokio::time::Instant> = None;
+    // When the Act frames were last worked out. A streamed frame triggers it
+    // only if the last was long enough ago (the first, and every tick, always
+    // do): working it out copies the transcript and reads the broker.
+    let mut act_looked: Option<tokio::time::Instant> = None;
     loop {
         let frame: Option<ServerMsg> = if attach {
             tokio::select! {
@@ -2369,7 +2627,22 @@ async fn serve_routed(read: RoutedRead) {
                 continue;
             }
         }
-        let Some(m) = frame else { continue };
+        let Some(m) = frame else {
+            // A tick: the questions, stalls and gate may have changed with no frame.
+            if let (Some(v), Some(tag)) = (&view, attach_tag.as_deref()) {
+                act_looked = Some(tokio::time::Instant::now());
+                send_act_frames(
+                    &mut act_view,
+                    &v.relay,
+                    &dispatch,
+                    &shared,
+                    &out,
+                    &reply_id,
+                    tag,
+                );
+            }
+            continue;
+        };
         let is_refusal = matches!(m, ServerMsg::Error { .. } | ServerMsg::Withheld { .. });
         let registry = dispatch.focus_registry();
         let filtered = {
@@ -2399,8 +2672,72 @@ async fn serve_routed(read: RoutedRead) {
         if is_refusal || is_refused {
             break;
         }
+        // After the snapshot a new attach starts with, then at most once per
+        // `ACT_FRAMES_MIN_GAP` of streamed frames, and every tick: what changed
+        // in the questions, the stalls and the gate.
+        if let (Some(v), Some(tag)) = (&view, attach_tag.as_deref()) {
+            if act_looked.is_some_and(|t| t.elapsed() < ACT_FRAMES_MIN_GAP) {
+                continue;
+            }
+            act_looked = Some(tokio::time::Instant::now());
+            send_act_frames(
+                &mut act_view,
+                &v.relay,
+                &dispatch,
+                &shared,
+                &out,
+                &reply_id,
+                tag,
+            );
+        }
     }
     dispatch.close_routed(&key);
+}
+
+/// The least time between two workings-out of the Act frames that streamed
+/// frames trigger (a tick always does).
+const ACT_FRAMES_MIN_GAP: Duration = Duration::from_millis(500);
+
+/// Send the Act tier's attach frames that changed since the last time: each
+/// goes through the forwarder like any reply (redacted, capped, stamped).
+fn send_act_frames(
+    view: &mut AttachView,
+    relay: &UplinkRelay,
+    dispatch: &LocalDispatch,
+    shared: &Arc<Mutex<Shared>>,
+    out: &mpsc::Sender<UplinkFrame>,
+    reply_id: &str,
+    tag: &str,
+) {
+    let turns = dispatch.recent_turns(tag, crate::ipc::stream_json::SCROLLBACK_TURNS);
+    let held = dispatch.held_approvals(tag);
+    let endings = dispatch.recent_endings(tag);
+    let host_name = lock_shared(shared).forwarder.host().to_string();
+    let frames = attach_view::project(&ViewInput {
+        tag,
+        turns: &turns,
+        held: &held,
+        endings: &endings,
+        gate_open: relay.device_gate(tag),
+        host_name: &host_name,
+    });
+    for msg in view.changed(frames) {
+        let sent = lock_shared(shared).forwarder.reply(msg.clone());
+        let queued = match sent {
+            Some(m) => out
+                .try_send(UplinkFrame::Reply {
+                    id: reply_id.to_string(),
+                    msg: m,
+                })
+                .is_ok(),
+            // Withheld by the forwarder: nothing to send, nothing to retry.
+            None => true,
+        };
+        if !queued {
+            // The queue is full: send it again on the next look.
+            view.forget(&msg);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3423,6 +3760,7 @@ mod tests {
             content: crate::ipc::protocol::PaneContentWire::Text { text: "hi".into() },
             freshness: None,
             address: None,
+            author: None,
         };
         assert!(f.reply(pane).is_none());
     }
@@ -5034,6 +5372,7 @@ mod tests {
             shared: Arc::clone(&rig.shared),
             dispatch: rig.env.dispatch.clone(),
             key: "uplink:a1".into(),
+            view: None,
         }));
         AttachTask {
             feed,

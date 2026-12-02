@@ -210,6 +210,7 @@ mod tests {
             tickets: Default::default(),
             tracker: Default::default(),
             terminals: crate::terminal::TerminalAgentApi::in_memory(),
+            pane_policy: Default::default(),
         })
     }
 
@@ -323,6 +324,7 @@ mod tests {
             tickets: Default::default(),
             tracker: Default::default(),
             terminals: crate::terminal::TerminalAgentApi::in_memory(),
+            pane_policy: Default::default(),
         };
         McpSharedState::for_daemon(backend)
     }

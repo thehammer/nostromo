@@ -36,15 +36,16 @@ final class AuthoredPrRowAppearanceTests: XCTestCase {
 
     private static let title = String(repeating: "l", count: 200)
 
-    private static func model() -> AuthoredPrRowModel {
+    private static func model(conflicts: Bool = false) -> AuthoredPrRowModel {
         let names = (1...5).map { i -> String in
             let stem = "check-\(i)-"
             return stem + String(repeating: "n", count: 60 - stem.count)
         }
-        let pr = APT.pr(123, repo: "owner/name", title: title, group: .needsYou, draft: true, baseRef: "slash-commands-0",
+        var pr = APT.pr(123, repo: "owner/name", title: title, group: .needsYou, draft: true, baseRef: "slash-commands-0",
                         checks: AuthoredPrChecks(state: .failing, passed: 9, failed: 5, failingNames: names),
                         review: AuthoredPrReview(state: .changesRequested, logins: (1...10).map { "reviewer-login-\($0)" }),
                         newComments: 1234, unresolvedThreads: 12, owner: APT.motherOwner())
+        pr.conflicts = conflicts
         return AuthoredPrsPresentation.row(pr, chip: "owner/name", now: APT.t0)
     }
 
@@ -60,8 +61,9 @@ final class AuthoredPrRowAppearanceTests: XCTestCase {
         func rect(_ view: NSView) -> NSRect { APT.rect(of: view, in: host) }
     }
 
-    private func render(width: CGFloat, appearance: (name: NSAppearance.Name, label: String)) -> Rendered? {
-        let model = Self.model()
+    private func render(width: CGFloat, appearance: (name: NSAppearance.Name, label: String),
+                        conflicts: Bool = false) -> Rendered? {
+        let model = Self.model(conflicts: conflicts)
         let (host, window) = APT.inkHost(size: NSSize(width: width, height: 120), appearance: appearance.name)
         windows.append(window)
         let row = AuthoredPrRowView()
@@ -230,6 +232,32 @@ final class AuthoredPrRowAppearanceTests: XCTestCase {
             XCTAssertEqual(r.row.frame.width, r.width, accuracy: 0.5, "\(r.context)")
             XCTAssertEqual(r.row.frame.height, AuthoredPrRowView.rowHeight, accuracy: 0.5, "\(r.context): the laid-out height")
             XCTAssertEqual(r.row.fittingSize.height, AuthoredPrRowView.rowHeight, accuracy: 0.5, "\(r.context): the fitting height")
+        }
+    }
+
+    // MARK: - Merge conflicts
+
+    func testTheConflictsBadgeNeverCostsTheRowItsHeightOrItsRightEdge() {
+        for appearance in Self.appearances {
+            for width in Self.widths {
+                guard let plain = render(width: width, appearance: appearance),
+                      let conflicting = render(width: width, appearance: appearance, conflicts: true) else { continue }
+                let context = conflicting.context
+                XCTAssertTrue(plain.row.conflictsLabel.isHidden, "\(context): no badge without the field")
+                XCTAssertFalse(conflicting.row.conflictsLabel.isHidden, "\(context): the badge is shown")
+                XCTAssertEqual(conflicting.row.conflictsLabel.stringValue, "Conflicts", context)
+                XCTAssertEqual(conflicting.row.frame.height, plain.row.frame.height, accuracy: 0.5, "\(context): same height with and without")
+                XCTAssertEqual(conflicting.row.frame.height, AuthoredPrRowView.rowHeight, accuracy: 0.5, context)
+                let frame = conflicting.rect(conflicting.row.conflictsLabel)
+                // The constraints place the label's alignment rect, not its frame: an NSTextField's frame reaches 2 pt
+                // past it on each side (the cell's text inset), so the frame alone ends 2 pt inside the padding.
+                let insets = conflicting.row.conflictsLabel.alignmentRectInsets
+                let aligned = NSRect(x: frame.minX + insets.left, y: frame.minY, width: frame.width - insets.left - insets.right, height: frame.height)
+                XCTAssertLessThanOrEqual(aligned.maxX, width - AuthoredPrRowView.sidePadding + 0.5, "\(context): inside the padding")
+                if let ink = conflicting.bitmap.ink(in: grown(frame)) {
+                    XCTAssertLessThanOrEqual(ink.maxX, width - AuthoredPrRowView.sidePadding + 0.5, "\(context): ink stays inside the row's padding")
+                }
+            }
         }
     }
 }

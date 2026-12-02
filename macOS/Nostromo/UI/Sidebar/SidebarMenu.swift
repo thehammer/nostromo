@@ -23,6 +23,21 @@ enum SidebarMenu {
         viewMenu.addItem(pin)
     }
 
+    /// Applies the user's Show Sidebar shortcut (nil = none) to the menu's item; the title stays.
+    static func applyShortcut(_ shortcut: KeyShortcut?, to mainMenu: NSMenu) {
+        guard let item = findItem(showSidebarIdentifier, in: mainMenu) else { return }
+        item.keyEquivalent = shortcut?.menuKeyEquivalent ?? ""
+        item.keyEquivalentModifierMask = shortcut?.menuModifierMask ?? []
+    }
+
+    private static func findItem(_ id: NSUserInterfaceItemIdentifier, in menu: NSMenu) -> NSMenuItem? {
+        for item in menu.items {
+            if item.identifier == id { return item }
+            if let sub = item.submenu, let found = findItem(id, in: sub) { return found }
+        }
+        return nil
+    }
+
     /// Enabled whenever a main window is key, whatever holds the keyboard.
     static func validate(_ item: NSMenuItem, layout: MainLayout?) -> Bool {
         if item.identifier == pinSidebarIdentifier {

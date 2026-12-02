@@ -1,0 +1,67 @@
+{
+  "description": "AskUserQuestion: one multi-select question (not device-answerable).",
+  "tool_uses": [
+    {
+      "id": "toolu_act_ask_multi",
+      "name": "AskUserQuestion",
+      "input": {
+        "questions": [
+          {
+            "question": "Which databases should we support?",
+            "header": "Database",
+            "multiSelect": true,
+            "options": [
+              {
+                "label": "Postgres",
+                "description": "about Postgres"
+              },
+              {
+                "label": "SQLite",
+                "description": "about SQLite"
+              },
+              {
+                "label": "MySQL",
+                "description": "about MySQL"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "requests": [
+    {
+      "request": {
+        "subtype": "can_use_tool",
+        "tool_name": "AskUserQuestion",
+        "display_name": "AskUserQuestion",
+        "input": {
+          "questions": [
+            {
+              "question": "Which databases should we support?",
+              "header": "Database",
+              "multiSelect": true,
+              "options": [
+                {
+                  "label": "Postgres",
+                  "description": "about Postgres"
+                },
+                {
+                  "label": "SQLite",
+                  "description": "about SQLite"
+                },
+                {
+                  "label": "MySQL",
+                  "description": "about MySQL"
+                }
+              ]
+            }
+          ]
+        },
+        "decision_reason_type": "other",
+        "tool_use_id": "toolu_act_ask_multi",
+        "requires_user_interaction": true
+      }
+    }
+  ]
+}

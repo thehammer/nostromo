@@ -1759,6 +1759,7 @@ fn mcp_state(h: &Harness) -> McpSharedState {
         tickets: Default::default(),
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
+        pane_policy: Default::default(),
     })
 }
 
@@ -2413,6 +2414,7 @@ fn pane_content(tag: &str) -> ServerMsg {
         },
         freshness: None,
         address: None,
+        author: None,
     }
 }
 
@@ -5590,7 +5592,7 @@ fn ask_args(tag: &str) -> Value {
 async fn ask(state: &McpSharedState, tag: &str) -> Value {
     tokio::time::timeout(
         Duration::from_secs(5),
-        ask_decision::handle(state, &ask_args(tag), None),
+        ask_decision::handle(state, &ask_args(tag), Some(tag)),
     )
     .await
     .expect("ask_decision must return within its own timeout")
@@ -6675,9 +6677,10 @@ async fn pose_decision(
     let (app, _) = h.unix(vec![Topic::Decision]).await;
     let (mut tcp, _) = h.tcp(vec![Topic::Decision]).await;
     let args = decision_args(tag);
+    let caller = tag.to_string();
     let pending = tokio::spawn(async move {
         let _app = app;
-        ask_decision::handle(&state, &args, None).await
+        ask_decision::handle(&state, &args, Some(&caller)).await
     });
     let frames = recv_until(&mut tcp, |m| matches!(m, ServerMsg::DecisionRequest { .. })).await;
     let Some(ServerMsg::DecisionRequest { request_id, .. }) = frames.last().cloned() else {
@@ -11527,6 +11530,7 @@ fn tracker_world(h: &Harness) -> TrackerWorld {
         tickets: Default::default(),
         tracker: Arc::clone(&registry),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
+        pane_policy: Default::default(),
     });
     TrackerWorld {
         _tmp: tmp,
@@ -13597,6 +13601,7 @@ fn w9_local_only_samples() -> Vec<(&'static str, ServerMsg)> {
         },
         freshness: None,
         address: None,
+        author: None,
     };
     let j = |name: &'static str, v: Value| (name, w9_from_json(v));
     vec![
@@ -14228,9 +14233,10 @@ async fn w9_pose_decision(
     let (app, _) = h.unix(vec![Topic::Decision]).await;
     let (mut ws, _) = h.paired(vec![Topic::Decision]).await;
     let args = decision_args(tag);
+    let caller = tag.to_string();
     let pending = tokio::spawn(async move {
         let _app = app;
-        ask_decision::handle(&state, &args, None).await
+        ask_decision::handle(&state, &args, Some(&caller)).await
     });
     let frames = recv_until(&mut ws, |m| matches!(m, ServerMsg::DecisionRequest { .. })).await;
     let Some(ServerMsg::DecisionRequest { request_id, .. }) = frames.last().cloned() else {

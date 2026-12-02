@@ -2080,6 +2080,8 @@ async fn a_work_satellite_is_never_sent_an_action_in_any_layer() {
             reason: None,
             at_ms: real_now_ms(),
             server_time_ms: real_now_ms(),
+            by: None,
+            choice: None,
         },
     };
     assert_eq!(

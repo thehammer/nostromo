@@ -9,8 +9,11 @@
 
 pub mod acceptances;
 pub mod activity_log;
+pub mod attach_view;
 pub mod clock;
 pub mod executor;
+#[cfg(test)]
+mod executor_answer_tests;
 #[cfg(test)]
 mod executor_tests;
 pub mod primary;
@@ -199,6 +202,11 @@ pub enum ActState {
     /// A Stop found no turn running (or not the turn it named).
     NotRunning,
     Refused,
+    /// A question's answer took effect (`DeviceActResult.by` and `.choice`
+    /// say who and what).
+    Answered,
+    /// The question was answered first by someone else: `by` and `choice`.
+    AnsweredElsewhere,
     /// Recorded as received, but the satellite stopped before it could say
     /// more; never acted on again.
     Lost,
@@ -231,6 +239,10 @@ pub enum ActRefusal {
     EgressMetadata,
     /// Unknown tag, sensitive, PHI-scoped, or a host that shares no transcripts.
     FocusClosed,
+    /// An answer named a held request that is not an answerable question (a
+    /// tool-permission prompt, a multi-question or multi-select one). Tool
+    /// permissions are decided on the host only.
+    NotAnswerable,
     TooLong,
     SlashCommand,
     /// The text holds an `@` mention the Claude CLI would expand into a file,
@@ -262,6 +274,7 @@ impl ActRefusal {
             ActRefusal::HostUnreachable => "host_unreachable",
             ActRefusal::EgressMetadata => "egress_metadata",
             ActRefusal::FocusClosed => "focus_closed",
+            ActRefusal::NotAnswerable => "not_answerable",
             ActRefusal::TooLong => "too_long",
             ActRefusal::SlashCommand => "slash_command",
             ActRefusal::FileMention => "file_mention",
@@ -280,6 +293,7 @@ impl ActRefusal {
 pub enum ActKind {
     Send,
     Stop,
+    Answer,
 }
 
 impl ActKind {
@@ -287,6 +301,7 @@ impl ActKind {
         match self {
             ActKind::Send => "send",
             ActKind::Stop => "stop",
+            ActKind::Answer => "answer",
         }
     }
 }

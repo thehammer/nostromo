@@ -72,6 +72,9 @@ fn pr_of(repo: &str, number: u64, lifecycle: Lifecycle, owner: Owner) -> Authore
         lifecycle,
         ended_at: None,
         base_ref: None,
+        base_name: String::new(),
+        conflicts: false,
+        conflicts_checked_at: None,
         details_unavailable: false,
         checks: Checks {
             state: ChecksState::Passing,
@@ -275,6 +278,7 @@ impl Harness {
             tickets: Default::default(),
             tracker: Default::default(),
             terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
+            pane_policy: Default::default(),
         };
         let state = McpSharedState::for_daemon(backend);
         // The focuses that exist; `STRANGER` is not one of them.

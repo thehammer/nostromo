@@ -1800,7 +1800,7 @@ fn str_field(b: &Value, key: &str) -> Option<String> {
 }
 
 /// The file a file tool works on: `input.file_path`, else `input.notebook_path`.
-fn target_of(name: &str, input: &Value) -> Option<String> {
+pub(crate) fn target_of(name: &str, input: &Value) -> Option<String> {
     if !matches!(
         name,
         "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit"

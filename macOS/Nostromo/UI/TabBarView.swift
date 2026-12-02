@@ -259,6 +259,56 @@ class TabBarView: NSView {
             .store(in: &cancellables)
     }
 
+    // MARK: - Keyboard highlight
+
+    /// Draws over a row without taking its clicks.
+    private final class ClickThroughView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    /// The focus rows' ids in display order (headers are not in it): what ↑/↓ move over.
+    var focusRowIds: [String] {
+        currentRows.compactMap { if case .focus(let focus, _, _, _) = $0 { return focus.id } else { return nil } }
+    }
+
+    private var keyboardHighlightId: String?
+    private let keyboardHighlight: NSView = {
+        let v = ClickThroughView()
+        v.wantsLayer = true
+        v.layer?.cornerRadius = 4
+        v.layer?.borderWidth = 1.5
+        v.layer?.borderColor = Theme.cornflower.cgColor
+        v.layer?.backgroundColor = Theme.cornflower.withAlphaComponent(0.18).cgColor
+        v.setAccessibilityElement(false)
+        return v
+    }()
+
+    /// Draws the list's keyboard highlight over a focus row (nil: none) and scrolls it into view.
+    /// The row itself is untouched; the highlight is one overlay in the document view.
+    func setKeyboardHighlight(focusId: String?) {
+        let moved = focusId != keyboardHighlightId
+        keyboardHighlightId = focusId
+        placeKeyboardHighlight()
+        guard moved, let focusId, let item = items[focusId] else { return }
+        if let label = item.rowAccessibilityLabel {
+            NSAccessibility.post(element: item, notification: .announcementRequested, userInfo: [
+                .announcement: label,
+                .priority: NSAccessibilityPriorityLevel.medium.rawValue,
+            ])
+        }
+    }
+
+    private func placeKeyboardHighlight() {
+        guard let id = keyboardHighlightId, let item = items[id] else {
+            keyboardHighlight.removeFromSuperview()
+            return
+        }
+        documentView.layoutSubtreeIfNeeded()
+        keyboardHighlight.frame = item.frame
+        if keyboardHighlight.superview !== documentView { documentView.addSubview(keyboardHighlight) }
+        documentView.scrollToVisible(item.frame)
+    }
+
     // MARK: - Focus list management
 
     /// Tears down and rebuilds the grouped item list from a new focuses array.
@@ -408,6 +458,7 @@ class TabBarView: NSView {
         updateBadges()
         updateEnvironmentBadges()
         refreshActivity()
+        if keyboardHighlightId != nil { placeKeyboardHighlight() }
     }
 
     @objc private func renameTapped(_ sender: NSMenuItem) {

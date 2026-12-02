@@ -425,6 +425,23 @@ class NostromoWindow: NSWindow, NSWindowDelegate {
     /// Times the post-exit re-entry; injected so tests need no wall clock.
     var scheduler: PlacementScheduler = MainQueueScheduler.shared
 
+    /// Return or Enter was pressed to commit a sidebar row: its auto-repeats (and its key-up) must not reach
+    /// the pane the keyboard was just handed to. Cleared by the key-up, or by any other key going down.
+    private var swallowedRepeatKeyCode: UInt16?
+
+    func swallowKeyRepeats(of keyCode: UInt16) { swallowedRepeatKeyCode = keyCode }
+
+    override func sendEvent(_ event: NSEvent) {
+        if let held = swallowedRepeatKeyCode, event.type == .keyDown || event.type == .keyUp {
+            if event.keyCode == held && (event.type == .keyUp || event.isARepeat) {
+                if event.type == .keyUp { swallowedRepeatKeyCode = nil }
+                return
+            }
+            if event.type == .keyDown { swallowedRepeatKeyCode = nil }
+        }
+        super.sendEvent(event)
+    }
+
     // Swallow Escape so it can't trigger a full-screen exit via cancelOperation.
     override func cancelOperation(_ sender: Any?) {
         // A second Esc right after leaving an approval card with Esc collapses that card (AP3).

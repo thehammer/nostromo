@@ -23,12 +23,10 @@
 use serde_json::{json, Value};
 
 use crate::ipc::protocol::PaneContentWire;
-use crate::mcp::pane_sources::{
-    broadcast_loading_if_first_paint, broadcast_pane_content, broadcast_pane_content_with_address,
-};
+use crate::mcp::pane_sources::{broadcast_loading_if_first_paint_as, broadcast_pane_content_as};
 use crate::mcp::state::McpSharedState;
 use crate::mcp::tools::apply_layout::{address, fetch_async, freshness, target_tag, FetchArgs};
-use crate::mcp::tools::terminal;
+use crate::mcp::tools::{pane_scope, terminal};
 
 /// Handle `nostromo.refresh_pane_content`.
 pub async fn refresh_pane_content(
@@ -50,6 +48,14 @@ pub async fn refresh_pane_content(
         return json!({ "error": "unidentified_caller" });
     };
     let tag = tag.to_string();
+
+    // Own focus only (unless QA allows more), before the pane is bound or
+    // anything is broadcast. What it fetches is stamped with its author (T7).
+    let author = match pane_scope::authorize(daemon, "nostromo.refresh_pane_content", pty_id, &tag)
+    {
+        Ok(author) => author,
+        Err(refusal) => return refusal,
+    };
 
     // A terminal pane shows its shell, never a bound source.
     if let Some(refusal) = terminal::refuse_terminal_target(
@@ -88,17 +94,19 @@ pub async fn refresh_pane_content(
     // automatic updates. D1's guard makes this a silent no-op for a pane
     // that isn't (yet) in `tag`'s tree, which is exactly the case the
     // never-registered-tag tests below exercise.
-    daemon
-        .pane_registry
-        .lock()
-        .unwrap()
-        .bind_source_with_params(&tag, &pane_id, &source, params.clone());
+    daemon.pane_registry.lock().unwrap().bind_source_authored(
+        &tag,
+        &pane_id,
+        &source,
+        params.clone(),
+        Some(author.clone()),
+    );
 
     // ── loading (first paint only), then fetch + content/error, in that order,
     // deterministically — every call here is synchronous with no `.await`
     // between them, so there is no interleaving window: a subscriber that
     // sees Loading always sees it strictly before the real content.
-    let sent_loading = broadcast_loading_if_first_paint(daemon, &tag, &pane_id);
+    let sent_loading = broadcast_loading_if_first_paint_as(daemon, Some(&author), &tag, &pane_id);
 
     let fetch_args = FetchArgs {
         tag: Some(&tag),
@@ -108,8 +116,9 @@ pub async fn refresh_pane_content(
     match fetch_async(&source, state, fetch_args).await {
         Ok(content) => {
             let fr = freshness(&source, state, Some(&tag));
-            broadcast_pane_content_with_address(
+            broadcast_pane_content_as(
                 daemon,
+                Some(&author),
                 &tag,
                 &pane_id,
                 content,
@@ -134,11 +143,13 @@ pub async fn refresh_pane_content(
                     ),
                     None => format!("refresh_pane_content: {source} fetch failed ({})", e.code()),
                 };
-                broadcast_pane_content(
+                broadcast_pane_content_as(
                     daemon,
+                    Some(&author),
                     &tag,
                     &pane_id,
                     PaneContentWire::Error { message },
+                    None,
                     None,
                 );
             }
@@ -166,7 +177,7 @@ mod tests {
         let out = refresh_pane_content(
             &state,
             &json!({ "view_id": "perri", "pane_id": "queue", "source": "perri.list_pr_queue" }),
-            None,
+            Some("perri"),
         )
         .await;
         assert_eq!(out["error"], "unknown_source");
@@ -219,7 +230,7 @@ mod tests {
 
         let args =
             json!({ "view_id": "perri", "pane_id": "queue", "source": "perri.list_pr_queue" });
-        let result = refresh_pane_content(&state, &args, None).await;
+        let result = refresh_pane_content(&state, &args, args["view_id"].as_str()).await;
         assert_eq!(result["ok"], true);
 
         // First broadcast is Loading.
@@ -294,7 +305,7 @@ mod tests {
 
         let args =
             json!({ "view_id": "perri", "pane_id": "queue", "source": "perri.list_pr_queue" });
-        let result = refresh_pane_content(&state, &args, None).await;
+        let result = refresh_pane_content(&state, &args, args["view_id"].as_str()).await;
         assert_eq!(result["ok"], true);
 
         match bcast.recv().await.expect("a broadcast for this refresh") {
@@ -331,7 +342,7 @@ mod tests {
 
         let args =
             json!({ "view_id": "perri", "pane_id": "diff", "source": "perri.get_current_pr" });
-        let result = refresh_pane_content(&state, &args, None).await;
+        let result = refresh_pane_content(&state, &args, args["view_id"].as_str()).await;
         assert_eq!(result["ok"], true);
 
         let _ = bcast.recv().await.expect("loading broadcast"); // Loading
@@ -356,7 +367,7 @@ mod tests {
             "view_id": "perri", "pane_id": "diff", "source": "perri.get_current_pr",
             "placeholder": "No PR loaded."
         });
-        let result = refresh_pane_content(&state, &args, None).await;
+        let result = refresh_pane_content(&state, &args, args["view_id"].as_str()).await;
         assert_eq!(result["ok"], true);
 
         let _ = bcast.recv().await.expect("loading broadcast");
@@ -375,7 +386,7 @@ mod tests {
 
         let args =
             json!({ "view_id": "perri", "pane_id": "queue", "source": "nonexistent.fetcher" });
-        let result = refresh_pane_content(&state, &args, None).await;
+        let result = refresh_pane_content(&state, &args, args["view_id"].as_str()).await;
         assert_eq!(result["error"], "unknown_source");
 
         assert!(
@@ -390,7 +401,7 @@ mod tests {
     async fn missing_source_is_also_unknown_source() {
         let (state, _bcast) = make_state();
         let args = json!({ "view_id": "perri", "pane_id": "queue" });
-        let result = refresh_pane_content(&state, &args, None).await;
+        let result = refresh_pane_content(&state, &args, args["view_id"].as_str()).await;
         assert_eq!(result["error"], "unknown_source");
     }
 
@@ -407,7 +418,7 @@ mod tests {
     async fn missing_pane_id_returns_invalid_args() {
         let (state, _bcast) = make_state();
         let args = json!({ "view_id": "perri", "source": "perri.list_pr_queue" });
-        let result = refresh_pane_content(&state, &args, None).await;
+        let result = refresh_pane_content(&state, &args, args["view_id"].as_str()).await;
         assert_eq!(result["error"], "invalid_args");
     }
 
@@ -415,7 +426,7 @@ mod tests {
     async fn unidentified_caller_returns_stable_error() {
         let (state, _bcast) = make_state();
         let args = json!({ "pane_id": "queue", "source": "perri.list_pr_queue" });
-        let result = refresh_pane_content(&state, &args, None).await;
+        let result = refresh_pane_content(&state, &args, args["view_id"].as_str()).await;
         assert_eq!(result["error"], "unidentified_caller");
     }
 
@@ -424,7 +435,7 @@ mod tests {
         let state = McpSharedState::for_test();
         let args =
             json!({ "view_id": "perri", "pane_id": "queue", "source": "perri.list_pr_queue" });
-        let result = refresh_pane_content(&state, &args, None).await;
+        let result = refresh_pane_content(&state, &args, args["view_id"].as_str()).await;
         assert_eq!(result["error"], "not_supported");
     }
 
@@ -460,7 +471,7 @@ mod tests {
         let state = seeded_pr_diff_state(state, SAMPLE_UNIFIED_DIFF, false, 1);
 
         let args = json!({ "view_id": "perri", "pane_id": "diff", "source": "perri.get_pr_diff" });
-        let result = refresh_pane_content(&state, &args, None).await;
+        let result = refresh_pane_content(&state, &args, args["view_id"].as_str()).await;
         assert_eq!(result["ok"], true);
 
         match bcast.recv().await.expect("loading broadcast") {
@@ -514,7 +525,7 @@ mod tests {
         let state = seeded_pr_diff_state(state, "", true, 137);
 
         let args = json!({ "view_id": "perri", "pane_id": "diff", "source": "perri.get_pr_diff" });
-        let result = refresh_pane_content(&state, &args, None).await;
+        let result = refresh_pane_content(&state, &args, args["view_id"].as_str()).await;
         assert_eq!(result["ok"], true);
 
         let _ = bcast.recv().await.expect("loading broadcast");
@@ -545,7 +556,7 @@ mod tests {
         // perri_pr_rx left at its default (None) — no PR loaded.
 
         let args = json!({ "view_id": "perri", "pane_id": "diff", "source": "perri.get_pr_diff" });
-        let result = refresh_pane_content(&state, &args, None).await;
+        let result = refresh_pane_content(&state, &args, args["view_id"].as_str()).await;
         assert_eq!(result["ok"], true);
 
         let _ = bcast.recv().await.expect("loading broadcast");
@@ -564,7 +575,7 @@ mod tests {
     async fn get_file_source_with_no_params_returns_invalid_params() {
         let (state, _bcast) = make_state();
         let args = json!({ "view_id": "cody", "pane_id": "file", "source": "nostromo.get_file" });
-        let result = refresh_pane_content(&state, &args, None).await;
+        let result = refresh_pane_content(&state, &args, args["view_id"].as_str()).await;
         assert_eq!(result["error"], "invalid_params");
     }
 
@@ -575,7 +586,7 @@ mod tests {
             "view_id": "cody", "pane_id": "file", "source": "nostromo.get_file",
             "params": { "path": "does/not/exist.rs", "revision": "working" }
         });
-        let result = refresh_pane_content(&state, &args, None).await;
+        let result = refresh_pane_content(&state, &args, args["view_id"].as_str()).await;
         assert_eq!(result["error"], "unknown_path");
     }
 
@@ -598,7 +609,7 @@ mod tests {
             "view_id": "cody", "pane_id": "file", "source": "nostromo.get_file",
             "params": { "path": "does/not/exist.rs", "revision": "working" }
         });
-        let result = refresh_pane_content(&state, &args, None).await;
+        let result = refresh_pane_content(&state, &args, args["view_id"].as_str()).await;
         assert_eq!(result["error"], "unknown_path");
 
         assert!(
@@ -617,7 +628,7 @@ mod tests {
             "view_id": "cody", "pane_id": "file", "source": "nostromo.get_file",
             "params": { "path": "does/not/exist.rs", "revision": "working" }
         });
-        let result = refresh_pane_content(&state, &args, None).await;
+        let result = refresh_pane_content(&state, &args, args["view_id"].as_str()).await;
         assert_eq!(result["error"], "unknown_path");
 
         // First broadcast: Loading (first paint).
@@ -659,7 +670,7 @@ mod tests {
             "view_id": "cody", "pane_id": "file", "source": "nostromo.get_file",
             "params": params.clone()
         });
-        let _ = refresh_pane_content(&state, &args, None).await;
+        let _ = refresh_pane_content(&state, &args, args["view_id"].as_str()).await;
 
         let daemon = state.daemon.as_ref().unwrap();
         let reg = daemon.pane_registry.lock().unwrap();
@@ -712,7 +723,7 @@ mod tests {
         let args = json!({
             "view_id": "perri", "pane_id": "conversation", "source": "perri.get_pr_conversation"
         });
-        let result = refresh_pane_content(&state, &args, None).await;
+        let result = refresh_pane_content(&state, &args, args["view_id"].as_str()).await;
         assert_eq!(result["ok"], true);
 
         match bcast.recv().await.expect("loading broadcast") {
@@ -782,7 +793,7 @@ mod tests {
         let args = json!({
             "view_id": "perri", "pane_id": "conversation", "source": "perri.get_pr_conversation"
         });
-        let result = refresh_pane_content(&state, &args, None).await;
+        let result = refresh_pane_content(&state, &args, args["view_id"].as_str()).await;
         assert_eq!(result["ok"], true);
 
         let _ = bcast.recv().await.expect("loading broadcast");
@@ -805,7 +816,7 @@ mod tests {
         let good_args = json!({
             "view_id": "perri", "pane_id": "conversation", "source": "perri.get_pr_conversation"
         });
-        let result = refresh_pane_content(&state, &good_args, None).await;
+        let result = refresh_pane_content(&state, &good_args, good_args["view_id"].as_str()).await;
         assert_eq!(result["ok"], true);
         let _ = bcast.recv().await.expect("loading broadcast");
         let _ = bcast.recv().await.expect("content broadcast");
@@ -815,7 +826,7 @@ mod tests {
             "view_id": "perri", "pane_id": "conversation", "source": "perri.get_pr_conversation",
             "params": { "anchor": { "kind": "comment", "id": "does-not-exist" } }
         });
-        let result = refresh_pane_content(&state, &bad_args, None).await;
+        let result = refresh_pane_content(&state, &bad_args, bad_args["view_id"].as_str()).await;
         assert_eq!(result["error"], "unknown_comment_id");
 
         // Per the refusal-preserves-content convention: a refusal on an
