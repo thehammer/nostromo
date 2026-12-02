@@ -66,7 +66,8 @@ enum ShortcutRules {
                 }
             }
             if let sub = item.submenu {
-                let title = !sub.title.isEmpty ? sub.title : (!item.title.isEmpty ? item.title : "Nostromo")
+                let isAppMenu = path == nil && item === menu.items.first
+                let title = !sub.title.isEmpty ? sub.title : (isAppMenu ? "Nostromo" : item.title)
                 if let found = conflict(for: s, in: sub, path: path ?? title, excluding: excluding) { return found }
             }
         }

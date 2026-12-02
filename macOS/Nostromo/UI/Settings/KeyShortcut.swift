@@ -18,8 +18,9 @@ struct KeyShortcut: Codable, Equatable {
 
     /// nil for a bare modifier press (no character).
     init?(event: NSEvent) {
-        guard let chars = event.charactersIgnoringModifiers?.lowercased(), !chars.isEmpty,
-              event.type == .keyDown || event.type == .keyUp else { return nil }
+        // `charactersIgnoringModifiers` throws on a flagsChanged event, so check the type first.
+        guard event.type == .keyDown || event.type == .keyUp,
+              let chars = event.charactersIgnoringModifiers?.lowercased(), !chars.isEmpty else { return nil }
         self.init(key: chars, modifiers: event.modifierFlags.intersection(Self.relevantModifiers).rawValue)
     }
 
