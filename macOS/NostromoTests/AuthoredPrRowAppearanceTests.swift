@@ -249,9 +249,13 @@ final class AuthoredPrRowAppearanceTests: XCTestCase {
                 XCTAssertEqual(conflicting.row.frame.height, plain.row.frame.height, accuracy: 0.5, "\(context): same height with and without")
                 XCTAssertEqual(conflicting.row.frame.height, AuthoredPrRowView.rowHeight, accuracy: 0.5, context)
                 let frame = conflicting.rect(conflicting.row.conflictsLabel)
-                XCTAssertLessThanOrEqual(frame.maxX, width - AuthoredPrRowView.sidePadding + 0.5, "\(context): inside the padding")
+                // The constraints place the label's alignment rect, not its frame: an NSTextField's frame reaches 2 pt
+                // past it on each side (the cell's text inset), so the frame alone ends 2 pt inside the padding.
+                let insets = conflicting.row.conflictsLabel.alignmentRectInsets
+                let aligned = NSRect(x: frame.minX + insets.left, y: frame.minY, width: frame.width - insets.left - insets.right, height: frame.height)
+                XCTAssertLessThanOrEqual(aligned.maxX, width - AuthoredPrRowView.sidePadding + 0.5, "\(context): inside the padding")
                 if let ink = conflicting.bitmap.ink(in: grown(frame)) {
-                    XCTAssertLessThanOrEqual(ink.maxX, width - 2, "\(context): ink stays inside the row")
+                    XCTAssertLessThanOrEqual(ink.maxX, width - AuthoredPrRowView.sidePadding + 0.5, "\(context): ink stays inside the row's padding")
                 }
             }
         }
