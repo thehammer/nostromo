@@ -331,7 +331,7 @@ public enum AuthoredPrsPresentation {
         if pr.conflicts, pr.lifecycle == .open {
             let badge = conflictsBadge(pr)
             model.conflictsBadge = badge
-            model.accessibilityLabel += ", has merge conflicts"
+            model.accessibilityLabel += ", \(badge.accessibilityLabel.lowercased())"
         }
         if perri, merge {
             model.mergeButton = mergeButton(pr, attempt: mergeAttempt, queueSupported: mergeQueue)

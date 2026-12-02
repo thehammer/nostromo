@@ -312,6 +312,9 @@ final class AuthoredPrRowView: NSView {
     static let mergeButtonWidth: CGFloat = 78
     static let queueButtonWidth: CGFloat = 132
     private var mergeButtonWidthConstraint: NSLayoutConstraint?
+    /// Where Tell sits: at the row's edge, or (on a conflicting row) just left of the disabled Merge button.
+    private var tellAtEdge = NSLayoutConstraint()
+    private var tellBesideMerge = NSLayoutConstraint()
 
     private(set) var model: AuthoredPrRowModel?
     /// Called with the Mother job id when its link is pressed.
@@ -418,6 +421,8 @@ final class AuthoredPrRowView: NSView {
         let side = Self.sidePadding, indent = side + Self.detailIndent
         let mergeWidth = mergeButton.widthAnchor.constraint(equalToConstant: Self.mergeButtonWidth)
         mergeButtonWidthConstraint = mergeWidth
+        tellAtEdge = tellButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -side)
+        tellBesideMerge = tellButton.trailingAnchor.constraint(equalTo: mergeButton.leadingAnchor, constant: -8)
         NSLayoutConstraint.activate([
             first.topAnchor.constraint(equalTo: topAnchor, constant: Self.topPadding),
             first.leadingAnchor.constraint(equalTo: leadingAnchor, constant: side),
@@ -445,7 +450,7 @@ final class AuthoredPrRowView: NSView {
             noticeStack.heightAnchor.constraint(equalTo: last.heightAnchor),
             noticeLabel.heightAnchor.constraint(equalToConstant: Self.lineHeight),
 
-            tellButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -side),
+            tellAtEdge,
             tellButton.centerYAnchor.constraint(equalTo: reviewLabel.centerYAnchor),
             mergeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -side),
             mergeButton.centerYAnchor.constraint(equalTo: reviewLabel.centerYAnchor),
@@ -516,10 +521,16 @@ final class AuthoredPrRowView: NSView {
         configureConflicts(model.conflictsBadge)
         configureMerge(model.mergeButton)
         configureNotice(model.mergeNotice)
-        // Never both: Tell is on a row that needs you, Merge on one that is ready. A model that somehow carries
-        // both shows the Merge button only: the view does not trust the model to keep them apart.
-        if !mergeButton.isHidden { tellButton.isHidden = true }
-        let sideButton: NSButton? = !mergeButton.isHidden ? mergeButton : (!tellButton.isHidden ? tellButton : nil)
+        // Tell is on a row that needs you, Merge on one that is ready. The one exception is a conflicting row: its
+        // Merge is disabled ("Has merge conflicts") and Tell, the way to hand the fix to its agent, sits beside it.
+        // Any other model that somehow carries both shows the Merge button only: the view does not trust the model
+        // to keep them apart.
+        let tellBesideDisabledMerge = !mergeButton.isHidden && !tellButton.isHidden && model.conflictsBadge != nil
+        if !mergeButton.isHidden && !tellBesideDisabledMerge { tellButton.isHidden = true }
+        tellAtEdge.isActive = !tellBesideDisabledMerge
+        tellBesideMerge.isActive = tellBesideDisabledMerge
+        let sideButton: NSButton? = tellBesideDisabledMerge ? tellButton
+            : (!mergeButton.isHidden ? mergeButton : (!tellButton.isHidden ? tellButton : nil))
         updateTrailingEdge(beside: sideButton)
 
         setAccessibilityElement(true)
