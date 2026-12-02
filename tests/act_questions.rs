@@ -64,7 +64,7 @@ use nostromo::ipc::protocol::{
 };
 use nostromo::ipc::server::Server;
 use nostromo::ipc::session_manager::CLAUDE_BIN_ENV;
-use nostromo::ipc::stream_json::{SentFrom, SessionState, Turn, TurnDelta};
+use nostromo::ipc::stream_json::{SentFrom, SessionState, Turn, TurnBlock, TurnDelta};
 use nostromo::ipc::uplink_wire::UplinkFrame;
 use nostromo::ipc::SessionManager;
 use ring::rand::SystemRandom;
@@ -1916,6 +1916,102 @@ async fn a_card_answered_in_free_text_on_the_mac_reports_no_choice_to_the_late_d
 // what a device may not answer
 // ═════════════════════════════════════════════════════════════════════════════
 
+/// A transcript of one finished turn: the assistant asked `AskUserQuestion`
+/// (a tool call, id `tool_use_id`) and the call's result is already in.
+fn answered_question_transcript(dir: &Path, name: &str, tool_use_id: &str) -> PathBuf {
+    let ask = json!({
+        "type": "assistant",
+        "message": {
+            "id": format!("msg_{name}"), "type": "message", "role": "assistant",
+            "model": "claude-haiku-4-5",
+            "content": [{
+                "type": "tool_use", "id": tool_use_id, "name": "AskUserQuestion",
+                "input": {"questions": [{
+                    "question": Q_DB, "header": "Database", "multiSelect": false,
+                    "options": [
+                        {"label": "Postgres", "description": "about Postgres"},
+                        {"label": "SQLite", "description": "about SQLite"}
+                    ]
+                }]}
+            }],
+            "stop_reason": null, "stop_sequence": null,
+            "usage": {"input_tokens": 1, "output_tokens": 1}, "context_management": null
+        },
+        "parent_tool_use_id": null,
+        "session_id": "s-card",
+        "uuid": uuid::Uuid::new_v4().to_string(),
+        "timestamp": "2026-12-01T12:00:00.000Z"
+    });
+    let result = json!({
+        "type": "user",
+        "message": {"role": "user", "content": [{
+            "type": "tool_result", "tool_use_id": tool_use_id,
+            "content": "User has answered your questions: Postgres", "is_error": false
+        }]},
+        "session_id": "s-card",
+        "uuid": uuid::Uuid::new_v4().to_string(),
+        "timestamp": "2026-12-01T12:00:01.000Z"
+    });
+    let path = dir.join(format!("{name}.jsonl"));
+    std::fs::write(&path, format!("{ask}\n{result}\n")).unwrap();
+    path
+}
+
+#[tokio::test]
+async fn an_old_question_whose_result_is_in_is_answered_elsewhere_and_never_sent_again_as_a_message(
+) {
+    let mut w = World::new().await;
+    w.attach_phone().await;
+    let path = answered_question_transcript(w.sat.tmp.path(), "old-card", "toolu_old_card");
+    say(
+        &w.sat,
+        TAG,
+        &format!("an old question TRANSCRIPT:{}", path.display()),
+    );
+    w.phone_sees(Duration::from_secs(5), "the turn to complete", |m| {
+        matches!(
+            m,
+            ServerMsg::SessionTurnDelta {
+                delta: TurnDelta::TurnCompleted { .. },
+                ..
+            }
+        )
+    })
+    .await;
+    // Nothing is held, no later user turn exists: only the result says it was answered.
+    assert!(!w.is_held("toolu_old_card"));
+    let (turn_id, block) = w
+        .snapshot()
+        .await
+        .iter()
+        .find_map(|t| {
+            t.blocks
+                .iter()
+                .position(|b| matches!(b, TurnBlock::AskQuestion { .. }))
+                .map(|i| (t.id.clone(), i as u32))
+        })
+        .expect("the card is in the transcript");
+    let sent_before = user_texts(&w.fake).len();
+
+    // Whether the device names the card's tool call or not.
+    for (n, tool_use_id) in [Some("toolu_old_card"), None].into_iter().enumerate() {
+        w.advance(Duration::from_secs(3));
+        let msg = w.answer_msg(tool_use_id, &turn_id, block, 1, "SQLite");
+        let told = w.run(&msg).await;
+        assert_eq!(
+            told.last().unwrap(),
+            &answered_elsewhere(HOST, None),
+            "{n}: answered on the Mac, so no choice to report: {told:?}"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        user_texts(&w.fake).len(),
+        sent_before,
+        "the label was never sent to the session"
+    );
+}
+
 #[tokio::test]
 async fn multi_question_and_multi_select_are_not_device_answerable() {
     for (fixture, tool_use_id) in [
@@ -1943,7 +2039,7 @@ async fn multi_question_and_multi_select_are_not_device_answerable() {
         let told = w.run(&msg).await;
         assert_eq!(
             told.last().unwrap(),
-            &refused(ActRefusal::FocusClosed),
+            &refused(ActRefusal::NotAnswerable),
             "{fixture}: {told:?}"
         );
         assert!(w.is_held(tool_use_id), "{fixture}: still held");
@@ -2001,7 +2097,7 @@ async fn no_device_message_can_answer_a_tool_permission_prompt() {
         let msg = w.answer_msg(Some("toolu_act_force_push"), &turn_id, 0, n as u32, label);
         assert_eq!(
             w.run(&msg).await.last().unwrap(),
-            &refused(ActRefusal::FocusClosed),
+            &refused(ActRefusal::NotAnswerable),
             "an answer labelled {label:?}"
         );
         assert!(w.is_held("toolu_act_force_push"), "{label:?}: still held");
@@ -2289,6 +2385,8 @@ async fn the_mac_switches_device_messages_off_within_2s() {
         w.run(&after).await.last().unwrap(),
         &refused(ActRefusal::FocusClosed)
     );
+    // An answer spends the same message allowance as a send, so it waits its turn.
+    w.advance(Duration::from_secs(3));
     let answer = w.answer_msg(None, "t0", 0, 0, "Postgres");
     assert_eq!(
         w.run(&answer).await.last().unwrap(),
@@ -2308,6 +2406,52 @@ async fn the_mac_switches_device_messages_off_within_2s() {
     w.advance(Duration::from_secs(3));
     let again = w.send_msg("and open again");
     assert_eq!(w.run(&again).await.last().unwrap().0, ActState::Delivered);
+}
+
+#[tokio::test]
+async fn switching_a_focus_off_ends_the_devices_queued_messages_stopped_on_host_and_keeps_the_macs()
+{
+    let mut w = World::new().await;
+    w.attach_phone().await;
+    let mut local = w.local().await;
+    // A turn that stays open, so everything sent now queues behind it.
+    let hold = w.sat.tmp.path().join("hold");
+    say(&w.sat, TAG, &format!("first HOLD:{}", hold.display()));
+    Rig::wait_until("the CLI to read the first message", || {
+        user_texts(&w.fake).len() == 1
+    })
+    .await;
+    let mac_text = "typed on the Mac behind the turn";
+    local.send(&typed(TAG, mac_text)).await;
+    let device_text = "sent from the phone behind the turn";
+    let msg = w.send_msg(device_text);
+    let told = w.run_until(&msg, ActState::Queued).await;
+    assert_eq!(told.last().unwrap().0, ActState::Queued, "{told:?}");
+
+    // The Mac switches the focus's device messages off.
+    let reply = w.app.set_gate(TAG, false).await;
+    assert!(
+        matches!(reply, ServerMsg::FocusDeviceGates { .. }),
+        "{reply:?}"
+    );
+
+    // The phone's message ends where a Stop would have ended it.
+    let id = action_id_of(&msg);
+    let rest = w.phone.story(&id).await;
+    assert_eq!(rest, vec![refused(ActRefusal::StoppedOnHost)]);
+
+    // The turn ends: the Mac's own message is written, the phone's never is.
+    std::fs::write(&hold, "").unwrap();
+    Rig::wait_until("the Mac's queued message to be written", || {
+        user_texts(&w.fake).iter().any(|t| t.contains(mac_text))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !user_texts(&w.fake).iter().any(|t| t.contains(device_text)),
+        "{:?}",
+        user_texts(&w.fake)
+    );
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

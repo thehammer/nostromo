@@ -199,6 +199,10 @@ impl Rig {
         Draft::stop(self.clock.wall_ms(), n)
     }
 
+    fn answer(&self, n: u32, tool_use_id: Option<&str>, turn_id: &str) -> Draft {
+        Draft::answer(self.clock.wall_ms(), n, tool_use_id, turn_id)
+    }
+
     /// What the primary told `device` so far, as results.
     fn results_to(&self, device: &str) -> Vec<Answer> {
         self.hub
@@ -285,6 +289,8 @@ struct Draft {
     id: String,
     created_ms: u64,
     signed_host: String,
+    /// For an answer: (tool_use_id, turn_id, label); block 0, option 1.
+    answer: Option<(Option<String>, String, String)>,
 }
 
 impl Draft {
@@ -298,6 +304,32 @@ impl Draft {
             id: id(n),
             created_ms,
             signed_host: MAC_A.into(),
+            answer: None,
+        }
+    }
+
+    /// An answer to option 1 ("SQLite") of block 0 of turn `turn_id`.
+    fn answer(created_ms: u64, n: u32, tool_use_id: Option<&str>, turn_id: &str) -> Self {
+        Self {
+            kind: ActKind::Answer,
+            answer: Some((
+                tool_use_id.map(str::to_string),
+                turn_id.to_string(),
+                "SQLite".to_string(),
+            )),
+            ..Self::send(created_ms, n, "")
+        }
+    }
+
+    /// What the body hash covers: a send's text, a stop's nothing, an answer's
+    /// `"{tool_use_id or ''}\n{turn_id}\n{block_index}\n{option_index}\n{option_label}"`.
+    fn body(&self) -> String {
+        match &self.answer {
+            Some((tool, turn, label)) => format!(
+                "{}\n{turn}\n0\n1\n{label}",
+                tool.clone().unwrap_or_default()
+            ),
+            None => self.text.clone(),
         }
     }
 
@@ -319,7 +351,7 @@ impl Draft {
         let kind = match self.kind {
             ActKind::Send => "send",
             ActKind::Stop => "stop",
-            ActKind::Answer => unreachable!("answers are drafted in tests/act_questions.rs"),
+            ActKind::Answer => "answer",
         };
         let bytes = canonical(
             kind,
@@ -328,7 +360,7 @@ impl Draft {
             &self.frame_tag,
             &self.id,
             self.created_ms,
-            &self.text,
+            &self.body(),
         );
         let proof = ActProof {
             action_id: self.id.clone(),
@@ -348,7 +380,19 @@ impl Draft {
                 turn_id: None,
                 proof,
             },
-            ActKind::Answer => unreachable!("answers are drafted in tests/act_questions.rs"),
+            ActKind::Answer => {
+                let (tool_use_id, turn_id, label) = self.answer.clone().expect("an answer draft");
+                ClientMsg::DeviceActAnswer {
+                    host: self.frame_host.clone(),
+                    tag: self.frame_tag.clone(),
+                    tool_use_id,
+                    turn_id,
+                    block_index: 0,
+                    option_index: 1,
+                    option_label: label,
+                    proof,
+                }
+            }
         }
     }
 }
@@ -1450,4 +1494,184 @@ fn a_status_read_for_a_host_that_is_not_connected_is_told_not_connected_and_leav
     );
     assert_eq!(got, Err(ActReplyDrop::Unknown));
     assert!(r.results().is_empty());
+}
+
+// ── answers ───────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_well_formed_answer_is_forwarded_once_to_the_host_it_names() {
+    let mut r = rig();
+    let d = r.answer(1, Some("toolu_q1"), "t4");
+
+    r.go(&d);
+
+    assert!(r.results().is_empty(), "nothing refused");
+    let [a, b, w] = r.drain_all();
+    assert_eq!(a.acts.len(), 1);
+    assert!(matches!(a.acts[0].1, ClientMsg::DeviceActAnswer { .. }));
+    assert_eq!((b.acts.len(), w.acts.len()), (0, 0));
+}
+
+#[test]
+fn an_answer_whose_tool_use_id_or_turn_id_holds_a_control_character_is_refused_malformed_and_forwarded_nowhere(
+) {
+    for control in ["\n", "\r", "\t", "\u{7}", "\u{1b}", "\u{7f}"] {
+        let mut r = rig();
+        let bad_tool = r.answer(1, Some(&format!("toolu{control}q1")), "t4");
+        r.clock.advance(Duration::from_secs(3));
+        let bad_turn = r.answer(2, Some("toolu_q1"), &format!("t{control}4"));
+        r.clock.advance(Duration::from_secs(3));
+        let bad_turn_no_tool = r.answer(3, None, &format!("{control}t4"));
+
+        for d in [&bad_tool, &bad_turn, &bad_turn_no_tool] {
+            r.go(d);
+        }
+
+        assert_eq!(
+            r.results(),
+            vec![
+                refused(&bad_tool, ActRefusal::Malformed),
+                refused(&bad_turn, ActRefusal::Malformed),
+                refused(&bad_turn_no_tool, ActRefusal::Malformed),
+            ],
+            "{control:?}: refused though the signatures are good"
+        );
+        assert_eq!(r.acts_forwarded(), 0, "{control:?}");
+    }
+}
+
+#[test]
+fn an_answer_spends_the_message_allowance_and_a_stop_does_not() {
+    // Answer, then a send within 2 s.
+    let mut r = rig();
+    r.go(&r.answer(1, Some("toolu_q1"), "t4"));
+    let send = r.send(2, "hello");
+    r.go(&send);
+    assert_eq!(r.results(), vec![refused(&send, ActRefusal::RateLimited)]);
+    assert_eq!(r.acts_forwarded(), 1);
+
+    // Send, then an answer within 2 s.
+    let mut r = rig();
+    r.go(&r.send(1, "hello"));
+    let answer = r.answer(2, Some("toolu_q1"), "t4");
+    r.go(&answer);
+    assert_eq!(r.results(), vec![refused(&answer, ActRefusal::RateLimited)]);
+    assert_eq!(r.acts_forwarded(), 1);
+
+    // A stop is not charged: it goes right after an answer, and an answer
+    // right after a stop.
+    let mut r = rig();
+    r.go(&r.answer(1, Some("toolu_q1"), "t4"));
+    r.go(&r.stop(2));
+    assert!(r.results().is_empty());
+    assert_eq!(r.acts_forwarded(), 2, "the answer and the stop went");
+    let mut r = rig();
+    r.go(&r.stop(1));
+    r.go(&r.answer(2, Some("toolu_q1"), "t4"));
+    assert!(r.results().is_empty());
+    assert_eq!(r.acts_forwarded(), 2, "the stop and the answer went");
+}
+
+// ── what the primary tells the device of an answer's who and what ───────────
+
+const GH: &str = "ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
+
+fn answer_result(
+    host: &str,
+    action_id: &str,
+    state: ActState,
+    by: &str,
+    choice: &str,
+) -> ServerMsg {
+    ServerMsg::DeviceActResult {
+        action_id: action_id.into(),
+        host: host.into(),
+        state,
+        reason: None,
+        at_ms: 1,
+        server_time_ms: 2,
+        by: Some(by.into()),
+        choice: Some(choice.into()),
+    }
+}
+
+fn who_and_what(r: &Rig) -> Vec<(Option<String>, Option<String>)> {
+    r.hub
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(_, m)| match m {
+            ServerMsg::DeviceActResult { by, choice, .. } => Some((by.clone(), choice.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_satellites_who_and_what_reach_the_device_with_secrets_removed_and_capped_by_the_primary() {
+    for state in [ActState::Answered, ActState::AnsweredElsewhere] {
+        let mut r = rig();
+        r.clock.advance(Duration::from_millis(2_100));
+        let d = r.answer(1, Some("toolu_q1"), "t4");
+        r.go(&d);
+        r.drain_all();
+
+        let got = r.reply(
+            MAC_A,
+            Egress::Personal,
+            answer_result(
+                MAC_A,
+                &d.id,
+                state,
+                &format!("Phone {GH}"),
+                &format!("{GH} {}", "x".repeat(600)),
+            ),
+        );
+
+        assert_eq!(got, Ok(()));
+        let told = who_and_what(&r);
+        let (by, choice) = told[0].clone();
+        let (by, choice) = (by.unwrap(), choice.unwrap());
+        assert!(!by.contains(GH), "{state:?}: {by}");
+        assert!(!choice.contains(GH), "{state:?}: {choice}");
+        assert!(by.starts_with("Phone "), "the rest of the name stays: {by}");
+        assert!(choice.len() <= 200, "{state:?}: capped, {}", choice.len());
+    }
+}
+
+#[test]
+fn a_who_and_what_on_any_other_state_is_not_passed_on() {
+    let mut r = rig();
+    let d = forwarded(&mut r, 1);
+
+    r.reply(
+        MAC_A,
+        Egress::Personal,
+        answer_result(MAC_A, &d.id, ActState::Queued, "Rivera iPhone", "SQLite"),
+    )
+    .unwrap();
+
+    assert_eq!(who_and_what(&r), vec![(None, None)]);
+}
+
+#[test]
+fn an_ordinary_who_and_what_reach_the_device_as_they_are() {
+    let mut r = rig();
+    r.clock.advance(Duration::from_millis(2_100));
+    let d = r.answer(1, Some("toolu_q1"), "t4");
+    r.go(&d);
+    r.drain_all();
+
+    r.reply(
+        MAC_A,
+        Egress::Personal,
+        answer_result(MAC_A, &d.id, ActState::Answered, "Rivera iPhone", "SQLite"),
+    )
+    .unwrap();
+
+    assert_eq!(
+        who_and_what(&r),
+        vec![(Some("Rivera iPhone".into()), Some("SQLite".into()))]
+    );
 }

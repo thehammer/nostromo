@@ -11726,3 +11726,127 @@ mod act_send_wire_tests {
         assert!(old.sent_from.is_none());
     }
 }
+
+#[cfg(test)]
+mod act_unknown_state_wire_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_question_state_of_a_kind_this_build_does_not_know_decodes_to_unknown() {
+        for state in [
+            json!({"kind": "withdrawn"}),
+            json!({"kind": "from_the_future", "by": "x", "extra": [1, 2]}),
+            json!({"kind": ""}),
+        ] {
+            let got: QuestionState = serde_json::from_value(state.clone()).unwrap();
+            assert_eq!(got, QuestionState::Unknown, "{state}");
+        }
+    }
+
+    #[test]
+    fn a_stall_state_this_build_does_not_know_decodes_to_unknown() {
+        for state in ["expired", "escalated", ""] {
+            let got: StallState = serde_json::from_value(json!(state)).unwrap();
+            assert_eq!(got, StallState::Unknown, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn the_known_question_and_stall_states_decode_and_round_trip_as_before() {
+        let questions = [
+            (
+                json!({"kind": "open", "answerable": true}),
+                QuestionState::Open { answerable: true },
+            ),
+            (
+                json!({"kind": "open", "answerable": false}),
+                QuestionState::Open { answerable: false },
+            ),
+            (
+                json!({"kind": "answered", "by": "Rivera iPhone", "choice": "SQLite"}),
+                QuestionState::Answered {
+                    by: "Rivera iPhone".into(),
+                    choice: Some("SQLite".into()),
+                },
+            ),
+            (
+                json!({"kind": "answered", "by": "mac-a"}),
+                QuestionState::Answered {
+                    by: "mac-a".into(),
+                    choice: None,
+                },
+            ),
+            (json!({"kind": "closed"}), QuestionState::Closed),
+        ];
+        for (wire, state) in questions {
+            let got: QuestionState = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(got, state, "{wire}");
+            assert_eq!(serde_json::to_value(&state).unwrap(), wire);
+        }
+        for (wire, state) in [
+            ("waiting", StallState::Waiting),
+            ("approved", StallState::Approved),
+            ("denied", StallState::Denied),
+        ] {
+            let got: StallState = serde_json::from_value(json!(wire)).unwrap();
+            assert_eq!(got, state);
+            assert_eq!(serde_json::to_value(state).unwrap(), json!(wire));
+        }
+    }
+
+    #[test]
+    fn an_attach_frame_holding_an_unknown_question_or_stall_state_still_decodes_as_a_whole() {
+        let question: ServerMsg = serde_json::from_value(json!({
+            "type": "session_question_state",
+            "tag": "cody-1",
+            "host": "kobe",
+            "tool_use_id": "toolu_q1",
+            "turn_id": "t4",
+            "block_index": 1,
+            "state": {"kind": "snoozed", "until": 5}
+        }))
+        .unwrap();
+        match question {
+            ServerMsg::SessionQuestionState {
+                tag,
+                host,
+                tool_use_id,
+                turn_id,
+                block_index,
+                state,
+            } => {
+                assert_eq!(
+                    (tag.as_str(), host.as_deref(), tool_use_id.as_deref()),
+                    ("cody-1", Some("kobe"), Some("toolu_q1"))
+                );
+                assert_eq!((turn_id.as_str(), block_index), ("t4", 1));
+                assert_eq!(state, QuestionState::Unknown);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let stall: ServerMsg = serde_json::from_value(json!({
+            "type": "session_approval_stall",
+            "tag": "cody-1",
+            "host": "kobe",
+            "stall_id": "AAAAAAAAAAAAAAAA",
+            "tool": "Bash",
+            "target": "git push",
+            "state": "timed_out"
+        }))
+        .unwrap();
+        match stall {
+            ServerMsg::SessionApprovalStall {
+                tool,
+                target,
+                state,
+                ..
+            } => {
+                assert_eq!((tool.as_str(), target.as_str()), ("Bash", "git push"));
+                assert_eq!(state, StallState::Unknown);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}

@@ -504,6 +504,31 @@ mod tests {
     }
 
     #[test]
+    fn a_focus_switched_off_stays_off_across_a_restart_and_switching_on_is_kept_too() {
+        let (d, mut s) = store();
+        assert!(s.device_gate("cody-1"), "open until switched off");
+        s.set_focus_gate("cody-1", false).unwrap();
+        s.set_focus_gate("cody-2", false).unwrap();
+        assert!(!s.device_gate("cody-1"));
+        drop(s);
+
+        let mut s = AcceptanceStore::load(d.path().join("acc.json")).unwrap();
+        assert!(!s.device_gate("cody-1"), "still off after a restart");
+        assert!(!s.device_gate("cody-2"));
+        assert!(s.device_gate("cody-3"), "an untouched focus is open");
+        assert_eq!(s.closed_tags(), ["cody-1", "cody-2"]);
+
+        s.set_focus_gate("cody-1", true).unwrap();
+        drop(s);
+        let s = AcceptanceStore::load(d.path().join("acc.json")).unwrap();
+        assert!(
+            s.device_gate("cody-1"),
+            "switched back on, and that is kept"
+        );
+        assert!(!s.device_gate("cody-2"));
+    }
+
+    #[test]
     fn a_withdraw_is_immediate_and_the_record_is_kept() {
         let (d, mut s) = store();
         let k = TestKey::new().public();

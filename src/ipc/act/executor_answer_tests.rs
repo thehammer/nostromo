@@ -7,10 +7,11 @@
 //!   questions-only method, and nowhere else: `answered` (by the device, with the
 //!   label) when it took, `answered_elsewhere` (by whoever got there first, with what
 //!   they chose) when it did not;
-//! * `NotAQuestion`, `NotAnswerable` and `WrongTag` are refused `focus_closed` (a
-//!   tool-permission prompt is never a device's to answer); a label that is not the
-//!   held question's option at the stated index, or an answer the broker finds not to
-//!   fit, is refused `malformed`;
+//! * `NotAQuestion` and `NotAnswerable` are refused `not_answerable` (a tool-permission
+//!   prompt is never a device's to answer, and the device is told it is not a question
+//!   rather than that the focus is closed); `WrongTag` is refused `focus_closed`; a
+//!   label that is not the held question's option at the stated index, or an answer the
+//!   broker finds not to fit, is refused `malformed`;
 //! * with no held request the card in the transcript is answered by sending the
 //!   option's label as a device message through the normal send path: `queued`, then
 //!   `answered` when it is delivered; a card with a later user turn is
@@ -29,7 +30,7 @@ use base64::Engine;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
-use super::acceptances::Standing;
+use super::acceptances::{AcceptanceStore, Standing};
 use super::activity_log::ActivityLog;
 use super::clock::ActClock;
 use super::executor::{
@@ -46,6 +47,9 @@ use crate::ipc::session_manager::{DeviceOutcome, DeviceSender, OutcomeHook};
 const HOST: &str = "mac-a";
 const DEVICE: &str = "dev-1";
 const DEVICE_NAME: &str = "Rivera iPhone";
+/// A second accepted device (its own key), for two devices answering one card.
+const DEVICE2: &str = "dev-2";
+const DEVICE2_NAME: &str = "Okafor iPad";
 const TAG: &str = "focus-a";
 const TOOL_USE_ID: &str = "toolu_q1";
 const TURN: &str = "t4";
@@ -93,6 +97,10 @@ enum Call {
 
 struct Target {
     key: TestKey,
+    /// The second device's key.
+    key2: TestKey,
+    /// When set, the per-focus switch is this store's (as a daemon's is), not `gate_open`.
+    gate_store: Mutex<Option<AcceptanceStore>>,
     gate_open: Mutex<bool>,
     held: Mutex<HashMap<String, HeldQuestion>>,
     answer_result: Mutex<DeviceAnswerResult>,
@@ -112,27 +120,38 @@ impl Target {
 
 impl ActTarget for Target {
     fn standing(&self, device_id: &str) -> Standing {
-        if device_id == DEVICE {
-            Standing::Accepted {
+        match device_id {
+            DEVICE => Standing::Accepted {
                 key: self.key.public(),
                 name: DEVICE_NAME.into(),
                 kind: DeviceKind::Iphone,
-            }
-        } else {
-            Standing::NotAccepted
+            },
+            DEVICE2 => Standing::Accepted {
+                key: self.key2.public(),
+                name: DEVICE2_NAME.into(),
+                kind: DeviceKind::Iphone,
+            },
+            _ => Standing::NotAccepted,
         }
     }
 
     fn device_name(&self, device_id: &str) -> Option<String> {
-        (device_id == DEVICE).then(|| DEVICE_NAME.to_string())
+        match device_id {
+            DEVICE => Some(DEVICE_NAME.to_string()),
+            DEVICE2 => Some(DEVICE2_NAME.to_string()),
+            _ => None,
+        }
     }
 
     fn focus_open(&self, tag: &str) -> bool {
         tag == TAG
     }
 
-    fn device_gate(&self, _tag: &str) -> bool {
-        *self.gate_open.lock().unwrap()
+    fn device_gate(&self, tag: &str) -> bool {
+        match self.gate_store.lock().unwrap().as_ref() {
+            Some(store) => store.device_gate(tag),
+            None => *self.gate_open.lock().unwrap(),
+        }
     }
 
     fn held_question(&self, _tag: &str, tool_use_id: &str) -> Option<HeldQuestion> {
@@ -226,6 +245,8 @@ fn build(egress: Egress) -> Rig {
     ));
     let target = Arc::new(Target {
         key: TestKey::new(),
+        key2: TestKey::new(),
+        gate_store: Mutex::new(None),
         gate_open: Mutex::new(true),
         held: Mutex::new(HashMap::new()),
         answer_result: Mutex::new(DeviceAnswerResult::NotFound),
@@ -330,7 +351,12 @@ impl Rig {
     }
 
     fn go(&self, d: &Draft) {
-        self.exec.run(DEVICE, &d.sign(&self.target.key));
+        let key = if d.device == DEVICE2 {
+            &self.target.key2
+        } else {
+            &self.target.key
+        };
+        self.exec.run(d.device, &d.sign(key));
     }
 
     fn apply(&mut self) {
@@ -368,6 +394,7 @@ impl Rig {
 
     fn draft(&self, n: u32) -> Draft {
         Draft {
+            device: DEVICE,
             id: id(n),
             created_ms: self.clock.wall_ms(),
             tool_use_id: Some(TOOL_USE_ID.into()),
@@ -388,6 +415,13 @@ impl Rig {
         d
     }
 
+    /// `card_only`, from the second device.
+    fn card_only_from_device2(&self, n: u32) -> Draft {
+        let mut d = self.card_only(n);
+        d.device = DEVICE2;
+        d
+    }
+
     fn lines_of_log(&self) -> Vec<ActivityEntry> {
         self.log.load()
     }
@@ -395,6 +429,8 @@ impl Rig {
 
 #[derive(Clone)]
 struct Draft {
+    /// The device that signs and sends it.
+    device: &'static str,
     id: String,
     created_ms: u64,
     tool_use_id: Option<String>,
@@ -424,7 +460,7 @@ impl Draft {
         let body = self.signed_body.clone().unwrap_or_else(|| self.body());
         let bytes = canonical(
             "answer",
-            DEVICE,
+            self.device,
             HOST,
             &self.signed_tag,
             &self.id,
@@ -576,11 +612,12 @@ fn an_answer_the_mac_got_in_first_is_told_answered_elsewhere_by_this_host() {
 }
 
 #[test]
-fn a_request_that_is_no_question_is_refused_focus_closed_and_the_broker_alone_decided() {
-    for refusal in [
-        DeviceAnswerResult::NotAQuestion,
-        DeviceAnswerResult::NotAnswerable,
-        DeviceAnswerResult::WrongTag,
+fn a_request_that_is_no_question_is_refused_not_answerable_and_the_broker_alone_decided() {
+    for (refusal, reason) in [
+        (DeviceAnswerResult::NotAQuestion, ActRefusal::NotAnswerable),
+        (DeviceAnswerResult::NotAnswerable, ActRefusal::NotAnswerable),
+        // Not this focus's request: the focus is what the device got wrong.
+        (DeviceAnswerResult::WrongTag, ActRefusal::FocusClosed),
     ] {
         let r = rig();
         r.held_other(TOOL_USE_ID);
@@ -588,7 +625,7 @@ fn a_request_that_is_no_question_is_refused_focus_closed_and_the_broker_alone_de
 
         r.go(&r.draft(1));
 
-        assert_eq!(r.last(), refused(ActRefusal::FocusClosed), "{refusal:?}");
+        assert_eq!(r.last(), refused(reason), "{refusal:?}");
         assert!(
             sent_texts(&r).is_empty(),
             "the label is never sent as a message"
@@ -608,7 +645,7 @@ fn a_held_tool_permission_prompt_is_never_answered_even_with_a_label_that_looks_
 
     r.go(&d);
 
-    assert_eq!(r.last(), refused(ActRefusal::FocusClosed));
+    assert_eq!(r.last(), refused(ActRefusal::NotAnswerable));
     assert!(sent_texts(&r).is_empty());
 }
 
@@ -1021,11 +1058,11 @@ fn a_card_answer_with_no_tool_use_id_maps_every_broker_result_as_the_question_pa
     let cases = [
         (
             DeviceAnswerResult::NotAQuestion,
-            refused(ActRefusal::FocusClosed),
+            refused(ActRefusal::NotAnswerable),
         ),
         (
             DeviceAnswerResult::NotAnswerable,
-            refused(ActRefusal::FocusClosed),
+            refused(ActRefusal::NotAnswerable),
         ),
         (
             DeviceAnswerResult::WrongTag,
@@ -1110,7 +1147,11 @@ fn a_card_for_a_held_request_that_is_not_one_single_select_question_is_refused_a
 
     r.go(&r.card_only(1));
 
-    assert_eq!(r.last(), refused(ActRefusal::FocusClosed), "two questions");
+    assert_eq!(
+        r.last(),
+        refused(ActRefusal::NotAnswerable),
+        "two questions"
+    );
     assert!(sent_texts(&r).is_empty(), "two questions: nothing is sent");
     assert_eq!(broker_ids(&r), [TOOL_USE_ID]);
 
@@ -1157,7 +1198,7 @@ fn a_card_for_a_held_request_that_is_not_one_single_select_question_is_refused_a
 
     assert_eq!(
         r.last(),
-        refused(ActRefusal::FocusClosed),
+        refused(ActRefusal::NotAnswerable),
         "multi-select held"
     );
     assert!(
@@ -1185,7 +1226,7 @@ fn a_card_for_a_held_tool_permission_prompt_is_never_answered_with_a_message() {
 
     r.go(&d);
 
-    assert_eq!(r.last(), refused(ActRefusal::FocusClosed));
+    assert_eq!(r.last(), refused(ActRefusal::NotAnswerable));
     assert!(sent_texts(&r).is_empty());
 }
 
@@ -1239,7 +1280,7 @@ fn a_wrong_tool_use_id_cannot_turn_a_live_question_card_into_a_message() {
 
     assert_eq!(
         r.last(),
-        refused(ActRefusal::FocusClosed),
+        refused(ActRefusal::NotAnswerable),
         "another held id"
     );
     assert!(
@@ -1530,10 +1571,339 @@ fn a_refused_answer_is_logged_as_a_refused_action_with_its_reason() {
         .filter(|l| l.action_id == d.id)
         .collect();
     assert!(
-        lines
-            .iter()
-            .any(|l| l.kind == ActivityKind::RefusedAction
-                && l.reason == Some(ActRefusal::FocusClosed)),
+        lines.iter().any(|l| l.kind == ActivityKind::RefusedAction
+            && l.reason == Some(ActRefusal::NotAnswerable)),
         "{lines:?}"
     );
+    assert!(
+        lines
+            .iter()
+            .all(|l| l.reason != Some(ActRefusal::FocusClosed)),
+        "the Device activity line says not_answerable, never focus_closed: {lines:?}"
+    );
+    let raw = serde_json::to_string(&lines).unwrap();
+    assert!(raw.contains("not_answerable"), "{raw}");
+    assert!(!raw.contains("focus_closed"), "{raw}");
+}
+
+// ── a card answered twice through this daemon (the first still queued) ───────
+
+fn open_card(r: &Rig) {
+    r.card(TURN, 0, &["Postgres", "SQLite"], false, None);
+}
+
+/// The other option of the card: "Postgres", at index 0.
+fn the_other_option(mut d: Draft) -> Draft {
+    d.option_index = 0;
+    d.label = "Postgres".into();
+    d
+}
+
+#[test]
+fn two_devices_answering_one_card_while_the_session_is_busy_the_second_is_told_answered_elsewhere_by_the_first(
+) {
+    let mut r = rig();
+    open_card(&r);
+    let first = r.card_only(1);
+    r.go(&first);
+    r.fire(&first, DeviceOutcome::Queued);
+    let second = the_other_option(r.card_only_from_device2(2));
+
+    r.go(&second);
+
+    assert_eq!(
+        r.last(),
+        (
+            ActState::AnsweredElsewhere,
+            None,
+            Some(DEVICE_NAME.into()),
+            Some("SQLite".into())
+        ),
+        "told who got in first and what they chose"
+    );
+    assert_eq!(sent_texts(&r), ["SQLite"], "only the first answer is sent");
+
+    // The late answer does not disturb the first one's own ending.
+    r.fire(&first, DeviceOutcome::Delivered);
+    assert_eq!(
+        r.last(),
+        (
+            ActState::Answered,
+            None,
+            Some(DEVICE_NAME.into()),
+            Some("SQLite".into())
+        )
+    );
+    // And once it is delivered it still stands against a third answer.
+    r.clock.advance(std::time::Duration::from_secs(3));
+    let third = the_other_option(r.card_only_from_device2(3));
+    r.go(&third);
+    assert_eq!(
+        r.last(),
+        (
+            ActState::AnsweredElsewhere,
+            None,
+            Some(DEVICE_NAME.into()),
+            Some("SQLite".into())
+        )
+    );
+    assert_eq!(sent_texts(&r), ["SQLite"]);
+}
+
+#[test]
+fn the_same_device_answering_a_card_twice_under_two_action_ids_is_sent_once() {
+    let mut r = rig();
+    open_card(&r);
+    let first = r.card_only(1);
+    r.go(&first);
+    r.fire(&first, DeviceOutcome::Queued);
+    r.clock.advance(std::time::Duration::from_secs(3));
+    let again = the_other_option(r.card_only(2));
+
+    r.go(&again);
+
+    assert_eq!(
+        r.last(),
+        (
+            ActState::AnsweredElsewhere,
+            None,
+            Some(DEVICE_NAME.into()),
+            Some("SQLite".into())
+        )
+    );
+    assert_eq!(sent_texts(&r), ["SQLite"]);
+}
+
+#[test]
+fn a_first_answer_that_did_not_go_in_frees_the_card_for_the_next() {
+    for outcome in [
+        DeviceOutcome::TakenBack,
+        DeviceOutcome::StoppedOnHost,
+        DeviceOutcome::SessionEnded,
+    ] {
+        let mut r = rig();
+        open_card(&r);
+        let first = r.card_only(1);
+        r.go(&first);
+        r.fire(&first, DeviceOutcome::Queued);
+        r.fire(&first, outcome);
+        let second = the_other_option(r.card_only_from_device2(2));
+
+        r.go(&second);
+
+        assert_eq!(
+            sent_texts(&r),
+            ["SQLite", "Postgres"],
+            "{outcome:?}: the second answer goes in"
+        );
+        assert_eq!(r.last().0, ActState::Received, "{outcome:?}");
+    }
+}
+
+#[test]
+fn a_first_answer_the_session_refused_frees_the_card_for_the_next() {
+    let r = rig();
+    open_card(&r);
+    *r.target.send_fails.lock().unwrap() = true;
+    r.go(&r.card_only(1));
+    assert_eq!(r.last(), refused(ActRefusal::SessionEnded));
+    *r.target.send_fails.lock().unwrap() = false;
+    let second = the_other_option(r.card_only_from_device2(2));
+
+    r.go(&second);
+
+    assert_eq!(sent_texts(&r), ["SQLite", "Postgres"]);
+    assert_eq!(r.last().0, ActState::Received);
+}
+
+#[test]
+fn a_queued_first_answer_is_remembered_however_long_it_waits_and_forgotten_with_its_record() {
+    let mut r = rig();
+    open_card(&r);
+    let first = r.card_only(1);
+    r.go(&first);
+    r.fire(&first, DeviceOutcome::Queued);
+
+    // Half an hour behind a long turn: it has no last word, so it still stands.
+    r.clock.advance(std::time::Duration::from_secs(30 * 60));
+    let second = the_other_option(r.card_only_from_device2(2));
+    r.go(&second);
+    assert_eq!(r.last().0, ActState::AnsweredElsewhere);
+    assert_eq!(sent_texts(&r), ["SQLite"]);
+
+    // Delivered, and its record forgotten after ten minutes: from then on the
+    // transcript is what answers (the fake's card shows no later turn).
+    r.fire(&first, DeviceOutcome::Delivered);
+    r.clock.advance(std::time::Duration::from_secs(10 * 60 + 1));
+    let third = the_other_option(r.card_only_from_device2(3));
+    r.go(&third);
+    assert_eq!(
+        sent_texts(&r),
+        ["SQLite", "Postgres"],
+        "nothing is remembered past the record it points at"
+    );
+}
+
+// ── answers spend the message allowance ───────────────────────────────────────
+
+#[test]
+fn a_second_answer_within_2_s_from_the_same_device_is_refused_rate_limited_and_another_device_is_not(
+) {
+    let r = rig();
+    r.held_question(TOOL_USE_ID, &["Postgres", "SQLite"]);
+    r.card(TURN, 1, &["Postgres", "SQLite"], false, None);
+    r.result_of_broker(applied_answered());
+    r.go(&r.draft(1));
+    assert_eq!(r.last().0, ActState::Answered);
+
+    let mut quick = r.draft(2);
+    quick.block_index = 1;
+    r.go(&quick);
+    assert_eq!(r.last(), refused(ActRefusal::RateLimited));
+    assert_eq!(
+        broker_calls(&r).len(),
+        1,
+        "the refused answer reached no one"
+    );
+
+    let mut other_device = r.draft(3);
+    other_device.device = DEVICE2;
+    r.go(&other_device);
+    assert_eq!(r.last().0, ActState::Answered, "its own allowance");
+
+    r.clock.advance(std::time::Duration::from_secs(2));
+    let mut later = r.draft(4);
+    later.block_index = 1;
+    r.go(&later);
+    assert_eq!(r.last().0, ActState::Answered, "2 s after the last");
+}
+
+// ── the per-focus switch survives a restart ───────────────────────────────────
+
+#[test]
+fn a_focus_the_mac_switched_off_stays_off_after_a_restart_and_an_answer_there_is_refused_focus_closed(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("acceptances.json");
+    {
+        let mut store = AcceptanceStore::load(&path).unwrap();
+        store.set_focus_gate(TAG, false).unwrap();
+    } // the daemon stops
+    let restarted = AcceptanceStore::load(&path).unwrap();
+    assert!(!restarted.device_gate(TAG), "still switched off");
+    assert!(restarted.device_gate("another-focus"), "others untouched");
+
+    let r = rig();
+    r.held_question(TOOL_USE_ID, &["Postgres", "SQLite"]);
+    r.card(TURN, 0, &["Postgres", "SQLite"], false, None);
+    r.result_of_broker(applied_answered());
+    *r.target.gate_store.lock().unwrap() = Some(restarted);
+
+    r.go(&r.draft(1));
+
+    assert_eq!(r.told(), vec![refused(ActRefusal::FocusClosed)]);
+    assert!(r.target.calls().is_empty(), "{:?}", r.target.calls());
+
+    // Switched back on, and that is kept across the next restart too.
+    {
+        let mut store = r.target.gate_store.lock().unwrap();
+        store.as_mut().unwrap().set_focus_gate(TAG, true).unwrap();
+    }
+    let reopened = AcceptanceStore::load(&path).unwrap();
+    assert!(reopened.device_gate(TAG));
+}
+
+// ── control characters in the ids an answer's body is built from ─────────────
+
+const CONTROLS: [&str; 7] = ["\n", "\r", "\t", "\u{7}", "\u{1b}", "\u{7f}", "\u{85}"];
+
+#[test]
+fn an_answer_whose_tool_use_id_or_turn_id_holds_a_control_character_is_refused_malformed_though_correctly_signed(
+) {
+    for control in CONTROLS {
+        for place in ["start", "middle", "end"] {
+            let with = |base: &str| match place {
+                "start" => format!("{control}{base}"),
+                "middle" => format!("{base}{control}{base}"),
+                _ => format!("{base}{control}"),
+            };
+            for field in ["tool_use_id", "turn_id"] {
+                let r = rig();
+                r.held_question(TOOL_USE_ID, &["Postgres", "SQLite"]);
+                r.card(TURN, 0, &["Postgres", "SQLite"], false, None);
+                r.result_of_broker(applied_answered());
+                let mut d = r.draft(1);
+                if field == "tool_use_id" {
+                    d.tool_use_id = Some(with("toolu_q1"));
+                } else {
+                    d.turn_id = with("t4");
+                }
+
+                r.go(&d);
+
+                assert_eq!(
+                    r.last(),
+                    refused(ActRefusal::Malformed),
+                    "{field} with {control:?} at the {place}: the signature is good, the field is not"
+                );
+                assert!(
+                    r.target.calls().is_empty(),
+                    "{field} {control:?}: nothing was asked or sent"
+                );
+            }
+        }
+    }
+}
+
+// ── what a re-sent action is told ─────────────────────────────────────────────
+
+#[test]
+fn a_re_sent_answer_names_who_and_what_only_in_an_answers_own_states() {
+    // Answered elsewhere: who and what are given again.
+    let r = rig();
+    r.held_question(TOOL_USE_ID, &["Postgres", "SQLite"]);
+    r.result_of_broker(DeviceAnswerResult::AlreadyAnswered {
+        by: Some("Okafor iPad".into()),
+        choice: Some("Postgres".into()),
+    });
+    let d = r.draft(1);
+    r.go(&d);
+    let first = r.last();
+    r.go(&d);
+    assert_eq!(r.last(), first);
+    assert_eq!(
+        first,
+        (
+            ActState::AnsweredElsewhere,
+            None,
+            Some("Okafor iPad".into()),
+            Some("Postgres".into())
+        )
+    );
+
+    // Received: the device's own pick is not "the choice" yet.
+    let r = rig();
+    r.card(TURN, 0, &["Postgres", "SQLite"], false, None);
+    let d = r.card_only(1);
+    r.go(&d);
+    r.go(&d);
+    assert_eq!(r.last(), (ActState::Received, None, None, None));
+
+    // Queued: still no choice.
+    let mut r = rig();
+    r.card(TURN, 0, &["Postgres", "SQLite"], false, None);
+    let d = r.card_only(1);
+    r.go(&d);
+    r.fire(&d, DeviceOutcome::Queued);
+    r.go(&d);
+    assert_eq!(r.last(), (ActState::Queued, None, None, None));
+
+    // Refused: the reason, and no choice.
+    let r = rig();
+    r.held_question(TOOL_USE_ID, &["Postgres", "SQLite"]);
+    r.result_of_broker(DeviceAnswerResult::InvalidAnswer);
+    let d = r.draft(1);
+    r.go(&d);
+    r.go(&d);
+    assert_eq!(r.last(), refused(ActRefusal::Malformed));
 }

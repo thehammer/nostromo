@@ -640,6 +640,180 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_spends_the_message_allowance_a_stop_does_not() {
+        let t0 = Instant::now();
+        let soon = t0 + std::time::Duration::from_millis(500);
+        let two_s = t0 + std::time::Duration::from_secs(2);
+        // Answer, then a send, inside 2 s.
+        let mut l = DeviceLimits::new(t0);
+        assert!(l.take_action(ActKind::Answer, t0));
+        assert!(!l.take_action(ActKind::Send, soon), "the send is held back");
+        assert!(l.take_action(ActKind::Send, two_s));
+        // Send, then an answer.
+        let mut l = DeviceLimits::new(t0);
+        assert!(l.take_action(ActKind::Send, t0));
+        assert!(!l.take_action(ActKind::Answer, soon));
+        // Two answers.
+        let mut l = DeviceLimits::new(t0);
+        assert!(l.take_action(ActKind::Answer, t0));
+        assert!(!l.take_action(ActKind::Answer, soon));
+        assert!(l.take_action(ActKind::Answer, two_s));
+        // A stop is not charged, before or after an answer.
+        let mut l = DeviceLimits::new(t0);
+        assert!(l.take_action(ActKind::Answer, t0));
+        assert!(l.take_action(ActKind::Stop, soon));
+        assert!(!l.take_action(ActKind::Answer, soon));
+        let mut l = DeviceLimits::new(t0);
+        assert!(l.take_action(ActKind::Stop, t0));
+        assert!(l.take_action(ActKind::Answer, t0));
+    }
+
+    #[test]
+    fn a_refused_answer_spends_no_hourly_slot() {
+        let t0 = Instant::now();
+        let mut l = DeviceLimits::new(t0);
+        assert!(l.take_action(ActKind::Answer, t0));
+        for _ in 0..500 {
+            assert!(!l.take_action(ActKind::Answer, t0));
+        }
+        assert_eq!(l.hour.len(), 1);
+    }
+
+    // ── an answer's signed body ───────────────────────────────────────────────
+
+    const A_ID: &str = "7b829304-b5c6-4de1-9f30-6e7f8091a213";
+
+    fn answer(tool_use_id: Option<&str>, turn_id: &str) -> ClientMsg {
+        ClientMsg::DeviceActAnswer {
+            host: "mac-a".into(),
+            tag: "focus-a".into(),
+            tool_use_id: tool_use_id.map(str::to_string),
+            turn_id: turn_id.into(),
+            block_index: 0,
+            option_index: 1,
+            option_label: "SQLite".into(),
+            proof: ActProof {
+                action_id: A_ID.into(),
+                created_at_ms: 1_795_000_000_000,
+                sig: String::new(),
+            },
+        }
+    }
+
+    fn body_of(msg: &ClientMsg) -> Vec<u8> {
+        Action::of(msg).unwrap().body().into_owned()
+    }
+
+    #[test]
+    fn an_answers_signed_body_is_tool_use_id_turn_block_option_label_one_per_line() {
+        assert_eq!(
+            body_of(&answer(Some("toolu_q1"), "t4")),
+            b"toolu_q1\nt4\n0\n1\nSQLite"
+        );
+        assert_eq!(
+            body_of(&answer(None, "t4")),
+            b"\nt4\n0\n1\nSQLite",
+            "no tool-use id: an empty first line"
+        );
+    }
+
+    /// The exact bytes a device signs for the two answers above, written out
+    /// from the contract with the body hashes worked out independently
+    /// (SHA-256, base64url, no padding).
+    #[test]
+    fn an_answers_canonical_bytes_are_the_contracts_known_answer() {
+        for (tool_use_id, body_hash) in [
+            (
+                Some("toolu_q1"),
+                "9Z0Nl7NbkCTo8igembUntmyimP_NrS3m9p1zT5JbGPg",
+            ),
+            (None, "vbpe68AUk7G2XvDEhVQ0Bd-6smlGi7NUeBfyf2aoMPM"),
+        ] {
+            let msg = answer(tool_use_id, "t4");
+            let action = Action::of(&msg).unwrap();
+            let want = format!(
+                "nostromo-act/1\nanswer\ndev-1\nmac-a\nfocus-a\n{A_ID}\n1795000000000\n{body_hash}"
+            );
+            assert_eq!(
+                signed_bytes(&action, "dev-1", "mac-a").unwrap(),
+                want.as_bytes(),
+                "{tool_use_id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_break_in_the_tool_use_id_or_turn_id_would_make_the_body_ambiguous_so_it_is_refused() {
+        // The ambiguity: two different answers with the very same signed bytes.
+        let one = answer(Some("a\nb"), "c");
+        let other = answer(Some("a"), "b\nc");
+        assert_eq!(body_of(&one), body_of(&other), "the same bytes");
+        // Neither is accepted for signing or verifying.
+        for msg in [&one, &other] {
+            assert_eq!(
+                Action::of(msg).unwrap().check_shape(),
+                Err(ActRefusal::Malformed)
+            );
+        }
+    }
+
+    #[test]
+    fn a_control_character_in_the_tool_use_id_or_turn_id_of_an_answer_is_malformed() {
+        assert_eq!(
+            Action::of(&answer(Some("toolu_q1"), "t4"))
+                .unwrap()
+                .check_shape(),
+            Ok(())
+        );
+        assert_eq!(
+            Action::of(&answer(None, "t4")).unwrap().check_shape(),
+            Ok(())
+        );
+        for control in ["\n", "\r", "\t", "\u{7}", "\u{1b}", "\u{7f}", "\u{85}"] {
+            let bad_tool = format!("toolu{control}q1");
+            let bad_turn = format!("t{control}4");
+            assert_eq!(
+                Action::of(&answer(Some(&bad_tool), "t4"))
+                    .unwrap()
+                    .check_shape(),
+                Err(ActRefusal::Malformed),
+                "tool_use_id with {control:?}"
+            );
+            assert_eq!(
+                Action::of(&answer(Some("toolu_q1"), &bad_turn))
+                    .unwrap()
+                    .check_shape(),
+                Err(ActRefusal::Malformed),
+                "turn_id with {control:?}"
+            );
+            assert_eq!(
+                Action::of(&answer(None, &bad_turn)).unwrap().check_shape(),
+                Err(ActRefusal::Malformed),
+                "turn_id with {control:?}, no tool_use_id"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stops_turn_id_with_a_control_character_is_malformed_too() {
+        let stop = |turn: &str| ClientMsg::DeviceActStop {
+            host: "mac-a".into(),
+            tag: "focus-a".into(),
+            turn_id: Some(turn.into()),
+            proof: ActProof {
+                action_id: A_ID.into(),
+                created_at_ms: 1,
+                sig: String::new(),
+            },
+        };
+        assert_eq!(Action::of(&stop("t4")).unwrap().check_shape(), Ok(()));
+        assert_eq!(
+            Action::of(&stop("t\n4")).unwrap().check_shape(),
+            Err(ActRefusal::Malformed)
+        );
+    }
+
+    #[test]
     fn an_action_is_fresh_for_120_s_and_may_be_up_to_10_s_ahead() {
         let now = 1_700_000_000_000;
         assert_eq!(check_fresh(now - 119_000, now), Ok(()));
