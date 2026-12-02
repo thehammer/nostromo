@@ -1,5 +1,6 @@
 import AppKit
 import XCTest
+import NostromoKit
 
 /// What a "No codebase" row actually draws, read back from rendered pixels (frames alone cannot see a glyph
 /// that is missing, tinted away, or a second line clipped by a field that is too narrow). A pixel is "ink"
@@ -33,8 +34,8 @@ final class NoCodebaseSidebarAppearanceTests: XCTestCase {
     /// A row hosted pinned as `TabBarView` pins one (required width and height, leading and top to its
     /// container) in an off-screen window, at the real sidebar width unless said otherwise.
     private func makeItem(focus: Focus, label: String, secondary: String,
-                          width: CGFloat = Theme.sidebarWidth) -> NavTabItem {
-        let item = NavTabItem(focus: focus, label: label, secondary: secondary, indented: false)
+                          width: CGFloat = Theme.sidebarWidth, indented: Bool = false) -> NavTabItem {
+        let item = NavTabItem(focus: focus, label: label, secondary: secondary, indented: indented)
         let height = focus.isBuiltIn ? Theme.navItemSubtitleHeight : Theme.navItemHeight   // a regular row is one line
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height + 20),
@@ -58,9 +59,9 @@ final class NoCodebaseSidebarAppearanceTests: XCTestCase {
 
     private func relayout(_ item: NavTabItem) { (item.superview ?? item).layoutSubtreeIfNeeded() }
 
-    private func ncItem(label: String? = nil) -> NavTabItem {
+    private func ncItem(label: String? = nil, indented: Bool = false) -> NavTabItem {
         let f = noCodebaseFocus(label: label)
-        return makeItem(focus: f, label: label ?? f.displayName, secondary: "No codebase")
+        return makeItem(focus: f, label: label ?? f.displayName, secondary: "No codebase", indented: indented)
     }
 
     private func repoItem() -> NavTabItem {
@@ -116,14 +117,14 @@ final class NoCodebaseSidebarAppearanceTests: XCTestCase {
 
     // MARK: The speech bubble
 
-    func testTheBubbleIsDrawnInTheActivityMarksSlotInBothAppearances() throws {
+    func testTheBubbleIsDrawnBetweenTheBarsAndTheNameInBothAppearances() throws {
         for name in [NSAppearance.Name.aqua, .darkAqua] {
             let item = ncItem()
             item.appearance = try XCTUnwrap(NSAppearance(named: name))
             relayout(item)
             let glyph = try XCTUnwrap(item.noCodebaseGlyphFrame, "a no-codebase row shows its bubble (\(name.rawValue))")
-            XCTAssertEqual(glyph, item.activitySlotFrame, "the same slot the activity mark uses")
-            XCTAssertEqual(glyph.size, NSSize(width: 8, height: 8), "the same 8 pt")
+            XCTAssertGreaterThanOrEqual(glyph.minX, NavTabItem.barsWidth, "clear of the four bar slots")
+            XCTAssertEqual(glyph.size, NSSize(width: 8, height: 8), "8 pt")
             let ink = try Raster(item).ink(in: glyph)
             XCTAssertGreaterThanOrEqual(ink.count, 6, "the bubble puts ink on the screen (\(name.rawValue))")
         }
@@ -140,7 +141,9 @@ final class NoCodebaseSidebarAppearanceTests: XCTestCase {
     func testARepoRowDrawsNoBubbleAndNothingInTheSlot() throws {
         let item = repoItem()
         XCTAssertNil(item.noCodebaseGlyphFrame)
-        XCTAssertEqual(try Raster(item).ink(in: item.activitySlotFrame).count, 0, "the slot is empty on a repo row")
+        let betweenBarsAndName = NSRect(x: NavTabItem.barsWidth, y: 0, width: item.nameAlignmentFrame.minX - NavTabItem.barsWidth - 1,
+                                        height: item.bounds.height)
+        XCTAssertEqual(try Raster(item).ink(in: betweenBarsAndName).count, 0, "nothing between the bars and the name on a repo row")
     }
 
     func testARowThatIsNotNoCodebaseNeverGetsTheBubbleWhateverItsWords() throws {
@@ -155,25 +158,27 @@ final class NoCodebaseSidebarAppearanceTests: XCTestCase {
         let item = ncItem()
         let glyph = try XCTUnwrap(item.noCodebaseGlyphFrame)
         XCTAssertTrue(item.bounds.insetBy(dx: -0.5, dy: -0.5).contains(glyph), "inside the row")
-        XCTAssertGreaterThanOrEqual(glyph.minX, 6, "clear of the two 3 pt highlight bars")
+        XCTAssertGreaterThanOrEqual(glyph.minX, 12, "clear of the four 3 pt bar slots")
         XCTAssertLessThanOrEqual(glyph.maxX, item.nameAlignmentFrame.minX, "it never overlaps the name")
         XCTAssertEqual(glyph.midY, item.labelFrame.midY, accuracy: 1.0, "level with the name")
     }
 
-    func testTheBubbleStepsAsideForAnActivityMarkAndComesBack() throws {
+    // Guards: the bubble hiding or moving for an activity state (it has no slot to share any more), or the
+    // activity bar drawn on top of it.
+    func testTheBubbleStaysPutWhileTheActivityBarShowsAndTheNameDoesNotMove() throws {
         let item = ncItem()
-        XCTAssertNotNil(item.noCodebaseGlyphFrame)
-
-        item.setActivity(.unread(count: 1))
-        relayout(item)
-        XCTAssertNil(item.noCodebaseGlyphFrame, "one mark in the slot at a time")
-        let mark = try XCTUnwrap(item.activityMarkFrame, "the activity mark shows instead")
-        XCTAssertGreaterThanOrEqual(try Raster(item).ink(in: mark).count, 6, "and it is the one drawn")
-
-        item.setActivity(.none)
-        relayout(item)
-        let glyph = try XCTUnwrap(item.noCodebaseGlyphFrame, "the bubble returns when the mark clears")
-        XCTAssertGreaterThanOrEqual(try Raster(item).ink(in: glyph).count, 6)
+        let glyph = try XCTUnwrap(item.noCodebaseGlyphFrame)
+        let name = item.nameAlignmentFrame
+        for state in [FocusActivityState.unread(count: 1), .activity, .problem(.crashed), .none] {
+            item.setActivity(state)
+            relayout(item)
+            XCTAssertEqual(item.noCodebaseGlyphFrame, glyph, "the bubble does not move for \(state)")
+            XCTAssertEqual(item.nameAlignmentFrame, name, "the name does not move for \(state)")
+            XCTAssertGreaterThanOrEqual(try Raster(item).ink(in: glyph).count, 6, "and it is still drawn: \(state)")
+            for bar in item.barFrames.compactMap({ $0 }) {
+                XCTAssertFalse(bar.intersects(glyph), "no bar overlaps the bubble: \(state)")
+            }
+        }
     }
 
     func testTheBubbleIsNotItsOwnAccessibilityElement() throws {
@@ -200,11 +205,47 @@ final class NoCodebaseSidebarAppearanceTests: XCTestCase {
         XCTAssertTrue(item.bounds.insetBy(dx: -0.5, dy: -0.5).contains(item.labelFrame), "the name is inside the row")
     }
 
-    func testTheBubbleComesBeforeTheName() throws {
+    // Guards: the name not moved right of the bubble (overlap), or moved by anything but the bubble's width + gap.
+    func testTheBubbleComesBeforeTheNameAndTheNameIsShiftedByExactlyTheBubbleAndItsGap() throws {
         let item = ncItem()
         let glyph = try XCTUnwrap(item.noCodebaseGlyphFrame)
         XCTAssertLessThan(glyph.maxX, item.nameAlignmentFrame.minX, "the name starts right of the cluster, after the bubble")
-        XCTAssertEqual(item.nameAlignmentFrame.minX, NavTabItem.nameLeading, accuracy: 0.01)
+        XCTAssertEqual(glyph.minX, NavTabItem.nameLeading, accuracy: 0.01, "the bubble starts where a regular row's name would")
+        XCTAssertEqual(glyph.maxX + NavTabItem.noCodebaseGlyphGap, item.nameAlignmentFrame.minX, accuracy: 0.01, "4 pt after the bubble")
+        XCTAssertEqual(item.nameAlignmentFrame.minX, NavTabItem.nameLeading + 8 + 4, accuracy: 0.01,
+                       "the regular name x (18) plus the bubble's width (8) and gap (4)")
+        XCTAssertEqual(item.nameAlignmentFrame.minX, NavTabItem.noCodebaseNameLeading, accuracy: 0.01)
+        XCTAssertEqual(item.nameAlignmentFrame.minX, repoItem().nameAlignmentFrame.minX + 12, accuracy: 0.01,
+                       "exactly 12 pt right of a repo row's name")
+    }
+
+    // Guards: the name of a no-codebase row depending on which bars or activity state show (it is a static
+    // property of the focus).
+    func testTheNameOnANoCodebaseRowIsAtTheSameXWhateverBarsShow() throws {
+        let states: [FocusActivityState] = [.none, .activity, .unread(count: 4), .problem(.crashed)]
+        for indented in [false, true] {
+            var expected: CGFloat?
+            for active in [false, true] {
+                for blocking in [0, 2] {
+                    for waiting in [0, 7] {
+                        for state in states {
+                            let item = ncItem(indented: indented)
+                            item.isActive = active
+                            item.setBadge(blocking == 0 && waiting == 0 ? nil : FocusBadge.needsYou(blocking: blocking, waiting: waiting))
+                            item.setActivity(state)
+                            relayout(item)
+                            let x = item.nameAlignmentFrame.minX
+                            expected = expected ?? x
+                            XCTAssertEqual(x, expected ?? x, accuracy: 0.01,
+                                           "indented \(indented), active \(active), blocking \(blocking), waiting \(waiting), \(state)")
+                            let glyph = try XCTUnwrap(item.noCodebaseGlyphFrame, "the bubble stays: \(state)")
+                            XCTAssertEqual(glyph.minX, NavTabItem.nameLeading + (indented ? Theme.navChildIndent : 0), accuracy: 0.01)
+                        }
+                    }
+                }
+            }
+            XCTAssertEqual(try XCTUnwrap(expected), NavTabItem.noCodebaseNameLeading + (indented ? Theme.navChildIndent : 0), accuracy: 0.01)
+        }
     }
 
     func testARepoRowIsOneLineToo() throws {

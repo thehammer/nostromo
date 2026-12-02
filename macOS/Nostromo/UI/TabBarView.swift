@@ -34,9 +34,10 @@ class TabBarView: NSView {
     private var currentRows: [NavRow] = []
     private var badges = SidebarBadgeModel()
 
-    /// What each focus's quiet activity mark says (a ring, a dot, a dot with a "!": something happened since
-    /// the operator last looked). Read when the rows are built and whenever the app's marks change; a test
-    /// replaces it. Never an input to `buildNavRows`: a mark is applied in place and moves nothing.
+    /// What each focus's quiet activity bar says (a half-height bar, a full-height bar, or the red bar for a
+    /// problem: something happened since the operator last looked). Read when the rows are built and whenever
+    /// the app's activity changes; a test replaces it. Never an input to `buildNavRows`: it is applied in place
+    /// and moves nothing.
     var activityStateProvider: (String) -> FocusActivityState = { AppStore.shared.focusActivity.state(for: $0) }
 
     /// Set by MainLayout when the active focus changes. Drives highlight state.
@@ -225,7 +226,7 @@ class TabBarView: NSView {
             .sink { [weak self] _ in self?.updateBadges() }
             .store(in: &cancellables)
 
-        // The quiet activity marks: applied in place, immediately, to the rows that exist.
+        // The quiet activity bars: applied in place, immediately, to the rows that exist.
         AppStore.shared.focusActivity.changes
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.refreshActivity() }
@@ -590,8 +591,8 @@ class TabBarView: NSView {
         updateAttention()
     }
 
-    /// Apply each focus's activity mark to its row in place: no rebuild, and no change to any row's size or
-    /// what is where (the mark has a reserved slot).
+    /// Apply each focus's activity state to its row in place: no rebuild, and no change to any row's size or
+    /// what is where (the bar has a reserved slot).
     func refreshActivity() {
         for row in currentRows {
             guard case .focus(let focus, _, _, _) = row else { continue }

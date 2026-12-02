@@ -61,11 +61,13 @@ final class SidebarGlassContrastTests: XCTestCase {
             add("fgMuted", Theme.fgMuted, row, 4.5)
         }
         let bars: [(String, NSColor)] = [("cornflower bar", Theme.cornflower), ("waitingPillText bar", Theme.waitingPillText),
-                                         ("focusMark", Theme.focusMark), ("focusMarkProblem", Theme.focusMarkProblem)]
+                                         ("focusMark", Theme.focusMark), ("focusActivityBar", Theme.focusActivityBar),
+                                         // The red bar is a pending approval (blocking fill) or a session problem, which
+                                         // draws it with no fill of its own: on a plain row and on the active row too.
+                                         ("needsYouNow bar", Theme.needsYouNow)]
         for (name, color) in bars {
             for row in [plain, active, blocking] { add(name, color, row, 3.0) }
         }
-        add("needsYouNow bar", Theme.needsYouNow, blocking, 3.0)
         return out
     }
 

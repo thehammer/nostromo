@@ -1,4 +1,4 @@
-# Sidebar badges: blocking, waiting, the attention dot and the activity mark
+# Sidebar badges: blocking, waiting, the attention dot and the activity bar
 
 A focus row in the sidebar can say three different things about the operator. They are different
 on purpose: an agent that is **stopped until you act** must not look like a focus with a long to-do
@@ -6,52 +6,82 @@ list.
 
 | Mark | Meaning | Where it comes from | Look |
 |---|---|---|---|
-| **Blocking** bar (slot 1) + row fill | An agent is stopped until you decide. | A pending approval (`NeedsYouReason.approvalPending`). | A red 3 pt bar (`Theme.needsYouNow`) at x = 3 on the row's leading edge, and the red-tinted row fill. The count is in the row's tooltip and VoiceOver label. |
+| **Blocking** bar (slot 1) + row fill | An agent is stopped until you decide. | A pending approval (`NeedsYouReason.approvalPending`). | A red 3 pt bar (`Theme.needsYouNow`) at x = 3 on the row's leading edge, and the red-tinted row fill. The count is in the row's tooltip and VoiceOver label. The same red bar also shows for a **problem** (below), without the fill. |
 | **Waiting** bar (slot 2) | Nothing is stalled, but something wants you. | Tracker items marked needs-you (`trackerWaiting`, which includes un-run staged commands), Mother holds and awaiting jobs (`motherHold`, `motherAwaiting`, `motherAttention`), one of your open PRs that needs you (`prAttention`: the daemon marks the row `pill`, its owner is a known open focus, it is not a draft, and that focus has not been told about its current state; a notify clears it, a new failing check, change request or comment raises it again) and anything else (`other`). | An amber 3 pt bar (`Theme.waitingPillText`) at x = 6. The count is in the row's tooltip and VoiceOver label. It never changes the row's fill. |
 | **Attention dot** | An open decision (AskUserQuestion) is waiting. | `NeedsYouReason.decisionOpen`, via the attention registry. | Purple dot on the title line. Unchanged; open decisions are counted in neither bar. |
 
 ### The leading bars
 
-Every row has three fixed 3 pt, full-height bar slots at its leading edge (`NavRowHighlight.slots`):
-**slot 0, x = 0, blue** (`Theme.cornflower`: the active focus), **slot 1, x = 3, red** (blocking), **slot 2, x = 6,
-amber** (waiting). A bar's place depends only on its slot, so a bar never moves when another appears or clears
-(red is always at x = 3, amber at x = 6), and an absent bar leaves its slot empty. The three columns line up down
-the list. The bars are not click or hover targets; the row's tooltip and VoiceOver label carry the counts
-(`2 approvals blocking`, `7 items waiting`).
+Every row has four fixed 3 pt bar slots at its leading edge (`NavRowHighlight.slots`, 12 pt in all):
 
-The row's fill is red (`Theme.blockingRowFill`) when blocked, cornflower at 12% when active (and not blocked),
-and none otherwise. It is never yellow: waiting adds only the amber bar.
+| Slot | x | Colour | Height | Says |
+|---|---|---|---|---|
+| 0 | 0 | blue `Theme.cornflower` | full | the active focus |
+| 1 | 3 | red `Theme.needsYouNow` | full | **blocked** on you (a pending approval) **or** its session has a **problem** |
+| 2 | 6 | amber `Theme.waitingPillText` | full | something is waiting on you |
+| 3 | 9 | near-white blue-grey `Theme.focusActivityBar` | **full** = unread, **half** = activity | something happened since you looked |
 
-The name starts at x = 22 (`NavTabItem.nameLeading`: the 9 pt of slots, then room for the activity mark; an
-indented row adds `Theme.navChildIndent`) whatever bars show. Contrast (WCAG, non-text needs 3:1): blue
-`Theme.cornflower` 6.31:1 on the bar, 5.40 on the active fill, 5.65 on the blocked fill; red `Theme.needsYouNow`
-3.57 / 3.05 / 3.19; amber `Theme.waitingPillText` 9.78 / 8.36 / 8.75.
+A bar's place depends only on its slot, so a bar never moves when another appears or clears, and an absent bar
+leaves its slot empty. The four columns line up down the list. The bars are not click or hover targets; the row's
+tooltip and VoiceOver label carry the words (`2 approvals blocking`, `7 items waiting`, `3 new messages`,
+`Problem: the session crashed`).
 
-## Activity mark: something happened since you looked
+The row's fill is red (`Theme.blockingRowFill`) when **blocked** (a pending approval), cornflower at 12% when
+active (and not blocked), and none otherwise. It is never yellow: waiting adds only the amber bar. **A problem
+alone gets the red bar and no fill**; the fill rule is unchanged. (Problems are not part of the needs-you counts:
+`NeedsYouReason` has no problem case, so a problem never counts as a blocking or a waiting item.)
+
+The name starts at x = 18 (`NavTabItem.nameLeading`: the 12 pt of bar slots plus a 6 pt gap; an indented row adds
+`Theme.navChildIndent`) whatever bars show. It used to start at 22 (the 9 pt of three slots, then room for the
+activity mark). A no-codebase row (below) starts its name at 30.
+
+Contrast (WCAG, non-text needs 3:1), on the bar / the active fill / the blocking fill (computed the way the
+tests do, over `Theme.bgBar`; each is pinned at 3:1 in `NeedsYouBarsContrastTests` and `FocusActivityColorTests`):
+blue `Theme.cornflower` 6.1 / 5.1 / 5.3; red `Theme.needsYouNow` 3.8 / 3.2 / 3.3; amber `Theme.waitingPillText`
+9.4 / 8.0 / 8.3; activity bar `Theme.focusActivityBar` 13.1 / 11.1 / 11.5. The red also sits on the active fill
+now (a problem on the selected row has no red fill under it), which the old 205/44/44 red missed by 2.90:1; it
+is 214/52/52 (white text on it is 4.8:1, still AA).
+
+## Activity bar: something happened since you looked
 
 A second, much quieter question: *has anything happened in this focus since I last looked at it?* It is
-answered by one small mark at the **leading edge** of the row, left of the focus name, in a slot reserved on
-every row. A mark appearing or going moves nothing: the row's height, the name's frame and the bars are identical
-in every state. It never animates, never makes a sound, never notifies.
+answered by slot 3, in a slot reserved on every row (and, for a problem, by the red slot). A bar appearing or
+going moves nothing: the row's height, the name's frame and the other bars are identical in every state. It
+never animates, never makes a sound, never notifies.
 
-| Mark | Meaning | Shape and colour |
+| State | Meaning | Look |
 |---|---|---|
-| none | Nothing new since you last looked. | (empty slot) |
-| **Activity** | The agent completed turns, but wrote no message and had no problem. | Hollow ring, cornflower-grey (`Theme.focusMark`). |
-| **Unread** | The agent wrote messages you have not seen. Hover: `N new messages`. | Filled dot, the same cornflower-grey. |
-| **Problem** | Something went wrong: the session crashed or was stopped, a turn ended in an error, a message was held or could not be sent, a turn finished without a reply. Hover says which (from `last_problem`). | Filled quiet-amber dot with a "!" cut out (`Theme.focusMarkProblem`). |
+| none | Nothing new since you last looked. | (slot 3 empty) |
+| **Activity** | The agent completed turns, but wrote no message and had no problem. | A **half-height** bar in slot 3, centred vertically (a quarter of the row's height above and below it). |
+| **Unread** | The agent wrote messages you have not seen. Hover: `N new messages`. | A **full-height** bar in slot 3. |
+| **Problem** | Something went wrong: the session crashed or was stopped, a turn ended in an error, a message was held or could not be sent, a turn finished without a reply. Hover says which (from `last_problem`). | The **red bar** (slot 1), no row fill. Slot 3 stays empty. |
 
-Precedence: **Problem > Unread > Activity > none**. The shapes differ (ring, dot, dot with a mark), so the
-state never rests on colour alone. The colours are not the red or amber of the leading bars, not the cornflower of
-the active-focus highlight and not the purple decision dot, and every one is at least 3:1 against the row
-fill in dark and light and in the selected and blocked states (pinned in `FocusActivityRowTests`). A focus
-that also has a blocking or waiting bar shows its mark as well: they answer different questions.
+Precedence: **Problem > Unread > Activity > none**. Unread and activity differ in height, a cue that does not rest
+on colour; both use `Theme.focusActivityBar`. That colour is near white (210/220/240) on purpose: the earlier
+cornflower-grey `Theme.focusMark` (130/150/190) has the same luminance as the blue active bar in slot 0 (1.0:1),
+so side by side the two could be mistaken for each other. `focusActivityBar` is 2.16:1 against `cornflower` and
+about 0.72 apart in RGB (pinned in `FocusActivityColorTests`), and is not the red, the amber or the purple
+decision dot. A focus that also has a blocking or waiting bar shows its activity bar as well: they answer
+different questions.
+
+The row's **tooltip** says it in words, one line each: the counts (`1 approval blocking`), then the activity
+line (`3 new messages`, `Activity since you last looked`, `Problem: the session crashed`), then a regular row's
+branch / summary. A row that is blocked and has a problem says both.
 
 VoiceOver: the row's label gains a phrase, composed after the badge's own (`2 approvals blocking, 7 items
 waiting, 3 unread responses`): `unread response` / `N unread responses`, `activity since you last looked`,
-or `problem: <what happened>`. A row with a mark and no badge reads `<name>, <phrase>`. The mark is not a
-separate accessibility element. Built-in rows (Fred, Mother, Perri, Teri, Huey) get the same mark beside
+or `problem: <what happened>`. A row with an activity state and no badge reads `<name>, <phrase>`. The bars are
+not separate accessibility elements. Built-in rows (Fred, Mother, Perri, Teri, Huey) get the same bars beside
 their own badge.
+
+### No-codebase rows
+
+A focus with no codebase keeps its speech-bubble glyph (`bubble.left`, 8 pt, `Theme.focusMark`). With the
+activity mark gone it has no slot to share, so it is drawn on those rows only, between the bars and the name,
+starting at x = 18, and the name is shifted right by exactly the glyph's width plus a 4 pt gap (8 + 4 = 12): the
+name starts at x = 30 (+ the child indent). That is a static property of the focus, not a state: the glyph never
+hides or moves, and the name's x on a no-codebase row is constant whatever bars show. Its tooltip and
+VoiceOver text (`No codebase`) are unchanged.
 
 ### When a focus counts as seen
 
@@ -59,7 +89,7 @@ A focus is **seen** when it is the visible focus of a **key** window that is on 
 key, a minimised window, a window covered by others, and a hidden app do not count; a focus that is not the
 one shown does not count. With several windows, a focus is seen while it is key and visible in any of them.
 
-* At the moment a focus becomes seen its marks clear: what it holds is what you are looking at.
+* At the moment a focus becomes seen its activity clears: what it holds is what you are looking at.
 * While it stays seen, anything that arrives is absorbed too, so content that arrives while you look never
   flags. The same arrival while the window is not key (or the focus is not the one shown) does flag.
 * **Leaving:** when a focus stops being seen (its window loses key, is switched away, hidden, minimised or
@@ -79,7 +109,7 @@ silent baseline; a deleted focus's entry goes with it). It is the operator's own
 verb and no MCP tool reads or sets it, so an agent cannot mark itself seen (`FocusActivityWiringTests` scans
 for it).
 
-**Indirect exposure (accepted):** the marks are drawn into the row's accessibility label (`unread response`,
+**Indirect exposure (accepted):** the activity states are drawn into the row's accessibility label (`unread response`,
 `Problem: <what>`), so app-control's `tree`, `find` and `ax` can read them as text, as they already read the
 pill labels. That is a read-only, low-sensitivity exposure and a decision, not an oversight. The seen store and its
 keys stay unreachable: `FocusActivityWiringTests` pins that no app-control verb (the dispatch list is read from
@@ -90,11 +120,11 @@ reused), so a later list that still names it does not re-baseline it or leave a 
 
 ### Changes to existing tests
 
-* `NavTabItemEnvironmentBadgeTests`: the narrowest stress width went from 100 pt to 110 pt. In its worst case
-  the label keeps 34 pt at 100 pt instead of the 40 pt invariant, because the reserved 10 pt slot comes out of
-  every row. The real sidebar is 160 pt (`Theme.sidebarWidth`), so 100 pt is unreachable in practice; 110, 120
-  and 160 keep the invariant.
-* `NeedsYouPillsTests`: the narrow-width expectation adds `NavTabItem.activitySlotWidth` (10 pt).
+* `NavTabItemEnvironmentBadgeTests`: the narrowest stress width went from 100 pt to 110 pt when the activity mark's
+  slot was added. The name now starts 4 pt further left than at that point (18 pt, not 22), which only adds room.
+* `FocusActivityRowTests`, `NeedsYouPillsTests`, `SidebarTightRowsTests`, `NoCodebaseSidebar*Tests`: the ring / dot /
+  "!" mark assertions became bar assertions (slot 3 full or half height, the red slot for a problem, the name at 18
+  pt and 30 on a no-codebase row, the row tooltip carrying the activity words).
 * `FocusActivityCoordinatorTests` (three) and the end-to-end row test: after a focus is left, the first list is
   now the leave refresh, so they ingest it before the "arrival after leaving flags" step.
 
@@ -118,15 +148,15 @@ would remove the refresh timers; it is a candidate follow-up, not part of this s
 
 ## Layout
 
-- **Title line:** the activity mark, the focus name, its environment tags (`PRODUCTION`) and the attention dot
-  (trailing, unchanged). A built-in's own count pill (Fred's unread, Perri's queue) keeps its place on the title line.
+- **Title line:** (a no-codebase row's speech bubble,) the focus name, its environment tags (`PRODUCTION`) and the
+  attention dot (trailing, unchanged). A built-in's own count pill (Fred's unread, Perri's queue) keeps its place on the title line.
 - **No second line on a regular focus row:** it is one line, `Theme.navItemHeight` (28 pt). Its branch / summary /
   PR text (and a no-codebase row's words) lives in the row's tooltip and accessibility help, so its height never
   changes when a summary, branch, PR or bar loads or clears.
 - **Built-in rows** (Fred, Mother, Perri, Teri) keep their detail line and are `Theme.navItemSubtitleHeight`
   (40 pt) tall: mixed heights in the list are intended.
 - **Active and blocked:** both bars show (blue at x = 0, red at x = 3), and the red fill replaces the cornflower
-  tint (`NavRowHighlight.style`).
+  tint (`NavRowHighlight.style`). **Active and a problem:** both bars show and the cornflower tint stays.
 
 ## Counts
 
