@@ -590,7 +590,7 @@ class ActViewPolicyTests(unittest.TestCase):
 
     def test_only_background_and_protected_data_end_the_session_never_inactive(self):
         app = _read(os.path.join(REPO_ROOT, "iOS", "Nostromo", "AppSession.swift"))
-        self.assertIn("store?.scenePhaseChanged(phase)", app)
+        self.assertIn("store?.scenePhaseChanged(to: phase)", app)
         self.assertIn("protectedDataWillBecomeUnavailableNotification", app)
         self.assertIn("protectedDataWillBecomeUnavailable()", app)
         # nothing in the app target ends the session by hand on `.inactive`

@@ -9,6 +9,7 @@
 import SwiftUI
 import NostromoKit
 
+@MainActor
 enum ComposerRules {
     /// The counter shows from here to the limit.
     static let counterFrom = 7_000

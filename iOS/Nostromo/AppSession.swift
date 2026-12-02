@@ -96,7 +96,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
         let credentials = self.credentials
         let store = DaemonStore(client: client, cache: cache, chatCache: chatCache,
                                 actCredential: { credentials.load() }, actDrafts: actDrafts)
-        store.scenePhaseChanged(lastScenePhase)
+        store.scenePhaseChanged(to: lastScenePhase)
         self.client = client
         self.store = store
         // The extension reads the address, the host classes and the "Show full details" switches
@@ -144,7 +144,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
         lastScenePhase = phase
         // Only `.background` ends the Act session; `.inactive` (Control Center, a banner, the Face ID
         // sheet, Split View) is passed on so a send waits for the sheet and never ends the session.
-        store?.scenePhaseChanged(phase)
+        store?.scenePhaseChanged(to: phase)
         switch phase {
         case .background:
             backgroundedAt = Date()
