@@ -140,8 +140,8 @@ does on a click, whenever a row raises a pill and the PR has **one known owner**
 Mother job that opened it (`mother_job`), the focus the user linked it to (`linked`), or the one focus on its
 branch (`on_branch`). Code: `auto_tell.rs`.
 
-- **What triggers it** is the pill: needs you, not a draft, open, a known open owner that may be told, and
-  not told about the current `attention_key`. Each state of a PR is handed over once.
+- **What triggers it** is the pill: needs you (or the PR conflicts with its base, see "Merge conflicts"), not a
+  draft, open, a known open owner that may be told, and not told about the current `attention_key`. Each state of a PR is handed over once.
 - **What is sent** depends on how the PR is owned. Either way the notice engine sends it, so it is attributed
   to the daemon, never to the operator, and it obeys the focus's notify switch, the 30 s batch window, a cap
   of six turns an hour and the loop guard.
@@ -154,7 +154,8 @@ branch (`on_branch`). Code: `auto_tell.rs`.
     (`ⓘ PR owner/name#7 needs attention`), not as a user bubble. Code: `mother/notices/pr_notice.rs`.
 - **The reason** is one line of at most 160 characters built from the same structured facts as the click's
   message (`notice::attention_reason`): failing check names (sanitised, quoted, at most 10), validated logins
-  that requested changes, and the comment and thread counts. No title, body, comment or check output.
+  that requested changes, and the comment and thread counts, and, first, a conflict with the base branch (the
+  base's name cleaned and defanged). No title, body, comment or check output.
 - **The told record** is written when the engine has actually told the focus, with the `attention_key` the
   notice was made from. The pill then goes and "Tell <focus>" does not repeat it. If the engine drops the
   notice (the focus is off or closed, or it expired after a day) nothing is recorded: the pill stays and the
@@ -163,7 +164,8 @@ branch (`on_branch`). Code: `auto_tell.rs`.
   (or reading the list for the first time in a while) does not tell focuses about every old pill at once. The
   pill stays for the click, and the same state is told if the PR is touched again. GitHub does not always
   move a PR's `updated_at` when a check finishes, so a check re-run on a PR nobody touched for a day is also
-  left to the click.
+  left to the click. A conflict is the exception: the age runs from the later of `updated_at` and when the
+  conflict was found.
 - **The loop guard for a PR notice.** A push to the PR made in the turn the notice began counts as work the
   notice caused. Three such turns in a row (told, fixed, failed again) and the next notice waits for the
   user's own turn.
@@ -463,6 +465,69 @@ queue" and the button is available again. One button width for every state, so r
 Not verified by tests, because it needs the real thing: a real enqueue on a real admin-portal PR, that the token may
 enqueue, the real queue states and positions (and a queued PR's `mergeStateStatus`), VoiceOver.
 
+## Merge conflicts (`authored_prs_conflicts_v1`)
+
+A PR that conflicts with its base looks merge-ready until someone presses Merge, and the Merge verb then
+refuses (`not_mergeable`). The daemon finds such conflicts ahead of time, shows them on the row and tells the
+focus that owns the PR, so it can fix them without the operator. Code: `engine.rs` (the set, the triggers and the
+checks), `github.rs` (`mergeability_query`), `notice.rs` and `auto_tell.rs` (the notice).
+
+**The merge-ready set.** A PR the engine holds that is open, not a draft, has been read, has checks `Passing` or
+`None`, and has a Perri verdict `approved` recorded for its **current full head**. Human approval is not
+required. Only a PR in the set is ever sent a check; a PR outside it costs nothing.
+
+**When a check runs**
+
+- When a PR enters the set at a head it has not been checked at: one read, at once.
+- Whenever **any** PR merges into the same repo and base branch, every set PR on that repo and base is checked
+  again after a 5 second settle delay (`MERGE_SETTLE`; GitHub recomputes `mergeable` lazily, and a read at once
+  mostly says `UNKNOWN`). Three things say "a PR merged": the relay's `pr.merged` event (its `base_ref`; one
+  without a base re-checks the set PRs of that repo on any base, and the merged PR need not be one the list
+  holds), the poll finding a held PR merged (a search departure included), and a successful **direct** Merge verb
+  (an enqueue is not a merge; the queue's later merge arrives by relay or poll). A later merge restarts the wait.
+- A moved head takes the PR out of the set anyway (Perri's verdict is for the old head): the fact is cleared and
+  nothing else is needed.
+
+**How.** A GraphQL read named `AuthoredPrMergeability`: the poll's detail fields plus `mergeable`,
+`mergeStateStatus` and the base branch's tip (`baseRef { target { oid } }`), batched up to 20 PRs a request, on
+the **poll** bucket, inside its hourly cap and the rate-limit pause. The answer is applied as an ordinary detail
+read first (head, checks and verdict state are fresh in the same request) and only then used. GitHub answers
+`UNKNOWN` until it has computed: the check asks again after 1, 2 and 3 seconds (`MERGEABILITY_WAITS`), so a PR is
+read at most 1 + 3 times per trigger. A PR whose answer stays `UNKNOWN` shows nothing, never "conflicts". The
+poll's own query never asks for `mergeable`, and the Merge verb's query is unchanged.
+
+**Cost.** One batched read per trigger per 20 set PRs, at most 1 + 3 re-reads while `UNKNOWN`, on the poll
+bucket; zero for PRs outside the set. A failed check keeps its place and is tried again after a minute; it does not
+use up a re-read, and a rate limit pauses it with everything else.
+
+**The fact.** Row fields `conflicts: true` and `conflicts_checked_at`, absent otherwise. Cleared when the PR
+leaves the set, when its head moves, when a later check says `MERGEABLE`, and when a re-check ends `UNKNOWN`. The
+old fact stays until the new answer arrives (no flicker on every merge). It is for display and the notice only:
+**the Merge verb keeps reading GitHub live and never reads it**. The row's `group` does not change (a READY row
+stays READY).
+
+**The notice.** When a PR turns conflicting its linked focus is told through the auto-tell path above (opt-in
+`authored_prs_auto_tell`, one known owner, dedupe, the freshness rule, excluded organisations, no repeat after a
+restart). The conflict is folded into the PR's `attention_key` and pill: the pill is now
+`(needs you or conflicts) && …`. The key adds the full head and the base branch's tip, so a conflict is told once
+per (head, base tip) occurrence: a restart re-checks the set, finds the same head and tip and the told record, and
+says nothing; a further merge that moves the base while the PR still conflicts at the same head is a new occurrence
+and is told again. A PR with no conflict hashes exactly as before, so existing told records raise no new pills. The
+reason starts `conflicts with its base branch "<base>": update the branch and resolve the conflicts`, then any
+other facts; the base name is one cleaned line, defanged like a check name, capped. The message's line says the
+same. Freshness runs from the later of `updated_at` and `conflicts_checked_at`: GitHub does not move `updated_at`
+when someone else's merge makes a PR conflict.
+
+**Not covered, on purpose**
+
+- Direct pushes to a base branch. The worst case is a stale row and a Merge that refuses, as before.
+- Merges by other people in repos the relay does not cover: only the poll sees those repos, and it only sees the
+  operator's own PRs.
+- Anything while the feature is idle (no operator app connected), like every other request of this feature. Checks
+  that are due then are sent once the app is back.
+
+The Mac shows a Conflicts badge and disables Merge (slice 2). An older Mac ignores the new fields.
+
 ## Excluding organisations
 
 `authored_prs_exclude_orgs = ["carefeed"]` is a list of GitHub owner logins,
@@ -519,6 +584,8 @@ check name, login, repo, PR number, URL or token. The relay client's event line 
 of a merge attempt, `authored-pr merged` or `authored-pr merge refused` (with its code), which names the repo, the number, the first 8 hex of the head and who
 asked (no token, title or body). A refusal also carries GitHub's `mergeable` and `mergeStateStatus` as last read,
 each one of GitHub's own enum words or `other`, so a refusal can be explained afterwards. Nothing logs a Perri note, or a verdict's repo, number or SHA.
+A conflict check logs one `debug!` with counts only (`checked`, `conflicting`, `unknown`); the base branch, the PR and
+the answer are never logged.
 
 ## Wire
 
@@ -542,4 +609,8 @@ each one of GitHub's own enum words or `other`, so a refusal can be explained af
 - Feature `authored_prs_merge_queue_v1` (advertised with `authored_prs_merge_v1`): row fields `merge_via` and
   `queue`, the request's `expected_via`, the answers `queued` / `already_queued` and the other queue codes (see
   "The merge queue").
-- Golden frames: `tests/fixtures/authored_prs/frame-authored-pr*.json`.
+- Feature `authored_prs_conflicts_v1` (advertised whenever the list is): the additive row fields `conflicts`
+  (`true`, omitted otherwise) and `conflicts_checked_at` (see "Merge conflicts"). A row from an older daemon has
+  neither; a client keys off the field alone.
+- Golden frames: `tests/fixtures/authored_prs/frame-authored-pr*.json` (the conflicts row:
+  `frame-authored-prs-conflicts.json`).
