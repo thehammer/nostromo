@@ -339,7 +339,7 @@ public final class DeviceActStore: ObservableObject {
                 keyBroken = false
                 keyUnreadable = true
             } else if !keyBroken {
-                if isRetry, brokenReads >= 1 {
+                if brokenReads >= 1 {
                     keyBroken = true
                     keyUnreadable = false
                 } else {
