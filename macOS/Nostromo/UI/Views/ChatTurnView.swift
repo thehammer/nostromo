@@ -1510,7 +1510,7 @@ class UserBubbleView: NSView {
     /// Fixed so the bubble's height is known without waiting on image decode.
     static let imageSize = NSSize(width: 240, height: 150)
 
-    private let label: NSTextField
+    private let label: CopyMenuTextField
     private let stack = NSStackView()
     private var imageURLs: [URL]
 
