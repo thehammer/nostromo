@@ -1,0 +1,181 @@
+// NostromoKit — DeviceActClient.swift
+//
+// The only client that may send the Act verbs. It is the one file in NostromoKit and the iOS app
+// that names `ClientDeviceAct*` or a `device_act_*` wire type (`tests/ios_policy` holds the rest
+// of the tree to that), so every transmission of an Act verb passes the guards below and nothing
+// else can write one onto the socket.
+//
+// It builds, signs and sends:
+//   * the grant's confirmation (once, with the key just made);
+//   * send, stop and answer (signed with the Act session's signer);
+//   * a status read for actions that may be in doubt (not signed, not an action).
+//
+// And only when: the app is in the foreground (`scenePhase == .active`), the transport is
+// connected, and the primary's Welcome lists `"act"`. Send, stop and answer also need the Act
+// session unlocked. A refusal here sends nothing at all. The client never sends on its own: every
+// call is the consequence of an operator's tap (or a Retry tap) in the caller.
+
+import Foundation
+
+/// A signed action, as it goes onto the wire. Re-sending it re-sends the same bytes: the same
+/// action id, the same `created_at_ms`, the same signature.
+public struct ActEnvelope: Equatable {
+    public let kind: ActKind
+    public let host: String
+    public let tag: String
+    public let actionId: String
+    public let createdAtMs: UInt64
+    let message: Message
+
+    enum Message: Equatable {
+        case send(ClientDeviceActSend)
+        case stop(ClientDeviceActStop)
+        case answer(ClientDeviceActAnswer)
+    }
+}
+
+/// Why nothing was transmitted.
+public enum ActTransmitRefusal: Equatable {
+    case notActive
+    case locked
+    case disconnected
+    case noActFeature
+}
+
+public enum ActSignError: Error, Equatable {
+    /// This device has no credential (so no device id to sign for).
+    case noIdentity
+}
+
+@MainActor
+public final class DeviceActClient {
+    private let transport: any DaemonTransport
+    private let session: ActSession
+    private let clock: ActClock
+    private let deviceId: () -> String?
+
+    public init(transport: any DaemonTransport, session: ActSession, clock: ActClock,
+                deviceId: @escaping () -> String?) {
+        self.transport = transport
+        self.session = session
+        self.clock = clock
+        self.deviceId = deviceId
+    }
+
+    // MARK: - Guards
+
+    /// What stops a state-changing verb right now, or nil when it may go.
+    public var refusal: ActTransmitRefusal? {
+        if let read = readRefusal { return read }
+        if !session.isUnlocked { return .locked }
+        return nil
+    }
+
+    /// What stops a read (the grant's confirmation, a status) right now.
+    var readRefusal: ActTransmitRefusal? {
+        if session.scenePhase != .active { return .notActive }
+        if !transport.connected { return .disconnected }
+        if !transport.features.contains(ActClient.feature) { return .noActFeature }
+        return nil
+    }
+
+    /// Whether the primary serves the Act verbs at all.
+    public var primaryServesAct: Bool { transport.features.contains(ActClient.feature) }
+
+    // MARK: - Signing
+
+    func signSend(host: String, tag: String, text: String, signer: any ActSigner) throws -> ActEnvelope {
+        let (id, at, sig) = try sign(.send, host: host, tag: tag, body: ActProof.sendBody(text: text), signer: signer)
+        let proof = ActProofWire(actionId: id, createdAtMs: at, sig: sig)
+        return ActEnvelope(kind: .send, host: host, tag: tag, actionId: id, createdAtMs: at,
+                           message: .send(ClientDeviceActSend(host: host, tag: tag, text: text, proof: proof)))
+    }
+
+    func signStop(host: String, tag: String, turnId: String?, signer: any ActSigner) throws -> ActEnvelope {
+        let (id, at, sig) = try sign(.stop, host: host, tag: tag, body: ActProof.stopBody(turnId: turnId), signer: signer)
+        let proof = ActProofWire(actionId: id, createdAtMs: at, sig: sig)
+        return ActEnvelope(kind: .stop, host: host, tag: tag, actionId: id, createdAtMs: at,
+                           message: .stop(ClientDeviceActStop(host: host, tag: tag, turnId: turnId, proof: proof)))
+    }
+
+    func signAnswer(host: String, tag: String, question: QuestionKey, option: QuestionOption,
+                    signer: any ActSigner) throws -> ActEnvelope {
+        let body = ActProof.answerBody(toolUseId: question.toolUseId, turnId: question.turnId,
+                                       blockIndex: question.blockIndex, optionIndex: option.index,
+                                       optionLabel: option.label)
+        let (id, at, sig) = try sign(.answer, host: host, tag: tag, body: body, signer: signer)
+        let proof = ActProofWire(actionId: id, createdAtMs: at, sig: sig)
+        let message = ClientDeviceActAnswer(
+            host: host, tag: tag, toolUseId: question.toolUseId, turnId: question.turnId,
+            blockIndex: UInt32(question.blockIndex), optionIndex: UInt32(option.index),
+            optionLabel: option.label, proof: proof)
+        return ActEnvelope(kind: .answer, host: host, tag: tag, actionId: id, createdAtMs: at,
+                           message: .answer(message))
+    }
+
+    // MARK: - Sending
+
+    /// Sends the signed action. Nothing goes, and the reason says why, unless every guard holds.
+    @discardableResult
+    func transmit(_ envelope: ActEnvelope) -> ActTransmitRefusal? {
+        if let refusal { return refusal }
+        switch envelope.message {
+        case .send(let message):     transport.send(message)
+        case .stop(let message):     transport.send(message)
+        case .answer(let message):   transport.send(message)
+        }
+        return nil
+    }
+
+    /// Asks where the device's own actions stand on `host` (a read; at most 20 ids a frame).
+    @discardableResult
+    func requestStatus(host: String, actionIds: [String]) -> ActTransmitRefusal? {
+        if let refusal = readRefusal { return refusal }
+        for start in stride(from: 0, to: actionIds.count, by: ActClient.statusBatch) {
+            let ids = Array(actionIds[start..<min(start + ActClient.statusBatch, actionIds.count)])
+            transport.send(ClientDeviceActStatus(host: host, actionIds: ids))
+        }
+        return nil
+    }
+
+    /// The grant's confirmation. Not a state-changing action of the Act session: it needs no
+    /// session, only the guards of a read.
+    @discardableResult
+    func confirmGrant(grantId: String, publicKey: Data, signature: Data) -> ActTransmitRefusal? {
+        if let refusal = readRefusal { return refusal }
+        transport.send(ClientDeviceActConfirm(grantId: grantId,
+                                              publicKey: ActProof.base64url(publicKey),
+                                              signature: ActProof.base64url(signature)))
+        return nil
+    }
+
+    // MARK: - Private
+
+    private func sign(_ kind: ActKind, host: String, tag: String, body: Data,
+                      signer: any ActSigner) throws -> (id: String, at: UInt64, sig: String) {
+        guard let deviceId = deviceId() else { throw ActSignError.noIdentity }
+        let id = ActionID.new()
+        let at = clock.createdAtMs()
+        let bytes = try ActProof.actionBytes(kind: kind, deviceId: deviceId, host: host, tag: tag,
+                                             actionId: id, createdAtMs: at, body: body)
+        return (id, at, ActProof.base64url(try signer.sign(bytes)))
+    }
+}
+
+enum ActClient {
+    /// `Welcome.features` entry of a primary that serves the Act verbs.
+    static let feature = "act"
+    /// The daemon answers at most this many ids in one status read.
+    static let statusBatch = 20
+}
+
+/// One option of a question: its index in the card and its label as shown.
+public struct QuestionOption: Equatable {
+    public let index: Int
+    public let label: String
+
+    public init(index: Int, label: String) {
+        self.index = index
+        self.label = label
+    }
+}

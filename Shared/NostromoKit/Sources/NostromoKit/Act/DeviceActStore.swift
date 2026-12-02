@@ -1,0 +1,243 @@
+// NostromoKit — DeviceActStore.swift
+//
+// Where this device's own Act grant stands, and the grant's confirmation (step 2 of three):
+//
+//   1. a human on the Mac raises Act for this device → `device_act_offer` (grant id, challenge,
+//      expiry); the primary sends it again when the device connects, so the same offer may arrive
+//      more than once and one that arrives while Act is already held must not disturb it;
+//   2. here: the operator passes Face ID or the passcode (this is the grant's prompt, it does not
+//      open an Act session), the key is made in the Secure Enclave, the grant bytes are signed
+//      with it and sent; if the primary answers anything but Act with this key's id, the key is
+//      deleted;
+//   3. the personal satellite's human accepts the key.
+//
+// Withdrawal, revocation and un-pairing delete the key and end the Act session.
+//
+// Key mismatch: if the primary says Act is held under a key id that is not this device's own (the
+// registered key was confirmed by another device, or this device holds no key), nothing is sent,
+// the alarm is shown, and an offer that arrives is offered for confirming (which voids the other
+// key's grant) and the grant can be withdrawn. It is never read as "Act is on".
+
+import Foundation
+import Combine
+import LocalAuthentication
+
+@MainActor
+public final class DeviceActStore: ObservableObject {
+
+    /// An open raise: sign the grant and confirm before `expiresAt`.
+    public struct PendingOffer: Equatable {
+        public let grantId: String
+        public let challenge: String
+        public let expiresAt: Date?
+    }
+
+    /// What the screen warns about.
+    public enum Alert: Equatable {
+        /// Two devices answered one raise: Act was voided.
+        case contested
+        /// The raise was not confirmed in time.
+        case lapsed
+        /// Act is held under a key that is not this device's own.
+        case keyMismatch
+    }
+
+    /// How the last `confirm` went.
+    public enum ConfirmOutcome: Equatable {
+        /// The signed confirmation went to the primary; its answer is the next state.
+        case sent(keyId: String)
+        case cancelled
+        case expired
+        case noOffer
+        /// Nothing was sent (not connected, not in the foreground, ...) or no key could be made.
+        case failed
+    }
+
+    @Published public private(set) var tier: ActTier = .watch
+    /// The key id the primary has for this device, nil when there is none.
+    @Published public private(set) var registeredKeyId: String?
+    /// The personal satellites that accepted this device's current key.
+    @Published public private(set) var hostsAccepted: [String] = []
+    @Published public private(set) var pendingOffer: PendingOffer?
+    /// The key id of this device's own key, nil when it holds none.
+    @Published public private(set) var ownKeyId: String?
+    @Published private var serverAlert: ActAlert?
+
+    /// The primary's time, for stamping actions. Fed from `server_time_ms` of every frame that has it.
+    public let clock: ActClock
+
+    private let transport: any DaemonTransport
+    private let actClient: DeviceActClient
+    private let session: ActSession
+    private let keyStore: any ActKeyStore
+    private let authenticator: any ActAuthenticator
+    private let credential: () -> DeviceCredential?
+    private let now: () -> Date
+    private let keyPolicy: ActKeyPolicy
+    private var subscription: AnyCancellable?
+    /// Set while a confirmation is out: the id of the key it carries.
+    private var awaitingAnswerFor: String?
+
+    public init(transport: any DaemonTransport, client: DeviceActClient, session: ActSession,
+                keyStore: any ActKeyStore, authenticator: any ActAuthenticator, clock: ActClock,
+                credential: @escaping () -> DeviceCredential?, keyPolicy: ActKeyPolicy = .current,
+                now: @escaping () -> Date = Date.init) {
+        self.transport = transport
+        self.actClient = client
+        self.session = session
+        self.keyStore = keyStore
+        self.authenticator = authenticator
+        self.clock = clock
+        self.credential = credential
+        self.keyPolicy = keyPolicy
+        self.now = now
+        refreshOwnKey()
+        subscription = transport.framePublisher
+            .receive(on: RunLoop.main)
+            .sink { [weak self] frame in
+                MainActor.assumeIsolated { self?.handle(frame) }
+            }
+    }
+
+    // MARK: - What the screen reads
+
+    /// This device's own name, for the sentences that name it.
+    public var deviceName: String { credential()?.name ?? "device" }
+
+    /// Whether the primary's key for this device is this device's own.
+    public var keyMatches: Bool { registeredKeyId != nil && registeredKeyId == ownKeyId }
+
+    /// Whether this device may act: Act is held and under its own key.
+    public var canAct: Bool { tier == .act && keyMatches }
+
+    public var alert: Alert? {
+        if tier == .act, let registeredKeyId, registeredKeyId != ownKeyId { return .keyMismatch }
+        switch serverAlert {
+        case .contested: return .contested
+        case .lapsed:    return .lapsed
+        case .unknown, nil: return nil
+        }
+    }
+
+    /// The offer, if it can still be confirmed and is worth confirming: not once this device holds
+    /// Act with its own key, and not past its expiry.
+    public var actionableOffer: PendingOffer? {
+        guard let offer = pendingOffer, !canAct else { return nil }
+        if let expiresAt = offer.expiresAt, expiresAt <= now() { return nil }
+        return offer
+    }
+
+    // MARK: - Frames
+
+    public func handle(_ frame: HostedServerMsg) {
+        switch frame.msg {
+        case .deviceActState(let state) where frame.host == nil:
+            apply(state)
+        case .deviceActOffer(let offer) where frame.host == nil:
+            apply(offer)
+        case .deviceActResult(let result):
+            clock.sync(serverTimeMs: result.serverTimeMs)
+        case .unauthorized, .deviceUnpaired:
+            unpaired()
+        default:
+            break
+        }
+    }
+
+    // MARK: - Grant
+
+    /// Step 2: the operator passes Face ID or the passcode, a key is made in the enclave, the grant
+    /// bytes are signed with it and sent. This prompt is the grant's own; it opens no Act session.
+    @discardableResult
+    public func confirm(offer: PendingOffer) async -> ConfirmOutcome {
+        if let expiresAt = offer.expiresAt, expiresAt <= now() { return .expired }
+        guard let credential = credential() else { return .failed }
+        guard let context = await authenticator.authenticate(reason: ActCopy.grantReason) else {
+            return .cancelled
+        }
+        defer { context.invalidate() }
+        guard let signer = try? keyStore.create(policy: keyPolicy, context: context) else {
+            return .failed
+        }
+        let keyId = ActFingerprint.keyId(signer.publicKeyX963)
+        guard let bytes = try? ActProof.grantBytes(deviceId: credential.deviceId, grantId: offer.grantId,
+                                                   challenge: offer.challenge, keyId: keyId),
+              let signature = try? signer.sign(bytes) else {
+            deleteKey()
+            return .failed
+        }
+        ownKeyId = keyId
+        awaitingAnswerFor = keyId
+        if actClient.confirmGrant(grantId: offer.grantId, publicKey: signer.publicKeyX963,
+                                  signature: signature) != nil {
+            // Nothing went: a key the primary never heard of is no use to anyone.
+            awaitingAnswerFor = nil
+            deleteKey()
+            return .failed
+        }
+        return .sent(keyId: keyId)
+    }
+
+    /// The operator withdraws this device's Act from here: the key goes and the session ends. The
+    /// grant itself is ended on the Mac (or by revoking the device there).
+    public func withdraw() {
+        deleteKey()
+        pendingOffer = nil
+        session.tierChanged(to: .watch)
+    }
+
+    /// The device is un-paired or revoked: everything about Act goes.
+    public func unpaired() {
+        deleteKey()
+        pendingOffer = nil
+        tier = .watch
+        registeredKeyId = nil
+        hostsAccepted = []
+        serverAlert = nil
+        session.unpaired()
+    }
+
+    // MARK: - Private
+
+    private func apply(_ state: DeviceActStateWire) {
+        clock.sync(serverTimeMs: state.serverTimeMs)
+        let confirming = awaitingAnswerFor
+        // The tier of a raise that is still open says nothing of the confirmation just sent.
+        if state.tier != .pending { awaitingAnswerFor = nil }
+        tier = state.tier
+        registeredKeyId = state.keyId
+        hostsAccepted = state.hostsAccepted
+        serverAlert = state.alert
+        switch state.tier {
+        case .act:
+            if let confirming, state.keyId != confirming { deleteKey() }
+            if keyMatches { pendingOffer = nil }
+        case .watch:
+            deleteKey()
+            session.tierChanged(to: .watch)
+        case .pending:
+            session.tierChanged(to: .pending)
+        case .unknown:
+            if confirming != nil { deleteKey() }
+            session.tierChanged(to: .unknown)
+        }
+    }
+
+    private func apply(_ offer: DeviceActOfferWire) {
+        // Holding Act with its own key, the device ignores an offer; the same offer twice is one.
+        guard !canAct else { return }
+        let next = PendingOffer(grantId: offer.grantId, challenge: offer.challenge, expiresAt: offer.expiresAt)
+        if pendingOffer != next { pendingOffer = next }
+    }
+
+    private func deleteKey() {
+        try? keyStore.delete()
+        ownKeyId = nil
+        awaitingAnswerFor = nil
+    }
+
+    private func refreshOwnKey() {
+        let signer = (try? keyStore.load(context: LAContext())) ?? nil
+        ownKeyId = signer.map { ActFingerprint.keyId($0.publicKeyX963) }
+    }
+}
