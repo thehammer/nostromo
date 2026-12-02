@@ -930,6 +930,14 @@ extension DeviceAdminModelActTests {
         XCTAssertFalse(model.isFocusOpenToDevices("cody-1"), "the switch itself holds, in memory")
     }
 
+    func testTheNotSavedErrorFollowedByTheBroadcastGatesFrameKeepsTheNoticeToo() {
+        // The broadcast and the reply travel different channels, so either can arrive first.
+        switchFocus(open: false)
+        adminError("not_saved", request: "r1")
+        gates(closed: ["cody-1"])
+        XCTAssertEqual(model.focusNotices["cody-1"]?.unsaved, true, "a gates frame is not proof the change was saved")
+    }
+
     func testTheNextSwitchAttemptClearsTheFocusNotice() {
         switchFocus(open: false)
         adminError("not_permitted", request: "r1")
