@@ -481,3 +481,81 @@ final class AuthoredPrsClaimedWireTests: XCTestCase {
         XCTAssertEqual(p.owner.candidates.map(\.via), [.claimed, .motherJob])
     }
 }
+
+// MARK: - Merge conflicts (`conflicts`, `conflicts_checked_at`)
+
+final class AuthoredPrsConflictsWireTests: XCTestCase {
+
+    private func goldenRows(_ name: String) throws -> [AuthoredPr] {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let data = try Data(contentsOf: root.appendingPathComponent("tests/fixtures/authored_prs/\(name)"))
+        return try JSONDecoder().decode(AuthoredPrsFrame.self, from: data).snapshot.prs
+    }
+
+    func testTheDaemonsConflictsGoldenCarriesTheFlagAndWhenItWasChecked() throws {
+        let rows = try goldenRows("frame-authored-prs-conflicts.json")
+        XCTAssertEqual(rows.count, 2)
+        let first = try XCTUnwrap(rows.first { $0.number == 1 })
+        XCTAssertTrue(first.conflicts)
+        XCTAssertEqual(first.conflictsCheckedAt, isoDate("2026-11-14T11:59:00Z"))
+        let second = try XCTUnwrap(rows.first { $0.number == 2 })
+        XCTAssertFalse(second.conflicts, "a row without the field is not conflicting")
+        XCTAssertNil(second.conflictsCheckedAt)
+    }
+
+    func testEveryOlderGoldenRowDecodesAsNotConflicting() throws {
+        for name in ["frame-authored-prs.json", "frame-authored-prs-perri.json", "frame-authored-prs-merge-queue.json"] {
+            let rows = try goldenRows(name)
+            XCTAssertFalse(rows.isEmpty, name)
+            for row in rows {
+                XCTAssertFalse(row.conflicts, "\(name) #\(row.number)")
+                XCTAssertNil(row.conflictsCheckedAt, "\(name) #\(row.number)")
+            }
+        }
+    }
+
+    func testARowFromAnOlderDaemonHasNoConflicts() throws {
+        let p = try decodeOnePr()
+        XCTAssertFalse(p.conflicts)
+        XCTAssertNil(p.conflictsCheckedAt)
+    }
+
+    func testConflictsTrueWithoutATimeKeepsTheFlagAndNoTime() throws {
+        let p = try decodeOnePr(["conflicts": true])
+        XCTAssertTrue(p.conflicts)
+        XCTAssertNil(p.conflictsCheckedAt)
+    }
+
+    func testConflictsFalseIsFalse() throws {
+        let p = try decodeOnePr(["conflicts": false])
+        XCTAssertFalse(p.conflicts)
+        XCTAssertNil(p.conflictsCheckedAt)
+    }
+
+    func testAMalformedConflictsValueKeepsTheRowAsNotConflicting() throws {
+        for bad: Any in ["yes", "true", 1, 0, NSNull(), [true], ["a": 1]] {
+            let rows = try decodePrs([prDict(1, ["conflicts": bad, "conflicts_checked_at": "2026-11-14T11:59:00Z"]),
+                                      prDict(2)])
+            XCTAssertEqual(rows.count, 2, "\(bad): the row survives")
+            let p = try XCTUnwrap(rows.first { $0.number == 1 })
+            XCTAssertFalse(p.conflicts, "\(bad)")
+            XCTAssertNil(p.conflictsCheckedAt, "\(bad)")
+            XCTAssertEqual(p.title, "T1", "\(bad): the rest of the row is untouched")
+        }
+    }
+
+    func testAMalformedCheckedTimeKeepsTheConflictAndDropsTheTime() throws {
+        for bad: Any in ["yesterday", "", 1_800_000_000, NSNull(), true] {
+            let p = try decodeOnePr(["conflicts": true, "conflicts_checked_at": bad])
+            XCTAssertTrue(p.conflicts, "\(bad)")
+            XCTAssertNil(p.conflictsCheckedAt, "\(bad)")
+        }
+    }
+
+    func testACheckedTimeWithoutConflictsIsIgnored() throws {
+        XCTAssertNil(try decodeOnePr(["conflicts_checked_at": "2026-11-14T11:59:00Z"]).conflictsCheckedAt)
+        XCTAssertNil(try decodeOnePr(["conflicts": false, "conflicts_checked_at": "2026-11-14T11:59:00Z"]).conflictsCheckedAt)
+    }
+}

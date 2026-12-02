@@ -563,7 +563,17 @@ along with a fresh conflict notice.
 - Anything while the feature is idle (no operator app connected), like every other request of this feature. Checks
   that are due then are sent once the app is back.
 
-The Mac shows a Conflicts badge and disables Merge (slice 2). An older Mac ignores the new fields.
+**On the Mac** an open row with `conflicts` shows a `Conflicts` badge (warning colour, on the review line beside
+Perri's, so the row height does not change). Its tooltip reads `GitHub reports merge conflicts with <base>
+(checked 11:59 am). Update the branch to resolve them.` (` (checked …)` only when `conflicts_checked_at` is known;
+`the base branch` when the base is not); VoiceOver says `Has merge conflicts`. Merged and closed rows show none.
+Merge is disabled with exactly `Has merge conflicts: update the branch` (button tooltip, VoiceOver label and the end
+of the review line); this reason ranks right after `Draft` and before checks, human approval and Perri, because it
+is the most actionable one. A conflicting open, non-draft row that is not READY also offers Tell (a READY one shows
+Merge only). There is no feature gate: only a daemon with the feature sends the field, so a row without it, as
+from an older daemon, looks and behaves exactly as before, and a malformed value reads as "no conflicts" without
+dropping the row. This is display only: the Merge verb still reads GitHub live and refuses by itself. An older Mac
+ignores the new fields.
 
 ## Excluding organisations
 

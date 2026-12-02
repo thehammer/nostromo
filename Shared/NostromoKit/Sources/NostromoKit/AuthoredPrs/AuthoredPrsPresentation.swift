@@ -73,6 +73,8 @@ public struct AuthoredPrRowModel: Equatable, Sendable, Identifiable {
     public var mergeButton: AuthoredPrMergeButton?
     /// Why the last attempt to merge this row failed, until dismissed or the row changes.
     public var mergeNotice: String?
+    /// Shown on an open row GitHub reports as conflicting with its base (`authored_prs_conflicts_v1`).
+    public var conflictsBadge: AuthoredPrConflictsBadge?
 
     public enum StatusKind: Equatable, Sendable { case passing, failing, pending, none, merged, closed }
 
@@ -326,6 +328,11 @@ public enum AuthoredPrsPresentation {
             model.perriBadge = badge
             model.accessibilityLabel += ", \(badge.accessibilityLabel)"
         }
+        if pr.conflicts, pr.lifecycle == .open {
+            let badge = conflictsBadge(pr)
+            model.conflictsBadge = badge
+            model.accessibilityLabel += ", has merge conflicts"
+        }
         if perri, merge {
             model.mergeButton = mergeButton(pr, attempt: mergeAttempt, queueSupported: mergeQueue)
             if let reason = model.mergeButton?.reason { model.reviewLine += " · \(reason)" }
@@ -343,6 +350,8 @@ public enum AuthoredPrsPresentation {
     public enum MergeReadiness: Equatable, Sendable {
         case ready
         case draft
+        /// GitHub reports the PR conflicts with its base: the most actionable reason, ranked right after `draft`.
+        case hasConflicts
         case checksNotGreen
         /// No human reviewer has approved (none yet, changes requested, or only requested).
         case humanApprovalMissing
@@ -377,6 +386,7 @@ public enum AuthoredPrsPresentation {
     public static func mergeReadiness(_ pr: AuthoredPr, queueSupported: Bool = false) -> MergeReadiness {
         if pr.lifecycle != .open { return .mergedOrClosed }
         if pr.draft { return .draft }
+        if pr.conflicts { return .hasConflicts }
         switch pr.checks.state {
         case .passing, .none: break
         case .failing, .pending, .unknown: return .checksNotGreen
@@ -403,9 +413,11 @@ public enum AuthoredPrsPresentation {
 
     /// A PR the user can hand to an agent: open, not a draft, in Needs you, and something to fix.
     public static func isFixable(_ pr: AuthoredPr) -> Bool {
-        pr.lifecycle == .open && !pr.draft && pr.group == .needsYou
-            && (pr.checks.failed > 0 || pr.review.state == .changesRequested
-                || pr.newComments > 0 || pr.unresolvedThreads > 0)
+        pr.lifecycle == .open && !pr.draft
+            && (pr.conflicts
+                || (pr.group == .needsYou
+                    && (pr.checks.failed > 0 || pr.review.state == .changesRequested
+                        || pr.newComments > 0 || pr.unresolvedThreads > 0)))
     }
 
     /// The first word of a focus name: `Cody in Nostromo` is `Cody`.

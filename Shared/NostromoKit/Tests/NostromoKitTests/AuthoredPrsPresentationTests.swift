@@ -630,3 +630,92 @@ final class AuthoredPrsBodyTests: XCTestCase {
         XCTAssertTrue(report.unicodeScalars.allSatisfy { allowed.contains($0) }, report)
     }
 }
+
+// MARK: - Merge conflicts
+
+final class AuthoredPrsConflictsPresentationTests: XCTestCase {
+
+    private let checkedAt = at("2026-11-14T20:41:00Z")
+
+    private func conflicting(_ number: Int = 1, group: AuthoredPrGroup = .waiting, lifecycle: AuthoredPrLifecycle = .open,
+                             draft: Bool = false, baseRef: String? = "main", checked: Date? = nil,
+                             owner: AuthoredPrOwner = .unknown) -> AuthoredPr {
+        var p = pr(number, group: group, lifecycle: lifecycle, baseRef: baseRef, draft: draft, owner: owner)
+        p.conflicts = true
+        p.conflictsCheckedAt = checked
+        return p
+    }
+
+    func testTheBadgeSaysConflictsAndNamesTheBaseAndWhenGitHubLastChecked() throws {
+        let b = try XCTUnwrap(row(conflicting(checked: checkedAt)).conflictsBadge)
+        let time = P.clock(checkedAt, timeZone: .current)
+        XCTAssertEqual(b.text, "Conflicts")
+        XCTAssertEqual(b.tooltip, "GitHub reports merge conflicts with main (checked \(time)). Update the branch to resolve them.")
+        XCTAssertEqual(b.accessibilityLabel, "Has merge conflicts")
+    }
+
+    func testTheTooltipOmitsTheCheckedTimeWhenThereIsNone() throws {
+        let b = try XCTUnwrap(row(conflicting()).conflictsBadge)
+        XCTAssertEqual(b.tooltip, "GitHub reports merge conflicts with main. Update the branch to resolve them.")
+    }
+
+    func testTheTooltipSaysTheBaseBranchWhenTheBaseIsUnknown() throws {
+        let b = try XCTUnwrap(row(conflicting(baseRef: nil)).conflictsBadge)
+        XCTAssertEqual(b.tooltip, "GitHub reports merge conflicts with the base branch. Update the branch to resolve them.")
+        let withTime = try XCTUnwrap(row(conflicting(baseRef: nil, checked: checkedAt)).conflictsBadge)
+        XCTAssertEqual(withTime.tooltip,
+                       "GitHub reports merge conflicts with the base branch (checked \(P.clock(checkedAt, timeZone: .current))). Update the branch to resolve them.")
+    }
+
+    func testTheBadgeIsAboutTheRowNotItsGroup() {
+        for group in [AuthoredPrGroup.needsYou, .waiting, .ready, .draft, .unknown] {
+            XCTAssertNotNil(row(conflicting(group: group)).conflictsBadge, "\(group)")
+        }
+    }
+
+    func testNoBadgeWithoutConflicts() {
+        XCTAssertNil(row(pr()).conflictsBadge)
+        XCTAssertNil(row(pr(group: .ready)).conflictsBadge)
+    }
+
+    func testNoBadgeOnAMergedOrClosedRow() {
+        for lifecycle in [AuthoredPrLifecycle.merged, .closed] {
+            XCTAssertNil(row(conflicting(lifecycle: lifecycle)).conflictsBadge, "\(lifecycle)")
+            XCTAssertFalse(row(conflicting(lifecycle: lifecycle)).accessibilityLabel.contains("conflicts"), "\(lifecycle)")
+        }
+    }
+
+    func testTheSpokenRowGainsHasMergeConflictsOnlyWhenConflicting() {
+        let plain = row(pr()).accessibilityLabel
+        XCTAssertEqual(row(conflicting()).accessibilityLabel, plain + ", has merge conflicts")
+        XCTAssertFalse(plain.contains("conflicts"))
+    }
+
+    func testAConflictingWaitingRowIsFixableAndOffersTell() throws {
+        let owner = AuthoredPrOwner(kind: .motherJob, tag: "focus-cody", name: "Cody in Nostromo", jobId: "a1b2c3")
+        let p = conflicting(group: .waiting, owner: owner)
+        XCTAssertTrue(P.isFixable(p))
+        let b = try XCTUnwrap(P.tellButton(p))
+        XCTAssertEqual(b.title, "Tell Cody")
+        XCTAssertEqual(b.action, .tell(tag: "focus-cody"))
+        XCTAssertNotNil(P.row(p, now: now, handoff: true).tellButton)
+    }
+
+    func testAConflictingReadyRowIsFixable() {
+        XCTAssertTrue(P.isFixable(conflicting(group: .ready)))
+    }
+
+    func testAConflictingDraftOrEndedRowIsNotFixable() {
+        XCTAssertFalse(P.isFixable(conflicting(draft: true)))
+        XCTAssertFalse(P.isFixable(conflicting(lifecycle: .merged)))
+        XCTAssertFalse(P.isFixable(conflicting(lifecycle: .closed)))
+    }
+
+    func testFixabilityWithoutConflictsIsAsItWas() {
+        XCTAssertFalse(P.isFixable(pr(group: .waiting)))
+        XCTAssertFalse(P.isFixable(pr(group: .ready)))
+        XCTAssertTrue(P.isFixable(pr(group: .needsYou, checks: failing(1, names: ["lint"]))))
+        XCTAssertFalse(P.isFixable(pr(group: .needsYou)))
+        XCTAssertNil(P.tellButton(pr(group: .waiting)))
+    }
+}
