@@ -168,6 +168,7 @@ pub fn relay_event_of(event: &Event) -> Option<RelayEvent> {
         title: event.content.as_ref().map(|c| c.text.clone()),
         url: text(fact::URL),
         name: text(fact::CHECK),
+        base_ref: None,
     })
 }
 
@@ -211,6 +212,7 @@ mod tests {
             title: Some("Fix <the> \"export\"".into()),
             url: Some("https://github.com/Acme/App/pull/7".into()),
             name: Some("build".into()),
+            base_ref: None,
         }
     }
 

@@ -66,8 +66,10 @@ use crate::config::Config;
 ///
 /// Every field the relay's v1 contract defines is carried, whether or not the
 /// queue reads it today — the wire format is cheaper to land once than to widen
-/// twice. `org`, `base_ref` and `head_ref` are deliberately absent: the
-/// subscription is single-org, and nothing needs the branch names.
+/// twice. `org` and `head_ref` are deliberately absent: the subscription is
+/// single-org, and nothing needs the head branch name. `base_ref` is carried,
+/// for the authored-PR list's merge-conflict check (which PRs a merge can
+/// affect); it is in memory only and never logged.
 ///
 /// See the module docs for the hint rule governing `draft` / `author` /
 /// `is_bot` / `ci_state`.
@@ -104,6 +106,9 @@ pub struct RelayEvent {
     pub url: Option<String>,
     /// Check/suite name — present on `ci.completed`, absent on `pr.*`.
     pub name: Option<String>,
+    /// The PR's base branch, on `pr.*` events — kept only when it is a
+    /// plausible branch name (see [`plausible_branch`]).
+    pub base_ref: Option<String>,
 }
 
 /// What the relay tells the Perri queue.
@@ -185,9 +190,21 @@ enum RelayMsg {
         /// Check/suite name — present on `ci.completed`, absent on `pr.*`.
         #[serde(default)]
         name: Option<String>,
+        /// The PR's base branch, present on `pr.*` events.
+        #[serde(default)]
+        base_ref: Option<String>,
     },
     #[serde(other)]
     Unknown,
+}
+
+/// Keep a branch name only when it is plausible: non-empty, at most 255 bytes,
+/// no control or whitespace characters. Anything else is dropped to `None`
+/// (the consumer then treats the base as unknown).
+fn plausible_branch(raw: Option<String>) -> Option<String> {
+    raw.filter(|b| {
+        !b.is_empty() && b.len() <= 255 && !b.chars().any(|c| c.is_control() || c.is_whitespace())
+    })
 }
 
 /// Parse the relay's `delivered_at`, falling back to the receipt time.
@@ -442,6 +459,7 @@ async fn connect_and_subscribe(url: &str, token: &str, hub: &RelayHub) -> Result
                         title,
                         url,
                         name,
+                        base_ref,
                     }) => {
                         // Only the event type is logged: the repo, PR number
                         // and check name are not (SP2).
@@ -470,6 +488,7 @@ async fn connect_and_subscribe(url: &str, token: &str, hub: &RelayHub) -> Result
                             title,
                             url,
                             name,
+                            base_ref: plausible_branch(base_ref),
                         }));
                     }
                     Ok(RelayMsg::Unknown) | Err(_) => {
@@ -950,5 +969,23 @@ mod tests {
         let status = RelayStatus::new();
         status.set_connected(false);
         assert!(status.since().is_some());
+    }
+
+    // ── the base branch the relay names ──
+
+    #[test]
+    fn a_plausible_base_branch_is_kept_and_anything_else_is_dropped() {
+        let keep = |s: &str| plausible_branch(Some(s.to_owned()));
+        assert_eq!(keep("main"), Some("main".to_owned()));
+        assert_eq!(keep("release/2026.12"), Some("release/2026.12".to_owned()));
+        assert_eq!(keep(&"a".repeat(255)), Some("a".repeat(255)));
+
+        assert_eq!(plausible_branch(None), None);
+        assert_eq!(keep(""), None, "empty");
+        assert_eq!(keep(&"a".repeat(256)), None, "too long");
+        assert_eq!(keep("ma in"), None, "whitespace");
+        assert_eq!(keep("main\n"), None, "newline");
+        assert_eq!(keep("ma\u{7}in"), None, "control character");
+        assert_eq!(keep("ma\u{a0}in"), None, "non-breaking space");
     }
 }

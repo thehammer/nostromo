@@ -488,6 +488,13 @@ impl Api {
         Ok(batch.prs.into_iter().next().flatten())
     }
 
+    /// The engine's conflict check: the detail fields plus `mergeable`,
+    /// `mergeStateStatus` and the base tip, for at most [`MAX_ALIASES`] PRs.
+    pub async fn mergeability(&self, targets: &[Target]) -> Result<DetailBatch, Failure> {
+        self.run_detail(mergeability_query(targets), targets.len())
+            .await
+    }
+
     async fn run_detail(&self, query: String, count: usize) -> Result<DetailBatch, Failure> {
         let _in_flight = self.begin();
         let req = self
@@ -921,13 +928,25 @@ fn repo_from_url(url: &str) -> Option<String> {
 /// logins only: never `body`, `bodyText`, `bodyHTML`, or a check's `output`,
 /// `summary` or `text`.
 pub fn detail_query(targets: &[Target]) -> String {
-    query_with(targets, "")
+    query_with("AuthoredPrDetail", targets, "")
 }
 
 /// The detail query plus `mergeable` and `mergeStateStatus`: what the merge reads
 /// right before it acts. Never sent by the poll, so the poll's cost is unchanged.
 pub fn merge_query(targets: &[Target]) -> String {
-    query_with(targets, " mergeable mergeStateStatus")
+    query_with("AuthoredPrDetail", targets, " mergeable mergeStateStatus")
+}
+
+/// The detail query plus `mergeable`, `mergeStateStatus` and the base branch's
+/// tip: what the engine's conflict check reads for a merge-ready PR. Its own
+/// operation name, so a test (or a log) can tell it from the poll's and the
+/// Merge verb's reads. Never sent for a PR outside the merge-ready set.
+pub fn mergeability_query(targets: &[Target]) -> String {
+    query_with(
+        "AuthoredPrMergeability",
+        targets,
+        " mergeable mergeStateStatus baseRef { target { oid } }",
+    )
 }
 
 const FRAGMENT: &str = "fragment AuthoredPr on PullRequest {
@@ -944,9 +963,8 @@ const FRAGMENT: &str = "fragment AuthoredPr on PullRequest {
 }
 ";
 
-fn query_with(targets: &[Target], extra_fields: &str) -> String {
-    let mut q =
-        String::from("query AuthoredPrDetail {\n  rateLimit { cost remaining limit resetAt }\n");
+fn query_with(operation: &str, targets: &[Target], extra_fields: &str) -> String {
+    let mut q = format!("query {operation} {{\n  rateLimit {{ cost remaining limit resetAt }}\n");
     for (i, t) in targets.iter().take(MAX_ALIASES).enumerate() {
         if let Some((owner, name)) = t.repo.split_once('/') {
             if safe_segment(owner) && safe_segment(name) {
@@ -960,6 +978,55 @@ fn query_with(targets: &[Target], extra_fields: &str) -> String {
     q.push_str("}\n");
     q.push_str(&FRAGMENT.replacen("{EXTRA}", extra_fields, 1));
     q
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::*;
+
+    fn one() -> Vec<Target> {
+        vec![Target {
+            repo: "o/r".to_owned(),
+            number: 7,
+        }]
+    }
+
+    #[test]
+    fn the_poll_and_merge_queries_keep_their_operation_and_never_name_the_new_fields() {
+        let detail = detail_query(&one());
+        assert!(detail.starts_with("query AuthoredPrDetail {\n"));
+        assert!(!detail.contains("mergeable"));
+        assert!(!detail.contains("baseRef {"));
+        let merge = merge_query(&one());
+        assert!(merge.starts_with("query AuthoredPrDetail {\n"));
+        assert!(merge.contains(" mergeable mergeStateStatus"));
+        assert!(!merge.contains("baseRef {"));
+        // The merge query is the detail query with exactly one insertion.
+        assert_eq!(merge.replacen(" mergeable mergeStateStatus", "", 1), detail);
+    }
+
+    #[test]
+    fn the_mergeability_query_has_its_own_operation_and_asks_for_mergeable_and_the_base_tip() {
+        let q = mergeability_query(&one());
+        assert!(q.starts_with("query AuthoredPrMergeability {\n"));
+        assert!(q.contains(" mergeable mergeStateStatus baseRef { target { oid } }"));
+        assert_eq!(
+            q.replacen("AuthoredPrMergeability", "AuthoredPrDetail", 1)
+                .replacen(
+                    " mergeable mergeStateStatus baseRef { target { oid } }",
+                    "",
+                    1
+                ),
+            detail_query(&one())
+        );
+        for word in ["body", "bodyText", "bodyHTML", "output", "summary", "text"] {
+            assert!(
+                !q.split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|w| w == word),
+                "the query names {word}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

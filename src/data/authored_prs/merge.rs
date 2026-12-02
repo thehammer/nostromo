@@ -430,8 +430,10 @@ impl AuthoredPrActions {
             via = "direct",
             "authored-pr merged"
         );
-        // The row turns merged on the next read: ask for it now.
+        // The row turns merged on the next read: ask for it now. And the merge
+        // moved the base branch: the merge-ready PRs on it may conflict now.
         self.changed(&row);
+        self.merged_into(&row.repo, &live.base_ref_name);
         Ok(Outcome::Merged)
     }
 

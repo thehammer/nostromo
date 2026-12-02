@@ -776,7 +776,13 @@ async fn a_read_that_succeeds_beside_a_limited_one_does_not_lift_the_wait() {
     let mark = rig.fake.log_len();
     let r = try_record(&mut rig, REPO, N, &sha('b'), Verdict::Approved).await;
     assert_eq!(r, Err("rate_limited"));
-    assert_eq!(rig.since(mark).len(), 0, "GitHub was read inside the wait");
+    // (An approval that was taken above may have made the PR merge-ready, and
+    // the engine's own conflict check of it is not the approval's read.)
+    assert_eq!(
+        rig.since_but_checks(mark).len(),
+        0,
+        "GitHub was read inside the wait"
+    );
 }
 
 /// The merge verb's read and the approval's read spend one allowance: a limit

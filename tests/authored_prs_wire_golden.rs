@@ -83,7 +83,10 @@ fn base_row(repo: &str, number: u64, title: &str, group: Group) -> AuthoredPr {
         perri: None,
         merge_via: None,
         queue: None,
+        conflicts: false,
+        conflicts_checked_at: None,
         attention_key: String::new(),
+        base_name: String::new(),
     }
 }
 
@@ -837,6 +840,84 @@ mod merge_queue {
                     .prs
                     .iter()
                     .all(|p| p.merge_via.is_none() && p.queue.is_none()));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+// ── A merge conflict on a row ────────────────────────────────────────────────
+
+mod conflicts {
+    use super::*;
+
+    const FRAME: &str = "frame-authored-prs-conflicts.json";
+
+    fn frame() -> ServerMsg {
+        let mut snap = snapshot();
+        let mut conflicting = base_row("thehammer/nostromo", 1, "A change", Group::Ready);
+        conflicting.conflicts = true;
+        conflicting.conflicts_checked_at = Some(at(14, 11, 59));
+        let clean = base_row("thehammer/nostromo", 2, "A change", Group::Ready);
+        snap.prs = vec![conflicting, clean];
+        snap.total_open = 2;
+        snap.shown = 2;
+        ServerMsg::AuthoredPrs { snapshot: snap }
+    }
+
+    #[test]
+    fn the_frame_with_a_conflicting_row_matches_its_golden_file_and_round_trips() {
+        let mut want = serde_json::to_string_pretty(&frame()).unwrap();
+        want.push('\n');
+        let path = fixture_path(FRAME);
+        if std::env::var("UPDATE_GOLDEN").as_deref() == Ok("1") {
+            std::fs::write(&path, &want).unwrap();
+            return;
+        }
+        let have = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+            panic!("{FRAME} is missing ({e}); UPDATE_GOLDEN=1 cargo test --test authored_prs_wire_golden")
+        });
+        assert_eq!(have, want, "{FRAME} no longer matches what serde produces");
+        let back: ServerMsg = serde_json::from_str(&have).unwrap();
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(frame()).unwrap()
+        );
+        match back {
+            ServerMsg::AuthoredPrs { snapshot } => {
+                assert!(snapshot.prs[0].conflicts);
+                assert_eq!(snapshot.prs[0].conflicts_checked_at, Some(at(14, 11, 59)));
+                assert!(!snapshot.prs[1].conflicts);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A PR that does not conflict says nothing about it: neither key is sent.
+    #[test]
+    fn a_row_that_does_not_conflict_has_neither_key_and_a_conflicting_one_has_both() {
+        let v: serde_json::Value = serde_json::to_value(frame()).unwrap();
+        let rows = v["snapshot"]["prs"].as_array().unwrap();
+        assert_eq!(rows[0]["conflicts"], true);
+        assert_eq!(rows[0]["conflicts_checked_at"], "2026-11-14T11:59:00Z");
+        assert!(rows[1].get("conflicts").is_none(), "{}", rows[1]);
+        assert!(rows[1].get("conflicts_checked_at").is_none(), "{}", rows[1]);
+        // The group is what it always was: a conflict is not a group.
+        assert_eq!(rows[0]["group"], "ready");
+    }
+
+    /// An old daemon's rows have neither key; they decode as not conflicting.
+    #[test]
+    fn rows_without_the_keys_decode_as_not_conflicting() {
+        let text = golden_text();
+        assert!(!text.contains("conflicts"));
+        let msg: ServerMsg = serde_json::from_str(&text).unwrap();
+        match msg {
+            ServerMsg::AuthoredPrs { snapshot } => {
+                assert!(snapshot
+                    .prs
+                    .iter()
+                    .all(|p| !p.conflicts && p.conflicts_checked_at.is_none()));
             }
             other => panic!("{other:?}"),
         }

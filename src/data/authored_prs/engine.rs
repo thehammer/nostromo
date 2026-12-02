@@ -11,21 +11,24 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use super::budget::{
-    error_backoff, Bucket, Demand, Posture, RateState, LINGER, MAX_RETRY_AFTER, MIN_SEARCH_GAP,
-    RELAY_COALESCE, TOKEN_EARLY_RETRY, TOKEN_RETRY,
+    error_backoff, Bucket, Demand, Posture, RateState, LINGER, MAX_RETRY_AFTER, MERGE_SETTLE,
+    MIN_SEARCH_GAP, RELAY_COALESCE, TOKEN_EARLY_RETRY, TOKEN_RETRY,
 };
 use super::classify::{classify, group_of, Classified, RawPr};
 use super::exclude::ExcludedOrgs;
 use super::github::{Api, ApiError, Failure, Meta, SearchItem, SearchPage, Target, MAX_ALIASES};
 use super::links::{key_string, AuthoredPrStore};
 use super::memory::FocusMemory;
+use super::merge::MERGEABILITY_WAITS;
 use super::notice::attention_key;
 use super::ownership::{self, Link, OpenFocus, PrKey, WorkingCopy};
 use super::snapshot::*;
 use super::usage::{Record, UsageLog};
-use super::verdicts::{short_sha, VerdictStore};
+use super::verdicts::{is_full_sha, short_sha, Verdict, VerdictStore};
 use super::working_copy::{SessionRef, WorkingCopies};
-use super::{ApiSlot, Clock, DemandInputs, Deps, FocusInfo, FocusProvider, TokenResolver};
+use super::{
+    ApiSlot, Clock, DemandInputs, Deps, FocusInfo, FocusProvider, MergedInto, TokenResolver,
+};
 use crate::data::github_client::GithubClient;
 use crate::data::relay_client::{QueueSignal, RelayEvent, RelayStatus};
 use crate::data::work::untrusted::one_line;
@@ -70,6 +73,39 @@ struct Pr {
     head_ref: Option<String>,
     head_sha: Option<String>,
     in_search: bool,
+    /// The full `baseRefName`: in memory only, like `head_ref`. What a merge
+    /// into a base branch is matched against.
+    base_name: Option<String>,
+    /// The head the merge-ready set last saw this PR at (a check was started
+    /// for it); `None` while it is outside the set.
+    checked_head: Option<String>,
+    /// A conflict with the base branch found by a check; cleared as the
+    /// module docs say. Display and notice only.
+    conflict: Option<Conflict>,
+}
+
+/// What a conflict check found: for which head and base tip, and when.
+struct Conflict {
+    head: String,
+    base_tip: Option<String>,
+    checked_at: DateTime<Utc>,
+}
+
+/// A conflict check waiting to be sent for a merge-ready PR.
+#[derive(Clone, Copy)]
+struct MergeCheck {
+    due: Instant,
+    /// How many more times an `UNKNOWN` answer is asked again.
+    rereads_left: usize,
+}
+
+impl MergeCheck {
+    fn fresh(due: Instant) -> Self {
+        MergeCheck {
+            due,
+            rereads_left: MERGEABILITY_WAITS.len(),
+        }
+    }
 }
 
 struct RelayRead {
@@ -81,6 +117,12 @@ struct RelayRead {
 enum Source {
     Poll,
     Relay,
+}
+
+/// What a conflict check's answer said, kept apart from the detail read.
+struct Answer {
+    mergeable: String,
+    base_tip: Option<String>,
 }
 
 /// What the engine shares with the verbs.
@@ -110,6 +152,7 @@ pub(super) struct Engine {
     demand_rx: watch::Receiver<Demand>,
     refresh_rx: mpsc::UnboundedReceiver<()>,
     told_rx: mpsc::UnboundedReceiver<PrKey>,
+    merged_rx: mpsc::UnboundedReceiver<MergedInto>,
     out: watch::Sender<Option<AuthoredPrsSnapshot>>,
     store: Arc<AuthoredPrStore>,
     memory: Arc<FocusMemory>,
@@ -132,6 +175,8 @@ pub(super) struct Engine {
     dirty: BTreeSet<PrKey>,
     departed: BTreeSet<PrKey>,
     relay_reads: BTreeMap<PrKey, RelayRead>,
+    /// Conflict checks for merge-ready PRs, sent on the poll bucket.
+    checks: BTreeMap<PrKey, MergeCheck>,
     last_search: Option<Instant>,
     last_pending: Option<Instant>,
     last_full: Option<Instant>,
@@ -222,6 +267,7 @@ impl Engine {
             demand_rx: inputs.demand_rx,
             refresh_rx: inputs.refresh_rx,
             told_rx: inputs.told_rx,
+            merged_rx: inputs.merged_rx,
             out,
             store,
             memory,
@@ -241,6 +287,7 @@ impl Engine {
             dirty: BTreeSet::new(),
             departed: BTreeSet::new(),
             relay_reads: BTreeMap::new(),
+            checks: BTreeMap::new(),
             last_search: None,
             last_pending: None,
             last_full: None,
@@ -287,6 +334,9 @@ impl Engine {
                 }
                 Some(()) = self.refresh_rx.recv() => self.on_refresh(),
                 Some(key) = self.told_rx.recv() => self.on_told(key),
+                Some(m) = self.merged_rx.recv() => {
+                    self.recheck_after_merge(&m.repo, Some(&m.base), Instant::now());
+                }
                 sig = recv_signal(&mut self.relay_rx) => match sig {
                     Some(QueueSignal::Reconnected) => self.on_reconnected(),
                     Some(QueueSignal::Event(ev)) => self.on_relay_event(&ev),
@@ -378,19 +428,26 @@ impl Engine {
         let ty = ev.event_type.as_str();
         match ty {
             "pr.closed" | "pr.merged" => {
-                let Some(n) = ev.number else { return };
-                let key = key_of(repo, n);
-                if let Some(pr) = self.prs.get_mut(&key) {
+                let merged = ev.merged == Some(true) || ty == "pr.merged";
+                let key = ev.number.map(|n| key_of(repo, n));
+                // The base a merge moved: the event's, else the held PR's.
+                let held_base = key
+                    .as_ref()
+                    .and_then(|k| self.prs.get(k))
+                    .and_then(|p| p.base_name.clone());
+                if let Some((key, pr)) = key
+                    .as_ref()
+                    .and_then(|k| self.prs.get_mut(k).map(|p| (k, p)))
+                {
                     if pr.lifecycle == Lifecycle::Open {
-                        let merged = ev.merged == Some(true) || ty == "pr.merged";
                         pr.lifecycle = if merged {
                             Lifecycle::Merged
                         } else {
                             Lifecycle::Closed
                         };
                         pr.ended = Some((wall, now));
-                        self.relay_reads.remove(&key);
-                        self.dirty.remove(&key);
+                        self.relay_reads.remove(key);
+                        self.dirty.remove(key);
                         // The last PR an earlier failed read was for is gone: no
                         // request is left that could succeed and clear the error.
                         if self.last_error
@@ -402,6 +459,12 @@ impl Engine {
                         }
                         self.mark_publish(now);
                     }
+                }
+                // A merge moves the base branch: every merge-ready PR on it may
+                // conflict now, whether or not the merged PR was one we hold.
+                if merged {
+                    let base = ev.base_ref.clone().or(held_base);
+                    self.recheck_after_merge(repo, base.as_deref(), now);
                 }
             }
             "pr.opened"
@@ -554,6 +617,7 @@ impl Engine {
             self.mark_publish_if_relay_changed(now);
         }
 
+        self.refresh_conflict_set(now);
         if let Some(cad) = self.posture.cadence() {
             if !self.blocked(now) {
                 self.schedule(now, cad);
@@ -649,6 +713,88 @@ impl Engine {
         }
     }
 
+    // ── merge conflicts ───────────────────────────────────────────────────────
+
+    /// The merge-ready set: open, not a draft, read, checks passing or absent,
+    /// and Perri approved the PR's CURRENT full head. (Human approval is not
+    /// required.) Only a PR in the set is ever sent a conflict check.
+    fn in_merge_ready_set(&self, pr: &Pr) -> bool {
+        pr.lifecycle == Lifecycle::Open
+            && !pr.draft
+            && pr
+                .detail
+                .as_ref()
+                .is_some_and(|d| matches!(d.checks.state, ChecksState::Passing | ChecksState::None))
+            && pr.head_sha.as_deref().is_some_and(|head| {
+                is_full_sha(head)
+                    && self
+                        .verdicts
+                        .for_head(&pr.repo, pr.number, head)
+                        .is_some_and(|v| v.verdict == Verdict::Approved)
+            })
+    }
+
+    /// Bring the checks and the published conflicts in step with the set, after
+    /// every input: a PR entering the set at a head it was not checked at gets a
+    /// check now; one outside the set loses its fact and any pending check; a
+    /// fact for another head goes.
+    fn refresh_conflict_set(&mut self, now: Instant) {
+        let keys: Vec<PrKey> = self.prs.keys().cloned().collect();
+        let mut changed = false;
+        for key in keys {
+            let in_set = self
+                .prs
+                .get(&key)
+                .is_some_and(|p| self.in_merge_ready_set(p));
+            let Some(pr) = self.prs.get_mut(&key) else {
+                continue;
+            };
+            if in_set {
+                if pr.checked_head != pr.head_sha {
+                    pr.checked_head = pr.head_sha.clone();
+                    self.checks.insert(key.clone(), MergeCheck::fresh(now));
+                }
+                if pr
+                    .conflict
+                    .as_ref()
+                    .is_some_and(|c| Some(&c.head) != pr.head_sha.as_ref())
+                {
+                    pr.conflict = None;
+                    changed = true;
+                }
+            } else {
+                changed |= pr.conflict.take().is_some();
+                pr.checked_head = None;
+                self.checks.remove(&key);
+            }
+        }
+        self.checks.retain(|k, _| self.prs.contains_key(k));
+        if changed {
+            self.mark_publish(now);
+        }
+    }
+
+    /// A PR was merged into `base` of `repo` (`None`: a base not known): every
+    /// merge-ready PR on that repo and base is checked again after the settle
+    /// delay, a later merge restarting the wait. The fact each holds stays until
+    /// the new answer comes.
+    fn recheck_after_merge(&mut self, repo: &str, base: Option<&str>, now: Instant) {
+        let hit: Vec<PrKey> = self
+            .prs
+            .iter()
+            .filter(|(_, p)| {
+                p.repo.eq_ignore_ascii_case(repo)
+                    && base.is_none_or(|b| p.base_name.as_deref() == Some(b))
+                    && self.in_merge_ready_set(p)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in hit {
+            self.checks
+                .insert(key, MergeCheck::fresh(now + MERGE_SETTLE));
+        }
+    }
+
     /// Is the relay live for this repo's organisation right now?
     fn relay_covers(&self, repo: &str) -> bool {
         self.relay_configured
@@ -702,6 +848,22 @@ impl Engine {
                 progressed = true;
                 if !self.do_detail(batch, Source::Poll).await {
                     break;
+                }
+            }
+
+            // 2b. Conflict checks for merge-ready PRs (poll bucket, after the
+            // dirty reads they supersede).
+            let now = Instant::now();
+            if self.stage != Stage::NeedSearch && !self.checks.is_empty() {
+                let batch = self.due_checks(now);
+                if !batch.is_empty() && self.poll_bucket.has_room(now, cad.poll_cap) {
+                    if !self.ensure_me(Source::Poll).await {
+                        break;
+                    }
+                    progressed = true;
+                    if !self.do_mergeability(batch).await {
+                        break;
+                    }
                 }
             }
 
@@ -1045,6 +1207,9 @@ impl Engine {
                             head_ref: None,
                             head_sha: None,
                             in_search: true,
+                            base_name: None,
+                            checked_head: None,
+                            conflict: None,
                         },
                     );
                     self.dirty.insert(key);
@@ -1111,6 +1276,140 @@ impl Engine {
         }
     }
 
+    /// The checks that are due, for PRs still in the set (the rest are dropped),
+    /// at most one request's worth.
+    fn due_checks(&mut self, now: Instant) -> Vec<PrKey> {
+        let due: Vec<PrKey> = self
+            .checks
+            .iter()
+            .filter(|(_, c)| c.due <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut batch = Vec::new();
+        for key in due {
+            if self
+                .prs
+                .get(&key)
+                .is_some_and(|p| self.in_merge_ready_set(p))
+            {
+                if batch.len() < MAX_ALIASES {
+                    batch.push(key);
+                }
+            } else {
+                self.checks.remove(&key);
+            }
+        }
+        batch
+    }
+
+    /// One batched conflict check. The answer is a detail read plus `mergeable`:
+    /// it is applied as a detail read first, and only then, with the PR's state
+    /// fresh, is the answer used. Nothing per PR is logged.
+    async fn do_mergeability(&mut self, keys: Vec<PrKey>) -> bool {
+        let Some(api) = self.api.clone() else {
+            return false;
+        };
+        let targets: Vec<Target> = keys
+            .iter()
+            .map(|k| Target {
+                repo: self
+                    .prs
+                    .get(k)
+                    .map_or_else(|| k.repo.clone(), |p| p.repo.clone()),
+                number: k.number,
+            })
+            .collect();
+        match api.mergeability(&targets).await {
+            Ok(batch) => {
+                let now = Instant::now();
+                let wall = self.clock.now();
+                self.observe(&batch.meta);
+                self.succeeded();
+                let rec = self.record(true, false, batch.cost, Source::Poll);
+                self.charge(now, Source::Poll, rec);
+                let answers: Vec<Option<Answer>> = batch
+                    .prs
+                    .iter()
+                    .map(|raw| {
+                        raw.as_ref().map(|r| Answer {
+                            mergeable: r.mergeable.clone(),
+                            base_tip: r.base_tip().map(str::to_owned),
+                        })
+                    })
+                    .collect();
+                self.apply_detail(&keys, &targets, batch.prs, now);
+                let (mut checked, mut conflicting, mut unknown) = (0, 0, 0);
+                for (key, answer) in keys.iter().zip(answers) {
+                    let Some(check) = self.checks.get(key).copied() else {
+                        continue;
+                    };
+                    let usable = answer.filter(|_| {
+                        self.prs.get(key).is_some_and(|p| {
+                            self.in_merge_ready_set(p) && p.checked_head == p.head_sha
+                        })
+                    });
+                    let Some(answer) = usable else {
+                        // Left the set, moved its head or is gone: the next
+                        // refresh clears, or checks the new head.
+                        self.checks.remove(key);
+                        continue;
+                    };
+                    checked += 1;
+                    let Some(pr) = self.prs.get_mut(key) else {
+                        continue;
+                    };
+                    match answer.mergeable.as_str() {
+                        "MERGEABLE" => {
+                            pr.conflict = None;
+                            self.checks.remove(key);
+                        }
+                        "CONFLICTING" => {
+                            conflicting += 1;
+                            pr.conflict = Some(Conflict {
+                                head: pr.head_sha.clone().unwrap_or_default(),
+                                base_tip: answer.base_tip,
+                                checked_at: wall,
+                            });
+                            self.checks.remove(key);
+                        }
+                        _ if check.rereads_left > 0 => {
+                            unknown += 1;
+                            let wait =
+                                MERGEABILITY_WAITS[MERGEABILITY_WAITS.len() - check.rereads_left];
+                            self.checks.insert(
+                                key.clone(),
+                                MergeCheck {
+                                    due: now + wait,
+                                    rereads_left: check.rereads_left - 1,
+                                },
+                            );
+                        }
+                        _ => {
+                            // Still computing after every wait: shows nothing.
+                            unknown += 1;
+                            pr.conflict = None;
+                            self.checks.remove(key);
+                        }
+                    }
+                }
+                debug!(checked, conflicting, unknown, "authored-prs conflict check");
+                self.mark_publish(now);
+                true
+            }
+            Err(f) => {
+                self.on_failure(f, Source::Poll);
+                // Pending, not used up: tried again after a minute.
+                let retry = Instant::now() + Duration::from_secs(60);
+                for k in &keys {
+                    if let Some(c) = self.checks.get_mut(k) {
+                        c.due = retry;
+                    }
+                }
+                false
+            }
+        }
+    }
+
     fn apply_detail(
         &mut self,
         keys: &[PrKey],
@@ -1154,6 +1453,7 @@ impl Engine {
                 .map(|t| t.at);
             let classified = classify(&raw, told_at);
             if classified.lifecycle != Lifecycle::Open {
+                let mut merged_into = None;
                 if let Some(p) = self
                     .prs
                     .get_mut(key)
@@ -1161,6 +1461,22 @@ impl Engine {
                 {
                     p.lifecycle = classified.lifecycle;
                     p.ended = Some((wall, now));
+                    if classified.lifecycle == Lifecycle::Merged {
+                        merged_into = Some(
+                            Some(raw.base_ref_name.clone())
+                                .filter(|b| !b.is_empty())
+                                .or_else(|| p.base_name.clone()),
+                        );
+                    }
+                }
+                // The poll noticed a merge (a search departure lands here too):
+                // the merge-ready PRs on that base may conflict now.
+                if let Some(base) = merged_into {
+                    let repo = self
+                        .prs
+                        .get(key)
+                        .map_or_else(|| target.repo.clone(), |p| p.repo.clone());
+                    self.recheck_after_merge(&repo, base.as_deref(), now);
                 }
                 continue;
             }
@@ -1183,6 +1499,9 @@ impl Engine {
                 head_ref: None,
                 head_sha: None,
                 in_search: false,
+                base_name: None,
+                checked_head: None,
+                conflict: None,
             });
             pr.title = raw.title.clone();
             pr.draft = raw.is_draft;
@@ -1193,6 +1512,7 @@ impl Engine {
             pr.head_ref = Some(raw.head_ref_name.clone())
                 .filter(|s| !s.is_empty() && !raw.is_cross_repository);
             pr.head_sha = Some(raw.head_ref_oid.clone()).filter(|s| !s.is_empty());
+            pr.base_name = Some(raw.base_ref_name.clone()).filter(|s| !s.is_empty());
             pr.detail = Some(classified);
             pr.details_unavailable = false;
         }
@@ -1277,6 +1597,13 @@ impl Engine {
                 } else if !self.dirty.is_empty() {
                     if let Some(slot) = poll_slot {
                         consider(slot);
+                    }
+                }
+                if self.stage != Stage::NeedSearch {
+                    if let Some(slot) = poll_slot {
+                        for c in self.checks.values() {
+                            consider(c.due.max(slot));
+                        }
                     }
                 }
                 if !self.relay_reads.is_empty() {
@@ -1498,6 +1825,9 @@ impl Engine {
                     requesters,
                     c.and_then(|c| c.newest_comment),
                     unresolved,
+                    p.conflict
+                        .as_ref()
+                        .map(|c| (c.head.as_str(), c.base_tip.as_deref())),
                 );
                 let told_rec = self
                     .store
@@ -1523,7 +1853,7 @@ impl Engine {
                     .tag
                     .as_deref()
                     .is_some_and(|tag| infos.iter().any(|f| f.tag == tag && f.tellable()));
-                let pill = group == Group::NeedsYou
+                let pill = (group == Group::NeedsYou || p.conflict.is_some())
                     && !p.draft
                     && p.lifecycle == Lifecycle::Open
                     && known_open_owner
@@ -1555,7 +1885,10 @@ impl Engine {
                     perri,
                     merge_via: c.and_then(|c| c.merge_via),
                     queue: c.and_then(|c| c.queue),
+                    conflicts: p.conflict.is_some(),
+                    conflicts_checked_at: p.conflict.as_ref().map(|c| c.checked_at),
                     attention_key: key_hash,
+                    base_name: p.base_name.clone().unwrap_or_default(),
                 }
             })
             .collect();

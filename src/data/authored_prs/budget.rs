@@ -19,6 +19,10 @@ pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
 pub const MIN_SEARCH_GAP: Duration = Duration::from_secs(60);
 /// Relay events for one PR inside this window become one read.
 pub const RELAY_COALESCE: Duration = Duration::from_secs(2);
+/// After a merge into a base branch, merge-ready PRs on it are checked for
+/// conflicts this long later: GitHub recomputes `mergeable` lazily and a read
+/// at once mostly says `UNKNOWN`.
+pub const MERGE_SETTLE: Duration = Duration::from_secs(5);
 /// A merged or closed PR stays in the list this long.
 pub const LINGER: Duration = Duration::from_secs(60);
 /// A rejected token is retried after this long, or sooner if demand changes.
@@ -581,6 +585,7 @@ mod tests {
     fn the_documented_constants_hold() {
         assert_eq!(MIN_SEARCH_GAP, Duration::from_secs(60));
         assert_eq!(RELAY_COALESCE, Duration::from_secs(2));
+        assert_eq!(MERGE_SETTLE, Duration::from_secs(5));
         assert_eq!(LINGER, Duration::from_secs(60));
         assert_eq!(TOKEN_RETRY, Duration::from_secs(1800));
         assert_eq!(HOUR, Duration::from_secs(3600));

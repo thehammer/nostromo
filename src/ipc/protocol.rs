@@ -1357,6 +1357,11 @@ pub const FEATURE_AUTHORED_PRS_NOTIFY: &str = "authored_prs_notify_v1";
 /// fields on each row of the author's PR list.
 pub const FEATURE_AUTHORED_PRS_PERRI: &str = "authored_prs_perri_v1";
 
+/// Merge conflicts on merge-ready PRs: the additive `conflicts` and
+/// `conflicts_checked_at` fields on each row of the author's PR list. An older
+/// daemon never sends them; a client keys off the row field alone.
+pub const FEATURE_AUTHORED_PRS_CONFLICTS: &str = "authored_prs_conflicts_v1";
+
 /// The guarded Merge verb (`authored_pr_merge`, answered with
 /// `authored_pr_merge_result`).
 pub const FEATURE_AUTHORED_PRS_MERGE: &str = "authored_prs_merge_v1";

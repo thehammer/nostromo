@@ -27,6 +27,13 @@
 //! GraphQL answer carries `mergeable` and `mergeStateStatus` only when the query
 //! asks for them, as the merge's own read does.
 //!
+//! The engine's conflict check (`AuthoredPrMergeability`, its own operation
+//! name) is told apart from the poll's and the verb's reads by `Kind::Mergeability`:
+//! a test counts checks with `Rig::of_kind(Kind::Mergeability)` and
+//! `Rig::check_batches_since`, and `Kind::Graphql` stays the poll's and the
+//! verb's reads only. A PR's `mergeable` answers can be scripted per PR
+//! (`Fake::script_mergeable`); the base branch's tip is `FakePr::base_tip`.
+//!
 //! Beyond the paused clock, a test can jump the engine's *wall* clock (a Mac
 //! waking from sleep, an NTP step) without moving tokio's monotonic clock
 //! (`RigOpts::wall_jump`), hand the engine a token resolver
@@ -48,9 +55,11 @@ use tokio::sync::{mpsc, watch};
 use wiremock::matchers::any;
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
+use nostromo::data::authored_prs::auto_tell::{AutoTell, Outcome, Teller};
 use nostromo::data::authored_prs::merge::MergeDone;
+use nostromo::data::authored_prs::ownership::PrKey;
 use nostromo::data::authored_prs::snapshot::MergeVia;
-use nostromo::data::authored_prs::verdicts::VerdictStore;
+use nostromo::data::authored_prs::verdicts::{Verdict, VerdictRecord, VerdictStore};
 use nostromo::data::authored_prs::wire::AuthoredPrResult;
 use nostromo::data::authored_prs::{
     ApiSlot, AuthoredPrActions, AuthoredPrsSnapshot, AuthoredPrsSource, Clock, DemandBoard, Deps,
@@ -146,6 +155,9 @@ pub struct FakePr {
     /// The repository GraphQL names for the PR, when it is not the one it was
     /// found under (a repo transferred to another owner).
     pub detail_repo: Option<String>,
+    /// The tip commit of the BASE branch (`baseRef { target { oid } }`), sent
+    /// only when the query asks for `baseRef`.
+    pub base_tip: String,
 }
 
 impl FakePr {
@@ -188,7 +200,32 @@ impl FakePr {
             base_queue: None,
             base_queue_error: false,
             detail_repo: None,
+            base_tip: "0".repeat(40),
         }
+    }
+
+    /// The base branch's tip commit (a full 40-hex id).
+    pub fn base_tip(mut self, sha: &str) -> Self {
+        self.base_tip = sha.to_owned();
+        self
+    }
+
+    /// GitHub's `mergeable` as it answers when asked, with the merge state it
+    /// goes with (`CONFLICTING` is `DIRTY`, `UNKNOWN` is `UNKNOWN`, `MERGEABLE` is `CLEAN`).
+    pub fn set_mergeable(&mut self, m: &str) {
+        self.mergeable = m.to_owned();
+        match m {
+            "CONFLICTING" => self.merge_state_status = "DIRTY".to_owned(),
+            "UNKNOWN" => self.merge_state_status = "UNKNOWN".to_owned(),
+            "MERGEABLE" => self.merge_state_status = "CLEAN".to_owned(),
+            _ => {}
+        }
+    }
+
+    /// GitHub says this PR conflicts with its base.
+    pub fn conflicting(mut self) -> Self {
+        self.set_mergeable("CONFLICTING");
+        self
     }
 
     /// The PR's base branch (default `main`, which is also the repo's default).
@@ -332,6 +369,9 @@ pub enum Kind {
     Org,
     /// `PUT /repos/{owner}/{name}/pulls/{n}/merge`.
     Merge,
+    /// The engine's conflict check: a GraphQL request whose operation is
+    /// `AuthoredPrMergeability` (not counted in [`Kind::Graphql`]).
+    Mergeability,
     Other,
 }
 
@@ -354,11 +394,51 @@ impl Req {
         match self.path.as_str() {
             "/user" => Kind::User,
             "/search/issues" => Kind::Search,
+            "/graphql" if self.operation() == "AuthoredPrMergeability" => Kind::Mergeability,
             "/graphql" => Kind::Graphql,
             p if p.starts_with("/organizations/") => Kind::Org,
             p if is_merge_path(p) => Kind::Merge,
             _ => Kind::Other,
         }
+    }
+    /// The operation name of a `POST /graphql` (`query <Name> ...`).
+    pub fn operation(&self) -> String {
+        let body = serde_json::from_str::<Value>(&self.body).ok();
+        if let Some(name) = body
+            .as_ref()
+            .and_then(|v| v["operationName"].as_str())
+            .filter(|n| !n.is_empty())
+        {
+            return name.to_owned();
+        }
+        let query = self.graphql_query();
+        query
+            .trim_start()
+            .strip_prefix("query ")
+            .map(|rest| {
+                rest.chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    /// The PRs a GraphQL read names, as `(lowercase repo, number)`, sorted.
+    pub fn graphql_targets(&self) -> Vec<(String, u64)> {
+        let re = regex::Regex::new(
+            r#"repository\(owner: "([^"]+)", name: "([^"]+)"\) \{ pullRequest\(number: (\d+)\)"#,
+        )
+        .unwrap();
+        let mut out: Vec<(String, u64)> = re
+            .captures_iter(&self.graphql_query())
+            .map(|c| {
+                (
+                    format!("{}/{}", &c[1], &c[2]).to_ascii_lowercase(),
+                    c[3].parse().unwrap(),
+                )
+            })
+            .collect();
+        out.sort();
+        out
     }
     /// The GraphQL query text of a `POST /graphql`.
     pub fn graphql_query(&self) -> String {
@@ -413,6 +493,10 @@ pub struct State {
     /// When set, the `enqueuePullRequest` mutation is answered with this status
     /// and body instead of by the fake's own rules.
     pub enqueue_reply: Option<(u16, Value)>,
+    /// `mergeable` answers scripted per PR (`(lowercase repo, number)`), used
+    /// by the engine's conflict check only: each read takes the next one and
+    /// the last repeats. A PR with no script answers its own `mergeable`.
+    pub mergeable_scripts: HashMap<(String, u64), std::collections::VecDeque<String>>,
 }
 
 #[derive(Clone)]
@@ -526,11 +610,28 @@ fn pr_graphql(pr: &FakePr, query: &str) -> Value {
             };
         }
     }
+    if regex::Regex::new(r"baseRef\s*\{").unwrap().is_match(query) {
+        out["baseRef"] = json!({"target": {"oid": pr.base_tip}});
+    }
     if asks_merge_state {
         out["mergeable"] = json!(pr.mergeable);
         out["mergeStateStatus"] = json!(pr.merge_state_status);
     }
     out
+}
+
+/// The next scripted `mergeable` for `key`: the front, which is taken unless
+/// it is the last one (the last repeats).
+fn next_scripted(
+    scripts: &mut HashMap<(String, u64), std::collections::VecDeque<String>>,
+    key: &(String, u64),
+) -> Option<String> {
+    let script = scripts.get_mut(key)?;
+    if script.len() > 1 {
+        script.pop_front()
+    } else {
+        script.front().cloned()
+    }
 }
 
 fn respond(state: &Arc<Mutex<State>>, req: &Request) -> ResponseTemplate {
@@ -708,6 +809,7 @@ fn respond(state: &Arc<Mutex<State>>, req: &Request) -> ResponseTemplate {
                 .ok()
                 .map(|v| v["variables"].clone())
                 .unwrap_or(Value::Null);
+            let is_mergeability = entry.kind() == Kind::Mergeability;
             let mut data = serde_json::Map::new();
             let mut base_errors: Vec<Value> = Vec::new();
             for c in base_re.captures_iter(&query) {
@@ -740,16 +842,23 @@ fn respond(state: &Arc<Mutex<State>>, req: &Request) -> ResponseTemplate {
             for c in re.captures_iter(&query) {
                 let repo = format!("{}/{}", &c[2], &c[3]);
                 let number: u64 = c[4].parse().unwrap();
-                let found = st.prs.iter().find(|p| {
-                    p.repo.eq_ignore_ascii_case(&repo) && p.number == number && p.accessible
-                });
-                if found.is_some_and(|p| p.base_queue_error && p.base_ref == p.default_branch) {
+                let found = st
+                    .prs
+                    .iter()
+                    .find(|p| {
+                        p.repo.eq_ignore_ascii_case(&repo) && p.number == number && p.accessible
+                    })
+                    .cloned();
+                if found
+                    .as_ref()
+                    .is_some_and(|p| p.base_queue_error && p.base_ref == p.default_branch)
+                {
                     field_errors.push(json!({
                         "type": "INTERNAL", "message": "Something went wrong",
                         "path": [format!("p{}", &c[1]), "pullRequest", "repository", "mergeQueue"]
                     }));
                 }
-                if found.is_some_and(|p| p.queue_field_error) {
+                if found.as_ref().is_some_and(|p| p.queue_field_error) {
                     field_errors.push(json!({
                         "type": "INTERNAL", "message": "Something went wrong",
                         "path": [format!("p{}", &c[1]), "pullRequest", "mergeQueue"]
@@ -757,11 +866,19 @@ fn respond(state: &Arc<Mutex<State>>, req: &Request) -> ResponseTemplate {
                 }
                 let value = match found {
                     Some(p) if p.queue_field_error => {
-                        let mut v = pr_graphql(p, &query);
+                        let mut v = pr_graphql(&p, &query);
                         v["mergeQueue"] = Value::Null;
                         json!({"pullRequest": v})
                     }
-                    Some(p) => json!({"pullRequest": pr_graphql(p, &query)}),
+                    Some(mut p) => {
+                        if is_mergeability {
+                            let key = (repo.to_ascii_lowercase(), number);
+                            if let Some(next) = next_scripted(&mut st.mergeable_scripts, &key) {
+                                p.set_mergeable(&next);
+                            }
+                        }
+                        json!({"pullRequest": pr_graphql(&p, &query)})
+                    }
                     None => json!({"pullRequest": null}),
                 };
                 data.insert(format!("p{}", &c[1]), value);
@@ -870,6 +987,7 @@ impl Fake {
                 read_delay: None,
                 merge_marks_merged: true,
                 enqueue_reply: None,
+                mergeable_scripts: HashMap::new(),
             })),
         }
     }
@@ -960,6 +1078,17 @@ impl Fake {
         let mut st = self.lock();
         st.graphql_script = replies.iter().map(|r| r.0).collect();
         st.graphql_script_retry = replies.iter().map(|r| r.1).collect();
+    }
+
+    /// The engine's conflict check reads `answers` for `repo#number`, one per
+    /// read, in order (`UNKNOWN`, `MERGEABLE`, `CONFLICTING`); the last one repeats.
+    /// The poll's and the Merge verb's reads are not scripted: they answer the
+    /// PR's own `mergeable`.
+    pub fn script_mergeable(&self, repo: &str, number: u64, answers: &[&str]) {
+        self.lock().mergeable_scripts.insert(
+            (repo.to_ascii_lowercase(), number),
+            answers.iter().map(|a| (*a).to_owned()).collect(),
+        );
     }
 
     /// Answer every GraphQL request `200` with `body` (`None`: back to normal).
@@ -1632,6 +1761,198 @@ impl Rig {
     }
 }
 
+// ── the conflict check ────────────────────────────────────────────────────────
+
+impl Rig {
+    /// The PRs each conflict check (`AuthoredPrMergeability` read) after the
+    /// first `mark` requests asked about, one list per request, as
+    /// `(lowercase repo, number)` sorted.
+    pub fn check_batches_since(&self, mark: usize) -> Vec<Vec<(String, u64)>> {
+        self.since(mark)
+            .iter()
+            .filter(|r| r.kind() == Kind::Mergeability)
+            .map(Req::graphql_targets)
+            .collect()
+    }
+
+    /// How many conflict-check reads named `repo#number` so far.
+    pub fn checks_of(&self, repo: &str, number: u64) -> usize {
+        let want = (repo.to_ascii_lowercase(), number);
+        self.of_kind(Kind::Mergeability)
+            .iter()
+            .filter(|(_, r)| r.graphql_targets().contains(&want))
+            .count()
+    }
+
+    /// When (virtual time) each conflict-check read naming `repo#number` arrived.
+    pub fn check_times_of(&self, repo: &str, number: u64) -> Vec<Duration> {
+        let want = (repo.to_ascii_lowercase(), number);
+        self.of_kind(Kind::Mergeability)
+            .into_iter()
+            .filter(|(_, r)| r.graphql_targets().contains(&want))
+            .map(|(t, _)| t)
+            .collect()
+    }
+
+    /// Requests after the first `mark`, leaving out the engine's own conflict
+    /// checks: for "this verb sent nothing" assertions, which are about the
+    /// verb and not about what the engine decides to look at.
+    pub fn since_but_checks(&self, mark: usize) -> Vec<Req> {
+        self.since(mark)
+            .into_iter()
+            .filter(|r| r.kind() != Kind::Mergeability)
+            .collect()
+    }
+
+    /// Perri says `verdict` of `repo#number` at the full head `head`, as the
+    /// MCP tool records it (directly in the store, no request to GitHub), and
+    /// the engine is told. No time passes.
+    pub fn perri_says(&self, repo: &str, number: u64, head: &str, verdict: Verdict) {
+        let rec = VerdictRecord::new(
+            repo,
+            number,
+            head,
+            verdict,
+            chrono::Utc::now(),
+            Some("perri"),
+            None,
+        )
+        .expect("a valid record");
+        self.verdicts.record(rec);
+        self.demand.pr_changed(PrKey {
+            repo: repo.to_ascii_lowercase(),
+            number,
+        });
+    }
+
+    /// Perri approves the head `head` of `repo#number`, and the engine gets
+    /// three seconds (less than the merge settle delay) to take it in.
+    pub async fn approve(&mut self, repo: &str, number: u64, head: &str) {
+        self.perri_says(repo, number, head, Verdict::Approved);
+        self.run(secs(3), Duration::from_millis(500)).await;
+    }
+
+    /// An open, ordinary focus (it can be told) named `name`.
+    pub fn open_focus(&self, tag: &str, name: &str) {
+        let plain = self.dir.path().join(format!("plain-{tag}"));
+        std::fs::create_dir_all(&plain).unwrap();
+        self.add_focus(tag, name, plain);
+    }
+
+    /// Link `repo#number` to the focus `tag` and let the engine publish it.
+    pub async fn link_to(&mut self, repo: &str, number: u64, tag: &str) {
+        self.store.link(
+            &format!("{}#{number}", repo.to_ascii_lowercase()),
+            tag,
+            t0(),
+        );
+        self.demand.pr_changed(PrKey {
+            repo: repo.to_ascii_lowercase(),
+            number,
+        });
+        self.run(secs(3), secs(1)).await;
+    }
+
+    /// Hand every list published since the last step to `driver` (as the
+    /// daemon's auto-tell does for each list the engine publishes), record
+    /// who was told, as it does, and give the engine a moment to publish that.
+    pub fn auto_tell_step(&mut self, driver: &mut AutoDriver) {
+        let now_ms = self.clock.now().timestamp_millis();
+        while driver.seen < self.published.len() {
+            let prs = self.published[driver.seen].1.prs.clone();
+            driver.seen += 1;
+            driver.auto.on_snapshot(&prs, &driver.teller, now_ms);
+        }
+        for mark in driver.auto.settle(&driver.teller, now_ms) {
+            self.actions
+                .record_told_key(&mark.repo, mark.number, &mark.tag, &mark.attention_key);
+        }
+    }
+
+    /// [`Rig::run`], with auto-tell looking at every list after every step.
+    pub async fn run_telling(&mut self, driver: &mut AutoDriver, total: Duration, step: Duration) {
+        let end = self.elapsed + total;
+        while self.elapsed < end {
+            let d = step.min(end - self.elapsed);
+            self.advance(d).await;
+            self.auto_tell_step(driver);
+        }
+        self.settle().await;
+        self.auto_tell_step(driver);
+    }
+}
+
+/// What the daemon's auto-tell (`authored_prs_auto_tell = true`) hands to the
+/// notice engine: the lists go through the real [`AutoTell`], and this records
+/// each notice in place of the engine, and says every one was told.
+pub struct AutoDriver {
+    auto: AutoTell,
+    teller: RecordingTeller,
+    seen: usize,
+}
+
+impl AutoDriver {
+    pub fn new() -> AutoDriver {
+        AutoDriver {
+            auto: AutoTell::new(),
+            teller: RecordingTeller::default(),
+            seen: 0,
+        }
+    }
+
+    /// `(job id, reason)` of each PR told as a change of a Mother job.
+    pub fn told_jobs(&self) -> Vec<(String, String)> {
+        self.teller.jobs.lock().unwrap().clone()
+    }
+
+    /// `(focus tag, "repo#number" in lower case, reason)` of each PR told to a
+    /// focus that opened it itself.
+    pub fn told_prs(&self) -> Vec<(String, String, String)> {
+        self.teller.prs.lock().unwrap().clone()
+    }
+
+    /// Every notice handed over, whichever way.
+    pub fn told_count(&self) -> usize {
+        self.told_jobs().len() + self.told_prs().len()
+    }
+}
+
+impl Default for AutoDriver {
+    fn default() -> Self {
+        AutoDriver::new()
+    }
+}
+
+#[derive(Default)]
+struct RecordingTeller {
+    jobs: Mutex<Vec<(String, String)>>,
+    prs: Mutex<Vec<(String, String, String)>>,
+}
+
+impl Teller for RecordingTeller {
+    fn tell(&self, job_id: &str, reason: &str) -> bool {
+        self.jobs
+            .lock()
+            .unwrap()
+            .push((job_id.to_owned(), reason.to_owned()));
+        true
+    }
+    fn outcome(&self, _job_id: &str, _since_ms: i64) -> Outcome {
+        Outcome::Told
+    }
+    fn tell_pr(&self, tag: &str, repo: &str, number: u64, _url: &str, reason: &str) -> bool {
+        self.prs.lock().unwrap().push((
+            tag.to_owned(),
+            format!("{}#{number}", repo.to_ascii_lowercase()),
+            reason.to_owned(),
+        ));
+        true
+    }
+    fn pr_outcome(&self, _repo: &str, _number: u64, _since_ms: i64) -> Outcome {
+        Outcome::Told
+    }
+}
+
 /// Make a FIFO (named pipe) at `path`: opening it for reading blocks until a
 /// writer shows up.
 pub fn mkfifo(path: &std::path::Path) {
@@ -1656,6 +1977,16 @@ pub fn relay_pr_ev(event_type: &str, repo: &str, number: u64) -> RelayEvent {
     RelayEvent {
         number: Some(number),
         ..relay_ev(event_type, repo)
+    }
+}
+
+/// `pr.merged` for `repo#number` into `base` (`None`: the relay sent no base).
+pub fn merged_ev(repo: &str, number: u64, base: Option<&str>) -> RelayEvent {
+    RelayEvent {
+        merged: Some(true),
+        state: Some("closed".to_owned()),
+        base_ref: base.map(str::to_owned),
+        ..relay_pr_ev("pr.merged", repo, number)
     }
 }
 

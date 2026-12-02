@@ -11,13 +11,14 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
 
+use super::auto_tell;
 use super::github::{ApiError, Target};
 use super::links::{key_string, AuthoredPrStore};
 use super::memory::FocusMemory;
 use super::merge::MergeBook;
-use super::notice::{compose, digest, PrFacts};
+use super::notice::{compose, digest};
 use super::ownership::PrKey;
-use super::snapshot::{AuthoredPr, AuthoredPrsSnapshot, Lifecycle, OwnerKind, ReviewState};
+use super::snapshot::{AuthoredPr, AuthoredPrsSnapshot, Lifecycle, OwnerKind};
 use super::verdicts::{short_sha, Verdict, VerdictRecord, VerdictStore};
 use super::wire::{AuthoredPrResult, LastTold, StartOk};
 use super::working_copy::{find_transcript, first_cwd, working_copy_at};
@@ -296,20 +297,7 @@ impl AuthoredPrActions {
     /// Compose the message from the current facts. Error: a wire code.
     pub fn compose_for(&self, repo: &str, number: u64) -> Result<Composed, &'static str> {
         let row = self.row(repo, number).ok_or("unknown_pr")?;
-        let facts = PrFacts {
-            repo: row.repo.clone(),
-            number: row.number,
-            failing_checks: row.checks.failing_names.clone(),
-            failed_count: row.checks.failed,
-            change_requesters: if row.review.state == ReviewState::ChangesRequested {
-                row.review.logins.clone()
-            } else {
-                Vec::new()
-            },
-            changes_requested: row.review.state == ReviewState::ChangesRequested,
-            new_comments: row.new_comments,
-            unresolved_threads: row.unresolved_threads,
-        };
+        let facts = auto_tell::facts_of(&row);
         let text = compose(&facts).map_err(|e| e.code())?;
         Ok(Composed {
             digest: digest(&text),
@@ -330,6 +318,12 @@ impl AuthoredPrActions {
             repo: row.repo.to_ascii_lowercase(),
             number: row.number,
         });
+    }
+
+    /// A PR was merged into `base` of `repo` by the Merge verb: the engine
+    /// checks the merge-ready PRs on that base for conflicts.
+    pub(super) fn merged_into(&self, repo: &str, base: &str) {
+        self.board.merged_into(repo, base);
     }
 
     /// The owner of `row` was told: remember it and publish.

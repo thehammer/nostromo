@@ -322,9 +322,21 @@ pub struct AuthoredPr {
     /// Present while the PR is in its merge queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue: Option<QueueRow>,
+    /// The daemon found this merge-ready PR in conflict with its base branch.
+    /// Display and notice only: the Merge verb reads GitHub live and never
+    /// reads this. Absent when there is no conflict or it is not known.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub conflicts: bool,
+    /// When the conflict was last confirmed; present exactly when `conflicts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflicts_checked_at: Option<DateTime<Utc>>,
     /// A hash of the facts a notify recorded; stays in the daemon.
     #[serde(skip)]
     pub attention_key: String,
+    /// The full base branch name, for the notice; stays in the daemon like
+    /// `attention_key`.
+    #[serde(skip)]
+    pub base_name: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -517,7 +529,10 @@ mod tests {
             perri: None,
             merge_via: None,
             queue: None,
+            conflicts: false,
+            conflicts_checked_at: None,
             attention_key: String::new(),
+            base_name: String::new(),
         };
         let v = serde_json::to_value(&pr).unwrap();
         let obj = v.as_object().unwrap();
