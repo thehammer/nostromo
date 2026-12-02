@@ -400,7 +400,8 @@ async fn main() -> Result<()> {
 
     // ── Pane-write policy (agents change panes in their own focus only) ───────
     // Read once, from this config file, and never changed afterwards: no MCP
-    // tool, session, environment variable or network peer can set it. The QA
+    // tool, environment variable or network peer can set it (a session that can
+    // edit the file and wait for a restart is outside that rule). The QA
     // switch is off unless the operator's file turns it on, and says so loudly.
     let pane_policy = nostromo::mcp::PaneWritePolicy {
         allow_cross_focus: config.qa.allow_cross_focus_pane_writes,

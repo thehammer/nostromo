@@ -704,8 +704,7 @@ fn local_repaint_author(p: &Peers, tag: &str, pane: &str, needle: &str) -> Optio
     for (kind, conn) in p.local_ones() {
         let frame = pane_content_for(conn, tag)
             .into_iter()
-            .filter(|f| f["pane_id"] == pane && f.to_string().contains(needle))
-            .last()?;
+            .rfind(|f| f["pane_id"] == pane && f.to_string().contains(needle))?;
         let author = frame.get("author").cloned().unwrap_or(Value::Null);
         if let Some(prev) = &found {
             assert_eq!(*prev, author, "{kind} read a different author");

@@ -591,7 +591,12 @@ It writes `<perri_state_dir>/current-pr/<tag>.json` +
   narrow unbound-legacy-`diff` bridge; never a `perri.get_pr_diff`/
   `perri.get_pr_conversation`-bound tab):
   - `highlights` given → that text is pushed as each target's final content —
-    it is never overwritten by a server-rendered summary.
+    it is never overwritten by a server-rendered summary. Because it is the
+    caller's own text shown as pane content, it is a pane write: accepted only
+    when the target is the caller's own focus (or with the QA flag), else
+    `not_your_focus`; `unidentified_caller` when the daemon cannot place the
+    caller. Nothing is pinned, unbound or sent on a refusal. `highlights`
+    omitted works across focuses (the coordinator loads a PR in Perri's focus).
   - `highlights` omitted → pushes `Loading` to each target (first paint
     only — suppressed if it already has content, per the live-pane-sources
     `Loading` rule above), then waits (bounded by a per-daemon settle

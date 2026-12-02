@@ -1537,6 +1537,13 @@ fn the_pane_docs_document_the_flag_and_the_refusal() {
         "[qa]",
         "not_your_focus",
         "unidentified_caller",
+        // `highlights` is a pane write, not a cross-focus exception.
+        "`highlights`",
+        // The identity assumption and the bug that tracks it.
+        "`pty_id` the MCP client sends in its hello line",
+        "mcp-caller-identity-is-self-declared",
+        // What "no session can turn the flag on" rests on.
+        "outside this rule",
     ] {
         assert!(panes.contains(needle), "docs/mcp/panes.md misses {needle}");
     }

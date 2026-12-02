@@ -204,8 +204,9 @@ endpoint.
 ### QA switches (`[qa]`)
 
 Capabilities that exist for QA only, never for daily use. All are off by default
-and are read from `config.toml` at daemon start: nothing an agent, an MCP tool,
-an environment variable or a network peer does can set one.
+and are read from `config.toml` at daemon start: no MCP tool, environment variable
+or network peer can set one. (A session that can edit that file and wait for a
+restart is outside this rule.)
 
 ```toml
 [qa]

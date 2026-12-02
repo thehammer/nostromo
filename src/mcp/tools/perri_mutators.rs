@@ -1600,7 +1600,8 @@ mod tests {
             "number": 42, "repo": "acme/web", "highlights": "notes",
             "view_id": "no-diff-here"
         });
-        let result = load_pr(&state, &args, None).await;
+        // `highlights` is a pane write: the caller is in that focus itself.
+        let result = load_pr(&state, &args, Some("no-diff-here")).await;
         assert_eq!(result["ok"], true);
         let warnings = result["warnings"].as_array().expect("warnings array");
         assert!(warnings
