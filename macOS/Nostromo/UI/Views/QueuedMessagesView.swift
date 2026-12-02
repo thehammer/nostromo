@@ -25,8 +25,9 @@ enum QueuedMessageText {
         return "\(who) · \(count) queued" + (sentTogether ? " · sent together" : "")
     }
 
-    /// `From Mother overview`, `From work item`, `From an agent`; empty for a typed message.
+    /// `From Mother overview`, `From work item`, `From an agent`, `from <device>`; empty for a typed message.
     static func originLabel(_ entry: QueuedMessage) -> String? {
+        if let device = entry.deviceName { return "from \(device)" }
         guard !entry.isTyped else { return nil }
         switch entry.appLabel {
         case "mother_overview": return "From Mother overview"
@@ -44,7 +45,7 @@ enum QueuedMessageText {
         let lines = entry.text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
         var first = (lines.first.map(String.init) ?? "").trimmingCharacters(in: .whitespaces)
         if first.count > maxFirstLine { first = String(first.prefix(maxFirstLine)).trimmingCharacters(in: .whitespaces) + "…" }
-        if entry.isTyped { parts.append(first) }
+        if entry.isTyped || entry.isFromDevice { parts.append(first) }
         var line = parts.joined(separator: ": ")
         let extra = lines.count - 1
         if extra > 0 { line += " (+\(extra) line\(extra == 1 ? "" : "s"))" }
@@ -56,7 +57,7 @@ enum QueuedMessageText {
     /// What VoiceOver reads: the whole text, never the truncated line.
     static func accessibilityLabel(_ entry: QueuedMessage, index: Int, total: Int) -> String {
         var label = "Queued message \(index) of \(total): "
-        label += entry.isTyped ? entry.text : "\(originLabel(entry) ?? "From the app"), \(entry.text)"
+        label += entry.isTyped ? entry.text : entry.isFromDevice ? "Message \(originLabel(entry) ?? ""): \(entry.text)" : "\(originLabel(entry) ?? "From the app"), \(entry.text)"
         if entry.imageCount > 0 { label += ", \(entry.imageCount) image\(entry.imageCount == 1 ? "" : "s")" }
         if entry.isCommand { label += ", own turn" }
         return label
@@ -87,7 +88,7 @@ final class QueuedChipView: NSView {
         didSet { applyEditState() }
     }
 
-    private var canEdit: Bool { entry.isTyped && entry.canTakeBack }
+    private var canEdit: Bool { (entry.isTyped || entry.isFromDevice) && entry.canTakeBack }
     /// The daemon answers `not_allowed` to a remove of an app message (or one it cannot take back), and a
     /// remove has no answer to show, so such a chip offers no Remove at all.
     private var canRemove: Bool { canEdit }

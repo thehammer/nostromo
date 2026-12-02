@@ -260,7 +260,7 @@ enum ApprovalsLogJSON {
         let withheld = row.sensitive && redactSensitive
         var out: [String: Any] = [
             "row_id": row.rowId, "kind": row.kind.rawValue, "ts": row.ts, "entry_ids": row.entryIds,
-            "outcome_text": ApprovalsLogText.outcomePhrase(row, withholding: withheld), "sensitive": row.sensitive,
+            "outcome_text": ApprovalDeviceText.outcomePhrase(row, withholding: withheld), "sensitive": row.sensitive,
         ]
         let optional: [(String, Any?)] = [
             ("tag", row.tag), ("session_id", row.sessionId), ("tool_use_id", row.toolUseId),
@@ -830,8 +830,8 @@ final class ApprovalsLogRowView: NSView {
             ApprovalsLogText.agentText(row),
             row.toolName ?? "",
             row.summary,
-            ApprovalsLogText.outcomePhrase(row),
-            row.byWindow ?? "",
+            ApprovalDeviceText.outcomePhrase(row),
+            ApprovalDeviceText.byWindow(row),
             ApprovalsLogText.latency(row.latencyMs),
         ]
         let muted: Set<Int> = [0, 6, 7]

@@ -200,7 +200,8 @@ final class ApprovalStore {
             } else if frame.outcome == "allowed_by_your_rule", let toolUseId = frame.toolUseId {
                 setStatus(.allowedByYourRule, toolUseId: toolUseId, tag: frame.tag)
             }
-            end(frame.requestId, text: Self.outcomeText(frame.outcome))
+            end(frame.requestId, text: ApprovalDeviceAnswers.shared.take(frame.requestId)
+                .map(ApprovalDeviceText.answeredFrom) ?? Self.outcomeText(frame.outcome))
         case .preview(let frame):
             setPreview(frame)
         case .answerRefused(let frame):
@@ -663,5 +664,52 @@ final class ApprovalStore {
         if waitOwner[entry.request.toolUseId] == id { waitOwner.removeValue(forKey: entry.request.toolUseId) }
         order[entry.request.tag]?.removeAll { $0 == id }
         if order[entry.request.tag]?.isEmpty == true { order.removeValue(forKey: entry.request.tag) }
+    }
+}
+
+
+/// Who answered a held question from a device, by request id. The daemon's `approval_resolved` frame carries
+/// `by_device`; NostromoKit's frame type has no field for it, so `NostromodClient` notes it here as the frame
+/// is decoded and the store reads it when the request ends. Entries are taken once, and the table is bounded.
+final class ApprovalDeviceAnswers {
+    static let shared = ApprovalDeviceAnswers()
+    private let lock = NSLock()
+    private var names: [String: String] = [:]
+    private var order: [String] = []
+    private static let limit = 64
+
+    func record(_ requestId: String, device: String) {
+        lock.lock(); defer { lock.unlock() }
+        if names.updateValue(device, forKey: requestId) == nil { order.append(requestId) }
+        while order.count > Self.limit { names[order.removeFirst()] = nil }
+    }
+
+    func take(_ requestId: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        order.removeAll { $0 == requestId }
+        return names.removeValue(forKey: requestId)
+    }
+}
+
+/// The words for an answer a device gave.
+enum ApprovalDeviceText {
+    static func answeredFrom(_ device: String) -> String { "Answered from \(device)" }
+
+    /// The audit log marks a device's answer as `by_window == "device:<name>"`.
+    static func device(inLogRow row: ApprovalsLogRow) -> String? {
+        guard let by = row.byWindow, by.hasPrefix("device:") else { return nil }
+        let name = String(by.dropFirst("device:".count))
+        return name.isEmpty ? nil : name
+    }
+
+    /// The log's Outcome column.
+    static func outcomePhrase(_ row: ApprovalsLogRow, withholding: Bool = false) -> String {
+        if let device = device(inLogRow: row) { return answeredFrom(device) }
+        return ApprovalsLogText.outcomePhrase(row, withholding: withholding)
+    }
+
+    /// The log's window column: a device's answer reads in the Outcome column instead.
+    static func byWindow(_ row: ApprovalsLogRow) -> String {
+        device(inLogRow: row) == nil ? (row.byWindow ?? "") : ""
     }
 }

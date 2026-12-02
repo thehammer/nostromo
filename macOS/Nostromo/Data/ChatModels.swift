@@ -24,6 +24,9 @@ struct ChatTurn: Identifiable {
     /// The messages of a merged turn, as typed, in order (two or more); empty for a normal turn.
     /// `userInput` is them joined by a blank line, which is what identity uses.
     var userParts:   [String]    = []
+    /// The device this message was sent from (Act tier). Set only by the daemon's turn; a turn the
+    /// operator typed never has one, whatever its text says.
+    var sentFrom:    DeviceSentFrom? = nil
     /// Image files the user attached to this message. Only the optimistic local
     /// echo carries them (the daemon's replayed record holds no paths), so they
     /// show for as long as this pane has been open.
@@ -127,8 +130,10 @@ struct ChatTurn: Identifiable {
          marker: Marker? = nil,
          subagentTextParents: [Int: String] = [:],
          origin: TurnOriginWire? = nil,
-         userParts: [String] = []) {
+         userParts: [String] = [],
+         sentFrom: DeviceSentFrom? = nil) {
         self.userParts    = userParts
+        self.sentFrom     = sentFrom
         self.subagentTextParents = subagentTextParents
         self.origin       = origin
         self.id           = id

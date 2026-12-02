@@ -87,6 +87,9 @@ class ChatSession: ObservableObject {
     /// here, or any whole-array subscriber, reintroduces that cost.
     private(set) var turns: [ChatTurn] = []
     @Published private(set) var isRunning:      Bool          = false
+    /// Who last stopped this session from a device (from its "Stopped from <device>" note), for the toast
+    /// when the Mac's own queued messages come back.
+    private var lastStoppedFromDevice: String?
     /// Derived from daemon health events. Drives the sidebar badge and pace-bars status strip.
     @Published private(set) var health:         SessionHealth = .healthy
     /// Fraction of the context window used (0–1), derived from the most recent
@@ -477,7 +480,7 @@ class ChatSession: ObservableObject {
             queue.handle(wire)
 
         case .sessionQueueReturned(let wire) where wire.tag == tag:
-            queue.handle(wire)
+            queue.handle(wire, deviceName: lastStoppedFromDevice)
 
         case .error(let message):
             handleSendRefusal(message)
@@ -748,7 +751,8 @@ class ChatSession: ObservableObject {
             }
 
         case .note(let turnId, let block):
-            guard case .note(_, let text, _) = block else { return }
+            guard case .note(let kind, let text, _) = block else { return }
+            if kind == ActNoteKind.stoppedFromDevice { lastStoppedFromDevice = Self.deviceName(inStopNote: text) }
             if let turnId {
                 // A turn this client does not hold (the attach snapshot has not landed yet):
                 // dropped, because that snapshot carries the note from the daemon's ledger.
@@ -918,6 +922,14 @@ class ChatSession: ObservableObject {
         return f
     }()
 
+    /// `Stopped from Ada's iPhone` → `Ada's iPhone`.
+    static func deviceName(inStopNote text: String) -> String? {
+        let prefix = "Stopped from "
+        guard text.hasPrefix(prefix) else { return nil }
+        let name = String(text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+        return name.isEmpty ? nil : name
+    }
+
     private static func mapTurn(_ t: DaemonTurn, epoch: Int) -> ChatTurn {
         let (blocks, textParents) = mapBlocks(t.blocks)
         return ChatTurn(userInput:    t.userInput,
@@ -929,7 +941,8 @@ class ChatSession: ObservableObject {
                         epoch:        epoch,
                         subagentTextParents: textParents,
                         origin:       t.origin,
-                        userParts:    t.userParts.count >= 2 ? t.userParts : [])
+                        userParts:    t.userParts.count >= 2 ? t.userParts : [],
+                        sentFrom:     t.sentFrom)
     }
 
     /// A turn's wire blocks as GUI blocks, plus which subagent said each `.text`. Every

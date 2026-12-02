@@ -146,6 +146,7 @@ enum TurnHeightEstimator {
             // User bubble — suppressed for confirm-card replies, but estimating it
             // anyway costs one wrong turn's worth of correction and keeps this
             // function free of `ReplView`'s rendering rules.
+            if turn.sentFrom != nil { height += UserBubbleView.captionHeight }
             if !turn.imageURLs.isEmpty {
                 height += CGFloat(turn.imageURLs.count) * (UserBubbleView.imageSize.height + 6)
             }
