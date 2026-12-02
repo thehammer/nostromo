@@ -11,8 +11,8 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use super::budget::{
-    error_backoff, Bucket, Demand, Posture, RateState, LINGER, MAX_RETRY_AFTER, MERGE_SETTLE,
-    MIN_SEARCH_GAP, RELAY_COALESCE, TOKEN_EARLY_RETRY, TOKEN_RETRY,
+    check_cap, error_backoff, Bucket, Demand, Posture, RateState, CHECK_COALESCE, LINGER,
+    MAX_RETRY_AFTER, MERGE_SETTLE, MIN_SEARCH_GAP, RELAY_COALESCE, TOKEN_EARLY_RETRY, TOKEN_RETRY,
 };
 use super::classify::{classify, group_of, Classified, RawPr};
 use super::exclude::ExcludedOrgs;
@@ -91,12 +91,19 @@ struct Conflict {
     checked_at: DateTime<Utc>,
 }
 
+/// The repo and base a merge-triggered check is coalesced by.
+fn check_group(p: &Pr) -> (String, Option<String>) {
+    (p.repo.to_ascii_lowercase(), p.base_name.clone())
+}
+
 /// A conflict check waiting to be sent for a merge-ready PR.
 #[derive(Clone, Copy)]
 struct MergeCheck {
     due: Instant,
     /// How many more times an `UNKNOWN` answer is asked again.
     rereads_left: usize,
+    /// Scheduled by a merge into the PR's base (the coalescing window applies).
+    from_merge: bool,
 }
 
 impl MergeCheck {
@@ -104,6 +111,14 @@ impl MergeCheck {
         MergeCheck {
             due,
             rereads_left: MERGEABILITY_WAITS.len(),
+            from_merge: false,
+        }
+    }
+
+    fn after_merge(due: Instant) -> Self {
+        MergeCheck {
+            from_merge: true,
+            ..MergeCheck::fresh(due)
         }
     }
 }
@@ -172,6 +187,11 @@ pub(super) struct Engine {
     rate: RateState,
     poll_bucket: Bucket,
     relay_bucket: Bucket,
+    /// The mergeability reads among the poll bucket's requests, held to half of
+    /// its cap so discovery and detail reads keep room.
+    check_bucket: Bucket,
+    /// When a merge-triggered check of a (lowercased repo, base) last went out.
+    check_sent: BTreeMap<(String, Option<String>), Instant>,
     usage: UsageLog,
 
     stage: Stage,
@@ -285,6 +305,8 @@ impl Engine {
             rate: RateState::default(),
             poll_bucket: Bucket::default(),
             relay_bucket: Bucket::default(),
+            check_bucket: Bucket::default(),
+            check_sent: BTreeMap::new(),
             usage: UsageLog::default(),
             stage: Stage::None,
             want_search: false,
@@ -783,8 +805,10 @@ impl Engine {
 
     /// A PR was merged into `base` of `repo` (`None`: a base not known): every
     /// merge-ready PR on that repo and base is checked again after the settle
-    /// delay, a later merge restarting the wait. The fact each holds stays until
-    /// the new answer comes.
+    /// delay, a later merge restarting the wait, and never sooner than the
+    /// coalescing window after the last merge-triggered check of that repo and
+    /// base went out (a burst of merges is one pending check, not one each). The
+    /// fact each holds stays until the new answer comes.
     fn recheck_after_merge(&mut self, repo: &str, base: Option<&str>, now: Instant) {
         let hit: Vec<PrKey> = self
             .prs
@@ -796,9 +820,16 @@ impl Engine {
             })
             .map(|(k, _)| k.clone())
             .collect();
+        self.check_sent
+            .retain(|_, sent| now.saturating_duration_since(*sent) < CHECK_COALESCE);
         for key in hit {
-            self.checks
-                .insert(key, MergeCheck::fresh(now + MERGE_SETTLE));
+            let mut due = now + MERGE_SETTLE;
+            if let Some(p) = self.prs.get(&key) {
+                if let Some(sent) = self.check_sent.get(&check_group(p)) {
+                    due = due.max(*sent + CHECK_COALESCE);
+                }
+            }
+            self.checks.insert(key, MergeCheck::after_merge(due));
         }
     }
 
@@ -863,7 +894,10 @@ impl Engine {
             let now = Instant::now();
             if self.stage != Stage::NeedSearch && !self.checks.is_empty() {
                 let batch = self.due_checks(now);
-                if !batch.is_empty() && self.poll_bucket.has_room(now, cad.poll_cap) {
+                if !batch.is_empty()
+                    && self.poll_bucket.has_room(now, cad.poll_cap)
+                    && self.check_bucket.has_room(now, check_cap(cad.poll_cap))
+                {
                     if !self.ensure_me(Source::Poll).await {
                         break;
                     }
@@ -1334,6 +1368,7 @@ impl Engine {
                 self.succeeded();
                 let rec = self.record(true, false, batch.cost, Source::Poll);
                 self.charge(now, Source::Poll, rec);
+                self.check_bucket.charge(now);
                 let answers: Vec<Option<Answer>> = batch
                     .prs
                     .iter()
@@ -1349,6 +1384,13 @@ impl Engine {
                 // read before that merge must not delete.
                 let sent: Vec<Option<MergeCheck>> =
                     keys.iter().map(|k| self.checks.get(k).copied()).collect();
+                for (key, check) in keys.iter().zip(&sent) {
+                    if let (Some(p), Some(c)) = (self.prs.get(key), check) {
+                        if c.from_merge {
+                            self.check_sent.insert(check_group(p), now);
+                        }
+                    }
+                }
                 self.apply_detail(&keys, &targets, batch.prs, now);
                 let (mut checked, mut conflicting, mut unknown) = (0, 0, 0);
                 for ((key, answer), check) in keys.iter().zip(answers).zip(sent) {
@@ -1405,6 +1447,7 @@ impl Engine {
                                 MergeCheck {
                                     due: now + wait,
                                     rereads_left: check.rereads_left - 1,
+                                    from_merge: false,
                                 },
                             );
                         }
@@ -1624,7 +1667,9 @@ impl Engine {
                     }
                 }
                 if self.stage != Stage::NeedSearch {
-                    if let Some(slot) = poll_slot {
+                    let check_slot = self.check_bucket.next_slot(now, check_cap(cad.poll_cap));
+                    if let (Some(poll), Some(share)) = (poll_slot, check_slot) {
+                        let slot = poll.max(share);
                         for c in self.checks.values() {
                             consider(c.due.max(slot));
                         }

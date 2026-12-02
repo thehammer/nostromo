@@ -506,8 +506,15 @@ required. Only a PR in the set is ever sent a check; a PR outside it costs nothi
   again after a 5 second settle delay (`MERGE_SETTLE`; GitHub recomputes `mergeable` lazily, and a read at once
   mostly says `UNKNOWN`). Three things say "a PR merged": the relay's `pr.merged` event (its `base_ref`; one
   without a base re-checks the set PRs of that repo on any base, and the merged PR need not be one the list
-  holds), the poll finding a held PR merged (a search departure included), and a successful **direct** Merge verb
-  (an enqueue is not a merge; the queue's later merge arrives by relay or poll). A later merge restarts the wait.
+  holds. The base reaches the engine along the daemon's real path: the relay client keeps it only if it is a
+  plausible branch name, the event plane carries it as a local fact (`relay_base_ref`, cleaned again before it
+  enters the plane), and the engine reads it back through `relay_event_of`. The plane does not log or persist
+  event facts; a claim covering the PR may hold them in a pending item, and what it holds is that cleaned,
+  bounded name. It is never logged), the poll finding a held PR merged (a search departure included), and a successful **direct** Merge verb
+  (an enqueue is not a merge; the queue's later merge arrives by relay or poll). A later merge restarts the wait, but a repo and base is re-checked **at most once per 2 minutes**
+  (`CHECK_COALESCE`): merges inside the window move the one pending check to the end of the window instead of
+  adding checks, so the fact is at most 2 minutes (plus the settle delay) stale. Ten merges 30 seconds apart cost
+  three or four reads, not ten.
 - A moved head takes the PR out of the set anyway (Perri's verdict is for the old head): the fact is cleared and
   nothing else is needed.
 
@@ -520,7 +527,10 @@ read at most 1 + 3 times per trigger. A PR whose answer stays `UNKNOWN` shows no
 poll's own query never asks for `mergeable`, and the Merge verb's query is unchanged.
 
 **Cost.** One batched read per trigger per 20 set PRs, at most 1 + 3 re-reads while `UNKNOWN`, on the poll
-bucket; zero for PRs outside the set. A failed check keeps its place and goes out again once the engine's usual back-off
+bucket; zero for PRs outside the set. Checks share the poll bucket with discovery and detail reads, so they are
+held to **half of the posture's hourly poll cap** (60 visible, 10 hidden): once that share is used up, pending
+checks wait, are not dropped, and go out as the hour's earlier reads age out. The other half stays for discovery
+and detail reads, which a burst of merges therefore cannot delay. A failed check keeps its place and goes out again once the engine's usual back-off
 for a failed request has passed (and in any case not within a minute); it does not use up a re-read, and a rate limit
 pauses it with everything else. A read that succeeds but has no answer for a PR (GitHub gave none) asks again for that
 PR after a minute, counted like `UNKNOWN`, so it too stops after 1 + 3 reads.
@@ -541,7 +551,9 @@ and is told again. A PR with no conflict hashes exactly as before, so existing t
 reason starts `conflicts with its base branch "<base>": update the branch and resolve the conflicts`, then any
 other facts; the base name is one cleaned line, defanged like a check name, capped. The message's line says the
 same. Freshness runs from the later of `updated_at` and `conflicts_checked_at`: GitHub does not move `updated_at`
-when someone else's merge makes a PR conflict.
+when someone else's merge makes a PR conflict. For a conflicting PR the notice's freshness therefore runs from the
+conflict check time, and the message carries the row's other current facts, so an older unresolved thread can ride
+along with a fresh conflict notice.
 
 **Not covered, on purpose**
 

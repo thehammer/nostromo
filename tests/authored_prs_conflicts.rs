@@ -27,7 +27,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use chrono::Duration as Chrono;
-use nostromo::data::authored_prs::budget::MERGE_SETTLE;
+use nostromo::data::authored_prs::budget::{CHECK_COALESCE, MERGE_SETTLE};
 use nostromo::data::authored_prs::snapshot::MAX_BASE_REF;
 use nostromo::data::authored_prs::snapshot::{Lifecycle, OwnerKind, PollState};
 use nostromo::data::authored_prs::verdicts::Verdict;
@@ -646,6 +646,129 @@ async fn cf6_checks_are_charged_to_the_polls_hourly_allowance_so_an_hour_of_merg
     );
 }
 
+#[tokio::test]
+async fn cf6_ten_merges_thirty_seconds_apart_on_one_repo_and_base_cost_a_few_reads_and_end_fresh() {
+    let mut rig = boot_relay(vec![ready(1, 'a'), ready(2, 'a')]).await;
+    approve_all(&mut rig, &[1, 2], 'a').await;
+
+    let mark = rig.fake.log_len();
+    let start = rig.elapsed;
+    for i in 0..10u64 {
+        rig.relay_event(merged_ev(REPO, 9_000 + i, Some("main")))
+            .await;
+        rig.run(secs(30), secs(5)).await;
+    }
+    let last_merge = rig.elapsed - secs(30);
+    rig.run(mins(5), secs(5)).await;
+
+    let batches = rig.check_batches_since(mark);
+    // Five minutes of merges and a tail: one read per two minutes at most.
+    assert!(
+        (2..=4).contains(&batches.len()),
+        "{} reads for ten merges in 270 s: {batches:?}",
+        batches.len()
+    );
+    assert!(
+        batches.iter().all(|b| *b == checked(&[1, 2])),
+        "{batches:?}"
+    );
+    let times = rig.check_times_of(REPO, 1);
+    let sent: Vec<Duration> = times.into_iter().filter(|t| *t >= start).collect();
+    for pair in sent.windows(2) {
+        assert!(
+            pair[1] - pair[0] >= secs(115),
+            "two merge-triggered reads of one repo and base only {:?} apart: {sent:?}",
+            pair[1] - pair[0]
+        );
+    }
+    assert!(
+        *sent.last().unwrap() >= last_merge,
+        "a read follows the last merge, so the fact is at most two minutes stale: {sent:?}"
+    );
+}
+
+/// `n` PRs merge into main of the repo, each `gap` after the one before (past
+/// the coalescing window, so each wants a read of its own), with the engine
+/// hidden: the poll cap is 20 an hour, so mergeability reads may use 10.
+async fn hidden_burst(merges: u64, gap: Duration) -> (Rig, usize) {
+    let mut rig = boot_relay(vec![ready(1, 'a'), ready(2, 'a')]).await;
+    approve_all(&mut rig, &[1, 2], 'a').await;
+    rig.set_demand("hidden").await;
+    let mark = rig.fake.log_len();
+    for i in 0..merges {
+        rig.relay_event(merged_ev(REPO, 9_000 + i, Some("main")))
+            .await;
+        rig.run(gap, secs(10)).await;
+    }
+    (rig, mark)
+}
+
+#[tokio::test]
+async fn cf6_while_hidden_mergeability_reads_use_half_the_hourly_polls_and_discovery_keeps_the_rest(
+) {
+    let (mut rig, mark) = hidden_burst(27, secs(130)).await; // an hour of merges
+    let checks = rig.count_since(mark, Kind::Mergeability);
+    let others = rig
+        .since(mark)
+        .iter()
+        .filter(|r| r.kind() != Kind::Mergeability && r.status != 304)
+        .count();
+    assert!(
+        checks <= 10,
+        "an hour of hidden polling allows 20 requests, checks may use 10: {checks}"
+    );
+    assert!(checks >= 8, "the share is used when asked for: {checks}");
+    assert!(
+        checks + others <= 20,
+        "the hourly cap still holds: {checks} + {others}"
+    );
+
+    // The share is spent and the checks are still wanted. A discovery read (the
+    // user asks for a refresh) is not made to wait for the hour to turn.
+    let mark = rig.fake.log_len();
+    rig.refresh().await;
+    rig.run(mins(2), secs(5)).await;
+    assert!(
+        rig.count_since(mark, Kind::Search) >= 1,
+        "the search waited behind the checks: {:?}",
+        rig.since(mark)
+    );
+}
+
+#[tokio::test]
+async fn cf6_a_check_that_waits_for_the_share_is_not_dropped_and_goes_out_once_it_frees() {
+    let (mut rig, mark) = hidden_burst(27, secs(130)).await;
+    let in_the_hour = rig.count_since(mark, Kind::Mergeability);
+    assert!(in_the_hour <= 10);
+    let first_check = rig
+        .of_kind(Kind::Mergeability)
+        .into_iter()
+        .map(|(t, _)| t)
+        .filter(|t| *t >= rig.elapsed.saturating_sub(mins(61)))
+        .min()
+        .unwrap();
+
+    // Nothing merges any more. The share frees as the hour's reads age out, and
+    // the PRs whose check was waiting are read then.
+    let before = rig.count_since(mark, Kind::Mergeability);
+    rig.run(mins(70), secs(10)).await;
+    let after = rig.count_since(mark, Kind::Mergeability);
+    assert!(
+        after > before,
+        "the waiting check was dropped: {before} then {after}"
+    );
+    let last = rig
+        .of_kind(Kind::Mergeability)
+        .into_iter()
+        .map(|(t, _)| t)
+        .max()
+        .unwrap();
+    assert!(
+        last >= first_check + mins(60),
+        "it went out only once a read of the earlier hour aged out: {first_check:?} then {last:?}"
+    );
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // CF-7: when the fact goes away
 // ═════════════════════════════════════════════════════════════════════════════
@@ -1052,6 +1175,9 @@ async fn cf9_a_pr_still_conflicting_after_its_base_moved_is_told_again_and_not_b
     assert_eq!(tell.told_count(), 1, "same head, same base tip: not again");
 
     // Something merges and the base tip moves: the PR still conflicts with it.
+    // (Past the coalescing window: a merge inside it shares the earlier read.)
+    rig.run_telling(&mut tell, COALESCE_WINDOW_PLUS, secs(5))
+        .await;
     rig.fake.edit(REPO, 1, |p| p.base_tip = "2".repeat(40));
     merge_event_and_settle(&mut rig, REPO, 9_002, Some("main")).await;
     rig.run_telling(&mut tell, secs(20), STEP).await;
@@ -1241,6 +1367,8 @@ async fn edge_a_pr_githubs_answer_leaves_out_is_asked_again_each_minute_and_four
     merge_event_and_settle(&mut rig, REPO, 9_001, Some("main")).await;
     rig.run(secs(5), STEP).await;
     assert!(conflicts_of(&rig, 1) && conflicts_of(&rig, 2));
+    // Past the coalescing window: the second merge gets a read of its own.
+    rig.run(COALESCE_WINDOW_PLUS, secs(5)).await;
 
     // From now on GitHub gives nothing for #1 in the check, and #2 is fixed.
     rig.fake.hide_from_checks(REPO, 1, true);
@@ -1305,12 +1433,20 @@ async fn edge_a_merge_seen_inside_a_checks_own_answer_still_rechecks_the_others_
     );
     assert!(!conflicts_of(&rig, 2), "the stale answer said mergeable");
 
-    // The merge #1 just turned out to be is a reason to look at #2 again.
+    // The merge #1 just turned out to be is a reason to look at #2 again, but a
+    // merge-triggered read of this repo and base went out a moment ago: the next
+    // one waits out the coalescing window.
     rig.advance(SETTLE - half + TICK).await;
     assert_eq!(
         rig.check_batches_since(mark),
+        vec![checked(&[1, 2])],
+        "not inside the coalescing window"
+    );
+    rig.advance(CHECK_COALESCE - SETTLE).await;
+    assert_eq!(
+        rig.check_batches_since(mark),
         vec![checked(&[1, 2]), checked(&[2])],
-        "a further check of the PR that remains, after the settle delay"
+        "a further check of the PR that remains, once the window is over"
     );
     rig.run(secs(1), STEP).await;
     assert!(

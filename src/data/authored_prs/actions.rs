@@ -18,7 +18,7 @@ use super::memory::FocusMemory;
 use super::merge::MergeBook;
 use super::notice::{compose, digest};
 use super::ownership::PrKey;
-use super::snapshot::{AuthoredPr, AuthoredPrsSnapshot, Lifecycle, OwnerKind, ReviewState, Via};
+use super::snapshot::{AuthoredPr, AuthoredPrsSnapshot, Lifecycle, OwnerKind, Via};
 use super::verdicts::{short_sha, Verdict, VerdictRecord, VerdictStore};
 use super::wire::{AuthoredPrResult, LastTold, StartOk};
 use super::working_copy::{find_transcript, first_cwd, working_copy_at};
