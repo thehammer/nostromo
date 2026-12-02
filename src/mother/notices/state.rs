@@ -1310,6 +1310,9 @@ impl State {
     }
 
     /// Announce what is due: observers, and the subscriptions that match.
+    /// Publishing returns no effects (the lane's window delivers on a later
+    /// tick), so the effects are those of the take-backs and drops made while
+    /// routing; there are none today, but a caller applies whatever it returns.
     fn calendar_due(&mut self, now: i64) -> (Vec<LaneEffect>, Vec<(ObserverId, Observed)>) {
         let Some(source) = self.calendar.as_mut() else {
             return (Vec::new(), Vec::new());
@@ -1781,20 +1784,24 @@ impl State {
             .collect()
     }
 
+    /// The subscriptions in force whose pattern covers `subject` (cloned, so
+    /// the caller can mutate the state while it works through them).
+    fn matching_subscriptions(&self, subject: &str) -> Vec<Subscription> {
+        self.subscriptions
+            .iter()
+            .flatten()
+            .filter(|s| s.matches(subject))
+            .cloned()
+            .collect()
+    }
+
     /// An event of a subscribable source was first reported: each subscription
     /// whose pattern matches it hears it, with its standing instruction filled
     /// from the event's validated facts. A fact that fails its check refuses
     /// that subscription's message (audited by count; no value is kept). A
     /// subscription whose focus is closed publishes nothing.
     fn route_subscriptions(&mut self, event: &Event, now: i64) {
-        let matched: Vec<Subscription> = self
-            .subscriptions
-            .iter()
-            .flatten()
-            .filter(|s| s.matches(&event.subject))
-            .cloned()
-            .collect();
-        for sub in matched {
+        for sub in self.matching_subscriptions(&event.subject) {
             if self.hub.delivery().is_closed(&sub.focus) {
                 if self.inert_logged.insert(sub.name.clone()) {
                     tracing::info!(
@@ -1871,14 +1878,7 @@ impl State {
         let mut effects = Vec::new();
         let subjects = outcome.withdrawn.iter().chain(outcome.moved.iter());
         for subject in subjects {
-            let matched: Vec<Subscription> = self
-                .subscriptions
-                .iter()
-                .flatten()
-                .filter(|s| s.matches(subject))
-                .cloned()
-                .collect();
-            for sub in matched {
+            for sub in self.matching_subscriptions(subject) {
                 effects.extend(self.hub.retract(
                     &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
                     &sub.focus,
