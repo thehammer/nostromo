@@ -77,6 +77,10 @@ public final class DeviceActStore: ObservableObject {
     private var subscription: AnyCancellable?
     /// Set while a confirmation is out: the id of the key it carries.
     private var awaitingAnswerFor: String?
+    /// The id of the last key of this device that was deleted: the primary may still name it for a
+    /// while, and that is this device's own withdrawal, not another device's key.
+    private var deletedOwnKeyId: String?
+    private var confirming = false
 
     public init(transport: any DaemonTransport, client: DeviceActClient, session: ActSession,
                 keyStore: any ActKeyStore, authenticator: any ActAuthenticator, clock: ActClock,
@@ -111,7 +115,9 @@ public final class DeviceActStore: ObservableObject {
     public var canAct: Bool { tier == .act && keyMatches }
 
     public var alert: Alert? {
-        if tier == .act, let registeredKeyId, registeredKeyId != ownKeyId { return .keyMismatch }
+        if tier == .act, let registeredKeyId, registeredKeyId != ownKeyId, registeredKeyId != deletedOwnKeyId {
+            return .keyMismatch
+        }
         switch serverAlert {
         case .contested: return .contested
         case .lapsed:    return .lapsed
@@ -151,12 +157,20 @@ public final class DeviceActStore: ObservableObject {
     @discardableResult
     public func confirm(offer: PendingOffer) async -> ConfirmOutcome {
         if let expiresAt = offer.expiresAt, expiresAt <= now() { return .expired }
-        guard let credential = credential() else { return .failed }
+        guard let credential = credential(), !confirming else { return .failed }
+        confirming = true
+        defer { confirming = false }
         guard let context = await authenticator.authenticate(reason: ActCopy.grantReason) else {
             return .cancelled
         }
         defer { context.invalidate() }
+        // The raise may have lapsed while the sheet was up.
+        if let expiresAt = offer.expiresAt, expiresAt <= now() { return .expired }
+        // The sheet leaves the app `.inactive` until it is gone: the confirmation is sent after that.
+        guard await session.waitUntilActive() else { return .failed }
         guard let signer = try? keyStore.create(policy: keyPolicy, context: context) else {
+            // A failed creation has already replaced (deleted) the old key.
+            deleteKey()
             return .failed
         }
         let keyId = ActFingerprint.keyId(signer.publicKeyX963)
@@ -201,7 +215,7 @@ public final class DeviceActStore: ObservableObject {
 
     private func apply(_ state: DeviceActStateWire) {
         clock.sync(serverTimeMs: state.serverTimeMs)
-        let confirming = awaitingAnswerFor
+        let confirmedKeyId = awaitingAnswerFor   // the key id of a confirmation still unanswered
         // The tier of a raise that is still open says nothing of the confirmation just sent.
         if state.tier != .pending { awaitingAnswerFor = nil }
         tier = state.tier
@@ -210,15 +224,20 @@ public final class DeviceActStore: ObservableObject {
         serverAlert = state.alert
         switch state.tier {
         case .act:
-            if let confirming, state.keyId != confirming { deleteKey() }
-            if keyMatches { pendingOffer = nil }
+            if let confirmedKeyId, state.keyId != confirmedKeyId { deleteKey() }
+            if keyMatches {
+                pendingOffer = nil
+            } else {
+                // Act is held under a key that is not this device's own: nothing may sign.
+                session.lock(reason: .keyMismatch)
+            }
         case .watch:
             deleteKey()
             session.tierChanged(to: .watch)
         case .pending:
             session.tierChanged(to: .pending)
         case .unknown:
-            if confirming != nil { deleteKey() }
+            if confirmedKeyId != nil { deleteKey() }
             session.tierChanged(to: .unknown)
         }
     }
@@ -232,6 +251,7 @@ public final class DeviceActStore: ObservableObject {
 
     private func deleteKey() {
         try? keyStore.delete()
+        if let ownKeyId { deletedOwnKeyId = ownKeyId }
         ownKeyId = nil
         awaitingAnswerFor = nil
     }

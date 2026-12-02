@@ -57,6 +57,8 @@ public final class ActSession: ObservableObject {
         case protectedDataUnavailable
         case operatorLock
         case tierWithdrawn
+        /// The primary holds Act for this device under a key that is not this device's own.
+        case keyMismatch
         case unpaired
     }
 
@@ -77,6 +79,8 @@ public final class ActSession: ObservableObject {
     private var waiting: [(any ActSigner) async -> Void] = []
     /// Bumped on every end, so an authentication that returns after the session was ended is dropped.
     private var generation = 0
+    /// Callers waiting for the Face ID / passcode sheet to be gone (the app `.inactive` until it is).
+    private var activeWaiters: [CheckedContinuation<Void, Never>] = []
 
     public init(authenticator: any ActAuthenticator, keyStore: any ActKeyStore) {
         self.authenticator = authenticator
@@ -119,6 +123,20 @@ public final class ActSession: ObservableObject {
     public func scenePhaseChanged(to phase: ScenePhase) {
         scenePhase = phase
         if phase == .background { lock(reason: .background) }
+        if phase != .inactive { resumeActiveWaiters() }
+    }
+
+    /// Returns once the app is in the foreground: at once when it is, after the system sheet (or a
+    /// banner, Control Center) is gone when it is `.inactive`. False when the app went to the
+    /// background or the session was ended meanwhile. The sheet that unlocks the session leaves the
+    /// app `.inactive` and the action runs the moment it passes, so an action waits here before it
+    /// signs or sends: the phone sends only while `.active`, never because it was not told yet.
+    public func waitUntilActive() async -> Bool {
+        let started = generation
+        if scenePhase == .inactive {
+            await withCheckedContinuation { activeWaiters.append($0) }
+        }
+        return scenePhase == .active && started == generation
     }
 
     /// The screen locked (`UIApplication.protectedDataWillBecomeUnavailableNotification`).
@@ -139,16 +157,24 @@ public final class ActSession: ObservableObject {
     /// Ends the session now: invalidates the context, drops the signer and any action still waiting
     /// for the prompt. The next action asks again.
     public func lock(reason: EndReason = .operatorLock) {
-        generation += 1
+        // A session that was open (or opening) ends: what was waiting on it is void.
+        if state != .locked { generation += 1 }
         context?.invalidate()
         context = nil
         signer = nil
         waiting = []
         if state != .locked { lastEndReason = reason }
         state = .locked
+        resumeActiveWaiters()
     }
 
     // MARK: - Private
+
+    private func resumeActiveWaiters() {
+        let resumed = activeWaiters
+        activeWaiters = []
+        for waiter in resumed { waiter.resume() }
+    }
 
     private func finishUnlock(_ context: LAContext?, started: Int) async {
         // Ended while the prompt was up: the context (if any) is no one's.

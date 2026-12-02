@@ -70,6 +70,8 @@ public final class HostedChatActions: ObservableObject {
     private var retired = false
     /// What each control action (Stop, answer) was for.
     private var controls: [String: ControlTarget] = [:]
+    /// Stops and answers that were sent and not answered when the link dropped.
+    private var controlsInDoubt: Set<String> = []
 
     private enum ControlTarget {
         case stop
@@ -162,6 +164,7 @@ public final class HostedChatActions: ObservableObject {
             for i in messages.indices where !messages[i].state.isTerminal && messages[i].transmitted {
                 messages[i].inDoubt = true
             }
+            controlsInDoubt.formUnion(controls.keys)
         } else {
             askAboutDoubtful()
         }
@@ -189,7 +192,7 @@ public final class HostedChatActions: ObservableObject {
         if let problem = Self.problem(with: text) { return .invalid(problem) }
         let tapped = clock.now()
         session.perform { [weak self] signer in
-            self?.transmitNew(text: text, tappedAt: tapped, signer: signer)
+            await self?.transmitNew(text: text, tappedAt: tapped, signer: signer)
         }
         return .started
     }
@@ -203,7 +206,10 @@ public final class HostedChatActions: ObservableObject {
             fail(at: index, .expired)
             return
         }
-        session.perform { [weak self] _ in self?.resend(id: id) }
+        // Retry is held to the same availability as Send: with the grant gone, another key
+        // confirmed, the focus switched off or the host not accepting, nothing is signed or sent.
+        guard canSend == .ok else { return }
+        session.perform { [weak self] _ in await self?.resend(id: id) }
     }
 
     /// Removes a message from the list (the operator dismisses it).
@@ -216,8 +222,9 @@ public final class HostedChatActions: ObservableObject {
     /// The operator tapped Stop for the running turn (`turnId`, when it is known).
     public func stop(turnId: String?) {
         guard canSend == .ok else { return }
+        let tapped = clock.now()
         session.perform { [weak self] signer in
-            guard let self else { return }
+            guard let self, await self.mayProceed(tappedAt: tapped) else { return }
             do {
                 let envelope = try self.actClient.signStop(host: self.host, tag: self.tag, turnId: turnId, signer: signer)
                 self.begin(control: envelope, target: .stop)
@@ -228,8 +235,9 @@ public final class HostedChatActions: ObservableObject {
     /// The operator chose `option` of `question`.
     public func answer(question: QuestionKey, option: QuestionOption) {
         guard canSend == .ok else { return }
+        let tapped = clock.now()
         session.perform { [weak self] signer in
-            guard let self else { return }
+            guard let self, await self.mayProceed(tappedAt: tapped) else { return }
             do {
                 let envelope = try self.actClient.signAnswer(host: self.host, tag: self.tag, question: question,
                                                              option: option, signer: signer)
@@ -252,14 +260,22 @@ public final class HostedChatActions: ObservableObject {
         stopProgress = nil
         answerProgress = [:]
         controls = [:]
+        controlsInDoubt = []
         // A draft set to blank would remove its entry; the file itself is the store's to wipe.
         draft = ""
     }
 
     // MARK: - Private: sending
 
-    private func transmitNew(text: String, tappedAt: ContinuousClock.Instant, signer: any ActSigner) {
-        guard !retired, clock.isWithinWindow(since: tappedAt) else { return }
+    /// After the unlock sheet is gone: the app is in the foreground, the session is still open, this
+    /// object is live, the tap is under 110 s old and the grant still allows it.
+    private func mayProceed(tappedAt: ContinuousClock.Instant) async -> Bool {
+        guard await session.waitUntilActive() else { return false }
+        return !retired && session.isUnlocked && clock.isWithinWindow(since: tappedAt) && canSend == .ok
+    }
+
+    private func transmitNew(text: String, tappedAt: ContinuousClock.Instant, signer: any ActSigner) async {
+        guard await mayProceed(tappedAt: tappedAt) else { return }
         guard let envelope = try? actClient.signSend(host: host, tag: tag, text: text, signer: signer) else { return }
         messages.append(OutgoingMessage(id: envelope.actionId, text: text, tappedAt: tappedAt,
                                         envelope: envelope, state: .sending, transmitted: false, inDoubt: false))
@@ -268,15 +284,22 @@ public final class HostedChatActions: ObservableObject {
         transmit(envelope, id: envelope.actionId)
     }
 
-    private func resend(id: String) {
-        guard !retired, let index = messages.firstIndex(where: { $0.id == id }),
-              case .notSent = messages[index].state else { return }
-        guard clock.isWithinWindow(since: messages[index].tappedAt) else {
-            fail(at: index, .expired)
+    private func resend(id: String) async {
+        guard let first = messages.first(where: { $0.id == id }) else { return }
+        guard await mayProceed(tappedAt: first.tappedAt) else {
+            // Too late (or no longer allowed) after the prompt: past 110 s the text comes back.
+            if let index = messages.firstIndex(where: { $0.id == id }), case .notSent = messages[index].state,
+               !clock.isWithinWindow(since: messages[index].tappedAt) {
+                fail(at: index, .expired)
+            }
             return
         }
+        guard let index = messages.firstIndex(where: { $0.id == id }),
+              case .notSent = messages[index].state else { return }
         messages[index].state = .sending
         messages[index].inDoubt = false
+        // It is going again: the text is no longer waiting in the box.
+        if draft == messages[index].text { draft = "" }
         transmit(messages[index].envelope, id: id)
     }
 
@@ -335,6 +358,7 @@ public final class HostedChatActions: ObservableObject {
     private func askAboutDoubtful() {
         guard connected else { return }
         let ids = messages.filter { $0.inDoubt && !$0.state.isTerminal }.map(\.id)
+            + controlsInDoubt.sorted()
         guard !ids.isEmpty else { return }
         actClient.requestStatus(host: host, actionIds: ids)
     }
@@ -354,6 +378,10 @@ public final class HostedChatActions: ObservableObject {
     private func applyControl(_ result: DeviceActResultWire, target: ControlTarget) {
         let state: ControlState
         switch result.state {
+        case .unknown:
+            // Status only: the host never received it.
+            guard controlsInDoubt.contains(result.actionId) else { return }
+            state = .failed(.noConnection)
         case .stopped:            state = .stopped
         case .notRunning:         state = .notRunning
         case .answered:           state = .answered(by: result.by ?? "", choice: result.choice)
@@ -367,6 +395,8 @@ public final class HostedChatActions: ObservableObject {
 
     private func finish(control actionId: String, _ state: ControlState) {
         guard let target = controls[actionId] else { return }
+        controls[actionId] = nil
+        controlsInDoubt.remove(actionId)
         switch target {
         case .stop:
             if stopProgress?.actionId == actionId, stopProgress?.state == .sending { stopProgress?.state = state }

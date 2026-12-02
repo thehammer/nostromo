@@ -1070,7 +1070,7 @@ final class HostedChatActionsTests: XCTestCase {
 
         setup.actions.draft = "something"
 
-        let values = try url.resourceValues(forKeys: [.isExcludedFromBackup])
+        let values = try url.resourceValues(forKeys: [.isExcludedFromBackupKey])
         XCTAssertEqual(values.isExcludedFromBackup, true)
     }
 
