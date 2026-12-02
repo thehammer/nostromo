@@ -245,7 +245,8 @@ break prefix claims). Claims that work: `calendar://work/*`, `calendar://work/<s
 
 **Facts**, exactly: `account`, `series_id` (absent for a single entry), `instance_id` (the raw Graph ids),
 `start` and `end` (RFC 3339 UTC, `%Y-%m-%dT%H:%M:%SZ`), `lead_minutes` (a number). The event id is
-`<account>/<instance_key>/<start_ms>/<lead>`. No title: it is never read.
+`<account>/<instance_key>/<start_ms>/<lead>`, with `/r<round>` appended for an announcement made again
+after a take-back (see below). No title: it is never read.
 
 **Rules.** The monitor reads Graph `calendarView` for `[now - 24 h, now + 26 h]` every 60 s, with
 `$select=id,seriesMasterId,type,start,end,isCancelled,responseStatus,isAllDay`, through the Graph client
@@ -256,18 +257,38 @@ passed while down or asleep, before the start, is announced at once).
 
 **The announced set.** `(account, hashed instance, start, lead)` is kept in `mother-notices.json` under
 `calendar_announced` (absent while empty, and not loaded with the monitor off), so a restart announces
-nothing twice. Entries whose start is over 24 h old are pruned; at most 512. A moved meeting has a new key
-and is announced again at its new lead. An announced instance that is later cancelled, declined or gone
-(from a read covering its start) is reported as withdrawn by `NoticeEngine::calendar_read`; nobody acts on
-it yet.
+nothing twice. Entries whose start is over 24 h old are pruned. The set holds at most 512 entries
+(`ANNOUNCED_MAX`): only entries that have already started are evicted, oldest first; when the set is full of
+future entries nothing new is announced or recorded (one count-only warning) until room appears.
+
+**Moved is not withdrawn.** `NoticeEngine::calendar_read` returns a `ReadOutcome { withdrawn, moved }` (subjects,
+disjoint). *Withdrawn*: an announced, not yet started instance that is now cancelled, declined, or gone from a
+complete read that covers its old start. *Moved*: an announced, not yet started instance that is present, not
+cancelled or declined, with a different start (a move to a time that has already started is still *moved*;
+nothing new is announced for it). A read with skipped or undeserializable items is incomplete
+(`CalendarRead::skipped > 0`): it reports no "gone" withdrawals, still reports cancelled, declined and moved
+instances it contains, and announces what it parsed.
+
+**Order contract.** Within one `calendar_read` call the take-back set (`withdrawn` and `moved`) is computed
+**before** anything is announced. A consumer that routes announcements (the focus subscriptions lane) must
+apply the take-backs of that call strictly before routing the announcements of the same call, so that for a
+move it ends up holding exactly one announcement, for the new time.
+
+**Return.** A taken-back entry stays in the store marked `retracted` (keys absent while default). When the
+same `(instance, start, lead)` is due again (a meeting moved away and back, or declined and re-accepted,
+before it starts) it is announced once more with `round` raised by one and the event id suffix `/r<round>`,
+so the hub's repeat memory does not drop it and a restart announces nothing twice.
 
 **Sleep.** While the Mac sleeps nothing runs. The monitor decides by wall clock in steps of at most 10 s,
 so after a wake it reads again within about 10 s and the announcement follows that read.
 
 **The view.** The monitor publishes a read-only `CalendarView` (ids, instants and flags; Fred data of class
 `Sensitive`, no `Serialize`) for other daemon readers: the upcoming window, and an hourly read of each
-watched series' past 31 days (nothing feeds the watched set yet). `CalendarView::series_instances` answers
-`Known` or says why not.
+watched series' past 31 days (nothing feeds the watched set yet; at most `MAX_WATCHED_SERIES` = 32 series are
+read, one paged request each per hour, and a warning with counts is logged when more are watched).
+`CalendarView::series_instances` answers `Known` or says why not (`Incomplete { skipped }` for a read that
+skipped items, `OverWatchLimit` for a series beyond the limit). With the switch off or Fred disabled no task
+runs and nothing reads Graph; the view says `NotSetUp(MonitorOff | FredOff)`.
 
 ## What the Mac app becomes
 
@@ -405,7 +426,11 @@ As of 2026-11-30.
 - One Microsoft calendar per daemon: the shared Graph client.
 - No title is carried.
 - An occurrence the organizer deleted reads as no instance, not as cancelled.
-- A withdrawn announcement is reported but nobody acts on it yet.
+- A withdrawn or moved announcement is reported but nobody acts on it yet.
+- A change of the lead re-announces instances that fall inside the new window (the lead is part of the key).
+- An instance deleted (not cancelled) while the daemon was down is never reported withdrawn (the old read
+  that knew its subject is gone).
+- Graph may give an edited occurrence a new id (unverified); it would then read as gone plus a new instance.
 - The announced set keeps 24 h, so an instance moved more than a day ahead and back is announced again.
 - While the Mac sleeps nothing runs; after a wake an announcement waits for a fresh read (about 10 s).
 - The default (non-immutable) Graph ids are used, matching what Fred's tools show, so an id can change if
