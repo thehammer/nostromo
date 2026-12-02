@@ -91,18 +91,25 @@ enum TranscriptLinkPolicy {
     /// Visible text that parses as a URL, a bare host or an email address and names a different host
     /// (case-insensitive, IDN-normalised, a leading `www.` ignored) or address than `target`.
     static func mismatch(visibleText: String, target: String) -> Bool {
-        let text = visibleText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let claim = claim(in: text) else { return false }
+        // What the reader sees: no zero-width or bidi characters, no wrapping punctuation.
+        let visible = String(String.UnicodeScalarView(visibleText.unicodeScalars.filter { $0.properties.generalCategory != .format }))
+        let text = visible.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(wrappingPunctuation))
+        // The whole text as one claim, else any URL or address inside it (`[https://a.com/x ›](...)`).
+        let claims = claim(in: text).map { [$0] } ?? detect(in: text).compactMap { claim(in: $0.target) }
         let trimmedTarget = target.trimmingCharacters(in: .whitespaces)
-        switch claim {
-        case .address(let said):
-            guard let addresses = mailAddresses(inTarget: trimmedTarget) else { return true }
-            return !addresses.contains(said)
-        case .host(let said):
-            guard let host = webHost(inTarget: trimmedTarget) else { return true }
-            return comparableHost(host) != comparableHost(said)
+        return claims.contains { claim in
+            switch claim {
+            case .address(let said):
+                guard let addresses = mailAddresses(inTarget: trimmedTarget) else { return true }
+                return !addresses.contains(said)
+            case .host(let said):
+                guard let host = webHost(inTarget: trimmedTarget) else { return true }
+                return comparableHost(host) != comparableHost(said)
+            }
         }
     }
+
+    private static let wrappingPunctuation = CharacterSet(charactersIn: ".,;:!?()[]{}<>'\"\u{2018}\u{2019}\u{201C}\u{201D}")
 
     /// The host as shown to the operator: Unicode, unless a label mixes scripts (Latin with Cyrillic or
     /// Greek, say), in which case the `xn--` (punycode) form, which cannot pass for the look-alike.
@@ -158,12 +165,14 @@ enum TranscriptLinkPolicy {
     private static let bareHost = try? NSRegularExpression(
         pattern: #"^((?:[\p{L}\p{N}\-]+\.)+[\p{L}\p{N}\-]+)(?::\d+)?(?:[/?#].*)?$"#)
 
-    /// Top-level domains that make a bare `name.tld` read as a web address. A short list on purpose:
-    /// `README.md` and `main.rs` are file names, not claims about a site.
-    private static let commonTLDs: Set<String> = [
-        "com", "org", "net", "io", "dev", "app", "co", "ai", "gov", "edu", "info", "biz", "me", "us", "uk",
-        "ca", "de", "fr", "jp", "cn", "ru", "in", "br", "au", "nl", "eu", "xyz", "cloud", "tech", "online",
-        "site", "shop", "store", "page", "link", "live", "news", "blog", "pro", "mobi", "tv", "cc", "ly", "gg",
+    /// Endings that make `name.ext` a file name rather than a web address (`README.md`, `main.rs`).
+    /// Any other alphabetic ending is taken as a top-level domain.
+    private static let fileExtensions: Set<String> = [
+        "md", "rs", "py", "js", "ts", "tsx", "jsx", "txt", "json", "yml", "yaml", "swift", "go", "rb", "php",
+        "css", "sh", "toml", "lock", "log", "png", "jpg", "jpeg", "gif", "svg", "pdf", "csv", "xml", "java",
+        "kt", "c", "h", "cpp", "hpp", "m", "mm", "cs", "sql", "ini", "cfg", "conf", "env", "bak", "tmp",
+        "zip", "gz", "tar", "dmg", "app", "pkg", "exe", "dll", "so", "a", "o", "pl", "lua", "vue", "mjs", "cjs",
+        "rst", "tex", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "html", "htm", "wav", "mp3", "mp4", "mov",
     ]
 
     private static func claim(in text: String) -> Claim? {
@@ -184,7 +193,9 @@ enum TranscriptLinkPolicy {
         let host = ns.substring(with: match.range(at: 1))
         let tld = host.split(separator: ".").last.map { String($0).lowercased() } ?? ""
         let hasPath = text.contains("/")
-        guard lowered.hasPrefix("www.") || hasPath || commonTLDs.contains(tld) else { return nil }
+        let looksLikeTLD = tld.count >= 2 && tld.unicodeScalars.allSatisfy { CharacterSet.letters.contains($0) }
+            && !fileExtensions.contains(tld)
+        guard lowered.hasPrefix("www.") || hasPath || looksLikeTLD else { return nil }
         return .host(host)
     }
 

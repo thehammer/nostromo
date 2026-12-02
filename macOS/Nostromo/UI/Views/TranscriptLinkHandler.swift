@@ -44,13 +44,23 @@ final class TranscriptLinkHandler {
         return true
     }
 
-    /// The attribute-run text under `index` in `storage` that carries `.link`, and its value.
+    /// The link under `index` in `storage` and what the reader sees as its text: the `.link` run plus
+    /// any non-space characters touching it, so a URL written across two adjacent links, or a link
+    /// followed directly by more of an address, is read whole.
     static func link(in storage: NSAttributedString, at index: Int) -> (value: Any, text: String)? {
         guard index >= 0, index < storage.length else { return nil }
         var range = NSRange(location: 0, length: 0)
         guard let value = storage.attribute(.link, at: index, longestEffectiveRange: &range,
                                             in: NSRange(location: 0, length: storage.length)) else { return nil }
-        return (value, (storage.string as NSString).substring(with: range))
+        let text = storage.string as NSString
+        func isSpace(_ unit: unichar) -> Bool {
+            Unicode.Scalar(unit).map { CharacterSet.whitespacesAndNewlines.contains($0) } ?? false
+        }
+        var start = range.location
+        var end = NSMaxRange(range)
+        while start > 0, !isSpace(text.character(at: start - 1)) { start -= 1 }
+        while end < text.length, !isSpace(text.character(at: end)) { end += 1 }
+        return (value, text.substring(with: NSRange(location: start, length: end - start)))
     }
 
     private func isPerson(_ event: NSEvent?, control: NSView) -> Bool {

@@ -19,10 +19,12 @@ deceptive-text sheet is `LinkMismatchSheet`.
   link in keyboard focus (Tab and Shift-Tab step through a card's links; the selection marks the one in focus).
 - **Hover.** The card shows the real target under the pointer with the host in bold; a host that mixes scripts
   in one label (Latin with Cyrillic or Greek, say) is shown in its `xn--` form.
-- **Deceptive text.** When a Markdown link's visible text is a URL, a bare host (`github.com`, `www.…`, a
-  name ending in a common TLD) or an email address that names a different host (case-insensitive,
-  IDN-normalised, leading `www.` ignored) or address than the target, a click opens a sheet instead: "The
-  link text says … but opens …", Cancel (default; Return and Escape) and Open.
+- **Deceptive text.** When a Markdown link's visible text is, or contains, a URL, a bare host (`github.com`,
+  `www.…`, any `name.tld` that is not a file name such as `README.md`) or an email address that names a
+  different host (case-insensitive, IDN-normalised, leading `www.` ignored) or address than the target, a
+  click opens a sheet instead: "The link text says … but opens …", Cancel (default; Return and Escape) and
+  Open. The text read is the link plus the non-space characters touching it, with zero-width and bidi
+  characters and wrapping punctuation removed.
 - **Person-only.** Every open, and the sheet's Open, goes through `HumanGesture.permit`: a click or key from
   app-control, a stale event, or an Accessibility press with VoiceOver off opens nothing. The QA instance
   that allows synthetic input (`SyntheticInputGate.allowsSynthetic`) is the one exception.
