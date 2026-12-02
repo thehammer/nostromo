@@ -40,6 +40,7 @@ final class DevicesWindowController: NSWindowController {
 
     func present() {
         model.requestList()
+        model.requestAcceptances()
         ActivationAudit.note("devices:menu-open")
         NSApp.activate(ignoringOtherApps: true)
         ActivationAudit.note("devices:menu-open-front")
@@ -52,6 +53,12 @@ struct DevicesView: View {
     let gesture: () -> HumanGestureVerdict
     /// The device whose Revoke… was pressed: its row shows the confirmation (inside this window).
     @State private var pendingRevoke: String?
+    @State private var tab: Tab = .devices
+
+    enum Tab: String, CaseIterable, Identifiable {
+        case devices = "Devices", activity = "Device activity"
+        var id: String { rawValue }
+    }
 
     private var banner: String? {
         switch model.adminAvailability {
@@ -73,7 +80,14 @@ struct DevicesView: View {
             if model.adminAvailability == .off {
                 Spacer()
             } else {
-                list
+                Picker("", selection: $tab) {
+                    ForEach(Tab.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented).labelsHidden()
+                switch tab {
+                case .devices: list
+                case .activity: DeviceActivityView(model: model)
+                }
             }
         }
         .padding(16)
@@ -110,13 +124,18 @@ struct DevicesView: View {
                             if let status = model.revokeStatus[device.id] {
                                 Text(status).font(.subheadline)
                             }
+                            if device.canHoldAct { actStatusLine(for: device) }
                         }
                         Spacer()
+                        if device.canHoldAct { actButton(for: device) }
                         Button("Revoke\u{2026}") { pendingRevoke = device.id }
                             .disabled(!model.canRevoke || pendingRevoke == device.id)
                     }
                     if pendingRevoke == device.id { confirmation(for: device) }
                 }
+            }
+            if let acceptances = model.acceptances, !(acceptances.pending.isEmpty && acceptances.accepted.isEmpty) {
+                acceptSection(acceptances)
             }
             if !model.revokedDevices.isEmpty {
                 Section("Revoked") {
@@ -126,6 +145,84 @@ struct DevicesView: View {
                             Text(model.revokeStatus[device.id] ?? DeviceAdminCopy.revokedLabel(device))
                                 .font(.subheadline).foregroundColor(.secondary)
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: Act
+
+    /// The device's Act state, one line. The countdown ticks once a second.
+    @ViewBuilder
+    private func actStatusLine(for device: DeviceSummary) -> some View {
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            switch model.actStatus(of: device) {
+            case .watch: EmptyView()
+            case .pending(let remaining):
+                Text(DeviceAdminCopy.waitingToConfirm(name: device.name, remaining: remaining))
+                    .font(.subheadline)
+            case .act(let fingerprint):
+                Text(DeviceAdminCopy.canAct(fingerprint: fingerprint)).font(.subheadline)
+            case .lapsed:
+                Text(DeviceAdminCopy.notConfirmed).font(.subheadline).foregroundColor(.orange)
+            case .contested:
+                Text(DeviceAdminCopy.contested).font(.subheadline).foregroundColor(.orange)
+            case .badProofs:
+                Text(DeviceAdminCopy.badProofs).font(.subheadline).foregroundColor(.orange)
+            }
+        }
+    }
+
+    /// "Allow <device> to act" (only at admin level `full`) or "Stop <device> acting" (from `revoke_only`).
+    @ViewBuilder
+    private func actButton(for device: DeviceSummary) -> some View {
+        switch model.actStatus(of: device) {
+        case .act, .pending:
+            Button(DeviceAdminCopy.stopActing(name: device.name)) {
+                model.withdrawAct(deviceId: device.id, gesture: gesture())
+            }
+            .disabled(!model.canWithdraw)
+        case .watch, .lapsed, .contested, .badProofs:
+            if model.canRaise {
+                Button(DeviceAdminCopy.allowToAct(name: device.name)) {
+                    model.raiseAct(deviceId: device.id, gesture: gesture())
+                }
+            }
+        }
+    }
+
+    /// Devices that asked to send to this Mac's sessions, and the ones it accepts. The fingerprint is what
+    /// the person compares with the one on the device before accepting.
+    private func acceptSection(_ acceptances: DeviceActAcceptancesWire) -> some View {
+        Section("Devices that want to send here") {
+            if let notice = model.acceptNotice { Text(notice).font(.footnote).foregroundColor(.red) }
+            ForEach(acceptances.pending) { entry in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(DeviceAdminCopy.letSend(name: entry.name, host: (ProcessInfo.processInfo.hostName.split(separator: ".").first.map(String.init) ?? "this Mac")))
+                        .font(.headline)
+                    Text(DeviceAdminCopy.key(entry.fingerprint) + ": " + DeviceAdminCopy.checkKey)
+                        .font(.subheadline).foregroundColor(.secondary)
+                    if let other = model.similarDeviceName(for: entry) {
+                        Text(DeviceAdminCopy.similarName(other)).font(.subheadline).foregroundColor(.orange)
+                    }
+                    HStack {
+                        Spacer()
+                        Button("Accept") {
+                            model.accept(deviceId: entry.deviceId, keyId: entry.keyId, gesture: gesture())
+                        }
+                    }
+                }
+            }
+            ForEach(acceptances.accepted) { entry in
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(entry.name).font(.headline)
+                        Text(DeviceAdminCopy.key(entry.fingerprint)).font(.subheadline).foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Button(DeviceAdminCopy.stopAccepting) {
+                        model.stopAccepting(deviceId: entry.deviceId, gesture: gesture())
                     }
                 }
             }
