@@ -14,6 +14,7 @@ final class SidebarContainerView: NSView {
 
     var onToggle: (() -> Void)?
     var onPin: (() -> Void)?
+    var onDidMoveToWindow: (() -> Void)?
 
     private let tabBar: TabBarView
     private let columnBackground = SidebarContainerView.solidView()
@@ -41,6 +42,11 @@ final class SidebarContainerView: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        onDidMoveToWindow?()
+    }
 
     private static func solidView(_ color: NSColor = Theme.bgBar) -> NSView {
         let v = NSView()
