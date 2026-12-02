@@ -344,6 +344,8 @@ private final class TabButtonView: NSView {
 
         clickButton.isBordered = false
         clickButton.title = ""
+        clickButton.refusesFirstResponder = true   // chrome never takes the keyboard or draws a ring
+        clickButton.focusRingType = .none
         clickButton.target = self
         clickButton.action = #selector(didClick)
         clickButton.translatesAutoresizingMaskIntoConstraints = false
@@ -354,6 +356,8 @@ private final class TabButtonView: NSView {
             .font: NSFont.systemFont(ofSize: 11, weight: .medium),
             .foregroundColor: Theme.fg.withAlphaComponent(0.75),
         ])
+        closeButton.refusesFirstResponder = true
+        closeButton.focusRingType = .none
         closeButton.target = self
         closeButton.action = #selector(didClose)
         closeButton.toolTip = "Close tab"
