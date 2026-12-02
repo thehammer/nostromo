@@ -326,10 +326,15 @@ failure has its own code:
 
 1. The PR is in the daemon's list (`not_found`), and the engine is not paused on a rate limit (`rate_limited`).
 2. The PR is **read from GitHub now** (one GraphQL read, never the cached row): `not_open`, `draft`,
-   `not_mergeable` (`mergeable` is not `MERGEABLE`), `not_approved` (the review state is not approved, or no
+   `still_checking` (`mergeable` is `UNKNOWN`, see below), `not_mergeable` (`mergeable` is otherwise not
+   `MERGEABLE`), `not_approved` (the review state is not approved, or no
    *human* approved: a bot's approval does not count), `checks_not_green` (not passing or none), and then GitHub's
    own `mergeStateStatus` has the last word: `CLEAN` or `HAS_HOOKS` pass; `BEHIND` is `behind`, `BLOCKED` is
-   `blocked`, `UNSTABLE` is `checks_not_green`, `DIRTY`/`UNKNOWN` are `not_mergeable`.
+   `blocked`, `UNSTABLE` is `checks_not_green`, `DIRTY` is `not_mergeable`, `UNKNOWN` is `still_checking`.
+   GitHub computes mergeability lazily: after anything merges into the base branch, every other open PR answers
+   `UNKNOWN` until someone asks, and this read is often the first to ask. So while an open, non-draft PR answers
+   `UNKNOWN` in either field the daemon reads it again after 1 s, 2 s and 3 s; one that is still `UNKNOWN` then
+   is `still_checking` and nothing is sent (the app says "try again in a moment", not "conflicts").
 3. The live head's first 8 hex digits must equal `expected_head_sha_short` (`head_changed`), and a stored Perri
    verdict `approved` must exist for the **full** live head: `perri_not_approved` when there is none, or it is a
    changes-requested or comment verdict; `perri_stale` when verdicts exist only for other heads.
@@ -347,7 +352,7 @@ a new request), and a request for a PR whose merge is still running is refused `
 running request's own id (`busy` is not remembered, so retrying after it finishes returns the first answer). On success the daemon logs one line (repo,
 number, short head, who asked; no token, title or body), a refused attempt logs one too (the same plus the code), and it asks the engine to read that PR again, so the row
 turns merged without waiting for the next poll. The codes: `ok`, `not_found`, `not_open`, `draft`,
-`not_approved`, `checks_not_green`, `not_mergeable`, `blocked`, `behind`, `head_changed`, `perri_not_approved`,
+`not_approved`, `checks_not_green`, `not_mergeable`, `still_checking`, `blocked`, `behind`, `head_changed`, `perri_not_approved`,
 `perri_stale`, `token_cannot_merge`, `rate_limited`, `unreachable`, `busy`, `not_permitted`, and for the queue `queued`, `already_queued`, `queue_refused`, `queue_unknown`, `via_changed`.
 
 Not verified by tests, because it needs the real thing: a merge on a real PR, and whether a real token's scope
@@ -443,7 +448,7 @@ and the enqueue is never called on the direct path. `expectedHeadOid` keeps the 
 
 **`mergeStateStatus` on a queue repo.** Read on `Carefeed/admin-portal` on 2026-11-21: approved PRs with passing
 checks report `CLEAN` (5 of 60 open PRs; 8 more `CLEAN` with no review decision), others `BLOCKED`, `DIRTY` or a
-transient `UNKNOWN` (which the verb refuses `not_mergeable`; retry a moment later). `HAS_HOOKS` was not seen;
+transient `UNKNOWN` (which the verb reads again, then refuses `still_checking`). `HAS_HOOKS` was not seen;
 it stays accepted. No PR was in the queue at the time, so a queued PR's own `mergeStateStatus` is unobserved: a
 PR already in the queue answers `already_queued` before that gate.
 
@@ -535,7 +540,8 @@ Counts, durations, error classes and posture changes only. Never a title, branch
 check name, login, repo, PR number, URL or token. The relay client's event line is
 `github-relay: event {type}`. The head branch and the full SHA stay in memory. The one exception is the audit line
 of a merge attempt, `authored-pr merged` or `authored-pr merge refused` (with its code), which names the repo, the number, the first 8 hex of the head and who
-asked (no token, title or body). Nothing logs a Perri note, or a verdict's repo, number or SHA.
+asked (no token, title or body). A refusal also carries GitHub's `mergeable` and `mergeStateStatus` as last read,
+each one of GitHub's own enum words or `other`, so a refusal can be explained afterwards. Nothing logs a Perri note, or a verdict's repo, number or SHA.
 
 ## Wire
 

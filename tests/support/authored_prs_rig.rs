@@ -1054,6 +1054,10 @@ pub struct RigOpts {
     pub token_resolver: Option<TokenResolver>,
     /// `authored_prs_exclude_orgs`.
     pub exclude_orgs: Vec<String>,
+    /// The Merge verb's waits before reading again a PR whose mergeability
+    /// GitHub is still computing. None by default: it reads once (a test that
+    /// drives the verb to its answer does not move the clock).
+    pub mergeability_waits: Vec<Duration>,
 }
 
 impl Default for RigOpts {
@@ -1064,6 +1068,7 @@ impl Default for RigOpts {
             wall_jump: None,
             token_resolver: None,
             exclude_orgs: Vec::new(),
+            mergeability_waits: Vec::new(),
         }
     }
 }
@@ -1291,7 +1296,8 @@ impl Rig {
             )
             .with_merge(Arc::clone(&handle.verdicts), Arc::clone(&handle.api))
             .with_heads(Arc::clone(&handle.heads))
-            .with_exclusions(handle.exclude.clone()),
+            .with_exclusions(handle.exclude.clone())
+            .with_mergeability_waits(opts.mergeability_waits.clone()),
         );
         let mut rig = Rig {
             fake,

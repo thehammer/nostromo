@@ -317,7 +317,7 @@ public enum AuthoredPrsHandoffWords {
 /// Why a merge did not happen, from the answer's code. A code this build does not know is `.unknown`, a
 /// generic failure: the app never shows the daemon's string and never treats an unknown one as success.
 public enum AuthoredPrMergeCode: Equatable, Sendable {
-    case notFound, notOpen, draft, notApproved, checksNotGreen, notMergeable, blocked, behind, headChanged
+    case notFound, notOpen, draft, notApproved, checksNotGreen, notMergeable, stillChecking, blocked, behind, headChanged
     case perriNotApproved, perriStale, tokenCannotMerge, rateLimited, unreachable, busy, notPermitted
     /// The merge queue: the PR is already in it, GitHub declined to enqueue it, GitHub could not say whether there
     /// is a queue, or the PR goes in another way than the confirmation said.
@@ -341,6 +341,7 @@ public enum AuthoredPrMergeCode: Equatable, Sendable {
         case "not_approved": self = .notApproved
         case "checks_not_green": self = .checksNotGreen
         case "not_mergeable": self = .notMergeable
+        case "still_checking": self = .stillChecking
         case "blocked": self = .blocked
         case "behind": self = .behind
         case "head_changed": self = .headChanged
@@ -389,6 +390,8 @@ public enum AuthoredPrsMergeWords {
         case .notApproved: return "No human reviewer has approved it, so it wasn't merged"
         case .checksNotGreen: return "Checks aren't green, so it wasn't merged"
         case .notMergeable: return "GitHub says it can't be merged (conflicts?)"
+        // GitHub computes mergeability lazily; nothing was sent, and a second press usually works.
+        case .stillChecking: return "GitHub is still checking whether it can merge: try again in a moment"
         case .blocked: return "GitHub's branch protection blocked it"
         case .behind: return "The branch is behind its base: update it first"
         case .headChanged: return "The PR changed since you looked: review it again"
