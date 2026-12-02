@@ -137,6 +137,7 @@ fn make_daemon_state_with(tracker: Arc<nostromo::tracker::TrackerRegistry>) -> H
         tickets: TicketRegistryState::default(),
         tracker,
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
+        pane_policy: Default::default(),
     };
     Harness {
         state: McpSharedState::for_daemon(backend),
@@ -2149,8 +2150,17 @@ async fn a_show_aimed_at_a_perri_focus_from_a_non_perri_caller_is_a_noop() {
     );
     harness.panes.lock().unwrap().get_or_init("perri-1a2b3c4d");
     let before = tree_bytes(&harness, "perri-1a2b3c4d");
+    // This aims at another focus on purpose, which only QA's
+    // `allow_cross_focus_pane_writes` permits: turn it on for this test.
+    let mut qa_state = harness.state.clone();
+    qa_state
+        .daemon
+        .as_mut()
+        .unwrap()
+        .pane_policy
+        .allow_cross_focus = true;
     let reply = show_tool::show(
-        &harness.state,
+        &qa_state,
         &json!({ "type": "pr_diff", "target": { "repo": "acme/web", "number": 7 },
                  "view_id": "perri-1a2b3c4d" }),
         Some("cody"),

@@ -12,6 +12,7 @@ use super::snapshot::{
     QueueState, Review, ReviewState, MAX_BASE_REF, MAX_CHECK_NAME, MAX_FAILING_NAMES, MAX_LOGINS,
     MAX_NEW_COMMENTS, MAX_QUEUE_POSITION,
 };
+use super::verdicts::is_full_sha;
 use crate::data::perri_queue::CiState;
 use crate::data::perri_queue_native::is_bot;
 use crate::data::work::untrusted::one_line;
@@ -142,6 +143,18 @@ pub struct RawRepository {
 
 /// One pull request as the `AuthoredPrDetail` query returns it.
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct RawBaseRef {
+    #[serde(default)]
+    pub target: Option<RawOid>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RawOid {
+    #[serde(default)]
+    pub oid: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct RawPr {
     #[serde(default)]
     pub number: u64,
@@ -190,6 +203,10 @@ pub struct RawPr {
     /// Only the merge's own read asks for it; empty otherwise.
     #[serde(default, rename = "mergeStateStatus")]
     pub merge_state_status: String,
+    /// `baseRef { target { oid } }`: the base branch's tip. Only the engine's
+    /// conflict check asks for it; absent otherwise.
+    #[serde(default, rename = "baseRef")]
+    pub base_ref: Option<RawBaseRef>,
     /// The PR's GraphQL node id (what `enqueuePullRequest` takes).
     #[serde(default)]
     pub id: String,
@@ -236,6 +253,17 @@ where
 }
 
 impl RawPr {
+    /// The base branch's tip when the read asked for it and it is a full
+    /// 40-hex commit; anything else is `None`.
+    pub fn base_tip(&self) -> Option<&str> {
+        self.base_ref
+            .as_ref()?
+            .target
+            .as_ref()
+            .map(|t| t.oid.as_str())
+            .filter(|oid| is_full_sha(oid))
+    }
+
     fn base_is_default(&self) -> bool {
         !self.base_ref_name.is_empty()
             && self
@@ -644,6 +672,30 @@ mod tests {
 
     use super::*;
     use serde_json::{json, Value};
+
+    #[test]
+    fn the_base_tip_is_a_full_hex_commit_or_nothing() {
+        let with = |oid: &str| -> RawPr {
+            serde_json::from_value(serde_json::json!({
+                "baseRef": { "target": { "oid": oid } }
+            }))
+            .unwrap()
+        };
+        let full = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(with(full).base_tip(), Some(full));
+        assert_eq!(with("abc123").base_tip(), None, "short");
+        assert_eq!(
+            with(&full.to_uppercase()).base_tip(),
+            None,
+            "not lowercase hex"
+        );
+        assert_eq!(with("").base_tip(), None);
+        let none: RawPr = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(none.base_tip(), None, "not asked for");
+        let null_target: RawPr =
+            serde_json::from_value(serde_json::json!({ "baseRef": { "target": null } })).unwrap();
+        assert_eq!(null_target.base_tip(), None);
+    }
 
     const ME: &str = "me-author";
 

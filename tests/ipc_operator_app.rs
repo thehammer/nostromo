@@ -123,6 +123,7 @@ fn mcp_state(env: &Env) -> McpSharedState {
         tickets: Default::default(),
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
+        pane_policy: Default::default(),
     })
 }
 
@@ -299,7 +300,9 @@ fn ask_args(tag: &str) -> Value {
 fn spawn_ask(env: &Env, tag: &str) -> tokio::task::JoinHandle<Value> {
     let state = mcp_state(env);
     let args = ask_args(tag);
-    tokio::spawn(async move { ask_decision::handle(&state, &args, None).await })
+    // The agent runs in focus `tag`: a decision is asked in the caller's own focus.
+    let caller = tag.to_string();
+    tokio::spawn(async move { ask_decision::handle(&state, &args, Some(&caller)).await })
 }
 
 async fn recv_decision_request<S: AsyncRead + Unpin>(stream: &mut S) -> String {
@@ -522,7 +525,7 @@ async fn ask_returns_promptly(env: &Env, tag: &str) -> Value {
     let args = ask_args(tag);
     tokio::time::timeout(
         Duration::from_millis(1500),
-        ask_decision::handle(&state, &args, None),
+        ask_decision::handle(&state, &args, Some(tag)),
     )
     .await
     .expect("with no operator the ask must fail fast, not block toward its timeout")

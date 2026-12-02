@@ -138,6 +138,7 @@ pub fn facts_of(row: &AuthoredPr) -> PrFacts {
         changes_requested,
         new_comments: row.new_comments,
         unresolved_threads: row.unresolved_threads,
+        conflicts_base: row.conflicts.then(|| row.base_name.clone()),
     }
 }
 
@@ -247,7 +248,13 @@ impl AutoTell {
             };
             // Stale: not handed over, and not remembered either, so the same
             // state is told if the PR is touched again.
-            if now - row.updated_at.timestamp_millis() > FRESH_MS {
+            // GitHub does not move `updated_at` when someone else's merge makes
+            // a PR conflict, so the age runs from the later of that and the
+            // time the conflict was found.
+            let touched = row
+                .conflicts_checked_at
+                .map_or(row.updated_at, |c| c.max(row.updated_at));
+            if now - touched.timestamp_millis() > FRESH_MS {
                 continue;
             }
             let key = pr_key(row);
@@ -592,7 +599,10 @@ mod tests {
             perri: None,
             merge_via: None,
             queue: None,
+            conflicts: false,
+            conflicts_checked_at: None,
             attention_key: key.to_owned(),
+            base_name: String::new(),
         }
     }
 

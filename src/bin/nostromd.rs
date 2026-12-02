@@ -398,6 +398,34 @@ async fn main() -> Result<()> {
         }
     }
 
+    // ── Pane-write policy (agents change panes in their own focus only) ───────
+    // Read once, from this config file, and never changed afterwards: no MCP
+    // tool, environment variable or network peer can set it (a session that can
+    // edit the file and wait for a restart is outside that rule). The QA
+    // switch is off unless the operator's file turns it on, and says so loudly.
+    let pane_policy = nostromo::mcp::PaneWritePolicy {
+        allow_cross_focus: config.qa.allow_cross_focus_pane_writes,
+        // Only a satellite's uplink has a PHI scope for what it publishes.
+        phi_repos: satellite
+            .as_ref()
+            .map(|s| s.phi_repos.clone())
+            .unwrap_or_default(),
+        work_egress: satellite
+            .as_ref()
+            .is_some_and(|s| s.uplink.egress == nostromo::ipc::devices::Egress::Work),
+    };
+    if pane_policy.allow_cross_focus {
+        let config_file = nostromo::config::default_config_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "(unknown)".to_string());
+        warn!(
+            config = %config_file,
+            "[qa] allow_cross_focus_pane_writes is ON: agents may change panes in focuses other than \
+             their own (QA only). Content is still withheld from network peers by the stricter of the \
+             target and the author's focus. Turn it off by removing the key from the config file."
+        );
+    }
+
     // ── IPC server (TCP — iOS / LAN clients) ──────────────────────────────────
     let mut tcp_addr = config.tcp_listen_addr();
     if satellite.is_some() && !tcp_addr.ip().is_loopback() {
@@ -820,6 +848,7 @@ async fn main() -> Result<()> {
                 tickets,
                 tracker: Arc::clone(&tracker),
                 terminals: nostromo::terminal::TerminalAgentApi::new(Arc::clone(&terminals)),
+                pane_policy: pane_policy.clone(),
             };
             let state = McpSharedState::for_daemon_with_sources(
                 backend,

@@ -135,6 +135,7 @@ impl Fx {
             tickets: Default::default(),
             tracker: Arc::clone(&registry),
             terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
+            pane_policy: Default::default(),
         });
         // As nostromd does after building the backend.
         registry.follow_panes(&panes, tx);

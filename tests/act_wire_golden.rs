@@ -961,10 +961,14 @@ async fn the_fixture_directory_holds_exactly_the_files_built_here() {
 
 mod slice2 {
     use super::*;
+    use nostromo::approvals::broker::DeviceAnswerResult;
+    use nostromo::approvals::wire::QuestionAnswer;
     use nostromo::ipc::act::acceptances::Standing;
     use nostromo::ipc::act::activity_log::ActivityLog;
     use nostromo::ipc::act::clock::ActClock;
-    use nostromo::ipc::act::executor::{ActExecutor, ActTarget, StopResult};
+    use nostromo::ipc::act::executor::{
+        ActExecutor, ActTarget, CardView, HeldQuestion, StopResult,
+    };
     use nostromo::ipc::act::proof::PublicKey;
     use nostromo::ipc::act::rules::{signed_bytes, Action};
     use nostromo::ipc::act::{ActProof, ActRefusal, ActState};
@@ -1071,6 +1075,11 @@ mod slice2 {
             "fingerprint": key.fingerprint(),
             "send_canonical": canonical("send", SEND_ID, TEXT.as_bytes()),
             "stop_canonical": canonical("stop", STOP_ID, TURN_ID.as_bytes()),
+            "answer_canonical": canonical(
+                "answer",
+                slice3::ANSWER_ID,
+                slice3::answer_body().as_bytes()
+            ),
         })
     }
 
@@ -1115,6 +1124,24 @@ mod slice2 {
         }
         fn stop(&self, _: &str, _: &str, _: Option<&str>) -> anyhow::Result<StopResult> {
             Ok(StopResult::Stopped)
+        }
+        fn device_gate(&self, _: &str) -> bool {
+            true
+        }
+        fn held_question(&self, _: &str, _: &str) -> Option<HeldQuestion> {
+            None
+        }
+        fn answer_held(
+            &self,
+            _: &str,
+            _: &str,
+            _: Vec<QuestionAnswer>,
+            _: &str,
+        ) -> DeviceAnswerResult {
+            DeviceAnswerResult::NotFound
+        }
+        fn card(&self, _: &str, _: &str, _: u32) -> Option<CardView> {
+            None
         }
     }
 
@@ -1352,6 +1379,8 @@ mod slice2 {
                 reason,
                 at_ms,
                 server_time_ms,
+                by,
+                choice,
             } => {
                 assert!(at_ms > 1_700_000_000_000 && server_time_ms > 1_700_000_000_000);
                 ServerMsg::DeviceActResult {
@@ -1361,6 +1390,8 @@ mod slice2 {
                     reason,
                     at_ms: SERVER_TIME_MS,
                     server_time_ms: SERVER_TIME_MS,
+                    by,
+                    choice,
                 }
             }
             other => panic!("not a result: {other:?}"),
@@ -1472,7 +1503,7 @@ mod slice2 {
         };
         assert_eq!(
             String::from_utf8(signed_bytes(&action, DEVICE, HOST).unwrap()).unwrap(),
-            canonical(kind, &action.proof.action_id, action.body())
+            canonical(kind, &action.proof.action_id, &action.body())
         );
         let unsigned = |m: &ClientMsg| -> String {
             let mut v = serde_json::to_value(m).unwrap();
@@ -1480,6 +1511,580 @@ mod slice2 {
             rendered(&v)
         };
         assert_eq!(unsigned(&committed), unsigned(fresh), "{name}");
+    }
+
+    // ── slice 3: answers, and what an attach says about questions, stalls and the gate ──
+    //
+    // The signed answer is checked like the send and the stop (fixed key A; its
+    // canonical bytes are written out in `test_key.pub.json` as
+    // `answer_canonical`). The two results come from the same real executor, over
+    // a stand-in broker; the five attach frames are what `attach_view::project`
+    // says for a held request, an ended one, a question and the switch, each
+    // stamped and trimmed by the satellite's `Forwarder::reply`.
+
+    pub mod slice3 {
+        use super::*;
+        use nostromo::approvals::broker::EndingSummary;
+        use nostromo::approvals::wire::ApprovalRequestWire;
+        use nostromo::ipc::act::attach_view::{project, stall_id, ViewInput};
+        use nostromo::ipc::stream_json::AskOption;
+
+        pub const ANSWER_ID: &str = "7b829304-b5c6-4de1-9f30-6e7f8091a213";
+        pub const ANSWER_TOOL_USE_ID: &str = "toolu_01AskDb";
+        pub const ANSWER_BLOCK: u32 = 1;
+        pub const ANSWER_OPTION: u32 = 1;
+        pub const ANSWER_LABEL: &str = "SQLite";
+        const QUESTION: &str = "Which database should we use?";
+        const PHONE_NAME: &str = "Ada's iPhone";
+
+        /// An answer's signed body, written out from the contract:
+        /// `"{tool_use_id or ''}\n{turn_id}\n{block_index}\n{option_index}\n{option_label}"`.
+        pub fn answer_body() -> String {
+            format!(
+                "{ANSWER_TOOL_USE_ID}\n{TURN_ID}\n{ANSWER_BLOCK}\n{ANSWER_OPTION}\n{ANSWER_LABEL}"
+            )
+        }
+
+        pub const NAMES: [&str; 9] = [
+            "device_act_answer.json",
+            "device_act_result.answered.json",
+            "device_act_result.answered_elsewhere.json",
+            "session_question_state.open.json",
+            "session_question_state.answered.json",
+            "session_approval_stall.waiting.json",
+            "session_approval_stall.approved.json",
+            "session_approval_stall.denied.json",
+            "session_device_gate.closed.json",
+        ];
+
+        pub fn answer_msg(sig: String) -> ClientMsg {
+            ClientMsg::DeviceActAnswer {
+                host: HOST.into(),
+                tag: TAG.into(),
+                tool_use_id: Some(ANSWER_TOOL_USE_ID.into()),
+                turn_id: TURN_ID.into(),
+                block_index: ANSWER_BLOCK,
+                option_index: ANSWER_OPTION,
+                option_label: ANSWER_LABEL.into(),
+                proof: ActProof {
+                    action_id: ANSWER_ID.into(),
+                    created_at_ms: CREATED_AT_MS,
+                    sig,
+                },
+            }
+        }
+
+        /// The signed envelope, freshly signed with key A.
+        pub fn signed_envelope() -> ClientMsg {
+            let key = Key::fixed(KEY_A_PKCS8);
+            answer_msg(sign(
+                &key,
+                &canonical("answer", ANSWER_ID, answer_body().as_bytes()),
+            ))
+        }
+
+        /// The held question and what a broker says about it.
+        struct Asked {
+            key: PublicKey,
+            broker_says: Mutex<DeviceAnswerResult>,
+        }
+
+        impl ActTarget for Asked {
+            fn standing(&self, device_id: &str) -> Standing {
+                if device_id == DEVICE {
+                    Standing::Accepted {
+                        key: self.key.clone(),
+                        name: PHONE_NAME.into(),
+                        kind: DeviceKind::Iphone,
+                    }
+                } else {
+                    Standing::NotAccepted
+                }
+            }
+            fn device_name(&self, _: &str) -> Option<String> {
+                Some(PHONE_NAME.into())
+            }
+            fn focus_open(&self, tag: &str) -> bool {
+                tag == TAG
+            }
+            fn focus_label(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn send(
+                &self,
+                _: &str,
+                _: &str,
+                _: DeviceSender,
+                _: OutcomeHook,
+            ) -> anyhow::Result<()> {
+                panic!("an answer to a held question is never sent as a message")
+            }
+            fn stop(&self, _: &str, _: &str, _: Option<&str>) -> anyhow::Result<StopResult> {
+                panic!("an answer never stops a turn")
+            }
+            fn device_gate(&self, _: &str) -> bool {
+                true
+            }
+            fn held_question(&self, _: &str, tool_use_id: &str) -> Option<HeldQuestion> {
+                (tool_use_id == ANSWER_TOOL_USE_ID).then(|| HeldQuestion {
+                    question: Some((QUESTION.into(), vec!["Postgres".into(), "SQLite".into()])),
+                })
+            }
+            fn answer_held(
+                &self,
+                _: &str,
+                _: &str,
+                _: Vec<QuestionAnswer>,
+                _: &str,
+            ) -> DeviceAnswerResult {
+                self.broker_says.lock().unwrap().clone()
+            }
+            fn card(&self, _: &str, _: &str, _: u32) -> Option<CardView> {
+                None
+            }
+        }
+
+        /// An answer signed by `key` now, on the executor's clock.
+        fn live_answer(exec: &ActExecutor, key: &Key, id: &str) -> ClientMsg {
+            let created = exec.clock().wall_ms();
+            let msg = format!(
+                "nostromo-act/1\nanswer\n{DEVICE}\n{HOST}\n{TAG}\n{id}\n{created}\n{}",
+                URL_SAFE_NO_PAD.encode(Sha256::digest(answer_body().as_bytes()))
+            );
+            ClientMsg::DeviceActAnswer {
+                host: HOST.into(),
+                tag: TAG.into(),
+                tool_use_id: Some(ANSWER_TOOL_USE_ID.into()),
+                turn_id: TURN_ID.into(),
+                block_index: ANSWER_BLOCK,
+                option_index: ANSWER_OPTION,
+                option_label: ANSWER_LABEL.into(),
+                proof: ActProof {
+                    action_id: id.into(),
+                    created_at_ms: created,
+                    sig: sign(key, &msg),
+                },
+            }
+        }
+
+        /// The two result frames, from a real executor.
+        pub fn results() -> Vec<(&'static str, ServerMsg)> {
+            let key = Key::fixed(KEY_A_PKCS8);
+            let dir = TempDir::new().unwrap();
+            let asked = Arc::new(Asked {
+                key: PublicKey::parse(&key.public_b64()).unwrap(),
+                broker_says: Mutex::new(DeviceAnswerResult::Applied {
+                    outcome: "answered".into(),
+                }),
+            });
+            let clock = Arc::new(ActClock::default());
+            let (exec, _outcomes) = ActExecutor::new(
+                HOST.into(),
+                Egress::Personal,
+                Arc::clone(&clock),
+                Arc::new(ActivityLog::open(dir.path().join("activity.jsonl"))),
+                asked.clone(),
+            );
+            let said: Arc<Mutex<Vec<ServerMsg>>> = Arc::default();
+            let sink = Arc::clone(&said);
+            exec.set_reply(Some(Arc::new(move |m| sink.lock().unwrap().push(m))));
+            let last = |what: &str| -> ServerMsg {
+                normalised_result(
+                    said.lock()
+                        .unwrap()
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| panic!("no {what}")),
+                )
+            };
+
+            // The device's answer took.
+            exec.run(DEVICE, &live_answer(&exec, &key, ANSWER_ID));
+            let answered = last("answered");
+
+            // Someone else (this Mac) answered first.
+            exec.clock().advance(Duration::from_secs(3));
+            *asked.broker_says.lock().unwrap() = DeviceAnswerResult::AlreadyAnswered {
+                by: None,
+                choice: Some("Postgres".into()),
+            };
+            let elsewhere_id = "8c93a415-c6d7-4ef2-a041-7f8091a2b324";
+            exec.run(DEVICE, &live_answer(&exec, &key, elsewhere_id));
+            let answered_elsewhere = last("answered elsewhere");
+
+            let ServerMsg::DeviceActResult {
+                state,
+                by,
+                choice,
+                reason,
+                host,
+                ..
+            } = &answered
+            else {
+                panic!("{answered:?}")
+            };
+            assert_eq!(
+                (
+                    *state,
+                    by.as_deref(),
+                    choice.as_deref(),
+                    *reason,
+                    host.as_str()
+                ),
+                (
+                    ActState::Answered,
+                    Some(PHONE_NAME),
+                    Some("SQLite"),
+                    None,
+                    HOST
+                )
+            );
+            let ServerMsg::DeviceActResult {
+                state,
+                by,
+                choice,
+                reason,
+                ..
+            } = &answered_elsewhere
+            else {
+                panic!("{answered_elsewhere:?}")
+            };
+            assert_eq!(
+                (*state, by.as_deref(), choice.as_deref(), *reason),
+                (
+                    ActState::AnsweredElsewhere,
+                    Some(HOST),
+                    Some("Postgres"),
+                    None
+                )
+            );
+            vec![
+                ("device_act_result.answered.json", answered),
+                (
+                    "device_act_result.answered_elsewhere.json",
+                    answered_elsewhere,
+                ),
+            ]
+        }
+
+        fn held_bash(request_id: &str, command: &str) -> ApprovalRequestWire {
+            wire(
+                request_id,
+                "toolu_01Bash",
+                "Bash",
+                json!({ "command": command }),
+            )
+        }
+
+        fn wire(
+            request_id: &str,
+            tool_use_id: &str,
+            tool: &str,
+            input: Value,
+        ) -> ApprovalRequestWire {
+            let question = tool == "AskUserQuestion";
+            let options = if question {
+                json!([
+                    "allow_once",
+                    "deny",
+                    "deny_and_stop",
+                    "deny_with_note",
+                    "answer_questions"
+                ])
+            } else {
+                json!(["allow_once", "deny", "deny_and_stop", "deny_with_note"])
+            };
+            serde_json::from_value(json!({
+                "request_id": request_id,
+                "tag": TAG,
+                "tool_use_id": tool_use_id,
+                "agent": { "name": "cody" },
+                "tool_name": tool,
+                "display_name": tool,
+                "tool_kind": if tool == "Bash" { "bash" } else { "other" },
+                "input": input,
+                "display": { "lines": [], "invisible_count": 0, "non_ascii_count": 0, "unparsed": false },
+                "reason": { "kind": "other", "text": "Claude Code asked for approval" },
+                "flags": {
+                    "default_to_no": false,
+                    "suppress_always_allow_rule": false,
+                    "requires_user_interaction": question,
+                    "classifier_approvable": false
+                },
+                "options": options,
+                "created_at_ms": 1,
+                "deadline_at_ms": 2
+            }))
+            .unwrap()
+        }
+
+        fn question_input() -> Value {
+            json!({ "questions": [{
+                "question": QUESTION,
+                "header": "Database",
+                "multiSelect": false,
+                "options": [
+                    { "label": "Postgres", "description": "Relational" },
+                    { "label": "SQLite", "description": "Embedded" }
+                ]
+            }] })
+        }
+
+        fn ended(request_id: &str, outcome: &str) -> EndingSummary {
+            EndingSummary {
+                request_id: request_id.into(),
+                tool_use_id: Some("toolu_01Bash".into()),
+                tool_name: "Bash".into(),
+                question: false,
+                tool: "Bash".into(),
+                target: "git".into(),
+                outcome: outcome.into(),
+                by: None,
+                choice: None,
+            }
+        }
+
+        fn transcript_with_question() -> Vec<Turn> {
+            vec![Turn {
+                id: TURN_ID.into(),
+                user_input: "Set up the store.".into(),
+                timestamp: None,
+                blocks: vec![
+                    TurnBlock::Text {
+                        text: "A question first.".into(),
+                        parent_tool_use_id: None,
+                    },
+                    TurnBlock::AskQuestion {
+                        question: QUESTION.into(),
+                        header: "Database".into(),
+                        options: ["Postgres", "SQLite"]
+                            .iter()
+                            .map(|l| AskOption {
+                                label: (*l).into(),
+                                description: String::new(),
+                                recommended: false,
+                            })
+                            .collect(),
+                        multi_select: false,
+                        tool_use_id: Some(ANSWER_TOOL_USE_ID.into()),
+                    },
+                ],
+                is_complete: false,
+                origin: None,
+                user_parts: vec![],
+                sent_from: None,
+            }]
+        }
+
+        /// The request id the waiting stall's id is made from.
+        pub const WAITING_REQUEST: &str = "9f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f";
+
+        /// The five attach frames: what `project` says, stamped by the forwarder.
+        pub fn attach_frames() -> Vec<(&'static str, ServerMsg)> {
+            let mut forwarder = nostromo::ipc::uplink::Forwarder::new(
+                HOST.into(),
+                Egress::Personal,
+                [7u8; 32],
+                nostromo::ipc::peer::SensitiveTags::default(),
+                vec![],
+                None,
+            );
+            let focus: nostromo::ipc::protocol::FocusMeta = serde_json::from_value(json!({
+                "tag": TAG,
+                "display_name": "Cody",
+                "agent_name": "cody",
+                "project_path": "/code/ledger",
+                "is_built_in": false,
+            }))
+            .unwrap();
+            forwarder.refresh_registry(&[focus]);
+            let turns = transcript_with_question();
+            let stamp = |msg: ServerMsg| -> ServerMsg {
+                forwarder
+                    .reply(msg)
+                    .expect("a personal satellite answers with it")
+            };
+            let pick = |frames: Vec<(String, ServerMsg)>, want: &dyn Fn(&ServerMsg) -> bool| {
+                stamp(
+                    frames
+                        .into_iter()
+                        .map(|(_, m)| m)
+                        .find(|m| want(m))
+                        .expect("the frame is in the projection"),
+                )
+            };
+            let is_stall = |m: &ServerMsg| matches!(m, ServerMsg::SessionApprovalStall { .. });
+            let is_question = |m: &ServerMsg| matches!(m, ServerMsg::SessionQuestionState { .. });
+            let is_gate = |m: &ServerMsg| matches!(m, ServerMsg::SessionDeviceGate { .. });
+
+            // A force push waits on the Mac; a later one was approved, another denied.
+            let held = [held_bash(WAITING_REQUEST, "git push --force origin main")];
+            let waiting = pick(
+                project(&ViewInput {
+                    tag: TAG,
+                    turns: &[],
+                    held: &held,
+                    endings: &[],
+                    gate_open: true,
+                    host_name: HOST,
+                }),
+                &is_stall,
+            );
+            let approved = pick(
+                project(&ViewInput {
+                    tag: TAG,
+                    turns: &[],
+                    held: &[],
+                    endings: &[ended(
+                        "a0b1c2d3-e4f5-4a6b-8c7d-9e0f1a2b3c4d",
+                        "allowed_once",
+                    )],
+                    gate_open: true,
+                    host_name: HOST,
+                }),
+                &is_stall,
+            );
+            let denied = pick(
+                project(&ViewInput {
+                    tag: TAG,
+                    turns: &[],
+                    held: &[],
+                    endings: &[ended("b1c2d3e4-f5a6-4b7c-9d8e-0f1a2b3c4d5e", "denied")],
+                    gate_open: true,
+                    host_name: HOST,
+                }),
+                &is_stall,
+            );
+
+            // The question: held (answerable), then answered from the phone.
+            let asked = [wire(
+                "c2d3e4f5-a6b7-4c8d-8e9f-1a2b3c4d5e6f",
+                ANSWER_TOOL_USE_ID,
+                "AskUserQuestion",
+                question_input(),
+            )];
+            let open = pick(
+                project(&ViewInput {
+                    tag: TAG,
+                    turns: &turns,
+                    held: &asked,
+                    endings: &[],
+                    gate_open: true,
+                    host_name: HOST,
+                }),
+                &is_question,
+            );
+            let answered_by_phone = EndingSummary {
+                request_id: "c2d3e4f5-a6b7-4c8d-8e9f-1a2b3c4d5e6f".into(),
+                tool_use_id: Some(ANSWER_TOOL_USE_ID.into()),
+                tool_name: "AskUserQuestion".into(),
+                question: true,
+                tool: "AskUserQuestion".into(),
+                target: String::new(),
+                outcome: "answered".into(),
+                by: Some(PHONE_NAME.into()),
+                choice: Some(ANSWER_LABEL.into()),
+            };
+            let answered = pick(
+                project(&ViewInput {
+                    tag: TAG,
+                    turns: &turns,
+                    held: &[],
+                    endings: &[answered_by_phone],
+                    gate_open: true,
+                    host_name: HOST,
+                }),
+                &is_question,
+            );
+
+            // The Mac has switched device messages off for this focus.
+            let closed = pick(
+                project(&ViewInput {
+                    tag: TAG,
+                    turns: &[],
+                    held: &[],
+                    endings: &[],
+                    gate_open: false,
+                    host_name: HOST,
+                }),
+                &is_gate,
+            );
+
+            assert!(
+                matches!(&open, ServerMsg::SessionQuestionState { host: Some(h), state: nostromo::ipc::protocol::QuestionState::Open { answerable: true }, .. } if h == HOST),
+                "{open:?}"
+            );
+            assert!(
+                matches!(&answered, ServerMsg::SessionQuestionState { state: nostromo::ipc::protocol::QuestionState::Answered { by, choice: Some(c) }, .. }
+                    if by == PHONE_NAME && c == ANSWER_LABEL),
+                "{answered:?}"
+            );
+            assert!(
+                matches!(&closed, ServerMsg::SessionDeviceGate { open: false, host: Some(h), .. } if h == HOST),
+                "{closed:?}"
+            );
+            for (m, want) in [
+                (&waiting, nostromo::ipc::protocol::StallState::Waiting),
+                (&approved, nostromo::ipc::protocol::StallState::Approved),
+                (&denied, nostromo::ipc::protocol::StallState::Denied),
+            ] {
+                assert!(
+                    matches!(m, ServerMsg::SessionApprovalStall { state, host: Some(h), .. } if *state == want && h == HOST),
+                    "{m:?}"
+                );
+            }
+            // The stall's id is made from the request id, which is never sent.
+            let ServerMsg::SessionApprovalStall { stall_id: id, .. } = &waiting else {
+                unreachable!()
+            };
+            assert_eq!(*id, stall_id(WAITING_REQUEST));
+            assert!(!rendered(&waiting).contains(WAITING_REQUEST));
+
+            vec![
+                ("session_question_state.open.json", open),
+                ("session_question_state.answered.json", answered),
+                ("session_approval_stall.waiting.json", waiting),
+                ("session_approval_stall.approved.json", approved),
+                ("session_approval_stall.denied.json", denied),
+                ("session_device_gate.closed.json", closed),
+            ]
+        }
+
+        /// The signature verifies with the daemon's own check for host `studio`, the
+        /// canonical bytes are the contract's, and the rest matches what is built here.
+        pub fn check_signed_answer(fresh: &ClientMsg) {
+            let name = "device_act_answer.json";
+            if updating() {
+                return check(name, fresh);
+            }
+            let committed: ClientMsg = serde_json::from_str(&read(name)).expect("decodes");
+            let key = PublicKey::parse(&Key::fixed(KEY_A_PKCS8).public_b64()).unwrap();
+            let action = Action::of(&committed).expect("a signed action");
+            assert!(
+                action.verify(&key, DEVICE, HOST),
+                "{name}: its signature does not verify for {HOST} with the test key"
+            );
+            assert!(
+                !action.verify(&key, DEVICE, "kobe"),
+                "{name}: a signature for {HOST} must not verify for another host"
+            );
+            // The body the signature covers, from the contract, written without the daemon.
+            assert_eq!(
+                action.body().as_ref(),
+                answer_body().as_bytes(),
+                "{name}: the body is tool_use_id, turn_id, block, option, label, one per line"
+            );
+            assert_eq!(
+                String::from_utf8(signed_bytes(&action, DEVICE, HOST).unwrap()).unwrap(),
+                canonical("answer", &action.proof.action_id, answer_body().as_bytes())
+            );
+            let unsigned = |m: &ClientMsg| -> String {
+                let mut v = serde_json::to_value(m).unwrap();
+                v["proof"]["sig"] = json!(SIGNATURE_PLACEHOLDER);
+                rendered(&v)
+            };
+            assert_eq!(unsigned(&committed), unsigned(fresh), "{name}");
+        }
     }
 }
 
@@ -1532,6 +2137,8 @@ async fn slice_2_frames_match_their_committed_golden_files() {
         .expect("fixture directory")
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
+    // The slice 3 files are listed and checked by their own test.
+    have.retain(|n| !slice2::slice3::NAMES.contains(&n.as_str()));
     have.sort();
     assert_eq!(have, slice2::names(&server), "a stale or unlisted fixture");
 }
@@ -1562,4 +2169,111 @@ fn the_lost_and_file_mention_goldens_carry_the_reasons_the_phone_shows_words_for
         assert_eq!(v["reason"], reason, "{name}");
         assert_eq!(v["host"], slice2::HOST, "{name}");
     }
+}
+
+#[test]
+fn slice_3_frames_match_their_committed_golden_files() {
+    slice2::slice3::check_signed_answer(&slice2::slice3::signed_envelope());
+    let mut server = slice2::slice3::results();
+    server.extend(slice2::slice3::attach_frames());
+    for (name, msg) in &server {
+        slice2::check(name, msg);
+    }
+    // Every file decodes as the daemon's own message and re-encodes identically.
+    for (name, _) in &server {
+        let text = std::fs::read_to_string(slice2::dir().join(name)).unwrap();
+        let back: ServerMsg = serde_json::from_str(&text).expect(name);
+        assert_eq!(rendered(&back), text, "{name}");
+    }
+    let text = std::fs::read_to_string(slice2::dir().join("device_act_answer.json")).unwrap();
+    let back: ClientMsg = serde_json::from_str(&text).expect("device_act_answer.json");
+    assert_eq!(rendered(&back), text);
+    // Exactly the files this slice owns are named; none is missing.
+    let mut owned: Vec<String> = server.iter().map(|(n, _)| n.to_string()).collect();
+    owned.push("device_act_answer.json".to_string());
+    owned.sort();
+    let mut named: Vec<String> = slice2::slice3::NAMES
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    named.sort();
+    assert_eq!(owned, named);
+}
+
+#[test]
+fn the_answer_fixture_names_its_question_and_its_canonical_bytes_are_written_out() {
+    let k = slice2::public_key_file();
+    let canon = k["answer_canonical"].as_str().unwrap();
+    assert!(canon.starts_with("nostromo-act/1\nanswer\n"), "{canon}");
+    assert!(canon.contains(&format!("\n{}\n{}\n", slice2::DEVICE, slice2::HOST)));
+    assert_eq!(
+        slice2::slice3::answer_body(),
+        "toolu_01AskDb\nt7\n1\n1\nSQLite",
+        "tool_use_id, turn_id, block_index, option_index, option_label, one per line"
+    );
+}
+
+#[test]
+fn the_slice_3_goldens_carry_the_states_and_never_a_request_id() {
+    let read = |name: &str| -> Value {
+        serde_json::from_str(
+            &std::fs::read_to_string(slice2::dir().join(name))
+                .unwrap_or_else(|e| panic!("{name}: {e}")),
+        )
+        .unwrap()
+    };
+    let answered = read("device_act_result.answered.json");
+    assert_eq!(
+        (
+            answered["state"].as_str(),
+            answered["by"].as_str(),
+            answered["choice"].as_str()
+        ),
+        (Some("answered"), Some("Ada's iPhone"), Some("SQLite"))
+    );
+    let elsewhere = read("device_act_result.answered_elsewhere.json");
+    assert_eq!(
+        (
+            elsewhere["state"].as_str(),
+            elsewhere["by"].as_str(),
+            elsewhere["choice"].as_str()
+        ),
+        (
+            Some("answered_elsewhere"),
+            Some(slice2::HOST),
+            Some("Postgres")
+        )
+    );
+    let open = read("session_question_state.open.json");
+    assert_eq!(open["state"], json!({"kind": "open", "answerable": true}));
+    let done = read("session_question_state.answered.json");
+    assert_eq!(
+        done["state"],
+        json!({"kind": "answered", "by": "Ada's iPhone", "choice": "SQLite"})
+    );
+    for (name, state) in [
+        ("session_approval_stall.waiting.json", "waiting"),
+        ("session_approval_stall.approved.json", "approved"),
+        ("session_approval_stall.denied.json", "denied"),
+    ] {
+        let v = read(name);
+        assert_eq!(v["type"], "session_approval_stall", "{name}");
+        assert_eq!(v["state"], state, "{name}");
+        assert_eq!(
+            (v["tool"].as_str(), v["target"].as_str()),
+            (Some("Bash"), Some("git")),
+            "{name}"
+        );
+        assert_eq!(v["stall_id"].as_str().map(str::len), Some(16), "{name}");
+    }
+    let waiting = read("session_approval_stall.waiting.json");
+    assert_eq!(
+        waiting["stall_id"].as_str().unwrap(),
+        &URL_SAFE_NO_PAD.encode(Sha256::digest(slice2::slice3::WAITING_REQUEST.as_bytes()))[..16],
+        "first 16 base64url characters of SHA-256(request id)"
+    );
+    assert!(!waiting
+        .to_string()
+        .contains(slice2::slice3::WAITING_REQUEST));
+    assert_eq!(read("session_device_gate.closed.json")["open"], false);
 }

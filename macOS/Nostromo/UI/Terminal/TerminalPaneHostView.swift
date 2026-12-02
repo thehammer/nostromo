@@ -749,3 +749,5 @@ private final class ClickableClipView: NSView {
         onMouseDown?(event)
     }
 }
+
+extension TerminalPaneHostView: TerminalKeyboardTarget {}

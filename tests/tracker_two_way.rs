@@ -833,6 +833,7 @@ async fn the_handler_flushes_the_board_and_never_takes_the_session_lock() {
         tickets: Default::default(),
         tracker: Arc::clone(&rig.reg),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
+        pane_policy: Default::default(),
     });
     // The session manager is locked for the whole call: a handler that
     // touched a session would deadlock and time out.

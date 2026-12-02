@@ -195,11 +195,27 @@
 		SBA000000000000000000B03 /* SidebarController.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBA000000000000000000F03 /* SidebarController.swift */; };
 		SBA000000000000000000T03 /* SidebarController.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBA000000000000000000F03 /* SidebarController.swift */; };
 		SBA000000000000000000B04 /* SidebarMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBA000000000000000000F04 /* SidebarMenu.swift */; };
+		SBBB00000000000000000001 /* SidebarKeyboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBB000000000000000000001 /* SidebarKeyboard.swift */; };
+		SBBT00000000000000000001 /* SidebarKeyboard.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBB000000000000000000001 /* SidebarKeyboard.swift */; };
+		SBB000000000000000000001 /* SidebarKeyboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarKeyboard.swift; sourceTree = "<group>"; };
+		SBBB00000000000000000002 /* SidebarListKeyView.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBB000000000000000000002 /* SidebarListKeyView.swift */; };
+		SBBT00000000000000000002 /* SidebarListKeyView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBB000000000000000000002 /* SidebarListKeyView.swift */; };
+		SBB000000000000000000002 /* SidebarListKeyView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarListKeyView.swift; sourceTree = "<group>"; };
 		SBA000000000000000000T04 /* SidebarMenu.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBA000000000000000000F04 /* SidebarMenu.swift */; };
 		SBA000000000000000000B11 /* SidebarModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBA000000000000000000F11 /* SidebarModelTests.swift */; };
 		SBA000000000000000000B12 /* SidebarLayoutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBA000000000000000000F12 /* SidebarLayoutTests.swift */; };
 		SBA000000000000000000B13 /* SidebarGlassContrastTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBA000000000000000000F13 /* SidebarGlassContrastTests.swift */; };
 		SBA000000000000000000B14 /* SidebarMenuTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBA000000000000000000F14 /* SidebarMenuTests.swift */; };
+		SBBB00000000000000000003 /* SidebarKeyboardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBB000000000000000000003 /* SidebarKeyboardTests.swift */; };
+		SBB000000000000000000003 /* SidebarKeyboardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarKeyboardTests.swift; sourceTree = "<group>"; };
+		SBBB00000000000000000004 /* SidebarKeyboardFlowTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBB000000000000000000004 /* SidebarKeyboardFlowTests.swift */; };
+		SBB000000000000000000004 /* SidebarKeyboardFlowTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarKeyboardFlowTests.swift; sourceTree = "<group>"; };
+		SBBB00000000000000000005 /* SidebarEscapeCoexistenceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBB000000000000000000005 /* SidebarEscapeCoexistenceTests.swift */; };
+		SBB000000000000000000005 /* SidebarEscapeCoexistenceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarEscapeCoexistenceTests.swift; sourceTree = "<group>"; };
+		SBBB00000000000000000006 /* ShowSidebarShortcutReachTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBB000000000000000000006 /* ShowSidebarShortcutReachTests.swift */; };
+		SBB000000000000000000006 /* ShowSidebarShortcutReachTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShowSidebarShortcutReachTests.swift; sourceTree = "<group>"; };
+		SBBB00000000000000000007 /* ChromeKeyboardFocusTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBB000000000000000000007 /* ChromeKeyboardFocusTests.swift */; };
+		SBB000000000000000000007 /* ChromeKeyboardFocusTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChromeKeyboardFocusTests.swift; sourceTree = "<group>"; };
 		AA0000020000000000000107 /* StatusBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000020000000000000007 /* StatusBarView.swift */; };
 		AA0000020000000000000108 /* PaceBarsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000020000000000000008 /* PaceBarsView.swift */; };
 		AA0000020000000000000109 /* MainLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000020000000000000009 /* MainLayout.swift */; };
@@ -1762,6 +1778,8 @@
 				SBA000000000000000000F02 /* SidebarContainerView.swift */,
 				SBA000000000000000000F03 /* SidebarController.swift */,
 				SBA000000000000000000F04 /* SidebarMenu.swift */,
+				SBB000000000000000000001 /* SidebarKeyboard.swift */,
+				SBB000000000000000000002 /* SidebarListKeyView.swift */,
 			);
 			path = Sidebar;
 			sourceTree = "<group>";
@@ -2130,6 +2148,11 @@
 				SBC22F000000000000000000 /* ShortcutSettingsTests.swift */,
 				SBC23F000000000000000000 /* SettingsWindowTests.swift */,
 				SBC24F000000000000000000 /* SidebarMenuShortcutTests.swift */,
+				SBB000000000000000000003 /* SidebarKeyboardTests.swift */,
+				SBB000000000000000000004 /* SidebarKeyboardFlowTests.swift */,
+				SBB000000000000000000005 /* SidebarEscapeCoexistenceTests.swift */,
+				SBB000000000000000000006 /* ShowSidebarShortcutReachTests.swift */,
+				SBB000000000000000000007 /* ChromeKeyboardFocusTests.swift */,
 				SS0000000000000000000011 /* SplitViewSwapTests.swift */,
 				QQ0000000000000000000003 /* PaneRenderPlanTests.swift */,
 				QQ0000000000000000000004 /* RatioSolverTests.swift */,
@@ -2680,6 +2703,8 @@
 				SBA000000000000000000B02 /* SidebarContainerView.swift in Sources */,
 				SBA000000000000000000B03 /* SidebarController.swift in Sources */,
 				SBA000000000000000000B04 /* SidebarMenu.swift in Sources */,
+				SBBB00000000000000000001 /* SidebarKeyboard.swift in Sources */,
+				SBBB00000000000000000002 /* SidebarListKeyView.swift in Sources */,
 				AA0000020000000000000107 /* StatusBarView.swift in Sources */,
 				AA0000020000000000000108 /* PaceBarsView.swift in Sources */,
 				AA0000020000000000000109 /* MainLayout.swift in Sources */,
@@ -3227,6 +3252,11 @@
 				SBC22B000000000000000000 /* ShortcutSettingsTests.swift in Sources */,
 				SBC23B000000000000000000 /* SettingsWindowTests.swift in Sources */,
 				SBC24B000000000000000000 /* SidebarMenuShortcutTests.swift in Sources */,
+				SBBB00000000000000000003 /* SidebarKeyboardTests.swift in Sources */,
+				SBBB00000000000000000004 /* SidebarKeyboardFlowTests.swift in Sources */,
+				SBBB00000000000000000005 /* SidebarEscapeCoexistenceTests.swift in Sources */,
+				SBBB00000000000000000006 /* ShowSidebarShortcutReachTests.swift in Sources */,
+				SBBB00000000000000000007 /* ChromeKeyboardFocusTests.swift in Sources */,
 				SS0000000000000000000012 /* SplitViewSwapTests.swift in Sources */,
 				QQ0000000000000000000102 /* HudsonSplitAliases.swift in TestSources */,
 				QQ0000000000000000000301 /* PaneRenderPlanTests.swift in Sources */,
@@ -3250,6 +3280,8 @@
 				SBA000000000000000000T02 /* SidebarContainerView.swift in TestSources */,
 				SBA000000000000000000T03 /* SidebarController.swift in TestSources */,
 				SBA000000000000000000T04 /* SidebarMenu.swift in TestSources */,
+				SBBT00000000000000000001 /* SidebarKeyboard.swift in TestSources */,
+				SBBT00000000000000000002 /* SidebarListKeyView.swift in TestSources */,
 				MD0000000000000000000B1 /* MotherDaemonStatusTests.swift in Sources */,
 				MG0000000000000000000B1 /* MotherJobGroupingTests.swift in Sources */,
 				SH00000000000000000000B2 /* MotherJobReconcilerTests.swift in TestSources */,

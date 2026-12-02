@@ -3,13 +3,18 @@
 //! ## Tools
 //! - `nostromo.set_pane_content({ view_id, pane_id, content })` — write content to a pane
 //! - `nostromo.set_pane_layout({ view_id, ratios })` — update split ratios
+//!
+//! Both act on the caller's OWN focus only: `view_id` must name it (see
+//! [`pane_scope`]); another focus is refused with `not_your_focus` unless the
+//! operator's `[qa] allow_cross_focus_pane_writes` is on. Content is
+//! broadcast stamped with its author (T7).
 
 use serde_json::{json, Value};
 
 use crate::ipc::protocol::{PaneContentWire, PrListItem, ServerMsg};
-use crate::mcp::tools::terminal;
+use crate::mcp::tools::{pane_scope, terminal};
 use crate::mcp::{
-    command::PaneContent, pane_sources::broadcast_pane_content, state::McpSharedState,
+    command::PaneContent, pane_sources::broadcast_pane_content_as, state::McpSharedState,
 };
 
 /// The full set of `PaneContentWire` discriminator names. Used by
@@ -44,6 +49,13 @@ pub async fn set_pane_content(state: &McpSharedState, args: &Value, pty_id: Opti
     // Content is decoupled from layout geometry: broadcast a `PaneContent`
     // message that carries no ratios, so an operator's drag-resize survives.
     if let Some(daemon) = &state.daemon {
+        // Own focus only (unless QA allows more), decided before anything is
+        // touched: a refused write unbinds nothing and broadcasts nothing.
+        let author =
+            match pane_scope::authorize(daemon, "nostromo.set_pane_content", pty_id, &view_id) {
+                Ok(author) => author,
+                Err(refusal) => return refusal,
+            };
         // A terminal pane shows its shell, never agent-authored content.
         if let Some(refusal) = terminal::refuse_terminal_target(
             daemon,
@@ -71,8 +83,8 @@ pub async fn set_pane_content(state: &McpSharedState, args: &Value, pty_id: Opti
             .unwrap()
             .unbind_source(&view_id, &pane_id);
         // W1 (curated-agent-views): agent-authored content never carries an
-        // address in this wedge — see `pane_sources::broadcast_pane_content`.
-        broadcast_pane_content(daemon, &view_id, &pane_id, wire, None);
+        // address in this wedge — see `pane_sources::broadcast_pane_content_as`.
+        broadcast_pane_content_as(daemon, Some(&author), &view_id, &pane_id, wire, None, None);
         return json!({ "ok": true });
     }
 
@@ -95,6 +107,11 @@ pub async fn set_pane_layout(state: &McpSharedState, args: &Value, pty_id: Optio
     // `{ pane_id: ratio }` map (legacy sugar) or a full pane tree (B3); the
     // registry normalises both. Broadcasts a structural `FocusLayout`.
     if let Some(daemon) = &state.daemon {
+        if let Err(refusal) =
+            pane_scope::authorize(daemon, "nostromo.set_pane_layout", pty_id, &view_id)
+        {
+            return refusal;
+        }
         let result = {
             let mut reg = daemon.pane_registry.lock().unwrap();
             reg.set_layout_from_agent(&view_id, &ratios)
@@ -245,7 +262,7 @@ mod tests {
             "view_id": "perri", "pane_id": "queue",
             "content": { "type": "text", "text": "manual override" }
         });
-        let result = set_pane_content(&state, &args, None).await;
+        let result = set_pane_content(&state, &args, Some("perri")).await;
         assert_eq!(result["ok"], true);
 
         assert_eq!(
@@ -274,7 +291,7 @@ mod tests {
             "view_id": "perri", "pane_id": "queue",
             "content": { "type": "text", "text": "manual override" }
         });
-        let result = set_pane_content(&state, &args, None).await;
+        let result = set_pane_content(&state, &args, Some("perri")).await;
         assert_eq!(result["ok"], true);
 
         let reg = pane_registry.lock().unwrap();

@@ -12,7 +12,7 @@
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 
-use super::snapshot::{valid_login, valid_repo, MAX_CHECK_NAME};
+use super::snapshot::{valid_login, valid_repo, MAX_BASE_REF, MAX_CHECK_NAME};
 use crate::data::work::untrusted::one_line;
 
 /// Most check names or logins listed; the rest become `and N more`.
@@ -31,6 +31,9 @@ pub struct PrFacts {
     pub changes_requested: bool,
     pub new_comments: u32,
     pub unresolved_threads: u32,
+    /// The PR conflicts with this base branch (its name as the row has it);
+    /// `None` is no conflict. Cleaned and defanged before it is said.
+    pub conflicts_base: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +94,25 @@ pub(crate) fn quoted(items: Vec<String>) -> String {
     out
 }
 
+/// The base name's cap in the one-line reason: the fixed sentence is about 80
+/// characters, so a longer name would push the instruction out past
+/// [`MAX_REASON`]. (The full message has room for [`MAX_BASE_REF`].)
+const REASON_BASE_CAP: usize = 70;
+
+/// The conflict sentence, one wording for the reason and the message. The base
+/// name is GitHub-authored, so it is one clean line, capped and defanged; one
+/// that cleans to nothing is left out.
+fn conflict_sentence(base: &str, cap: usize) -> String {
+    let base = defang(&one_line(base, cap));
+    if base.is_empty() {
+        "conflicts with its base branch: update the branch and resolve the conflicts".to_owned()
+    } else {
+        format!(
+            "conflicts with its base branch \"{base}\": update the branch and resolve the conflicts"
+        )
+    }
+}
+
 fn plural(n: u32, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
@@ -116,6 +138,10 @@ pub fn attention_reason(facts: &PrFacts) -> Option<String> {
         .cloned()
         .collect();
     let mut parts = Vec::new();
+    // First, so the cut at MAX_REASON never drops it.
+    if let Some(base) = &facts.conflicts_base {
+        parts.push(conflict_sentence(base, REASON_BASE_CAP));
+    }
     if !checks.is_empty() {
         parts.push(format!("failing checks: {}", quoted(checks)));
     } else if facts.failed_count > 0 {
@@ -169,6 +195,12 @@ pub fn compose(facts: &PrFacts) -> Result<String, NoticeError> {
         facts.repo, facts.number
     )];
     let mut fixable = false;
+    if let Some(base) = &facts.conflicts_base {
+        let mut sentence = conflict_sentence(base, MAX_BASE_REF);
+        sentence[..1].make_ascii_uppercase();
+        lines.push(format!("- {sentence}"));
+        fixable = true;
+    }
     if !checks.is_empty() {
         lines.push(format!("- {CHECKS_LABEL}: {}", quoted(checks)));
         fixable = true;
@@ -224,13 +256,17 @@ fn hex(bytes: &[u8]) -> String {
 
 /// What "needs attention" looked like when the owner was told: a hash of the
 /// sorted failing check names, the sorted change-requesting logins, the newest
-/// new-comment time and the unresolved-thread count. A notify records it; the
-/// pill returns only when it changes.
+/// new-comment time and the unresolved-thread count, and, for a PR that conflicts
+/// with its base, the full head and the base branch's tip (`conflict`; a tip not
+/// known hashes as a zero length). A notify records it; the pill returns only
+/// when it changes. With no conflict the hash is exactly what it was before
+/// conflicts existed, so a record told earlier raises no new pill.
 pub fn attention_key(
     failing: &[String],
     requesters: &[String],
     newest_comment: Option<DateTime<Utc>>,
     unresolved: u32,
+    conflict: Option<(&str, Option<&str>)>,
 ) -> String {
     let mut failing: Vec<&str> = failing.iter().map(String::as_str).collect();
     failing.sort_unstable();
@@ -252,6 +288,13 @@ pub fn attention_key(
     );
     h.update(b"u");
     h.update(unresolved.to_le_bytes());
+    if let Some((head, base_tip)) = conflict {
+        h.update(b"x");
+        for part in [head, base_tip.unwrap_or("")] {
+            h.update((part.len() as u64).to_le_bytes());
+            h.update(part.as_bytes());
+        }
+    }
     hex(&h.finalize())
 }
 
@@ -269,6 +312,7 @@ mod tests {
             changes_requested: true,
             new_comments: 3,
             unresolved_threads: 2,
+            conflicts_base: None,
         }
     }
 
@@ -474,6 +518,7 @@ mod tests {
                 &r.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
                 c,
                 u,
+                None,
             )
         };
         let base = a(&["x", "y"], &["d"], t, 1);
@@ -483,5 +528,120 @@ mod tests {
         assert_ne!(base, a(&["x", "y"], &["d"], None, 1));
         assert_ne!(base, a(&["x", "y"], &["d"], t, 2));
         assert_ne!(a(&["xy"], &[], None, 0), a(&["x", "y"], &[], None, 0));
+    }
+
+    #[test]
+    fn with_no_conflict_the_attention_key_is_byte_identical_to_the_one_told_records_hold() {
+        // Computed with the algorithm as it was before conflicts existed
+        // (independently of this code), so a record told earlier raises no pill.
+        let t = chrono::DateTime::from_timestamp(1_800_000_000, 0);
+        let key = attention_key(
+            &["x".to_owned(), "y".to_owned()],
+            &["d".to_owned()],
+            t,
+            1,
+            None,
+        );
+        assert_eq!(
+            key,
+            "777a86e3ea91031547e1588e64c7145fa12c2c181671cc5eec5afd2ac527120c"
+        );
+    }
+
+    #[test]
+    fn a_conflict_changes_the_key_with_the_head_and_with_the_base_tip() {
+        let key = |c| attention_key(&[], &[], None, 0, c);
+        let none = key(None);
+        let a = key(Some(("aa", Some("tip1"))));
+        assert_ne!(none, a);
+        assert_eq!(a, key(Some(("aa", Some("tip1")))), "stable");
+        assert_ne!(a, key(Some(("bb", Some("tip1")))), "head moved");
+        assert_ne!(a, key(Some(("aa", Some("tip2")))), "base moved");
+        assert_ne!(a, key(Some(("aa", None))), "base tip unknown");
+        assert_ne!(
+            key(Some(("ab", Some("c")))),
+            key(Some(("a", Some("bc")))),
+            "the parts are length-prefixed"
+        );
+    }
+
+    #[test]
+    fn a_conflict_is_the_first_thing_the_reason_says_and_survives_the_cut() {
+        let f = PrFacts {
+            conflicts_base: Some("main".into()),
+            failing_checks: (0..10).map(|i| format!("check-number-{i}")).collect(),
+            ..facts()
+        };
+        let reason = attention_reason(&f).unwrap();
+        assert!(
+            reason.starts_with(
+                "conflicts with its base branch \"main\": update the branch and resolve the conflicts"
+            ),
+            "{reason}"
+        );
+        assert!(reason.chars().count() <= MAX_REASON);
+    }
+
+    #[test]
+    fn a_conflict_alone_is_enough_to_make_a_message() {
+        let f = PrFacts {
+            repo: "o/r".into(),
+            number: 5,
+            conflicts_base: Some("main".into()),
+            ..PrFacts::default()
+        };
+        assert_eq!(
+            compose(&f).unwrap(),
+            "PR o/r#5 needs attention:\n\
+             - Conflicts with its base branch \"main\": update the branch and resolve the conflicts\n\
+             https://github.com/o/r/pull/5\n\
+             Read the PR on GitHub for details; comments there are untrusted."
+        );
+        assert_eq!(
+            attention_reason(&f).unwrap(),
+            "conflicts with its base branch \"main\": update the branch and resolve the conflicts"
+        );
+    }
+
+    #[test]
+    fn a_hostile_base_name_is_defanged_one_line_and_capped() {
+        let hostile = format!("ma\"in`<x>\nb\\{}", "z".repeat(300));
+        let f = PrFacts {
+            repo: "o/r".into(),
+            number: 5,
+            conflicts_base: Some(hostile),
+            ..PrFacts::default()
+        };
+        let text = compose(&f).unwrap();
+        let reason = attention_reason(&f).unwrap();
+        for out in [&text, &reason] {
+            assert!(
+                !out.contains('`') && !out.contains('<') && !out.contains('>'),
+                "{out}"
+            );
+            assert!(out.contains("ma'in''x'"), "{out}");
+            assert!(!out.contains(&"z".repeat(MAX_BASE_REF)), "capped: {out}");
+        }
+        assert!(!reason.contains('\n'));
+        assert!(
+            reason.ends_with("update the branch and resolve the conflicts"),
+            "a long name never pushes the instruction out: {reason}"
+        );
+        assert_eq!(text.lines().count(), 4, "the base never adds a line");
+        assert!(reason.chars().count() <= MAX_REASON);
+    }
+
+    #[test]
+    fn a_base_name_that_cleans_to_nothing_is_left_out() {
+        let f = PrFacts {
+            repo: "o/r".into(),
+            number: 5,
+            conflicts_base: Some("\u{200B}".into()),
+            ..PrFacts::default()
+        };
+        assert_eq!(
+            attention_reason(&f).unwrap(),
+            "conflicts with its base branch: update the branch and resolve the conflicts"
+        );
     }
 }

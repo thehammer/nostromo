@@ -234,6 +234,7 @@ fn review_event() -> RelayEvent {
         title: Some("Fix the export".to_owned()),
         url: Some(COVERED.to_owned()),
         name: None,
+        base_ref: None,
     }
 }
 

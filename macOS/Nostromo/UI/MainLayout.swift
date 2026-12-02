@@ -33,6 +33,8 @@ class MainLayout: NSView {
     private let contentContainer = NSView()
     private var currentContentView: NSView?
     private var viewCache: [String: NSView] = [:]  // keyed by focus.id
+    /// Where the keyboard was in each focus when it was left, so a row click or Return can put it back.
+    private var savedResponderByFocusId: [String: WeakResponder] = [:]
 
     // MARK: - Per-window focus state
 
@@ -224,6 +226,12 @@ class MainLayout: NSView {
         let contentLeading = contentGuide.leadingAnchor.constraint(equalTo: leadingAnchor)
         sidebar = SidebarController(displayUUID: displayUUID, tabBar: tabBar, contentLeading: contentLeading,
                                     environment: sidebarEnvironment, contentRoot: { [weak self] in self?.contentContainer })
+        sidebar.switchToFocus = { [weak self] id, outgoing in
+            guard let self, let focus = self.focusStore.focuses.first(where: { $0.id == id }) else { return }
+            self.switchFocusPlacingKeyboard(focus, outgoingResponder: outgoing)
+        }
+        sidebar.placeKeyboard = { [weak self] in self?.placeKeyboardInActiveFocus() }
+        sidebar.contentContains = { [weak self] in self?.isInsideContent($0) ?? false }
         let sidebarView = sidebar.container
 
         NSLayoutConstraint.activate([
@@ -289,8 +297,9 @@ class MainLayout: NSView {
 
         // Wire TabBarView callbacks
         tabBar.onSwitch      = { [weak self] focus in
-            self?.switchFocus(focus)
-            self?.sidebar.rowWasClicked()
+            guard let self else { return }
+            self.switchFocusPlacingKeyboard(focus, outgoingResponder: self.sidebar.takeOutgoingResponderForSwitch())
+            self.sidebar.rowWasClicked()
         }
         tabBar.onAdd         = { [weak self] in
             self?.sidebar.sidebarSheetWillOpen()
@@ -408,7 +417,46 @@ class MainLayout: NSView {
         MotherView.requestShowJobs(tag: focus.sessionTag) { switchFocus(mother) }
     }
 
-    private func switchFocus(_ focus: Focus) {
+    /// The sidebar's switch (a row click, or Return in the list): switches, then puts the keyboard in the
+    /// new focus's pane that last had it, else its message input. `outgoingResponder` is where the keyboard
+    /// was before the sidebar list took it. Programmatic switches use `switchFocus` and place nothing.
+    func switchFocusPlacingKeyboard(_ focus: Focus, outgoingResponder: NSResponder? = nil) {
+        switchFocus(focus, outgoingResponder: outgoingResponder)
+        placeKeyboardInActiveFocus()
+    }
+
+    /// Whether `responder` is a view inside the focus content this window shows.
+    func isInsideContent(_ responder: NSResponder?) -> Bool {
+        guard let content = currentContentView, let view = responder as? NSView else { return false }
+        return view.isDescendant(of: content)
+    }
+
+    /// Puts the keyboard in the shown focus: its saved responder, what the content already placed (Teri),
+    /// its first message input, its first terminal; otherwise nowhere.
+    func placeKeyboardInActiveFocus() {
+        guard let window, let content = currentContentView else { return }
+        let saved = savedResponderByFocusId[activeFocus.id]?.value as? NSView
+        let savedIsUsable = saved.map { $0.window === window && $0.isDescendant(of: content) && $0.canTakeRestoredKeyboard } ?? false
+        let repl = Self.firstReplView(in: content)
+        let terminal = Self.firstTerminalHost(in: content)
+        switch SidebarKeyboard.choose(savedIsUsable: savedIsUsable,
+                                      currentIsInsideNewContent: isInsideContent(window.firstResponder),
+                                      hasReplInput: repl != nil, hasTerminal: terminal != nil) {
+        case .saved: if let saved { window.makeFirstResponder(saved) }
+        case .keepCurrent: break
+        case .replInput: repl?.focusInput()
+        case .firstTerminal: terminal?.focusTerminal()
+        case .none: layoutLog.debug("No place for the keyboard in focus \(self.activeFocus.id, privacy: .public)")
+        }
+    }
+
+    private func recordResponder(leaving outgoing: NSResponder?) {
+        guard let responder = outgoing ?? window?.firstResponder, isInsideContent(responder) else { return }
+        savedResponderByFocusId[activeFocus.id] = WeakResponder(responder)
+    }
+
+    private func switchFocus(_ focus: Focus, outgoingResponder: NSResponder? = nil) {
+        recordResponder(leaving: outgoingResponder)
         activeFocus          = focus
         tabBar.activeFocus   = focus
         UserDefaults.standard.set(focus.id, forKey: udKey)
@@ -514,6 +562,12 @@ class MainLayout: NSView {
     func focusInputBar() -> Bool {
         guard let content = currentContentView, let repl = Self.firstReplView(in: content) else { return false }
         return repl.focusInput()
+    }
+
+    private static func firstTerminalHost(in view: NSView) -> TerminalKeyboardTarget? {
+        if let host = view as? TerminalKeyboardTarget { return host }
+        for sub in view.subviews { if let found = firstTerminalHost(in: sub) { return found } }
+        return nil
     }
 
     private static func firstReplView(in view: NSView) -> ReplView? {
@@ -767,4 +821,10 @@ extension MainLayout {
                                    clientRequestId: requestId))
         return true
     }
+}
+
+/// A responder remembered without keeping it (or its pane) alive.
+private final class WeakResponder {
+    weak var value: NSResponder?
+    init(_ value: NSResponder) { self.value = value }
 }

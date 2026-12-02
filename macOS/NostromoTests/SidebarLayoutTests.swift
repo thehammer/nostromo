@@ -62,7 +62,7 @@ final class SidebarLayoutTests: XCTestCase {
 
     private func makeLayout(uuid: String = "sidebar-\(UUID().uuidString)", defaults: UserDefaults? = nil,
                             flags: Flags = Flags(), approvals: ApprovalStore = ApprovalRecorder().makeStore(),
-                            slides: Slides? = nil) -> MainLayout {
+                            slides: Slides? = nil, beforeWindow: ((MainLayout) -> Void)? = nil) -> MainLayout {
         var env = SidebarController.Environment(defaults: defaults ?? throwawayDefaults(),
                                                 reduceMotion: { flags.reduceMotion },
                                                 reduceTransparency: { flags.reduceTransparency },
@@ -70,6 +70,7 @@ final class SidebarLayoutTests: XCTestCase {
         env.approvals = approvals
         if let slides { env.slide = slides.run }
         let layout = MainLayout(windowIndex: 0, displayUUID: uuid, focusStore: focusStore, sidebarEnvironment: env)
+        beforeWindow?(layout)   // what a restored window already shows when it first gets its window
         let size = NSSize(width: 1440, height: 900)
         let window = FixedWindow(contentRect: NSRect(origin: NSPoint(x: 40, y: 40), size: size),
                                  styleMask: [.titled], backing: .buffered, defer: false)
@@ -387,6 +388,58 @@ final class SidebarLayoutTests: XCTestCase {
 
         waitUntil { !layout.sidebar.isOpen }
         XCTAssertFalse(layout.sidebar.isOpen)
+    }
+
+    func testAPanelRestoredOpenUnpinnedWithACardAlreadyShowingStaysOpenThroughUnrelatedChangesAndStillClosesForANewCard() throws {
+        let store = ApprovalRecorder().makeStore()
+        let defaults = throwawayDefaults()
+        let uuid = "sidebar-restored-\(UUID().uuidString)"
+        SidebarPersistence.save(SidebarState(isOpen: true, isPinned: false), displayUUID: uuid, defaults: defaults)
+        let first = try ApprovalTestRequests.simpleRm(id: "req-1", tag: "cody-1")
+        var hosts: [ApprovalOverlayHost] = []
+
+        // The card is showing before the window has a sidebar to look at: the panel is restored open with it there.
+        let layout = makeLayout(uuid: uuid, defaults: defaults, approvals: store) { layout in
+            hosts = [self.addHost(tag: "cody-1", store: store, to: layout), self.addHost(tag: "cody-2", store: store, to: layout)]
+            store.handle(.request(first))
+        }
+        XCTAssertEqual(layout.sidebar.state.mode, .openUnpinned, "precondition: restored open and unpinned")
+        XCTAssertNotNil(hosts[0].card, "precondition: the card is showing")
+        drainMainQueue()
+        XCTAssertTrue(layout.sidebar.isOpen, "a card that was already there is not a reason to close the panel")
+
+        store.setCollapsed("req-1", true)
+        drainMainQueue()
+        XCTAssertTrue(layout.sidebar.isOpen, "collapsing that card")
+        store.setCollapsed("req-1", false)
+        drainMainQueue()
+        XCTAssertTrue(layout.sidebar.isOpen, "expanding it again")
+
+        // A card for another pane that arrives under the open panel still closes it.
+        settle(layout)
+        for host in hosts { host.frame = contentContainer(layout).bounds }
+        store.handle(.request(try ApprovalTestRequests.simpleRm(id: "req-2", tag: "cody-2")))
+        waitUntil { !layout.sidebar.isOpen }
+        XCTAssertFalse(layout.sidebar.isOpen, "a new card is not left under the panel")
+    }
+
+    func testACardThatArrivedBeforeTheContainerIsReparentedStillCountsAsNew() throws {
+        let store = ApprovalRecorder().makeStore()
+        let layout = makeLayout(approvals: store)
+        _ = addHost(tag: "cody-1", store: store, to: layout)
+        _ = addHost(tag: "cody-2", store: store, to: layout)
+        store.handle(.request(try ApprovalTestRequests.simpleRm(id: "req-1", tag: "cody-1")))
+        openUnpinned(layout)
+        drainMainQueue()
+        XCTAssertTrue(layout.sidebar.isOpen)
+
+        // A new card arrives; the controller has not looked yet (its hops run after this block). Meanwhile the
+        // container gets a window again while open (what a re-parent does): that must not mark the card as seen.
+        store.handle(.request(try ApprovalTestRequests.simpleRm(id: "req-2", tag: "cody-2")))
+        layout.sidebar.container.viewDidMoveToWindow()
+
+        waitUntil { !layout.sidebar.isOpen }
+        XCTAssertFalse(layout.sidebar.isOpen, "the card that arrived unseen is still new on the next store change")
     }
 
     // MARK: Closing slide

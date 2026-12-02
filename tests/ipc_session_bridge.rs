@@ -162,6 +162,7 @@ fn daemon_state() -> DaemonState {
         tickets: Default::default(),
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
+        pane_policy: Default::default(),
     });
     DaemonState {
         state,
@@ -428,6 +429,7 @@ async fn spawn_harness() -> Harness {
         tickets: Default::default(),
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
+        pane_policy: Default::default(),
     });
     session_mgr
         .lock()

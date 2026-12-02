@@ -1,0 +1,11 @@
+{
+  "type": "device_act_result",
+  "action_id": "7b829304-b5c6-4de1-9f30-6e7f8091a213",
+  "host": "studio",
+  "state": "answered",
+  "reason": null,
+  "at_ms": 1795000000000,
+  "server_time_ms": 1795000000000,
+  "by": "Ada's iPhone",
+  "choice": "SQLite"
+}

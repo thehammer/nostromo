@@ -797,6 +797,18 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
             ..
         } => ServerClass::LocalOnly,
 
+        // Content an agent wrote from a focus that keeps its content home
+        // (sensitive, PHI-scoped, or on a work-egress host) is local only,
+        // whichever focus's pane it sits in (A2UI PRD rule T7). The author's
+        // classification was stamped when the content was sent and travels
+        // with every stored copy: this is the frame's own audience, not a
+        // lookup against today's tags. (A focus that is sensitive *now* is
+        // handled by `may_receive`, which can see the tags.)
+        ServerMsg::PaneContent {
+            author: Some(author),
+            ..
+        } if author.local_only => ServerClass::LocalOnly,
+
         // Scoped to one focus: the transcript, pane content, notifications,
         // decision prompts/details and activity of a focus can all quote
         // mail, todos or Jira text.
@@ -806,6 +818,11 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         | ServerMsg::SessionTurnOrigin { tag, .. }
         | ServerMsg::SessionState { tag, .. }
         | ServerMsg::SessionBridge { tag, .. }
+        // The Act tier's attach frames: a question's state, a tool-permission
+        // stall, the per-focus switch. Tag-sensitive like `SessionState`.
+        | ServerMsg::SessionQuestionState { tag, .. }
+        | ServerMsg::SessionApprovalStall { tag, .. }
+        | ServerMsg::SessionDeviceGate { tag, .. }
         | ServerMsg::SessionExited { tag, .. }
         | ServerMsg::SessionDown { tag, .. }
         | ServerMsg::SessionSummaryUpdate { tag, .. }
@@ -984,6 +1001,11 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         ServerMsg::DeviceActAudit { .. } | ServerMsg::DeviceActivity { .. } => {
             ServerClass::LocalOnly
         }
+        // Who is attached to a focus and which focuses take device messages:
+        // the satellite's operator app's alone.
+        ServerMsg::FocusDevicePresence { .. } | ServerMsg::FocusDeviceGates { .. } => {
+            ServerClass::LocalOnly
+        }
 
         // Device administration: local peers only.
         ServerMsg::DevicePairing { .. }
@@ -1105,6 +1127,19 @@ pub fn may_receive(trust: PeerTrust, msg: &ServerMsg, tags: &SensitiveTags) -> b
             ServerClass::SatelliteControl => true,
             _ => false,
         };
+    }
+    // Pane content is as private as the stricter of its pane's focus and its
+    // author's focus (T7). The stamped `local_only` is judged by the
+    // classification below; an author whose focus has become sensitive since
+    // tightens it here, and one that became ordinary does not relax it.
+    if let ServerMsg::PaneContent {
+        author: Some(author),
+        ..
+    } = msg
+    {
+        if tags.tag_is_sensitive(&author.tag) {
+            return false;
+        }
     }
     match classify_server_msg(msg) {
         ServerClass::Sensitive => false,
@@ -1382,6 +1417,11 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         | ClientMsg::DeviceActSend { .. }
         | ClientMsg::DeviceActStop { .. }
         | ClientMsg::DeviceActStatus { .. }
+        // An answer to a question is a signed action like the others; a device
+        // has no verb that answers a tool-permission prompt.
+        | ClientMsg::DeviceActAnswer { .. }
+        // The Mac's per-focus switch: the satellite's operator app's alone.
+        | ClientMsg::FocusDeviceSendSet { .. }
         // A satellite's Device activity log: its operator app's alone.
         | ClientMsg::DeviceActivityQuery { .. }
         // The four push verbs are a paired phone's, scoped to its own device
@@ -1460,6 +1500,8 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::DeviceActSend { .. }
         | ClientMsg::DeviceActStop { .. }
         | ClientMsg::DeviceActStatus { .. }
+        | ClientMsg::DeviceActAnswer { .. }
+        | ClientMsg::FocusDeviceSendSet { .. }
         | ClientMsg::DeviceActivityQuery { .. }
         | ClientMsg::RegisterPush { .. }
         | ClientMsg::SetPushPrefs { .. }
@@ -3176,6 +3218,26 @@ mod tests {
                 host: "h".into(),
                 action_ids: vec![],
             },
+            ClientMsg::DeviceActAnswer {
+                host: "h".into(),
+                tag: "t".into(),
+                tool_use_id: None,
+                turn_id: "t1".into(),
+                block_index: 0,
+                option_index: 0,
+                option_label: "Yes".into(),
+                proof: crate::ipc::act::ActProof {
+                    action_id: "a".into(),
+                    created_at_ms: 0,
+                    sig: "s".into(),
+                },
+            },
+            ClientMsg::FocusDeviceSendSet {
+                request_id: "r".into(),
+                tag: "t".into(),
+                open: false,
+                operator_nonce: None,
+            },
             ClientMsg::DeviceActivityQuery {
                 request_id: "r".into(),
                 since_ms: None,
@@ -3427,7 +3489,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 121;
+    const CLIENT_MSG_VARIANTS: usize = 123;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -3553,6 +3615,8 @@ mod tests {
             ClientMsg::DeviceActStop { .. } => 118,
             ClientMsg::DeviceActStatus { .. } => 119,
             ClientMsg::DeviceActivityQuery { .. } => 120,
+            ClientMsg::DeviceActAnswer { .. } => 121,
+            ClientMsg::FocusDeviceSendSet { .. } => 122,
         }
     }
 
@@ -3602,9 +3666,10 @@ mod tests {
         // 111 with the four push verbs and `OperatorPresence` (W13);
         // 112 with `PushDetail` (W16);
         // 117 with the five Act-tier verbs;
-        // 121 with send, stop, status and the Device activity query (Act slice 2).
-        assert_eq!(CLIENT_MSG_VARIANTS, 121);
-        assert_eq!(every_client_msg().len(), 121);
+        // 121 with send, stop, status and the Device activity query (Act slice 2);
+        // 123 with the answer and the per-focus switch (Act slice 3).
+        assert_eq!(CLIENT_MSG_VARIANTS, 123);
+        assert_eq!(every_client_msg().len(), 123);
     }
 
     #[test]
@@ -3658,6 +3723,7 @@ mod tests {
     /// The verbs `DeviceHub::act_dispatch` takes, for a `Paired` peer with a
     /// device id, written out independently of the hook (slices 2 and 3 extend it).
     const ACT_DEVICE_VERBS: &[&str] = &[
+        "DeviceActAnswer",
         "DeviceActConfirm",
         "DeviceActSend",
         "DeviceActStatus",
@@ -5102,6 +5168,7 @@ mod tests {
                     by_window: None,
                     at_ms: 3,
                     tool_use_id: None,
+                    by_device: None,
                 },
             ),
             (
@@ -6294,6 +6361,7 @@ mod huey_document_delivery_tests {
             content,
             freshness: None,
             address: None,
+            author: None,
         }
     }
 

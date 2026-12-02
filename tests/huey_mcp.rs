@@ -871,6 +871,7 @@ fn daemon_with(huey: Option<&HueySources>) -> Daemon {
         tickets: Default::default(),
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
+        pane_policy: Default::default(),
     };
     let mut state = McpSharedState::for_daemon(backend);
     if let Some(h) = huey {
@@ -5537,4 +5538,71 @@ async fn h6_9_a_rebind_back_to_what_was_last_broadcast_is_still_repainted() {
     })
     .await;
     task.abort();
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// huey.show keeps working from another focus (not a gated pane tool), and the
+// pane it binds names the caller as its author (A2UI PRD rule T7)
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn author_of(d: &Daemon, tag: &str, pane: &str) -> Option<nostromo::ipc::protocol::PaneAuthor> {
+    d.registry
+        .lock()
+        .unwrap()
+        .binding_for(tag, pane)
+        .and_then(|b| b.author.clone())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn huey_show_called_from_another_focus_is_not_refused_and_names_that_caller_as_the_author() {
+    let (_m, src) = with_history().await;
+    let d = daemon_with(Some(&src));
+
+    let v = huey_tools::show(
+        &d.state,
+        &json!({"date": "2026-10-25"}),
+        Some("huey-coordinator"),
+    );
+
+    assert_eq!(
+        v["ok"], true,
+        "never not_your_focus for Huey's own tool: {v}"
+    );
+    assert_eq!(
+        author_of(&d, "huey", "report"),
+        Some(nostromo::ipc::protocol::PaneAuthor {
+            tag: "huey-coordinator".into(),
+            local_only: false
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn huey_show_from_a_sensitive_focus_stamps_the_bound_pane_local_only() {
+    let (_m, src) = with_history().await;
+    let d = daemon_with(Some(&src));
+    d.state
+        .daemon
+        .as_ref()
+        .unwrap()
+        .session_mgr
+        .lock()
+        .unwrap()
+        .sensitive_tags()
+        .mark_tag("huey-sensitive-caller");
+
+    let v = huey_tools::show(
+        &d.state,
+        &json!({"date": "2026-10-25"}),
+        Some("huey-sensitive-caller"),
+    );
+
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(
+        author_of(&d, "huey", "report"),
+        Some(nostromo::ipc::protocol::PaneAuthor {
+            tag: "huey-sensitive-caller".into(),
+            local_only: true
+        })
+    );
 }

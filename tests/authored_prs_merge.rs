@@ -1458,7 +1458,13 @@ async fn a_local_process_that_is_not_the_operator_app_is_refused_not_permitted_a
             );
         }
     }
-    assert_eq!(rig.fake.log_len(), mark, "nothing at all reached GitHub");
+    // (The engine's own conflict check of a merge-ready PR is not the verb's:
+    // it may still be on its way, on a real clock.)
+    assert!(
+        rig.since_but_checks(mark).is_empty(),
+        "nothing at all reached GitHub: {:?}",
+        rig.since_but_checks(mark)
+    );
     assert!(rig.fake.merges().is_empty());
     assert!(rig.fake.enqueues().is_empty());
 }
@@ -1483,7 +1489,13 @@ async fn a_network_peer_is_refused_requires_secure_connection_and_nothing_reache
             "({via:?}) {frames:?}"
         );
     }
-    assert_eq!(rig.fake.log_len(), mark, "nothing at all reached GitHub");
+    // (The engine's own conflict check of a merge-ready PR is not the verb's:
+    // it may still be on its way, on a real clock.)
+    assert!(
+        rig.since_but_checks(mark).is_empty(),
+        "nothing at all reached GitHub: {:?}",
+        rig.since_but_checks(mark)
+    );
     assert!(rig.fake.merges().is_empty());
     assert!(rig.fake.enqueues().is_empty());
 }
@@ -1516,7 +1528,11 @@ async fn a_daemon_without_the_verbs_wired_answers_a_merge_with_a_code_and_sends_
     send(&mut app, &merge_msg("m1", N, &short('a'))).await;
     let code = await_merge_answer(&mut app, "m1").await;
     assert_ne!(code, "ok");
-    assert_eq!(rig.fake.log_len(), mark);
+    assert!(
+        rig.since_but_checks(mark).is_empty(),
+        "{:?}",
+        rig.since_but_checks(mark)
+    );
     assert!(rig.fake.merges().is_empty());
 }
 

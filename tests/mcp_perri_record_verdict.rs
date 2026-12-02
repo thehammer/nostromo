@@ -91,7 +91,10 @@ fn pr() -> AuthoredPr {
         perri: None,
         merge_via: None,
         queue: None,
+        conflicts: false,
+        conflicts_checked_at: None,
         attention_key: String::new(),
+        base_name: String::new(),
     }
 }
 
@@ -226,6 +229,7 @@ async fn harness(actions_wired: bool) -> Harness {
         tickets: Default::default(),
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
+        pane_policy: Default::default(),
     };
     let state = McpSharedState::for_daemon(backend);
     // The focuses that exist; `STRANGER` is not one of them.

@@ -4,7 +4,7 @@
 //!
 //! ## The choke point (D5)
 //!
-//! [`broadcast_pane_content`] is the *only* place a daemon-side
+//! [`broadcast_pane_content_as`] is the *only* place a daemon-side
 //! `ServerMsg::PaneContent` is sent. Every tool handler and this module's own
 //! broadcaster route through it, which is what makes "mark the pane painted"
 //! and "never re-send `Loading` over existing content" true everywhere at
@@ -36,7 +36,7 @@ use tracing::debug;
 use crate::data::perri_pr::{changed_tags, no_prs, PrSnapshots};
 use crate::data::perri_queue::PrQueueSnapshot;
 use crate::ipc::pane_registry::PaneContentProvider;
-use crate::ipc::protocol::{PaneAddress, PaneContentWire, PaneFreshness, ServerMsg};
+use crate::ipc::protocol::{PaneAddress, PaneAuthor, PaneContentWire, PaneFreshness, ServerMsg};
 use crate::mcp::state::{DaemonMcpBackend, McpSharedState};
 use crate::mcp::tools::apply_layout::{self, FetchArgs, SOURCE_PR_QUEUE};
 // Only used by this module's tests below (the broadcaster itself iterates
@@ -71,25 +71,18 @@ const STALENESS_TICK: Duration = Duration::from_secs(30);
 // ── the one choke point for every daemon-side PaneContent broadcast (D5) ────
 
 /// Broadcast `content` for `(tag, pane_id)` and mark the pane painted. Every
-/// daemon-side `PaneContent` send goes through this function.
-pub(crate) fn broadcast_pane_content(
+/// daemon-side `PaneContent` send goes through this function, and every caller
+/// must say who authored what it sends: the author's audience (T7) cannot be
+/// forgotten by a new call site, because there is no wrapper without one.
+///
+/// `author` is the stamp [`crate::mcp::tools::pane_scope`] decided at send time
+/// from the AUTHOR's focus, carried on the frame so every stored, replayed and
+/// forwarded copy keeps it. `None` is content the daemon authored itself (a live
+/// source's repaint, whose audience is the focus's own). `address` (W1 —
+/// curated-agent-views) says where to look inside the pane.
+pub(crate) fn broadcast_pane_content_as(
     daemon: &DaemonMcpBackend,
-    tag: &str,
-    pane_id: &str,
-    content: PaneContentWire,
-    freshness: Option<PaneFreshness>,
-) {
-    broadcast_pane_content_with_address(daemon, tag, pane_id, content, freshness, None);
-}
-
-/// [`broadcast_pane_content`] plus an optional [`PaneAddress`] (W1 —
-/// curated-agent-views). Still the one choke point every daemon-side
-/// `PaneContent` send goes through — `broadcast_pane_content` is a thin
-/// `address: None` wrapper over this rather than a second implementation, so
-/// "mark the pane painted" and "never re-send `Loading` over existing
-/// content" can't drift between callers that do and don't address a pane.
-pub(crate) fn broadcast_pane_content_with_address(
-    daemon: &DaemonMcpBackend,
+    author: Option<&PaneAuthor>,
     tag: &str,
     pane_id: &str,
     content: PaneContentWire,
@@ -102,6 +95,7 @@ pub(crate) fn broadcast_pane_content_with_address(
         content,
         freshness,
         address,
+        author: author.cloned(),
     });
     daemon
         .pane_registry
@@ -137,8 +131,11 @@ fn fetch_bound_content(
 /// been painted. Returns whether it actually sent. First-paint only — a
 /// spinner replacing content the operator is reading is wrong regardless of
 /// who triggered it.
-pub(crate) fn broadcast_loading_if_first_paint(
+/// `author` is the session that caused the push (see
+/// [`broadcast_pane_content_as`]); `None` for the daemon's own.
+pub(crate) fn broadcast_loading_if_first_paint_as(
     daemon: &DaemonMcpBackend,
+    author: Option<&PaneAuthor>,
     tag: &str,
     pane_id: &str,
 ) -> bool {
@@ -150,7 +147,15 @@ pub(crate) fn broadcast_loading_if_first_paint(
     if already_painted {
         return false;
     }
-    broadcast_pane_content(daemon, tag, pane_id, PaneContentWire::Loading, None);
+    broadcast_pane_content_as(
+        daemon,
+        author,
+        tag,
+        pane_id,
+        PaneContentWire::Loading,
+        None,
+        None,
+    );
     true
 }
 
@@ -201,6 +206,7 @@ fn bound_pane_contents_with(
                 content,
                 freshness: Some(fr),
                 address,
+                author: binding.author,
             })
         })
         .collect()
@@ -228,7 +234,15 @@ pub fn repaint_bound_panes(state: &McpSharedState) {
             continue;
         };
         let fr = apply_layout::freshness(&binding.source, state, Some(&tag));
-        broadcast_pane_content_with_address(daemon, &tag, &pane_id, content, Some(fr), address);
+        broadcast_pane_content_as(
+            daemon,
+            binding.author.as_ref(),
+            &tag,
+            &pane_id,
+            content,
+            Some(fr),
+            address,
+        );
     }
 }
 
@@ -317,11 +331,13 @@ pub async fn pane_action(
         .on_action(pane, binding.params.as_ref(), action_id)
         .await;
     if let Some(params) = outcome.rebind {
-        daemon
-            .pane_registry
-            .lock()
-            .unwrap()
-            .bind_source_with_params(tag, pane_id, &binding.source, params);
+        daemon.pane_registry.lock().unwrap().bind_source_authored(
+            tag,
+            pane_id,
+            &binding.source,
+            params,
+            binding.author,
+        );
         // The broadcaster repaints what changed, deduplicated against what it
         // last sent.
         huey.notify_changed();
@@ -468,17 +484,22 @@ fn push_for_source(
     let Some(daemon) = &state.daemon else {
         return;
     };
-    let targets: Vec<(String, String, Option<serde_json::Value>)> = daemon
+    let targets: Vec<(
+        String,
+        String,
+        Option<serde_json::Value>,
+        Option<PaneAuthor>,
+    )> = daemon
         .pane_registry
         .lock()
         .unwrap()
         .all_bindings()
         .into_iter()
         .filter(|(tag, _, b)| b.source == source && only_tags.is_none_or(|tags| tags.contains(tag)))
-        .map(|(tag, pane_id, b)| (tag, pane_id, b.params))
+        .map(|(tag, pane_id, b)| (tag, pane_id, b.params, b.author))
         .collect();
 
-    for (tag, pane_id, params) in targets {
+    for (tag, pane_id, params, author) in targets {
         let Some((content, address)) = fetch_bound_content(state, &tag, source, params.as_ref())
         else {
             continue;
@@ -489,7 +510,15 @@ fn push_for_source(
             continue;
         }
         last_sent.insert(key, (content.clone(), fr.clone(), address.clone()));
-        broadcast_pane_content_with_address(daemon, &tag, &pane_id, content, Some(fr), address);
+        broadcast_pane_content_as(
+            daemon,
+            author.as_ref(),
+            &tag,
+            &pane_id,
+            content,
+            Some(fr),
+            address,
+        );
     }
 }
 
@@ -521,7 +550,15 @@ fn reevaluate_staleness(state: &McpSharedState, last_sent: &mut LastSent) {
             continue;
         };
         last_sent.insert(key, (content.clone(), fr.clone(), address.clone()));
-        broadcast_pane_content_with_address(daemon, &tag, &pane_id, content, Some(fr), address);
+        broadcast_pane_content_as(
+            daemon,
+            binding.author.as_ref(),
+            &tag,
+            &pane_id,
+            content,
+            Some(fr),
+            address,
+        );
     }
 }
 
@@ -539,7 +576,7 @@ mod tests {
     use crate::data::perri_pr::{no_prs, one_pr, PrSnapshot, PrSnapshots};
     use crate::data::perri_queue::PrQueueSnapshot;
     use crate::ipc::pane_registry::{SplitPosition, REPL_PANE_ID};
-    use crate::ipc::protocol::{PaneContentWire, PaneFreshness, ServerMsg};
+    use crate::ipc::protocol::{PaneAuthor, PaneContentWire, PaneFreshness, ServerMsg};
     use crate::mcp::McpSharedState;
 
     // ── test helpers ─────────────────────────────────────────────────────────
@@ -654,11 +691,13 @@ mod tests {
             .unwrap()
             .has_been_painted("perri", "queue"));
 
-        broadcast_pane_content(
+        broadcast_pane_content_as(
             daemon,
+            None,
             "perri",
             "queue",
             PaneContentWire::Text { text: "hi".into() },
+            None,
             None,
         );
 
@@ -678,6 +717,7 @@ mod tests {
                 content,
                 freshness,
                 address,
+                ..
             } => {
                 assert_eq!(tag, "perri");
                 assert_eq!(pane_id, "queue");
@@ -709,12 +749,14 @@ mod tests {
             stale: true,
             badly_stale: true,
         };
-        broadcast_pane_content(
+        broadcast_pane_content_as(
             daemon,
+            None,
             "perri",
             "queue",
             PaneContentWire::Text { text: "hi".into() },
             Some(freshness.clone()),
+            None,
         );
 
         match bcast.try_recv().unwrap() {
@@ -744,8 +786,9 @@ mod tests {
             emphasis: vec![],
             reason: Some("opened from the queue".into()),
         };
-        broadcast_pane_content_with_address(
+        broadcast_pane_content_as(
             daemon,
+            None,
             "perri",
             "ticket",
             PaneContentWire::Text {
@@ -808,7 +851,7 @@ mod tests {
         }
         let daemon = state.daemon.as_ref().unwrap();
 
-        let sent = broadcast_loading_if_first_paint(daemon, "perri", "queue");
+        let sent = broadcast_loading_if_first_paint_as(daemon, None, "perri", "queue");
         assert!(sent, "a never-painted pane must get a Loading push");
 
         match bcast.recv().await.expect("a broadcast") {
@@ -839,7 +882,7 @@ mod tests {
         }
         let daemon = state.daemon.as_ref().unwrap();
 
-        let sent = broadcast_loading_if_first_paint(daemon, "perri", "queue");
+        let sent = broadcast_loading_if_first_paint_as(daemon, None, "perri", "queue");
         assert!(!sent, "an already-painted pane must not get a Loading push");
 
         assert!(
@@ -1389,6 +1432,69 @@ mod tests {
         let _ = saw_any; // whether a content push happens at all isn't the point here.
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn the_staleness_repaint_of_a_pane_a_session_bound_keeps_naming_its_author() {
+        let (state, mut bcast, queue_tx, _pr_tx) = make_state();
+        bind_pane(&state, "perri", "queue", "perri.list_pr_queue");
+        let author = PaneAuthor {
+            tag: "teri".into(),
+            local_only: true,
+        };
+        state
+            .daemon
+            .as_ref()
+            .unwrap()
+            .pane_registry
+            .lock()
+            .unwrap()
+            .bind_source_authored(
+                "perri",
+                "queue",
+                "perri.list_pr_queue",
+                None,
+                Some(author.clone()),
+            );
+        queue_tx
+            .send(Some(queue_snapshot(
+                vec![],
+                true,
+                Some(Utc::now() - ChronoDuration::minutes(6)),
+            )))
+            .unwrap();
+        // The last push said "not badly stale"; the source has since aged out.
+        let mut last_sent: LastSent = HashMap::new();
+        last_sent.insert(
+            ("perri".to_string(), "queue".to_string()),
+            (
+                PaneContentWire::Text { text: "old".into() },
+                PaneFreshness {
+                    as_of: None,
+                    stale: false,
+                    badly_stale: false,
+                },
+                None,
+            ),
+        );
+
+        reevaluate_staleness(&state, &mut last_sent);
+
+        match bcast.try_recv().expect("the staleness repaint was sent") {
+            ServerMsg::PaneContent {
+                freshness,
+                author: a,
+                ..
+            } => {
+                assert!(freshness.expect("freshness").badly_stale);
+                assert_eq!(
+                    a,
+                    Some(author),
+                    "a repaint of a pane a session bound must keep that session's audience"
+                );
+            }
+            other => panic!("expected PaneContent, got {other:?}"),
+        }
     }
 
     #[tokio::test]

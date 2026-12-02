@@ -31,9 +31,9 @@ ported into Rust tests (`tests/swift_rust_source_guards.rs`); the drift guard in
 
 Paths that cannot be read by a Rust or Python test (`code=false` when ALL
 changed paths are in this set):
-  * `docs/**` and `.claude/**`, EXCEPT the two docs the Rust tests read
+  * `docs/**` and `.claude/**`, EXCEPT the docs the Rust tests read
     (`docs/terminal.md`, `docs/mcp/tools.md`: tests/terminal_agent_guide_docs.rs
-    and tests/terminal_staging_tools.rs), which stay non-skippable.
+    and tests/terminal_staging_tools.rs; `docs/mcp/panes.md`: tests/pane_own_focus.rs), which stay non-skippable.
 Nothing else: not `README.md`, not `scripts/`, not tests, not workflows.
 
 `tests/ci_policy/test_ci_changes.py` scans the Swift sources and the Rust and
@@ -58,7 +58,7 @@ _FIXTURES_PREFIX = "tests/fixtures/"
 # Not read by any Rust or Python test.
 _CODE_SKIPPABLE_PREFIXES = ("docs/", ".claude/")
 # Docs that Rust tests read (include/read_to_string of these paths): never skippable.
-_CODE_READ_DOCS = frozenset(("docs/terminal.md", "docs/mcp/tools.md"))
+_CODE_READ_DOCS = frozenset(("docs/terminal.md", "docs/mcp/tools.md", "docs/mcp/panes.md"))
 
 
 def parse_nul_separated(data):

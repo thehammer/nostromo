@@ -33,6 +33,7 @@ use super::{
     ActKind, ActRefusal, ActState, ActivityEntry, ActivityKind, ACT_DEDUPE_TTL, ACT_MAX_RESENDS,
     ACT_MAX_STATUS_IDS, ACT_OUTSTANDING_TTL,
 };
+use crate::ipc::chat_safe::{self, QUESTION_TEXT_CAP};
 use crate::ipc::devices::Egress;
 use crate::ipc::protocol::{ClientMsg, HostUnavailableReason, ServerMsg};
 use crate::ipc::router::{new_request_id, Bucket, Router, SatelliteRecord, Verdict};
@@ -284,6 +285,8 @@ impl ActRouter {
                 reason: Some(reason),
                 at_ms: now_ms,
                 server_time_ms: now_ms,
+                by: None,
+                choice: None,
             },
         );
         // Every refusal is counted in the log, and a flood (a copied token
@@ -451,6 +454,8 @@ impl ActRouter {
             state,
             reason,
             at_ms,
+            by,
+            choice,
             ..
         } = msg
         else {
@@ -494,9 +499,21 @@ impl ActRouter {
                 reason,
                 at_ms,
                 server_time_ms: self.clock.wall_ms(),
+                // Who answered and what: only with an answer's states, bounded
+                // and redacted again here (the primary trusts no satellite's text).
+                by: by
+                    .filter(|_| is_answer_state(state))
+                    .map(|b| chat_safe::redacted_name(b, QUESTION_TEXT_CAP, &record.name)),
+                choice: choice
+                    .filter(|_| is_answer_state(state))
+                    .map(|c| chat_safe::redacted_name(c, QUESTION_TEXT_CAP, &record.name)),
             },
         ))
     }
+}
+
+fn is_answer_state(state: ActState) -> bool {
+    matches!(state, ActState::Answered | ActState::AnsweredElsewhere)
 }
 
 /// A device-supplied field as it goes into a log line or an audit: at most

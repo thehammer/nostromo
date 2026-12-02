@@ -51,6 +51,8 @@ class SessionHealthStatusView: NSView {
             btn.title        = title
             btn.bezelStyle   = .rounded
             btn.isBordered   = true
+            btn.refusesFirstResponder = true   // chrome never takes the keyboard or draws a ring
+            btn.focusRingType = .none
             btn.font         = NSFont.systemFont(ofSize: 11, weight: .regular)
             btn.translatesAutoresizingMaskIntoConstraints = false
             addSubview(btn)

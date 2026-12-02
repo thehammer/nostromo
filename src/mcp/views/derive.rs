@@ -243,6 +243,7 @@ mod tests {
         SourceBinding {
             source: source.to_string(),
             params,
+            author: None,
         }
     }
 
