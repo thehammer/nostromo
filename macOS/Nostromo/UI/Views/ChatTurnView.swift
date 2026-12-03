@@ -722,8 +722,7 @@ class ChatTurnView: NSView, TurnIsland, ElapsedTicking {
             let index = renderedCount
             renderedCount += 1
             noteCompletion(of: blocks[index], at: index)
-            ops += planner.feed(ToolFoldAdapter.foldBlock(blocks[index],
-                                                          parentId: turn.subagentTextParents[index]))
+            ops += planner.feed(ToolFoldAdapter.foldBlock(blocks[index], at: index, in: turn))
         }
         if ending {
             plannerEnded = true

@@ -526,16 +526,19 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         action == .press ? Self.reviewActionName : super.accessibilityActionDescription(action)
     }
 
+    /// No event is passed on an Accessibility action: `NSApp.currentEvent` is the last real event of the app,
+    /// which another process's Accessibility press can arrive under. With no event the gate allows the action only
+    /// while VoiceOver is on (and never while app-control is running a request).
     override func accessibilityPerformPress() -> Bool {
         guard let snapshot = takeSnapshot() else { return false }
-        return performReview(snapshot, event: NSApp.currentEvent)
+        return performReview(snapshot, event: nil)
     }
 
     override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
         guard hasRunControl else { return nil }
         return [NSAccessibilityCustomAction(name: Self.runNowActionName) { [weak self] in
             guard let self, let snapshot = self.takeSnapshot() else { return false }
-            return self.performRunNow(snapshot, event: NSApp.currentEvent)
+            return self.performRunNow(snapshot, event: nil)
         }]
     }
 
@@ -740,7 +743,12 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     /// Whether the run icon is there, and what its tooltip says (⌘+click depends on the width the text has).
     private func refreshAvailability() {
         let snapshot = takeSnapshot()
-        if runIcon.isHidden != (snapshot == nil) { runIcon.isHidden = snapshot == nil }
+        if runIcon.isHidden != (snapshot == nil) {
+            runIcon.isHidden = snapshot == nil
+            // A run control that appears where there was none (a record arriving late, a resend after a
+            // reconnect) starts its own first second: a click already on its way must not land on it.
+            if snapshot != nil { appearedAt = window == nil ? nil : binding.now() }
+        }
         copyButton.isHidden = false
         if let snapshot {
             switch snapshot.verdict {

@@ -38,6 +38,9 @@ final class CommandOfferGestureTests: RunCommandTestCase {
         let name: String
         /// Runs the command at once (⌘+click, ⌃Return, Run now) rather than opening the review.
         let runsNow: Bool
+        /// An Accessibility action (VoiceOver's default action or "Run now"): it carries no event of a person's, so
+        /// it works only while VoiceOver is on.
+        var viaAccessibility = false
         let act: () -> Void
     }
 
@@ -50,8 +53,11 @@ final class CommandOfferGestureTests: RunCommandTestCase {
             Op(name: "\u{2303}Return", runsNow: true) { rig.card.keyDown(with: rig.key(36, "\r", [.control], age: age)) },
             Op(name: "Return", runsNow: false) { rig.card.keyDown(with: rig.key(36, "\r", age: age)) },
             Op(name: "Space", runsNow: false) { rig.card.keyDown(with: rig.key(49, " ", age: age)) },
-            Op(name: "VoiceOver default action", runsNow: false) { current(); _ = rig.card.accessibilityPerformPress() },
-            Op(name: "VoiceOver Run now", runsNow: true) {
+            Op(name: "VoiceOver default action", runsNow: false, viaAccessibility: true) {
+                current()
+                _ = rig.card.accessibilityPerformPress()
+            },
+            Op(name: "VoiceOver Run now", runsNow: true, viaAccessibility: true) {
                 current()
                 _ = rig.card.accessibilityCustomActions()?.first { $0.name == "Run now" }?.handler?()
             },
@@ -82,10 +88,12 @@ final class CommandOfferGestureTests: RunCommandTestCase {
         rig.advance(1.5)
     }
 
-    /// Runs every operation as a person and checks what each did, by what it added.
-    private func assertAllWorkForAPerson(_ rig: OfferCardRig, _ context: String, file: StaticString = #filePath,
-                                         line: UInt = #line, wrap: (() -> Void) -> Void = { $0() }) {
-        for op in operations(rig) {
+    /// Runs every operation as a person and checks what each did, by what it added. The Accessibility actions are
+    /// included only with `includeAccessibility`: they work only with VoiceOver on (a rig built with `voiceOver: true`).
+    private func assertAllWorkForAPerson(_ rig: OfferCardRig, _ context: String, includeAccessibility: Bool = false,
+                                         file: StaticString = #filePath, line: UInt = #line,
+                                         wrap: (() -> Void) -> Void = { $0() }) {
+        for op in operations(rig) where includeAccessibility || !op.viaAccessibility {
             let starts = rig.sent.cardOfferStarts.count
             let reviews = rig.log.reviews.count
             wrap { op.act() }
@@ -464,7 +472,26 @@ final class CommandOfferGestureTests: RunCommandTestCase {
     func testM2_7_withVoiceOverOnTheAccessibilityActionsWorkForAPersonsEvent() {
         let rig = makeOfferCard(voiceOver: true)
 
-        assertAllWorkForAPerson(rig, "VoiceOver on")
+        assertAllWorkForAPerson(rig, "VoiceOver on", includeAccessibility: true)
+    }
+
+    func testM2_7_withVoiceOverOffTheAccessibilityActionsAreRefusedAndReportedEvenAfterAPersonsClick() {
+        let rig = makeOfferCard(voiceOver: false)
+
+        for op in operations(rig) where op.viaAccessibility {
+            // Each operation first makes a fresh click of a person's the app's current event.
+            assertRefused(rig, "\(op.name) with VoiceOver off") { op.act() }
+        }
+        XCTAssertEqual(rig.sent.refusalReports, [.run, .run])
+    }
+
+    func testM2_7_withVoiceOverOnTheAccessibilityActionsAreRefusedAndReportedWhileAppControlDrivesTheApp() {
+        let rig = makeOfferCard(voiceOver: true)
+
+        for op in operations(rig) where op.viaAccessibility {
+            assertRefused(rig, "\(op.name) while app-control runs a request") { rig.asAppControl { op.act() } }
+        }
+        XCTAssertEqual(rig.sent.refusalReports, [.run, .run])
     }
 
     func testM2_7_theQAInstanceLetsSyntheticInputThrough() {
@@ -530,18 +557,18 @@ final class CommandOfferGestureTests: RunCommandTestCase {
     // MARK: M2-8 Timing, double-clicks, what was under the pointer
 
     func testM2_8_aGestureInTheFirstSecondTheCardIsOnScreenDoesNothingAndWorksAtOneSecond() {
-        let rig = makeOfferCard(settle: false)
+        let rig = makeOfferCard(voiceOver: true, settle: false)
 
         rig.setClock(secondsAfterAppearance: 0.99)
         for op in operations(rig) { op.act() }
         rig.assertNothingHappened("0.99 s after the card appeared")
 
         rig.setClock(secondsAfterAppearance: 1.0)
-        assertAllWorkForAPerson(rig, "at 1.0 s")
+        assertAllWorkForAPerson(rig, "at 1.0 s", includeAccessibility: true)
     }
 
     func testM2_8_aGestureRightAfterOffersWereSwitchedBackOnIsRefusedForASecond() {
-        let rig = makeOfferCard()
+        let rig = makeOfferCard(voiceOver: true)
         rig.offers.setEnabled(false)
         rig.offers.setEnabled(true)
         let switchedOn = rig.clock.date
@@ -553,11 +580,11 @@ final class CommandOfferGestureTests: RunCommandTestCase {
         rig.assertNothingHappened("within a second of switching offers back on")
 
         rig.clock.date = switchedOn.addingTimeInterval(1.0)
-        assertAllWorkForAPerson(rig, "a second after switching on")
+        assertAllWorkForAPerson(rig, "a second after switching on", includeAccessibility: true)
     }
 
     func testM2_8_aGestureRightAfterTheAppReconnectedIsRefusedForASecond() {
-        let rig = makeOfferCard()
+        let rig = makeOfferCard(voiceOver: true)
         rig.offers.connectionChanged(false)
         rig.offers.connectionChanged(true)
         rig.ingest([Fx.offer()])
@@ -570,7 +597,50 @@ final class CommandOfferGestureTests: RunCommandTestCase {
         rig.assertNothingHappened("within a second of reconnecting")
 
         rig.clock.date = reconnected.addingTimeInterval(1.0)
-        assertAllWorkForAPerson(rig, "a second after reconnecting")
+        assertAllWorkForAPerson(rig, "a second after reconnecting", includeAccessibility: true)
+    }
+
+    func testM2_8_aRunControlThatAppearsOnACardAlreadyOnScreenHasItsOwnFirstSecond() {
+        for (name, modifiers) in [("\u{2318}+click", NSEvent.ModifierFlags.command), ("Shift+click", .shift)] {
+            // On screen for 10 s with no record of the offer: a copy-only card.
+            let rig = makeOfferCard(offers: nil, voiceOver: true, settle: false)
+            rig.setClock(secondsAfterAppearance: 10)
+            rig.card.refresh()
+            XCTAssertFalse(rig.card.hasRunControl, "harness: no record, no run control")
+
+            rig.ingest([Fx.offer()])
+            let arrived = rig.clock.date
+            XCTAssertTrue(rig.card.hasRunControl, "harness: the live offer arrived")
+
+            rig.click(modifiers)
+            rig.clock.date = arrived.addingTimeInterval(0.99)
+            rig.click(modifiers)
+            rig.assertNothingHappened("for \(name) within a second of the run control appearing")
+
+            rig.clock.date = arrived.addingTimeInterval(1.0)
+            rig.click(modifiers)
+            if modifiers == .command {
+                XCTAssertEqual(rig.sent.cardOfferStarts.count, 1, "\(name) at +1.0 s runs")
+            } else {
+                XCTAssertEqual(rig.log.reviews.count, 1, "\(name) at +1.0 s opens the review")
+                XCTAssertEqual(rig.sent.anyStartCount, 0)
+            }
+        }
+    }
+
+    func testM2_8_aKeyOrAccessibilityActionRightAfterTheRunControlAppearsDoesNothingEither() {
+        let rig = makeOfferCard(offers: nil, voiceOver: true, settle: false)
+        rig.setClock(secondsAfterAppearance: 10)
+        rig.card.refresh()
+        rig.ingest([Fx.offer()])
+        let arrived = rig.clock.date
+
+        rig.clock.date = arrived.addingTimeInterval(0.99)
+        for op in operations(rig) { op.act() }
+        rig.assertNothingHappened("for any gesture within a second of the run control appearing")
+
+        rig.clock.date = arrived.addingTimeInterval(1.0)
+        assertAllWorkForAPerson(rig, "a second after the run control appeared", includeAccessibility: true)
     }
 
     func testM2_8_theSecondClickOfADoubleClickIsNoGesture() {

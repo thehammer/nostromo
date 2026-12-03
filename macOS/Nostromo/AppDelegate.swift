@@ -471,7 +471,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMe
     /// Terminal > Let Agents Offer Commands to Run: the offers switch (gated, checkable, saved). Off removes the run
     /// control from every command card and tells the daemon.
     @objc func toggleCommandOffers(_ sender: Any?) {
-        guard let view = NSApp.keyWindow?.contentView else {
+        // Any window will do: the gate judges the gesture, not the window (and turning offers off must not beep).
+        guard let view = (NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first)?.contentView else {
             NSSound.beep()
             return
         }

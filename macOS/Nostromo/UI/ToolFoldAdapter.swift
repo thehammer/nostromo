@@ -201,7 +201,13 @@ enum ToolFoldAdapter {
     /// One block as fold input. An exhaustive switch with no `default`: a new `TurnBlock`
     /// case does not compile until it is classified.
     static func foldBlock(_ block: TurnBlock, at index: Int, in turn: ChatTurn) -> FoldBlock {
-        foldBlock(block, parentId: turn.subagentTextParents[index])
+        // The answer of an offered command's tool call ({ok, offer_id, expires_at}) belongs to its card, which has
+        // no group to put it in: it is not drawn (an error stays visible, as for any call).
+        if case .toolResult(let result) = block, !result.isError, let id = result.toolUseId,
+           turn.blocks.contains(where: { $0.toolCall.map { CommandOfferTool.isOffer($0) && $0.parentToolUseId == nil && $0.toolUseId == id } ?? false }) {
+            return .hidden
+        }
+        return foldBlock(block, parentId: turn.subagentTextParents[index])
     }
 
     /// `textParentId`: who said a `.text` block (`ChatTurn.subagentTextParents`).

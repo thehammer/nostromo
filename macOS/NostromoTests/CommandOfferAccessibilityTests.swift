@@ -10,6 +10,9 @@ import AppKit
 //   * VoiceOver reads "Command offered by <agent>, runs in <directory>: <command>". Its default action is "Review
 //     and run" and only reviews; its one custom action, "Run now", runs under the ⌘+click rule. A card with no run
 //     control has neither.
+//   * Both actions work only with VoiceOver on, and never while app-control runs a request. They are not judged by
+//     the app's current event (which an Accessibility press from another process can arrive under): with
+//     VoiceOver off they are refused and reported, even right after a person's click in the window.
 //   * The run icon is not an accessibility element and app-control cannot find or press it; the card's own text
 //     stays readable.
 
@@ -199,17 +202,37 @@ final class CommandOfferAccessibilityTests: RunCommandTestCase {
     // MARK: VoiceOver: the default action reviews
 
     func testM2_12_theDefaultActionIsReviewAndRunAndOnlyReviews() {
-        let rig = makeOfferCard()
+        let rig = makeOfferCard(voiceOver: true)
 
         XCTAssertEqual(rig.card.accessibilityActionDescription(.press), "Review and run")
         XCTAssertTrue(rig.card.accessibilityActionNames().contains(.press))
 
-        makeCurrent(rig.mouse(.leftMouseUp))
         XCTAssertTrue(rig.card.accessibilityPerformPress())
 
         XCTAssertEqual(rig.log.reviews.count, 1)
         XCTAssertTrue(RunViews.sameBytes(rig.log.reviews.first?.command ?? "", Fx.command))
         XCTAssertTrue(rig.sent.frames.isEmpty, "the default action never sends a start: \(rig.sent.frames)")
+    }
+
+    func testM2_12_theDefaultActionWithVoiceOverOffOpensNothingAndIsReportedEvenRightAfterAPersonsClick() {
+        let rig = makeOfferCard(voiceOver: false)
+
+        makeCurrent(rig.mouse(.leftMouseUp))
+        XCTAssertFalse(rig.card.accessibilityPerformPress())
+
+        XCTAssertTrue(rig.log.reviews.isEmpty)
+        XCTAssertEqual(rig.sent.anyStartCount, 0)
+        XCTAssertEqual(rig.sent.refusalReports, [.run])
+    }
+
+    func testM2_12_theDefaultActionIsRefusedAndReportedWhileAppControlRunsARequestEvenWithVoiceOverOn() {
+        let rig = makeOfferCard(voiceOver: true)
+
+        rig.asAppControl { XCTAssertFalse(rig.card.accessibilityPerformPress()) }
+
+        XCTAssertTrue(rig.log.reviews.isEmpty)
+        XCTAssertEqual(rig.sent.anyStartCount, 0)
+        XCTAssertEqual(rig.sent.refusalReports, [.run])
     }
 
     func testM2_12_theDefaultActionNeverRunsEvenForACommandThatIsVisibleInFull() {
@@ -282,14 +305,37 @@ final class CommandOfferAccessibilityTests: RunCommandTestCase {
         XCTAssertTrue(rig.log.reviews.isEmpty)
     }
 
-    func testM2_12_runNowForAPersonsClickWorksEvenWithVoiceOverOff() throws {
+    func testM2_12_runNowWithVoiceOverOffSendsNothingAndIsReportedEvenWhenAFreshPersonsClickIsTheCurrentEvent() throws {
         let rig = makeOfferCard(voiceOver: false)
         let action = try XCTUnwrap(rig.card.accessibilityCustomActions()?.first { $0.name == "Run now" })
 
+        // Another process's Accessibility press arrives while the last real event of the app is a person's click.
         makeCurrent(rig.mouse(.leftMouseUp))
+        XCTAssertEqual(action.handler?(), false)
+
+        XCTAssertEqual(rig.sent.anyStartCount, 0, "\(rig.sent.frames)")
+        XCTAssertTrue(rig.log.reviews.isEmpty)
+        XCTAssertEqual(rig.sent.refusalReports, [.run])
+    }
+
+    func testM2_12_runNowIsRefusedAndReportedWhileAppControlRunsARequestEvenWithVoiceOverOn() throws {
+        let rig = makeOfferCard(voiceOver: true)
+        let action = try XCTUnwrap(rig.card.accessibilityCustomActions()?.first { $0.name == "Run now" })
+
+        rig.asAppControl { XCTAssertEqual(action.handler?(), false) }
+
+        XCTAssertEqual(rig.sent.anyStartCount, 0, "\(rig.sent.frames)")
+        XCTAssertEqual(rig.sent.refusalReports, [.run])
+    }
+
+    func testM2_12_runNowWithVoiceOverOnWorksWithNoEventOfAPersonsAtAll() throws {
+        let rig = makeOfferCard(voiceOver: true)
+        let action = try XCTUnwrap(rig.card.accessibilityCustomActions()?.first { $0.name == "Run now" })
+
         XCTAssertEqual(action.handler?(), true)
 
-        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1)
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1, "\(rig.sent.frames)")
+        XCTAssertTrue(rig.sent.refusalReports.isEmpty)
     }
 
     // MARK: The run icon
