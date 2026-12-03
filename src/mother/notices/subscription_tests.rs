@@ -847,7 +847,6 @@ fn a_closed_focus_is_inert_warned_and_audited_once() {
     // Another meeting of the same series, another announcement: the same
     // subscription is not logged or audited again.
     r.advance(10 * MIN);
-    let announced = r.now();
     cal_read(
         &r,
         vec![
@@ -1073,7 +1072,6 @@ fn a_changed_subscription_to_a_tag_never_seen_warns_and_audits_once_more() {
     // event says again that its focus was never seen.
     r.set_subscriptions_toml(&standup_with_action(v2));
     r.advance(10 * MIN);
-    let announced = r.now();
     cal_read(
         &r,
         vec![
@@ -1277,7 +1275,6 @@ fn quiet_rides_along_off_drops_and_the_global_switch_applies() {
         .expect("a valid change");
     assert_eq!(dropped_for(&r, "focus_off").len(), 1, "{:?}", r.audit());
     r.advance(10 * MIN);
-    let announced = r.now();
     cal_read(
         &r,
         vec![
