@@ -1209,6 +1209,7 @@ final class TrackerPaneViewTests: MouseQueueTestCase {
         "⌘q", "⌘x", "⌘c", "⌘v", "⌘a", "⌘z", "⌘Z",
         "⇧⌘d", "⇧⌘i", "⇧⌘k", "⇧⌘p", "⌥⇧⌘b", "⇧⌘m", "⇧⌘b", "⌥⌘a",
         "⌘t", "⇧⌘t", "⇧⌘w", "⌘f", "⌘g", "⌃⌥⌘n", "⇧⌘j",
+        "⌘h",   // Help ▸ Keyboard Shortcuts… (the generated shortcuts list)
         "⌥⌘\u{F702}", "⌥⌘\u{F703}",
         "⌘0",   // View ▸ Show My PRs (the Mother pane's Overview of my open PRs)
         "⌘;",   // View ▸ Show Sidebar (docs/prds/sidebar-appearance.md)
