@@ -420,6 +420,20 @@ final class ToolsOfflineBadgeViewTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(ratio, 4.5, "contrast \(ratio):1")
     }
 
+    func testTheBadgeTextIsLegibleOnItsFillOverTheTranslucentBarAtEveryPaneOpacity() {
+        // The bar is the chrome wash now: `Theme.bg` at pane opacity over the backdrop as it is drawn.
+        for opacity in [0.5, 0.7, 1.0] {
+            var settings = AppearanceSettings.defaults
+            settings.paneOpacity = opacity
+            let resolved = ResolvedAppearance.resolve(settings, reduceTransparency: false, increaseContrast: false, opaqueForSpeed: [])
+            let bar = AppearanceTestSupport.over(resolved.washColor(for: .chrome),
+                                                 AppearanceTestSupport.drawnBackdrop(LegibilityFloor.systemMaterialAssumed, dim: resolved.drawnDim))
+            let fill = AppearanceTestSupport.over(ToolsOfflineBadgeView.fillColor, bar)
+            let ratio = AppearanceTestSupport.contrast(ToolsOfflineBadgeView.textColor, fill)
+            XCTAssertGreaterThanOrEqual(ratio, 4.5, "pane opacity \(opacity): contrast \(ratio):1")
+        }
+    }
+
     // MARK: Layout
 
     /// A pace-bars-height strip of `width` with a visible badge pinned the way `PaceBarsView` pins it

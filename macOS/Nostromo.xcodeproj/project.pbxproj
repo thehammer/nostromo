@@ -616,6 +616,23 @@
 		SBC03B000000000000000000 /* SettingsWindowController.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBC03F000000000000000000 /* SettingsWindowController.swift */; };
 		SBC03T000000000000000000 /* SettingsWindowController.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBC03F000000000000000000 /* SettingsWindowController.swift */; };
 		SBC04B000000000000000000 /* KeyboardSettingsViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBC04F000000000000000000 /* KeyboardSettingsViewController.swift */; };
+		APA01B000000000000000000 /* PaneAppearance.swift in Sources */ = {isa = PBXBuildFile; fileRef = APA01F000000000000000000 /* PaneAppearance.swift */; };
+		APA01T000000000000000000 /* PaneAppearance.swift in TestSources */ = {isa = PBXBuildFile; fileRef = APA01F000000000000000000 /* PaneAppearance.swift */; };
+		APA02B000000000000000000 /* AppearanceStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = APA02F000000000000000000 /* AppearanceStore.swift */; };
+		APA02T000000000000000000 /* AppearanceStore.swift in TestSources */ = {isa = PBXBuildFile; fileRef = APA02F000000000000000000 /* AppearanceStore.swift */; };
+		APA03B000000000000000000 /* PaneWashView.swift in Sources */ = {isa = PBXBuildFile; fileRef = APA03F000000000000000000 /* PaneWashView.swift */; };
+		APA03T000000000000000000 /* PaneWashView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = APA03F000000000000000000 /* PaneWashView.swift */; };
+		APA04B000000000000000000 /* AppearanceBackdropView.swift in Sources */ = {isa = PBXBuildFile; fileRef = APA04F000000000000000000 /* AppearanceBackdropView.swift */; };
+		APA04T000000000000000000 /* AppearanceBackdropView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = APA04F000000000000000000 /* AppearanceBackdropView.swift */; };
+		APA05B000000000000000000 /* AppearanceSettingsViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = APA05F000000000000000000 /* AppearanceSettingsViewController.swift */; };
+		APA05T000000000000000000 /* AppearanceSettingsViewController.swift in TestSources */ = {isa = PBXBuildFile; fileRef = APA05F000000000000000000 /* AppearanceSettingsViewController.swift */; };
+		APA06B000000000000000000 /* AppearanceTestSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = APA06F000000000000000000 /* AppearanceTestSupport.swift */; };
+		APA07B000000000000000000 /* PaneAppearanceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = APA07F000000000000000000 /* PaneAppearanceTests.swift */; };
+		APA08B000000000000000000 /* AppearanceStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = APA08F000000000000000000 /* AppearanceStoreTests.swift */; };
+		APA09B000000000000000000 /* AppearanceLayoutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = APA09F000000000000000000 /* AppearanceLayoutTests.swift */; };
+		APA10B000000000000000000 /* AppearanceWiringTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = APA10F000000000000000000 /* AppearanceWiringTests.swift */; };
+		APA11B000000000000000000 /* TerminalWashTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = APA11F000000000000000000 /* TerminalWashTests.swift */; };
+		APA12B000000000000000000 /* AppearanceSettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = APA12F000000000000000000 /* AppearanceSettingsTests.swift */; };
 		SBC04T000000000000000000 /* KeyboardSettingsViewController.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBC04F000000000000000000 /* KeyboardSettingsViewController.swift */; };
 		SBC05B000000000000000000 /* ShortcutRecorderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBC05F000000000000000000 /* ShortcutRecorderView.swift */; };
 		SBC05T000000000000000000 /* ShortcutRecorderView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBC05F000000000000000000 /* ShortcutRecorderView.swift */; };
@@ -1435,6 +1452,18 @@
 		SBC02F000000000000000000 /* ShortcutSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutSettings.swift; sourceTree = "<group>"; };
 		SBC03F000000000000000000 /* SettingsWindowController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsWindowController.swift; sourceTree = "<group>"; };
 		SBC04F000000000000000000 /* KeyboardSettingsViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardSettingsViewController.swift; sourceTree = "<group>"; };
+		APA01F000000000000000000 /* PaneAppearance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaneAppearance.swift; sourceTree = "<group>"; };
+		APA02F000000000000000000 /* AppearanceStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceStore.swift; sourceTree = "<group>"; };
+		APA03F000000000000000000 /* PaneWashView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaneWashView.swift; sourceTree = "<group>"; };
+		APA04F000000000000000000 /* AppearanceBackdropView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceBackdropView.swift; sourceTree = "<group>"; };
+		APA05F000000000000000000 /* AppearanceSettingsViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceSettingsViewController.swift; sourceTree = "<group>"; };
+		APA06F000000000000000000 /* AppearanceTestSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceTestSupport.swift; sourceTree = "<group>"; };
+		APA07F000000000000000000 /* PaneAppearanceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaneAppearanceTests.swift; sourceTree = "<group>"; };
+		APA08F000000000000000000 /* AppearanceStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceStoreTests.swift; sourceTree = "<group>"; };
+		APA09F000000000000000000 /* AppearanceLayoutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceLayoutTests.swift; sourceTree = "<group>"; };
+		APA10F000000000000000000 /* AppearanceWiringTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceWiringTests.swift; sourceTree = "<group>"; };
+		APA11F000000000000000000 /* TerminalWashTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalWashTests.swift; sourceTree = "<group>"; };
+		APA12F000000000000000000 /* AppearanceSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceSettingsTests.swift; sourceTree = "<group>"; };
 		SBC05F000000000000000000 /* ShortcutRecorderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutRecorderView.swift; sourceTree = "<group>"; };
 		SBC20F000000000000000000 /* KeyShortcutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyShortcutTests.swift; sourceTree = "<group>"; };
 		SBC21F000000000000000000 /* ShortcutRulesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutRulesTests.swift; sourceTree = "<group>"; };
@@ -1869,8 +1898,20 @@
 				SBC03F000000000000000000 /* SettingsWindowController.swift */,
 				SBC04F000000000000000000 /* KeyboardSettingsViewController.swift */,
 				SBC05F000000000000000000 /* ShortcutRecorderView.swift */,
+				APA05F000000000000000000 /* AppearanceSettingsViewController.swift */,
 			);
 			path = Settings;
+			sourceTree = "<group>";
+		};
+		APA00000000000000000G001 /* Appearance */ = {
+			isa = PBXGroup;
+			children = (
+				APA01F000000000000000000 /* PaneAppearance.swift */,
+				APA02F000000000000000000 /* AppearanceStore.swift */,
+				APA03F000000000000000000 /* PaneWashView.swift */,
+				APA04F000000000000000000 /* AppearanceBackdropView.swift */,
+			);
+			path = Appearance;
 			sourceTree = "<group>";
 		};
 		AP0000000000000000002001 /* Approvals */ = {
@@ -1974,6 +2015,7 @@
 				PP000000000000000000004 /* ActivityTickerView.swift */,
 				AP0000000000000000002001 /* Approvals */,
 				SBC00000000000000000G001 /* Settings */,
+				APA00000000000000000G001 /* Appearance */,
 				ZZ0000000000000000M20090 /* Model */,
 				ZZ0000000000000000BA9000 /* Background */,
 				AA0000020000000000000021 /* Views */,
@@ -2234,6 +2276,13 @@
 				RT0000000000000000000021 /* ReviewPaneAccessibilityTests.swift */,
 				SBA000000000000000000F11 /* SidebarModelTests.swift */,
 				SBA000000000000000000F12 /* SidebarLayoutTests.swift */,
+				APA06F000000000000000000 /* AppearanceTestSupport.swift */,
+				APA07F000000000000000000 /* PaneAppearanceTests.swift */,
+				APA08F000000000000000000 /* AppearanceStoreTests.swift */,
+				APA09F000000000000000000 /* AppearanceLayoutTests.swift */,
+				APA10F000000000000000000 /* AppearanceWiringTests.swift */,
+				APA11F000000000000000000 /* TerminalWashTests.swift */,
+				APA12F000000000000000000 /* AppearanceSettingsTests.swift */,
 				SBA000000000000000000F13 /* SidebarGlassContrastTests.swift */,
 				SBA000000000000000000F14 /* SidebarMenuTests.swift */,
 				SBC20F000000000000000000 /* KeyShortcutTests.swift */,
@@ -2796,6 +2845,11 @@
 				SBC02B000000000000000000 /* ShortcutSettings.swift in Sources */,
 				SBC03B000000000000000000 /* SettingsWindowController.swift in Sources */,
 				SBC04B000000000000000000 /* KeyboardSettingsViewController.swift in Sources */,
+				APA01B000000000000000000 /* PaneAppearance.swift in Sources */,
+				APA02B000000000000000000 /* AppearanceStore.swift in Sources */,
+				APA03B000000000000000000 /* PaneWashView.swift in Sources */,
+				APA04B000000000000000000 /* AppearanceBackdropView.swift in Sources */,
+				APA05B000000000000000000 /* AppearanceSettingsViewController.swift in Sources */,
 				SBC05B000000000000000000 /* ShortcutRecorderView.swift in Sources */,
 				ZP0000000000000000000012 /* PlacementMachine.swift in Sources */,
 				ZP0000000000000000000013 /* WindowPlacementLog.swift in Sources */,
@@ -3088,6 +3142,11 @@
 				SBC02T000000000000000000 /* ShortcutSettings.swift in TestSources */,
 				SBC03T000000000000000000 /* SettingsWindowController.swift in TestSources */,
 				SBC04T000000000000000000 /* KeyboardSettingsViewController.swift in TestSources */,
+				APA01T000000000000000000 /* PaneAppearance.swift in TestSources */,
+				APA02T000000000000000000 /* AppearanceStore.swift in TestSources */,
+				APA03T000000000000000000 /* PaneWashView.swift in TestSources */,
+				APA04T000000000000000000 /* AppearanceBackdropView.swift in TestSources */,
+				APA05T000000000000000000 /* AppearanceSettingsViewController.swift in TestSources */,
 				SBC05T000000000000000000 /* ShortcutRecorderView.swift in TestSources */,
 				ZP0000000000000000000022 /* PlacementMachine.swift in TestSources */,
 				ZP0000000000000000000023 /* WindowPlacementLog.swift in TestSources */,
@@ -3393,6 +3452,13 @@
 				RT0000000000000000000022 /* ReviewPaneAccessibilityTests.swift in Sources */,
 				SBA000000000000000000B11 /* SidebarModelTests.swift in Sources */,
 				SBA000000000000000000B12 /* SidebarLayoutTests.swift in Sources */,
+				APA06B000000000000000000 /* AppearanceTestSupport.swift in Sources */,
+				APA07B000000000000000000 /* PaneAppearanceTests.swift in Sources */,
+				APA08B000000000000000000 /* AppearanceStoreTests.swift in Sources */,
+				APA09B000000000000000000 /* AppearanceLayoutTests.swift in Sources */,
+				APA10B000000000000000000 /* AppearanceWiringTests.swift in Sources */,
+				APA11B000000000000000000 /* TerminalWashTests.swift in Sources */,
+				APA12B000000000000000000 /* AppearanceSettingsTests.swift in Sources */,
 				SBA000000000000000000B13 /* SidebarGlassContrastTests.swift in Sources */,
 				SBA000000000000000000B14 /* SidebarMenuTests.swift in Sources */,
 				SBC20B000000000000000000 /* KeyShortcutTests.swift in Sources */,

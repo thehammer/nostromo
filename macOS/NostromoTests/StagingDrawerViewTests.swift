@@ -428,6 +428,16 @@ final class StagingDrawerViewTests: MouseQueueTestCase {
         XCTAssertNil(host.stripButton?.layer?.animation(forKey: "staging-pulse"), "no animation under reduce motion")
     }
 
+    func testTheDrawerPaintsNoFillOfItsOwnSoThePanesWashShowsThroughIt() {
+        let (_, host) = readyHost()
+        let fill = host.drawer.layer?.backgroundColor
+        XCTAssertTrue(fill == nil || fill!.alpha == 0,
+                      "a fill here would sit over the terminal pane's wash and read as a different grey (\(String(describing: fill)))")
+        host.drawer.setCollapsed(true)
+        let collapsed = host.drawer.layer?.backgroundColor
+        XCTAssertTrue(collapsed == nil || collapsed!.alpha == 0, "nor collapsed to its strip")
+    }
+
     func testAnExpandedDrawerDoesNotPulseForANewEntry() {
         let (rig, host) = readyHost()
 

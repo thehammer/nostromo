@@ -121,7 +121,7 @@ final class StagingDrawerView: NSView, TerminalPixelSource {
         self.userHeight = Self.rememberedHeights[paneKey]
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.backgroundColor = Theme.bgBar.cgColor
+        layer?.backgroundColor = nil   // a strip of the terminal pane: the pane's wash shows
         layer?.masksToBounds = true
         isHidden = true
         setAccessibilityIdentifier("staging-drawer")
