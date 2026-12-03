@@ -126,6 +126,9 @@ enum ShortcutCatalog {
             entry("In the Settings window", esc, [], "Close the window", "SettingsWindowController.swift"),
             entry("In the Approvals and Approval Rules windows", esc, [], "Close the window",
                   "ApprovalsWindowController.swift", "PersistedRulesView.swift"),
+            entry("In message text with links", tab, [], "Focus the next link", "MarkdownCardView.swift"),
+            entry("In message text with links", tab, shift, "Focus the previous link", "MarkdownCardView.swift"),
+            entry("In message text with links", ret, [], "Open the focused link", "MarkdownCardView.swift"),
             entry("In a list or table", ret, [], "Open or choose the selected row",
                   "WorkListView.swift", "FredSurfaceView.swift", "McpPanel.swift"),
         ]
@@ -164,6 +167,7 @@ enum ShortcutCatalog {
         "UI/DecisionSheet.swift": sheetButtons,
         "UI/RenameFocusSheet.swift": sheetButtons,
         "UI/NewFocus/ResumeTabView.swift": sheetButtons,
+        "UI/Views/LinkMismatchSheet.swift": sheetButtons,
         "UI/Mother/AuthoredPrMergeViews.swift": sheetButtons,
         "UI/Mother/AuthoredPrHandoffViews.swift": sheetButtons + " (the pickers also take Return on a row)",
         "UI/Terminal/NewRemoteShellSheet.swift": sheetButtons,
