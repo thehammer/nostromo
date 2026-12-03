@@ -22,7 +22,7 @@ final class MergedUserBubblesView: NSView {
     /// What VoiceOver reads for the group; each bubble reads its own full text inside it.
     static func accessibilityGroupLabel(count: Int) -> String { "Sent together, \(count) messages" }
 
-    init(parts: [String]) {
+    init(parts: [String], linksEnabled: Bool = false) {
         super.init(frame: .zero)
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -37,7 +37,7 @@ final class MergedUserBubblesView: NSView {
             stack.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
         for part in parts {
-            let bubble = UserBubbleView(text: part)
+            let bubble = UserBubbleView(text: part, linksEnabled: linksEnabled)
             bubbles.append(bubble)
             stack.addArrangedSubview(bubble)
             bubble.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true

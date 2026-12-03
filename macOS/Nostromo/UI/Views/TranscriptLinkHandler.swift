@@ -24,11 +24,15 @@ final class TranscriptLinkHandler {
     /// Act on a link in `view`. `visibleText` is the link's own text and `readAs` that text with the
     /// characters touching it (nil when unknown); a link whose text is itself the address never mismatches. Always reports the click as
     /// handled so the text view never opens anything itself.
+    ///
+    /// `fromContextMenu`: the link was chosen from a context menu (Open Link), whose event is the menu's
+    /// and not the card's window's: the gate takes it as a menu pick. Every other check stands, and the
+    /// sheet still applies.
     @discardableResult
     func activate(link: Any, visibleText: String?, readAs: String? = nil, in view: NSView,
-                  event: NSEvent? = NSApp.currentEvent) -> Bool {
+                  event: NSEvent? = NSApp.currentEvent, fromContextMenu: Bool = false) -> Bool {
         guard case .open(let url) = TranscriptLinkPolicy.disposition(forLink: link),
-              isPerson(event, control: view) else { return true }
+              isPerson(event, control: view, contextMenu: fromContextMenu) else { return true }
         // Asked first: a user name before the host; the link's own text, then the text read around it,
         // naming another place; a local or numeric address.
         let target = url.absoluteString
@@ -79,8 +83,9 @@ final class TranscriptLinkHandler {
         return (value, text.substring(with: range), text.substring(with: NSRange(location: start, length: end - start)))
     }
 
-    private func isPerson(_ event: NSEvent?, control: NSView) -> Bool {
-        if case .human = HumanGesture.permit(event, control: control, voiceOverEnabled: voiceOverEnabled,
+    private func isPerson(_ event: NSEvent?, control: NSView, contextMenu: Bool = false) -> Bool {
+        if case .human = HumanGesture.permit(event, control: control, menuSelection: contextMenu,
+                                             contextMenuPick: contextMenu, voiceOverEnabled: voiceOverEnabled,
                                              allowsSynthetic: allowsSynthetic, now: now) { return true }
         return false
     }

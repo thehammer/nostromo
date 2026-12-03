@@ -203,7 +203,7 @@ final class TranscriptLinkClickTests: MouseQueueTestCase {
 
     func testUserBubbleLinksBareURLsAndAddressesAndKeepsItsText() {
         let text = "see https://example.com/x or ops@example.com thanks"
-        let bubble = UserBubbleView(text: text)
+        let bubble = UserBubbleView(text: text, linksEnabled: true)
         XCTAssertEqual(bubble.shownText, text)
         XCTAssertEqual(bubble.shownAttributedText.string, text)
         XCTAssertEqual(linkTexts(bubble.shownAttributedText), ["https://example.com/x", "ops@example.com"])
@@ -211,14 +211,14 @@ final class TranscriptLinkClickTests: MouseQueueTestCase {
     }
 
     func testUserBubbleWithoutLinksIsPlain() {
-        let bubble = UserBubbleView(text: "nothing to click here, README.md or file:///etc/passwd")
+        let bubble = UserBubbleView(text: "nothing to click here, README.md or file:///etc/passwd", linksEnabled: true)
         assertNoLink(bubble.shownAttributedText, "plain bubble")
         XCTAssertNil(bubble.linkHandler)
     }
 
     func testClickOnALinkInAUserBubbleOpensItThroughTheFieldEditor() throws {
         let window = offscreen()
-        let bubble = UserBubbleView(text: "see https://example.com/x or ops@example.com")
+        let bubble = UserBubbleView(text: "see https://example.com/x or ops@example.com", linksEnabled: true)
         bubble.frame = NSRect(x: 0, y: 0, width: 400, height: 60)
         window.contentView!.addSubview(bubble)
         bubble.layoutSubtreeIfNeeded()

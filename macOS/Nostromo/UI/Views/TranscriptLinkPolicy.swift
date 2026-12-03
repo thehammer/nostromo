@@ -248,24 +248,33 @@ enum TranscriptLinkPolicy {
     static func displayTarget(_ url: URL) -> (text: String, hostRange: NSRange?) {
         let whole = url.absoluteString
         if url.scheme?.lowercased() == "mailto" {
-            let ns = whole as NSString
+            let shown = displayText(whole)
+            let ns = shown as NSString
             let at = ns.range(of: "@")
-            guard at.location != NSNotFound else { return (whole, nil) }
+            guard at.location != NSNotFound else { return (shown, nil) }
             var end = ns.length
             for stop in ["?", ","] {
                 let r = ns.range(of: stop, range: NSRange(location: at.location, length: ns.length - at.location))
                 if r.location != NSNotFound { end = min(end, r.location) }
             }
             let start = at.location + 1
-            return (whole, NSRange(location: start, length: end - start))
+            return (shown, NSRange(location: start, length: end - start))
         }
         guard let components = URLComponents(string: whole), let hostRange = components.rangeOfHost,
-              let host = components.host else { return (whole, nil) }
-        let shown = displayHost(host)
-        let prefix = String(whole[..<hostRange.lowerBound])
-        let text = prefix + shown + String(whole[hostRange.upperBound...])
-        return (text, NSRange(location: (prefix as NSString).length, length: (shown as NSString).length))
+              let host = components.host else { return (displayText(whole), nil) }
+        // The scheme and the host are shown in full, always. A non-ASCII host has its `xn--` form beside
+        // it. Only the path, query and fragment give way, so a long address never loses its end of host.
+        let shown = displayText(displayHost(host))
+        let ascii = asciiHost(unicodeHost(host))
+        let note = shown == ascii ? "" : " (\(ascii))"
+        let prefix = displayText(String(whole[..<hostRange.lowerBound]))
+        var tail = displayText(String(whole[hostRange.upperBound...]))
+        if tail.count > maxHoverTail { tail = String(tail.prefix(maxHoverTail)) + "\u{2026}" }
+        return (prefix + shown + note + tail, NSRange(location: (prefix as NSString).length, length: (shown as NSString).length))
     }
+
+    /// The most of a web address after its host (port, path, query, fragment) the hover shows.
+    static let maxHoverTail = 80
 
     /// The host of an openable web URL, or nil.
     static func host(of url: URL) -> String? {

@@ -453,6 +453,7 @@
 		LK0000000000000000000131 /* TranscriptLinkPolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = LK0000000000000000000130 /* TranscriptLinkPolicyTests.swift */; };
 		LK0000000000000000000141 /* TranscriptLinkClickTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = LK0000000000000000000140 /* TranscriptLinkClickTests.swift */; };
 		LK0000000000000000000151 /* TranscriptLinkAccessibilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = LK0000000000000000000150 /* TranscriptLinkAccessibilityTests.swift */; };
+		LK0000000000000000000161 /* TranscriptLinkFixupTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = LK0000000000000000000160 /* TranscriptLinkFixupTests.swift */; };
 		ZZ0000000000000000FC0201 /* CodeCopyButtonTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000FC0200 /* CodeCopyButtonTests.swift */; };
 		ZZ0000000000000000FC0211 /* InlineCodeCopyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000FC0210 /* InlineCodeCopyTests.swift */; };
 		ZZ0000000000000000TF0801 /* ToolFoldScrollTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000TF0800 /* ToolFoldScrollTests.swift */; };
@@ -1273,6 +1274,7 @@
 		LK0000000000000000000130 /* TranscriptLinkPolicyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptLinkPolicyTests.swift; sourceTree = "<group>"; };
 		LK0000000000000000000140 /* TranscriptLinkClickTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptLinkClickTests.swift; sourceTree = "<group>"; };
 		LK0000000000000000000150 /* TranscriptLinkAccessibilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptLinkAccessibilityTests.swift; sourceTree = "<group>"; };
+		LK0000000000000000000160 /* TranscriptLinkFixupTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptLinkFixupTests.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000FC0200 /* CodeCopyButtonTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodeCopyButtonTests.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000FC0210 /* InlineCodeCopyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InlineCodeCopyTests.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000TF0800 /* ToolFoldScrollTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolFoldScrollTests.swift; sourceTree = "<group>"; };
@@ -2066,6 +2068,7 @@
 				LK0000000000000000000130 /* TranscriptLinkPolicyTests.swift */,
 				LK0000000000000000000140 /* TranscriptLinkClickTests.swift */,
 				LK0000000000000000000150 /* TranscriptLinkAccessibilityTests.swift */,
+				LK0000000000000000000160 /* TranscriptLinkFixupTests.swift */,
 				ZZ0000000000000000FC0200 /* CodeCopyButtonTests.swift */,
 				ZZ0000000000000000FC0210 /* InlineCodeCopyTests.swift */,
 				ZZ0000000000000000TF0800 /* ToolFoldScrollTests.swift */,
@@ -3206,6 +3209,7 @@
 				LK0000000000000000000131 /* TranscriptLinkPolicyTests.swift in Sources */,
 				LK0000000000000000000141 /* TranscriptLinkClickTests.swift in Sources */,
 				LK0000000000000000000151 /* TranscriptLinkAccessibilityTests.swift in Sources */,
+				LK0000000000000000000161 /* TranscriptLinkFixupTests.swift in Sources */,
 				ZZ0000000000000000FC0201 /* CodeCopyButtonTests.swift in Sources */,
 				ZZ0000000000000000FC0211 /* InlineCodeCopyTests.swift in Sources */,
 				ZZ0000000000000000TF0801 /* ToolFoldScrollTests.swift in Sources */,

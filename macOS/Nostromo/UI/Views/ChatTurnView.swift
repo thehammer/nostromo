@@ -455,25 +455,25 @@ class ChatTurnView: NSView, TurnIsland, ElapsedTicking {
             wakeMarker = marker
             bubbleWidthConstraint = attachIsland(marker, width: slotWidth())
         // Several messages the daemon merged into one turn: one bubble each, then "sent together".
-        // (No origin, so it is never a terminal delivery or a marker.) An AskQuestion answer queued
+        // (No origin, so it is never a terminal delivery or a marker; its links are live.) An AskQuestion answer queued
         // behind a running turn can merge with a typed message: only the part(s) that are confirm
         // replies are hidden (the card's chosen-state already shows them), the others are drawn,
         // with the caption only when two or more are.
         } else if turn.userParts.count >= 2 {
             let shown = turn.userParts.filter { !$0.contains(Self.confirmReplySentinel) }
             if shown.count >= 2 {
-                let merged = MergedUserBubblesView(parts: shown)
+                let merged = MergedUserBubblesView(parts: shown, linksEnabled: turn.origin == nil)
                 mergedBubbles = merged
                 bubbleWidthConstraint = attachIsland(merged, width: slotWidth())
             } else if let only = shown.first {
-                let bubble = UserBubbleView(text: only, imageURLs: turn.imageURLs)
+                let bubble = UserBubbleView(text: only, imageURLs: turn.imageURLs, linksEnabled: turn.origin == nil)
                 self.bubble = bubble
                 bubbleWidthConstraint = attachIsland(bubble, width: Self.bubbleWidth(paneWidth: islandWidth, imageOnly: false))
             }
         // The sentinel only ever marks a confirm-card reply, which has no terminal origin: on a
         // terminal-origin turn it is just text, and hiding it would hide what the agent received.
         } else if let bubbleText, turn.hasTerminalOrigin || !turn.userInput.contains(Self.confirmReplySentinel) {
-            let bubble = UserBubbleView(text: bubbleText, imageURLs: turn.imageURLs)
+            let bubble = UserBubbleView(text: bubbleText, imageURLs: turn.imageURLs, linksEnabled: turn.origin == nil)
             self.bubble = bubble
             bubbleIsImageOnly = bubbleText == ChatSession.imageOnlyText && !turn.imageURLs.isEmpty
             bubbleWidthConstraint = attachIsland(bubble,
@@ -1521,7 +1521,9 @@ class UserBubbleView: NSView {
     /// What a click on a link in the message does; nil when the message has no link. Exists for tests.
     var linkHandler: TranscriptLinkHandler? { label.linkHandler }
 
-    init(text: String, imageURLs: [URL] = []) {
+    /// `linksEnabled`: bare URLs and addresses in the text are links. Only for words the operator typed
+    /// (`turn.origin == nil`); text the daemon wrote for a followed terminal is never clickable.
+    init(text: String, imageURLs: [URL] = [], linksEnabled: Bool = false) {
         self.imageURLs = imageURLs
         label = CopyMenuTextField(labelWithString: text)
         label.isSelectable = true   // copyable: text in the transcript must be selectable
@@ -1535,7 +1537,7 @@ class UserBubbleView: NSView {
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         label.translatesAutoresizingMaskIntoConstraints = false
         // Bare URLs and addresses in what the operator wrote are links. Plain text stays a plain string.
-        let detected = TranscriptLinkPolicy.detect(in: text)
+        let detected = linksEnabled ? TranscriptLinkPolicy.detect(in: text) : []
         if !detected.isEmpty {
             label.attributedStringValue = Self.linkedText(text, detected)
             label.linkHandler = TranscriptLinkHandler()
@@ -1973,11 +1975,28 @@ final class CopyMenuFieldEditor: NSTextView {
         handler.activate(link: link, visibleText: found?.text, readAs: found?.readAs, in: self, event: NSApp.currentEvent)
     }
 
+    /// A label with links never previews one (force click, Look Up): that would load the target with no gate
+    /// and no sheet.
+    override func quickLook(with event: NSEvent) {
+        guard ((delegate as AnyObject?) as? CopyMenuTextField)?.linkHandler == nil else { return }
+        super.quickLook(with: event)
+    }
+
     override func menu(for event: NSEvent) -> NSMenu? {
-        guard let custom = ((delegate as AnyObject?) as? CopyMenuTextField)?.menuProvider?() else { return super.menu(for: event) }
+        guard let custom = ((delegate as AnyObject?) as? CopyMenuTextField)?.menuProvider?() else { return menuWithoutOpenLink(for: event) }
         custom.insertItem(NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: ""), at: 0)
         custom.insertItem(.separator(), at: 1)
         return custom
+    }
+
+    /// AppKit's own menu. Its "Open Link" would open through `clicked(onLink:)` with the menu's event, which the
+    /// gate refuses without a word; on a link of a label with a link handler the item is left out (a click opens it).
+    private func menuWithoutOpenLink(for event: NSEvent) -> NSMenu? {
+        let menu = super.menu(for: event)
+        guard let menu, ((delegate as AnyObject?) as? CopyMenuTextField)?.linkHandler != nil,
+              linkHit(atViewPoint: convert(event.locationInWindow, from: nil)) != nil else { return menu }
+        for (position, item) in menu.items.enumerated().reversed() where item.isOpenLinkItem { menu.removeItem(at: position) }
+        return menu
     }
 }
 

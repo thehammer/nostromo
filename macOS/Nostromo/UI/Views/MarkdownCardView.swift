@@ -293,7 +293,9 @@ enum MarkdownRenderer {
         pattern: #"(\*\*|\*|__|_)(`[^`\n]+`)\1"#
     )
 
-    private static let linkRegex = try? NSRegularExpression(pattern: #"\[[^\]\n]*\]\([^)\n]*\)"#)
+    /// A Markdown link, for keeping code inside one from being copyable. Bounded like `markdownLinkRegex`:
+    /// untrusted text with a wall of `[` must not make the scan quadratic.
+    private static let linkRegex = try? NSRegularExpression(pattern: #"\[[^\]\n]{0,512}\]\([^)\n]{0,2064}\)"#)
 
     private static func applyInlineSpans(to str: NSMutableAttributedString, baseFont: NSFont) {
         if let rx = emphasizedCodeRegex {
@@ -316,8 +318,8 @@ enum MarkdownRenderer {
 
         var spans: [Span] = []
         var linkRanges: [NSRange] = []
-        linkRegex?.enumerateMatches(in: text, range: full) { m, _, _ in
-            if let m { linkRanges.append(m.range) }
+        if let rx = linkRegex {
+            for m in linkMatches(rx, in: text, limit: 2000) { linkRanges.append(m.range) }
         }
         // Links already made from Markdown: code inside one is not copyable either.
         str.enumerateAttribute(linkTargetKey, in: full) { value, range, _ in
@@ -427,6 +429,40 @@ enum MarkdownRenderer {
     private static let markdownLinkRegex = try? NSRegularExpression(
         pattern: #"\[([^\]\n]{0,512})\]\(((?:[^()\s]|\([^()\s]*\)){0,\#(TranscriptLinkPolicy.maxURLLength + 16)})\)"#)
 
+    /// The `[text](target)` matches of `rx` (a pattern that starts with `[` and has `](` after the label), in
+    /// order, at most `limit`. Found from each `](`, looking back at most 512 characters for the leftmost `[`
+    /// with no `]` or line break between: one pass over the text, never a scan from every `[` of a wall of
+    /// them (which ICU takes seconds for at 50,000 characters).
+    private static func linkMatches(_ rx: NSRegularExpression, in text: String, limit: Int) -> [NSTextCheckingResult] {
+        let ns = text as NSString
+        var results: [NSTextCheckingResult] = []
+        var lastEnd = 0
+        var search = NSRange(location: 0, length: ns.length)
+        while results.count < limit {
+            let found = ns.range(of: "](", options: .literal, range: search)
+            guard found.location != NSNotFound else { break }
+            search = NSRange(location: found.location + 2, length: ns.length - found.location - 2)
+            let floor = max(found.location - 513, lastEnd)
+            var start = -1
+            var i = found.location - 1
+            while i >= floor {
+                let unit = ns.character(at: i)
+                if unit == 0x5D || unit == 0x0A { break }   // ] or newline
+                if unit == 0x5B { start = i }                  // [
+                i -= 1
+            }
+            guard start >= 0,
+                  let match = rx.firstMatch(in: text, options: .anchored,
+                                            range: NSRange(location: start, length: ns.length - start))
+            else { continue }
+            results.append(match)
+            lastEnd = NSMaxRange(match.range)
+            // The next `](` to look for is after this match's end.
+            if search.location < lastEnd { search = NSRange(location: lastEnd, length: ns.length - lastEnd) }
+        }
+        return results
+    }
+
     /// Replace each `[text](target)` whose target the policy allows with `text`, marked as a link.
     /// A disallowed target leaves the Markdown as literal text, and so does a link written inside
     /// inline code.
@@ -436,7 +472,7 @@ enum MarkdownRenderer {
         let ns = text as NSString
         let full = NSRange(location: 0, length: ns.length)
         let codeRanges = inlineCodeRegex?.matches(in: text, range: full).map(\.range) ?? []
-        for match in rx.matches(in: text, range: full).reversed() {
+        for match in linkMatches(rx, in: text, limit: TranscriptLinkPolicy.maxLinksPerText).reversed() {
             let label = match.range(at: 1)
             let target = match.range(at: 2)
             guard label.length > 0, !isImage(match.range, in: ns) else { continue }
@@ -456,7 +492,7 @@ enum MarkdownRenderer {
         if !TranscriptLinkPolicy.detect(in: text).isEmpty { return true }
         guard text.contains("]("), let rx = markdownLinkRegex else { return false }
         let ns = text as NSString
-        return rx.matches(in: text, range: NSRange(location: 0, length: ns.length)).contains { match in
+        return linkMatches(rx, in: text, limit: TranscriptLinkPolicy.maxLinksPerText).contains { match in
             if case .open = TranscriptLinkPolicy.disposition(for: ns.substring(with: match.range(at: 2))) { return true }
             return false
         }
@@ -540,7 +576,7 @@ final class MarkdownCardView: NSView, NSTextViewDelegate {
     // TextKit 1 on purpose: the card is measured by an `NSLayoutManager` stack and
     // `NSTextBlock` (code block background) is TextKit 1 only; render and measure
     // must use the same engine.
-    private let textView = NSTextView(usingTextLayoutManager: false)
+    private let textView = MarkdownCardTextView(usingTextLayoutManager: false)
     private let markdown: String
     private let padding: CGFloat = 12
     /// Width the current `intrinsicContentSize` was computed for.
@@ -679,6 +715,14 @@ final class MarkdownCardView: NSView, NSTextViewDelegate {
         textView.textContainer?.lineFragmentPadding = 0
         textView.translatesAutoresizingMaskIntoConstraints = true
         textView.delegate = self
+        // Links come from our policy and nowhere else: no data detector, no automatic link detection.
+        textView.isAutomaticLinkDetectionEnabled = false
+        textView.isAutomaticDataDetectionEnabled = false
+        textView.enabledTextCheckingTypes = 0
+        // The context menu's Open Link goes through the same gate and sheet as a click.
+        textView.onOpenLink = { [weak self] link, index in
+            self?.activateLink(link, at: index, event: NSApp.currentEvent, fromContextMenu: true)
+        }
         textView.linkTextAttributes = [
             .foregroundColor: Theme.cornflower,
             .underlineStyle: NSUnderlineStyle.single.rawValue,
@@ -1049,6 +1093,8 @@ final class MarkdownCardView: NSView, NSTextViewDelegate {
         return linkFragmentRect(linkRanges[index]).map { NSPoint(x: $0.minX + 2, y: $0.midY) }
     }
 
+    // The one place a link click is claimed. A click on a link is the link's; a future ⌘+click on a
+    // run icon (Run Command) is a different view's and must not pass through here.
     func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
         activateLink(link, at: charIndex, event: NSApp.currentEvent)
     }
@@ -1056,9 +1102,10 @@ final class MarkdownCardView: NSView, NSTextViewDelegate {
     /// A click (or Return) on the link at `index`: the handler gates it, checks the text against the
     /// target and opens it.
     @discardableResult
-    func activateLink(_ link: Any, at index: Int, event: NSEvent?) -> Bool {
+    func activateLink(_ link: Any, at index: Int, event: NSEvent?, fromContextMenu: Bool = false) -> Bool {
         let found = textView.textStorage.flatMap { TranscriptLinkHandler.link(in: $0, at: index) }
-        return linkHandler.activate(link: link, visibleText: found?.text, readAs: found?.readAs, in: textView, event: event)
+        return linkHandler.activate(link: link, visibleText: found?.text, readAs: found?.readAs, in: textView,
+                                    event: event, fromContextMenu: fromContextMenu)
     }
 
     /// Show the real target under a hovered link, host emphasised (`nil` hides it).
@@ -1075,14 +1122,22 @@ final class MarkdownCardView: NSView, NSTextViewDelegate {
         let label = linkHoverLabel ?? Self.makeLinkHoverLabel()
         linkHoverLabel = label
         label.attributedStringValue = Self.hoverText(target.text, hostRange: target.hostRange)
-        label.sizeToFit()
-        let size = NSSize(width: min(label.frame.width + 12, max(bounds.width, 1)), height: label.frame.height + 6)
+        // As wide as the text needs, at most the card; past that it wraps (by character, so even a host
+        // wider than the card shows whole) and never truncates.
+        let inset: CGFloat = 12
+        let width = max(bounds.width, 1)
+        let wanted = label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width - inset, height: .greatestFiniteMagnitude))
+            ?? label.intrinsicContentSize
+        let size = NSSize(width: min(wanted.width + inset, width), height: wanted.height + 6)
         let x = min(max(hit.rect.minX, 0), max(bounds.width - size.width, 0))
         // Below the link's line; above it when that would leave the card.
         let below = hit.rect.minY - size.height - 2
         label.frame = NSRect(x: x, y: below >= 0 ? below : hit.rect.maxY + 2, width: size.width, height: size.height)
         if label.superview == nil { addSubview(label) }
     }
+
+    /// The hover label while it shows. Exists for tests.
+    var linkHoverLabelView: NSTextField? { linkHoverLabel?.superview == nil ? nil : linkHoverLabel }
 
     /// What the hover label says: the target in muted text, the host bold and bright.
     static func hoverText(_ text: String, hostRange: NSRange?) -> NSAttributedString {
@@ -1099,8 +1154,12 @@ final class MarkdownCardView: NSView, NSTextViewDelegate {
 
     private static func makeLinkHoverLabel() -> NSTextField {
         let label = NSTextField(labelWithString: "")
-        label.lineBreakMode = .byTruncatingMiddle
-        label.alignment = .center
+        // Wraps by character and never truncates: the end of a long host is what the operator needs most.
+        label.lineBreakMode = .byCharWrapping
+        label.cell?.wraps = true
+        label.cell?.isScrollable = false
+        label.maximumNumberOfLines = 0
+        label.alignment = .left
         label.wantsLayer = true
         label.layer?.backgroundColor = Theme.bgBar.cgColor
         label.layer?.borderColor = Theme.borderInactive.cgColor
@@ -1113,19 +1172,8 @@ final class MarkdownCardView: NSView, NSTextViewDelegate {
 
     /// The link under `point` (card coordinates): its value and its line fragment's rect in card coordinates.
     private func linkHit(atCardPoint point: NSPoint) -> (value: Any, rect: NSRect)? {
-        guard let layoutManager = textView.layoutManager, let container = textView.textContainer,
-              let storage = textView.textStorage, storage.length > 0 else { return nil }
-        let inText = textView.convert(point, from: self)
-        let origin = textView.textContainerOrigin
-        let local = NSPoint(x: inText.x - origin.x, y: inText.y - origin.y)
-        let glyph = layoutManager.glyphIndex(for: local, in: container, fractionOfDistanceThroughGlyph: nil)
-        guard glyph < layoutManager.numberOfGlyphs else { return nil }
-        let glyphRect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
-        guard glyphRect.contains(local) else { return nil }
-        let index = layoutManager.characterIndexForGlyph(at: glyph)
-        guard index < storage.length,
-              let value = storage.attribute(.link, at: index, effectiveRange: nil) else { return nil }
-        return (value, convert(glyphRect.offsetBy(dx: origin.x, dy: origin.y), from: textView))
+        guard let hit = textView.linkHit(atViewPoint: textView.convert(point, from: self)) else { return nil }
+        return (hit.value, convert(hit.rect, from: textView))
     }
 
     private func linkFragmentRect(_ range: NSRange) -> NSRect? {
@@ -1287,5 +1335,93 @@ final class CodeCopyButton: NSButton {
         image = NSImage(systemSymbolName: symbol, accessibilityDescription: Self.copyLabel)?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 14, weight: .regular))
         toolTip = tip
+    }
+}
+
+
+// MARK: - MarkdownCardTextView
+
+/// The card's text view: a plain `NSTextView` that cannot be made to load a link.
+///
+/// - A force click or three-finger tap (`quickLook(with:)`) and Look Up (`showDefinition`) on a link
+///   would preview the page: a load of the target with no gate and no sheet. Neither does anything here.
+/// - AppKit's own "Open Link" menu item opens through `clicked(onLink:)` with the menu's event, which the
+///   person-only gate refuses (silently). On a link, that item is replaced by one that opens through the
+///   same gate with a context-menu pick (the mismatch sheet still applies). "Copy Link" is left alone: it
+///   copies the real target.
+final class MarkdownCardTextView: NSTextView {
+
+    /// Open Link chosen from the context menu: the link's value and a character index in it.
+    var onOpenLink: ((_ link: Any, _ index: Int) -> Void)?
+
+    override func quickLook(with event: NSEvent) {}
+
+    override func showDefinition(for attrString: NSAttributedString?, at textBaselineOrigin: NSPoint) {
+        guard !hasLink(attrString), !selectionTouchesLink(selectedRange()) else { return }
+        super.showDefinition(for: attrString, at: textBaselineOrigin)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = super.menu(for: event)
+        guard let menu, let hit = linkHit(atViewPoint: convert(event.locationInWindow, from: nil)) else { return menu }
+        // AppKit may or may not offer its own Open Link here; either way the menu gets exactly one, ours, first.
+        for (position, item) in menu.items.enumerated().reversed() where item.isOpenLinkItem { menu.removeItem(at: position) }
+        let own = NSMenuItem(title: "Open Link", action: #selector(openLinkFromMenu(_:)), keyEquivalent: "")
+        own.target = self
+        own.representedObject = LinkChoice(value: hit.value, index: hit.index)
+        menu.insertItem(own, at: 0)
+        return menu
+    }
+
+    private final class LinkChoice: NSObject {
+        let value: Any
+        let index: Int
+        init(value: Any, index: Int) { self.value = value; self.index = index }
+    }
+
+    @objc private func openLinkFromMenu(_ sender: NSMenuItem) {
+        guard let choice = sender.representedObject as? LinkChoice else { return }
+        onOpenLink?(choice.value, choice.index)
+    }
+
+    private func hasLink(_ text: NSAttributedString?) -> Bool {
+        guard let text, text.length > 0 else { return false }
+        var found = false
+        text.enumerateAttribute(.link, in: NSRange(location: 0, length: text.length)) { value, _, stop in
+            if value != nil { found = true; stop.pointee = true }
+        }
+        return found
+    }
+
+    private func selectionTouchesLink(_ range: NSRange) -> Bool {
+        guard let textStorage, range.location != NSNotFound, NSMaxRange(range) <= textStorage.length else { return false }
+        return hasLink(textStorage.attributedSubstring(from: range))
+    }
+}
+
+extension NSTextView {
+
+    /// The link under `point` (this view's coordinates): its value, the index of the character hit and
+    /// that glyph's rect, in this view's coordinates.
+    func linkHit(atViewPoint point: NSPoint) -> (value: Any, index: Int, rect: NSRect)? {
+        guard let layoutManager, let textContainer, let textStorage, textStorage.length > 0 else { return nil }
+        let origin = textContainerOrigin
+        let local = NSPoint(x: point.x - origin.x, y: point.y - origin.y)
+        let glyph = layoutManager.glyphIndex(for: local, in: textContainer, fractionOfDistanceThroughGlyph: nil)
+        guard glyph < layoutManager.numberOfGlyphs else { return nil }
+        let glyphRect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: textContainer)
+        guard glyphRect.contains(local) else { return nil }
+        let index = layoutManager.characterIndexForGlyph(at: glyph)
+        guard index < textStorage.length, let value = textStorage.attribute(.link, at: index, effectiveRange: nil) else { return nil }
+        return (value, index, glyphRect.offsetBy(dx: origin.x, dy: origin.y))
+    }
+}
+
+extension NSMenuItem {
+
+    /// AppKit's "Open Link" item (the title is localised; the action name is the steadier mark).
+    var isOpenLinkItem: Bool {
+        if let action, NSStringFromSelector(action).lowercased().contains("openlink") { return true }
+        return title == "Open Link"
     }
 }

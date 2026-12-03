@@ -98,7 +98,7 @@ final class TranscriptLinkAccessibilityTests: MouseQueueTestCase {
     }
 
     func testAUserBubbleExposesItsLinksAsURLsWithTheirVisibleText() {
-        let bubble = UserBubbleView(text: "see https://example.com/x or ops@example.com")
+        let bubble = UserBubbleView(text: "see https://example.com/x or ops@example.com", linksEnabled: true)
         let found = runs(bubble.shownAttributedText)
         XCTAssertEqual(found.map(\.text), ["https://example.com/x", "ops@example.com"])
         XCTAssertEqual(found.compactMap { ($0.value as? URL)?.absoluteString },
