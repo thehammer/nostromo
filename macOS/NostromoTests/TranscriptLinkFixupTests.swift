@@ -268,11 +268,15 @@ final class TranscriptLinkHoverTests: TranscriptLinkFixupTestCase {
         XCTAssertTrue(shown.hasPrefix("a") && shown.hasSuffix("e"))
     }
 
-    func testABidiOverrideInAMailtoTargetNeverSurvivesIntoTheHoverText() throws {
+    /// Foundation percent-escapes a bidi override in a URL (`%E2%80%AE`), so the hover shows it escaped and
+    /// never as the character itself.
+    func testABidiOverrideInAMailtoTargetIsEscapedByFoundationAndShownEscaped() throws {
         let mail = try XCTUnwrap(URL(string: "mailto:ops@example.com?subject=\u{202E}x"), "URL(string:) rejects the control character")
-        try XCTSkipUnless(mail.absoluteString.unicodeScalars.contains { $0.value == 0x202E }, "Foundation escaped the override already")
+        XCTAssertFalse(mail.absoluteString.unicodeScalars.contains { $0.value == 0x202E }, mail.absoluteString)
+        XCTAssertTrue(mail.absoluteString.contains("%E2%80%AE"), mail.absoluteString)
         let shown = TranscriptLinkPolicy.displayTarget(mail).text
-        XCTAssertFalse(shown.unicodeScalars.contains { $0.value == 0x202E })
+        XCTAssertFalse(shown.unicodeScalars.contains { $0.value == 0x202E }, shown)
+        XCTAssertTrue(shown.contains("%E2%80%AE"), shown)
     }
 }
 
@@ -837,12 +841,12 @@ final class TranscriptLinkMenuAndPreviewTests: TranscriptLinkFixupTestCase {
                           "a force click on a link would preview the page with no gate")
     }
 
-    /// App-control and the QA checks find the transcript's text by the class name "NSTextView"
-    /// (docs/app-control.md), so the card's own subclass must still report as that.
-    func testTheCardsTextViewStillReportsAsNSTextViewToAppControl() {
+    /// App-control reports the card's text view by its own class name, not by borrowing AppKit's:
+    /// it is still an `NSTextView` to everything that asks (`as? NSTextView`).
+    func testTheCardsTextViewReportsItsOwnClassNameToAppControl() {
         let r = rig(honest)
-        XCTAssertEqual(String(describing: type(of: r.card.linkTextView)), "NSTextView")
-        XCTAssertFalse(type(of: r.card.linkTextView) == NSTextView.self, "it is the card's subclass, not AppKit's class")
+        XCTAssertEqual(String(describing: type(of: r.card.linkTextView)), "MarkdownCardTextView")
+        XCTAssertTrue(r.card.linkTextView is NSTextView)
     }
 
     func testAForceClickOverALinkOpensNothingAndDoesNotCrash() throws {
@@ -900,7 +904,12 @@ final class TranscriptLinkHostileMarkdownTests: TranscriptLinkFixupTestCase {
     private var hostile: [(name: String, markdown: String)] {
         [("a wall of open brackets", String(repeating: "[", count: n)),
          ("an unclosed target with a wall of open parentheses", "[a](" + String(repeating: "(", count: n)),
-         ("a target followed by a wall of closing parentheses", "[x](https://x.com/" + String(repeating: ")", count: n) + ")")]
+         ("a target followed by a wall of closing parentheses", "[x](https://x.com/" + String(repeating: ")", count: n) + ")"),
+         ("empty labels with unclosed targets", String(repeating: "[](x", count: n / 4)),
+         ("labels with unclosed targets", String(repeating: "[a](https://x.com/", count: n / 18)),
+         ("empty labels with one closing parenthesis far away", String(repeating: "[](x", count: n / 4) + ")"),
+         ("a wall of label ends and target starts", String(repeating: "](", count: n / 2)),
+         ("a wall of balanced parentheses in one target", "[a](" + String(repeating: "(x)", count: n / 3) + ")")]
     }
 
     private func seconds(_ body: () -> Void) -> TimeInterval {

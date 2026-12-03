@@ -295,7 +295,10 @@ enum MarkdownRenderer {
 
     /// A Markdown link, for keeping code inside one from being copyable. Bounded like `markdownLinkRegex`:
     /// untrusted text with a wall of `[` must not make the scan quadratic.
-    private static let linkRegex = try? NSRegularExpression(pattern: #"\[[^\]\n]{0,512}\]\([^)\n]{0,2064}\)"#)
+    private static let linkRegex = try? NSRegularExpression(pattern: #"\[[^\]\n]{0,512}\]\([^)\n]{0,\#(linkTargetReach)}\)"#)
+
+    /// The most characters `linkRegex` reads for a target, up to its closing parenthesis.
+    private static let linkTargetReach = 2064
 
     private static func applyInlineSpans(to str: NSMutableAttributedString, baseFont: NSFont) {
         if let rx = emphasizedCodeRegex {
@@ -319,7 +322,7 @@ enum MarkdownRenderer {
         var spans: [Span] = []
         var linkRanges: [NSRange] = []
         if let rx = linkRegex {
-            for m in linkMatches(rx, in: text, limit: 2000) { linkRanges.append(m.range) }
+            for m in linkMatches(rx, in: text, limit: 2000, closeWithin: linkTargetReach) { linkRanges.append(m.range) }
         }
         // Links already made from Markdown: code inside one is not copyable either.
         str.enumerateAttribute(linkTargetKey, in: full) { value, range, _ in
@@ -433,11 +436,24 @@ enum MarkdownRenderer {
     /// order, at most `limit`. Found from each `](`, looking back at most 512 characters for the leftmost `[`
     /// with no `]` or line break between: one pass over the text, never a scan from every `[` of a wall of
     /// them (which ICU takes seconds for at 50,000 characters).
-    private static func linkMatches(_ rx: NSRegularExpression, in text: String, limit: Int) -> [NSTextCheckingResult] {
+    ///
+    /// `closeWithin`: for a pattern whose target is read up to a `)` with no line break before it (`linkRegex`):
+    /// a `](` with no such `)` within that many characters is skipped without running `rx`. The next `)` and the
+    /// next line break are each looked for once, not once per `](`, so a wall of `](` with no `)` near is one
+    /// pass (it was `closeWithin` characters of `rx` per `](`).
+    private static func linkMatches(_ rx: NSRegularExpression, in text: String, limit: Int,
+                                    closeWithin reach: Int? = nil) -> [NSTextCheckingResult] {
         let ns = text as NSString
         var results: [NSTextCheckingResult] = []
         var lastEnd = 0
         var search = NSRange(location: 0, length: ns.length)
+        // The next ")" and the next line break at or after the last place looked from; -1: not looked yet.
+        var nextClose = -1, nextBreak = -1
+        func next(_ unit: String, _ known: inout Int, from: Int) -> Int {
+            if known == NSNotFound || known >= from { return known }
+            known = ns.range(of: unit, options: .literal, range: NSRange(location: from, length: ns.length - from)).location
+            return known
+        }
         while results.count < limit {
             let found = ns.range(of: "](", options: .literal, range: search)
             guard found.location != NSNotFound else { break }
@@ -451,8 +467,14 @@ enum MarkdownRenderer {
                 if unit == 0x5B { start = i }                  // [
                 i -= 1
             }
-            guard start >= 0,
-                  let match = rx.firstMatch(in: text, options: .anchored,
+            guard start >= 0 else { continue }
+            if let reach {
+                let close = next(")", &nextClose, from: found.location + 2)
+                let lineBreak = next("\n", &nextBreak, from: found.location + 2)
+                guard close != NSNotFound, close - (found.location + 2) <= reach,
+                      lineBreak == NSNotFound || lineBreak > close else { continue }
+            }
+            guard let match = rx.firstMatch(in: text, options: .anchored,
                                             range: NSRange(location: start, length: ns.length - start))
             else { continue }
             results.append(match)
@@ -1351,59 +1373,55 @@ final class CodeCopyButton: NSButton {
 ///   opens through the same gate with a context-menu pick (the mismatch sheet still applies). "Copy Link"
 ///   is left alone: it copies the real target.
 ///
-/// App-control and the QA checks identify the transcript's text by the class name `NSTextView`
-/// (`docs/app-control.md`), so the class is named exactly that, inside `CardTextViews` so it cannot be
-/// mistaken for AppKit's anywhere else: `String(describing: type(of:))` still reads "NSTextView".
-typealias MarkdownCardTextView = CardTextViews.NSTextView
+/// App-control and the QA checks see this class by its own name (`MarkdownCardTextView`, in the `hittest`
+/// chain and the tree), not as `NSTextView`: it is an `NSTextView`, and everything that asks `as? NSTextView`
+/// still finds it.
+final class MarkdownCardTextView: NSTextView {
+    /// Open Link chosen from the context menu: the link's value and a character index in it.
+    var onOpenLink: ((_ link: Any, _ index: Int) -> Void)?
 
-enum CardTextViews {
-    final class NSTextView: AppKit.NSTextView {
-        /// Open Link chosen from the context menu: the link's value and a character index in it.
-        var onOpenLink: ((_ link: Any, _ index: Int) -> Void)?
+    override func quickLook(with event: NSEvent) {}
 
-        override func quickLook(with event: NSEvent) {}
+    override func showDefinition(for attrString: NSAttributedString?, at textBaselineOrigin: NSPoint) {
+        guard !hasLink(attrString), !selectionTouchesLink(selectedRange()) else { return }
+        super.showDefinition(for: attrString, at: textBaselineOrigin)
+    }
 
-        override func showDefinition(for attrString: NSAttributedString?, at textBaselineOrigin: NSPoint) {
-            guard !hasLink(attrString), !selectionTouchesLink(selectedRange()) else { return }
-            super.showDefinition(for: attrString, at: textBaselineOrigin)
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = super.menu(for: event)
+        guard let menu, let hit = linkHit(atViewPoint: convert(event.locationInWindow, from: nil)) else { return menu }
+        // AppKit may or may not offer its own Open Link here; either way the menu gets exactly one, ours, first.
+        for (position, item) in menu.items.enumerated().reversed() where item.isOpenLinkItem { menu.removeItem(at: position) }
+        let own = NSMenuItem(title: "Open Link", action: #selector(openLinkFromMenu(_:)), keyEquivalent: "")
+        own.target = self
+        own.representedObject = LinkChoice(value: hit.value, index: hit.index)
+        menu.insertItem(own, at: 0)
+        return menu
+    }
+
+    private final class LinkChoice: NSObject {
+        let value: Any
+        let index: Int
+        init(value: Any, index: Int) { self.value = value; self.index = index }
+    }
+
+    @objc private func openLinkFromMenu(_ sender: NSMenuItem) {
+        guard let choice = sender.representedObject as? LinkChoice else { return }
+        onOpenLink?(choice.value, choice.index)
+    }
+
+    private func hasLink(_ text: NSAttributedString?) -> Bool {
+        guard let text, text.length > 0 else { return false }
+        var found = false
+        text.enumerateAttribute(.link, in: NSRange(location: 0, length: text.length)) { value, _, stop in
+            if value != nil { found = true; stop.pointee = true }
         }
+        return found
+    }
 
-        override func menu(for event: NSEvent) -> NSMenu? {
-            let menu = super.menu(for: event)
-            guard let menu, let hit = linkHit(atViewPoint: convert(event.locationInWindow, from: nil)) else { return menu }
-            // AppKit may or may not offer its own Open Link here; either way the menu gets exactly one, ours, first.
-            for (position, item) in menu.items.enumerated().reversed() where item.isOpenLinkItem { menu.removeItem(at: position) }
-            let own = NSMenuItem(title: "Open Link", action: #selector(openLinkFromMenu(_:)), keyEquivalent: "")
-            own.target = self
-            own.representedObject = LinkChoice(value: hit.value, index: hit.index)
-            menu.insertItem(own, at: 0)
-            return menu
-        }
-
-        private final class LinkChoice: NSObject {
-            let value: Any
-            let index: Int
-            init(value: Any, index: Int) { self.value = value; self.index = index }
-        }
-
-        @objc private func openLinkFromMenu(_ sender: NSMenuItem) {
-            guard let choice = sender.representedObject as? LinkChoice else { return }
-            onOpenLink?(choice.value, choice.index)
-        }
-
-        private func hasLink(_ text: NSAttributedString?) -> Bool {
-            guard let text, text.length > 0 else { return false }
-            var found = false
-            text.enumerateAttribute(.link, in: NSRange(location: 0, length: text.length)) { value, _, stop in
-                if value != nil { found = true; stop.pointee = true }
-            }
-            return found
-        }
-
-        private func selectionTouchesLink(_ range: NSRange) -> Bool {
-            guard let textStorage, range.location != NSNotFound, NSMaxRange(range) <= textStorage.length else { return false }
-            return hasLink(textStorage.attributedSubstring(from: range))
-        }
+    private func selectionTouchesLink(_ range: NSRange) -> Bool {
+        guard let textStorage, range.location != NSNotFound, NSMaxRange(range) <= textStorage.length else { return false }
+        return hasLink(textStorage.attributedSubstring(from: range))
     }
 }
 

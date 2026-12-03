@@ -76,10 +76,13 @@ final class TranscriptLinkHandler {
         func isSpace(_ unit: unichar) -> Bool {
             Unicode.Scalar(unit).map { CharacterSet.whitespacesAndNewlines.contains($0) } ?? false
         }
+        // Read no further than a label can be (`maxClaimTextLength`) each way: a longer read-around is already
+        // "not a label" to the policy, and a click walks a bounded stretch, not a whole wall of characters.
+        let reach = TranscriptLinkPolicy.maxClaimTextLength + 1
         var start = range.location
         var end = NSMaxRange(range)
-        while start > 0, !isSpace(text.character(at: start - 1)) { start -= 1 }
-        while end < text.length, !isSpace(text.character(at: end)) { end += 1 }
+        while start > 0, range.location - start < reach, !isSpace(text.character(at: start - 1)) { start -= 1 }
+        while end < text.length, end - NSMaxRange(range) < reach, !isSpace(text.character(at: end)) { end += 1 }
         return (value, text.substring(with: range), text.substring(with: NSRange(location: start, length: end - start)))
     }
 

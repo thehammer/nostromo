@@ -652,9 +652,9 @@ final class AppControlHitTestTests: MouseQueueTestCase {
         let c = try makeCard()
         let report = AppControlHitTest.report(in: c.window, at: c.firstLinePoint)
 
-        XCTAssertEqual(report["hit"] as? String, "NSTextView", "hit \(classes(report))")
+        XCTAssertEqual(report["hit"] as? String, "MarkdownCardTextView", "hit \(classes(report))")
         let first = try XCTUnwrap(chain(report).first)
-        XCTAssertEqual(first["class"] as? String, "NSTextView")
+        XCTAssertEqual(first["class"] as? String, "MarkdownCardTextView")
         XCTAssertEqual(first["isSelectable"] as? Bool, true)
         XCTAssertEqual(first["isEditable"] as? Bool, false)
         XCTAssertEqual(first["isFieldEditor"] as? Bool, false)
@@ -681,7 +681,7 @@ final class AppControlHitTestTests: MouseQueueTestCase {
         let range = chain(after).first?["selectedRange"] as? [String: Int]
         XCTAssertEqual(range?["location"], 4)
         XCTAssertEqual(range?["length"], 9)
-        XCTAssertEqual(windowSection(after)["firstResponder"] as? String, "NSTextView")
+        XCTAssertEqual(windowSection(after)["firstResponder"] as? String, "MarkdownCardTextView")
     }
 
     func testTheChainRunsFromTheHitViewUpThroughEachSuperviewToTheContentView() throws {
@@ -830,7 +830,7 @@ final class AppControlHitTestTests: MouseQueueTestCase {
 
         XCTAssertEqual(w["isKeyWindow"] as? Bool, true, "RigWindow is key")
         XCTAssertEqual(w["appIsActive"] as? Bool, NSApp.isActive)
-        XCTAssertEqual(w["firstResponder"] as? String, "NSTextView")
+        XCTAssertEqual(w["firstResponder"] as? String, "MarkdownCardTextView")
     }
 
     func testTheWindowSectionSaysSoForAWindowThatIsNotKey() throws {

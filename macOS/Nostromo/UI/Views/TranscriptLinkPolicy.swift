@@ -60,8 +60,23 @@ enum TranscriptLinkPolicy {
     /// (not linked truncated either): an address that long is not one a person typed or can check.
     static let maxURLLength = 2048
 
-    /// The most links `detect(in:)` returns for one text; the rest of the text stays plain.
+    /// The most links `detect(in:)` returns for one text, in order; the rest of the text stays plain.
     static let maxLinksPerText = 200
+
+    /// The most URL candidates, and the most email candidates, examined in one text. A candidate that is
+    /// rejected counts as much as one that is linked, so a text full of near-misses is bounded too.
+    static let maxCandidatesPerText = 1000
+
+    /// The longest whitespace-free run of text examined at all. A run longer than this holds no link: an
+    /// address a person typed or can check is far shorter, and a wall of characters with no break in it
+    /// is not read for links.
+    static let maxRunLength = 8 * maxURLLength
+
+    /// A text shorter than this is not remembered for the scan of a longer one: scanning it again is cheap.
+    private static let minRememberedLength = 256
+
+    /// How many scanned texts are remembered, so several replies streaming at once each extend their own.
+    private static let rememberedScans = 8
 
     private static let urlRegex = try? NSRegularExpression(pattern: #"\bhttps?://[^\s<>"`]+"#, options: .caseInsensitive)
     private static let emailRegex = try? NSRegularExpression(
@@ -79,49 +94,223 @@ enum TranscriptLinkPolicy {
         return cache
     }()
 
+    /// What a scan leaves behind for the scan of a text that extends it.
+    struct Scan {
+        let text: String
+        /// The text's length in UTF-16 units.
+        let length: Int
+        /// The links of the whole text, in order, at most `maxLinksPerText`.
+        let links: [Detected]
+        /// Where the last whitespace-free run starts (the text's length when it ends in whitespace). Nothing
+        /// before it can change when more text is appended, so a longer text is scanned from here.
+        let boundary: Int
+        /// The locations of the URL candidates and of the email candidates examined (rejected ones too).
+        let urlCandidates: [Int]
+        let emailCandidates: [Int]
+    }
+
+    /// The work detection has done: scans run, and UTF-16 units examined by them.
+    struct DetectionWork: Equatable {
+        var scans = 0
+        var units = 0
+    }
+
+    private static let state = NSLock()
+    private static var remembered: [Scan] = []
+    private static var work = DetectionWork()
+
     /// Bare `http(s)://` URLs and email addresses (linked as `mailto:`), in order, never overlapping.
     /// A trailing `.`, `,`, `;`, `:`, `!`, `?`, quote, or a closing bracket that has no opening one
     /// inside the URL, is punctuation around the URL and not part of it.
     ///
-    /// Untrusted text, so the work is bounded: linear in the text (the result is cached per text), no
-    /// URL longer than `maxURLLength` after its scheme, at most `maxLinksPerText` links. A URL with a
-    /// user name or password in it (`https://github.com@evil.example/`) is not linked: the part a reader
-    /// takes for the host is not the host.
+    /// Untrusted text, so the work is bounded: linear in the text (the result is cached per text, and a text
+    /// that extends one scanned before is scanned from where that one's last whitespace-free run began, with
+    /// the same result as a scan of the whole), no URL longer than `maxURLLength` after its scheme, at most
+    /// `maxLinksPerText` links, at most `maxCandidatesPerText` URL candidates and as many email candidates
+    /// examined, and no whitespace-free run longer than `maxRunLength` examined. A URL with a user name or
+    /// password in it (`https://github.com@evil.example/`) is not linked: the part a reader takes for the
+    /// host is not the host.
     static func detect(in text: String) -> [Detected] {
         let key = text as NSString
         if let cached = detectionCache.object(forKey: key) { return cached.found }
-        let found = scan(text)
-        detectionCache.setObject(DetectionBox(found), forKey: key, cost: key.length)
-        return found
+        let scanned = scan(text, resuming: scanExtended(by: key))
+        remember(scanned)
+        detectionCache.setObject(DetectionBox(scanned.links), forKey: key, cost: key.length)
+        return scanned.links
     }
 
-    private static func scan(_ text: String) -> [Detected] {
-        let ns = text as NSString
-        let full = NSRange(location: 0, length: ns.length)
-        var found: [Detected] = []
+    /// `detect(in:)` with no memory of earlier texts: what a scan of the whole text finds. For tests.
+    static func detectWholeText(_ text: String) -> [Detected] { scan(text, resuming: nil).links }
 
-        urlRegex?.enumerateMatches(in: text, range: full) { match, _, stop in
-            guard let match else { return }
-            if found.count >= maxLinksPerText { stop.pointee = true; return }
-            // The cap is on what follows "http://" or "https://", judged before any trimming.
-            let schemeLength = (ns.character(at: match.range.location + 4) | 0x20) == 0x73 ? 8 : 7
-            guard match.range.length - schemeLength <= maxURLLength else { return }
-            let range = trimmedRange(match.range, in: ns)
-            let candidate = ns.substring(with: range)
-            guard userinfoHost(inTarget: candidate) == nil else { return }
-            if case .open = disposition(for: candidate) { found.append((range, candidate)) }
+    /// What detection has done since `resetDetection()`. For tests.
+    static var detectionWork: DetectionWork { state.withLock { work } }
+
+    /// Forget every remembered text and result, and the work counted. For tests.
+    static func resetDetection() {
+        detectionCache.removeAllObjects()
+        state.withLock { remembered = []; work = DetectionWork() }
+    }
+
+    /// The remembered scan of the longest text that `text` extends (or equals).
+    private static func scanExtended(by text: NSString) -> Scan? {
+        let candidates = state.withLock { remembered }
+        return candidates.filter { $0.length <= text.length }.sorted { $0.length > $1.length }.first { extends(text, $0) }
+    }
+
+    /// Whether `text` starts with exactly the UTF-16 units of `scan`'s text (a comparison of memory, not a scan).
+    private static func extends(_ text: NSString, _ scan: Scan) -> Bool {
+        text.compare(scan.text, options: .literal, range: NSRange(location: 0, length: scan.length)) == .orderedSame
+    }
+
+    private static func remember(_ scanned: Scan) {
+        guard scanned.length >= minRememberedLength else { return }
+        let longer = scanned.text as NSString
+        state.withLock {
+            // A longer text replaces the shorter one it extends: one entry per reply being streamed.
+            remembered.removeAll { scanned.length >= $0.length && extends(longer, $0) }
+            remembered.append(scanned)
+            if remembered.count > rememberedScans { remembered.removeFirst() }
         }
-        emailRegex?.enumerateMatches(in: text, range: full) { match, _, stop in
-            guard let match else { return }
-            if found.count >= maxLinksPerText { stop.pointee = true; return }
-            let range = match.range
-            if found.contains(where: { NSIntersectionRange($0.range, range).length > 0 }) { return }
-            if tokenBefore(range.location, in: ns).contains("://") { return }
-            let address = ns.substring(with: range)
-            guard isValidAddress(address) else { return }
-            found.append((range, "mailto:" + address))
+    }
+
+    /// Whether a UTF-16 unit ends a whitespace-free run: ASCII tab, line feed, form feed, carriage return and
+    /// space, and the Unicode separators (`\p{Z}`: no-break space, em space, line and paragraph separator,
+    /// ideographic space, ...). Exactly what the regular expressions below take for white space (`\s`).
+    private static func endsRun(_ unit: unichar) -> Bool {
+        switch unit {
+        case 0x09, 0x0A, 0x0C, 0x0D, 0x20, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000: return true
+        default: return false
         }
-        return found.sorted { $0.range.location < $1.range.location }
+    }
+
+    /// Scan `text`, or only what follows `prior`'s boundary when `text` extends the text `prior` scanned.
+    private static func scan(_ text: String, resuming prior: Scan?) -> Scan {
+        let whole = text as NSString
+        let length = whole.length
+        var units = 0
+        defer { state.withLock { work.scans += 1; work.units += units } }
+
+        // Where this scan starts, and what it takes from the one before it.
+        var start = 0
+        var priorLinks: [Detected] = [], priorURLs: [Int] = [], priorEmails: [Int] = []
+        if let prior {
+            start = prior.boundary
+            if prior.length - start > maxRunLength {
+                // That scan's last run was already too long to be examined, and has only grown: pass its end.
+                var end = prior.length
+                while end < length, !endsRun(whole.character(at: end)) { end += 1 }
+                units += end - prior.length
+                if end == length {
+                    return Scan(text: text, length: length, links: prior.links, boundary: prior.boundary,
+                                urlCandidates: prior.urlCandidates, emailCandidates: prior.emailCandidates)
+                }
+                start = end
+            }
+            priorLinks = prior.links.filter { $0.range.location < start }
+            priorURLs = prior.urlCandidates.filter { $0 < start }
+            priorEmails = prior.emailCandidates.filter { $0 < start }
+        }
+
+        // One forward pass over the rest: the runs too long to examine, the runs holding a `://` (an address
+        // after one is part of a URL), and where the last run starts. Every answer later is a lookup.
+        let tailLength = length - start
+        var units16 = [unichar](repeating: 0, count: tailLength)
+        whole.getCharacters(&units16, range: NSRange(location: start, length: tailLength))
+        units += tailLength
+        var longRuns: [NSRange] = []
+        var schemeRuns: [(start: Int, end: Int, scheme: Int)] = []
+        var boundary = length
+        var runStart = -1, scheme = -1
+        var one: unichar = 0, two: unichar = 0
+        func closeRun(at end: Int) {
+            if end - runStart > maxRunLength {
+                longRuns.append(NSRange(location: runStart, length: end - runStart))
+            } else if scheme >= 0 {
+                schemeRuns.append((runStart, end, scheme))
+            }
+        }
+        for offset in 0..<tailLength {
+            let unit = units16[offset]
+            if endsRun(unit) {
+                if runStart >= 0 { closeRun(at: start + offset); runStart = -1 }
+                continue
+            }
+            if runStart < 0 { runStart = start + offset; scheme = -1; one = 0; two = 0 }
+            if unit == 0x2F, one == 0x2F, two == 0x3A, scheme < 0 { scheme = start + offset - 2 }
+            two = one
+            one = unit
+        }
+        if runStart >= 0 { closeRun(at: length); boundary = runStart }
+
+        // The text between the runs too long to examine: what the two expressions are run over.
+        var segments: [NSRange] = []
+        var cursor = start
+        for run in longRuns {
+            if run.location > cursor { segments.append(NSRange(location: cursor, length: run.location - cursor)) }
+            cursor = NSMaxRange(run)
+        }
+        if cursor < length { segments.append(NSRange(location: cursor, length: length - cursor)) }
+
+        let tail = start == 0 ? text : whole.substring(from: start)
+        let tailText = tail as NSString
+        let linkRoom = maxLinksPerText - priorLinks.count
+
+        var urls: [Detected] = []
+        var urlCandidates = priorURLs
+        if linkRoom > 0, let urlRegex {
+            for segment in segments where urls.count < linkRoom && urlCandidates.count < maxCandidatesPerText {
+                let local = NSRange(location: segment.location - start, length: segment.length)
+                units += segment.length
+                urlRegex.enumerateMatches(in: tail, range: local) { match, _, stop in
+                    guard let match else { return }
+                    if urls.count >= linkRoom || urlCandidates.count >= maxCandidatesPerText { stop.pointee = true; return }
+                    urlCandidates.append(start + match.range.location)
+                    units += match.range.length
+                    // The cap is on what follows "http://" or "https://", judged before any trimming.
+                    let schemeLength = (tailText.character(at: match.range.location + 4) | 0x20) == 0x73 ? 8 : 7
+                    guard match.range.length - schemeLength <= maxURLLength else { return }
+                    let range = trimmedRange(match.range, in: tailText)
+                    let candidate = tailText.substring(with: range)
+                    guard userinfoHost(inTarget: candidate) == nil else { return }
+                    if case .open = disposition(for: candidate) {
+                        urls.append((NSRange(location: start + range.location, length: range.length), candidate))
+                    }
+                }
+            }
+        }
+
+        var emails: [Detected] = []
+        var emailCandidates = priorEmails
+        var nextURL = 0, nextSchemeRun = 0
+        if linkRoom > 0, let emailRegex {
+            for segment in segments where emails.count < linkRoom && emailCandidates.count < maxCandidatesPerText {
+                let local = NSRange(location: segment.location - start, length: segment.length)
+                units += segment.length
+                emailRegex.enumerateMatches(in: tail, range: local) { match, _, stop in
+                    guard let match else { return }
+                    if emails.count >= linkRoom || emailCandidates.count >= maxCandidatesPerText { stop.pointee = true; return }
+                    let range = NSRange(location: start + match.range.location, length: match.range.length)
+                    emailCandidates.append(range.location)
+                    units += range.length
+                    // Inside a link already found.
+                    while nextURL < urls.count, NSMaxRange(urls[nextURL].range) <= range.location { nextURL += 1 }
+                    if nextURL < urls.count, urls[nextURL].range.location < NSMaxRange(range) { return }
+                    // After a `://` in the same run: part of an address, whatever it looks like.
+                    while nextSchemeRun < schemeRuns.count, schemeRuns[nextSchemeRun].end <= range.location { nextSchemeRun += 1 }
+                    if nextSchemeRun < schemeRuns.count, schemeRuns[nextSchemeRun].start <= range.location,
+                       schemeRuns[nextSchemeRun].scheme + 3 <= range.location { return }
+                    // No address has more than 254 characters, and each takes one or two UTF-16 units here.
+                    guard range.length <= 2 * 254 else { return }
+                    let address = tailText.substring(with: match.range)
+                    guard isValidAddress(address) else { return }
+                    emails.append((range, "mailto:" + address))
+                }
+            }
+        }
+
+        let found = (urls + emails).sorted { $0.range.location < $1.range.location }
+        return Scan(text: text, length: length, links: Array((priorLinks + found).prefix(maxLinksPerText)),
+                    boundary: boundary, urlCandidates: urlCandidates, emailCandidates: emailCandidates)
     }
 
     // MARK: - Deceptive text
@@ -147,20 +336,47 @@ enum TranscriptLinkPolicy {
         // Every word of the text is a claim of its own, and so is any URL or address found whole in it.
         let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",;()[]{}<>\"|\u{2018}\u{2019}\u{201C}\u{201D}"))
         let tokens = text.components(separatedBy: separators).map { $0.trimmingCharacters(in: wrappingPunctuation) }
+        // A word joined to the next by a colon (`see:github.com`) is two words; the whole word is still read as it was.
+        let words = tokens + tokens.flatMap { colonParts(of: $0) }
         // Text that writes a URL with a name before the host (`https://github.com@evil.example/`) is dressed
         // as the name's site, whatever the target is.
-        if tokens.contains(where: { userinfoHost(inTarget: $0) != nil }) { return true }
-        let claims = tokens.compactMap { claim(in: $0) } + detect(in: text).compactMap { claim(in: $0.target) }
+        if words.contains(where: { userinfoHost(inTarget: $0) != nil }) { return true }
+        let claims = words.compactMap { claim(in: $0) }
+            + detect(in: text).compactMap { claim(in: $0.target) }
+        guard !claims.isEmpty else { return false }
+        // The target is read once, however many claims the text makes.
+        let recipients = mailRecipients(inTarget: trimmedTarget)
+        let targetHost = webHost(inTarget: trimmedTarget).map(comparableHost)
         return claims.contains { claim in
             switch claim {
             case .address(let said):
-                guard let recipients = mailRecipients(inTarget: trimmedTarget) else { return true }
+                guard let recipients else { return true }
                 return recipients != [said]
             case .host(let said):
-                guard let host = webHost(inTarget: trimmedTarget) else { return true }
-                return comparableHost(host) != comparableHost(said)
+                guard let targetHost else { return true }
+                return targetHost != comparableHost(said)
             }
         }
+    }
+
+    /// The parts of `token` on its colons that are not the colon of a scheme (`https://`): empty when it has
+    /// none. Each part is trimmed like a word.
+    private static func colonParts(of token: String) -> [String] {
+        var parts: [String] = [], current = ""
+        var index = token.startIndex
+        while index < token.endIndex {
+            let next = token.index(after: index)
+            if token[index] == ":", next == token.endIndex || token[next] != "/" {
+                parts.append(current)
+                current = ""
+            } else {
+                current.append(token[index])
+            }
+            index = next
+        }
+        guard !parts.isEmpty else { return [] }
+        parts.append(current)
+        return parts.map { $0.trimmingCharacters(in: wrappingPunctuation) }
     }
 
     /// The text as a reader takes it: no zero-width or other format characters, compatibility forms
@@ -202,12 +418,28 @@ enum TranscriptLinkPolicy {
     }
 
     /// `text` as it may be shown to the operator: bidi controls, other format characters (zero-width,
-    /// joiners, soft hyphen) and control characters become U+FFFD, so none can reorder or hide the rest.
+    /// joiners, soft hyphen), control characters (including U+000B, U+000C and U+0085) and the line and
+    /// paragraph separators (U+2028, U+2029) become U+FFFD, so none can reorder or hide the rest, and none
+    /// can start a line of its own.
     static func displayText(_ text: String) -> String {
         String(String.UnicodeScalarView(text.unicodeScalars.map { scalar in
-            let category = scalar.properties.generalCategory
-            return category == .format || category == .control ? "\u{FFFD}" : scalar
+            switch scalar.properties.generalCategory {
+            case .format, .control, .lineSeparator, .paragraphSeparator: return "\u{FFFD}"
+            default: return scalar
+            }
         }))
+    }
+
+    /// The most characters of the link's own text, or of the text read around it, the sheet shows.
+    static let maxShownTextLength = 200
+
+    /// `text` through `displayText`, cut with an ellipsis at `maxShownTextLength` characters. Only text the
+    /// agent wrote is cut; the address and the host the sheet shows are never.
+    static func shownText(_ text: String) -> String {
+        let scalars = text.unicodeScalars
+        let head = String(String.UnicodeScalarView(scalars.prefix(maxShownTextLength)))
+        let cut = scalars.dropFirst(maxShownTextLength).first != nil
+        return displayText(head) + (cut ? "\u{2026}" : "")
     }
 
     private static func reorders(_ scalar: Unicode.Scalar) -> Bool {
@@ -406,15 +638,6 @@ enum TranscriptLinkPolicy {
             || CharacterSet.controlCharacters.contains(scalar) || scalar.properties.generalCategory == .format
             || (0x200B...0x200F).contains(scalar.value) || scalar.value == 0x61C
             || (0x202A...0x202E).contains(scalar.value) || (0x2066...0x2069).contains(scalar.value)
-    }
-
-    /// The text from the last whitespace before `index` up to `index`.
-    private static func tokenBefore(_ index: Int, in text: NSString) -> String {
-        var start = index
-        while start > 0, !CharacterSet.whitespacesAndNewlines.contains(Unicode.Scalar(text.character(at: start - 1)) ?? " ") {
-            start -= 1
-        }
-        return text.substring(with: NSRange(location: start, length: index - start))
     }
 
     /// `range` without the sentence punctuation that trails a URL. One pass: the brackets are counted

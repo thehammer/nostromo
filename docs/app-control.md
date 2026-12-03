@@ -85,7 +85,8 @@ superview up to the window's content view) and `window`:
 - `window`: `isKeyWindow`, `appIsActive` and the `firstResponder` class.
 
 If a paragraph will not select, the first entry of `chain` should be the card's
-`NSTextView` with `isSelectable: true` and a non-zero frame. Anything else (a
+text view (`MarkdownCardTextView`, an `NSTextView` subclass, reported by its own class name) with
+`isSelectable: true` and a non-zero frame. Anything else (a
 card, a stack, an overlay) is the view eating the click. `drag` clamps `--steps`
 to 1...200.
 

@@ -23,9 +23,22 @@ keep one click from going somewhere the operator did not mean, and keep the text
   (`https://github.com@evil.example/`, and the backslash form `https://github.com\@evil.example/`); a URL
   longer than 2,048 characters after its scheme; a target with a space, a control character, a bidi control or
   any other invisible format character (zero-width, joiners, soft hyphen, U+061C).
-- **Bounds** (the text is untrusted, so the work is bounded): detection is one linear pass, cached per text; at
-  most 200 links per text block (the rest stays plain); a Markdown label is at most 512 characters and its
-  target at most 2,064; a link text over 1,024 characters is not a label and always asks (below).
+- **Bounds** (the text is untrusted, so the work is bounded; each is a constant in `TranscriptLinkPolicy`):
+  - detection is one forward pass over the text to find where each whitespace-free run starts and whether it
+    holds a `://` (so "is this address inside a URL" is a lookup, never a walk back), then two regular
+    expressions over the text between the runs examined. Cached per text;
+  - a whitespace-free run longer than 16,384 characters (`maxRunLength`) is not examined at all and holds no link;
+  - at most 1,000 URL candidates and 1,000 email candidates are examined per text (`maxCandidatesPerText`),
+    **rejected ones included**, so a text full of near-misses is bounded whatever it holds;
+  - at most 200 links per text block (`maxLinksPerText`): the first 200 in the order of the text, whatever their kind;
+  - a bare URL is at most 2,048 characters after its scheme; a Markdown label is at most 512 characters and its
+    target at most 2,064; a link text over 1,024 characters is not a label and always asks (below).
+- **Streaming.** A reply's text changes on every chunk. A text that extends one scanned before is scanned from
+  the start of that text's last whitespace-free run (everything before it can no longer change), and the result
+  is the same as a scan of the whole text (a test checks it chunk by chunk, against hostile and ordinary texts).
+  A last run already over the limit is skipped to its end, so a hostile wall of characters costs one look at
+  each new character, not a rescan. Up to eight texts are remembered (several replies can stream at once); a
+  text shorter than 256 characters is just scanned again.
 - **`mailto:`** only opens a draft. Only the `subject`, `cc`, `bcc` and `body` fields are kept; any other
   query field is dropped, and an invalid address makes the whole link text.
 - The operator's own messages link bare URLs and addresses, with no hover label (the text is the address).
@@ -67,7 +80,8 @@ and Escape) and Open, appears instead of opening, when:
 - **The text names a different place.** The link's text (and the text read around it: the link plus the
   non-space characters touching it) is, or contains, a URL, a bare host (`github.com`, `www.…`, any `name.tld`
   that is not a file name such as `README.md`) or an email address that differs from the target's. The text is
-  read **word by word**, split on white space and `, ; ( ) [ ] { } < > " |` and the quote marks, with `. , ; : ! ?`
+  read **word by word**, split on white space and `, ; ( ) [ ] { } < > " |` and the quote marks (a word joined to the next by a colon that is
+  not a scheme's, `see:github.com`, is also read as the two words), with `. , ; : ! ?`
   trimmed from each word; if ANY word names a different host, the sheet shows: `[Sign in at github.com](https://evil.example/)`
   asks, `[github.com and evil.example](https://github.com/)` asks, `[Sign in at github.com](https://github.com/)` does not.
   The text is first normalised: zero-width and other format characters removed, NFKC (fullwidth letters and
@@ -86,21 +100,38 @@ and Escape) and Open, appears instead of opening, when:
 - **The target is `localhost` or an IP address in any spelling** (`127.0.0.1`, `2130706433`, `0x7f.1`, `[::1]`),
   bare or Markdown.
 
-Every string on the sheet goes through `displayText` (bidi controls, other invisible format characters and
-control characters become `�`), and the target has a line of its own, last.
+Every string on the sheet and on the hover label goes through `displayText`: bidi controls, other invisible format
+characters, control characters (including U+000B, U+000C and U+0085) and the line and paragraph separators
+(U+2028, U+2029) become `�`, so link text cannot fake a line of its own such as "but opens …". The link's text, and
+the text read around it, are cut with `…` at 200 characters; the address and the host line are never cut. The text read
+around a link is read at most 1,025 characters each way, which is already "not a label".
+
+Hosts that resolve to loopback only through DNS (a wildcard-DNS service such as `127.0.0.1.nip.io`) do not raise the
+local-address sheet: only `localhost`, a `.localhost` name and an IP literal in any spelling do. The app does no
+lookup before it opens a link.
 
 File-extension look-alikes are a documented trade-off: `[docs.rs](…)` and `[x.py](…)` are file names to the guard
 (the endings in `TranscriptLinkPolicy.fileExtensions` are not taken as top-level domains), so they do not ask.
 
 ## Whose words
 
-Links in a user bubble are live only when `turn.origin == nil`, the daemon's mark of a message the operator
-typed (or the host sent for him). A turn the daemon wrote for a followed terminal (`origin` is a terminal
-delivery or follow notice) can hold text a followed program printed, so its "also sent" bubble is plain text. Text
-the CLI injected (a peer message, a skill, hook output, system reminders, a summary) is not told apart by the
-Mac app but by the daemon: every CLI-written user message carries an `origin` (`src/ipc/stream_json.rs`,
-`has_injected_signal`, `other_injected_origin`; an unrecognised one is still an injected marker, never a bubble),
-and draws as a muted marker, not a bubble. So a bubble with links is exactly an `origin == nil` turn.
+Links in a user bubble are live only when `turn.origin == nil`: the daemon's mark that the turn is not one it
+recognises as injected. A turn the daemon wrote for a followed terminal (`origin` is a terminal delivery or
+follow notice) can hold text a followed program printed, so its "also sent" bubble is plain text. The daemon
+tags the kinds it recognises (peer messages, skills, summaries, Mother notices, task wakes, terminal
+deliveries, `src/ipc/stream_json.rs`, `has_injected_signal` and `other_injected_origin`) and those draw as a
+muted marker, not a bubble.
+
+**Known limit:** a user-role message the daemon does not recognise as injected is treated as the operator's. A
+CLI-written message of some other shape (hook output, system-reminder text, a slash-command expansion, a kind
+added later) that carries no provenance field has no `origin`, is drawn as the operator's bubble, and its bare
+URLs and addresses are linked. The Mac app has no positive "the operator typed this" signal to link on instead:
+the daemon knows one (`line_is_human`, `line_is_host_sent`: `promptSource` of `typed`, `queued` or `sdk`) but does not
+put it on the wire turn, and the Mac side has only the optimistic echo of its own composer (gone on every reattach
+and replay) and `sentFrom` (a paired device only). Carrying that signal on the turn is a daemon and wire change,
+not part of this slice. What a link in such a bubble can do is still bounded by everything above: only
+`https:`, `http:` and `mailto:` open, bare URLs with a user name never link, a click needs a person, and a local or
+numeric address asks first.
 
 ## Untrusted output
 

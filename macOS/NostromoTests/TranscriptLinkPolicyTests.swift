@@ -1,5 +1,5 @@
 import XCTest
-import Foundation
+import AppKit
 
 // Contract (links in the conversation, policy half): what the app does with a link in an agent's prose
 // or the operator's own message.
@@ -15,7 +15,7 @@ import Foundation
 //  - A host shown to the operator that mixes scripts is shown as punycode so it cannot pass for the
 //    look-alike.
 //
-// Pure Foundation; the policy source is compiled into this logic bundle directly (no `@testable import`).
+// The policy source (Foundation only) is compiled into this logic bundle directly (no `@testable import`).
 
 final class TranscriptLinkPolicyTests: XCTestCase {
 
@@ -381,6 +381,20 @@ final class TranscriptLinkAdversarialTests: XCTestCase {
 
     private let maxURL = TranscriptLinkPolicy.maxURLLength
 
+    override func setUp() {
+        super.setUp()
+        TranscriptLinkPolicy.resetDetection()
+    }
+
+    /// Texts that made the email detector quadratic: a `://` followed by addresses with nothing between them
+    /// (each rejected one used to walk back to the start of the run), and addresses whose local part is over
+    /// 254 characters separated by `!` (rejected ones never counted toward the link cap).
+    static let hostileEmailTexts: [(name: String, make: (Int) -> String)] = [
+        ("https:// then addresses with no space", { "https://x.com/" + String(repeating: "a@b.co,", count: $0 / 7) }),
+        ("x:// then addresses with no space", { "x://" + String(repeating: "a@b.co,", count: $0 / 7) }),
+        ("over-long local parts separated by !", { String(repeating: String(repeating: "a", count: 300) + "@b.co!", count: $0 / 306) }),
+    ]
+
     /// Wall-clock seconds for one `detect` call, plus what it found.
     private func timedDetect(_ text: String) -> (seconds: Double, links: [TranscriptLinkPolicy.Detected]) {
         let start = CFAbsoluteTimeGetCurrent()
@@ -466,15 +480,77 @@ final class TranscriptLinkAdversarialTests: XCTestCase {
         XCTAssertTrue(TranscriptLinkPolicy.detect(in: "go https://" + rest + " now").isEmpty)
     }
 
-    func testDetectionTimeGrowsLinearlyNotQuadratically() {
-        func best(_ n: Int) -> Double {
-            let text = "https://x.com/" + String(repeating: ")", count: n)
-            return (0..<3).map { _ in timedDetect(text).seconds }.min() ?? .infinity
+    func testHostileEmailTextsAreDetectedInAFractionOfASecondAtEverySize() {
+        for (name, make) in Self.hostileEmailTexts {
+            for size in [8_000, 32_000, 128_000] {
+                TranscriptLinkPolicy.resetDetection()
+                let text = make(size)
+                let result = timedDetect(text)
+                XCTAssertLessThan(result.seconds, 0.25, "\(name) at \(size): detect took \(result.seconds)s")
+                XCTAssertTrue(result.links.isEmpty, "\(name) at \(size): nothing here is a link")
+                let work = TranscriptLinkPolicy.detectionWork
+                XCTAssertEqual(work.scans, 1, "\(name) at \(size)")
+                XCTAssertLessThanOrEqual(work.units, 8 * text.utf16.count, "\(name) at \(size): \(work.units) units examined")
+            }
         }
-        let small = best(20_000)
-        let large = best(160_000)
-        XCTAssertLessThan(large, 16 * small + 0.05, "20k took \(small)s, 160k took \(large)s: not linear")
-        XCTAssertLessThan(large, 2.0, "160k took \(large)s")
+    }
+
+    func testDetectionTimeGrowsLinearlyNotQuadratically() {
+        var growth: [(name: String, make: (Int) -> String)] = [("closing brackets", { "https://x.com/" + String(repeating: ")", count: $0) })]
+        growth += Self.hostileEmailTexts
+        for (name, make) in growth {
+            func best(_ n: Int) -> Double {
+                let text = make(n)
+                // Cleared each time: a repeat would be a cache hit, not a scan.
+                return (0..<3).map { _ -> Double in TranscriptLinkPolicy.resetDetection(); return timedDetect(text).seconds }.min() ?? .infinity
+            }
+            let small = best(20_000)
+            let large = best(160_000)
+            XCTAssertLessThan(large, 16 * small + 0.05, "\(name): 20k took \(small)s, 160k took \(large)s: not linear")
+            XCTAssertLessThan(large, 2.0, "\(name): 160k took \(large)s")
+        }
+    }
+
+    // MARK: Run length and candidate caps
+
+    func testARunOfExactlyMaxRunLengthIsExaminedAndOneLongerIsNot() {
+        let limit = TranscriptLinkPolicy.maxRunLength
+        let inside = "a@b.co" + String(repeating: "!", count: limit - 6)
+        XCTAssertEqual(inside.utf16.count, limit)
+        XCTAssertEqual(TranscriptLinkPolicy.detect(in: inside).map(\.target), ["mailto:a@b.co"])
+        XCTAssertTrue(TranscriptLinkPolicy.detect(in: inside + "!").isEmpty, "a run one over the limit is not examined at all")
+        XCTAssertEqual(TranscriptLinkPolicy.detect(in: "ok a@b.co " + inside + "! then c@d.org").map(\.target),
+                       ["mailto:a@b.co", "mailto:c@d.org"], "the text around a run too long to examine is still read")
+    }
+
+    func testALinkInsideARunOverTheLimitIsNotLinkedEvenWhereAQuoteEndsIt() {
+        let filler = String(repeating: "x", count: TranscriptLinkPolicy.maxRunLength)
+        XCTAssertTrue(TranscriptLinkPolicy.detect(in: "https://x.com/a\"" + filler).isEmpty)
+        XCTAssertTrue(TranscriptLinkPolicy.detect(in: filler + "\"https://x.com/a ").isEmpty)
+        XCTAssertEqual(TranscriptLinkPolicy.detect(in: filler + " https://x.com/a ").count, 1, "a space ends the run")
+    }
+
+    func testRejectedEmailCandidatesCountTowardTheCandidateCap() {
+        let cap = TranscriptLinkPolicy.maxCandidatesPerText
+        func text(rejected: Int) -> String { String(repeating: "x://q,a@b.co ", count: rejected) + "real@example.com" }
+        XCTAssertEqual(TranscriptLinkPolicy.detect(in: text(rejected: cap - 1)).map(\.target), ["mailto:real@example.com"])
+        XCTAssertTrue(TranscriptLinkPolicy.detect(in: text(rejected: cap)).isEmpty, "the \(cap + 1)th candidate is not examined")
+    }
+
+    func testRejectedURLCandidatesCountTowardTheCandidateCap() {
+        let cap = TranscriptLinkPolicy.maxCandidatesPerText
+        func text(rejected: Int) -> String { String(repeating: "https://a@b.co/ ", count: rejected) + "https://real.example/" }
+        XCTAssertEqual(TranscriptLinkPolicy.detect(in: text(rejected: cap - 1)).map(\.target), ["https://real.example/"])
+        XCTAssertTrue(TranscriptLinkPolicy.detect(in: text(rejected: cap)).isEmpty, "the \(cap + 1)th candidate is not examined")
+    }
+
+    func testTheLinkCapKeepsTheFirstLinksInOrderWhateverTheirKind() {
+        var text = ""
+        for i in 0..<300 { text += i % 2 == 0 ? "https://a.example/\(i) " : "m\(i)@example.com " }
+        let links = TranscriptLinkPolicy.detect(in: text)
+        XCTAssertEqual(links.count, TranscriptLinkPolicy.maxLinksPerText)
+        XCTAssertEqual(links.map(\.range.location), links.map(\.range.location).sorted())
+        XCTAssertEqual(links.last?.target, "mailto:m199@example.com", "the first 200 links of the text, URLs and addresses alike")
     }
 
     func testDetectingTheSameLargeTextRepeatedlyIsCheap() {
@@ -721,5 +797,285 @@ final class TranscriptLinkHostGuardTests: XCTestCase {
 
     func testPlainLinkTextToALoopbackTargetIsNotATextMismatch() {
         assertNoMismatch("click", "http://127.0.0.1/")
+    }
+}
+
+// MARK: Streaming: a text that extends one scanned before
+
+/// A reply streams in: its text changes on every chunk and detection runs again each time. A text that extends
+/// one scanned before is scanned from the start of that text's last whitespace-free run, and the result is the
+/// same as a scan of the whole.
+final class TranscriptLinkStreamingTests: XCTestCase {
+
+    override func setUp() {
+        super.setUp()
+        TranscriptLinkPolicy.resetDetection()
+    }
+
+    /// The text cut into `count` growing prefixes (at scalar boundaries), the last being the whole text.
+    private func prefixes(of text: String, count: Int) -> [String] {
+        let scalars = Array(text.unicodeScalars)
+        return (1...count).map { String(String.UnicodeScalarView(scalars[0..<(scalars.count * $0 / count)])) }
+    }
+
+    private func assertStreamingMatchesAWholeScan(_ name: String, _ text: String, chunks: Int,
+                                                  file: StaticString = #filePath, line: UInt = #line) {
+        TranscriptLinkPolicy.resetDetection()
+        for (index, prefix) in prefixes(of: text, count: chunks).enumerated() {
+            let streamed = TranscriptLinkPolicy.detect(in: prefix)
+            let whole = TranscriptLinkPolicy.detectWholeText(prefix)
+            XCTAssertEqual(streamed.map(\.range), whole.map(\.range), "\(name), chunk \(index + 1) of \(chunks): ranges", file: file, line: line)
+            XCTAssertEqual(streamed.map(\.target), whole.map(\.target), "\(name), chunk \(index + 1) of \(chunks): targets", file: file, line: line)
+            if streamed.map(\.range) != whole.map(\.range) { return }
+        }
+    }
+
+    private var corpus: [(name: String, text: String)] {
+        var prose = "", emails = "", rejectedEmails = "", rejectedURLs = ""
+        for i in 0..<400 { prose += "Some prose, see https://example.com/page_\(i) and mail ops\(i)@example.com. " }
+        for i in 0..<1500 { emails += "ops\(i)@example.com " }
+        for _ in 0..<1200 { rejectedEmails += "x://q,a@b.co " }
+        rejectedEmails += "real@example.com"
+        for _ in 0..<1200 { rejectedURLs += "https://a@b.co/ " }
+        rejectedURLs += "https://real.example/"
+        return Self.hostile(24_000) + [
+            ("prose past the link cap", prose),
+            ("addresses past the link cap", emails),
+            ("rejected addresses past the candidate cap", rejectedEmails),
+            ("rejected URLs past the candidate cap", rejectedURLs),
+            ("Unicode white space", String(repeating: "see\u{A0}https://x.com/a\u{3000}ops@x.org\u{2028}(https://y.com/b)\u{2029}z@w.io\u{2003}", count: 120)),
+            ("a long run between short ones",
+             "start https://a.example/1 " + String(repeating: "https://x.com/", count: 3_000) + " tail https://end.example/ ok@x.org"),
+            ("a long run of addresses that ends", "go " + String(repeating: "a@b.co,", count: 5_000) + " then c@d.org https://e.example/"),
+            ("addresses after a scheme in the same run", "see https://x.com/q?a=b@c.co and d@e.org then x://f@g.io h@i.net"),
+        ]
+    }
+
+    private static func hostile(_ size: Int) -> [(name: String, text: String)] {
+        TranscriptLinkAdversarialTests.hostileEmailTexts.map { ($0.name, $0.make(size)) }
+    }
+
+    func testStreamingGivesTheSameLinksAsScanningTheWholeTextAtEveryChunk() {
+        for (name, text) in corpus {
+            for chunks in [5, 40] { assertStreamingMatchesAWholeScan(name, text, chunks: chunks) }
+        }
+    }
+
+    func testStreamingOneCharacterAtATimeGivesTheSameLinks() {
+        let text = "see https://example.com/a_(b) and ops@example.com, x://y@z.io https://u@v.example/ then a long "
+            + String(repeating: "q", count: 300) + " end https://end.example/x. ok@x.org"
+        TranscriptLinkPolicy.resetDetection()
+        var streamed = ""
+        for scalar in text.unicodeScalars {
+            streamed.unicodeScalars.append(scalar)
+            let a = TranscriptLinkPolicy.detect(in: streamed)
+            let b = TranscriptLinkPolicy.detectWholeText(streamed)
+            XCTAssertEqual(a.map(\.range), b.map(\.range), "after \(streamed.unicodeScalars.count) characters")
+            XCTAssertEqual(a.map(\.target), b.map(\.target), "after \(streamed.unicodeScalars.count) characters")
+        }
+    }
+
+    func testStreamingRandomFragmentsGivesTheSameLinksAsAWholeScan() {
+        struct Generator: RandomNumberGenerator {
+            var state: UInt64
+            mutating func next() -> UInt64 { state = state &* 6364136223846793005 &+ 1442695040888963407; return state }
+        }
+        let fragments = ["http://", "https://", "a@b.co", "x@y.org", " ", " ", "\n", "\u{3000}", ",", ")", "(", "<", "\"", "word", "://",
+                         "@", ".", "a", "é", "😀", "\u{2028}", "\u{0B}", "\u{85}", "https://x.com/p", "mail@example.com", "!", "-",
+                         "github.com", "\t", String(repeating: "a", count: 300), "foo@bar.", "(https://en.wikipedia.org/wiki/A_(b))"]
+        for seed in 1...25 {
+            var random = Generator(state: UInt64(seed) &* 0x9E37_79B9_7F4A_7C15 | 1)
+            let noSpaces = seed % 3 == 0
+            let pool = noSpaces ? fragments.filter { ![" ", "\n", "\u{3000}", "\u{2028}", "\t"].contains($0) } : fragments
+            TranscriptLinkPolicy.resetDetection()
+            var text = ""
+            while text.utf16.count < 6_000 {
+                for _ in 0..<Int.random(in: 1...80, using: &random) { text += pool.randomElement(using: &random) ?? "" }
+                let a = TranscriptLinkPolicy.detect(in: text)
+                let b = TranscriptLinkPolicy.detectWholeText(text)
+                if a.map(\.range) != b.map(\.range) || a.map(\.target) != b.map(\.target) {
+                    return XCTFail("seed \(seed), \(text.utf16.count) UTF-16 units: streamed \(a.count) links, a whole scan \(b.count)")
+                }
+            }
+        }
+    }
+
+    func testAHostileTextAppendedIn200ChunksIsScannedInWorkLinearInItsFinalLength() {
+        for (name, text) in Self.hostile(128_000) {
+            TranscriptLinkPolicy.resetDetection()
+            let started = CFAbsoluteTimeGetCurrent()
+            for prefix in prefixes(of: text, count: 200) { _ = TranscriptLinkPolicy.detect(in: prefix) }
+            let seconds = CFAbsoluteTimeGetCurrent() - started
+            let work = TranscriptLinkPolicy.detectionWork
+            XCTAssertEqual(work.scans, 200, name)
+            // A scan of every prefix from its start would examine about 100 times the final text.
+            XCTAssertLessThanOrEqual(work.units, 12 * text.utf16.count, "\(name): \(work.units) units examined for \(text.utf16.count)")
+            // The work count above is the bound; this only catches a slow path it cannot see (a Debug build is slow).
+            XCTAssertLessThan(seconds, 5.0, "\(name): 200 chunks took \(seconds)s")
+        }
+    }
+
+    func testAnOrdinaryReplyStreamedIn200ChunksIsScannedInWorkLinearInItsFinalLength() {
+        var text = ""
+        for i in 0..<1_000 { text += "Some prose, see https://example.com/page_\(i) and (https://en.wikipedia.org/wiki/Foo_(bar)), mail ops@example.com. " }
+        for chunks in [50, 200] {
+            TranscriptLinkPolicy.resetDetection()
+            for prefix in prefixes(of: text, count: chunks) { _ = TranscriptLinkPolicy.detect(in: prefix) }
+            let work = TranscriptLinkPolicy.detectionWork
+            XCTAssertLessThanOrEqual(work.units, 8 * text.utf16.count, "\(chunks) chunks: \(work.units) units for \(text.utf16.count)")
+        }
+    }
+
+    func testTwoRepliesStreamingAtOnceEachExtendItsOwnText() {
+        var first = "", second = ""
+        for i in 0..<300 { first += "alpha https://a.example/\(i) one@a.example "; second += "beta https://b.example/\(i) two@b.example " }
+        TranscriptLinkPolicy.resetDetection()
+        let a = prefixes(of: first, count: 100), b = prefixes(of: second, count: 100)
+        for index in 0..<100 { _ = TranscriptLinkPolicy.detect(in: a[index]); _ = TranscriptLinkPolicy.detect(in: b[index]) }
+        let work = TranscriptLinkPolicy.detectionWork
+        XCTAssertLessThanOrEqual(work.units, 8 * (first.utf16.count + second.utf16.count), "\(work.units) units")
+    }
+
+    func testTextThatIsNotAnExtensionIsScannedOnItsOwn() {
+        let one = String(repeating: "see https://one.example/x ", count: 40)
+        let other = String(repeating: "see https://two.example/y ", count: 40)
+        _ = TranscriptLinkPolicy.detect(in: one)
+        XCTAssertEqual(TranscriptLinkPolicy.detect(in: other).map(\.target), TranscriptLinkPolicy.detectWholeText(other).map(\.target))
+        XCTAssertEqual(TranscriptLinkPolicy.detect(in: other).first?.target, "https://two.example/y")
+    }
+
+    func testAShortenedTextIsScannedOnItsOwn() {
+        let long = String(repeating: "see https://one.example/x ", count: 40)
+        _ = TranscriptLinkPolicy.detect(in: long)
+        let shorter = String(long.prefix(long.count / 2))
+        XCTAssertEqual(TranscriptLinkPolicy.detect(in: shorter).map(\.range), TranscriptLinkPolicy.detectWholeText(shorter).map(\.range))
+    }
+}
+
+// MARK: Display text, claims and per-match work
+
+final class TranscriptLinkDisplayAndSweepTests: XCTestCase {
+
+    // Line separators
+
+    func testEveryLineSeparatorBecomesTheVisiblePlaceholder() {
+        for value: UInt32 in [0x2028, 0x2029, 0x85, 0x0B, 0x0C, 0x0A, 0x0D] {
+            let scalar = Unicode.Scalar(value)!
+            let shown = TranscriptLinkPolicy.displayText("a\(scalar)b")
+            XCTAssertEqual(shown, "a\u{FFFD}b", "U+\(String(value, radix: 16)) survived")
+        }
+    }
+
+    func testTheSheetTextCannotFakeALineOfItsOwn() {
+        let said = "https://github.com/x\u{2028}but opens\u{2028}https://github.com/x\u{2029}Open it\u{85}now\u{0B}\u{0C}"
+        let prompt = LinkMismatchSheet.Prompt(visibleText: said, target: "https://evil.example/x")
+        for scalar in prompt.message.unicodeScalars { XCTAssertFalse([0x2028, 0x2029, 0x85, 0x0B, 0x0C].contains(scalar.value), "U+\(String(scalar.value, radix: 16))") }
+        XCTAssertEqual(prompt.message.components(separatedBy: "\n").count, 3, "the text says / but opens / the address: three lines, none made by the text")
+        XCTAssertEqual(prompt.message.components(separatedBy: "\n").last, "https://evil.example/x")
+    }
+
+    func testTheHoverTextHasNoLineSeparatorEither() throws {
+        let url = try XCTUnwrap(URL(string: "https://x.com/a\u{2028}b\u{2029}c"))
+        let shown = TranscriptLinkPolicy.displayTarget(url).text
+        XCTAssertFalse(shown.unicodeScalars.contains { $0.value == 0x2028 || $0.value == 0x2029 }, shown)
+        let mail = try XCTUnwrap(URL(string: "mailto:ops@example.com?subject=a\u{2028}b"))
+        let shownMail = TranscriptLinkPolicy.displayTarget(mail).text
+        XCTAssertFalse(shownMail.unicodeScalars.contains { $0.value == 0x2028 }, shownMail)
+    }
+
+    // Length of what is shown
+
+    func testALongLinkTextIsCutWithAnEllipsisAndNothingElseOfTheSheetIs() {
+        let long = String(repeating: "w", count: 5_000)
+        let target = "https://evil.example/" + String(repeating: "p", count: 1_500)
+        let prompt = LinkMismatchSheet.Prompt(visibleText: long, target: target)
+        let lines = prompt.message.components(separatedBy: "\n")
+        XCTAssertEqual(lines.count, 3)
+        XCTAssertEqual(lines[0], "The link text says " + String(repeating: "w", count: TranscriptLinkPolicy.maxShownTextLength) + "\u{2026}")
+        XCTAssertEqual(lines[2], target, "the target is never cut")
+        XCTAssertEqual(prompt.hostLine, "Host: evil.example", "nor is the host line")
+    }
+
+    func testAShortLinkTextIsShownWholeWithNoEllipsis() {
+        let exact = String(repeating: "w", count: TranscriptLinkPolicy.maxShownTextLength)
+        XCTAssertEqual(TranscriptLinkPolicy.shownText(exact), exact)
+        XCTAssertEqual(TranscriptLinkPolicy.shownText(exact + "w"), exact + "\u{2026}")
+        XCTAssertEqual(TranscriptLinkPolicy.shownText("short"), "short")
+    }
+
+    func testTheCutNeverSplitsASurrogatePair() {
+        let text = String(repeating: "😀", count: TranscriptLinkPolicy.maxShownTextLength + 5)
+        let shown = TranscriptLinkPolicy.shownText(text)
+        XCTAssertEqual(shown, String(repeating: "😀", count: TranscriptLinkPolicy.maxShownTextLength) + "\u{2026}")
+    }
+
+    func testTheTextReadAroundALinkIsReadAtMostALabelsLengthEachWay() {
+        let wall = String(repeating: "x", count: 100_000)
+        let storage = NSMutableAttributedString(string: wall + "link" + wall)
+        let linkRange = NSRange(location: wall.utf16.count, length: 4)
+        storage.addAttribute(.link, value: URL(string: "https://x.com/")!, range: linkRange)
+        let found = TranscriptLinkHandler.link(in: storage, at: linkRange.location + 1)
+        XCTAssertEqual(found?.text, "link")
+        let readAs = found?.readAs ?? ""
+        XCTAssertLessThanOrEqual(readAs.utf16.count, 4 + 2 * (TranscriptLinkPolicy.maxClaimTextLength + 1))
+        XCTAssertGreaterThan(readAs.utf16.count, TranscriptLinkPolicy.maxClaimTextLength, "still longer than a label can be: it asks")
+        XCTAssertTrue(TranscriptLinkPolicy.mismatch(visibleText: readAs, target: "https://x.com/"))
+    }
+
+    func testAnOrdinaryReadAroundIsUnchanged() {
+        let storage = NSMutableAttributedString(string: "see (https://x.com/a), ok")
+        storage.addAttribute(.link, value: URL(string: "https://x.com/a")!, range: NSRange(location: 5, length: 15))
+        XCTAssertEqual(TranscriptLinkHandler.link(in: storage, at: 6)?.readAs, "(https://x.com/a),")
+    }
+
+    // Colon separators
+
+    private func mismatch(_ visible: String, _ target: String) -> Bool {
+        TranscriptLinkPolicy.mismatch(visibleText: visible, target: target)
+    }
+
+    func testAHostAfterAColonIsAClaim() {
+        XCTAssertTrue(mismatch("see:github.com", "https://evil.example/"))
+        XCTAssertTrue(mismatch("note:github.com/x", "https://evil.example/"))
+        XCTAssertTrue(mismatch("See:ops@example.com", "https://evil.example/"))
+        XCTAssertFalse(mismatch("see:github.com", "https://github.com/x"))
+        XCTAssertFalse(mismatch("see:github.com", "https://www.github.com/x"))
+    }
+
+    func testAColonThatIsPartOfASchemeOrAPortChangesNothing() {
+        XCTAssertFalse(mismatch("https://github.com/x", "https://github.com/x"))
+        XCTAssertTrue(mismatch("https://github.com/x", "https://evil.example/"))
+        XCTAssertFalse(mismatch("github.com:443/x", "https://github.com/x"))
+        XCTAssertFalse(mismatch("mailto:ops@example.com", "mailto:ops@example.com"))
+        XCTAssertTrue(mismatch("mailto:ops@example.com", "mailto:evil@example.com"))
+        XCTAssertFalse(mismatch("Note: this one", "https://github.com/x"))
+        XCTAssertFalse(mismatch("version:1.2.3 README.md", "https://github.com/x"))
+    }
+
+    func testAUserNameWithAColonStillAsks() {
+        XCTAssertTrue(mismatch("https://user:pass@github.com/", "https://github.com/"))
+        XCTAssertTrue(mismatch("see:https://github.com@evil.example/", "https://github.com/"))
+    }
+
+    // Per-match work in `mismatch`
+
+    func testManyAddressesAgainstAHugeMailtoTargetAreReadOnceNotOncePerAddress() throws {
+        let recipients = (0..<4_000).map { "u\($0)@example.com" }.joined(separator: ",")
+        let target = "mailto:" + recipients
+        let visible = String(repeating: "a@b.co ", count: 140)
+        XCTAssertLessThanOrEqual(visible.utf16.count, TranscriptLinkPolicy.maxClaimTextLength)
+        let started = CFAbsoluteTimeGetCurrent()
+        _ = TranscriptLinkPolicy.mismatch(visibleText: visible, target: target)
+        let seconds = CFAbsoluteTimeGetCurrent() - started
+        XCTAssertLessThan(seconds, 0.5, "mismatch took \(seconds)s")
+    }
+
+    func testManyHostsInTheTextAreReadAgainstTheTargetOnce() {
+        let visible = String(repeating: "github.com ", count: 90)
+        let started = CFAbsoluteTimeGetCurrent()
+        let asks = TranscriptLinkPolicy.mismatch(visibleText: visible, target: "https://github.com/" + String(repeating: "p", count: 2_000))
+        let seconds = CFAbsoluteTimeGetCurrent() - started
+        XCTAssertFalse(asks)
+        XCTAssertLessThan(seconds, 0.5, "mismatch took \(seconds)s")
     }
 }

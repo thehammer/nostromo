@@ -20,11 +20,13 @@ enum LinkMismatchSheet {
         let target: String
         var reason: Reason = .textDiffers
 
-        /// Every string is shown through `TranscriptLinkPolicy.displayText`, so a bidi override or an
-        /// invisible character in the text cannot reorder the rest of the message; the target has a
-        /// line of its own and is the last thing said.
+        /// Every string is shown through `TranscriptLinkPolicy.displayText`, so a bidi override, an
+        /// invisible character or a line separator in the text cannot reorder the rest of the message or
+        /// start a line of its own; the target has a line of its own and is the last thing said. The text the
+        /// agent wrote is cut at `TranscriptLinkPolicy.maxShownTextLength` characters (`shownText`); the
+        /// target and the host are never cut.
         var message: String {
-            let text = TranscriptLinkPolicy.displayText(visibleText)
+            let text = TranscriptLinkPolicy.shownText(visibleText)
             let place = TranscriptLinkPolicy.displayText(target)
             switch reason {
             case .textDiffers:
