@@ -811,6 +811,7 @@ async fn a_paired_phone_cannot_start_a_run() {
             script: "echo PHONECMDMARK".into(),
             cwd: Some(d.work.display().to_string()),
             gesture: RunGesture::Modal,
+            source: Default::default(),
         })
         .await;
     let reply = phone

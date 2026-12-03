@@ -274,6 +274,11 @@ async fn main() -> Result<()> {
             &config.terminal,
         ));
         terminals.reconcile();
+        // The offer registry hears each session's own stdout (see
+        // `nostromo::terminal::offers`) and sweeps what has run out.
+        let offers = terminals.offers();
+        offers.start_sweeper();
+        session_mgr.lock().unwrap().configure_offers(offers);
         terminals.set_idle_policy(nostromo::terminal::idle::IdlePolicy::from_env());
     }
     nostromo::terminal::TerminalManager::start_idle_monitor(&terminals);

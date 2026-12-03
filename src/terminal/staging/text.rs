@@ -74,6 +74,17 @@ pub fn validate_command(text: &str) -> Result<(), StagingTextCode> {
 /// uses shell history expansion (set for a terminal that is not a plain local
 /// shell: remote, or a local one with a program in the foreground).
 pub fn validate_command_in(text: &str, no_history_expansion: bool) -> Result<(), StagingTextCode> {
+    validate_line_in(text, no_history_expansion, MAX_COMMAND_CHARS)
+}
+
+/// [`validate_command_in`] with its own ceiling on the length, for a caller whose
+/// text may be longer than a staged entry (an offered command checks each of its
+/// lines with this and bounds the whole text itself).
+pub fn validate_line_in(
+    text: &str,
+    no_history_expansion: bool,
+    max_chars: usize,
+) -> Result<(), StagingTextCode> {
     use StagingTextCode as Code;
     if text.trim().is_empty() {
         return Err(Code::InvalidText);
@@ -85,7 +96,7 @@ pub fn validate_command_in(text: &str, no_history_expansion: bool) -> Result<(),
     if text.chars().any(|c| c.is_control() || is_invisible(c)) || imitates_nostromo_markup(text) {
         return Err(Code::InvalidText);
     }
-    if text.chars().count() > MAX_COMMAND_CHARS {
+    if text.chars().count() > max_chars {
         return Err(Code::EntryTooLong);
     }
     if hides_behind_whitespace(text) {

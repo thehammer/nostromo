@@ -1,0 +1,4 @@
+{
+  "type": "command_offers_set_enabled",
+  "enabled": false
+}

@@ -18,6 +18,7 @@ pub mod list_views;
 pub mod mother;
 pub mod mother_mutators;
 pub mod nostromo_meta;
+pub mod offer_command;
 pub mod pane_scope;
 pub mod perri;
 pub mod perri_mutators;
@@ -555,6 +556,7 @@ pub fn tool_descriptors() -> Vec<Value> {
             }
         }),
         terminal_staging::descriptor(),
+        offer_command::descriptor(),
         // ── Phase 3: Perri mutations ───────────────────────────────────────
         json!({
             "name": "perri.load_pr",
@@ -824,6 +826,7 @@ fn is_network_withheld_tool(name: &str) -> bool {
         || name == REQUEST_FOLLOW_TOOL
         || name == READ_TERMINAL_SCREEN_TOOL
         || name == TERMINAL_STAGING_TOOL
+        || name == OFFER_COMMAND_TOOL
         // Perri's verdict gates a merge: never recorded on a network peer's say.
         || name == RECORD_VERDICT_TOOL
         // Where notices go is the operator's business: never on a network peer's say.
@@ -871,6 +874,8 @@ const REQUEST_FOLLOW_TOOL: &str = "nostromo.request_follow";
 pub(crate) const READ_TERMINAL_SCREEN_TOOL: &str = crate::terminal::agent_api::READ_SCREEN_TOOL;
 /// The tool that edits the staging list of a followed terminal.
 pub(crate) const TERMINAL_STAGING_TOOL: &str = terminal_staging::NAME;
+/// The tool that offers a local command the user runs with one click.
+pub(crate) const OFFER_COMMAND_TOOL: &str = offer_command::NAME;
 
 /// `Forbidden` for `name`. A refused [`OPEN_TERMINAL_TOOL`] is also audited
 /// (`refused`, `op: "open"`, `code: "forbidden"`: the focus and tool name,
@@ -883,6 +888,7 @@ fn forbidden(state: &McpSharedState, pty_id: Option<&str>, name: &str) -> ToolRe
         REQUEST_FOLLOW_TOOL => Some("follow_request"),
         READ_TERMINAL_SCREEN_TOOL => Some("read"),
         TERMINAL_STAGING_TOOL => Some("staging"),
+        OFFER_COMMAND_TOOL => Some("offer"),
         _ => None,
     };
     if let (Some(op), Some(daemon)) = (op, &state.daemon) {
@@ -1236,6 +1242,7 @@ async fn dispatch_inner(
         REQUEST_FOLLOW_TOOL => terminal_follow::request_follow(state, arguments, pty_id).await,
         READ_TERMINAL_SCREEN_TOOL => terminal_follow::read_screen(state, arguments, pty_id).await,
         TERMINAL_STAGING_TOOL => terminal_staging::handle(state, arguments, pty_id).await,
+        OFFER_COMMAND_TOOL => offer_command::handle(state, arguments, pty_id).await,
         "nostromo.apply_layout" => {
             let args = arguments.cloned().unwrap_or_default();
             apply_layout::apply_layout(state, &args, pty_id).await

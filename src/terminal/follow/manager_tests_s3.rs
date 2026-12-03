@@ -244,6 +244,7 @@ fn connect(w: &World, key: &str, caps: &[&str]) -> mpsc::UnboundedReceiver<Serve
             capabilities: caps.iter().map(|c| c.to_string()).collect(),
             targeted,
             staging_enabled: true,
+            offers_enabled: true,
         },
     );
     rx

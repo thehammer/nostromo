@@ -62,6 +62,7 @@ fn the_run_frames_are_tagged_snake_case_like_the_terminal_frames() {
         script: "echo".into(),
         cwd: None,
         gesture: RunGesture::Modal,
+        source: Default::default(),
     };
     assert_eq!(
         types(serde_json::to_value(&start).unwrap()),
@@ -197,7 +198,7 @@ fn the_client_run_frames_decode_from_their_documented_json() {
     .unwrap();
     assert!(matches!(
         start,
-        ClientMsg::RunCommandStart { ref client_request_id, ref tag, ref script, cwd: Some(ref cwd), gesture: RunGesture::ShiftReview }
+        ClientMsg::RunCommandStart { ref client_request_id, ref tag, ref script, cwd: Some(ref cwd), gesture: RunGesture::ShiftReview, .. }
             if client_request_id == "req-1" && tag == "cody-x" && script == "ls\npwd" && cwd == "/tmp"
     ));
     let no_cwd: ClientMsg = serde_json::from_value(json!({
@@ -789,6 +790,7 @@ async fn every_run_frame_from_a_tcp_peer_is_refused_before_dispatch_and_audited_
         script: "echo TCPCMDMARK".into(),
         cwd: Some(d.work.display().to_string()),
         gesture: RunGesture::CmdRun,
+        source: Default::default(),
     })
     .await;
     tcp.send(&ClientMsg::RunCommandStop {

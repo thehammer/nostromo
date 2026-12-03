@@ -796,6 +796,10 @@ pub struct SessionManager {
     /// non-daemon use; such a session's requests are denied at once by its
     /// reader instead.
     approvals: Option<ApprovalBroker>,
+    /// The registry of offered commands: each session's reader tells it which
+    /// offer tool calls the model itself made (see [`crate::terminal::offers`]).
+    /// `None` in tests and non-daemon use: nothing is then observed.
+    offers: Option<Arc<crate::terminal::offers::OfferRegistry>>,
     /// Test hook ([`SessionManager::omit_guard_hook_for_test`]): spawn sessions
     /// without the guard's `--settings` element, to prove the broker holds
     /// nothing for them.
@@ -925,6 +929,7 @@ impl SessionManager {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(crate::approvals::guard::GUARD_SENTINEL_PATH)),
             approvals: None,
+            offers: None,
             omit_guard_hook: false,
             login: None,
             claude_bin_cache: Mutex::new(None),
@@ -945,6 +950,12 @@ impl SessionManager {
     /// Give sessions spawned from now on an approval broker to ask.
     pub fn configure_approvals(&mut self, broker: ApprovalBroker) {
         self.approvals = Some(broker);
+    }
+
+    /// Give sessions spawned from now on the registry their readers report
+    /// offer tool calls to.
+    pub fn configure_offers(&mut self, offers: Arc<crate::terminal::offers::OfferRegistry>) {
+        self.offers = Some(offers);
     }
 
     /// The newest `max_turns` turns of `tag`'s transcript (`None`: no such session).
@@ -1734,12 +1745,22 @@ impl SessionManager {
             .zip(approval_generation)
             .map(|(broker, generation)| ApprovalLink { broker, generation });
 
+        // The generation of this process for the offer registry: only calls its
+        // own stdout shows count, and its offers end with it.
+        let offer_link = self.offers.clone().map(|registry| {
+            let generation = registry.begin_session(&tag, cwd.as_deref());
+            OfferLink {
+                registry,
+                generation,
+            }
+        });
+
         // Reader thread: parse stdout → transcript → broadcast deltas; drain
         // the pending queue on turn completion; signal exit on EOF.
         let reader_shared = shared.clone();
         let tag_for_reader = tag.clone();
         let reader_task = tokio::task::spawn_blocking(move || {
-            run_reader(tag_for_reader, stdout, reader_shared, approvals)
+            run_reader(tag_for_reader, stdout, reader_shared, approvals, offer_link)
         });
 
         Ok(ManagedSession {
@@ -3523,6 +3544,7 @@ fn run_reader(
     stdout: std::process::ChildStdout,
     shared: Shared,
     approvals: Option<ApprovalLink>,
+    offers: Option<OfferLink>,
 ) {
     let reader = BufReader::new(stdout);
     // Follows the turn now running, to tell at its end whether it failed to
@@ -3554,6 +3576,21 @@ fn run_reader(
             }
             continue;
         };
+
+        // The model's own live call of the offer tool, as its stdout shows it:
+        // the half of the offer binding no other session can write (a replayed
+        // line is never one; scrollback never reaches this reader).
+        if let (Some(link), ParsedLine::Blocks { .. }) = (&offers, &parsed) {
+            for (tool_use_id, input) in crate::terminal::offers::offer_tool_uses(&line) {
+                link.registry.observe(
+                    &tag,
+                    link.generation,
+                    &tool_use_id,
+                    &input,
+                    link.registry.now(),
+                );
+            }
+        }
 
         match &parsed {
             ParsedLine::ControlResponse {
@@ -3876,6 +3913,10 @@ fn run_reader(
     // `exited` is set before the waiters are dropped, so a control request
     // registered after this point sees it (see `control::control`).
     shared.exited.store(true, Ordering::SeqCst);
+    if let Some(link) = &offers {
+        // Its offers end with the process.
+        link.registry.session_ended(&tag, link.generation);
+    }
     // The tasks end with the process, and clients hear it before anything is
     // torn down.
     shared.tasks.end_session(&shared.event_tx);
@@ -3917,6 +3958,12 @@ fn is_replayed_harness_echo(line: &str) -> bool {
 /// The approval broker and the generation of the process a reader reads.
 struct ApprovalLink {
     broker: ApprovalBroker,
+    generation: u64,
+}
+
+/// The offer registry and the generation of the process a reader reads.
+struct OfferLink {
+    registry: Arc<crate::terminal::offers::OfferRegistry>,
     generation: u64,
 }
 

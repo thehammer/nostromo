@@ -378,7 +378,42 @@ pub enum AuditEvent {
         sha256: String,
         bytes: usize,
         lines: usize,
+        /// The offer a `source: offer` run started from.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        offer_id: Option<String>,
+        /// The offer an edited (`typed`) run started as, in review.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        edited_from_offer: Option<String>,
     },
+    /// An agent's focus offered a command (`nostromo.offer_command`) that passed
+    /// the rules. Ids, counts and the SHA-256 of the command; never the command.
+    OfferMade {
+        offer_id: String,
+        tag: String,
+        agent: String,
+        sha256: String,
+        bytes: usize,
+        lines: usize,
+    },
+    /// An offer call was refused. `code` is from the tool's fixed set.
+    OfferRefused { tag: String, code: String },
+    /// An offer call and the tool call in its own conversation met: it can run.
+    OfferBound {
+        offer_id: String,
+        tag: String,
+        tool_use_id: String,
+    },
+    /// An offer call was dropped without ever being seen in the conversation of
+    /// the focus it claimed (after 30 s, or pushed out by a newer one).
+    OfferUnbound { tag: String },
+    /// A tool call seen in one focus matches an offer call another focus
+    /// claimed: a session claims a tag that is not its own.
+    OfferMismatch {
+        observed_tag: String,
+        claimed_tag: String,
+    },
+    /// An offer stopped being runnable: `session`, `ttl` or `replaced`.
+    OfferExpired { offer_id: String, reason: String },
     /// A run ended. Counts only.
     RunFinished {
         run_id: String,

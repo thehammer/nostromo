@@ -136,6 +136,11 @@ pub struct RunStart {
     /// `tag` as the audit trail names it (the opaque stand-in for a sensitive
     /// focus).
     pub audit_tag: String,
+    /// The offer a `source: offer` run starts from (its `script` and `cwd` are
+    /// the offer's stored ones).
+    pub offer_id: Option<String>,
+    /// The offer an edited run started as (audited; the run is `typed`).
+    pub edited_from_offer: Option<String>,
 }
 
 /// Why a start was refused. Nothing started.
@@ -153,6 +158,13 @@ pub enum RunRefusal {
     },
     AuditUnavailable,
     ShuttingDown,
+    /// The offer is not live (the state, or `unknown`: no such offer of this
+    /// focus).
+    OfferNotLive(&'static str),
+    /// The stored text does not hash to what the app displayed.
+    OfferChanged,
+    /// Less than a second since the card could be seen.
+    OfferTooNew,
 }
 
 impl RunRefusal {
@@ -167,6 +179,9 @@ impl RunRefusal {
             Self::LimitReached { .. } => "run_limit_reached",
             Self::AuditUnavailable => "run_audit_unavailable",
             Self::ShuttingDown => "shutting_down",
+            Self::OfferNotLive(_) => "offer_not_live",
+            Self::OfferChanged => "offer_changed",
+            Self::OfferTooNew => "offer_too_new",
         }
     }
 
@@ -191,6 +206,11 @@ impl RunRefusal {
             }
             Self::AuditUnavailable => "The audit log is unavailable, so nothing was run.".into(),
             Self::ShuttingDown => "The daemon is stopping.".into(),
+            Self::OfferNotLive(state) => format!("That offer is not live (state: {state})."),
+            Self::OfferChanged => {
+                "The offered command is not the one that was shown; nothing was run.".into()
+            }
+            Self::OfferTooNew => "That offer appeared a moment ago; try again.".into(),
         }
     }
 }
@@ -554,6 +574,8 @@ impl RunManager {
             sha256: sha256_hex(req.script.as_bytes()),
             bytes: req.script.len(),
             lines: req.script.lines().count(),
+            offer_id: req.offer_id.clone(),
+            edited_from_offer: req.edited_from_offer.clone(),
         };
         if let Err(e) = sh.audit.append(&started) {
             warn!("run not started, audit log unavailable: {e}");
@@ -998,7 +1020,7 @@ fn finish(shared: &Arc<Shared>, id: &str, code: Option<i32>) {
     shared.record(audit);
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
