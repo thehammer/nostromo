@@ -31,6 +31,9 @@ keep one click from going somewhere the operator did not mean, and keep the text
   - at most 1,000 URL candidates and 1,000 email candidates are examined per text (`maxCandidatesPerText`),
     **rejected ones included**, so a text full of near-misses is bounded whatever it holds;
   - at most 200 links per text block (`maxLinksPerText`): the first 200 in the order of the text, whatever their kind;
+  - a Markdown link is found from each `](` by looking back at most 512 characters (one pass: the look-back stops
+    at the previous `]`), and a `](` whose `)` is not within 2,064 characters, or has a line break before it, is
+    skipped without running the expression: the next `)` and line break are each looked for once;
   - a bare URL is at most 2,048 characters after its scheme; a Markdown label is at most 512 characters and its
     target at most 2,064; a link text over 1,024 characters is not a label and always asks (below).
 - **Streaming.** A reply's text changes on every chunk. A text that extends one scanned before is scanned from
