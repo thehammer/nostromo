@@ -709,6 +709,7 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::TerminalRefused { .. }
         | ServerMsg::TerminalRemoteSummary { .. }
         | ServerMsg::TerminalStagingList { .. }
+        | ServerMsg::CommandOffers { .. }
         | ServerMsg::RunCommandStarted { .. }
         | ServerMsg::RunCommandOutput { .. }
         | ServerMsg::RunCommandFinished { .. }

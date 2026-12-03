@@ -2522,3 +2522,41 @@ fn the_private_home_rc_files_arm_bash_and_zsh_to_print_osc_markers() {
         "{zshrc}"
     );
 }
+
+/// Perri round 1, item 7: a call sent straight to the MCP socket is audited with
+/// what the daemon itself knows of its sender (its own connection counter and
+/// the peer's pid), whatever tag the hello claims. Never the command text.
+#[tokio::test]
+async fn an_offer_call_over_a_real_mcp_socket_is_audited_with_its_connection_and_pid() {
+    let _turn = serial().await;
+    let env = Env::start(&[]).await;
+    env.init_focus("victim-focus");
+    let text = "echo CALLERCANARY";
+    // Two connections, both claiming the victim's tag.
+    let mut first = env.mcp(Some("victim-focus")).await;
+    let mut second = env.mcp(Some("victim-focus")).await;
+    for mcp in [&mut first, &mut second] {
+        let out = mcp
+            .call("nostromo.offer_command", json!({ "command": text }))
+            .await;
+        assert_eq!(out["error"], "no_operator", "{out}");
+    }
+    let refused: Vec<Value> = env
+        .audit()
+        .into_iter()
+        .filter(|l| l["event"] == "offer_refused")
+        .collect();
+    assert_eq!(refused.len(), 2, "{refused:#?}");
+    let conns: Vec<u64> = refused
+        .iter()
+        .map(|l| l["caller_conn"].as_u64().expect("caller_conn"))
+        .collect();
+    assert!(conns.iter().all(|c| *c > 0), "{conns:?}");
+    assert_ne!(conns[0], conns[1], "one counter value per connection");
+    for line in &refused {
+        // This test process is the peer of both sockets.
+        assert_eq!(line["caller_pid"], std::process::id(), "{line}");
+        assert_eq!(line["tag"], "victim-focus", "{line}");
+        assert!(!line.to_string().contains("CALLERCANARY"), "{line}");
+    }
+}

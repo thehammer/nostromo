@@ -76,6 +76,7 @@ fn client_frames() -> Vec<(&'static str, ClientMsg)> {
                 script: "git log -3\nswift test --filter X".into(),
                 cwd: Some("/Users/example/Code/project".into()),
                 gesture: RunGesture::Modal,
+                source: Default::default(),
             },
         ),
         (
@@ -86,6 +87,7 @@ fn client_frames() -> Vec<(&'static str, ClientMsg)> {
                 script: "pwd".into(),
                 cwd: None,
                 gesture: RunGesture::CmdRun,
+                source: Default::default(),
             },
         ),
         (

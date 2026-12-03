@@ -234,7 +234,15 @@ async fn read_frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Result<
     }
 }
 
-async fn serve_connection(stream: UnixStream, state: McpSharedState) {
+/// The connections this server has accepted, counted (1 is the first).
+static CONNECTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+async fn serve_connection(stream: UnixStream, mut state: McpSharedState) {
+    // What the daemon itself knows of the caller, whatever its hello says.
+    state.caller = crate::terminal::offers::OfferCaller {
+        conn: CONNECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+        pid: stream.peer_cred().ok().and_then(|cred| cred.pid()),
+    };
     let mut pty_id: Option<String> = None;
     let reason = run_connection(stream, &state, &mut pty_id).await;
     info!(

@@ -142,6 +142,11 @@ const OUTPUT_CLASSIFICATION: &[(&str, OutputReach, &str)] = &[
         Never,
         "the follower's own display list (what agents staged, insert counts); the foreground program is never rendered",
     ),
+    (
+        "nostromo.offer_command",
+        Never,
+        "returns only ok, offer_id and expires_at: nothing about whether, when or how an offer ran, and no output",
+    ),
     ("perri.load_pr", Never, "loads a PR"),
     ("perri.clear_current_pr", Never, "clears the current PR"),
     ("perri.set_selected_index", Never, "sets a selection"),

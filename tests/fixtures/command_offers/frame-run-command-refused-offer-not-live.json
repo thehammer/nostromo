@@ -1,0 +1,6 @@
+{
+  "type": "run_command_refused",
+  "client_request_id": "req-offer-1",
+  "code": "offer_not_live",
+  "detail": "That offer is not live (state: not_runnable_here)."
+}

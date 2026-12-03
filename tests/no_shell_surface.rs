@@ -80,6 +80,11 @@ const SHELL_WRITE_CLASSIFICATION: &[(&str, ShellWrite, &str)] = &[
         Never,
         "cannot write to a shell: edits a display list; insertion requires a human click in the app",
     ),
+    (
+        "nostromo.offer_command",
+        Never,
+        "an offer runs only on a person's gesture in the verified app, bound to the offering conversation",
+    ),
     ("perri.load_pr", Never, "loads a PR"),
     ("perri.clear_current_pr", Never, "clears the current PR"),
     ("perri.set_selected_index", Never, "sets a selection"),
@@ -135,6 +140,11 @@ const DOCUMENTED_PROPERTY_EXCEPTIONS: &[(&str, &str, &str)] = &[
         "nostromo.terminal_staging",
         "command",
         "display text only: single-line, printable, ≤ 1,000 chars; the app inserts it only on a human click and never adds a line break",
+    ),
+    (
+        "nostromo.offer_command",
+        "command",
+        "display text on a card in the offering conversation: printable, ≤ 40 lines and 4,000 chars; it runs only on a person's gesture in the verified app, in the offering focus, as the exact text shown",
     ),
     (
         "nostromo.tracker",

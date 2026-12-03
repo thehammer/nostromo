@@ -924,6 +924,11 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         // Command staging: commands the agent proposes for a local shell.
         | ServerMsg::TerminalStagingList { .. } => ServerClass::LocalOnly,
 
+        // Offered commands: the command text, its note and its directory. Never
+        // any network peer; the daemon only ever sends them targeted, to
+        // `command_offers_ui` operator connections.
+        ServerMsg::CommandOffers { .. } => ServerClass::LocalOnly,
+
         // Run Command: the command text, its directory and its output (which
         // can be production data). Never any network peer; and the daemon
         // only ever sends them targeted, to `run_command_ui` operator
@@ -1388,6 +1393,8 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         | ClientMsg::RunCommandStart { .. }
         | ClientMsg::RunCommandStop { .. }
         | ClientMsg::RunCommandRefusalReport { .. }
+        // The offers switch: the verified app only; a network peer never.
+        | ClientMsg::CommandOffersSetEnabled { .. }
         // Mother notice switches decide what wakes the user's sessions: the
         // operator app only.
         | ClientMsg::MotherNoticeSettingsSet { .. }
@@ -1592,6 +1599,7 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::RunCommandStart { .. }
         | ClientMsg::RunCommandStop { .. }
         | ClientMsg::RunCommandRefusalReport { .. }
+        | ClientMsg::CommandOffersSetEnabled { .. }
         // Names a focus tag, but is refused for a network peer whatever it names.
         | ClientMsg::MotherNoticeSettingsSet { .. }
         // Name a conversation id, never a session; refused for a network peer anyway.
@@ -3478,6 +3486,7 @@ mod tests {
                 script: "true".into(),
                 cwd: None,
                 gesture: crate::ipc::protocol::RunGesture::Modal,
+                source: Default::default(),
             },
             ClientMsg::RunCommandStop {
                 run_id: "r1".into(),
@@ -3486,6 +3495,7 @@ mod tests {
                 op: "run".into(),
                 channel: "app_control".into(),
             },
+            ClientMsg::CommandOffersSetEnabled { enabled: false },
         ]
     }
 
@@ -3524,7 +3534,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 126;
+    const CLIENT_MSG_VARIANTS: usize = 127;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -3655,6 +3665,7 @@ mod tests {
             ClientMsg::RunCommandStart { .. } => 123,
             ClientMsg::RunCommandStop { .. } => 124,
             ClientMsg::RunCommandRefusalReport { .. } => 125,
+            ClientMsg::CommandOffersSetEnabled { .. } => 126,
         }
     }
 
@@ -3706,9 +3717,10 @@ mod tests {
         // 117 with the five Act-tier verbs;
         // 121 with send, stop, status and the Device activity query (Act slice 2);
         // 123 with the answer and the per-focus switch (Act slice 3);
-        // 126 with the three Run Command verbs.
-        assert_eq!(CLIENT_MSG_VARIANTS, 126);
-        assert_eq!(every_client_msg().len(), 126);
+        // 126 with the three Run Command verbs;
+        // 127 with the offers switch.
+        assert_eq!(CLIENT_MSG_VARIANTS, 127);
+        assert_eq!(every_client_msg().len(), 127);
     }
 
     #[test]

@@ -447,6 +447,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Client<S> {
             script: script.into(),
             cwd: cwd.map(|p| p.display().to_string()),
             gesture: RunGesture::Modal,
+            source: Default::default(),
         })
         .await;
         request_id

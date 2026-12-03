@@ -1679,6 +1679,30 @@ Errors are `{ error, detail?, retry_after? }`, checked in this order; a refused 
 
 Refusals are audited as `staging_refused {terminal_id?, tag, op, code}`: the code only, never the text. The tool is withheld from a network-driven session like the other terminal tools, and is listed in `tests/no_shell_surface.rs` as unable to write to a shell. Source: `src/mcp/tools/terminal_staging.rs`; `TerminalAgentApi::staging` in `src/terminal/agent_api.rs`.
 
+### `nostromo.offer_command`
+
+Offers **one** local command for the user to run with a single click on this Mac, in this focus's working directory. It appears as a card at this tool call in the conversation; nothing runs until a person clicks, and then it runs exactly the text offered, in a fresh login shell. The agent never learns whether, when or how it ran, or its output. Not for remote or production shells (use `nostromo.request_remote_shell`), secrets or personal data, or anything the agent can run itself. Design and the trust boundary: [`terminal.md`](../terminal.md#offered-commands).
+
+Arguments (a closed set; any other key is `unknown_argument`): `command` (required; printable text, lines joined by `\n`, at most 40 lines and 4,000 characters, at most 4 leading spaces per line, no tab, `\r` or invisible character, no blank first or last line), `note` (one line, at most 120 characters, shown beside the card), `replaces` (the `offer_id` of the caller's own live or pending offer this one supersedes).
+
+Returns `{ ok: true, offer_id, expires_at }` and nothing else. The offer can run only once the offering focus's own conversation shows the call (the daemon pairs the call with the tool call in that session's stdout within 30 s); until then, and for a call claimed by a focus that does not show it, it stays unrunnable and the tool says nothing about it.
+
+| Code | When (checked in this order; nothing was created) |
+|---|---|
+| `invalid_args` | `command` missing or not a string, `note` or `replaces` not a string, or `replaces` names no live or pending offer of this focus. |
+| `unknown_argument` | A key besides `command`, `note`, `replaces`. |
+| `unknown_view` | No `pty_id`, or no such focus. |
+| `no_operator` | No verified operator connection that declared `command_offers_ui` is connected. |
+| `offers_disabled` | Every such connection has offers turned off. |
+| `rate_limited` | 30 offer calls in the last hour from this focus, or 20 live offers; carries `retry_after` seconds (at least 1). |
+| `invalid_text` | A control or invisible character, a line break but `\n`, a leading or trailing blank line, trailing whitespace, a space but U+0020, more than 4 spaces in a row, `<nostromo-` markup, or an empty command; a note that is not one clean line. |
+| `too_long` | More than 40 lines or 4,000 characters (a note: 120). |
+| `looks_like_secret` | The terminal redactor would redact something in it. |
+| `remote_shell_command` | The text (or a line of it) starts an ECS exec or SSM session or the like. |
+| `types_into_another_terminal` | A line would type into another pane (`tmux send-keys`, screen `-X stuff`). |
+
+Refusals are audited as `offer_refused {tag, code}`; a call that passes is `offer_made` with ids, counts and a SHA-256, never the text. The tool is withheld from a network-driven session like the other terminal tools and is classified in `tests/no_shell_surface.rs` (it cannot write to a shell: a person's gesture in the verified app runs an offer) and `tests/no_output_surface.rs` (it returns no output). Until the Mac app declares `command_offers_ui`, every call returns `no_operator`. Source: `src/mcp/tools/offer_command.rs`; `OfferRegistry` in `src/terminal/offers/`.
+
 ## Huey
 
 Huey is a built-in agent that writes one short morning report. Its tools exist only while `[agents.huey] enabled` is not `false`: a disabled Huey has no `huey.*` tools, and calling one answers like any unknown tool. A network peer (iOS, LAN) never sees them in v1: they are withheld exactly like `fred.`, `teri.` and `mother.`, and the `huey` view and the `huey` and `huey-run` tags are sensitive.

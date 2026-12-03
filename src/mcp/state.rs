@@ -275,6 +275,11 @@ pub struct McpSharedState {
     /// [`McpSharedState::bridge_closed`]). [`BRIDGE_HEAL_DELAYS`] by default;
     /// tests shorten them.
     pub bridge_heal_delays: Arc<[std::time::Duration]>,
+
+    /// Who is on the other end of the connection this state serves: set per
+    /// connection by the MCP server (`serve_connection`), unknown otherwise. The
+    /// audit's only record of the sender of a call that claims a focus.
+    pub caller: crate::terminal::offers::OfferCaller,
 }
 
 /// When a session's last bridge goes away, the daemon asks the session's CLI
@@ -326,6 +331,7 @@ impl McpSharedState {
             tool_stats: Arc::new(ToolStats::new()),
             bridges: Arc::new(crate::mcp::BridgeRegistry::default()),
             bridge_heal_delays: Arc::new(BRIDGE_HEAL_DELAYS),
+            caller: crate::terminal::offers::OfferCaller::unknown(),
         }
     }
 

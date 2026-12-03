@@ -1,0 +1,12 @@
+{
+  "type": "run_command_start",
+  "client_request_id": "req-offer-1",
+  "tag": "cody-fixture",
+  "script": "git status",
+  "gesture": "cmd_run",
+  "source": {
+    "kind": "offer",
+    "offer_id": "3f6c2a1e-5b7d-4c8e-9a0f-1d2e3c4b5a69",
+    "sha256": "4f8b42c22dd3729b519ba6f68d2da7cc5b2d606d05daed5ad5128cc03e6c6358"
+  }
+}

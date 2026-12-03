@@ -288,6 +288,7 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::TerminalOutput { .. }
         | ServerMsg::TerminalRefused { .. }
         | ServerMsg::TerminalRemoteSummary { .. }
+        | ServerMsg::CommandOffers { .. }
         | ServerMsg::RunCommandStarted { .. }
         | ServerMsg::RunCommandOutput { .. }
         | ServerMsg::RunCommandFinished { .. }

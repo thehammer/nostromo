@@ -40,6 +40,9 @@ pub fn summarize(tool_name: &str, tool_input: &serde_json::Value) -> String {
         // A staged command, its note and the terminal id never reach the feed:
         // only which op ran.
         other if other.ends_with("terminal_staging") => staging_summary(other, tool_input),
+        // An offered command and its note are shown on a card to the operator
+        // alone: the feed gets only that the tool was called.
+        other if other.ends_with("offer_command") => other.to_string(),
         other => fallback_summary(other, tool_input),
     };
     clip(&raw, MAX_SUMMARY_LEN)

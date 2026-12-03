@@ -1,0 +1,6 @@
+{
+  "type": "run_command_refused",
+  "client_request_id": "req-offer-1",
+  "code": "offer_changed",
+  "detail": "The offered command is not the one that was shown; nothing was run."
+}
