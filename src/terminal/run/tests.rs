@@ -1851,7 +1851,11 @@ fn a_run_that_starts_over_the_cap_pushes_out_the_oldest_finished_run() {
     let mut rig = Rig::with_limits(cap_limits(5_000));
     let done = rig.start(TAG, &printing(2_000)).unwrap();
     rig.finished(&done);
-    assert_eq!(ids_on_record(&rig), std::slice::from_ref(&done), "it fits alone");
+    assert_eq!(
+        ids_on_record(&rig),
+        std::slice::from_ref(&done),
+        "it fits alone"
+    );
     // The new run's script alone (8 KB) is over the cap: eviction is on the
     // start, before anything has finished.
     let big_script = format!("# {}\nsleep 600", "z".repeat(8_000));
