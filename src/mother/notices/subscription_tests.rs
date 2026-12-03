@@ -262,6 +262,8 @@ trait LoggedSubscriptions {
     fn subscription_lines(&self) -> usize;
     /// How many times `needle` is logged.
     fn count(&self, needle: &str) -> usize;
+    /// The log lines that say `needle`.
+    fn lines_with(&self, needle: &str) -> Vec<String>;
 }
 
 impl LoggedSubscriptions for Logged {
@@ -274,6 +276,14 @@ impl LoggedSubscriptions for Logged {
 
     fn count(&self, needle: &str) -> usize {
         self.text().matches(needle).count()
+    }
+
+    fn lines_with(&self, needle: &str) -> Vec<String> {
+        self.text()
+            .lines()
+            .filter(|l| l.contains(needle))
+            .map(str::to_owned)
+            .collect()
     }
 }
 
@@ -801,23 +811,18 @@ fn a_series_selector_claims_the_series_and_a_raw_subject_for_it_is_rejected() {
 }
 
 #[test]
-fn a_subscription_to_a_closed_focus_tells_nobody_and_logs_once() {
+fn a_closed_focus_is_inert_warned_and_audited_once() {
     let r = Rig::with_subscriptions(&standup());
     r.engine.on_registry(&[FRED.to_owned()], &[TERI.to_owned()]);
     let (logged, _guard) = capture_logs();
-    let before = logged.subscription_lines();
 
     announce_standup(&r);
     r.after(30 * SEC);
-    let first = logged.subscription_lines();
-    assert!(
-        first > before,
-        "the closed focus is logged once:\n{}",
-        logged.text()
-    );
+    assert_warned_once(&logged, INERT_NOT_OPEN, 0);
+    assert_audited_once(&r, "subscription_focus_closed", TERI);
 
     // Another meeting of the same series, another announcement: the same
-    // subscription is not logged again.
+    // subscription is not logged or audited again.
     r.advance(10 * MIN);
     cal_read(
         &r,
@@ -827,32 +832,64 @@ fn a_subscription_to_a_closed_focus_tells_nobody_and_logs_once() {
         ],
     );
     r.after(30 * SEC);
-    assert_eq!(
-        logged.subscription_lines(),
-        first,
-        "once per subscription per run:\n{}",
-        logged.text()
-    );
+    assert_warned_once(&logged, INERT_NOT_OPEN, 0);
+    assert_audited_once(&r, "subscription_focus_closed", TERI);
 
-    // Nothing is ever told, whatever the user does in it.
+    // Nothing is ever told, whatever the user does in it, and the events are
+    // not held, not refused, not delivered, and the focus is not also
+    // reported as never seen.
     r.cli_turn_starts(TERI);
     r.user_turn_starts(TERI);
     r.after(HOUR);
     assert!(r.deliveries().is_empty(), "{:#?}", r.deliveries());
+    let beyond = sub_audit_beyond_the_load(&r);
+    assert_eq!(beyond.len(), 1, "{beyond:?}");
+    assert_eq!(beyond[0]["event"], "subscription_focus_closed");
+}
+
+// ── a focus that is not open ─────────────────────────────────────────────────
+
+/// What a subscription whose focus is closed logs, once per run.
+const INERT_NOT_OPEN: &str = "subscription inert: its focus is not open";
+/// What a subscription whose focus the app never listed logs, once per run.
+const UNSEEN: &str = "subscription focus not seen in the app's focus list";
+
+/// The log says `needle` exactly once, at warn level, naming the
+/// subscription by its place in the config (`index`) and nothing else of it.
+fn assert_warned_once(logged: &Logged, needle: &str, index: usize) {
+    let lines = logged.lines_with(needle);
+    assert_eq!(lines.len(), 1, "{needle:?} once:\n{}", logged.text());
+    let line = &lines[0];
+    assert!(line.contains("WARN"), "at warn level: {line}");
     assert!(
-        r.audit_events("subscription_delivered").is_empty(),
-        "{:?}",
-        r.audit()
+        line.contains(&format!("config_index={index}")),
+        "names the config index: {line}"
+    );
+    assert!(
+        !line.contains("standup") && !line.contains(TERI),
+        "no name, no tag: {line}"
     );
 }
 
-// ── a focus that is not there ────────────────────────────────────────────────
-
-/// What a subscription whose focus is not open logs, once per run.
-const INERT_NOT_OPEN: &str = "subscription inert: its focus is not open";
+/// `event` was audited exactly once, about `focus`, with nothing else in it
+/// but the line's timestamp.
+fn assert_audited_once(r: &Rig, event: &str, focus: &str) {
+    let lines = r.audit_events(event);
+    assert_eq!(lines.len(), 1, "{event} once: {:?}", r.audit());
+    let mut keys: Vec<&str> = lines[0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .filter(|k| *k != "ts")
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["event", "focus"], "{}", lines[0]);
+    assert_eq!(lines[0]["focus"], focus, "{}", lines[0]);
+}
 
 /// Every audit line of the lane except the load: what a subscription that did
-/// nothing leaves behind is none.
+/// nothing leaves behind is its own audit line and no other.
 fn sub_audit_beyond_the_load(r: &Rig) -> Vec<Value> {
     sub_audit(r)
         .into_iter()
@@ -874,76 +911,200 @@ fn cal_read_with_later_meetings(r: &Rig) {
 }
 
 #[test]
-fn a_subscription_to_a_focus_never_seen_is_inert_and_logged_once() {
-    // The focuses the app pushed are Fred's alone: Teri does not exist (a typo
-    // in the config, a focus never opened).
+fn a_registry_push_that_omits_a_real_focus_does_not_silence_its_subscription() {
+    // The app listed Teri, then pushed a list without her (a partial push):
+    // that is no evidence she is gone.
     let r = Rig::with_subscriptions(&standup());
+    r.engine
+        .on_registry(&[TERI.to_owned(), FRED.to_owned()], &[]);
     r.engine.on_registry(&[FRED.to_owned()], &[]);
     let (logged, _guard) = capture_logs();
 
     announce_standup(&r);
     r.after(30 * SEC);
-    assert_eq!(
-        logged.count(INERT_NOT_OPEN),
-        1,
-        "logged once:\n{}",
-        logged.text()
-    );
+    assert_told_once(&r, TERI, &standup_message(START));
 
-    // More meetings of the series: nothing is told, however long, and the
-    // subscription is not logged again.
-    r.advance(10 * MIN);
-    cal_read_with_later_meetings(&r);
-    assert_nobody_told_however_long(&r, "the focus is not open");
-    assert_eq!(
-        logged.count(INERT_NOT_OPEN),
-        1,
-        "once per subscription per run:\n{}",
-        logged.text()
-    );
-    // The line names the subscription's place in the config and nothing of it.
-    for line in logged.text().lines().filter(|l| l.contains(INERT_NOT_OPEN)) {
-        assert!(!line.contains("standup") && !line.contains(TERI), "{line}");
-    }
-
-    // And nothing is audited about those events: they are not held, not
-    // refused, not delivered.
-    assert!(
-        sub_audit_beyond_the_load(&r).is_empty(),
-        "{:?}",
-        sub_audit_beyond_the_load(&r)
-    );
-    assert!(r.audit_events("subscription_held").is_empty());
+    // Nothing is reported about her: she is neither closed nor unknown.
+    assert_eq!(logged.count(INERT_NOT_OPEN), 0, "{}", logged.text());
+    assert_eq!(logged.count(UNSEEN), 0, "{}", logged.text());
+    assert!(r.audit_events("subscription_focus_unseen").is_empty());
+    assert!(r.audit_events("subscription_focus_closed").is_empty());
 }
 
 #[test]
-fn it_becomes_live_when_the_focus_appears() {
+fn a_listed_focus_with_no_live_session_holds_the_message_and_is_told_behind_its_next_turn() {
+    let r = Rig::with_subscriptions(&standup());
+    r.engine
+        .on_registry(&[TERI.to_owned(), FRED.to_owned()], &[]);
+    r.engine.on_registry(&[FRED.to_owned()], &[]);
+    r.reply(TERI, Reply::Down);
+
+    announce_standup(&r);
+    r.after(10 * SEC);
+    assert_eq!(r.deliveries().len(), 1, "one attempt");
+    let held = r.audit_events("subscription_held");
+    assert!(
+        held.iter()
+            .any(|l| l["focus"] == TERI && l["reason"] == "session_not_running"),
+        "{held:?}"
+    );
+
+    // Another partial push while it waits changes nothing, and nothing is
+    // started to deliver it.
+    r.engine.on_registry(&[FRED.to_owned()], &[]);
+    r.after(30 * MIN);
+    assert_eq!(r.deliveries().len(), 1, "{:#?}", r.deliveries());
+
+    // The session is back, and a turn starts in it: handed over behind it.
+    r.reply(TERI, Reply::Queued);
+    r.user_turn_starts(TERI);
+    let ds = sub_deliveries(&r);
+    assert_eq!(ds.len(), 2, "{ds:#?}");
+    assert_eq!(ds[1].tag, TERI);
+    assert_eq!(ds[1].fresh, standup_message(START));
+}
+
+#[test]
+fn a_subscription_to_a_tag_never_seen_warns_and_audits_once_and_still_holds_the_message() {
+    // The focuses the app pushed are Fred's alone: Teri does not exist (a typo
+    // in the config, a focus never opened), and no session answers for her.
+    let r = Rig::with_subscriptions(&standup());
+    r.engine.on_registry(&[FRED.to_owned()], &[]);
+    r.reply(TERI, Reply::Down);
+    let (logged, _guard) = capture_logs();
+
+    announce_standup(&r);
+    r.after(30 * SEC);
+    assert_warned_once(&logged, UNSEEN, 0);
+    assert_audited_once(&r, "subscription_focus_unseen", TERI);
+    assert_eq!(logged.count(INERT_NOT_OPEN), 0, "{}", logged.text());
+
+    // The message is not dropped for it: it is routed and held.
+    assert_eq!(r.deliveries().len(), 1, "one attempt");
+    let held = r.audit_events("subscription_held");
+    assert!(
+        held.iter()
+            .any(|l| l["focus"] == TERI && l["reason"] == "session_not_running"),
+        "{held:?}"
+    );
+
+    // More meetings of the series: neither logged nor audited again.
+    r.advance(10 * MIN);
+    cal_read_with_later_meetings(&r);
+    r.after(30 * SEC);
+    assert_warned_once(&logged, UNSEEN, 0);
+    assert_audited_once(&r, "subscription_focus_unseen", TERI);
+
+    // Without a turn it is given up after the lane's hold, and what is given
+    // up is not told to a session that comes back.
+    r.after(3 * HOUR);
+    assert!(!dropped_for(&r, "expired").is_empty(), "{:?}", r.audit());
+    let told_so_far = sub_deliveries(&r).len();
+    r.reply(TERI, Reply::Queued);
+    r.user_turn_starts(TERI);
+    r.turn_ends(TERI);
+    assert_eq!(
+        sub_deliveries(&r).len(),
+        told_so_far,
+        "the expired are gone"
+    );
+    assert_audited_once(&r, "subscription_focus_unseen", TERI);
+}
+
+#[test]
+fn before_any_registry_push_nothing_is_known_and_nothing_is_reported() {
+    let r = Rig::with_subscriptions(&standup());
+    let (logged, _guard) = capture_logs();
+
+    announce_standup(&r);
+    r.after(30 * SEC);
+    assert_told_once(&r, TERI, &standup_message(START));
+    assert_eq!(logged.count(UNSEEN), 0, "{}", logged.text());
+    assert_eq!(logged.count(INERT_NOT_OPEN), 0, "{}", logged.text());
+    assert!(
+        !logged
+            .text()
+            .lines()
+            .any(|l| l.contains("WARN") && l.to_lowercase().contains("subscription")),
+        "{}",
+        logged.text()
+    );
+    assert!(r.audit_events("subscription_focus_unseen").is_empty());
+    assert!(r.audit_events("subscription_focus_closed").is_empty());
+}
+
+#[test]
+fn a_changed_subscription_to_a_tag_never_seen_warns_and_audits_once_more() {
+    let v2 = "/standup-report-v2 --instance {instance_id}";
+    let mut r = Rig::with_subscriptions(&standup());
+    r.engine.on_registry(&[FRED.to_owned()], &[]);
+    r.reply(TERI, Reply::Down);
+    let (logged, _guard) = capture_logs();
+    announce_standup(&r);
+    r.after(30 * SEC);
+    assert_eq!(logged.count(UNSEEN), 1, "{}", logged.text());
+    assert_eq!(r.audit_events("subscription_focus_unseen").len(), 1);
+
+    // The user changes its action: it is a new subscription, and the next
+    // event says again that its focus was never seen.
+    r.set_subscriptions_toml(&standup_with_action(v2));
+    r.advance(10 * MIN);
+    cal_read(
+        &r,
+        vec![
+            standup_at(START),
+            instance(Some(SERIES), INST2, T0 + 30 * MIN),
+        ],
+    );
+    r.after(30 * SEC);
+    assert_eq!(logged.count(UNSEEN), 2, "{}", logged.text());
+    let audited = r.audit_events("subscription_focus_unseen");
+    assert_eq!(audited.len(), 2, "{audited:?}");
+    assert!(audited.iter().all(|l| l["focus"] == TERI), "{audited:?}");
+
+    // The same config told again changes nothing: still the one more, not two.
+    r.set_subscriptions_toml(&standup_with_action(v2));
+    r.advance(MIN);
+    cal_read_with_later_meetings(&r);
+    r.after(30 * SEC);
+    assert_eq!(logged.count(UNSEEN), 2, "{}", logged.text());
+    assert_eq!(r.audit_events("subscription_focus_unseen").len(), 2);
+}
+
+#[test]
+fn a_later_push_without_a_focus_does_not_make_its_subscription_inert() {
+    // Teri is not in the app's list when the first stand-up is announced, but
+    // she is not closed and her session is live: she is told, and the lane
+    // says once that it never saw her focus.
     let r = Rig::with_subscriptions(&standup());
     r.engine.on_registry(&[FRED.to_owned()], &[]);
     let (logged, _guard) = capture_logs();
     announce_standup(&r);
-    r.after(30 * SEC);
-    assert!(r.deliveries().is_empty(), "{:#?}", r.deliveries());
-    assert_eq!(logged.count(INERT_NOT_OPEN), 1, "{}", logged.text());
+    r.after(10 * SEC);
+    assert_told_once(&r, TERI, &standup_message(START));
+    assert_warned_once(&logged, UNSEEN, 0);
+    assert_audited_once(&r, "subscription_focus_unseen", TERI);
+    r.notice_turn(TERI);
 
-    // The focus is opened. What was announced while it was not there is not
-    // told afterwards (it was never published); the next event is.
+    // Her focus is opened: the next events are told as before, and nothing
+    // more is said about her.
     r.engine
         .on_registry(&[FRED.to_owned(), TERI.to_owned()], &[]);
     r.advance(10 * MIN);
     cal_read_with_later_meetings(&r);
     r.after(30 * SEC);
     let ds = sub_deliveries(&r);
-    assert_eq!(ds.len(), 1, "{ds:#?}");
-    assert_eq!(ds[0].tag, TERI);
-    let told = ds[0].fresh.clone();
+    assert_eq!(ds.len(), 2, "{ds:#?}");
+    assert_eq!(ds[1].tag, TERI);
+    let told = ds[1].fresh.clone();
     assert!(told.contains(&format!("instance_id=\"{INST2}\"")), "{told}");
     assert!(told.contains(&format!("instance_id=\"{INST3}\"")), "{told}");
     assert!(!told.contains(&format!("instance_id=\"{INST}\"")), "{told}");
-    assert_eq!(logged.count(INERT_NOT_OPEN), 1, "live is not logged");
+    assert_eq!(logged.count(UNSEEN), 1, "{}", logged.text());
+    r.notice_turn(TERI);
 
-    // A push without it makes it inert again: nothing is told, and that is
-    // logged again, once.
+    // A push without her is no news: the next event is told too, and nothing
+    // is logged or audited as inert.
     r.engine.on_registry(&[FRED.to_owned()], &[]);
     r.advance(MIN);
     cal_read(
@@ -956,14 +1117,51 @@ fn it_becomes_live_when_the_focus_appears() {
         ],
     );
     r.after(30 * SEC);
-    r.after(HOUR);
-    assert_eq!(sub_deliveries(&r).len(), 1, "{:#?}", sub_deliveries(&r));
+    let ds = sub_deliveries(&r);
+    assert_eq!(ds.len(), 3, "{ds:#?}");
+    assert_eq!(ds[2].tag, TERI);
+    assert!(
+        ds[2].fresh.contains(&format!("instance_id=\"{INST4}\"")),
+        "{}",
+        ds[2].fresh
+    );
+    assert_eq!(logged.count(INERT_NOT_OPEN), 0, "{}", logged.text());
+    assert!(r.audit_events("subscription_focus_closed").is_empty());
+    assert_audited_once(&r, "subscription_focus_unseen", TERI);
+}
+
+#[test]
+fn with_the_flag_off_a_registry_push_does_no_subscription_bookkeeping() {
+    let r = Rig::with_subscriptions_flag_off(&standup());
+    let (logged, _guard) = capture_logs();
+
+    r.engine
+        .on_registry(&[TERI.to_owned(), FRED.to_owned()], &[]);
+    r.engine.on_registry(&[FRED.to_owned()], &[TERI.to_owned()]);
+    assert!(!r.engine.lock().subscription_bookkeeping_held());
+
+    // Nor does the announcement of an event the subscription would match.
+    announce_standup(&r);
+    r.after(30 * SEC);
+    assert!(!r.engine.lock().subscription_bookkeeping_held());
+    assert!(r.deliveries().is_empty(), "{:#?}", r.deliveries());
+    assert!(sub_audit(&r).is_empty(), "{:?}", sub_audit(&r));
     assert_eq!(
-        logged.count(INERT_NOT_OPEN),
-        2,
-        "inert again, logged again once:\n{}",
+        logged.subscription_lines(),
+        0,
+        "no subscription log lines:\n{}",
         logged.text()
     );
+}
+
+#[test]
+fn with_the_flag_on_a_registry_push_is_what_the_lane_keeps() {
+    // The counterpart that makes the flag-off test above mean something.
+    let r = Rig::with_subscriptions(&standup());
+    assert!(!r.engine.lock().subscription_bookkeeping_held());
+    r.engine
+        .on_registry(&[TERI.to_owned(), FRED.to_owned()], &[]);
+    assert!(r.engine.lock().subscription_bookkeeping_held());
 }
 
 // ── no live session ──────────────────────────────────────────────────────────

@@ -441,6 +441,15 @@ impl Host<EventItem> for Jobs<'_> {
     }
 }
 
+/// What is wrong with a subscription's focus (reported once per run).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SubscriptionFault {
+    /// The hub knows the focus is closed: nothing is published.
+    Closed,
+    /// No registry push has ever named the focus: published and held.
+    Unseen,
+}
+
 pub(super) struct State {
     /// Who hears what, and when: Jonesy's claims and delivery engine.
     hub: Hub,
@@ -472,11 +481,13 @@ pub(super) struct State {
     /// The subscriptions in force; `None` while `focus_subscriptions` is off
     /// (no lane, no claims).
     subscriptions: Option<Vec<Subscription>>,
-    /// Subscriptions whose focus is not open that were already logged this run.
-    inert_logged: BTreeSet<String>,
-    /// The tags of the last focus registry push; `None` until the first push
-    /// (before it nothing says which focuses exist).
-    registry: Option<BTreeSet<String>>,
+    /// Subscriptions (by definition) already warned about and audited this
+    /// run, and why: a changed subscription is a new one.
+    faults_reported: BTreeSet<(SubscriptionFault, String)>,
+    /// Every tag any focus registry push has named since the daemon started;
+    /// `None` until the first push (before it nothing says which focuses
+    /// exist). Kept only while `focus_subscriptions` is on.
+    seen_focuses: Option<BTreeSet<String>>,
     /// What waited in the subscription lane through a restart: never delivered
     /// until a read of the calendar confirms it (see `confirm_restored`).
     unconfirmed: Vec<Unconfirmed>,
@@ -708,8 +719,8 @@ impl State {
                 .map(|lead| CalendarSource::new(lead, store.calendar_announced)),
             calendar_dirty: false,
             subscriptions: subscriptions.then(Vec::new),
-            inert_logged: BTreeSet::new(),
-            registry: None,
+            faults_reported: BTreeSet::new(),
+            seen_focuses: None,
             unconfirmed,
             extra_audits,
             saves: 0,
@@ -1200,6 +1211,13 @@ impl State {
             })
     }
 
+    /// Does the subscription lane hold any registry or once-only bookkeeping
+    /// (tests only)?
+    #[cfg(test)]
+    pub(super) fn subscription_bookkeeping_held(&self) -> bool {
+        self.seen_focuses.is_some() || !self.faults_reported.is_empty()
+    }
+
     /// Route `item` to `tag` in the PR lane as it is (tests only).
     #[cfg(test)]
     pub(super) fn route_raw_pr_item(&mut self, tag: &str, item: EventItem, now: i64) {
@@ -1277,16 +1295,13 @@ impl State {
         for tag in departed {
             self.turns.remove(tag);
         }
-        // A subscription whose focus is now open is live: its next event
-        // routes, and a later disappearance is logged again.
-        let subs = self.subscriptions.iter().flatten();
-        let live: BTreeSet<&str> = subs
-            .filter(|s| present.contains(&s.focus))
-            .map(|s| s.name.as_str())
-            .collect();
-        self.inert_logged
-            .retain(|name| !live.contains(name.as_str()));
-        self.registry = Some(present.iter().cloned().collect());
+        // Which tags the app has ever named: what tells a subscription's tag
+        // that never appeared (a typo) from one a partial push left out.
+        if self.subscriptions.is_some() {
+            self.seen_focuses
+                .get_or_insert_default()
+                .extend(present.iter().cloned());
+        }
     }
 
     pub(super) fn tick(&mut self, now: i64) -> (Vec<LaneEffect>, Vec<(ObserverId, Observed)>) {
@@ -1800,6 +1815,8 @@ impl State {
             .collect();
         effects.extend(self.apply(claims, now));
         self.subscriptions = Some(new.to_vec());
+        self.faults_reported
+            .retain(|(_, definition)| new.iter().any(|n| &n.definition == definition));
         self.extra_audits
             .push(MotherAuditEvent::SubscriptionsLoaded {
                 count: new.len(),
@@ -1860,22 +1877,22 @@ impl State {
     /// whose pattern matches it hears it, with its standing instruction filled
     /// from the event's validated facts. A fact that fails its check refuses
     /// that subscription's message (audited by count; no value is kept). A
-    /// subscription whose focus is not open publishes nothing: closed, or (once
-    /// the app has pushed its registry) not in it.
+    /// subscription whose focus is closed publishes nothing. One whose focus no
+    /// registry push has ever named is reported once (probably a typo) and
+    /// routes like any other: a push that merely omits a focus is no evidence
+    /// that it is gone.
     fn route_subscriptions(&mut self, event: &Event, now: i64) {
         for sub in self.matching_subscriptions(&event.subject) {
-            let unseen = self
-                .registry
-                .as_ref()
-                .is_some_and(|r| !r.contains(&sub.focus));
-            if unseen || self.hub.delivery().is_closed(&sub.focus) {
-                if self.inert_logged.insert(sub.name.clone()) {
-                    tracing::info!(
-                        config_index = sub.index,
-                        "subscription inert: its focus is not open"
-                    );
-                }
+            if self.hub.delivery().is_closed(&sub.focus) {
+                self.report_subscription_fault(&sub, SubscriptionFault::Closed);
                 continue;
+            }
+            let never_seen = self
+                .seen_focuses
+                .as_ref()
+                .is_some_and(|seen| !seen.contains(&sub.focus));
+            if never_seen {
+                self.report_subscription_fault(&sub, SubscriptionFault::Unseen);
             }
             let Ok(instruction) = sub.action.fill(&event.facts) else {
                 self.extra_audits
@@ -1921,6 +1938,33 @@ impl State {
                 &derived,
                 now,
             );
+        }
+    }
+
+    /// Warn and audit, once per subscription per run, that `sub`'s focus is
+    /// closed or was never seen. Tags and config indices only.
+    fn report_subscription_fault(&mut self, sub: &Subscription, fault: SubscriptionFault) {
+        if !self.faults_reported.insert((fault, sub.definition.clone())) {
+            return;
+        }
+        let focus = sub.focus.clone();
+        match fault {
+            SubscriptionFault::Closed => {
+                tracing::warn!(
+                    config_index = sub.index,
+                    "subscription inert: its focus is not open"
+                );
+                self.extra_audits
+                    .push(MotherAuditEvent::SubscriptionFocusClosed { focus });
+            }
+            SubscriptionFault::Unseen => {
+                tracing::warn!(
+                    config_index = sub.index,
+                    "subscription focus not seen in the app's focus list"
+                );
+                self.extra_audits
+                    .push(MotherAuditEvent::SubscriptionFocusUnseen { focus });
+            }
         }
     }
 

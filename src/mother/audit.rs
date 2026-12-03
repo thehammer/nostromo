@@ -97,6 +97,13 @@ pub enum MotherAuditEvent {
     /// A subscription's message about an event was not sent: a fact failed its
     /// placeholder's check. Counts only.
     SubscriptionRefused { focus: String, refused: usize },
+    /// A subscription's focus is closed: its events are not published. Audited
+    /// once per subscription per run.
+    SubscriptionFocusClosed { focus: String },
+    /// No focus registry push since the daemon started named a subscription's
+    /// focus (probably a typo in the config); its messages are still held for
+    /// the focus. Audited once per subscription per run.
+    SubscriptionFocusUnseen { focus: String },
     /// The daemon applied the configured subscriptions: how many are in force
     /// and how many were rejected.
     SubscriptionsLoaded { count: usize, rejected: usize },
