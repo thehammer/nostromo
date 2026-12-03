@@ -21,7 +21,7 @@ struct NostromoApp: App {
             RootView()
                 .environmentObject(session)
                 .onOpenURL { session.handle(url: $0) }
-                .onChange(of: scenePhase) { _, phase in session.scenePhaseChanged(phase) }
+                .onChange(of: scenePhase, initial: true) { _, phase in session.scenePhaseChanged(phase) }
         }
     }
 }
@@ -133,8 +133,13 @@ struct ContentView: View {
         VStack(spacing: 0) {
             ConnectionBanner()
             if let push = session.push { PushDeliveryBanner(push: push) }
+            // Act tier: the key-mismatch alarm, and "Sending unlocked" with Lock while a session is open.
+            ActAlarmBanner(actStore: store.deviceActStore)
+            SendingUnlockedBar(session: store.actSession)
             tabs
         }
+        // Grant step 2: an open offer asks the operator (Face ID) to allow this device to send.
+        .modifier(ActGrantPresenter(actStore: store.deviceActStore, kindName: session.kindName))
     }
 
     private var tabs: some View {
@@ -229,7 +234,8 @@ struct ContentView: View {
     /// `pendingDecisions` directly, which dismisses this sheet with no call
     /// through this function at all.
     private func closeDecision(_ reason: DecisionCloseReason, for requestId: String) {
-        // The phone answers nothing over the WebSocket transport: "Answer it on your Mac".
+        // The phone answers a decision only on the legacy transport, never over the WebSocket one
+        // (it answers only through the five signed Act verbs, never approvals): "Answer it on your Mac".
         if readOnlyDecisions {
             locallyClosedDecisions.insert(requestId)
             return

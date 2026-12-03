@@ -78,11 +78,17 @@ public final class ActSession: ObservableObject {
     private let keyStore: any ActKeyStore
     private var context: LAContext?
     private var signer: (any ActSigner)?
-    private var waiting: [(any ActSigner) async -> Void] = []
+    private var waiting: [Pending] = []
     /// Bumped on every end, so an authentication that returns after the session was ended is dropped.
     private var generation = 0
     /// Callers waiting for the Face ID / passcode sheet to be gone (the app `.inactive` until it is).
     private var activeWaiters: [CheckedContinuation<Void, Never>] = []
+
+    /// An action waiting for the prompt, with what to do if it is dropped.
+    private struct Pending {
+        let run: (any ActSigner) async -> Void
+        let onDrop: (@MainActor () -> Void)?
+    }
 
     public init(authenticator: any ActAuthenticator, keyStore: any ActKeyStore) {
         self.authenticator = authenticator
@@ -93,22 +99,27 @@ public final class ActSession: ObservableObject {
 
     /// Runs `action` with the signer. Locked: asks once, and runs it only if the operator passes;
     /// concurrent actions wait for the same prompt and all run or all drop. Unlocked: runs at once.
-    public func perform(_ action: @escaping (any ActSigner) async -> Void) {
+    /// `onDrop` is called once if the action never runs (the prompt failed or was cancelled, or the
+    /// session ended before it ran): a caller that marks work "in flight" clears it there.
+    public func perform(_ action: @escaping (any ActSigner) async -> Void,
+                        onDrop: (@MainActor () -> Void)? = nil) {
         switch state {
         case .unlocked:
             if let signer {
                 let current = generation
                 Task { @MainActor [weak self] in
                     // Ended between the call and the run: nothing may sign any more.
-                    guard let self, self.generation == current else { return }
+                    guard let self, self.generation == current else { onDrop?(); return }
                     await action(signer)
                 }
+            } else {
+                onDrop?()
             }
         case .unlocking:
-            waiting.append(action)
+            waiting.append(Pending(run: action, onDrop: onDrop))
         case .locked:
             state = .unlocking
-            waiting = [action]
+            waiting = [Pending(run: action, onDrop: onDrop)]
             let started = generation
             let authenticator = self.authenticator
             Task { @MainActor [weak self] in
@@ -164,13 +175,20 @@ public final class ActSession: ObservableObject {
         context?.invalidate()
         context = nil
         signer = nil
-        waiting = []
+        dropWaiting()
         if state != .locked { lastEndReason = reason }
         state = .locked
         resumeActiveWaiters()
     }
 
     // MARK: - Private
+
+    /// Forgets every action waiting for the prompt and tells each one it was dropped.
+    private func dropWaiting() {
+        let dropped = waiting
+        waiting = []
+        for pending in dropped { pending.onDrop?() }
+    }
 
     private func resumeActiveWaiters() {
         let resumed = activeWaiters
@@ -186,13 +204,13 @@ public final class ActSession: ObservableObject {
         }
         guard let context else {
             state = .locked
-            waiting = []
+            dropWaiting()
             return
         }
         guard let signer = (try? keyStore.load(context: context)) ?? nil else {
             context.invalidate()
             state = .locked
-            waiting = []
+            dropWaiting()
             return
         }
         self.context = context
@@ -200,9 +218,13 @@ public final class ActSession: ObservableObject {
         state = .unlocked
         let queued = waiting
         waiting = []
-        for action in queued {
-            guard started == generation else { return }
-            await action(signer)
+        for (position, pending) in queued.enumerated() {
+            guard started == generation else {
+                // The session ended while an earlier action ran: the rest never run.
+                for rest in queued[position...] { rest.onDrop?() }
+                return
+            }
+            await pending.run(signer)
         }
     }
 }

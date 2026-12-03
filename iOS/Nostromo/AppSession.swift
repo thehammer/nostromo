@@ -10,6 +10,7 @@
 //   3. only then show the screen.
 
 import SwiftUI
+import UIKit
 import Combine
 import NostromoKit
 
@@ -40,7 +41,14 @@ final class AppSession: ObservableObject, PairingSideEffects {
     /// The read-only hosted chat's transcripts. Wiped with the rest on revoke and un-pair, and here
     /// directly because a cold launch into "not paired" has no store to wipe it.
     private let chatCache: HostedChatCache
+    /// Unsent message text of the Act tier, per focus. Wiped with the rest on revoke and un-pair, and
+    /// here directly because a cold launch into "not paired" has no store to wipe it.
+    private let actDrafts: ActDraftStore
     private var client: WebSocketClient?
+    /// The screen locking ends the Act session (`protectedDataWillBecomeUnavailable`).
+    private var protectedDataWatch: AnyCancellable?
+    /// The scene phase as last reported, so a store made after it is told too.
+    private var lastScenePhase: ScenePhase = .inactive
     private var stateWatch: AnyCancellable?
     private var successTask: Task<Void, Never>?
 
@@ -49,10 +57,15 @@ final class AppSession: ObservableObject, PairingSideEffects {
 
     init(credentials: DeviceCredentialStore = KeychainDeviceCredentialStore(),
          cache: ContentCache = ContentCache(url: ContentCache.defaultURL()),
-         chatCache: HostedChatCache = HostedChatCache(url: HostedChatCache.defaultURL())) {
+         chatCache: HostedChatCache = HostedChatCache(url: HostedChatCache.defaultURL()),
+         actDrafts: ActDraftStore = ActDraftStore(url: AppSession.actDraftsURL())) {
         self.credentials = credentials
         self.cache = cache
         self.chatCache = chatCache
+        self.actDrafts = actDrafts
+        protectedDataWatch = NotificationCenter.default
+            .publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)
+            .sink { [weak self] _ in self?.store?.protectedDataWillBecomeUnavailable() }
         launch()
     }
 
@@ -70,6 +83,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
         // item survives, UserDefaults does not) is deleted here, so no pairing link can ask for it.
         guard let resume = credentials.resumeOrDiscardOrphan(address: ConnectionSettings.lastAddress) else {
             chatCache.wipe()               // a cold launch into "not paired" leaves no transcripts
+            actDrafts.wipe()               // nor unsent messages
             phase = .unpaired
             return
         }
@@ -79,7 +93,10 @@ final class AppSession: ObservableObject, PairingSideEffects {
 
     private func startPaired(credential: DeviceCredential, address: String, port: UInt16) {
         let client = WebSocketClient(host: address, port: port, credential: credential)
-        let store = DaemonStore(client: client, cache: cache, chatCache: chatCache)
+        let credentials = self.credentials
+        let store = DaemonStore(client: client, cache: cache, chatCache: chatCache,
+                                actCredential: { credentials.load() }, actDrafts: actDrafts)
+        store.scenePhaseChanged(to: lastScenePhase)
         self.client = client
         self.store = store
         // The extension reads the address, the host classes and the "Show full details" switches
@@ -101,14 +118,20 @@ final class AppSession: ObservableObject, PairingSideEffects {
         guard phase == .paired else { return }
         client?.stop()
         try? credentials.clear()           // 1. the credential
-        store?.wipeAll()                   // 2. memory, then the cache file
+        store?.wipeAll()                   // 2. memory, then the cache file; the Act key and session too
         chatCache.wipe()                   //    and the transcripts, with or without a store
+        actDrafts.wipe()                   //    and the unsent messages
         store = nil
         push = nil
         PushCoordinator.shared.reset()
         client = nil
         stateWatch = nil
         phase = .noLongerPaired            // 3. the screen
+    }
+
+    /// `Application Support/Nostromo/act-drafts.json`, beside the content cache.
+    nonisolated static func actDraftsURL() -> URL {
+        ContentCache.defaultURL().deletingLastPathComponent().appendingPathComponent("act-drafts.json")
     }
 
     // MARK: - Foreground
@@ -118,6 +141,10 @@ final class AppSession: ObservableObject, PairingSideEffects {
     /// Coming back from the background reconnects (after a while away) with `resume`, so what the
     /// daemon published in the meantime is replayed, or a `gap` says it cannot be (W12).
     func scenePhaseChanged(_ phase: ScenePhase) {
+        lastScenePhase = phase
+        // Only `.background` ends the Act session; `.inactive` (Control Center, a banner, the Face ID
+        // sheet, Split View) is passed on so a send waits for the sheet and never ends the session.
+        store?.scenePhaseChanged(to: phase)
         switch phase {
         case .background:
             backgroundedAt = Date()
@@ -157,6 +184,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
         try? credentials.clear()
         store?.wipeAll()
         chatCache.wipe()
+        actDrafts.wipe()
         store = nil
         push = nil
         PushCoordinator.shared.reset()
