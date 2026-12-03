@@ -73,7 +73,7 @@ public enum SeqWire {
         case "mother_statusline":   return "mother_statusline"
         case "mother_peek":         return "mother_peek"
         case "teri_state":          return "teri"
-        case "work_source_status", "work_snapshot", "teri_picks":
+        case "work_source_status", "work_snapshot", "teri_picks", "standup_state", "standup_day":
             return "work"
         case "focus_registry_updated": return "focuses"
         case "perri_state":         return "perri"
