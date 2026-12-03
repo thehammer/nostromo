@@ -22,8 +22,8 @@ final class SettingsPanelTests: XCTestCase {
         XCTAssertFalse(SettingsWindowController.shared.panel.isVisible)
     }
 
-    func testTheOnlySectionIsKeyboard() {
-        XCTAssertEqual(SettingsWindowController.makeSections().map(\.label), ["Keyboard"])
+    func testTheSectionsAreKeyboardThenAppearance() {
+        XCTAssertEqual(SettingsWindowController.makeSections().map(\.label), ["Keyboard", "Appearance"])
     }
 }
 

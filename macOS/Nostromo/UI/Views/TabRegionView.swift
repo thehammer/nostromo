@@ -107,6 +107,9 @@ final class TabRegionView: NSView {
     static let compactTabWidth: CGFloat = 200
 
     private let stripStack = NSStackView()
+    /// The strip's one wash: always exactly its pane body's treatment (no seam, no different grey), so its kind
+    /// follows the active tab's. The content area has none of its own: each pane body carries its own.
+    private let stripWash = PaneWashView(kind: .document)
     private let contentContainer = NSView()
     private var tabButtons: [String: TabButtonView] = [:]
 
@@ -126,7 +129,10 @@ final class TabRegionView: NSView {
 
     private func setup() {
         wantsLayer = true
-        layer?.backgroundColor = Theme.bg.cgColor
+        layer?.backgroundColor = nil   // never a second translucent fill: see `PaneWashView`
+
+        stripWash.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stripWash)
 
         stripStack.orientation = .horizontal
         stripStack.spacing = 0
@@ -142,6 +148,12 @@ final class TabRegionView: NSView {
         addSubview(contentContainer)
 
         NSLayoutConstraint.activate([
+            // The wash covers the strip's whole width and height, including where compact tabs leave it empty.
+            stripWash.topAnchor.constraint(equalTo: topAnchor),
+            stripWash.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stripWash.trailingAnchor.constraint(equalTo: trailingAnchor),
+            stripWash.heightAnchor.constraint(equalToConstant: Self.stripHeight),
+
             stripStack.topAnchor.constraint(equalTo: topAnchor),
             stripStack.leadingAnchor.constraint(equalTo: leadingAnchor),
             stripStack.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -267,6 +279,7 @@ final class TabRegionView: NSView {
     // MARK: - Private
 
     private func refreshVisibilityAndSelection() {
+        stripWash.kind = tabs.first(where: { $0.paneId == activePaneId }).flatMap { PaneWashView.kind(in: $0.view) } ?? .document
         for tab in tabs {
             tab.view.isHidden = tab.paneId != activePaneId
             tabButtons[tab.paneId]?.setSelected(tab.paneId == activePaneId)
@@ -316,7 +329,7 @@ private final class TabButtonView: NSView {
 
     private func setup() {
         wantsLayer = true
-        layer?.backgroundColor = Theme.bgBar.cgColor
+        layer?.backgroundColor = nil   // unselected: the strip's wash shows, with no seam
 
         labelField.stringValue = label
         labelField.font = Theme.tabFont
@@ -437,7 +450,7 @@ private final class TabButtonView: NSView {
     }
 
     func setSelected(_ selected: Bool) {
-        layer?.backgroundColor = (selected ? Theme.bgBarActive : Theme.bgBar).cgColor
+        layer?.backgroundColor = selected ? Theme.bgBarActive.cgColor : nil
         captionField.textColor = selected ? Theme.tabCaptionOnActive : Theme.fgMuted
         labelField.font = selected ? Theme.tabFontBold : Theme.tabFont
     }

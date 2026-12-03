@@ -51,7 +51,8 @@ final class TerminalPaneHeaderView: NSView {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.masksToBounds = true
-        layer?.backgroundColor = Theme.bgBar.cgColor
+        // The local header is part of the pane: the pane's wash shows. A remote shell's is hazard red.
+        layer?.backgroundColor = nil
         titleLabel.font = Theme.statusFont
         titleLabel.textColor = Theme.fgMuted
         titleLabel.lineBreakMode = .byTruncatingMiddle
@@ -106,7 +107,7 @@ final class TerminalPaneHeaderView: NSView {
         environmentLabel.setAccessibilityLabel(isRemote ? "remote shell: \(environmentLabel.stringValue)" : nil)
         environmentLabel.isHidden = !isRemote
         environmentLabel.textColor = Theme.hazardText
-        layer?.backgroundColor = (isRemote ? Theme.hazardRed : Theme.bgBar).cgColor
+        layer?.backgroundColor = isRemote ? Theme.hazardRed.cgColor : nil
         titleLabel.textColor = isRemote ? Theme.hazardText : Theme.fgMuted
         titleLabel.font = isRemote ? NSFont.systemFont(ofSize: 12, weight: .semibold) : Theme.statusFont
         mirrorHint.stringValue = hint

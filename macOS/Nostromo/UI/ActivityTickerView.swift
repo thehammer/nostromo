@@ -63,6 +63,12 @@ class ActivityTickerView: NSView {
         setup()
     }
 
+    /// The chrome wash behind the always-visible line (`MainLayout` sets it from the appearance store). The
+    /// expanded panel is a floating panel and keeps its opaque fill.
+    func setLineFill(_ color: NSColor) {
+        line.layer?.backgroundColor = color.cgColor
+    }
+
     // MARK: - Setup
 
     private func setup() {
@@ -78,7 +84,7 @@ class ActivityTickerView: NSView {
         line.textColor = Theme.fg
         line.lineBreakMode = .byTruncatingTail
         line.wantsLayer = true
-        line.layer?.backgroundColor = Theme.bgBar.cgColor
+        line.layer?.backgroundColor = Theme.bg.cgColor
         line.translatesAutoresizingMaskIntoConstraints = false
         addSubview(line)
 
