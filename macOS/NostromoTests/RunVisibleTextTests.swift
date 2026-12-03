@@ -85,6 +85,15 @@ final class RunVisibleTextTests: XCTestCase {
         }
     }
 
+    func testEveryOtherDefaultIgnorableAndUnassignedScalarIsMarkedToo() {
+        // Not in the named table: the Unicode properties catch them (Mongolian free variation selectors, musical
+        // format controls, an unassigned code point), so a character no renderer draws is never silently run.
+        for value: UInt32 in [0x180B, 0x180C, 0x180D, 0x180F, 0x1D173, 0x1D17A, 0x0378] {
+            XCTAssertNotNil(RunVisibleText.name(for: scalar(value)), "\(hex(value)) must be marked")
+            XCTAssertEqual(RunVisibleText.visible(String(scalar(value))), marker(value))
+        }
+    }
+
     func testAMarkerUsesAtLeastFourUpperCaseHexDigitsAndMoreForALargeCodePoint() {
         XCTAssertEqual(RunVisibleText.visible("\u{0000}"), "\u{2039}U+0000\u{203A}")
         XCTAssertEqual(RunVisibleText.visible("\u{202E}"), "\u{2039}U+202E\u{203A}", "upper case")

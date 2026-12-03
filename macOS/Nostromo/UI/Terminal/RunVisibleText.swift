@@ -59,7 +59,10 @@ enum RunVisibleText {
         case .spaceSeparator: return "unusual space"
         case .lineSeparator: return "line separator"
         case .paragraphSeparator: return "paragraph separator"
-        default: return nil
+        case .unassigned: return "unassigned character"
+        default:
+            // Anything Unicode says a renderer may leave undrawn (U+180B-180F, musical format controls, ...).
+            return scalar.properties.isDefaultIgnorableCodePoint ? "invisible character" : nil
         }
     }
 

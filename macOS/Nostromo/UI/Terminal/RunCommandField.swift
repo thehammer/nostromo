@@ -241,6 +241,20 @@ final class RunCommandTextView: NSTextView {
         super.accessibilitySetValue(value, forAttribute: attribute)
     }
 
+    override func setAccessibilityValue(_ accessibilityValue: Any?) {
+        guard allowsSynthetic() else { onRefusal(); return }
+        isAllowedAccessibilityWrite = true
+        defer { isAllowedAccessibilityWrite = false }
+        super.setAccessibilityValue(accessibilityValue)
+    }
+
+    override func setAccessibilitySelectedText(_ accessibilitySelectedText: String?) {
+        guard allowsSynthetic() else { onRefusal(); return }
+        isAllowedAccessibilityWrite = true
+        defer { isAllowedAccessibilityWrite = false }
+        super.setAccessibilitySelectedText(accessibilitySelectedText)
+    }
+
     override func accessibilityIsAttributeSettable(_ attribute: NSAccessibility.Attribute) -> Bool {
         guard allowsSynthetic() else { return false }
         return super.accessibilityIsAttributeSettable(attribute)
