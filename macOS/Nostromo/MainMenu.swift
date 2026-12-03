@@ -11,6 +11,7 @@ import AppKit
     func goToApprovalCard(_ sender: Any?)
     func newTerminal(_ sender: Any?)
     func newRemoteShell(_ sender: Any?)
+    func runCommand(_ sender: Any?)
     func closeTerminalPane(_ sender: Any?)
     func terminalSendSelection(_ sender: Any?)
     func focusStagedCommands(_ sender: Any?)
@@ -144,6 +145,14 @@ enum MainMenu {
         newRemoteShellItem.keyEquivalentModifierMask = [.command, .shift]
         newRemoteShellItem.target = target
         terminalMenu.addItem(newRemoteShellItem)
+        // ⌥⌘R runs one short command in the key window's focus without a terminal (a sheet). Only for a
+        // person: the item does nothing for a synthetic key or click, and is disabled while the daemon is
+        // not connected.
+        let runCommandItem = NSMenuItem(title: "Run Command\u{2026}", action: #selector(MainMenuActions.runCommand(_:)),
+                                        keyEquivalent: "r")
+        runCommandItem.keyEquivalentModifierMask = [.command, .option]
+        runCommandItem.target = target
+        terminalMenu.addItem(runCommandItem)
         let closeTerminalItem = NSMenuItem(title: "Close Terminal Pane", action: #selector(MainMenuActions.closeTerminalPane(_:)),
                                            keyEquivalent: "w")
         closeTerminalItem.keyEquivalentModifierMask = [.command, .shift]

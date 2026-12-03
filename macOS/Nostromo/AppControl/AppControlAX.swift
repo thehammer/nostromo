@@ -27,9 +27,14 @@ enum AppControlAX {
     /// and the notices are never read from a view.
     static let reviewPaneHiddenText = "review pane hidden from app-control"
 
+    /// What app-control reads in place of a command's output in the Run Command sheet and of a result
+    /// card's command, directory and output: the same fixed text for all of them.
+    static let runOutputHiddenText = RunOutputView.hiddenText
+
     /// Whether `view` itself is the root of a withheld region (not merely inside one).
     static func isWithheldRoot(_ view: NSView) -> Bool {
         view is StagingDrawerView || view is StagingConfirmContentView || view is ReviewSidePaneView
+            || view is RunOutputView || view is RunCardRedactedView
     }
 
     /// The one fixed entry a withheld region reads as.
@@ -37,6 +42,7 @@ enum AppControlAX {
         var current: NSView? = view
         while let v = current {
             if v is ReviewSidePaneView { return reviewPaneHiddenText }
+            if v is RunOutputView || v is RunCardRedactedView { return runOutputHiddenText }
             current = v.superview
         }
         return stagedHiddenText

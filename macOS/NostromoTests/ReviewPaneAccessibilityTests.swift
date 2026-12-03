@@ -477,7 +477,8 @@ final class MainMenuKeyEquivalentsUnchangedTests: XCTestCase {
     /// The side pane adds no shortcut anywhere (criterion 41): the main menu's set is the one main had,
     /// plus ⌘0 Show My PRs, which came from main (#465), not from the pane, and the File menu's
     /// ⌘N New Focus… and ⇧⌘N Resume Conversation… (session history 4, approved 2026-11-16), and
-    /// ⌘; Show Sidebar and ⌘, Settings…, which come from the sidebar PRD (docs/prds/sidebar-appearance.md), not from the pane.
+    /// ⌘; Show Sidebar and ⌘, Settings…, which come from the sidebar PRD (docs/prds/sidebar-appearance.md), not from the pane,
+    /// and ⌥⌘R Run Command… (Run Command slice 1b).
     func testTheMainMenuHasExactlyTheKeyEquivalentsItHadBeforeTheSidePane() {
         let actual = equivalents(MainMenu.make(target: nil)).sorted()
         XCTAssertEqual(actual, [
@@ -507,6 +508,7 @@ final class MainMenuKeyEquivalentsUnchangedTests: XCTestCase {
             "1179648|t|New Remote Shell…",
             "1179648|w|Close Terminal Pane",
             "1572864|a|Go to Approval Card",
+            "1572864|r|Run Command…",
             "1572864||Focus",
             "1572864||Show All Activity",
             "1703936|b|Capture render state now",

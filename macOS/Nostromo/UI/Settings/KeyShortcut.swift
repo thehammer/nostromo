@@ -13,6 +13,9 @@ struct KeyShortcut: Codable, Equatable {
     static let showSidebarDefault = KeyShortcut(key: SidebarMenu.defaultKeyEquivalent,
                                                 modifiers: SidebarMenu.defaultModifiers.rawValue)
 
+    /// Terminal ▸ Run Command… (⌥⌘R).
+    static let runCommandShortcut = KeyShortcut(key: "r", modifiers: NSEvent.ModifierFlags([.command, .option]).rawValue)
+
     init(key: String, modifiers: UInt) {
         self.key = key
         self.modifiers = modifiers & Self.relevantModifiers.rawValue
