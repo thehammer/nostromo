@@ -50,7 +50,7 @@ use super::audit::{AuditEvent, AuditLog};
 use super::run::RunRefusal;
 use super::staging::text::sanitize_agent_name;
 use crate::ipc::peer::SensitiveTags;
-use crate::ipc::protocol::{CommandOfferWire, OfferState, ServerMsg};
+use crate::ipc::protocol::{CommandOfferWire, OfferState, RunGesture, ServerMsg};
 
 pub use text::{validate_offer, OfferTextCode};
 
@@ -73,6 +73,15 @@ pub const CALLS_PER_HOUR: usize = 30;
 pub const MAX_LIVE_PER_FOCUS: usize = 20;
 /// Pending offers one claimed focus may hold (the oldest is dropped).
 pub const MAX_PENDING_PER_TAG: usize = 10;
+/// The most lines an offer may have to run on one gesture (⌘+click). A longer
+/// one runs only through the review gesture, which shows the whole text.
+pub const RUN_NOW_MAX_LINES: usize = 6;
+/// The longest line, in characters, an offer may have to run on one gesture:
+/// what a card can show in full without scrolling sideways. A longer line runs
+/// only through the review gesture.
+pub const RUN_NOW_MAX_LINE_CHARS: usize = 200;
+/// Refused calls remembered per focus, to settle the tool calls that follow them.
+const MAX_REFUSED_PER_TAG: usize = 10;
 /// Offers that are no longer runnable, kept per focus so their cards still
 /// show their state.
 const KEEP_SETTLED_PER_TAG: usize = 50;
@@ -127,6 +136,28 @@ impl OfferArgs {
             note: string("note").ok()?,
             replaces: string("replaces").ok()?,
         })
+    }
+}
+
+/// Who sent an offer call, as far as the daemon knows: the MCP connection (a
+/// counter of this daemon's, never 0 for a real one) and the pid of the process
+/// at its other end when the OS reports one. Self-declared tags prove nothing;
+/// this is what an audit line can say about a call that claims a focus it may
+/// not be in. Never the command text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OfferCaller {
+    pub conn: u64,
+    pub pid: Option<i32>,
+}
+
+impl OfferCaller {
+    /// A call whose connection is not known (an in-process call).
+    pub fn unknown() -> Self {
+        Self { conn: 0, pid: None }
+    }
+
+    fn conn_field(self) -> Option<u64> {
+        (self.conn != 0).then_some(self.conn)
     }
 }
 
@@ -195,6 +226,19 @@ struct Pending {
     agent: String,
     args: OfferArgs,
     at: DateTime<Utc>,
+    /// Arrival order across pending and refused claims (the pairing's tie-break).
+    seq: u64,
+    caller: OfferCaller,
+}
+
+/// A call that was refused (no operator, offers off, a limit) but whose own
+/// tool call is still to be, or already was, seen on its focus's stdout: that
+/// tool call is the refused one's, never a later successful call's.
+struct Refused {
+    tag: String,
+    args: OfferArgs,
+    at: DateTime<Utc>,
+    seq: u64,
 }
 
 struct Observation {
@@ -227,6 +271,7 @@ struct Claim {
     tag: String,
     args: OfferArgs,
     at: DateTime<Utc>,
+    caller: OfferCaller,
 }
 
 struct Inner {
@@ -235,6 +280,8 @@ struct Inner {
     next_generation: u64,
     sessions: HashMap<String, Session>,
     pending: Vec<Pending>,
+    refused: Vec<Refused>,
+    next_seq: u64,
     observations: Vec<Observation>,
     offers: Vec<Offer>,
     /// When each focus's offer calls were counted, within the hour.
@@ -253,6 +300,15 @@ impl Inner {
         } else {
             tag.to_owned()
         }
+    }
+
+    fn unbound(&mut self, tag: &str, caller: OfferCaller) {
+        let tag = self.audit_tag(tag);
+        self.event(AuditEvent::OfferUnbound {
+            tag,
+            caller_conn: caller.conn_field(),
+            caller_pid: caller.pid,
+        });
     }
 
     fn state_of(&self, offer: &Offer) -> OfferState {
@@ -323,18 +379,18 @@ impl Inner {
     fn sweep(&mut self, now: DateTime<Utc>) {
         let window = chrono::Duration::seconds(PAIRING_WINDOW_SECS);
         // Offers that were never matched by an observation.
-        let mut dropped: Vec<String> = Vec::new();
+        let mut dropped: Vec<(String, OfferCaller)> = Vec::new();
         self.pending.retain(|p| {
             let keep = now - p.at < window;
             if !keep {
-                dropped.push(p.tag.clone());
+                dropped.push((p.tag.clone(), p.caller));
             }
             keep
         });
-        for tag in dropped {
-            let tag = self.audit_tag(&tag);
-            self.event(AuditEvent::OfferUnbound { tag });
+        for (tag, caller) in dropped {
+            self.unbound(&tag, caller);
         }
+        self.refused.retain(|r| now - r.at < window);
         // Tool calls that no offer claimed by their own focus matched.
         let stale: Vec<Observation> = {
             let (stale, fresh): (Vec<_>, Vec<_>) = std::mem::take(&mut self.observations)
@@ -373,12 +429,14 @@ impl Inner {
             .claims
             .iter()
             .find(|c| c.tag != obs.tag && c.args == obs.args && (c.at - obs.at).abs() <= window)
-            .map(|c| c.tag.clone());
-        if let Some(claimed) = claimed_by {
+            .map(|c| (c.tag.clone(), c.caller));
+        if let Some((claimed, caller)) = claimed_by {
             let (observed_tag, claimed_tag) = (self.audit_tag(&obs.tag), self.audit_tag(&claimed));
             self.event(AuditEvent::OfferMismatch {
                 observed_tag,
                 claimed_tag,
+                caller_conn: caller.conn_field(),
+                caller_pid: caller.pid,
             });
         }
         let offer = Offer {
@@ -489,6 +547,8 @@ impl OfferRegistry {
                 next_generation: 1,
                 sessions: HashMap::new(),
                 pending: Vec::new(),
+                refused: Vec::new(),
+                next_seq: 0,
                 observations: Vec::new(),
                 offers: Vec::new(),
                 calls: HashMap::new(),
@@ -591,15 +651,31 @@ impl OfferRegistry {
         args: OfferArgs,
         now: DateTime<Utc>,
     ) -> Result<OfferAck, OfferRefusal> {
+        self.offer_from(OfferCaller::unknown(), claimed_tag, agent_name, args, now)
+    }
+
+    /// [`Self::offer`], from a caller the audit can name. A refused call settles
+    /// the tool call that made it (see [`Refused`]) so a retry binds its own.
+    pub fn offer_from(
+        &self,
+        caller: OfferCaller,
+        claimed_tag: &str,
+        agent_name: Option<&str>,
+        args: OfferArgs,
+        now: DateTime<Utc>,
+    ) -> Result<OfferAck, OfferRefusal> {
         self.with(|inner| {
             inner.sweep(now);
-            let result = inner.offer(claimed_tag, agent_name, args, now);
+            let result = inner.offer(caller, claimed_tag, agent_name, args.clone(), now);
             if let Err(refusal) = &result {
                 let tag = inner.audit_tag(claimed_tag);
                 inner.event(AuditEvent::OfferRefused {
                     tag,
                     code: refusal.code.to_string(),
+                    caller_conn: caller.conn_field(),
+                    caller_pid: caller.pid,
                 });
+                inner.refuse_claim(claimed_tag, args, now);
             }
             result
         })
@@ -683,15 +759,18 @@ impl OfferRegistry {
     // ── running an offer ─────────────────────────────────────────────────────
 
     /// May the offer `offer_id` of focus `tag` run now, as the app showed it
-    /// (`sha256`, the lowercase hex digest of the text on the card)? The checks
-    /// run in order: the offer is live (an offer of another focus is as
-    /// unknown), a second has passed since its card could be seen, the stored
+    /// (`sha256`, the lowercase hex digest of the text on the card) on this
+    /// `gesture`? The checks run in order: the offer is live (an offer of
+    /// another focus is as unknown), the gesture may run it (never `modal`;
+    /// ⌘+click only an offer of at most [`RUN_NOW_MAX_LINES`] lines of at most
+    /// [`RUN_NOW_MAX_LINE_CHARS`] characters), a second has passed since its card could be seen, the stored
     /// text is the text shown. What runs is the stored text, never the request's.
     pub fn check_run(
         &self,
         tag: &str,
         offer_id: &str,
         sha256: &str,
+        gesture: RunGesture,
         now: DateTime<Utc>,
     ) -> Result<RunnableOffer, RunRefusal> {
         self.with(|inner| {
@@ -706,6 +785,16 @@ impl OfferRegistry {
             let state = inner.state_of(offer);
             if state != OfferState::Live {
                 return Err(RunRefusal::OfferNotLive(state.name()));
+            }
+            // What one gesture may run (PRD D6): the review gesture shows the
+            // whole text, so it runs anything; ⌘+click runs only what a card
+            // shows in full; an offer is never run from the Run Command sheet.
+            match gesture {
+                RunGesture::Modal => return Err(RunRefusal::OfferWrongGesture),
+                RunGesture::CmdRun if needs_review(&offer.args.command) => {
+                    return Err(RunRefusal::OfferNeedsReview)
+                }
+                RunGesture::CmdRun | RunGesture::ShiftReview => {}
             }
             if now < offer.runnable_after {
                 return Err(RunRefusal::OfferTooNew);
@@ -765,6 +854,7 @@ impl OfferRegistry {
 impl Inner {
     fn offer(
         &mut self,
+        caller: OfferCaller,
         claimed_tag: &str,
         agent_name: Option<&str>,
         args: OfferArgs,
@@ -833,11 +923,14 @@ impl Inner {
             sha256: sha256_hex(args.command.as_bytes()),
             bytes: args.command.len(),
             lines: args.command.lines().count(),
+            caller_conn: caller.conn_field(),
+            caller_pid: caller.pid,
         });
         self.claims.push_back(Claim {
             tag: claimed_tag.to_string(),
             args: args.clone(),
             at: now,
+            caller,
         });
         // At most ten wait: the oldest goes.
         let waiting: Vec<usize> = self
@@ -848,9 +941,8 @@ impl Inner {
             .map(|(i, _)| i)
             .collect();
         if waiting.len() >= MAX_PENDING_PER_TAG {
-            self.pending.remove(waiting[0]);
-            let tag = self.audit_tag(claimed_tag);
-            self.event(AuditEvent::OfferUnbound { tag });
+            let dropped = self.pending.remove(waiting[0]);
+            self.unbound(claimed_tag, dropped.caller);
         }
         let pending = Pending {
             offer_id: offer_id.clone(),
@@ -858,8 +950,12 @@ impl Inner {
             agent,
             args,
             at: now,
+            seq: self.take_seq(),
+            caller,
         };
-        // The tool call may have been seen already: the oldest that matches.
+        // The tool call may have been seen already: the oldest that matches
+        // (calls are seen in the order they were made; the oldest unmatched one
+        // is the one this call, the earliest still waiting, belongs to).
         let window = chrono::Duration::seconds(PAIRING_WINDOW_SECS);
         let seen = self.observations.iter().position(|o| {
             o.tag == pending.tag && o.args == pending.args && (now - o.at).abs() <= window
@@ -918,17 +1014,85 @@ impl Inner {
             cwd,
             at: now,
         };
+        // Which call is this tool call? The NEWEST matching claim, pending or
+        // refused. Claims of one focus with identical text are interchangeable
+        // to the daemon, and a claim from a session that is not the focus
+        // (a spoofer that guessed the text) can only have come earlier than the
+        // focus's own call, which this tool call is: so the newest is the
+        // focus's. Once the caller's identity is verified (plan
+        // `mcp-caller-identity.md`) the claim whose verified caller is the
+        // focus wins here instead, and this order is only the tie-break.
         let window = chrono::Duration::seconds(PAIRING_WINDOW_SECS);
-        let waiting = self
+        let pending = self
             .pending
             .iter()
-            .position(|p| p.tag == obs.tag && p.args == obs.args && (now - p.at).abs() <= window);
-        match waiting {
-            Some(index) => {
+            .enumerate()
+            .filter(|(_, p)| p.tag == obs.tag && p.args == obs.args && (now - p.at).abs() <= window)
+            .max_by_key(|(_, p)| p.seq)
+            .map(|(index, p)| (index, p.seq));
+        let refused = self
+            .refused
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.tag == obs.tag && r.args == obs.args && (now - r.at).abs() <= window)
+            .max_by_key(|(_, r)| r.seq)
+            .map(|(index, r)| (index, r.seq));
+        let pending_wins = match (pending, refused) {
+            (Some((_, pending_seq)), Some((_, refused_seq))) => Some(pending_seq > refused_seq),
+            (Some(_), None) => Some(true),
+            (None, Some(_)) => Some(false),
+            (None, None) => None,
+        };
+        match (pending_wins, pending, refused) {
+            (Some(true), Some((index, _)), _) => {
                 let pending = self.pending.remove(index);
                 self.go_live(pending, obs, now);
             }
-            None => self.observations.push(obs),
+            (Some(false), _, Some((index, _))) => {
+                // The call was refused: its card shows, with copy only.
+                self.refused.remove(index);
+                self.settle_observation(obs);
+            }
+            _ => self.observations.push(obs),
+        }
+    }
+
+    fn take_seq(&mut self) -> u64 {
+        self.next_seq += 1;
+        self.next_seq
+    }
+
+    /// A call from `tag` was refused. Its own tool call, if already seen, is
+    /// settled now (oldest matching one: calls are seen in order); if not yet
+    /// seen it is remembered, so that call is settled when it arrives and a
+    /// later successful call never takes it.
+    fn refuse_claim(&mut self, tag: &str, args: OfferArgs, now: DateTime<Utc>) {
+        let window = chrono::Duration::seconds(PAIRING_WINDOW_SECS);
+        let seen = self
+            .observations
+            .iter()
+            .position(|o| o.tag == tag && o.args == args && (now - o.at).abs() <= window);
+        if let Some(index) = seen {
+            let obs = self.observations.remove(index);
+            self.settle_observation(obs);
+            return;
+        }
+        let seq = self.take_seq();
+        self.refused.push(Refused {
+            tag: tag.to_string(),
+            args,
+            at: now,
+            seq,
+        });
+        let held: Vec<usize> = self
+            .refused
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.tag == tag)
+            .map(|(i, _)| i)
+            .collect();
+        if held.len() > MAX_REFUSED_PER_TAG {
+            self.refused.remove(held[0]);
         }
     }
 
@@ -981,6 +1145,14 @@ pub fn offer_tool_uses(line: &str) -> Vec<(String, Value)> {
         })
         .filter_map(|b| Some((b["id"].as_str()?.to_string(), b["input"].clone())))
         .collect()
+}
+
+/// Is `command` more than a card shows in full: it must be read in review.
+fn needs_review(command: &str) -> bool {
+    command.lines().count() > RUN_NOW_MAX_LINES
+        || command
+            .lines()
+            .any(|line| line.chars().count() > RUN_NOW_MAX_LINE_CHARS)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

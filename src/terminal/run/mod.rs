@@ -165,6 +165,11 @@ pub enum RunRefusal {
     OfferChanged,
     /// Less than a second since the card could be seen.
     OfferTooNew,
+    /// More than a card shows in full (more than 6 lines, or a line of more
+    /// than 200 characters): it runs only through the review gesture.
+    OfferNeedsReview,
+    /// An offer is run only by ⌘+click or the review gesture, never `modal`.
+    OfferWrongGesture,
 }
 
 impl RunRefusal {
@@ -182,6 +187,8 @@ impl RunRefusal {
             Self::OfferNotLive(_) => "offer_not_live",
             Self::OfferChanged => "offer_changed",
             Self::OfferTooNew => "offer_too_new",
+            Self::OfferNeedsReview => "offer_needs_review",
+            Self::OfferWrongGesture => "offer_wrong_gesture",
         }
     }
 
@@ -211,6 +218,13 @@ impl RunRefusal {
                 "The offered command is not the one that was shown; nothing was run.".into()
             }
             Self::OfferTooNew => "That offer appeared a moment ago; try again.".into(),
+            Self::OfferNeedsReview => {
+                "That offer is longer than a card shows in full; review it before running.".into()
+            }
+            Self::OfferWrongGesture => {
+                "An offered command runs from its card (click or review), not from Run Command."
+                    .into()
+            }
         }
     }
 }

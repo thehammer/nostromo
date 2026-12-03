@@ -2718,6 +2718,10 @@ pub enum ClientMsg {
     RunCommandStart {
         client_request_id: String,
         tag: String,
+        /// The text to run for a `typed` source. May be left out for an `offer`
+        /// source (an empty string then): the daemon never runs `script` for an
+        /// offer, only the text it stored.
+        #[serde(default)]
         script: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,

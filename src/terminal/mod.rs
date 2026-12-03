@@ -827,7 +827,7 @@ impl TerminalManager {
             }),
             RunStartSource::Offer { offer_id, sha256 } => self
                 .offers
-                .check_run(&req.tag, &offer_id, &sha256, self.offers.now())
+                .check_run(&req.tag, &offer_id, &sha256, gesture, self.offers.now())
                 .map(|offer| run::RunStart {
                     client_request_id,
                     audit_tag,

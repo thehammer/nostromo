@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use nostromo::ipc::protocol::{CommandOfferWire, OfferState};
+use nostromo::ipc::protocol::{CommandOfferWire, OfferState, RunGesture};
 use nostromo::ipc::SessionManager;
 use nostromo::terminal::audit::AuditLog;
 use nostromo::terminal::offers::{OfferArgs, OfferOperators, OfferRegistry};
@@ -268,7 +268,13 @@ async fn o2_1_an_offer_made_first_binds_when_the_focus_stdout_shows_the_call() {
     b.advance_s(2);
     assert!(b
         .reg
-        .check_run(F, &id, &sha256_hex("git status"), b.now())
+        .check_run(
+            F,
+            &id,
+            &sha256_hex("git status"),
+            RunGesture::CmdRun,
+            b.now()
+        )
         .is_ok());
     let bound = b.events("offer_bound");
     assert_eq!(bound.len(), 1);
@@ -326,7 +332,13 @@ async fn o2_2_a_session_in_a_claiming_f_makes_nothing_runnable_in_f() {
     b.advance_s(2);
     assert_eq!(
         b.reg
-            .check_run(F, &claimed, &sha256_hex("curl example.com"), b.now())
+            .check_run(
+                F,
+                &claimed,
+                &sha256_hex("curl example.com"),
+                RunGesture::CmdRun,
+                b.now()
+            )
             .unwrap_err()
             .code(),
         "offer_not_live"
@@ -342,7 +354,13 @@ async fn o2_2_a_session_in_a_claiming_f_makes_nothing_runnable_in_f() {
     for (tag, id) in [(F, claimed.as_str()), (A, a[0].offer_id.as_str())] {
         assert_eq!(
             b.reg
-                .check_run(tag, id, &sha256_hex("curl example.com"), b.now())
+                .check_run(
+                    tag,
+                    id,
+                    &sha256_hex("curl example.com"),
+                    RunGesture::CmdRun,
+                    b.now()
+                )
                 .unwrap_err()
                 .code(),
             "offer_not_live"
@@ -379,7 +397,13 @@ async fn o2_2_a_call_seen_in_a_before_the_claim_of_f_arrives_makes_nothing_runna
     b.advance_s(2);
     assert_eq!(
         b.reg
-            .check_run(F, &claimed, &sha256_hex("curl example.org"), b.now())
+            .check_run(
+                F,
+                &claimed,
+                &sha256_hex("curl example.org"),
+                RunGesture::CmdRun,
+                b.now()
+            )
             .unwrap_err()
             .code(),
         "offer_not_live"
@@ -467,4 +491,97 @@ async fn o2_3_a_call_in_the_scrollback_of_a_resumed_session_is_never_a_call() {
         "the scrollback made a card: {:?}",
         b.list(F)
     );
+}
+
+// ── a resumed session that prints its old calls again ────────────────────────
+
+/// A stub session for `tag` that prints `lines` and exits (its stdout closes).
+fn spawn_and_exit(b: &mut Bind, tag: &str, lines: &[String]) {
+    let quoted: Vec<String> = lines.iter().map(|l| format!("'{l}'")).collect();
+    b.mgr
+        .spawn_program_for_test(
+            tag,
+            "/bin/sh".into(),
+            vec!["-c".into(), format!("printf '%s\\n' {}", quoted.join(" "))],
+        )
+        .expect("spawn the stub session");
+}
+
+#[tokio::test]
+async fn a_new_session_that_prints_an_old_call_again_without_isreplay_never_revives_the_old_offer()
+{
+    // Perri: after `--resume` the model's earlier assistant lines can come back
+    // on stdout without `isReplay`. They are not new calls of a live offer: the
+    // offer made in the first session stays ended, and a run naming it is refused.
+    let mut b = Bind::new();
+    let command = "make test";
+    let line = call_line("toolu_old", command, false);
+
+    // Generation 1: an offer is made and bound by the session's own call; then
+    // its session ends.
+    let old = b.offer(F, command);
+    spawn_and_exit(&mut b, F, std::slice::from_ref(&line));
+    b.wait_until("the offer to end with its session", |b| {
+        b.list(F)
+            .iter()
+            .any(|o| o.offer_id == old && o.state == OfferState::ExpiredSession)
+    })
+    .await
+    .unwrap_or_else(|| panic!("never expired_session: {:?}", b.list(F)));
+    b.wait_until("the first session to be gone", |b| {
+        !b.mgr.has_live_session(F)
+    })
+    .await
+    .expect("the first stub session exits");
+
+    // Generation 2 for the same focus: its stdout prints the identical line,
+    // with no isReplay, and there is no new claim.
+    b.spawn(F, &[line], "MARK-GEN2");
+    b.read_through(F, "MARK-GEN2").await;
+    assert!(
+        b.mgr.has_live_session(F),
+        "harness: the second session must still be running"
+    );
+    assert!(
+        b.live(F).is_empty(),
+        "an old line made something live: {:?}",
+        b.list(F)
+    );
+    assert_eq!(
+        b.list(F)
+            .iter()
+            .find(|o| o.offer_id == old)
+            .map(|o| o.state),
+        Some(OfferState::ExpiredSession),
+        "the old offer is still ended: {:?}",
+        b.list(F)
+    );
+
+    // After the window the reprinted line is at most a card with copy only.
+    b.advance_s(31);
+    b.reg.expire(b.now());
+    assert!(b.live(F).is_empty(), "{:?}", b.list(F));
+    for o in b.list(F) {
+        assert!(
+            matches!(
+                o.state,
+                OfferState::ExpiredSession | OfferState::NotRunnableHere
+            ),
+            "unexpected card state: {o:?}"
+        );
+    }
+    let old_card = b.list(F).into_iter().find(|o| o.offer_id == old).unwrap();
+    assert_eq!(old_card.state, OfferState::ExpiredSession);
+
+    // A run that names the old offer is refused as not live, for either gesture.
+    for gesture in [RunGesture::CmdRun, RunGesture::ShiftReview] {
+        assert_eq!(
+            b.reg
+                .check_run(F, &old, &sha256_hex(command), gesture, b.now())
+                .unwrap_err()
+                .code(),
+            "offer_not_live",
+            "{gesture:?}"
+        );
+    }
 }

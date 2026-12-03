@@ -394,9 +394,24 @@ pub enum AuditEvent {
         sha256: String,
         bytes: usize,
         lines: usize,
+        /// The MCP connection that made the call (a counter of this daemon's,
+        /// 0 never appears) and its peer's pid when the OS gave one: the only
+        /// record of who sent a call that claims a focus it may not be in.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        caller_conn: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        caller_pid: Option<i32>,
     },
     /// An offer call was refused. `code` is from the tool's fixed set.
-    OfferRefused { tag: String, code: String },
+    OfferRefused {
+        tag: String,
+        code: String,
+        /// Who made the call, as on `offer_made`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        caller_conn: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        caller_pid: Option<i32>,
+    },
     /// An offer call and the tool call in its own conversation met: it can run.
     OfferBound {
         offer_id: String,
@@ -405,12 +420,24 @@ pub enum AuditEvent {
     },
     /// An offer call was dropped without ever being seen in the conversation of
     /// the focus it claimed (after 30 s, or pushed out by a newer one).
-    OfferUnbound { tag: String },
+    OfferUnbound {
+        tag: String,
+        /// Who made the call, as on `offer_made`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        caller_conn: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        caller_pid: Option<i32>,
+    },
     /// A tool call seen in one focus matches an offer call another focus
     /// claimed: a session claims a tag that is not its own.
     OfferMismatch {
         observed_tag: String,
         claimed_tag: String,
+        /// Who made the claim (not who observed the call).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        caller_conn: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        caller_pid: Option<i32>,
     },
     /// An offer stopped being runnable: `session`, `ttl` or `replaced`.
     OfferExpired { offer_id: String, reason: String },

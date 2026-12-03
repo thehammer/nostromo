@@ -1,0 +1,6 @@
+{
+  "type": "run_command_refused",
+  "client_request_id": "req-offer-1",
+  "code": "offer_wrong_gesture",
+  "detail": "An offered command runs from its card (click or review), not from Run Command."
+}

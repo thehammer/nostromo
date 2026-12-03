@@ -199,3 +199,106 @@ fn a_start_without_source_is_a_plain_typed_run_and_the_states_are_snake_case() {
         assert_eq!(serde_json::to_value(state).unwrap(), name);
     }
 }
+
+#[test]
+fn a_start_from_an_offer_parses_without_a_script_or_a_cwd() {
+    // The daemon runs the stored text in the stored directory, so the app has
+    // nothing to send for either: both keys are optional on the wire.
+    let msg: ClientMsg = serde_json::from_value(serde_json::json!({
+        "type": "run_command_start",
+        "client_request_id": "req-offer-3",
+        "tag": "cody-fixture",
+        "gesture": "cmd_run",
+        "source": { "kind": "offer", "offer_id": OFFER, "sha256": SHA },
+    }))
+    .expect("a start from an offer needs no script");
+    match msg {
+        ClientMsg::RunCommandStart {
+            script,
+            cwd,
+            gesture,
+            source,
+            ..
+        } => {
+            assert_eq!(script, "", "an absent script is empty");
+            assert_eq!(cwd, None);
+            assert_eq!(gesture, RunGesture::CmdRun);
+            assert_eq!(
+                source,
+                RunStartSource::Offer {
+                    offer_id: OFFER.into(),
+                    sha256: SHA.into(),
+                }
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_start_that_still_sends_a_script_with_its_offer_parses_and_the_script_is_only_carried() {
+    // An app that still sends the displayed text parses as before; what runs
+    // is decided by the daemon (tests/offer_command.rs).
+    let msg: ClientMsg = serde_json::from_value(serde_json::json!({
+        "type": "run_command_start",
+        "client_request_id": "req-offer-4",
+        "tag": "cody-fixture",
+        "script": "echo something else",
+        "cwd": "/tmp",
+        "gesture": "shift_review",
+        "source": { "kind": "offer", "offer_id": OFFER, "sha256": SHA },
+    }))
+    .expect("decode");
+    match msg {
+        ClientMsg::RunCommandStart { script, cwd, .. } => {
+            assert_eq!(script, "echo something else");
+            assert_eq!(cwd.as_deref(), Some("/tmp"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The refusals an offer run adds, as the app receives them in
+/// `run_command_refused` (the codes are the contract; the detail is for people).
+#[test]
+fn the_offer_run_refusals_match_their_golden_files_and_keep_their_codes() {
+    use nostromo::terminal::run::RunRefusal;
+    let cases = [
+        (
+            "frame-run-command-refused-offer-needs-review.json",
+            RunRefusal::OfferNeedsReview,
+            "offer_needs_review",
+        ),
+        (
+            "frame-run-command-refused-offer-wrong-gesture.json",
+            RunRefusal::OfferWrongGesture,
+            "offer_wrong_gesture",
+        ),
+        (
+            "frame-run-command-refused-offer-not-live.json",
+            RunRefusal::OfferNotLive("not_runnable_here"),
+            "offer_not_live",
+        ),
+        (
+            "frame-run-command-refused-offer-changed.json",
+            RunRefusal::OfferChanged,
+            "offer_changed",
+        ),
+        (
+            "frame-run-command-refused-offer-too-new.json",
+            RunRefusal::OfferTooNew,
+            "offer_too_new",
+        ),
+    ];
+    for (name, refusal, code) in cases {
+        let frame = ServerMsg::RunCommandRefused {
+            client_request_id: "req-offer-1".into(),
+            code: refusal.code().into(),
+            detail: refusal.detail(),
+        };
+        let text = check_golden(name, &frame);
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["type"], "run_command_refused", "{name}");
+        assert_eq!(value["code"], code, "{name}");
+    }
+}

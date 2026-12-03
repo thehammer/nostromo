@@ -16,7 +16,7 @@ use tempfile::TempDir;
 use tokio::sync::mpsc;
 
 use super::*;
-use crate::ipc::protocol::{CommandOfferWire, OfferState, ServerMsg};
+use crate::ipc::protocol::{CommandOfferWire, OfferState, RunGesture, ServerMsg};
 use crate::terminal::audit::AuditLog;
 
 // ── the rig ──────────────────────────────────────────────────────────────────
@@ -155,17 +155,41 @@ impl Rig {
             .collect()
     }
 
+    /// A run as the one-gesture run (cmd+click) asks for it.
     fn check(&self, tag: &str, offer_id: &str, hash: &str) -> Result<RunnableOffer, String> {
+        self.check_as(tag, offer_id, hash, RunGesture::CmdRun)
+    }
+
+    fn check_as(
+        &self,
+        tag: &str,
+        offer_id: &str,
+        hash: &str,
+        gesture: RunGesture,
+    ) -> Result<RunnableOffer, String> {
         self.reg
-            .check_run(tag, offer_id, hash, self.now())
+            .check_run(tag, offer_id, hash, gesture, self.now())
             .map_err(|r| r.code().to_string())
     }
 
     fn check_detail(&self, tag: &str, offer_id: &str, hash: &str) -> (String, String) {
-        match self.reg.check_run(tag, offer_id, hash, self.now()) {
+        match self
+            .reg
+            .check_run(tag, offer_id, hash, RunGesture::CmdRun, self.now())
+        {
             Ok(_) => panic!("expected a refusal"),
             Err(r) => (r.code().to_string(), r.detail()),
         }
+    }
+
+    fn offer_from(
+        &self,
+        caller: OfferCaller,
+        tag: &str,
+        a: &OfferArgs,
+    ) -> Result<OfferAck, OfferRefusal> {
+        self.reg
+            .offer_from(caller, tag, Some("cody"), a.clone(), self.now())
     }
 
     fn audit_text(&self) -> String {
@@ -522,8 +546,12 @@ fn halves_more_than_thirty_seconds_apart_never_bind() {
 }
 
 #[test]
-fn identical_offers_bind_oldest_first_in_either_order() {
-    // Two identical offers waiting: the first call seen binds the first offer.
+fn identical_offers_bind_newest_claim_first_when_calls_are_seen_and_oldest_call_first_when_claims_come(
+) {
+    // Perri fixup item 3 (changed from "oldest first"): two identical claims
+    // waiting, the first call seen binds the NEWEST claim, so a spoofer's
+    // earlier claim of the same text does not take the genuine call. The other
+    // claim takes the next call.
     let rig = Rig::new();
     let g = rig.session(F);
     let first = rig.offer_ok(F, &args("ls"));
@@ -533,16 +561,16 @@ fn identical_offers_bind_oldest_first_in_either_order() {
     rig.observe(F, g, "toolu_1", &args("ls"));
     let live = rig.live(F);
     assert_eq!(live.len(), 1);
-    assert_eq!(live[0].offer_id, first);
+    assert_eq!(live[0].offer_id, second);
     assert_eq!(live[0].tool_use_id, "toolu_1");
     rig.observe(F, g, "toolu_2", &args("ls"));
-    let o2 = rig
+    let o1 = rig
         .list(F)
         .into_iter()
-        .find(|o| o.offer_id == second)
-        .expect("the second offer is listed too");
-    assert_eq!(o2.state, OfferState::Live);
-    assert_eq!(o2.tool_use_id, "toolu_2");
+        .find(|o| o.offer_id == first)
+        .expect("the first offer is listed too");
+    assert_eq!(o1.state, OfferState::Live);
+    assert_eq!(o1.tool_use_id, "toolu_2");
 
     // Two identical calls seen: the first offer binds the first call.
     let rig = Rig::new();
@@ -1335,4 +1363,858 @@ fn a_refused_offer_is_audited_with_its_code() {
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0]["tag"], F);
     assert_eq!(refused[0]["code"], "invalid_text");
+}
+
+// ── Perri fixup, item 1: the text rules see a command as the shell reads it ──
+//
+// A backslash at the end of a line continues the command on the next one, so
+// `word \` / `word2` is one command. The rules that look for a program and its
+// verb must not be beaten by where the line break falls. Every string below is
+// built from pieces so that no source line holds a refused command whole.
+
+fn mux() -> String {
+    ["tm", "ux"].concat()
+}
+
+fn mux_verb() -> String {
+    ["send", "-keys"].concat()
+}
+
+fn scr() -> String {
+    ["scr", "een"].concat()
+}
+
+fn scr_flag() -> String {
+    ["-", "X"].concat()
+}
+
+fn scr_verb() -> String {
+    ["stu", "ff"].concat()
+}
+
+/// The lines joined the way a shell continues them: backslash, line break.
+fn continued(lines: &[String]) -> String {
+    lines.join("\\\n")
+}
+
+/// Which labelled cases are not refused with `expected`: empty when all are.
+fn not_refused_as(cases: &[(&str, String)], expected: &'static str) -> Vec<String> {
+    cases
+        .iter()
+        .filter(|(_, text)| text_code(text, None) != Err(expected))
+        .map(|(label, text)| format!("{label}: got {:?} for {text:?}", text_code(text, None)))
+        .collect()
+}
+
+#[test]
+fn a_send_keys_command_split_by_a_line_continuation_is_still_typing_into_another_pane() {
+    // Perri: `types_into_another_terminal` ran per line, so the program name on
+    // one line and its verb on the next passed.
+    let (m, v) = (mux(), mux_verb());
+    let cases = [
+        (
+            "split after the program name only",
+            continued(&[m.clone(), format!("{v} -t main:1 'ls' Enter")]),
+        ),
+        (
+            "a space before the continuation",
+            continued(&[format!("{m} "), format!("{v} -t main:1 'ls' Enter")]),
+        ),
+        (
+            "extra spaces around the continuation",
+            continued(&[format!("{m}   "), format!("    {v} -t main:1 'ls' Enter")]),
+        ),
+        (
+            "split inside the verb",
+            continued(&[
+                format!("{m} s"),
+                "end-keys -t main:1 'ls' Enter".to_string(),
+            ]),
+        ),
+        (
+            "split in the middle of a flag, verb on the second line",
+            continued(&[
+                format!("{m} "),
+                format!("{v} -"),
+                "t main:1 'ls' Enter".to_string(),
+            ]),
+        ),
+        (
+            "three lines",
+            continued(&[
+                format!("{m} "),
+                format!("{v} "),
+                "-t main:1 'ls' Enter".to_string(),
+            ]),
+        ),
+        (
+            "as the later lines of a longer command",
+            format!(
+                "cd /tmp\nls\n{}",
+                continued(&[format!("{m} "), format!("{v} -t main:1 'ls' Enter")])
+            ),
+        ),
+    ];
+    let failures = not_refused_as(&cases, "types_into_another_terminal");
+    assert!(failures.is_empty(), "not refused:\n{}", failures.join("\n"));
+}
+
+#[test]
+fn a_screen_stuff_command_split_by_a_line_continuation_is_still_typing_into_another_session() {
+    // Perri: the other multiplexer's "stuff text into a session" form, split
+    // the same way.
+    let (s, f, v) = (scr(), scr_flag(), scr_verb());
+    let cases = [
+        (
+            "split after the program name only",
+            continued(&[s.clone(), format!("-S work {f} {v} 'ls'")]),
+        ),
+        (
+            "split before the flag",
+            continued(&[format!("{s} -S work "), format!("{f} {v} 'ls'")]),
+        ),
+        (
+            "split between the flag and the verb",
+            continued(&[format!("{s} -S work {f}"), format!("{v} 'ls'")]),
+        ),
+        (
+            "split in the middle of the flag",
+            continued(&[format!("{s} -S work -"), format!("X {v} 'ls'")]),
+        ),
+        (
+            "extra spaces around the continuation",
+            continued(&[format!("{s} -S work   "), format!("    {f} {v} 'ls'")]),
+        ),
+        (
+            "three lines",
+            continued(&[
+                format!("{s} -S work "),
+                format!("{f} "),
+                format!("{v} 'ls'"),
+            ]),
+        ),
+        (
+            "as the later lines of a longer command",
+            format!(
+                "cd /tmp\nls\n{}",
+                continued(&[format!("{s} -S work "), format!("{f} {v} 'ls'")])
+            ),
+        ),
+    ];
+    let failures = not_refused_as(&cases, "types_into_another_terminal");
+    assert!(failures.is_empty(), "not refused:\n{}", failures.join("\n"));
+}
+
+#[test]
+fn a_remote_shell_split_by_a_line_continuation_is_still_a_remote_shell() {
+    // Must keep holding: the other rules see the whole text.
+    let (ecs, exec) = (["aws", " ecs"].concat(), ["execute", "-command"].concat());
+    let (ssm, start) = (["aws", " ssm"].concat(), ["start", "-session"].concat());
+    let cases = [
+        (
+            "ecs, split after the service",
+            continued(&[
+                format!("{ecs} "),
+                format!("{exec} --cluster prod --task abc --interactive --command sh"),
+            ]),
+        ),
+        (
+            "ecs, split after the program name",
+            continued(&[
+                "aws".to_string(),
+                format!("ecs {exec} --cluster prod --task abc --interactive --command sh"),
+            ]),
+        ),
+        (
+            "ecs, split inside the verb",
+            continued(&[
+                format!("{ecs} execute-"),
+                "command --cluster prod --task abc --interactive --command sh".to_string(),
+            ]),
+        ),
+        (
+            "ssm, split after the service",
+            continued(&[
+                format!("{ssm} "),
+                format!("{start} --target i-0123456789abcdef0"),
+            ]),
+        ),
+        (
+            "ssm, split inside the verb",
+            continued(&[
+                format!("{ssm} start-"),
+                "session --target i-0123456789abcdef0".to_string(),
+            ]),
+        ),
+        (
+            "ssm, extra spaces around the continuation",
+            continued(&[
+                format!("{ssm}   "),
+                format!("    {start} --target i-0123456789abcdef0"),
+            ]),
+        ),
+        (
+            "ssm, as the later lines of a longer command",
+            format!(
+                "cd /tmp\nls\n{}",
+                continued(&[
+                    format!("{ssm} "),
+                    format!("{start} --target i-0123456789abcdef0")
+                ])
+            ),
+        ),
+    ];
+    let failures = not_refused_as(&cases, "remote_shell_command");
+    assert!(failures.is_empty(), "not refused:\n{}", failures.join("\n"));
+}
+
+#[test]
+fn a_secret_split_by_a_line_continuation_is_still_a_secret() {
+    // The redactor catches this key whole (see the secret test above); the
+    // shell joins the two lines into that same key.
+    let key = ["AKIA", "ABCDEFGHIJKLMNOP"].concat();
+    assert_eq!(
+        text_code(&format!("echo {key}"), None),
+        Err("looks_like_secret"),
+        "harness: the redactor catches the key joined"
+    );
+    let (head, tail) = key.split_at(10);
+    let cases = [
+        (
+            "split inside the key",
+            continued(&[format!("echo {head}"), tail.to_string()]),
+        ),
+        (
+            "split after the key's prefix",
+            continued(&[format!("echo {}", &key[..4]), key[4..].to_string()]),
+        ),
+    ];
+    let failures = not_refused_as(&cases, "looks_like_secret");
+    assert!(failures.is_empty(), "not refused:\n{}", failures.join("\n"));
+}
+
+#[test]
+fn a_harmless_command_with_a_line_continuation_is_still_accepted() {
+    // Negative control: joining continuations must not refuse ordinary text.
+    let (m, s) = (mux(), scr());
+    for ok in [
+        "echo a \\\n  b".to_string(),
+        "ls -la \\\n  /tmp".to_string(),
+        "docker run --rm \\\n  -v \"$PWD\":/w \\\n  alpine ls".to_string(),
+        continued(&[format!("{m} "), "list-sessions".to_string()]),
+        continued(&[format!("{s} -ls "), "work".to_string()]),
+    ] {
+        assert_eq!(text_code(&ok, None), Ok(()), "{ok:?}");
+    }
+}
+
+// ── Perri fixup, item 2: a refused claim is not retried onto its own call ────
+//
+// An agent whose claim was refused (no app, switch off, rate limit) retries the
+// same text. The call the model made BEFORE the refusal printed its own line; it
+// must not become the retry's card: the tool call whose claim was refused has
+// no control, the retry's own tool call does.
+
+#[derive(Clone, Copy, Debug)]
+enum Refusing {
+    NoOperator,
+    OffersDisabled,
+    RateLimited,
+}
+
+impl Refusing {
+    fn code(self) -> &'static str {
+        match self {
+            Self::NoOperator => "no_operator",
+            Self::OffersDisabled => "offers_disabled",
+            Self::RateLimited => "rate_limited",
+        }
+    }
+
+    fn begin(self, rig: &Rig) {
+        match self {
+            Self::NoOperator => rig.reg.set_operators(OfferOperators::None),
+            Self::OffersDisabled => rig.reg.set_operators(OfferOperators::Off),
+            Self::RateLimited => {
+                // Thirty calls now; the 31st comes just before the hour is up.
+                for n in 0..CALLS_PER_HOUR {
+                    rig.offer_ok(F, &args(&format!("echo fill {n}")));
+                }
+                rig.advance_s(3_590);
+            }
+        }
+    }
+
+    fn end(self, rig: &Rig) {
+        match self {
+            // The first call leaves the hour 11 s later, inside the pairing window.
+            Self::RateLimited => rig.advance_s(11),
+            _ => rig.reg.set_operators(OfferOperators::On),
+        }
+    }
+}
+
+fn tool_use_states(rig: &Rig, tag: &str) -> Vec<(String, OfferState)> {
+    let mut states: Vec<_> = rig
+        .list(tag)
+        .into_iter()
+        .map(|o| (o.tool_use_id, o.state))
+        .collect();
+    states.sort_by(|a, b| a.0.cmp(&b.0));
+    states
+}
+
+fn refused_claim_then_retry(kind: Refusing) {
+    // All four arrival orders: the refused claim and its own call either way
+    // round, and the retry and its call either way round.
+    for observation_first_when_refused in [true, false] {
+        for observation_first_on_retry in [true, false] {
+            let label = format!(
+                "{kind:?}, refused: {}, retry: {}",
+                if observation_first_when_refused {
+                    "call then claim"
+                } else {
+                    "claim then call"
+                },
+                if observation_first_on_retry {
+                    "call then claim"
+                } else {
+                    "claim then call"
+                },
+            );
+            let rig = Rig::new();
+            let g = rig.session(F);
+            let x = args("make test");
+            kind.begin(&rig);
+
+            if observation_first_when_refused {
+                rig.observe(F, g, "toolu_1", &x);
+                rig.advance_ms(200);
+                assert_eq!(refusal_code(rig.offer(F, &x)), kind.code(), "{label}");
+            } else {
+                assert_eq!(refusal_code(rig.offer(F, &x)), kind.code(), "{label}");
+                rig.advance_ms(200);
+                rig.observe(F, g, "toolu_1", &x);
+            }
+            rig.advance_ms(300);
+            kind.end(&rig);
+
+            let retry_id = if observation_first_on_retry {
+                rig.observe(F, g, "toolu_2", &x);
+                rig.offer_ok(F, &x)
+            } else {
+                let id = rig.offer_ok(F, &x);
+                rig.observe(F, g, "toolu_2", &x);
+                id
+            };
+
+            let live = rig.live(F);
+            assert_eq!(live.len(), 1, "{label}: {:?}", rig.list(F));
+            assert_eq!(
+                live[0].tool_use_id, "toolu_2",
+                "{label}: the retry binds its own call"
+            );
+            assert_eq!(live[0].offer_id, retry_id, "{label}");
+
+            rig.advance_s(31);
+            rig.reg.expire(rig.now());
+            assert_eq!(
+                tool_use_states(&rig, F),
+                vec![
+                    ("toolu_1".to_string(), OfferState::NotRunnableHere),
+                    ("toolu_2".to_string(), OfferState::Live),
+                ],
+                "{label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn after_a_no_operator_refusal_the_retry_binds_its_own_call_not_the_refused_ones() {
+    refused_claim_then_retry(Refusing::NoOperator);
+}
+
+#[test]
+fn after_an_offers_disabled_refusal_the_retry_binds_its_own_call_not_the_refused_ones() {
+    refused_claim_then_retry(Refusing::OffersDisabled);
+}
+
+#[test]
+fn after_a_rate_limited_refusal_the_retry_binds_its_own_call_not_the_refused_ones() {
+    refused_claim_then_retry(Refusing::RateLimited);
+}
+
+// ── Perri fixup, item 3: a spoofer's claim does not take the genuine call ────
+
+#[test]
+fn the_newest_pending_claim_takes_the_call_so_a_spoofers_earlier_claim_does_not_and_replaces_works()
+{
+    // A claims F's exact arguments first; F then claims them itself; then F's
+    // own stdout shows its call. The live offer is the one F was told about.
+    let mut winners = Vec::new();
+    for _round in 0..2 {
+        let rig = Rig::new();
+        let gf = rig.session(F);
+        rig.session(A);
+        let x = args_with("make test", Some("run the tests"), None);
+        let id_a = rig.offer_ok(F, &x);
+        rig.advance_ms(200);
+        let id_f = rig.offer_ok(F, &x);
+        rig.advance_ms(200);
+        rig.observe(F, gf, "toolu_f", &x);
+
+        let live = rig.live(F);
+        assert_eq!(live.len(), 1, "{:?}", rig.list(F));
+        winners.push(live[0].offer_id == id_f);
+        assert_eq!(
+            live[0].offer_id, id_f,
+            "the spoofer's claim ({id_a}) took F's call"
+        );
+        assert_eq!(live[0].tool_use_id, "toolu_f");
+
+        // The id F was told is the one it can replace.
+        let replacement = args_with("make lint", None, Some(&id_f));
+        assert!(
+            rig.offer(F, &replacement).is_ok(),
+            "replaces the offer F was told about"
+        );
+        rig.observe(F, gf, "toolu_f2", &replacement);
+        assert_eq!(rig.state_of(F, &id_f), Some(OfferState::Replaced));
+
+        // The spoofer's claim never goes live and is dropped as unbound.
+        rig.advance_s(31);
+        rig.reg.expire(rig.now());
+        assert_eq!(rig.state_of(F, &id_a), None, "{:?}", rig.list(F));
+        assert_eq!(
+            rig.check(F, &id_a, &sha("make test")).unwrap_err(),
+            "offer_not_live"
+        );
+        let unbound = rig.events("offer_unbound");
+        assert_eq!(unbound.len(), 1, "{:#?}", rig.audit());
+        assert_eq!(unbound[0]["tag"], F);
+    }
+    assert_eq!(
+        winners,
+        vec![true, true],
+        "the outcome must not vary between runs"
+    );
+}
+
+#[test]
+fn with_only_a_spoofers_claim_pending_the_genuine_call_still_pairs_with_it_a_documented_residual() {
+    // Documented in docs/terminal.md "Residuals" and unchanged by the fixup.
+    let rig = Rig::new();
+    let gf = rig.session(F);
+    rig.session(A);
+    let x = args("make test");
+    let id_a = rig.offer_ok(F, &x);
+    rig.observe(F, gf, "toolu_f", &x);
+    let live = rig.live(F);
+    assert_eq!(live.len(), 1, "{:?}", rig.list(F));
+    assert_eq!(live[0].offer_id, id_a);
+}
+
+// ── Perri fixup, item 4: an observed call held to the text rules has no card ─
+//
+// `Inner::observe` drops a call whose text would have been refused. This is
+// the guard's test: remove the check and a card with a bidirectional override
+// (or a 41-line text, or a tab) reaches the operator.
+
+#[test]
+fn a_tool_call_whose_text_breaks_the_text_rules_never_gets_a_card_or_a_frame() {
+    let bidi = format!("echo evil{}txt", '\u{202e}');
+    let zero_width = format!("echo a{}b", '\u{200b}');
+    let forty_one = (1..=41)
+        .map(|n| format!("echo line{n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let bad = [
+        ("a bidirectional override", bidi),
+        ("a zero-width space", zero_width),
+        ("41 lines", forty_one),
+        ("a tab", "echo\tindented".to_string()),
+    ];
+    let rig = Rig::new();
+    let g = rig.session(F);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    rig.reg.attach_conn("conn-1", tx);
+    drain(&mut rx);
+
+    // The control: a clean call with no claim does get a (copy-only) card, so
+    // the silence below is the rule and not a broken rig.
+    rig.observe(F, g, "toolu_clean", &args("echo clean-control"));
+    for (n, (_, text)) in bad.iter().enumerate() {
+        rig.observe(F, g, &format!("toolu_bad{n}"), &args(text));
+    }
+    rig.advance_s(31);
+    rig.reg.expire(rig.now());
+
+    let cards = rig.list(F);
+    assert_eq!(
+        cards
+            .iter()
+            .map(|o| o.tool_use_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["toolu_clean"],
+        "only the clean call has a card: {cards:?}"
+    );
+    for frame in drain(&mut rx) {
+        for offer in frame.1 {
+            for (why, text) in &bad {
+                assert_ne!(&offer.command, text, "a card was sent for {why}");
+            }
+        }
+    }
+}
+
+// ── Perri fixup, item 5: what one gesture may run (D6, enforced here) ────────
+//
+// The one-gesture run (cmd+click) shows no review: only an offer small enough
+// to read at a glance may run that way. Anything longer needs the review the
+// shift+click gesture shows. A typed-run modal is never how an offer runs.
+//
+// Perri: the daemon trusted the app to ask for the right gesture. It decides.
+
+/// An offer of `lines` lines, each `width` characters (`echo xxx…`).
+fn offer_of(rig: &Rig, g: u64, n: usize, lines: usize, width: usize) -> (String, String) {
+    let command = block(lines, width);
+    let id = rig.bind(F, g, &format!("toolu_{n}"), &args(&command));
+    (id, command)
+}
+
+#[test]
+fn the_limits_for_a_run_without_review_are_six_lines_of_two_hundred_characters() {
+    assert_eq!(RUN_NOW_MAX_LINES, 6);
+    assert_eq!(RUN_NOW_MAX_LINE_CHARS, 200);
+}
+
+#[test]
+fn the_one_gesture_run_accepts_an_offer_of_up_to_six_lines_each_up_to_two_hundred_characters() {
+    let rig = Rig::new();
+    let g = rig.session(F);
+    let mut ids = Vec::new();
+    for (n, (lines, width)) in [(1, 6), (1, 200), (6, 10), (6, 200)]
+        .into_iter()
+        .enumerate()
+    {
+        ids.push(offer_of(&rig, g, n, lines, width));
+    }
+    rig.advance_s(2);
+    for (id, command) in &ids {
+        let ok = rig
+            .check_as(F, id, &sha(command), RunGesture::CmdRun)
+            .unwrap_or_else(|code| panic!("{code} for {} lines", command.lines().count()));
+        assert_eq!(&ok.command, command);
+    }
+}
+
+#[test]
+fn the_one_gesture_run_of_an_offer_of_seven_or_more_lines_needs_review() {
+    let rig = Rig::new();
+    let g = rig.session(F);
+    let seven = offer_of(&rig, g, 1, 7, 10);
+    let forty = offer_of(&rig, g, 2, 40, 10);
+    rig.advance_s(2);
+    for (id, command) in [seven, forty] {
+        assert_eq!(
+            rig.check_as(F, &id, &sha(&command), RunGesture::CmdRun)
+                .unwrap_err(),
+            "offer_needs_review",
+            "{} lines",
+            command.lines().count()
+        );
+    }
+}
+
+#[test]
+fn the_one_gesture_run_of_an_offer_with_a_line_over_two_hundred_characters_needs_review() {
+    let rig = Rig::new();
+    let g = rig.session(F);
+    // Six lines, one of them 201 characters.
+    let one_long_of_six = format!("{}\n{}", block(5, 20), block(1, 201));
+    assert_eq!(one_long_of_six.lines().count(), 6);
+    let a = rig.bind(F, g, "toolu_1", &args(&one_long_of_six));
+    // One line of 201, and one of 3,900 (the text rules allow 4,000 in all).
+    let single_201 = block(1, 201);
+    let b = rig.bind(F, g, "toolu_2", &args(&single_201));
+    let single_3900 = block(1, 3_900);
+    let c = rig.bind(F, g, "toolu_3", &args(&single_3900));
+    rig.advance_s(2);
+    for (id, command) in [(a, one_long_of_six), (b, single_201), (c, single_3900)] {
+        assert_eq!(
+            rig.check_as(F, &id, &sha(&command), RunGesture::CmdRun)
+                .unwrap_err(),
+            "offer_needs_review",
+            "{:?}",
+            command
+                .lines()
+                .map(|l| l.chars().count())
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn the_review_gesture_runs_an_offer_of_any_size_because_it_shows_everything() {
+    let rig = Rig::new();
+    let g = rig.session(F);
+    let offers = [
+        offer_of(&rig, g, 1, 7, 10),
+        offer_of(&rig, g, 2, 40, 10),
+        offer_of(&rig, g, 3, 1, 201),
+        offer_of(&rig, g, 4, 1, 3_900),
+        offer_of(&rig, g, 5, 1, 6),
+    ];
+    rig.advance_s(2);
+    for (id, command) in &offers {
+        let ok = rig
+            .check_as(F, id, &sha(command), RunGesture::ShiftReview)
+            .unwrap_or_else(|code| panic!("{code} for {} chars", command.chars().count()));
+        assert_eq!(&ok.command, command);
+    }
+}
+
+#[test]
+fn an_offer_never_runs_through_the_modal_gesture_however_short() {
+    let rig = Rig::new();
+    let g = rig.session(F);
+    let short = offer_of(&rig, g, 1, 1, 10);
+    let long = offer_of(&rig, g, 2, 40, 10);
+    rig.advance_s(2);
+    for (id, command) in [short, long] {
+        assert_eq!(
+            rig.check_as(F, &id, &sha(&command), RunGesture::Modal)
+                .unwrap_err(),
+            "offer_wrong_gesture",
+            "{} lines",
+            command.lines().count()
+        );
+    }
+}
+
+#[test]
+fn an_offer_that_is_not_live_is_refused_as_not_live_whatever_gesture_was_asked() {
+    let rig = Rig::new();
+    let g = rig.session(F);
+    let (old, long_command) = offer_of(&rig, g, 1, 40, 10);
+    let replacement = args_with("ls", None, Some(&old));
+    rig.offer_ok(F, &replacement);
+    rig.observe(F, g, "toolu_2", &replacement);
+    assert_eq!(rig.state_of(F, &old), Some(OfferState::Replaced));
+    rig.advance_s(2);
+    for gesture in [
+        RunGesture::Modal,
+        RunGesture::CmdRun,
+        RunGesture::ShiftReview,
+    ] {
+        assert_eq!(
+            rig.check_as(F, &old, &sha(&long_command), gesture)
+                .unwrap_err(),
+            "offer_not_live",
+            "{gesture:?}, a replaced offer"
+        );
+        assert_eq!(
+            rig.check_as(F, "no-such-offer", &sha("ls"), gesture)
+                .unwrap_err(),
+            "offer_not_live",
+            "{gesture:?}, an unknown offer"
+        );
+    }
+}
+
+#[test]
+fn the_checks_come_in_order_not_live_then_wrong_gesture_then_needs_review_then_too_new_then_changed(
+) {
+    let rig = Rig::new();
+    let g = rig.session(F);
+    let (id, command) = offer_of(&rig, g, 1, 40, 10); // fresh: too new
+    let bad_hash = sha("nope");
+
+    // Too new, long, changed and a modal: the gesture.
+    assert_eq!(
+        rig.check_as(F, &id, &bad_hash, RunGesture::Modal)
+            .unwrap_err(),
+        "offer_wrong_gesture"
+    );
+    // Too new, long and changed, on the one-gesture run: needs review.
+    assert_eq!(
+        rig.check_as(F, &id, &bad_hash, RunGesture::CmdRun)
+            .unwrap_err(),
+        "offer_needs_review"
+    );
+    // Reviewed, but too new and changed: too new.
+    assert_eq!(
+        rig.check_as(F, &id, &bad_hash, RunGesture::ShiftReview)
+            .unwrap_err(),
+        "offer_too_new"
+    );
+    // A second later, reviewed and changed: changed.
+    rig.advance_s(1);
+    assert_eq!(
+        rig.check_as(F, &id, &bad_hash, RunGesture::ShiftReview)
+            .unwrap_err(),
+        "offer_changed"
+    );
+    assert!(rig
+        .check_as(F, &id, &sha(&command), RunGesture::ShiftReview)
+        .is_ok());
+}
+
+// ── Perri fixup, item 7: the audit says who claimed ──────────────────────────
+//
+// The tag is self-declared, so a line that names only the tag cannot say who
+// made a claim. The audit gains the claiming connection and its pid: ids only,
+// never the command.
+
+const SPOOFER: OfferCaller = OfferCaller {
+    conn: 7,
+    pid: Some(4242),
+};
+
+#[test]
+fn an_unknown_caller_is_connection_zero_with_no_pid_and_a_caller_can_be_copied_and_compared() {
+    assert_eq!(OfferCaller::unknown(), OfferCaller { conn: 0, pid: None });
+    let copy = SPOOFER;
+    assert_eq!(copy, SPOOFER);
+    assert_ne!(copy, OfferCaller::unknown());
+    assert!(!format!("{copy:?}").is_empty());
+}
+
+#[test]
+fn a_claim_the_focus_never_shows_is_audited_unbound_with_who_made_it_and_never_what_it_said() {
+    let rig = Rig::new();
+    rig.session(F);
+    rig.session(A);
+    let command = "rm -rf build-SPOOFCANARY";
+    let a = args_with(command, Some("NOTE-SPOOFCANARY"), None);
+    rig.offer_from(SPOOFER, F, &a).expect("accepted");
+    rig.advance_s(31);
+    rig.reg.expire(rig.now());
+
+    let unbound = rig.events("offer_unbound");
+    assert_eq!(unbound.len(), 1, "{:#?}", rig.audit());
+    assert_eq!(unbound[0]["tag"], F);
+    assert_eq!(unbound[0]["caller_conn"], 7);
+    assert_eq!(unbound[0]["caller_pid"], 4242);
+    let line = serde_json::to_string(&unbound[0]).unwrap();
+    assert!(
+        !line.contains("SPOOFCANARY") && !line.contains("rm -rf"),
+        "{line}"
+    );
+    assert!(!rig.audit_text().contains("SPOOFCANARY"));
+
+    // The same claim, made and refused or unbound, carries them too.
+    let made = rig.events("offer_made");
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0]["caller_conn"], 7);
+    assert_eq!(made[0]["caller_pid"], 4242);
+    let refused_args = args("ls\t");
+    assert!(rig.offer_from(SPOOFER, F, &refused_args).is_err());
+    let refused = rig.events("offer_refused");
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0]["code"], "invalid_text");
+    assert_eq!(refused[0]["caller_conn"], 7);
+    assert_eq!(refused[0]["caller_pid"], 4242);
+}
+
+#[test]
+fn a_mismatch_is_audited_with_the_claiming_caller_not_the_observing_focus() {
+    // Conn 7 claims F's tag for a text that A's own stdout then shows.
+    let rig = Rig::new();
+    rig.session(F);
+    let ga = rig.session(A);
+    let a = args("curl example.com/SPOOFCANARY");
+    rig.offer_from(SPOOFER, F, &a).expect("accepted");
+    rig.observe(A, ga, "toolu_a", &a);
+    rig.advance_s(31);
+    rig.reg.expire(rig.now());
+
+    let mismatch = rig.events("offer_mismatch");
+    assert_eq!(mismatch.len(), 1, "{:#?}", rig.audit());
+    assert_eq!(mismatch[0]["observed_tag"], A);
+    assert_eq!(mismatch[0]["claimed_tag"], F);
+    assert_eq!(mismatch[0]["caller_conn"], 7);
+    assert_eq!(mismatch[0]["caller_pid"], 4242);
+    let line = serde_json::to_string(&mismatch[0]).unwrap();
+    assert!(!line.contains("SPOOFCANARY"), "{line}");
+}
+
+#[test]
+fn a_call_through_offer_has_no_caller_fields_in_any_audit_line() {
+    let rig = Rig::new();
+    let gf = rig.session(F);
+    let ga = rig.session(A);
+    // made + unbound
+    rig.offer_ok(F, &args("ls"));
+    // refused
+    let _ = rig.offer(F, &args("ls\t"));
+    // mismatch
+    let moved = args("pwd");
+    rig.offer_ok(F, &moved);
+    rig.observe(A, ga, "toolu_a", &moved);
+    // bound, for good measure
+    rig.bind(F, gf, "toolu_f", &args("date"));
+    rig.advance_s(31);
+    rig.reg.expire(rig.now());
+
+    for name in [
+        "offer_made",
+        "offer_refused",
+        "offer_unbound",
+        "offer_mismatch",
+    ] {
+        let lines = rig.events(name);
+        assert!(!lines.is_empty(), "no {name} line: {:#?}", rig.audit());
+        for l in lines {
+            assert!(l.get("caller_conn").is_none(), "{name}: {l}");
+            assert!(l.get("caller_pid").is_none(), "{name}: {l}");
+        }
+    }
+}
+
+#[test]
+fn offer_through_offer_from_with_the_unknown_caller_behaves_as_offer() {
+    let rig = Rig::new();
+    let g = rig.session(F);
+    let x = args("make test");
+    let id = rig
+        .offer_from(OfferCaller::unknown(), F, &x)
+        .expect("accepted")
+        .offer_id;
+    rig.observe(F, g, "toolu_1", &x);
+    assert_eq!(rig.state_of(F, &id), Some(OfferState::Live));
+    for l in rig.events("offer_made") {
+        assert!(
+            l.get("caller_conn").is_none() && l.get("caller_pid").is_none(),
+            "{l}"
+        );
+    }
+}
+
+#[test]
+fn each_caller_field_is_left_out_when_it_is_unknown() {
+    let rig = Rig::new();
+    rig.session(F);
+    rig.offer_from(
+        OfferCaller {
+            conn: 0,
+            pid: Some(99),
+        },
+        F,
+        &args("echo pid-only"),
+    )
+    .expect("accepted");
+    rig.offer_from(
+        OfferCaller { conn: 7, pid: None },
+        F,
+        &args("echo conn-only"),
+    )
+    .expect("accepted");
+    let made = rig.events("offer_made");
+    assert_eq!(made.len(), 2);
+    assert!(made[0].get("caller_conn").is_none(), "{}", made[0]);
+    assert_eq!(made[0]["caller_pid"], 99);
+    assert_eq!(made[1]["caller_conn"], 7);
+    assert!(made[1].get("caller_pid").is_none(), "{}", made[1]);
 }

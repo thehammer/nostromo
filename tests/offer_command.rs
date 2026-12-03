@@ -189,7 +189,8 @@ impl Env {
     }
 }
 
-/// `run_command_start` from an offer; returns the `client_request_id`.
+/// `run_command_start` from an offer with the one-gesture run (cmd+click);
+/// returns the `client_request_id`.
 async fn start_offer(
     c: &mut Unix,
     tag: &str,
@@ -198,13 +199,26 @@ async fn start_offer(
     script: &str,
     cwd: Option<&Path>,
 ) -> String {
+    start_offer_as(c, tag, offer_id, sha256, script, cwd, RunGesture::CmdRun).await
+}
+
+/// `run_command_start` from an offer with `gesture`.
+async fn start_offer_as(
+    c: &mut Unix,
+    tag: &str,
+    offer_id: &str,
+    sha256: &str,
+    script: &str,
+    cwd: Option<&Path>,
+    gesture: RunGesture,
+) -> String {
     let request_id = format!("offer-req-{}", uuid::Uuid::new_v4().simple());
     c.send(&ClientMsg::RunCommandStart {
         client_request_id: request_id.clone(),
         tag: tag.into(),
         script: script.into(),
         cwd: cwd.map(|p| p.display().to_string()),
-        gesture: RunGesture::CmdRun,
+        gesture,
         source: RunStartSource::Offer {
             offer_id: offer_id.into(),
             sha256: sha256.into(),
@@ -567,7 +581,7 @@ async fn replaces_must_name_an_offer_of_the_calling_focus() {
 }
 
 #[tokio::test]
-async fn a_refused_call_creates_nothing_its_call_seen_later_binds_nothing_and_no_frame_is_sent() {
+async fn a_refused_call_creates_no_offer_and_its_own_tool_call_is_only_ever_a_copy_only_card() {
     let env = Env::start(&[Peer::App]).await;
     let mut app = env.app().await;
     let g = env.session(TAG);
@@ -577,14 +591,20 @@ async fn a_refused_call_creates_nothing_its_call_seen_later_binds_nothing_and_no
         env.call(Some(TAG), args.clone()).await["error"],
         "invalid_args"
     );
-    env.observe(TAG, g, "toolu_1", &args);
+    // Nothing was offered, so nothing is shown by the call itself.
     app.sync().await;
     assert!(
         !app.log[from..].iter().any(is_offers_frame),
         "{}",
         app.summary()
     );
-    assert!(env.offers.offers_for(TAG).is_empty());
+    // Its tool call, seen in the conversation, settles as the refused call's:
+    // a card with copy only (Perri round 1: a retry must not take it).
+    env.observe(TAG, g, "toolu_1", &args);
+    let shown = wait_offers(&mut app, from, TAG, |o| !o.is_empty()).await;
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].tool_use_id, "toolu_1");
+    assert_eq!(shown[0].state, OfferState::NotRunnableHere);
 
     // Control: a call that is accepted binds and is shown.
     let ok = json!({ "command": "ls" });
@@ -593,9 +613,13 @@ async fn a_refused_call_creates_nothing_its_call_seen_later_binds_nothing_and_no
         .unwrap()
         .to_string();
     env.observe(TAG, g, "toolu_2", &ok);
-    let shown = wait_offers(&mut app, from, TAG, |o| !o.is_empty()).await;
-    assert_eq!(shown[0].offer_id, id);
-    assert_eq!(shown[0].state, OfferState::Live);
+    let shown = wait_offers(&mut app, from, TAG, |o| {
+        o.iter().any(|x| x.state == OfferState::Live)
+    })
+    .await;
+    let live = shown.iter().find(|o| o.offer_id == id).expect("live offer");
+    assert_eq!(live.tool_use_id, "toolu_2");
+    assert_eq!(live.state, OfferState::Live);
 }
 
 #[tokio::test]
@@ -906,6 +930,167 @@ async fn an_edited_offer_is_a_typed_run_and_the_audit_names_the_offer_only_for_t
         foreign.get("edited_from_offer").is_none(),
         "another focus's offer is named: {foreign}"
     );
+}
+
+// ── which gesture may run which offer (Perri fixup, item 5) ──────────────────
+//
+// The daemon decides, not the app: the one-gesture run (cmd+click) shows no
+// review, so only an offer of at most 6 lines of at most 200 characters runs
+// that way; shift+click shows everything; a modal never runs an offer.
+
+fn numbered_lines(n: usize) -> String {
+    (1..=n)
+        .map(|i| format!("echo {i}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn a_forty_line_offer_run_with_the_one_gesture_run_is_refused_needs_review_and_nothing_starts(
+) {
+    let env = Env::start(&[Peer::App]).await;
+    let mut app = env.app().await;
+    let g = env.session(TAG);
+    let command = numbered_lines(40);
+    let id = env
+        .offer_live(TAG, g, "toolu_1", json!({ "command": command }))
+        .await;
+    env.advance_ms(2_000);
+    let from = app.mark();
+    let req = start_offer_as(
+        &mut app,
+        TAG,
+        &id,
+        &sha256_hex(&command),
+        "",
+        None,
+        RunGesture::CmdRun,
+    )
+    .await;
+    let (code, _) = app.refusal(&req).await;
+    assert_eq!(code, "offer_needs_review");
+    assert_eq!(env.d.invocation_count(), 0, "nothing ran");
+    assert!(
+        !app.log[from..].iter().any(|m| matches!(
+            m,
+            ServerMsg::RunCommandStarted { .. } | ServerMsg::RunCommandOutput { .. }
+        )),
+        "a run started: {}",
+        app.summary()
+    );
+    let lines = env.refusal_lines();
+    assert_eq!(
+        lines.last().unwrap()["code"],
+        "offer_needs_review",
+        "{lines:#?}"
+    );
+    assert!(
+        !env.d.audit().iter().any(|l| l["event"] == "run_started"),
+        "a refused run was audited as started"
+    );
+
+    // The offer is still live and runnable with the review.
+    let req = start_offer_as(
+        &mut app,
+        TAG,
+        &id,
+        &sha256_hex(&command),
+        "",
+        None,
+        RunGesture::ShiftReview,
+    )
+    .await;
+    let run_id = app.started(&req).await;
+    app.finished(&run_id).await;
+}
+
+#[tokio::test]
+async fn the_review_gesture_runs_the_stored_bytes_of_a_forty_line_offer() {
+    let env = Env::start(&[Peer::App]).await;
+    let mut app = env.app().await;
+    let g = env.session(TAG);
+    let command = numbered_lines(40);
+    let id = env
+        .offer_live(TAG, g, "toolu_1", json!({ "command": command }))
+        .await;
+    env.advance_ms(2_000);
+    let req = start_offer_as(
+        &mut app,
+        TAG,
+        &id,
+        &sha256_hex(&command),
+        "echo REQUESTSCRIPTMARK",
+        Some(&env.d.home),
+        RunGesture::ShiftReview,
+    )
+    .await;
+    let run_id = app.started(&req).await;
+    let fin = app.finished(&run_id).await;
+    let (script, cwd, source) = started_frame(&app, &run_id);
+    assert_eq!(script, command, "the stored bytes run");
+    assert_eq!(cwd, env.d.work.display().to_string());
+    assert_eq!(source, RunSource::Offer);
+    assert_eq!(fin.outcome, RunOutcome::Exit);
+    let started = env
+        .d
+        .wait_audit("run_started", 1, |l| l["event"] == "run_started")
+        .await;
+    assert_eq!(started[0]["source"], "offer");
+    assert_eq!(started[0]["offer_id"], id.as_str());
+}
+
+#[tokio::test]
+async fn an_offer_run_through_the_modal_gesture_is_refused_wrong_gesture_even_when_short() {
+    let env = Env::start(&[Peer::App]).await;
+    let mut app = env.app().await;
+    let g = env.session(TAG);
+    let id = env
+        .offer_live(TAG, g, "toolu_1", json!({ "command": "echo short" }))
+        .await;
+    env.advance_ms(2_000);
+    let req = start_offer_as(
+        &mut app,
+        TAG,
+        &id,
+        &sha256_hex("echo short"),
+        "echo short",
+        None,
+        RunGesture::Modal,
+    )
+    .await;
+    let (code, _) = app.refusal(&req).await;
+    assert_eq!(code, "offer_wrong_gesture");
+    assert_eq!(env.d.invocation_count(), 0, "nothing ran");
+    let lines = env.refusal_lines();
+    assert_eq!(
+        lines.last().unwrap()["code"],
+        "offer_wrong_gesture",
+        "{lines:#?}"
+    );
+
+    // Control: the same short offer runs with the one-gesture run.
+    let req = start_offer(&mut app, TAG, &id, &sha256_hex("echo short"), "", None).await;
+    let run_id = app.started(&req).await;
+    assert_eq!(app.finished(&run_id).await.outcome, RunOutcome::Exit);
+}
+
+#[tokio::test]
+async fn a_not_live_offer_is_refused_not_live_before_any_gesture_is_judged() {
+    let env = Env::start(&[Peer::App]).await;
+    let mut app = env.app().await;
+    let g = env.session(TAG);
+    let command = numbered_lines(40);
+    let id = env
+        .offer_live(TAG, g, "toolu_1", json!({ "command": command }))
+        .await;
+    env.advance_ms(2_000);
+    env.offers.session_ended(TAG, g);
+    for gesture in [RunGesture::Modal, RunGesture::CmdRun] {
+        let req =
+            start_offer_as(&mut app, TAG, &id, &sha256_hex(&command), "", None, gesture).await;
+        assert_eq!(app.refusal(&req).await.0, "offer_not_live", "{gesture:?}");
+    }
+    assert_eq!(env.d.invocation_count(), 0);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

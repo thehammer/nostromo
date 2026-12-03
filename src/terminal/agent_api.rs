@@ -657,17 +657,18 @@ impl TerminalAgentApi {
     }
 
     /// `nostromo.offer_command`: focus `focus_tag` (as it declared itself)
-    /// offers `args`. The offer can run only once the focus's own conversation
+    /// offers `args`; `caller` is who sent the call (for the audit only). The offer can run only once the focus's own conversation
     /// shows the call (see [`super::offers`]); the refusal is audited there.
     pub fn offer_command(
         &self,
+        caller: super::offers::OfferCaller,
         focus_tag: &str,
         agent_name: Option<&str>,
         args: super::offers::OfferArgs,
     ) -> Result<super::offers::OfferAck, super::offers::OfferRefusal> {
         // The manager's lock is not held while the registry works.
         let offers = self.lock().offers();
-        offers.offer(focus_tag, agent_name, args, offers.now())
+        offers.offer_from(caller, focus_tag, agent_name, args, offers.now())
     }
 
     /// Is `pane_id` in `tag` a registered terminal leaf?

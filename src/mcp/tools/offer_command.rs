@@ -63,7 +63,10 @@ pub async fn handle(
         return json!({ "error": "unknown_view" });
     }
     let agent = super::remote_shell::agent_name(daemon, tag);
-    match daemon.terminals.offer_command(tag, agent.as_deref(), args) {
+    match daemon
+        .terminals
+        .offer_command(state.caller, tag, agent.as_deref(), args)
+    {
         Ok(ack) => json!({ "ok": true, "offer_id": ack.offer_id, "expires_at": ack.expires_at }),
         Err(refusal) => refusal_json(refusal),
     }
