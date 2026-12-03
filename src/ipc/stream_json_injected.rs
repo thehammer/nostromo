@@ -255,8 +255,11 @@ pub const SUBSCRIPTION_KIND: &str = "subscription";
 
 /// The origin of a subscription message the daemon wrote: one line per leading
 /// `<nostromo-subscription …/>` element (`name: kind`), titled
-/// `Subscription: {name}` for one event or `Subscriptions: {n} events` (at most
-/// 20 elements are read). The
+/// `Subscription: {name}` for one event or `Subscriptions: {n} events`. At most
+/// 20 elements are read (and listed); a message that held more says so in its
+/// `[… {n} more subscription events …]` line, which makes the title count
+/// `20 + n`; when 20 were read and the line after them cannot be read the title
+/// says `Subscriptions: 20+ events`. The
 /// `Standing instruction …` line after each element is skipped; any other line
 /// ends the elements. `None` unless `text` starts with
 /// [`SUBSCRIPTION_ELEMENT_PREFIX`], or when an element lacks `name` or `kind`.
@@ -269,17 +272,20 @@ pub fn parse_subscription_origin(text: &str) -> Option<TurnOrigin> {
     }
     let mut names = Vec::new();
     let mut lines = Vec::new();
+    // What the line after the 20th element said.
+    let mut after_twenty = None;
     for line in text.lines() {
         let line = line.trim_end();
         if line.starts_with("Standing instruction") {
             continue;
         }
+        if names.len() >= MAX_PR_NOTICE_ITEMS {
+            after_twenty = Some(overflow_after_elements(line));
+            break;
+        }
         let Some(rest) = line.strip_prefix(SUBSCRIPTION_ELEMENT_PREFIX) else {
             break;
         };
-        if names.len() >= MAX_PR_NOTICE_ITEMS {
-            break;
-        }
         let head = rest.trim_end().strip_suffix("/>")?;
         let attrs = parse_attributes(head)?;
         let attr = |key: &str| {
@@ -293,12 +299,40 @@ pub fn parse_subscription_origin(text: &str) -> Option<TurnOrigin> {
         lines.push(format!("{name}: {kind}"));
         names.push(name);
     }
-    let title = match names.as_slice() {
-        [] => return None,
-        [one] => format!("Subscription: {one}"),
-        many => format!("Subscriptions: {} events", many.len()),
+    let title = match (names.as_slice(), after_twenty) {
+        ([], _) => return None,
+        ([one], _) => format!("Subscription: {one}"),
+        (many, Some(Overflow::More(n))) => {
+            format!("Subscriptions: {} events", many.len().saturating_add(n))
+        }
+        (many, Some(Overflow::Unreadable)) => format!("Subscriptions: {}+ events", many.len()),
+        (many, _) => format!("Subscriptions: {} events", many.len()),
     };
     Some(injected(SUBSCRIPTION_KIND, title, &lines.join("\n")))
+}
+
+/// What follows the last element a subscription message lists.
+enum Overflow {
+    /// The message's `[… n more subscription events …]` line.
+    More(usize),
+    /// The advisory line: the message held no more.
+    Complete,
+    /// Anything else: there may be more.
+    Unreadable,
+}
+
+fn overflow_after_elements(line: &str) -> Overflow {
+    const ADVISORY_START: &str = "Each <nostromo-subscription> element above";
+    let counted = line
+        .strip_prefix("[\u{2026} ")
+        .and_then(|rest| rest.strip_suffix(" more subscription events \u{2026}]"))
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|n| n.parse::<usize>().ok());
+    match counted {
+        Some(n) => Overflow::More(n),
+        None if line.starts_with(ADVISORY_START) => Overflow::Complete,
+        None => Overflow::Unreadable,
+    }
 }
 
 /// The generic origin for injected text of no known shape.

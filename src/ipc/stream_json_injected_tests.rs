@@ -2758,8 +2758,69 @@ fn what_follows_the_subscription_elements_is_never_read_as_one() {
     assert_eq!(body, "standup: calendar.starting_soon");
 }
 
+/// A subscription message about `events` events as the notice engine writes
+/// it (`render_message`): at most 20 pairs (element, standing instruction),
+/// then `[… n more subscription events …]` for the rest, then the advisory.
+fn subscription_message(events: usize) -> String {
+    let mut lines = Vec::new();
+    for n in 0..events.min(20) {
+        let name = format!("s{n}");
+        lines.push(subscription_element(&name));
+        lines.push(subscription_instruction(&name));
+    }
+    if events > 20 {
+        lines.push(format!(
+            "[\u{2026} {} more subscription events \u{2026}]",
+            events - 20
+        ));
+    }
+    lines.push(SUBSCRIPTION_ADVISORY.to_owned());
+    lines.join("\n")
+}
+
+/// The title and the body `text` is read back as.
+fn subscription_title_and_body(text: &str) -> (String, String) {
+    let (_, title, body, _) = injected_of(parse_subscription_origin(text));
+    (title, body)
+}
+
 #[test]
-fn at_most_twenty_elements_are_read() {
+fn past_twenty_events_the_title_is_the_total_the_overflow_line_gives() {
+    // The message lists 20 and says how many more there were: the title is the
+    // total, the card still lists the 20.
+    for (events, expected) in [(21, 21), (25, 25), (150, 150)] {
+        let (title, body) = subscription_title_and_body(&subscription_message(events));
+        assert_eq!(title, format!("Subscriptions: {expected} events"));
+        assert_eq!(body.lines().count(), 20, "{events}: {body}");
+        assert!(body.starts_with("s0: calendar.starting_soon"), "{body}");
+        assert!(body.ends_with("s19: calendar.starting_soon"), "{body}");
+    }
+}
+
+#[test]
+fn exactly_twenty_events_are_a_complete_message_and_not_an_overflow() {
+    let (title, body) = subscription_title_and_body(&subscription_message(20));
+    assert_eq!(title, "Subscriptions: 20 events");
+    assert_eq!(body.lines().count(), 20, "{body}");
+}
+
+#[test]
+fn twenty_elements_followed_by_a_count_that_cannot_be_read_are_twenty_plus() {
+    let pairs = subscription_message(20);
+    let pairs = pairs.strip_suffix(SUBSCRIPTION_ADVISORY).unwrap();
+    // The overflow line is not the one the engine writes.
+    for line in [
+        "[\u{2026} many more \u{2026}]",
+        "[\u{2026} x more subscription events \u{2026}]",
+        "[... 5 more subscription events ...]",
+    ] {
+        let text = format!("{pairs}{line}\n{SUBSCRIPTION_ADVISORY}");
+        let (title, body) = subscription_title_and_body(&text);
+        assert_eq!(title, "Subscriptions: 20+ events", "{line}");
+        assert_eq!(body.lines().count(), 20, "{line}");
+    }
+
+    // More elements than the message ever holds, and no overflow line at all.
     let mut lines = Vec::new();
     for n in 0..25 {
         let name = format!("s{n}");
@@ -2767,9 +2828,19 @@ fn at_most_twenty_elements_are_read() {
         lines.push(subscription_instruction(&name));
     }
     lines.push(SUBSCRIPTION_ADVISORY.to_owned());
-    let (_, title, body, _) = injected_of(parse_subscription_origin(&lines.join("\n")));
-
-    assert_eq!(title, "Subscriptions: 20 events");
+    let (title, body) = subscription_title_and_body(&lines.join("\n"));
+    assert_eq!(title, "Subscriptions: 20+ events");
     assert_eq!(body.lines().count(), 20, "{body}");
     assert!(body.starts_with("s0: calendar.starting_soon"), "{body}");
+}
+
+#[test]
+fn an_overflow_line_after_the_advisory_is_not_a_count() {
+    // The advisory closes the message: what follows it is not the engine's.
+    let text = format!(
+        "{}\n[\u{2026} 5 more subscription events \u{2026}]",
+        subscription_message(20)
+    );
+    let (title, _) = subscription_title_and_body(&text);
+    assert_eq!(title, "Subscriptions: 20 events");
 }
