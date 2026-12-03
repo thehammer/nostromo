@@ -673,6 +673,12 @@ final class RunResultCardViewTests: RunCommandTestCase {
         XCTAssertFalse(textView.isAutomaticLinkDetectionEnabled, "\(place): link detection", file: file, line: line)
         XCTAssertFalse(textView.isAutomaticDataDetectionEnabled, "\(place): data detection", file: file, line: line)
         XCTAssertFalse(textView.isRichText, "\(place): rich text", file: file, line: line)
+        // AppKit reports detection off for a plain-text view whatever was set, so reading the flag above cannot
+        // catch "turned link detection on". Showing the stored setting (rich text on for a moment) does.
+        textView.isRichText = true
+        XCTAssertFalse(textView.isAutomaticLinkDetectionEnabled, "\(place): link detection is stored on", file: file, line: line)
+        XCTAssertFalse(textView.isAutomaticDataDetectionEnabled, "\(place): data detection is stored on", file: file, line: line)
+        textView.isRichText = false
         XCTAssertFalse(textView.isEditable, "\(place): editable", file: file, line: line)
         XCTAssertFalse(textView.isAutomaticQuoteSubstitutionEnabled, "\(place): smart quotes", file: file, line: line)
         XCTAssertFalse(textView.isAutomaticTextReplacementEnabled, "\(place): text replacement", file: file, line: line)
