@@ -117,6 +117,11 @@ Frames (all `Sensitive`, topic `Work`, never sent to a network peer or the uplin
   gets `requires_secure_connection` and **no file is read**.
 - `StandupDay {date, outcome, malformed_code?, has_md, md_path?, digest, report?}`; `report` carries
   `status`, `reason`, `reason_text`, `generated_line`, `late`, `window_line`, `date_line`, `warnings`, `sections`.
+- A section's `path` is its key path from the root: `key`, or `t:<title>` with no key, joined with `/`;
+  `/` and `%` inside a segment are written `%2F` and `%25`, so two sections never share a path.
+- Only the newest 365 days are opened and listed. A report dated after today is listed but is never
+  `latest` or `last_good`. A file event starts a 250 ms debounce (2 s at most) and nothing is read until it
+  ends; a 5-minute rescan catches anything an event missed.
 - Link rules: the daemon builds the only links. A Jira link is `https://<jira host>/browse/<KEY>`; a PR link is
   `https://github.com/<repo>/pull/<number>`. No URL appearing in report text is ever turned into a link field.
 - Times are formatted in `America/Chicago` by the daemon (DST-correct, independent of the process `TZ`):
