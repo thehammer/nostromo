@@ -644,4 +644,200 @@ final class RunCommandStoreTests: XCTestCase {
         store.connectionChanged(false)
         XCTAssertFalse(store.isExpanded("r1"))
     }
+
+    // MARK: Which focus a "could not be loaded" note belongs to
+
+    // An error frame names only a run id. The store remembers each run's focus from the frames that named it,
+    // so the note shows in that focus (and only there) even after the run's card was dropped; a run it never
+    // heard of shows only in the focus that has the Run Command sheet open, and nowhere when none is.
+
+    /// The ids of the "could not be loaded" notes `entries(forTag:)` holds for `tag`.
+    private func notes(_ tag: String) -> [String] {
+        store.entries(forTag: tag).compactMap {
+            if case .unloaded(let runId) = $0 { return runId }
+            return nil
+        }
+    }
+
+    private func notesWithoutAnchor(_ tag: String) -> [String] {
+        store.entriesWithoutAnchor(forTag: tag, loadedTurns: []).compactMap {
+            if case .unloaded(let runId) = $0 { return runId }
+            return nil
+        }
+    }
+
+    /// The tag of every card change announced, nil for a change that names no focus.
+    private func cardTags() -> [String?] {
+        changes.compactMap {
+            if case .card(_, let tag) = $0 { return .some(tag) }
+            return nil
+        }
+    }
+
+    private func assertNoteShowsOnlyIn(_ tag: String, others: [String], runId: String, _ why: String,
+                                       file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(notes(tag), [runId], "\(why): the note is in \(tag)", file: file, line: line)
+        XCTAssertEqual(notesWithoutAnchor(tag), [runId], "\(why): and in \(tag)'s cards with no anchor", file: file, line: line)
+        for other in others {
+            XCTAssertEqual(notes(other), [], "\(why): the note must not show in \(other)", file: file, line: line)
+            XCTAssertEqual(notesWithoutAnchor(other), [], "\(why): nor in \(other)'s cards with no anchor", file: file, line: line)
+        }
+    }
+
+    func testAnErrorForARunStartedInOneFocusShowsOnlyThere() {
+        started("r1", tag: "A")
+
+        store.ingest(.snapshotBegin(runs: 1))     // the card is dropped
+        store.ingest(.runError(runId: "r1", code: "frame_too_large"))
+
+        assertNoteShowsOnlyIn("A", others: ["B", "focus"], runId: "r1", "a started run, dropped by a snapshot begin")
+    }
+
+    func testAnErrorForARunKnownFromASnapshotShowsOnlyInItsFocus() {
+        store.ingest(.snapshotBegin(runs: 1))
+        store.ingest(.snapshotRun(runWire("r1", tag: "A", outcome: .exit(code: 0), durationMs: 5)))
+        store.ingest(.snapshotEnd(delivered: 1, failed: 0))
+
+        store.ingest(.snapshotBegin(runs: 1))     // the next snapshot drops it, then cannot send it whole
+        store.ingest(.runError(runId: "r1", code: "frame_too_large"))
+        store.ingest(.snapshotEnd(delivered: 0, failed: 1))
+
+        assertNoteShowsOnlyIn("A", others: ["B"], runId: "r1", "a snapshot run")
+    }
+
+    func testAnErrorForARunWhoseConnectionDroppedShowsOnlyInItsFocus() {
+        started("r1", tag: "A")
+
+        store.connectionChanged(false)
+        store.connectionChanged(true)
+        store.ingest(.snapshotBegin(runs: 1))
+        store.ingest(.runError(runId: "r1", code: "frame_too_large"))
+
+        assertNoteShowsOnlyIn("A", others: ["B"], runId: "r1", "after a disconnect")
+    }
+
+    func testAnErrorForARunTrimmedByTheFinishedLimitShowsOnlyInItsFocus() {
+        for i in 0..<25 {
+            started("r\(i)", tag: "A")
+            finish("r\(i)")
+        }
+        XCTAssertNil(store.record("r0"), "harness: the oldest run was trimmed")
+
+        store.ingest(.runError(runId: "r0", code: "frame_too_large"))
+
+        assertNoteShowsOnlyIn("A", others: ["B"], runId: "r0", "a trimmed run")
+    }
+
+    func testAnErrorForAKnownRunNeverShowsInTheFocusThatHasTheSheetOpen() {
+        started("r1", tag: "A")
+        store.ingest(.snapshotBegin(runs: 1))
+        store.setPresenting(tag: "B")
+
+        store.ingest(.runError(runId: "r1", code: "frame_too_large"))
+
+        assertNoteShowsOnlyIn("A", others: ["B"], runId: "r1", "a known run while B's sheet is open")
+    }
+
+    func testAnErrorForARunNeverSeenShowsInNoFocusWhenNoSheetIsOpen() {
+        store.ingest(.runError(runId: "never-seen", code: "frame_too_large"))
+
+        for tag in ["A", "B", "focus"] {
+            XCTAssertEqual(notes(tag), [], "no sheet is open: the note belongs to no focus (\(tag))")
+            XCTAssertEqual(notesWithoutAnchor(tag), [], tag)
+        }
+    }
+
+    func testAnErrorForARunNeverSeenShowsOnlyInTheFocusWhoseSheetIsOpenAndHidesAgainWhenItCloses() {
+        store.ingest(.runError(runId: "never-seen", code: "frame_too_large"))
+
+        store.setPresenting(tag: "B")
+        assertNoteShowsOnlyIn("B", others: ["A"], runId: "never-seen", "B's sheet opened")
+
+        store.setPresenting(tag: nil)
+        XCTAssertEqual(notes("B"), [], "the sheet closed: the note is gone from B")
+        XCTAssertEqual(notes("A"), [])
+    }
+
+    func testAnErrorForARunNeverSeenWhileASheetIsOpenShowsOnlyInThatFocus() {
+        store.setPresenting(tag: "B")
+
+        store.ingest(.runError(runId: "never-seen", code: "frame_too_large"))
+
+        assertNoteShowsOnlyIn("B", others: ["A"], runId: "never-seen", "an error while B's sheet is open")
+    }
+
+    func testAnErrorFrameRefreshesOnlyTheFocusOfTheRun() {
+        started("r1", tag: "A")
+        store.ingest(.snapshotBegin(runs: 1))
+        changes.removeAll()
+
+        store.ingest(.runError(runId: "r1", code: "frame_too_large"))
+
+        XCTAssertTrue(changes.contains(.card(runId: "r1", tag: "A")), "A refreshes: \(changes)")
+        XCTAssertFalse(cardTags().contains { $0 == nil }, "no refresh without a focus (it would redraw every one): \(changes)")
+        XCTAssertEqual(Set(cardTags().compactMap { $0 }), ["A"], "only A: \(changes)")
+    }
+
+    func testAnErrorFrameForAHeldRunRefreshesOnlyItsFocus() {
+        started("r1", tag: "A")
+        changes.removeAll()
+
+        store.ingest(.runError(runId: "r1", code: "frame_too_large"))
+
+        XCTAssertEqual(Set(cardTags().compactMap { $0 }), ["A"], "\(changes)")
+        XCTAssertFalse(cardTags().contains { $0 == nil }, "\(changes)")
+    }
+
+    func testAnErrorForARunNeverSeenAnnouncesNoCardWithoutAFocus() {
+        store.ingest(.runError(runId: "never-seen", code: "frame_too_large"))
+
+        XCTAssertFalse(cardTags().contains { $0 == nil }, "a card change with no focus would redraw every one: \(changes)")
+    }
+
+    func testAnErrorForARunNeverSeenRefreshesOnlyTheFocusWhoseSheetIsOpen() {
+        store.setPresenting(tag: "B")
+        changes.removeAll()
+
+        store.ingest(.runError(runId: "never-seen", code: "frame_too_large"))
+
+        XCTAssertEqual(Set(cardTags().compactMap { $0 }), ["B"], "\(changes)")
+        XCTAssertFalse(cardTags().contains { $0 == nil }, "\(changes)")
+    }
+
+    func testOpeningAndClosingASheetRefreshesOnlyTheFociItChangesAndOnlyWhenANoteIsAffected() {
+        changes.removeAll()
+        store.setPresenting(tag: "B")
+        store.setPresenting(tag: nil)
+        XCTAssertTrue(changes.isEmpty, "no note without a focus: nothing to redraw (\(changes))")
+
+        store.ingest(.runError(runId: "never-seen", code: "frame_too_large"))
+        changes.removeAll()
+
+        store.setPresenting(tag: "B")
+        XCTAssertEqual(Set(cardTags().compactMap { $0 }), ["B"], "B shows the note now: \(changes)")
+        changes.removeAll()
+        store.setPresenting(tag: nil)
+        XCTAssertEqual(Set(cardTags().compactMap { $0 }), ["B"], "B loses it again: \(changes)")
+        XCTAssertFalse(cardTags().contains { $0 == nil })
+    }
+
+    // MARK: Connection state
+
+    func testTheStoreKnowsWhetherTheDaemonConnectionIsUp() {
+        XCTAssertTrue(store.isConnected, "a new store has nothing to be disconnected from")
+
+        store.connectionChanged(false)
+        XCTAssertFalse(store.isConnected)
+
+        store.connectionChanged(true)
+        XCTAssertTrue(store.isConnected)
+    }
+
+    func testPresentingTagIsWhatWasSetAndNilWhenCleared() {
+        XCTAssertNil(store.presentingTag)
+        store.setPresenting(tag: "A")
+        XCTAssertEqual(store.presentingTag, "A")
+        store.setPresenting(tag: nil)
+        XCTAssertNil(store.presentingTag)
+    }
 }

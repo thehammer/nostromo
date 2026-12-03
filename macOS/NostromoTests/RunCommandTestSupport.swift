@@ -123,6 +123,19 @@ enum RunEvents {
         GestureFixtures.key(in: window, characters: characters, keyCode: keyCode)
     }
 
+    /// A key press with `modifiers`, fresh, in the control's window (Return is key code 36, keypad Enter 76).
+    /// `isARepeat`: a held key's repeat. `appControl`: stamped as app-control stamps what it synthesises.
+    static func key(in window: NSWindow, keyCode: UInt16, characters: String = "\r",
+                    modifiers: NSEvent.ModifierFlags = [], isARepeat: Bool = false,
+                    appControl: Bool = false) -> NSEvent {
+        let raw = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                                   timestamp: ProcessInfo.processInfo.systemUptime,
+                                   windowNumber: window.windowNumber, context: nil,
+                                   characters: characters, charactersIgnoringModifiers: characters,
+                                   isARepeat: isARepeat, keyCode: keyCode)!
+        return appControl ? SyntheticInputGate.stamped(raw) : raw
+    }
+
     /// An event the app-control socket stamped.
     static func appControl(in window: NSWindow) throws -> NSEvent {
         try GestureFixtures.marked(GestureFixtures.mouse(.leftMouseUp, in: window))
@@ -159,6 +172,11 @@ enum RunViews {
     }
 
     static func isVisible(_ view: NSView) -> Bool { !view.isHiddenOrHasHiddenAncestor }
+
+    /// The label with accessibility identifier `identifier`, hidden or not.
+    static func label(_ identifier: String, in view: NSView) -> NSTextField? {
+        ([view] + all(in: view)).compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == identifier }
+    }
 
     /// Whether the two strings hold the same UTF-8 bytes. Swift's `==` treats canonically equivalent text as
     /// equal, which is too weak for "goes out byte for byte".

@@ -67,6 +67,9 @@ final class RunResultCardView: NSView {
     private let store: RunCommandStore
     private let gate: RunCommandGate
     private let copy: (String) -> Void
+    private var cancellables = Set<AnyCancellable>()
+    /// Stop was pressed and the run has not finished yet.
+    private var stopRequested = false
     /// What the card shows, for tests and accessibility.
     private(set) var titleText = ""
     private(set) var statusText = ""
@@ -83,6 +86,15 @@ final class RunResultCardView: NSView {
         super.init(frame: .zero)
         build()
         render()
+        // An expanded card for a running command streams new output as it arrives (appended in place, so
+        // a selection the reader made stays).
+        store.changes.sink { [weak self] change in
+            guard let self, case .output(let id, let text) = change, id == self.runId, self.isExpanded,
+                  self.record.isRunning else { return }
+            self.output.append(text)
+            self.shownOutput = self.store.liveText(self.runId)
+            self.copyOutputButton.isEnabled = !self.shownOutput.isEmpty
+        }.store(in: &cancellables)
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -98,9 +110,11 @@ final class RunResultCardView: NSView {
 
     /// Stop pressed with `event` as the gesture. Internal so tests hand it crafted events.
     func performStop(event: NSEvent?) {
-        guard record.isRunning else { return }
+        guard record.isRunning, !stopRequested else { return }
         guard gate.permit(.stop, event: event, control: stopButton) else { return }
         store.stop(runId: runId)
+        stopRequested = true
+        render()
     }
 
     func performCopyCommand() { copy(record.script) }
@@ -281,12 +295,14 @@ final class RunResultCardView: NSView {
         commandBlock.spokenText = "Command: \(titleText)"
         switch record.status {
         case .running:
-            statusText = "Running"
+            statusText = stopRequested ? "Stopping\u{2026}" : "Running"
         case .finished(let outcome, let durationMs):
+            stopRequested = false
             statusText = "\(outcome.statusText) · \(Self.durationText(milliseconds: durationMs))"
         }
         statusField.stringValue = statusText
         stopButton.isHidden = !record.isRunning
+        stopButton.isEnabled = !stopRequested
         toggleButton.image = NSImage(systemSymbolName: isExpanded ? "chevron.down" : "chevron.right",
                                      accessibilityDescription: isExpanded ? "Collapse" : "Expand")
         toggleButton.setAccessibilityLabel(isExpanded ? "Collapse command result" : "Expand command result")
@@ -300,7 +316,7 @@ final class RunResultCardView: NSView {
         metaField.stringValue = "Directory: \(Self.visible(record.cwd))\nStarted: \(started)\nSource: \(record.source.label)"
         detailBlock.spokenText = "\(commandField.stringValue). \(metaField.stringValue)"
         shownOutput = record.isRunning ? store.liveText(runId) : Self.outputText(for: record.output)
-        output.setText(shownOutput)
+        if output.text != shownOutput { output.setText(shownOutput) }
         incompleteField.isHidden = !record.outputIncomplete
         copyOutputButton.isEnabled = !shownOutput.isEmpty
     }

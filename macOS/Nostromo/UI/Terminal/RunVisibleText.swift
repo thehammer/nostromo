@@ -87,6 +87,32 @@ enum RunVisibleText {
         return out
     }
 
+    /// How many lines the field shows for `text`: every line break it draws (newline, carriage return, CR LF
+    /// as one, vertical tab, form feed, next line, line and paragraph separator) starts a line; a trailing
+    /// break starts an empty one; no text is no lines. The shell reads fewer of them as breaks, which is what
+    /// the warning is for.
+    static func displayedLineCount(_ text: String) -> Int {
+        guard !text.isEmpty else { return 0 }
+        var lines = 1
+        var previousWasCarriageReturn = false
+        for scalar in text.unicodeScalars {
+            switch scalar.value {
+            case 0x0A:
+                if !previousWasCarriageReturn { lines += 1 }
+                previousWasCarriageReturn = false
+            case 0x0D:
+                lines += 1
+                previousWasCarriageReturn = true
+            case 0x0B, 0x0C, 0x85, 0x2028, 0x2029:
+                lines += 1
+                previousWasCarriageReturn = false
+            default:
+                previousWasCarriageReturn = false
+            }
+        }
+        return lines
+    }
+
     /// "Contains 1 right-to-left override, 2 zero-width spaces"; nil when there is nothing to name.
     static func warning(for text: String) -> String? {
         let found = findings(in: text)
@@ -123,7 +149,7 @@ enum RunVisibleText {
 
     private static let namedRanges: [(ClosedRange<UInt32>, String)] = [
         (0x2000...0x200A, "unusual space"),
-        (0x206A...0x206F, "deprecated format character"),
+        (0x2065...0x206F, "deprecated format character"),
         (0xFE00...0xFE0F, "variation selector"),
         (0xE0100...0xE01EF, "variation selector"),
         (0xE0000...0xE007F, "tag character"),

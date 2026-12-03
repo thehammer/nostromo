@@ -14,8 +14,14 @@ import AppKit
 ///   (slice 2b) calls that, and nothing else, after its own person-only gate. The hidden-character
 ///   display, warning and acknowledgement see the text exactly as they see typed text, because they read
 ///   the field's text, not where it came from.
-/// - **Accessibility writes** (another process setting the field's value) are refused unless VoiceOver is on
-///   or this is a QA build, the rule the gate uses for an Accessibility press.
+/// - **Accessibility writes** (another process setting the field's value or selection) are refused in the real
+///   app, VoiceOver or not: assistive technology types through the ordinary text path (`insertText`, which a
+///   person's own keystrokes and dictation use), never by replacing the value, and any process with
+///   Accessibility permission could claim to be assistive technology. A QA build accepts them.
+/// - **Hidden characters** (bidirectional controls, zero-width and other format characters, unusual spaces,
+///   line and paragraph separators, control characters; `RunVisibleText`) are drawn as a red `U+XXXX` badge
+///   in place, in a gap the character is given with a `.kern` attribute. Only attributes change: the string,
+///   and so the bytes that run, are exactly what was typed, pasted or set.
 /// - **Accessibility reads**: in the real app the field is an element with a role and a label and no value
 ///   (`TerminalScreenAccess`, the terminals' rule): app-control and any other client with Accessibility
 ///   permission cannot read the command. A QA build returns it.
@@ -24,11 +30,15 @@ final class RunCommandTextView: NSTextView {
     var allowsSynthetic: () -> Bool = { SyntheticInputGate.allowsSynthetic }
     var isSynthetic: (NSEvent?) -> Bool = { SyntheticInputGate.isSynthetic($0) }
     var currentEvent: () -> NSEvent? = { NSApp.currentEvent }
-    var voiceOverEnabled: () -> Bool = { NSWorkspace.shared.isVoiceOverEnabled }
     /// A refused input (no content): the sheet reports it.
     var onRefusal: () -> Void = {}
     /// The text changed (typed, pasted, or set with `setReviewedText`).
     var onTextChanged: () -> Void = {}
+
+    /// Where each hidden character sits (UTF-16 ranges), for the badges.
+    private(set) var hiddenCharacters: [RunVisibleText.Occurrence] = []
+    /// Room a hidden character is given for its badge.
+    static let badgeWidth: CGFloat = 42
 
     private var isLoadingReviewedText = false
     /// An Accessibility write that passed its own check is in progress (it ends in the `string` setter).
@@ -42,7 +52,28 @@ final class RunCommandTextView: NSTextView {
         defer { isLoadingReviewedText = false }
         super.string = text
         undoManager?.removeAllActions()
+        refreshHiddenCharacters()
         onTextChanged()
+    }
+
+    /// Nothing the system could change under the person's hands: no completion, prediction, writing tools,
+    /// spelling, grammar, text checking (which carries "add period with double-space" and automatic
+    /// capitalisation) or substitution of quotes, dashes, links or text. What is typed is what runs.
+    func configureAsPlainCommandField() {
+        isRichText = false
+        isAutomaticQuoteSubstitutionEnabled = false
+        isAutomaticDashSubstitutionEnabled = false
+        isAutomaticTextReplacementEnabled = false
+        isAutomaticSpellingCorrectionEnabled = false
+        isAutomaticLinkDetectionEnabled = false
+        isAutomaticDataDetectionEnabled = false
+        isAutomaticTextCompletionEnabled = false
+        isContinuousSpellCheckingEnabled = false
+        isGrammarCheckingEnabled = false
+        smartInsertDeleteEnabled = false
+        enabledTextCheckingTypes = 0
+        if #available(macOS 14.0, *) { inlinePredictionType = .no }
+        if #available(macOS 15.0, *) { writingToolsBehavior = .none }
     }
 
     // MARK: - Who may edit
@@ -77,6 +108,7 @@ final class RunCommandTextView: NSTextView {
 
     override func didChangeText() {
         super.didChangeText()
+        refreshHiddenCharacters()
         onTextChanged()
     }
 
@@ -147,19 +179,70 @@ final class RunCommandTextView: NSTextView {
         return nil
     }
 
+    // MARK: - Hidden characters
+
+    /// Give every hidden character room for its badge (`.kern` on its last UTF-16 unit; attributes only, the
+    /// string is untouched) and remember where they are.
+    private func refreshHiddenCharacters() {
+        guard let storage = textStorage else { return }
+        let found = RunVisibleText.occurrences(in: super.string)
+        defer { needsDisplay = true }
+        let had = storage.length > 0 && storage.attribute(.kern, at: 0, effectiveRange: nil) != nil
+        if found.isEmpty && !had && hiddenCharacters.isEmpty { return }
+        storage.beginEditing()
+        storage.removeAttribute(.kern, range: NSRange(location: 0, length: storage.length))
+        for occurrence in found {
+            let last = NSRange(location: occurrence.range.location + occurrence.range.length - 1, length: 1)
+            storage.addAttribute(.kern, value: Self.badgeWidth, range: last)
+        }
+        storage.endEditing()
+        typingAttributes.removeValue(forKey: .kern)
+        hiddenCharacters = found
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard !hiddenCharacters.isEmpty, let layout = layoutManager, let container = textContainer else { return }
+        let origin = textContainerOrigin
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 8.5, weight: .bold), .foregroundColor: NSColor.white,
+        ]
+        for occurrence in hiddenCharacters {
+            let glyphs = layout.glyphRange(forCharacterRange: occurrence.range, actualCharacterRange: nil)
+            guard glyphs.length > 0 else { continue }
+            let box = layout.boundingRect(forGlyphRange: glyphs, in: container)
+            // A line break's box runs to the end of its line: the badge starts where the break does. Anything
+            // else is followed by its gap.
+            let x = Self.isLineBreak(occurrence.scalar) ? box.minX : box.maxX - Self.badgeWidth
+            let badge = NSRect(x: origin.x + x + 1, y: origin.y + box.minY + 1,
+                               width: Self.badgeWidth - 2, height: max(box.height - 2, 8))
+            guard badge.intersects(dirtyRect) else { continue }
+            NSColor.systemRed.withAlphaComponent(0.9).setFill()
+            NSBezierPath(roundedRect: badge, xRadius: 3, yRadius: 3).fill()
+            let label = NSAttributedString(string: String(format: "U+%04X", occurrence.scalar.value),
+                                           attributes: attributes)
+            let size = label.size()
+            label.draw(at: NSPoint(x: badge.midX - size.width / 2, y: badge.midY - size.height / 2))
+        }
+    }
+
+    private static func isLineBreak(_ scalar: Unicode.Scalar) -> Bool {
+        [0x0A, 0x0B, 0x0C, 0x0D, 0x85, 0x2028, 0x2029].contains(scalar.value)
+    }
+
     // MARK: - Accessibility
 
-    /// A write from another process (an Accessibility client setting the value) is not typing: refused
-    /// unless VoiceOver is on (assistive technology) or this is a QA build.
+    /// A write from another process (an Accessibility client setting the value) is not typing: refused unless
+    /// this is a QA build.
     override func accessibilitySetValue(_ value: Any?, forAttribute attribute: NSAccessibility.Attribute) {
-        guard allowsSynthetic() || voiceOverEnabled() else { onRefusal(); return }
+        guard allowsSynthetic() else { onRefusal(); return }
         isAllowedAccessibilityWrite = true
         defer { isAllowedAccessibilityWrite = false }
         super.accessibilitySetValue(value, forAttribute: attribute)
     }
 
     override func accessibilityIsAttributeSettable(_ attribute: NSAccessibility.Attribute) -> Bool {
-        guard allowsSynthetic() || voiceOverEnabled() else { return false }
+        guard allowsSynthetic() else { return false }
         return super.accessibilityIsAttributeSettable(attribute)
     }
 

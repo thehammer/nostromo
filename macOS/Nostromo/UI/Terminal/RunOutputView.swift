@@ -63,8 +63,16 @@ final class RunOutputView: NSView, TerminalPixelSource {
         textView.textColor = Theme.fg
         textView.font = Self.font
         textView.textContainerInset = NSSize(width: 6, height: 6)
+        // Plain text and nothing more: output is never turned into a link, a quote or a correction.
         textView.isAutomaticLinkDetectionEnabled = false
         textView.isAutomaticDataDetectionEnabled = false
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.isAutomaticSpellingCorrectionEnabled = false
+        textView.isContinuousSpellCheckingEnabled = false
+        textView.isGrammarCheckingEnabled = false
+        textView.enabledTextCheckingTypes = 0
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]

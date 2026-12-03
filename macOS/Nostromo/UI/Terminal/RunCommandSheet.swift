@@ -14,7 +14,14 @@ import Combine
 /// editor's text goes to the daemon exactly as typed. The daemon is the authority on refusals: the sheet
 /// shows its code as a fixed sentence (`RunCommandRefusalText`).
 ///
-/// `initialText` and `source` are for offered commands (a later slice) that open this sheet pre-filled.
+/// The field takes text only from a person (`RunCommandTextView`); a command with characters a reader cannot
+/// see (`RunVisibleText`) shows them as badges, a warning line names them, and Run waits for a person to tick
+/// "Run it as shown" (which un-ticks whenever the text changes). The field and the directory are withheld
+/// from app-control.
+///
+/// `initialText` and `source` are for offered commands (a later slice) that open this sheet pre-filled: the
+/// text goes in through `RunCommandTextView.setReviewedText`, and the warning and the acknowledgement treat
+/// it exactly as typed text.
 final class RunCommandSheet: NSWindowController {
 
     static let fixedLine = "Runs without a terminal: no input, no prompts. Stops after 30 minutes."
@@ -25,8 +32,19 @@ final class RunCommandSheet: NSWindowController {
         case editing
         /// Sent; the daemon has not answered.
         case starting(requestId: String)
+        /// Sent, and the connection dropped before the daemon answered: the command may have started. Run
+        /// stays off (a second start could run it twice); **Check** asks the next snapshot.
+        case lost(requestId: String)
         case running(runId: String)
         case finished(runId: String)
+
+        /// The request the daemon has not answered, if there is one.
+        var pendingRequestId: String? {
+            switch self {
+            case .starting(let id), .lost(let id): return id
+            default: return nil
+            }
+        }
     }
 
     private final class SheetWindow: NSWindow {
@@ -38,7 +56,8 @@ final class RunCommandSheet: NSWindowController {
             let isReturn = event.keyCode == 36 || event.keyCode == 76
             let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
             if event.type == .keyDown, isReturn, modifiers == [.command], let onCommandReturn {
-                onCommandReturn(event)
+                // Held keys repeat: a repeat after a refusal must not send the start again.
+                if !event.isARepeat { onCommandReturn(event) }
                 return true
             }
             return super.performKeyEquivalent(with: event)
@@ -49,6 +68,10 @@ final class RunCommandSheet: NSWindowController {
     let runButton = NSButton(frame: .zero)
     let cancelButton = NSButton(frame: .zero)
     let stopButton = NSButton(frame: .zero)
+    /// After a connection loss during a start: waits for the next snapshot and shows whether the run exists.
+    let checkButton = NSButton(frame: .zero)
+    /// "Run it as shown": shown only when the command has characters a reader cannot see.
+    let acknowledgeButton = NSButton(checkboxWithTitle: "Run it as shown", target: nil, action: nil)
     let output = RunOutputView(maxHeight: 240)
     /// What the sheet shows, for tests and accessibility.
     private(set) var phase: Phase = .editing
@@ -59,6 +82,10 @@ final class RunCommandSheet: NSWindowController {
     private(set) var sourceLineText: String?
     /// "7 lines": under the field, so text below its visible part is never a surprise.
     private(set) var lineCountText = ""
+    /// "Contains 1 right-to-left override, 2 zero-width spaces", or nil when the command has none.
+    private(set) var warningText: String?
+    /// Whether the person ticked "Run it as shown" for the text as it is now.
+    private(set) var isAcknowledged = false
 
     private let tag: String
     private let cwd: String?
@@ -71,6 +98,12 @@ final class RunCommandSheet: NSWindowController {
     private var runStartedAt: Date?
     private let errorField = NSTextField(wrappingLabelWithString: "")
     private let lineCountField = NSTextField(labelWithString: "")
+    private let warningField = NSTextField(wrappingLabelWithString: "")
+    private var isBuilt = false
+    private var stopRequested = false
+    /// What was sent when the connection dropped, to find the run again in a snapshot.
+    private var lostStart: (script: String, sentAt: Date)?
+    private var isChecking = false
     private let statusField = NSTextField(labelWithString: "")
     private var isClosed = false
 
@@ -94,10 +127,11 @@ final class RunCommandSheet: NSWindowController {
         win.onCancel = { [weak self] in self?.cancelTapped(nil) }
         win.onCommandReturn = { [weak self] event in self?.performRun(event: event) }
         focusLineText = "Focus: \(focusName)"
-        directoryLineText = "Directory: \(cwd ?? Self.homeDirectoryLabel)"
+        directoryLineText = "Directory: \(RunVisibleText.visible(cwd ?? Self.homeDirectoryLabel))"
         sourceLineText = source == .you ? nil : "Source: \(source.label)"
         build(initialText: initialText)
         observeStore()
+        store.setPresenting(tag: tag)
         win.initialFirstResponder = editor
     }
 
@@ -114,6 +148,7 @@ final class RunCommandSheet: NSWindowController {
     func dismiss() {
         guard !isClosed else { return }
         isClosed = true
+        if store.presentingTag == tag { store.setPresenting(tag: nil) }
         timer?.invalidate()
         cancellables.removeAll()
         if let window, let parent = window.sheetParent { parent.endSheet(window) }
@@ -131,19 +166,58 @@ final class RunCommandSheet: NSWindowController {
             show(error: "There is no command to run.")
             return
         }
+        guard store.isConnected else {
+            show(error: "Not connected")
+            return
+        }
+        guard warningText == nil || isAcknowledged else {
+            show(error: "This command has characters you cannot see. Tick \u{201C}Run it as shown\u{201D} to run it.")
+            return
+        }
         show(error: "")
+        lostStart = (script, clock())
         let requestId = store.start(tag: tag, script: script, cwd: cwd, gesture: .modal)
         phase = .starting(requestId: requestId)
         refreshControls()
     }
 
-    /// Stop pressed with `event` as the gesture.
-    func performStop(event: NSEvent?) {
-        guard case .running(let runId) = phase else { return }
-        guard gate.permit(.stop, event: event, control: stopButton) else { return }
-        store.stop(runId: runId)
+    /// "Run it as shown" ticked or cleared with `event` as the gesture. Only a person's gesture counts: an
+    /// agent must not be able to tick it for the operator. Internal so tests hand it crafted events.
+    func performAcknowledge(_ on: Bool, event: NSEvent?) {
+        guard phase == .editing, warningText != nil else { return }
+        guard gate.permit(.run, event: event, control: acknowledgeButton) else {
+            setAcknowledged(false)
+            return
+        }
+        setAcknowledged(on)
+        if on { show(error: "") }
     }
 
+    /// Check pressed with `event` as the gesture: after a lost connection, wait for the next complete
+    /// snapshot and show whether the run exists.
+    func performCheck(event: NSEvent?) {
+        guard case .lost = phase else { return }
+        guard gate.permit(.run, event: event, control: checkButton) else { return }
+        isChecking = true
+        setStatus("Checking\u{2026}")
+        checkButton.isEnabled = false
+        evaluateCheckIfReady()
+    }
+
+    /// Stop pressed with `event` as the gesture.
+    func performStop(event: NSEvent?) {
+        guard case .running(let runId) = phase, !stopRequested else { return }
+        guard gate.permit(.stop, event: event, control: stopButton) else { return }
+        store.stop(runId: runId)
+        stopRequested = true
+        stopButton.isEnabled = false
+        setStatus("Stopping\u{2026}")
+    }
+
+    @objc private func acknowledgePressed(_ sender: Any?) {
+        performAcknowledge(acknowledgeButton.state == .on, event: NSApp.currentEvent)
+    }
+    @objc private func checkPressed(_ sender: Any?) { performCheck(event: NSApp.currentEvent) }
     @objc private func runPressed(_ sender: Any?) { performRun(event: NSApp.currentEvent) }
     @objc private func stopPressed(_ sender: Any?) { performStop(event: NSApp.currentEvent) }
     @objc private func cancelTapped(_ sender: Any?) { dismiss() }
@@ -160,14 +234,16 @@ final class RunCommandSheet: NSWindowController {
     func handle(_ change: RunChange) {
         switch change {
         case .started(let requestId, let runId):
-            guard phase == .starting(requestId: requestId) else { return }
+            guard phase.pendingRequestId == requestId else { return }
+            isChecking = false
             phase = .running(runId: runId)
             runStartedAt = store.record(runId)?.startedAt ?? clock()
             output.setText(store.liveText(runId))
             startTimer()
             refreshControls()
         case .refused(let refusal):
-            guard case .starting(let requestId) = phase, refusal.clientRequestId == requestId else { return }
+            guard let requestId = phase.pendingRequestId, refusal.clientRequestId == requestId else { return }
+            isChecking = false
             phase = .editing
             show(error: RunCommandRefusalText.sentence(for: refusal))
             refreshControls()
@@ -180,17 +256,61 @@ final class RunCommandSheet: NSWindowController {
                 finish(runId: runId, record: record, outcome: outcome, durationMs: durationMs)
             }
         case .reset:
-            if case .running(let runId) = phase, store.record(runId) == nil {
+            switch phase {
+            case .starting(let requestId) where !store.isConnected:
+                // The start may or may not have reached the daemon: never offer a second one.
+                phase = .lost(requestId: requestId)
+                refreshControls()
+            case .running(let runId) where store.record(runId) == nil:
                 timer?.invalidate()
                 phase = .finished(runId: runId)
                 setStatus("Connection to the daemon was lost")
                 refreshControls()
+            case .lost:
+                evaluateCheckIfReady()
+            default:
+                break
             }
+        }
+    }
+
+    static let lostText = "Connection lost; the command may have started. See the conversation."
+
+    /// Once the daemon's snapshot is complete: the run is there (the sheet shows it) or it never started.
+    private func evaluateCheckIfReady() {
+        guard isChecking, store.isConnected, store.snapshotComplete, let sent = lostStart else { return }
+        isChecking = false
+        // The run carries no request id in a snapshot: it is the focus's run with the very text sent,
+        // started at or after the start was sent.
+        let found = store.entries(forTag: tag).compactMap { entry -> RunRecord? in
+            guard case .run(let record) = entry, record.script == sent.script,
+                  record.startedAt >= sent.sentAt.addingTimeInterval(-5) else { return nil }
+            return record
+        }.last
+        guard let record = found else {
+            phase = .editing
+            lostStart = nil
+            show(error: "It did not start. You can run it again.")
+            refreshControls()
+            return
+        }
+        lostStart = nil
+        show(error: "")
+        switch record.status {
+        case .running:
+            phase = .running(runId: record.runId)
+            runStartedAt = record.startedAt
+            output.setText(store.liveText(record.runId))
+            startTimer()
+            refreshControls()
+        case .finished(let outcome, let durationMs):
+            finish(runId: record.runId, record: record, outcome: outcome, durationMs: durationMs)
         }
     }
 
     private func finish(runId: String, record: RunRecord, outcome: RunOutcome, durationMs: Int) {
         timer?.invalidate()
+        stopRequested = false
         phase = .finished(runId: runId)
         output.setText(RunResultCardView.outputText(for: record.output))
         setStatus("\(outcome.statusText) · \(RunResultCardView.durationText(milliseconds: durationMs))")
@@ -206,7 +326,7 @@ final class RunCommandSheet: NSWindowController {
     }
 
     private func updateElapsed() {
-        guard case .running = phase, let started = runStartedAt else { return }
+        guard case .running = phase, !stopRequested, let started = runStartedAt else { return }
         let seconds = max(0, Int(clock().timeIntervalSince(started)))
         setStatus(String(format: "Running %d:%02d", seconds / 60, seconds % 60))
     }
@@ -219,11 +339,26 @@ final class RunCommandSheet: NSWindowController {
         statusField.setAccessibilityLabel(text)
     }
 
-    /// The field's text changed: how many lines it has, so text below the visible part is never a surprise.
+    /// The field's text changed (typed, pasted or set for review): how many lines it has, which hidden
+    /// characters it holds, and "Run it as shown" starts again from un-ticked.
     private func textChanged() {
-        let count = editor.string.isEmpty ? 0 : editor.string.components(separatedBy: "\n").count
+        let text = editor.string
+        let count = RunVisibleText.displayedLineCount(text)
         lineCountText = "\(count) \(count == 1 ? "line" : "lines")"
         lineCountField.stringValue = lineCountText
+        warningText = RunVisibleText.warning(for: text)
+        warningField.stringValue = warningText ?? ""
+        warningField.setAccessibilityLabel(warningText)
+        setAcknowledged(false)
+        guard isBuilt else { return }
+        refreshControls()
+    }
+
+    private func setAcknowledged(_ on: Bool) {
+        isAcknowledged = on
+        acknowledgeButton.state = on ? .on : .off
+        guard isBuilt else { return }
+        refreshControls()
     }
 
     private func show(error: String) {
@@ -235,10 +370,25 @@ final class RunCommandSheet: NSWindowController {
     private func refreshControls() {
         let editing = phase == .editing
         editor.isEditable = editing
-        runButton.isEnabled = editing
+        runButton.isEnabled = editing && (warningText == nil || isAcknowledged)
         runButton.isHidden = !editing
         if case .running = phase { stopButton.isHidden = false } else { stopButton.isHidden = true }
-        output.isHidden = editing
+        if case .running = phase { stopButton.isEnabled = !stopRequested }
+        if case .lost = phase {
+            checkButton.isHidden = false
+            checkButton.isEnabled = !isChecking
+            if !isChecking { setStatus(Self.lostText) }
+        } else {
+            checkButton.isHidden = true
+        }
+        acknowledgeButton.isHidden = !editing || warningText == nil
+        warningField.isHidden = warningText == nil
+        let showsOutput: Bool
+        switch phase {
+        case .editing, .lost: showsOutput = false
+        default: showsOutput = true
+        }
+        output.isHidden = !showsOutput
         if case .starting = phase { setStatus("Starting…") }
         cancelButton.title = editing ? "Cancel" : "Close"
         resizeToFit()
@@ -257,7 +407,8 @@ final class RunCommandSheet: NSWindowController {
         let focusField = label(focusLineText, font: .systemFont(ofSize: 13, weight: .semibold), color: Theme.fg)
         focusField.setAccessibilityIdentifier("run-focus")
         let directoryField = label(directoryLineText, font: Self.mono(12), color: Theme.fgMuted)
-        directoryField.lineBreakMode = .byTruncatingMiddle
+        // The whole directory, wrapped over as many lines as it needs: a truncated path hides what runs where.
+        directoryField.lineBreakMode = .byCharWrapping
         directoryField.setAccessibilityIdentifier("run-directory")
         var lines: [NSView] = [focusField, Self.withheld(directoryField, width: textWidth)]
         if let sourceLineText {
@@ -266,7 +417,7 @@ final class RunCommandSheet: NSWindowController {
 
         // The editor: plain text, exactly as typed (no smart quotes, dashes or substitutions).
         editor.isEditable = true
-        editor.isRichText = false
+        editor.configureAsPlainCommandField()
         editor.allowsUndo = true
         editor.font = Self.mono(13)
         editor.textColor = Theme.fg
@@ -274,15 +425,6 @@ final class RunCommandSheet: NSWindowController {
         editor.drawsBackground = true
         editor.backgroundColor = NSColor(white: 1, alpha: 0.06)
         editor.textContainerInset = NSSize(width: 6, height: 6)
-        editor.isAutomaticQuoteSubstitutionEnabled = false
-        editor.isAutomaticDashSubstitutionEnabled = false
-        editor.isAutomaticTextReplacementEnabled = false
-        editor.isAutomaticSpellingCorrectionEnabled = false
-        editor.isAutomaticLinkDetectionEnabled = false
-        editor.isAutomaticDataDetectionEnabled = false
-        editor.isContinuousSpellCheckingEnabled = false
-        editor.isGrammarCheckingEnabled = false
-        editor.smartInsertDeleteEnabled = false
         editor.isVerticallyResizable = true
         editor.isHorizontallyResizable = false
         editor.autoresizingMask = [.width]
@@ -307,6 +449,19 @@ final class RunCommandSheet: NSWindowController {
         lineCountField.textColor = Theme.fgMuted
         lineCountField.setAccessibilityIdentifier("run-line-count")
         lines.append(lineCountField)
+        warningField.font = .systemFont(ofSize: 12, weight: .semibold)
+        warningField.textColor = .systemRed
+        warningField.maximumNumberOfLines = 0
+        warningField.preferredMaxLayoutWidth = textWidth
+        warningField.isSelectable = false
+        warningField.isHidden = true
+        warningField.setAccessibilityIdentifier("run-warning")
+        lines.append(warningField)
+        acknowledgeButton.target = self
+        acknowledgeButton.action = #selector(acknowledgePressed(_:))
+        acknowledgeButton.isHidden = true
+        acknowledgeButton.setAccessibilityIdentifier("run-acknowledge")
+        lines.append(acknowledgeButton)
         textChanged()
 
         let fixed = label(Self.fixedLine, font: .systemFont(ofSize: 12), color: Theme.fgMuted)
@@ -345,12 +500,19 @@ final class RunCommandSheet: NSWindowController {
         stopButton.action = #selector(stopPressed(_:))
         stopButton.isHidden = true
         stopButton.setAccessibilityIdentifier("run-stop")
+        checkButton.title = "Check"
+        checkButton.bezelStyle = .rounded
+        checkButton.toolTip = "Wait for the daemon's list of runs and see whether the command started"
+        checkButton.target = self
+        checkButton.action = #selector(checkPressed(_:))
+        checkButton.isHidden = true
+        checkButton.setAccessibilityIdentifier("run-check")
 
         let stack = NSStackView(views: lines)
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
-        let buttons = NSStackView(views: [stopButton, cancelButton, runButton])
+        let buttons = NSStackView(views: [stopButton, checkButton, cancelButton, runButton])
         buttons.spacing = 8
         for view in [stack, buttons] {
             view.translatesAutoresizingMaskIntoConstraints = false
@@ -365,7 +527,8 @@ final class RunCommandSheet: NSWindowController {
             buttons.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -20),
             buttons.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -18),
         ])
-        resizeToFit()
+        isBuilt = true
+        refreshControls()
     }
 
     /// `view` inside a withheld root (`RunCardRedactedView`): app-control reads a fixed text for it, never

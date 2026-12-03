@@ -67,10 +67,12 @@ final class RunCommandMenuTests: MouseQueueTestCase {
         let presented: [MainLayout]
     }
 
-    private func attemptMenu(_ rig: RunStoreRig, keyWindow: NSWindow?, connected: Bool = true, event: NSEvent?,
+    private func attemptMenu(_ rig: RunStoreRig, keyWindow: NSWindow?, connected: Bool = true, advertised: Bool = true,
+                         operatorVerified: Bool = true, event: NSEvent?,
                          voiceOver: Bool = false, allowsSynthetic: Bool = false) -> Attempt {
         var presented: [MainLayout] = []
-        let opened = RunCommandMenu.perform(keyWindow: keyWindow, connected: connected, event: event,
+        let opened = RunCommandMenu.perform(keyWindow: keyWindow, connected: connected, advertised: advertised,
+                                            operatorVerified: operatorVerified, event: event,
                                             gate: rig.gate(voiceOver: voiceOver, allowsSynthetic: allowsSynthetic),
                                             present: { presented.append($0) })
         return Attempt(opened: opened, presented: presented)
@@ -257,5 +259,116 @@ final class RunCommandMenuTests: MouseQueueTestCase {
         let validate = try XCTUnwrap(source.range(of: "menuItem.action == #selector(runCommand(_:))"),
                                      "validateMenuItem has no case for runCommand")
         XCTAssertTrue(source[validate.upperBound...].prefix(500).contains("RunCommandMenu.disabledReason("))
+    }
+
+    // MARK: Why the item is off
+
+    private let allReasons = [RunCommandMenu.noFocusReason, RunCommandMenu.notConnectedReason,
+                              RunCommandMenu.notVerifiedReason, RunCommandMenu.notAdvertisedReason]
+
+    func testTheItemHasNoReasonToBeOffWhenEverythingIsInPlace() {
+        let main = makeMainWindow()
+
+        XCTAssertNil(RunCommandMenu.disabledReason(keyWindow: main.window, connected: true, advertised: true,
+                                                   operatorVerified: true))
+    }
+
+    func testEachReasonTheItemIsOffIsDistinctAndNotEmpty() {
+        XCTAssertTrue(allReasons.allSatisfy { !$0.isEmpty }, "\(allReasons)")
+        XCTAssertEqual(Set(allReasons).count, allReasons.count, "two reasons say the same thing: \(allReasons)")
+    }
+
+    func testTheReasonForANonMainWindowIsThatThereIsNoFocus() {
+        XCTAssertEqual(RunCommandMenu.disabledReason(keyWindow: makePlainWindow(), connected: true), RunCommandMenu.noFocusReason)
+        XCTAssertEqual(RunCommandMenu.disabledReason(keyWindow: nil, connected: true), RunCommandMenu.noFocusReason)
+    }
+
+    func testTheReasonWhileTheDaemonIsNotConnectedIsThatItIsNotConnected() {
+        let main = makeMainWindow()
+        XCTAssertEqual(RunCommandMenu.disabledReason(keyWindow: main.window, connected: false),
+                       RunCommandMenu.notConnectedReason)
+    }
+
+    func testTheReasonWhenTheDaemonHasNotVerifiedThisAppIsThatItIsNotVerified() {
+        let main = makeMainWindow()
+        XCTAssertEqual(RunCommandMenu.disabledReason(keyWindow: main.window, connected: true, operatorVerified: false),
+                       RunCommandMenu.notVerifiedReason)
+    }
+
+    func testTheReasonWhenTheDaemonDoesNotAdvertiseRunCommandIsThatItIsTooOld() {
+        let main = makeMainWindow()
+        XCTAssertEqual(RunCommandMenu.disabledReason(keyWindow: main.window, connected: true, advertised: false),
+                       RunCommandMenu.notAdvertisedReason)
+    }
+
+    func testValidateAgreesWithTheReasonInEveryCase() {
+        let main = makeMainWindow()
+        let plain = makePlainWindow()
+        for window in [main.window, plain] {
+            for connected in [true, false] {
+                for advertised in [true, false] {
+                    for verified in [true, false] {
+                        let reason = RunCommandMenu.disabledReason(keyWindow: window, connected: connected,
+                                                                   advertised: advertised, operatorVerified: verified)
+                        let valid = RunCommandMenu.validate(keyWindow: window, connected: connected,
+                                                            advertised: advertised, operatorVerified: verified)
+                        XCTAssertEqual(valid, reason == nil,
+                                       "main: \(window === main.window) connected: \(connected) advertised: \(advertised) verified: \(verified)")
+                    }
+                }
+            }
+        }
+        XCTAssertTrue(RunCommandMenu.validate(keyWindow: main.window, connected: true, advertised: true, operatorVerified: true))
+        XCTAssertFalse(RunCommandMenu.validate(keyWindow: main.window, connected: true, advertised: false))
+        XCTAssertFalse(RunCommandMenu.validate(keyWindow: main.window, connected: true, operatorVerified: false))
+    }
+
+    func testAnOldDaemonOpensNothingPresentsNothingAndReportsNothing() {
+        let rig = RunStoreRig()
+        let main = makeMainWindow()
+
+        let attempt = attemptMenu(rig, keyWindow: main.window, advertised: false, event: RunEvents.humanKey(in: main.window))
+
+        XCTAssertFalse(attempt.opened)
+        XCTAssertEqual(attempt.presented.count, 0)
+        XCTAssertTrue(rig.sent.frames.isEmpty, "\(rig.sent.frames)")
+    }
+
+    func testADaemonThatHasNotVerifiedTheAppOpensNothingPresentsNothingAndReportsNothing() {
+        let rig = RunStoreRig()
+        let main = makeMainWindow()
+
+        let attempt = attemptMenu(rig, keyWindow: main.window, operatorVerified: false,
+                                  event: RunEvents.humanKey(in: main.window))
+
+        XCTAssertFalse(attempt.opened)
+        XCTAssertEqual(attempt.presented.count, 0)
+        XCTAssertTrue(rig.sent.frames.isEmpty, "\(rig.sent.frames)")
+    }
+
+    // MARK: What the daemon advertises
+
+    func testRunCommandIsSupportedOnlyWhenTheDaemonListsItsFeature() {
+        XCTAssertEqual(NostromodClient.runCommandFeature, "run_command_v1")
+        XCTAssertTrue(NostromodClient.supportsRunCommand(features: ["run_command_v1"]))
+        XCTAssertTrue(NostromodClient.supportsRunCommand(features: ["tasks", "run_command_v1", "terminal_staging_only_v1"]))
+        XCTAssertFalse(NostromodClient.supportsRunCommand(features: nil), "no welcome yet")
+        XCTAssertFalse(NostromodClient.supportsRunCommand(features: []))
+        XCTAssertFalse(NostromodClient.supportsRunCommand(features: ["tasks", "terminal_staging_only_v1"]))
+        XCTAssertFalse(NostromodClient.supportsRunCommand(features: ["run_command_v2", "run_command", "RUN_COMMAND_V1"]),
+                       "only the exact feature name counts")
+    }
+
+    func testAClientReportsWhetherItsDaemonAdvertisedRunCommand() {
+        let client = NostromodClient(socketPath: "/dev/null")
+
+        client.setAdvertisedFeaturesForTesting(["run_command_v1"])
+        XCTAssertTrue(client.daemonAdvertisesRunCommand)
+
+        client.setAdvertisedFeaturesForTesting([])
+        XCTAssertFalse(client.daemonAdvertisesRunCommand)
+
+        client.setAdvertisedFeaturesForTesting(["tasks"])
+        XCTAssertFalse(client.daemonAdvertisesRunCommand)
     }
 }

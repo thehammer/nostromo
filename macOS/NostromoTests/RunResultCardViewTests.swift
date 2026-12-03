@@ -537,4 +537,184 @@ final class RunResultCardViewTests: RunCommandTestCase {
         XCTAssertTrue(view.runCardViews.first === card)
         XCTAssertTrue(RunViews.visibleTexts(in: card!).contains { $0.contains("exit 0") })
     }
+
+    // MARK: Stopping...
+
+    func testAfterAPersonsStopTheCardSaysStoppingAndStopIsDisabledUntilTheRunFinishes() {
+        let rig = RunStoreRig()
+        let running = RunStoreRig.record("run-1", status: .running)
+        let (card, window) = makeCard(rig, record: running, expanded: false)
+
+        card.performStop(event: RunEvents.human(in: window))
+
+        XCTAssertEqual(card.statusText, "Stopping\u{2026}")
+        XCTAssertTrue(texts(card).contains("Stopping\u{2026}"), "\(texts(card))")
+        XCTAssertFalse(card.stopButton.isEnabled, "Stop is disabled once pressed")
+        XCTAssertEqual(rig.sent.stops, ["run-1"])
+
+        // The store redraws the card while the run is still going: it still says Stopping.
+        card.update(record: running, expanded: true)
+        XCTAssertEqual(card.statusText, "Stopping\u{2026}")
+        XCTAssertFalse(card.stopButton.isEnabled)
+
+        card.performStop(event: RunEvents.human(in: window))
+        XCTAssertEqual(rig.sent.stops, ["run-1"], "a second Stop sends no second stop frame")
+
+        var done = running
+        done.status = .finished(.stopped, durationMs: 1500)
+        card.update(record: done, expanded: true)
+
+        XCTAssertTrue(card.statusText.hasPrefix("stopped"), card.statusText)
+        XCTAssertFalse(card.statusText.contains("Stopping"), card.statusText)
+        XCTAssertFalse(RunViews.isVisible(card.stopButton), "nothing left to stop")
+    }
+
+    // MARK: Streaming output into an expanded card
+
+    /// A run the store knows, still going, with `printed` already on screen.
+    private func runningRecord(_ rig: RunStoreRig, _ runId: String = "run-1", printed: String = "") throws -> RunRecord {
+        rig.store.ingest(.started(rig.runWire(runId, tag: "focus-1", script: "tail -f app.log")))
+        if !printed.isEmpty { rig.daemonPrints(runId, printed) }
+        return try XCTUnwrap(rig.store.record(runId))
+    }
+
+    func testAnExpandedRunningCardAppendsNewOutputInPlaceAndKeepsTheReadersSelection() throws {
+        let rig = RunStoreRig()
+        let record = try runningRecord(rig, printed: "alpha\nbeta\n")
+        let (card, _) = makeCard(rig, record: record, expanded: true)
+        let output = try XCTUnwrap(outputView(card))
+        XCTAssertEqual(output.text, "alpha\nbeta\n", "harness: what was printed before the card opened")
+        output.textView.setSelectedRange(NSRange(location: 2, length: 3))
+
+        rig.daemonPrints("run-1", "gamma\n")
+
+        XCTAssertEqual(output.text, "alpha\nbeta\ngamma\n", "the new chunk is on screen")
+        XCTAssertEqual(output.textView.selectedRange(), NSRange(location: 2, length: 3),
+                       "the text was appended, not replaced: the reader's selection stays")
+        XCTAssertEqual(card.shownOutput, rig.store.liveText("run-1"))
+        XCTAssertEqual(card.shownOutput, "alpha\nbeta\ngamma\n")
+    }
+
+    func testAnExpandedRunningCardKeepsAppendingChunkAfterChunk() throws {
+        let rig = RunStoreRig()
+        let (card, _) = makeCard(rig, record: try runningRecord(rig), expanded: true)
+        let output = try XCTUnwrap(outputView(card))
+
+        for chunk in ["one\n", "two\n", "three\n"] { rig.daemonPrints("run-1", chunk) }
+
+        XCTAssertEqual(output.text, "one\ntwo\nthree\n")
+        XCTAssertEqual(card.shownOutput, "one\ntwo\nthree\n")
+    }
+
+    func testCopyOutputOnAStreamingCardCopiesTheCurrentLiveText() throws {
+        let rig = RunStoreRig()
+        var copied: [String] = []
+        let (card, _) = makeCard(rig, record: try runningRecord(rig), expanded: true, copy: { copied.append($0) })
+        XCTAssertFalse(card.copyOutputButton.isEnabled, "harness: nothing to copy yet")
+
+        rig.daemonPrints("run-1", "first\n")
+        rig.daemonPrints("run-1", "second\n")
+        card.performCopyOutput()
+
+        XCTAssertTrue(card.copyOutputButton.isEnabled, "there is output to copy now")
+        XCTAssertEqual(copied, ["first\nsecond\n"])
+    }
+
+    func testACollapsedCardIgnoresOutputFramesAndCatchesUpWhenItIsExpanded() throws {
+        let rig = RunStoreRig()
+        let record = try runningRecord(rig)
+        let (card, _) = makeCard(rig, record: record, expanded: false)
+
+        rig.daemonPrints("run-1", "while collapsed\n")
+
+        XCTAssertEqual(card.shownOutput, "", "a collapsed card shows no output")
+        XCTAssertEqual(outputView(card)?.text, "", "and holds none")
+
+        card.update(record: try XCTUnwrap(rig.store.record("run-1")), expanded: true)
+
+        XCTAssertEqual(outputView(card)?.text, "while collapsed\n", "expanding shows what the run printed so far")
+        XCTAssertEqual(card.shownOutput, "while collapsed\n")
+    }
+
+    func testACardIgnoresTheOutputOfAnotherRun() throws {
+        let rig = RunStoreRig()
+        let record = try runningRecord(rig, "run-1", printed: "mine\n")
+        _ = try runningRecord(rig, "run-2")
+        let (card, _) = makeCard(rig, record: record, expanded: true)
+
+        rig.daemonPrints("run-2", "not mine\n")
+
+        XCTAssertEqual(outputView(card)?.text, "mine\n")
+        XCTAssertEqual(card.shownOutput, "mine\n")
+    }
+
+    // MARK: The output is plain text: nothing becomes a link
+
+    private let linkBait = "see https://example.com/x and user@example.com and 555-1234 and www.example.org\n"
+
+    /// `output` holds `linkBait` (or similar) and has been checked and laid out: no `.link` anywhere, no
+    /// click handler, nothing that rewrites or detects.
+    private func assertPlainOutput(_ output: RunOutputView, _ place: String,
+                                   file: StaticString = #filePath, line: UInt = #line) {
+        let textView = output.textView
+        XCTAssertFalse(output.text.isEmpty, "\(place): harness: there is output", file: file, line: line)
+        textView.checkTextInDocument(nil)
+        textView.superview?.layoutSubtreeIfNeeded()
+        textView.displayIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+
+        var links = 0
+        if let storage = textView.textStorage {
+            storage.enumerateAttribute(.link, in: NSRange(location: 0, length: storage.length)) { value, _, _ in
+                if value != nil { links += 1 }
+            }
+        }
+        XCTAssertEqual(links, 0, "\(place): the output holds \(links) link(s)", file: file, line: line)
+        XCTAssertFalse(textView.isAutomaticLinkDetectionEnabled, "\(place): link detection", file: file, line: line)
+        XCTAssertFalse(textView.isAutomaticDataDetectionEnabled, "\(place): data detection", file: file, line: line)
+        XCTAssertFalse(textView.isRichText, "\(place): rich text", file: file, line: line)
+        XCTAssertFalse(textView.isEditable, "\(place): editable", file: file, line: line)
+        XCTAssertFalse(textView.isAutomaticQuoteSubstitutionEnabled, "\(place): smart quotes", file: file, line: line)
+        XCTAssertFalse(textView.isAutomaticTextReplacementEnabled, "\(place): text replacement", file: file, line: line)
+        if let delegate = textView.delegate {
+            XCTAssertFalse((delegate as AnyObject).responds(to: #selector(NSTextViewDelegate.textView(_:clickedOnLink:at:))),
+                           "\(place): a delegate that handles link clicks", file: file, line: line)
+        }
+    }
+
+    func testAnOutputViewShowsLinkLikeTextAsPlainText() {
+        let output = RunOutputView(maxHeight: 240)
+        output.setText(linkBait)
+
+        assertPlainOutput(output, "output view")
+    }
+
+    func testAFinishedCardsOutputShowsLinkLikeTextAsPlainText() throws {
+        let rig = RunStoreRig()
+        let record = RunStoreRig.record(output: RunOutput(head: linkBait, tail: "", omittedLines: 0))
+        let (card, _) = makeCard(rig, record: record, expanded: true)
+
+        assertPlainOutput(try XCTUnwrap(outputView(card)), "finished card")
+    }
+
+    func testAStreamingCardsOutputShowsLinkLikeTextAsPlainText() throws {
+        let rig = RunStoreRig()
+        let (card, _) = makeCard(rig, record: try runningRecord(rig), expanded: true)
+
+        rig.daemonPrints("run-1", linkBait)
+
+        assertPlainOutput(try XCTUnwrap(outputView(card)), "streaming card")
+    }
+
+    func testTheSheetsOutputShowsLinkLikeTextAsPlainText() {
+        let rig = RunStoreRig()
+        let r = makeSheet(rig)
+        r.sheet.editor.typeAsPerson("tail -f app.log")
+        r.sheet.performRun(event: RunEvents.human(in: r.window))
+        rig.daemonStartsLastRequest(runId: "run-1")
+
+        rig.daemonPrints("run-1", linkBait)
+
+        assertPlainOutput(r.sheet.output, "sheet output")
+    }
 }

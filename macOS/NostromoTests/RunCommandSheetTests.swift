@@ -554,4 +554,428 @@ final class RunCommandSheetTests: RunCommandTestCase {
 
         XCTAssertTrue(rig.sent.stops.isEmpty)
     }
+
+    // MARK: The focus is marked while the sheet is open
+
+    func testTheStoreKnowsWhichFocusHasTheSheetOpenUntilItCloses() {
+        let rig = RunStoreRig()
+        XCTAssertNil(rig.store.presentingTag)
+
+        let r = makeSheet(rig, tag: "focus-7")
+        XCTAssertEqual(rig.store.presentingTag, "focus-7")
+
+        r.sheet.dismiss()
+        XCTAssertNil(rig.store.presentingTag, "closing the sheet clears it")
+    }
+
+    // MARK: The directory is shown whole
+
+    private func directoryLabel(_ r: SheetRig) -> NSTextField? {
+        RunViews.label("run-directory", in: r.window.contentView!)
+    }
+
+    func testALongDirectoryIsShownInFullAndNeverTruncated() throws {
+        let path = "/" + String(repeating: "d", count: 199)
+        let r = makeSheet(RunStoreRig(), cwd: path)
+        r.window.contentView?.layoutSubtreeIfNeeded()
+        let label = try XCTUnwrap(directoryLabel(r), "the sheet has a directory label")
+
+        XCTAssertEqual(path.count, 200, "harness")
+        XCTAssertEqual(r.sheet.directoryLineText, "Directory: " + path)
+        XCTAssertEqual(label.stringValue, "Directory: " + path, "the whole path is in the label")
+        XCTAssertEqual(label.maximumNumberOfLines, 0, "as many lines as it needs")
+        switch label.lineBreakMode {
+        case .byTruncatingHead, .byTruncatingMiddle, .byTruncatingTail:
+            XCTFail("the directory label truncates (\(label.lineBreakMode)): a cut path hides where the command runs")
+        default:
+            break
+        }
+    }
+
+    func testALongDirectoryWrapsOverSeveralLines() throws {
+        let path = "/" + String(repeating: "d", count: 199)
+        let r = makeSheet(RunStoreRig(), cwd: path)
+        r.window.contentView?.layoutSubtreeIfNeeded()
+        let label = try XCTUnwrap(directoryLabel(r))
+        let oneLine = NSLayoutManager().defaultLineHeight(for: try XCTUnwrap(label.font))
+
+        XCTAssertGreaterThan(label.frame.height, oneLine * 1.9,
+                             "a 200-character path is taller than one line (\(label.frame.height) vs \(oneLine))")
+    }
+
+    func testAHiddenCharacterInTheDirectoryIsShownAsAMarkerLikeOnTheCards() throws {
+        let cwd = "/tmp/a\u{202E}b"
+        let r = makeSheet(RunStoreRig(), cwd: cwd)
+        let label = try XCTUnwrap(directoryLabel(r))
+        let expected = "Directory: /tmp/a\u{2039}U+202E\u{203A}b"
+
+        XCTAssertEqual(r.sheet.directoryLineText, expected)
+        XCTAssertEqual(label.stringValue, expected)
+        XCTAssertEqual(r.sheet.directoryLineText, "Directory: " + RunResultCardView.visible(cwd), "the cards' function")
+    }
+
+    // MARK: Plain Return is a new line; only Command-Return runs
+
+    private func typedSheet(_ rig: RunStoreRig, _ text: String = "echo one") -> SheetRig {
+        let r = makeSheet(rig)
+        r.sheet.editor.typeAsPerson(text)
+        return r
+    }
+
+    private let returnKeys: [(name: String, keyCode: UInt16, modifiers: NSEvent.ModifierFlags)] = [
+        ("Return", 36, []),
+        ("keypad Enter", 76, [.numericPad]),
+        ("Shift-Return", 36, [.shift]),
+        ("Option-Return", 36, [.option]),
+        ("Control-Return", 36, [.control]),
+    ]
+
+    func testReturnWithoutCommandDoesNotRunAndIsNotReported() {
+        for key in returnKeys {
+            let rig = RunStoreRig()
+            let r = typedSheet(rig)
+            XCTAssertTrue(r.window.firstResponder === r.sheet.editor, "harness: the field has the keyboard")
+
+            _ = r.window.performKeyEquivalent(with: RunEvents.key(in: r.window, keyCode: key.keyCode, modifiers: key.modifiers))
+
+            XCTAssertTrue(rig.sent.starts.isEmpty, "\(key.name) ran the command")
+            XCTAssertTrue(rig.sent.refusalReports.isEmpty, "\(key.name) was reported as a refusal")
+            XCTAssertTrue(rig.sent.frames.isEmpty, "\(key.name) sent \(rig.sent.frames)")
+            XCTAssertEqual(r.sheet.editor.string, "echo one", "\(key.name): the key equivalent itself changes nothing")
+            XCTAssertEqual(r.sheet.phase, .editing, key.name)
+        }
+    }
+
+    func testReturnInTheFieldInsertsANewLine() {
+        // After `performKeyEquivalent` declines, AppKit delivers the key to the text view, which turns it into
+        // `insertNewline:`. That command is called directly here: a new line, and nothing runs.
+        let rig = RunStoreRig()
+        let r = typedSheet(rig)
+
+        r.sheet.editor.insertNewline(nil)
+
+        XCTAssertEqual(r.sheet.editor.string, "echo one\n")
+        XCTAssertEqual(r.sheet.lineCountText, "2 lines")
+        XCTAssertTrue(rig.sent.frames.isEmpty)
+    }
+
+    func testReturnKeyDownReachesTheTextSystemAndNeverRuns() {
+        for key in returnKeys {
+            let rig = RunStoreRig()
+            let r = typedSheet(rig)
+
+            r.sheet.editor.keyDown(with: RunEvents.key(in: r.window, keyCode: key.keyCode, modifiers: key.modifiers))
+
+            XCTAssertTrue(rig.sent.starts.isEmpty, "\(key.name) ran the command")
+            XCTAssertTrue(rig.sent.refusalReports.isEmpty, "a person's \(key.name) is not a refusal")
+            // What AppKit's input context makes of the key (a new line, or for Control-Return a break or space)
+            // is its business; what must hold is that what was typed is still there and nothing ran.
+            XCTAssertTrue(r.sheet.editor.string.hasPrefix("echo one"),
+                          "\(key.name): \(r.sheet.editor.string.debugDescription)")
+        }
+    }
+
+    func testCommandReturnRunsOnceForAPersonsEvent() {
+        let keys: [(name: String, keyCode: UInt16, modifiers: NSEvent.ModifierFlags)] = [
+            ("Command-Return", 36, [.command]),
+            ("Command-keypad Enter", 76, [.command, .numericPad]),
+        ]
+        for key in keys {
+            let rig = RunStoreRig()
+            let r = typedSheet(rig)
+
+            let handled = r.window.performKeyEquivalent(
+                with: RunEvents.key(in: r.window, keyCode: key.keyCode, modifiers: key.modifiers))
+
+            XCTAssertTrue(handled, key.name)
+            XCTAssertEqual(rig.sent.starts.count, 1, "\(key.name) runs the command once")
+            XCTAssertEqual(rig.sent.starts.first?.script, "echo one", key.name)
+            XCTAssertTrue(rig.sent.refusalReports.isEmpty, key.name)
+        }
+    }
+
+    func testAHeldCommandReturnDoesNotRunAndIsNotReported() {
+        let rig = RunStoreRig()
+        let r = typedSheet(rig)
+
+        _ = r.window.performKeyEquivalent(with: RunEvents.key(in: r.window, keyCode: 36, modifiers: [.command], isARepeat: true))
+
+        XCTAssertTrue(rig.sent.starts.isEmpty, "a key repeat is not a press")
+        XCTAssertTrue(rig.sent.frames.isEmpty, "\(rig.sent.frames)")
+    }
+
+    func testARepeatAfterARefusedCommandReturnSendsAndReportsNothingMoreAndAFreshPressStillWorks() {
+        let rig = RunStoreRig()
+        let r = typedSheet(rig)
+        let first = RunEvents.key(in: r.window, keyCode: 36, modifiers: [.command], appControl: true)
+        XCTAssertTrue(SyntheticInputGate.isSynthetic(first), "harness: app-control stamped it")
+
+        _ = r.window.performKeyEquivalent(with: first)
+        XCTAssertTrue(rig.sent.starts.isEmpty, "a synthetic Command-Return runs nothing")
+        XCTAssertEqual(rig.sent.refusalReports, [.run], "and is reported once")
+
+        // The key is held: repeats follow, long enough after for a report to be allowed again.
+        rig.clock.date.addTimeInterval(2)
+        for stamped in [true, false] {
+            let held = RunEvents.key(in: r.window, keyCode: 36, modifiers: [.command], isARepeat: true, appControl: stamped)
+            XCTAssertTrue(held.isARepeat, "harness: a repeat (stamped: \(stamped))")
+            _ = r.window.performKeyEquivalent(with: held)
+        }
+        XCTAssertTrue(rig.sent.starts.isEmpty, "a held key never starts anything")
+        XCTAssertEqual(rig.sent.refusalReports, [.run], "and is not reported again")
+
+        _ = r.window.performKeyEquivalent(with: RunEvents.key(in: r.window, keyCode: 36, modifiers: [.command]))
+        XCTAssertEqual(rig.sent.starts.count, 1, "a person's next press runs it")
+    }
+
+    // MARK: A lost connection
+
+    /// A sheet whose Run was sent and then the connection dropped: the command may or may not have started.
+    private func lostSheet(_ rig: RunStoreRig, text: String = "make deploy") throws -> (r: SheetRig, start: RunSentFrames.Start) {
+        let r = makeSheet(rig, tag: "focus-1")
+        run(text, in: r)
+        let start = try XCTUnwrap(rig.sent.starts.last, "harness: Run sent a start")
+        rig.store.connectionChanged(false)
+        return (r, start)
+    }
+
+    /// A run as the daemon's snapshot names it (no request id), started now unless told otherwise.
+    private func wireRun(_ id: String, script: String, startedAt: Date = Date(), outcome: RunOutcome? = nil,
+                         durationMs: Int? = nil) -> RunCommandRunWire {
+        RunCommandRunWire(runId: id, clientRequestId: nil, tag: "focus-1", script: script, cwd: "/Users/dev/billing",
+                          startedAt: startedAt, source: "typed", gesture: "modal", outcome: outcome,
+                          durationMs: durationMs, output: .empty)
+    }
+
+    /// The daemon connection comes back and its snapshot arrives whole.
+    private func reconnect(_ rig: RunStoreRig, runs: [RunCommandRunWire]) {
+        rig.store.connectionChanged(true)
+        rig.store.ingest(.snapshotBegin(runs: runs.count))
+        for run in runs { rig.store.ingest(.snapshotRun(run)) }
+        rig.store.ingest(.snapshotEnd(delivered: runs.count, failed: 0))
+    }
+
+    func testSendingWhileDisconnectedIsRefusedUpFrontAndRunWorksOnceConnected() {
+        let rig = RunStoreRig()
+        let r = makeSheet(rig)
+        rig.store.connectionChanged(false)
+
+        run("make deploy", in: r)
+
+        XCTAssertTrue(rig.sent.frames.isEmpty, "nothing is sent into a dead connection: \(rig.sent.frames)")
+        XCTAssertEqual(r.sheet.errorText, "Not connected")
+        XCTAssertTrue(RunViews.visibleTexts(in: r.window.contentView!).contains("Not connected"))
+        XCTAssertEqual(r.sheet.phase, .editing)
+        XCTAssertTrue(r.sheet.runButton.isEnabled, "Run is still there")
+        XCTAssertTrue(r.sheet.editor.isEditable)
+
+        rig.store.connectionChanged(true)
+        r.sheet.performRun(event: RunEvents.human(in: r.window))
+
+        XCTAssertEqual(rig.sent.starts.count, 1, "once connected, the second press sends")
+        XCTAssertEqual(r.sheet.errorText, "")
+    }
+
+    func testAConnectionLostWhileStartingShowsTheCommandMayHaveStartedAndOffersCheckNotRun() throws {
+        let rig = RunStoreRig()
+        let (r, start) = try lostSheet(rig)
+
+        XCTAssertEqual(r.sheet.phase, .lost(requestId: start.clientRequestId))
+        XCTAssertEqual(RunCommandSheet.lostText, "Connection lost; the command may have started. See the conversation.")
+        XCTAssertEqual(r.sheet.statusText, RunCommandSheet.lostText)
+        XCTAssertTrue(RunViews.visibleTexts(in: r.window.contentView!).contains(RunCommandSheet.lostText))
+        XCTAssertFalse(RunViews.isVisible(r.sheet.runButton) && r.sheet.runButton.isEnabled, "no \"Run again\"")
+        XCTAssertFalse(r.sheet.editor.isEditable)
+        XCTAssertTrue(RunViews.isVisible(r.sheet.checkButton))
+        XCTAssertEqual(r.sheet.checkButton.title, "Check")
+        XCTAssertEqual(r.sheet.checkButton.accessibilityIdentifier(), "run-check")
+
+        // Pressing Run anyway (a key, an Accessibility press) must not start it a second time.
+        rig.store.connectionChanged(true)
+        r.sheet.performRun(event: RunEvents.human(in: r.window))
+        XCTAssertEqual(rig.sent.starts.count, 1, "a second start could run the command twice")
+    }
+
+    func testAResetWhileStillConnectedDoesNotMarkTheStartLostAndTheStartedFrameShowsItRunning() throws {
+        let rig = RunStoreRig()
+        let r = makeSheet(rig, tag: "focus-1")
+        run("make deploy", in: r)
+        let start = try XCTUnwrap(rig.sent.starts.last)
+
+        // Another window's connection began a snapshot: every run is replaced, ours is still connected.
+        rig.store.ingest(.snapshotBegin(runs: 0))
+
+        XCTAssertEqual(r.sheet.phase, .starting(requestId: start.clientRequestId), "not lost")
+        XCTAssertFalse(RunViews.isVisible(r.sheet.checkButton))
+
+        rig.daemonStartsLastRequest(runId: "run-1")
+
+        XCTAssertEqual(r.sheet.phase, .running(runId: "run-1"))
+        XCTAssertTrue(r.sheet.statusText.hasPrefix("Running"), r.sheet.statusText)
+        XCTAssertTrue(RunViews.isVisible(r.sheet.stopButton))
+    }
+
+    func testTheStartedFrameForThePendingRequestIsAcceptedAfterTheConnectionWasLost() throws {
+        let rig = RunStoreRig()
+        let (r, _) = try lostSheet(rig)
+
+        rig.daemonStartsLastRequest(runId: "run-1")
+
+        XCTAssertEqual(r.sheet.phase, .running(runId: "run-1"))
+        XCTAssertTrue(RunViews.isVisible(r.sheet.stopButton))
+        XCTAssertFalse(RunViews.isVisible(r.sheet.checkButton))
+    }
+
+    func testCheckBeforeTheSnapshotEndsSaysCheckingThenShowsTheRunRunning() throws {
+        let rig = RunStoreRig()
+        let (r, start) = try lostSheet(rig)
+        rig.store.connectionChanged(true)
+        rig.store.ingest(.snapshotBegin(runs: 1))
+
+        r.sheet.performCheck(event: RunEvents.human(in: r.window))
+
+        XCTAssertEqual(r.sheet.statusText, "Checking\u{2026}")
+        XCTAssertEqual(r.sheet.phase, .lost(requestId: start.clientRequestId), "still waiting for the snapshot")
+        XCTAssertFalse(r.sheet.checkButton.isEnabled, "one check at a time")
+
+        rig.store.ingest(.snapshotRun(wireRun("run-9", script: "make deploy")))
+        XCTAssertEqual(r.sheet.phase, .lost(requestId: start.clientRequestId), "the snapshot is not complete yet")
+        rig.store.ingest(.snapshotEnd(delivered: 1, failed: 0))
+
+        XCTAssertEqual(r.sheet.phase, .running(runId: "run-9"))
+        XCTAssertTrue(RunViews.isVisible(r.sheet.stopButton), "the run exists, so it can be stopped")
+        XCTAssertTrue(r.sheet.statusText.hasPrefix("Running"), r.sheet.statusText)
+        XCTAssertFalse(RunViews.isVisible(r.sheet.checkButton))
+        XCTAssertEqual(r.sheet.errorText, "")
+    }
+
+    func testCheckAfterTheSnapshotAlreadyEndedShowsTheFinishedSummaryOfARunThatEnded() throws {
+        let rig = RunStoreRig()
+        let (r, _) = try lostSheet(rig)
+        reconnect(rig, runs: [wireRun("run-9", script: "make deploy", outcome: .exit(code: 0), durationMs: 1500)])
+
+        r.sheet.performCheck(event: RunEvents.human(in: r.window))
+
+        XCTAssertEqual(r.sheet.phase, .finished(runId: "run-9"))
+        XCTAssertTrue(r.sheet.statusText.contains("exit 0"), r.sheet.statusText)
+        XCTAssertTrue(r.sheet.statusText.contains("1.5 s"), r.sheet.statusText)
+        XCTAssertFalse(RunViews.isVisible(r.sheet.stopButton), "nothing left to stop")
+        XCTAssertFalse(RunViews.isVisible(r.sheet.checkButton))
+    }
+
+    func testCheckFindingNoSuchRunGoesBackToEditingAndRunSendsANewStart() throws {
+        let rig = RunStoreRig()
+        let (r, first) = try lostSheet(rig)
+        reconnect(rig, runs: [])
+
+        r.sheet.performCheck(event: RunEvents.human(in: r.window))
+
+        XCTAssertEqual(r.sheet.phase, .editing)
+        XCTAssertEqual(r.sheet.errorText, "It did not start. You can run it again.")
+        XCTAssertTrue(RunViews.isVisible(r.sheet.runButton))
+        XCTAssertTrue(r.sheet.runButton.isEnabled)
+        XCTAssertTrue(r.sheet.editor.isEditable, "the person can change the command")
+        XCTAssertEqual(r.sheet.editor.string, "make deploy", "what they typed is kept")
+        XCTAssertFalse(RunViews.isVisible(r.sheet.checkButton))
+
+        r.sheet.performRun(event: RunEvents.human(in: r.window))
+
+        XCTAssertEqual(rig.sent.starts.count, 2, "a new start is sent")
+        XCTAssertNotEqual(rig.sent.starts.last?.clientRequestId, first.clientRequestId)
+    }
+
+    func testCheckDoesNotTakeARunOfADifferentScriptForTheCommand() throws {
+        let rig = RunStoreRig()
+        let (r, _) = try lostSheet(rig)
+        reconnect(rig, runs: [wireRun("run-other", script: "make clean")])
+
+        r.sheet.performCheck(event: RunEvents.human(in: r.window))
+
+        XCTAssertEqual(r.sheet.phase, .editing, "another command's run is not this one")
+        XCTAssertEqual(r.sheet.errorText, "It did not start. You can run it again.")
+    }
+
+    func testCheckDoesNotTakeAnOlderRunOfTheSameScriptForTheCommand() throws {
+        let rig = RunStoreRig()
+        let (r, _) = try lostSheet(rig)
+        let anHourAgo = Date().addingTimeInterval(-3600)
+        reconnect(rig, runs: [wireRun("run-old", script: "make deploy", startedAt: anHourAgo,
+                                      outcome: .exit(code: 0), durationMs: 10)])
+
+        r.sheet.performCheck(event: RunEvents.human(in: r.window))
+
+        XCTAssertEqual(r.sheet.phase, .editing, "a run from before this one was sent is not this one")
+    }
+
+    func testCheckIsAPersonOnlyGesture() throws {
+        let rig = RunStoreRig()
+        let (r, start) = try lostSheet(rig)
+        reconnect(rig, runs: [wireRun("run-9", script: "make deploy")])
+
+        r.sheet.performCheck(event: try RunEvents.appControl(in: r.window))
+
+        XCTAssertEqual(r.sheet.phase, .lost(requestId: start.clientRequestId), "a synthetic Check does nothing")
+        XCTAssertEqual(r.sheet.statusText, RunCommandSheet.lostText)
+        XCTAssertEqual(rig.sent.refusalReports, [.run])
+        XCTAssertEqual(rig.sent.starts.count, 1)
+
+        r.sheet.performCheck(event: RunEvents.human(in: r.window))
+        XCTAssertEqual(r.sheet.phase, .running(runId: "run-9"), "a person's Check works")
+    }
+
+    func testCheckWithAStaleEventDoesNothingAndIsReported() throws {
+        let rig = RunStoreRig()
+        let (r, start) = try lostSheet(rig)
+        reconnect(rig, runs: [wireRun("run-9", script: "make deploy")])
+
+        r.sheet.performCheck(event: RunEvents.stale(in: r.window))
+
+        XCTAssertEqual(r.sheet.phase, .lost(requestId: start.clientRequestId))
+        XCTAssertEqual(rig.sent.refusalReports, [.run])
+    }
+
+    func testCheckWithAnAccessibilityPressAndVoiceOverOffDoesNothingAndIsReported() throws {
+        let rig = RunStoreRig()
+        let (r, start) = try lostSheet(rig)
+        reconnect(rig, runs: [wireRun("run-9", script: "make deploy")])
+
+        r.sheet.performCheck(event: nil)
+
+        XCTAssertEqual(r.sheet.phase, .lost(requestId: start.clientRequestId))
+        XCTAssertEqual(rig.sent.refusalReports, [.run])
+    }
+
+    // MARK: Stopping...
+
+    func testAfterAPersonsStopTheSheetSaysStoppingAndStopCannotBePressedAgain() {
+        let rig = RunStoreRig()
+        let r = runningSheet(rig, runId: "run-7")
+        XCTAssertTrue(r.sheet.statusText.hasPrefix("Running"), "harness")
+
+        r.sheet.performStop(event: RunEvents.human(in: r.window))
+
+        XCTAssertEqual(r.sheet.statusText, "Stopping\u{2026}")
+        XCTAssertTrue(RunViews.visibleTexts(in: r.window.contentView!).contains("Stopping\u{2026}"))
+        XCTAssertFalse(r.sheet.stopButton.isEnabled, "Stop is disabled once pressed")
+        XCTAssertEqual(rig.sent.stops, ["run-7"])
+
+        // Output keeps arriving while the daemon stops it; the status does not go back to Running.
+        rig.daemonPrints("run-7", "still going\n")
+        XCTAssertEqual(r.sheet.statusText, "Stopping\u{2026}")
+
+        r.sheet.performStop(event: RunEvents.human(in: r.window))
+        XCTAssertEqual(rig.sent.stops, ["run-7"], "a second Stop sends no second stop frame")
+    }
+
+    func testWhenTheStoppedRunFinishesTheSheetShowsTheOutcomeAndStopIsGone() {
+        let rig = RunStoreRig()
+        let r = runningSheet(rig, runId: "run-7")
+        r.sheet.performStop(event: RunEvents.human(in: r.window))
+
+        rig.daemonFinishes("run-7", .stopped, durationMs: 1500)
+
+        XCTAssertTrue(r.sheet.statusText.hasPrefix("stopped"), r.sheet.statusText)
+        XCTAssertFalse(r.sheet.statusText.contains("Stopping"), r.sheet.statusText)
+        XCTAssertFalse(RunViews.isVisible(r.sheet.stopButton))
+    }
 }
