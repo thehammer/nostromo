@@ -99,7 +99,7 @@ final class RunResultCardViewTests: RunCommandTestCase {
 
     func testTheToggleAsksTheStoreToExpandAndCollapseTheCard() {
         let rig = RunStoreRig()
-        let (card, _) = makeCard(rig, record: RunStoreRig.record(runId: "run-1"), expanded: false)
+        let (card, _) = makeCard(rig, record: RunStoreRig.record("run-1"), expanded: false)
 
         card.toggleButton.performClick(nil)
         XCTAssertTrue(rig.store.isExpanded("run-1"))

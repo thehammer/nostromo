@@ -322,7 +322,7 @@ final class RunCommandSheetTests: RunCommandTestCase {
         run("make test", in: r)
         rig.daemonStartsLastRequest(runId: "run-1")
 
-        r.sheet.close()
+        r.sheet.dismiss()
 
         XCTAssertEqual(closed, 1)
         XCTAssertTrue(rig.sent.stops.isEmpty, "closing never sends a stop")

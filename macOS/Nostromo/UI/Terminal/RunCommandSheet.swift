@@ -95,8 +95,8 @@ final class RunCommandSheet: NSWindowController {
         window?.makeFirstResponder(editor)
     }
 
-    /// Closes the sheet. The run, if any, keeps going.
-    func close() {
+    /// Closes the sheet (named `dismiss` because `NSWindowController.close()` exists). The run, if any, keeps going.
+    func dismiss() {
         guard !isClosed else { return }
         isClosed = true
         timer?.invalidate()
@@ -131,7 +131,7 @@ final class RunCommandSheet: NSWindowController {
 
     @objc private func runPressed(_ sender: Any?) { performRun(event: NSApp.currentEvent) }
     @objc private func stopPressed(_ sender: Any?) { performStop(event: NSApp.currentEvent) }
-    @objc private func cancelPressed(_ sender: Any?) { close() }
+    @objc private func cancelPressed(_ sender: Any?) { dismiss() }
 
     // MARK: - Store
 

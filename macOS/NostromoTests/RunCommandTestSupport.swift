@@ -173,7 +173,7 @@ class RunCommandTestCase: MouseQueueTestCase {
 
     override func tearDown() {
         // A sheet still on its parent when the parent closes can be left behind: end it first.
-        for sheet in sheets { sheet.close() }
+        for sheet in sheets { sheet.dismiss() }
         sheets = []
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         for window in windows {
