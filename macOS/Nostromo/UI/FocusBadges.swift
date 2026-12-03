@@ -20,9 +20,13 @@ struct FocusBadge: Equatable {
     var accessibilityLabel: String
     var blocking: Int
     var waiting: Int
+    /// "iPhone can send here": the devices attached to this focus. A fact about the focus, drawn nowhere on
+    /// its row (the row has no room for it): it is in the row's tooltip and the focus's own composer area.
+    var devicePresence: String?
 
     init(pill: String? = nil, detail: String? = nil, level: Level = .info, accessibilityLabel: String,
-         blocking: Int = 0, waiting: Int = 0) {
+         blocking: Int = 0, waiting: Int = 0, devicePresence: String? = nil) {
+        self.devicePresence = devicePresence
         self.pill = pill
         self.detail = detail
         self.level = level
@@ -89,6 +93,8 @@ struct FocusBadgeRegistry {
         }
         primary.blocking = blocking
         primary.waiting = waiting
+        // Device presence belongs to the focus, whichever source's badge is the primary one.
+        primary.devicePresence = mine.compactMap(\.devicePresence).first
         if let phrase {
             primary.accessibilityLabel = own.isEmpty ? phrase : primary.accessibilityLabel + ", " + phrase
         }

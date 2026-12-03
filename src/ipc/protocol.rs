@@ -1167,6 +1167,11 @@ pub const FEATURE_LOGIN: &str = "claude_login_v1";
 /// (`TerminalFollower.mode`, `TerminalStagingList.staging_only`).
 pub const FEATURE_TERMINAL_STAGING_ONLY: &str = "terminal_staging_only_v1";
 
+/// Run one command without a terminal (`docs/terminal.md`, "Run Command (no
+/// terminal)"): `run_command_start`, `run_command_stop` and the `run_command_*`
+/// frames, for the verified Mac app only.
+pub const FEATURE_RUN_COMMAND: &str = "run_command_v1";
+
 /// The optional capability advertised in `Welcome.features`: this daemon fills
 /// `SessionInfo`'s per-session activity counters (`agent_turns`,
 /// `agent_messages`, `agent_problems`, `activity_epoch`, `last_problem`).
@@ -1688,6 +1693,66 @@ pub struct HostInfo {
     pub egress: crate::ipc::devices::Egress,
     pub connected_since: chrono::DateTime<chrono::Utc>,
     pub last_seen: chrono::DateTime<chrono::Utc>,
+}
+
+/// What gesture started a run (a closed set: audited as-is).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunGesture {
+    /// Terminal ▸ Run Command…
+    Modal,
+    /// Shift+click on an offered command (slice 2).
+    ShiftReview,
+    /// ⌘+click on an offered command (slice 2).
+    CmdRun,
+}
+
+/// Where a run's command text came from (closed set).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunSource {
+    Typed,
+    /// An agent's offered command (slice 2).
+    Offer,
+}
+
+/// How a run ended (closed set).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunOutcome {
+    Exit,
+    Stopped,
+    TimedOut,
+    CouldNotStart,
+}
+
+/// A run's output as the operator app shows it: the head, the tail and how
+/// many lines lie between them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunOutputWire {
+    pub head: String,
+    pub tail: String,
+    pub omitted_lines: u64,
+}
+
+/// One run in a `RunCommandSnapshotRun`. A running one has no outcome and shows
+/// the output so far.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunInfoWire {
+    pub run_id: String,
+    pub tag: String,
+    pub script: String,
+    pub cwd: String,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    pub source: RunSource,
+    pub gesture: RunGesture,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<RunOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    pub output: RunOutputWire,
 }
 
 /// Messages sent from a TUI client to the daemon.
@@ -2542,6 +2607,30 @@ pub enum ClientMsg {
     TerminalStagingUiEvent {
         terminal_id: String,
         event: String,
+    },
+    // ── run one command without a terminal (operator app only; `Refused` over TCP) ──
+    /// Run `script` as one login-shell invocation in focus `tag`'s working
+    /// directory (`cwd`, absolute; `$HOME` when none). The session in the focus
+    /// never learns of it. Operator app only; answered `RunCommandStarted` or
+    /// `RunCommandRefused`.
+    RunCommandStart {
+        client_request_id: String,
+        tag: String,
+        script: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        gesture: RunGesture,
+    },
+    /// Stop a run (interrupt, then kill). Operator app only.
+    RunCommandStop {
+        run_id: String,
+    },
+    /// The app refused a run gesture its person-only gate rejected (`op`:
+    /// `run`, `menu` or `stop`; `channel` as for `TerminalRefusalReport`). The
+    /// daemon audits it. Operator app only.
+    RunCommandRefusalReport {
+        op: String,
+        channel: String,
     },
     /// Change a Mother job notice switch: a focus's mode (`scope: focus`, with
     /// `tag` and `mode`) or the global one (`scope: global`, with `enabled`).
@@ -4245,6 +4334,75 @@ pub enum ServerMsg {
         /// list. Sent only when true.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         staging_only: bool,
+    },
+
+    // ── run one command without a terminal (`LocalOnly`, targeted) ────────────
+    /// A run started. Targeted to the operator-app connections that declared
+    /// `run_command_ui`, and to no one else.
+    RunCommandStarted {
+        run_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_request_id: Option<String>,
+        tag: String,
+        script: String,
+        cwd: String,
+        started_at: chrono::DateTime<chrono::Utc>,
+        source: RunSource,
+        gesture: RunGesture,
+    },
+    /// New output of a running command, coalesced (at least every 250 ms while
+    /// output flows). Once the live view is full `text` is empty and
+    /// `omitted_lines` counts what it is not showing; the final output comes
+    /// with `RunCommandFinished`. Same routing as `RunCommandStarted`.
+    RunCommandOutput {
+        run_id: String,
+        text: String,
+        omitted_lines: u64,
+    },
+    /// A run ended, with its head and tail of output. Same routing as
+    /// `RunCommandStarted`.
+    RunCommandFinished {
+        run_id: String,
+        outcome: RunOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        duration_ms: u64,
+        output: RunOutputWire,
+    },
+    /// A start was refused; nothing started. Answers one `RunCommandStart`
+    /// (to the connection that sent it).
+    RunCommandRefused {
+        client_request_id: String,
+        code: String,
+        detail: String,
+    },
+    /// Begins the snapshot a connection that declares `run_command_ui` is sent
+    /// when it connects: every run the daemon holds (running and finished,
+    /// every focus). Exactly `runs` frames follow, each a
+    /// `RunCommandSnapshotRun` or a `RunCommandRunError` (running runs first,
+    /// then finished ones oldest first), then one `RunCommandSnapshotEnd`. No
+    /// other run frame is interleaved: live frames start after the end. A
+    /// `Begin` resets what the app holds from an earlier snapshot of the same
+    /// connection. Same routing as `RunCommandStarted`.
+    RunCommandSnapshotBegin {
+        runs: u64,
+    },
+    /// One run of the snapshot, whole. Its encoded size is bounded well under
+    /// `MAX_FRAME_LEN` (see `docs/terminal.md`).
+    RunCommandSnapshotRun {
+        run: RunInfoWire,
+    },
+    /// The snapshot is complete: `delivered + failed` equals the `Begin`'s
+    /// `runs`. A run named by a `RunCommandRunError` is missing, not absent.
+    RunCommandSnapshotEnd {
+        delivered: u64,
+        failed: u64,
+    },
+    /// A run frame could not be sent (it would have been over the frame
+    /// limit): small, and naming the run. Never a silent drop.
+    RunCommandRunError {
+        run_id: String,
+        code: String,
     },
 
     // ── remote shells (2a; all `LocalOnly`) ───────────────────────────────────

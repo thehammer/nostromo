@@ -25,8 +25,9 @@ enum QueuedMessageText {
         return "\(who) · \(count) queued" + (sentTogether ? " · sent together" : "")
     }
 
-    /// `From Mother overview`, `From work item`, `From an agent`; empty for a typed message.
+    /// `From Mother overview`, `From work item`, `From an agent`, `from <device>`; empty for a typed message.
     static func originLabel(_ entry: QueuedMessage) -> String? {
+        if let device = entry.deviceName { return "from \(device)" }
         guard !entry.isTyped else { return nil }
         switch entry.appLabel {
         case "mother_overview": return "From Mother overview"
@@ -44,7 +45,7 @@ enum QueuedMessageText {
         let lines = entry.text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
         var first = (lines.first.map(String.init) ?? "").trimmingCharacters(in: .whitespaces)
         if first.count > maxFirstLine { first = String(first.prefix(maxFirstLine)).trimmingCharacters(in: .whitespaces) + "…" }
-        if entry.isTyped { parts.append(first) }
+        if entry.isTyped || entry.isFromDevice { parts.append(first) }
         var line = parts.joined(separator: ": ")
         let extra = lines.count - 1
         if extra > 0 { line += " (+\(extra) line\(extra == 1 ? "" : "s"))" }
@@ -56,7 +57,7 @@ enum QueuedMessageText {
     /// What VoiceOver reads: the whole text, never the truncated line.
     static func accessibilityLabel(_ entry: QueuedMessage, index: Int, total: Int) -> String {
         var label = "Queued message \(index) of \(total): "
-        label += entry.isTyped ? entry.text : "\(originLabel(entry) ?? "From the app"), \(entry.text)"
+        label += entry.isTyped ? entry.text : entry.isFromDevice ? "Message \(originLabel(entry) ?? ""): \(entry.text)" : "\(originLabel(entry) ?? "From the app"), \(entry.text)"
         if entry.imageCount > 0 { label += ", \(entry.imageCount) image\(entry.imageCount == 1 ? "" : "s")" }
         if entry.isCommand { label += ", own turn" }
         return label
@@ -87,7 +88,7 @@ final class QueuedChipView: NSView {
         didSet { applyEditState() }
     }
 
-    private var canEdit: Bool { entry.isTyped && entry.canTakeBack }
+    private var canEdit: Bool { (entry.isTyped || entry.isFromDevice) && entry.canTakeBack }
     /// The daemon answers `not_allowed` to a remove of an app message (or one it cannot take back), and a
     /// remove has no answer to show, so such a chip offers no Remove at all.
     private var canRemove: Bool { canEdit }
@@ -253,6 +254,9 @@ final class QueuedMessagesView: NSView {
     private(set) var headerText = ""
     /// A short message under the chips ("Already sent"), shown for a few seconds.
     private(set) var statusText: String?
+    /// A plain line directly above the composer that stays while it is true: "iPhone can send here", and what
+    /// became of a device switch the daemon refused or could not save. Not a pill, not a bar.
+    private(set) var deviceLineText: String?
 
     /// Edit waits for an empty composer.
     var composerHasDraft = false {
@@ -265,6 +269,7 @@ final class QueuedMessagesView: NSView {
     let headerLabel = NSTextField(labelWithString: "")
     let showMoreButton = NSButton()
     let statusLabel = NSTextField(labelWithString: "")
+    let deviceLabel = NSTextField(labelWithString: "")
     private let scroll = NSScrollView()
     private let content = FlippedView()
     private(set) var chips: [QueuedChipView] = []
@@ -288,6 +293,12 @@ final class QueuedMessagesView: NSView {
         statusLabel.textColor = Theme.fgMuted
         statusLabel.isHidden = true
         addSubview(statusLabel)
+
+        deviceLabel.font = .systemFont(ofSize: 11)
+        deviceLabel.textColor = Theme.fgMuted
+        deviceLabel.lineBreakMode = .byTruncatingTail
+        deviceLabel.isHidden = true
+        addSubview(deviceLabel)
 
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
@@ -326,6 +337,18 @@ final class QueuedMessagesView: NSView {
         finishChange(heightBefore: before)
     }
 
+    func setDeviceLine(_ text: String?) {
+        let text = text?.isEmpty == true ? nil : text
+        guard text != deviceLineText else { return }
+        let before = preferredHeight
+        deviceLineText = text
+        deviceLabel.stringValue = text ?? ""
+        deviceLabel.toolTip = text
+        deviceLabel.isHidden = text == nil
+        deviceLabel.setAccessibilityLabel(text)
+        finishChange(heightBefore: before)
+    }
+
     /// Chips shown now, oldest first: all when expanded, else the newest `collapsedLimit`.
     var visibleEntries: [QueuedMessage] {
         isExpanded || entries.count <= Self.collapsedLimit ? entries : Array(entries.suffix(Self.collapsedLimit))
@@ -335,7 +358,7 @@ final class QueuedMessagesView: NSView {
 
     /// The height this area wants, never above `maxHeight`; zero with nothing to show.
     var preferredHeight: CGFloat {
-        guard !entries.isEmpty || statusText != nil else { return 0 }
+        guard !entries.isEmpty || statusText != nil || deviceLineText != nil else { return 0 }
         let want = naturalHeight
         return min(want, max(maxHeight, 0))
     }
@@ -361,7 +384,8 @@ final class QueuedMessagesView: NSView {
             y += Self.headerHeight
         }
         let statusRow = statusText == nil ? 0 : Self.statusHeight
-        let listHeight = max(0, bounds.height - y - Self.verticalPadding - statusRow)
+        let deviceRow = deviceLineText == nil ? 0 : Self.statusHeight
+        let listHeight = max(0, bounds.height - y - Self.verticalPadding - statusRow - deviceRow)
         scroll.frame = NSRect(x: 0, y: y, width: width, height: listHeight)
         scroll.isHidden = entries.isEmpty
         let rowCount = CGFloat(chips.count)
@@ -371,7 +395,9 @@ final class QueuedMessagesView: NSView {
             chip.frame = NSRect(x: pad, y: CGFloat(i) * (QueuedChipView.height + Self.rowGap),
                                 width: max(0, width - 2 * pad), height: QueuedChipView.height)
         }
-        statusLabel.frame = NSRect(x: pad, y: bounds.height - Self.verticalPadding - statusRow + 2,
+        statusLabel.frame = NSRect(x: pad, y: bounds.height - Self.verticalPadding - statusRow - deviceRow + 2,
+                                   width: max(0, width - 2 * pad), height: 16)
+        deviceLabel.frame = NSRect(x: pad, y: bounds.height - Self.verticalPadding - deviceRow + 2,
                                    width: max(0, width - 2 * pad), height: 16)
         if isExpanded, listHeight < docHeight { scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, docHeight - listHeight))) }
     }
@@ -386,6 +412,7 @@ final class QueuedMessagesView: NSView {
             h += Self.headerHeight + rows * QueuedChipView.height + max(0, rows - 1) * Self.rowGap
         }
         if statusText != nil { h += Self.statusHeight }
+        if deviceLineText != nil { h += Self.statusHeight }
         return h
     }
 

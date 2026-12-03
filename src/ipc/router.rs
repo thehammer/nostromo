@@ -288,6 +288,14 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::TerminalOutput { .. }
         | ServerMsg::TerminalRefused { .. }
         | ServerMsg::TerminalRemoteSummary { .. }
+        | ServerMsg::RunCommandStarted { .. }
+        | ServerMsg::RunCommandOutput { .. }
+        | ServerMsg::RunCommandFinished { .. }
+        | ServerMsg::RunCommandRefused { .. }
+        | ServerMsg::RunCommandSnapshotBegin { .. }
+        | ServerMsg::RunCommandSnapshotRun { .. }
+        | ServerMsg::RunCommandSnapshotEnd { .. }
+        | ServerMsg::RunCommandRunError { .. }
         | ServerMsg::RemoteShellTargets { .. }
         | ServerMsg::RemoteShellResolved { .. }
         | ServerMsg::DaemonReconnected

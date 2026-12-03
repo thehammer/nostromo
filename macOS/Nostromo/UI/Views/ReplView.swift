@@ -794,6 +794,7 @@ class ReplView: NSView {
         queuedView.onEdit = { [weak self] entry in self?.inputBar.takeBackForEdit(id: entry.id) }
         queuedView.onRemove = { [weak self] entry in self?.session.queue.remove(id: entry.id) }
         inputBar.onStatus = { [weak self] text in self?.showQueueStatus(text) }
+        bindDeviceLine(to: AppStore.shared.deviceAdmin)
         inputBar.onDraftEmptyChange = { [weak self] empty in self?.queuedView.composerHasDraft = !empty }
 
         session.queue.$entries
@@ -822,6 +823,19 @@ class ReplView: NSView {
             .sink { [weak self] refused in self?.inputBar.restoreRefusedSend(text: refused.text, images: refused.images) }
             .store(in: &cancellables)
         refreshQueuedMessages()
+    }
+
+    /// "iPhone can send here" (and what became of this focus's device switch) as a plain line above the composer.
+    /// Published values arrive before they are set, so the line is read after the hop to the main queue.
+    func bindDeviceLine(to model: DeviceAdminModel) {
+        Publishers.CombineLatest3(model.$presence, model.$closedFocuses, model.$focusNotices)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak model] _, _, _ in
+                guard let self, let model else { return }
+                self.queuedView.setDeviceLine(model.deviceLine(for: self.session.tag))
+                self.updateQueuedHeight()
+            }
+            .store(in: &cancellables)
     }
 
     private func refreshQueuedMessages() {

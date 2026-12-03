@@ -935,6 +935,8 @@ async fn the_fixture_directory_holds_exactly_the_files_built_here() {
         .map(|(n, _)| n.to_string())
         .chain(f.server.iter().map(|(n, _)| n.to_string()))
         .chain(f.future.iter().map(|(n, _)| n.to_string()))
+        // Built by `the_device_activity_vocabulary_matches_the_committed_file`.
+        .chain(["activity-vocabulary.json".to_string()])
         .collect();
     want.sort();
     let mut have: Vec<String> = std::fs::read_dir(dir())
@@ -2374,4 +2376,81 @@ fn the_slice_3_goldens_carry_the_states_and_never_a_request_id() {
         .to_string()
         .contains(slice2::slice3::WAITING_REQUEST));
     assert_eq!(read("session_device_gate.closed.json")["open"], false);
+}
+
+// ── the Device activity vocabulary ───────────────────────────────────────────
+
+/// Every result (`ActState`) and every reason (`ActRefusal`) a Device activity line can carry, as the
+/// daemon writes them. The Mac app's Device activity view reads this file and fails if it has no words
+/// for one of them, so a new reason cannot reach the screen as a wrong sentence.
+///
+/// The two `match`es are exhaustive on purpose: a new variant does not compile until it is listed here,
+/// and listing it changes the committed file (regenerate with UPDATE_GOLDEN=1).
+#[test]
+fn the_device_activity_vocabulary_matches_the_committed_file() {
+    use nostromo::ipc::act::{ActRefusal, ActState};
+
+    fn state_name(s: ActState) -> &'static str {
+        match s {
+            ActState::Received => "received",
+            ActState::Queued => "queued",
+            ActState::Delivered => "delivered",
+            ActState::TakenBack => "taken_back",
+            ActState::Stopped => "stopped",
+            ActState::NotRunning => "not_running",
+            ActState::Refused => "refused",
+            ActState::Answered => "answered",
+            ActState::AnsweredElsewhere => "answered_elsewhere",
+            ActState::Lost => "lost",
+            ActState::Unknown => "unknown",
+        }
+    }
+    let states = [
+        ActState::Received,
+        ActState::Queued,
+        ActState::Delivered,
+        ActState::TakenBack,
+        ActState::Stopped,
+        ActState::NotRunning,
+        ActState::Refused,
+        ActState::Answered,
+        ActState::AnsweredElsewhere,
+        ActState::Lost,
+        ActState::Unknown,
+    ];
+    let refusals = [
+        ActRefusal::NotAct,
+        ActRefusal::Revoked,
+        ActRefusal::NotAccepted,
+        ActRefusal::BadProof,
+        ActRefusal::Expired,
+        ActRefusal::ClockSkew,
+        ActRefusal::RateLimited,
+        ActRefusal::HostUnreachable,
+        ActRefusal::EgressMetadata,
+        ActRefusal::FocusClosed,
+        ActRefusal::NotAnswerable,
+        ActRefusal::TooLong,
+        ActRefusal::SlashCommand,
+        ActRefusal::FileMention,
+        ActRefusal::StoppedOnHost,
+        ActRefusal::SessionEnded,
+        ActRefusal::MayHaveReached,
+        ActRefusal::Malformed,
+        ActRefusal::Unknown,
+    ];
+    // The names the daemon writes are serde's, not the ones above: check they agree.
+    for s in states {
+        assert_eq!(serde_json::to_value(s).unwrap(), json!(state_name(s)));
+    }
+    for r in refusals {
+        assert_eq!(serde_json::to_value(r).unwrap(), json!(r.as_str()));
+    }
+    check(
+        "activity-vocabulary.json",
+        &json!({
+            "results": states.iter().map(|s| state_name(*s)).collect::<Vec<_>>(),
+            "reasons": refusals.iter().map(|r| r.as_str()).collect::<Vec<_>>(),
+        }),
+    );
 }

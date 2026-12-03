@@ -511,6 +511,183 @@ final class TranscriptLinkOriginTests: TranscriptLinkFixupTestCase {
     }
 }
 
+// MARK: - The four kinds of user bubble: typed here, from a device, terminal-origin, injected
+
+/// Whether a bubble's words are links depends on `origin == nil` alone. Who sent them (`sentFrom`) changes
+/// the caption, never the links, and the "from <device>" caption is plain text even when the device is named
+/// like a host.
+final class TranscriptLinkDeviceBubbleTests: TranscriptLinkFixupTestCase {
+
+    private let text = "see https://example.com/x please"
+    private let iphone = DeviceSentFrom(deviceName: "iPhone", deviceKind: "iphone")
+
+    private func chatTurn(_ text: String, sentFrom: DeviceSentFrom? = nil) -> ChatTurn {
+        ChatTurn(userInput: text, timestamp: Date(timeIntervalSince1970: 1_800_000_000),
+                 timestampRaw: "2026-12-02T12:00:00.0000Z", blocks: [], isComplete: true, daemonId: "t0", epoch: 0,
+                 sentFrom: sentFrom)
+    }
+
+    private func view(_ turn: ChatTurn) -> ChatTurnView {
+        let v = ChatTurnView(turn: turn, contentAvailable: true, interaction: TurnInteractionState())
+        v.setIslandWidth(900)
+        return v
+    }
+
+    private func bubbles(in view: NSView) -> [UserBubbleView] {
+        descendants(of: view).compactMap { $0 as? UserBubbleView }
+    }
+
+    private func bubble(of turn: ChatTurn, file: StaticString = #filePath, line: UInt = #line) throws -> (view: ChatTurnView, bubble: UserBubbleView) {
+        let v = view(turn)
+        let b = try XCTUnwrap(bubbles(in: v).first, "the turn draws a user bubble", file: file, line: line)
+        return (v, b)
+    }
+
+    /// The caption's own text field in a bubble's subview tree: the field whose text ends with "from <device>".
+    private func captionField(in bubble: UserBubbleView, for device: DeviceSentFrom) -> NSTextField? {
+        descendants(of: bubble).compactMap { $0 as? NSTextField }.first { $0.stringValue.hasSuffix(device.caption) }
+    }
+
+    private func assertNoLink(_ attributed: NSAttributedString, _ what: String, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(linkRunCount(attributed), 0, "\(what): \(attributed.string)", file: file, line: line)
+    }
+
+    // MARK: 1. Typed at this Mac
+
+    func testAMessageTypedAtTheMacHasALiveLinkAndNoCaption() throws {
+        let (v, b) = try bubble(of: chatTurn(text))
+        XCTAssertEqual(linkTexts(b.shownAttributedText), ["https://example.com/x"])
+        XCTAssertNotNil(b.linkHandler)
+        XCTAssertNil(v.userBubbleCaption)
+        XCTAssertNil(b.captionText)
+    }
+
+    // MARK: 2. Sent from a device
+
+    func testAMessageFromADeviceHasTheSameLiveLinkAsOneTypedAtTheMac() throws {
+        let typed = try bubble(of: chatTurn(text)).bubble
+        let (_, device) = try bubble(of: chatTurn(text, sentFrom: iphone))
+
+        XCTAssertEqual(linkTexts(device.shownAttributedText), ["https://example.com/x"])
+        XCTAssertEqual(linkTexts(device.shownAttributedText), linkTexts(typed.shownAttributedText),
+                       "who sent the message does not change which words are links")
+        XCTAssertNotNil(device.linkHandler, "a click on a device message's link goes through the same handler")
+    }
+
+    func testAMessageFromADeviceStillShowsItsCaptionAndItsPlainText() throws {
+        let (v, b) = try bubble(of: chatTurn(text, sentFrom: iphone))
+        XCTAssertEqual(v.userBubbleCaption, "from iPhone")
+        XCTAssertEqual(b.captionText, "from iPhone")
+        XCTAssertEqual(b.shownText, text, "the message text is shown as it was sent, without the caption in it")
+    }
+
+    func testTheCaptionOfADeviceNamedLikeAHostIsPlainTextNeverALink() throws {
+        for name in ["evil.example.com", "https://example.com/x", "www.example.com", "ada@example.com"] {
+            let device = DeviceSentFrom(deviceName: name, deviceKind: "iphone")
+            let (v, b) = try bubble(of: chatTurn(text, sentFrom: device))
+
+            XCTAssertEqual(v.userBubbleCaption, "from \(name)", "device \(name)")
+            let field = try XCTUnwrap(captionField(in: b, for: device), "the caption's text field for \(name)")
+            let words = field.attributedStringValue.string
+                .replacingOccurrences(of: "\u{FFFC}", with: "")
+                .trimmingCharacters(in: .whitespaces)
+            XCTAssertEqual(words, "from \(name)", "device \(name): the caption's text is exactly the caption")
+            assertNoLink(field.attributedStringValue, "the caption of a device named \(name)")
+            XCTAssertFalse(field is CopyMenuTextField, "the caption is a plain label with no link handler")
+
+            // The message's own link is still the only link in the bubble.
+            XCTAssertEqual(linkTexts(b.shownAttributedText), ["https://example.com/x"], "device \(name)")
+            XCTAssertEqual(b.shownText, text, "device \(name)")
+        }
+    }
+
+    func testADeviceNamedLikeAHostDoesNotMakeALinkOfAMessageWithNoLink() throws {
+        let device = DeviceSentFrom(deviceName: "https://example.com/x", deviceKind: "iphone")
+        let (v, b) = try bubble(of: chatTurn("hello", sentFrom: device))
+
+        XCTAssertEqual(v.userBubbleCaption, "from https://example.com/x")
+        assertNoLink(b.shownAttributedText, "a plain message")
+        XCTAssertNil(b.linkHandler, "nothing in the message is a link, so there is no handler")
+        let field = try XCTUnwrap(captionField(in: b, for: device))
+        assertNoLink(field.attributedStringValue, "the caption")
+    }
+
+    func testTheCaptionOfADirectBubbleIsNeverALinkEitherWithOrWithoutLinksEnabled() throws {
+        let device = DeviceSentFrom(deviceName: "evil.example.com", deviceKind: "satellite")
+        for enabled in [true, false] {
+            let b = UserBubbleView(text: text, linksEnabled: enabled, sentFrom: device)
+            XCTAssertEqual(b.captionText, "from evil.example.com", "linksEnabled=\(enabled)")
+            let field = try XCTUnwrap(captionField(in: b, for: device), "linksEnabled=\(enabled)")
+            assertNoLink(field.attributedStringValue, "the caption, linksEnabled=\(enabled)")
+            XCTAssertEqual(linkTexts(b.shownAttributedText), enabled ? ["https://example.com/x"] : [],
+                           "linksEnabled=\(enabled): the switch alone decides the message's links")
+        }
+    }
+
+    // MARK: 3. Terminal-origin
+
+    private func deliveryTurn(extra: String, sentFrom: DeviceSentFrom? = nil) -> ChatTurn {
+        var turn = OriginFixtures.turn(userInput: OriginFixtures.output() + "\n\n" + extra,
+                                       origin: .terminalDelivery(items: [OriginFixtures.outputItem()]))
+        turn.sentFrom = sentFrom
+        return turn
+    }
+
+    func testTheExtraTextOfATerminalDeliveryHasNoLinkAndNoHandler() throws {
+        let (v, b) = try bubble(of: deliveryTurn(extra: text))
+        XCTAssertTrue(v.hasUserBubble)
+        XCTAssertTrue(b.shownText.contains("https://example.com/x"), "the text is shown")
+        assertNoLink(b.shownAttributedText, "terminal delivery extra text")
+        XCTAssertNil(b.linkHandler)
+    }
+
+    func testTheExtraTextOfATerminalDeliveryStaysUnlinkedEvenWithADeviceNamed() throws {
+        let (_, b) = try bubble(of: deliveryTurn(extra: text, sentFrom: iphone))
+        XCTAssertTrue(b.shownText.contains("https://example.com/x"), "the text is shown")
+        assertNoLink(b.shownAttributedText, "terminal delivery extra text with a sentFrom")
+        XCTAssertNil(b.linkHandler, "a device name does not turn terminal text into a link")
+    }
+
+    // MARK: 4. Injected context and peer messages
+
+    func testAnInjectedContextTurnDrawsNoBubbleWhateverDeviceItNames() {
+        for sentFrom in [nil, iphone] {
+            var turn = PeerFixtures.injectedTurn(userInput: "context https://example.com/x")
+            turn.sentFrom = sentFrom
+            let v = view(turn)
+            let label = sentFrom == nil ? "no device" : "with a device"
+            XCTAssertFalse(v.hasUserBubble, label)
+            XCTAssertTrue(bubbles(in: v).isEmpty, label)
+            XCTAssertTrue(descendants(of: v).compactMap { $0 as? MergedUserBubblesView }.isEmpty, label)
+            XCTAssertNil(v.userBubbleCaption, label)
+        }
+    }
+
+    func testAPeerMessageTurnDrawsNoBubbleWhateverDeviceItNames() {
+        for sentFrom in [nil, iphone] {
+            var turn = PeerFixtures.turn(userInput: PeerFixtures.rawTag + " https://example.com/x")
+            turn.sentFrom = sentFrom
+            let v = view(turn)
+            let label = sentFrom == nil ? "no device" : "with a device"
+            XCTAssertFalse(v.hasUserBubble, label)
+            XCTAssertTrue(bubbles(in: v).isEmpty, label)
+            XCTAssertTrue(descendants(of: v).compactMap { $0 as? MergedUserBubblesView }.isEmpty, label)
+        }
+    }
+
+    // MARK: The scroll estimate with a wrapping link
+
+    func testADeviceTurnWithALongWrappingLinkIsEstimatedExactlyOneCaptionTallerThanTheSameTurnWithout() {
+        let long = "see https://example.com/" + String(repeating: "a", count: 400) + " please"
+        let short = TurnHeightEstimator.estimate(chatTurn("see https://example.com/x please"), width: 800)
+        let plain = TurnHeightEstimator.estimate(chatTurn(long), width: 800)
+        let device = TurnHeightEstimator.estimate(chatTurn(long, sentFrom: iphone), width: 800)
+
+        XCTAssertGreaterThan(plain, short, "the long link wraps onto more lines than the short one")
+        XCTAssertEqual(device - plain, UserBubbleView.captionHeight)
+    }
+}
+
 // MARK: - Context menu Open Link (F-9)
 
 final class TranscriptLinkMenuAndPreviewTests: TranscriptLinkFixupTestCase {

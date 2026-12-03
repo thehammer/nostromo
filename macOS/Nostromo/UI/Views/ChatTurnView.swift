@@ -473,7 +473,10 @@ class ChatTurnView: NSView, TurnIsland, ElapsedTicking {
         // The sentinel only ever marks a confirm-card reply, which has no terminal origin: on a
         // terminal-origin turn it is just text, and hiding it would hide what the agent received.
         } else if let bubbleText, turn.hasTerminalOrigin || !turn.userInput.contains(Self.confirmReplySentinel) {
-            let bubble = UserBubbleView(text: bubbleText, imageURLs: turn.imageURLs, linksEnabled: turn.origin == nil)
+            // Links follow `origin == nil` alone: a device's message (`sentFrom`) is the operator's own typing, so it
+            // is linked like one typed here; the "from <device>" caption is separate and never a link.
+            let bubble = UserBubbleView(text: bubbleText, imageURLs: turn.imageURLs,
+                                        linksEnabled: turn.origin == nil, sentFrom: turn.sentFrom)
             self.bubble = bubble
             bubbleIsImageOnly = bubbleText == ChatSession.imageOnlyText && !turn.imageURLs.isEmpty
             bubbleWidthConstraint = attachIsland(bubble,
@@ -543,6 +546,9 @@ class ChatTurnView: NSView, TurnIsland, ElapsedTicking {
     var userBubbleContent: (text: String, imageCount: Int)? {
         bubble.map { ($0.shownText, $0.imageCount) }
     }
+
+    /// The "from <device>" caption of the user bubble (nil for a bubble the operator typed, and without one).
+    var userBubbleCaption: String? { bubble?.captionText }
 
     required init?(coder: NSCoder) { fatalError() }
 
@@ -1520,10 +1526,16 @@ class UserBubbleView: NSView {
     var shownAttributedText: NSAttributedString { label.attributedStringValue }
     /// What a click on a link in the message does; nil when the message has no link. Exists for tests.
     var linkHandler: TranscriptLinkHandler? { label.linkHandler }
+    /// "from <device>", set only for a message a device sent.
+    private(set) var captionText: String?
+
+    /// Height of the caption line plus the stack spacing under it; `TurnHeightEstimator` adds the same.
+    static let captionHeight: CGFloat = 14 + 6
 
     /// `linksEnabled`: bare URLs and addresses in the text are links. Only for words the operator typed
-    /// (`turn.origin == nil`); text the daemon wrote for a followed terminal is never clickable.
-    init(text: String, imageURLs: [URL] = [], linksEnabled: Bool = false) {
+    /// (`turn.origin == nil`, whether at this Mac or on a paired device); text the daemon wrote for a
+    /// followed terminal is never clickable. The `sentFrom` caption is never a link.
+    init(text: String, imageURLs: [URL] = [], linksEnabled: Bool = false, sentFrom: DeviceSentFrom? = nil) {
         self.imageURLs = imageURLs
         label = CopyMenuTextField(labelWithString: text)
         label.isSelectable = true   // copyable: text in the transcript must be selectable
@@ -1556,6 +1568,28 @@ class UserBubbleView: NSView {
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
 
+        if let sentFrom {
+            // A device's message is never drawn as the operator's own: a glyph and "from <device>" lead it.
+            let note = NSTextField(labelWithString: "")
+            let glyph = NSTextAttachment()
+            glyph.image = NSImage(systemSymbolName: sentFrom.symbolName, accessibilityDescription: nil)
+            let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+                                                             .foregroundColor: Theme.cornflower]
+            let line = NSMutableAttributedString(attachment: glyph)
+            line.append(NSAttributedString(string: " " + sentFrom.caption, attributes: attributes))
+            note.attributedStringValue = line
+            note.lineBreakMode = .byTruncatingTail
+            note.maximumNumberOfLines = 1
+            note.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            note.translatesAutoresizingMaskIntoConstraints = false
+            note.heightAnchor.constraint(equalToConstant: Self.captionHeight - 6).isActive = true
+            captionText = sentFrom.caption
+            stack.addArrangedSubview(note)
+            note.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor).isActive = true
+            setAccessibilityElement(true)
+            setAccessibilityRole(.group)
+            setAccessibilityLabel(sentFrom.accessibilityLabel(text: text))
+        }
         for url in imageURLs { stack.addArrangedSubview(makeImageView(url)) }
         // An image-only message carries a placeholder the agent needs but the
         // reader does not.

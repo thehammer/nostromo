@@ -1,0 +1,36 @@
+{
+  "reasons": [
+    "not_act",
+    "revoked",
+    "not_accepted",
+    "bad_proof",
+    "expired",
+    "clock_skew",
+    "rate_limited",
+    "host_unreachable",
+    "egress_metadata",
+    "focus_closed",
+    "not_answerable",
+    "too_long",
+    "slash_command",
+    "file_mention",
+    "stopped_on_host",
+    "session_ended",
+    "may_have_reached",
+    "malformed",
+    "unknown"
+  ],
+  "results": [
+    "received",
+    "queued",
+    "delivered",
+    "taken_back",
+    "stopped",
+    "not_running",
+    "refused",
+    "answered",
+    "answered_elsewhere",
+    "lost",
+    "unknown"
+  ]
+}
