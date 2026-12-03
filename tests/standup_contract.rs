@@ -584,6 +584,29 @@ fn a_fifth_level_of_details_is_refused_rather_than_clipped() {
     assert!(d.report.is_none());
 }
 
+#[test]
+fn an_item_with_more_than_sixty_detail_nodes_is_refused_and_sixty_is_fine() {
+    let nodes = |n: usize| -> Value {
+        // Spread over nesting: 20 top-level nodes with two children each is 60.
+        let mut all = Vec::new();
+        let mut left = n;
+        while left > 0 {
+            let kids = (left - 1).min(2);
+            let children: Vec<Value> = (0..kids).map(|_| json!({"text": "child"})).collect();
+            all.push(json!({"text": "parent", "children": children}));
+            left -= 1 + kids;
+        }
+        json!(all)
+    };
+    let mut v = base();
+    v["sections"][0]["sections"][0]["items"][0]["details"] = nodes(60);
+    assert_eq!(parse_value("2026-12-02", &v).outcome, StandupOutcome::Ok);
+    v["sections"][0]["sections"][0]["items"][0]["details"] = nodes(61);
+    let d = parse_value("2026-12-02", &v);
+    assert_eq!(d.outcome, StandupOutcome::Malformed);
+    assert!(d.report.is_none());
+}
+
 // ── SD-6: Central time lines ──────────────────────────────────────────────────
 
 fn assert_lines(file: &str, window: &str, generated: &str, date_line: &str) {

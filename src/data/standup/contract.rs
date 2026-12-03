@@ -136,7 +136,7 @@ pub fn markdown_only(date: NaiveDate, ctx: &ParseCtx) -> StandupDay {
 /// Every item in an `ok` day.
 pub fn item_count(day: &StandupDay) -> Option<usize> {
     (day.outcome == StandupOutcome::Ok)
-        .then(|| day.report.as_ref())
+        .then_some(day.report.as_ref())
         .flatten()
         .map(|r| r.sections.iter().map(|s| s.count).sum())
 }

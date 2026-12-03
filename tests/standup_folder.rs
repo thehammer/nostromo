@@ -1471,7 +1471,10 @@ fn a_dotfile_named_like_a_report_is_not_a_report() {
         "2026-13-45.json",
         " 2026-12-05.json",
     ] {
-        assert!(parse_name(name).is_none(), "{name} must not be a report name");
+        assert!(
+            parse_name(name).is_none(),
+            "{name} must not be a report name"
+        );
     }
     assert!(parse_name("2026-12-05.json").is_some());
     assert!(parse_name("2026-12-05.md").is_some());
