@@ -6,16 +6,25 @@ struct ShortcutRow: Equatable {
     let section: String
     let title: String
     let keys: KeyShortcut
-    let isEnabled: Bool
     /// True for a catalogue entry (a key a view handles), false for a menu item.
     let isCatalogued: Bool
     /// "also: <other>" naming rows that use the same keys where both are active; nil when none.
     var also: String?
+    /// True when every clash in `also` is one the catalogue declares (`shadows`): drawn as information, not a warning.
+    var alsoIsDeclared = false
+    /// For a catalogue row: the menu item it deliberately shadows.
+    var shadows: String?
+    /// The Fn / Globe flag on a menu item's key equivalent (AppKit's own items carry it, e.g. Emoji & Symbols).
+    var usesFn = false
+    /// Where the item works, from a static table keyed by its action; never from whether it is enabled right now.
+    var hint: String?
 
-    var display: String { keys.displayString }
-    var spoken: String { keys.spokenString }
+    var display: String { (usesFn ? Self.globe : "") + keys.displayString }
+    var spoken: String { (usesFn ? "Globe " : "") + keys.spokenString }
     /// "<description>, <keys spelled out>".
     var accessibilityLabel: String { "\(title), \(spoken)" }
+
+    static let globe = "\u{1F310}"
 }
 
 struct ShortcutSection: Equatable {
@@ -30,8 +39,17 @@ enum ShortcutList {
 
     // MARK: Menu extraction
 
+    /// Where a context-dependent menu item works, by its action. A help list is a reference, not a status display,
+    /// so the sheet never reads the item's momentary enabled state.
+    static let contextHints: [String: String] = [
+        "terminalFind:": "in a terminal or plan",
+        "terminalSendSelection:": "with text selected in a terminal",
+        "focusStagedCommands:": "in a terminal",
+    ]
+
     /// Every visible menu item with a key equivalent, grouped by top-level menu in menu order. Disabled items
-    /// are kept (dimmed by the sheet); hidden items, and everything under a hidden item or menu, are not.
+    /// are listed like any other (enabled state is not read); hidden items, and everything under a hidden item
+    /// or menu, are not.
     static func menuSections(from mainMenu: NSMenu) -> [ShortcutSection] {
         var sections: [ShortcutSection] = []
         for (index, top) in mainMenu.items.enumerated() where !top.isHidden {
@@ -49,9 +67,11 @@ enum ShortcutList {
             if !item.keyEquivalent.isEmpty {
                 let (key, mods) = KeyShortcut.canonicalForm(
                     key: item.keyEquivalent, modifiers: item.keyEquivalentModifierMask.intersection(KeyShortcut.relevantModifiers))
-                rows.append(ShortcutRow(section: section, title: prefix + item.title,
-                                        keys: KeyShortcut(key: key, modifiers: mods.rawValue),
-                                        isEnabled: item.isEnabled, isCatalogued: false, also: nil))
+                var row = ShortcutRow(section: section, title: prefix + item.title,
+                                      keys: KeyShortcut(key: key, modifiers: mods.rawValue), isCatalogued: false, also: nil)
+                row.usesFn = item.keyEquivalentModifierMask.contains(.function)
+                row.hint = item.action.flatMap { contextHints[NSStringFromSelector($0)] }
+                rows.append(row)
             }
             if let sub = item.submenu {
                 collect(sub, section: section, prefix: prefix + item.title + " \u{25B8} ", into: &rows)
@@ -68,9 +88,9 @@ enum ShortcutList {
         var byContext: [String: [ShortcutRow]] = [:]
         for entry in catalogue {
             if byContext[entry.context] == nil { order.append(entry.context) }
-            byContext[entry.context, default: []].append(
-                ShortcutRow(section: entry.context, title: entry.detail, keys: entry.keys,
-                            isEnabled: true, isCatalogued: true, also: nil))
+            var row = ShortcutRow(section: entry.context, title: entry.detail, keys: entry.keys, isCatalogued: true, also: nil)
+            row.shadows = entry.shadows
+            byContext[entry.context, default: []].append(row)
         }
         sections += order.map { ShortcutSection(title: $0, rows: byContext[$0]!) }
         return markConflicts(sections)
@@ -79,7 +99,7 @@ enum ShortcutList {
     /// Two rows conflict when their keys are the same and they can be active together: both in one catalogue
     /// context, or a menu item (active everywhere) against any other row.
     static func conflicts(_ a: ShortcutRow, _ b: ShortcutRow) -> Bool {
-        guard a.keys == b.keys else { return false }
+        guard a.keys == b.keys, a.usesFn == b.usesFn else { return false }
         if !a.isCatalogued || !b.isCatalogued { return true }
         return a.section == b.section
     }
@@ -92,6 +112,7 @@ enum ShortcutList {
                 var marked = row
                 let others = all.filter { $0 != row && conflicts(row, $0) }
                 if !others.isEmpty {
+                    marked.alsoIsDeclared = others.allSatisfy { declares(row, $0) }
                     marked.also = "also: " + others.map { $0.isCatalogued ? "\($0.title) (\($0.section))" : "\($0.section) \u{25B8} \($0.title)" }
                         .joined(separator: "; ")
                 }
@@ -99,6 +120,11 @@ enum ShortcutList {
             }
             return copy
         }
+    }
+
+    /// True when the catalogue declares the clash between these two rows (`shadows`): a catalogue row over its menu item.
+    private static func declares(_ a: ShortcutRow, _ b: ShortcutRow) -> Bool {
+        (a.isCatalogued && !b.isCatalogued && a.shadows == b.title) || (b.isCatalogued && !a.isCatalogued && b.shadows == a.title)
     }
 
     /// Conflicts that are not declared in the catalogue (`shadows`). Empty on a healthy app.
@@ -130,10 +156,12 @@ enum ShortcutList {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return sections }
         let combo = KeyShortcut.parseQuery(trimmed)
+        let modifiers = KeyShortcut.parseModifiersOnly(trimmed)
         let words = trimmed.lowercased().split(whereSeparator: { $0 == " " }).map(String.init)
         return sections.compactMap { section in
             let rows = section.rows.filter { row in
                 if let combo { return row.keys == combo }
+                if let modifiers, row.keys.modifierFlags.contains(modifiers) { return true }
                 let hay = [row.title, row.section, row.display, row.spoken].joined(separator: " ").lowercased()
                 return words.allSatisfy { hay.contains($0) }
             }
@@ -191,26 +219,43 @@ extension KeyShortcut {
         return map
     }()
 
-    /// A query that is modifiers plus exactly one key ("cmd r", "⌘R", "⇧⌘N", "option command up"), as a
-    /// canonical shortcut; nil for anything else (including a bare key or bare modifiers).
-    static func parseQuery(_ text: String) -> KeyShortcut? {
-        var flags: NSEvent.ModifierFlags = []
-        var key: String?
-        // Glyph runs ("⇧⌘N") split into one token per glyph; words split on spaces, "+" and "-" joins.
+    /// Splits a query into modifier and key tokens. Glyph runs ("⇧⌘N") give one token per glyph; words split on
+    /// spaces and "+", and on "-" right after a modifier word ("cmd-r"; "cmd--" is ⌘ and the minus key).
+    private static func queryTokens(_ text: String) -> [String] {
         var tokens: [String] = []
         var word = ""
+        func flush() { if !word.isEmpty { tokens.append(word); word = "" } }
         for ch in text.lowercased() {
             if modifierWords[String(ch)] != nil {
-                if !word.isEmpty { tokens.append(word); word = "" }
+                flush()
                 tokens.append(String(ch))
-            } else if ch == " " || ch == "+" {
-                if !word.isEmpty { tokens.append(word); word = "" }
+            } else if ch == " " || ch == "+" || (ch == "-" && modifierWords[word] != nil) {
+                flush()
             } else {
                 word.append(ch)
             }
         }
-        if !word.isEmpty { tokens.append(word) }
+        flush()
+        return tokens
+    }
+
+    /// A query that is modifiers and nothing else ("cmd", "opt ctrl", "⇧⌘"), as the flags; nil for anything else.
+    static func parseModifiersOnly(_ text: String) -> NSEvent.ModifierFlags? {
+        var flags: NSEvent.ModifierFlags = []
+        let tokens = queryTokens(text)
         for token in tokens {
+            guard let flag = modifierWords[token] else { return nil }
+            flags.insert(flag)
+        }
+        return tokens.isEmpty ? nil : flags
+    }
+
+    /// A query that is modifiers plus exactly one key ("cmd r", "cmd-r", "⌘R", "⇧⌘N", "option command up"), as a
+    /// canonical shortcut; nil for anything else (including a bare key or bare modifiers).
+    static func parseQuery(_ text: String) -> KeyShortcut? {
+        var flags: NSEvent.ModifierFlags = []
+        var key: String?
+        for token in queryTokens(text) {
             if let flag = modifierWords[token] { flags.insert(flag); continue }
             guard key == nil else { return nil }
             if let named = queryKeys[token] { key = named } else if token.count == 1 { key = token } else { return nil }

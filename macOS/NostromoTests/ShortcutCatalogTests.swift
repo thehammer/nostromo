@@ -100,11 +100,15 @@ final class ShortcutCatalogTests: XCTestCase {
 
     // MARK: Command-H belongs to Help
 
-    func testCommandHCannotBeGivenToAUserBinding() {
-        let verdict = ShortcutRules.validate(T.shortcut("h", [.command]), mainMenu: MainMenu.make(target: nil), excluding: nil)
-        switch verdict {
-        case .refusedReserved, .refusedMenuConflict: break
-        default: XCTFail("command-H must be refused, got \(verdict)")
-        }
+    /// Protection 1: the reserved table names ⌘H (Hide), so it is refused even with no menu to conflict with.
+    func testCommandHIsRefusedByTheReservedTableAlone() {
+        let verdict = ShortcutRules.validate(T.shortcut("h", [.command]), mainMenu: nil, excluding: nil)
+        guard case .refusedReserved = verdict else { return XCTFail("command-H must be refused as reserved, got \(verdict)") }
+    }
+
+    /// Protection 2: the live-menu conflict check finds Help ▸ Keyboard Shortcuts… on ⌘H, whatever the reserved table says.
+    func testCommandHIsFoundByTheLiveMenuConflictCheckAlone() {
+        let owner = ShortcutRules.conflict(for: T.shortcut("h", [.command]), in: MainMenu.make(target: nil), path: nil, excluding: nil)
+        XCTAssertEqual(owner, "Help \u{25B8} Keyboard Shortcuts\u{2026}")
     }
 }

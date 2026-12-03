@@ -240,13 +240,32 @@ final class KeyboardShortcutsSheetTests: XCTestCase {
         }
     }
 
-    func testADisabledRowIsAnnouncedAsUnavailable() throws {
+    func testADisabledMenuItemIsNotAnnouncedAsUnavailableOrDimmed() throws {
         let (panel, view) = try show()
         settle(panel, view)
         let archive = try XCTUnwrap(indexes(view).rows.first { $0.1.title == "Archive" })
-        let label = try XCTUnwrap((view.rowView(at: archive.0) as? ShortcutRowView)?.accessibilityLabel())
-        XCTAssertTrue(label.contains("unavailable"), label)
-        XCTAssertTrue(label.hasPrefix("Archive, Control Command A"), label)
+        let cell = try XCTUnwrap(view.rowView(at: archive.0) as? ShortcutRowView)
+        let label = try XCTUnwrap(cell.accessibilityLabel())
+        XCTAssertFalse(label.contains("unavailable"), label)
+        XCTAssertEqual(label, "Archive, Control Command A")
+        let reload = try XCTUnwrap(indexes(view).rows.first { $0.1.title == "Hard Reload" })
+        let reloadCell = try XCTUnwrap(view.rowView(at: reload.0) as? ShortcutRowView)
+        XCTAssertEqual(cell.titleLabel.textColor, reloadCell.titleLabel.textColor, "a disabled item reads like an enabled one")
+        XCTAssertEqual(cell.keysLabel.textColor, reloadCell.keysLabel.textColor)
+    }
+
+    func testAContextItemShowsItsStaticHintWhetherOrNotItIsEnabledNow() throws {
+        let find = NSMenuItem(title: "Find\u{2026}", action: Selector(("terminalFind:")), keyEquivalent: "f")
+        find.keyEquivalentModifierMask = .command
+        find.isEnabled = false
+        let menu = F.mainMenu([F.top(F.menu("Edit", [find]))])
+        let (panel, view) = try show(menu)
+        settle(panel, view)
+        let row = try XCTUnwrap(indexes(view).rows.first { $0.1.title == "Find\u{2026}" })
+        let cell = try XCTUnwrap(view.rowView(at: row.0) as? ShortcutRowView)
+        XCTAssertEqual(cell.hintLabel.stringValue, "in a terminal or plan")
+        XCTAssertFalse(cell.hintLabel.isHidden)
+        XCTAssertEqual(cell.accessibilityLabel(), "Find\u{2026}, Command F, in a terminal or plan")
     }
 
     func testAConflictingRowAnnouncesWhatItClashesWith() throws {

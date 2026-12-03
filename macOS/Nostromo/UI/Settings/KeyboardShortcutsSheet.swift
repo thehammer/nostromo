@@ -38,10 +38,9 @@ final class KeyboardShortcutsController {
 
     func close() { panel?.close() }
 
-    /// Builds the list from `mainMenu` as it is now (validated against the window that is key now), puts the
+    /// Builds the list from `mainMenu` as it is now, puts the
     /// search field in focus, and shows the panel centred over `keyWindow`'s display.
     func show(mainMenu: NSMenu?, over keyWindow: NSWindow? = nil) {
-        mainMenu?.update()
         let panel = makePanel()
         let content = KeyboardShortcutsView(sections: ShortcutList.sections(mainMenu: mainMenu))
         panel.contentView = content
@@ -258,6 +257,7 @@ final class ShortcutRowView: NSTableCellView {
     let titleLabel = NSTextField(wrappingLabelWithString: "")
     let keysLabel = NSTextField(labelWithString: "")
     private let alsoLabel = NSTextField(wrappingLabelWithString: "")
+    let hintLabel = NSTextField(wrappingLabelWithString: "")
 
     init(row: ShortcutRow, keyFont: NSFont, keyWidth: CGFloat) {
         super.init(frame: .zero)
@@ -273,12 +273,13 @@ final class ShortcutRowView: NSTableCellView {
         alsoLabel.stringValue = row.also ?? ""
         alsoLabel.isHidden = row.also == nil
         alsoLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-        alsoLabel.textColor = .systemOrange
-        if !row.isEnabled {
-            titleLabel.textColor = .tertiaryLabelColor
-            keysLabel.textColor = .tertiaryLabelColor
-        }
-        let text = NSStackView(views: [titleLabel, alsoLabel])
+        // A clash the catalogue declares is information; an undeclared one (a unit test forbids them) is a warning.
+        alsoLabel.textColor = row.alsoIsDeclared ? .secondaryLabelColor : .systemOrange
+        hintLabel.stringValue = row.hint ?? ""
+        hintLabel.isHidden = row.hint == nil
+        hintLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        hintLabel.textColor = .secondaryLabelColor
+        let text = NSStackView(views: [titleLabel, hintLabel, alsoLabel])
         text.orientation = .vertical
         text.alignment = .leading
         text.spacing = 2
@@ -298,7 +299,7 @@ final class ShortcutRowView: NSTableCellView {
         setAccessibilityElement(true)
         setAccessibilityRole(.row)
         var label = row.accessibilityLabel
-        if !row.isEnabled { label += ", unavailable" }
+        if let hint = row.hint { label += ", " + hint }
         if let also = row.also { label += ", " + also }
         setAccessibilityLabel(label)
     }

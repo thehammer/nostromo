@@ -7,8 +7,16 @@ import AppKit
 @MainActor
 final class ShortcutSourceScanTests: XCTestCase {
 
-    private static let keyHandlingPattern =
-        #"event\.keyCode|\.keyCode ==|charactersIgnoringModifiers|performKeyEquivalent|override func keyDown|keyEquivalent(:| =) *"[^"]|keyEquivalentModifierMask|SidebarKeyboard\.classify|cancelOperation|commandSelector"#
+    /// Key handling in AppKit (`keyCode`, `keyDown`/`keyUp`, `performKeyEquivalent`, key monitors, key equivalents on
+    /// controls, `cancelOperation`) and in SwiftUI (`.keyboardShortcut(`, `.onKeyPress`, `.onExitCommand`, `.onMoveCommand`).
+    private static let keyHandlingPattern = [
+        #"event\.keyCode"#, #"\.keyCode =="#, "charactersIgnoringModifiers", "performKeyEquivalent",
+        #"override func key(Down|Up)"#, #"keyEquivalent(:| =) *"[^"]"#, "keyEquivalentModifierMask",
+        #"SidebarKeyboard\.classify"#, "cancelOperation", "commandSelector",
+        #"add(Local|Global)MonitorForEvents\([^)]{0,120}\.key(Down|Up)"#,
+        #"\.keyboardShortcut\("#, #"\.onKeyPress"#, #"\.onExitCommand"#, #"\.onMoveCommand"#,
+        #"\.keyUp\b"#,
+    ].joined(separator: "|")
 
     /// …/macOS/NostromoTests/ShortcutSourceScanTests.swift -> …/macOS/Nostromo
     private static var sourceRoot: URL {

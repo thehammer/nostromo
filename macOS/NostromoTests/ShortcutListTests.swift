@@ -145,12 +145,51 @@ final class ShortcutListTests: XCTestCase {
         XCTAssertEqual(F.row("Export \u{25B8} PDF", in: sections)?.section, "File")
     }
 
-    func testADisabledItemIsKeptAndMarkedDisabled() throws {
+    func testADisabledItemIsListedLikeAnyOtherWithNoHint() throws {
         let sections = ShortcutList.menuSections(from: F.fixtureMenu())
         let archive = try XCTUnwrap(F.row("Archive", in: sections))
-        XCTAssertFalse(archive.isEnabled)
+        let reload = try XCTUnwrap(F.row("Reload", in: sections))
         XCTAssertEqual(archive.display, "⌘E")
-        XCTAssertTrue(try XCTUnwrap(F.row("Reload", in: sections)).isEnabled)
+        XCTAssertNil(archive.hint, "a help list is a reference: enabled state is never read")
+        XCTAssertEqual(archive.also, reload.also)
+    }
+
+    func testAContextDependentItemGetsItsHintFromItsActionWhetherEnabledOrNot() throws {
+        for enabled in [true, false] {
+            let menu = MainMenu.make(target: nil)
+            menu.autoenablesItems = false
+            func setEnabled(_ title: String) {
+                for top in menu.items { for item in top.submenu?.items ?? [] where item.title == title { item.isEnabled = enabled } }
+            }
+            ["Find\u{2026}", "Find Next", "Focus Staged Commands"].forEach(setEnabled)
+            let sections = ShortcutList.menuSections(from: menu)
+            XCTAssertEqual(F.row("Find\u{2026}", in: sections)?.hint, "in a terminal or plan", "enabled: \(enabled)")
+            XCTAssertEqual(F.row("Find Next", in: sections)?.hint, "in a terminal or plan", "enabled: \(enabled)")
+            XCTAssertEqual(F.row("Focus Staged Commands", in: sections)?.hint, "in a terminal", "enabled: \(enabled)")
+            XCTAssertNil(F.row("Show Sidebar", in: sections)?.hint, "an everywhere item has no hint")
+        }
+    }
+
+    func testAnFnFlaggedKeyEquivalentIsDrawnWithTheGlobeInsteadOfAsABareLetter() throws {
+        let menu = F.mainMenu([F.top(F.menu("Edit", [
+            F.item("Emoji & Symbols", "e", .function),
+            F.item("Fill", "f", [.function, .control]),
+            F.item("Plain E", "e", .command),
+        ]))])
+        let sections = ShortcutList.menuSections(from: menu)
+        let emoji = try XCTUnwrap(F.row("Emoji & Symbols", in: sections))
+        XCTAssertEqual(emoji.display, "\u{1F310}E")
+        XCTAssertEqual(emoji.spoken, "Globe E")
+        XCTAssertEqual(emoji.accessibilityLabel, "Emoji & Symbols, Globe E")
+        XCTAssertEqual(try XCTUnwrap(F.row("Fill", in: sections)).display, "\u{1F310}⌃F")
+        XCTAssertEqual(try XCTUnwrap(F.row("Plain E", in: sections)).display, "⌘E")
+        XCTAssertFalse(emoji.display == "E", "never a bare letter")
+    }
+
+    func testAnFnRowDoesNotClashWithTheSameKeysWithoutFn() {
+        let menu = F.mainMenu([F.top(F.menu("Edit", [F.item("Globe E", "e", .function), F.item("Plain E", "e", [])]))])
+        let rows = F.rows(ShortcutList.sections(mainMenu: menu, catalogue: []))
+        XCTAssertTrue(rows.allSatisfy { $0.also == nil })
     }
 
     func testHiddenItemsAndEverythingUnderHiddenMenusAreDropped() {
@@ -263,6 +302,24 @@ final class ShortcutListTests: XCTestCase {
         XCTAssertFalse(titles("cmd r").contains("Refresh All"))
     }
 
+    func testCmdDashRParsesAsAKeyCombination() {
+        XCTAssertEqual(titles("cmd-r"), ["Reload"])
+        XCTAssertEqual(titles("opt-cmd-r"), ["Refresh All"])
+        XCTAssertEqual(titles("shift+cmd+r"), ["Hard Reload"])
+        XCTAssertEqual(KeyShortcut.parseQuery("cmd--"), T.shortcut("-", [.command]), "⌘ and the minus key")
+    }
+
+    func testABareModifierWordMatchesRowsContainingThatModifier() {
+        let all = ShortcutList.filter(searchable, query: "ctrl")
+        let rows = F.rows(all)
+        XCTAssertTrue(rows.contains { $0.title == "Raw" }, "⌃U")
+        XCTAssertTrue(rows.contains { $0.title == "Everything" }, "⌃⌥⇧⌘↩ has control too")
+        XCTAssertFalse(rows.contains { $0.title == "Reload" }, "⌘R has no control")
+        XCTAssertTrue(F.rows(ShortcutList.filter(searchable, query: "opt")).contains { $0.title == "Refresh All" })
+        XCTAssertFalse(F.rows(ShortcutList.filter(searchable, query: "opt")).contains { $0.title == "Reload" })
+        XCTAssertTrue(F.rows(ShortcutList.filter(searchable, query: "cmd")).contains { $0.title == "Reload" })
+    }
+
     func testSearchDropsSectionsWithNoMatchingRows() {
         let result = ShortcutList.filter(searchable, query: "reload")
         XCTAssertEqual(result.map(\.title), ["File"])
@@ -305,6 +362,19 @@ final class ShortcutListTests: XCTestCase {
         XCTAssertNil(rows.first { $0.title == "Kick" }?.also, "a row with its own keys is not marked")
     }
 
+    func testAClashTheCatalogueDeclaresIsMarkedDeclaredAndAnUndeclaredOneIsNot() throws {
+        let menu = F.mainMenu([F.top(F.menu("Edit", [F.item("Find", "f", .command), F.item("Other", "k", .command)]))])
+        let sections = ShortcutList.sections(mainMenu: menu, catalogue: [
+            F.entry("In the box", "f", .command, "Box search", shadows: "Find"),
+            F.entry("In the box", "k", .command, "Box kick"),
+        ])
+        XCTAssertTrue(try XCTUnwrap(F.row("Box search", in: sections)).alsoIsDeclared)
+        XCTAssertTrue(try XCTUnwrap(F.row("Find", in: sections)).alsoIsDeclared)
+        let kick = try XCTUnwrap(F.row("Box kick", in: sections))
+        XCTAssertNotNil(kick.also)
+        XCTAssertFalse(kick.alsoIsDeclared, "an undeclared duplicate keeps the warning colour")
+    }
+
     func testTheSameKeysInDifferentCatalogueContextsDoNotConflict() {
         let sections = ShortcutList.sections(mainMenu: nil, catalogue: [
             F.entry("In the box", "j", .command, "Jump"),
@@ -325,7 +395,7 @@ final class ShortcutListTests: XCTestCase {
     func testConflictsIsTrueForMenuVersusAnyAndFalseForDifferentKeys() {
         let keys = T.shortcut("j", [.command])
         func row(_ section: String, catalogued: Bool, _ keys: KeyShortcut) -> ShortcutRow {
-            ShortcutRow(section: section, title: "t", keys: keys, isEnabled: true, isCatalogued: catalogued, also: nil)
+            ShortcutRow(section: section, title: "t", keys: keys, isCatalogued: catalogued, also: nil)
         }
         XCTAssertTrue(ShortcutList.conflicts(row("File", catalogued: false, keys), row("In the box", catalogued: true, keys)))
         XCTAssertTrue(ShortcutList.conflicts(row("In the box", catalogued: true, keys), row("In the box", catalogued: true, keys)))
