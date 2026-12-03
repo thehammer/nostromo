@@ -22,9 +22,9 @@ final class RunOutputView: NSView, TerminalPixelSource {
     private let scroll = NSScrollView(frame: .zero)
     private var heightConstraint: NSLayoutConstraint!
 
-    var text: String { textView.string }
+    var text: String { flush(); return textView.string }
     /// Characters in the view (tests bound this).
-    var textLength: Int { textView.textStorage?.length ?? 0 }
+    var textLength: Int { flush(); return textView.textStorage?.length ?? 0 }
 
     init(maxHeight: CGFloat = 220) {
         self.maxHeight = maxHeight
@@ -70,23 +70,53 @@ final class RunOutputView: NSView, TerminalPixelSource {
     private var newlines = 0
 
     func setText(_ text: String) {
+        pending = ""
         textView.string = ""
         newlines = 0
         append(text)
-        resize()
+        flush()
         textView.scrollToBeginningOfDocument(nil)
     }
 
-    /// Add `chunk` at the end, dropping the oldest lines past the ceiling. Follows the end when the view
-    /// was already at it.
+    /// Add `chunk` at the end, dropping the oldest lines past the ceiling. A frame costs O(frame): the text
+    /// waits in `pending` and reaches the text view in one edit at the end of the run-loop turn (or when
+    /// something reads the text), so a flood of frames is one layout, not one per frame. Follows the end when
+    /// the view was already at it.
     func append(_ chunk: String) {
-        guard !chunk.isEmpty, let storage = textView.textStorage else { return }
+        guard !chunk.isEmpty else { return }
+        pending += chunk
+        if pending.utf8.count > Self.characterCeiling { pending = Self.tail(of: pending) }
+        guard !flushScheduled else { return }
+        flushScheduled = true
+        DispatchQueue.main.async { [weak self] in self?.flush() }
+    }
+
+    private var pending = ""
+    private var flushScheduled = false
+
+    private func flush() {
+        flushScheduled = false
+        guard !pending.isEmpty, let storage = textView.textStorage else { return }
+        let chunk = pending
+        pending = ""
         let atEnd = isAtEnd
         storage.append(NSAttributedString(string: chunk, attributes: [.font: Self.font, .foregroundColor: Theme.fg]))
         newlines += Self.newlineCount(in: chunk)
         if storage.length > Self.characterCeiling { trim(storage) }
         resize()
         if atEnd { textView.scrollToEndOfDocument(nil) }
+    }
+
+    /// `text` cut to its last `liveLimit` bytes at a line boundary, for a pending buffer past the ceiling.
+    private static func tail(of text: String) -> String {
+        let drop = text.utf8.count - RunCommandStore.liveLimit
+        guard drop > 0 else { return text }
+        let start = text.utf8.index(text.utf8.startIndex, offsetBy: drop)
+        let cut = String(decoding: text.utf8[start...], as: UTF8.self)
+        if let newline = cut.firstIndex(of: "\n"), cut.distance(from: cut.startIndex, to: newline) < 4096 {
+            return String(cut[cut.index(after: newline)...])
+        }
+        return cut
     }
 
     private var isAtEnd: Bool {

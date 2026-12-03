@@ -88,7 +88,7 @@ final class RunResultCardView: NSView {
 
     func performCopyOutput() { copy(shownOutput) }
 
-    @objc private func togglePressed(_ sender: Any?) { store.setExpanded(runId, !isExpanded) }
+    @objc private func togglePressed(_ sender: Any?) { store.setExpanded(runId, !store.isExpanded(runId)) }
     @objc private func stopPressed(_ sender: Any?) { performStop(event: NSApp.currentEvent) }
     @objc private func copyCommandPressed(_ sender: Any?) { performCopyCommand() }
     @objc private func copyOutputPressed(_ sender: Any?) { performCopyOutput() }
@@ -389,7 +389,7 @@ final class RunCardsStackView: NSView {
         views = next
         for (i, view) in order.enumerated() {
             if stack.arrangedSubviews.indices.contains(i), stack.arrangedSubviews[i] === view { continue }
-            stack.removeArrangedSubview(view)
+            if stack.arrangedSubviews.contains(view) { stack.removeArrangedSubview(view) }
             stack.insertArrangedSubview(view, at: i)
         }
         // A width constraint needs both views in one hierarchy: after the insert.

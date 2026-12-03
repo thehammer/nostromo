@@ -70,11 +70,20 @@ final class RunCommandSheetTests: RunCommandTestCase {
     }
 
     func testRunIsCommandReturnAndCancelIsEscape() {
-        let r = makeSheet(RunStoreRig())
+        let rig = RunStoreRig()
+        let r = makeSheet(rig)
         XCTAssertEqual(r.sheet.runButton.title, "Run")
-        XCTAssertEqual(r.sheet.runButton.keyEquivalent, "\r")
-        XCTAssertEqual(r.sheet.runButton.keyEquivalentModifierMask.intersection(.deviceIndependentFlagsMask), [.command])
         XCTAssertEqual(r.sheet.cancelButton.keyEquivalent, "\u{1b}")
+        // ⌘Return is the window's key equivalent: the key event itself goes through the person-only gate.
+        r.sheet.editor.string = "echo one"
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command],
+                                     timestamp: ProcessInfo.processInfo.systemUptime,
+                                     windowNumber: r.window.windowNumber, context: nil,
+                                     characters: "\r", charactersIgnoringModifiers: "\r",
+                                     isARepeat: false, keyCode: 36)!
+        XCTAssertTrue(r.window.performKeyEquivalent(with: event))
+        XCTAssertEqual(rig.sent.starts.count, 1, "⌘Return runs the command")
+        XCTAssertEqual(rig.sent.starts.first?.script, "echo one")
     }
 
     func testAnOfferedCommandOpensPrefilledAndNamesWhoOfferedIt() {

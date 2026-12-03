@@ -31,7 +31,18 @@ final class RunCommandSheet: NSWindowController {
 
     private final class SheetWindow: NSWindow {
         var onCancel: (() -> Void)?
+        /// ⌘Return: told the key event itself, so the gate judges the very event that ran it.
+        var onCommandReturn: ((NSEvent) -> Void)?
         override func cancelOperation(_ sender: Any?) { onCancel?() }
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            let isReturn = event.keyCode == 36 || event.keyCode == 76
+            let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            if event.type == .keyDown, isReturn, modifiers == [.command], let onCommandReturn {
+                onCommandReturn(event)
+                return true
+            }
+            return super.performKeyEquivalent(with: event)
+        }
     }
 
     let editor = NSTextView(frame: .zero)
@@ -78,6 +89,7 @@ final class RunCommandSheet: NSWindowController {
         super.init(window: win)
         win.contentView = NSView(frame: NSRect(x: 0, y: 0, width: Self.contentWidth, height: 300))
         win.onCancel = { [weak self] in self?.cancelPressed(nil) }
+        win.onCommandReturn = { [weak self] event in self?.performRun(event: event) }
         focusLineText = "Focus: \(focusName)"
         directoryLineText = "Directory: \(cwd ?? Self.homeDirectoryLabel)"
         sourceLineText = source == .you ? nil : "Source: \(source.label)"
@@ -298,8 +310,7 @@ final class RunCommandSheet: NSWindowController {
 
         runButton.title = "Run"
         runButton.bezelStyle = .rounded
-        runButton.keyEquivalent = "\r"
-        runButton.keyEquivalentModifierMask = [.command]
+        runButton.toolTip = "Run (⌘Return)"
         runButton.target = self
         runButton.action = #selector(runPressed(_:))
         runButton.setAccessibilityIdentifier("run-run")
