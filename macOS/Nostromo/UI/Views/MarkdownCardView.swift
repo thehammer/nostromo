@@ -421,9 +421,11 @@ enum MarkdownRenderer {
 
     // MARK: - Links
 
-    /// `[text](target)`, one level of balanced parentheses in the target, no spaces in it.
+    /// `[text](target)`, one level of balanced parentheses in the target, no spaces in it. Bounded
+    /// (a label of at most 512 characters, a target of at most `TranscriptLinkPolicy.maxURLLength` plus
+    /// its scheme), so a wall of `[` in untrusted text cannot make the scan quadratic.
     private static let markdownLinkRegex = try? NSRegularExpression(
-        pattern: #"\[([^\]\n]*)\]\(((?:[^()\s]|\([^()\s]*\))*)\)"#)
+        pattern: #"\[([^\]\n]{0,512})\]\(((?:[^()\s]|\([^()\s]*\)){0,\#(TranscriptLinkPolicy.maxURLLength + 16)})\)"#)
 
     /// Replace each `[text](target)` whose target the policy allows with `text`, marked as a link.
     /// A disallowed target leaves the Markdown as literal text, and so does a link written inside

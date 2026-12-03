@@ -56,26 +56,64 @@ enum TranscriptLinkPolicy {
 
     // MARK: - Detection
 
+    /// The most characters a bare URL may have after its `scheme://`; a longer one is not linked at all
+    /// (not linked truncated either): an address that long is not one a person typed or can check.
+    static let maxURLLength = 2048
+
+    /// The most links `detect(in:)` returns for one text; the rest of the text stays plain.
+    static let maxLinksPerText = 200
+
     private static let urlRegex = try? NSRegularExpression(pattern: #"\bhttps?://[^\s<>"`]+"#, options: .caseInsensitive)
     private static let emailRegex = try? NSRegularExpression(
         pattern: #"(?<![\p{L}\p{N}._%+\-/:@])[A-Za-z0-9._%+\-]+@[\p{L}\p{N}\-]+(?:\.[\p{L}\p{N}\-]+)+"#)
 
+    /// Detection results by text: the same text is read on every render and every scroll into view.
+    private final class DetectionBox {
+        let found: [Detected]
+        init(_ found: [Detected]) { self.found = found }
+    }
+    private static let detectionCache: NSCache<NSString, DetectionBox> = {
+        let cache = NSCache<NSString, DetectionBox>()
+        cache.countLimit = 512
+        cache.totalCostLimit = 8_000_000
+        return cache
+    }()
+
     /// Bare `http(s)://` URLs and email addresses (linked as `mailto:`), in order, never overlapping.
     /// A trailing `.`, `,`, `;`, `:`, `!`, `?`, quote, or a closing bracket that has no opening one
     /// inside the URL, is punctuation around the URL and not part of it.
+    ///
+    /// Untrusted text, so the work is bounded: linear in the text (the result is cached per text), no
+    /// URL longer than `maxURLLength` after its scheme, at most `maxLinksPerText` links. A URL with a
+    /// user name or password in it (`https://github.com@evil.example/`) is not linked: the part a reader
+    /// takes for the host is not the host.
     static func detect(in text: String) -> [Detected] {
+        let key = text as NSString
+        if let cached = detectionCache.object(forKey: key) { return cached.found }
+        let found = scan(text)
+        detectionCache.setObject(DetectionBox(found), forKey: key, cost: key.length)
+        return found
+    }
+
+    private static func scan(_ text: String) -> [Detected] {
         let ns = text as NSString
         let full = NSRange(location: 0, length: ns.length)
         var found: [Detected] = []
 
-        urlRegex?.enumerateMatches(in: text, range: full) { match, _, _ in
+        urlRegex?.enumerateMatches(in: text, range: full) { match, _, stop in
             guard let match else { return }
+            if found.count >= maxLinksPerText { stop.pointee = true; return }
+            // The cap is on what follows "http://" or "https://", judged before any trimming.
+            let schemeLength = (ns.character(at: match.range.location + 4) | 0x20) == 0x73 ? 8 : 7
+            guard match.range.length - schemeLength <= maxURLLength else { return }
             let range = trimmedRange(match.range, in: ns)
             let candidate = ns.substring(with: range)
+            guard userinfoHost(inTarget: candidate) == nil else { return }
             if case .open = disposition(for: candidate) { found.append((range, candidate)) }
         }
-        emailRegex?.enumerateMatches(in: text, range: full) { match, _, _ in
+        emailRegex?.enumerateMatches(in: text, range: full) { match, _, stop in
             guard let match else { return }
+            if found.count >= maxLinksPerText { stop.pointee = true; return }
             let range = match.range
             if found.contains(where: { NSIntersectionRange($0.range, range).length > 0 }) { return }
             if tokenBefore(range.location, in: ns).contains("://") { return }
@@ -88,28 +126,88 @@ enum TranscriptLinkPolicy {
 
     // MARK: - Deceptive text
 
-    /// Visible text that parses as a URL, a bare host or an email address and names a different host
-    /// (case-insensitive, IDN-normalised, a leading `www.` ignored) or address than `target`.
+    /// The longest link text read for what it claims; a longer one is not a label, and asks.
+    static let maxClaimTextLength = 1024
+
+    /// Visible text that names a different place than `target`: a URL, a bare host or an email address
+    /// anywhere in it (`Sign in at github.com`) whose host (case-insensitive, IDN-normalised, trailing
+    /// dot and one leading `www.` ignored; otherwise the WHOLE host, never a part of it) or address
+    /// differs from the target's. Also true when the target itself hides its host behind a user name
+    /// (`https://github.com@evil.example/`), or a `mailto:` target reaches anyone but the one address shown.
     static func mismatch(visibleText: String, target: String) -> Bool {
+        let trimmedTarget = target.trimmingCharacters(in: .whitespaces)
+        // A user name or password before the host: whatever the text says, the real host is called out.
+        if userinfoHost(inTarget: trimmedTarget) != nil { return true }
         // Text that reorders itself (bidi override, embedding or isolate) can read as an address the
         // characters do not spell: the operator is asked.
         if visibleText.unicodeScalars.contains(where: { reorders($0) }) { return true }
-        // What the reader sees: no zero-width characters, no wrapping punctuation.
-        let visible = String(String.UnicodeScalarView(visibleText.unicodeScalars.filter { $0.properties.generalCategory != .format }))
-        let text = visible.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(wrappingPunctuation))
-        // The whole text as one claim, else any URL or address inside it (`[https://a.com/x ›](...)`).
-        let claims = claim(in: text).map { [$0] } ?? detect(in: text).compactMap { claim(in: $0.target) }
-        let trimmedTarget = target.trimmingCharacters(in: .whitespaces)
+        // A label this long is not a label.
+        guard visibleText.utf16.count <= maxClaimTextLength else { return true }
+        let text = readable(visibleText)
+        // Every word of the text is a claim of its own, and so is any URL or address found whole in it.
+        let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",;()[]{}<>\"|\u{2018}\u{2019}\u{201C}\u{201D}"))
+        let tokens = text.components(separatedBy: separators).map { $0.trimmingCharacters(in: wrappingPunctuation) }
+        // Text that writes a URL with a name before the host (`https://github.com@evil.example/`) is dressed
+        // as the name's site, whatever the target is.
+        if tokens.contains(where: { userinfoHost(inTarget: $0) != nil }) { return true }
+        let claims = tokens.compactMap { claim(in: $0) } + detect(in: text).compactMap { claim(in: $0.target) }
         return claims.contains { claim in
             switch claim {
             case .address(let said):
-                guard let addresses = mailAddresses(inTarget: trimmedTarget) else { return true }
-                return !addresses.contains(said)
+                guard let recipients = mailRecipients(inTarget: trimmedTarget) else { return true }
+                return recipients != [said]
             case .host(let said):
                 guard let host = webHost(inTarget: trimmedTarget) else { return true }
                 return comparableHost(host) != comparableHost(said)
             }
         }
+    }
+
+    /// The text as a reader takes it: no zero-width or other format characters, compatibility forms
+    /// folded (fullwidth letters and dots, the one-dot leader) and the ideographic full stops read as `.`.
+    private static func readable(_ text: String) -> String {
+        let visible = String(String.UnicodeScalarView(text.unicodeScalars.filter { $0.properties.generalCategory != .format }))
+        return visible.precomposedStringWithCompatibilityMapping
+            .replacingOccurrences(of: "\u{3002}", with: ".").replacingOccurrences(of: "\u{FF61}", with: ".")
+    }
+
+    /// For an `http(s)` target with a user name or password in it (`https://github.com@evil.example/`, or
+    /// the backslash form `https://github.com\@evil.example/`): the real host, the part after the last
+    /// `@`. nil for every other target.
+    static func userinfoHost(inTarget target: String) -> String? {
+        let trimmed = target.trimmingCharacters(in: .whitespaces)
+        guard let colon = trimmed.firstIndex(of: ":"), ["http", "https"].contains(trimmed[..<colon].lowercased()) else { return nil }
+        let rest = trimmed[trimmed.index(after: colon)...]
+        guard rest.hasPrefix("//") else { return nil }
+        let authority = rest.dropFirst(2).prefix { !"/?#".contains($0) }
+        guard authority.contains("@") || authority.contains("\\") else { return nil }
+        let afterAt = authority.split(separator: "@", omittingEmptySubsequences: false).last ?? ""
+        var host = String(afterAt.prefix { $0 != "\\" })
+        if let port = host.range(of: #":\d*$"#, options: .regularExpression) { host.removeSubrange(port) }
+        return host.lowercased()
+    }
+
+    /// Whether an `http(s)` target's host is `localhost`, an IP address in any spelling (`127.0.0.1`,
+    /// `2130706433`, `0x7f.1`, `[::1]`): the operator is asked before this opens.
+    static func isLocalOrIPLiteral(target: String) -> Bool {
+        guard case .open(let url) = disposition(for: target), url.scheme?.lowercased() != "mailto",
+              let host = host(of: url) else { return false }
+        let h = normalized(host)
+        if h == "localhost" || h.hasSuffix(".localhost") || h.contains(":") || h.hasPrefix("[") { return true }
+        // A host whose last label is a number is an IPv4 address (`0x7f.1`, `2130706433`).
+        guard let last = h.split(separator: ".", omittingEmptySubsequences: false).last, !last.isEmpty else { return false }
+        let digits = last.hasPrefix("0x") ? last.dropFirst(2) : last
+        let isHex = last.hasPrefix("0x")
+        return digits.isEmpty ? isHex : digits.allSatisfy { isHex ? $0.isHexDigit : $0.isASCII && $0.isNumber }
+    }
+
+    /// `text` as it may be shown to the operator: bidi controls, other format characters (zero-width,
+    /// joiners, soft hyphen) and control characters become U+FFFD, so none can reorder or hide the rest.
+    static func displayText(_ text: String) -> String {
+        String(String.UnicodeScalarView(text.unicodeScalars.map { scalar in
+            let category = scalar.properties.generalCategory
+            return category == .format || category == .control ? "\u{FFFD}" : scalar
+        }))
     }
 
     private static func reorders(_ scalar: Unicode.Scalar) -> Bool {
@@ -121,14 +219,28 @@ enum TranscriptLinkPolicy {
     /// The host as shown to the operator: Unicode, unless a label mixes scripts (Latin with Cyrillic or
     /// Greek, say), in which case the `xn--` (punycode) form, which cannot pass for the look-alike.
     static func displayHost(_ host: String) -> String {
-        // A host may arrive already in `xn--` form (the URL type can punycode it): look at what it says.
-        let lowered = normalized(host).split(separator: ".", omittingEmptySubsequences: false).map { label -> String in
+        let lowered = unicodeHost(host)
+        let mixes = lowered.split(separator: ".").contains { scripts(in: String($0)).count > 1 }
+        return mixes ? asciiHost(lowered) : lowered
+    }
+
+    /// The host spelled out in full for the operator: the host, and for a non-ASCII one its `xn--` form
+    /// beside it. nil for a `mailto:` target (the address is the target) and anything that does not open.
+    static func hostNote(forTarget target: String) -> String? {
+        guard case .open(let url) = disposition(for: target), url.scheme?.lowercased() != "mailto",
+              let host = host(of: url) else { return nil }
+        let unicode = unicodeHost(host)
+        let ascii = asciiHost(unicode)
+        return unicode == ascii ? ascii : "\(unicode) (\(ascii))"
+    }
+
+    /// The host in Unicode: any `xn--` label (the URL type can punycode a host) decoded, lowercased.
+    private static func unicodeHost(_ host: String) -> String {
+        normalized(host).split(separator: ".", omittingEmptySubsequences: false).map { label -> String in
             let s = String(label)
             guard s.hasPrefix("xn--"), let decoded = Punycode.decode(String(s.dropFirst(4))) else { return s }
             return decoded
         }.joined(separator: ".")
-        let mixes = lowered.split(separator: ".").contains { scripts(in: String($0)).count > 1 }
-        return mixes ? asciiHost(lowered) : lowered
     }
 
     /// What the hover shows for `url`: its address with the host through `displayHost`, and where the
@@ -212,12 +324,23 @@ enum TranscriptLinkPolicy {
         return host(of: url)
     }
 
-    private static func mailAddresses(inTarget target: String) -> Set<String>? {
+    /// Everyone a `mailto:` target would write to: the address list plus any `cc` and `bcc`, lowercased.
+    private static func mailRecipients(inTarget target: String) -> Set<String>? {
         guard case .open(let url) = disposition(for: target), url.scheme?.lowercased() == "mailto" else { return nil }
         let rest = String(url.absoluteString.dropFirst("mailto:".count))
-        let list = rest.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
-        let decoded = list.removingPercentEncoding ?? list
-        return Set(decoded.split(separator: ",").map { $0.lowercased() })
+        let parts = rest.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        func list(_ raw: String) -> [String] {
+            (raw.removingPercentEncoding ?? raw).split(separator: ",").map { $0.lowercased() }
+        }
+        var recipients = Set(list(parts.first.map(String.init) ?? ""))
+        if parts.count == 2 {
+            for field in parts[1].split(separator: "&") {
+                let pair = field.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                guard pair.count == 2, ["cc", "bcc"].contains(pair[0].lowercased()) else { continue }
+                recipients.formUnion(list(String(pair[1])))
+            }
+        }
+        return recipients
     }
 
     // MARK: - mailto
@@ -271,7 +394,8 @@ enum TranscriptLinkPolicy {
 
     private static func isControlOrSpace(_ scalar: Unicode.Scalar) -> Bool {
         scalar.value < 0x21 || scalar.value == 0x7F || CharacterSet.whitespacesAndNewlines.contains(scalar)
-            || CharacterSet.controlCharacters.contains(scalar) || (0x200B...0x200F).contains(scalar.value)
+            || CharacterSet.controlCharacters.contains(scalar) || scalar.properties.generalCategory == .format
+            || (0x200B...0x200F).contains(scalar.value) || scalar.value == 0x61C
             || (0x202A...0x202E).contains(scalar.value) || (0x2066...0x2069).contains(scalar.value)
     }
 
@@ -284,19 +408,25 @@ enum TranscriptLinkPolicy {
         return text.substring(with: NSRange(location: start, length: index - start))
     }
 
-    /// `range` without the sentence punctuation that trails a URL.
+    /// `range` without the sentence punctuation that trails a URL. One pass: the brackets are counted
+    /// once, then the end walks back, so the time is linear however many closers trail the URL.
     private static func trimmedRange(_ range: NSRange, in text: NSString) -> NSRange {
-        var end = range.location + range.length
-        let pairs: [Character: Character] = [")": "(", "]": "[", "}": "{"]
+        var opens: [unichar: Int] = [0x28: 0, 0x5B: 0, 0x7B: 0]    // ( [ {
+        var closes: [unichar: Int] = [0x29: 0, 0x5D: 0, 0x7D: 0]   // ) ] }
+        for index in range.location..<NSMaxRange(range) {
+            let unit = text.character(at: index)
+            if opens[unit] != nil { opens[unit, default: 0] += 1 } else if closes[unit] != nil { closes[unit, default: 0] += 1 }
+        }
+        let openerFor: [unichar: unichar] = [0x29: 0x28, 0x5D: 0x5B, 0x7D: 0x7B]
+        let punctuation = Set(".,;:!?'\"*_".utf16)
+        var end = NSMaxRange(range)
         while end > range.location {
-            let piece = text.substring(with: NSRange(location: range.location, length: end - range.location))
-            guard let last = piece.last else { break }
-            if ".,;:!?'\"*_".contains(last) {
-                end -= (String(last) as NSString).length
-            } else if let opener = pairs[last] {
-                let opens = piece.filter { $0 == opener }.count
-                let closes = piece.filter { $0 == last }.count
-                if closes > opens { end -= 1 } else { break }
+            let last = text.character(at: end - 1)
+            if punctuation.contains(last) {
+                end -= 1
+            } else if let opener = openerFor[last], closes[last, default: 0] > opens[opener, default: 0] {
+                closes[last, default: 0] -= 1
+                end -= 1
             } else {
                 break
             }

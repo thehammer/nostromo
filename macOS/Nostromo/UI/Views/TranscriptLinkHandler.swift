@@ -29,14 +29,26 @@ final class TranscriptLinkHandler {
                   event: NSEvent? = NSApp.currentEvent) -> Bool {
         guard case .open(let url) = TranscriptLinkPolicy.disposition(forLink: link),
               isPerson(event, control: view) else { return true }
-        // The link's own text, then the text read around it: either one claiming another place asks first.
-        let deceptive = [visibleText, readAs].compactMap { $0 }.first {
-            TranscriptLinkPolicy.mismatch(visibleText: $0, target: url.absoluteString)
+        // Asked first: a user name before the host; the link's own text, then the text read around it,
+        // naming another place; a local or numeric address.
+        let target = url.absoluteString
+        let said = [visibleText, readAs].compactMap { $0 }.first {
+            TranscriptLinkPolicy.mismatch(visibleText: $0, target: target)
         }
-        if let visibleText = deceptive {
+        let reason: LinkMismatchSheet.Prompt.Reason?
+        if let realHost = TranscriptLinkPolicy.userinfoHost(inTarget: target) {
+            reason = .userinfo(realHost: realHost)
+        } else if said != nil {
+            reason = .textDiffers
+        } else if TranscriptLinkPolicy.isLocalOrIPLiteral(target: target) {
+            reason = .localAddress
+        } else {
+            reason = nil
+        }
+        if let reason {
             // No window to hang the sheet on: nothing opens.
             guard let window = view.window else { return true }
-            let prompt = LinkMismatchSheet.Prompt(visibleText: visibleText, target: url.absoluteString)
+            let prompt = LinkMismatchSheet.Prompt(visibleText: said ?? visibleText ?? target, target: target, reason: reason)
             presenter(prompt, window) { [weak self, weak view] open, decidingEvent, control in
                 guard open, let self, let gateControl = control ?? view,
                       self.isPerson(decidingEvent, control: gateControl) else { return }

@@ -6,10 +6,41 @@ import AppKit
 enum LinkMismatchSheet {
 
     struct Prompt: Equatable {
+        /// Why the operator is asked.
+        enum Reason: Equatable {
+            /// The text names a different place than the target.
+            case textDiffers
+            /// The target has a user name or password in front of its real host.
+            case userinfo(realHost: String)
+            /// The target is `localhost` or a numeric address.
+            case localAddress
+        }
+
         let visibleText: String
         let target: String
+        var reason: Reason = .textDiffers
 
-        var message: String { "The link text says \(visibleText) but opens \(target)" }
+        /// Every string is shown through `TranscriptLinkPolicy.displayText`, so a bidi override or an
+        /// invisible character in the text cannot reorder the rest of the message; the target has a
+        /// line of its own and is the last thing said.
+        var message: String {
+            let text = TranscriptLinkPolicy.displayText(visibleText)
+            let place = TranscriptLinkPolicy.displayText(target)
+            switch reason {
+            case .textDiffers:
+                return "The link text says \(text)\nbut opens\n\(place)"
+            case .userinfo(let realHost):
+                return "The address starts with a name before the real site, \(TranscriptLinkPolicy.displayText(realHost)).\n"
+                    + "The link text says \(text)\nbut opens\n\(place)"
+            case .localAddress:
+                return "This link goes to an address on this computer or a numeric address\n\(place)"
+            }
+        }
+
+        /// The host in full (for a non-ASCII host, its `xn--` form beside it); nil when the target has none.
+        var hostLine: String? {
+            TranscriptLinkPolicy.hostNote(forTarget: target).map { "Host: " + TranscriptLinkPolicy.displayText($0) }
+        }
     }
 
     static let cancelTitle = "Cancel"
@@ -21,7 +52,8 @@ enum LinkMismatchSheet {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = prompt.message
-        alert.informativeText = "Open it only if you trust the address it goes to."
+        alert.informativeText = [prompt.hostLine, "Open it only if you trust the address it goes to."]
+            .compactMap { $0 }.joined(separator: "\n")
         let cancel = alert.addButton(withTitle: cancelTitle)
         cancel.keyEquivalent = "\r"
         let open = alert.addButton(withTitle: openTitle)

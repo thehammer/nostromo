@@ -324,7 +324,7 @@ final class TranscriptLinkClickTests: MouseQueueTestCase {
         XCTAssertTrue(r.opened.isEmpty, "nothing opens before the operator says Open")
         XCTAssertEqual(r.sheets.count, 1)
         XCTAssertEqual(r.sheets.first?.prompt.message,
-                       "The link text says https://github.com/x but opens https://evil.example/x")
+                       "The link text says https://github.com/x\nbut opens\nhttps://evil.example/x")
         XCTAssertTrue(r.sheets.first?.window === r.window)
     }
 
@@ -355,7 +355,7 @@ final class TranscriptLinkClickTests: MouseQueueTestCase {
         click(r)
         XCTAssertTrue(r.opened.isEmpty)
         XCTAssertEqual(r.sheets.first?.prompt.message,
-                       "The link text says ops@example.com but opens mailto:other@example.com")
+                       "The link text says ops@example.com\nbut opens\nmailto:other@example.com")
         r.sheets.first?.decide(true, human(r), nil)
         XCTAssertEqual(r.opened, [url("mailto:other@example.com")])
     }
@@ -387,7 +387,7 @@ final class TranscriptLinkClickTests: MouseQueueTestCase {
         XCTAssertEqual(alert.buttons.map(\.title), ["Cancel", "Open"])
         XCTAssertEqual(alert.buttons[0].keyEquivalent, "\r", "Return must cancel")
         XCTAssertEqual(alert.buttons[1].keyEquivalent, "", "Return must never open")
-        XCTAssertEqual(alert.messageText, "The link text says https://github.com/x but opens https://evil.example/x")
+        XCTAssertEqual(alert.messageText, "The link text says https://github.com/x\nbut opens\nhttps://evil.example/x")
         XCTAssertEqual(prompt.message, alert.messageText)
     }
 
@@ -723,7 +723,7 @@ final class TranscriptLinkClickTests: MouseQueueTestCase {
         r.card.activateFocusedLink(event: returnKey(r))
         XCTAssertTrue(r.opened.isEmpty)
         XCTAssertEqual(r.sheets.first?.prompt.message,
-                       "The link text says https://github.com/x but opens https://evil.example/x")
+                       "The link text says https://github.com/x\nbut opens\nhttps://evil.example/x")
         r.sheets.first?.decide(true, returnKey(r), nil)
         XCTAssertEqual(r.opened, [url("https://evil.example/x")])
     }
