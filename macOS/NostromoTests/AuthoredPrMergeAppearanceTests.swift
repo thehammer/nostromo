@@ -664,19 +664,21 @@ final class AuthoredPrMergeAppearanceTests: XCTestCase {
 
     private static let conflictsReason = "Has merge conflicts: update the branch"
 
-    private static func conflictingModel(conflicts: Bool = true, checked: Date? = APT.t0.addingTimeInterval(-300)) -> AuthoredPrRowModel {
-        var pr = MF.readyPr(123, title: title, baseRef: "slash-commands-0",
+    private static func conflictingModel(conflicts: Bool = true, checked: Date? = APT.t0.addingTimeInterval(-300),
+                                         group: AuthoredPrGroup = .ready, handoff: Bool = false) -> AuthoredPrRowModel {
+        var pr = MF.readyPr(123, title: title, baseRef: "slash-commands-0", group: group,
                             checks: AuthoredPrChecks(state: .passing, passed: 9),
                             review: AuthoredPrReview(state: .approved, logins: (1...10).map { "reviewer-login-\($0)" }),
                             owner: APT.motherOwner(), conflicts: conflicts, conflictsCheckedAt: checked)
         pr.newComments = 1234
         pr.unresolvedThreads = 12
-        return AuthoredPrsPresentation.row(pr, chip: "owner/name", now: APT.t0, perri: true, merge: true)
+        return AuthoredPrsPresentation.row(pr, chip: "owner/name", now: APT.t0, handoff: handoff, perri: true, merge: true)
     }
 
-    private func eachConflictRendering(_ model: AuthoredPrRowModel, _ body: (Rendered) -> Void) {
+    private func eachConflictRendering(_ model: AuthoredPrRowModel, widths: [CGFloat] = AuthoredPrMergeAppearanceTests.widths,
+                                       _ body: (Rendered) -> Void) {
         for appearance in Self.appearances {
-            for width in Self.widths {
+            for width in widths {
                 guard let r = render(.ready, width: width, appearance: appearance, model: model) else { continue }
                 body(r)
             }
@@ -752,5 +754,123 @@ final class AuthoredPrMergeAppearanceTests: XCTestCase {
         r.host.layoutSubtreeIfNeeded()
         XCTAssertTrue(r.row.conflictsLabel.isHidden)
         XCTAssertNil(r.row.conflictsLabel.toolTip)
+    }
+
+    // MARK: - Tell beside a disabled Merge
+
+    private static let tellWidths: [CGFloat] = [320, 480, 900]
+
+    /// The label's alignment rect: where the constraints put it (a control's frame reaches past it by its insets).
+    private func aligned(_ r: Rendered, _ view: NSView) -> NSRect {
+        let frame = r.rect(view), insets = view.alignmentRectInsets
+        return NSRect(x: frame.minX + insets.left, y: frame.minY, width: frame.width - insets.left - insets.right, height: frame.height)
+    }
+
+    func testAConflictingReadyRowOffersTellBesideItsDisabledMergeWithoutOverlap() throws {
+        let model = Self.conflictingModel(handoff: true)
+        XCTAssertNotNil(model.tellButton, "precondition: the model carries Tell")
+        XCTAssertNotNil(model.mergeButton, "precondition: and the disabled Merge")
+        let plainModel = Self.conflictingModel()
+        eachConflictRendering(model, widths: Self.tellWidths) { r in
+            XCTAssertFalse(r.row.tellButton.isHidden, "\(r.context): Tell is shown")
+            XCTAssertEqual(r.row.tellButton.title, "Tell Cody", r.context)
+            XCTAssertTrue(r.row.tellButton.isEnabled, "\(r.context): Tell works")
+            XCTAssertFalse(r.row.mergeButton.isHidden, "\(r.context): Merge is shown")
+            XCTAssertFalse(r.row.mergeButton.isEnabled, "\(r.context): and off")
+            // The row keeps its height and its right edge.
+            XCTAssertEqual(r.row.frame.height, AuthoredPrRowView.rowHeight, accuracy: 0.5, "\(r.context): height")
+            XCTAssertEqual(r.row.fittingSize.height, AuthoredPrRowView.rowHeight, accuracy: 0.5, "\(r.context): fitting height")
+            XCTAssertEqual(aligned(r, r.row.mergeButton).maxX, r.width - AuthoredPrRowView.sidePadding, accuracy: 0.5,
+                           "\(r.context): Merge keeps the right edge")
+            // Tell sits just left of Merge; nothing overlaps.
+            let tell = r.rect(r.row.tellButton), merge = r.rect(r.row.mergeButton)
+            XCTAssertLessThanOrEqual(aligned(r, r.row.tellButton).maxX, aligned(r, r.row.mergeButton).minX + 0.5, "\(r.context): Tell is left of Merge")
+            XCTAssertFalse(tell.intersects(merge), "\(r.context): Tell overlaps Merge")
+            XCTAssertGreaterThanOrEqual(tell.minX, 0, r.context)
+            XCTAssertGreaterThanOrEqual(r.row.tellButton.frame.width, r.row.tellButton.fittingSize.width - 0.5,
+                                        "\(r.context): Tell is not squeezed")
+            let conflicts = r.rect(r.row.conflictsLabel), perri = r.rect(r.row.perriLabel)
+            for (name, rect) in [("Tell", tell), ("Merge", merge)] {
+                XCTAssertFalse(conflicts.intersects(rect), "\(r.context): the Conflicts badge overlaps \(name)")
+                XCTAssertFalse(perri.intersects(rect), "\(r.context): the Perri badge overlaps \(name)")
+            }
+            XCTAssertFalse(conflicts.intersects(perri), "\(r.context): the badges overlap")
+            // The lines on the left give way: none runs into Tell.
+            XCTAssertLessThanOrEqual(r.rect(r.row.checksLabel).maxX, tell.minX + 0.5, "\(r.context): the checks line runs into Tell")
+            assertWhole(r, r.row.conflictsLabel, "the Conflicts badge")
+            assertWhole(r, r.row.perriLabel, "the Perri badge")
+        }
+        // Same height and right edge as the same row without Tell.
+        for appearance in Self.appearances {
+            for width in Self.tellWidths {
+                guard let with = render(.ready, width: width, appearance: appearance, model: model),
+                      let without = render(.ready, width: width, appearance: appearance, model: plainModel) else { continue }
+                XCTAssertEqual(with.row.frame.height, without.row.frame.height, accuracy: 0.5, with.context)
+                XCTAssertEqual(aligned(with, with.row.mergeButton).maxX, aligned(without, without.row.mergeButton).maxX,
+                               accuracy: 0.5, "\(with.context): the right edge")
+                XCTAssertTrue(without.row.tellButton.isHidden, "\(with.context): no Tell without the hand-off")
+            }
+        }
+    }
+
+    func testVoiceOverReachesBothTellAndTheDisabledMergeAndMergeStillSaysWhy() {
+        eachConflictRendering(Self.conflictingModel(handoff: true), widths: [380]) { r in
+            let children = (r.row.accessibilityChildren() ?? []).compactMap { $0 as? NSButton }
+            XCTAssertTrue(children.contains { $0 === r.row.tellButton }, "\(r.context): Tell is reachable")
+            XCTAssertTrue(children.contains { $0 === r.row.mergeButton }, "\(r.context): Merge is reachable")
+            XCTAssertEqual(r.row.tellButton.accessibilityLabel(), "Tell Cody about PR 123", r.context)
+            XCTAssertTrue(r.row.mergeButton.accessibilityLabel()?.hasSuffix(Self.conflictsReason) == true,
+                          "\(r.context): Merge still says why: \(r.row.mergeButton.accessibilityLabel() ?? "nil")")
+            XCTAssertEqual(r.row.mergeButton.toolTip, Self.conflictsReason, r.context)
+            XCTAssertTrue(r.model.accessibilityLabel.contains("has merge conflicts"), "\(r.context): \(r.model.accessibilityLabel)")
+            XCTAssertTrue((r.row.accessibilityCustomActions() ?? []).allSatisfy { $0.name != "Merge" }, "\(r.context): no Merge action while off")
+        }
+    }
+
+    func testAReadyRowWithoutConflictsKeepsMergeAlone() {
+        // The daemon (and the model) never give such a row Tell; and a model that did still shows Merge only.
+        let clean = Self.conflictingModel(conflicts: false, handoff: true)
+        XCTAssertNil(clean.tellButton, "precondition: a ready row is not fixable")
+        var both = Self.conflictingModel(handoff: true)
+        both.conflictsBadge = nil
+        XCTAssertNotNil(both.tellButton, "precondition: this model carries both")
+        for model in [clean, both] {
+            eachConflictRendering(model, widths: Self.tellWidths) { r in
+                XCTAssertTrue(r.row.tellButton.isHidden, "\(r.context): Tell stays hidden beside a Merge that is not for a conflict")
+                XCTAssertFalse(r.row.mergeButton.isHidden, r.context)
+                XCTAssertEqual(aligned(r, r.row.mergeButton).maxX, r.width - AuthoredPrRowView.sidePadding, accuracy: 0.5, r.context)
+                XCTAssertFalse((r.row.accessibilityChildren() ?? []).contains { ($0 as? NSButton) === r.row.tellButton }, r.context)
+            }
+        }
+    }
+
+    func testAConflictingWaitingRowShowsTheBadgeAndAVisibleTellAtTheRightEdge() throws {
+        let model = Self.conflictingModel(group: .waiting, handoff: true)
+        XCTAssertNil(model.mergeButton, "precondition: a waiting row has no Merge")
+        XCTAssertNotNil(model.conflictsBadge, "precondition")
+        eachConflictRendering(model, widths: Self.tellWidths) { r in
+            XCTAssertFalse(r.row.conflictsLabel.isHidden, "\(r.context): the badge")
+            XCTAssertEqual(r.row.conflictsLabel.stringValue, "Conflicts", r.context)
+            XCTAssertFalse(r.row.tellButton.isHidden, "\(r.context): Tell is visible")
+            XCTAssertEqual(r.row.tellButton.title, "Tell Cody", r.context)
+            XCTAssertTrue(r.row.mergeButton.isHidden, "\(r.context): no Merge")
+            XCTAssertEqual(aligned(r, r.row.tellButton).maxX, r.width - AuthoredPrRowView.sidePadding, accuracy: 0.5,
+                           "\(r.context): Tell is at the right edge")
+            XCTAssertEqual(r.row.frame.height, AuthoredPrRowView.rowHeight, accuracy: 0.5, "\(r.context): height")
+            XCTAssertFalse(r.rect(r.row.conflictsLabel).intersects(r.rect(r.row.tellButton)), "\(r.context): the badge overlaps Tell")
+            assertWhole(r, r.row.conflictsLabel, "the Conflicts badge")
+        }
+    }
+
+    func testTellReturnsToTheRowsEdgeWhenAConflictingReadyRowStopsBeingReady() {
+        guard let r = render(.ready, width: 480, appearance: Self.appearances[0], model: Self.conflictingModel(handoff: true)) else { return }
+        XCTAssertLessThan(aligned(r, r.row.tellButton).maxX, r.width - AuthoredPrRowView.sidePadding - 40, "precondition: beside Merge")
+        r.row.configure(Self.conflictingModel(group: .waiting, handoff: true))
+        r.host.layoutSubtreeIfNeeded()
+        XCTAssertTrue(r.row.mergeButton.isHidden)
+        XCTAssertEqual(aligned(r, r.row.tellButton).maxX, r.width - AuthoredPrRowView.sidePadding, accuracy: 0.5)
+        r.row.configure(Self.conflictingModel(handoff: true))
+        r.host.layoutSubtreeIfNeeded()
+        XCTAssertLessThan(aligned(r, r.row.tellButton).maxX, aligned(r, r.row.mergeButton).minX + 0.5)
     }
 }

@@ -1,0 +1,348 @@
+// NostromoKit — ActWire.swift
+//
+// The Act tier's frames as a paired device decodes them (device Act, phase 2): the grant offer,
+// the tier, the result of each action, the three frames of a routed attach that tell where a
+// question, an approval stall and the focus's device gate stand, and the `sent_from` a turn carries.
+// Mirrors `src/ipc/protocol.rs` and `src/ipc/act/mod.rs`; the golden frames in
+// `tests/fixtures/hosts/act/` are the ground truth.
+//
+// Every enum here decodes an unknown value to its own `unknown` case and never fails the frame: a
+// newer daemon's word costs the client a feature, not the connection. A client reads an unknown tier
+// as "no Act", an unknown question state as "answer it on the host", an unknown refusal as a
+// failure it cannot name.
+
+import Foundation
+
+// MARK: - Tier and alert
+
+/// Where a device's Act grant stands (`ActTier`). Unknown is never Act.
+public enum ActTier: String, Equatable {
+    case watch
+    /// A raise is open: the device is still on Watch until it confirms.
+    case pending
+    case act
+    case unknown
+
+    init(wire: String?) { self = wire.flatMap(ActTier.init(rawValue:)) ?? .unknown }
+}
+
+/// Why Act changed under the device (`ActAlert`).
+public enum ActAlert: String, Equatable {
+    /// Two devices answered one raise: Act was voided.
+    case contested
+    /// The raise was not confirmed in time.
+    case lapsed
+    case unknown
+
+    init(wire: String) { self = ActAlert(rawValue: wire) ?? .unknown }
+}
+
+/// `device_act_offer`: sign the grant bytes and confirm before `expiresAt`.
+public struct DeviceActOfferWire: Equatable {
+    public let grantId: String
+    public let challenge: String
+    public let expiresAt: Date?
+}
+
+/// `device_act_state`: the device's own grant. `serverTimeMs` is the primary's clock, the base of
+/// `ActClock`.
+public struct DeviceActStateWire: Equatable {
+    public let tier: ActTier
+    public let keyId: String?
+    public let hostsAccepted: [String]
+    public let serverTimeMs: UInt64
+    public let alert: ActAlert?
+}
+
+// MARK: - Result of an action
+
+/// `ActState`: where one action stands.
+public enum ActResultState: String, Equatable {
+    case received
+    case queued
+    case delivered
+    case takenBack = "taken_back"
+    case stopped
+    case notRunning = "not_running"
+    case refused
+    case answered
+    case answeredElsewhere = "answered_elsewhere"
+    case lost
+    /// Status only: the satellite never received this id. The literal wire value `"unknown"`.
+    case neverReceived = "unknown"
+    /// A state this build does not know. The message stays IN DOUBT: it is not "never received".
+    case unrecognized
+
+    init(wire: String) { self = ActResultState(rawValue: wire) ?? .unrecognized }
+}
+
+/// `ActRefusal`: why an action was refused (or, with `lost`, why it is in doubt).
+public enum ActRefusalReason: String, Equatable {
+    case notAct = "not_act"
+    case revoked
+    case notAccepted = "not_accepted"
+    case badProof = "bad_proof"
+    case expired
+    case clockSkew = "clock_skew"
+    case rateLimited = "rate_limited"
+    case hostUnreachable = "host_unreachable"
+    case egressMetadata = "egress_metadata"
+    case focusClosed = "focus_closed"
+    case notAnswerable = "not_answerable"
+    case tooLong = "too_long"
+    case slashCommand = "slash_command"
+    case fileMention = "file_mention"
+    case stoppedOnHost = "stopped_on_host"
+    case sessionEnded = "session_ended"
+    case mayHaveReached = "may_have_reached"
+    case malformed
+    case unknown
+
+    init(wire: String) { self = ActRefusalReason(rawValue: wire) ?? .unknown }
+}
+
+/// `device_act_result`. `reason` only with `refused` (and `may_have_reached` with `lost`); `by`
+/// and `choice` with `answered` and `answered_elsewhere`.
+public struct DeviceActResultWire: Equatable {
+    public let actionId: String
+    public let host: String
+    public let state: ActResultState
+    public let reason: ActRefusalReason?
+    public let atMs: UInt64
+    public let serverTimeMs: UInt64
+    public let by: String?
+    public let choice: String?
+
+    public init(actionId: String, host: String, state: ActResultState, reason: ActRefusalReason? = nil,
+                atMs: UInt64 = 0, serverTimeMs: UInt64 = 0, by: String? = nil, choice: String? = nil) {
+        self.actionId = actionId
+        self.host = host
+        self.state = state
+        self.reason = reason
+        self.atMs = atMs
+        self.serverTimeMs = serverTimeMs
+        self.by = by
+        self.choice = choice
+    }
+}
+
+// MARK: - Routed attach: questions, stalls, the gate
+
+/// Names one question of a turn: the `AskUserQuestion` call's id (nil for a card without one), the
+/// turn, and the block's index.
+public struct QuestionKey: Hashable {
+    public let toolUseId: String?
+    public let turnId: String
+    public let blockIndex: Int
+
+    public init(toolUseId: String?, turnId: String, blockIndex: Int) {
+        self.toolUseId = toolUseId
+        self.turnId = turnId
+        self.blockIndex = blockIndex
+    }
+}
+
+/// Where a question stands (`QuestionState`).
+public enum QuestionState: Equatable {
+    /// Unanswered. `answerable`: a device may answer it; otherwise it reads "Answer it on <host>".
+    case open(answerable: Bool)
+    case answered(by: String, choice: String?)
+    /// A held question ended without an answer.
+    case closed
+    /// A state this client does not know: read as "answer it on the host".
+    case unknown
+}
+
+public struct SessionQuestionStateWire: Equatable {
+    public let tag: String
+    public let host: String?
+    public let key: QuestionKey
+    public let state: QuestionState
+}
+
+/// Where a tool-permission prompt stands (`StallState`). No verb changes it.
+public enum StallState: String, Equatable {
+    case waiting
+    case approved
+    case denied
+    case unknown
+
+    init(wire: String) { self = StallState(rawValue: wire) ?? .unknown }
+}
+
+public struct SessionApprovalStallWire: Equatable {
+    public let tag: String
+    public let host: String?
+    public let stallId: String
+    public let tool: String
+    public let target: String
+    public let state: StallState
+}
+
+// MARK: - Sent from a device
+
+/// What kind of device sent a message (`DeviceKind`).
+public enum SentFromDeviceKind: String, Codable, Equatable {
+    case iphone
+    case ipad
+    case satellite
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = SentFromDeviceKind(rawValue: raw) ?? .unknown
+    }
+}
+
+/// `Turn.sent_from`: the device a turn's message was sent from.
+public struct SentFrom: Codable, Equatable {
+    public let deviceName: String
+    public let deviceKind: SentFromDeviceKind
+
+    public init(deviceName: String, deviceKind: SentFromDeviceKind) {
+        self.deviceName = deviceName
+        self.deviceKind = deviceKind
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case deviceName = "device_name"
+        case deviceKind = "device_kind"
+    }
+}
+
+/// The `note_kind`s a device's action adds to a transcript.
+public enum ActNoteKind {
+    public static let sentFromDevice = "sent_from_device"
+    public static let stoppedFromDevice = "stopped_from_device"
+}
+
+// MARK: - Decoding
+
+extension ServerMsg {
+    private struct OfferWrapper: Decodable {
+        let grant_id: String
+        let challenge: String
+        let expires_at: String?
+    }
+    private struct StateWrapper: Decodable {
+        let tier: String?
+        let key_id: String?
+        let hosts_accepted: [String]?
+        let server_time_ms: UInt64?
+        let alert: String?
+    }
+    private struct ResultWrapper: Decodable {
+        let action_id: String
+        let host: String
+        let state: String
+        let reason: String?
+        let at_ms: UInt64?
+        let server_time_ms: UInt64?
+        let by: String?
+        let choice: String?
+    }
+    private struct QuestionStateWrapper: Decodable {
+        let tag: String
+        let host: String?
+        let tool_use_id: String?
+        let turn_id: String
+        let block_index: UInt32
+        let state: QuestionStateBody
+
+        enum CodingKeys: String, CodingKey { case tag, host, tool_use_id, turn_id, block_index, state }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            tag = try c.decode(String.self, forKey: .tag)
+            host = try c.decodeIfPresent(String.self, forKey: .host)
+            tool_use_id = try c.decodeIfPresent(String.self, forKey: .tool_use_id)
+            turn_id = try c.decode(String.self, forKey: .turn_id)
+            // A negative or oversized index fails this frame's decoding; it must not trap later.
+            block_index = try c.decode(UInt32.self, forKey: .block_index)
+            // A state of a shape this client does not know is `unknown`, not a failed frame.
+            state = (try? c.decode(QuestionStateBody.self, forKey: .state)) ?? QuestionStateBody()
+        }
+    }
+    private struct QuestionStateBody: Decodable {
+        var kind: String?
+        var answerable: Bool?
+        var by: String?
+        var choice: String?
+
+        init() {}
+
+        enum CodingKeys: String, CodingKey { case kind, answerable, by, choice }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            kind = try? c.decodeIfPresent(String.self, forKey: .kind)
+            answerable = try? c.decodeIfPresent(Bool.self, forKey: .answerable)
+            by = try? c.decodeIfPresent(String.self, forKey: .by)
+            choice = try? c.decodeIfPresent(String.self, forKey: .choice)
+        }
+    }
+    private struct StallWrapper: Decodable {
+        let tag: String
+        let host: String?
+        let stall_id: String
+        let tool: String
+        let target: String
+        let state: String
+    }
+    private struct GateWrapper: Decodable {
+        let tag: String
+        let open: Bool
+    }
+
+    /// The Act frames; `nil` for any other type string. A frame of these types that is malformed
+    /// is `.unknown`, never a throw.
+    static func decodeActFrame(type_: String, data: Data) -> ServerMsg? {
+        let dec = JSONDecoder()
+        switch type_ {
+        case "device_act_offer":
+            guard let m = try? dec.decode(OfferWrapper.self, from: data) else { return .unknown }
+            return .deviceActOffer(DeviceActOfferWire(
+                grantId: m.grant_id, challenge: m.challenge,
+                expiresAt: HostInfoWire.parseTimestamp(m.expires_at)))
+        case "device_act_state":
+            guard let m = try? dec.decode(StateWrapper.self, from: data) else { return .unknown }
+            return .deviceActState(DeviceActStateWire(
+                tier: ActTier(wire: m.tier), keyId: m.key_id, hostsAccepted: m.hosts_accepted ?? [],
+                serverTimeMs: m.server_time_ms ?? 0, alert: m.alert.map(ActAlert.init(wire:))))
+        case "device_act_result":
+            guard let m = try? dec.decode(ResultWrapper.self, from: data) else { return .unknown }
+            return .deviceActResult(DeviceActResultWire(
+                actionId: m.action_id, host: m.host, state: ActResultState(wire: m.state),
+                reason: m.reason.map(ActRefusalReason.init(wire:)), atMs: m.at_ms ?? 0,
+                serverTimeMs: m.server_time_ms ?? 0, by: m.by, choice: m.choice))
+        case "session_question_state":
+            guard let m = try? dec.decode(QuestionStateWrapper.self, from: data) else { return .unknown }
+            let state: QuestionState
+            switch m.state.kind {
+            case "open":
+                // Not said to be answerable is not answerable.
+                state = .open(answerable: m.state.answerable ?? false)
+            case "answered":
+                state = .answered(by: m.state.by ?? "", choice: m.state.choice)
+            case "closed":
+                state = .closed
+            default:
+                state = .unknown
+            }
+            return .sessionQuestionState(SessionQuestionStateWire(
+                tag: m.tag, host: m.host,
+                key: QuestionKey(toolUseId: m.tool_use_id, turnId: m.turn_id, blockIndex: Int(m.block_index)),
+                state: state))
+        case "session_approval_stall":
+            guard let m = try? dec.decode(StallWrapper.self, from: data) else { return .unknown }
+            return .sessionApprovalStall(SessionApprovalStallWire(
+                tag: m.tag, host: m.host, stallId: m.stall_id, tool: m.tool, target: m.target,
+                state: StallState(wire: m.state)))
+        case "session_device_gate":
+            guard let m = try? dec.decode(GateWrapper.self, from: data) else { return .unknown }
+            return .sessionDeviceGate(tag: m.tag, open: m.open)
+        default:
+            return nil
+        }
+    }
+}

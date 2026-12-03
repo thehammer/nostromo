@@ -134,8 +134,8 @@ extension AuthoredPrsPresentation {
 
     // MARK: Badge
 
-    /// Perri's verdict on `pr` as a badge; nil when there is none worth showing (no verdict, one this build does not
-    /// know, a non-approval of an older version, or a PR that is not open).
+    /// The `Conflicts` badge for a PR GitHub reports as conflicting with its base: a tooltip that names the base
+    /// and when it was checked, and a spoken label. The caller decides whether the PR gets one (open and conflicting).
     public static func conflictsBadge(_ pr: AuthoredPr, timeZone: TimeZone = .current) -> AuthoredPrConflictsBadge {
         let base = pr.baseRef ?? "the base branch"
         let checked = pr.conflictsCheckedAt.map { " (checked \(clock($0, timeZone: timeZone)))" } ?? ""
@@ -145,6 +145,8 @@ extension AuthoredPrsPresentation {
             accessibilityLabel: "Has merge conflicts")
     }
 
+    /// Perri's verdict on `pr` as a badge; nil when there is none worth showing (no verdict, one this build does not
+    /// know, a non-approval of an older version, or a PR that is not open).
     public static func perriBadge(_ pr: AuthoredPr, now: Date) -> AuthoredPrPerriBadge? {
         guard pr.lifecycle == .open, let perri = pr.perri else { return nil }
         let when = perri.at.map { " \(age(from: $0, now: now)) ago" } ?? ""

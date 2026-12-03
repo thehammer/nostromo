@@ -1065,9 +1065,78 @@ mod slice2 {
         ]
     }
 
+    /// The same text twice: decomposed (`e` + U+0301) and composed (U+00E9). They look the same
+    /// and are different bytes; a signer that normalised either would sign the other's bytes.
+    pub const TEXT_NFD: &str = "cafe\u{301}";
+    pub const TEXT_NFC: &str = "caf\u{e9}";
+
+    /// The grant bytes written out from the contract (not from the daemon), for the offer fixture's
+    /// grant id and challenge and the key's id.
+    fn grant_canonical(key: &Key) -> String {
+        format!(
+            "nostromo-act-grant/1\n{DEVICE}\n{}\n{}\n{}",
+            grant_id(),
+            challenge(),
+            key.key_id()
+        )
+    }
+
+    /// `test_key.pub.json`: its `grant_signature` is made by the golden code's own signer (random
+    /// for every signing), so the committed one is VERIFIED with the daemon's own grant check, and
+    /// everything else is compared byte for byte.
+    pub fn check_key_file() {
+        let name = "test_key.pub.json";
+        let fresh = public_key_file();
+        if updating() {
+            return check(name, &fresh);
+        }
+        let committed: Value = serde_json::from_str(&read(name)).expect("decodes");
+        let key = Key::fixed(KEY_A_PKCS8);
+        let public = PublicKey::parse(&key.public_b64()).unwrap();
+        let canon = committed["grant_canonical"]
+            .as_str()
+            .expect("grant_canonical");
+        assert_eq!(
+            canon.as_bytes(),
+            nostromo::ipc::act::proof::grant_bytes(
+                DEVICE,
+                &grant_id(),
+                &challenge(),
+                &key.key_id()
+            )
+            .unwrap()
+            .as_slice(),
+            "{name}: the daemon's grant bytes are the contract's"
+        );
+        assert!(
+            nostromo::ipc::act::proof::verify(
+                &public,
+                canon.as_bytes(),
+                committed["grant_signature"]
+                    .as_str()
+                    .expect("grant_signature")
+            ),
+            "{name}: grant_signature does not verify under the test key with the daemon's check"
+        );
+        let unsigned = |v: &Value| -> String {
+            let mut v = v.clone();
+            v["grant_signature"] = json!(SIGNATURE_PLACEHOLDER);
+            rendered(&v)
+        };
+        assert_eq!(unsigned(&committed), unsigned(&fresh), "{name}");
+    }
+
     pub fn public_key_file() -> Value {
         let key = Key::fixed(KEY_A_PKCS8);
         json!({
+            "grant_id": grant_id(),
+            "challenge": challenge(),
+            "grant_canonical": grant_canonical(&key),
+            "grant_signature": key.proof_for(DEVICE, &grant_id(), &challenge()),
+            "text_nfd": TEXT_NFD,
+            "text_nfc": TEXT_NFC,
+            "send_canonical_nfd": canonical("send", SEND_ID, TEXT_NFD.as_bytes()),
+            "send_canonical_nfc": canonical("send", SEND_ID, TEXT_NFC.as_bytes()),
             "device_id": DEVICE,
             "host": HOST,
             "public_key": key.public_b64(),
@@ -2093,7 +2162,7 @@ async fn slice_2_frames_match_their_committed_golden_files() {
     for (name, msg) in slice2::signed_envelopes() {
         slice2::check_signed(name, &msg);
     }
-    slice2::check("test_key.pub.json", &slice2::public_key_file());
+    slice2::check_key_file();
     slice2::check("device_act_status.json", &slice2::status_msg());
     let mut server = slice2::results();
     server.extend(slice2::transcript());
@@ -2141,6 +2210,35 @@ async fn slice_2_frames_match_their_committed_golden_files() {
     have.retain(|n| !slice2::slice3::NAMES.contains(&n.as_str()));
     have.sort();
     assert_eq!(have, slice2::names(&server), "a stale or unlisted fixture");
+}
+
+#[test]
+fn the_unicode_goldens_are_the_daemons_signed_bytes_for_text_exactly_as_written() {
+    let k = slice2::public_key_file();
+    let nfd = k["send_canonical_nfd"].as_str().unwrap();
+    let nfc = k["send_canonical_nfc"].as_str().unwrap();
+    assert_ne!(nfd, nfc, "decomposed and composed text are different bytes");
+    for (text, canon) in [(slice2::TEXT_NFD, nfd), (slice2::TEXT_NFC, nfc)] {
+        let msg = ClientMsg::DeviceActSend {
+            host: slice2::HOST.into(),
+            tag: "cody-1".into(),
+            text: text.into(),
+            proof: nostromo::ipc::act::ActProof {
+                action_id: "6f1b0f6e-6f0c-4a39-8d55-0c4b1f0a9a11".into(),
+                created_at_ms: 1_795_000_000_000,
+                sig: String::new(),
+            },
+        };
+        let action = nostromo::ipc::act::rules::Action::of(&msg).expect("a signed action");
+        assert_eq!(
+            String::from_utf8(
+                nostromo::ipc::act::rules::signed_bytes(&action, slice2::DEVICE, slice2::HOST)
+                    .unwrap()
+            )
+            .unwrap(),
+            canon
+        );
+    }
 }
 
 #[test]

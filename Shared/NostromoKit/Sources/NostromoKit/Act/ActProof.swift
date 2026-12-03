@@ -1,0 +1,140 @@
+// NostromoKit — ActProof.swift
+//
+// The canonical bytes a device signs for the Act tier, byte for byte the daemon's
+// (`src/ipc/act/proof.rs`), and the clock they are stamped with. The golden test recomputes the
+// daemon's own fixtures from these.
+//
+//   grant:  "nostromo-act-grant/1\n{device_id}\n{grant_id}\n{challenge}\n{key_id}"
+//   action: "nostromo-act/1\n{kind}\n{device_id}\n{host}\n{tag}\n{action_id}\n{created_at_ms}\n{base64url(sha256(body))}"
+//
+// Every field that goes into the bytes is refused when it holds a control character, so two
+// different field lists cannot encode to the same bytes.
+
+import Foundation
+import CryptoKit
+
+public enum ActProofError: Error, Equatable {
+    /// A field holds a control character.
+    case controlCharacter
+}
+
+/// Which signed action a frame is: the `kind` in its canonical bytes.
+public enum ActKind: String, Equatable {
+    case send
+    case stop
+    case answer
+}
+
+public enum ActProof {
+
+    public static func grantBytes(deviceId: String, grantId: String, challenge: String,
+                                  keyId: String) throws -> Data {
+        let text = try "nostromo-act-grant/1\n\(clean(deviceId))\n\(clean(grantId))\n\(clean(challenge))\n\(clean(keyId))"
+        return Data(text.utf8)
+    }
+
+    public static func actionBytes(kind: ActKind, deviceId: String, host: String, tag: String,
+                                   actionId: String, createdAtMs: UInt64, body: Data) throws -> Data {
+        let text = try "nostromo-act/1\n\(kind.rawValue)\n\(clean(deviceId))\n\(clean(host))\n\(clean(tag))\n\(clean(actionId))\n\(createdAtMs)\n\(bodyHash(body))"
+        return Data(text.utf8)
+    }
+
+    /// `base64url(sha256(body))`, no padding.
+    public static func bodyHash(_ body: Data) -> String {
+        base64url(Data(SHA256.hash(data: body)))
+    }
+
+    /// `send`: the text, UTF-8.
+    public static func sendBody(text: String) -> Data { Data(text.utf8) }
+
+    /// `stop`: the turn id, or nothing.
+    public static func stopBody(turnId: String?) -> Data { Data((turnId ?? "").utf8) }
+
+    /// `answer`: `"{tool_use_id or ''}\n{turn_id}\n{block_index}\n{option_index}\n{option_label}"`.
+    public static func answerBody(toolUseId: String?, turnId: String, blockIndex: Int, optionIndex: Int,
+                                  optionLabel: String) -> Data {
+        Data("\(toolUseId ?? "")\n\(turnId)\n\(blockIndex)\n\(optionIndex)\n\(optionLabel)".utf8)
+    }
+
+    static func base64url(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    private static func clean(_ field: String) throws -> String {
+        if field.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) {
+            throw ActProofError.controlCharacter
+        }
+        return field
+    }
+}
+
+/// A lowercase UUID v4, the form the daemon accepts as an action id.
+public enum ActionID {
+    public static func new() -> String { UUID().uuidString.lowercased() }
+}
+
+/// The key's names on the wire and on screen, from its X9.63 public point (65 bytes).
+public enum ActFingerprint {
+    /// The first 16 characters of base64url(SHA-256(x963)): names a key on the wire.
+    public static func keyId(_ x963: Data) -> String {
+        String(ActProof.bodyHash(x963).prefix(16))
+    }
+
+    /// What a human compares: the first 64 bits of SHA-256(x963) as 16 upper-case hex digits in four
+    /// groups (`4F2A 91C3 7B10 E5D2`). The same string the Mac, the CLI and every frame show.
+    public static func display(_ x963: Data) -> String {
+        let hex = SHA256.hash(data: x963).prefix(8).map { String(format: "%02X", $0) }.joined()
+        return stride(from: 0, to: hex.count, by: 4).map { i in
+            let start = hex.index(hex.startIndex, offsetBy: i)
+            return String(hex[start..<hex.index(start, offsetBy: 4)])
+        }.joined(separator: " ")
+    }
+}
+
+/// The time an action is stamped with and the time it is held to.
+///
+/// `createdAtMs()` is the primary's time: the offset from the last `server_time_ms` the primary
+/// sent, carried forward by the monotonic clock (so a wall-clock jump after the sync changes
+/// nothing). Before any sync it is the device's own wall clock. The 110 s rule uses monotonic
+/// instants only (`now()`), never the wall clock.
+public final class ActClock {
+    /// The longest an action may wait, from the tap, before the phone refuses to transmit it. The
+    /// daemon's own expiry is two minutes on its clock.
+    public static let transmitWindow: Duration = .seconds(110)
+
+    private let wallMs: () -> UInt64
+    private let monotonic: () -> ContinuousClock.Instant
+    private var anchor: (serverMs: UInt64, at: ContinuousClock.Instant)?
+
+    public init(wallMs: @escaping () -> UInt64 = { UInt64(max(0, Date().timeIntervalSince1970 * 1000)) },
+                monotonic: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }) {
+        self.wallMs = wallMs
+        self.monotonic = monotonic
+    }
+
+    /// The monotonic now.
+    public func now() -> ContinuousClock.Instant { monotonic() }
+
+    /// Time of the primary, from `server_time_ms` in a frame just received.
+    public func sync(serverTimeMs: UInt64) {
+        guard serverTimeMs > 0 else { return }
+        anchor = (serverTimeMs, monotonic())
+    }
+
+    /// Milliseconds since the epoch on the primary's clock.
+    public func createdAtMs() -> UInt64 {
+        guard let anchor else { return wallMs() }
+        let elapsed = monotonic() - anchor.at
+        let (seconds, attoseconds) = elapsed.components
+        let ms = max(0, seconds * 1000 + attoseconds / 1_000_000_000_000_000)
+        return anchor.serverMs + UInt64(ms)
+    }
+
+    /// Whether `tappedAt` is still within the transmit window.
+    public func isWithinWindow(since tappedAt: ContinuousClock.Instant) -> Bool {
+        monotonic() - tappedAt < Self.transmitWindow
+    }
+}

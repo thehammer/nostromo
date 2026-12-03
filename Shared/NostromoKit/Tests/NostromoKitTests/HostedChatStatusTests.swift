@@ -275,4 +275,82 @@ final class HostedChatStatusTests: XCTestCase {
                                       result: (content: "[output on kobe]", isError: false), host: "studio")
         XCTAssertFalse(other.outputTruncated, "only this host's stand-in")
     }
+
+    // MARK: - Act tier: stalls and open questions (slice 4)
+
+    func testAWaitingStallTakesPrecedenceWhateverTheStateAndWhateverTheOpenQuestion() {
+        for state in [SessionState.idle, .midTurn, .crashed, .awaitingPermission] {
+            XCTAssertEqual(
+                HostedChatStatus.statusText(state: state, turns: [], hasPendingDecision: false,
+                                            waitingStallHost: "studio"),
+                "Waiting for approval on studio", "\(state)")
+        }
+        XCTAssertEqual(
+            HostedChatStatus.statusText(state: nil, turns: [], hasPendingDecision: false, waitingStallHost: "studio"),
+            "Waiting for approval on studio")
+        XCTAssertEqual(
+            HostedChatStatus.statusText(state: .awaitingPermission, turns: [], hasPendingDecision: true,
+                                        waitingStallHost: "studio", hasOpenQuestion: true),
+            "Waiting for approval on studio", "only the host can answer a permission prompt")
+        XCTAssertEqual(
+            HostedChatStatus.statusText(state: .midTurn, turns: [turn(blocks: [call("Bash")])],
+                                        hasPendingDecision: false, waitingStallHost: "kobe"),
+            "Waiting for approval on kobe", "the host is named, not hard-coded")
+    }
+
+    func testAnOpenQuestionADeviceMayAnswerSaysWaitingForYou() {
+        for state in [SessionState.idle, .midTurn, .crashed] {
+            XCTAssertEqual(
+                HostedChatStatus.statusText(state: state, turns: [], hasPendingDecision: false,
+                                            hasOpenQuestion: true),
+                "Waiting for you", "\(state)")
+        }
+        XCTAssertEqual(
+            HostedChatStatus.statusText(state: nil, turns: [], hasPendingDecision: false, hasOpenQuestion: true),
+            "Waiting for you")
+    }
+
+    func testTheStatusIsUnchangedWhenTheNewParametersAreLeftAtTheirDefaults() {
+        let turns = [turn(blocks: [.text("on it"), call("Bash")])]
+        XCTAssertEqual(HostedChatStatus.statusText(state: .midTurn, turns: turns, hasPendingDecision: false),
+                       "Running Bash")
+        XCTAssertEqual(HostedChatStatus.statusText(state: .midTurn, turns: [], hasPendingDecision: false), "Thinking")
+        XCTAssertEqual(HostedChatStatus.statusText(state: .idle, turns: [], hasPendingDecision: false), "Idle")
+        XCTAssertEqual(HostedChatStatus.statusText(state: .crashed, turns: [], hasPendingDecision: false),
+                       "Stopped unexpectedly")
+        XCTAssertNil(HostedChatStatus.statusText(state: nil, turns: [], hasPendingDecision: false))
+        XCTAssertEqual(HostedChatStatus.statusText(state: .awaitingPermission, turns: [], hasPendingDecision: false),
+                       "Waiting for you")
+        XCTAssertEqual(
+            HostedChatStatus.statusText(state: .idle, turns: [], hasPendingDecision: false, waitingStallHost: nil,
+                                        hasOpenQuestion: false),
+            "Idle", "nil and false are the defaults")
+    }
+
+    // MARK: - Act tier: copy (slice 4)
+
+    func testTheActTiersChatSentencesAreExactlyThePRDsFinalCopy() {
+        XCTAssertEqual(HostedChatCopy.waitingForApproval("studio"), "Waiting for approval on studio")
+        XCTAssertEqual(HostedChatCopy.stallBody(tool: "Bash", target: "git", host: "studio"),
+                       "Claude wants to run Bash: git. Approve it on studio.")
+        XCTAssertEqual(HostedChatCopy.approvedOnHost("studio"), "Approved on studio")
+        XCTAssertEqual(HostedChatCopy.deniedOnHost("studio"), "Denied on studio")
+        XCTAssertEqual(HostedChatCopy.answered(on: "Ada's iPhone", choice: "SQLite"),
+                       "Answered on Ada's iPhone: SQLite")
+        XCTAssertEqual(HostedChatCopy.sendingUnlocked, "Sending unlocked")
+        XCTAssertEqual(HostedChatCopy.lock, "Lock")
+        XCTAssertEqual(HostedChatCopy.hostNotAccepted("studio", device: "Ada's iPhone"),
+                       "studio has not accepted this Ada's iPhone")
+        XCTAssertEqual(HostedChatCopy.stoppedFrom("Ada's iPhone"), "Stopped from Ada's iPhone")
+    }
+
+    func testTheActTiersSentencesNameTheHostAndTheDeviceTheyAreGiven() {
+        XCTAssertEqual(HostedChatCopy.waitingForApproval("kobe"), "Waiting for approval on kobe")
+        XCTAssertEqual(HostedChatCopy.approvedOnHost("kobe"), "Approved on kobe")
+        XCTAssertEqual(HostedChatCopy.deniedOnHost("kobe"), "Denied on kobe")
+        XCTAssertEqual(HostedChatCopy.answered(on: "studio", choice: "Postgres"), "Answered on studio: Postgres")
+        XCTAssertEqual(HostedChatCopy.hostNotAccepted("kobe", device: "Ada's iPad"),
+                       "kobe has not accepted this Ada's iPad")
+        XCTAssertEqual(HostedChatCopy.stoppedFrom("Ada's iPad"), "Stopped from Ada's iPad")
+    }
 }

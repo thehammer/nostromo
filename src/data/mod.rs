@@ -5,6 +5,7 @@
 //! `nostromd` and the MCP tools read the latest value on demand.
 
 pub mod authored_prs;
+pub mod calendar_monitor;
 pub mod dirty_file;
 pub mod file_source;
 pub mod fred_accounts;

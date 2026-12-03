@@ -701,6 +701,26 @@ final class AuthoredPrsConflictsPresentationTests: XCTestCase {
         XCTAssertNotNil(P.row(p, now: now, handoff: true).tellButton)
     }
 
+    func testAConflictingReadyRowCarriesBothTellAndADisabledMerge() throws {
+        let owner = AuthoredPrOwner(kind: .motherJob, tag: "focus-cody", name: "Cody in Nostromo", jobId: "a1b2c3")
+        let p = conflicting(group: .ready, owner: owner)
+        let m = P.row(p, now: now, handoff: true, perri: true, merge: true)
+        XCTAssertEqual(m.tellButton?.title, "Tell Cody")
+        let merge = try XCTUnwrap(m.mergeButton)
+        XCTAssertFalse(merge.isEnabled)
+        XCTAssertEqual(merge.reason, "Has merge conflicts: update the branch")
+        XCTAssertNotNil(m.conflictsBadge)
+    }
+
+    func testAReadyRowThatIsNotConflictingHasNoTell() {
+        let owner = AuthoredPrOwner(kind: .motherJob, tag: "focus-cody", name: "Cody in Nostromo", jobId: "a1b2c3")
+        var p = pr(group: .ready)
+        p.owner = owner
+        let m = P.row(p, now: now, handoff: true, perri: true, merge: true)
+        XCTAssertNil(m.tellButton)
+        XCTAssertNil(m.conflictsBadge)
+    }
+
     func testAConflictingReadyRowIsFixable() {
         XCTAssertTrue(P.isFixable(conflicting(group: .ready)))
     }
