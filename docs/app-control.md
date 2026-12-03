@@ -61,6 +61,9 @@ arrives. If a `nostromo-app` call times out, that is the likely cause; one real
 click in the app window releases it. (`AppControlMouse` in
 `AppControlProtocol.swift` is the implementation and is unit-tested.)
 
+A `click` on a link in the conversation opens nothing outside the QA instance: links open only for a person
+(`HumanGesture.permit`; see `docs/transcript-links.md`).
+
 Select text with `drag`, e.g. across a paragraph, then `key c --mod cmd` to copy:
 
     bin/nostromo-app drag 300 400 --to 700 420
@@ -82,7 +85,8 @@ superview up to the window's content view) and `window`:
 - `window`: `isKeyWindow`, `appIsActive` and the `firstResponder` class.
 
 If a paragraph will not select, the first entry of `chain` should be the card's
-`NSTextView` with `isSelectable: true` and a non-zero frame. Anything else (a
+text view (`MarkdownCardTextView`, an `NSTextView` subclass, reported by its own class name) with
+`isSelectable: true` and a non-zero frame. Anything else (a
 card, a stack, an overlay) is the view eating the click. `drag` clamps `--steps`
 to 1...200.
 
