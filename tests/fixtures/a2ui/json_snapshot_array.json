@@ -1,0 +1,98 @@
+{
+  "type": "pane_content",
+  "tag": "notes-1",
+  "pane_id": "notes",
+  "content": {
+    "kind": "json_snapshot",
+    "value": [
+      "first",
+      2,
+      true,
+      null,
+      {
+        "k": "v"
+      },
+      [
+        "x",
+        "y"
+      ]
+    ],
+    "interface": {
+      "version": 1,
+      "messages": [
+        {
+          "createSurface": {
+            "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+            "surfaceId": "notes"
+          },
+          "version": "1.0"
+        },
+        {
+          "updateComponents": {
+            "components": [
+              {
+                "children": {
+                  "componentId": "row",
+                  "path": "/rows"
+                },
+                "component": "List",
+                "id": "root"
+              },
+              {
+                "@catalogId": "https://github.com/thehammer/hudson/catalogs/instruments/v1/catalog.json",
+                "component": "KeyValueRow",
+                "id": "row",
+                "key": {
+                  "@path": "key"
+                },
+                "value": {
+                  "@path": "value"
+                }
+              }
+            ],
+            "surfaceId": "notes"
+          },
+          "version": "1.0"
+        },
+        {
+          "updateDataModel": {
+            "surfaceId": "notes",
+            "value": {
+              "rows": [
+                {
+                  "key": "0",
+                  "value": "first"
+                },
+                {
+                  "key": "1",
+                  "value": "2"
+                },
+                {
+                  "key": "2",
+                  "value": "true"
+                },
+                {
+                  "key": "3",
+                  "value": "null"
+                },
+                {
+                  "key": "4",
+                  "value": "{k: v}"
+                },
+                {
+                  "key": "5",
+                  "value": "[x, y]"
+                }
+              ]
+            }
+          },
+          "version": "1.0"
+        }
+      ]
+    }
+  },
+  "author": {
+    "tag": "notes-1",
+    "local_only": false
+  }
+}

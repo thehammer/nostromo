@@ -1,0 +1,112 @@
+{
+  "type": "pane_content",
+  "tag": "notes-1",
+  "pane_id": "notes",
+  "content": {
+    "kind": "json_snapshot",
+    "value": {
+      "deep": {
+        "a": {
+          "k": {
+            "j": 0
+          }
+        },
+        "b": [
+          {
+            "x": [
+              true,
+              null
+            ],
+            "y": 1
+          },
+          "s"
+        ]
+      },
+      "empty_array": [],
+      "empty_object": {},
+      "list_of_lists": [
+        [
+          1,
+          2
+        ],
+        [
+          3,
+          [
+            4,
+            5
+          ]
+        ],
+        []
+      ]
+    },
+    "interface": {
+      "version": 1,
+      "messages": [
+        {
+          "createSurface": {
+            "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+            "surfaceId": "notes"
+          },
+          "version": "1.0"
+        },
+        {
+          "updateComponents": {
+            "components": [
+              {
+                "children": {
+                  "componentId": "row",
+                  "path": "/rows"
+                },
+                "component": "List",
+                "id": "root"
+              },
+              {
+                "@catalogId": "https://github.com/thehammer/hudson/catalogs/instruments/v1/catalog.json",
+                "component": "KeyValueRow",
+                "id": "row",
+                "key": {
+                  "@path": "key"
+                },
+                "value": {
+                  "@path": "value"
+                }
+              }
+            ],
+            "surfaceId": "notes"
+          },
+          "version": "1.0"
+        },
+        {
+          "updateDataModel": {
+            "surfaceId": "notes",
+            "value": {
+              "rows": [
+                {
+                  "key": "deep",
+                  "value": "{a: {k: {j: 0}}, b: [{x: [true, null], y: 1}, s]}"
+                },
+                {
+                  "key": "empty_array",
+                  "value": "[]"
+                },
+                {
+                  "key": "empty_object",
+                  "value": "{}"
+                },
+                {
+                  "key": "list_of_lists",
+                  "value": "[[1, 2], [3, [4, 5]], []]"
+                }
+              ]
+            }
+          },
+          "version": "1.0"
+        }
+      ]
+    }
+  },
+  "author": {
+    "tag": "notes-1",
+    "local_only": false
+  }
+}

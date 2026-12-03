@@ -1,0 +1,66 @@
+{
+  "type": "pane_content",
+  "tag": "notes-1",
+  "pane_id": "notes",
+  "content": {
+    "kind": "json_snapshot",
+    "value": "just one string",
+    "interface": {
+      "version": 1,
+      "messages": [
+        {
+          "createSurface": {
+            "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+            "surfaceId": "notes"
+          },
+          "version": "1.0"
+        },
+        {
+          "updateComponents": {
+            "components": [
+              {
+                "children": {
+                  "componentId": "row",
+                  "path": "/rows"
+                },
+                "component": "List",
+                "id": "root"
+              },
+              {
+                "@catalogId": "https://github.com/thehammer/hudson/catalogs/instruments/v1/catalog.json",
+                "component": "KeyValueRow",
+                "id": "row",
+                "key": {
+                  "@path": "key"
+                },
+                "value": {
+                  "@path": "value"
+                }
+              }
+            ],
+            "surfaceId": "notes"
+          },
+          "version": "1.0"
+        },
+        {
+          "updateDataModel": {
+            "surfaceId": "notes",
+            "value": {
+              "rows": [
+                {
+                  "key": "value",
+                  "value": "just one string"
+                }
+              ]
+            }
+          },
+          "version": "1.0"
+        }
+      ]
+    }
+  },
+  "author": {
+    "tag": "notes-1",
+    "local_only": false
+  }
+}

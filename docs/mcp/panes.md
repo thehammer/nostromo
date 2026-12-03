@@ -1343,6 +1343,21 @@ Content payload shape:
 { "type": "json_snapshot", "value": { ... } }
 ```
 
+A `json_snapshot` is drawn as keys and values and **kept with the pane** (A2UI
+slice 1, `docs/prds/a2ui-adoption.md`). The daemon builds an A2UI v1.0
+described interface from `value` (`src/a2ui/`: a `List` of `KeyValueRow`s) and
+sends it on the frame as `content.interface` next to `value`; an older client
+ignores it and draws `value`. The content is stored under
+`~/.nostromo/pane-content/` (one file per pane, mode `0600`, named by a hash)
+with its author's stamp and a version, and is replayed to a device that
+attaches later, to the app after a relaunch and after a daemon restart. Its
+audience is the stricter of the pane's focus and the author's focus (T7), also
+on replay and after a restart. It is dropped when the pane is removed, the
+focus is removed or its panes are reset, a source is bound to the pane, or
+other content is set there. Over 1 MB of drawn data the call is refused with
+`too_large`; nothing is broadcast or changed. `text`, `pr_list`, `loading` and
+`error` content is not kept.
+
 ### `nostromo.set_pane_layout({ view_id, ratios })`
 
 `view_id` must be the caller's own focus (`not_your_focus` otherwise).

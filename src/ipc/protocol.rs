@@ -657,7 +657,14 @@ pub enum PaneContentWire {
     /// Plain/markdown/mono text.
     Text { text: String },
     /// A structured JSON snapshot the client renders generically.
-    JsonSnapshot { value: serde_json::Value },
+    JsonSnapshot {
+        value: serde_json::Value,
+        /// The described interface the daemon built from `value` (A2UI v1.0).
+        /// Absent from an older daemon; an older client ignores it and draws
+        /// `value` as before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interface: Option<DescribedInterfaceWire>,
+    },
     /// A typed list of PR queue items, rendered by `PerriPRRow`.
     PrList { items: Vec<PrListItem> },
     /// Transient loading state — agent signals "I'm refreshing this pane"
@@ -1092,6 +1099,20 @@ pub struct PaneAddress {
     /// One short human-readable phrase explaining why this was shown.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub reason: Option<String>,
+}
+
+/// One A2UI described interface as the daemon holds it: its current state,
+/// never a history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DescribedInterfaceWire {
+    /// The daemon's version of this interface. Strictly increasing within a
+    /// daemon run across every pane; persisted with the content; bumped only
+    /// when the built interface changes.
+    pub version: u64,
+    /// A2UI v1.0 agent-to-renderer messages, in order: createSurface,
+    /// updateComponents, updateDataModel. A renderer that already shows the
+    /// same first two applies the third only.
+    pub messages: Vec<serde_json::Value>,
 }
 
 /// Who authored the content of a `ServerMsg::PaneContent`, and whether that
@@ -5759,6 +5780,7 @@ mod tests {
             pane_id: "jobs".into(),
             content: PaneContentWire::JsonSnapshot {
                 value: serde_json::json!({ "jobs": [1, 2, 3] }),
+                interface: None,
             },
             freshness: None,
             address: None,

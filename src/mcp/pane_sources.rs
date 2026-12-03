@@ -162,7 +162,7 @@ pub(crate) fn broadcast_loading_if_first_paint_as(
 // ── replay / restart repaint (D3, D8) ───────────────────────────────────────
 
 /// One `ServerMsg::PaneContent` per live binding, with current content and
-/// freshness — used for attach replay ([`crate::ipc::pane_registry::PaneContentProvider`])
+/// freshness, then one per kept agent snapshot — used for attach replay ([`crate::ipc::pane_registry::PaneContentProvider`])
 /// and by `nostromd.rs` to repaint every bound pane once at daemon startup,
 /// before [`run_pane_source_broadcaster`]'s own reactive loop begins.
 ///
@@ -189,8 +189,11 @@ fn bound_pane_contents_with(
     let Some(daemon) = &state.daemon else {
         return Vec::new();
     };
-    let bindings = daemon.pane_registry.lock().unwrap().all_bindings();
-    bindings
+    let (bindings, kept) = {
+        let registry = daemon.pane_registry.lock().unwrap();
+        (registry.all_bindings(), registry.stored_agent_contents())
+    };
+    let mut frames: Vec<ServerMsg> = bindings
         .into_iter()
         .filter_map(|(tag, pane_id, binding)| {
             // A binding persisted before its agent was disabled must not be
@@ -209,7 +212,11 @@ fn bound_pane_contents_with(
                 author: binding.author,
             })
         })
-        .collect()
+        .collect();
+    // Agent snapshots have no source to fetch: they are replayed as kept, with
+    // their author's stamp, so the audience rule (T7) applies as to any frame.
+    frames.extend(kept);
+    frames
 }
 
 /// Repaint every live binding once, through the same D5 choke point as every
@@ -243,6 +250,39 @@ pub fn repaint_bound_panes(state: &McpSharedState) {
             Some(fr),
             address,
         );
+    }
+}
+
+/// Broadcast every kept agent snapshot once, with its stored author, through
+/// the same D5 choke point as every other daemon-side push, so the sequence
+/// ring and a satellite uplink see it under the same audience rules. Called by
+/// `nostromd.rs` at startup next to [`repaint_bound_panes`], so an app that
+/// connects to a restarted daemon is shown what agents had put in its panes.
+pub fn repaint_stored_agent_content(state: &McpSharedState) {
+    let Some(daemon) = &state.daemon else {
+        return;
+    };
+    let frames = daemon.pane_registry.lock().unwrap().stored_agent_contents();
+    for frame in frames {
+        if let ServerMsg::PaneContent {
+            tag,
+            pane_id,
+            content,
+            freshness,
+            address,
+            author,
+        } = frame
+        {
+            broadcast_pane_content_as(
+                daemon,
+                author.as_ref(),
+                &tag,
+                &pane_id,
+                content,
+                freshness,
+                address,
+            );
+        }
     }
 }
 

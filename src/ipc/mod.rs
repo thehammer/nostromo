@@ -35,6 +35,7 @@ pub mod devices;
 pub mod focus_activity;
 pub mod orphans;
 pub mod pairing;
+pub mod pane_content_store;
 pub mod pane_registry;
 pub mod peer;
 pub mod peer_verify;

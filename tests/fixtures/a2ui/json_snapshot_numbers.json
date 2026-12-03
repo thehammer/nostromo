@@ -1,0 +1,108 @@
+{
+  "type": "pane_content",
+  "tag": "notes-1",
+  "pane_id": "notes",
+  "content": {
+    "kind": "json_snapshot",
+    "value": {
+      "big_integer": 123456789012345678,
+      "huge_exponent": 1e+21,
+      "minus_seven": -7,
+      "no": false,
+      "one": 1,
+      "one_and_a_half": 1.5,
+      "one_point_zero": 1.0,
+      "yes": true,
+      "zero": 0
+    },
+    "interface": {
+      "version": 1,
+      "messages": [
+        {
+          "createSurface": {
+            "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+            "surfaceId": "notes"
+          },
+          "version": "1.0"
+        },
+        {
+          "updateComponents": {
+            "components": [
+              {
+                "children": {
+                  "componentId": "row",
+                  "path": "/rows"
+                },
+                "component": "List",
+                "id": "root"
+              },
+              {
+                "@catalogId": "https://github.com/thehammer/hudson/catalogs/instruments/v1/catalog.json",
+                "component": "KeyValueRow",
+                "id": "row",
+                "key": {
+                  "@path": "key"
+                },
+                "value": {
+                  "@path": "value"
+                }
+              }
+            ],
+            "surfaceId": "notes"
+          },
+          "version": "1.0"
+        },
+        {
+          "updateDataModel": {
+            "surfaceId": "notes",
+            "value": {
+              "rows": [
+                {
+                  "key": "big_integer",
+                  "value": "123456789012345678"
+                },
+                {
+                  "key": "huge_exponent",
+                  "value": "1e+21"
+                },
+                {
+                  "key": "minus_seven",
+                  "value": "-7"
+                },
+                {
+                  "key": "no",
+                  "value": "false"
+                },
+                {
+                  "key": "one",
+                  "value": "1"
+                },
+                {
+                  "key": "one_and_a_half",
+                  "value": "1.5"
+                },
+                {
+                  "key": "one_point_zero",
+                  "value": "1.0"
+                },
+                {
+                  "key": "yes",
+                  "value": "true"
+                },
+                {
+                  "key": "zero",
+                  "value": "0"
+                }
+              ]
+            }
+          },
+          "version": "1.0"
+        }
+      ]
+    }
+  },
+  "author": {
+    "tag": "notes-1",
+    "local_only": false
+  }
+}
