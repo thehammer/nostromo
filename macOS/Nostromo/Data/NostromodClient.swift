@@ -336,6 +336,11 @@ enum ServerMsg {
     case deviceRevoked(DeviceRevokedWire)
     case deviceAdminError(DeviceAdminErrorWire)
     case deviceAdminLevel(DeviceAdminLevelWire)
+    // ── device actions (Act tier; this Mac's own daemon, operator app only) ──
+    case deviceActAcceptances(DeviceActAcceptancesWire)
+    case deviceActivity(DeviceActivityWire)
+    case focusDevicePresence(FocusDevicePresenceWire)
+    case focusDeviceGates(FocusDeviceGatesWire)
 
     // ── conversation history (`conversation_history_v1`; operator app only) ──
     case conversationHistory(ConversationHistoryWire)
@@ -613,9 +618,12 @@ struct DaemonTurn: Decodable {
     /// (`merged_turns_v1`), as typed, in order; `userInput` is them joined by a blank line.
     /// Empty for an ordinary turn and for an older daemon.
     var userParts: [String] = []
+    /// The device a phone's or iPad's message came from (Act tier). Nil for a message typed here or
+    /// by an older daemon; a malformed value decodes to nil too.
+    var sentFrom: DeviceSentFrom? = nil
     enum CodingKeys: String, CodingKey {
         case id, userInput = "user_input", timestamp, blocks, isComplete = "is_complete", origin
-        case userParts = "user_parts"
+        case userParts = "user_parts", sentFrom = "sent_from"
     }
 }
 
@@ -629,7 +637,35 @@ extension DaemonTurn {
                   blocks: try c.decode([DaemonTurnBlock].self, forKey: .blocks),
                   isComplete: try c.decode(Bool.self, forKey: .isComplete),
                   origin: (try? c.decodeIfPresent(TurnOriginWire.self, forKey: .origin)) ?? nil,
-                  userParts: (try? c.decodeIfPresent([String].self, forKey: .userParts)) ?? [])
+                  userParts: (try? c.decodeIfPresent([String].self, forKey: .userParts)) ?? [],
+                  sentFrom: (try? c.decodeIfPresent(DeviceSentFrom.self, forKey: .sentFrom)) ?? nil)
+    }
+}
+
+/// `Turn.sent_from`: the device a turn's message was sent from.
+struct DeviceSentFrom: Decodable, Equatable {
+    let deviceName: String
+    /// `iphone`, `ipad`, `satellite`; anything else is read as unknown.
+    let deviceKind: String
+    enum CodingKeys: String, CodingKey { case deviceName = "device_name", deviceKind = "device_kind" }
+    init(deviceName: String, deviceKind: String = "unknown") { self.deviceName = deviceName; self.deviceKind = deviceKind }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        deviceName = try c.decode(String.self, forKey: .deviceName)
+        deviceKind = (try? c.decodeIfPresent(String.self, forKey: .deviceKind)) ?? "unknown"
+    }
+
+    /// The caption under a device's bubble.
+    var caption: String { "from \(deviceName)" }
+    /// What VoiceOver reads for the bubble.
+    func accessibilityLabel(text: String) -> String { "Message from \(deviceName): \(text)" }
+    /// SF Symbol for the device.
+    var symbolName: String {
+        switch deviceKind {
+        case "ipad": return "ipad"
+        case "satellite": return "desktopcomputer"
+        default: return "iphone"
+        }
     }
 }
 
@@ -1353,6 +1389,56 @@ class NostromodClient {
     func deviceRevoke(requestId: String, device: String) {
         guard daemonAdvertisesDevices else { return }
         send(ClientDeviceRevoke(requestId: requestId, device: device), type: "device_revoke")
+    }
+
+    func deviceSetTier(requestId: String, device: String, tier: String) {
+        guard daemonAdvertisesDevices else { return }
+        send(ClientDeviceSetTier(requestId: requestId, device: device, tier: tier), type: "device_set_tier")
+    }
+
+    /// The Act acceptance verbs: written only to a daemon that advertised `devices`, and only with this
+    /// connection's operator nonce (the daemon answers them for the verified app alone). False = nothing sent.
+    @discardableResult
+    func deviceActAccept(requestId: String, deviceId: String, keyId: String, accept: Bool) -> Bool {
+        sendOperatorNonceVerb("device_act_accept") {
+            ClientDeviceActAccept(requestId: requestId, deviceId: deviceId, keyId: keyId, accept: accept,
+                                  operatorNonce: $0)
+        }
+    }
+
+    @discardableResult
+    func deviceActAcceptancesGet(requestId: String) -> Bool {
+        sendOperatorNonceVerb("device_act_acceptances_get") {
+            ClientDeviceActAcceptancesGet(requestId: requestId, operatorNonce: $0)
+        }
+    }
+
+    @discardableResult
+    func deviceActivityQuery(requestId: String) -> Bool {
+        sendOperatorNonceVerb("device_activity_query") {
+            ClientDeviceActivityQuery(requestId: requestId, operatorNonce: $0)
+        }
+    }
+
+    @discardableResult
+    func focusDeviceSendSet(requestId: String, tag: String, open: Bool) -> Bool {
+        sendOperatorNonceVerb("focus_device_send_set") {
+            ClientFocusDeviceSendSet(requestId: requestId, tag: tag, open: open, operatorNonce: $0)
+        }
+    }
+
+    private func sendOperatorNonceVerb<T: Encodable>(_ type: String, build: (String) -> T) -> Bool {
+        sendLock.lock(); defer { sendLock.unlock() }
+        let curFd = fd
+        guard curFd >= 0 else { log.debug("\(type, privacy: .public) dropped — not connected"); return false }
+        guard advertisedFeatures.contains(NostromodClient.devicesFeature) else { return false }
+        guard let nonce = operatorNonce.flatMap({ $0.sock == curFd ? $0.value : nil }) else {
+            log.debug("\(type, privacy: .public) dropped — no operator nonce for this connection")
+            return false
+        }
+        guard let body = try? encoder.encode(build(nonce)) else { return false }
+        writeFrameLocked(body, to: curFd, type: type, tag: nil)
+        return true
     }
 
     /// Whether the operator is at this Mac. Written only to a daemon that advertised `presence`.
@@ -2352,6 +2438,11 @@ class NostromodClient {
 
         case "approval_resolved":
             if let m = try? decoder.decode(ApprovalResolvedFrame.self, from: raw) {
+                // The Kit frame has no `by_device`: note who answered from a device for the store.
+                struct ByDevice: Decodable { let by_device: String? }
+                if let device = (try? decoder.decode(ByDevice.self, from: raw))?.by_device, !device.isEmpty {
+                    ApprovalDeviceAnswers.shared.record(m.requestId, device: device)
+                }
                 return .approvalResolved(m)
             } else {
                 log.error("failed to decode approval_resolved")
@@ -2540,6 +2631,22 @@ class NostromodClient {
         case "device_admin_level":
             if let m = try? decoder.decode(DeviceAdminLevelWire.self, from: raw) { return .deviceAdminLevel(m) }
             log.error("failed to decode device_admin_level")
+
+        case "device_act_acceptances":
+            if let m = try? decoder.decode(DeviceActAcceptancesWire.self, from: raw) { return .deviceActAcceptances(m) }
+            log.error("failed to decode device_act_acceptances")
+
+        case "device_activity":
+            if let m = try? decoder.decode(DeviceActivityWire.self, from: raw) { return .deviceActivity(m) }
+            log.error("failed to decode device_activity")
+
+        case "focus_device_presence":
+            if let m = try? decoder.decode(FocusDevicePresenceWire.self, from: raw) { return .focusDevicePresence(m) }
+            log.error("failed to decode focus_device_presence")
+
+        case "focus_device_gates":
+            if let m = try? decoder.decode(FocusDeviceGatesWire.self, from: raw) { return .focusDeviceGates(m) }
+            log.error("failed to decode focus_device_gates")
 
         case "authored_prs":
             if let m = try? decoder.decode(AuthoredPrsFrame.self, from: raw) {

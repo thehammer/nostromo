@@ -705,6 +705,16 @@ class ReplInputBar: NSView, NSTextViewDelegate, NSMenuItemValidation, ModelShort
                 self.restoreStopped(returned.entries)
             }
             .store(in: &queueBindings)
+        model.deviceStopReturned
+            .sink { [weak self] returned in
+                guard let self, model.claimDeviceReturn() else { return }
+                let restored = self.restoreStopped(returned.entries)
+                let who = returned.deviceName ?? "a device"
+                let text = restored ? "Stopped from \(who): your queued messages are back in the box"
+                                    : "Stopped from \(who): your queued messages are saved, press \u{2191} to recall them"
+                if let toast = AppStore.shared.onNotification { toast(text, .info) } else { self.showStatus(text) }
+            }
+            .store(in: &queueBindings)
         model.recoveredLate
             .sink { [weak self] texts in
                 guard let self, let store = self.historyStore, let tag = self.historyTag else { return }
@@ -799,8 +809,9 @@ class ReplInputBar: NSView, NSTextViewDelegate, NSMenuItemValidation, ModelShort
 
     /// Stop dropped these typed messages: back into this composer, in order, one blank line apart, when it
     /// is empty. With a draft in it, nothing is put in (history keeps them) and the person is told.
-    private func restoreStopped(_ entries: [SessionQueueReturn.Entry]) {
-        guard !entries.isEmpty else { return }
+    @discardableResult
+    private func restoreStopped(_ entries: [SessionQueueReturn.Entry]) -> Bool {
+        guard !entries.isEmpty else { return false }
         let count = entries.count
         let noun = count == 1 ? "queued message" : "queued messages"
         guard draftIsEmpty else {
@@ -808,11 +819,12 @@ class ReplInputBar: NSView, NSTextViewDelegate, NSMenuItemValidation, ModelShort
                 for entry in entries { store.record(tag: tag, text: entry.text, agentName: historyAgentName) }
             }
             announceQueue("\(count) \(noun) discarded, press up to recall \(count == 1 ? "it" : "them").")
-            return
+            return false
         }
         historyNavigator.end()
         fill(text: entries.map { $0.text }.joined(separator: "\n\n"), images: entries.flatMap { $0.images })
         announceQueue("\(count) \(noun) discarded, back in the composer.")
+        return true
     }
 
     /// Put `text` and `images` (file paths) in the empty composer, caret at the end.

@@ -336,3 +336,105 @@ final class NavTabItemEnvironmentBadgeTests: XCTestCase {
         XCTAssertEqual(violatedRequiredConstraints(in: item), [])
     }
 }
+
+// "iPhone can send here" on a regular focus row: a fact about the focus that the row has no room to draw, so it
+// is in the row's tooltip and nowhere else on the row (the composer area carries it as a line).
+
+final class NavTabItemDevicePresenceTests: XCTestCase {
+
+    private var windows: [NSWindow] = []
+
+    override func tearDown() {
+        windows.forEach { $0.close() }
+        windows = []
+        super.tearDown()
+    }
+
+    private let presence = "iPhone can send here"
+
+    private func makeRow(isBuiltIn: Bool = false) -> NavTabItem {
+        let focus = Focus(id: "11111111-aaaa", agentTag: "cody", projectPath: "/Users/hammer/Code/nostromo",
+                          isBuiltIn: isBuiltIn, org: "Carefeed")
+        let item = NavTabItem(focus: focus, label: "Cody in Nostromo", secondary: "main", indented: false)
+        _ = NSApplication.shared
+        let width = Theme.sidebarWidth, height = Theme.navItemHeight
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height + 20),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.setFrameOrigin(NSPoint(x: -30000, y: -30000))
+        windows.append(window)
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height + 20))
+        window.contentView = host
+        item.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(item)
+        NSLayoutConstraint.activate([
+            item.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            item.topAnchor.constraint(equalTo: host.topAnchor),
+            item.widthAnchor.constraint(equalToConstant: width),
+            item.heightAnchor.constraint(equalToConstant: height),
+        ])
+        host.layoutSubtreeIfNeeded()
+        return item
+    }
+
+    private func descendants(of view: NSView) -> [NSView] {
+        view.subviews.flatMap { [$0] + descendants(of: $0) }
+    }
+
+    /// Everything about where and whether the row draws something.
+    private func drawing(of item: NavTabItem) -> [String] {
+        ([item] + descendants(of: item)).map { "\(type(of: $0)) \($0.frame) hidden=\($0.isHidden)" }
+    }
+
+    private func lines(_ item: NavTabItem) -> [String] {
+        (item.rowToolTip ?? "").components(separatedBy: "\n")
+    }
+
+    func testTheTooltipOfARegularRowCarriesWhoCanSendHere() {
+        let item = makeRow()
+        item.setBadge(FocusBadge(accessibilityLabel: presence, devicePresence: presence))
+        XCTAssertTrue(lines(item).contains(presence), item.rowToolTip ?? "nil")
+    }
+
+    func testThePresenceIsInNoPillAndChangesNothingTheRowDraws() {
+        let item = makeRow()
+        item.layoutSubtreeIfNeeded()
+        let heightBefore = item.frame.height
+        let drawnBefore = drawing(of: item)
+
+        item.setBadge(FocusBadge(accessibilityLabel: presence, devicePresence: presence))
+        item.layoutSubtreeIfNeeded()
+
+        XCTAssertNil(item.pillText)
+        XCTAssertEqual(item.frame.height, heightBefore)
+        XCTAssertEqual(item.frame.height, Theme.navItemHeight)
+        XCTAssertEqual(drawing(of: item), drawnBefore, "the row draws exactly what it drew without the badge")
+        let texts = descendants(of: item).compactMap { ($0 as? NSTextField)?.stringValue }
+        XCTAssertFalse(texts.contains { $0.contains("can send here") }, "no label on the row says it: \(texts)")
+    }
+
+    func testClearingTheBadgeRemovesTheLineFromTheTooltip() {
+        let item = makeRow()
+        item.setBadge(FocusBadge(accessibilityLabel: presence, devicePresence: presence))
+        item.setBadge(nil)
+        XCTAssertFalse((item.rowToolTip ?? "").contains("can send here"))
+
+        item.setBadge(FocusBadge(accessibilityLabel: presence, devicePresence: presence))
+        item.setBadge(FocusBadge(accessibilityLabel: "other"))
+        XCTAssertFalse((item.rowToolTip ?? "").contains("can send here"), "a badge without the presence takes it away")
+    }
+
+    func testThePresenceSitsBesideTheNeedsYouPhraseInTheTooltip() {
+        let item = makeRow()
+        item.setBadge(FocusBadge(accessibilityLabel: "2 approvals blocking", blocking: 2, devicePresence: presence))
+        let tip = lines(item)
+        XCTAssertTrue(tip.contains("2 approvals blocking"), "\(tip)")
+        XCTAssertTrue(tip.contains(presence), "\(tip)")
+    }
+
+    func testTheRowsOwnSecondaryTextIsStillInTheTooltip() {
+        let item = makeRow()
+        item.setBadge(FocusBadge(accessibilityLabel: presence, devicePresence: presence))
+        XCTAssertTrue(lines(item).contains("main"), "\(lines(item))")
+    }
+}

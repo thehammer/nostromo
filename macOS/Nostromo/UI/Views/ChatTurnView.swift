@@ -473,7 +473,7 @@ class ChatTurnView: NSView, TurnIsland, ElapsedTicking {
         // The sentinel only ever marks a confirm-card reply, which has no terminal origin: on a
         // terminal-origin turn it is just text, and hiding it would hide what the agent received.
         } else if let bubbleText, turn.hasTerminalOrigin || !turn.userInput.contains(Self.confirmReplySentinel) {
-            let bubble = UserBubbleView(text: bubbleText, imageURLs: turn.imageURLs)
+            let bubble = UserBubbleView(text: bubbleText, imageURLs: turn.imageURLs, sentFrom: turn.sentFrom)
             self.bubble = bubble
             bubbleIsImageOnly = bubbleText == ChatSession.imageOnlyText && !turn.imageURLs.isEmpty
             bubbleWidthConstraint = attachIsland(bubble,
@@ -543,6 +543,9 @@ class ChatTurnView: NSView, TurnIsland, ElapsedTicking {
     var userBubbleContent: (text: String, imageCount: Int)? {
         bubble.map { ($0.shownText, $0.imageCount) }
     }
+
+    /// The "from <device>" caption of the user bubble (nil for a bubble the operator typed, and without one).
+    var userBubbleCaption: String? { bubble?.captionText }
 
     required init?(coder: NSCoder) { fatalError() }
 
@@ -1516,8 +1519,13 @@ class UserBubbleView: NSView {
 
     var shownText: String { label.stringValue }
     var imageCount: Int { imageURLs.count }
+    /// "from <device>", set only for a message a device sent.
+    private(set) var captionText: String?
 
-    init(text: String, imageURLs: [URL] = []) {
+    /// Height of the caption line plus the stack spacing under it; `TurnHeightEstimator` adds the same.
+    static let captionHeight: CGFloat = 14 + 6
+
+    init(text: String, imageURLs: [URL] = [], sentFrom: DeviceSentFrom? = nil) {
         self.imageURLs = imageURLs
         label = CopyMenuTextField(labelWithString: text)
         label.isSelectable = true   // copyable: text in the transcript must be selectable
@@ -1544,6 +1552,28 @@ class UserBubbleView: NSView {
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
 
+        if let sentFrom {
+            // A device's message is never drawn as the operator's own: a glyph and "from <device>" lead it.
+            let note = NSTextField(labelWithString: "")
+            let glyph = NSTextAttachment()
+            glyph.image = NSImage(systemSymbolName: sentFrom.symbolName, accessibilityDescription: nil)
+            let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+                                                             .foregroundColor: Theme.cornflower]
+            let line = NSMutableAttributedString(attachment: glyph)
+            line.append(NSAttributedString(string: " " + sentFrom.caption, attributes: attributes))
+            note.attributedStringValue = line
+            note.lineBreakMode = .byTruncatingTail
+            note.maximumNumberOfLines = 1
+            note.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            note.translatesAutoresizingMaskIntoConstraints = false
+            note.heightAnchor.constraint(equalToConstant: Self.captionHeight - 6).isActive = true
+            captionText = sentFrom.caption
+            stack.addArrangedSubview(note)
+            note.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor).isActive = true
+            setAccessibilityElement(true)
+            setAccessibilityRole(.group)
+            setAccessibilityLabel(sentFrom.accessibilityLabel(text: text))
+        }
         for url in imageURLs { stack.addArrangedSubview(makeImageView(url)) }
         // An image-only message carries a placeholder the agent needs but the
         // reader does not.

@@ -1,0 +1,11 @@
+{
+  "type": "run_command_started",
+  "run_id": "6c1f2c0e-8a53-4a61-9f0e-3f3c5f1d2a10",
+  "client_request_id": "req-1",
+  "tag": "cody-fixture",
+  "script": "git log -3\nswift test --filter X",
+  "cwd": "/Users/example/Code/project",
+  "started_at": "2026-12-02T15:04:05Z",
+  "source": "typed",
+  "gesture": "modal"
+}

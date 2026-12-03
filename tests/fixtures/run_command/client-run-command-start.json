@@ -1,0 +1,8 @@
+{
+  "type": "run_command_start",
+  "client_request_id": "req-1",
+  "tag": "cody-fixture",
+  "script": "git log -3\nswift test --filter X",
+  "cwd": "/Users/example/Code/project",
+  "gesture": "modal"
+}
