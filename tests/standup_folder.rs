@@ -1486,3 +1486,179 @@ fn a_dotfile_named_like_a_report_is_not_a_report() {
     let days = list(tmp.path()).unwrap();
     assert_eq!(days.len(), 1, "only the real name is listed: {days:?}");
 }
+
+// ── the debounce really debounces ─────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_burst_of_rewrites_is_one_read_and_one_publication_after_the_debounce() {
+    let mut env = Env::start(
+        true,
+        Arc::new(Pinned(pinned_start())),
+        Arc::new(UnknownDayFacts),
+        Some(Duration::from_millis(300)),
+        |_| {},
+    );
+    assert_eq!(env.next_state().await.folder, FolderState::Ready);
+    env.drain_states();
+
+    for i in 0..5 {
+        let mut v = fixture_json("f19-replace-b.json");
+        v["sections"][0]["sections"][0]["items"][0]["headline"] = json!(format!("burst {i}"));
+        put(
+            &env.dir,
+            "2026-12-02.json",
+            &serde_json::to_vec(&v).unwrap(),
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        env.drain_states().is_empty(),
+        "nothing is read or published while the burst is inside the debounce window"
+    );
+    let reads_during_burst = env.handle.files_read();
+
+    let settled = env
+        .next_state_where("the burst's last write", |s| {
+            s.today_state.kind == TodayKind::Ok
+        })
+        .await;
+    assert_eq!(
+        latest_headline(&settled, "k-1").as_deref(),
+        Some("burst 4"),
+        "the one publication carries the last write"
+    );
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(env.drain_states().is_empty(), "exactly one publication");
+    assert_eq!(
+        env.handle.files_read() - reads_during_burst,
+        1,
+        "the burst cost one read of the file"
+    );
+}
+
+// ── errors and odd days ───────────────────────────────────────────────────────
+
+#[test]
+fn a_file_that_cannot_be_read_is_an_unreadable_day() {
+    use nostromo::data::standup::contract::ParseCtx;
+    use nostromo::data::standup::folder::{read_day, Reader};
+    let tmp = TempDir::new().unwrap();
+    let day = read_day(
+        &Reader::default(),
+        tmp.path(),
+        date("2026-12-05"),
+        &ParseCtx::default(),
+    );
+    assert_eq!(day.outcome, StandupOutcome::Malformed);
+    assert_eq!(
+        serde_json::to_value(&day).unwrap()["malformed_code"],
+        "unreadable"
+    );
+    assert!(day.report.is_none());
+}
+
+#[tokio::test]
+async fn a_folder_that_cannot_be_inspected_is_an_io_error_not_a_crash() {
+    isolate_home();
+    let tmp = TempDir::new().unwrap();
+    // A name longer than a file system allows: `lstat` fails with something
+    // other than "not found".
+    let dir = tmp.path().join("a".repeat(300));
+    let (tx, mut rx) = broadcast::channel(16);
+    let _handle = spawn(StandupDeps {
+        dir,
+        broadcast_tx: tx,
+        republish_rx: None,
+        jira_site: jira_site(tmp.path()),
+        facts: Arc::new(UnknownDayFacts),
+        clock: Arc::new(Pinned(pinned_start())),
+        debounce: Some(Duration::from_millis(40)),
+    });
+    let state = loop {
+        match tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("a state")
+        {
+            Ok(ServerMsg::StandupState { state }) => break state,
+            _ => continue,
+        }
+    };
+    assert_eq!(state.folder, FolderState::Error);
+    assert_eq!(
+        state.error_class,
+        Some(nostromo::data::standup::wire::ErrorClass::Io)
+    );
+}
+
+struct PanickingFacts;
+
+impl StandupDayFacts for PanickingFacts {
+    fn for_date(&self, _date: NaiveDate) -> DayFacts {
+        panic!("a provider that crashes");
+    }
+    fn changed(&self) -> Option<watch::Receiver<()>> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn a_crashed_source_says_so_instead_of_going_quiet() {
+    isolate_home();
+    let tmp = TempDir::new().unwrap();
+    let (tx, mut rx) = broadcast::channel(16);
+    let handle = spawn(StandupDeps {
+        dir: tmp.path().join("standup-reports"),
+        broadcast_tx: tx,
+        republish_rx: None,
+        jira_site: jira_site(tmp.path()),
+        facts: Arc::new(PanickingFacts),
+        clock: Arc::new(Pinned(pinned_start())),
+        debounce: None,
+    });
+    let state = loop {
+        match tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("a state")
+        {
+            Ok(ServerMsg::StandupState { state }) => break state,
+            _ => continue,
+        }
+    };
+    assert_eq!(state.folder, FolderState::Error);
+    assert_eq!(
+        state.error_class,
+        Some(nostromo::data::standup::wire::ErrorClass::Internal)
+    );
+    assert_eq!(handle.state().folder, FolderState::Error);
+}
+
+#[tokio::test]
+async fn a_report_dated_after_today_is_listed_but_never_the_latest() {
+    let mut env = Env::pinned(|dir| {
+        put(dir, "2026-12-01.json", &ok_report("2026-12-01"));
+        put(dir, "2026-12-09.json", &ok_report("2026-12-09"));
+    });
+    let state = env.next_state().await;
+    assert!(day_dates(&state).contains(&"2026-12-09".to_string()));
+    assert_eq!(state.last_good.as_deref(), Some("2026-12-01"));
+    assert_eq!(state.latest.as_ref().unwrap().date, "2026-12-01");
+    assert_eq!(state.today_state.kind, TodayKind::None);
+}
+
+#[tokio::test]
+async fn only_the_newest_365_days_are_read() {
+    let mut env = Env::pinned(|dir| {
+        let start = date("2025-01-01");
+        for i in 0..400 {
+            let d = start + chrono::Duration::days(i);
+            put(dir, &format!("{d}.json"), &ok_report(&d.to_string()));
+        }
+    });
+    let state = env.next_state().await;
+    assert_eq!(state.days.len(), 365);
+    assert_eq!(
+        env.handle.files_read(),
+        365,
+        "older files are not even opened"
+    );
+}

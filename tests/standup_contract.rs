@@ -607,6 +607,25 @@ fn an_item_with_more_than_sixty_detail_nodes_is_refused_and_sixty_is_fine() {
     assert!(d.report.is_none());
 }
 
+#[test]
+fn two_different_sections_never_share_a_path() {
+    let mut v = base();
+    v["sections"] = json!([
+        {"key": "a/b", "title": "Slash key", "items": [{"id": "x1", "headline": "one"}]},
+        {"key": "a", "title": "Parent", "sections": [
+            {"key": "b", "title": "Child", "items": [{"id": "x2", "headline": "two"}]}]},
+        {"title": "Keyless 100% / sure", "items": [{"id": "x3", "headline": "three"}]},
+    ]);
+    let d = parse_value("2026-12-02", &v);
+    assert_eq!(d.outcome, StandupOutcome::Ok);
+    let mut paths: Vec<String> = all_sections(&d).iter().map(|s| s.path.clone()).collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        vec!["a", "a%2Fb", "a/b", "t:Keyless 100%25 %2F sure",]
+    );
+}
+
 // ── SD-6: Central time lines ──────────────────────────────────────────────────
 
 fn assert_lines(file: &str, window: &str, generated: &str, date_line: &str) {

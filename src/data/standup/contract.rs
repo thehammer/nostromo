@@ -386,7 +386,12 @@ impl<'a> Walker<'a> {
         let key = optional_line(obj, "key", 100)?;
         let summary = optional_line(obj, "summary", 200)?;
         let flags = flags(obj)?;
-        let segment = key.unwrap_or_else(|| format!("t:{title}"));
+        // `/` joins path segments, so it (and `%`, its escape) is escaped: two
+        // different sections never share a path.
+        let segment = key
+            .unwrap_or_else(|| format!("t:{title}"))
+            .replace('%', "%25")
+            .replace('/', "%2F");
         if !siblings.insert(segment.clone()) {
             return Err(MalformedCode::DuplicateId.into());
         }

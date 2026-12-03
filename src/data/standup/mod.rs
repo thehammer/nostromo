@@ -22,7 +22,6 @@ pub mod folder;
 pub mod wire;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -80,7 +79,6 @@ struct Inner {
     jira_site: Mutex<JiraSite>,
     reader: Reader,
     refresh_tx: mpsc::UnboundedSender<Msg>,
-    stopped: AtomicBool,
 }
 
 enum Msg {
@@ -172,7 +170,6 @@ pub fn spawn(deps: StandupDeps) -> StandupHandle {
         jira_site: Mutex::new(jira_site),
         reader: Reader::default(),
         refresh_tx: refresh_tx.clone(),
-        stopped: AtomicBool::new(false),
     });
     let source = Source {
         inner: Arc::clone(&inner),
@@ -189,7 +186,6 @@ pub fn spawn(deps: StandupDeps) -> StandupHandle {
         if let Err(e) = task.await {
             if e.is_panic() {
                 warn!("standup: the source panicked");
-                supervisor.stopped.store(true, Ordering::SeqCst);
                 let mut state = supervisor.state.read().unwrap().clone();
                 state.folder = FolderState::Error;
                 state.error_class = Some(ErrorClass::Internal);
@@ -321,13 +317,17 @@ impl Source {
             .min()
             .unwrap_or(next_safety);
 
+            // A file event only starts (or extends) the debounce: nothing is
+            // read until it expires, so a burst of writes is one read.
             let mut rescan = false;
             let mut force = false;
+            let mut evaluate = true;
             tokio::select! {
                 msg = msg_rx.recv() => match msg {
                     Some(Msg::Fs) => {
                         let now = Instant::now();
                         pending = Some(pending.map_or((now, now), |(first, _)| (first, now)));
+                        evaluate = false;
                     }
                     Some(Msg::Refresh) => rescan = true,
                     None => return,
@@ -365,7 +365,9 @@ impl Source {
                 next_safety = now + SAFETY_RESCAN;
                 self.rescan_watch(&tx);
             }
-            self.publish(&mut last, force);
+            if evaluate || rescan || force {
+                self.publish(&mut last, force);
+            }
         }
     }
 
@@ -457,10 +459,17 @@ impl Source {
         today: NaiveDate,
     ) {
         let jira_host = self.inner.jira_host();
-        self.cache
-            .retain(|d| files.get(d).is_some_and(|f| f.json.is_some()));
+        // Only the newest days are read or listed: a folder of thousands of
+        // files costs no more than one of a year's.
+        let files: Vec<_> = files.into_iter().rev().take(MAX_DAYS).collect();
+        let kept: std::collections::HashSet<NaiveDate> = files
+            .iter()
+            .filter(|(_, f)| f.json.is_some())
+            .map(|(d, _)| *d)
+            .collect();
+        self.cache.retain(|d| kept.contains(d));
         let mut parsed: Vec<StandupDay> = Vec::new();
-        for (date, f) in files.iter().rev() {
+        for (date, f) in files.iter() {
             let ctx = ParseCtx {
                 jira_host: jira_host.clone(),
                 has_md: f.md,
@@ -478,7 +487,6 @@ impl Source {
         }
         state.days = parsed
             .iter()
-            .take(MAX_DAYS)
             .map(|d| DaySummary {
                 date: d.date.clone(),
                 outcome: d.outcome,
@@ -488,7 +496,10 @@ impl Source {
             })
             .collect();
         let today_name = today.to_string();
-        let newest_ok = parsed.iter().find(|d| d.outcome == StandupOutcome::Ok);
+        // A report dated after today (a skewed clock) is listed but never the latest.
+        let newest_ok = parsed
+            .iter()
+            .find(|d| d.outcome == StandupOutcome::Ok && d.date <= today_name);
         state.last_good = newest_ok.map(|d| d.date.clone());
         let todays = parsed
             .iter()
