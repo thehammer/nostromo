@@ -1095,9 +1095,16 @@ async fn daemon_shutdown_leaves_no_run_process_alive() {
 
     d.terminals.lock().unwrap().shutdown();
 
-    for pid in pids {
-        assert!(!alive(pid), "process {pid} survived the daemon's shutdown");
-    }
+    // `shutdown` returns once each shell is reaped; SIGKILL has been sent to
+    // the whole group by then, but `kill` returns before a group member has
+    // finished exiting, so an orphaned child can still be on its way out for
+    // a few milliseconds. Wait a bounded time: a process that really survived
+    // the shutdown still fails here.
+    eventually(
+        "the runs' processes to die after the daemon's shutdown",
+        || pids.iter().all(|p| !alive(*p)),
+    )
+    .await;
     // And a stopping daemon starts nothing new.
     let req = app.start(TAG, "echo late", Some(&d.work)).await;
     assert_eq!(app.refusal(&req).await.0, "shutting_down");
