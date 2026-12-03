@@ -75,6 +75,10 @@ public final class DeviceActStore: ObservableObject {
     @Published public private(set) var pendingOffer: PendingOffer?
     /// The key id of this device's own key, nil when it holds none.
     @Published public private(set) var ownKeyId: String?
+    /// The display fingerprint of this device's own key (what a human compares with the Mac's), nil
+    /// when it holds none or cannot vouch for one: it is cleared when the key is broken or gone, and
+    /// kept (as last read) while the key is only locked. Views read this; none loads a key.
+    @Published public private(set) var keyFingerprint: String?
     /// The key could not be read at the last look and that is expected to pass (the phone is locked:
     /// its Keychain item is `WhenPasscodeSetThisDeviceOnly`; or the app is not active; or a first
     /// failure that a second read has not yet confirmed). A state of its own: it is never a key
@@ -157,14 +161,23 @@ public final class DeviceActStore: ObservableObject {
     public var actDisabledReason: String? {
         guard tier == .act else { return nil }
         if keyUnreadable { return ActCopy.unlockToSend(device: deviceName) }
-        if keyBroken, alert != .keyMismatch { return ActCopy.keyUnusable(device: deviceName) }
-        return nil
+        return keyBrokenNotice
     }
 
-    /// Whether the screen may offer to withdraw this device's Act: because of a mismatch, or because
-    /// the key is broken (withdrawing deletes the unusable blob so it can be granted again). Never
-    /// while the key is merely locked: that is neither, and withdrawing would delete the real key.
-    public var offersWithdraw: Bool { alert == .keyMismatch || (keyBroken && tier == .act) }
+    /// The plain message for a broken key (nil in every other state, and while a mismatch alarm says
+    /// its own thing). Screens that offer Withdraw for a broken key show it beside the button.
+    public var keyBrokenNotice: String? {
+        tier == .act && keyBroken && alert != .keyMismatch ? ActCopy.keyUnusable(device: deviceName) : nil
+    }
+
+    /// Whether the screen may offer Withdraw at all: Act is held and the key is not merely locked.
+    /// The one rule (`withdraw()` does nothing while locked, and withdrawing then would delete the
+    /// real key). A broken key is not locked: Withdraw is how it is removed so it can be granted again.
+    public var canWithdraw: Bool { tier == .act && !keyUnreadable }
+
+    /// Whether the screen offers Withdraw as the remedy for a problem: a mismatch, or a broken key.
+    /// Derived from `canWithdraw`, so the two cannot disagree about a locked key.
+    public var offersWithdraw: Bool { canWithdraw && (alert == .keyMismatch || keyBroken) }
 
     public var alert: Alert? {
         // A locked key says nothing. A broken one says nothing about a key id never read from it, but
@@ -236,6 +249,7 @@ public final class DeviceActStore: ObservableObject {
             return .failed
         }
         ownKeyId = keyId
+        keyFingerprint = ActFingerprint.display(signer.publicKeyX963)
         markKeyReadable()   // a key was just made and is in hand: whatever stood before is gone
         awaitingAnswerFor = keyId
         if actClient.confirmGrant(grantId: offer.grantId, publicKey: signer.publicKeyX963,
@@ -317,6 +331,7 @@ public final class DeviceActStore: ObservableObject {
         if (try? keyStore.delete()) != nil { markKeyReadable() }
         if let ownKeyId { deletedOwnKeyId = ownKeyId }
         ownKeyId = nil
+        keyFingerprint = nil
         awaitingAnswerFor = nil
     }
 
@@ -331,6 +346,7 @@ public final class DeviceActStore: ObservableObject {
         do {
             let signer = try keyStore.load(context: LAContext())
             ownKeyId = signer.map { ActFingerprint.keyId($0.publicKeyX963) }
+            keyFingerprint = signer.map { ActFingerprint.display($0.publicKeyX963) }
             markKeyReadable()
         } catch {
             // The key may be there; `ownKeyId` keeps what was last read.
@@ -342,6 +358,7 @@ public final class DeviceActStore: ObservableObject {
                 if isRetry, brokenReads >= 1 {
                     keyBroken = true
                     keyUnreadable = false
+                    keyFingerprint = nil   // read from a blob that cannot be used: it vouches for nothing
                 } else {
                     // The first such failure only counts: a second, on the next run-loop turn, decides.
                     keyUnreadable = true

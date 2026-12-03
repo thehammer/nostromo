@@ -16,6 +16,14 @@ public enum ActCopy {
     public static func takenBack(host: String) -> String { "Taken back on \(host)" }
     public static let notSent = "Not sent"
     public static let retry = "Retry"
+    public static let copy = "Copy"
+    public static let dismiss = "Dismiss"
+    public static let keep = "Keep"
+    public static let discardTitle = "Discard this message?"
+    /// Dismissing a message that may have reached the host discards the only copy of its text.
+    public static func discardMayHaveReached(_ host: String) -> String {
+        "It may have reached \(host), and its text is gone once you discard it. Copy it first if you need it."
+    }
 
     // MARK: Not sent: the reasons
 
@@ -40,6 +48,10 @@ public enum ActCopy {
     public static let tooLong = "Too long to send"
     public static let emptyMessage = "Nothing to send"
     public static func answerOnHost(_ host: String) -> String { "Answer it on \(host)" }
+    /// The box's place while the conversation is still loading.
+    public static let loading = "Loading"
+    /// The primary does not serve Act, or Act cannot be used for a reason with no sentence of its own.
+    public static func sendingNotAvailable(device: String) -> String { "Sending isn't available from this \(device)" }
 
     /// The words of one not-sent reason.
     public static func text(for reason: NotSentReason, host: String, device: String) -> String {
