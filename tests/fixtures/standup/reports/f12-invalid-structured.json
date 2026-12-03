@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "report_date": "2026-12-02",
+  "status": "ok",
+  "reason": null,
+  "generated_at": "2026-12-02T09:45:00-06:00",
+  "window": {
+    "start": "2026-12-01T10:00:00-06:00",
+    "end": "2026-12-02T10:00:00-06:00"
+  },
+  "sections": [
+    {
+      "key": "carefeed",
+      "title": "Carefeed",
+      "items": [
+        {
+          "id": "v-1",
+          "headline": "Synthetic: bad ticket key.",
+          "ticket": "rm-1221",
+          "status": "Done"
+        },
+        {
+          "id": "v-2",
+          "headline": "Synthetic: bad related ticket.",
+          "ticket": "RM-1221",
+          "related_tickets": [
+            "RM-1190",
+            "not a key",
+            "RM-0",
+            "TOOLONGKEYXX-1"
+          ]
+        },
+        {
+          "id": "v-3",
+          "headline": "Synthetic: bad repo and number.",
+          "prs": [
+            {
+              "repo": "../x",
+              "number": 911
+            },
+            {
+              "repo": "Carefeed/referral-monitor",
+              "number": 0
+            },
+            {
+              "repo": "a/b/c",
+              "number": 5
+            },
+            {
+              "repo": "Carefeed/..",
+              "number": 5
+            },
+            {
+              "repo": "Carefeed/referral-monitor",
+              "number": 7
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,137 @@
+# Stand-up reports
+
+The Teri **Stand-up** tab shows the summary the operator reads at "Daily Stand Up: AI Referrals"
+(10:00 am CT). The Teri skill generates it into `~/.claude/standup-reports/`; the daemon watches the
+folder, treats every file in it as untrusted, validates and normalises each report, and sends the result
+to the Mac app as `Sensitive` frames. This file is the contract: the generator reads it, and the fixtures in
+[`tests/fixtures/standup/`](../tests/fixtures/standup/README.md) are its examples.
+
+Source: `src/data/standup/` (`contract.rs` parser, `folder.rs` listing and safe reads, `central.rs` Central
+time, `day_facts.rs` derived day states, `wire.rs` frames, `mod.rs` the watcher and service).
+
+## Folder and names
+
+- The folder is `$HOME/.claude/standup-reports/`. There is no environment or config override.
+- Only regular files whose names match `^\d{4}-\d{2}-\d{2}\.(json|md)$` are considered.
+- Ignored, never treated as malformed reports: dotfiles (the generator's claim file `.YYYY-MM-DD.claim`
+  and temp files such as `.2026-12-02.json.tmp`), other names, subfolders, and symbolic links (never followed).
+- If the folder itself is a symbolic link, it counts as **not set up**. Nothing outside the folder is read.
+- The date in the name is the Central calendar date of the meeting. The `.md` is for humans: the daemon only
+  notes that it exists (and its absolute path) and never parses it.
+- **The file on disk is the truth.** A same-day file can be replaced at any time: the generator rewrites
+  atomically, `--force` re-runs replace an `ok`, and a later `failed` never replaces an `ok` (the generator's
+  rule, not checked here). The daemon simply re-reads.
+
+## Writers
+
+The Teri skill is the only writer: `ok`, `failed`, and `skipped`/`manual`. **Nostromo never writes to the
+folder.**
+
+## Shape, version 1
+
+- `schema_version` (integer, required). `1` is rendered. A higher value gives the outcome `newer_version`
+  ("Made by a newer generator; update Nostromo"), not rendered. Unknown fields are ignored at a known version.
+- `report_date` (`YYYY-MM-DD`, required) must equal the file name's date.
+- `status` (required): `ok`, `skipped` or `failed`.
+- `reason`: null for `ok`; see "Reason sets". A missing or unknown reason never makes a file malformed.
+- `reason_text`: optional, at most 200 characters.
+- `generated_at` (required on every file): RFC 3339 with an explicit offset.
+- `window {start, end, meeting?}`: required for `ok`, optional otherwise. Both times are RFC 3339 with an offset
+  and `start` must be before `end`.
+  - Windows are adjacent: `window.start` is the previous `ok` report's `window.end`, so a window can span a
+    weekend or several skipped, missed or failed days. A multi-day window is normal, never a warning.
+  - Lateness compares only `generated_at` with `window.end`: `generated_at >= window.end` means "generated
+    after the meeting started".
+- `warnings`: optional list of `{source, code}`; `source` is `calendar|jira|github|mother`, `code` is
+  `unavailable|partial`. Unknown values are shown generically.
+- `sections`: required for `ok` (may be empty), ignored on `skipped`/`failed`.
+  - A section is `{key?, title, summary?, flags?, sections? | items?}`: subsections **or** items, never both.
+  - At most 3 section levels and at most 80 sections in the file.
+  - `key`: at most 100 characters, unique among siblings. `title`: 1-120 characters. `summary`: at most 200.
+- Items:
+  - `id` required, at most 64 characters, unique in the report. `headline` required, 1-280 characters.
+  - `ticket` and up to 20 `related_tickets` must match `^[A-Z][A-Z0-9]{1,9}-[1-9][0-9]{0,6}$`. A key that does
+    not match is **dropped** (no link, no error).
+  - `status`: at most 40 characters.
+  - Up to 20 `prs` entries `{repo: "owner/name", number}`. Each part of `repo` must match
+    `[A-Za-z0-9_.-]{1,100}` and must not be `.` or `..`; `number` must be a positive integer. Invalid entries
+    are **dropped**.
+  - `flags` (section or item) come from a closed set: `needs_ticket`, `changes_requested`, `multi_pr_series`,
+    `security_sensitive`, `phi_sensitive_change`, `touches_my_ticket`. Unknown flags are ignored.
+  - `details`: 0-60 nodes per item, at most 4 levels below the item. A node is a string or
+    `{label?, text, children?}`. `text` at most 1,000 characters. `label` is one of
+    `cause|fix|evidence|next|decision|question|note`; an unknown label renders as plain text (label dropped,
+    text kept).
+- Whole file: at most 512 KiB and at most 200 items, else the outcome is `too_large`. More than 80 sections is
+  also `too_large`.
+- Text is plain: control and bidirectional-override characters are removed (`untrusted::is_invisible`); line
+  breaks in title, headline, summary and `reason_text` become spaces; detail text keeps `\n`; nothing is
+  interpreted as markup or URL. Limits count the cleaned text. Nothing is truncated: an over-limit field is
+  `field_too_long`.
+- **Malformed** means any of: not valid JSON; a required field missing; a wrong type; a date mismatch; a
+  duplicate item id; an unknown `status`; mixed `sections`+`items`; a fourth section level; `ok` without
+  `window` or `sections`; `window.start >= window.end`; a string over its limit. A malformed day is never
+  partially rendered.
+
+## Reason sets
+
+- `skipped` reasons in a file: `manual` only (written on the operator's explicit request). Any other value
+  shows "Skipped" with no reason, valid and not malformed.
+- `failed` reasons in a file: `calendar_unavailable`, `source_unavailable`, `timeout`, `budget_exceeded`,
+  `phi_check_failed`, `internal`. An unknown reason shows "Failed".
+- Derived day states (never in a file; computed by the daemon for **today** when no report file exists):
+  `unknown`, `no_meeting`, `cancelled`, `declined`, `upcoming`, `missed`. See "Day facts".
+- Malformed codes (closed, shown to the operator): `invalid_json`, `missing_field`, `wrong_type`,
+  `date_mismatch`, `duplicate_id`, `unknown_status`, `mixed_section`, `too_deep`, `bad_window`,
+  `field_too_long`, `unreadable`. Plus the separate outcomes `too_large` (bytes, items or sections) and
+  `newer_version`.
+
+## Day outcomes
+
+`StandupOutcome` (one closed enum, per day in `days`): `ok`, `failed`, `skipped`, `malformed`, `too_large`,
+`newer_version`, `markdown_only`.
+
+## Day facts (a day without a report file)
+
+`today_state` for a day with no `.json` is derived by `derive_today(facts, now)` from a `StandupDayFacts`
+provider: `Unknown` gives `unknown`, `NoInstance` gives `no_meeting`, a cancelled instance `cancelled` (wins over
+declined), `declined`, then `upcoming` while `now < start` and `missed` from `now >= start`. The source wakes at
+the instance start to flip `upcoming` to `missed`. **A provider that cannot answer must return `Unknown`: never
+guess.** This version ships only `UnknownDayFacts`.
+
+## Fixtures and how to validate
+
+`tests/fixtures/standup/` holds `reports/` (inputs), `expected.json` (verdicts), `wire/` (golden frames) and a
+README mapping every fixture to the criterion it exercises. The generator validates by installing each report
+under its `install_as` name and comparing the daemon's outcome.
+
+## Wire
+
+Frames (all `Sensitive`, topic `Work`, never sent to a network peer or the uplink):
+
+- `ServerMsg::StandupState { state }` (`type: "standup_state"`), retained under key `standup`.
+  `StandupState {folder, error_class?, today, today_state, days (newest first, at most 365), latest?, last_good?,
+  jira_host?}`.
+- `ClientMsg::StandupDayRequest { request_id, date }` answered by a targeted
+  `ServerMsg::StandupDay { request_id, result }` (`unknown_item` when no file exists for the date). A network peer
+  gets `requires_secure_connection` and **no file is read**.
+- `StandupDay {date, outcome, malformed_code?, has_md, md_path?, digest, report?}`; `report` carries
+  `status`, `reason`, `reason_text`, `generated_line`, `late`, `window_line`, `date_line`, `warnings`, `sections`.
+- Link rules: the daemon builds the only links. A Jira link is `https://<jira host>/browse/<KEY>`; a PR link is
+  `https://github.com/<repo>/pull/<number>`. No URL appearing in report text is ever turned into a link field.
+- Times are formatted in `America/Chicago` by the daemon (DST-correct, independent of the process `TZ`):
+  `Fri 3-12 10:00 am CT`. When a window's ends fall in different years the year is added to both
+  (`Tue 12-29-2026 10:00 am CT → Mon 1-4-2027 10:00 am CT`).
+- Welcome feature: `standup_reports_v1`. An older Mac ignores the new frame types.
+
+## Audience rule
+
+Report content is third-party text about the operator's work. `StandupState` and `StandupDay` are classified
+`Sensitive`: the operator's local app receives them (live, from the replay ring and in the attach snapshot);
+TCP and paired-device peers do not; the uplink forwarder and the primary's satellite ingest drop them.
+`tests/standup_audience.rs` checks every path.
+
+## What is logged
+
+Only the date, the outcome, the malformed code, a byte size and an error class. Never a headline, a title, a
+summary, an id, a detail, a ticket, a PR or a `reason_text`.
