@@ -52,6 +52,7 @@ final class KeyboardShortcutsController {
         if let target {
             panel.setFrameOrigin(NSPoint(x: target.midX - panel.frame.width / 2, y: target.midY - panel.frame.height / 2))
         }
+        ActivationAudit.note("keyboard-shortcuts:open")
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(content.searchField)
     }
