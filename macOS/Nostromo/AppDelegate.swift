@@ -525,6 +525,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMe
         SettingsWindowController.shared.show(over: NSApp.keyWindow)
     }
 
+    /// Help ▸ Keyboard Shortcuts… (⌘H): the generated list of every shortcut; again to close it.
+    @objc func showKeyboardShortcuts(_ sender: Any?) {
+        KeyboardShortcutsController.shared.toggle()
+    }
+
     /// App menu ▸ Pair a Device…: no shortcut. The menu pick is the human gesture behind the code.
     @objc func showPairDevice(_ sender: Any?) { pairDeviceWindow.present() }
 
