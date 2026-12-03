@@ -1,0 +1,7 @@
+{
+  "type": "run_command_start",
+  "client_request_id": "req-2",
+  "tag": "cody-fixture",
+  "script": "pwd",
+  "gesture": "cmd_run"
+}

@@ -1,0 +1,5 @@
+{
+  "type": "run_command_refusal_report",
+  "op": "run",
+  "channel": "app_control"
+}

@@ -1,0 +1,11 @@
+{
+  "type": "run_command_finished",
+  "run_id": "6c1f2c0e-8a53-4a61-9f0e-3f3c5f1d2a10",
+  "outcome": "could_not_start",
+  "duration_ms": 0,
+  "output": {
+    "head": "",
+    "tail": "",
+    "omitted_lines": 0
+  }
+}

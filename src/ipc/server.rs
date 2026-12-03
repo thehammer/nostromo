@@ -49,7 +49,7 @@ use super::{
         FEATURE_AUTHORED_PRS_CONFLICTS, FEATURE_AUTHORED_PRS_MERGE,
         FEATURE_AUTHORED_PRS_MERGE_QUEUE, FEATURE_AUTHORED_PRS_NOTIFY, FEATURE_AUTHORED_PRS_PERRI,
         FEATURE_CONVERSATION_HISTORY, FEATURE_FOCUS_ACTIVITY, FEATURE_LOGIN, FEATURE_MERGED_TURNS,
-        FEATURE_SESSION_MCP, FEATURE_SESSION_QUEUE, FEATURE_SLASH_COMMANDS,
+        FEATURE_RUN_COMMAND, FEATURE_SESSION_MCP, FEATURE_SESSION_QUEUE, FEATURE_SLASH_COMMANDS,
         FEATURE_TERMINAL_STAGING_ONLY, FEATURE_TRACKER_ACK_DROPPED, FEATURE_TRACKER_CONFLICT_IDS,
         FEATURE_TRACKER_EDIT, MAX_FRAME_LEN, MIN_CLIENT_VERSION, PROTOCOL_VERSION,
     },
@@ -1045,6 +1045,7 @@ fn welcome_msg(mgr: &SessionManager, operator_nonce: Option<String>) -> ServerMs
         FEATURE_APPROVALS.to_string(),
         FEATURE_LOGIN.to_string(),
         FEATURE_TERMINAL_STAGING_ONLY.to_string(),
+        FEATURE_RUN_COMMAND.to_string(),
         FEATURE_FOCUS_ACTIVITY.to_string(),
         FEATURE_SLASH_COMMANDS.to_string(),
         FEATURE_CONVERSATION_HISTORY.to_string(),
@@ -1823,6 +1824,13 @@ where
 
             // Targeted messages (session replies, refusals, errors).
             Some(msg) = targeted_rx.recv() => {
+                // A run frame queued for this connection is never written once
+                // its cap is gone (a failed re-check revokes it): the output,
+                // the command and the records are the operator app's alone. A
+                // refusal is the one run frame any local peer is answered with.
+                if cap.is_none() && is_operator_only_run_frame(&msg) {
+                    continue;
+                }
                 // A broadcast frame published before this reply was produced (a
                 // spawn broadcasts `FocusCreated`, then answers) is written first,
                 // as it was when frames went straight from the channel to this
@@ -2057,6 +2065,9 @@ where
                             && match &msg {
                                 ClientMsg::TerminalOpenLocal { .. }
                                 | ClientMsg::TerminalAttach { .. }
+                                // Running a command on this Mac.
+                                | ClientMsg::RunCommandStart { .. }
+                                | ClientMsg::RunCommandStop { .. }
                                 | ClientMsg::TerminalClose { .. }
                                 | ClientMsg::TerminalRestart { .. }
                                 // Connect is the act that opens a production shell.
@@ -2667,6 +2678,22 @@ fn frame_type(bytes: &[u8]) -> String {
         .unwrap_or_else(|| "unreadable".to_owned())
 }
 
+/// A run frame only a connection that holds the operator cap may be written
+/// (everything of Run Command but `RunCommandRefused`, the answer a peer
+/// without the cap gets).
+fn is_operator_only_run_frame(msg: &ServerMsg) -> bool {
+    matches!(
+        msg,
+        ServerMsg::RunCommandStarted { .. }
+            | ServerMsg::RunCommandOutput { .. }
+            | ServerMsg::RunCommandFinished { .. }
+            | ServerMsg::RunCommandSnapshotBegin { .. }
+            | ServerMsg::RunCommandSnapshotRun { .. }
+            | ServerMsg::RunCommandSnapshotEnd { .. }
+            | ServerMsg::RunCommandRunError { .. }
+    )
+}
+
 /// Write one server frame. A frame over [`MAX_FRAME_LEN`] cannot be carried:
 /// it is dropped with a warning and the connection stays up. (Treating it as a
 /// write failure would close the connection, and the client would reconnect
@@ -2775,6 +2802,30 @@ fn handle_client_msg(
                 None,
             );
         }
+        // So is a run verb (before the reply): the command is never recorded.
+        match &msg {
+            ClientMsg::RunCommandStart { tag, gesture, .. } => {
+                lock_terminals(terminals).audit_run_refused(
+                    TerminalRefusalChannel::Tcp,
+                    Some(tag),
+                    "requires_secure_connection",
+                    Some(*gesture),
+                    None,
+                    None,
+                );
+            }
+            ClientMsg::RunCommandStop { .. } | ClientMsg::RunCommandRefusalReport { .. } => {
+                lock_terminals(terminals).audit_run_refused(
+                    TerminalRefusalChannel::Tcp,
+                    None,
+                    "requires_secure_connection",
+                    None,
+                    None,
+                    None,
+                );
+            }
+            _ => {}
+        }
         // An attempt to answer a permission request over the network is a
         // security event: it is logged before the peer is told no.
         if let ClientMsg::ApprovalAnswer { request_id, .. } = &msg {
@@ -2857,6 +2908,13 @@ fn handle_client_msg(
         | ClientMsg::TerminalStagingSetGlobal { .. }
         | ClientMsg::TerminalStagingUiEvent { .. }) => {
             handle_terminal_msg(msg, cap, peer, conn_key, terminals, targeted_tx);
+        }
+
+        // Run Command: operator app only (see `handle_run_msg`).
+        msg @ (ClientMsg::RunCommandStart { .. }
+        | ClientMsg::RunCommandStop { .. }
+        | ClientMsg::RunCommandRefusalReport { .. }) => {
+            handle_run_msg(msg, cap, peer, conn_key, terminals, targeted_tx);
         }
 
         // Remote shells: the vocabulary for anyone local; opening one and
@@ -4860,6 +4918,100 @@ fn handle_terminal_msg(
     drop(mgr);
     if let Err(e) = result {
         refuse(e.code());
+    }
+}
+
+/// `run_command_start`, `run_command_stop` and `run_command_refusal_report`.
+/// Without an [`OperatorCap`] they change nothing: a start is answered
+/// `run_command_refused` (to this connection only) and every attempt is audited
+/// with the peer's pid and exe; a refusal report from anyone else is ignored.
+/// Nothing here is ever written to the broadcast channel: run frames go only to
+/// the `run_command_ui` operator connections the terminal manager holds.
+fn handle_run_msg(
+    msg: ClientMsg,
+    cap: Option<&OperatorCap>,
+    peer: Option<&PeerInfo>,
+    conn_key: &str,
+    terminals: &Arc<Mutex<TerminalManager>>,
+    targeted_tx: &mpsc::UnboundedSender<ServerMsg>,
+) {
+    let Some(cap) = cap else {
+        let (tag, gesture, request_id) = match &msg {
+            ClientMsg::RunCommandStart {
+                tag,
+                gesture,
+                client_request_id,
+                ..
+            } => (
+                Some(tag.clone()),
+                Some(*gesture),
+                Some(client_request_id.clone()),
+            ),
+            ClientMsg::RunCommandStop { .. } => (None, None, None),
+            _ => {
+                debug!(
+                    conn_key,
+                    "run_command_refusal_report from a non-operator peer ignored"
+                );
+                return;
+            }
+        };
+        let refusal = terminal::run::RunRefusal::Forbidden;
+        // Audited before the peer is told no.
+        lock_terminals(terminals).audit_run_refused(
+            TerminalRefusalChannel::Ipc,
+            tag.as_deref(),
+            refusal.code(),
+            gesture,
+            peer.map(|p| p.pid),
+            peer.map(|p| p.exe.display().to_string()),
+        );
+        if let Some(client_request_id) = request_id {
+            let _ = targeted_tx.send(ServerMsg::RunCommandRefused {
+                client_request_id,
+                code: refusal.code().into(),
+                detail: refusal.detail(),
+            });
+        }
+        return;
+    };
+    match msg {
+        ClientMsg::RunCommandStart {
+            client_request_id,
+            tag,
+            script,
+            cwd,
+            gesture,
+        } => {
+            let result = lock_terminals(terminals).run_start(
+                cap,
+                conn_key,
+                terminal::RunRequest {
+                    client_request_id: client_request_id.clone(),
+                    tag,
+                    script,
+                    cwd,
+                    gesture,
+                },
+            );
+            if let Err(refusal) = result {
+                let _ = targeted_tx.send(ServerMsg::RunCommandRefused {
+                    client_request_id,
+                    code: refusal.code().into(),
+                    detail: refusal.detail(),
+                });
+            }
+        }
+        ClientMsg::RunCommandStop { run_id } => {
+            lock_terminals(terminals).run_stop(cap, conn_key, &run_id);
+        }
+        // The `channel` the app names is not used: the app witnesses only its
+        // own gate, so the daemon audits it as `app_control` (see
+        // `TerminalManager::run_refusal_report`).
+        ClientMsg::RunCommandRefusalReport { op, .. } => {
+            lock_terminals(terminals).run_refusal_report(cap, &op);
+        }
+        _ => {}
     }
 }
 
