@@ -82,6 +82,8 @@ final class RunCommandStore {
     static let refusalReportInterval: TimeInterval = 1
     /// How many "could not be loaded" notes are kept.
     static let unloadedLimit = 20
+    /// How many run ids keep their focus tag after the run is gone (for a later error frame).
+    static let rememberedTagLimit = 256
 
     let changes = PassthroughSubject<RunChange, Never>()
 
@@ -92,10 +94,20 @@ final class RunCommandStore {
     var anchorProvider: (String) -> UUID? = { _ in nil }
 
     private(set) var snapshotComplete = true
+    /// Whether the daemon connection is up (`connectionChanged`). A start while it is down is refused up front.
+    private(set) var isConnected = true
+    /// The focus whose Run Command sheet is open, if any (`presentingTag`): the one neutral place a "could not
+    /// be loaded" note shows when the run's focus is not known.
+    private(set) var presentingTag: String?
     private var records: [String: RunRecord] = [:]
     /// A running run's output so far, kept apart from its record so a frame appends in place.
     private var live: [String: String] = [:]
-    private var unloaded: [String] = []
+    /// Runs the daemon could not send whole. `tag` is the run's focus when an earlier frame named it, else nil.
+    private var unloaded: [(runId: String, tag: String?)] = []
+    /// Every run's focus tag from the frames that named it, kept after the run is trimmed, so an error frame
+    /// (which carries only a run id) can be shown in the right focus. Oldest forgotten first.
+    private var runTags: [String: String] = [:]
+    private var runTagOrder: [String] = []
     /// The anchor a run this app started will get, by `client_request_id`.
     private var pendingAnchors: [String: UUID?] = [:]
     /// Anchors survive a snapshot's `begin` (a window's second connection), not a disconnect.
@@ -113,10 +125,22 @@ final class RunCommandStore {
 
     // MARK: - Reading
 
-    /// The focus's cards, in the order the runs started: the notes for runs that could not be loaded last.
+    /// The focus's cards, in the order the runs started: the notes for runs that could not be loaded last. A
+    /// note shows only in its run's focus; one whose focus is unknown shows only in the focus that is showing
+    /// the Run Command sheet (`presentingTag`), never in every focus.
     func entries(forTag tag: String) -> [RunCardEntry] {
         records.values.filter { $0.tag == tag }.sorted { $0.sequence < $1.sequence }.map(RunCardEntry.run)
-            + unloaded.map { RunCardEntry.unloaded(runId: $0) }
+            + unloaded.filter { $0.tag == tag || ($0.tag == nil && presentingTag == tag) }
+                .map { RunCardEntry.unloaded(runId: $0.runId) }
+    }
+
+    /// The Run Command sheet of focus `tag` opened or closed (nil). Shows or hides the notes with no known focus.
+    func setPresenting(tag: String?) {
+        guard presentingTag != tag else { return }
+        let old = presentingTag
+        presentingTag = tag
+        guard unloaded.contains(where: { $0.tag == nil }) else { return }
+        for changed in [old, tag].compactMap({ $0 }) { changes.send(.card(runId: "", tag: changed)) }
     }
 
     func record(_ runId: String) -> RunRecord? { records[runId] }
@@ -179,6 +203,7 @@ final class RunCommandStore {
     /// A dropped connection forgets every run (the daemon sends them again on the next one); a new
     /// connection has not delivered its snapshot yet.
     func connectionChanged(_ connected: Bool) {
+        isConnected = connected
         guard !connected else { return }
         dropEverything()
         anchors.removeAll()
@@ -231,7 +256,8 @@ final class RunCommandStore {
             record.anchorTurnId = anchorProvider(run.tag)
         }
         if let anchor = record.anchorTurnId { anchors[run.runId] = anchor }
-        unloaded.removeAll { $0 == run.runId }
+        unloaded.removeAll { $0.runId == run.runId }
+        remember(tag: run.tag, for: run.runId)
         records[run.runId] = record
         trimFinished(tag: run.tag)
         changes.send(.card(runId: run.runId, tag: run.tag))
@@ -245,9 +271,15 @@ final class RunCommandStore {
             // Still going: what it has printed so far is its head, a marker, then its tail.
             live[run.runId] = Self.trimmed(Self.joined(run.output))
         }
-        unloaded.removeAll { $0 == run.runId }
+        unloaded.removeAll { $0.runId == run.runId }
+        remember(tag: run.tag, for: run.runId)
         records[run.runId] = record
         trimFinished(tag: run.tag)
+    }
+
+    private func remember(tag: String, for runId: String) {
+        if runTags.updateValue(tag, forKey: runId) == nil { runTagOrder.append(runId) }
+        while runTagOrder.count > Self.rememberedTagLimit { runTags.removeValue(forKey: runTagOrder.removeFirst()) }
     }
 
     private func makeRecord(_ run: RunCommandRunWire) -> RunRecord {
@@ -290,10 +322,12 @@ final class RunCommandStore {
             changes.send(.card(runId: runId, tag: record.tag))
             return
         }
-        guard !unloaded.contains(runId) else { return }
+        guard !unloaded.contains(where: { $0.runId == runId }) else { return }
         if unloaded.count >= Self.unloadedLimit { unloaded.removeFirst() }
-        unloaded.append(runId)
-        changes.send(.card(runId: runId, tag: nil))
+        let tag = runTags[runId]
+        unloaded.append((runId, tag))
+        // Only the focus that shows the note refreshes; a run of unknown focus shows with the open sheet, if any.
+        if let shownIn = tag ?? presentingTag { changes.send(.card(runId: runId, tag: shownIn)) }
     }
 
     /// Keep the newest `finishedLimit` finished runs of `tag`.

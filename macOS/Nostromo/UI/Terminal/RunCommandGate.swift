@@ -53,19 +53,42 @@ enum RunCommandRefusalText {
 }
 
 /// Terminal ▸ Run Command… (⌥⌘R): what the menu item enables on and does. The app delegate calls these.
+///
+/// The Mac app shows only this Mac's focuses (its focus list has no host field and the daemon's registry holds
+/// only its own sessions), so there is no "focus hosted elsewhere" case here; the daemon refuses an unknown
+/// focus (`unknown_focus`) as the backstop.
 enum RunCommandMenu {
-    /// Enabled while the daemon is connected and the key window is a main window (it has a focus).
-    static func validate(keyWindow: NSWindow?, connected: Bool) -> Bool {
-        connected && keyWindow?.contentView is MainLayout
+    static let notConnectedReason = "Not connected to the daemon."
+    static let notAdvertisedReason = "This daemon is too old for Run Command: update nostromd."
+    static let notVerifiedReason = "The daemon has not verified this app as the operator."
+    static let noFocusReason = "Open a focus window first."
+
+    /// Why the item is disabled, nil when it is enabled: the key window is a main window (it has a focus), the
+    /// daemon is connected, it verified this app as the operator, and it advertised `run_command_v1`.
+    static func disabledReason(keyWindow: NSWindow?, connected: Bool, advertised: Bool = true,
+                               operatorVerified: Bool = true) -> String? {
+        guard keyWindow?.contentView is MainLayout else { return noFocusReason }
+        guard connected else { return notConnectedReason }
+        guard operatorVerified else { return notVerifiedReason }
+        guard advertised else { return notAdvertisedReason }
+        return nil
+    }
+
+    static func validate(keyWindow: NSWindow?, connected: Bool, advertised: Bool = true,
+                         operatorVerified: Bool = true) -> Bool {
+        disabledReason(keyWindow: keyWindow, connected: connected, advertised: advertised,
+                       operatorVerified: operatorVerified) == nil
     }
 
     /// Opens the sheet on the key window's focus, only for a person's gesture (`event` through the gate,
     /// `fromMenu`). A refusal opens nothing and is reported as `menu`. Returns whether the sheet was asked for.
     @discardableResult
-    static func perform(keyWindow: NSWindow?, connected: Bool, event: NSEvent?,
-                        gate: RunCommandGate = RunCommandGate(),
+    static func perform(keyWindow: NSWindow?, connected: Bool, advertised: Bool = true, operatorVerified: Bool = true,
+                        event: NSEvent?, gate: RunCommandGate = RunCommandGate(),
                         present: (MainLayout) -> Void = { $0.presentRunCommandSheet() }) -> Bool {
-        guard validate(keyWindow: keyWindow, connected: connected), let layout = keyWindow?.contentView as? MainLayout else {
+        guard validate(keyWindow: keyWindow, connected: connected, advertised: advertised,
+                       operatorVerified: operatorVerified),
+              let layout = keyWindow?.contentView as? MainLayout else {
             NSSound.beep()
             return false
         }

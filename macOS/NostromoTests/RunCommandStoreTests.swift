@@ -396,6 +396,7 @@ final class RunCommandStoreTests: XCTestCase {
     // MARK: A run the daemon could not send whole
 
     func testARunErrorForARunNotHeldIsANoteThatItCouldNotBeLoaded() {
+        store.setPresenting(tag: "focus")  // a run of unknown focus shows with the open sheet's focus
         store.ingest(.snapshotBegin(runs: 1))
         store.ingest(.runError(runId: "lost", code: "frame_too_large"))
         store.ingest(.snapshotEnd(delivered: 0, failed: 1))
@@ -405,7 +406,7 @@ final class RunCommandStoreTests: XCTestCase {
         XCTAssertTrue(runs().isEmpty)
     }
 
-    /// The unloaded notes belong to no focus: they are listed after a focus's runs.
+    /// The unloaded notes are listed after a focus's runs.
     private func allEntriesNamingRun(_ id: String) -> [RunCardEntry] {
         store.entries(forTag: "focus").filter {
             if case .unloaded(let runId) = $0 { return runId == id }
@@ -414,6 +415,7 @@ final class RunCommandStoreTests: XCTestCase {
     }
 
     func testTheSameRunErrorTwiceIsOneNote() {
+        store.setPresenting(tag: "focus")
         store.ingest(.runError(runId: "lost", code: "frame_too_large"))
         store.ingest(.runError(runId: "lost", code: "frame_too_large"))
 

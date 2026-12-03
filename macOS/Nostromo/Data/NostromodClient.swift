@@ -1711,6 +1711,28 @@ class NostromodClient {
         return NostromodClient.supportsStagingOnly(features: advertisedFeatures)
     }
 
+    /// The `welcome.features` entry that says the daemon runs Run Command (`run_command_v1`). An older daemon
+    /// does not advertise it and answers a start with nothing.
+    static let runCommandFeature = "run_command_v1"
+
+    static func supportsRunCommand(features: [String]?) -> Bool {
+        features?.contains(runCommandFeature) == true
+    }
+
+    /// Whether the connection's last `welcome` advertised `run_command_v1`.
+    var daemonAdvertisesRunCommand: Bool {
+        sendLock.lock(); defer { sendLock.unlock() }
+        return NostromodClient.supportsRunCommand(features: advertisedFeatures)
+    }
+
+    /// Whether the daemon verified this app as the operator on the current connection (its `welcome` carried
+    /// an `operator_nonce` for this socket). Run Command starts only from a verified app.
+    var isOperatorVerified: Bool {
+        sendLock.lock(); defer { sendLock.unlock() }
+        guard let nonce = operatorNonce else { return false }
+        return nonce.sock == fd
+    }
+
     /// Pretend the daemon's `welcome` advertised `features` (tests: there is no daemon behind a client
     /// pointed at `/dev/null`).
     func setAdvertisedFeaturesForTesting(_ features: [String]) {

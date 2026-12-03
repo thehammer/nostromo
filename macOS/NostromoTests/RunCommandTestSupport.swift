@@ -165,6 +165,25 @@ enum RunViews {
     static func sameBytes(_ a: String, _ b: String) -> Bool { Array(a.utf8) == Array(b.utf8) }
 }
 
+extension RunCommandTextView {
+    /// Types `text` into the field the way a person does: select all, then `insertText` (the call the text
+    /// system makes for a keystroke or a dictation), judged as a person's input whatever else the test has
+    /// going (the `isSynthetic` seam is answered "no" for the call and put back). `appending` types at the end
+    /// instead of replacing what is there. Programmatic `string =` is refused by the field, so a test that
+    /// needs text in it types it with this, or pre-fills it with `setReviewedText`.
+    func typeAsPerson(_ text: String, appending: Bool = false) {
+        let saved = isSynthetic
+        isSynthetic = { _ in false }
+        defer { isSynthetic = saved }
+        if appending {
+            setSelectedRange(NSRange(location: (string as NSString).length, length: 0))
+        } else {
+            selectAll(nil)
+        }
+        insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+    }
+}
+
 /// A test case that hangs sheets and cards on offscreen windows and cleans them up.
 class RunCommandTestCase: MouseQueueTestCase {
 

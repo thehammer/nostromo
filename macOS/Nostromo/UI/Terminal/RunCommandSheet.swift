@@ -45,7 +45,7 @@ final class RunCommandSheet: NSWindowController {
         }
     }
 
-    let editor = NSTextView(frame: .zero)
+    let editor = RunCommandTextView(frame: .zero)
     let runButton = NSButton(frame: .zero)
     let cancelButton = NSButton(frame: .zero)
     let stopButton = NSButton(frame: .zero)
@@ -57,6 +57,8 @@ final class RunCommandSheet: NSWindowController {
     private(set) var focusLineText = ""
     private(set) var directoryLineText = ""
     private(set) var sourceLineText: String?
+    /// "7 lines": under the field, so text below its visible part is never a surprise.
+    private(set) var lineCountText = ""
 
     private let tag: String
     private let cwd: String?
@@ -68,6 +70,7 @@ final class RunCommandSheet: NSWindowController {
     private var timer: Timer?
     private var runStartedAt: Date?
     private let errorField = NSTextField(wrappingLabelWithString: "")
+    private let lineCountField = NSTextField(labelWithString: "")
     private let statusField = NSTextField(labelWithString: "")
     private var isClosed = false
 
@@ -216,6 +219,13 @@ final class RunCommandSheet: NSWindowController {
         statusField.setAccessibilityLabel(text)
     }
 
+    /// The field's text changed: how many lines it has, so text below the visible part is never a surprise.
+    private func textChanged() {
+        let count = editor.string.isEmpty ? 0 : editor.string.components(separatedBy: "\n").count
+        lineCountText = "\(count) \(count == 1 ? "line" : "lines")"
+        lineCountField.stringValue = lineCountText
+    }
+
     private func show(error: String) {
         errorText = error
         errorField.stringValue = error
@@ -249,7 +259,7 @@ final class RunCommandSheet: NSWindowController {
         let directoryField = label(directoryLineText, font: Self.mono(12), color: Theme.fgMuted)
         directoryField.lineBreakMode = .byTruncatingMiddle
         directoryField.setAccessibilityIdentifier("run-directory")
-        var lines: [NSView] = [focusField, directoryField]
+        var lines: [NSView] = [focusField, Self.withheld(directoryField, width: textWidth)]
         if let sourceLineText {
             lines.append(label(sourceLineText, font: .systemFont(ofSize: 12), color: Theme.fgMuted))
         }
@@ -277,18 +287,27 @@ final class RunCommandSheet: NSWindowController {
         editor.isHorizontallyResizable = false
         editor.autoresizingMask = [.width]
         editor.textContainer?.widthTracksTextView = true
-        editor.string = initialText ?? ""
+        editor.onRefusal = { [weak self] in self?.store.reportRefusal(op: .run) }
+        editor.onTextChanged = { [weak self] in self?.textChanged() }
+        editor.setReviewedText(initialText ?? "")
         editor.setAccessibilityLabel("Command")
         editor.setAccessibilityIdentifier("run-editor")
         let scroll = NSScrollView(frame: .zero)
         scroll.documentView = editor
+        // Always-on scroller: text below the visible part of a 130 pt field must never go unnoticed.
         scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
+        scroll.autohidesScrollers = false
+        scroll.scrollerStyle = .legacy
         scroll.drawsBackground = false
         scroll.borderType = .noBorder
         scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.heightAnchor.constraint(equalToConstant: 130).isActive = true
-        lines.append(scroll)
+        lines.append(Self.withheld(scroll, width: textWidth))
+        lineCountField.font = .systemFont(ofSize: 11)
+        lineCountField.textColor = Theme.fgMuted
+        lineCountField.setAccessibilityIdentifier("run-line-count")
+        lines.append(lineCountField)
+        textChanged()
 
         let fixed = label(Self.fixedLine, font: .systemFont(ofSize: 12), color: Theme.fgMuted)
         fixed.setAccessibilityIdentifier("run-note")
@@ -341,13 +360,29 @@ final class RunCommandSheet: NSWindowController {
             stack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 20),
             stack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 20),
             stack.widthAnchor.constraint(equalToConstant: textWidth),
-            scroll.widthAnchor.constraint(equalToConstant: textWidth),
             output.widthAnchor.constraint(equalToConstant: textWidth),
             buttons.topAnchor.constraint(equalTo: stack.bottomAnchor, constant: 16),
             buttons.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -20),
             buttons.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -18),
         ])
         resizeToFit()
+    }
+
+    /// `view` inside a withheld root (`RunCardRedactedView`): app-control reads a fixed text for it, never
+    /// what is in it.
+    private static func withheld(_ view: NSView, width: CGFloat) -> RunCardRedactedView {
+        let root = RunCardRedactedView(frame: .zero)
+        root.translatesAutoresizingMaskIntoConstraints = false
+        view.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(view)
+        NSLayoutConstraint.activate([
+            view.topAnchor.constraint(equalTo: root.topAnchor),
+            view.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            view.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            view.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            root.widthAnchor.constraint(equalToConstant: width),
+        ])
+        return root
     }
 
     private func label(_ text: String, font: NSFont, color: NSColor) -> NSTextField {

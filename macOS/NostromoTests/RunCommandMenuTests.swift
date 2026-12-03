@@ -250,12 +250,12 @@ final class RunCommandMenuTests: MouseQueueTestCase {
         let source = try String(contentsOf: url, encoding: .utf8)
 
         let start = try XCTUnwrap(source.range(of: "func runCommand(_ sender: Any?)"), "AppDelegate has no runCommand(_:)")
-        let body = String(source[start.upperBound...].prefix(400))
+        let body = String(source[start.upperBound...].prefix(600))
         XCTAssertTrue(body.contains("RunCommandMenu.perform("), body)
         XCTAssertTrue(body.contains("event: NSApp.currentEvent"), "the person-only gate needs the real event:\n\(body)")
 
         let validate = try XCTUnwrap(source.range(of: "menuItem.action == #selector(runCommand(_:))"),
                                      "validateMenuItem has no case for runCommand")
-        XCTAssertTrue(source[validate.upperBound...].prefix(300).contains("RunCommandMenu.validate("))
+        XCTAssertTrue(source[validate.upperBound...].prefix(500).contains("RunCommandMenu.disabledReason("))
     }
 }

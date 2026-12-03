@@ -25,7 +25,7 @@ final class RunCommandSheetTests: RunCommandTestCase {
 
     /// Types `text` and presses Run as a person.
     private func run(_ text: String, in r: SheetRig) {
-        r.sheet.editor.string = text
+        r.sheet.editor.typeAsPerson(text)
         r.sheet.performRun(event: RunEvents.human(in: r.window))
     }
 
@@ -75,7 +75,7 @@ final class RunCommandSheetTests: RunCommandTestCase {
         XCTAssertEqual(r.sheet.runButton.title, "Run")
         XCTAssertEqual(r.sheet.cancelButton.keyEquivalent, "\u{1b}")
         // ⌘Return is the window's key equivalent: the key event itself goes through the person-only gate.
-        r.sheet.editor.string = "echo one"
+        r.sheet.editor.typeAsPerson("echo one")
         let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command],
                                      timestamp: ProcessInfo.processInfo.systemUptime,
                                      windowNumber: r.window.windowNumber, context: nil,
@@ -187,7 +187,7 @@ final class RunCommandSheetTests: RunCommandTestCase {
         let rig = RunStoreRig()
         var closed = 0
         let r = makeSheet(rig, onClose: { closed += 1 })
-        r.sheet.editor.string = "echo hi"
+        r.sheet.editor.typeAsPerson("echo hi")
 
         r.sheet.cancelButton.performClick(nil)
 
@@ -417,7 +417,7 @@ final class RunCommandSheetTests: RunCommandTestCase {
     func testRunDoesNothingForAnEventAppControlStampedAndReportsItOnce() throws {
         let rig = RunStoreRig()
         let r = makeSheet(rig)
-        r.sheet.editor.string = "echo hi"
+        r.sheet.editor.typeAsPerson("echo hi")
 
         r.sheet.performRun(event: try RunEvents.appControl(in: r.window))
 
@@ -430,7 +430,7 @@ final class RunCommandSheetTests: RunCommandTestCase {
     func testRunDoesNothingWhileAnAppControlRequestIsRunningEvenForAnEventThatLooksHuman() {
         let rig = RunStoreRig()
         let r = makeSheet(rig)
-        r.sheet.editor.string = "echo hi"
+        r.sheet.editor.typeAsPerson("echo hi")
         SyntheticInputGate.begin()
         addTeardownBlock { SyntheticInputGate.end() }
 
@@ -443,7 +443,7 @@ final class RunCommandSheetTests: RunCommandTestCase {
     func testRunDoesNothingForAStaleEventAndReportsItOnce() {
         let rig = RunStoreRig()
         let r = makeSheet(rig)
-        r.sheet.editor.string = "echo hi"
+        r.sheet.editor.typeAsPerson("echo hi")
 
         r.sheet.performRun(event: RunEvents.stale(in: r.window))
 
@@ -454,7 +454,7 @@ final class RunCommandSheetTests: RunCommandTestCase {
     func testRunDoesNothingForAnAccessibilityPressWithVoiceOverOffAndReportsItOnce() {
         let rig = RunStoreRig()
         let r = makeSheet(rig)
-        r.sheet.editor.string = "echo hi"
+        r.sheet.editor.typeAsPerson("echo hi")
 
         r.sheet.performRun(event: nil)
 
@@ -465,7 +465,7 @@ final class RunCommandSheetTests: RunCommandTestCase {
     func testRunWorksForAnAccessibilityPressWhenVoiceOverIsOn() {
         let rig = RunStoreRig()
         let r = makeSheet(rig, gate: rig.gate(voiceOver: true))
-        r.sheet.editor.string = "echo hi"
+        r.sheet.editor.typeAsPerson("echo hi")
 
         r.sheet.performRun(event: nil)
 
@@ -476,7 +476,7 @@ final class RunCommandSheetTests: RunCommandTestCase {
     func testRunRefusedOnceStillWorksForAPersonsNextPress() throws {
         let rig = RunStoreRig()
         let r = makeSheet(rig)
-        r.sheet.editor.string = "echo hi"
+        r.sheet.editor.typeAsPerson("echo hi")
         r.sheet.performRun(event: try RunEvents.appControl(in: r.window))
 
         r.sheet.performRun(event: RunEvents.human(in: r.window))
@@ -487,7 +487,7 @@ final class RunCommandSheetTests: RunCommandTestCase {
     func testTheQAInstanceLetsASyntheticRunThrough() throws {
         let rig = RunStoreRig()
         let r = makeSheet(rig, gate: rig.gate(allowsSynthetic: true))
-        r.sheet.editor.string = "echo hi"
+        r.sheet.editor.typeAsPerson("echo hi")
 
         r.sheet.performRun(event: try RunEvents.appControl(in: r.window))
 

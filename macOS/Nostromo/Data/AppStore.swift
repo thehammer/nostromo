@@ -766,6 +766,7 @@ class AppStore: ObservableObject {
         client.onStagingUISubscribed = { TerminalStagingStore.shared.resendGlobal() }
         RemoteShellStore.shared.transport = { [client] in client.sendRemoteShell($0) }
         RunCommandStore.shared.transport = { [client] in client.sendRunCommand($0) }
+        RunCommandStore.shared.connectionChanged(client.connected.value)  // not connected until the first welcome
         // A result card sits at the end of the focus's newest turn when the run starts.
         RunCommandStore.shared.anchorProvider = { [weak self] tag in
             self?.sessionForHealthView(tag: tag)?.turns.last?.id

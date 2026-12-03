@@ -17,16 +17,33 @@ final class RunOutputView: NSView, TerminalPixelSource {
     static let lineHeight: CGFloat = 14
 
     var pixelAreaLabel: String { Self.hiddenText }
+    /// A QA build exposes the output to Accessibility clients; the real app never does (the terminals' rule).
+    var allowsSynthetic: () -> Bool = { SyntheticInputGate.allowsSynthetic } {
+        didSet { textView.allowsSynthetic = allowsSynthetic }
+    }
 
     // One accessibility element with no children: the walks app-control makes stop here (the text view inside
-    // is never met). VoiceOver reads the output as the element's value.
+    // is never met). The output is its value in a QA build only: the real app withholds it from every
+    // Accessibility client, app-control and VoiceOver alike (`TerminalScreenAccess`).
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { .group }
     override func accessibilityLabel() -> String? { "Command output" }
-    override func accessibilityValue() -> Any? { text }
+    override func accessibilityValue() -> Any? {
+        TerminalScreenAccess.accessibilityValue(screenText: { self.text }, allowsSynthetic: allowsSynthetic)
+    }
     override func accessibilityChildren() -> [Any]? { [] }
 
-    let textView = NSTextView(frame: .zero)
+    /// The read-only text inside. Not an accessibility element in the real app, so a click that gives it the
+    /// keyboard does not make the output the system's focused element.
+    final class TextView: NSTextView {
+        var allowsSynthetic: () -> Bool = { SyntheticInputGate.allowsSynthetic }
+        override func isAccessibilityElement() -> Bool { allowsSynthetic() }
+        override func accessibilityValue() -> String? {
+            TerminalScreenAccess.accessibilityValue(screenText: { self.string }, allowsSynthetic: allowsSynthetic)
+        }
+    }
+
+    let textView = TextView(frame: .zero)
     private let scroll = NSScrollView(frame: .zero)
     private var heightConstraint: NSLayoutConstraint!
 

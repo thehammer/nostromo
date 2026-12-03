@@ -1,22 +1,30 @@
 import AppKit
 import Combine
 
-/// The part of a result card that shows what the operator ran or what it printed: the command line, the
-/// directory, the output. A `TerminalPixelSource` and a withheld root (`AppControlAX.isWithheldRoot`): in the
-/// real app app-control reads "command output hidden from app-control" instead and a screenshot paints over
-/// it. The QA instance reads it.
+/// The part of the Run Command UI that shows what the operator ran or typed: a card's command line, its
+/// directory, and the sheet's command field and directory. A `TerminalPixelSource` and a withheld root
+/// (`AppControlAX.isWithheldRoot`): in the real app app-control reads "command output hidden from
+/// app-control" instead and a screenshot paints over it. The QA instance reads it.
 ///
 /// It is one accessibility element of its own (a group with no children), so the accessibility walks that
-/// app-control makes (`hits`, `dump`) meet this view and stop at it, instead of meeting the text fields inside
-/// it. VoiceOver reads `spokenText` (the system accessibility API is not app-control).
+/// app-control makes (`hits`, `dump`) meet this view and stop at it, instead of meeting the text inside it.
+/// The system accessibility API is not app-control, but it reaches the same elements, so in the real app the
+/// element's label is fixed (`withheldLabel`) and carries nothing of `spokenText`: the terminals' rule
+/// (`TerminalScreenAccess`). A QA build reads `spokenText`.
 final class RunCardRedactedView: NSView, TerminalPixelSource {
+    static let withheldLabel = "Command details withheld"
+
     var pixelAreaLabel: String { RunOutputView.hiddenText }
-    /// What VoiceOver reads for this block: the command, or the directory and times.
+    /// What an Accessibility client reads for this block in a QA build: the command, or the directory and times.
     var spokenText = ""
+    var allowsSynthetic: () -> Bool = { SyntheticInputGate.allowsSynthetic }
 
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { .group }
-    override func accessibilityLabel() -> String? { spokenText }
+    override func accessibilityLabel() -> String? {
+        TerminalScreenAccess.accessibilityValue(screenText: { self.spokenText }, allowsSynthetic: allowsSynthetic)
+            ?? Self.withheldLabel
+    }
     override func accessibilityChildren() -> [Any]? { [] }
 }
 
@@ -127,25 +135,10 @@ final class RunResultCardView: NSView {
         return visible(line)
     }
 
-    /// Text the operator typed, shown as typed except that characters a reader cannot see (bidirectional
-    /// controls, zero-width and tag characters, variation selectors) appear as `‹U+XXXX›`.
-    static func visible(_ text: String) -> String {
-        var out = ""
-        for scalar in text.unicodeScalars {
-            if isInvisible(scalar) { out += String(format: "‹U+%04X›", scalar.value) } else { out.unicodeScalars.append(scalar) }
-        }
-        return out
-    }
-
-    private static func isInvisible(_ scalar: Unicode.Scalar) -> Bool {
-        switch scalar.value {
-        case 0x200B...0x200F, 0x202A...0x202E, 0x2060...0x206F, 0xFEFF, 0x00AD, 0x061C, 0x180E, 0x115F, 0x1160,
-             0x3164, 0xFFA0, 0xFE00...0xFE0F, 0xE0000...0xE007F, 0xE0100...0xE01EF:
-            return true
-        default:
-            return false
-        }
-    }
+    /// Text the operator typed, shown as typed except that every character a reader cannot see or tell from
+    /// another appears as `‹U+XXXX›` (`RunVisibleText`, the one function the sheet's field and the directory
+    /// label use too).
+    static func visible(_ text: String) -> String { RunVisibleText.visible(text) }
 
     private static let startFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -214,12 +207,12 @@ final class RunResultCardView: NSView {
 
         commandField.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
         commandField.textColor = Theme.fg
-        commandField.isSelectable = true
+        commandField.isSelectable = false  // a selectable field's editor would be a readable element; Copy command copies
         commandField.maximumNumberOfLines = 0
         commandField.setAccessibilityIdentifier("run-card-command")
         metaField.font = .systemFont(ofSize: 11)
         metaField.textColor = Theme.fgMuted
-        metaField.isSelectable = true
+        metaField.isSelectable = false
         metaField.maximumNumberOfLines = 0
         incompleteField.font = .systemFont(ofSize: 11)
         incompleteField.textColor = .systemOrange

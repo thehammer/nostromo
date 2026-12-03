@@ -394,8 +394,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMe
     /// Opens a sheet, and only for a person's gesture (`RunCommandMenu`): a synthetic key or click does
     /// nothing and is reported to the daemon.
     @objc func runCommand(_ sender: Any?) {
-        RunCommandMenu.perform(keyWindow: NSApp.keyWindow, connected: AppStore.shared.client.connected.value,
-                               event: NSApp.currentEvent)
+        let client = AppStore.shared.client
+        RunCommandMenu.perform(keyWindow: NSApp.keyWindow, connected: client.connected.value,
+                               advertised: client.daemonAdvertisesRunCommand,
+                               operatorVerified: client.isOperatorVerified, event: NSApp.currentEvent)
     }
 
     /// `~/.nostromo/audit/terminal.jsonl` (the QA instance's own home under QA).
@@ -620,7 +622,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMe
         if menuItem.action == #selector(newTerminal(_:)) { return NSApp.keyWindow?.contentView is MainLayout }
         if menuItem.action == #selector(newRemoteShell(_:)) { return NSApp.keyWindow?.contentView is MainLayout }
         if menuItem.action == #selector(runCommand(_:)) {
-            return RunCommandMenu.validate(keyWindow: NSApp.keyWindow, connected: AppStore.shared.client.connected.value)
+            let client = AppStore.shared.client
+            let reason = RunCommandMenu.disabledReason(keyWindow: NSApp.keyWindow, connected: client.connected.value,
+                                                       advertised: client.daemonAdvertisesRunCommand,
+                                                       operatorVerified: client.isOperatorVerified)
+            menuItem.toolTip = reason  // why it is disabled; nil when it is not
+            return reason == nil
         }
         if menuItem.action == ModelShortcut.action { return !ModelShortcut.bars(in: NSApp.keyWindow).isEmpty }
         if menuItem.action == BackgroundShortcut.action { return !BackgroundShortcut.bars(in: NSApp.keyWindow).isEmpty }
