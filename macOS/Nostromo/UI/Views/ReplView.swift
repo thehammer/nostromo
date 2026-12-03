@@ -731,13 +731,30 @@ class ReplView: NSView {
     }
 
     private func runCardEntries(anchoredTo turnId: UUID) -> [RunCardEntry] {
-        runStore.records(anchoredTo: turnId, tag: session.tag).map(RunCardEntry.run)
+        runStore.records(anchoredTo: turnId, tag: session.tag, excludingOfferToolUseIds: offerCardToolUseIds())
+            .map(RunCardEntry.run)
+    }
+
+    /// The `tool_use_id`s of the command cards this pane shows that have a run under them: those runs sit under
+    /// their card, not at the end of their turn. A run whose card is not in the transcript (older turns shed)
+    /// falls back to the end of its turn.
+    private func offerCardToolUseIds() -> Set<String> {
+        let wanted = runStore.offerToolUseIds(forTag: session.tag)
+        guard !wanted.isEmpty else { return [] }
+        var found = Set<String>()
+        for turn in session.turns where turn.marker == nil {
+            for case .toolCall(let call) in turn.blocks where CommandOfferTool.isOffer(call) && call.parentToolUseId == nil {
+                if let id = call.toolUseId, wanted.contains(id) { found.insert(id) }
+            }
+        }
+        return found
     }
 
     /// Rough height of a turn's cards before they are measured: a collapsed card is one line.
     private func runCardsTrailing(for turn: ChatTurn) -> (height: CGFloat, digest: String) {
         guard runCardTurnIds.contains(turn.id) else { return (0, "") }
-        let records = runStore.records(anchoredTo: turn.id, tag: session.tag)
+        let records = runStore.records(anchoredTo: turn.id, tag: session.tag,
+                                       excludingOfferToolUseIds: offerCardToolUseIds())
         guard !records.isEmpty else { return (0, "") }
         var height = TurnHeightEstimator.blockSpacing
         var digest = "runs"
@@ -760,7 +777,9 @@ class ReplView: NSView {
             loaded = Set(session.turns.lazy.filter { $0.marker == nil }.map(\.id))
         }
         var anchored = Set<UUID>()
+        let underCards = offerCardToolUseIds()
         for case .run(let record) in runStore.entries(forTag: tag) {
+            if let id = record.offerToolUseId, underCards.contains(id) { continue }
             if let anchor = record.anchorTurnId, loaded.contains(anchor) { anchored.insert(anchor) }
         }
         let affected = anchored.union(runCardTurnIds)
@@ -770,7 +789,8 @@ class ReplView: NSView {
                 for id in affected { (turnViews[id] as? ChatTurnView)?.setRunCards(runCardEntries(anchoredTo: id)) }
             }
         }
-        runFallback.update(entries: runStore.entriesWithoutAnchor(forTag: tag, loadedTurns: anchored))
+        runFallback.update(entries: runStore.entriesWithoutAnchor(forTag: tag, loadedTurns: anchored,
+                                                                  shownUnderOfferToolUseIds: underCards))
     }
 
     /// The materialized island of the turn at geometry index `index`, if any. Resolved through
@@ -1175,7 +1195,8 @@ class ReplView: NSView {
                                 folds: foldSync.resolver(turnKey: turnKey),
                                 heldOrdinals: state.heldOrdinals, approvals: ApprovalStore.shared,
                                 backgroundTasks: BackgroundRowBinding(store: BackgroundTaskStore.shared, tag: session.tag),
-                                markerRouter: wakeMarkerRouter)
+                                markerRouter: wakeMarkerRouter,
+                                commandOffers: CommandOfferBinding(tag: session.tag))
         if runCardTurnIds.contains(turn.id) { view.setRunCards(runCardEntries(anchoredTo: turn.id)) }
         view.onSend = { [weak self] text in
             guard let self else { return }

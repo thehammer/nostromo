@@ -1,6 +1,7 @@
 import XCTest
 import AppKit
 import Combine
+import CryptoKit
 
 // Shared fixtures for the Run Command UI tests (sheet, result cards, menu): a store whose daemon connection
 // is a captured list of frames, a gate whose VoiceOver and QA seams are fixed, the three kinds of event a
@@ -245,10 +246,12 @@ class RunCommandTestCase: MouseQueueTestCase {
 
     /// A sheet on a fresh offscreen parent, with the editor holding the keyboard.
     func makeSheet(_ rig: RunStoreRig, focusName: String = "Billing", cwd: String? = "/Users/dev/billing",
-                   initialText: String? = nil, source: RunSource = .you, tag: String = "focus-1",
+                   initialText: String? = nil, source: RunSource = .you, offer: CommandOfferReview? = nil,
+                   tag: String = "focus-1",
                    gate: RunCommandGate? = nil, onClose: @escaping () -> Void = {}) -> SheetRig {
         let sheet = RunCommandSheet(tag: tag, focusName: focusName, cwd: cwd, initialText: initialText,
-                                    source: source, store: rig.store, gate: gate ?? rig.gate(), onClose: onClose)
+                                    source: source, offer: offer, store: rig.store, gate: gate ?? rig.gate(),
+                                    onClose: onClose)
         let parent = makeHostWindow()
         parent.beginSheet(sheet.window!, completionHandler: nil)
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
@@ -272,5 +275,340 @@ class RunCommandTestCase: MouseQueueTestCase {
         ])
         window.contentView!.layoutSubtreeIfNeeded()
         return (card, window)
+    }
+}
+
+// MARK: - Offered command cards (slice 2b)
+//
+// A command card hosted in an offscreen window, with a store whose daemon is a list of captured frames and the
+// three things a card hands out (a copy, a review sheet, a menu) captured instead of shown. Everything a test
+// reads is what a person or an agent can observe: the card's text, the frames that reached the daemon, and what
+// the card handed to its pane.
+
+extension RunSentFrames {
+    /// A `run_command_start` that runs an offer (no script on the wire).
+    struct CardOfferStart: Equatable {
+        let clientRequestId: String
+        let tag: String
+        let offerId: String
+        let sha256: String
+        let gesture: RunGesture
+    }
+
+    /// A `run_command_start` of the operator's edited text, naming the offer it began as.
+    struct CardEditedStart: Equatable {
+        let clientRequestId: String
+        let tag: String
+        let script: String
+        let cwd: String?
+        let gesture: RunGesture
+        let editedFromOffer: String
+    }
+
+    var cardOfferStarts: [CardOfferStart] {
+        frames.compactMap { frame -> CardOfferStart? in
+            if case .startOffer(let id, let tag, let offerId, let sha256, let gesture) = frame {
+                return CardOfferStart(clientRequestId: id, tag: tag, offerId: offerId, sha256: sha256, gesture: gesture)
+            }
+            return nil
+        }
+    }
+
+    var cardEditedStarts: [CardEditedStart] {
+        frames.compactMap { frame -> CardEditedStart? in
+            if case .startEdited(let id, let tag, let script, let cwd, let gesture, let offerId) = frame {
+                return CardEditedStart(clientRequestId: id, tag: tag, script: script, cwd: cwd, gesture: gesture,
+                                       editedFromOffer: offerId)
+            }
+            return nil
+        }
+    }
+
+    /// Every `run_command_start` frame of any kind (typed, offered, edited): "nothing was started" is zero.
+    var anyStartCount: Int { frames.filter { $0.wireType == "run_command_start" }.count }
+
+    /// The newest start that came from an offer (run as offered, or edited from it).
+    var lastOfferRequest: (clientRequestId: String, tag: String, edited: Bool)? {
+        for frame in frames.reversed() {
+            switch frame {
+            case .startOffer(let id, let tag, _, _, _): return (id, tag, false)
+            case .startEdited(let id, let tag, _, _, _, _): return (id, tag, true)
+            default: continue
+            }
+        }
+        return nil
+    }
+}
+
+extension RunStoreRig {
+    /// The daemon accepts the newest offered start `sent` holds: `run_command_started` naming its request id, with
+    /// the source the daemon records (`offer` for an offer run, `typed` for an edited one). `script` is what the
+    /// daemon ran. Returns the request id.
+    @discardableResult
+    func daemonStartsLastOfferRequest(runId: String = "run-1", script: String,
+                                      cwd: String = CardOfferFixtures.cwd) -> String {
+        guard let request = sent.lastOfferRequest else {
+            XCTFail("harness: no offered start was sent")
+            return ""
+        }
+        store.ingest(.started(RunCommandRunWire(
+            runId: runId, clientRequestId: request.clientRequestId, tag: request.tag, script: script, cwd: cwd,
+            startedAt: Date(timeIntervalSince1970: 1_796_223_845), source: request.edited ? "typed" : "offer",
+            gesture: request.edited ? "shift_review" : "cmd_run", outcome: nil, durationMs: nil, output: .empty)))
+        return request.clientRequestId
+    }
+}
+
+/// The offer the live fixture frame (`tests/fixtures/command_offers/frame-command-offers-live.json`) holds, and
+/// builders for others.
+enum CardOfferFixtures {
+    static let tag = "cody-fixture"
+    static let toolName = "mcp__nostromo__nostromo_offer_command"
+    static let toolUseId = "toolu_01AbCdEf"
+    static let offerId = "3f6c2a1e-5b7d-4c8e-9a0f-1d2e3c4b5a69"
+    static let command = "git status\n    git log -3"
+    static let note = "what changed"
+    static let agent = "cody"
+    static let cwd = "/Users/example/Code/project"
+
+    static func offer(command: String = CardOfferFixtures.command, id: String = CardOfferFixtures.offerId,
+                      toolUseId: String = CardOfferFixtures.toolUseId, note: String? = CardOfferFixtures.note,
+                      agent: String = CardOfferFixtures.agent, cwd: String = CardOfferFixtures.cwd,
+                      state: CommandOfferState = .live) -> CommandOffer {
+        CommandOffer(offerId: id, toolUseId: toolUseId, command: command, note: note, agent: agent, cwd: cwd,
+                     offeredAt: nil, runnableAfter: nil, expiresAt: nil, state: state)
+    }
+
+    /// The offering tool call as the transcript holds it: its own input as the agent wrote it.
+    static func call(toolUseId: String? = CardOfferFixtures.toolUseId, command: String = CardOfferFixtures.command,
+                     name: String = CardOfferFixtures.toolName) -> ToolCallData {
+        let json = (try? JSONSerialization.data(withJSONObject: ["command": command, "note": "what changed"],
+                                                options: [.prettyPrinted, .sortedKeys]))
+            .map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+        return ToolCallData(toolName: name, inputSummary: command, inputFull: json, toolUseId: toolUseId)
+    }
+
+    /// What a Shift+click on the card for `offer` hands to the review sheet.
+    static func review(of offer: CommandOffer, tag: String = CardOfferFixtures.tag) -> CommandOfferReview {
+        CommandOfferReview(tag: tag, offerId: offer.offerId, toolUseId: offer.toolUseId, agent: offer.agent,
+                           command: offer.command, sha256: sha256(offer.command), cwd: offer.cwd)
+    }
+
+    /// Lowercase hex SHA-256 of the UTF-8 bytes, computed here and not by the code under test.
+    static func sha256(_ text: String) -> String {
+        SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// `n` short lines.
+    static func lines(_ n: Int) -> String { (1...n).map { "echo line\($0)" }.joined(separator: "\n") }
+}
+
+/// How wide the card's command text is, so a test can build a line that fits a card and one that does not.
+enum CardTextMetrics {
+    /// The advance of one character in the card's command font.
+    static var charWidth: CGFloat {
+        let sample = String(repeating: "0123456789", count: 10)
+        let attributes: [NSAttributedString.Key: Any] = [.font: CommandOfferCardView.commandFont, .ligature: 0]
+        return NSAttributedString(string: sample, attributes: attributes).size().width / CGFloat(sample.count)
+    }
+
+    /// A card width at which a line of `chars` characters fits the command text, with two characters to spare.
+    static func cardWidth(fitting chars: Int) -> CGFloat { ceil(CGFloat(chars + 2) * charWidth) + 24 }
+
+    static func line(_ chars: Int, _ character: Character = "x") -> String {
+        String(repeating: character, count: chars)
+    }
+}
+
+/// What the card handed to its pane.
+final class OfferCardLog {
+    var copies: [String] = []
+    var reviews: [CommandOfferReview] = []
+    var menus: [(menu: NSMenu, event: NSEvent, view: NSView)] = []
+}
+
+/// A command card in an offscreen window and everything around it.
+final class OfferCardRig {
+    let runs: RunStoreRig
+    let offers: CommandOfferStore
+    let tag: String
+    let call: ToolCallData
+    let window: NSWindow
+    let card: CommandOfferCardView
+    let log: OfferCardLog
+    let widthConstraint: NSLayoutConstraint
+
+    init(runs: RunStoreRig, offers: CommandOfferStore, tag: String, call: ToolCallData, window: NSWindow,
+         card: CommandOfferCardView, log: OfferCardLog, widthConstraint: NSLayoutConstraint) {
+        self.runs = runs
+        self.offers = offers
+        self.tag = tag
+        self.call = call
+        self.window = window
+        self.card = card
+        self.log = log
+        self.widthConstraint = widthConstraint
+    }
+
+    var sent: RunSentFrames { runs.sent }
+    var clock: RunTestClock { runs.clock }
+    var icon: CommandRunIconView { card.runIcon }
+
+    // MARK: Time and layout
+
+    func advance(_ seconds: TimeInterval) { clock.date = clock.date.addingTimeInterval(seconds) }
+
+    /// Puts the test clock `seconds` after the moment the card first reached its window.
+    func setClock(secondsAfterAppearance seconds: TimeInterval) {
+        guard let appeared = card.appearedAt else {
+            XCTFail("harness: the card never reached a window")
+            return
+        }
+        clock.date = appeared.addingTimeInterval(seconds)
+    }
+
+    /// Lays the card out as a window does over several passes.
+    func relayout() {
+        guard let content = window.contentView else { return }
+        content.layoutSubtreeIfNeeded()
+        card.needsLayout = true
+        content.layoutSubtreeIfNeeded()
+    }
+
+    func setWidth(_ width: CGFloat) {
+        widthConstraint.constant = width
+        relayout()
+    }
+
+    /// The daemon's frame for this card's focus: the whole list.
+    func ingest(_ list: [CommandOffer], tag: String? = nil) {
+        offers.ingest(CommandOffersFrame(tag: tag ?? self.tag, offers: list))
+    }
+
+    // MARK: Events
+
+    /// A mouse event over the middle of the run icon (`inside`) or well away from it. `age` seconds old; negative:
+    /// stamped in the future.
+    func mouse(_ type: NSEvent.EventType, _ modifiers: NSEvent.ModifierFlags = [], clickCount: Int = 1,
+               inside: Bool = true, age: TimeInterval = 0) -> NSEvent {
+        let center = icon.convert(NSPoint(x: icon.bounds.midX, y: icon.bounds.midY), to: nil)
+        let point = inside ? center : NSPoint(x: center.x + 300, y: center.y + 150)
+        return NSEvent.mouseEvent(with: type, location: point, modifierFlags: modifiers,
+                                  timestamp: ProcessInfo.processInfo.systemUptime - age,
+                                  windowNumber: window.windowNumber, context: nil, eventNumber: 4242,
+                                  clickCount: clickCount, pressure: 1)!
+    }
+
+    /// A key press for the card's window. `appControl`: stamped as app-control stamps what it synthesises.
+    func key(_ keyCode: UInt16, _ characters: String = "\r", _ modifiers: NSEvent.ModifierFlags = [],
+             isARepeat: Bool = false, appControl: Bool = false, age: TimeInterval = 0) -> NSEvent {
+        let raw = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                                   timestamp: ProcessInfo.processInfo.systemUptime - age,
+                                   windowNumber: window.windowNumber, context: nil,
+                                   characters: characters, charactersIgnoringModifiers: characters,
+                                   isARepeat: isARepeat, keyCode: keyCode)!
+        return appControl ? SyntheticInputGate.stamped(raw) : raw
+    }
+
+    /// Runs `body` the way app-control runs a request: everything the card sees meanwhile is synthetic.
+    func asAppControl(_ body: () -> Void) {
+        SyntheticInputGate.begin()
+        defer { SyntheticInputGate.end() }
+        body()
+    }
+
+    // MARK: Gestures on the run icon
+
+    func down(_ modifiers: NSEvent.ModifierFlags = [], clickCount: Int = 1) {
+        icon.mouseDown(with: mouse(.leftMouseDown, modifiers, clickCount: clickCount))
+    }
+
+    func up(_ modifiers: NSEvent.ModifierFlags = [], clickCount: Int = 1, inside: Bool = true, age: TimeInterval = 0) {
+        icon.mouseUp(with: mouse(.leftMouseUp, modifiers, clickCount: clickCount, inside: inside, age: age))
+    }
+
+    func click(_ modifiers: NSEvent.ModifierFlags = [], clickCount: Int = 1) {
+        down(modifiers, clickCount: clickCount)
+        up(modifiers, clickCount: clickCount)
+    }
+
+    func shiftClick() { click([.shift]) }
+    func commandClick() { click([.command]) }
+
+    // MARK: Reading
+
+    /// Every label a person can see on the card now.
+    var visibleTexts: [String] { RunViews.visibleTexts(in: card) }
+
+    /// Nothing was sent and nothing was opened.
+    func assertNothingHappened(_ message: @autoclosure () -> String = "", file: StaticString = #filePath,
+                               line: UInt = #line) {
+        XCTAssertTrue(sent.frames.isEmpty, "frames reached the daemon \(message()): \(sent.frames)", file: file, line: line)
+        XCTAssertTrue(log.reviews.isEmpty, "a review was opened \(message())", file: file, line: line)
+        XCTAssertTrue(log.menus.isEmpty, "a menu was shown \(message())", file: file, line: line)
+    }
+}
+
+extension RunCommandTestCase {
+    /// A UserDefaults suite no other test and no real preference shares, removed when the test ends.
+    func makeIsolatedDefaults() -> UserDefaults {
+        let suite = "redd.offercard.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        return defaults
+    }
+
+    /// A command card for `call` in a fresh offscreen window, 520 pt wide, with `list` as the daemon's offers of
+    /// its focus (nil: the daemon sent none). The card's clock, the offer store's and the run store's are one test
+    /// clock. `settle`: the clock is moved one second on, so the card is past its one-second guard. `sharing`: a
+    /// second card on another call over the same stores.
+    func makeOfferCard(offers list: [CommandOffer]? = [CardOfferFixtures.offer()],
+                       call: ToolCallData = CardOfferFixtures.call(), tag: String = CardOfferFixtures.tag,
+                       voiceOver: Bool = false, allowsSynthetic: Bool = false, advertised: Bool = true,
+                       width: CGFloat = 520, settle: Bool = true, sharing other: OfferCardRig? = nil) -> OfferCardRig {
+        let runs = other?.runs ?? RunStoreRig()
+        let clock = runs.clock
+        let store: CommandOfferStore
+        if let other {
+            store = other.offers
+        } else {
+            store = CommandOfferStore(defaults: makeIsolatedDefaults(), now: { clock.date })
+            store.featureAdvertised = { advertised }
+        }
+        if let list { store.ingest(CommandOffersFrame(tag: tag, offers: list)) }
+
+        let log = OfferCardLog()
+        let binding = CommandOfferBinding(
+            tag: tag, offers: store, runs: runs.store,
+            gate: runs.gate(voiceOver: voiceOver, allowsSynthetic: allowsSynthetic),
+            now: { clock.date },
+            copy: { log.copies.append($0) },
+            presentReview: { review, _ in log.reviews.append(review) },
+            popUpMenu: { menu, event, view in log.menus.append((menu: menu, event: event, view: view)) })
+        let window = makeHostWindow()
+        let card = CommandOfferCardView(data: call, binding: binding)
+        card.translatesAutoresizingMaskIntoConstraints = false
+        window.contentView!.addSubview(card)
+        let widthConstraint = card.widthAnchor.constraint(equalToConstant: width)
+        NSLayoutConstraint.activate([
+            card.leadingAnchor.constraint(equalTo: window.contentView!.leadingAnchor, constant: 10),
+            card.topAnchor.constraint(equalTo: window.contentView!.topAnchor, constant: 10),
+            widthConstraint,
+        ])
+        let rig = OfferCardRig(runs: runs, offers: store, tag: tag, call: call, window: window, card: card,
+                               log: log, widthConstraint: widthConstraint)
+        rig.relayout()
+        if settle { rig.advance(CommandOfferStore.renderGuardInterval) }
+        return rig
+    }
+
+    /// Make `event` what `NSApp.currentEvent` reports, the way AppKit does before it calls an accessibility
+    /// action or a menu item's action.
+    func makeCurrent(_ event: NSEvent, file: StaticString = #filePath, line: UInt = #line) {
+        _ = NSApplication.shared
+        NSApp.postEvent(event, atStart: true)
+        _ = NSApp.nextEvent(matching: .any, until: Date(timeIntervalSinceNow: 1), inMode: .default, dequeue: true)
+        XCTAssertEqual(NSApp.currentEvent?.type, event.type, "could not make the event current", file: file, line: line)
+        XCTAssertEqual(NSApp.currentEvent?.windowNumber, event.windowNumber, file: file, line: line)
     }
 }

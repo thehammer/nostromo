@@ -311,6 +311,8 @@ class ChatTurnView: NSView, TurnIsland, ElapsedTicking {
     /// Where tool rows read their permission-request status from (AP2b). Nil: rows show none.
     private let approvals: ApprovalStore?
     private let backgroundTasks: BackgroundRowBinding?
+    /// What a command card needs from the pane (nil outside a pane's transcript: the plain tool call).
+    private let commandOffers: CommandOfferBinding?
     /// The last group, while it may still change (no item after it, the turn still open).
     private var openGroupId: Int?
     /// Top-level calls fed unfinished, by `toolUseId`: a quiet completion arrives as an in-place
@@ -407,9 +409,10 @@ class ChatTurnView: NSView, TurnIsland, ElapsedTicking {
     init(turn: ChatTurn, contentAvailable: Bool, interaction: TurnInteractionState,
          folds: FoldResolver? = nil, heldOrdinals: Set<Int> = [], now: @escaping () -> Date = Date.init,
          approvals: ApprovalStore? = nil, backgroundTasks: BackgroundRowBinding? = nil,
-         markerRouter: WakeMarkerView.Router? = nil) {
+         markerRouter: WakeMarkerView.Router? = nil, commandOffers: CommandOfferBinding? = nil) {
         self.approvals        = approvals
         self.backgroundTasks  = backgroundTasks
+        self.commandOffers    = commandOffers
         self.contentAvailable = contentAvailable
         self.interaction      = interaction
         self.folds            = folds ?? FoldResolver(turnKey: turn.identityKey)
@@ -1022,7 +1025,18 @@ class ChatTurnView: NSView, TurnIsland, ElapsedTicking {
         guard let block else { return NSView() }
         switch block {
         case .text(let t):           return TextBlockView(text: t)
-        case .toolCall(let d):       return ToolCallView(data: d, backgroundTasks: backgroundTasks)
+        case .toolCall(let d):
+            // An offered command is drawn as a command card: the daemon's record of the offer, with the gestures that
+            // review and run it. A subagent's offer (inside its Agent group) stays the plain tool call.
+            if let binding = commandOffers, CommandOfferTool.isOffer(d), d.parentToolUseId == nil {
+                let card = CommandOfferCardView(data: d, binding: binding)
+                card.onHeightChange = { [weak self, weak card] in
+                    guard let self, let card else { return }
+                    self.columnChangedHeight(card)
+                }
+                return card
+            }
+            return ToolCallView(data: d, backgroundTasks: backgroundTasks)
         case .toolResult(let d):
             let v = ToolResultView(data: d, contentAvailable: contentAvailable,
                                    explicitState: folds.explicitResult(block: block, index: index))

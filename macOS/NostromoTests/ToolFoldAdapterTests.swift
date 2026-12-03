@@ -549,4 +549,68 @@ final class ToolFoldAdapterTests: XCTestCase {
         XCTAssertLessThanOrEqual(Double(counts.rows), Double(blocks) * 0.4,
                                  "collapsed, the pane shows \(counts.rows) rows for \(blocks) blocks")
     }
+
+    // MARK: an offered command is a card, never folded away (slice 2b of Run Command)
+
+    private static let offerToolNames = ["mcp__nostromo__nostromo_offer_command", "mcp__nostromo__nostromo.offer_command"]
+
+    func testATopLevelOfferedCommandCallIsABoundaryNeverACallThatCouldFoldIntoAGroup() {
+        for name in Self.offerToolNames {
+            let turn = F.turn([F.call(name, id: "toolu_offer", summary: "git status",
+                                      full: F.jsonInput(["command": "git status"]))])
+            XCTAssertEqual(ToolFoldAdapter.foldBlock(turn.blocks[0], at: 0, in: turn), .boundary(.other), name)
+        }
+    }
+
+    func testASubagentsOfferedCommandCallStaysAnOrdinaryCall() {
+        for name in Self.offerToolNames {
+            let turn = F.turn([F.call(name, id: "toolu_sub_offer", summary: "git status",
+                                      full: F.jsonInput(["command": "git status"]), parent: "toolu_agent")])
+            guard case .toolCall(let call) = ToolFoldAdapter.foldBlock(turn.blocks[0], at: 0, in: turn) else {
+                return XCTFail("\(name): a subagent's offer is a plain tool call, not a boundary")
+            }
+            XCTAssertEqual(call.name, name)
+            XCTAssertEqual(call.parentId, "toolu_agent")
+        }
+    }
+
+    func testABashCallStaysAnOrdinaryCall() {
+        let turn = F.turn([F.call("Bash", id: "toolu_bash", summary: "git status")])
+        guard case .toolCall(let call) = ToolFoldAdapter.foldBlock(turn.blocks[0], at: 0, in: turn) else {
+            return XCTFail("a Bash call is a tool call")
+        }
+        XCTAssertEqual(call.name, "Bash")
+    }
+
+    func testAnOfferedCommandBetweenToolCallsSplitsThemAndIsInNoGroup() {
+        let offer = F.call("mcp__nostromo__nostromo_offer_command", id: "toolu_offer", summary: "git status",
+                           full: F.jsonInput(["command": "git status"]))
+        let turn = F.turn(F.run(3, prefix: "a") + [offer] + F.run(3, prefix: "b"))
+        let offerIndex = 6
+
+        let items = ToolFoldAdapter.plan(turn)
+
+        let groups = items.compactMap { item -> ToolGroup? in
+            if case .group(let g) = item { return g } else { return nil }
+        }
+        XCTAssertEqual(groups.count, 2, "the calls before and after it fold on their own: \(items)")
+        for group in groups {
+            XCTAssertFalse(group.memberIndices.contains(offerIndex), "the offered command is inside a group: \(group.memberIndices)")
+        }
+        XCTAssertTrue(items.contains { if case .block(offerIndex) = $0 { return true } else { return false } },
+                      "the offered command is rendered as itself: \(items)")
+    }
+
+    func testABashCallInTheSamePlaceIsFoldedWithItsNeighbours() {
+        // The control for the test above: it is the offer, not the position, that keeps the call out of the groups.
+        let turn = F.turn(F.run(3, prefix: "a") + F.run(1, prefix: "m") + F.run(3, prefix: "b"))
+
+        let groups = ToolFoldAdapter.plan(turn).compactMap { item -> ToolGroup? in
+            if case .group(let g) = item { return g } else { return nil }
+        }
+
+        XCTAssertEqual(groups.count, 1)
+        XCTAssertTrue(groups.first?.memberIndices.contains(6) == true)
+    }
+
 }

@@ -11,6 +11,7 @@ import AppKit
 //     refusal, once. A person's choice from the menu bar (whose click belongs to the menu's own window),
 //     their ⌥⌘R, a VoiceOver press and the QA instance's synthetic input open it, once.
 //   * The Terminal menu holds "Run Command…" right after "New Remote Shell…", on ⌥⌘R, and nothing else uses ⌥⌘R.
+//   * It also holds "Let Agents Offer Commands to Run" right after the staging switch, with no shortcut.
 //
 // The real sheet is not opened here (`RunCommandSheetTests` drives it): `present` is the seam, and a window
 // whose content is a real `MainLayout` stands for a main window.
@@ -243,6 +244,39 @@ final class RunCommandMenuTests: MouseQueueTestCase {
         XCTAssertEqual(item.keyEquivalent.lowercased(), "r")
         XCTAssertEqual(item.keyEquivalentModifierMask.intersection(.deviceIndependentFlagsMask), [.command, .option])
         XCTAssertEqual(item.action, #selector(MainMenuActions.runCommand(_:)))
+    }
+
+    /// Every menu item under `menu`, at any depth.
+    private func allItems(in menu: NSMenu) -> [NSMenuItem] {
+        menu.items.flatMap { [$0] + ($0.submenu.map(allItems) ?? []) }
+    }
+
+    func testTheTerminalMenuHasTheOfferedCommandsSwitchRightAfterTheStagingSwitchWithNoShortcut() throws {
+        let terminal = try terminalMenu()
+        let titles = terminal.items.map(\.title)
+        let staging = try XCTUnwrap(titles.firstIndex(of: "Let Agents Stage Commands in Terminals"), "\(titles)")
+        let offers = try XCTUnwrap(titles.firstIndex(of: "Let Agents Offer Commands to Run"),
+                                   "Terminal has no \"Let Agents Offer Commands to Run\": \(titles)")
+
+        XCTAssertEqual(offers, staging + 1, "directly after the staging switch: \(titles)")
+        let item = terminal.items[offers]
+        XCTAssertEqual(item.action, #selector(MainMenuActions.toggleCommandOffers(_:)))
+        XCTAssertEqual(item.keyEquivalent, "", "a switch an agent could flip with a key must not have a shortcut")
+        XCTAssertNil(item.submenu)
+    }
+
+    func testTheOfferedCommandsSwitchIsInTheMenuBarOnceAndOnlyInTheTerminalMenu() throws {
+        _ = NSApplication.shared
+        let main = MainMenu.make(target: nil)
+        let found = allItems(in: main).filter { $0.title == "Let Agents Offer Commands to Run" }
+        XCTAssertEqual(found.count, 1, "exactly one item has that title")
+
+        let terminal = try terminalMenu()
+        XCTAssertTrue(terminal.items.contains { $0.title == "Let Agents Offer Commands to Run" },
+                      "and it is directly in the Terminal menu, not nested")
+        let bySelector = allItems(in: main).filter { $0.action == #selector(MainMenuActions.toggleCommandOffers(_:)) }
+        XCTAssertEqual(bySelector.map(\.title), ["Let Agents Offer Commands to Run"])
+        XCTAssertEqual(CommandOfferMenu.itemTitle, "Let Agents Offer Commands to Run")
     }
 
     func testTheAppDelegateHandsTheMenuItemTheCurrentEventAndValidatesItThroughTheMenuRules() throws {

@@ -1,0 +1,778 @@
+import XCTest
+import AppKit
+
+// What a gesture on an offered command's card does (slice 2b of Run Command), judged from outside: the frames
+// that reached the daemon, what the card handed to its pane (a review sheet, a menu, a copy), and what the card says.
+//
+// Contract in brief (M2 criteria):
+//   * M2-3  A plain click on the run icon, an option-click and shift+command together do nothing.
+//   * M2-4  Shift+click opens the review sheet once, with the offered bytes and the SHA-256 of exactly those
+//           bytes, and sends nothing. In the sheet nothing runs until Run; Run unedited sends the offer
+//           (`shift_review`), Run edited sends the operator's own text naming the offer.
+//   * M2-5  ⌘+click on a command visible in full sends exactly one `run_command_start` from the offer (`cmd_run`,
+//           the hash of the shown text, no script); the daemon's answer becomes one result card under the card.
+//   * M2-7  Every gesture acts only for a person: a synthetic or app-control-marked event, a stale event, a future-
+//           stamped one and an Accessibility press with VoiceOver off send nothing, open nothing and are reported
+//           to the daemon. A person's event, VoiceOver on, and the QA instance work.
+//   * M2-8  Nothing in the first second the card is on screen (or after offers were switched back on, or the app
+//           reconnected); a double-click is one gesture; a click acts on what was under the pointer at mouse-down
+//           and at mouse-up inside the icon only.
+//   * M2-9  Control+click pops up a menu of Copy and Review and Run… and never runs anything.
+//   * A refusal from the daemon shows in plain words on the card that asked, and is never retried.
+
+final class CommandOfferGestureTests: RunCommandTestCase {
+
+    private typealias Fx = CardOfferFixtures
+
+    // MARK: Helpers
+
+    private func chooseMenuItem(_ rig: OfferCardRig, titled title: String) {
+        guard let item = rig.card.makeMenu()?.items.first(where: { $0.title == title }), let action = item.action else {
+            XCTFail("no menu item titled \(title)")
+            return
+        }
+        _ = NSApp.sendAction(action, to: item.target, from: item)
+    }
+
+    private struct Op {
+        let name: String
+        /// Runs the command at once (⌘+click, ⌃Return, Run now) rather than opening the review.
+        let runsNow: Bool
+        let act: () -> Void
+    }
+
+    /// Every way a person acts on a card, each driven by an event `age` seconds old (negative: stamped in the future).
+    private func operations(_ rig: OfferCardRig, age: TimeInterval = 0) -> [Op] {
+        func current() { makeCurrent(rig.mouse(.leftMouseUp, age: age)) }
+        return [
+            Op(name: "Shift+click", runsNow: false) { rig.down([.shift]); rig.up([.shift], age: age) },
+            Op(name: "\u{2318}+click", runsNow: true) { rig.down([.command]); rig.up([.command], age: age) },
+            Op(name: "\u{2303}Return", runsNow: true) { rig.card.keyDown(with: rig.key(36, "\r", [.control], age: age)) },
+            Op(name: "Return", runsNow: false) { rig.card.keyDown(with: rig.key(36, "\r", age: age)) },
+            Op(name: "Space", runsNow: false) { rig.card.keyDown(with: rig.key(49, " ", age: age)) },
+            Op(name: "VoiceOver default action", runsNow: false) { current(); _ = rig.card.accessibilityPerformPress() },
+            Op(name: "VoiceOver Run now", runsNow: true) {
+                current()
+                _ = rig.card.accessibilityCustomActions()?.first { $0.name == "Run now" }?.handler?()
+            },
+            Op(name: "menu item Review and Run\u{2026}", runsNow: false) {
+                current()
+                self.chooseMenuItem(rig, titled: "Review and Run\u{2026}")
+            },
+        ]
+    }
+
+    /// `act` sends nothing but one refusal report and opens nothing. The test clock then moves on, because the
+    /// store reports at most one refusal a second for each kind of operation.
+    private func assertRefused(_ rig: OfferCardRig, _ what: String, file: StaticString = #filePath, line: UInt = #line,
+                               _ act: () -> Void) {
+        let framesBefore = rig.sent.frames.count
+        let reviewsBefore = rig.log.reviews.count
+        act()
+        let added = Array(rig.sent.frames[framesBefore...])
+        let reports = added.filter { frame in
+            if case .refusalReport = frame { return true }
+            return false
+        }
+        XCTAssertEqual(reports.count, 1, "\(what): the refusal is reported once, got \(added)", file: file, line: line)
+        XCTAssertEqual(added.count, 1, "\(what): only a refusal report may go out, got \(added)", file: file, line: line)
+        XCTAssertEqual(rig.sent.anyStartCount, 0, "\(what): a start was sent", file: file, line: line)
+        XCTAssertEqual(rig.log.reviews.count, reviewsBefore, "\(what): a review was opened", file: file, line: line)
+        XCTAssertTrue(rig.log.menus.isEmpty, "\(what): a menu opened", file: file, line: line)
+        rig.advance(1.5)
+    }
+
+    /// Runs every operation as a person and checks what each did, by what it added.
+    private func assertAllWorkForAPerson(_ rig: OfferCardRig, _ context: String, file: StaticString = #filePath,
+                                         line: UInt = #line, wrap: (() -> Void) -> Void = { $0() }) {
+        for op in operations(rig) {
+            let starts = rig.sent.cardOfferStarts.count
+            let reviews = rig.log.reviews.count
+            wrap { op.act() }
+            let name = "\(context): \(op.name)"
+            if op.runsNow {
+                XCTAssertEqual(rig.sent.cardOfferStarts.count, starts + 1, "\(name) sends one start", file: file, line: line)
+                XCTAssertEqual(rig.sent.cardOfferStarts.last?.gesture, .cmdRun, name, file: file, line: line)
+                XCTAssertEqual(rig.log.reviews.count, reviews, "\(name) opens no review", file: file, line: line)
+            } else {
+                XCTAssertEqual(rig.log.reviews.count, reviews + 1, "\(name) opens the review", file: file, line: line)
+                XCTAssertEqual(rig.sent.cardOfferStarts.count, starts, "\(name) sends nothing", file: file, line: line)
+            }
+        }
+        XCTAssertTrue(rig.sent.refusalReports.isEmpty, "\(context): nothing was refused", file: file, line: line)
+    }
+
+    // MARK: M2-3 A plain click does nothing
+
+    func testM2_3_aPlainClickOnTheRunIconSendsNothingAndOpensNothing() {
+        let rig = makeOfferCard()
+        XCTAssertTrue(rig.card.hasRunControl, "harness")
+
+        rig.click()
+
+        rig.assertNothingHappened("for a plain click")
+        XCTAssertEqual(rig.card.statusText, "")
+    }
+
+    func testM2_3_aClickWithTheWrongModifiersDoesNothing() {
+        let wrong: [NSEvent.ModifierFlags] = [[.option], [.shift, .command], [.command, .option], [.shift, .option],
+                                              [.shift, .command, .option]]
+        for modifiers in wrong {
+            let rig = makeOfferCard()
+
+            rig.click(modifiers)
+
+            rig.assertNothingHappened("for modifiers \(modifiers.rawValue)")
+        }
+    }
+
+    // MARK: M2-4 Shift+click: the review
+
+    func testM2_4_shiftClickOpensTheReviewOnceWithTheOfferedBytesAndTheirHashAndSendsNothing() {
+        let rig = makeOfferCard()
+
+        rig.shiftClick()
+
+        XCTAssertEqual(rig.log.reviews.count, 1)
+        guard let review = rig.log.reviews.first else { return }
+        XCTAssertTrue(RunViews.sameBytes(review.command, Fx.command), "byte-identical to the offer")
+        XCTAssertEqual(review.sha256, Fx.sha256(Fx.command), "the SHA-256 of exactly those bytes")
+        XCTAssertEqual(review.offerId, Fx.offerId)
+        XCTAssertEqual(review.toolUseId, Fx.toolUseId)
+        XCTAssertEqual(review.agent, "cody")
+        XCTAssertEqual(review.cwd, "/Users/example/Code/project")
+        XCTAssertEqual(review.tag, Fx.tag)
+        XCTAssertTrue(rig.sent.frames.isEmpty, "the click sends nothing to the daemon: \(rig.sent.frames)")
+        XCTAssertTrue(rig.log.menus.isEmpty)
+    }
+
+    func testM2_4_theReviewOfACommandWithAHiddenCharacterCarriesTheRawBytesAndTheirHash() {
+        let command = "echo a\u{202E}b"
+        let rig = makeOfferCard(offers: [Fx.offer(command: command)], call: Fx.call(command: command))
+
+        rig.shiftClick()
+
+        XCTAssertEqual(rig.log.reviews.count, 1)
+        XCTAssertTrue(RunViews.sameBytes(rig.log.reviews.first?.command ?? "", command), "not the badge text")
+        XCTAssertEqual(rig.log.reviews.first?.sha256, Fx.sha256(command), "the hash is of the raw bytes")
+    }
+
+    func testM2_4_shiftClickReviewsOnlyWhenTheClickEndsOnTheIcon() {
+        let rig = makeOfferCard()
+
+        rig.down([.shift])
+        rig.up([.shift], inside: false)
+
+        rig.assertNothingHappened("for a click released away from the icon")
+    }
+
+    // MARK: M2-4 The review sheet
+
+    private func reviewSheet(_ rig: OfferCardRig, review: CommandOfferReview) -> SheetRig {
+        makeSheet(rig.runs, focusName: "Billing", cwd: review.cwd, initialText: review.command,
+                  source: .offered(agent: review.agent, focus: "Billing"), offer: review, tag: review.tag)
+    }
+
+    func testM2_4_theReviewSheetHoldsExactlyTheOfferedTextNamesItsSourceAndSendsNothingUntilRun() throws {
+        let rig = makeOfferCard()
+        rig.shiftClick()
+        let review = try XCTUnwrap(rig.log.reviews.first)
+
+        let sheet = reviewSheet(rig, review: review)
+
+        XCTAssertTrue(RunViews.sameBytes(sheet.sheet.editor.string, Fx.command), "the field holds exactly the offered text")
+        XCTAssertEqual(sheet.sheet.sourceLineText, "Source: Offered by cody in Billing")
+        XCTAssertTrue(RunViews.visibleTexts(in: sheet.window.contentView!).contains("Source: Offered by cody in Billing"))
+        XCTAssertTrue(rig.sent.frames.isEmpty, "nothing is sent until Run: \(rig.sent.frames)")
+    }
+
+    func testM2_4_runningTheReviewedTextUneditedSendsTheOfferWithItsHashAndNoScript() throws {
+        let rig = makeOfferCard()
+        rig.shiftClick()
+        let review = try XCTUnwrap(rig.log.reviews.first)
+        let sheet = reviewSheet(rig, review: review)
+
+        sheet.sheet.performRun(event: RunEvents.human(in: sheet.window))
+
+        XCTAssertEqual(rig.sent.frames.count, 1, "one frame: \(rig.sent.frames)")
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1)
+        let start = try XCTUnwrap(rig.sent.cardOfferStarts.first)
+        XCTAssertEqual(start.offerId, Fx.offerId)
+        XCTAssertEqual(start.sha256, Fx.sha256(Fx.command))
+        XCTAssertEqual(start.gesture, .shiftReview)
+        XCTAssertEqual(start.tag, Fx.tag)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(rig.sent.frames[0].encoded())) as? [String: Any])
+        XCTAssertNil(object["script"], "an offer goes by id and hash: no second text on the wire")
+        XCTAssertEqual(object["gesture"] as? String, "shift_review")
+        XCTAssertTrue(rig.sent.refusalReports.isEmpty)
+    }
+
+    func testM2_4_runningEditedTextSendsTheOperatorsOwnRunNamingTheOfferAndTheCardSaysItWasEdited() throws {
+        let rig = makeOfferCard()
+        rig.shiftClick()
+        let review = try XCTUnwrap(rig.log.reviews.first)
+        let sheet = reviewSheet(rig, review: review)
+        let edited = "git status --short\n    git log -1"
+
+        sheet.sheet.editor.typeAsPerson(edited)
+        XCTAssertTrue(rig.sent.frames.isEmpty, "editing sends nothing")
+        sheet.sheet.performRun(event: RunEvents.human(in: sheet.window))
+
+        XCTAssertEqual(rig.sent.frames.count, 1, "\(rig.sent.frames)")
+        XCTAssertTrue(rig.sent.cardOfferStarts.isEmpty, "an edited text is not the offer")
+        let start = try XCTUnwrap(rig.sent.cardEditedStarts.first)
+        XCTAssertTrue(RunViews.sameBytes(start.script, edited), "the script is the edited text byte for byte")
+        XCTAssertEqual(start.editedFromOffer, Fx.offerId)
+        XCTAssertEqual(start.gesture, .shiftReview)
+        XCTAssertEqual(start.cwd, Fx.cwd)
+
+        rig.runs.daemonStartsLastOfferRequest(script: edited)
+
+        let record = rig.runs.store.record("run-1")
+        XCTAssertEqual(record?.offerEdited, true)
+        XCTAssertEqual(rig.card.editedText, "Edited before running")
+        XCTAssertTrue(rig.visibleTexts.contains("Edited before running"), "\(rig.visibleTexts)")
+        XCTAssertEqual(rig.card.resultCardViews.count, 1, "the result sits under the card that offered it")
+    }
+
+    func testM2_4_aRunOfTheUneditedOfferIsNotMarkedEdited() throws {
+        let rig = makeOfferCard()
+        rig.shiftClick()
+        let review = try XCTUnwrap(rig.log.reviews.first)
+        let sheet = reviewSheet(rig, review: review)
+
+        sheet.sheet.performRun(event: RunEvents.human(in: sheet.window))
+        rig.runs.daemonStartsLastOfferRequest(script: Fx.command)
+
+        XCTAssertEqual(rig.runs.store.record("run-1")?.offerEdited, false)
+        XCTAssertNil(rig.card.editedText)
+        XCTAssertEqual(rig.card.resultCardViews.count, 1)
+    }
+
+    // MARK: M2-5 ⌘+click: run at once
+
+    func testM2_5_commandClickOnACommandVisibleInFullSendsExactlyOneStartFromTheOffer() throws {
+        let rig = makeOfferCard()
+
+        rig.commandClick()
+
+        XCTAssertEqual(rig.sent.frames.count, 1, "one frame and nothing else: \(rig.sent.frames)")
+        let start = try XCTUnwrap(rig.sent.cardOfferStarts.first)
+        XCTAssertEqual(start.offerId, Fx.offerId)
+        XCTAssertEqual(start.sha256, Fx.sha256(Fx.command), "the hash of the displayed text")
+        XCTAssertEqual(start.gesture, .cmdRun)
+        XCTAssertEqual(start.tag, Fx.tag)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(rig.sent.frames[0].encoded())) as? [String: Any])
+        XCTAssertEqual(object["type"] as? String, "run_command_start")
+        XCTAssertNil(object["script"], "no script: the daemon runs the text it stored")
+        let source = try XCTUnwrap(object["source"] as? [String: Any])
+        XCTAssertEqual(source["kind"] as? String, "offer")
+        XCTAssertEqual(source["offer_id"] as? String, Fx.offerId)
+        XCTAssertEqual(source["sha256"] as? String, Fx.sha256(Fx.command))
+        XCTAssertTrue(rig.log.reviews.isEmpty, "⌘+click does not open the review")
+        XCTAssertTrue(rig.sent.refusalReports.isEmpty)
+    }
+
+    func testM2_5_theDaemonStartingTheRunShowsOneResultCardUnderTheCardWithTheOfferedTextAndSource() throws {
+        let rig = makeOfferCard()
+        XCTAssertTrue(rig.card.resultCardViews.isEmpty, "harness")
+
+        rig.commandClick()
+        rig.runs.daemonStartsLastOfferRequest(script: Fx.command)
+
+        XCTAssertEqual(rig.card.resultCardViews.count, 1)
+        let record = try XCTUnwrap(rig.card.resultCardViews.first?.record)
+        XCTAssertTrue(RunViews.sameBytes(record.script, Fx.command), "the offered text, byte for byte")
+        XCTAssertEqual(record.source.label, "Offered by cody")
+        XCTAssertEqual(rig.sent.anyStartCount, 1, "the card did not start anything more")
+    }
+
+    func testM2_5_eachCommandClickIsOneRunAndMakesItsOwnResultCard() {
+        let rig = makeOfferCard()
+
+        rig.commandClick()
+        rig.runs.daemonStartsLastOfferRequest(runId: "run-1", script: Fx.command)
+        rig.commandClick()
+        rig.runs.daemonStartsLastOfferRequest(runId: "run-2", script: Fx.command)
+
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 2)
+        XCTAssertEqual(Set(rig.sent.cardOfferStarts.map(\.clientRequestId)).count, 2, "two request ids")
+        XCTAssertEqual(rig.card.resultCardViews.count, 2)
+    }
+
+    func testM2_5_aRunThatBelongsToAnotherCardDoesNotShowUnderThisOne() {
+        let first = makeOfferCard(offers: [Fx.offer(), Fx.offer(id: "offer-2", toolUseId: "toolu_2")])
+        let second = makeOfferCard(offers: [Fx.offer(), Fx.offer(id: "offer-2", toolUseId: "toolu_2")],
+                                   call: Fx.call(toolUseId: "toolu_2"), sharing: first)
+
+        first.commandClick()
+        first.runs.daemonStartsLastOfferRequest(script: Fx.command)
+
+        XCTAssertEqual(first.card.resultCardViews.count, 1)
+        XCTAssertTrue(second.card.resultCardViews.isEmpty)
+    }
+
+    func testM2_5_theCardIsToldNothingWhenNotConnectedAndSendsNothing() {
+        let rig = makeOfferCard()
+        rig.runs.store.connectionChanged(false)
+
+        rig.commandClick()
+
+        XCTAssertEqual(rig.sent.anyStartCount, 0, "nothing is sent into a dead connection")
+        XCTAssertFalse(rig.card.statusText.isEmpty, "and the card says so")
+    }
+
+    // MARK: A refusal from the daemon
+
+    private static let offerRefusals = ["offer_changed", "offer_needs_review", "offer_too_new", "offer_not_live", "offer_wrong_gesture"]
+
+    func testTheDaemonsRefusalOfAnOfferedStartShowsInPlainWordsOnTheCardAndIsNeverRetried() throws {
+        for code in Self.offerRefusals {
+            let rig = makeOfferCard()
+            rig.commandClick()
+            let request = try XCTUnwrap(rig.sent.cardOfferStarts.first).clientRequestId
+
+            rig.runs.daemonRefuses(requestId: request, code: code)
+
+            let sentence = RunCommandRefusalText.sentence(for: RunCommandRefusedWire(clientRequestId: request, code: code, detail: ""))
+            XCTAssertNotEqual(sentence, "The command could not be started.", "\(code) has its own wording")
+            XCTAssertEqual(rig.card.statusText, sentence, code)
+            XCTAssertTrue(rig.visibleTexts.contains(sentence), "\(code): on screen: \(rig.visibleTexts)")
+            XCTAssertEqual(rig.sent.anyStartCount, 1, "\(code): the card never sends the start again")
+            XCTAssertTrue(rig.card.resultCardViews.isEmpty, "\(code): nothing ran, so no result card")
+        }
+    }
+
+    func testARefusalForAnotherRequestOrAnotherCardChangesNothing() throws {
+        let first = makeOfferCard(offers: [Fx.offer(), Fx.offer(id: "offer-2", toolUseId: "toolu_2")])
+        let second = makeOfferCard(offers: [Fx.offer(), Fx.offer(id: "offer-2", toolUseId: "toolu_2")],
+                                   call: Fx.call(toolUseId: "toolu_2"), sharing: first)
+        first.commandClick()
+        let request = try XCTUnwrap(first.sent.cardOfferStarts.first).clientRequestId
+
+        first.runs.daemonRefuses(requestId: "someone-elses-request", code: "offer_changed")
+        XCTAssertEqual(first.card.statusText, "", "a refusal for another request id")
+
+        first.runs.daemonRefuses(requestId: request, code: "offer_changed")
+        XCTAssertFalse(first.card.statusText.isEmpty, "the card that asked shows it")
+        XCTAssertEqual(second.card.statusText, "", "another card does not")
+        XCTAssertFalse(second.visibleTexts.contains(first.card.statusText))
+        XCTAssertEqual(first.sent.anyStartCount, 1)
+    }
+
+    func testAfterARefusalAFreshGestureIsAFreshRequestAndClearsTheReason() throws {
+        let rig = makeOfferCard()
+        rig.commandClick()
+        let first = try XCTUnwrap(rig.sent.cardOfferStarts.first).clientRequestId
+        rig.runs.daemonRefuses(requestId: first, code: "offer_too_new")
+        XCTAssertFalse(rig.card.statusText.isEmpty, "harness")
+
+        rig.commandClick()
+
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 2)
+        XCTAssertNotEqual(rig.sent.cardOfferStarts.last?.clientRequestId, first, "a new gesture is a new request")
+        XCTAssertEqual(rig.card.statusText, "")
+    }
+
+    func testOneGestureIsOneRequestAndTheCardNeverResendsOnItsOwn() throws {
+        let rig = makeOfferCard()
+        rig.commandClick()
+        let request = try XCTUnwrap(rig.sent.cardOfferStarts.first).clientRequestId
+
+        // Everything that can happen to a start in flight: a lost connection, a snapshot, a refresh, a re-sent list.
+        rig.runs.store.connectionChanged(false)
+        rig.runs.store.connectionChanged(true)
+        rig.runs.store.ingest(.snapshotBegin(runs: 0))
+        rig.runs.store.ingest(.snapshotEnd(delivered: 0, failed: 0))
+        rig.card.refresh()
+        rig.ingest([Fx.offer()])
+        rig.advance(60)
+        rig.card.refresh()
+        rig.runs.daemonRefuses(requestId: request, code: "offer_changed")
+        rig.card.refresh()
+
+        XCTAssertEqual(rig.sent.anyStartCount, 1, "frames: \(rig.sent.frames)")
+    }
+
+    // MARK: M2-7 Only a person's gesture acts
+
+    func testM2_7_everyGestureWorksForAPersonsEvent() {
+        let rig = makeOfferCard()
+
+        assertAllWorkForAPerson(rig, "a person")
+    }
+
+    func testM2_7_everyGestureIsRefusedAndReportedWhileAppControlDrivesTheApp() {
+        let rig = makeOfferCard()
+
+        for op in operations(rig) {
+            assertRefused(rig, op.name) { rig.asAppControl { op.act() } }
+        }
+    }
+
+    func testM2_7_everyGestureIsRefusedAndReportedForAStaleEvent() {
+        let rig = makeOfferCard()
+
+        for op in operations(rig, age: 10) {
+            assertRefused(rig, "stale \(op.name)") { op.act() }
+        }
+    }
+
+    func testM2_7_everyGestureIsRefusedAndReportedForAnEventStampedInTheFuture() {
+        let rig = makeOfferCard()
+
+        for op in operations(rig, age: -5) {
+            assertRefused(rig, "future-stamped \(op.name)") { op.act() }
+        }
+    }
+
+    func testM2_7_aKeyThatAppControlStampedIsRefusedAndReported() {
+        let rig = makeOfferCard()
+        let keys: [(String, UInt16, String, NSEvent.ModifierFlags)] = [
+            ("\u{2303}Return", 36, "\r", [.control]), ("Return", 36, "\r", []), ("Space", 49, " ", []),
+        ]
+
+        for (name, code, characters, modifiers) in keys {
+            let event = rig.key(code, characters, modifiers, appControl: true)
+            XCTAssertTrue(SyntheticInputGate.isSynthetic(event), "harness: \(name) is stamped")
+            assertRefused(rig, "stamped \(name)") { rig.card.keyDown(with: event) }
+        }
+    }
+
+    func testM2_7_anAccessibilityPressWithVoiceOverOffAndNoEventIsRefusedAndReported() throws {
+        let rig = makeOfferCard(voiceOver: false)
+        let snapshot = try XCTUnwrap(rig.card.currentSnapshot())
+
+        assertRefused(rig, "review with no event") { XCTAssertFalse(rig.card.performReview(snapshot, event: nil)) }
+        assertRefused(rig, "run now with no event") { XCTAssertFalse(rig.card.performRunNow(snapshot, event: nil)) }
+        assertRefused(rig, "menu review with no event") {
+            XCTAssertFalse(rig.card.performReview(snapshot, event: nil, fromMenu: true))
+        }
+    }
+
+    func testM2_7_withVoiceOverOnAnActionWithNoEventWorks() throws {
+        let rig = makeOfferCard(voiceOver: true)
+        let snapshot = try XCTUnwrap(rig.card.currentSnapshot())
+
+        XCTAssertTrue(rig.card.performReview(snapshot, event: nil))
+        XCTAssertEqual(rig.log.reviews.count, 1)
+        XCTAssertTrue(rig.card.performRunNow(snapshot, event: nil))
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1)
+        XCTAssertTrue(rig.sent.refusalReports.isEmpty)
+    }
+
+    func testM2_7_withVoiceOverOnTheAccessibilityActionsWorkForAPersonsEvent() {
+        let rig = makeOfferCard(voiceOver: true)
+
+        assertAllWorkForAPerson(rig, "VoiceOver on")
+    }
+
+    func testM2_7_theQAInstanceLetsSyntheticInputThrough() {
+        let rig = makeOfferCard(allowsSynthetic: true)
+
+        assertAllWorkForAPerson(rig, "QA instance", wrap: { rig.asAppControl($0) })
+    }
+
+    func testM2_7_theQAInstanceLetsAStampedKeyThrough() {
+        let rig = makeOfferCard(allowsSynthetic: true)
+
+        rig.card.keyDown(with: rig.key(36, "\r", [.control], appControl: true))
+        rig.card.keyDown(with: rig.key(36, "\r", appControl: true))
+
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1)
+        XCTAssertEqual(rig.log.reviews.count, 1)
+        XCTAssertTrue(rig.sent.refusalReports.isEmpty)
+    }
+
+    func testM2_7_aRefusedGestureDoesNotStopAPersonsNextOne() {
+        let rig = makeOfferCard()
+        assertRefused(rig, "synthetic ⌘+click") { rig.asAppControl { rig.commandClick() } }
+
+        rig.commandClick()
+
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1)
+    }
+
+    func testM2_7_aRefusedMenuChoiceIsReportedAsAMenuAndTheOthersAsARun() {
+        let rig = makeOfferCard()
+
+        rig.asAppControl { rig.commandClick() }
+        XCTAssertEqual(rig.sent.refusalReports, [.run])
+
+        rig.advance(1.5)
+        rig.asAppControl { chooseMenuItem(rig, titled: "Review and Run\u{2026}") }
+        XCTAssertEqual(rig.sent.refusalReports, [.run, .menu])
+    }
+
+    /// An event app-control stamped at mouse-down must not start a gesture, whatever mouse-up follows it.
+    func testM2_7_aMouseDownThatAppControlStampedStartsNoGesture() throws {
+        for (modifiers, cg) in [(NSEvent.ModifierFlags.command, CGEventFlags.maskCommand),
+                                (NSEvent.ModifierFlags.shift, CGEventFlags.maskShift)] {
+            let rig = makeOfferCard()
+            let raw = rig.mouse(.leftMouseDown, modifiers)
+            let cgEvent = try XCTUnwrap(raw.cgEvent)
+            cgEvent.flags = cg
+            cgEvent.setIntegerValueField(.mouseEventClickState, value: 1)
+            cgEvent.setIntegerValueField(.eventSourceUserData, value: SyntheticInputGate.marker)
+            let stamped = try XCTUnwrap(NSEvent(cgEvent: cgEvent))
+            XCTAssertTrue(SyntheticInputGate.isSynthetic(stamped), "harness: stamped")
+            XCTAssertTrue(stamped.modifierFlags.contains(modifiers), "harness: the stamp kept the modifier")
+            XCTAssertEqual(stamped.clickCount, 1, "harness: the stamp kept the click count")
+
+            rig.icon.mouseDown(with: stamped)
+            rig.up(modifiers)
+
+            XCTAssertEqual(rig.sent.anyStartCount, 0, "a stamped mouse-down started a run (\(modifiers.rawValue))")
+            XCTAssertTrue(rig.log.reviews.isEmpty, "a stamped mouse-down opened a review (\(modifiers.rawValue))")
+        }
+    }
+
+    // MARK: M2-8 Timing, double-clicks, what was under the pointer
+
+    func testM2_8_aGestureInTheFirstSecondTheCardIsOnScreenDoesNothingAndWorksAtOneSecond() {
+        let rig = makeOfferCard(settle: false)
+
+        rig.setClock(secondsAfterAppearance: 0.99)
+        for op in operations(rig) { op.act() }
+        rig.assertNothingHappened("0.99 s after the card appeared")
+
+        rig.setClock(secondsAfterAppearance: 1.0)
+        assertAllWorkForAPerson(rig, "at 1.0 s")
+    }
+
+    func testM2_8_aGestureRightAfterOffersWereSwitchedBackOnIsRefusedForASecond() {
+        let rig = makeOfferCard()
+        rig.offers.setEnabled(false)
+        rig.offers.setEnabled(true)
+        let switchedOn = rig.clock.date
+        XCTAssertTrue(rig.card.hasRunControl, "harness: the icon is back")
+
+        for op in operations(rig) { op.act() }
+        rig.clock.date = switchedOn.addingTimeInterval(0.99)
+        for op in operations(rig) { op.act() }
+        rig.assertNothingHappened("within a second of switching offers back on")
+
+        rig.clock.date = switchedOn.addingTimeInterval(1.0)
+        assertAllWorkForAPerson(rig, "a second after switching on")
+    }
+
+    func testM2_8_aGestureRightAfterTheAppReconnectedIsRefusedForASecond() {
+        let rig = makeOfferCard()
+        rig.offers.connectionChanged(false)
+        rig.offers.connectionChanged(true)
+        rig.ingest([Fx.offer()])
+        let reconnected = rig.clock.date
+        XCTAssertTrue(rig.card.hasRunControl, "harness: the daemon sent the offer again")
+
+        for op in operations(rig) { op.act() }
+        rig.clock.date = reconnected.addingTimeInterval(0.99)
+        for op in operations(rig) { op.act() }
+        rig.assertNothingHappened("within a second of reconnecting")
+
+        rig.clock.date = reconnected.addingTimeInterval(1.0)
+        assertAllWorkForAPerson(rig, "a second after reconnecting")
+    }
+
+    func testM2_8_theSecondClickOfADoubleClickIsNoGesture() {
+        let rig = makeOfferCard()
+
+        rig.click([.command], clickCount: 2)
+        rig.click([.shift], clickCount: 2)
+        rig.click([.command], clickCount: 3)
+
+        rig.assertNothingHappened("for the second click of a double-click")
+    }
+
+    func testM2_8_commandDoubleClickSendsExactlyOneStartInTotal() {
+        let rig = makeOfferCard()
+
+        rig.click([.command], clickCount: 1)
+        rig.click([.command], clickCount: 2)
+
+        XCTAssertEqual(rig.sent.anyStartCount, 1)
+    }
+
+    func testM2_8_shiftDoubleClickOpensTheReviewOnce() {
+        let rig = makeOfferCard()
+
+        rig.click([.shift], clickCount: 1)
+        rig.click([.shift], clickCount: 2)
+
+        XCTAssertEqual(rig.log.reviews.count, 1)
+    }
+
+    func testM2_8_twoSeparateCommandClicksAreTwoRuns() {
+        let rig = makeOfferCard()
+
+        rig.commandClick()
+        rig.commandClick()
+
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 2)
+    }
+
+    func testM2_8_aCommandClickActsOnTheTextUnderThePointerAtMouseDownEvenIfTheOfferIsReplacedBeforeMouseUp() {
+        let rig = makeOfferCard()
+        let newCommand = "make deploy"
+
+        rig.down([.command])
+        rig.ingest([Fx.offer(command: newCommand, id: "offer-new")])
+        XCTAssertEqual(rig.card.commandText, newCommand, "harness: the card now shows the new offer")
+        rig.up([.command])
+
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1)
+        XCTAssertEqual(rig.sent.cardOfferStarts.first?.offerId, Fx.offerId, "the offer that was under the pointer")
+        XCTAssertEqual(rig.sent.cardOfferStarts.first?.sha256, Fx.sha256(Fx.command), "the hash of the text that was shown then")
+
+        rig.commandClick()
+        XCTAssertEqual(rig.sent.cardOfferStarts.last?.offerId, "offer-new", "the next gesture acts on what is shown now")
+        XCTAssertEqual(rig.sent.cardOfferStarts.last?.sha256, Fx.sha256(newCommand))
+    }
+
+    func testM2_8_aShiftClickReviewsTheTextUnderThePointerAtMouseDownEvenIfTheOfferIsReplacedBeforeMouseUp() {
+        let rig = makeOfferCard()
+
+        rig.down([.shift])
+        rig.ingest([Fx.offer(command: "make deploy", id: "offer-new")])
+        rig.up([.shift])
+
+        XCTAssertEqual(rig.log.reviews.count, 1)
+        XCTAssertEqual(rig.log.reviews.first?.offerId, Fx.offerId)
+        XCTAssertTrue(RunViews.sameBytes(rig.log.reviews.first?.command ?? "", Fx.command))
+        XCTAssertEqual(rig.log.reviews.first?.sha256, Fx.sha256(Fx.command))
+    }
+
+    func testM2_8_aMouseUpOutsideTheIconSendsNothingAndNothingStaysPending() {
+        let rig = makeOfferCard()
+
+        rig.down([.command])
+        rig.up([.command], inside: false)
+        rig.assertNothingHappened("for a click released away from the icon")
+
+        rig.up([.command])
+        rig.assertNothingHappened("for a later mouse-up with no mouse-down of its own")
+    }
+
+    func testM2_8_aMouseUpWithNoMouseDownDoesNothing() {
+        let rig = makeOfferCard()
+
+        rig.up([.command])
+        rig.up([.shift])
+
+        rig.assertNothingHappened("for a mouse-up alone")
+    }
+
+    func testM2_8_aMouseDownThatBecameAPlainClickRunsNothing() {
+        let rig = makeOfferCard()
+
+        rig.down([.command])
+        rig.down([])        // another press with no modifier: the earlier one is dropped
+        rig.up([.command])
+
+        rig.assertNothingHappened("when the gesture was replaced by a plain click")
+    }
+
+    // MARK: M2-9 Control+click: the menu
+
+    private let menuTitles = ["Copy", "Review and Run\u{2026}"]
+
+    func testM2_9_controlClickPopsUpAMenuOfCopyAndReviewAndRunAndNothingElseAndDoesNothingByItself() {
+        let rig = makeOfferCard()
+
+        rig.down([.control])
+        rig.up([.control])
+
+        XCTAssertEqual(rig.log.menus.count, 1)
+        XCTAssertEqual(rig.log.menus.first?.menu.items.map(\.title), menuTitles)
+        XCTAssertTrue(rig.log.menus.first?.view === rig.icon, "the menu belongs to the icon")
+        XCTAssertTrue(rig.sent.frames.isEmpty, "the menu sends nothing: \(rig.sent.frames)")
+        XCTAssertTrue(rig.log.reviews.isEmpty, "and opens nothing")
+        XCTAssertTrue(rig.log.copies.isEmpty)
+    }
+
+    func testM2_9_controlClickWithAnotherModifierIsStillOnlyTheMenu() {
+        for modifiers: NSEvent.ModifierFlags in [[.control, .command], [.control, .shift], [.control, .command, .shift]] {
+            let rig = makeOfferCard()
+
+            rig.down(modifiers)
+            rig.up(modifiers)
+
+            XCTAssertEqual(rig.log.menus.count, 1, "\(modifiers.rawValue)")
+            XCTAssertEqual(rig.sent.anyStartCount, 0, "Control+\u{2318}+click must not run: \(modifiers.rawValue)")
+            XCTAssertTrue(rig.log.reviews.isEmpty, "\(modifiers.rawValue)")
+        }
+    }
+
+    func testM2_9_aRightClickAndTheCardsOwnContextMenuGiveTheSameMenu() throws {
+        let rig = makeOfferCard()
+        let event = rig.mouse(.rightMouseDown)
+
+        let fromIcon = try XCTUnwrap(rig.icon.menu(for: event))
+        let fromCard = try XCTUnwrap(rig.card.menu(for: event))
+
+        XCTAssertEqual(fromIcon.items.map(\.title), menuTitles)
+        XCTAssertEqual(fromCard.items.map(\.title), menuTitles)
+        XCTAssertTrue(rig.sent.frames.isEmpty)
+    }
+
+    func testM2_9_noItemOfTheMenuRunsAnything() throws {
+        let rig = makeOfferCard()
+        let menu = try XCTUnwrap(rig.card.makeMenu())
+
+        XCTAssertFalse(menu.items.contains { $0.title.localizedCaseInsensitiveContains("run now") }, "no Run now")
+        XCTAssertEqual(menu.items.count, 2)
+
+        // Choosing each item, as a person (the click that chose it is the current event).
+        for item in menu.items {
+            makeCurrent(rig.mouse(.leftMouseUp))
+            guard let action = item.action else { return XCTFail("\(item.title) has no action") }
+            _ = NSApp.sendAction(action, to: item.target, from: item)
+        }
+
+        XCTAssertEqual(rig.sent.anyStartCount, 0, "nothing in the menu path sends run_command_start: \(rig.sent.frames)")
+    }
+
+    func testM2_9_copyInTheMenuCopiesTheExactCommand() {
+        let rig = makeOfferCard()
+
+        chooseMenuItem(rig, titled: "Copy")
+
+        XCTAssertEqual(rig.log.copies.count, 1)
+        XCTAssertTrue(RunViews.sameBytes(rig.log.copies.first ?? "", Fx.command))
+        XCTAssertTrue(rig.sent.frames.isEmpty)
+    }
+
+    func testM2_9_reviewAndRunInTheMenuOpensTheReviewForAPersonAndStartsNothing() {
+        let rig = makeOfferCard()
+        makeCurrent(rig.mouse(.leftMouseUp))
+
+        chooseMenuItem(rig, titled: "Review and Run\u{2026}")
+
+        XCTAssertEqual(rig.log.reviews.count, 1)
+        XCTAssertTrue(RunViews.sameBytes(rig.log.reviews.first?.command ?? "", Fx.command))
+        XCTAssertTrue(rig.sent.frames.isEmpty, "choosing Review and Run… starts nothing: \(rig.sent.frames)")
+    }
+
+    func testM2_9_reviewAndRunIsDisabledWhenThereIsNothingToRunAndCopyAlwaysWorks() throws {
+        let rigs: [(String, OfferCardRig)] = [
+            ("expired", makeOfferCard(offers: [Fx.offer(state: .expired)])),
+            ("replaced", makeOfferCard(offers: [Fx.offer(state: .replaced)])),
+            ("not runnable here", makeOfferCard(offers: [Fx.offer(state: .notRunnableHere)])),
+            ("no record", makeOfferCard(offers: nil)),
+        ]
+        for (name, rig) in rigs {
+            let menu = try XCTUnwrap(rig.card.makeMenu(), name)
+            XCTAssertEqual(menu.items.map(\.title), menuTitles, name)
+            XCTAssertTrue(menu.items[0].isEnabled, "\(name): Copy is enabled")
+            XCTAssertFalse(menu.items[1].isEnabled, "\(name): Review and Run… is disabled")
+        }
+
+        let off = makeOfferCard()
+        off.offers.setEnabled(false)
+        XCTAssertFalse(try XCTUnwrap(off.card.makeMenu()).items[1].isEnabled, "switch off")
+
+        let live = makeOfferCard()
+        let items = try XCTUnwrap(live.card.makeMenu()).items
+        XCTAssertTrue(items[0].isEnabled)
+        XCTAssertTrue(items[1].isEnabled, "a live offer can be reviewed")
+    }
+}

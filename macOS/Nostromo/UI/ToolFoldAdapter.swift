@@ -211,6 +211,8 @@ enum ToolFoldAdapter {
             // Stops at the first visible character, so prose costs O(1) here.
             return .prose(nonEmpty: s.contains { !$0.isWhitespace }, parentId: textParentId)
         case .toolCall(let d):
+            // An offered command is a card the operator acts on: never folded into a collapsed group.
+            if CommandOfferTool.isOffer(d) && d.parentToolUseId == nil { return .boundary(.other) }
             return .toolCall(FoldCall(name: d.toolName, toolUseId: d.toolUseId, parentId: d.parentToolUseId,
                                       target: d.target, startedAt: d.startedAt, finishedAt: d.finishedAt,
                                       finishedQuietly: d.finishedQuietly,
