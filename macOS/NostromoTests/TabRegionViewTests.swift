@@ -238,8 +238,54 @@ final class TabRegionViewCaptionGeometryTests: XCTestCase {
             "the `reason` caption on the selected tab must be readable (was 1.15:1: gray on cornflower)")
     }
 
-    func testUnselectedTabCaptionMeetsWCAGAAOnTheBar() {
-        XCTAssertGreaterThanOrEqual(contrastRatio(Theme.fgMuted, Theme.bgBar), 4.5)
+    // An unselected tab no longer has a fill of its own: the strip is the pane's wash (`PaneWashView`), so its
+    // label and caption sit on the wash, over the dimmed backdrop. Raw components throughout, no colour-space
+    // conversion (see `SidebarGlassContrastTests`).
+
+    private func rawComponents(_ c: NSColor) -> (Double, Double, Double, Double) {
+        let comps = (c.cgColor.components ?? []).map(Double.init)
+        if comps.count >= 4 { return (comps[0], comps[1], comps[2], comps[3]) }
+        if comps.count == 2 { return (comps[0], comps[0], comps[0], comps[1]) }
+        return (0, 0, 0, 1)
+    }
+
+    private func rawContrast(_ a: NSColor, _ b: NSColor) -> Double {
+        func luminance(_ c: NSColor) -> Double {
+            func lin(_ v: Double) -> Double { v <= 0.03928 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+            let v = rawComponents(c)
+            return 0.2126 * lin(v.0) + 0.7152 * lin(v.1) + 0.0722 * lin(v.2)
+        }
+        let (hi, lo) = (max(luminance(a), luminance(b)), min(luminance(a), luminance(b)))
+        return (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// What the strip of a terminal tab shows behind its labels at `opacity`: `Theme.bg` at that opacity over
+    /// the system material's assumed colour, dimmed as far as the legibility floor draws it.
+    private func stripBehindTheLabels(atOpacity opacity: Double) -> NSColor {
+        var settings = AppearanceSettings.defaults
+        settings.paneOpacity = opacity
+        let resolved = ResolvedAppearance.resolve(settings, reduceTransparency: false, increaseContrast: false, opaqueForSpeed: [])
+        let backdrop = LegibilityFloor.systemMaterialAssumed
+        let drawn = NSColor(srgbRed: backdrop.r * (1 - resolved.drawnDim), green: backdrop.g * (1 - resolved.drawnDim),
+                            blue: backdrop.b * (1 - resolved.drawnDim), alpha: 1)
+        let wash = rawComponents(resolved.washColor(for: .terminal)), under = rawComponents(drawn)
+        let a = wash.3
+        return NSColor(srgbRed: wash.0 * a + under.0 * (1 - a), green: wash.1 * a + under.1 * (1 - a),
+                       blue: wash.2 * a + under.2 * (1 - a), alpha: 1)
+    }
+
+    func testUnselectedTabLabelAndCaptionMeetWCAGAAOnTheOpaqueWash() {
+        // At 100% the strip is exactly Theme.bg (it was Theme.bgBar, a slightly different grey: no seam now).
+        XCTAssertGreaterThanOrEqual(rawContrast(Theme.fgMuted, Theme.bg), 4.5, "the caption")
+        XCTAssertGreaterThanOrEqual(rawContrast(Theme.fg, Theme.bg), 4.5, "the label")
+        XCTAssertGreaterThanOrEqual(rawContrast(Theme.fgMuted, stripBehindTheLabels(atOpacity: 1)), 4.5,
+                                    "the same through the resolved appearance at 100%")
+    }
+
+    func testUnselectedTabLabelAndCaptionMeetWCAGAAOnTheWashAtHalfOpacityOverTheDrawnBackdrop() {
+        let behind = stripBehindTheLabels(atOpacity: 0.5)
+        XCTAssertGreaterThanOrEqual(rawContrast(Theme.fgMuted, behind), 4.5, "the caption")
+        XCTAssertGreaterThanOrEqual(rawContrast(Theme.fg, behind), 4.5, "the label")
     }
 }
 

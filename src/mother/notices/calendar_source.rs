@@ -16,7 +16,9 @@
 //!
 //! Facts (exactly these names, see [`FACT_NAMES`]): `account`, `series_id`
 //! (absent for a single entry), `instance_id`, `start`, `end` (RFC 3339 UTC,
-//! `%Y-%m-%dT%H:%M:%SZ`) and `lead_minutes`. **No title**: it is never read.
+//! `%Y-%m-%dT%H:%M:%SZ`), `lead_minutes` and `announced_at` (the instant the
+//! announcement was made, in the same form as `start`: the `now` the due rule
+//! used; a re-announcement carries its own). **No title**: it is never read.
 //!
 //! The rule, per instance and evaluation (`now` is the engine clock): all-day,
 //! cancelled and declined instances are skipped; so is every instance of an
@@ -74,15 +76,17 @@ pub const F_INSTANCE_ID: &str = "instance_id";
 pub const F_START: &str = "start";
 pub const F_END: &str = "end";
 pub const F_LEAD_MINUTES: &str = "lead_minutes";
+pub const F_ANNOUNCED_AT: &str = "announced_at";
 
 /// The fact names of a `calendar.starting_soon` event.
-pub const FACT_NAMES: [&str; 6] = [
+pub const FACT_NAMES: [&str; 7] = [
     F_ACCOUNT,
     F_SERIES_ID,
     F_INSTANCE_ID,
     F_START,
     F_END,
     F_LEAD_MINUTES,
+    F_ANNOUNCED_AT,
 ];
 
 const MINUTE_MS: i64 = 60_000;
@@ -452,7 +456,13 @@ fn instant(ms: i64) -> Option<String> {
 /// The facts of the event announcing `inst`; `None` when an id is invalid or an
 /// instant cannot be drawn. The one place they are built: a consumer that
 /// re-derives an announcement from a read gets exactly the source's facts.
-pub fn facts_of(account: &str, inst: &CalendarInstance, lead: u32) -> Option<Facts> {
+/// `announced_at_ms` is the announcement's instant (`None` leaves the fact out).
+pub fn facts_of(
+    account: &str,
+    inst: &CalendarInstance,
+    lead: u32,
+    announced_at_ms: Option<i64>,
+) -> Option<Facts> {
     instance_subject(account, inst.series_id.as_deref(), &inst.instance_id)?;
     let mut facts = Facts::new();
     facts.insert(F_ACCOUNT.to_owned(), account.into());
@@ -463,6 +473,9 @@ pub fn facts_of(account: &str, inst: &CalendarInstance, lead: u32) -> Option<Fac
     facts.insert(F_START.to_owned(), instant(inst.start_ms)?.into());
     facts.insert(F_END.to_owned(), instant(inst.end_ms)?.into());
     facts.insert(F_LEAD_MINUTES.to_owned(), lead.into());
+    if let Some(ms) = announced_at_ms {
+        facts.insert(F_ANNOUNCED_AT.to_owned(), instant(ms)?.into());
+    }
     Some(facts)
 }
 
@@ -475,7 +488,7 @@ fn event_of(
     round: u32,
 ) -> Option<Event> {
     let subject = instance_subject(account, inst.series_id.as_deref(), &inst.instance_id)?;
-    let facts = facts_of(account, inst, lead)?;
+    let facts = facts_of(account, inst, lead, Some(now))?;
     let mut id = format!(
         "{account}/{}/{}/{lead}",
         key_of(&inst.instance_id),

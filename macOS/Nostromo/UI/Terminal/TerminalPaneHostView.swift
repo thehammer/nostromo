@@ -110,7 +110,8 @@ final class TerminalPaneHostView: NSView, TerminalByteSink, TerminalPaneLeaf, Te
         self.terminalView = NostromoTerminalView(windowId: windowId, store: store)
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.backgroundColor = Theme.bg.cgColor
+        // Clear: the pane's one wash (installed at the end of init) sits at its back.
+        layer?.backgroundColor = nil
         setAccessibilityIdentifier("terminal-pane")
         setAccessibilityLabel("Terminal")
         buildHeader()
@@ -142,6 +143,7 @@ final class TerminalPaneHostView: NSView, TerminalByteSink, TerminalPaneLeaf, Te
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.render() }
         render()
+        installWash()
     }
 
     required init?(coder: NSCoder) {
@@ -581,9 +583,19 @@ final class TerminalPaneHostView: NSView, TerminalByteSink, TerminalPaneLeaf, Te
         }
     }
 
+    /// The pane's wash, at the back of the host (under the terminal, header, banner and overlay). A terminal
+    /// drawn opaque (Reduce Transparency, Increase Contrast, the speed fallback) is truly opaque to the
+    /// compositor: its own default background goes to alpha 1 over the same `Theme.bg` at 1.
+    private func installWash() {
+        let wash = PaneWashView.install(in: self, kind: .terminal)
+        wash.onWashChange = { [weak self] resolved in
+            self?.terminalView.backgroundOpacity = resolved.opacity(for: .terminal) < 1 ? 0 : 1
+        }
+    }
+
     private func buildConnecting() {
         connectingView.wantsLayer = true
-        connectingView.layer?.backgroundColor = Theme.bg.cgColor
+        connectingView.layer?.backgroundColor = nil   // its label sits on the pane's wash
         connectingView.isHidden = true
         connectingView.setAccessibilityIdentifier("terminal-connecting")
         connectingLabel.font = Theme.statusFont

@@ -31,11 +31,16 @@ class StatusBarView: NSView {
         setup()
     }
 
+    /// The chrome wash (`MainLayout` sets it from the appearance store). The top border keeps its own fill.
+    func setFill(_ color: NSColor) {
+        layer?.backgroundColor = color.cgColor
+    }
+
     // MARK: - Setup
 
     private func setup() {
         wantsLayer = true
-        layer?.backgroundColor = Theme.bgBar.cgColor
+        layer?.backgroundColor = Theme.bg.cgColor
 
         // Top border
         let border = NSView()
