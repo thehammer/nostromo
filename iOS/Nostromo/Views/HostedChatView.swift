@@ -1,8 +1,10 @@
 // Nostromo iOS — HostedChatView.swift
 //
-// A personal satellite's focus as a read-only chat: title, host badge, status line, and the
-// conversation (user messages, replies, one expandable line per tool call, read-only question
-// cards). Nothing here can write into the session; the footer says where to answer.
+// A personal satellite's focus as a chat: title, host badge, status line, and the conversation (user
+// messages, replies, one expandable line per tool call, question cards, tool-permission stalls).
+// A Watch device reads only: the footer says where to answer. An Act device on an accepted host also
+// gets the message box, Stop while a turn runs, and choices on open questions; all of it goes through
+// the Kit's `HostedChatActions` (signed, Face ID on first use). It never approves a tool call.
 // The Kit's HostedChatStore owns attach, cache and refusals; this view only draws its state.
 
 import SwiftUI
@@ -18,6 +20,7 @@ struct HostedChatView: View {
     /// The store this view draws. Resolved in the task below, never in `body`, so asking
     /// `DaemonStore` (which may retire the previous chat) cannot publish during a view update.
     @State private var chat: HostedChatStore?
+    @State private var actions: HostedChatActions?
 
     private struct TaskKey: Equatable {
         let host: String
@@ -27,8 +30,9 @@ struct HostedChatView: View {
 
     var body: some View {
         Group {
-            if let chat {
-                HostedChatContent(chat: chat, host: host, tag: tag, label: label,
+            if let chat, let actions {
+                HostedChatContent(chat: chat, actions: actions, actStore: store.deviceActStore,
+                                  host: host, tag: tag, label: label,
                                   hasPendingDecision: (store.hostedDecisions[host] ?? []).contains { $0.tag == tag })
                     // A new store (after a wipe or another window's chat) is a new view, so
                     // its scroll position and state start clean.
@@ -44,6 +48,7 @@ struct HostedChatView: View {
             guard scenePhase != .background else { return }
             while !Task.isCancelled {
                 let current = store.hostedChatStore(host: host, tag: tag)
+                actions = store.hostedChatActions(host: host, tag: tag)
                 chat = current
                 current.open()
                 await current.waitUntilRetired()
@@ -58,6 +63,8 @@ struct HostedChatView: View {
 
 private struct HostedChatContent: View {
     @ObservedObject var chat: HostedChatStore
+    @ObservedObject var actions: HostedChatActions
+    @ObservedObject var actStore: DeviceActStore
     let host: String
     let tag: String
     let label: String
@@ -79,14 +86,38 @@ private struct HostedChatContent: View {
         .navigationTitle(label)
         .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .top, spacing: 0) { header }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            Text(HostedChatCopy.answerOnHost(host))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
-                .background(.bar)
+        // The box (or the reason there is none) is pinned to the bottom and rides above the keyboard.
+        .safeAreaInset(edge: .bottom, spacing: 0) { footer }
+    }
+
+    // MARK: - Footer
+
+    @ViewBuilder
+    private var footer: some View {
+        let availability = actions.canSend
+        if availability == .ok {
+            HostedChatComposer(actions: actions, host: host)
+        } else if let notice = ComposerNotice.text(for: availability, phase: chat.phase,
+                                                   deviceName: actStore.deviceName, host: host,
+                                                   actDisabledReason: actStore.actDisabledReason,
+                                                   mismatch: actStore.alert == .keyMismatch,
+                                                   primaryServesAct: actions.primaryServesAct) {
+            footerText(notice)
+        } else {
+            // A Watch device: no box, no Stop, no choices.
+            footerText(HostedChatCopy.answerOnHost(host))
         }
+    }
+
+    private func footerText(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .padding(.horizontal)
+            .background(.bar)
     }
 
     // MARK: - Header
@@ -101,13 +132,23 @@ private struct HostedChatContent: View {
                     .background(Capsule().fill(Color.secondary.opacity(0.18)))
                 if chat.phase != .staysOnHost, !isNotCurrent,
                    let status = HostedChatStatus.statusText(state: chat.sessionState, turns: chat.turns,
-                                                            hasPendingDecision: hasPendingDecision) {
+                                                            hasPendingDecision: hasPendingDecision,
+                                                            waitingStallHost: waitingStall ? host : nil,
+                                                            hasOpenQuestion: hasOpenQuestion) {
                     Text(status)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .accessibilityAddTraits(.updatesFrequently)
                 }
                 Spacer(minLength: 0)
+                if showsStop {
+                    Button("Stop") { actions.stop(turnId: runningTurnId) }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                } else if let progress = stopStatus {
+                    Text(progress).font(.caption).foregroundStyle(.secondary)
+                }
             }
             if case .notCurrent(let reason) = chat.phase {
                 banner(reason)
@@ -158,6 +199,40 @@ private struct HostedChatContent: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    // MARK: - Act state
+
+    /// A tool-permission prompt waits on the host.
+    private var waitingStall: Bool { chat.stalls.contains { $0.state == .waiting } }
+
+    /// A question a device may answer is open.
+    private var hasOpenQuestion: Bool {
+        chat.questionStates.values.contains { $0 == .open(answerable: true) }
+    }
+
+    /// Stop shows only for a device that may send, and only while Claude is mid-turn.
+    private var showsStop: Bool { actions.canSend == .ok && chat.sessionState == .midTurn }
+
+    private var runningTurnId: String? { chat.turns.last(where: { !$0.isComplete })?.id }
+
+    /// Where this device's last Stop stands, once the turn is no longer running.
+    private var stopStatus: String? {
+        guard let progress = actions.stopProgress else { return nil }
+        switch progress.state {
+        case .sending:               return ActCopy.sending
+        case .stopped:               return HostedChatCopy.stoppedFrom(actStore.deviceName)
+        case .failed(let reason):    return ActCopy.text(for: reason, host: host, device: actStore.deviceName)
+        default:                     return nil
+        }
+    }
+
+    private var questionContext: HostedQuestionContext {
+        HostedQuestionContext(host: host, states: chat.questionStates, progress: actions.answerProgress,
+                              canAnswer: actions.canSend == .ok,
+                              inFlight: { actions.answerInFlight($0) },
+                              unlocking: actions.isUnlocking,
+                              answer: { actions.answer(question: $0, option: $1) })
+    }
+
     private var isNotCurrent: Bool {
         if case .notCurrent = chat.phase { return true }
         return false
@@ -172,7 +247,15 @@ private struct HostedChatContent: View {
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .center)
                     ForEach(chat.turns, id: \.id) { turn in
-                        TurnCard(turn: turn, canAnswer: false, onAnswer: { _ in }, expandableTools: host)
+                        TurnCard(turn: turn, canAnswer: false, onAnswer: { _ in }, expandableTools: host,
+                                 hostedQuestions: questionContext, ownDeviceName: actStore.deviceName)
+                    }
+                    ForEach(OutgoingRow.visible(actions.messages, turns: chat.turns,
+                                                       deviceName: actStore.deviceName)) { message in
+                        OutgoingMessageRow(message: message, actions: actions)
+                    }
+                    ForEach(chat.stalls) { stall in
+                        ApprovalStallCard(stall: stall, host: host)
                     }
                     Color.clear.frame(height: 1)
                         .id(Self.bottomID)
@@ -186,6 +269,9 @@ private struct HostedChatContent: View {
             .defaultScrollAnchor(.bottom)
             .opacity(isNotCurrent ? 0.55 : 1)
             .onChange(of: chat.lastUpdated) { _, _ in
+                if atBottom { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
+            }
+            .onChange(of: actions.messages.count) { _, _ in
                 if atBottom { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
             }
         }

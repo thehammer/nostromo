@@ -15,6 +15,10 @@ struct TurnCard: View {
     let onAnswer:  (String) -> Void
     /// The host name when this is the read-only hosted chat; nil for the primary's transcript.
     var expandableTools: String? = nil
+    /// Hosted chat only: where each question stands and what a choice does (Act tier). Nil elsewhere.
+    var hostedQuestions: HostedQuestionContext? = nil
+    /// Hosted chat only: this device's own name, so a message from another device says so.
+    var ownDeviceName: String? = nil
 
     /// Which tool rows are expanded (view-local, default collapsed; keyed by `tool_use_id`).
     @State private var expanded: Set<String> = []
@@ -43,18 +47,26 @@ struct TurnCard: View {
                     Text("sent together")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                    if let other = sentFromName {
+                        Text("from \(other)").font(.caption2).foregroundStyle(.secondary)
+                    }
                 }
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel("Sent together, \(turn.userParts.count) messages")
             } else if !turn.userInput.isEmpty {
                 // User message
-                HStack {
-                    Spacer()
-                    Text(turn.userInput)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(Color.accentColor.opacity(0.15))
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                VStack(alignment: .trailing, spacing: 2) {
+                    HStack {
+                        Spacer()
+                        Text(turn.userInput)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(Color.accentColor.opacity(0.15))
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+                    if let other = sentFromName {
+                        Text("from \(other)").font(.caption2).foregroundStyle(.secondary)
+                    }
                 }
             }
 
@@ -69,6 +81,15 @@ struct TurnCard: View {
         }
     }
 
+    /// The name of the device this turn's message was sent from, said neutrally: the host names a
+    /// device by name only (no id), so another device with the same name cannot be told from this
+    /// one and is never presented as the operator's own. Nil for a message typed on the host and
+    /// outside the hosted chat.
+    private var sentFromName: String? {
+        guard ownDeviceName != nil else { return nil }
+        return turn.sentFrom?.deviceName
+    }
+
     /// Tool calls and their results fold into one row per call; everything else renders as usual.
     @ViewBuilder
     private func hostedBlocks(host: String) -> some View {
@@ -81,7 +102,9 @@ struct TurnCard: View {
                     HostedToolRow(row: rows[callIndex], host: host, turnIsRunning: !turn.isComplete, isExpanded: expandedBinding(item.key))
                 }
             case .other(let block):
-                BlockView(block: block, canAnswer: canAnswer, onAnswer: onAnswer)
+                BlockView(block: block, canAnswer: canAnswer, onAnswer: onAnswer,
+                          hostedQuestions: hostedQuestions, turnId: turn.id, blockIndex: item.offset,
+                          ownDeviceName: ownDeviceName)
             }
         }
     }
@@ -210,6 +233,11 @@ struct BlockView: View {
     let block:     DaemonTurnBlock
     let canAnswer: Bool
     let onAnswer:  (String) -> Void
+    /// Hosted chat only: a question renders as a `HostedQuestionCard` keyed by `turnId`/`blockIndex`.
+    var hostedQuestions: HostedQuestionContext? = nil
+    var turnId: String = ""
+    var blockIndex: Int = 0
+    var ownDeviceName: String? = nil
 
     var body: some View {
         switch block {
@@ -260,14 +288,21 @@ struct BlockView: View {
                 .foregroundStyle(.red)
                 .lineLimit(2)
 
-        case .askQuestion(let question, let header, let options, _, _):
-            AskQuestionPrompt(
-                question: question,
-                header:   header,
-                options:  options,
-                onAnswer: onAnswer,
-                canAnswer: canAnswer
-            )
+        case .askQuestion(let question, let header, let options, let multiSelect, let toolUseId):
+            if let hosted = hostedQuestions {
+                HostedQuestionCard(
+                    question: question, header: header, options: options, multiSelect: multiSelect,
+                    key: QuestionKey(toolUseId: toolUseId, turnId: turnId, blockIndex: blockIndex),
+                    context: hosted, device: ownDeviceName ?? "device")
+            } else {
+                AskQuestionPrompt(
+                    question: question,
+                    header:   header,
+                    options:  options,
+                    onAnswer: onAnswer,
+                    canAnswer: canAnswer
+                )
+            }
 
         case .note(_, let text, _):
             // iOS does not subscribe to the model topic yet (M7), so a note never

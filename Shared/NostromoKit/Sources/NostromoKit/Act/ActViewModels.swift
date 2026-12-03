@@ -1,0 +1,295 @@
+// NostromoKit — ActViewModels.swift
+//
+// What the iPhone and iPad's Act views decide, as pure functions of Kit state, so `swift test` can
+// pin every rule without a simulator: the message box's counter, notes and Send state; what stands
+// in the box's place when the device may not send; what a question card shows and whether its
+// choices may be tapped; which outgoing messages are drawn and which controls a Not sent one has;
+// and the grant sheet's words and states. The views only draw what these say.
+
+import Foundation
+
+// MARK: - The message box
+
+public enum ComposerRules {
+    /// The counter shows from here to the limit.
+    public static let counterFrom = 7_000
+
+    public static func scalarCount(_ text: String) -> Int { text.unicodeScalars.count }
+
+    /// "7000 / 8000" near the limit, nil otherwise.
+    @MainActor
+    public static func counterText(for text: String) -> String? {
+        let count = scalarCount(text)
+        guard count >= counterFrom else { return nil }
+        return "\(count) / \(HostedChatActions.maxScalars)"
+    }
+
+    /// The note under the box: a slash command stays on the host; too long cannot be sent.
+    @MainActor
+    public static func note(for text: String, host: String) -> String? {
+        switch HostedChatActions.problem(with: text) {
+        case .slashCommand?: return ActCopy.slashCommandsStay(host)
+        case .tooLong?:      return ActCopy.tooLong
+        default:             return nil
+        }
+    }
+
+    /// Whether the text alone may be sent: the Kit's own rule for it.
+    @MainActor
+    public static func canSend(_ text: String) -> Bool { HostedChatActions.problem(with: text) == nil }
+
+    /// Whether Send (and ⌘Return) may act: the text is sendable, no send of this box is already
+    /// unlocking, signing or going out, and the Face ID prompt is not up.
+    @MainActor
+    public static func sendEnabled(draft: String, sendInFlight: Bool, unlocking: Bool) -> Bool {
+        canSend(draft) && !sendInFlight && !unlocking
+    }
+}
+
+/// What stands in the box's place when the device may not send: nil when it may (or for Watch,
+/// which shows nothing). Each state has its own words.
+public enum ComposerNotice {
+    public static func text(for availability: SendAvailability, phase: HostedChatStore.Phase,
+                            deviceName: String, host: String, actDisabledReason: String?,
+                            mismatch: Bool, primaryServesAct: Bool) -> String? {
+        switch availability {
+        case .ok, .watch:   return nil
+        case .notAccepted:  return ActCopy.notAccepted(host: host, device: deviceName)
+        case .focusClosed:  return ActCopy.focusClosed
+        case .noAct:
+            if mismatch { return ActCopy.anotherDeviceConfirmed }
+            if let actDisabledReason { return actDisabledReason }
+            return ActCopy.sendingNotAvailable(device: deviceName)
+        case .notCurrent:
+            switch phase {
+            case .loading, .live:  return ActCopy.loading
+            case .staysOnHost:     return HostedChatCopy.answerOnHost(host)
+            case .notCurrent(let reason):
+                switch reason {
+                case .noConnection:    return ActCopy.noConnection
+                case .hostUnreachable: return ActCopy.hostUnreachable(host)
+                case .noAnswer:        return HostedChatCopy.noAnswer(host)
+                case .busy:            return HostedChatCopy.busy(host)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Question cards
+
+/// What a hosted question card shows (PRD A8, A15).
+public enum HostedQuestionDisplay: Equatable {
+    /// Open and answerable by this device: the choices can be tapped.
+    case interactive
+    /// An answer of this device is on its way.
+    case sending
+    /// "Answered on <surface>: <choice>": taps do nothing.
+    case answered(String)
+    /// "Answer it on <host>": taps do nothing (Watch device, multi-question or multi-select).
+    case answerOnHost(String)
+    /// This device's answer was refused: the reason; the choices can be tapped again.
+    case failed(String)
+    /// A held question that ended with no answer: nothing to tap, nothing to say.
+    case closed
+
+    /// `inFlight`: an answer of this card is unlocking, signing or waiting (`answerInFlight`).
+    public static func resolve(state: QuestionState?, progress: ControlProgress?, canAnswer: Bool,
+                               multiSelect: Bool, host: String, device: String,
+                               inFlight: Bool = false) -> HostedQuestionDisplay {
+        let onHost = HostedChatCopy.answerOnHost(host)
+        if multiSelect { return .answerOnHost(onHost) }
+        switch state {
+        case .answered(let by, let choice)?:
+            return .answered(answeredText(by: by, choice: choice))
+        case .closed?:
+            return .closed
+        case .open(answerable: true)?:
+            guard canAnswer else { return .answerOnHost(onHost) }
+            if inFlight { return .sending }
+            switch progress?.state {
+            case .sending?:
+                return .sending
+            case .answered(let by, let choice)?, .answeredElsewhere(let by, let choice)?:
+                return .answered(answeredText(by: by, choice: choice))
+            case .failed(let reason)?:
+                return .failed(ActCopy.text(for: reason, host: host, device: device))
+            default:
+                return .interactive
+            }
+        case .open(answerable: false)?, .unknown?, nil:
+            return .answerOnHost(onHost)
+        }
+    }
+
+    /// The recommended choice: its label ends "(Recommended)".
+    public static func isRecommended(_ option: DaemonAskOption) -> Bool {
+        option.label.trimmingCharacters(in: .whitespaces).hasSuffix("(Recommended)")
+    }
+
+    /// Whether the choices may be tapped: open for this device, and no Face ID prompt is up.
+    public static func tappable(_ display: HostedQuestionDisplay, unlocking: Bool) -> Bool {
+        guard !unlocking else { return false }
+        switch display {
+        case .interactive, .failed:                         return true
+        case .sending, .answered, .answerOnHost, .closed:   return false
+        }
+    }
+
+    /// "Answered on <surface>: <choice>"; with no choice named, "Answered on <surface>" (no colon).
+    private static func answeredText(by surface: String, choice: String?) -> String {
+        guard let choice, !choice.isEmpty else { return "Answered on \(surface)" }
+        return HostedChatCopy.answered(on: surface, choice: choice)
+    }
+}
+
+// MARK: - Outgoing messages
+
+public enum OutgoingRow {
+    /// The messages to draw: a delivered one is dropped once the host's transcript shows the turn it
+    /// became (same text, sent from a device of this name), so a message is never on screen twice.
+    public static func visible(_ messages: [OutgoingMessage], turns: [DaemonTurn], deviceName: String) -> [OutgoingMessage] {
+        messages.filter { message in
+            guard message.state == .delivered else { return true }
+            return !turns.contains { turn in
+                turn.sentFrom?.deviceName == deviceName
+                    && (turn.userInput == message.text || turn.userParts.contains(message.text))
+            }
+        }
+    }
+
+    /// Which controls a message's status line has.
+    public struct Controls: Equatable {
+        /// Retry would do something (the Kit says so).
+        public let showsRetry: Bool
+        /// Copy puts the text on the pasteboard: the only way back to the text of a message that may
+        /// have reached the host.
+        public let showsCopy: Bool
+        /// Dismiss discards the text for good, so it asks first.
+        public let dismissNeedsConfirmation: Bool
+    }
+
+    /// Only a Not sent message has controls. `canRetry` is `HostedChatActions.canRetry`.
+    public static func controls(for message: OutgoingMessage, canRetry: Bool) -> Controls {
+        guard case .notSent(let reason) = message.state else {
+            return Controls(showsRetry: false, showsCopy: false, dismissNeedsConfirmation: false)
+        }
+        return Controls(showsRetry: canRetry, showsCopy: true, dismissNeedsConfirmation: reason == .mayHaveReached)
+    }
+}
+
+// MARK: - The grant sheet
+
+/// The words of the grant, for the sheet and for Settings.
+public enum ActGrantCopy {
+    public static func title(device: String) -> String { "Allow this \(device) to send to sessions?" }
+    public static let allow = "Allow"
+    public static let notNow = "Not now"
+    public static let done = "Done"
+    public static let withdraw = "Withdraw"
+    public static func withdrawTitle(device: String) -> String { "Withdraw sending from this \(device)?" }
+    public static let withdrawMessage = "This device's key is deleted and sending stops. To send again, allow it again from your Mac."
+    public static let lapsedNow = "This request has lapsed. Ask again on your Mac."
+    public static let fingerprintLater = "A new key is made on this device when you allow. Its fingerprint appears here; check that it matches on your Mac."
+    public static let newKeyWillBeMade = "A new key will be made when you allow, replacing the key this device has now. Its fingerprint appears here; check that it matches on your Mac."
+    public static let waitingForMac = "Waiting for your Mac to accept this key. Check that it shows the same fingerprint."
+    public static let cancelled = "Not confirmed."
+    public static let couldNotConfirm = "Could not confirm. Try again."
+
+    public static func countdown(_ remaining: TimeInterval) -> String {
+        let seconds = max(0, Int(remaining.rounded(.up)))
+        return String(format: "Expires in %d:%02d", seconds / 60, seconds % 60)
+    }
+
+    public static func tier(_ tier: ActTier) -> String { tier == .act ? "Act" : "Watch" }
+
+    /// The plain sentence for an alert.
+    public static func alert(_ alert: DeviceActStore.Alert) -> String {
+        switch alert {
+        case .contested:   return ActCopy.grantContested
+        case .lapsed:      return ActCopy.grantLapsed
+        case .keyMismatch: return ActCopy.anotherDeviceConfirmed
+        }
+    }
+
+    public static func outcome(_ outcome: DeviceActStore.ConfirmOutcome) -> String? {
+        switch outcome {
+        case .sent:             return waitingForMac
+        case .cancelled:        return cancelled
+        case .expired:          return lapsedNow
+        case .noOffer, .failed: return couldNotConfirm
+        }
+    }
+}
+
+/// What the grant sheet shows and which buttons it has, from how the last Allow went. The sheet
+/// stays up after Allow, with the NEW key's fingerprint, until the operator taps Done; before Allow
+/// it never shows a fingerprint (an existing key is about to be replaced, so its fingerprint is not
+/// the one to compare).
+public struct ActGrantSheetModel: Equatable {
+    public enum Phase: Equatable {
+        case beforeAllow
+        case working
+        case sent
+        case failed(String)
+    }
+
+    public let phase: Phase
+    private let outcome: DeviceActStore.ConfirmOutcome?
+    private let hadExistingKey: Bool
+    private let newFingerprint: String?
+
+    /// `newFingerprint`: the fingerprint of the key `confirm` made (`DeviceActStore.keyFingerprint`).
+    public init(outcome: DeviceActStore.ConfirmOutcome?, working: Bool, hadExistingKey: Bool, newFingerprint: String?) {
+        self.outcome = outcome
+        self.hadExistingKey = hadExistingKey
+        self.newFingerprint = newFingerprint
+        if working {
+            phase = .working
+        } else if let outcome {
+            if case .sent = outcome {
+                phase = .sent
+            } else {
+                phase = .failed(ActGrantCopy.outcome(outcome) ?? ActGrantCopy.couldNotConfirm)
+            }
+        } else {
+            phase = .beforeAllow
+        }
+    }
+
+    /// The key's fingerprint: only once Allow went through, and then the new key's.
+    public var fingerprintShown: String? {
+        phase == .sent ? newFingerprint : nil
+    }
+
+    /// Before Allow (or after a failed one): what is about to happen to the key.
+    public var keyNote: String? {
+        switch phase {
+        case .beforeAllow, .failed:
+            return hadExistingKey ? ActGrantCopy.newKeyWillBeMade : ActGrantCopy.fingerprintLater
+        case .working, .sent:
+            return nil
+        }
+    }
+
+    public var statusText: String? {
+        switch phase {
+        case .sent:               return ActGrantCopy.waitingForMac
+        case .failed(let text):   return text
+        case .beforeAllow, .working: return nil
+        }
+    }
+
+    public var allowEnabled: Bool {
+        switch phase {
+        case .beforeAllow:  return true
+        case .failed:
+            if case .expired? = outcome { return false }
+            return true
+        case .working, .sent: return false
+        }
+    }
+
+    public var showsDone: Bool { phase == .sent }
+    public var showsNotNow: Bool { phase != .sent }
+}

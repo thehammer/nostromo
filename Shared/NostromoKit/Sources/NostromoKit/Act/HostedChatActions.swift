@@ -49,6 +49,16 @@ public final class HostedChatActions: ObservableObject {
         /// The text itself cannot be sent.
         case invalid(NotSentReason)
         case unavailable(SendAvailability)
+        /// A send of this box is already unlocking, signing or being transmitted: nothing was done.
+        case busy
+    }
+
+    /// What `answer(question:option:)` did.
+    public enum AnswerStart: Equatable {
+        case started
+        /// An answer to this question is already unlocking, signing or waiting for its result.
+        case busy
+        case unavailable(SendAvailability)
     }
 
     @Published public private(set) var messages: [OutgoingMessage] = []
@@ -61,6 +71,9 @@ public final class HostedChatActions: ObservableObject {
     /// Where each answer sent from here stands.
     @Published public private(set) var answerProgress: [QuestionKey: ControlProgress] = [:]
     /// Whether the focus's device gate is open and what is shown is current: fed by `DaemonStore`.
+    /// A send of this box is between the tap and its message being transmitted (or dropped): a
+    /// second tap is refused so two taps never mint two action ids.
+    @Published public private(set) var sendInFlight = false
     @Published public private(set) var gateOpen = true
     @Published public private(set) var chatCurrent = true
 
@@ -75,6 +88,8 @@ public final class HostedChatActions: ObservableObject {
     private let drafts: ActDraftStore?
     private var connected: Bool
     private var cancellables = Set<AnyCancellable>()
+    /// Questions whose answer is between the tap and its transmit (or drop).
+    private var answersInFlight: Set<QuestionKey> = []
     private var retired = false
     /// What each control action (Stop, answer) was for.
     private var controls: [String: ControlTarget] = [:]
@@ -118,6 +133,10 @@ public final class HostedChatActions: ObservableObject {
         store.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
+        // And the Face ID prompt: Send and the choices are off while it is up.
+        session.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
     }
 
     // MARK: - Availability
@@ -129,6 +148,26 @@ public final class HostedChatActions: ObservableObject {
         if !gateOpen { return .focusClosed }
         if !chatCurrent { return .notCurrent }
         return .ok
+    }
+
+    /// Whether the Face ID / passcode prompt for an action is up.
+    public var isUnlocking: Bool { session.state == .unlocking }
+
+    /// Whether the primary serves Act at all (the box says so when it does not).
+    public var primaryServesAct: Bool { actClient.primaryServesAct }
+
+    /// Whether an answer to `key` is unlocking, signing or waiting for its result.
+    public func answerInFlight(_ key: QuestionKey) -> Bool {
+        answersInFlight.contains(key) || answerProgress[key]?.state == .sending
+    }
+
+    /// Whether Retry would do anything for this message now: the Kit's own rule for `retry(id:)`.
+    /// It is not offered for a message that may have reached the host once 110 s have passed (only
+    /// the same envelope may go, and it can no longer), or while the box may not send.
+    public func canRetry(_ message: OutgoingMessage) -> Bool {
+        guard case .notSent(let reason) = message.state, canSend == .ok else { return false }
+        if reason == .mayHaveReached { return clock.isWithinWindow(since: message.tappedAt) }
+        return true
     }
 
     /// The reason a text cannot be sent as it is, nil when it can: not blank, at most 8,000
@@ -206,10 +245,15 @@ public final class HostedChatActions: ObservableObject {
         let availability = canSend
         guard availability == .ok else { return .unavailable(availability) }
         if let problem = Self.problem(with: text) { return .invalid(problem) }
+        // One send at a time: a second tap while the first is unlocking, signing or going out would
+        // mint a second action id (at-most-once does not cover two ids).
+        guard !sendInFlight else { return .busy }
+        sendInFlight = true
         let tapped = clock.now()
-        session.perform { [weak self] signer in
+        session.perform({ [weak self] signer in
             await self?.transmitNew(text: text, tappedAt: tapped, signer: signer)
-        }
+            self?.sendInFlight = false
+        }, onDrop: { [weak self] in self?.sendInFlight = false })
         return .started
     }
 
@@ -256,18 +300,26 @@ public final class HostedChatActions: ObservableObject {
         }
     }
 
-    /// The operator chose `option` of `question`.
-    public func answer(question: QuestionKey, option: QuestionOption) {
-        guard canSend == .ok else { return }
+    /// The operator chose `option` of `question`. One answer per question at a time: a second tap
+    /// while the first is unlocking, signing or waiting for its result is refused.
+    @discardableResult
+    public func answer(question: QuestionKey, option: QuestionOption) -> AnswerStart {
+        let availability = canSend
+        guard availability == .ok else { return .unavailable(availability) }
+        guard !answerInFlight(question) else { return .busy }
+        answersInFlight.insert(question)
         let tapped = clock.now()
-        session.perform { [weak self] signer in
-            guard let self, await self.mayProceed(tappedAt: tapped) else { return }
+        session.perform({ [weak self] signer in
+            guard let self else { return }
+            defer { self.answersInFlight.remove(question) }
+            guard await self.mayProceed(tappedAt: tapped) else { return }
             do {
                 let envelope = try self.actClient.signAnswer(host: self.host, tag: self.tag, question: question,
                                                              option: option, signer: signer)
                 self.begin(control: envelope, target: .answer(question))
             } catch {}
-        }
+        }, onDrop: { [weak self] in self?.answersInFlight.remove(question) })
+        return .started
     }
 
     // MARK: - Overdue
@@ -331,6 +383,8 @@ public final class HostedChatActions: ObservableObject {
         controlsInDoubt = []
         controlTapped = [:]
         overdueAsked = []
+        answersInFlight = []
+        sendInFlight = false
         // A draft set to blank would remove its entry; the file itself is the store's to wipe.
         draft = ""
     }
