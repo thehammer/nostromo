@@ -30,7 +30,7 @@ notifications.
 | Session | The `claude` CLI the daemon hosts for a focus |
 | Presence | The session manager's state: idle, mid-turn, stopped, no session |
 | Subject | `mother://job/<id>`, `github://owner/repo/pull/N`, `calendar://<account>/<series>/<instance>`, later a terminal, a ticket, a thread |
-| Claim | "This focus queued this job" (the verified origin), and its PR about the job |
+| Claim | "This focus queued this job" (the verified origin), and its PR about the job; a subscription the user configured (`[[subscriptions]]` in `config.toml`) |
 | Source | The job feed (`src/mother/notices/source.rs`); the github-relay (`src/data/relay_source.rs`); the `gh` poll, through Jonesy's GitHub source; Fred's calendar monitor (`src/mother/notices/calendar_source.rs`) |
 | Observer | A view that wants every event under a prefix, with no batching or caps: Perri's PR queue, the authored-PR list |
 | Sink | `SessionManager::inject_notice`: written now to an idle session, queued behind a turn otherwise |
@@ -56,6 +56,7 @@ Nostromo keeps its own vocabulary on the wire and in the audit log. The mapping 
 | Raw relay events (reviews, new commits, checks) to a focus | Routed by claims on PR subjects, in the PR lane | Done (relay-covered repos; Linked/OnBranch PRs) |
 | A review request to Perri | The `review` lane: `pr.review_requested` naming the user, told to the built-in Perri focus behind `perri_review_wake` (off by default) | Done (relay-covered repos; direct requests) |
 | Calendar entries starting soon | Fred's calendar monitor announces `calendar.starting_soon` per instance, lead from `[agents.fred]`, off by default; nobody claims it yet | Done (Microsoft calendars) |
+| Claims a user configures | `[[subscriptions]]` in config.toml (macOS: `~/Library/Application Support/nostromo/config.toml`), a standing instruction per subscription, the `subscription` lane, behind `focus_subscriptions` | Done (calendar source) |
 | The `gh` poller deciding what to probe | Driven by claims on PR subjects | Later |
 | The tracker's CI poller, authored-PR list | GitHub source events (checks, reviews) | Later |
 | Terminal follow | On a hub lane of its own (`terminal`). Follow still decides what is sent and when (its line handling, redaction, caps and flood pause are the terminal's digester); the lane writes it into the session. Behaviour unchanged (see "Followed surfaces") | Done |
@@ -232,8 +233,8 @@ Kobe and out of every log.
 Fred's calendar monitor (`[agents.fred] starting_soon = true`, off by default; `starting_soon_lead_minutes`,
 1 to 120, default 15) announces each upcoming calendar instance a lead time before it starts, as an event
 of kind `calendar.starting_soon` from source `calendar`. The source is agnostic: it knows no consumer and
-writes into no consumer's folder. Nobody claims `calendar://` yet, so an announcement reaches observers
-only and costs nothing. Code: `src/mother/notices/calendar_source.rs` (the pure source) and
+writes into no consumer's folder. Without a subscription nobody claims `calendar://`, so an announcement
+reaches observers only and costs nothing; a user-configured subscription claims it (see "Subscriptions"). Code: `src/mother/notices/calendar_source.rs` (the pure source) and
 `src/data/calendar_monitor/` (the Graph read and the view).
 
 **Subject.** `calendar://<account>/<series_key>/<instance_key>`, or `calendar://<account>/single/<instance_key>`
@@ -284,11 +285,60 @@ so after a wake it reads again within about 10 s and the announcement follows th
 
 **The view.** The monitor publishes a read-only `CalendarView` (ids, instants and flags; Fred data of class
 `Sensitive`, no `Serialize`) for other daemon readers: the upcoming window, and an hourly read of each
-watched series' past 31 days (nothing feeds the watched set yet; at most `MAX_WATCHED_SERIES` = 32 series are
+watched series' past 31 days (with `focus_subscriptions` on, the subscriptions' `calendar` selectors with a series feed the watched set; at most `MAX_WATCHED_SERIES` = 32 series are
 read, one paged request each per hour, and a warning with counts is logged when more are watched).
 `CalendarView::series_instances` answers `Known` or says why not (`Incomplete { skipped }` for a read that
 skipped items, `OverWatchLimit` for a series beyond the limit). With the switch off or Fred disabled no task
 runs and nothing reads Graph; the view says `NotSetUp(MonitorOff | FredOff)`.
+
+### Subscriptions
+
+The first claims a user configures. With `focus_subscriptions = true` in `config.toml` (default off, read at
+start), each `[[subscriptions]]` table gives a focus a claim on a subject (a `calendar` selector: a series, one
+single entry or one occurrence; `{ account }` alone and a raw `subject =` are refused, see below) with a standing **action** (a template with the placeholders
+`{account}`, `{series_id}`, `{instance_id}`, `{start}`, `{end}`, `{lead_minutes}`, each filled only from a fact
+that passes its own check; a fact that fails refuses the message). The `subscription` lane tells the focus
+each matching event with the action. The first user: the built-in Teri focus subscribes to one series with
+`/standup-report --instance {instance_id} --meeting-start {start}`; nothing in the daemon knows about
+stand-ups. The file is `~/Library/Application Support/nostromo/config.toml` on macOS
+(`~/.config/nostromo/config.toml` only as the fallback); both are protected paths of the approvals engine,
+so an agent session writes there only with the user's approval of that very write. Full reference (shape,
+trust rule, message bytes, lane rules): `docs/mother-focus.md`, "Subscriptions (configured)".
+
+- **One generic lane, by derived subject.** A subscription `N` with pattern `P` claims
+  `subscription://N/P`; a first-reported source event on `S` is republished on `subscription://N/S` for each
+  matching subscription (facts plus the subscription's name, rendered instruction and definition), so
+  delivery and retraction need no knowledge of the source. Key `subscription:<tag>#<gen>`, its own queue class
+  and transcript origin kind `subscription`; policy: 10 s window, 6 turns an hour, 2 h hold.
+- **Live configuration.** A task checks the file's modification time every 5 s and applies the new set:
+  a removed or changed subscription (by name and definition hash) is released and what waits for it is
+  retracted; a file that does not parse keeps the last good set. A file read mid-write must not wipe the
+  set: at most 1 MiB, a zero-length read is ignored, a set that removes or changes a subscription applies
+  only when two polls read the same bytes (a set that only adds applies at once). The set is published on a `watch` channel:
+  the calendar monitor's watched series (`calendar_series()`) and any other reader (`calendar_series_for(tag)`)
+  take it from there. There is no second copy of which series matter.
+- **Take-backs.** `State::calendar_read` and `calendar_due` return the take-backs' effects; the take-backs of
+  a call run before that call's announcements are routed (the order contract above), so a moved meeting
+  leaves one message, for the new time, and a message already handed to a busy session is withdrawn.
+- **A restart.** What waited is kept in `subscription_focuses`: the derived subject, the kinds and the facts
+  `subscription`, `definition` and `start`, nothing else (no instruction, no Graph id: the store is not a
+  source of text). It is not delivered until a calendar read confirms its instance unchanged and not
+  started, and then it is **rebuilt**: the facts from the read (`calendar_source::facts_of`), the
+  instruction from the current configuration (`Template::fill`); `confirm` is the only way back into the
+  lane. Otherwise it is dropped (`subscription_dropped`, `stale`, or `invalid` for an item that is not what
+  this daemon wrote or fails a check).
+- **Selectors.** Accepted: `{ account, series_id }`, `{ account, instance_id }`, `{ account, series_id,
+  instance_id }`: each names ids an outside party or a new event cannot mint. Refused at load: `{ account }`
+  alone (every entry of the account, so an invite or an agent with a calendar connector would choose the
+  times that reach the instruction) and any raw `subject =`. A filled `series_id`/`instance_id` must start
+  with a letter or a digit so it cannot read as a flag.
+- **Focus not open.** A subscription whose focus is closed, or absent from the last registry push, publishes
+  nothing and is logged once per subscription per run; it is live at once when the focus appears. An open
+  focus with no session holds `session_not_running` and is told behind its next turn; the plane never
+  starts a session.
+- **Loop guard.** A time-based source has no event an agent can cause, so no `Caused` signal is sent; the
+  hourly cap bounds the lane. A future source whose events agents can cause (an agent-set `time://` timer)
+  must send `Caused`, like `note_pr_push`.
 
 ## What the Mac app becomes
 
@@ -341,9 +391,23 @@ they happen. What is left:
   personal-account repositories), and telling an owner that its PR merged or closed.
 - Review and comment bodies, drawn fenced as untrusted content. The relay sends none.
 
-- **Calendar subscriptions** (`focus-subscriptions-lane`): user-configured subscriptions that act on
-  `calendar.starting_soon`, retract waiting items on a withdrawn announcement, and feed the monitor's
-  watched-series set. A scheduler (a `time://` source) is a follow-up on the same plane.
+- Follow-ups to subscriptions (done for the calendar source):
+  - **S0 Account-wide subscriptions** (`{ account }`, refused today because anyone who can put an entry on
+    the calendar chooses the times the instruction fires). Could be made safe by a per-subscription rate,
+    by excluding entries the user organised or that were created in the last N minutes, or by an explicit
+    `allow_all_entries = true` acknowledgement that spells out the risk.
+  - **S1 Agent-managed subscriptions.** A tool such as `nostromo.subscribe` would let an agent propose a
+    subscription. Risks: an agent (possibly steered by untrusted text it read) writing standing instructions
+    to itself or another focus is a persistence channel for prompt injection. It must never take effect
+    without a user's approval of the exact rendered action and subject (an approval card like the follow
+    invitation), must be limited to the calling focus, capped in number, audited and revocable from the app.
+  - **S3 Kind filters** (`kinds = ["calendar.starting_soon"]`) once a source emits more than one kind.
+  - **S4 A settings UI** for subscriptions in the Mac app (the daemon would write `config.toml` on the
+    operator app's request only, like the notice switches).
+  - A general scheduler: a `time://` source (cron-like, for things like the Huey focus's periodic checks)
+    is just another source. It publishes `time.due` events on `time://<schedule>/<occurrence>`, `time://`
+    joins `SUBSCRIBABLE_PREFIXES` with its own fact allowlist, and a focus subscribes to it with this same
+    `[[subscriptions]]` table and action template, delivered in the same lane.
 
 After that, in the order above: peer messages observed, significance and expectations for the
 terminal, the browser.
@@ -436,6 +500,20 @@ As of 2026-11-30.
 - The default (non-immutable) Graph ids are used, matching what Fred's tools show, so an id can change if
   an item moves folders.
 
+- Subscriptions: agents cannot read or change them (S1); an app built before the Swift label draws a
+  subscription turn as the generic "Injected context" marker; `kind` filtering is not configurable (every
+  event on a matched subject is delivered; only `calendar.starting_soon` exists); a session that
+  writes `config.toml` without prompts can change subscriptions (every load is audited); reloads are polled
+  every 5 s; an item that waited through two restarts with no read in between is dropped. The live path can
+  deliver up to 2 h after the meeting started (the lane's hold; accepted: a late prompt), while a restored
+  item is dropped once its meeting started. A reloaded transcript draws user-typed text shaped like the
+  element as the daemon's (the same as `pr_notice`). The Jonesy window where a retract arrives after the
+  newest message was already written. An action edited while a message waits drops that message and the
+  new action is not delivered for that event.
+  A store file edited by hand can cause an early or duplicate delivery of a real, still-future instance of
+  a subscribed series (its text, ids and times are always rebuilt from the calendar and the current
+  config; only timing is affected).
+
 Tried on a host (Kobe): job notices through Jonesy, the relay as a source, the authored-PR list as
 an observer, and auto-tell for a job's PR. Not yet tried on a host: Perri's queue refreshing from
 the plane, PR notices for a PR a focus opened itself, per-event routing of relay reviews, pushes and
@@ -488,3 +566,28 @@ only) and `~/.nostromo/mother-notices.json`.
   20 s of wake. Repeat waking after it started: no entry.
 - **C5** With the switch off (default), the store has no `calendar_announced` key and the debug log shows
   no calendar read.
+
+### Subscriptions
+
+Not yet run. On the chosen host after merge and install. Preconditions: the calendar monitor on
+(`[agents.fred] starting_soon = true`, `starting_soon_lead_minutes = 2` for the test), `focus_subscriptions =
+true` in `~/Library/Application Support/nostromo/config.toml`, a test series of yours in the calendar and its
+`seriesMasterId`, and a subscription for the `teri` focus with a harmless action (`Reply with the word ok and
+the instance id {instance_id}`). Evidence: the Teri transcript, `~/.nostromo/audit/mother.jsonl` and
+`~/.nostromo/mother-notices.json`.
+
+- **S-H1** Teri open and idle: about 2 minutes before an occurrence, exactly one turn starts in Teri; the row
+  is a muted marker reading `Subscription: <name>` (or "Injected context" on an app built without the Swift
+  label), not a user bubble, and VoiceOver reads "… Not typed by you."; the same on iOS; the message has the
+  element, the standing instruction and the advisory, and no title; audit `subscription_delivered` with
+  focus `teri`, `combined: 1`.
+- **S-H2** Teri's session stopped: no session starts, `subscription_held` `session_not_running`; send any
+  message to Teri: one subscription turn follows it.
+- **S-H3** Change the action in `~/Library/Application Support/nostromo/config.toml` while the daemon runs:
+  within 10 s `subscriptions_loaded` is audited; the next occurrence carries the new action. Remove the
+  subscription: nothing more is told.
+- **S-H4** Decline the next occurrence before its lead: nothing is told.
+- **S-H5** Put `{title}` in the action: the daemon log warns about `subscriptions[0].action`, nothing is
+  told.
+- **S-H6** `focus_subscriptions = false` (restart): nothing is told, no `subscription_focuses` key in the
+  store.

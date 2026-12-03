@@ -1437,6 +1437,7 @@ impl Rig {
                     pr_routing: false,
                     review_wake: false,
                     calendar_lead_minutes: None,
+                    subscriptions: false,
                 },
             );
             relay_rx = engine.github_events();

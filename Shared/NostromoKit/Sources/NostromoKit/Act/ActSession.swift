@@ -61,6 +61,8 @@ public final class ActSession: ObservableObject {
         case keyMismatch
         /// The key exists but cannot be read now (the phone is locked): not a mismatch.
         case keyUnreadable
+        /// The key cannot be used even with the phone unlocked: Withdraw and grant again.
+        case keyBroken
         case unpaired
     }
 

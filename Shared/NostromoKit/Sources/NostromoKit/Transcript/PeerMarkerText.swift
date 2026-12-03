@@ -71,7 +71,9 @@ extension WakeMarkerText {
 
     /// The marker for an injected-context turn: `kind` `skill` reads `Skill loaded: <name>`, `summary`
     /// `Conversation summary`, `pr_notice` (the daemon told the focus about a PR it owns) the
-    /// daemon's own title (`PR owner/repo#7 needs attention`), anything else `Injected context`. The
+    /// daemon's own title (`PR owner/repo#7 needs attention`), `subscription` (the daemon told the focus
+    /// about an event it subscribed to) the daemon's own title (`Subscription: standup`), anything else
+    /// `Injected context`. The
     /// text is the tooltip's and the copy text; it never appears raw in the line.
     public static func injectedContext(kind: String, title: String, text: String, truncated: Bool) -> WakeMarkerContent {
         let cleanTitle = capped(oneLine(FoldTextSanitizer.sanitize(title)), to: peerNameLimit)
@@ -82,6 +84,9 @@ extension WakeMarkerText {
         case "pr_notice":
             let name = capped(oneLine(FoldTextSanitizer.sanitize(title)), to: prNoticeTitleLimit)
             words = name.isEmpty ? "PR needs attention" : name
+        case "subscription":
+            let name = capped(oneLine(FoldTextSanitizer.sanitize(title)), to: prNoticeTitleLimit)
+            words = name.isEmpty ? "Subscription" : name
         default: words = "Injected context"
         }
         let body = FoldTextSanitizer.sanitizeMultiline(text)
@@ -109,7 +114,7 @@ extension WakeMarkerText {
         case .peerMessage(let items, let omitted)?:
             return InjectedTurnMarker(label: "Peer", content: peerMessage(items, omitted: omitted))
         case .injectedContext(let kind, let title, let text, let truncated)?:
-            let label = kind == "skill" ? "Skill" : kind == "pr_notice" ? "PR" : "Injected"
+            let label = kind == "skill" ? "Skill" : kind == "pr_notice" ? "PR" : kind == "subscription" ? "Subscription" : "Injected"
             return InjectedTurnMarker(label: label,
                                       content: injectedContext(kind: kind, title: title, text: text, truncated: truncated))
         default:

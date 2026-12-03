@@ -91,6 +91,10 @@ public enum ActCopy {
     }
     /// Why acting is off while the key cannot be read (the phone is locked): not an alarm.
     public static func unlockToSend(device: String) -> String { "Unlock this \(device) to send" }
+    /// Why acting is off while the key stays unreadable on an unlocked phone: Withdraw is offered.
+    public static func keyUnusable(device: String) -> String {
+        "This \(device)'s signing key can't be used. Withdraw and grant again."
+    }
     public static let anotherDeviceConfirmed = "Another device confirmed this grant"
     public static let grantContested = "Two devices answered the same request, so Act was switched off. Ask again on your Mac."
     public static let grantLapsed = "The request to allow sending was not confirmed in time."

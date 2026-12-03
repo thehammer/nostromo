@@ -2888,6 +2888,36 @@ mod tests {
         ));
     }
 
+    // Subscriptions put a standing instruction in the user's own config file, so
+    // a session must never be offered a rule that lets it write there.
+    #[test]
+    fn the_nostromo_config_file_is_protected_wherever_it_lives() {
+        for f in [
+            "Library/Application Support/nostromo/config.toml",
+            ".config/nostromo/config.toml",
+        ] {
+            let p = home().join(f);
+            assert!(path_is_protected(&p, &home()), "{f}");
+            // The directory that holds it too: a write into it is a write there.
+            assert!(
+                path_is_protected(p.parent().unwrap(), &home()),
+                "the directory of {f}"
+            );
+        }
+        // A command can only name the XDG path (the Application Support one holds
+        // a space, which a rule never carries): no rule is offered for it, for any
+        // way of writing it.
+        for c in [
+            "cp /Users/tester/proj/x /Users/tester/.config/nostromo/config.toml",
+            "mv /Users/tester/proj/x /Users/tester/.config/nostromo/config.toml",
+            "rm /Users/tester/.config/nostromo/config.toml",
+            "touch /Users/tester/.config/nostromo/config.toml",
+            "cat /Users/tester/.config/nostromo/config.toml",
+        ] {
+            assert!(texts_of(c).is_empty(), "{c:?}: {:?}", texts_of(c));
+        }
+    }
+
     // Nits: a glued numeric `head -20` and `date -u` are fine; `date -s` and positional are not.
     #[test]
     fn head_dash_number_and_date_u_are_accepted() {

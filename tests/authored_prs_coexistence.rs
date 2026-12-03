@@ -312,6 +312,7 @@ async fn tracker_commands(with_feature: bool) -> Vec<Vec<String>> {
         pr_routing: false,
         review_wake: false,
         calendar_lead_minutes: None,
+        subscriptions: false,
     });
     engine.on_jobs(&[mother_job()]);
     let runner = Arc::new(RecordingRunner::default());

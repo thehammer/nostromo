@@ -71,7 +71,7 @@ use super::protocol::{
 use super::stream_json::{
     injected_line, load_scrollback, local_command, parse_line, ParsedLine, SessionState,
     SessionTranscript, TurnDelta, TurnOrigin, NOSTROMO_NOTE_CLOSE, NOSTROMO_NOTE_OPEN,
-    PR_NOTICE_KIND, SCROLLBACK_TURNS,
+    PR_NOTICE_KIND, SCROLLBACK_TURNS, SUBSCRIPTION_KIND,
 };
 use crate::model::batches;
 use crate::model::hub::ModelHub;
@@ -126,7 +126,7 @@ use inject::PendingOrigin;
 pub use inject::{
     combine_injected, NoticeDelivery, SessionEndHook, TurnAuthor, TurnEvent, TurnHook,
     INJECT_MERGE_CAP, MOTHER_NOTICE_KEY_PREFIX, PR_NOTICE_KEY_PREFIX, REVIEW_REQUEST_KEY_PREFIX,
-    SELECTION_KEY_PREFIX, TERMINAL_FOLLOW_KEY_PREFIX,
+    SELECTION_KEY_PREFIX, SUBSCRIPTION_KEY_PREFIX, TERMINAL_FOLLOW_KEY_PREFIX,
 };
 pub use login::{ResendOutcome, ResendTrigger};
 use model_switch::{
@@ -3842,8 +3842,16 @@ fn run_reader(
                         &turn.origin,
                         Some(TurnOrigin::InjectedContext { kind, .. }) if kind == PR_NOTICE_KIND
                     );
+                    // A subscription message is the same: provenance by key, so the
+                    // same text typed by the user is the user's turn.
+                    let is_subscription = matches!(
+                        &turn.origin,
+                        Some(TurnOrigin::InjectedContext { kind, .. }) if kind == SUBSCRIPTION_KIND
+                    );
                     let disown = if is_pr_notice {
                         !(author.is_pr_notice() || author.is_review_request())
+                    } else if is_subscription {
+                        !author.is_subscription()
                     } else {
                         is_injected && (replayed || !matches!(author, TurnAuthor::Cli))
                     };
