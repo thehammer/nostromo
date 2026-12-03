@@ -1033,7 +1033,10 @@ mod acknowledged {
         let msg: ServerMsg = serde_json::from_str(&golden_text()).unwrap();
         match msg {
             ServerMsg::AuthoredPrs { snapshot } => {
-                assert!(snapshot.prs.iter().all(|p| p.threads_acknowledged.is_none()));
+                assert!(snapshot
+                    .prs
+                    .iter()
+                    .all(|p| p.threads_acknowledged.is_none()));
             }
             other => panic!("{other:?}"),
         }

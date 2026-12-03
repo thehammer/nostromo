@@ -8,8 +8,8 @@
 //! * The composed message is made of facts only: whatever GitHub sends as a
 //!   title, a description, a comment, a review or check output never reaches it.
 //! * A link and a told record survive a restart; a merged PR's entry goes away;
-//!   the file holds `link {tag, at}` and `told {tag, at, attention_key}` and
-//!   nothing else.
+//!   the file holds `link {tag, at}`, `told {tag, at, attention_key, source}` and
+//!   `acked {at, by, tag?, head?}` and nothing else.
 //! * A linked PR's owner is that focus while it is open and `closed` when it is
 //!   not. The pill is for a PR that needs the user, whose known and open owner
 //!   has not been told about this state; telling clears it, and a new failure
@@ -361,9 +361,18 @@ async fn the_file_holds_only_link_and_told_records_and_no_pr_text() {
         "one entry, keyed by the lowercased repo and number"
     );
     let entry = &file[key(1)];
-    assert_eq!(keys(entry), ["link", "told"]);
+    // A Tell click writes the told record (with its source) and the
+    // acknowledgement that goes with it; `actions()` here has no head book, so
+    // the acknowledgement carries no head.
+    assert_eq!(keys(entry), ["acked", "link", "told"]);
     assert_eq!(keys(&entry["link"]), ["at", "tag"]);
-    assert_eq!(keys(&entry["told"]), ["at", "attention_key", "tag"]);
+    assert_eq!(
+        keys(&entry["told"]),
+        ["at", "attention_key", "source", "tag"]
+    );
+    assert_eq!(entry["told"]["source"], "click");
+    assert_eq!(keys(&entry["acked"]), ["at", "by"]);
+    assert_eq!(entry["acked"]["by"], "operator");
     for never in [
         "CANARY",
         "canary/branch",
