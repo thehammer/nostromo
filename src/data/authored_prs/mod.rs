@@ -97,6 +97,7 @@ pub struct DemandBoard {
     tx: watch::Sender<Demand>,
     refresh_tx: mpsc::UnboundedSender<()>,
     told_tx: mpsc::UnboundedSender<PrKey>,
+    acked_tx: mpsc::UnboundedSender<PrKey>,
     merged_tx: mpsc::UnboundedSender<MergedInto>,
 }
 
@@ -111,6 +112,7 @@ pub(crate) struct DemandInputs {
     pub demand_rx: watch::Receiver<Demand>,
     pub refresh_rx: mpsc::UnboundedReceiver<()>,
     pub told_rx: mpsc::UnboundedReceiver<PrKey>,
+    pub acked_rx: mpsc::UnboundedReceiver<PrKey>,
     pub merged_rx: mpsc::UnboundedReceiver<MergedInto>,
 }
 
@@ -119,6 +121,7 @@ impl DemandBoard {
         let (tx, demand_rx) = watch::channel(Demand::Idle);
         let (refresh_tx, refresh_rx) = mpsc::unbounded_channel();
         let (told_tx, told_rx) = mpsc::unbounded_channel();
+        let (acked_tx, acked_rx) = mpsc::unbounded_channel();
         let (merged_tx, merged_rx) = mpsc::unbounded_channel();
         (
             Arc::new(DemandBoard {
@@ -126,12 +129,14 @@ impl DemandBoard {
                 tx,
                 refresh_tx,
                 told_tx,
+                acked_tx,
                 merged_tx,
             }),
             DemandInputs {
                 demand_rx,
                 refresh_rx,
                 told_rx,
+                acked_rx,
                 merged_rx,
             },
         )
@@ -171,6 +176,13 @@ impl DemandBoard {
     /// publishes now.
     pub fn pr_changed(&self, key: PrKey) {
         let _ = self.told_tx.send(key);
+    }
+
+    /// The comments and threads of this PR were acknowledged: the engine
+    /// publishes now. Reads nothing: the acknowledgement is applied to the
+    /// comment facts the engine already holds when it builds the row.
+    pub fn pr_acked(&self, key: PrKey) {
+        let _ = self.acked_tx.send(key);
     }
 
     /// A PR was merged into `base` of `repo` (the Merge verb's direct merge):

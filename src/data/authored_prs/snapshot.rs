@@ -10,6 +10,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::links::AckBy;
+
 pub use super::verdicts::Verdict;
 
 pub const MAX_PRS: usize = 100;
@@ -266,6 +268,19 @@ pub struct Told {
     pub at: DateTime<Utc>,
 }
 
+/// The unresolved threads of this PR are acknowledged: who dealt with them
+/// (`operator`, or a `focus` by name) and when. Present only while the PR has
+/// unresolved threads that an acknowledgement covers; `unresolved_threads` stays
+/// the raw count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadsAck {
+    pub by: AckBy,
+    /// The focus's name, only for `by: focus`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
 /// Perri's verdict on this PR, as the row shows it: the newest one for the
 /// current head when there is one, else the newest one for an older head (the
 /// app says "approved an older version"). The note and the full SHA stay in
@@ -304,6 +319,11 @@ pub struct AuthoredPr {
     pub unresolved_threads: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub threads_truncated: bool,
+    /// The unresolved threads were acknowledged (by whom, when) and no thread
+    /// activity has come since, so they no longer hold the PR in Needs you.
+    /// Absent when there are no unresolved threads or nothing was acknowledged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads_acknowledged: Option<ThreadsAck>,
     pub owner: Owner,
     /// Who was last told (a notify the user sent); absent when nobody was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -525,6 +545,7 @@ mod tests {
             new_comments: 0,
             unresolved_threads: 0,
             threads_truncated: false,
+            threads_acknowledged: None,
             owner: Owner::unknown(),
             told: None,
             pill: false,
@@ -544,6 +565,7 @@ mod tests {
             "base_ref",
             "details_unavailable",
             "threads_truncated",
+            "threads_acknowledged",
             "told",
             "pill",
             "attention_key",

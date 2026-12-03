@@ -14,10 +14,12 @@ use super::budget::{
     check_cap, error_backoff, Bucket, Demand, Posture, RateState, CHECK_COALESCE, LINGER,
     MAX_RETRY_AFTER, MERGE_SETTLE, MIN_SEARCH_GAP, RELAY_COALESCE, TOKEN_EARLY_RETRY, TOKEN_RETRY,
 };
-use super::classify::{classify, group_of, Classified, RawPr};
+use super::classify::{
+    classify, group_of, new_comments_since, threads_acknowledged, Classified, RawPr,
+};
 use super::exclude::ExcludedOrgs;
 use super::github::{Api, ApiError, Failure, Meta, SearchItem, SearchPage, Target, MAX_ALIASES};
-use super::links::{key_string, AuthoredPrStore};
+use super::links::{key_string, AckBy, AuthoredPrStore};
 use super::memory::FocusMemory;
 use super::merge::MERGEABILITY_WAITS;
 use super::notice::attention_key;
@@ -174,6 +176,7 @@ pub(super) struct Engine {
     demand_rx: watch::Receiver<Demand>,
     refresh_rx: mpsc::UnboundedReceiver<()>,
     told_rx: mpsc::UnboundedReceiver<PrKey>,
+    acked_rx: mpsc::UnboundedReceiver<PrKey>,
     merged_rx: mpsc::UnboundedReceiver<MergedInto>,
     out: watch::Sender<Option<AuthoredPrsSnapshot>>,
     store: Arc<AuthoredPrStore>,
@@ -294,6 +297,7 @@ impl Engine {
             demand_rx: inputs.demand_rx,
             refresh_rx: inputs.refresh_rx,
             told_rx: inputs.told_rx,
+            acked_rx: inputs.acked_rx,
             merged_rx: inputs.merged_rx,
             out,
             store,
@@ -363,6 +367,7 @@ impl Engine {
                 }
                 Some(()) = self.refresh_rx.recv() => self.on_refresh(),
                 Some(key) = self.told_rx.recv() => self.on_told(key),
+                Some(key) = self.acked_rx.recv() => self.on_acked(key),
                 Some(m) = self.merged_rx.recv() => {
                     self.recheck_after_merge(&m.repo, Some(&m.base), Instant::now());
                 }
@@ -422,14 +427,21 @@ impl Engine {
         self.mark_publish(now);
     }
 
-    /// The user told a focus about this PR: read it again so the new-comment
-    /// cutoff (the told time) applies, and publish the told record now.
+    /// The user told a focus about this PR: read it again and publish the told
+    /// record (and the acknowledgement that came with it) now.
     fn on_told(&mut self, key: PrKey) {
         let now = Instant::now();
         if self.prs.contains_key(&key) {
             self.dirty.insert(key);
         }
         self.mark_publish(now);
+    }
+
+    /// The comments and threads of this PR were acknowledged (Mark as handled,
+    /// or an agent's tool): publish the row now. No GitHub read: the comment
+    /// facts are already held and the acknowledgement is applied in `build`.
+    fn on_acked(&mut self, _key: PrKey) {
+        self.mark_publish(Instant::now());
     }
 
     fn on_reconnected(&mut self) {
@@ -1524,12 +1536,7 @@ impl Engine {
                 self.prs.remove(key);
                 continue;
             }
-            let told_at = self
-                .store
-                .get(&key_string(&key.repo, key.number))
-                .and_then(|e| e.told)
-                .map(|t| t.at);
-            let classified = classify(&raw, told_at);
+            let classified = classify(&raw);
             if classified.lifecycle != Lifecycle::Open {
                 let mut merged_into = None;
                 if let Some(p) = self
@@ -1893,9 +1900,15 @@ impl Engine {
                 let c = p.detail.as_ref();
                 let checks = c.map_or_else(Checks::none, |c| c.checks.clone());
                 let review = c.map_or_else(Review::none, |c| c.review.clone());
-                let new_comments = c.map_or(0, |c| c.new_comments);
+                let entry = self.store.get(&key_string(&k.repo, k.number));
+                let ack = entry.as_ref().and_then(|e| e.acked.clone());
+                let ack_at = ack.as_ref().map(|a| a.at);
+                let new_comments = c.map_or(0, |c| new_comments_since(c, ack_at));
                 let unresolved = c.map_or(0, |c| c.unresolved_threads);
-                let group = group_of(p.draft, &checks, &review, new_comments, unresolved);
+                let acked_threads =
+                    unresolved > 0 && c.is_some_and(|c| threads_acknowledged(c, ack_at));
+                let holding = if acked_threads { 0 } else { unresolved };
+                let group = group_of(p.draft, &checks, &review, new_comments, holding);
                 let owner = owners.get(k).cloned().unwrap_or_else(Owner::unknown);
                 let requesters: &[String] = if review.state == ReviewState::ChangesRequested {
                     &review.logins
@@ -1909,20 +1922,26 @@ impl Engine {
                     unresolved,
                     p.conflict.as_ref().map(|c| c.head.as_str()),
                 );
-                let told_rec = self
-                    .store
-                    .get(&key_string(&k.repo, k.number))
-                    .and_then(|e| e.told);
+                let told_rec = entry.and_then(|e| e.told);
+                let focus_name = |tag: &str| {
+                    infos
+                        .iter()
+                        .find(|f| f.tag == tag)
+                        .map(|f| f.name.clone())
+                        .or_else(|| self.memory.get(tag).map(|m| m.name))
+                        .filter(|n| !n.is_empty())
+                        .map_or_else(|| "a closed focus".to_owned(), |n| one_line(&n, MAX_NAME))
+                };
                 let told = told_rec.as_ref().map(|t| Told {
                     tag: t.tag.clone(),
-                    name: infos
-                        .iter()
-                        .find(|f| f.tag == t.tag)
-                        .map(|f| f.name.clone())
-                        .or_else(|| self.memory.get(&t.tag).map(|m| m.name))
-                        .filter(|n| !n.is_empty())
-                        .map_or_else(|| "a closed focus".to_owned(), |n| one_line(&n, MAX_NAME)),
+                    name: focus_name(&t.tag),
                     at: t.at,
+                });
+                let threads_acknowledged = ack.filter(|_| acked_threads).map(|a| ThreadsAck {
+                    by: a.by,
+                    name: (a.by == AckBy::Focus)
+                        .then(|| focus_name(a.tag.as_deref().unwrap_or_default())),
+                    at: a.at,
                 });
                 // A pill is a promise that Tell works: never raised for an owner
                 // the verbs would refuse (a built-in or a sensitive focus).
@@ -1958,6 +1977,7 @@ impl Engine {
                     new_comments,
                     unresolved_threads: unresolved,
                     threads_truncated: c.is_some_and(|c| c.threads_truncated),
+                    threads_acknowledged,
                     owner,
                     told,
                     pill,

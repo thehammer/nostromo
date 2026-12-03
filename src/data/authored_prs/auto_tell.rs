@@ -592,6 +592,7 @@ mod tests {
             new_comments: 0,
             unresolved_threads: 0,
             threads_truncated: false,
+            threads_acknowledged: None,
             owner: owned_by_job("j1", "focus-a"),
             told: None,
             pill: true,

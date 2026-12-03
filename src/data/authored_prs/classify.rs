@@ -344,9 +344,15 @@ impl RawPr {
 pub struct Classified {
     pub checks: Checks,
     pub review: Review,
-    pub new_comments: u32,
+    /// The committed date of the newest commit (the approximation of "the last
+    /// push" that new comments are counted after).
+    pub last_push: Option<DateTime<Utc>>,
+    /// Every comment by a human other than the author, kept so an
+    /// acknowledgement can be applied later without reading GitHub again:
+    /// [`new_comments_since`] and [`threads_acknowledged`] work from these.
+    pub comment_events: Vec<CommentEvent>,
     /// The newest comment time after the last push, whether or not the user
-    /// has been told since (the notify's cutoff must not move this, or telling
+    /// has been told or has acknowledged since (neither may move this, or it
     /// would change what "the same state" hashes to).
     pub newest_comment: Option<DateTime<Utc>>,
     pub unresolved_threads: u32,
@@ -355,6 +361,17 @@ pub struct Classified {
     pub lifecycle: Lifecycle,
     pub merge_via: Option<MergeVia>,
     pub queue: Option<QueueRow>,
+}
+
+/// One comment fact by a human other than the PR's author: an issue comment
+/// (`weight` 1, `review: false`) or a review carrying comments (`weight` is its
+/// comment count, `review: true`). On GitHub a reply in a review thread and a
+/// new thread each arrive as such a review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommentEvent {
+    pub at: DateTime<Utc>,
+    pub weight: u32,
+    pub review: bool,
 }
 
 /// A human: a `User`, not a known bot and not a `[bot]` account.
@@ -519,61 +536,91 @@ pub fn classify_review(pr: &RawPr) -> Review {
     }
 }
 
-/// Comments (issue comments plus review comments) by a human other than the
-/// PR's author, posted after `cutoff`.
-///
-/// The cutoff is the last commit's committed date, an approximation of "the
-/// last push" (a force-push of an old commit does not move it), later the max
-/// with the time the user said they had dealt with the PR (slice 3's `told`).
-pub fn count_new_comments(pr: &RawPr, told: Option<DateTime<Utc>>) -> u32 {
-    new_comment_stats(pr, told).0
-}
-
-/// The newest time of a comment by a human other than the author after the
-/// last push (ignoring `told`).
-pub fn newest_new_comment(pr: &RawPr) -> Option<DateTime<Utc>> {
-    new_comment_stats(pr, None).1
-}
-
-fn new_comment_stats(pr: &RawPr, told: Option<DateTime<Utc>>) -> (u32, Option<DateTime<Utc>>) {
-    let last_push = pr
-        .commits
+/// The committed date of the newest commit: an approximation of "the last
+/// push" (a force-push of an old commit does not move it).
+fn last_push_of(pr: &RawPr) -> Option<DateTime<Utc>> {
+    pr.commits
         .nodes
         .last()
-        .and_then(|n| n.commit.committed_date);
-    let cutoff = match (last_push, told) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (a, b) => a.or(b),
-    };
+        .and_then(|n| n.commit.committed_date)
+}
+
+/// The comment facts the acknowledgement is later applied to: issue comments
+/// plus reviews with comments, by a human other than the PR's author, that
+/// carry a timestamp.
+fn comment_events(pr: &RawPr) -> Vec<CommentEvent> {
     let author = pr.author.as_ref().map(|a| a.login.as_str()).unwrap_or("");
-    let counts = |actor: &Option<Actor>, at: Option<DateTime<Utc>>| -> bool {
-        let Some(a) = actor else { return false };
-        if !is_human(a) || a.login.eq_ignore_ascii_case(author) {
-            return false;
-        }
-        match (cutoff, at) {
-            (Some(c), Some(t)) => t > c,
-            (Some(_), None) => false,
-            (None, _) => true,
-        }
+    let counts = |actor: &Option<Actor>| -> bool {
+        actor
+            .as_ref()
+            .is_some_and(|a| is_human(a) && !a.login.eq_ignore_ascii_case(author))
     };
-    let mut n: u64 = 0;
-    let mut newest: Option<DateTime<Utc>> = None;
+    let mut events = Vec::new();
     for c in &pr.comments.nodes {
-        if counts(&c.author, c.created_at) {
-            n += 1;
-            newest = newest.max(c.created_at);
+        if let (true, Some(at)) = (counts(&c.author), c.created_at) {
+            events.push(CommentEvent {
+                at,
+                weight: 1,
+                review: false,
+            });
         }
     }
     for r in &pr.reviews.nodes {
-        if counts(&r.author, r.submitted_at) {
-            n += u64::from(r.comments.total_count);
+        if let (true, Some(at)) = (counts(&r.author), r.submitted_at) {
             if r.comments.total_count > 0 {
-                newest = newest.max(r.submitted_at);
+                events.push(CommentEvent {
+                    at,
+                    weight: r.comments.total_count,
+                    review: true,
+                });
             }
         }
     }
-    (n.min(u64::from(MAX_NEW_COMMENTS)) as u32, newest)
+    events
+}
+
+/// Comments (issue comments plus review comments) by a human other than the
+/// PR's author, posted after the last commit and after `ack`, the time the
+/// user last acknowledged this PR (the Tell click, Mark as handled, or an
+/// agent's `mark_pr_handled`; never an auto-tell).
+///
+/// Without a cutoff at all (no commit date, no acknowledgement) every event
+/// counts. The count is capped at [`MAX_NEW_COMMENTS`].
+pub fn new_comments_since(c: &Classified, ack: Option<DateTime<Utc>>) -> u32 {
+    let cutoff = match (c.last_push, ack) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let n: u64 = c
+        .comment_events
+        .iter()
+        .filter(|e| cutoff.is_none_or(|cut| e.at > cut))
+        .map(|e| u64::from(e.weight))
+        .sum();
+    n.min(u64::from(MAX_NEW_COMMENTS)) as u32
+}
+
+/// Whether the unresolved threads are acknowledged: there is an
+/// acknowledgement and no human other than the author has submitted a review
+/// carrying comments after it. This deliberately ignores the last commit: a
+/// reply after the acknowledgement but before a later push still brings the
+/// threads back, and a commit never acknowledges anything.
+pub fn threads_acknowledged(c: &Classified, ack: Option<DateTime<Utc>>) -> bool {
+    let Some(ack) = ack else { return false };
+    !c.comment_events.iter().any(|e| e.review && e.at > ack)
+}
+
+/// The newest time of a comment by a human other than the author after the
+/// last push (ignoring any acknowledgement).
+fn newest_after_push(
+    last_push: Option<DateTime<Utc>>,
+    events: &[CommentEvent],
+) -> Option<DateTime<Utc>> {
+    events
+        .iter()
+        .filter(|e| last_push.is_none_or(|p| e.at > p))
+        .map(|e| e.at)
+        .max()
 }
 
 /// Unresolved review threads among the first 100, and whether there were more.
@@ -609,7 +656,7 @@ pub fn lifecycle_of(pr: &RawPr) -> Lifecycle {
     }
 }
 
-pub fn classify(pr: &RawPr, told: Option<DateTime<Utc>>) -> Classified {
+pub fn classify(pr: &RawPr) -> Classified {
     let checks = pr
         .commits
         .nodes
@@ -617,11 +664,14 @@ pub fn classify(pr: &RawPr, told: Option<DateTime<Utc>>) -> Classified {
         .and_then(|n| n.commit.status_check_rollup.as_ref())
         .map_or_else(Checks::none, classify_rollup);
     let (unresolved_threads, threads_truncated) = count_unresolved(pr);
+    let last_push = last_push_of(pr);
+    let comment_events = comment_events(pr);
     Classified {
         checks,
         review: classify_review(pr),
-        new_comments: count_new_comments(pr, told),
-        newest_comment: newest_new_comment(pr),
+        last_push,
+        newest_comment: newest_after_push(last_push, &comment_events),
+        comment_events,
         unresolved_threads,
         threads_truncated,
         base_ref: base_ref_to_show(
@@ -638,8 +688,13 @@ pub fn classify(pr: &RawPr, told: Option<DateTime<Utc>>) -> Classified {
 }
 
 /// Draft whatever else; then Needs you (a failing check, changes requested, a
-/// new comment, an unresolved thread); then Ready (approved, checks passing or
-/// none); else Waiting.
+/// new comment, an unresolved thread that holds); then Ready (approved, checks
+/// passing or none); else Waiting.
+///
+/// `unresolved_threads` is the number of unresolved threads that *hold* the PR:
+/// the caller passes 0 when [`threads_acknowledged`] says they are acknowledged.
+/// A failing check or changes requested is checked first and is never lifted by
+/// an acknowledgement.
 pub fn group_of(
     draft: bool,
     checks: &Checks,
@@ -752,7 +807,7 @@ mod tests {
     }
 
     fn checks_of(contexts: Vec<Value>) -> Checks {
-        classify(&raw(with_contexts(contexts)), None).checks
+        classify(&raw(with_contexts(contexts))).checks
     }
 
     // ── checks ────────────────────────────────────────────────────────────
@@ -831,7 +886,7 @@ mod tests {
 
         assert_eq!(checks_of(vec![]).state, ChecksState::None);
         // No rollup at all (a commit nothing has run on).
-        assert_eq!(classify(&raw(pr_json()), None).checks, Checks::none());
+        assert_eq!(classify(&raw(pr_json())).checks, Checks::none());
     }
 
     #[test]
@@ -895,7 +950,7 @@ mod tests {
         let mut v = pr_json();
         v["latestOpinionatedReviews"]["nodes"] = json!(reviews);
         v["reviewRequests"]["nodes"] = json!(requests);
-        classify(&raw(v), None).review
+        classify(&raw(v)).review
     }
 
     #[test]
@@ -992,7 +1047,7 @@ mod tests {
         let mut v = pr_json(); // the last push is 10:00
         v["comments"]["nodes"] = json!(comments);
         v["reviews"]["nodes"] = json!(reviews);
-        classify(&raw(v), None).new_comments
+        new_comments_since(&classify(&raw(v)), None)
     }
 
     #[test]
@@ -1088,24 +1143,188 @@ mod tests {
         let mut v = pr_json();
         v["commits"] = json!({"nodes": []});
         v["comments"]["nodes"] = json!([comment("alice", "User", at(1, 0))]);
-        assert_eq!(classify(&raw(v), None).new_comments, 1);
+        assert_eq!(new_comments_since(&classify(&raw(v)), None), 1);
     }
 
     #[test]
-    fn the_told_time_raises_the_cutoff_above_the_push() {
+    fn the_acknowledgement_time_raises_the_cutoff_above_the_push() {
         let mut v = pr_json();
         v["comments"]["nodes"] = json!([
             comment("alice", "User", at(11, 0)),
             comment("alice", "User", at(13, 0)),
         ]);
-        let pr = raw(v);
-        assert_eq!(count_new_comments(&pr, None), 2);
-        assert_eq!(count_new_comments(&pr, Some(at(12, 0))), 1);
+        let c = classify(&raw(v));
+        assert_eq!(new_comments_since(&c, None), 2);
+        assert_eq!(new_comments_since(&c, Some(at(12, 0))), 1);
         assert_eq!(
-            count_new_comments(&pr, Some(at(8, 0))),
+            new_comments_since(&c, Some(at(8, 0))),
             2,
-            "an older told time changes nothing"
+            "an older acknowledgement changes nothing"
         );
+    }
+
+    // ── acknowledging threads (AT-1 .. AT-5) ──────────────────────────────
+
+    /// An approved PR (checks none) whose only open item is one unresolved
+    /// thread, started by `alice` at 11:00 (a review with one comment); the last
+    /// push is 10:00.
+    fn thread_pr() -> Value {
+        let mut v = pr_json();
+        v["latestOpinionatedReviews"] = json!({"nodes": [review_node("APPROVED", "bob")]});
+        v["reviewThreads"] = json!({"totalCount": 1, "nodes": [{"isResolved": false}]});
+        v["reviews"]["nodes"] = json!([review_event("alice", "User", at(11, 0), 1)]);
+        v
+    }
+
+    /// What the engine does when it builds a row: the group and whether the
+    /// threads count as acknowledged.
+    fn group_with_ack(v: Value, ack: Option<DateTime<Utc>>) -> (Group, bool) {
+        let c = classify(&raw(v));
+        let acked = c.unresolved_threads > 0 && threads_acknowledged(&c, ack);
+        let holding = if acked { 0 } else { c.unresolved_threads };
+        let g = group_of(
+            false,
+            &c.checks,
+            &c.review,
+            new_comments_since(&c, ack),
+            holding,
+        );
+        (g, acked)
+    }
+
+    #[test]
+    fn at1_the_reported_case_leaves_needs_you_once_acknowledged() {
+        assert_eq!(group_with_ack(thread_pr(), None), (Group::NeedsYou, false));
+        assert_eq!(
+            group_with_ack(thread_pr(), Some(at(11, 30))),
+            (Group::Ready, true),
+            "the comment and the thread are both dealt with"
+        );
+    }
+
+    #[test]
+    fn at2_a_review_with_comments_by_another_human_after_the_ack_brings_the_pr_back() {
+        for (login, typename, back) in [
+            ("alice", "User", true),
+            (ME, "User", false),
+            ("renovate[bot]", "Bot", false),
+            ("dependabot", "User", false),
+        ] {
+            let mut v = thread_pr();
+            v["reviews"]["nodes"] = json!([
+                review_event("alice", "User", at(11, 0), 1),
+                review_event(login, typename, at(12, 0), 1),
+            ]);
+            let want = if back {
+                (Group::NeedsYou, false)
+            } else {
+                (Group::Ready, true)
+            };
+            assert_eq!(group_with_ack(v, Some(at(11, 30))), want, "{login}");
+        }
+    }
+
+    #[test]
+    fn at2_a_review_without_comments_after_the_ack_changes_nothing() {
+        let mut v = thread_pr();
+        v["reviews"]["nodes"] = json!([
+            review_event("alice", "User", at(11, 0), 1),
+            review_event("alice", "User", at(12, 0), 0),
+        ]);
+        assert_eq!(group_with_ack(v, Some(at(11, 30))), (Group::Ready, true));
+    }
+
+    #[test]
+    fn an_issue_comment_after_the_ack_is_a_new_comment_but_not_thread_activity() {
+        let mut v = thread_pr();
+        v["comments"]["nodes"] = json!([comment("alice", "User", at(12, 0))]);
+        let c = classify(&raw(v));
+        assert!(threads_acknowledged(&c, Some(at(11, 30))));
+        assert_eq!(new_comments_since(&c, Some(at(11, 30))), 1);
+    }
+
+    #[test]
+    fn at3_a_new_thread_after_the_ack_returns_the_pr_also_after_a_later_push() {
+        let mut v = thread_pr();
+        v["reviewThreads"] =
+            json!({"totalCount": 2, "nodes": [{"isResolved": false}, {"isResolved": false}]});
+        v["reviews"]["nodes"] = json!([
+            review_event("alice", "User", at(11, 0), 1),
+            review_event("alice", "User", at(12, 0), 1),
+        ]);
+        assert_eq!(
+            group_with_ack(v.clone(), Some(at(11, 30))),
+            (Group::NeedsYou, false)
+        );
+        // A commit pushed after that review does not hide the thread again.
+        v["commits"] =
+            json!({"nodes": [{"commit": {"committedDate": ts(13, 0), "statusCheckRollup": null}}]});
+        assert_eq!(
+            group_with_ack(v, Some(at(11, 30))),
+            (Group::NeedsYou, false),
+            "the threads comparison ignores the last commit"
+        );
+    }
+
+    #[test]
+    fn at4_a_commit_acknowledges_nothing() {
+        // Acknowledged, then a commit with no new comment: still out of Needs you.
+        let mut v = thread_pr();
+        v["commits"] =
+            json!({"nodes": [{"commit": {"committedDate": ts(13, 0), "statusCheckRollup": null}}]});
+        assert_eq!(
+            group_with_ack(v.clone(), Some(at(11, 30))),
+            (Group::Ready, true)
+        );
+        // Never acknowledged: the commit leaves the thread holding the PR.
+        assert_eq!(group_with_ack(v, None), (Group::NeedsYou, false));
+    }
+
+    #[test]
+    fn at5_resolving_the_last_thread_drops_the_reason_acknowledged_or_not() {
+        let mut v = thread_pr();
+        v["reviewThreads"] = json!({"totalCount": 1, "nodes": [{"isResolved": true}]});
+        // The review's comment (11:00) is after the 10:00 push: a new comment
+        // when nothing was acknowledged; the thread itself is no reason.
+        let c = classify(&raw(v.clone()));
+        assert_eq!(c.unresolved_threads, 0);
+        assert_eq!(
+            group_with_ack(v.clone(), Some(at(11, 30))),
+            (Group::Ready, false)
+        );
+        v["reviews"]["nodes"] = json!([]);
+        assert_eq!(group_with_ack(v, None), (Group::Ready, false));
+    }
+
+    #[test]
+    fn at5_failing_checks_and_changes_requested_hold_whatever_was_acknowledged() {
+        let mut changes = thread_pr();
+        changes["latestOpinionatedReviews"] =
+            json!({"nodes": [review_node("CHANGES_REQUESTED", "bob")]});
+        assert_eq!(
+            group_with_ack(changes, Some(at(11, 30))),
+            (Group::NeedsYou, true),
+            "the threads are acknowledged but changes requested holds the PR"
+        );
+        let c = classify(&raw(thread_pr()));
+        assert_eq!(
+            group_of(
+                false,
+                &checks_with(ChecksState::Failing, 1),
+                &c.review,
+                0,
+                0
+            ),
+            Group::NeedsYou
+        );
+    }
+
+    #[test]
+    fn an_acknowledgement_never_exists_without_a_time() {
+        let c = classify(&raw(thread_pr()));
+        assert!(!threads_acknowledged(&c, None));
+        // At the very moment of the review is not after it.
+        assert!(threads_acknowledged(&c, Some(at(11, 0))));
     }
 
     #[test]
@@ -1133,16 +1352,16 @@ mod tests {
             .map(|i| json!({"isResolved": i % 4 == 0}))
             .collect();
         v["reviewThreads"] = json!({"totalCount": 100, "nodes": nodes});
-        let c = classify(&raw(v.clone()), None);
+        let c = classify(&raw(v.clone()));
         assert_eq!(c.unresolved_threads, 75);
         assert!(!c.threads_truncated, "100 of 100 is everything");
 
         v["reviewThreads"]["totalCount"] = json!(101);
-        let c = classify(&raw(v), None);
+        let c = classify(&raw(v));
         assert_eq!(c.unresolved_threads, 75, "only the first 100 are seen");
         assert!(c.threads_truncated, "101 threads: one was not read");
 
-        let none = classify(&raw(pr_json()), None);
+        let none = classify(&raw(pr_json()));
         assert_eq!(
             (none.unresolved_threads, none.threads_truncated),
             (0, false)
@@ -1183,11 +1402,8 @@ mod tests {
 
         let mut v = pr_json();
         v["baseRefName"] = json!("stack/base");
-        assert_eq!(
-            classify(&raw(v), None).base_ref.as_deref(),
-            Some("stack/base")
-        );
-        assert_eq!(classify(&raw(pr_json()), None).base_ref, None);
+        assert_eq!(classify(&raw(v)).base_ref.as_deref(), Some("stack/base"));
+        assert_eq!(classify(&raw(pr_json())).base_ref, None);
     }
 
     // ── lifecycle ─────────────────────────────────────────────────────────
@@ -1195,15 +1411,15 @@ mod tests {
     #[test]
     fn lifecycle_follows_merged_then_state() {
         let mut v = pr_json();
-        assert_eq!(classify(&raw(v.clone()), None).lifecycle, Lifecycle::Open);
+        assert_eq!(classify(&raw(v.clone())).lifecycle, Lifecycle::Open);
         v["state"] = json!("CLOSED");
-        assert_eq!(classify(&raw(v.clone()), None).lifecycle, Lifecycle::Closed);
+        assert_eq!(classify(&raw(v.clone())).lifecycle, Lifecycle::Closed);
         v["state"] = json!("MERGED");
-        assert_eq!(classify(&raw(v.clone()), None).lifecycle, Lifecycle::Merged);
+        assert_eq!(classify(&raw(v.clone())).lifecycle, Lifecycle::Merged);
         v["state"] = json!("CLOSED");
         v["merged"] = json!(true);
         assert_eq!(
-            classify(&raw(v), None).lifecycle,
+            classify(&raw(v)).lifecycle,
             Lifecycle::Merged,
             "merged wins over closed"
         );
@@ -1339,10 +1555,10 @@ mod tests {
         v["latestOpinionatedReviews"]["nodes"] = json!([review_node("APPROVED", "alice")]);
         v["comments"]["nodes"] = json!([comment("bob", "User", at(11, 0))]);
         v["baseRefName"] = json!("release");
-        let c = classify(&raw(v), None);
+        let c = classify(&raw(v));
         assert_eq!(c.checks.state, ChecksState::Passing);
         assert_eq!(c.review.state, ReviewState::Approved);
-        assert_eq!(c.new_comments, 1);
+        assert_eq!(new_comments_since(&c, None), 1);
         assert_eq!(c.base_ref.as_deref(), Some("release"));
         assert_eq!(c.lifecycle, Lifecycle::Open);
     }
@@ -1358,7 +1574,7 @@ mod tests {
             rollup["state"] = json!(state);
         }
         v["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = rollup;
-        classify(&raw(v), None).checks
+        classify(&raw(v)).checks
     }
 
     fn hundred_passing() -> Vec<Value> {

@@ -13,7 +13,7 @@ use tokio::sync::watch;
 
 use super::auto_tell;
 use super::github::{ApiError, Target};
-use super::links::{key_string, AuthoredPrStore, ClaimRefusal};
+use super::links::{key_string, AckBy, AuthoredPrStore, ClaimRefusal, ToldSource};
 use super::memory::FocusMemory;
 use super::merge::MergeBook;
 use super::notice::{compose, digest};
@@ -37,6 +37,15 @@ struct SentMark {
     target: String,
     digest: String,
     at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Who acknowledges a PR's comments and threads (`mark_handled`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Acker {
+    /// The operator, from the app's Mark as handled.
+    Operator,
+    /// A focus (by tag), through `nostromo.mark_pr_handled`.
+    Focus(String),
 }
 
 /// What a session's claim (or release) came to.
@@ -361,32 +370,104 @@ impl AuthoredPrActions {
         self.board.merged_into(repo, base);
     }
 
-    /// The owner of `row` was told: remember it and publish.
+    /// The operator told the owner of `row` (a Tell click): remember it, and
+    /// acknowledge the PR's comments and threads in the same write, then publish.
     pub fn record_told(&self, row: &AuthoredPr, tag: &str) {
-        self.store.told(
+        let head = self.full_head(row);
+        self.store.told_by_operator(
             &key_string(&row.repo, row.number),
             tag,
             self.clock.now(),
             &row.attention_key,
+            head.as_deref(),
         );
         self.changed(row);
     }
 
     /// The owner of the PR was told about the state `attention_key` names
     /// (by the notice engine, without a click): remember it and publish, as
-    /// [`record_told`](Self::record_told) does for a click. The key is the one
-    /// the notice was made from, which may no longer be the row's.
+    /// [`record_told`](Self::record_told) does for a click, but acknowledge
+    /// nothing: the operator has seen nothing. The key is the one the notice
+    /// was made from, which may no longer be the row's.
     pub fn record_told_key(&self, repo: &str, number: u64, tag: &str, attention_key: &str) {
         self.store.told(
             &key_string(repo, number),
             tag,
             self.clock.now(),
             attention_key,
+            ToldSource::Auto,
         );
         self.board.pr_changed(PrKey {
             repo: repo.to_ascii_lowercase(),
             number,
         });
+    }
+
+    /// Acknowledge the open PR's current comments and threads: its new comments
+    /// and unresolved threads stop holding it in Needs you until something new
+    /// arrives. Reads nothing from GitHub, writes nothing there, tells no focus
+    /// and leaves the told record alone. Error: a wire code.
+    ///
+    /// `seen` is, for the operator, the (new comments, unresolved threads) the
+    /// app showed: when the row differs now the answer is `changed` and nothing
+    /// is written. A focus may only handle a PR it owns (`not_your_pr`).
+    pub fn mark_handled(
+        &self,
+        repo: &str,
+        number: u64,
+        by: Acker,
+        seen: Option<(u32, u32)>,
+    ) -> Result<(), &'static str> {
+        // An excluded owner's repo is not in the list: no write, no echo.
+        if self.exclude.covers_repo(repo) {
+            return Err("unknown_pr");
+        }
+        let row = self.row(repo, number).ok_or("unknown_pr")?;
+        let (ack_by, tag) = match &by {
+            Acker::Operator => {
+                if seen.is_some_and(|s| s != (row.new_comments, row.unresolved_threads)) {
+                    return Err("changed");
+                }
+                (AckBy::Operator, None)
+            }
+            Acker::Focus(tag) => {
+                let owns = row.owner.tag.as_deref() == Some(tag.as_str())
+                    && matches!(
+                        row.owner.kind,
+                        OwnerKind::MotherJob | OwnerKind::Linked | OwnerKind::OnBranch
+                    );
+                if !owns {
+                    return Err("not_your_pr");
+                }
+                (AckBy::Focus, Some(tag.as_str()))
+            }
+        };
+        let head = self.full_head(&row);
+        self.store.acknowledge(
+            &key_string(&row.repo, row.number),
+            ack_by,
+            tag,
+            self.clock.now(),
+            head.as_deref(),
+        );
+        self.board.pr_acked(PrKey {
+            repo: row.repo.to_ascii_lowercase(),
+            number: row.number,
+        });
+        Ok(())
+    }
+
+    /// The full head SHA the engine holds for `row`, when it holds one.
+    fn full_head(&self, row: &AuthoredPr) -> Option<String> {
+        let book = self.heads.as_ref()?;
+        let key = PrKey {
+            repo: row.repo.to_ascii_lowercase(),
+            number: row.number,
+        };
+        book.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
     }
 
     /// Link the PR to `tag`, or unlink it (`None`). `false` when the PR is not
