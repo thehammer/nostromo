@@ -21,8 +21,13 @@
 //! not yet written) item, exactly: the derived subject (`subscription://<name>/`
 //! then the calendar subject: the account label and hashed keys), the kinds, and
 //! the facts `subscription` (the configuration's name for it), `definition` (a
-//! hash of the subscription) and `start` (an instant). Never a Graph id, a title
-//! or an instruction: after a restart every other fact is rebuilt from a
+//! hash of the subscription), `start` and `announced_at` (instants; an item
+//! written before `announced_at` was kept has only the first three and is
+//! restored without it). `announced_at` is validated on load as an instant and,
+//! at confirmation, against the due rule's window (`start - lead <= it < start`,
+//! and not after now) or the item is dropped `invalid`: someone who can edit this
+//! file can choose that instant within the lead window and nothing else, so it
+//! carries no text. Never a Graph id, a title or an instruction: after a restart every other fact is rebuilt from a
 //! calendar read and the instruction from the configuration in force then, so
 //! this file is not a source of text for anyone (see `State::confirm`).
 //! The calendar entries already announced as starting soon (`calendar_announced`)
