@@ -277,6 +277,8 @@ impl Rig {
             gesture: RunGesture::Modal,
             source: RunSource::Typed,
             audit_tag: tag.into(),
+            offer_id: None,
+            edited_from_offer: None,
         }
     }
 
@@ -1945,6 +1947,8 @@ fn started_line(id: &str, tag: &str) -> crate::terminal::audit::AuditEvent {
         sha256: "ab".repeat(32),
         bytes: 10,
         lines: 1,
+        offer_id: None,
+        edited_from_offer: None,
     }
 }
 

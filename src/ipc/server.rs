@@ -48,10 +48,11 @@ use super::{
         SessionAction, Topic, TrackerEditError, FEATURE_AUTHORED_PRS,
         FEATURE_AUTHORED_PRS_CONFLICTS, FEATURE_AUTHORED_PRS_MERGE,
         FEATURE_AUTHORED_PRS_MERGE_QUEUE, FEATURE_AUTHORED_PRS_NOTIFY, FEATURE_AUTHORED_PRS_PERRI,
-        FEATURE_CONVERSATION_HISTORY, FEATURE_FOCUS_ACTIVITY, FEATURE_LOGIN, FEATURE_MERGED_TURNS,
-        FEATURE_RUN_COMMAND, FEATURE_SESSION_MCP, FEATURE_SESSION_QUEUE, FEATURE_SLASH_COMMANDS,
-        FEATURE_TERMINAL_STAGING_ONLY, FEATURE_TRACKER_ACK_DROPPED, FEATURE_TRACKER_CONFLICT_IDS,
-        FEATURE_TRACKER_EDIT, MAX_FRAME_LEN, MIN_CLIENT_VERSION, PROTOCOL_VERSION,
+        FEATURE_COMMAND_OFFERS, FEATURE_CONVERSATION_HISTORY, FEATURE_FOCUS_ACTIVITY,
+        FEATURE_LOGIN, FEATURE_MERGED_TURNS, FEATURE_RUN_COMMAND, FEATURE_SESSION_MCP,
+        FEATURE_SESSION_QUEUE, FEATURE_SLASH_COMMANDS, FEATURE_TERMINAL_STAGING_ONLY,
+        FEATURE_TRACKER_ACK_DROPPED, FEATURE_TRACKER_CONFLICT_IDS, FEATURE_TRACKER_EDIT,
+        MAX_FRAME_LEN, MIN_CLIENT_VERSION, PROTOCOL_VERSION,
     },
     router::{client_host, Routed},
     seq::{
@@ -1046,6 +1047,7 @@ fn welcome_msg(mgr: &SessionManager, operator_nonce: Option<String>) -> ServerMs
         FEATURE_LOGIN.to_string(),
         FEATURE_TERMINAL_STAGING_ONLY.to_string(),
         FEATURE_RUN_COMMAND.to_string(),
+        FEATURE_COMMAND_OFFERS.to_string(),
         FEATURE_FOCUS_ACTIVITY.to_string(),
         FEATURE_SLASH_COMMANDS.to_string(),
         FEATURE_CONVERSATION_HISTORY.to_string(),
@@ -1459,6 +1461,7 @@ where
                     capabilities,
                     targeted: targeted_tx.clone(),
                     staging_enabled: true,
+                    offers_enabled: true,
                 },
             );
             *cap = Some(granted);
@@ -2068,6 +2071,7 @@ where
                                 // Running a command on this Mac.
                                 | ClientMsg::RunCommandStart { .. }
                                 | ClientMsg::RunCommandStop { .. }
+                                | ClientMsg::CommandOffersSetEnabled { .. }
                                 | ClientMsg::TerminalClose { .. }
                                 | ClientMsg::TerminalRestart { .. }
                                 // Connect is the act that opens a production shell.
@@ -2684,7 +2688,8 @@ fn frame_type(bytes: &[u8]) -> String {
 fn is_operator_only_run_frame(msg: &ServerMsg) -> bool {
     matches!(
         msg,
-        ServerMsg::RunCommandStarted { .. }
+        ServerMsg::CommandOffers { .. }
+            | ServerMsg::RunCommandStarted { .. }
             | ServerMsg::RunCommandOutput { .. }
             | ServerMsg::RunCommandFinished { .. }
             | ServerMsg::RunCommandSnapshotBegin { .. }
@@ -2814,7 +2819,9 @@ fn handle_client_msg(
                     None,
                 );
             }
-            ClientMsg::RunCommandStop { .. } | ClientMsg::RunCommandRefusalReport { .. } => {
+            ClientMsg::RunCommandStop { .. }
+            | ClientMsg::RunCommandRefusalReport { .. }
+            | ClientMsg::CommandOffersSetEnabled { .. } => {
                 lock_terminals(terminals).audit_run_refused(
                     TerminalRefusalChannel::Tcp,
                     None,
@@ -2913,7 +2920,8 @@ fn handle_client_msg(
         // Run Command: operator app only (see `handle_run_msg`).
         msg @ (ClientMsg::RunCommandStart { .. }
         | ClientMsg::RunCommandStop { .. }
-        | ClientMsg::RunCommandRefusalReport { .. }) => {
+        | ClientMsg::RunCommandRefusalReport { .. }
+        | ClientMsg::CommandOffersSetEnabled { .. }) => {
             handle_run_msg(msg, cap, peer, conn_key, terminals, targeted_tx);
         }
 
@@ -4982,6 +4990,7 @@ fn handle_run_msg(
             script,
             cwd,
             gesture,
+            source,
         } => {
             let result = lock_terminals(terminals).run_start(
                 cap,
@@ -4992,6 +5001,7 @@ fn handle_run_msg(
                     script,
                     cwd,
                     gesture,
+                    source,
                 },
             );
             if let Err(refusal) = result {
@@ -5004,6 +5014,9 @@ fn handle_run_msg(
         }
         ClientMsg::RunCommandStop { run_id } => {
             lock_terminals(terminals).run_stop(cap, conn_key, &run_id);
+        }
+        ClientMsg::CommandOffersSetEnabled { enabled } => {
+            lock_terminals(terminals).offers_set_enabled(cap, conn_key, enabled);
         }
         // The `channel` the app names is not used: the app witnesses only its
         // own gate, so the daemon audits it as `app_control` (see

@@ -21,6 +21,7 @@ mod fanout;
 pub mod follow;
 pub mod idle;
 pub mod launcher;
+pub mod offers;
 pub mod redact;
 pub mod remote_request;
 pub mod restart_guard;
@@ -57,9 +58,9 @@ use store::{TerminalRecord, TerminalStore};
 use crate::ipc::pane_registry::{parse_split_position, PaneError, PaneRegistry};
 use crate::ipc::peer::SensitiveTags;
 use crate::ipc::protocol::{
-    ClientMsg, PaneContentWire, PaneTree, RemoteShellSummary, ServerMsg, StagingArchive,
-    TerminalClosedInfo, TerminalInfo, TerminalKind, TerminalRequester, TerminalStatus,
-    TerminalTarget,
+    ClientMsg, PaneContentWire, PaneTree, RemoteShellSummary, RunStartSource, ServerMsg,
+    StagingArchive, TerminalClosedInfo, TerminalInfo, TerminalKind, TerminalRequester,
+    TerminalStatus, TerminalTarget,
 };
 
 /// Frames for one connection's terminal stream, queued together (a replay
@@ -117,6 +118,9 @@ pub struct OperatorConn {
     /// This connection's global staging switch (`terminal_staging_set_global`).
     /// On until the app says otherwise, so an app that never sends it works.
     pub staging_enabled: bool,
+    /// This connection's switch for command offers (`command_offers_set_enabled`).
+    /// On until the app says otherwise.
+    pub offers_enabled: bool,
 }
 
 /// The capability an operator connection declares when it can show a
@@ -136,6 +140,12 @@ pub const TERMINAL_STAGING_UI: &str = "terminal_staging_ui";
 /// sheet and result card: the only connections run frames go to, and the only
 /// ones that may start a run.
 pub const RUN_COMMAND_UI: &str = "run_command_ui";
+
+/// The capability an operator connection declares when it can show an agent's
+/// offered command as a card and run it: the only connections `command_offers`
+/// frames go to, and one must be connected (with offers on) before an agent may
+/// offer. Running an offer also needs [`RUN_COMMAND_UI`].
+pub const COMMAND_OFFERS_UI: &str = "command_offers_ui";
 
 /// The capability an operator connection declares when it can show a
 /// staging-only follow (no output to the agent) and grant one. Together with
@@ -328,6 +338,7 @@ pub struct RunRequest {
     pub script: String,
     pub cwd: Option<String>,
     pub gesture: crate::ipc::protocol::RunGesture,
+    pub source: crate::ipc::protocol::RunStartSource,
 }
 
 pub struct TerminalManager {
@@ -361,6 +372,8 @@ pub struct TerminalManager {
     staging: Arc<StagingStore>,
     /// Commands run with no terminal (memory only; see [`run`]).
     runs: run::RunManager,
+    /// Commands agents offer (memory only; see [`offers`]).
+    offers: Arc<offers::OfferRegistry>,
 }
 
 impl Terminal {
@@ -465,6 +478,7 @@ struct RefusalBudget {
 
 impl TerminalManager {
     pub fn new(cfg: TerminalConfig) -> Arc<Mutex<TerminalManager>> {
+        let offers = offers::OfferRegistry::new(cfg.audit.clone());
         let runs = run::RunManager::new(
             cfg.audit.clone(),
             run::RunLimits::default(),
@@ -493,6 +507,7 @@ impl TerminalManager {
                 idle_policy: IdlePolicy::default(),
                 staging: StagingStore::new(),
                 runs,
+                offers,
             })
         })
     }
@@ -511,6 +526,7 @@ impl TerminalManager {
     /// Which focus tags are sensitive: they appear in the audit trail in
     /// their opaque form, never by name.
     pub fn set_sensitive_tags(&mut self, sensitive: SensitiveTags) {
+        self.offers.set_sensitive_tags(sensitive.clone());
         self.sensitive = sensitive;
     }
 
@@ -675,6 +691,7 @@ impl TerminalManager {
     pub fn register_conn(&mut self, _cap: &OperatorCap, conn_key: &str, conn: OperatorConn) {
         self.operator_conns.insert(conn_key.to_string(), conn);
         self.sync_run_conn(conn_key);
+        self.sync_offers_conn(conn_key);
         self.replay_staging_to(conn_key);
     }
 
@@ -683,6 +700,7 @@ impl TerminalManager {
             conn.capabilities = caps;
         }
         self.sync_run_conn(conn_key);
+        self.sync_offers_conn(conn_key);
         self.end_remote_request_if_unanswerable();
         self.replay_staging_to(conn_key);
     }
@@ -702,6 +720,8 @@ impl TerminalManager {
         let before = self.staging_global();
         self.operator_conns.remove(conn_key);
         self.runs.detach_conn(conn_key);
+        self.offers.detach_conn(conn_key);
+        self.sync_offers_operators();
         self.end_remote_request_if_unanswerable();
         // The last enabled app went and others stay off: nothing may be staged.
         if before == StagingGlobal::On && self.staging_global() == StagingGlobal::Off {
@@ -719,6 +739,50 @@ impl TerminalManager {
             }
             _ => self.runs.detach_conn(conn_key),
         }
+    }
+
+    /// Keep the offer registry's connections in step with the operator
+    /// connection `conn_key`: it receives `command_offers` frames only while it
+    /// declares [`COMMAND_OFFERS_UI`]. Then tell the registry who is there.
+    fn sync_offers_conn(&self, conn_key: &str) {
+        match self.operator_conns.get(conn_key) {
+            Some(c) if c.capabilities.iter().any(|cap| cap == COMMAND_OFFERS_UI) => {
+                self.offers.attach_conn(conn_key, c.targeted.clone());
+            }
+            _ => self.offers.detach_conn(conn_key),
+        }
+        self.sync_offers_operators();
+    }
+
+    /// What the offers switch of every connected app adds up to.
+    fn sync_offers_operators(&self) {
+        let mut any = false;
+        let mut on = false;
+        for c in self.operator_conns.values().filter(|c| {
+            !c.targeted.is_closed() && c.capabilities.iter().any(|cap| cap == COMMAND_OFFERS_UI)
+        }) {
+            any = true;
+            on |= c.offers_enabled;
+        }
+        self.offers.set_operators(match (any, on) {
+            (false, _) => offers::OfferOperators::None,
+            (true, false) => offers::OfferOperators::Off,
+            (true, true) => offers::OfferOperators::On,
+        });
+    }
+
+    /// The registry of offered commands (shared with the session manager's
+    /// readers and the agent API).
+    pub fn offers(&self) -> Arc<offers::OfferRegistry> {
+        Arc::clone(&self.offers)
+    }
+
+    /// One connection's switch for command offers.
+    pub fn offers_set_enabled(&mut self, _cap: &OperatorCap, conn_key: &str, enabled: bool) {
+        if let Some(conn) = self.operator_conns.get_mut(conn_key) {
+            conn.offers_enabled = enabled;
+        }
+        self.sync_offers_operators();
     }
 
     // ── run one command (no terminal) ────────────────────────────────────────
@@ -744,16 +808,39 @@ impl TerminalManager {
         };
         let gesture = req.gesture;
         let tag = req.tag.clone();
-        let start = run::RunStart {
-            client_request_id: Some(req.client_request_id),
-            audit_tag: self.audit_tag(&req.tag),
-            tag: req.tag,
-            script: req.script,
-            cwd: req.cwd,
-            gesture,
-            source: crate::ipc::protocol::RunSource::Typed,
+        let audit_tag = self.audit_tag(&req.tag);
+        let client_request_id = Some(req.client_request_id);
+        // What runs: the person's own text, or the stored text of an offer the
+        // app named (never text from the request) in the offer's own directory.
+        let start = match req.source {
+            RunStartSource::Typed { edited_from_offer } => Ok(run::RunStart {
+                client_request_id,
+                audit_tag,
+                // Only an offer of this focus is named in the audit.
+                edited_from_offer: edited_from_offer.filter(|id| self.offers.knows(&req.tag, id)),
+                tag: req.tag,
+                script: req.script,
+                cwd: req.cwd,
+                gesture,
+                source: crate::ipc::protocol::RunSource::Typed,
+                offer_id: None,
+            }),
+            RunStartSource::Offer { offer_id, sha256 } => self
+                .offers
+                .check_run(&req.tag, &offer_id, &sha256, gesture, self.offers.now())
+                .map(|offer| run::RunStart {
+                    client_request_id,
+                    audit_tag,
+                    tag: req.tag,
+                    script: offer.command,
+                    cwd: Some(offer.cwd),
+                    gesture,
+                    source: crate::ipc::protocol::RunSource::Offer,
+                    offer_id: Some(offer.offer_id),
+                    edited_from_offer: None,
+                }),
         };
-        let result = self.runs.start(cap, conn_key, focus_known, start);
+        let result = start.and_then(|start| self.runs.start(cap, conn_key, focus_known, start));
         if let Err(refusal) = &result {
             // The verified app's own refusal: its own budget.
             self.audit_run_refused_as(

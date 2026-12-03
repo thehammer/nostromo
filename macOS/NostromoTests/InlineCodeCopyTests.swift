@@ -443,4 +443,55 @@ final class InlineCodeCopyTests: XCTestCase {
         w.close()
         XCTAssertNil(weakCard, "card leaked after being detached and released")
     }
+
+    // MARK: Links (L3): an inline span is code, never a link
+
+    private func linkedRanges(_ s: NSAttributedString) -> [String] {
+        var out: [String] = []
+        s.enumerateAttribute(.link, in: NSRange(location: 0, length: s.length)) { v, r, _ in
+            if v != nil { out.append((s.string as NSString).substring(with: r)) }
+        }
+        return out
+    }
+
+    func testURLAndEmailInsideInlineCodeAreCopyableSpansAndNotLinks() {
+        let md = "Run `curl https://x.com/a` or `ops@example.com` now"
+        let rendered = MarkdownRenderer.renderBlocks(md, baseFont: base13)
+        XCTAssertEqual(rendered.inlineCodeSpans.map(\.text), ["curl https://x.com/a", "ops@example.com"])
+        XCTAssertTrue(linkedRanges(rendered.text).isEmpty)
+    }
+
+    func testHoveringAnInlineSpanThatHoldsAURLStillShowsItsCopyButton() throws {
+        let md = "Run `https://x.com/a` now"
+        let card = attachedCard(md)
+        XCTAssertTrue(card.linkRanges.isEmpty, "the code span is not a link")
+        card.updateInlineHover(at: try hoverPoint(card, on: "https://x.com/a"))
+        XCTAssertEqual(card.inlineCopyButton?.code, "https://x.com/a")
+    }
+
+    func testAMarkdownLinkWrittenInsideInlineCodeStaysLiteralAndIsNotALink() {
+        let md = "Write `[a](https://x.com)` literally"
+        let rendered = MarkdownRenderer.renderBlocks(md, baseFont: base13)
+        XCTAssertTrue(rendered.text.string.contains("[a](https://x.com)"), rendered.text.string)
+        XCTAssertTrue(linkedRanges(rendered.text).isEmpty)
+    }
+
+    func testCodeSpanInsideALinkTextKeepsNoCopyButtonAndCarriesNoLink() {
+        let md = "see [`x`](http://u) now"
+        let rendered = MarkdownRenderer.renderBlocks(md, baseFont: base13)
+        XCTAssertTrue(rendered.inlineCodeSpans.isEmpty)
+        let ns = rendered.text.string as NSString
+        let x = ns.range(of: "x")
+        XCTAssertNotEqual(x.location, NSNotFound)
+        XCTAssertNil(rendered.text.attribute(.link, at: x.location, effectiveRange: nil), "the code span is not a link")
+    }
+
+    func testALinkNextToAnInlineSpanDoesNotTakeTheSpanOrItsCopyButton() throws {
+        let md = "[go](http://u) then `run it`"
+        let card = attachedCard(md)
+        XCTAssertEqual(linkedRanges(card.renderedText), ["go"])
+        XCTAssertEqual(spans(md).map(\.text), ["run it"])
+        card.updateInlineHover(at: try hoverPoint(card, on: "run it"))
+        XCTAssertEqual(card.inlineCopyButton?.code, "run it")
+    }
 }

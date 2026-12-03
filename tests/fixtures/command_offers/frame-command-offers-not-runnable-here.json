@@ -1,0 +1,17 @@
+{
+  "type": "command_offers",
+  "tag": "cody-fixture",
+  "offers": [
+    {
+      "offer_id": "8a9b0c1d-2e3f-4a5b-8c7d-6e5f4a3b2c1d",
+      "tool_use_id": "toolu_02GhIjKl",
+      "command": "ls -la",
+      "agent": "cody-fixture",
+      "cwd": "/Users/example",
+      "offered_at": "2026-12-02T15:04:05Z",
+      "runnable_after": "2026-12-02T15:04:05Z",
+      "expires_at": "2026-12-02T23:59:59Z",
+      "state": "not_runnable_here"
+    }
+  ]
+}

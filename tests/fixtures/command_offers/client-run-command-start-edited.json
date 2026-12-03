@@ -1,0 +1,12 @@
+{
+  "type": "run_command_start",
+  "client_request_id": "req-offer-2",
+  "tag": "cody-fixture",
+  "script": "git status --short",
+  "cwd": "/Users/example/Code/project",
+  "gesture": "shift_review",
+  "source": {
+    "kind": "typed",
+    "edited_from_offer": "3f6c2a1e-5b7d-4c8e-9a0f-1d2e3c4b5a69"
+  }
+}

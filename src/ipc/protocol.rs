@@ -1172,6 +1172,12 @@ pub const FEATURE_TERMINAL_STAGING_ONLY: &str = "terminal_staging_only_v1";
 /// frames, for the verified Mac app only.
 pub const FEATURE_RUN_COMMAND: &str = "run_command_v1";
 
+/// An agent offers a local command (`nostromo.offer_command`) the operator runs
+/// with one click on this Mac (`docs/terminal.md`, "Offered commands"): the
+/// `command_offers` frame and `command_offers_set_enabled`, for the verified Mac
+/// app only. Run Command (`run_command_v1`) is the runner it uses.
+pub const FEATURE_COMMAND_OFFERS: &str = "command_offers_v1";
+
 /// The optional capability advertised in `Welcome.features`: this daemon fills
 /// `SessionInfo`'s per-session activity counters (`agent_turns`,
 /// `agent_messages`, `agent_problems`, `activity_epoch`, `last_problem`).
@@ -1714,6 +1720,102 @@ pub enum RunSource {
     Typed,
     /// An agent's offered command (slice 2).
     Offer,
+}
+
+/// Where a `run_command_start`'s command text comes from, as the app asks for it.
+///
+/// `Offer` names an agent's offered command by id and the SHA-256 of the text the
+/// app displayed; the daemon runs the text it stored for that offer, never text
+/// from the request, and only when the two hash the same. `Typed` is text the
+/// person wrote (Run Command's sheet); `edited_from_offer` names the offer an
+/// edited text started as (shift+click review), recorded in the audit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RunStartSource {
+    Typed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edited_from_offer: Option<String>,
+    },
+    Offer {
+        offer_id: String,
+        sha256: String,
+    },
+}
+
+impl Default for RunStartSource {
+    fn default() -> Self {
+        Self::Typed {
+            edited_from_offer: None,
+        }
+    }
+}
+
+impl RunStartSource {
+    /// The plain typed source (what a frame without `source` means).
+    pub fn is_plain_typed(&self) -> bool {
+        matches!(
+            self,
+            Self::Typed {
+                edited_from_offer: None
+            }
+        )
+    }
+}
+
+/// Where an offered command stands (closed set). `pending` is daemon-internal
+/// (an offer call not yet seen in its own conversation) and is never sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OfferState {
+    Pending,
+    /// Runnable (after `runnable_after`).
+    Live,
+    /// The offering session ended.
+    ExpiredSession,
+    /// Twelve hours passed.
+    Expired,
+    /// A later offer of the same agent named this one in `replaces`.
+    Replaced,
+    /// The call was seen in a conversation but no offer call from that focus
+    /// matched it: the card is shown, with copy only.
+    NotRunnableHere,
+    /// The person turned offers off: no run control.
+    Disabled,
+}
+
+impl OfferState {
+    /// The name the audit and the refusals use.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Live => "live",
+            Self::ExpiredSession => "expired_session",
+            Self::Expired => "expired",
+            Self::Replaced => "replaced",
+            Self::NotRunnableHere => "not_runnable_here",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+/// One offered command as the operator app shows it (`command_offers`).
+/// Immutable: a changed command is a new offer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandOfferWire {
+    pub offer_id: String,
+    /// The offering tool call in the conversation: the card goes there.
+    pub tool_use_id: String,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub agent: String,
+    /// The directory a run would use, resolved once by the daemon.
+    pub cwd: String,
+    pub offered_at: chrono::DateTime<chrono::Utc>,
+    /// Not runnable before this (one second after the card could be seen).
+    pub runnable_after: chrono::DateTime<chrono::Utc>,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub state: OfferState,
 }
 
 /// How a run ended (closed set).
@@ -2616,10 +2718,24 @@ pub enum ClientMsg {
     RunCommandStart {
         client_request_id: String,
         tag: String,
+        /// The text to run for a `typed` source. May be left out for an `offer`
+        /// source (an empty string then): the daemon never runs `script` for an
+        /// offer, only the text it stored.
+        #[serde(default)]
         script: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
         gesture: RunGesture,
+        /// `typed` (the default) runs `script`; `offer` runs the stored text of
+        /// an offered command and ignores `script` and `cwd`.
+        #[serde(default, skip_serializing_if = "RunStartSource::is_plain_typed")]
+        source: RunStartSource,
+    },
+    /// The person turned command offers on or off, as this connection sees it
+    /// (every offer reports `disabled` while every connection has them off).
+    /// Operator app only.
+    CommandOffersSetEnabled {
+        enabled: bool,
     },
     /// Stop a run (interrupt, then kill). Operator app only.
     RunCommandStop {
@@ -4334,6 +4450,16 @@ pub enum ServerMsg {
         /// list. Sent only when true.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         staging_only: bool,
+    },
+
+    // ── offered commands (`LocalOnly`, targeted) ─────────────────────────────
+    /// Every command offered in focus `tag`, whole, on every change (and for
+    /// every focus that has any when a connection that declares
+    /// `command_offers_ui` subscribes). Targeted to those connections and to no
+    /// one else; never on the broadcast channel.
+    CommandOffers {
+        tag: String,
+        offers: Vec<CommandOfferWire>,
     },
 
     // ── run one command without a terminal (`LocalOnly`, targeted) ────────────

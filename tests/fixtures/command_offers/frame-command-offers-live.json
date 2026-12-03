@@ -1,0 +1,18 @@
+{
+  "type": "command_offers",
+  "tag": "cody-fixture",
+  "offers": [
+    {
+      "offer_id": "3f6c2a1e-5b7d-4c8e-9a0f-1d2e3c4b5a69",
+      "tool_use_id": "toolu_01AbCdEf",
+      "command": "git status\n    git log -3",
+      "note": "what changed",
+      "agent": "cody",
+      "cwd": "/Users/example/Code/project",
+      "offered_at": "2026-12-02T15:04:05Z",
+      "runnable_after": "2026-12-02T15:04:06Z",
+      "expires_at": "2026-12-02T23:59:59Z",
+      "state": "live"
+    }
+  ]
+}

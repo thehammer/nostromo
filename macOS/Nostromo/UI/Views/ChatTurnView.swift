@@ -461,25 +461,28 @@ class ChatTurnView: NSView, TurnIsland, ElapsedTicking {
             wakeMarker = marker
             bubbleWidthConstraint = attachIsland(marker, width: slotWidth())
         // Several messages the daemon merged into one turn: one bubble each, then "sent together".
-        // (No origin, so it is never a terminal delivery or a marker.) An AskQuestion answer queued
+        // (No origin, so it is never a terminal delivery or a marker; its links are live.) An AskQuestion answer queued
         // behind a running turn can merge with a typed message: only the part(s) that are confirm
         // replies are hidden (the card's chosen-state already shows them), the others are drawn,
         // with the caption only when two or more are.
         } else if turn.userParts.count >= 2 {
             let shown = turn.userParts.filter { !$0.contains(Self.confirmReplySentinel) }
             if shown.count >= 2 {
-                let merged = MergedUserBubblesView(parts: shown)
+                let merged = MergedUserBubblesView(parts: shown, linksEnabled: turn.origin == nil)
                 mergedBubbles = merged
                 bubbleWidthConstraint = attachIsland(merged, width: slotWidth())
             } else if let only = shown.first {
-                let bubble = UserBubbleView(text: only, imageURLs: turn.imageURLs)
+                let bubble = UserBubbleView(text: only, imageURLs: turn.imageURLs, linksEnabled: turn.origin == nil)
                 self.bubble = bubble
                 bubbleWidthConstraint = attachIsland(bubble, width: Self.bubbleWidth(paneWidth: islandWidth, imageOnly: false))
             }
         // The sentinel only ever marks a confirm-card reply, which has no terminal origin: on a
         // terminal-origin turn it is just text, and hiding it would hide what the agent received.
         } else if let bubbleText, turn.hasTerminalOrigin || !turn.userInput.contains(Self.confirmReplySentinel) {
-            let bubble = UserBubbleView(text: bubbleText, imageURLs: turn.imageURLs, sentFrom: turn.sentFrom)
+            // Links follow `origin == nil` alone: a device's message (`sentFrom`) is the operator's own typing, so it
+            // is linked like one typed here; the "from <device>" caption is separate and never a link.
+            let bubble = UserBubbleView(text: bubbleText, imageURLs: turn.imageURLs,
+                                        linksEnabled: turn.origin == nil, sentFrom: turn.sentFrom)
             self.bubble = bubble
             bubbleIsImageOnly = bubbleText == ChatSession.imageOnlyText && !turn.imageURLs.isEmpty
             bubbleWidthConstraint = attachIsland(bubble,
@@ -1562,19 +1565,26 @@ class UserBubbleView: NSView {
     /// Fixed so the bubble's height is known without waiting on image decode.
     static let imageSize = NSSize(width: 240, height: 150)
 
-    private let label: NSTextField
+    private let label: CopyMenuTextField
     private let stack = NSStackView()
     private var imageURLs: [URL]
 
     var shownText: String { label.stringValue }
     var imageCount: Int { imageURLs.count }
+    /// The label's text with its link runs. Exists for tests.
+    var shownAttributedText: NSAttributedString { label.attributedStringValue }
+    /// What a click on a link in the message does; nil when the message has no link. Exists for tests.
+    var linkHandler: TranscriptLinkHandler? { label.linkHandler }
     /// "from <device>", set only for a message a device sent.
     private(set) var captionText: String?
 
     /// Height of the caption line plus the stack spacing under it; `TurnHeightEstimator` adds the same.
     static let captionHeight: CGFloat = 14 + 6
 
-    init(text: String, imageURLs: [URL] = [], sentFrom: DeviceSentFrom? = nil) {
+    /// `linksEnabled`: bare URLs and addresses in the text are links. Only for words the operator typed
+    /// (`turn.origin == nil`, whether at this Mac or on a paired device); text the daemon wrote for a
+    /// followed terminal is never clickable. The `sentFrom` caption is never a link.
+    init(text: String, imageURLs: [URL] = [], linksEnabled: Bool = false, sentFrom: DeviceSentFrom? = nil) {
         self.imageURLs = imageURLs
         label = CopyMenuTextField(labelWithString: text)
         label.isSelectable = true   // copyable: text in the transcript must be selectable
@@ -1587,6 +1597,12 @@ class UserBubbleView: NSView {
         // and, ultimately, the whole window past the screen edge).
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         label.translatesAutoresizingMaskIntoConstraints = false
+        // Bare URLs and addresses in what the operator wrote are links. Plain text stays a plain string.
+        let detected = linksEnabled ? TranscriptLinkPolicy.detect(in: text) : []
+        if !detected.isEmpty {
+            label.attributedStringValue = Self.linkedText(text, detected)
+            label.linkHandler = TranscriptLinkHandler()
+        }
 
         super.init(frame: .zero)
         wantsLayer = true
@@ -1637,6 +1653,24 @@ class UserBubbleView: NSView {
             stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
         ])
+    }
+
+    /// `text` as the label shows it, with a `.link` on each detected URL or address.
+    private static func linkedText(_ text: String, _ detected: [TranscriptLinkPolicy.Detected]) -> NSAttributedString {
+        let wrapping = NSMutableParagraphStyle()
+        wrapping.lineBreakMode = .byWordWrapping
+        let result = NSMutableAttributedString(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: 13),
+            .foregroundColor: Theme.fg,
+            .paragraphStyle: wrapping,
+        ])
+        for found in detected {
+            guard case .open(let url) = TranscriptLinkPolicy.disposition(for: found.target) else { continue }
+            result.addAttributes([.link: url,
+                                  .foregroundColor: Theme.cornflower,
+                                  .underlineStyle: NSUnderlineStyle.single.rawValue], range: found.range)
+        }
+        return result
     }
 
     private func makeImageView(_ url: URL) -> NSImageView {
@@ -1789,7 +1823,9 @@ class TextBlockView: NSView, WidthPresettable {
                 || line.hasPrefix("- ") || line.hasPrefix("* ")
                 || line.range(of: #"^\d+\.\s"#, options: .regularExpression) != nil
         }
-        return lineMarker || s.contains("`") || s.contains("**") || s.contains("\n---")
+        // A link needs the markdown card, the one prose view whose text can carry links.
+        let hasLink = MarkdownRenderer.containsLink(s)
+        return lineMarker || s.contains("`") || s.contains("**") || s.contains("\n---") || hasLink
     }
 
     /// Splits text on bare `---` separator lines into one or more markdown segments.
@@ -1945,6 +1981,9 @@ class CopyMenuTextField: NSTextField {
     /// The menu to show; nil falls back to AppKit's own.
     var menuProvider: (() -> NSMenu)?
 
+    /// Set when the text carries `.link` runs: what a click on one does (the field editor asks it).
+    var linkHandler: TranscriptLinkHandler?
+
     override func menu(for event: NSEvent) -> NSMenu? {
         menuProvider?() ?? super.menu(for: event)
     }
@@ -1955,6 +1994,9 @@ final class CopyMenuTextFieldCell: NSTextFieldCell {
     private lazy var editor: CopyMenuFieldEditor = {
         let editor = CopyMenuFieldEditor(frame: .zero)
         editor.isFieldEditor = true
+        editor.linkTextAttributes = [.foregroundColor: Theme.cornflower,
+                                     .underlineStyle: NSUnderlineStyle.single.rawValue,
+                                     .cursor: NSCursor.pointingHand]
         editor.isRichText = false
         editor.importsGraphics = false
         return editor
@@ -2008,11 +2050,36 @@ extension NSTextView {
 /// the selection ahead of the label's own items.
 final class CopyMenuFieldEditor: NSTextView {
 
+    /// A click on a link goes through the label's link handler (scheme allowlist, person-only gate),
+    /// never to AppKit's own open. A label with no handler opens nothing.
+    override func clicked(onLink link: Any, at charIndex: Int) {
+        guard let handler = ((delegate as AnyObject?) as? CopyMenuTextField)?.linkHandler else { return }
+        let found = textStorage.flatMap { TranscriptLinkHandler.link(in: $0, at: charIndex) }
+        handler.activate(link: link, visibleText: found?.text, readAs: found?.readAs, in: self, event: NSApp.currentEvent)
+    }
+
+    /// A label with links never previews one (force click, Look Up): that would load the target with no gate
+    /// and no sheet.
+    override func quickLook(with event: NSEvent) {
+        guard ((delegate as AnyObject?) as? CopyMenuTextField)?.linkHandler == nil else { return }
+        super.quickLook(with: event)
+    }
+
     override func menu(for event: NSEvent) -> NSMenu? {
-        guard let custom = ((delegate as AnyObject?) as? CopyMenuTextField)?.menuProvider?() else { return super.menu(for: event) }
+        guard let custom = ((delegate as AnyObject?) as? CopyMenuTextField)?.menuProvider?() else { return menuWithoutOpenLink(for: event) }
         custom.insertItem(NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: ""), at: 0)
         custom.insertItem(.separator(), at: 1)
         return custom
+    }
+
+    /// AppKit's own menu. Its "Open Link" would open through `clicked(onLink:)` with the menu's event, which the
+    /// gate refuses without a word; on a link of a label with a link handler the item is left out (a click opens it).
+    private func menuWithoutOpenLink(for event: NSEvent) -> NSMenu? {
+        let menu = super.menu(for: event)
+        guard let menu, ((delegate as AnyObject?) as? CopyMenuTextField)?.linkHandler != nil,
+              linkHit(atViewPoint: convert(event.locationInWindow, from: nil)) != nil else { return menu }
+        for (position, item) in menu.items.enumerated().reversed() where item.isOpenLinkItem { menu.removeItem(at: position) }
+        return menu
     }
 }
 

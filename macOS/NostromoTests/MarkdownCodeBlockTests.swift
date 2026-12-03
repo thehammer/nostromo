@@ -1244,4 +1244,113 @@ extension MarkdownCodeBlockTests {
         let ax = try XCTUnwrap(tv.accessibilityAttributedString(for: keyword))
         XCTAssertEqual(ax.string, "let")
     }
+
+    // MARK: - Links (L3): code never links, and links never change the text
+
+    private func linkRuns(_ s: NSAttributedString) -> [(text: String, url: URL?)] {
+        var out: [(String, URL?)] = []
+        s.enumerateAttribute(.link, in: NSRange(location: 0, length: s.length)) { v, r, _ in
+            if let v { out.append(((s.string as NSString).substring(with: r), v as? URL)) }
+        }
+        return out
+    }
+
+    private func assertNoLink(_ s: NSAttributedString, in r: NSRange, _ what: String,
+                              file: StaticString = #filePath, line: UInt = #line) {
+        s.enumerateAttribute(.link, in: r) { v, _, _ in
+            XCTAssertNil(v, "\(what) must not be a link", file: file, line: line)
+        }
+    }
+
+    func testURLsAndEmailsInsideAFencedBlockAreNotLinkedButProseAroundItIs() {
+        let md = "See https://prose.example/a\n\n```sh\ncurl https://code.example/b\nmail ops@example.com\n```\n\nAnd https://after.example/c"
+        let rendered = render(md)
+        XCTAssertEqual(linkRuns(rendered).map { $0.url?.absoluteString }, ["https://prose.example/a", "https://after.example/c"])
+        for needle in ["https://code.example/b", "ops@example.com", "curl https://code.example/b"] {
+            assertNoLink(rendered, in: range(of: needle, in: rendered), needle)
+        }
+    }
+
+    func testAMarkdownLinkWrittenInsideAFencedBlockStaysLiteral() {
+        let rendered = render("```\n[a](https://x.com)\n```")
+        XCTAssertTrue(rendered.string.contains("[a](https://x.com)"))
+        XCTAssertTrue(linkRuns(rendered).isEmpty)
+    }
+
+    func testURLsAndEmailsInsideInlineCodeAreNotLinked() {
+        let rendered = render("Run `curl https://x.com/a` or `ops@example.com` now")
+        XCTAssertTrue(linkRuns(rendered).isEmpty, "\(linkRuns(rendered))")
+        XCTAssertTrue(rendered.string.contains("curl https://x.com/a"))
+    }
+
+    func testAMarkdownLinkWrittenInsideInlineCodeStaysLiteral() {
+        let rendered = render("Write `[a](https://x.com)` literally")
+        XCTAssertTrue(rendered.string.contains("[a](https://x.com)"), rendered.string)
+        XCTAssertTrue(linkRuns(rendered).isEmpty)
+    }
+
+    func testACodeSpanInsideALinkTextCarriesNoLink() {
+        let rendered = render("see [`x`](http://u) now")
+        XCTAssertEqual(rendered.string, "see x now")
+        assertNoLink(rendered, in: range(of: "x", in: rendered), "the code span")
+    }
+
+    func testCodeBlocksAndInlineSpansKeepTheirCopyButtonsNextToLinks() {
+        let md = "Docs https://example.com/x and `make x`\n\n```sh\ncurl https://code.example/b\n```\n"
+        let window = makeRigWindow(self, size: NSSize(width: 900, height: 1200))
+        let card = attachedCard(md, width: 520, in: window)
+        func descendants(_ v: NSView) -> [NSView] { v.subviews + v.subviews.flatMap(descendants) }
+        XCTAssertEqual(descendants(card).compactMap { $0 as? CodeCopyButton }.count, 1, "the fenced block keeps its copy button")
+        XCTAssertEqual(card.linkRanges.count, 1, "only the prose URL is a link")
+        let text = card.renderedText
+        assertNoLink(text, in: range(of: "curl https://code.example/b", in: text), "code in the block")
+        assertNoLink(text, in: range(of: "make x", in: text), "the inline span")
+    }
+
+    func testTheRendererNeverChangesTheTextAroundABareURL() {
+        let rendered = render("see https://a.com/x.")
+        XCTAssertEqual(rendered.string, "see https://a.com/x.")
+        let runs = linkRuns(rendered)
+        XCTAssertEqual(runs.map(\.text), ["https://a.com/x"], "the trailing period is not part of the link")
+        XCTAssertNil(rendered.attribute(.link, at: rendered.length - 1, effectiveRange: nil))
+    }
+
+    func testUnderscoresInABareURLAreNotEmphasisAndTheTextIsUnchanged() {
+        let md = "go https://x.com/a_b_c now"
+        let rendered = render(md)
+        XCTAssertEqual(rendered.string, md)
+        XCTAssertEqual(linkRuns(rendered).map(\.text), ["https://x.com/a_b_c"])
+        for font in fonts(in: rendered, NSRange(location: 0, length: rendered.length)) {
+            XCTAssertFalse(font.map(isItalic) ?? false, "no run of the line may be italic")
+        }
+    }
+
+    func testAsterisksInABareURLAreNotEmphasisAndTheTextIsUnchanged() {
+        let md = "go https://x.com/a*b*c now"
+        let rendered = render(md)
+        XCTAssertEqual(rendered.string, md)
+        XCTAssertEqual(linkRuns(rendered).map(\.text), ["https://x.com/a*b*c"])
+        for font in fonts(in: rendered, NSRange(location: 0, length: rendered.length)) {
+            XCTAssertFalse(font.map(isItalic) ?? false)
+        }
+    }
+
+    func testALinkCoversItsWholeTextIncludingABoldPart() {
+        let rendered = render("[a **b** c](https://x.com)")
+        XCTAssertEqual(rendered.string, "a b c")
+        let runs = linkRuns(rendered)
+        XCTAssertEqual(runs.map(\.text), ["a b c"], "one link over the whole text")
+        XCTAssertEqual(runs.first?.url?.absoluteString, "https://x.com")
+        let b = range(of: "b", in: rendered)
+        XCTAssertTrue(fonts(in: rendered, b).allSatisfy { $0.map(isBold) ?? false }, "the bold part stays bold inside the link")
+    }
+
+    func testABoldURLIsLinked() {
+        let rendered = render("**https://x.com/**")
+        XCTAssertEqual(rendered.string, "https://x.com/")
+        let runs = linkRuns(rendered)
+        XCTAssertEqual(runs.map(\.text), ["https://x.com/"])
+        XCTAssertEqual(runs.first?.url?.absoluteString, "https://x.com/")
+        XCTAssertTrue(fonts(in: rendered, NSRange(location: 0, length: rendered.length)).allSatisfy { $0.map(isBold) ?? false })
+    }
 }

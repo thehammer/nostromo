@@ -529,6 +529,7 @@ impl World {
                 capabilities: caps.iter().map(|c| c.to_string()).collect(),
                 targeted,
                 staging_enabled: true,
+                offers_enabled: true,
             },
         );
         rx
