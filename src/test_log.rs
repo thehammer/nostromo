@@ -11,7 +11,8 @@
 //! global subscriber that is interested in everything keeps every callsite
 //! enabled; each scoped capture then sees every event of its own thread.
 
-use std::sync::{Mutex, Once};
+use std::io::Write;
+use std::sync::{Arc, Mutex, Once};
 use tracing_subscriber::layer::SubscriberExt;
 
 static GLOBAL_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -60,4 +61,43 @@ pub(crate) fn global_lines() -> Vec<String> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
+}
+
+/// A log a test can read back: everything a scoped capture
+/// ([`capture_logs`]) formats, as text.
+#[derive(Clone, Default)]
+pub(crate) struct Logged(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Logged {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logged {
+    pub(crate) fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap_or_else(|e| e.into_inner())).into_owned()
+    }
+}
+
+/// Everything this thread logs from now on, at any level, until the guard
+/// goes.
+pub(crate) fn capture_logs() -> (Logged, tracing::subscriber::DefaultGuard) {
+    install_global_capture();
+    let logged = Logged::default();
+    let writer = logged.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_target(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    (logged, tracing::subscriber::set_default(subscriber))
 }
