@@ -382,6 +382,16 @@ stored or audited except one `subscriptions_loaded` line (`count: 0`).
   apart) read the same bytes (compared by SHA-256), otherwise the first read is forgotten. A removal
   therefore takes effect about 5 to 10 s after the save.
 
+  While a removal or change waits for its second identical read, the **old** subscription stays in force
+  (an event in those 5 to 10 s uses the old action). When the change applies, the old claim is released,
+  what waits for it is taken back, and the new subscription takes effect for later events.
+
+  Reload corner cases:
+  - An entirely empty `config.toml` is ignored. To remove every subscription, leave the file non-empty
+    (for example keep the `focus_subscriptions` line).
+  - An entry that fails to parse is treated as removed after about 10 s, and its waiting message is taken
+    back.
+
   ```toml
   focus_subscriptions = true
 
@@ -446,15 +456,19 @@ stored or audited except one `subscriptions_loaded` line (`count: 0`).
   other lanes. Nothing an agent does creates a calendar announcement, so no `Caused` signal is ever sent
   for this lane and the loop guard's chain never grows; the hourly cap bounds it. A source whose events
   agents can cause must send `Caused` (see `note_pr_push`).
-- **A focus that is not open, or has no session.** A subscription whose focus is closed, or (once the app
-  has pushed its focus registry) not in it, is inert: nothing is published, nothing is held or audited;
-  the log says `subscription inert: its focus is not open` once per subscription per daemon run, with the
-  config index only. Before the first registry push nothing says which focuses exist, so routing is as
-  for an open focus. A focus that appears later (the app pushes a registry that includes it; a focus an
-  agent created through `create_focus` appears at the next push) makes the subscription live at once: the
-  next event routes, and a later disappearance logs again. An open focus with no live session follows the lane's rule: held
-  `session_not_running`, written behind the next turn that starts there, dropped after 2 h. The plane
-  never starts a session, a turn or a process for a subscription.
+- **A focus that is closed, has no session, or is not in the app's list.** Only a **closed** focus is
+  inert: nothing is published for it, and the log says `subscription inert: its focus is not open`
+  (`warn`, config index only) with one `subscription_focus_closed` audit line, once per subscription per
+  daemon run. Any other focus is routed, whatever the app's last focus registry push said: a push that
+  omits a focus (partial pushes are normal on reconnect) is no evidence that it is gone, and the calendar
+  announces each instance once, so dropping its message there would lose it for good. A focus with no live
+  session follows the lane's rule: held `session_not_running`, written behind the next turn that starts
+  there, dropped after 2 h. The plane never starts a session, a turn or a process for a subscription. A
+  tag that **no registry push has ever named** since the daemon started (probably a typo; nothing is
+  reported before the first push, when nothing is known) is warned about (`subscription focus not seen in
+  the app's focus list`, config index only) and audited once (`subscription_focus_unseen`, the tag only),
+  once per subscription per run and again after a reload that changes that subscription; its messages are
+  still held as above and expire after 2 h unless a session for that tag appears.
 - **What takes a message back.** A calendar read that shows an announced, not yet started instance
   cancelled, declined, gone (from a complete read) or at another start takes back what waits about it,
   strictly **before** that read's own announcements are routed, so a moved meeting leaves exactly one

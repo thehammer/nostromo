@@ -510,6 +510,9 @@ As of 2026-11-30.
   element as the daemon's (the same as `pr_notice`). The Jonesy window where a retract arrives after the
   newest message was already written. An action edited while a message waits drops that message and the
   new action is not delivered for that event.
+  A store file edited by hand can cause an early or duplicate delivery of a real, still-future instance of
+  a subscribed series (its text, ids and times are always rebuilt from the calendar and the current
+  config; only timing is affected).
 
 Tried on a host (Kobe): job notices through Jonesy, the relay as a source, the authored-PR list as
 an observer, and auto-tell for a job's PR. Not yet tried on a host: Perri's queue refreshing from
