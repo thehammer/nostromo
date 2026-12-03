@@ -17,6 +17,8 @@
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Nostromo connects to your Nostromo server when it's on this Wi-Fi network.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Face ID unlocks sending to your Claude sessions until you leave the app.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Nostromo uses the camera only to scan the pairing code shown on your Mac.</string>
 	<key>CFBundleURLTypes</key>

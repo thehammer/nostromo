@@ -144,6 +144,26 @@ class DefaultRunTests(unittest.TestCase):
     def test_ios_file_runs_swift(self):
         self.assertIs(swift_needed(["iOS/Nostromo/App.swift"]), True)
 
+    def test_an_ios_only_pull_request_selects_the_ios_build_and_tests(self):
+        # The shape of an iOS-only PR (Act tier, slice 6: PR #627): the app, the hosted test target,
+        # the Xcode project and the Python policy tests. The `swift` gate also gates the
+        # `iOS simulator build` job's build and `make ios-test` steps (the job's steps all test it),
+        # so this must be true for each part alone and for the whole.
+        parts = [
+            "iOS/Nostromo/AppSession.swift",
+            "iOS/Nostromo/Views/ActGrantSheet.swift",
+            "iOS/Nostromo/Info.plist",
+            "iOS/Nostromo.xcodeproj/project.pbxproj",
+            "iOS/NostromoTests/HostedHarnessTests.swift",
+            "tests/ios_policy/test_ios_hosted_chat_policy.py",
+        ]
+        for path in parts:
+            self.assertIs(swift_needed([path]), True, path)
+        self.assertIs(swift_needed(parts), True)
+        result = run_cli(nul(*parts))
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(b"swift=true", result.stdout.splitlines())
+
     def test_shared_kit_source_runs_swift(self):
         self.assertIs(
             swift_needed(["Shared/NostromoKit/Sources/NostromoKit/Wire.swift"]), True

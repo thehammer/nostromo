@@ -1,7 +1,8 @@
 // Nostromo iOS — DeviceSettingsView.swift
 //
 // Device Settings: the server address (editable without re-pairing), this device's name, the one
-// Q2 sentence where a sharing scope would be (no control: nothing can be turned on), Un-pair, and
+// Q2 sentence where a sharing scope would be (no control: nothing can be turned on), Sending (the Act
+// tier, this device's key fingerprint, the hosts that accepted it), Un-pair, and
 // Advanced -> Local network (legacy), which is the only way to the old TCP transport.
 
 import SwiftUI
@@ -30,6 +31,9 @@ struct DeviceSettingsView: View {
                 Section("This \(session.kindName)") {
                     LabeledContent("Name", value: session.credential?.name ?? "")
                     Text(PairingCopy.notShared).foregroundStyle(.secondary)
+                }
+                if let actStore = session.store?.deviceActStore {
+                    SendingSettingsSection(actStore: actStore)
                 }
                 if let push = session.push {
                     Section {
