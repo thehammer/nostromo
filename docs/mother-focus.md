@@ -172,7 +172,7 @@ name, a session id, a plan path, a reason or a URL.
 | `review_request_dropped` | `focus`, `reason` (the words of `job_notice_dropped`) |
 | `subscription_delivered` | `focus`, `wake`, `combined` (events in the message); only with `focus_subscriptions` |
 | `subscription_held` | `focus`, `reason` (the words of `job_notice_held`); written when the reason changes |
-| `subscription_dropped` | `focus`, `reason` (the words of `job_notice_dropped`, and `stale`: an item restored after a restart that no read confirmed) |
+| `subscription_dropped` | `focus`, `reason` (the words of `job_notice_dropped`, and `stale`: an item restored after a restart that no read confirmed, or whose meeting or subscription changed; `invalid`: an item restored from the store that is not what this daemon wrote, or fails a check against the read and the configuration: see "A restart") |
 | `subscription_refused` | `focus`, `refused` (a count): a fact failed its placeholder's check, nothing was sent |
 | `subscriptions_loaded` | `count` (subscriptions in force), `rejected` (entries refused): written for every load the daemon applies |
 | `mother_notice_settings_changed` | `scope` (`focus`/`global`), `focus?`, `mode?`, `enabled?` |
@@ -374,7 +374,13 @@ stored or audited except one `subscriptions_loaded` line (`count: 0`).
 - **Where.** The daemon's `config.toml`: on macOS `~/Library/Application Support/nostromo/config.toml`
   (`~/.config/nostromo/config.toml` only as the fallback). The file is re-checked every 5 s while the
   daemon runs (modification time); a change is loaded and applied, a file that does not parse keeps the
-  last good set (one warning per change, no value in it).
+  last good set (one warning per change, no value in it). A file read **while it is being written** must
+  not wipe the subscriptions (a release takes back what waits), so: at most 1 MiB is read (a larger file
+  keeps the last good set, one warning per change); a zero-length read is ignored and looked at again
+  next poll; a set that only **adds** subscriptions (every one in force is still there, unchanged)
+  applies at once; a set that **removes or changes** one applies only when two consecutive polls (5 s
+  apart) read the same bytes (compared by SHA-256), otherwise the first read is forgotten. A removal
+  therefore takes effect about 5 to 10 s after the save.
 
   ```toml
   focus_subscriptions = true
@@ -386,13 +392,19 @@ stored or audited except one `subscriptions_loaded` line (`count: 0`).
   action = "/standup-report --instance {instance_id} --meeting-start {start}"
   ```
 
-  Exactly one of `calendar` and `subject`. `calendar` is a selector: `{ account }` (every entry of the
-  account), `{ account, series_id }` (a series), `{ account, instance_id }` (one non-recurring entry) or
+  `calendar` is a selector and the only way to name what is subscribed to: `{ account, series_id }` (a
+  series: the stand-up form), `{ account, instance_id }` (one non-recurring entry) or
   `{ account, series_id, instance_id }` (one occurrence); ids are Graph ids as Graph returns them
-  (`^[A-Za-z0-9+/=_-]{1,512}$`). `subject` is a raw pattern: it must start with `calendar://`, hold only
-  `[a-z0-9:/_-]` with an optional single trailing `*`, at most 200 bytes (the subject uses hashed keys, so
-  prefer the selector: readers that need the Graph id see only `calendar` selectors). At most 32
-  subscriptions, which is also the calendar monitor's watched-series limit.
+  (`^[A-Za-z0-9+/=_-]{1,512}$`). Each form names ids that an outside party (an invite, an agent with a
+  calendar connector) or a new event cannot mint. **Refused at load**, with a warning naming the key and
+  the rule only: `calendar = { account }` alone (it would claim every entry of the account, so anyone who
+  can put an entry on the calendar, or an agent that can create one, would choose the times at which the
+  instruction fires, and an action that makes a meeting would re-trigger itself, bounded only by the lane's
+  6 turns an hour) and any `subject =` entry (a raw pattern such as `calendar://work/*` is not accepted in
+  any form: the selector covers every safe one). Account-wide subscriptions are a follow-up; they could be
+  made safe by a per-subscription rate, by excluding entries the user organised or that were created in
+  the last N minutes, or by an explicit `allow_all_entries = true` acknowledgement that spells the risk
+  out. At most 32 subscriptions, which is also the calendar monitor's watched-series limit.
 - **Trust.** An event is untrusted information; the action is an instruction to an agent. The action is
   safe only because its text comes from this file, which the user edits, and which an agent can write
   only with the user's approval of that very write (both config locations are protected paths of the
@@ -406,7 +418,8 @@ stored or audited except one `subscriptions_loaded` line (`count: 0`).
   `{` or `}`: a subscription that breaks a rule is rejected with a warning naming
   `subscriptions[<i>].<key>` and the rule (never the value), the others still load. At delivery each
   placeholder's value is checked: `account` as a Fred account label, `series_id` and `instance_id` as Graph
-  ids, `start` and `end` exactly `YYYY-MM-DDTHH:MM:SSZ` and a real instant, `lead_minutes` an integer 1 to
+  ids that also start with a letter or a digit (an id the source accepts, such as `-x` or `--force`, would
+  read as a flag in `--instance {instance_id}`), `start` and `end` exactly `YYYY-MM-DDTHH:MM:SSZ` and a real instant, `lead_minutes` an integer 1 to
   120. A fact that is absent or fails is a **refusal**: that subscription's message about that event is not
   sent, `subscription_refused` is audited with the tag and a count, and the log says
   `subscription refused: a fact failed validation` with the config index only.
@@ -433,9 +446,13 @@ stored or audited except one `subscriptions_loaded` line (`count: 0`).
   other lanes. Nothing an agent does creates a calendar announcement, so no `Caused` signal is ever sent
   for this lane and the loop guard's chain never grows; the hourly cap bounds it. A source whose events
   agents can cause must send `Caused` (see `note_pr_push`).
-- **A focus that is closed or has no session.** A closed focus (the hub knows it closed) publishes
-  nothing; the log says `subscription inert: its focus is closed` once per subscription per daemon run,
-  with the config index only. An open focus with no live session follows the lane's rule: held
+- **A focus that is not open, or has no session.** A subscription whose focus is closed, or (once the app
+  has pushed its focus registry) not in it, is inert: nothing is published, nothing is held or audited;
+  the log says `subscription inert: its focus is not open` once per subscription per daemon run, with the
+  config index only. Before the first registry push nothing says which focuses exist, so routing is as
+  for an open focus. A focus that appears later (the app pushes a registry that includes it; a focus an
+  agent created through `create_focus` appears at the next push) makes the subscription live at once: the
+  next event routes, and a later disappearance logs again. An open focus with no live session follows the lane's rule: held
   `session_not_running`, written behind the next turn that starts there, dropped after 2 h. The plane
   never starts a session, a turn or a process for a subscription.
 - **What takes a message back.** A calendar read that shows an announced, not yet started instance
@@ -443,15 +460,29 @@ stored or audited except one `subscriptions_loaded` line (`count: 0`).
   strictly **before** that read's own announcements are routed, so a moved meeting leaves exactly one
   message, for the new time; one already handed to a busy session is withdrawn. Removing or changing a
   subscription (its `name`, `focus`, pattern or action) releases its claim and takes back everything
-  that waits for it, the same way. Nothing is told for a take-back.
+  that waits for it, the same way. Nothing is told for a take-back. So an action edited while a message
+  waits means the old instruction is never delivered **and** the new one is not delivered for that event
+  (the source does not announce it again); the next occurrence uses the new action. That is chosen
+  because it never delivers text the user did not have in force at delivery.
 - **A restart.** What waited in the lane is kept in `subscription_focuses` in `mother-notices.json`
-  (absent while empty), with the lane's counters. After a restart those items are **confirmed before they
-  can be delivered**, because the source cannot say what changed while the daemon was down: an item whose
-  meeting has started, older than the 2 h hold, or whose subscription changed is dropped
-  (`subscription_dropped`, `stale`); a calendar read that contains its instance at the same start, not
-  cancelled or declined, delivers it as before; a complete read that covers its start without it, or shows
-  it cancelled, declined or moved, drops it (a moved instance is announced again at its new time); an
-  incomplete read that lacks it leaves it waiting. A second restart before confirmation drops it.
+  (absent while empty), with the lane's counters. **The store is not a source of text.** Per item it holds
+  exactly the derived subject (`subscription://<name>/calendar://<account>/<series key|single>/<instance
+  key>`: the account label and hashes), the kinds, and the facts `subscription` (the name), `definition`
+  (a hash) and `start`; never a Graph id, a title or an instruction. After a restart those items are
+  **confirmed before they can be delivered**, because the source cannot say what changed while the daemon
+  was down, and what is delivered is **rebuilt**, never read back: the current subscription of that name
+  must have that definition and the item's focus; the read instance is found by the subject it derives (not
+  by a stored id) and the subscription must match it; its start must equal the stored one and it must not
+  be cancelled, declined or started; the facts are then the calendar source's own for that instance, and
+  the instruction is filled from the configuration **in force now**, with the same validation as live. An
+  item whose meeting has started, older than the 2 h hold, or whose subscription changed or is gone is
+  dropped (`subscription_dropped`, `stale`); a complete read that covers its start without it, or shows it
+  cancelled, declined or moved, drops it `stale` too (a moved instance is announced again at its new time);
+  an incomplete read that lacks it leaves it waiting. An item that is not what this daemon wrote (an
+  instruction or an id in it, a start that is not an instant), whose focus is not its subscription's, whose
+  subject the subscription does not match, or whose facts fail the checks, is dropped `invalid`, audited
+  with the focus tag and that word only, and the log says how many. A second restart before confirmation
+  drops it.
 - **The transcript.** The turn is drawn as a muted marker titled `Subscription: <name>` (or
   `Subscriptions: <n> events`), one body line per event, kind `subscription`, kept only on a turn the
   daemon wrote (the key starts with `subscription:`); the same text typed by the user is the user's turn.
@@ -461,8 +492,8 @@ stored or audited except one `subscriptions_loaded` line (`count: 0`).
   name, action text or time is logged or audited.
 - **Not in this slice.** An agent cannot create, change or list subscriptions (no tool, no message); `kind`
   filtering is not configurable (every event on a matched subject is delivered; only
-  `calendar.starting_soon` exists); a raw `subject =` subscription is invisible to readers that need a
-  Graph id; reloads are polled every 5 s; subscribable prefixes other than `calendar://` need their own
+  `calendar.starting_soon` exists); account-wide and raw-`subject` subscriptions are refused (see the
+  selectors); reloads are polled every 5 s; subscribable prefixes other than `calendar://` need their own
   fact allowlist.
 
 ### Batching and delivery

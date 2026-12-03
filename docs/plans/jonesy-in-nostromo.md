@@ -294,8 +294,8 @@ runs and nothing reads Graph; the view says `NotSetUp(MonitorOff | FredOff)`.
 ### Subscriptions
 
 The first claims a user configures. With `focus_subscriptions = true` in `config.toml` (default off, read at
-start), each `[[subscriptions]]` table gives a focus a claim on a subject (a `calendar` selector, or a raw
-`subject = "calendar://…"` pattern) with a standing **action** (a template with the placeholders
+start), each `[[subscriptions]]` table gives a focus a claim on a subject (a `calendar` selector: a series, one
+single entry or one occurrence; `{ account }` alone and a raw `subject =` are refused, see below) with a standing **action** (a template with the placeholders
 `{account}`, `{series_id}`, `{instance_id}`, `{start}`, `{end}`, `{lead_minutes}`, each filled only from a fact
 that passes its own check; a fact that fails refuses the message). The `subscription` lane tells the focus
 each matching event with the action. The first user: the built-in Teri focus subscribes to one series with
@@ -312,17 +312,30 @@ trust rule, message bytes, lane rules): `docs/mother-focus.md`, "Subscriptions (
   and transcript origin kind `subscription`; policy: 10 s window, 6 turns an hour, 2 h hold.
 - **Live configuration.** A task checks the file's modification time every 5 s and applies the new set:
   a removed or changed subscription (by name and definition hash) is released and what waits for it is
-  retracted; a file that does not parse keeps the last good set. The set is published on a `watch` channel:
+  retracted; a file that does not parse keeps the last good set. A file read mid-write must not wipe the
+  set: at most 1 MiB, a zero-length read is ignored, a set that removes or changes a subscription applies
+  only when two polls read the same bytes (a set that only adds applies at once). The set is published on a `watch` channel:
   the calendar monitor's watched series (`calendar_series()`) and any other reader (`calendar_series_for(tag)`)
   take it from there. There is no second copy of which series matter.
 - **Take-backs.** `State::calendar_read` and `calendar_due` return the take-backs' effects; the take-backs of
   a call run before that call's announcements are routed (the order contract above), so a moved meeting
   leaves one message, for the new time, and a message already handed to a busy session is withdrawn.
-- **A restart.** What waited is kept in `subscription_focuses`. It is not delivered until a calendar read
-  confirms its instance unchanged and not started; otherwise it is dropped (`subscription_dropped`,
-  `stale`).
-- **Closed focus.** Publishes nothing, logged once per subscription per run. An open focus with no session
-  holds `session_not_running` and is told behind its next turn; the plane never starts a session.
+- **A restart.** What waited is kept in `subscription_focuses`: the derived subject, the kinds and the facts
+  `subscription`, `definition` and `start`, nothing else (no instruction, no Graph id: the store is not a
+  source of text). It is not delivered until a calendar read confirms its instance unchanged and not
+  started, and then it is **rebuilt**: the facts from the read (`calendar_source::facts_of`), the
+  instruction from the current configuration (`Template::fill`); `confirm` is the only way back into the
+  lane. Otherwise it is dropped (`subscription_dropped`, `stale`, or `invalid` for an item that is not what
+  this daemon wrote or fails a check).
+- **Selectors.** Accepted: `{ account, series_id }`, `{ account, instance_id }`, `{ account, series_id,
+  instance_id }`: each names ids an outside party or a new event cannot mint. Refused at load: `{ account }`
+  alone (every entry of the account, so an invite or an agent with a calendar connector would choose the
+  times that reach the instruction) and any raw `subject =`. A filled `series_id`/`instance_id` must start
+  with a letter or a digit so it cannot read as a flag.
+- **Focus not open.** A subscription whose focus is closed, or absent from the last registry push, publishes
+  nothing and is logged once per subscription per run; it is live at once when the focus appears. An open
+  focus with no session holds `session_not_running` and is told behind its next turn; the plane never
+  starts a session.
 - **Loop guard.** A time-based source has no event an agent can cause, so no `Caused` signal is sent; the
   hourly cap bounds the lane. A future source whose events agents can cause (an agent-set `time://` timer)
   must send `Caused`, like `note_pr_push`.
@@ -379,6 +392,10 @@ they happen. What is left:
 - Review and comment bodies, drawn fenced as untrusted content. The relay sends none.
 
 - Follow-ups to subscriptions (done for the calendar source):
+  - **S0 Account-wide subscriptions** (`{ account }`, refused today because anyone who can put an entry on
+    the calendar chooses the times the instruction fires). Could be made safe by a per-subscription rate,
+    by excluding entries the user organised or that were created in the last N minutes, or by an explicit
+    `allow_all_entries = true` acknowledgement that spells out the risk.
   - **S1 Agent-managed subscriptions.** A tool such as `nostromo.subscribe` would let an agent propose a
     subscription. Risks: an agent (possibly steered by untrusted text it read) writing standing instructions
     to itself or another focus is a persistence channel for prompt injection. It must never take effect
@@ -485,10 +502,14 @@ As of 2026-11-30.
 
 - Subscriptions: agents cannot read or change them (S1); an app built before the Swift label draws a
   subscription turn as the generic "Injected context" marker; `kind` filtering is not configurable (every
-  event on a matched subject is delivered; only `calendar.starting_soon` exists); a raw `subject =`
-  subscription is invisible to readers that need a Graph id (use the `calendar` selector); a session that
+  event on a matched subject is delivered; only `calendar.starting_soon` exists); a session that
   writes `config.toml` without prompts can change subscriptions (every load is audited); reloads are polled
-  every 5 s; an item that waited through two restarts with no read in between is dropped.
+  every 5 s; an item that waited through two restarts with no read in between is dropped. The live path can
+  deliver up to 2 h after the meeting started (the lane's hold; accepted: a late prompt), while a restored
+  item is dropped once its meeting started. A reloaded transcript draws user-typed text shaped like the
+  element as the daemon's (the same as `pr_notice`). The Jonesy window where a retract arrives after the
+  newest message was already written. An action edited while a message waits drops that message and the
+  new action is not delivered for that event.
 
 Tried on a host (Kobe): job notices through Jonesy, the relay as a source, the authored-PR list as
 an observer, and auto-tell for a job's PR. Not yet tried on a host: Perri's queue refreshing from
