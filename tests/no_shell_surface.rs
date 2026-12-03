@@ -91,6 +91,7 @@ const SHELL_WRITE_CLASSIFICATION: &[(&str, ShellWrite, &str)] = &[
     ("perri.get_selected_index", Never, "reads a selection"),
     ("perri.record_verdict", Never, "records a verdict in a store; no shell, no GitHub"),
     ("nostromo.claim_pr", Never, "records a claim in a store; no shell, no GitHub"),
+    ("nostromo.mark_pr_handled", Never, "records an acknowledgement in a store; no shell, no GitHub"),
     ("mother.enqueue_job", Never, "queues an unattended job; no shell of the user's"),
     ("mother.cancel_job", Never, "cancels a job"),
     ("mother.archive_job", Never, "archives a job"),

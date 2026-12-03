@@ -45,7 +45,7 @@ use super::{
     protocol::{
         ActivityStreamWire, ClaudeLoginActionKind, ClientMsg, GapReason, HelloRole,
         HostUnavailableReason, MotherActionKind, QueueResultCode, QueueReturnedEntry, ServerMsg,
-        SessionAction, Topic, TrackerEditError, FEATURE_AUTHORED_PRS,
+        SessionAction, Topic, TrackerEditError, FEATURE_AUTHORED_PRS, FEATURE_AUTHORED_PRS_ACK,
         FEATURE_AUTHORED_PRS_CONFLICTS, FEATURE_AUTHORED_PRS_MERGE,
         FEATURE_AUTHORED_PRS_MERGE_QUEUE, FEATURE_AUTHORED_PRS_NOTIFY, FEATURE_AUTHORED_PRS_PERRI,
         FEATURE_COMMAND_OFFERS, FEATURE_CONVERSATION_HISTORY, FEATURE_FOCUS_ACTIVITY,
@@ -1069,6 +1069,7 @@ fn welcome_msg(mgr: &SessionManager, operator_nonce: Option<String>) -> ServerMs
         features.push(FEATURE_AUTHORED_PRS_CONFLICTS.to_string());
         if mgr.authored_pr_actions().is_some() {
             features.push(FEATURE_AUTHORED_PRS_NOTIFY.to_string());
+            features.push(FEATURE_AUTHORED_PRS_ACK.to_string());
             features.push(FEATURE_AUTHORED_PRS_MERGE.to_string());
             features.push(FEATURE_AUTHORED_PRS_MERGE_QUEUE.to_string());
         }
@@ -4350,6 +4351,7 @@ fn handle_client_msg(
         | ClientMsg::AuthoredPrNotify { .. }
         | ClientMsg::AuthoredPrStartSession { .. }
         | ClientMsg::AuthoredPrLink { .. }
+        | ClientMsg::AuthoredPrMarkHandled { .. }
         | ClientMsg::AuthoredPrMerge { .. })
             if trust != PeerTrust::OperatorApp =>
         {
@@ -4462,6 +4464,31 @@ fn handle_client_msg(
                 None => AuthoredPrResult::err("unavailable"),
             };
             let _ = targeted_tx.send(ServerMsg::AuthoredPrLinkResult { request_id, result });
+        }
+
+        ClientMsg::AuthoredPrMarkHandled {
+            request_id,
+            repo,
+            number,
+            seen_new_comments,
+            seen_unresolved_threads,
+        } => {
+            let actions = session_mgr.lock().unwrap().authored_pr_actions();
+            let result = match actions {
+                Some(a) => crate::ipc::authored_pr_verbs::mark_handled(
+                    &a,
+                    &repo,
+                    number,
+                    seen_new_comments,
+                    seen_unresolved_threads,
+                ),
+                None => AuthoredPrResult::err("unavailable"),
+            };
+            debug!(
+                code = authored_pr_code(&result),
+                "authored-pr mark-handled answered"
+            );
+            let _ = targeted_tx.send(ServerMsg::AuthoredPrMarkHandledResult { request_id, result });
         }
 
         ClientMsg::AuthoredPrMerge {
@@ -6039,6 +6066,12 @@ fn authored_pr_refusal_reply(msg: &ClientMsg, code: &str) -> ServerMsg {
             request_id: request_id.clone(),
             result: AuthoredPrResult::err(code),
         },
+        ClientMsg::AuthoredPrMarkHandled { request_id, .. } => {
+            ServerMsg::AuthoredPrMarkHandledResult {
+                request_id: request_id.clone(),
+                result: AuthoredPrResult::err(code),
+            }
+        }
         ClientMsg::AuthoredPrMerge { request_id, .. } => ServerMsg::AuthoredPrMergeResult {
             request_id: request_id.clone(),
             result: AuthoredPrResult::err(code),
@@ -6057,6 +6090,7 @@ fn log_authored_pr_refusal(msg: &ClientMsg, code: &str) {
         ClientMsg::AuthoredPrNotify { .. } => "notify",
         ClientMsg::AuthoredPrStartSession { .. } => "start_session",
         ClientMsg::AuthoredPrLink { .. } => "link",
+        ClientMsg::AuthoredPrMarkHandled { .. } => "mark_handled",
         ClientMsg::AuthoredPrMerge { .. } => "merge",
         _ => return,
     };
@@ -6094,6 +6128,7 @@ fn network_refusal_reply(msg: &ClientMsg) -> ServerMsg {
         | ClientMsg::AuthoredPrNotify { .. }
         | ClientMsg::AuthoredPrStartSession { .. }
         | ClientMsg::AuthoredPrLink { .. }
+        | ClientMsg::AuthoredPrMarkHandled { .. }
         | ClientMsg::AuthoredPrMerge { .. } => {
             authored_pr_refusal_reply(msg, "requires_secure_connection")
         }

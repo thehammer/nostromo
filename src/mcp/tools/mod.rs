@@ -15,6 +15,7 @@ pub mod get_self;
 pub mod get_view_state;
 pub mod huey;
 pub mod list_views;
+pub mod mark_pr_handled;
 pub mod mother;
 pub mod mother_mutators;
 pub mod nostromo_meta;
@@ -609,6 +610,19 @@ pub fn tool_descriptors() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "nostromo.mark_pr_handled",
+            "description": "Mark one of the user's own open PRs as handled for your focus: its current comments and unresolved review threads stop holding it in the overview's Needs you (the row then says the threads were handled by your focus). Call it only after you have replied to or dealt with every comment and thread; never just to clear the list. Only for a PR your focus owns (the focus the overview row and Tell belong to). It changes nothing on GitHub and tells no one. Any later reply or new thread brings the PR back; Changes requested and failing checks keep it in Needs you whatever you say. Returns { ok, repo, pr, handled }. Refused for a session a network peer is steering. Errors: invalid_args, unidentified_caller, not_eligible, pr_unknown, not_your_pr, not_supported.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": { "type": "string", "description": "Repository in 'owner/repo' format" },
+                    "pr": { "type": "integer", "description": "PR number (> 0)" }
+                },
+                "required": ["repo", "pr"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "perri.record_verdict",
             "description": "Record Perri's verdict on one commit of a pull request, so the Mother pane's Overview can tell whether the commit about to be merged is the one Perri approved. It only records: it never merges and never talks to GitHub. A verdict is for `head_sha` exactly; a new push is a new head and the old verdict no longer applies to it. Recording again for the same head replaces the earlier verdict. An `approved` is only recorded for the head the daemon holds for the PR (if it differs, the PR is read once more; a miss is refused), so a commit cannot be approved before it is pushed; `changes_requested` and `comment` are recorded for any head. The caller must be a registered focus. Returns { ok, recorded: { repo, pr, head_sha, verdict }, for_current_head }. Refused for a session a network peer is steering. Errors: invalid_args (bad repo, pr, head_sha, verdict, an over-long note, or an unknown argument), unidentified_caller (the caller is no registered focus), pr_unknown, head_not_current, not_supported.",
             "inputSchema": {
@@ -831,6 +845,8 @@ fn is_network_withheld_tool(name: &str) -> bool {
         || name == RECORD_VERDICT_TOOL
         // Where notices go is the operator's business: never on a network peer's say.
         || name == CLAIM_PR_TOOL
+        // Whether the operator's list says a PR is handled is never on a network peer's say.
+        || name == MARK_PR_HANDLED_TOOL
         || ["fred.", "teri.", "mother.", "huey."]
             .iter()
             .any(|prefix| name.starts_with(prefix))
@@ -860,6 +876,8 @@ pub fn cancels_on_disconnect(name: &str) -> bool {
 const RECORD_VERDICT_TOOL: &str = "perri.record_verdict";
 /// The tool that claims an authored PR for the calling focus.
 const CLAIM_PR_TOOL: &str = "nostromo.claim_pr";
+/// The tool that marks an authored PR's comments and threads as handled.
+const MARK_PR_HANDLED_TOOL: &str = "nostromo.mark_pr_handled";
 /// The tool that opens a terminal pane.
 const OPEN_TERMINAL_TOOL: &str = "nostromo.open_terminal";
 /// The tool that asks the user for a remote shell.
@@ -1273,6 +1291,10 @@ async fn dispatch_inner(
         "nostromo.claim_pr" => {
             let args = arguments.cloned().unwrap_or_default();
             claim_pr::claim_pr(state, &args, pty_id).await
+        }
+        "nostromo.mark_pr_handled" => {
+            let args = arguments.cloned().unwrap_or_default();
+            mark_pr_handled::mark_pr_handled(state, &args, pty_id).await
         }
 
         // ── Phase 3: Mother mutations ──────────────────────────────────────

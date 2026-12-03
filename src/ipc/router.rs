@@ -304,6 +304,7 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::AuthoredPrNotifyResult { .. }
         | ServerMsg::AuthoredPrStartSessionResult { .. }
         | ServerMsg::AuthoredPrLinkResult { .. }
+        | ServerMsg::AuthoredPrMarkHandledResult { .. }
         | ServerMsg::AuthoredPrMergeResult { .. }
         | ServerMsg::AuthoredPrs { .. }
         | ServerMsg::PairOffer { .. }

@@ -1401,6 +1401,12 @@ pub const FEATURE_AUTHORED_PRS_PERRI: &str = "authored_prs_perri_v1";
 /// daemon never sends them; a client keys off the row field alone.
 pub const FEATURE_AUTHORED_PRS_CONFLICTS: &str = "authored_prs_conflicts_v1";
 
+/// Acknowledging a PR's comments and threads: the additive
+/// `threads_acknowledged` field on each row, the `authored_pr_mark_handled`
+/// verb (answered with `authored_pr_mark_handled_result`) and the agent tool
+/// `nostromo.mark_pr_handled`. An older client ignores the field.
+pub const FEATURE_AUTHORED_PRS_ACK: &str = "authored_prs_ack_v1";
+
 /// The guarded Merge verb (`authored_pr_merge`, answered with
 /// `authored_pr_merge_result`).
 pub const FEATURE_AUTHORED_PRS_MERGE: &str = "authored_prs_merge_v1";
@@ -2875,6 +2881,18 @@ pub enum ClientMsg {
         number: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tag: Option<String>,
+    },
+    /// Mark the PR's current comments and unresolved threads as handled: they
+    /// stop holding it in Needs you until something new arrives. `seen_*` are
+    /// the counts the app showed; when the row differs now the answer is
+    /// `changed` and nothing is written. Answered with
+    /// `ServerMsg::AuthoredPrMarkHandledResult`. Verified app only.
+    AuthoredPrMarkHandled {
+        request_id: String,
+        repo: String,
+        number: u64,
+        seen_new_comments: u32,
+        seen_unresolved_threads: u32,
     },
     /// Squash-merge the PR now, through GitHub, when a human approved, GitHub
     /// says it is clean and Perri approved its current head. `expected_head_sha_short`
@@ -4628,6 +4646,13 @@ pub enum ServerMsg {
     },
     /// Targeted answer to `AuthoredPrLink`.
     AuthoredPrLinkResult {
+        request_id: String,
+        result: crate::data::authored_prs::wire::AuthoredPrResult<
+            crate::data::authored_prs::wire::Done,
+        >,
+    },
+    /// Targeted answer to `AuthoredPrMarkHandled`: `ok` or a code.
+    AuthoredPrMarkHandledResult {
         request_id: String,
         result: crate::data::authored_prs::wire::AuthoredPrResult<
             crate::data::authored_prs::wire::Done,

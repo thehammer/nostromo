@@ -76,6 +76,7 @@ fn base_row(repo: &str, number: u64, title: &str, group: Group) -> AuthoredPr {
         new_comments: 0,
         unresolved_threads: 0,
         threads_truncated: false,
+        threads_acknowledged: None,
         owner: Owner::unknown(),
         told: None,
         pill: false,
