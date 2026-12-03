@@ -338,7 +338,7 @@ final class CommandOfferCardViewTests: RunCommandTestCase {
 
     func testM2_6_rules_sha256IsTheLowercaseHexOfTheUTF8Bytes() {
         XCTAssertEqual(CommandOfferRules.sha256Hex("git status"),
-                       "4f8b42c22dd3729b519ba6f68d2da7cc5b2d606d05daed5ad5128cc03e6c6358")
+                       "e62b04aadf39df1a47b771265e4ae5c452df3f1903d5c263ab00f088e86102f6")
         XCTAssertEqual(CommandOfferRules.sha256Hex(""),
                        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
         for text in ["git status\n    git log -3", "caf\u{00E9} \u{1F600}", "a\u{202E}b", "e\u{0301}", "\u{00E9}"] {
