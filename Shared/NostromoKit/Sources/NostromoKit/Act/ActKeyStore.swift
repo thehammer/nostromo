@@ -166,6 +166,10 @@ public final class SoftwareActKeyStore: ActKeyStore {
     public var failNextCreate = false
     /// Set to make `load` throw, as a locked phone's Keychain does; the key is still there.
     public var failLoad = false
+    /// Set to make every `load` throw this (a blob CryptoKit will not load, a decode error, ...).
+    public var loadError: Error?
+    /// Errors the next loads throw, one each, then loads succeed again.
+    public var queuedLoadErrors: [Error] = []
 
     public init(key: P256.Signing.PrivateKey? = nil) { self.key = key }
 
@@ -185,6 +189,8 @@ public final class SoftwareActKeyStore: ActKeyStore {
 
     public func load(context: LAContext) throws -> ActSigner? {
         if failLoad { throw ActKeyError.keychain(errSecInteractionNotAllowed) }
+        if !queuedLoadErrors.isEmpty { throw queuedLoadErrors.removeFirst() }
+        if let loadError { throw loadError }
         return key.map { SoftwareSigner(key: $0) }
     }
 

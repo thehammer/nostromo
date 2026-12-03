@@ -306,6 +306,31 @@ final class PeerMarkerTextTests: XCTestCase {
         XCTAssertEqual(marker?.content.line, "ⓘ 2 PRs need attention")
     }
 
+    func testASubscriptionIsDrawnAsTheDaemonsUnderItsOwnTitle() {
+        let content = WakeMarkerText.injectedContext(kind: "subscription", title: "Subscription: standup",
+                                                     text: "standup: calendar.starting_soon", truncated: false)
+        XCTAssertEqual(content.line, "ⓘ Subscription: standup")
+        XCTAssertEqual(content.tooltipLines, ["standup: calendar.starting_soon"])
+        XCTAssertEqual(content.accessibilityLabel, "Subscription: standup. Not typed by you.")
+        XCTAssertTrue(content.accessibilityLabel.hasSuffix("Not typed by you."))
+        XCTAssertEqual(WakeMarkerText.injectedContext(kind: "subscription", title: "", text: "x", truncated: false).line,
+                       "ⓘ Subscription")
+        let marker = WakeMarkerText.injectedTurnMarker(
+            for: .injectedContext(kind: "subscription", title: "Subscriptions: 2 events", text: "x", truncated: false))
+        XCTAssertEqual(marker?.label, "Subscription")
+        XCTAssertEqual(marker?.content.line, "ⓘ Subscriptions: 2 events")
+    }
+
+    func testASubscriptionTitleIsOneCappedLine() {
+        let long = "Subscription: " + String(repeating: "a", count: 400)
+        let capped = WakeMarkerText.injectedContext(kind: "subscription", title: long, text: "x", truncated: false)
+        XCTAssertLessThanOrEqual(capped.line.count, WakeMarkerText.prNoticeTitleLimit + 4)
+        XCTAssertFalse(capped.line.contains("\n"))
+        let multi = WakeMarkerText.injectedContext(kind: "subscription", title: "Subscription: a\nb\u{7}c", text: "x", truncated: false)
+        XCTAssertFalse(multi.line.contains("\n"))
+        XCTAssertTrue(multi.line.hasPrefix("ⓘ Subscription: a"))
+    }
+
     func testASummaryAndAnyOtherKindHaveTheirOwnWords() {
         XCTAssertEqual(WakeMarkerText.injectedContext(kind: "summary", title: "ignored", text: "x", truncated: false).line, "ⓘ Conversation summary")
         for kind in ["other", "", "from_the_future", "Skill", "SUMMARY"] {

@@ -106,6 +106,7 @@ async fn env(verifier: FakePeerVerifier) -> Env {
         pr_routing: false,
         review_wake: false,
         calendar_lead_minutes: None,
+        subscriptions: false,
     });
     attach(&engine, &session_mgr);
     let _publisher = spawn_publisher(

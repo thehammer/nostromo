@@ -51,6 +51,7 @@ struct ActGrantSheet: View {
                 VStack(alignment: .leading, spacing: 16) {
                     Text(ActGrantCopy.title(device: kindName)).font(.title3.weight(.semibold))
                     if let alert = actStore.alert { alertView(alert) }
+                    if let notice = actStore.keyBrokenNotice { brokenKeyView(notice) }
                     countdown
                     keyView(model)
                     if let text = model.statusText {
@@ -126,6 +127,18 @@ struct ActGrantSheet: View {
         }
     }
 
+    private func brokenKeyView(_ notice: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(notice, systemImage: "exclamationmark.triangle.fill")
+                .font(.callout)
+                .foregroundStyle(.red)
+            if actStore.offersWithdraw {
+                WithdrawButton(actStore: actStore)
+                    .buttonStyle(.bordered)
+            }
+        }
+    }
+
     private func allow() {
         working = true
         Task {
@@ -167,14 +180,19 @@ struct ActGrantPresenter: ViewModifier {
     }
 }
 
-/// The key-mismatch alarm, shown across the app: another device confirmed this device's grant.
+/// The key-mismatch alarm, shown across the app: another device confirmed this device's grant. Also
+/// the broken-key message ("can't be used. Withdraw and grant again."), with the same Withdraw.
 struct ActAlarmBanner: View {
     @ObservedObject var actStore: DeviceActStore
 
+    private var text: String? {
+        actStore.alert == .keyMismatch ? ActCopy.anotherDeviceConfirmed : actStore.keyBrokenNotice
+    }
+
     var body: some View {
-        if actStore.alert == .keyMismatch {
+        if let text {
             VStack(alignment: .leading, spacing: 6) {
-                Label(ActCopy.anotherDeviceConfirmed, systemImage: "exclamationmark.triangle.fill")
+                Label(text, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption.weight(.semibold))
                 if actStore.offersWithdraw {
                     WithdrawButton(actStore: actStore)
@@ -214,6 +232,10 @@ struct SendingSettingsSection: View {
             }
             if let alert = actStore.alert {
                 Label(ActGrantCopy.alert(alert), systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+            }
+            if let notice = actStore.keyBrokenNotice {
+                Label(notice, systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.red)
             }
             if actStore.canWithdraw {

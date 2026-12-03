@@ -80,6 +80,8 @@ pub mod review_request;
 mod source;
 mod state;
 pub mod store;
+pub mod subscription;
+mod subscription_reload;
 pub mod terminal_lane;
 mod wiring;
 
@@ -105,9 +107,10 @@ use crate::data::relay_source::relay_event_of;
 use crate::ipc::protocol::ServerMsg;
 use crate::ipc::session_manager::{
     NoticeDelivery, TurnEvent, MOTHER_NOTICE_KEY_PREFIX, PR_NOTICE_KEY_PREFIX,
-    REVIEW_REQUEST_KEY_PREFIX, TERMINAL_FOLLOW_KEY_PREFIX,
+    REVIEW_REQUEST_KEY_PREFIX, SUBSCRIPTION_KEY_PREFIX, TERMINAL_FOLLOW_KEY_PREFIX,
 };
 
+pub use self::subscription_reload::spawn as spawn_subscription_reloader;
 pub use self::wiring::{
     attach, spawn_feed_watcher, spawn_publisher, ManagerPort, PUBLISH_DEBOUNCE, TICK_EVERY,
 };
@@ -263,6 +266,8 @@ pub trait SessionPort: Send + Sync {
     fn withdraw_terminal(&self, _tag: &str) {}
     /// Take back the queued, unwritten review-request message for `tag`.
     fn withdraw_review(&self, _tag: &str) {}
+    /// Take back the queued, unwritten subscription message for `tag`.
+    fn withdraw_subscription(&self, _tag: &str) {}
 }
 
 /// The coalesce key of generation `gen` of `tag`'s notices.
@@ -280,6 +285,11 @@ pub fn review_request_key(tag: &str, gen: u64) -> String {
     format!("{REVIEW_REQUEST_KEY_PREFIX}{tag}#{gen}")
 }
 
+/// The coalesce key of generation `gen` of `tag`'s subscription messages.
+pub fn subscription_key(tag: &str, gen: u64) -> String {
+    format!("{SUBSCRIPTION_KEY_PREFIX}{tag}#{gen}")
+}
+
 /// The coalesce key of generation `gen` of `tag`'s terminal-follow messages.
 pub fn terminal_follow_key(tag: &str, gen: u64) -> String {
     format!("{TERMINAL_FOLLOW_KEY_PREFIX}{tag}#{gen}")
@@ -290,6 +300,7 @@ fn gen_of(key: &str) -> Option<u64> {
     key.strip_prefix(MOTHER_NOTICE_KEY_PREFIX)
         .or_else(|| key.strip_prefix(PR_NOTICE_KEY_PREFIX))
         .or_else(|| key.strip_prefix(REVIEW_REQUEST_KEY_PREFIX))
+        .or_else(|| key.strip_prefix(SUBSCRIPTION_KEY_PREFIX))
         .or_else(|| key.strip_prefix(TERMINAL_FOLLOW_KEY_PREFIX))?
         .rsplit_once('#')?
         .1
@@ -317,6 +328,10 @@ pub struct NoticeConfig {
     /// minutes, `None` when off. Off: no calendar state, nothing stored under
     /// `calendar_announced`.
     pub calendar_lead_minutes: Option<u32>,
+    /// Let a focus subscribe to events in the user's configuration
+    /// (`focus_subscriptions`). Off: no subscription lane, no claims, nothing
+    /// stored under `subscription_focuses`.
+    pub subscriptions: bool,
 }
 
 /// Where an observer of the plane is shown what it watches.
@@ -362,6 +377,7 @@ impl NoticeEngine {
                 config.pr_routing,
                 config.review_wake,
                 config.calendar_lead_minutes,
+                config.subscriptions,
             )),
             clock: config.clock,
             audit: config.audit,
@@ -381,6 +397,17 @@ impl NoticeEngine {
     /// cannot validate is not kept, and nothing is told).
     pub fn set_review_login(&self, login: &str) -> bool {
         self.lock().set_review_login(login)
+    }
+
+    /// The subscriptions the user configured are now `set` (`rejected` entries
+    /// of the configuration were refused). New and changed ones are claimed;
+    /// removed and changed ones are released and what waits for them is taken
+    /// back. A no-op while `NoticeConfig::subscriptions` is off.
+    pub fn set_subscriptions(&self, set: &subscription::SubscriptionSet, rejected: usize) {
+        let now = self.now();
+        let mut st = self.lock();
+        let effects = st.set_subscriptions(set, rejected, now);
+        self.finish(st, effects);
     }
 
     /// Where deliveries go from now on.
@@ -456,20 +483,20 @@ impl NoticeEngine {
     }
 
     /// A fresh read of an account's calendar (Fred's calendar monitor).
-    /// Announces what it makes due to observers; returns what it takes back:
-    /// the subjects of announced instances it shows cancelled, declined or gone
-    /// (`withdrawn`) or at another start (`moved`); nobody acts on them yet. The
-    /// take-back set is computed before anything is announced; a consumer must
-    /// apply it before routing this call's announcements. A no-op while the
-    /// monitor is off.
+    /// Announces what it makes due to observers and the subscriptions that
+    /// match; returns what it takes back: the subjects of announced instances
+    /// it shows cancelled, declined or gone (`withdrawn`) or at another start
+    /// (`moved`). The subscription lane has already taken back what waited
+    /// about them, before this call's announcements were routed. A no-op while
+    /// the monitor is off.
     pub fn calendar_read(
         &self,
         read: calendar_source::CalendarRead,
     ) -> calendar_source::ReadOutcome {
         let now = self.now();
         let mut st = self.lock();
-        let (shown, outcome) = st.calendar_read(read, now);
-        self.finish(st, Vec::new());
+        let (effects, shown, outcome) = st.calendar_read(read, now);
+        self.finish(st, effects);
         self.show(shown);
         outcome
     }
@@ -764,10 +791,11 @@ impl NoticeEngine {
             self.changes.send_modify(|v| *v = v.wrapping_add(1));
         }
         for LaneEffect { lane, effect } in effects {
-            let (pr, terminal, review) = (
+            let (pr, terminal, review, subscription) = (
                 lane == pr_notice::PR_LANE,
                 lane == terminal_lane::TERMINAL_LANE,
                 lane == review_request::REVIEW_LANE,
+                lane == subscription::SUBSCRIPTION_LANE,
             );
             match effect {
                 Effect::Withdraw { actor: tag } => {
@@ -778,6 +806,8 @@ impl NoticeEngine {
                             port.withdraw_terminal(&tag);
                         } else if review {
                             port.withdraw_review(&tag);
+                        } else if subscription {
+                            port.withdraw_subscription(&tag);
                         } else {
                             port.withdraw(&tag);
                         }
@@ -795,6 +825,8 @@ impl NoticeEngine {
                         terminal_follow_key(&tag, gen)
                     } else if review {
                         review_request_key(&tag, gen)
+                    } else if subscription {
+                        subscription_key(&tag, gen)
                     } else {
                         notice_key(&tag, gen)
                     };

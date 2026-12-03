@@ -155,6 +155,13 @@ final class ActTestTime {
 
 // MARK: - The rig
 
+/// `UIApplication.isProtectedDataAvailable`, by hand: what the store is told when it asks.
+@MainActor
+final class ActProtectedDataFlag {
+    var isAvailable: Bool
+    init(isAvailable: Bool = true) { self.isAvailable = isAvailable }
+}
+
 /// Everything `DaemonStore` wires for Act, with the software pieces and the fakes above.
 @MainActor
 final class ActRig {
@@ -173,14 +180,27 @@ final class ActRig {
     let client: DeviceActClient
     let store: DeviceActStore
     let credential: DeviceCredential
+    private let protectedDataFlag: ActProtectedDataFlag
+
+    /// Whether the phone says protected data is available now (the phone is unlocked). A test moves it
+    /// by hand; to tell the store protected data has just become available, also send on `protectedData`.
+    var protectedDataAvailableNow: Bool {
+        get { protectedDataFlag.isAvailable }
+        set { protectedDataFlag.isAvailable = newValue }
+    }
 
     /// `hasKey`: the key store holds this device's key (otherwise it is empty). `active`: the app's
     /// scene phase is `.active` (otherwise it is left at the session's `.inactive` default).
+    /// `keyReadable: false`: every read fails as a locked phone's Keychain does. `loadError`: every read
+    /// fails with this instead (from the first, the store's own at launch included).
     init(hasKey: Bool = true, connected: Bool = true, features: Set<String> = ["act"], active: Bool = true,
-         deviceName: String = "Ada's iPhone", hasCredential: Bool = true, keyReadable: Bool = true) {
+         deviceName: String = "Ada's iPhone", hasCredential: Bool = true, keyReadable: Bool = true,
+         protectedDataAvailable: Bool = true, loadError: Error? = nil) {
         let key = P256.Signing.PrivateKey()
         let keys = SoftwareActKeyStore(key: hasKey ? key : nil)
         keys.failLoad = !keyReadable
+        keys.loadError = loadError
+        let protectedDataFlag = ActProtectedDataFlag(isAvailable: protectedDataAvailable)
         let transport = ActFakeTransport()
         transport.connectedSubject.send(connected)
         transport.features = features
@@ -197,9 +217,11 @@ final class ActRig {
                                    authenticator: authenticator, clock: clock,
                                    credential: { hasCredential ? credential : nil },
                                    protectedDataAvailable: protectedData.eraseToAnyPublisher(),
+                                   isProtectedDataAvailable: { [protectedDataFlag] in protectedDataFlag.isAvailable },
                                    now: { [time] in time.date })
         if active { session.scenePhaseChanged(to: .active) }
         self.protectedData = protectedData
+        self.protectedDataFlag = protectedDataFlag
         self.privateKey = key
         self.transport = transport
         self.keyStore = keys

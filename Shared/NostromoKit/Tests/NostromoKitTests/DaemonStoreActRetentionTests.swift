@@ -114,6 +114,48 @@ final class DaemonStoreActRetentionTests: XCTestCase {
         XCTAssertTrue(recent === opened.last)
     }
 
+    // Guard: eviction prefers a chat with nothing in flight (`DaemonStore.retain` looks at
+    // `hasUnfinished`): the oldest chat still waiting for its message's outcome is kept, and a chat
+    // whose messages were all answered is let go instead.
+    func testTheChatWithAMessageStillInFlightOutlivesOlderAnsweredOnesBeyondTheBound() async throws {
+        let rig = try await makeRig()
+        var opened: [HostedChatActions] = []
+        var ids: [String] = []
+        for index in 1...(DaemonStore.maxRetainedChats + 1) {
+            let (actions, id) = try await open(rig, tag: "cody-\(index)", text: "words \(index)")
+            opened.append(actions)
+            ids.append(id)
+            if index > 1 { await result(rig, id, .delivered) }   // only the oldest is left in flight
+        }
+        _ = rig.store.hostedChatActions(host: "studio", tag: "cody-last")
+
+        XCTAssertEqual(rig.store.retainedChatCount, DaemonStore.maxRetainedChats)
+        let inFlight = rig.store.hostedChatActions(host: "studio", tag: "cody-1")
+        XCTAssertTrue(inFlight === opened[0], "the chat with a message in flight was kept")
+        XCTAssertEqual(inFlight.messages.first?.state, .sending)
+        await result(rig, ids[0], .delivered)
+        XCTAssertEqual(inFlight.messages.first?.state, .delivered, "its late outcome still lands")
+        let answered = rig.store.hostedChatActions(host: "studio", tag: "cody-2")
+        XCTAssertFalse(answered === opened[1], "the oldest chat with nothing in flight was let go")
+    }
+
+    // Guard: the bound holds when every kept chat has a message in flight: the oldest is let go.
+    func testWhenEveryChatHasAMessageInFlightTheOldestIsLetGoBeyondTheBound() async throws {
+        let rig = try await makeRig()
+        var opened: [HostedChatActions] = []
+        for index in 1...(DaemonStore.maxRetainedChats + 1) {
+            let (actions, _) = try await open(rig, tag: "cody-\(index)", text: "words \(index)")
+            opened.append(actions)
+        }
+        _ = rig.store.hostedChatActions(host: "studio", tag: "cody-last")
+
+        XCTAssertEqual(rig.store.retainedChatCount, DaemonStore.maxRetainedChats)
+        let next = rig.store.hostedChatActions(host: "studio", tag: "cody-2")
+        XCTAssertTrue(next === opened[1], "the second oldest is kept")
+        let oldest = rig.store.hostedChatActions(host: "studio", tag: "cody-1")
+        XCTAssertFalse(oldest === opened[0], "the oldest is let go")
+    }
+
     func testWipingEverythingLetsGoOfTheRetainedChatsToo() async throws {
         let rig = try await makeRig()
         let (first, _) = try await open(rig, tag: "cody-1", text: "first words")
