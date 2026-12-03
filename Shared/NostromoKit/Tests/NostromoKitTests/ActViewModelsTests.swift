@@ -183,6 +183,24 @@ final class ActViewModelsTests: XCTestCase {
         XCTAssertEqual(notice(.noAct, reason: "Face ID is off", mismatch: true), ActCopy.anotherDeviceConfirmed)
     }
 
+    // Guard: the composer shows the store's broken-key reason verbatim (`actDisabledReason` is passed
+    // through for `.noAct`), so the operator is told to Withdraw and grant again, not "not available".
+    func testNoticeForABrokenKeyShowsTheUnusableKeySentenceExactly() {
+        let reason = ActCopy.keyUnusable(device: "iPhone")
+
+        XCTAssertEqual(reason, "This iPhone's signing key can't be used. Withdraw and grant again.")
+        XCTAssertEqual(notice(.noAct, reason: reason), "This iPhone's signing key can't be used. Withdraw and grant again.")
+        XCTAssertNotEqual(notice(.noAct, reason: reason), ActCopy.sendingNotAvailable(device: "iPhone"))
+    }
+
+    // Guard: the mismatch alarm outranks the broken-key reason in the composer (`mismatch` is checked
+    // before the reason), as it does in the store.
+    func testMismatchBeatsTheBrokenKeyReason() {
+        let reason = ActCopy.keyUnusable(device: "iPhone")
+
+        XCTAssertEqual(notice(.noAct, reason: reason, mismatch: true), "Another device confirmed this grant")
+    }
+
     func testMismatchBeatsAPrimaryThatDoesNotServeAct() {
         XCTAssertEqual(notice(.noAct, mismatch: true, primaryServesAct: false), ActCopy.anotherDeviceConfirmed)
     }

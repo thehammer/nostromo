@@ -20,6 +20,9 @@
 //!   the focus that claimed the PR, and told in the PR lane.
 //! - `review_request_tests.rs`: a review requested of the user, told to the
 //!   built-in Perri focus in a lane of its own.
+//! - `subscription_tests.rs`: a focus's own subscriptions to events on the
+//!   plane (a calendar entry starting soon), told with the user's standing
+//!   instruction in a lane of their own.
 //! - `terminal_lane_tests.rs`: terminal follow through the plane.
 //! - `told_once_tests.rs`: a message the session already wrote is never
 //!   offered again while its echo is pending (job and PR lanes).
@@ -61,6 +64,8 @@ mod pr_routing_tests;
 mod pr_state_tests;
 #[path = "review_request_tests.rs"]
 mod review_request_tests;
+#[path = "subscription_tests.rs"]
+mod subscription_tests;
 #[path = "terminal_lane_tests.rs"]
 mod terminal_lane_tests;
 #[path = "told_once_tests.rs"]
@@ -118,6 +123,7 @@ struct FakePort {
     withdrawn: Mutex<Vec<String>>,
     withdrawn_prs: Mutex<Vec<String>>,
     withdrawn_reviews: Mutex<Vec<String>>,
+    withdrawn_subscriptions: Mutex<Vec<String>>,
     withdrawn_terminals: Mutex<Vec<String>>,
     replies: Mutex<HashMap<String, Reply>>,
 }
@@ -168,6 +174,13 @@ impl SessionPort for FakePort {
         self.withdrawn_reviews.lock().unwrap().push(tag.to_owned());
     }
 
+    fn withdraw_subscription(&self, tag: &str) {
+        self.withdrawn_subscriptions
+            .lock()
+            .unwrap()
+            .push(tag.to_owned());
+    }
+
     fn withdraw_terminal(&self, tag: &str) {
         self.withdrawn_terminals
             .lock()
@@ -193,6 +206,12 @@ struct Rig {
     review_login: Option<&'static str>,
     /// `NoticeConfig::calendar_lead_minutes`, kept across a [`Rig::restart`].
     calendar_lead: Option<u32>,
+    /// `NoticeConfig::subscriptions`, kept across a [`Rig::restart`].
+    subscriptions: bool,
+    /// The user's `config.toml` text holding `[[subscriptions]]`, resolved and
+    /// told to the engine (`set_subscriptions`) each time it is built; `None`:
+    /// the engine is never told.
+    subscription_toml: Option<String>,
 }
 
 /// The user's GitHub login in the review-request rigs.
@@ -257,11 +276,57 @@ impl Rig {
     /// `review`: `None` keeps the review lane off; `Some(login)` turns it on
     /// and tells the engine `login`, when there is one.
     fn build(persist: bool, pr_routing: bool, review: Option<Option<&'static str>>) -> Rig {
-        Self::build_all(persist, pr_routing, review, None)
+        Self::build_all(persist, pr_routing, review, None, false)
     }
 
     fn build_with_calendar(persist: bool, calendar_lead: Option<u32>) -> Rig {
-        Self::build_all(persist, false, None, calendar_lead)
+        Self::build_all(persist, false, None, calendar_lead, false)
+    }
+
+    /// Fred's calendar monitor on (lead 15 minutes) and the user's
+    /// `config.toml` `toml`, resolved into subscriptions and told to the engine
+    /// (also after a [`Rig::restart`]). `flag`: `NoticeConfig::subscriptions`;
+    /// off, the engine must ignore the subscriptions it is told.
+    fn subscribed(persist: bool, flag: bool, toml: &str) -> Rig {
+        let mut rig = Self::build_all(persist, false, None, Some(15), flag);
+        rig.subscription_toml = Some(toml.to_owned());
+        rig.apply_subscriptions();
+        rig
+    }
+
+    /// [`Rig::with_calendar`] (lead 15) with the subscriptions of `toml` on.
+    fn with_subscriptions(toml: &str) -> Rig {
+        Self::subscribed(false, true, toml)
+    }
+
+    /// [`Rig::with_subscriptions`] with a store file.
+    fn with_subscriptions_and_store(toml: &str) -> Rig {
+        Self::subscribed(true, true, toml)
+    }
+
+    /// A store-backed rig that is given `toml`, with the flag off.
+    fn with_subscriptions_flag_off(toml: &str) -> Rig {
+        Self::subscribed(true, false, toml)
+    }
+
+    /// The subscriptions `toml` holds are what the user's config now says.
+    fn set_subscriptions_toml(&mut self, toml: &str) {
+        self.subscription_toml = Some(toml.to_owned());
+        self.apply_subscriptions();
+    }
+
+    /// Resolve the user's TOML and tell the engine, as the daemon does at
+    /// startup and whenever the config changes.
+    fn apply_subscriptions(&self) {
+        let Some(text) = self.subscription_toml.as_deref() else {
+            return;
+        };
+        let doc: toml::Value = toml::from_str(text).expect("the test config parses");
+        let raw = doc.get("subscriptions");
+        let (set, _warnings) = super::subscription::resolve(raw);
+        let given = raw.and_then(|v| v.as_array()).map_or(0, Vec::len);
+        let rejected = given.saturating_sub(set.subscriptions().len());
+        self.engine.set_subscriptions(&set, rejected);
     }
 
     fn build_all(
@@ -269,6 +334,7 @@ impl Rig {
         pr_routing: bool,
         review: Option<Option<&'static str>>,
         calendar_lead: Option<u32>,
+        subscriptions: bool,
     ) -> Rig {
         let dir = tempfile::tempdir().expect("tempdir");
         let clock = ManualClock::new(T0);
@@ -283,6 +349,7 @@ impl Rig {
             review_wake,
             review_login,
             calendar_lead,
+            subscriptions,
         );
         Rig {
             dir,
@@ -294,9 +361,12 @@ impl Rig {
             review_wake,
             review_login,
             calendar_lead,
+            subscriptions,
+            subscription_toml: None,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn engine(
         dir: &tempfile::TempDir,
         clock: &ManualClock,
@@ -305,6 +375,7 @@ impl Rig {
         review_wake: bool,
         review_login: Option<&'static str>,
         calendar_lead: Option<u32>,
+        subscriptions: bool,
     ) -> (Arc<NoticeEngine>, Arc<FakePort>) {
         let audit = MotherAudit::open(&dir.path().join("audit").join("mother.jsonl"))
             .expect("open the mother audit");
@@ -315,6 +386,7 @@ impl Rig {
             pr_routing,
             review_wake,
             calendar_lead_minutes: calendar_lead,
+            subscriptions,
         });
         if let Some(login) = review_login {
             engine.set_review_login(login);
@@ -337,6 +409,8 @@ impl Rig {
             review_wake,
             review_login,
             calendar_lead,
+            subscriptions,
+            subscription_toml,
         } = self;
         drop(engine);
         let (engine, port) = Self::engine(
@@ -347,8 +421,9 @@ impl Rig {
             review_wake,
             review_login,
             calendar_lead,
+            subscriptions,
         );
-        Rig {
+        let rig = Rig {
             dir,
             clock,
             engine,
@@ -358,7 +433,17 @@ impl Rig {
             review_wake,
             review_login,
             calendar_lead,
-        }
+            subscriptions,
+            subscription_toml,
+        };
+        rig.apply_subscriptions();
+        rig
+    }
+
+    /// [`Rig::restart`], with the user's config now holding `toml`.
+    fn restart_with_subscriptions(mut self, toml: &str) -> Rig {
+        self.subscription_toml = Some(toml.to_owned());
+        self.restart()
     }
 
     /// [`Rig::restart`], with PR routing set to `pr_routing` this time.

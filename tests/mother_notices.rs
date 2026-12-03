@@ -152,6 +152,7 @@ impl E2e {
             pr_routing: false,
             review_wake: false,
             calendar_lead_minutes: None,
+            subscriptions: false,
         });
         attach(&engine, &sessions);
         E2e {
