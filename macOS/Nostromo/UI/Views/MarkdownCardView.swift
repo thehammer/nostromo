@@ -1155,9 +1155,10 @@ final class MarkdownCardView: NSView, NSTextViewDelegate {
     private static func makeLinkHoverLabel() -> NSTextField {
         let label = NSTextField(labelWithString: "")
         // Wraps by character and never truncates: the end of a long host is what the operator needs most.
-        label.lineBreakMode = .byCharWrapping
+        // (`wraps` resets the line break mode, so it comes first.)
         label.cell?.wraps = true
         label.cell?.isScrollable = false
+        label.lineBreakMode = .byCharWrapping
         label.maximumNumberOfLines = 0
         label.alignment = .left
         label.wantsLayer = true
@@ -1341,61 +1342,68 @@ final class CodeCopyButton: NSButton {
 
 // MARK: - MarkdownCardTextView
 
-/// The card's text view: a plain `NSTextView` that cannot be made to load a link.
+/// The card's text view: an `NSTextView` that cannot be made to load a link.
 ///
 /// - A force click or three-finger tap (`quickLook(with:)`) and Look Up (`showDefinition`) on a link
 ///   would preview the page: a load of the target with no gate and no sheet. Neither does anything here.
 /// - AppKit's own "Open Link" menu item opens through `clicked(onLink:)` with the menu's event, which the
-///   person-only gate refuses (silently). On a link, that item is replaced by one that opens through the
-///   same gate with a context-menu pick (the mismatch sheet still applies). "Copy Link" is left alone: it
-///   copies the real target.
-final class MarkdownCardTextView: NSTextView {
+///   person-only gate refuses (silently). On a link, the menu gets one Open Link of ours instead, which
+///   opens through the same gate with a context-menu pick (the mismatch sheet still applies). "Copy Link"
+///   is left alone: it copies the real target.
+///
+/// App-control and the QA checks identify the transcript's text by the class name `NSTextView`
+/// (`docs/app-control.md`), so the class is named exactly that, inside `CardTextViews` so it cannot be
+/// mistaken for AppKit's anywhere else: `String(describing: type(of:))` still reads "NSTextView".
+typealias MarkdownCardTextView = CardTextViews.NSTextView
 
-    /// Open Link chosen from the context menu: the link's value and a character index in it.
-    var onOpenLink: ((_ link: Any, _ index: Int) -> Void)?
+enum CardTextViews {
+    final class NSTextView: AppKit.NSTextView {
+        /// Open Link chosen from the context menu: the link's value and a character index in it.
+        var onOpenLink: ((_ link: Any, _ index: Int) -> Void)?
 
-    override func quickLook(with event: NSEvent) {}
+        override func quickLook(with event: NSEvent) {}
 
-    override func showDefinition(for attrString: NSAttributedString?, at textBaselineOrigin: NSPoint) {
-        guard !hasLink(attrString), !selectionTouchesLink(selectedRange()) else { return }
-        super.showDefinition(for: attrString, at: textBaselineOrigin)
-    }
-
-    override func menu(for event: NSEvent) -> NSMenu? {
-        let menu = super.menu(for: event)
-        guard let menu, let hit = linkHit(atViewPoint: convert(event.locationInWindow, from: nil)) else { return menu }
-        // AppKit may or may not offer its own Open Link here; either way the menu gets exactly one, ours, first.
-        for (position, item) in menu.items.enumerated().reversed() where item.isOpenLinkItem { menu.removeItem(at: position) }
-        let own = NSMenuItem(title: "Open Link", action: #selector(openLinkFromMenu(_:)), keyEquivalent: "")
-        own.target = self
-        own.representedObject = LinkChoice(value: hit.value, index: hit.index)
-        menu.insertItem(own, at: 0)
-        return menu
-    }
-
-    private final class LinkChoice: NSObject {
-        let value: Any
-        let index: Int
-        init(value: Any, index: Int) { self.value = value; self.index = index }
-    }
-
-    @objc private func openLinkFromMenu(_ sender: NSMenuItem) {
-        guard let choice = sender.representedObject as? LinkChoice else { return }
-        onOpenLink?(choice.value, choice.index)
-    }
-
-    private func hasLink(_ text: NSAttributedString?) -> Bool {
-        guard let text, text.length > 0 else { return false }
-        var found = false
-        text.enumerateAttribute(.link, in: NSRange(location: 0, length: text.length)) { value, _, stop in
-            if value != nil { found = true; stop.pointee = true }
+        override func showDefinition(for attrString: NSAttributedString?, at textBaselineOrigin: NSPoint) {
+            guard !hasLink(attrString), !selectionTouchesLink(selectedRange()) else { return }
+            super.showDefinition(for: attrString, at: textBaselineOrigin)
         }
-        return found
-    }
 
-    private func selectionTouchesLink(_ range: NSRange) -> Bool {
-        guard let textStorage, range.location != NSNotFound, NSMaxRange(range) <= textStorage.length else { return false }
-        return hasLink(textStorage.attributedSubstring(from: range))
+        override func menu(for event: NSEvent) -> NSMenu? {
+            let menu = super.menu(for: event)
+            guard let menu, let hit = linkHit(atViewPoint: convert(event.locationInWindow, from: nil)) else { return menu }
+            // AppKit may or may not offer its own Open Link here; either way the menu gets exactly one, ours, first.
+            for (position, item) in menu.items.enumerated().reversed() where item.isOpenLinkItem { menu.removeItem(at: position) }
+            let own = NSMenuItem(title: "Open Link", action: #selector(openLinkFromMenu(_:)), keyEquivalent: "")
+            own.target = self
+            own.representedObject = LinkChoice(value: hit.value, index: hit.index)
+            menu.insertItem(own, at: 0)
+            return menu
+        }
+
+        private final class LinkChoice: NSObject {
+            let value: Any
+            let index: Int
+            init(value: Any, index: Int) { self.value = value; self.index = index }
+        }
+
+        @objc private func openLinkFromMenu(_ sender: NSMenuItem) {
+            guard let choice = sender.representedObject as? LinkChoice else { return }
+            onOpenLink?(choice.value, choice.index)
+        }
+
+        private func hasLink(_ text: NSAttributedString?) -> Bool {
+            guard let text, text.length > 0 else { return false }
+            var found = false
+            text.enumerateAttribute(.link, in: NSRange(location: 0, length: text.length)) { value, _, stop in
+                if value != nil { found = true; stop.pointee = true }
+            }
+            return found
+        }
+
+        private func selectionTouchesLink(_ range: NSRange) -> Bool {
+            guard let textStorage, range.location != NSNotFound, NSMaxRange(range) <= textStorage.length else { return false }
+            return hasLink(textStorage.attributedSubstring(from: range))
+        }
     }
 }
 

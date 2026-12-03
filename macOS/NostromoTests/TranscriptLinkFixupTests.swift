@@ -660,6 +660,14 @@ final class TranscriptLinkMenuAndPreviewTests: TranscriptLinkFixupTestCase {
                           "a force click on a link would preview the page with no gate")
     }
 
+    /// App-control and the QA checks find the transcript's text by the class name "NSTextView"
+    /// (docs/app-control.md), so the card's own subclass must still report as that.
+    func testTheCardsTextViewStillReportsAsNSTextViewToAppControl() {
+        let r = rig(honest)
+        XCTAssertEqual(String(describing: type(of: r.card.linkTextView)), "NSTextView")
+        XCTAssertFalse(type(of: r.card.linkTextView) == NSTextView.self, "it is the card's subclass, not AppKit's class")
+    }
+
     func testAForceClickOverALinkOpensNothingAndDoesNotCrash() throws {
         let r = rig(honest)
         let point = try XCTUnwrap(r.card.pointInLink(0))
