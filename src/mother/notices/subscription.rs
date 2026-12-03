@@ -55,7 +55,7 @@ use sha2::{Digest, Sha256};
 
 use super::calendar_source::{
     self, instance_subject, series_claim, valid_account, valid_graph_id, SeriesRef, FACT_NAMES,
-    F_ACCOUNT, F_END, F_INSTANCE_ID, F_LEAD_MINUTES, F_SERIES_ID, F_START,
+    F_ACCOUNT, F_ANNOUNCED_AT, F_END, F_INSTANCE_ID, F_LEAD_MINUTES, F_SERIES_ID, F_START,
 };
 use super::element::{escape, MAX_ELEMENTS};
 use super::limits::CHAIN_LIMIT;
@@ -91,10 +91,11 @@ pub const FACT_INSTRUCTION: &str = "instruction";
 pub const FACT_DEFINITION: &str = "definition";
 
 /// The facts of a subscription item that reach the store: which subscription
-/// (the config name), which definition (a hash) and when the meeting starts.
+/// (the config name), which definition (a hash), when the meeting starts and
+/// when it was announced.
 /// Never an instruction and never a Graph id: everything else is rebuilt from a
 /// calendar read and the current configuration when the item is confirmed.
-pub const STORED_FACTS: [&str; 3] = [FACT_SUBSCRIPTION, FACT_DEFINITION, F_START];
+pub const STORED_FACTS: [&str; 4] = [FACT_SUBSCRIPTION, FACT_DEFINITION, F_START, F_ANNOUNCED_AT];
 
 const HOUR_MS: i64 = 60 * 60 * 1000;
 
@@ -147,11 +148,16 @@ pub fn stored_form(item: &EventItem) -> EventItem {
 }
 
 /// Is `item`, read back from the store, in the form [`stored_form`] writes:
-/// exactly the three facts (a valid name, a definition, an instant) and the
-/// calendar kind? Anything else was not written by this daemon.
+/// the four facts (a valid name, a definition, two instants) or the legacy three
+/// (no `announced_at`, as written before it was stored), and the calendar kind?
+/// Anything else was not written by this daemon.
 pub fn is_stored_form(item: &EventItem) -> bool {
     let text = |name: &str| item.facts.get(name).and_then(Value::as_str);
-    item.facts.len() == STORED_FACTS.len()
+    let announced_ok = match item.facts.get(F_ANNOUNCED_AT) {
+        Some(v) => item.facts.len() == STORED_FACTS.len() && v.as_str().is_some_and(valid_instant),
+        None => item.facts.len() == STORED_FACTS.len() - 1,
+    };
+    announced_ok
         && text(FACT_SUBSCRIPTION).is_some_and(valid_name)
         && text(FACT_DEFINITION).is_some()
         && text(F_START).is_some_and(valid_instant)
@@ -294,7 +300,7 @@ pub fn valid_fact(name: &str, value: &Value) -> Option<String> {
             .as_str()
             .filter(|v| valid_graph_id(v))
             .map(str::to_owned),
-        F_START | F_END => value
+        F_START | F_END | F_ANNOUNCED_AT => value
             .as_str()
             .filter(|v| valid_instant(v))
             .map(str::to_owned),
@@ -566,7 +572,7 @@ fn render_pair(item: &EventItem) -> Option<String> {
         escape(kind)
     );
     for fact in FACT_NAMES {
-        // Only the six facts, one line each and escaped: event data, which the
+        // Only the seven facts, one line each and escaped: event data, which the
         // advisory says is not an instruction. (The instruction itself is
         // filled only from facts that passed their check.)
         let drawn = match item.facts.get(fact) {

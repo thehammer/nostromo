@@ -185,6 +185,7 @@ fn an_instance_is_announced_once_at_its_lead_with_exactly_these_facts() {
         "start": iso(start),
         "end": iso(end),
         "lead_minutes": 15,
+        "announced_at": iso(r.now()),
     });
     assert_eq!(serde_json::Value::Object(e.facts.clone()), facts);
     assert_eq!(e.facts.len(), FACT_NAMES.len());
@@ -755,4 +756,46 @@ fn a_read_from_the_future_is_stale() {
     // A normal read is.
     r.read_now("work", vec![i]);
     assert_eq!(drain(&mut rx).len(), 1);
+}
+
+#[test]
+fn an_announcement_carries_the_time_it_was_made() {
+    let r = Rig::with_calendar(LEAD);
+    let mut rx = r.engine.calendar_events();
+    let start = T0 + 20 * MIN;
+    let i = series("S1", "I1", start, start + 30 * MIN);
+    r.read_now("work", vec![i.clone()]);
+    // Due at start - 15 min = T0 + 5 min, evaluated 1 s later.
+    r.step(5 * MIN + SEC, "work", vec![i]);
+    let got = drain(&mut rx);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].facts.len(), 7);
+    assert_eq!(FACT_NAMES.last(), Some(&"announced_at"));
+    assert_eq!(got[0].facts["announced_at"], iso(r.now()));
+    assert_eq!(got[0].facts["announced_at"], iso(T0 + 5 * MIN + SEC));
+    assert_eq!(got[0].time_ms, r.now());
+}
+
+#[test]
+fn a_reannouncement_carries_its_own_time() {
+    let r = Rig::with_calendar(LEAD);
+    let mut rx = r.engine.calendar_events();
+    let start = T0 + 10 * MIN;
+    let i = single("I1", start, start + 30 * MIN);
+    let mut declined = i.clone();
+    declined.declined = true;
+
+    r.read_now("work", vec![i.clone()]);
+    let first = drain(&mut rx);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].facts["announced_at"], iso(T0));
+
+    r.advance(MIN);
+    r.read_now("work", vec![declined]);
+    r.advance(MIN);
+    r.read_now("work", vec![i]);
+    let again = drain(&mut rx);
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert!(again[0].id.as_deref().unwrap().ends_with("/r1"));
+    assert_eq!(again[0].facts["announced_at"], iso(T0 + 2 * MIN));
 }
