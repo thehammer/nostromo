@@ -14,7 +14,7 @@ use crate::mcp::state::McpSharedState;
 use crate::terminal::offers::{OfferArgs, OfferRefusal};
 
 /// The tool's name.
-pub const NAME: &str = "nostromo.offer_command";
+pub const OFFER_COMMAND_NAME: &str = "nostromo.offer_command";
 
 /// The keys a call may carry.
 const KEYS: [&str; 3] = ["command", "note", "replaces"];
@@ -28,7 +28,7 @@ Returns { ok, offer_id, expires_at }. Errors (nothing was offered): invalid_args
 /// The descriptor registered in `tool_descriptors()`.
 pub fn descriptor() -> Value {
     json!({
-        "name": NAME,
+        "name": OFFER_COMMAND_NAME,
         "description": DESCRIPTION,
         "inputSchema": {
             "type": "object",

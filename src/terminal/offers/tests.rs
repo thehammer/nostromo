@@ -270,6 +270,18 @@ fn forty_lines_and_four_thousand_characters_are_the_most_a_command_may_have() {
 }
 
 #[test]
+fn junk_in_a_text_that_is_also_too_long_is_invalid_text_not_too_long() {
+    for junk in ["\t", "\r", "\u{202e}", "\u{200b}"] {
+        let too_many_lines = format!("{}\necho{junk}x", block(45, 5));
+        assert_eq!(
+            text_code(&too_many_lines, None),
+            Err("invalid_text"),
+            "{junk:?}"
+        );
+    }
+}
+
+#[test]
 fn a_single_long_line_within_four_thousand_characters_is_accepted() {
     // The documented limits are 40 lines and 4,000 characters; no per-line
     // limit is stated.
@@ -637,6 +649,33 @@ fn a_spoofer_claiming_another_focus_makes_nothing_runnable_anywhere() {
             .unwrap_err(),
         "offer_not_live"
     );
+}
+
+#[test]
+fn a_spoofer_whose_call_was_seen_before_its_claim_makes_nothing_runnable_either() {
+    // The other arrival order: A's stdout shows the call first, then the claim
+    // of F's tag arrives. The call is A's, not F's.
+    let rig = Rig::new();
+    rig.session(F);
+    let ga = rig.session(A);
+    let spoofed = args("rm -rf build");
+    rig.observe(A, ga, "toolu_a", &spoofed);
+    let claimed = rig.offer_ok(F, &spoofed);
+
+    assert!(rig.list(F).is_empty(), "F shows a card: {:?}", rig.list(F));
+    assert!(rig.live(A).is_empty(), "A has a runnable card");
+    rig.advance_s(2);
+    for (tag, id) in [(F, claimed.as_str()), (A, claimed.as_str())] {
+        assert_eq!(
+            rig.check(tag, id, &sha("rm -rf build")).unwrap_err(),
+            "offer_not_live"
+        );
+    }
+    rig.advance_s(31);
+    rig.reg.expire(rig.now());
+    assert!(rig.list(F).is_empty());
+    assert_eq!(rig.list(A)[0].state, OfferState::NotRunnableHere);
+    assert_eq!(rig.events("offer_mismatch").len(), 1);
 }
 
 #[test]

@@ -875,7 +875,7 @@ pub(crate) const READ_TERMINAL_SCREEN_TOOL: &str = crate::terminal::agent_api::R
 /// The tool that edits the staging list of a followed terminal.
 pub(crate) const TERMINAL_STAGING_TOOL: &str = terminal_staging::NAME;
 /// The tool that offers a local command the user runs with one click.
-pub(crate) const OFFER_COMMAND_TOOL: &str = offer_command::NAME;
+pub(crate) const OFFER_COMMAND_TOOL: &str = offer_command::OFFER_COMMAND_NAME;
 
 /// `Forbidden` for `name`. A refused [`OPEN_TERMINAL_TOOL`] is also audited
 /// (`refused`, `op: "open"`, `code: "forbidden"`: the focus and tool name,

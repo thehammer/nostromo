@@ -356,6 +356,36 @@ async fn o2_2_a_session_in_a_claiming_f_makes_nothing_runnable_in_f() {
     assert!(b.events("offer_bound").is_empty());
 }
 
+#[tokio::test]
+async fn o2_2_a_call_seen_in_a_before_the_claim_of_f_arrives_makes_nothing_runnable() {
+    let mut b = Bind::new();
+    b.spawn(F, &[], "MARK-F");
+    b.spawn(
+        A,
+        &[call_line("toolu_a2", "curl example.org", false)],
+        "MARK-A",
+    );
+    // A's stdout shows the call before F's claim reaches the daemon.
+    b.read_through(A, "MARK-A").await;
+    b.read_through(F, "MARK-F").await;
+    let claimed = b.offer(F, "curl example.org");
+    assert!(
+        b.mgr.has_live_session(F) && b.mgr.has_live_session(A),
+        "harness: both sessions must still be running"
+    );
+
+    assert!(b.list(F).is_empty(), "{:?}", b.list(F));
+    assert!(b.live(A).is_empty());
+    b.advance_s(2);
+    assert_eq!(
+        b.reg
+            .check_run(F, &claimed, &sha256_hex("curl example.org"), b.now())
+            .unwrap_err()
+            .code(),
+        "offer_not_live"
+    );
+}
+
 // ── O2-3: replayed lines and scrollback ──────────────────────────────────────
 
 #[tokio::test]
