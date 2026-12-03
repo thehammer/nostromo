@@ -2,8 +2,9 @@ import XCTest
 import AppKit
 
 // The sidebar inside a real MainLayout in an off-screen 1440x900 window: where the panes start in each
-// state, that the toggle never moves, what is stacked above what, the accessibility surface, Reduce Motion,
-// Reduce Transparency / Increase Contrast, and that the state is remembered per display.
+// state, the floating card (a rounded, shadowed panel inset 6 pt from the window's edges while open and
+// unpinned), that the toggle never moves, what is stacked above what, where a click lands, the accessibility
+// surface, Reduce Motion, Reduce Transparency / Increase Contrast, and that the state is remembered per display.
 
 final class SidebarLayoutTests: XCTestCase {
 
@@ -46,10 +47,18 @@ final class SidebarLayoutTests: XCTestCase {
         var increaseContrast = false
     }
 
-    /// Stands in for the slide animation: the width lands at once, the completion waits for the test.
+    /// Stands in for the slide animation: the constraint lands on its target at once, the completion waits
+    /// for the test. Each call is recorded: the constraint, the constant it had when called, and the target.
     private final class Slides {
+        struct Call {
+            let constraint: NSLayoutConstraint
+            let start: CGFloat
+            let target: CGFloat
+        }
+        var calls: [Call] = []
         var completions: [() -> Void] = []
         lazy var run: (NSLayoutConstraint, CGFloat, @escaping () -> Void) -> Void = { [unowned self] constraint, width, completion in
+            self.calls.append(Call(constraint: constraint, start: constraint.constant, target: width))
             constraint.constant = width
             self.completions.append(completion)
         }
@@ -112,6 +121,39 @@ final class SidebarLayoutTests: XCTestCase {
 
     private func windowRect(_ v: NSView) -> NSRect { v.convert(v.bounds, to: nil) }
 
+    private func assertRect(_ actual: CGRect, _ expected: CGRect, _ what: String = "", accuracy: CGFloat = 0.5,
+                            file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(actual.minX, expected.minX, accuracy: accuracy, "\(what) x", file: file, line: line)
+        XCTAssertEqual(actual.minY, expected.minY, accuracy: accuracy, "\(what) y", file: file, line: line)
+        XCTAssertEqual(actual.width, expected.width, accuracy: accuracy, "\(what) width", file: file, line: line)
+        XCTAssertEqual(actual.height, expected.height, accuracy: accuracy, "\(what) height", file: file, line: line)
+    }
+
+    /// The deepest view under a point given in window coordinates. `hitTest(_:)` takes its point in the
+    /// receiver's superview's coordinates (the window's frame view, for the content view).
+    private func hitView(_ layout: MainLayout, atWindowPoint p: CGPoint) -> NSView? {
+        guard let frameView = layout.superview else {
+            XCTFail("the layout has no superview")
+            return nil
+        }
+        return layout.hitTest(frameView.convert(p, from: nil))
+    }
+
+    private let collapsedState = SidebarState(isOpen: false, isPinned: false)
+    private let pinnedState = SidebarState(isOpen: true, isPinned: true)
+    private let floatingState = SidebarState(isOpen: true, isPinned: false)
+
+    /// A layout whose window opens with this state already restored (no slide runs to get there).
+    private func makeRestoredLayout(_ state: SidebarState, flags: Flags = Flags(), slides: Slides? = nil) -> MainLayout {
+        let defaults = throwawayDefaults()
+        let uuid = "sidebar-restored-\(UUID().uuidString)"
+        SidebarPersistence.save(state, displayUUID: uuid, defaults: defaults)
+        return makeLayout(uuid: uuid, defaults: defaults, flags: flags, slides: slides)
+    }
+
+    /// The floating card as the window sees it: inset 6 pt from the top, bottom and leading edges.
+    private let floatingCard = CGRect(x: 6, y: 6, width: 160, height: 888)
+
     private func descendants<T: NSView>(of root: NSView, _ type: T.Type) -> [T] {
         root.subviews.flatMap { sub -> [T] in
             (sub as? T).map { [$0] + descendants(of: sub, type) } ?? descendants(of: sub, type)
@@ -152,21 +194,92 @@ final class SidebarLayoutTests: XCTestCase {
         XCTAssertEqual(windowRect(layout.sidebar.container).width, 36, accuracy: 0.5)
     }
 
-    func testTheToggleDoesNotMoveWhenTheSidebarCollapsesOrReopens() {
+    func testTheToggleDoesNotMoveWhenTheSidebarCollapsesReopensOrFloats() {
         let layout = makeLayout()
-        let toggle = layout.sidebar.container.toggleButton
+        let container = layout.sidebar.container
+        let toggle = container.toggleButton
         let before = windowRect(toggle)
-        layout.sidebar.toggle(); settle(layout)
-        XCTAssertEqual(windowRect(toggle), before, "after collapse")
-        layout.sidebar.toggle(); settle(layout)
-        XCTAssertEqual(windowRect(toggle), before, "after reopen")
+        assertRect(before, CGRect(x: 6, y: 870, width: 24, height: 24), "pinned, at the start")
+        let sequence: [(open: Bool, pinned: Bool, name: String)] = [
+            (false, false, "collapsed"), (true, true, "pinned"), (true, false, "floating"),
+            (false, false, "collapsed again"), (true, false, "floating again"), (true, true, "pinned again"),
+        ]
+        for step in sequence {
+            setState(layout, open: step.open, pinned: step.pinned)
+            assertRect(windowRect(toggle), before, step.name)
+            assertRect(container.toggleRectInWindow, before, "\(step.name): toggleRectInWindow")
+        }
+    }
+
+    func testThePinButtonDoesNotMoveBetweenPinnedAndFloating() {
+        let layout = makeLayout()
+        let pin = layout.sidebar.container.pinButton
+        let before = windowRect(pin)
+        for (pinned, name) in [(false, "floating"), (true, "pinned again"), (false, "floating again")] {
+            setState(layout, open: true, pinned: pinned)
+            assertRect(windowRect(pin), before, name)
+        }
+    }
+
+    // MARK: The floating card
+
+    func testAnOpenUnpinnedPanelIsARoundedShadowedCardInsetFromTheWindowEdges() {
+        let layout = makeLayout()
+        setState(layout, open: true, pinned: false)
+        let container = layout.sidebar.container
+        assertRect(container.panelRectInWindow, floatingCard, "the card")
+        assertRect(container.panelFrameInSuperview, floatingCard, "the card in the layout's space")
+        XCTAssertTrue(container.isFloating)
+        XCTAssertEqual(container.panelCornerRadius, 12, accuracy: 0.001)
+        XCTAssertTrue(container.showsPanelShadow)
+        XCTAssertFalse(container.showsTrailingBorder, "a floating card has no attached edge to draw")
+        XCTAssertEqual(container.layer?.masksToBounds, false, "the shadow must be allowed outside the container")
+    }
+
+    func testAPinnedPanelStaysAttachedFullHeightSquareAndBordered() {
+        let layout = makeLayout()
+        setState(layout, open: true, pinned: true)
+        let container = layout.sidebar.container
+        assertRect(container.panelRectInWindow, CGRect(x: 0, y: 0, width: 160, height: 900), "the attached panel")
+        assertRect(container.panelFrameInSuperview, CGRect(x: 0, y: 0, width: 160, height: 900), "in the layout's space")
+        XCTAssertFalse(container.isFloating)
+        XCTAssertEqual(container.panelCornerRadius, 0, accuracy: 0.001)
+        XCTAssertFalse(container.showsPanelShadow)
+        XCTAssertTrue(container.showsTrailingBorder)
+        XCTAssertEqual(container.layer?.masksToBounds, true)
+    }
+
+    func testACollapsedSidebarHasNoPanelAndNoShadow() {
+        let layout = makeLayout()
+        setState(layout, open: false, pinned: false)
+        let container = layout.sidebar.container
+        XCTAssertEqual(container.panelRectInWindow, .zero)
+        XCTAssertEqual(container.panelFrameInSuperview, .zero)
+        XCTAssertFalse(container.isFloating)
+        XCTAssertEqual(container.panelCornerRadius, 0, accuracy: 0.001)
+        XCTAssertFalse(container.showsPanelShadow)
+        XCTAssertTrue(container.showsTrailingBorder)
+        XCTAssertEqual(container.layer?.masksToBounds, true)
+        assertRect(windowRect(layout.sidebar.container), CGRect(x: 0, y: 0, width: 36, height: 900), "the column")
+    }
+
+    func testTheFocusListStartsAtTheSurfacesLeadingEdgeInEveryOpenState() {
+        let layout = makeLayout()
+        let list = tabBar(layout)
+        for (pinned, leading) in [(true, CGFloat(0)), (false, CGFloat(6))] {
+            setState(layout, open: true, pinned: pinned)
+            XCTAssertEqual(windowRect(list).minX, leading, accuracy: 0.5, "pinned \(pinned)")
+            XCTAssertEqual(windowRect(list).minX, layout.sidebar.container.panelRectInWindow.minX, accuracy: 0.5,
+                           "pinned \(pinned): the list sits on the panel surface")
+        }
     }
 
     func testAnUnpinnedOpenPanelOverlaysTheContentWithoutMovingIt() {
         let layout = makeLayout()
         layout.sidebar.togglePin()
         assertContentStarts(at: 36, layout)
-        XCTAssertEqual(windowRect(layout.sidebar.container).width, 160, accuracy: 0.5)
+        XCTAssertEqual(windowRect(layout.sidebar.container).width, 166, accuracy: 0.5, "6 pt margin and the 160 pt card")
+        XCTAssertEqual(layout.sidebar.container.panelRectInWindow.width, 160, accuracy: 0.5)
 
         let order = layout.subviews
         let sidebarIndex = order.firstIndex(of: layout.sidebar.container)!
@@ -195,6 +308,115 @@ final class SidebarLayoutTests: XCTestCase {
             let topGap = layout.window!.contentView!.bounds.height - windowRect(list).maxY
             XCTAssertEqual(topGap, 36, accuracy: 0.5, "pinned \(pinned)")
         }
+    }
+
+    // MARK: The floating card's geometry (no views)
+
+    private let h: CGFloat = 900
+
+    private func regionsHolding(_ point: CGPoint, _ state: SidebarState, height: CGFloat = 900) -> Int {
+        SidebarMetrics.hitRegions(state, containerHeight: height).filter { $0.contains(point) }.count
+    }
+
+    /// Whether a mouse-down at `point` (window coordinates, the container at the window's origin) closes the
+    /// panel, exempting what the panel exempts: its surface and the toggle.
+    private func closes(_ state: SidebarState, at point: CGPoint, sameWindow: Bool = true, sheet: Bool = false) -> Bool {
+        SidebarClickOutside.shouldClose(
+            state: state, eventInThisWindow: sameWindow, pointInWindow: point,
+            exemptRects: [SidebarMetrics.panelRect(state, containerHeight: h), SidebarMetrics.toggleRect(containerHeight: h)],
+            sheetAttached: sheet)
+    }
+
+    func testOnlyTheOpenUnpinnedPanelFloats() {
+        XCTAssertTrue(SidebarMetrics.floats(floatingState))
+        XCTAssertFalse(SidebarMetrics.floats(pinnedState))
+        XCTAssertFalse(SidebarMetrics.floats(collapsedState))
+        XCTAssertFalse(SidebarMetrics.floats(SidebarState(isOpen: false, isPinned: true)))
+    }
+
+    func testTheFloatingCardsLookIsFixed() {
+        XCTAssertEqual(SidebarMetrics.floatingMargin, 6)
+        XCTAssertEqual(SidebarMetrics.floatingCornerRadius, 12)
+        XCTAssertEqual(SidebarMetrics.floatingShadowRadius, 12)
+        XCTAssertEqual(SidebarMetrics.floatingShadowOpacity, 0.35, accuracy: 0.001)
+        XCTAssertEqual(SidebarMetrics.floatingShadowOffsetX, 4)
+    }
+
+    func testThePanelRectInEachState() {
+        XCTAssertEqual(SidebarMetrics.panelRect(collapsedState, containerHeight: h), .zero)
+        XCTAssertEqual(SidebarMetrics.panelRect(SidebarState(isOpen: false, isPinned: true), containerHeight: h), .zero)
+        XCTAssertEqual(SidebarMetrics.panelRect(pinnedState, containerHeight: h), CGRect(x: 0, y: 0, width: 160, height: 900))
+        XCTAssertEqual(SidebarMetrics.panelRect(floatingState, containerHeight: h), CGRect(x: 6, y: 6, width: 160, height: 888))
+        XCTAssertEqual(SidebarMetrics.panelRect(floatingState, containerHeight: 700), CGRect(x: 6, y: 6, width: 160, height: 688),
+                       "the card follows the window's height")
+    }
+
+    func testTheToggleRectIsTheSameInEveryStateAndFollowsTheTopEdge() {
+        XCTAssertEqual(SidebarMetrics.toggleRect(containerHeight: h), CGRect(x: 6, y: 870, width: 24, height: 24))
+        XCTAssertEqual(SidebarMetrics.toggleRect(containerHeight: 700), CGRect(x: 6, y: 670, width: 24, height: 24))
+    }
+
+    func testTheToggleSitsInsideThePanelWhenItIsOpen() {
+        for state in [pinnedState, floatingState] {
+            XCTAssertTrue(SidebarMetrics.panelRect(state, containerHeight: h).contains(SidebarMetrics.toggleRect(containerHeight: h)),
+                          "\(state)")
+        }
+    }
+
+    func testThePanelHeaderIs36AttachedAndShorterWhenFloating() {
+        XCTAssertEqual(SidebarMetrics.panelHeaderHeight(collapsedState), 36)
+        XCTAssertEqual(SidebarMetrics.panelHeaderHeight(pinnedState), 36)
+        XCTAssertEqual(SidebarMetrics.panelHeaderHeight(floatingState), 30, "so the list still starts 36 pt below the window top")
+    }
+
+    func testTheContainerIsWideEnoughForTheMarginAndTheCardWhenFloating() {
+        XCTAssertEqual(SidebarMetrics.containerWidth(collapsedState), 36)
+        XCTAssertEqual(SidebarMetrics.containerWidth(pinnedState), 160)
+        XCTAssertEqual(SidebarMetrics.containerWidth(floatingState), 166)
+        XCTAssertEqual(SidebarMetrics.contentLeading(pinnedState), 160)
+        XCTAssertEqual(SidebarMetrics.contentLeading(floatingState), 36)
+        XCTAssertEqual(SidebarMetrics.contentLeading(collapsedState), 36)
+    }
+
+    func testOnlyTheCardTheColumnAndTheToggleTakeClicksWhileFloating() {
+        let margin = CGPoint(x: 100, y: 897)
+        XCTAssertEqual(regionsHolding(margin, floatingState), 0, "the strip above the card")
+        XCTAssertEqual(regionsHolding(CGPoint(x: 100, y: 3), floatingState), 0, "the strip below the card")
+        XCTAssertEqual(regionsHolding(CGPoint(x: 165, y: 450), floatingState), 1, "the card's trailing edge")
+        XCTAssertEqual(regionsHolding(CGPoint(x: 167, y: 450), floatingState), 0, "past the container")
+        XCTAssertGreaterThanOrEqual(regionsHolding(CGPoint(x: 100, y: 450), floatingState), 1, "on the card")
+        XCTAssertGreaterThanOrEqual(regionsHolding(CGPoint(x: 18, y: 450), floatingState), 1, "on the column")
+        XCTAssertGreaterThanOrEqual(regionsHolding(CGPoint(x: 18, y: 882), floatingState), 1, "on the toggle")
+    }
+
+    func testTheColumnAndTheToggleTakeClicksWhileCollapsed() {
+        XCTAssertGreaterThanOrEqual(regionsHolding(CGPoint(x: 18, y: 450), collapsedState), 1)
+        XCTAssertGreaterThanOrEqual(regionsHolding(CGPoint(x: 18, y: 882), collapsedState), 1)
+        XCTAssertEqual(regionsHolding(CGPoint(x: 100, y: 450), collapsedState), 0, "beside the column")
+    }
+
+    func testAClickInTheMarginAboveOrBesideTheFloatingCardClosesIt() {
+        XCTAssertTrue(closes(floatingState, at: CGPoint(x: 100, y: 897)), "the top margin")
+        XCTAssertTrue(closes(floatingState, at: CGPoint(x: 100, y: 3)), "the bottom margin")
+        XCTAssertTrue(closes(floatingState, at: CGPoint(x: 200, y: 450)), "the content beside the card")
+    }
+
+    func testAClickOnTheToggleOrTheCardNeverClosesTheFloatingPanel() {
+        XCTAssertFalse(closes(floatingState, at: CGPoint(x: 18, y: 882)), "the toggle")
+        XCTAssertFalse(closes(floatingState, at: CGPoint(x: 100, y: 450)), "the card")
+        XCTAssertFalse(closes(floatingState, at: CGPoint(x: 7, y: 7)), "the card's corner")
+    }
+
+    func testAClickNeverClosesAPinnedOrCollapsedSidebarWhateverItHits() {
+        for state in [pinnedState, collapsedState, SidebarState(isOpen: false, isPinned: true)] {
+            XCTAssertFalse(closes(state, at: CGPoint(x: 100, y: 897)), "\(state) margin")
+            XCTAssertFalse(closes(state, at: CGPoint(x: 500, y: 450)), "\(state) content")
+        }
+    }
+
+    func testAClickInAnotherWindowOrWithASheetUpNeverClosesTheFloatingPanel() {
+        XCTAssertFalse(closes(floatingState, at: CGPoint(x: 100, y: 897), sameWindow: false))
+        XCTAssertFalse(closes(floatingState, at: CGPoint(x: 100, y: 897), sheet: true))
     }
 
     // MARK: Accessibility
@@ -259,6 +481,10 @@ final class SidebarLayoutTests: XCTestCase {
         XCTAssertEqual(layout.sidebar.container.widthConstraint.constant, 160)
         settle(layout)
         XCTAssertEqual(layout.sidebar.container.frame.width, 160, accuracy: 0.5)
+        layout.sidebar.togglePin()   // floating: the 6 pt margin and the 160 pt card
+        XCTAssertEqual(layout.sidebar.container.widthConstraint.constant, 166)
+        settle(layout)
+        XCTAssertEqual(layout.sidebar.container.frame.width, 166, accuracy: 0.5)
     }
 
     func testReduceTransparencyOrIncreaseContrastKeepsTheUnpinnedPanelOpaque() {
@@ -268,9 +494,15 @@ final class SidebarLayoutTests: XCTestCase {
             flags.increaseContrast = ic
             let layout = makeLayout(flags: flags)
             layout.sidebar.togglePin()
+            settle(layout)
             XCTAssertEqual(layout.sidebar.state.mode, .openUnpinned)
-            XCTAssertFalse(layout.sidebar.container.showsGlass, "rt \(rt) ic \(ic)")
-            XCTAssertTrue(layout.sidebar.container.showsOpaquePanelBackground, "rt \(rt) ic \(ic)")
+            let container = layout.sidebar.container
+            XCTAssertFalse(container.showsGlass, "rt \(rt) ic \(ic)")
+            XCTAssertTrue(container.showsOpaquePanelBackground, "rt \(rt) ic \(ic)")
+            // Opaque, but still a floating card: the shape does not depend on what it is filled with.
+            XCTAssertEqual(container.panelCornerRadius, 12, accuracy: 0.001, "rt \(rt) ic \(ic)")
+            XCTAssertTrue(container.showsPanelShadow, "rt \(rt) ic \(ic)")
+            assertRect(container.panelRectInWindow, floatingCard, "rt \(rt) ic \(ic): the card")
         }
     }
 
@@ -442,6 +674,29 @@ final class SidebarLayoutTests: XCTestCase {
         XCTAssertFalse(layout.sidebar.isOpen, "the card that arrived unseen is still new on the next store change")
     }
 
+    /// Driving a real card into a chosen rect is impractical here (the host sizes and places its card), so
+    /// this asks the policy directly, with the rect the controller is meant to use: the card's own frame,
+    /// not the container's, which is wider and taller than what is drawn.
+    func testACardInTheFloatingPanelsMarginsDoesNotYieldButOneUnderTheCardDoes() {
+        let layout = makeLayout()
+        openUnpinned(layout)
+        let container = layout.sidebar.container
+        let panel = container.panelFrameInSuperview
+        assertRect(panel, floatingCard, "precondition: the card")
+
+        let inTopMargin = CGRect(x: 40, y: 894, width: 120, height: 6)
+        let inLeadingMargin = CGRect(x: 0, y: 100, width: 6, height: 200)
+        let underCard = CGRect(x: 100, y: 300, width: 400, height: 200)
+        XCTAssertTrue(container.frame.intersects(inTopMargin), "precondition: the container's own frame covers the margin")
+
+        XCTAssertFalse(SidebarOverlayPolicy.shouldYield(panelRect: panel, cards: [("margin", inTopMargin)], seenAtOpen: []),
+                       "a card only in the top margin is not under the panel")
+        XCTAssertFalse(SidebarOverlayPolicy.shouldYield(panelRect: panel, cards: [("margin", inLeadingMargin)], seenAtOpen: []),
+                       "nor one only in the leading margin")
+        XCTAssertTrue(SidebarOverlayPolicy.shouldYield(panelRect: panel, cards: [("card", underCard)], seenAtOpen: []),
+                      "a card under the card yields")
+    }
+
     // MARK: Closing slide
 
     func testAClosingSlideKeepsTheListDrawnUntilItEnds() {
@@ -477,6 +732,165 @@ final class SidebarLayoutTests: XCTestCase {
         XCTAssertFalse(tabBar(layout).isHiddenOrHasHiddenAncestor)
         assertContentStarts(at: 160, layout)
         XCTAssertEqual(layout.sidebar.container.frame.width, 160, accuracy: 0.5)
+    }
+
+    // MARK: Floating slides
+
+    func testOpeningTheFloatingPanelFromTheColumnSlidesTheCardInFromOffTheLeadingEdge() {
+        let flags = Flags()
+        flags.reduceMotion = false
+        let slides = Slides()
+        let layout = makeRestoredLayout(collapsedState, flags: flags, slides: slides)
+        let container = layout.sidebar.container
+        XCTAssertTrue(slides.calls.isEmpty, "precondition: restoring a state does not slide")
+
+        layout.sidebar.toggle()
+
+        XCTAssertEqual(slides.calls.count, 1)
+        XCTAssertTrue(slides.calls.first?.constraint === container.panelLeadingConstraint, "the card's leading offset slides")
+        XCTAssertEqual(slides.calls.first?.start ?? 0, -166, accuracy: 0.5, "from fully off the leading edge")
+        XCTAssertEqual(slides.calls.first?.target ?? 0, 6, accuracy: 0.5, "to its resting inset")
+        XCTAssertEqual(container.widthConstraint.constant, 166, "the container is as wide as it will be from the start")
+
+        slides.finishAll()
+        settle(layout)
+        XCTAssertFalse(tabBar(layout).isHiddenOrHasHiddenAncestor)
+        XCTAssertTrue(container.showsGlass)
+        assertRect(container.panelRectInWindow, floatingCard, "the card once it has landed")
+        assertContentStarts(at: 36, layout)
+    }
+
+    func testClosingTheFloatingPanelSlidesTheCardOffAndKeepsItDrawnUntilItEnds() {
+        let flags = Flags()
+        flags.reduceMotion = false
+        let slides = Slides()
+        let layout = makeRestoredLayout(floatingState, flags: flags, slides: slides)
+        let container = layout.sidebar.container
+        let list = tabBar(layout)
+        XCTAssertTrue(slides.calls.isEmpty, "precondition: restoring a state does not slide")
+        XCTAssertFalse(list.isHiddenOrHasHiddenAncestor, "precondition: open")
+
+        layout.sidebar.toggle()
+
+        XCTAssertEqual(slides.calls.count, 1)
+        XCTAssertTrue(slides.calls.first?.constraint === container.panelLeadingConstraint)
+        XCTAssertEqual(slides.calls.first?.target ?? 0, -166, accuracy: 0.5, "off the leading edge")
+        XCTAssertFalse(list.isHiddenOrHasHiddenAncestor, "still drawn during the slide")
+        XCTAssertTrue(container.showsGlass, "and so is the glass behind it")
+        XCTAssertEqual(container.widthConstraint.constant, 166, "the container keeps its open width until the slide ends")
+
+        slides.finishAll()
+        XCTAssertTrue(list.isHiddenOrHasHiddenAncestor, "hidden once the slide has ended")
+        XCTAssertFalse(container.showsGlass)
+        XCTAssertEqual(container.widthConstraint.constant, 36)
+        settle(layout)
+        XCTAssertEqual(container.frame.width, 36, accuracy: 0.5)
+        XCTAssertEqual(container.panelRectInWindow, .zero)
+        assertContentStarts(at: 36, layout)
+    }
+
+    func testClosingThenReopeningTheFloatingPanelBeforeTheFirstSlideEndsSettlesOnTheOpenCard() {
+        let flags = Flags()
+        flags.reduceMotion = false
+        let slides = Slides()
+        let layout = makeRestoredLayout(floatingState, flags: flags, slides: slides)
+        let container = layout.sidebar.container
+
+        layout.sidebar.toggle()
+        layout.sidebar.toggle()
+        XCTAssertEqual(slides.completions.count, 2)
+        slides.finishAll()   // the first, superseded slide's completion must not undo the second
+
+        XCTAssertTrue(layout.sidebar.isOpen)
+        XCTAssertFalse(tabBar(layout).isHiddenOrHasHiddenAncestor)
+        XCTAssertTrue(container.showsGlass)
+        XCTAssertEqual(container.widthConstraint.constant, 166)
+        XCTAssertEqual(container.panelLeadingConstraint.constant, 6, accuracy: 0.5)
+        settle(layout)
+        assertRect(container.panelRectInWindow, floatingCard, "the card")
+        assertContentStarts(at: 36, layout)
+    }
+
+    func testWithReduceMotionTheFloatingCardAppearsAndDisappearsAtOnce() {
+        let flags = Flags()
+        flags.reduceMotion = true
+        let slides = Slides()
+        let layout = makeRestoredLayout(collapsedState, flags: flags, slides: slides)
+        let container = layout.sidebar.container
+        let list = tabBar(layout)
+
+        layout.sidebar.toggle()
+        XCTAssertEqual(container.widthConstraint.constant, 166)
+        XCTAssertEqual(container.panelLeadingConstraint.constant, 6, accuracy: 0.5)
+        settle(layout)
+        assertRect(container.panelRectInWindow, floatingCard, "the card")
+        XCTAssertFalse(list.isHiddenOrHasHiddenAncestor)
+
+        layout.sidebar.toggle()
+        XCTAssertEqual(container.widthConstraint.constant, 36)
+        settle(layout)
+        XCTAssertEqual(container.frame.width, 36, accuracy: 0.5)
+        XCTAssertEqual(container.panelRectInWindow, .zero)
+        XCTAssertTrue(list.isHiddenOrHasHiddenAncestor)
+        XCTAssertFalse(container.showsGlass)
+
+        XCTAssertTrue(slides.calls.isEmpty, "nothing slid")
+    }
+
+    func testPinningAndUnpinningAnOpenPanelSnapsWithoutSliding() {
+        let flags = Flags()
+        flags.reduceMotion = false
+        let slides = Slides()
+        let layout = makeRestoredLayout(pinnedState, flags: flags, slides: slides)
+        let container = layout.sidebar.container
+
+        layout.sidebar.togglePin()   // pinned -> floating
+        XCTAssertEqual(container.widthConstraint.constant, 166)
+        XCTAssertEqual(container.panelLeadingConstraint.constant, 6, accuracy: 0.5)
+        settle(layout)
+        assertRect(container.panelRectInWindow, floatingCard, "floating")
+
+        layout.sidebar.togglePin()   // floating -> pinned
+        XCTAssertEqual(container.widthConstraint.constant, 160)
+        XCTAssertEqual(container.panelLeadingConstraint.constant, 0, accuracy: 0.5)
+        settle(layout)
+        assertRect(container.panelRectInWindow, CGRect(x: 0, y: 0, width: 160, height: 900), "pinned")
+
+        XCTAssertTrue(slides.calls.isEmpty, "pinning is a snap, not a slide")
+        XCTAssertTrue(slides.completions.isEmpty)
+    }
+
+    // MARK: Where a click lands
+
+    func testAClickInTheFloatingCardsTopMarginReachesTheContentNotTheSidebar() {
+        let layout = makeLayout()
+        setState(layout, open: true, pinned: false)
+        let hit = hitView(layout, atWindowPoint: CGPoint(x: 100, y: 897))   // 3 pt below the window's top edge
+        XCTAssertNotEqual(hit?.isDescendant(of: layout.sidebar.container), true, "the margin above the card is not the sidebar")
+        let below = hitView(layout, atWindowPoint: CGPoint(x: 100, y: 3))
+        XCTAssertNotEqual(below?.isDescendant(of: layout.sidebar.container), true, "nor is the margin below it")
+        let beside = hitView(layout, atWindowPoint: CGPoint(x: 170, y: 450))   // the card's shadow, past its trailing edge
+        XCTAssertNotEqual(beside?.isDescendant(of: layout.sidebar.container), true, "nor is the shadow beside it")
+    }
+
+    func testAClickOnTheFloatingCardLandsInTheSidebar() {
+        let layout = makeLayout()
+        setState(layout, open: true, pinned: false)
+        for point in [CGPoint(x: 100, y: 450), CGPoint(x: 18, y: 450), CGPoint(x: 18, y: 882)] {
+            let hit = hitView(layout, atWindowPoint: point)
+            XCTAssertEqual(hit?.isDescendant(of: layout.sidebar.container), true, "at \(point)")
+        }
+    }
+
+    func testAClickOnTheCollapsedColumnLandsInTheSidebar() {
+        let layout = makeLayout()
+        setState(layout, open: false, pinned: false)
+        for point in [CGPoint(x: 18, y: 450), CGPoint(x: 18, y: 882), CGPoint(x: 18, y: 3)] {
+            let hit = hitView(layout, atWindowPoint: point)
+            XCTAssertEqual(hit?.isDescendant(of: layout.sidebar.container), true, "at \(point)")
+        }
+        let beside = hitView(layout, atWindowPoint: CGPoint(x: 100, y: 450))
+        XCTAssertNotEqual(beside?.isDescendant(of: layout.sidebar.container), true, "the content beside the column is not the sidebar")
     }
 
     // MARK: Glass
