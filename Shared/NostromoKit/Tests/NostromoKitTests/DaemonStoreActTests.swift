@@ -185,6 +185,22 @@ final class DaemonStoreActTests: XCTestCase {
         XCTAssertEqual(rig.authenticator.callCount, 2)
     }
 
+    // Guard: `scenePhaseChanged(to: .background)` flushes the draft store. iOS may end the process
+    // right after the app is backgrounded, inside the store's write delay, so what was typed must
+    // already be on disk: a store built afresh on the file (the old one "killed") finds it.
+    func testAnUnsentDraftIsOnDiskTheMomentTheAppGoesToTheBackground() throws {
+        let rig = try makeRig()
+        let actions = rig.store.hostedChatActions(host: "studio", tag: "cody-1")
+        actions.draft = "half a thought"
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rig.draftsURL.path),
+                       "typed inside the write delay: not on disk yet")
+
+        rig.store.scenePhaseChanged(to: .background)
+
+        let afterAKill = ActDraftStore(url: rig.draftsURL)
+        XCTAssertEqual(afterAKill.load(host: "studio", tag: "cody-1"), "half a thought")
+    }
+
     // MARK: - Nothing is sent by the wiring itself
 
     func testBuildingTheStoreAndWorkingWithTheActionsObjectSendsNoActVerb() async throws {
