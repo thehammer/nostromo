@@ -765,6 +765,11 @@ class AppStore: ObservableObject {
         // The global staging switch goes to the daemon right after every Subscribe that declares `terminal_staging_ui`.
         client.onStagingUISubscribed = { TerminalStagingStore.shared.resendGlobal() }
         RemoteShellStore.shared.transport = { [client] in client.sendRemoteShell($0) }
+        RunCommandStore.shared.transport = { [client] in client.sendRunCommand($0) }
+        // A result card sits at the end of the focus's newest turn when the run starts.
+        RunCommandStore.shared.anchorProvider = { [weak self] tag in
+            self?.sessionForHealthView(tag: tag)?.turns.last?.id
+        }
         authoredPrsRefreshSender = { [client] in client.sendAuthoredPrsRefresh() }
         authoredPrsDemand.start()
         operatorPresence.start()
@@ -803,6 +808,8 @@ class AppStore: ObservableObject {
                 TerminalSessionStore.shared.connectionChanged(connected)
                 // A daemon restart forgets every staged list: so does the drawer.
                 TerminalStagingStore.shared.connectionChanged(connected)
+                // Run Command results are memory only: dropped with the connection, rebuilt from its snapshot.
+                RunCommandStore.shared.connectionChanged(connected)
                 if connected {
                     // What the New Remote Shell picker offers (read from the user's ECS data per request).
                     RemoteShellStore.shared.requestTargets()
@@ -2098,6 +2105,10 @@ class AppStore: ObservableObject {
             TerminalStagingStore.shared.ingest(list)
         case .terminalStagingUnreadable(let terminalId):
             TerminalStagingStore.shared.listUnreadable(terminalId)
+
+        // Run Command: `RunCommandStore` keeps the runs; the sheet and every window's result cards show them.
+        case .runCommand(let frame):
+            RunCommandStore.shared.ingest(frame)
 
         // Remote shells (2c): the store keeps the vocabulary; `RemoteShellPresenter` shows the sheets.
         case .remoteShellTargets(let targets):

@@ -98,6 +98,10 @@ final class TurnListVirtualizer {
     /// focus's persisted choices). Feeds both the estimate and the height-cache key
     /// (`ToolFoldAdapter.foldDigest`). Nil: no explicit choices, `foldsExpandedByDefault`.
     var foldResolver: ((ChatTurn) -> FoldResolver)?
+    /// What sits at the end of a turn besides its blocks (Run Command result cards): its estimated height
+    /// and a digest of it. The digest joins the height-cache key, so a card appearing, finishing or
+    /// expanding never gets the old height back. Nil: nothing.
+    var trailingContent: ((ChatTurn) -> (height: CGFloat, digest: String))?
     /// Without a `foldResolver`: groups and activity rows open by default (All activity).
     var foldsExpandedByDefault = false
 
@@ -500,14 +504,17 @@ final class TurnListVirtualizer {
     /// digest skips the plan (planning it here as well as in the estimate would double the work
     /// per streamed block): mode, results and holds only.
     func foldDigest(for turn: ChatTurn) -> String {
-        ToolFoldAdapter.foldDigest(turn: turn, shape: turn.isComplete ? foldShape(for: turn) : nil,
-                                   folds: resolver(for: turn), held: foldState(turn).heldOrdinals)
+        let base = ToolFoldAdapter.foldDigest(turn: turn, shape: turn.isComplete ? foldShape(for: turn) : nil,
+                                              folds: resolver(for: turn), held: foldState(turn).heldOrdinals)
+        guard let trailing = trailingContent?(turn), !trailing.digest.isEmpty else { return base }
+        return base + "|" + trailing.digest
     }
 
     private func estimate(_ turn: ChatTurn) -> CGFloat {
         TurnHeightEstimator.estimate(turn, width: width,
                                      folds: resolver(for: turn),
                                      shape: foldShape(for: turn))
+            + (trailingContent?(turn).height ?? 0)
     }
 
     /// The turn's Focus shape: cached for a completed turn, planned afresh for a streaming one

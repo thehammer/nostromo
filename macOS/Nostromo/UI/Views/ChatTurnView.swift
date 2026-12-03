@@ -321,6 +321,12 @@ class ChatTurnView: NSView, TurnIsland, ElapsedTicking {
     /// blocks say so rather than rendering as empty.
     private let contentAvailable: Bool
 
+    /// Run Command result cards anchored to this turn, after its blocks (nil: none). One island, measured
+    /// at the blocks' width like every column.
+    private var runCards: RunCardsStackView?
+    private var runCardsHeight: CGFloat = 0
+    private var runCardsWidthConstraint: NSLayoutConstraint?
+
     /// Fired when a block changes its own height (a tool result expanding), so
     /// `ReplView` re-measures rather than leaving the geometry stale.
     var onIntrinsicHeightChange: (() -> Void)?
@@ -1195,6 +1201,10 @@ class ChatTurnView: NSView, TurnIsland, ElapsedTicking {
             columnWidthConstraints[i].constant = blocksWidth
             columnHeights[i] = Self.measureIsland(view, width: blocksWidth)
         }
+        if let runCards {
+            runCardsWidthConstraint?.constant = blocksWidth
+            runCardsHeight = Self.measureIsland(runCards, width: blocksWidth)
+        }
         invalidateIntrinsicContentSize()
         needsLayout = true
     }
@@ -1214,6 +1224,7 @@ class ChatTurnView: NSView, TurnIsland, ElapsedTicking {
             if i > 0 { height += TurnHeightEstimator.blockSpacing }
             height += blockHeight
         }
+        if runCards != nil { height += TurnHeightEstimator.blockSpacing + runCardsHeight }
         return height + Self.bottomPadding
     }
 
@@ -1479,7 +1490,45 @@ class ChatTurnView: NSView, TurnIsland, ElapsedTicking {
                                               width: blocksWidth, height: columnHeights[i]))
             y += columnHeights[i]
         }
+        if let runCards {
+            y += TurnHeightEstimator.blockSpacing
+            place(runCards, alignmentRect: NSRect(x: Self.blocksLeadingInset, y: y,
+                                                  width: blocksWidth, height: runCardsHeight))
+        }
     }
+
+    // MARK: - Run Command cards
+
+    /// The cards of the operator's own runs that sit at the end of this turn (`RunCommandStore`), or none.
+    /// Re-measures the cards' island only; the owner re-measures the turn (`ReplView.applyFoldChange`).
+    func setRunCards(_ entries: [RunCardEntry]) {
+        if entries.isEmpty {
+            guard let view = runCards else { return }
+            view.removeFromSuperview()
+            runCards = nil
+            runCardsWidthConstraint = nil
+            runCardsHeight = 0
+        } else {
+            let view: RunCardsStackView
+            if let existing = runCards {
+                view = existing
+            } else {
+                view = RunCardsStackView()
+                runCardsWidthConstraint = constrainIsland(view, width: Self.blockWidth(paneWidth: islandWidth))
+                addSubview(view)
+                runCards = view
+            }
+            view.update(entries: entries)
+            if !needsFullRemeasure {
+                runCardsHeight = Self.measureIsland(view, width: Self.blockWidth(paneWidth: islandWidth))
+            }
+        }
+        invalidateIntrinsicContentSize()
+        needsLayout = true
+    }
+
+    /// The cards this turn shows (tests).
+    var runCardViews: [RunResultCardView] { runCards?.cardViews ?? [] }
 
     /// Place one island, from the **alignment** rect the constraints this
     /// replaces would have addressed.

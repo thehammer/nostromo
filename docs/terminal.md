@@ -495,6 +495,22 @@ A run frame reaches **every** connection that declared `run_command_ui`, so ever
 
 **Refusal budgets.** Refused runs are audited with the channel's budget (`MAX_REFUSALS_PER_WINDOW` lines per window, the rest counted). Refusals of the verified app's own requests have a budget apart from those of other local peers, so a flood from an agent's shell cannot push the app's refusals into "counted, not written".
 
+### The Mac app (slice 1b)
+
+**Terminal ▸ Run Command…** (⌥⌘R, next to New Remote Shell…) opens a sheet on the key window's focus (`MainLayout.presentRunCommandSheet(initialText:source:)`; the text and source label are for offered commands, a later slice). It shows the focus name and the directory ⌘T uses (`~` when the focus has none, meaning the daemon's home directory), a multi-line monospaced editor that has the keyboard (no smart quotes or substitutions: the daemon gets the editor's text byte for byte), the line "Runs without a terminal: no input, no prompts. Stops after 30 minutes.", **Run** (⌘Return) and **Cancel** (Escape). While the command runs the sheet shows its output as it arrives (a bounded tail, `RunCommandStore.liveLimit`, so a flood never builds a huge view), a running timer and **Stop**. Closing the sheet does not stop the run. The item is disabled while the app is not connected to the daemon and when the key window is not a main window.
+
+**Wire.** `Data/RunCommandWire.swift` decodes every `run_command_*` frame leniently (pinned by `tests/fixtures/run_command/`); the app's operator `Subscribe` declares `run_command_ui`. `Data/RunCommandStore.swift` keeps the runs in memory only (never logged, never written): at most 20 finished per focus, dropped when the daemon connection drops and rebuilt from the snapshot (`begin` replaces what is held; the set is partial until `end`; a run named in a `run_command_run_error` frame is shown as "This run's output could not be loaded", never silently absent).
+
+**Result cards.** Each run leaves one card in the focus's conversation, at the end of the turn that was newest when the run started (`ChatTurnView`; the turn is re-measured when a card changes, `ReplView.refreshRunCards`). A run whose focus had no turn, or whose turn is no longer loaded, shows in a small stack directly above the queued messages. Collapsed: the first line of the command, the status (`exit 0`, `exit 2`, `stopped`, `timed out`, `could not start`, or "Running" with Stop) and the duration. Expanded: the full command, directory, start time, source ("You"), the output (head, "N lines omitted", tail), **Copy command** and **Copy output**. Output is plain text only (no colour, links or Markdown); the command and directory are shown as typed with invisible and bidi characters made visible. The session in the focus never receives any of it.
+
+**Person-only gate.** Run, Stop (sheet and card), the menu item and ⌥⌘R go through `RunCommandGate` (`TerminalInputGuard.allowsControl`, the one gate): a synthetic key or click, an event app-control marked, a stale event and an Accessibility press with VoiceOver off do nothing, and each is reported with `run_command_refusal_report` (at most one a second per op: `run`, `menu`, `stop`). The QA instance (`SyntheticInputGate.allowsSynthetic`) is allowed through.
+
+**Refusals** are shown in the sheet and nothing starts: `remote_shell_command` shows the daemon's own text (a reminder, not a security control), `run_limit_reached` "3 commands are already running in this focus", every other code a short fixed sentence (`RunCommandRefusalText`). The app has no copy of the remote-shell guard.
+
+**App-control and screenshots** see the fixed text `command output hidden from app-control` in place of the sheet's output and each card's command, directory and output (`docs/app-control.md`); the QA instance reads them.
+
+**Shortcut.** ⌥⌘R was free: no main-menu item, `ShortcutRules` reservation or macOS system shortcut used it. A Show Sidebar shortcut stored as ⌥⌘R (bindable before the item existed) is read as the default, with one log line.
+
 ## Network peers (FND-1)
 
 Every `terminal_*` client frame is `NetworkPolicy::Refused` (`src/ipc/peer.rs`): over TCP it is answered with `requires_secure_connection` before dispatch and audited with `channel: "tcp"`. Every terminal server frame is `ServerClass::LocalOnly`: a TCP peer receives none of them, not even metadata.

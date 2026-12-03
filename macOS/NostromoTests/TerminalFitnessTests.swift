@@ -808,6 +808,30 @@ final class TerminalFitnessTests: XCTestCase {
         XCTAssertEqual(owners, ["New Remote Shell\u{2026}"], "claimed by \(owners)")
     }
 
+    func testTheTerminalMenuHasRunCommandOnOptionCommandR() throws {
+        _ = NSApplication.shared
+        let main = MainMenu.make(target: nil)
+        let terminal = try XCTUnwrap(topLevelMenu("Terminal", in: main), "no top-level Terminal menu").menu
+        let entry = try XCTUnwrap(item("Run Command\u{2026}", in: terminal), "Terminal has no Run Command\u{2026}")
+        XCTAssertEqual(entry.keyEquivalent.lowercased(), "r")
+        XCTAssertEqual(entry.keyEquivalentModifierMask.intersection(.deviceIndependentFlagsMask), [.command, .option])
+        XCTAssertEqual(entry.action, #selector(MainMenuActions.runCommand(_:)))
+    }
+
+    func testOptionCommandRIsClaimedByExactlyOneMenuItemAndItIsRunCommand() throws {
+        _ = NSApplication.shared
+        let main = MainMenu.make(target: nil)
+        func owners(in menu: NSMenu) -> [String] {
+            menu.items.flatMap { entry -> [String] in
+                var found: [String] = []
+                let mask = entry.keyEquivalentModifierMask.intersection(.deviceIndependentFlagsMask)
+                if entry.keyEquivalent.lowercased() == "r", mask == [.command, .option] { found.append(entry.title) }
+                return found + (entry.submenu.map(owners) ?? [])
+            }
+        }
+        XCTAssertEqual(owners(in: main), ["Run Command\u{2026}"], "\u{2325}\u{2318}R is claimed by \(owners(in: main))")
+    }
+
     // MARK: 2d: Paste, Keep open, and the audit-log menu
 
     // Paste's guard, Return = Cancel and Escape are driven for real in `PasteConfirmSheetTests`. Keep open

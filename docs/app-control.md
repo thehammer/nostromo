@@ -197,6 +197,12 @@ show terminal pixels in the real app (`com.hammer.nostromo`, where
   neither a staged command nor its note can reach an agent through app-control (`AppControlAX.isWithheld`).
   The QA instance (the synthetic-input gate relaxed) is unchanged and reads the rows, which is what
   `scripts/qa/terminal-staging.sh` relies on. VoiceOver is unaffected: it uses the system accessibility API.
+- **Run Command output** (the sheet's output area, and every result card's command, directory and output; see
+  `terminal.md` "Run Command (no terminal)") is painted over the same way, labelled
+  `command output hidden from app-control`. In the real app `tree`, `find` and `ax` read each of those regions as one
+  entry with that fixed text and no children, so what the operator ran and what it printed never reach an agent
+  through app-control. A card's own accessibility label carries only its status, never the command. The QA
+  instance is unchanged and reads them. VoiceOver is unaffected.
 - The **Perri review side pane** (the signed-in GitHub/Jira web view at the right edge of a Perri focus) is
   painted over the same way, whole area, labelled `review pane hidden from app-control`. In the real app
   `tree`, `find` and `ax` read it as one entry with that fixed text and no children, so tab titles, the
