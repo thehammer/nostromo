@@ -411,4 +411,146 @@ final class TerminalScreenAccessTests: XCTestCase {
             XCTAssertEqual(AppControlAX.text(of: long, allowsSynthetic: allowsSynthetic), String(repeating: "z", count: 160) + "\u{2026}")
         }
     }
+
+    // MARK: - Run Command: a command's output, and a result card's command, directory and output
+
+    // What a command printed is read on screen only. The sheet's output view and the blocks of a result card
+    // that show the command, the directory and the output are withheld roots like the staged-commands drawer:
+    // in the real app app-control reads one fixed entry for each and nothing below it; the QA build reads them.
+
+    private let runHiddenText = "command output hidden from app-control"
+    private let runSecretCommand = "echo RUN-SECRET-COMMAND-4c1e"
+    private let runSecretDirectory = "/run/secret-dir-4c1e"
+    private let runSecretOutput = "RUN-SECRET-OUTPUT-4c1e\n"
+    private var runSecrets: [String] { ["RUN-SECRET-COMMAND-4c1e", "secret-dir-4c1e", "RUN-SECRET-OUTPUT-4c1e"] }
+
+    private func everyView(under root: NSView) -> [NSView] {
+        [root] + root.subviews.flatMap { everyView(under: $0) }
+    }
+
+    func testTheRunOutputViewAndTheCardsRedactedBlockAreTerminalPixelSourcesWithTheCommandOutputLabel() {
+        let output = RunOutputView()
+        let block = RunCardRedactedView(frame: .zero)
+
+        for source in [output, block] as [TerminalPixelSource] {
+            XCTAssertEqual(source.pixelAreaLabel, runHiddenText)
+        }
+        XCTAssertEqual(RunOutputView.hiddenText, runHiddenText)
+        XCTAssertEqual(AppControlAX.runOutputHiddenText, runHiddenText)
+    }
+
+    func testTheRunOutputViewAndTheCardsRedactedBlockAreWithheldRootsReadingTheFixedText() {
+        let output = RunOutputView()
+        let block = RunCardRedactedView(frame: .zero)
+
+        for root in [output, block] as [NSView] {
+            XCTAssertTrue(AppControlAX.isWithheldRoot(root), "\(type(of: root))")
+            XCTAssertTrue(AppControlAX.isWithheld(root, allowsSynthetic: false), "\(type(of: root))")
+            XCTAssertFalse(AppControlAX.isWithheld(root, allowsSynthetic: true), "\(type(of: root)) in the QA build")
+            XCTAssertEqual(AppControlAX.withheldText(for: root), runHiddenText)
+        }
+    }
+
+    func testEverythingInsideTheRunOutputViewIsWithheldAndReadsTheSameFixedText() {
+        let output = RunOutputView()
+        output.setText(runSecretOutput)
+        let inside = everyView(under: output)
+        XCTAssertGreaterThan(inside.count, 2, "harness: the output view holds a scroll view and a text view")
+
+        for view in inside {
+            XCTAssertTrue(AppControlAX.isWithheld(view, allowsSynthetic: false), "\(type(of: view))")
+            XCTAssertFalse(AppControlAX.isWithheld(view, allowsSynthetic: true), "\(type(of: view)) in the QA build")
+            XCTAssertEqual(AppControlAX.withheldText(for: view), runHiddenText, "\(type(of: view))")
+            XCTAssertNil(AppControlAX.text(of: view, allowsSynthetic: false), "\(type(of: view))")
+        }
+        XCTAssertEqual(AppControlAX.text(of: output.textView, allowsSynthetic: true), String(runSecretOutput),
+                       "the QA build reads the output (the probe can see it)")
+    }
+
+    func testAViewBesideTheRunOutputIsNotWithheld() {
+        let beside = NSTextField(labelWithString: "Directory")
+        let parent = NSView()
+        parent.addSubview(beside)
+        parent.addSubview(RunOutputView())
+
+        XCTAssertFalse(AppControlAX.isWithheld(beside, allowsSynthetic: false))
+        XCTAssertFalse(AppControlAX.isWithheld(parent, allowsSynthetic: false))
+        XCTAssertEqual(AppControlAX.text(of: beside, allowsSynthetic: false), "Directory")
+    }
+
+    func testTheRunSheetsOutputIsWithheldInTheRealAppAndReadableInTheQABuild() throws {
+        let sheet = RunCommandSheet(tag: "focus-1", focusName: "Billing", cwd: "/tmp", store: RunStoreRig().store)
+        defer { sheet.close() }
+        sheet.output.setText(runSecretOutput)
+
+        for view in everyView(under: sheet.output) {
+            XCTAssertTrue(AppControlAX.isWithheld(view, allowsSynthetic: false), "\(type(of: view))")
+            XCTAssertNil(AppControlAX.text(of: view, allowsSynthetic: false), "\(type(of: view))")
+        }
+        XCTAssertEqual(AppControlAX.withheldText(for: sheet.output.textView), runHiddenText)
+        XCTAssertEqual(AppControlAX.text(of: sheet.output.textView, allowsSynthetic: true), String(runSecretOutput))
+        let dump = try json(AppControlAX.dump(sheet.output, 0, allowsSynthetic: false))
+        XCTAssertFalse(dump.contains("RUN-SECRET-OUTPUT-4c1e"), dump)
+        XCTAssertTrue(dump.contains(runHiddenText), dump)
+    }
+
+    private func expandedCard() -> (card: RunResultCardView, window: NSWindow, container: ScreenAccessContainerView) {
+        let window = GestureFixtures.offscreenWindow(size: NSSize(width: 600, height: 500))
+        addTeardownBlock { window.contentView = nil; window.close() }
+        let record = RunStoreRig.record(script: runSecretCommand, cwd: runSecretDirectory,
+                                        output: RunOutput(head: runSecretOutput, tail: "", omittedLines: 0))
+        let card = RunResultCardView(record: record, expanded: true, store: RunStoreRig().store)
+        let container = ScreenAccessContainerView(frame: NSRect(x: 0, y: 0, width: 560, height: 460))
+        window.contentView!.addSubview(container)
+        card.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(card)
+        NSLayoutConstraint.activate([
+            card.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 10),
+            card.topAnchor.constraint(equalTo: container.topAnchor, constant: 10),
+            card.widthAnchor.constraint(equalToConstant: 500),
+        ])
+        container.kids = [card]
+        container.layoutSubtreeIfNeeded()
+        return (card, window, container)
+    }
+
+    func testTheCommandTheDirectoryAndTheOutputOfAResultCardAreNeverReadInTheRealApp() throws {
+        let (card, window, container) = expandedCard()
+        let views = everyView(under: card)
+
+        // Where the secrets are drawn, the views are withheld.
+        let shownSecrets = views.compactMap { $0 as? NSTextField }.filter { field in runSecrets.contains { field.stringValue.contains($0) } }
+        XCTAssertGreaterThanOrEqual(shownSecrets.count, 2, "harness: the command and the directory are on the card: \(shownSecrets.map(\.stringValue))")
+        for field in shownSecrets {
+            XCTAssertTrue(AppControlAX.isWithheld(field, allowsSynthetic: false), "\"\(field.stringValue.prefix(30))\" is readable")
+            XCTAssertNil(AppControlAX.text(of: field, allowsSynthetic: false))
+            XCTAssertEqual(AppControlAX.withheldText(for: field), runHiddenText)
+            XCTAssertNotNil(AppControlAX.text(of: field, allowsSynthetic: true), "the QA build reads it")
+        }
+
+        // Everything else on the card says nothing of them.
+        for view in views where !AppControlAX.isWithheld(view, allowsSynthetic: false) {
+            let strings: [String?] = [AppControlAX.text(of: view, allowsSynthetic: false), view.accessibilityLabel(),
+                                      view.accessibilityIdentifier(), "\(view.accessibilityValue() ?? "")",
+                                      (view as? NSButton)?.title, (view as? NSTextField)?.stringValue]
+            for secret in runSecrets {
+                XCTAssertFalse(strings.contains { $0?.contains(secret) == true }, "\(type(of: view)) carries \(secret): \(strings)")
+            }
+        }
+
+        // And the walks app-control makes.
+        let hits = AppControlAX.hits(under: container, in: window, allowsSynthetic: false)
+        for hit in hits { for secret in runSecrets { XCTAssertFalse(hit.text?.contains(secret) ?? false, "\(hit)") } }
+        let dump = try json(AppControlAX.dump(card, 0, allowsSynthetic: false))
+        for secret in runSecrets { XCTAssertFalse(dump.contains(secret), "the ax dump carries \(secret): \(dump)") }
+    }
+
+    func testTheResultCardsLabelsReadTheSameInTheQABuildAsTheirOwnText() {
+        // The probe must be able to see what the real app hides: with the gate relaxed the card's own text is read.
+        let (card, _, _) = expandedCard()
+        let commandField = everyView(under: card).compactMap { $0 as? NSTextField }.first { $0.stringValue.contains("RUN-SECRET-COMMAND-4c1e") }
+
+        XCTAssertNotNil(commandField)
+        XCTAssertEqual(commandField.flatMap { AppControlAX.text(of: $0, allowsSynthetic: true) }, runSecretCommand)
+    }
 }

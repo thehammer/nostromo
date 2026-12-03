@@ -1061,4 +1061,142 @@ final class ScreenshotRedactionTests: XCTestCase {
 
         XCTAssertEqual(output.loudCount(in: output.fullRect), 0, "the terminal body is still hidden")
     }
+
+    // MARK: Run Command (a command's output in the sheet; a result card's command, directory and output)
+
+    // What a command printed is as private as a terminal's screen: a screenshot in the real app paints
+    // over the sheet's output and over the parts of a result card that show the command, the directory and
+    // the output, with the same opaque block (labelled for command output). The QA build is unchanged.
+
+    private static let runOutputLabel = "command output hidden from app-control"
+
+    /// A host in the rig's stage; the views under test are laid out in it by constraints, like the real ones.
+    private func runSurfaceHost(in rig: SRRig) -> SRSolidView {
+        let host = SRSolidView(frame: NSRect(x: 20, y: 20, width: 470, height: 340), color: SRPalette.column, flipped: true)
+        rig.stage.addSubview(host)
+        return host
+    }
+
+    private func pinRunView(_ view: NSView, in host: NSView, y: CGFloat = 10, width: CGFloat) {
+        view.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(view)
+        NSLayoutConstraint.activate([
+            view.leadingAnchor.constraint(equalTo: host.leadingAnchor, constant: 10),
+            view.topAnchor.constraint(equalTo: host.topAnchor, constant: y),
+            view.widthAnchor.constraint(equalToConstant: width),
+        ])
+    }
+
+    /// A loud lime block inside `view`, so the detector can tell its pixels from the window's.
+    private func addRunCanary(to view: NSView) {
+        view.addSubview(SRSolidView(frame: NSRect(x: 4, y: 4, width: 24, height: 8), color: SRPalette.canaryB))
+    }
+
+    /// Captures `rig`, redacts it and checks that every view in `views` is painted over (no canary pixel left,
+    /// the block's colour at its corners) while the unredacted capture did show its canary.
+    private func assertRunViewsPaintedOver(_ views: [NSView], in rig: SRRig,
+                                           file: StaticString = #filePath, line: UInt = #line) throws {
+        XCTAssertFalse(views.isEmpty, "harness: nothing to paint over", file: file, line: line)
+        let baseCapture = try rig.capture(rig.cv)
+        let baseline = try XCTUnwrap(SRPixels(rep: baseCapture.rep), file: file, line: line)
+        let regions = views.map { baseCapture.pixelRect(of: $0.convert($0.bounds, to: nil)) }
+        for region in regions {
+            XCTAssertGreaterThan(baseline.loudCount(in: region), 0, "harness: the canary is in the unredacted capture \(region)",
+                                 file: file, line: line)
+        }
+
+        let capture = try rig.capture(rig.cv)
+        let data = try ScreenshotRedaction.pngData(of: capture.rep, window: rig.window, captureRect: capture.rect,
+                                                   allowsSynthetic: false)
+        let output = try XCTUnwrap(SRPixels(png: data), file: file, line: line)
+
+        for region in regions {
+            XCTAssertEqual(output.loudCount(in: region), 0, "pixels of command output survive in \(region)", file: file, line: line)
+            for (x, y) in [(region.x0, region.y0), (region.x1 - 1, region.y0), (region.x0, region.y1 - 1), (region.x1 - 1, region.y1 - 1)] {
+                XCTAssertTrue(output.isFill(x, y), "(\(x),\(y)) of \(region) is not the redaction colour: \(output.rgb(x, y))",
+                              file: file, line: line)
+            }
+        }
+    }
+
+    private func assertRunViewsShownInQA(_ views: [NSView], in rig: SRRig, file: StaticString = #filePath, line: UInt = #line) throws {
+        let baseCapture = try rig.capture(rig.cv)
+        let baseline = try XCTUnwrap(SRPixels(rep: baseCapture.rep), file: file, line: line)
+        let regions = views.map { baseCapture.pixelRect(of: $0.convert($0.bounds, to: nil)) }
+        let capture = try rig.capture(rig.cv)
+        let data = try ScreenshotRedaction.pngData(of: capture.rep, window: rig.window, captureRect: capture.rect,
+                                                   allowsSynthetic: true)
+        let output = try XCTUnwrap(SRPixels(png: data), file: file, line: line)
+        for region in regions {
+            XCTAssertGreaterThan(output.loudCount(in: region), 0, "the QA build's screenshot shows it \(region)", file: file, line: line)
+        }
+        XCTAssertEqual(output.mismatches(against: baseline, excluding: [], tolerance: 2), 0,
+                       "the QA build's screenshot is the capture, pixel for pixel", file: file, line: line)
+    }
+
+    private func outputViewWithText(in host: NSView) -> RunOutputView {
+        let view = RunOutputView(maxHeight: 240)
+        pinRunView(view, in: host, width: 300)
+        view.setText("line one\nline two\nline three\nline four\nline five\n")
+        host.layoutSubtreeIfNeeded()
+        addRunCanary(to: view)
+        return view
+    }
+
+    func test_real_app_screenshot_paints_over_a_run_output_view() throws {
+        let rig = makeRig()
+        let view = outputViewWithText(in: runSurfaceHost(in: rig))
+
+        try assertRunViewsPaintedOver([view], in: rig)
+    }
+
+    func test_qa_build_screenshot_leaves_a_run_output_view_unchanged() throws {
+        let rig = makeRig()
+        let view = outputViewWithText(in: runSurfaceHost(in: rig))
+
+        try assertRunViewsShownInQA([view], in: rig)
+    }
+
+    func test_real_app_screenshot_paints_over_a_result_cards_redacted_block() throws {
+        let rig = makeRig()
+        let host = runSurfaceHost(in: rig)
+        let block = RunCardRedactedView(frame: .zero)
+        pinRunView(block, in: host, width: 300)
+        block.heightAnchor.constraint(equalToConstant: 60).isActive = true
+        host.layoutSubtreeIfNeeded()
+        addRunCanary(to: block)
+
+        try assertRunViewsPaintedOver([block], in: rig)
+    }
+
+    func test_real_app_screenshot_paints_over_the_command_directory_and_output_of_an_expanded_result_card() throws {
+        let rig = makeRig()
+        let host = runSurfaceHost(in: rig)
+        let record = RunStoreRig.record(script: "echo SECRET-COMMAND\necho second line", cwd: "/secret/dir",
+                                        output: RunOutput(head: "SECRET-OUTPUT\n", tail: "", omittedLines: 0))
+        let card = RunResultCardView(record: record, expanded: true, store: RunStoreRig().store)
+        pinRunView(card, in: host, width: 440)
+        host.layoutSubtreeIfNeeded()
+
+        let covered = RunViews.all(in: card).filter { $0 is RunCardRedactedView || $0 is RunOutputView }
+        XCTAssertGreaterThanOrEqual(covered.count, 3, "the command, the directory and the output are covered: \(covered)")
+        for view in covered { addRunCanary(to: view) }
+
+        try assertRunViewsPaintedOver(covered, in: rig)
+    }
+
+    func test_the_run_output_views_are_terminal_areas_with_their_own_label() throws {
+        let rig = makeRig()
+        let host = runSurfaceHost(in: rig)
+        let output = outputViewWithText(in: host)
+        let block = RunCardRedactedView(frame: NSRect(x: 10, y: 200, width: 200, height: 50))
+        host.addSubview(block)
+        host.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(output.pixelAreaLabel, Self.runOutputLabel)
+        XCTAssertEqual(block.pixelAreaLabel, Self.runOutputLabel)
+        let targets = try ScreenshotRedaction.terminalTargets(in: rig.window)
+        XCTAssertEqual(targets.count, 2, "\(targets)")
+        XCTAssertEqual(targets.map(\.label), [Self.runOutputLabel, Self.runOutputLabel])
+    }
 }

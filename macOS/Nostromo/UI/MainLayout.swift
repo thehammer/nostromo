@@ -51,6 +51,7 @@ class MainLayout: NSView {
     /// Notification observers that report this window's sighting (see `observeWindowForSightings`).
     private var windowObservers: [NSObjectProtocol] = []
     private var presentedSheet: CreateFocusSheet?  // retained for sheet lifetime
+    private var presentedRunSheet: RunCommandSheet?  // retained for sheet lifetime
     private var presentedRenameSheet: RenameFocusSheet?
 
     // MARK: - Content overflow (tripwire)
@@ -678,6 +679,24 @@ class MainLayout: NSView {
         }
         presentedSheet = nil
     }
+
+    /// Open the Run Command sheet on this window's focus, in the directory ⌘T uses (the daemon's home
+    /// directory when the focus has none). `initialText` and `source` are for offered commands. Not while
+    /// another sheet is attached.
+    func presentRunCommandSheet(initialText: String? = nil, source: RunSource = .you) {
+        guard let window else { return }
+        guard presentedRunSheet == nil, window.attachedSheet == nil else { NSSound.beep(); return }
+        let sheet = RunCommandSheet(tag: activeFocusTag, focusName: activeFocus.displayName,
+                                    cwd: activeFocusProjectPath, initialText: initialText, source: source)
+        presentedRunSheet = sheet  // retain for the sheet's lifetime
+        window.beginSheet(sheet.window!) { [weak self] _ in
+            self?.presentedRunSheet = nil
+        }
+        sheet.focusEditor()
+    }
+
+    /// The Run Command sheet this window shows (tests).
+    var runCommandSheet: RunCommandSheet? { presentedRunSheet }
 
     /// Open the New Focus / Resume sheet on `tab` (nil: the tab last used). With the sheet already open in
     /// this window, switch its tab instead of opening a second one (Resume puts the cursor in search).

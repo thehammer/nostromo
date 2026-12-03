@@ -320,7 +320,29 @@ final class TerminalFitnessTests: XCTestCase {
         "focusStagedCommands", "copyStagedCommand", "removeStagedCommand", "clearAllStaged",
         "archiveStagedCommand", "archivePlacedStaged", "toggleAutoArchive", "toggleStagingHere", "stagingSwitchChosen",
         "hideStaged", "showStagedCommandsChosen", "stagedChipTapped", "insertTapped",
+        "runPressed", "stopPressed", "acknowledgePressed", "checkPressed",
     ]
+
+    /// `runPressed`, `stopPressed`, `acknowledgePressed` and `checkPressed` (the Run Command sheet's Run, Stop,
+    /// "Run it as shown" and Check) are exempt above only because they hand the press to `performRun(event:)`,
+    /// `performStop(event:)`, `performAcknowledge(_:event:)` and `performCheck(event:)`, which ask
+    /// `RunCommandGate`, whose one call is `TerminalInputGuard.allowsControl`. This pins each link, so the
+    /// exemption cannot hide a missing gate.
+    func testRunCommandsControlsReachTheInputGuardThroughTheGate() throws {
+        let sheet = try Repo.read(Repo.app.appendingPathComponent("UI/Terminal/RunCommandSheet.swift"))
+        let card = try Repo.read(Repo.app.appendingPathComponent("UI/Views/RunResultCardView.swift"))
+        let gate = try Repo.read(Repo.app.appendingPathComponent("UI/Terminal/RunCommandGate.swift"))
+        XCTAssertTrue(sheet.contains("@objc private func runPressed(_ sender: Any?) { performRun(event: NSApp.currentEvent) }"))
+        XCTAssertTrue(sheet.contains("@objc private func stopPressed(_ sender: Any?) { performStop(event: NSApp.currentEvent) }"))
+        XCTAssertTrue(sheet.contains("performAcknowledge(acknowledgeButton.state == .on, event: NSApp.currentEvent)"))
+        XCTAssertTrue(sheet.contains("@objc private func checkPressed(_ sender: Any?) { performCheck(event: NSApp.currentEvent) }"))
+        XCTAssertTrue(sheet.contains("guard gate.permit(.run, event: event, control: acknowledgeButton) else {"))
+        XCTAssertTrue(sheet.contains("guard gate.permit(.run, event: event, control: checkButton) else { return }"))
+        XCTAssertTrue(sheet.contains("guard gate.permit(.run, event: event, control: runButton) else { return }"))
+        XCTAssertTrue(sheet.contains("guard gate.permit(.stop, event: event, control: stopButton) else { return }"))
+        XCTAssertTrue(card.contains("guard gate.permit(.stop, event: event, control: stopButton) else { return }"))
+        XCTAssertTrue(gate.contains("TerminalInputGuard.allowsControl("))
+    }
 
     func testEveryObjcActionInTheTerminalViewsAsksTheInputGuard() throws {
         var actions: [Declaration] = []
@@ -806,6 +828,30 @@ final class TerminalFitnessTests: XCTestCase {
             }
         }
         XCTAssertEqual(owners, ["New Remote Shell\u{2026}"], "claimed by \(owners)")
+    }
+
+    func testTheTerminalMenuHasRunCommandOnOptionCommandR() throws {
+        _ = NSApplication.shared
+        let main = MainMenu.make(target: nil)
+        let terminal = try XCTUnwrap(topLevelMenu("Terminal", in: main), "no top-level Terminal menu").menu
+        let entry = try XCTUnwrap(item("Run Command\u{2026}", in: terminal), "Terminal has no Run Command\u{2026}")
+        XCTAssertEqual(entry.keyEquivalent.lowercased(), "r")
+        XCTAssertEqual(entry.keyEquivalentModifierMask.intersection(.deviceIndependentFlagsMask), [.command, .option])
+        XCTAssertEqual(entry.action, #selector(MainMenuActions.runCommand(_:)))
+    }
+
+    func testOptionCommandRIsClaimedByExactlyOneMenuItemAndItIsRunCommand() throws {
+        _ = NSApplication.shared
+        let main = MainMenu.make(target: nil)
+        func owners(in menu: NSMenu) -> [String] {
+            menu.items.flatMap { entry -> [String] in
+                var found: [String] = []
+                let mask = entry.keyEquivalentModifierMask.intersection(.deviceIndependentFlagsMask)
+                if entry.keyEquivalent.lowercased() == "r", mask == [.command, .option] { found.append(entry.title) }
+                return found + (entry.submenu.map(owners) ?? [])
+            }
+        }
+        XCTAssertEqual(owners(in: main), ["Run Command\u{2026}"], "\u{2325}\u{2318}R is claimed by \(owners(in: main))")
     }
 
     // MARK: 2d: Paste, Keep open, and the audit-log menu
