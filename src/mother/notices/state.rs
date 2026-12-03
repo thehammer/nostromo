@@ -487,6 +487,20 @@ pub(super) struct State {
     pub(super) saves: u64,
 }
 
+/// What becomes of one restored item (see `State::confirm_restored`).
+enum Verdict<'r> {
+    /// Dropped, with the audited reason.
+    Drop(&'static str),
+    /// Kept for a later load or read.
+    Wait,
+    /// Confirmed by `instance` of the read; goes back into the lane.
+    Confirm(
+        Subscription,
+        &'r calendar_source::CalendarInstance,
+        &'r CalendarRead,
+    ),
+}
+
 /// A subscription item restored from the store, waiting for a read to confirm
 /// it. Kept in memory only. Its item is in the stored form
 /// (`subscription::is_stored_form`): a derived subject, a kind and three facts.
@@ -1965,67 +1979,76 @@ impl State {
         if self.unconfirmed.is_empty() {
             return;
         }
-        let hold_ms = subscription::policy().hold_max_ms;
         let waiting = std::mem::take(&mut self.unconfirmed);
         let mut invalid = 0usize;
         for u in waiting {
-            let Some(start) = instant_ms(&u.item.facts, calendar_source::F_START) else {
-                invalid += 1;
-                self.drop_restored(&u, DROP_INVALID);
-                continue;
-            };
-            if start <= now || now - u.since_ms > hold_ms {
-                self.drop_restored(&u, DROP_STALE);
-                continue;
-            }
-            let Some(sub) = self.restored_subscription(&u.item) else {
-                // Its subscription is not in force (yet): wait for the load.
-                self.unconfirmed.push(u);
-                continue;
-            };
-            let source = u
-                .item
-                .subject
-                .strip_prefix(&subscription::derived_subject(&sub.name, ""))
-                .filter(|s| sub.matches(s))
-                .and_then(|s| Some((s, calendar_account_of(s)?)));
-            let (Some((source, account)), true) = (source, sub.focus == u.tag) else {
-                invalid += 1;
-                self.drop_restored(&u, DROP_INVALID);
-                continue;
-            };
-            let Some(read) = read.filter(|r| r.account == account) else {
-                self.unconfirmed.push(u);
-                continue;
-            };
-            let found = read.instances.iter().find(|i| {
-                calendar_source::instance_subject(
-                    &read.account,
-                    i.series_id.as_deref(),
-                    &i.instance_id,
-                )
-                .as_deref()
-                    == Some(source)
-            });
-            match found {
-                Some(i) if !i.cancelled && !i.declined && i.start_ms == start => {
-                    if !self.confirm(&u, &sub, read, i, now) {
-                        invalid += 1;
-                        self.drop_restored(&u, DROP_INVALID);
+            let verdict = match self.judge_restored(&u, read, now) {
+                Verdict::Wait => {
+                    self.unconfirmed.push(u);
+                    continue;
+                }
+                Verdict::Drop(reason) => reason,
+                Verdict::Confirm(sub, instance, read) => {
+                    if self.confirm(&u, &sub, read, instance, now) {
+                        continue;
                     }
+                    DROP_INVALID
                 }
-                Some(_) => self.drop_restored(&u, DROP_STALE),
-                None if read.skipped == 0 && read.covers.0 <= start && start < read.covers.1 => {
-                    self.drop_restored(&u, DROP_STALE);
-                }
-                None => self.unconfirmed.push(u),
-            }
+            };
+            invalid += usize::from(verdict == DROP_INVALID);
+            self.drop_restored(&u, verdict);
         }
         if invalid > 0 {
             tracing::warn!(
                 dropped = invalid,
                 "restored subscription items failed their checks; dropped"
             );
+        }
+    }
+
+    /// What `confirm_restored` does with one restored item (see its rules).
+    fn judge_restored<'r>(
+        &self,
+        u: &Unconfirmed,
+        read: Option<&'r CalendarRead>,
+        now: i64,
+    ) -> Verdict<'r> {
+        let Some(start) = instant_ms(&u.item.facts, calendar_source::F_START) else {
+            return Verdict::Drop(DROP_INVALID);
+        };
+        if start <= now || now - u.since_ms > subscription::policy().hold_max_ms {
+            return Verdict::Drop(DROP_STALE);
+        }
+        let Some(sub) = self.restored_subscription(&u.item) else {
+            // Its subscription is not in force (yet): wait for the load.
+            return Verdict::Wait;
+        };
+        let source = u
+            .item
+            .subject
+            .strip_prefix(&subscription::derived_subject(&sub.name, ""))
+            .filter(|s| sub.matches(s))
+            .and_then(|s| Some((s, calendar_account_of(s)?)));
+        let (Some((source, account)), true) = (source, sub.focus == u.tag) else {
+            return Verdict::Drop(DROP_INVALID);
+        };
+        let Some(read) = read.filter(|r| r.account == account) else {
+            return Verdict::Wait;
+        };
+        let found = read.instances.iter().find(|i| {
+            calendar_source::instance_subject(&read.account, i.series_id.as_deref(), &i.instance_id)
+                .as_deref()
+                == Some(source)
+        });
+        match found {
+            Some(i) if !i.cancelled && !i.declined && i.start_ms == start => {
+                Verdict::Confirm(sub, i, read)
+            }
+            Some(_) => Verdict::Drop(DROP_STALE),
+            None if read.skipped == 0 && read.covers.0 <= start && start < read.covers.1 => {
+                Verdict::Drop(DROP_STALE)
+            }
+            None => Verdict::Wait,
         }
     }
 
