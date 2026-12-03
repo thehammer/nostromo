@@ -382,6 +382,9 @@ enum ServerMsg {
     /// dropped, so the drawer cannot keep offering text the agent has since replaced.
     case terminalStagingUnreadable(terminalId: String)
 
+    /// A Run Command frame (`run_command_*`): local operator clients that declared `run_command_ui` only.
+    case runCommand(RunCommandFrame)
+
     // ── remote shells (2c) ────────────────────────────────────────────────────
     /// What the picker offers: projects, environments, services, shell types.
     case remoteShellTargets(RemoteShellTargets)
@@ -1179,8 +1182,12 @@ class NostromodClient {
     /// badge, the popover's mode choice and the drawer's `NO OUTPUT` label). Until an app declares it, the
     /// daemon answers every staging-only request `no_operator`.
     static let terminalStagingOnlyUICapability = "terminal_staging_only_ui"
+    /// The client capability that says this app shows the Run Command sheet and result cards. The daemon
+    /// sends `run_command_*` frames, and honours `run_command_start`, only for a connection that declared it.
+    static let runCommandUICapability = "run_command_ui"
     static let operatorCapabilities = [terminalUICapability, remoteShellConfirmCapability, terminalFollowUICapability,
-                                       terminalStagingUICapability, terminalStagingOnlyUICapability]
+                                       terminalStagingUICapability, terminalStagingOnlyUICapability,
+                                       runCommandUICapability]
 
     /// Clean, unambiguous round-trip probe: no side effects, no fan-out
     /// ambiguity (unlike `session_send`, which is answered by a broadcast
@@ -1704,6 +1711,28 @@ class NostromodClient {
         return NostromodClient.supportsStagingOnly(features: advertisedFeatures)
     }
 
+    /// The `welcome.features` entry that says the daemon runs Run Command (`run_command_v1`). An older daemon
+    /// does not advertise it and answers a start with nothing.
+    static let runCommandFeature = "run_command_v1"
+
+    static func supportsRunCommand(features: [String]?) -> Bool {
+        features?.contains(runCommandFeature) == true
+    }
+
+    /// Whether the connection's last `welcome` advertised `run_command_v1`.
+    var daemonAdvertisesRunCommand: Bool {
+        sendLock.lock(); defer { sendLock.unlock() }
+        return NostromodClient.supportsRunCommand(features: advertisedFeatures)
+    }
+
+    /// Whether the daemon verified this app as the operator on the current connection (its `welcome` carried
+    /// an `operator_nonce` for this socket). Run Command starts only from a verified app.
+    var isOperatorVerified: Bool {
+        sendLock.lock(); defer { sendLock.unlock() }
+        guard let nonce = operatorNonce else { return false }
+        return nonce.sock == fd
+    }
+
     /// Pretend the daemon's `welcome` advertised `features` (tests: there is no daemon behind a client
     /// pointed at `/dev/null`).
     func setAdvertisedFeaturesForTesting(_ features: [String]) {
@@ -1880,6 +1909,17 @@ class NostromodClient {
     private var terminalWritesPending = 0
 
     private func writeTerminal(_ msg: TerminalClientMessage) {
+        guard let body = msg.encoded() else { return }
+        sendLock.lock(); defer { sendLock.unlock() }
+        let curFd = fd
+        guard curFd >= 0 else { return }
+        writeFrameLocked(body, to: curFd, type: msg.wireType, tag: nil)
+    }
+
+    // MARK: - Run Command (no terminal)
+
+    /// Send one Run Command frame. Dropped when not connected.
+    func sendRunCommand(_ msg: RunCommandClientMessage) {
         guard let body = msg.encoded() else { return }
         sendLock.lock(); defer { sendLock.unlock() }
         let curFd = fd
@@ -2743,6 +2783,14 @@ class NostromodClient {
                 return .terminalStagingUnreadable(terminalId: terminalId)
             }
             log.warning("terminal_staging_list did not decode and names no terminal")
+
+        // ── Run Command (no terminal) ───────────────────────────────────────
+        // Never logged beyond the frame type: a frame carries a command and its output.
+        case let type where RunCommandFrame.isRunCommandType(type):
+            if let frame = RunCommandFrame.decode(type: type, raw: raw) {
+                return .runCommand(frame)
+            }
+            log.warning("a run_command frame did not decode (\(type, privacy: .public))")
 
         case "remote_shell_targets":
             if let m = try? decoder.decode(RemoteShellTargets.self, from: raw) {

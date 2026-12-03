@@ -1210,6 +1210,7 @@ final class TrackerPaneViewTests: MouseQueueTestCase {
         "⇧⌘d", "⇧⌘i", "⇧⌘k", "⇧⌘p", "⌥⇧⌘b", "⇧⌘m", "⇧⌘b", "⌥⌘a",
         "⌘t", "⇧⌘t", "⇧⌘w", "⌘f", "⌘g", "⌃⌥⌘n", "⇧⌘j",
         "⌥⌘\u{F702}", "⌥⌘\u{F703}",
+        "⌥⌘r",  // Terminal ▸ Run Command… (Run Command slice 1b)
         "⌘0",   // View ▸ Show My PRs (the Mother pane's Overview of my open PRs)
         "⌘;",   // View ▸ Show Sidebar (docs/prds/sidebar-appearance.md)
         "⌘,",   // App menu ▸ Settings… (sidebar slice 1, job C)

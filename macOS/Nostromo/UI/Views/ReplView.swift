@@ -128,6 +128,12 @@ class ReplView: NSView {
     /// with no chips; never taller than a third of the pane.
     let queuedView = QueuedMessagesView()
     private var queuedHeight: NSLayoutConstraint!
+    /// Run Command result cards that have no turn to sit at (the focus had none when the run started, or
+    /// it is no longer loaded): a small stack directly above the queued messages. Zero height when empty.
+    let runFallback = RunFallbackHostView()
+    private let runStore = RunCommandStore.shared
+    /// Turns that show Run Command cards, so a turn without any costs the estimate nothing.
+    private var runCardTurnIds: Set<UUID> = []
 
     /// Geometry for *every* turn; views for only a window of them.
     private let virtualizer = TurnListVirtualizer()
@@ -360,6 +366,7 @@ class ReplView: NSView {
         virtualizer.foldResolver = { [weak self] turn in
             self?.foldSync.resolver(turnKey: turn.identityKey) ?? FoldResolver(turnKey: turn.identityKey)
         }
+        virtualizer.trailingContent = { [weak self] turn in self?.runCardsTrailing(for: turn) ?? (0, "") }
         // Another window's toggle, a mode switch or a default change re-resolves this pane's folds
         // with the reading position kept (`applyFoldChange`).
         foldSync.loadedTurnIDs = { [weak self] in Set(self?.session.turns.map(\.id) ?? []) }
@@ -469,8 +476,11 @@ class ReplView: NSView {
         addSubview(queuedView)
         queuedHeight = queuedView.heightAnchor.constraint(equalToConstant: 0)
 
-        // Scroll view's bottom connects to the strip (if present) or the chips.
-        let scrollBottomTarget = quickActionStrip?.topAnchor ?? queuedView.topAnchor
+        runFallback.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(runFallback)
+
+        // Scroll view's bottom connects to the strip (if present) or the run-card stack above the chips.
+        let scrollBottomTarget = quickActionStrip?.topAnchor ?? runFallback.topAnchor
 
         var constraints: [NSLayoutConstraint] = [
             inputBar.bottomAnchor.constraint(equalTo: bottomAnchor),
@@ -487,6 +497,10 @@ class ReplView: NSView {
             queuedView.leadingAnchor.constraint(equalTo: leadingAnchor),
             queuedView.trailingAnchor.constraint(equalTo: trailingAnchor),
             queuedHeight,
+
+            runFallback.bottomAnchor.constraint(equalTo: queuedView.topAnchor),
+            runFallback.leadingAnchor.constraint(equalTo: leadingAnchor),
+            runFallback.trailingAnchor.constraint(equalTo: trailingAnchor),
 
             scrollView.topAnchor.constraint(equalTo: toolbarBottomBorder.bottomAnchor),
             scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -513,7 +527,7 @@ class ReplView: NSView {
             constraints += [
                 strip.leadingAnchor.constraint(equalTo: leadingAnchor),
                 strip.trailingAnchor.constraint(equalTo: trailingAnchor),
-                strip.bottomAnchor.constraint(equalTo: queuedView.topAnchor),
+                strip.bottomAnchor.constraint(equalTo: runFallback.topAnchor),
                 strip.heightAnchor.constraint(equalToConstant: QuickActionStripView.height),
             ]
         }
@@ -592,6 +606,7 @@ class ReplView: NSView {
             .store(in: &cancellables)
 
         bindQueuedMessages()
+        bindRunCommandCards()
 
         session.$contextFraction
             .receive(on: DispatchQueue.main)
@@ -692,6 +707,70 @@ class ReplView: NSView {
         contentDirty = true
         schedulePass()
         renderWatch.requestEvaluation()
+        // Turns came or went: which of them hold run cards may have changed (not per streamed block).
+        switch change {
+        case .cleared, .spliced: refreshRunCards()
+        case .appended, .updatedBlocks: break
+        }
+    }
+
+    // MARK: - Run Command cards
+
+    private func bindRunCommandCards() {
+        runStore.changes
+            .sink { [weak self] change in
+                guard let self else { return }
+                switch change {
+                case .card(_, let tag): if tag == nil || tag == self.session.tag { self.refreshRunCards() }
+                case .reset: self.refreshRunCards()
+                case .output, .refused, .started: break
+                }
+            }
+            .store(in: &cancellables)
+        refreshRunCards()
+    }
+
+    private func runCardEntries(anchoredTo turnId: UUID) -> [RunCardEntry] {
+        runStore.records(anchoredTo: turnId, tag: session.tag).map(RunCardEntry.run)
+    }
+
+    /// Rough height of a turn's cards before they are measured: a collapsed card is one line.
+    private func runCardsTrailing(for turn: ChatTurn) -> (height: CGFloat, digest: String) {
+        guard runCardTurnIds.contains(turn.id) else { return (0, "") }
+        let records = runStore.records(anchoredTo: turn.id, tag: session.tag)
+        guard !records.isEmpty else { return (0, "") }
+        var height = TurnHeightEstimator.blockSpacing
+        var digest = "runs"
+        for record in records {
+            let open = runStore.isExpanded(record.runId)
+            height += (open ? RunResultCardView.estimatedExpandedHeight : RunResultCardView.estimatedCollapsedHeight)
+                + TurnHeightEstimator.blockSpacing
+            digest += ":\(record.runId)\(record.isRunning ? "r" : "f")\(open ? "e" : "c")"
+        }
+        return (height - TurnHeightEstimator.blockSpacing, digest)
+    }
+
+    /// Put the cards where they belong: at the end of the turn each was anchored to, or in the stack above
+    /// the queued messages. The turns that gain, lose or change cards are re-measured with the reading
+    /// position kept.
+    private func refreshRunCards() {
+        let tag = session.tag
+        var loaded = Set<UUID>()
+        if runStore.hasRuns || !runCardTurnIds.isEmpty {
+            loaded = Set(session.turns.lazy.filter { $0.marker == nil }.map(\.id))
+        }
+        var anchored = Set<UUID>()
+        for case .run(let record) in runStore.entries(forTag: tag) {
+            if let anchor = record.anchorTurnId, loaded.contains(anchor) { anchored.insert(anchor) }
+        }
+        let affected = anchored.union(runCardTurnIds)
+        runCardTurnIds = anchored
+        if !affected.isEmpty {
+            applyFoldChange(turnIds: affected) {
+                for id in affected { (turnViews[id] as? ChatTurnView)?.setRunCards(runCardEntries(anchoredTo: id)) }
+            }
+        }
+        runFallback.update(entries: runStore.entriesWithoutAnchor(forTag: tag, loadedTurns: anchored))
     }
 
     /// The materialized island of the turn at geometry index `index`, if any. Resolved through
@@ -1097,6 +1176,7 @@ class ReplView: NSView {
                                 heldOrdinals: state.heldOrdinals, approvals: ApprovalStore.shared,
                                 backgroundTasks: BackgroundRowBinding(store: BackgroundTaskStore.shared, tag: session.tag),
                                 markerRouter: wakeMarkerRouter)
+        if runCardTurnIds.contains(turn.id) { view.setRunCards(runCardEntries(anchoredTo: turn.id)) }
         view.onSend = { [weak self] text in
             guard let self else { return }
             self.followTail.setPinned(true, cause: .send)

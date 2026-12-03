@@ -90,4 +90,50 @@ final class ShortcutSettingsTests: XCTestCase {
         defaults.set(try JSONEncoder().encode(old), forKey: storageKey)
         XCTAssertEqual(ShortcutSettings(defaults: defaults).showSidebar, T.shortcut("4", [.command, .shift]))
     }
+
+    // MARK: ⌥⌘R belongs to Terminal ▸ Run Command…
+
+    func testRunCommandsShortcutIsOptionCommandR() {
+        XCTAssertEqual(KeyShortcut.runCommandShortcut, T.shortcut("r", [.command, .option]))
+        XCTAssertEqual(KeyShortcut.runCommandShortcut.key, "r")
+        XCTAssertEqual(KeyShortcut.runCommandShortcut.modifierFlags, [.command, .option])
+    }
+
+    func testAShowSidebarShortcutStoredAsOptionCommandRReadsBackAsTheDefault() {
+        // Bindable before Run Command existed: a person may have chosen it. It must not shadow the menu item.
+        ShortcutSettings(defaults: defaults).set(T.shortcut("r", [.command, .option]))
+
+        XCTAssertEqual(ShortcutSettings(defaults: defaults).showSidebar, KeyShortcut.showSidebarDefault)
+    }
+
+    func testOptionCommandRStoredInAnotherOrderOrFormStillReadsBackAsTheDefault() throws {
+        let stored = KeyShortcut(key: "r", modifiers: NSEvent.ModifierFlags([.option, .command]).rawValue)
+        defaults.set(try JSONEncoder().encode(stored), forKey: storageKey)
+
+        XCTAssertEqual(ShortcutSettings(defaults: defaults).showSidebar, KeyShortcut.showSidebarDefault)
+    }
+
+    func testOtherStoredShortcutsAreUnaffectedByTheRunCommandRule() {
+        let others = [T.shortcut("r", [.command]), T.shortcut("r", [.command, .shift]), T.shortcut("r", [.control, .command]),
+                      T.shortcut("t", [.command, .option]), T.shortcut("k", [.control, .command]),
+                      T.shortcut("a", [.command, .option])]
+        for chosen in others {
+            ShortcutSettings(defaults: defaults).set(chosen)
+            XCTAssertEqual(ShortcutSettings(defaults: defaults).showSidebar, chosen, "\(chosen)")
+        }
+    }
+
+    func testClearedAndDefaultSettingsAreUnaffectedByTheRunCommandRule() {
+        let settings = ShortcutSettings(defaults: defaults)
+        settings.clear()
+        XCTAssertNil(ShortcutSettings(defaults: defaults).showSidebar, "cleared stays cleared")
+        settings.restoreDefault()
+        XCTAssertEqual(ShortcutSettings(defaults: defaults).showSidebar, KeyShortcut.showSidebarDefault)
+    }
+
+    func testTheShortcutRulesRefuseOptionCommandRAsAConflictWithRunCommand() {
+        let verdict = ShortcutRules.validate(KeyShortcut.runCommandShortcut, mainMenu: MainMenu.make(target: nil), excluding: nil)
+
+        XCTAssertEqual(verdict, .refusedMenuConflict("Terminal \u{25B8} Run Command\u{2026}"))
+    }
 }
