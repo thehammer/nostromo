@@ -1,0 +1,12 @@
+{
+  "type": "standup_state",
+  "state": {
+    "folder": "loading",
+    "today": "2026-12-02",
+    "today_state": {
+      "kind": "none",
+      "derived": "unknown"
+    },
+    "days": []
+  }
+}

@@ -1527,6 +1527,22 @@ impl nostromo::agents::AgentSpawner for RealAgentSpawner {
                 picks_host: None,
                 picks_timeout: None,
             });
+        // The Stand-up tab's reports (`~/.claude/standup-reports/`, written only
+        // by the Teri skill). Day facts are a stub that answers "unknown".
+        nostromo::data::standup::install_standup_service(nostromo::data::standup::spawn(
+            nostromo::data::standup::StandupDeps {
+                dir: dirs_next::home_dir()
+                    .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+                    .join(".claude")
+                    .join("standup-reports"),
+                broadcast_tx: self.broadcast_tx.clone(),
+                republish_rx: Some(self.republish_rx.clone()),
+                jira_site: nostromo::data::work::credentials::JiraSite::from_config(&self.config),
+                facts: Arc::new(nostromo::data::standup::day_facts::UnknownDayFacts),
+                clock: Arc::new(nostromo::data::authored_prs::SystemClock),
+                debounce: None,
+            },
+        ));
         nostromo::agents::TeriSources {
             todos_rx,
             work_hub: Some(work_hub),

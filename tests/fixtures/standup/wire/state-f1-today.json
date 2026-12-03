@@ -1,0 +1,473 @@
+{
+  "type": "standup_state",
+  "state": {
+    "folder": "ready",
+    "today": "2026-12-02",
+    "today_state": {
+      "kind": "ok",
+      "count": 14
+    },
+    "days": [
+      {
+        "date": "2026-12-02",
+        "outcome": "ok",
+        "item_count": 14,
+        "has_json": true,
+        "has_md": false
+      }
+    ],
+    "latest": {
+      "date": "2026-12-02",
+      "outcome": "ok",
+      "has_md": false,
+      "digest": "54a15a6e2efa6e0231d71fb07c4ec729d595c35669f253b3d00632d29784d8e8",
+      "report": {
+        "status": "ok",
+        "generated_line": "generated 9:45 am CT",
+        "late": false,
+        "window_line": "Tue 12-1 10:00 am CT → Wed 12-2 10:00 am CT",
+        "date_line": "Wed 12-2",
+        "warnings": [],
+        "sections": [
+          {
+            "path": "carefeed",
+            "level": 1,
+            "title": "Carefeed",
+            "flags": [],
+            "count": 11,
+            "sections": [
+              {
+                "path": "carefeed/referrals",
+                "level": 2,
+                "title": "Referrals (RM)",
+                "flags": [],
+                "count": 5,
+                "sections": [
+                  {
+                    "path": "carefeed/referrals/done",
+                    "level": 3,
+                    "title": "Done",
+                    "flags": [],
+                    "count": 2,
+                    "sections": [],
+                    "items": [
+                      {
+                        "id": "rm-1221",
+                        "headline": "Facility A: accepted referrals no longer move to Lost when the hospital drops them; the nightly reconciliation now keeps the accepted state, records the drop as a note on the referral, and surfaces it in the weekly digest instead of silently demoting the referral to Lost. xxxxxxx",
+                        "flags": [
+                          "multi_pr_series"
+                        ],
+                        "ticket": "RM-1221",
+                        "ticket_url": "https://example.atlassian.net/browse/RM-1221",
+                        "status": "Done",
+                        "ticket_line": "RM-1221 · Done",
+                        "related": [
+                          {
+                            "key": "RM-1190",
+                            "url": "https://example.atlassian.net/browse/RM-1190"
+                          },
+                          {
+                            "key": "CORE-88",
+                            "url": "https://example.atlassian.net/browse/CORE-88"
+                          }
+                        ],
+                        "prs": [
+                          {
+                            "repo": "Carefeed/referral-monitor",
+                            "number": 911,
+                            "label": "referral-monitor#911",
+                            "url": "https://github.com/Carefeed/referral-monitor/pull/911"
+                          }
+                        ],
+                        "details": []
+                      },
+                      {
+                        "id": "rm-1230",
+                        "headline": "Synthetic: the referral list keeps its sort order after a status change.",
+                        "flags": [],
+                        "ticket": "RM-1230",
+                        "ticket_url": "https://example.atlassian.net/browse/RM-1230",
+                        "status": "Done",
+                        "ticket_line": "RM-1230 · Done",
+                        "related": [],
+                        "prs": [
+                          {
+                            "repo": "Carefeed/referral-monitor",
+                            "number": 915,
+                            "label": "referral-monitor#915",
+                            "url": "https://github.com/Carefeed/referral-monitor/pull/915"
+                          }
+                        ],
+                        "details": []
+                      }
+                    ]
+                  },
+                  {
+                    "path": "carefeed/referrals/in-progress",
+                    "level": 3,
+                    "title": "In progress",
+                    "flags": [],
+                    "count": 2,
+                    "sections": [],
+                    "items": [
+                      {
+                        "id": "rm-1244",
+                        "headline": "Synthetic: retry the partner fetch with backoff and surface the last error.",
+                        "flags": [
+                          "changes_requested"
+                        ],
+                        "ticket": "RM-1244",
+                        "ticket_url": "https://example.atlassian.net/browse/RM-1244",
+                        "status": "In Review",
+                        "ticket_line": "RM-1244 · In Review",
+                        "related": [],
+                        "prs": [
+                          {
+                            "repo": "Carefeed/referral-monitor",
+                            "number": 920,
+                            "label": "referral-monitor#920",
+                            "url": "https://github.com/Carefeed/referral-monitor/pull/920"
+                          }
+                        ],
+                        "details": [
+                          {
+                            "label": "cause",
+                            "text": "The reconciliation treated a hospital-side drop as a lost referral.",
+                            "children": [
+                              {
+                                "label": "evidence",
+                                "text": "Three referrals in the sample moved to Lost with an accepted history.\nSee the reconciliation log lines for the run.",
+                                "children": [
+                                  {
+                                    "label": "fix",
+                                    "text": "Keep the accepted state and add a note.",
+                                    "children": [
+                                      {
+                                        "label": "next",
+                                        "text": "Backfill the affected referrals once the change ships.",
+                                        "children": []
+                                      }
+                                    ]
+                                  }
+                                ]
+                              }
+                            ]
+                          },
+                          {
+                            "label": "decision",
+                            "text": "Ship behind the existing reconciliation flag.",
+                            "children": []
+                          },
+                          {
+                            "label": "question",
+                            "text": "Should the weekly digest list dropped referrals separately?",
+                            "children": []
+                          },
+                          {
+                            "label": "note",
+                            "text": "No schema change.",
+                            "children": []
+                          },
+                          {
+                            "text": "A plain string detail with no label.",
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "id": "rm-1250",
+                        "headline": "Synthetic: split the intake parser so each partner format has its own module.",
+                        "flags": [
+                          "touches_my_ticket"
+                        ],
+                        "ticket": "RM-1250",
+                        "ticket_url": "https://example.atlassian.net/browse/RM-1250",
+                        "status": "In Progress",
+                        "ticket_line": "RM-1250 · In Progress",
+                        "related": [],
+                        "prs": [],
+                        "details": []
+                      }
+                    ]
+                  },
+                  {
+                    "path": "carefeed/referrals/open-questions",
+                    "level": 3,
+                    "title": "Open questions",
+                    "flags": [],
+                    "count": 1,
+                    "sections": [],
+                    "items": [
+                      {
+                        "id": "rm-1260",
+                        "headline": "Synthetic: confirm which statuses count as accepted for the weekly digest.",
+                        "flags": [],
+                        "ticket": "RM-1260",
+                        "ticket_url": "https://example.atlassian.net/browse/RM-1260",
+                        "status": "Open",
+                        "ticket_line": "RM-1260 · Open",
+                        "related": [],
+                        "prs": [],
+                        "details": [
+                          {
+                            "label": "question",
+                            "text": "Does an accepted-then-withdrawn referral count?",
+                            "children": []
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ],
+                "items": []
+              },
+              {
+                "path": "carefeed/other",
+                "level": 2,
+                "title": "Other tickets",
+                "flags": [],
+                "count": 2,
+                "sections": [
+                  {
+                    "path": "carefeed/other/done",
+                    "level": 3,
+                    "title": "Done",
+                    "flags": [],
+                    "count": 1,
+                    "sections": [],
+                    "items": [
+                      {
+                        "id": "core-88",
+                        "headline": "Synthetic: pin the shared config loader to the new schema version.",
+                        "flags": [],
+                        "ticket": "CORE-88",
+                        "ticket_url": "https://example.atlassian.net/browse/CORE-88",
+                        "status": "Done",
+                        "ticket_line": "CORE-88 · Done",
+                        "related": [
+                          {
+                            "key": "RM-1221",
+                            "url": "https://example.atlassian.net/browse/RM-1221"
+                          }
+                        ],
+                        "prs": [
+                          {
+                            "repo": "Carefeed/portal",
+                            "number": 4410,
+                            "label": "portal#4410",
+                            "url": "https://github.com/Carefeed/portal/pull/4410"
+                          }
+                        ],
+                        "details": []
+                      }
+                    ]
+                  },
+                  {
+                    "path": "carefeed/other/in-progress",
+                    "level": 3,
+                    "title": "In progress",
+                    "flags": [],
+                    "count": 1,
+                    "sections": [],
+                    "items": [
+                      {
+                        "id": "core-91",
+                        "headline": "Synthetic: remove the unused feature gate from the settings page.",
+                        "flags": [
+                          "security_sensitive"
+                        ],
+                        "ticket": "CORE-91",
+                        "ticket_url": "https://example.atlassian.net/browse/CORE-91",
+                        "status": "In Progress",
+                        "ticket_line": "CORE-91 · In Progress",
+                        "related": [],
+                        "prs": [],
+                        "details": []
+                      }
+                    ]
+                  }
+                ],
+                "items": []
+              },
+              {
+                "path": "carefeed/no-ticket",
+                "level": 2,
+                "title": "Work without a ticket",
+                "flags": [],
+                "count": 1,
+                "sections": [],
+                "items": [
+                  {
+                    "id": "nt-1",
+                    "headline": "Synthetic: tidied the staging seed script; no ticket yet.",
+                    "flags": [
+                      "needs_ticket"
+                    ],
+                    "ticket_line": "referral-monitor#923",
+                    "related": [],
+                    "prs": [
+                      {
+                        "repo": "Carefeed/referral-monitor",
+                        "number": 923,
+                        "label": "referral-monitor#923",
+                        "url": "https://github.com/Carefeed/referral-monitor/pull/923"
+                      }
+                    ],
+                    "details": []
+                  }
+                ]
+              },
+              {
+                "path": "carefeed/reviews",
+                "level": 2,
+                "title": "Reviews",
+                "summary": "Reviewed 14 PRs from 6 people",
+                "flags": [],
+                "count": 2,
+                "sections": [],
+                "items": [
+                  {
+                    "id": "rv-1",
+                    "headline": "Review of referral-monitor#905",
+                    "flags": [
+                      "changes_requested"
+                    ],
+                    "ticket_line": "referral-monitor#905",
+                    "related": [],
+                    "prs": [
+                      {
+                        "repo": "Carefeed/referral-monitor",
+                        "number": 905,
+                        "label": "referral-monitor#905",
+                        "url": "https://github.com/Carefeed/referral-monitor/pull/905"
+                      }
+                    ],
+                    "details": []
+                  },
+                  {
+                    "id": "rv-2",
+                    "headline": "Review of portal#4402",
+                    "flags": [
+                      "phi_sensitive_change"
+                    ],
+                    "ticket_line": "portal#4402",
+                    "related": [],
+                    "prs": [
+                      {
+                        "repo": "Carefeed/portal",
+                        "number": 4402,
+                        "label": "portal#4402",
+                        "url": "https://github.com/Carefeed/portal/pull/4402"
+                      }
+                    ],
+                    "details": []
+                  }
+                ]
+              },
+              {
+                "path": "carefeed/ops",
+                "level": 2,
+                "title": "Ops and incidents",
+                "flags": [],
+                "count": 1,
+                "sections": [],
+                "items": [
+                  {
+                    "id": "ops-1",
+                    "headline": "Synthetic: restarted a stuck queue worker; no customer impact.",
+                    "flags": [],
+                    "status": "Resolved",
+                    "related": [],
+                    "prs": [],
+                    "details": []
+                  }
+                ]
+              }
+            ],
+            "items": []
+          },
+          {
+            "path": "personal",
+            "level": 1,
+            "title": "Personal",
+            "flags": [],
+            "count": 3,
+            "sections": [
+              {
+                "path": "personal/nostromo",
+                "level": 2,
+                "title": "thehammer/nostromo",
+                "flags": [],
+                "count": 2,
+                "sections": [],
+                "items": [
+                  {
+                    "id": "p-1",
+                    "headline": "thehammer/nostromo#620",
+                    "flags": [],
+                    "ticket_line": "nostromo#620",
+                    "related": [],
+                    "prs": [
+                      {
+                        "repo": "thehammer/nostromo",
+                        "number": 620,
+                        "label": "nostromo#620",
+                        "url": "https://github.com/thehammer/nostromo/pull/620"
+                      }
+                    ],
+                    "details": []
+                  },
+                  {
+                    "id": "p-2",
+                    "headline": "thehammer/nostromo#624",
+                    "flags": [],
+                    "ticket_line": "nostromo#624",
+                    "related": [],
+                    "prs": [
+                      {
+                        "repo": "thehammer/nostromo",
+                        "number": 624,
+                        "label": "nostromo#624",
+                        "url": "https://github.com/thehammer/nostromo/pull/624"
+                      }
+                    ],
+                    "details": []
+                  }
+                ]
+              },
+              {
+                "path": "personal/dotfiles",
+                "level": 2,
+                "title": "thehammer/dotfiles",
+                "flags": [],
+                "count": 1,
+                "sections": [],
+                "items": [
+                  {
+                    "id": "p-3",
+                    "headline": "thehammer/dotfiles#12",
+                    "flags": [],
+                    "ticket_line": "dotfiles#12",
+                    "related": [],
+                    "prs": [
+                      {
+                        "repo": "thehammer/dotfiles",
+                        "number": 12,
+                        "label": "dotfiles#12",
+                        "url": "https://github.com/thehammer/dotfiles/pull/12"
+                      }
+                    ],
+                    "details": []
+                  }
+                ]
+              }
+            ],
+            "items": []
+          }
+        ]
+      }
+    },
+    "last_good": "2026-12-02",
+    "jira_host": "example.atlassian.net"
+  }
+}

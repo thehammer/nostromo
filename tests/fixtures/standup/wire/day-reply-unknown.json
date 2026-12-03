@@ -1,0 +1,11 @@
+{
+  "type": "standup_day",
+  "request_id": "req-1",
+  "result": {
+    "status": "err",
+    "value": {
+      "code": "unknown_item",
+      "message": "There is no stand-up report for that date"
+    }
+  }
+}

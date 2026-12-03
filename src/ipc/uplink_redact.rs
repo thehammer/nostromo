@@ -679,6 +679,8 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::WorkSnapshot { .. }
         | ServerMsg::TeriPicks { .. }
         | ServerMsg::WorkDetail { .. }
+        | ServerMsg::StandupState { .. }
+        | ServerMsg::StandupDay { .. }
         | ServerMsg::WorkSendPreview { .. }
         | ServerMsg::WorkSendResult { .. }
         | ServerMsg::Withheld { .. }

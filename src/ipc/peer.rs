@@ -788,7 +788,10 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         | ServerMsg::TeriPicks { .. }
         | ServerMsg::WorkDetail { .. }
         | ServerMsg::WorkSendPreview { .. }
-        | ServerMsg::WorkSendResult { .. } => ServerClass::Sensitive,
+        | ServerMsg::WorkSendResult { .. }
+        // The stand-up reports: third-party text about the operator's work.
+        | ServerMsg::StandupState { .. }
+        | ServerMsg::StandupDay { .. } => ServerClass::Sensitive,
 
         // A document pane (Huey's report and digest) holds personal notes and
         // idea titles, whichever focus it is bound in: never to a network peer.
@@ -1073,6 +1076,10 @@ pub fn is_refusal(msg: &ServerMsg) -> bool {
             result: WorkResult::Err(e),
             ..
         }
+        | ServerMsg::StandupDay {
+            result: WorkResult::Err(e),
+            ..
+        }
         | ServerMsg::WorkSendPreview {
             result: WorkResult::Err(e),
             ..
@@ -1331,6 +1338,7 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         | ClientMsg::PaneAction { .. }
         | ClientMsg::RenderedShape { .. }
         | ClientMsg::WorkDetailRequest { .. }
+        | ClientMsg::StandupDayRequest { .. }
         | ClientMsg::WorkRefresh { .. }
         | ClientMsg::PicksRefresh { .. }
         | ClientMsg::WorkSendPreviewRequest { .. }
@@ -1561,6 +1569,7 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::ApprovalsLogQuery { .. }
         | ClientMsg::ApprovalsLogEntry { .. }
         | ClientMsg::WorkDetailRequest { .. }
+        | ClientMsg::StandupDayRequest { .. }
         | ClientMsg::WorkRefresh { .. }
         | ClientMsg::PicksRefresh { .. }
         | ClientMsg::WorkSendPreviewRequest { .. }
@@ -1913,6 +1922,15 @@ mod tests {
                 request_id: "r".into(),
                 result: WorkResult::err("x", "y"),
             },
+            ServerMsg::StandupState {
+                state: crate::data::standup::loading_state(
+                    chrono::NaiveDate::from_ymd_opt(2026, 12, 2).unwrap(),
+                ),
+            },
+            ServerMsg::StandupDay {
+                request_id: "r".into(),
+                result: WorkResult::err("x", "y"),
+            },
         ];
         for msg in &sensitive {
             assert!(is_sensitive_server_msg(msg).is_sensitive(), "{msg:?}");
@@ -1940,6 +1958,10 @@ mod tests {
             ClientMsg::WorkDetailRequest {
                 request_id: "r".into(),
                 item_id: "i".into(),
+            },
+            ClientMsg::StandupDayRequest {
+                request_id: "r".into(),
+                date: "2026-12-02".into(),
             },
             ClientMsg::WorkRefresh {
                 source: None,
@@ -3020,6 +3042,10 @@ mod tests {
                 pane_ids: vec![],
                 rendered_at: chrono::Utc::now(),
             },
+            ClientMsg::StandupDayRequest {
+                request_id: "r".into(),
+                date: "2026-12-02".into(),
+            },
             ClientMsg::WorkDetailRequest {
                 request_id: "r".into(),
                 item_id: "i".into(),
@@ -3534,7 +3560,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 127;
+    const CLIENT_MSG_VARIANTS: usize = 128;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -3666,6 +3692,7 @@ mod tests {
             ClientMsg::RunCommandStop { .. } => 124,
             ClientMsg::RunCommandRefusalReport { .. } => 125,
             ClientMsg::CommandOffersSetEnabled { .. } => 126,
+            ClientMsg::StandupDayRequest { .. } => 127,
         }
     }
 
@@ -3718,9 +3745,10 @@ mod tests {
         // 121 with send, stop, status and the Device activity query (Act slice 2);
         // 123 with the answer and the per-focus switch (Act slice 3);
         // 126 with the three Run Command verbs;
-        // 127 with the offers switch.
-        assert_eq!(CLIENT_MSG_VARIANTS, 127);
-        assert_eq!(every_client_msg().len(), 127);
+        // 127 with the offers switch;
+        // 128 with `StandupDayRequest`.
+        assert_eq!(CLIENT_MSG_VARIANTS, 128);
+        assert_eq!(every_client_msg().len(), 128);
     }
 
     #[test]

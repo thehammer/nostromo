@@ -1,0 +1,14 @@
+{
+  "type": "standup_state",
+  "state": {
+    "folder": "ready",
+    "today": "2026-12-02",
+    "today_state": {
+      "kind": "none",
+      "derived": "upcoming",
+      "meeting_start_line": "10:00 am CT"
+    },
+    "days": [],
+    "jira_host": "example.atlassian.net"
+  }
+}

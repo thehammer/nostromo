@@ -1,0 +1,59 @@
+{
+  "type": "standup_day",
+  "request_id": "req-1",
+  "result": {
+    "status": "ok",
+    "value": {
+      "date": "2026-12-08",
+      "outcome": "ok",
+      "has_md": false,
+      "digest": "21de0409cb48be40b77b773b313dedad5a136378c0d64958c6eef03b15e078b5",
+      "report": {
+        "status": "ok",
+        "generated_line": "generated 9:45 am CT",
+        "late": false,
+        "window_line": "Mon 11-30 10:00 am CT → Tue 12-8 10:00 am CT",
+        "date_line": "Tue 12-8",
+        "warnings": [],
+        "sections": [
+          {
+            "path": "carefeed",
+            "level": 1,
+            "title": "Carefeed",
+            "flags": [],
+            "count": 2,
+            "sections": [
+              {
+                "path": "carefeed/minimum",
+                "level": 2,
+                "title": "Minimum",
+                "flags": [],
+                "count": 2,
+                "sections": [],
+                "items": [
+                  {
+                    "id": "min-1",
+                    "headline": "Synthetic: an item with only an id and a headline.",
+                    "flags": [],
+                    "related": [],
+                    "prs": [],
+                    "details": []
+                  },
+                  {
+                    "id": "min-2",
+                    "headline": "Synthetic: another bare item.",
+                    "flags": [],
+                    "related": [],
+                    "prs": [],
+                    "details": []
+                  }
+                ]
+              }
+            ],
+            "items": []
+          }
+        ]
+      }
+    }
+  }
+}

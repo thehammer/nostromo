@@ -10,7 +10,8 @@ patient, facility or organisation. Never copy anything from `~/.claude/standup-r
   `failed`, `malformed`, `too_large`, `newer_version`.
 - `wire/` the daemon's golden frames (`standup_state` / `standup_day`), written by the real serialisation
   path at the pinned clock `2026-12-02T15:50:00Z` (9:50 am CT) by `tests/standup_wire_golden.rs`.
-  Run it with `NOSTROMO_REGEN_GOLDENS=1` to rewrite them.
+  Rewrite them with `UPDATE_GOLDEN=1 cargo test --test standup_wire_golden` (in the RWX sandbox)
+  and review the diff: the Mac decodes the same files, so they are never edited by hand.
 
 Built at run time, not committed: `f10-too-big` (just over 512 KiB) and the `f14-*` folder cases
 (a `.md`-only day, a symlinked `.json`, `.2026-12-02.json.tmp`, `.2026-12-02.claim`, `notes.json`, a subfolder

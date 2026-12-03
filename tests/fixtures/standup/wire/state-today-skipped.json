@@ -1,0 +1,34 @@
+{
+  "type": "standup_state",
+  "state": {
+    "folder": "ready",
+    "today": "2026-12-02",
+    "today_state": {
+      "kind": "skipped"
+    },
+    "days": [
+      {
+        "date": "2026-12-02",
+        "outcome": "skipped",
+        "has_json": true,
+        "has_md": false
+      }
+    ],
+    "latest": {
+      "date": "2026-12-02",
+      "outcome": "skipped",
+      "has_md": false,
+      "digest": "299e6a5e7ea9ced8bb64c5fb60fc8e065211718572fe148d3c280b11288fed87",
+      "report": {
+        "status": "skipped",
+        "reason": "manual",
+        "reason_text": "Skipped at the operator's request.",
+        "generated_line": "generated 9:45 am CT",
+        "late": false,
+        "date_line": "Wed 12-2",
+        "warnings": []
+      }
+    },
+    "jira_host": "example.atlassian.net"
+  }
+}
