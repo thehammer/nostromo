@@ -162,8 +162,10 @@ final class DeviceActivityViewModelTests: XCTestCase {
 
 // MARK: - The daemon's own words for results and reasons
 
-/// The daemon's enums are read from its source (`src/ipc/act/mod.rs`), so a result or reason added there
-/// cannot reach this table as a wrong or generic sentence without a test failing.
+/// The daemon's results and reasons are read from `tests/fixtures/act/activity-vocabulary.json`, which
+/// `tests/act_wire_golden.rs` writes from the daemon's enums, so a result or reason added there cannot reach
+/// this table as a wrong or generic sentence without a test failing. (A Swift test may not read `src/`: a
+/// Rust-only change skips the Swift jobs, see `tests/ci_policy`.)
 final class DeviceActivityDaemonEnumTests: XCTestCase {
 
     private func repoRoot() -> URL {
@@ -173,48 +175,24 @@ final class DeviceActivityDaemonEnumTests: XCTestCase {
             .deletingLastPathComponent()          // repo root
     }
 
-    private func daemonActSource() throws -> String {
-        try String(contentsOf: repoRoot().appendingPathComponent("src/ipc/act/mod.rs"), encoding: .utf8)
+    /// The daemon's own lists, written by `tests/act_wire_golden.rs` from its enums (`ActRefusal`, `ActState`;
+    /// its `match`es are exhaustive, so a new variant cannot be added without changing this file).
+    private func vocabulary() throws -> (results: [String], reasons: [String]) {
+        let url = repoRoot().appendingPathComponent("tests/fixtures/act/activity-vocabulary.json")
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: [String]])
+        return (try XCTUnwrap(json["results"]), try XCTUnwrap(json["reasons"]))
     }
 
-    private func snake(_ camel: String) -> String {
-        var out = ""
-        for (i, ch) in camel.enumerated() {
-            if ch.isUppercase, i > 0 { out.append("_") }
-            out.append(contentsOf: String(ch).lowercased())
-        }
-        return out
-    }
+    private func daemonRefusals() throws -> [String] { try vocabulary().reasons }
 
-    /// The `"snake"` strings of the `ActRefusal::X => "snake"` arms.
-    private func daemonRefusals() throws -> [String] {
-        let source = try daemonActSource()
-        let regex = try NSRegularExpression(pattern: #"ActRefusal::[A-Za-z0-9]+\s*=>\s*"([a-z_]+)""#)
-        let range = NSRange(source.startIndex..., in: source)
-        return regex.matches(in: source, range: range).compactMap { m in
-            Range(m.range(at: 1), in: source).map { String(source[$0]) }
-        }
-    }
-
-    /// The variants of `enum ActState`, as serde's `snake_case` writes them.
-    private func daemonStates() throws -> [String] {
-        let source = try daemonActSource()
-        guard let start = source.range(of: "pub enum ActState {") else { return [] }
-        let body = source[start.upperBound...]
-        guard let end = body.range(of: "\n}") else { return [] }
-        let regex = try NSRegularExpression(pattern: #"^\s*([A-Z][A-Za-z0-9]*),\s*$"#, options: .anchorsMatchLines)
-        let block = String(body[..<end.lowerBound])
-        return regex.matches(in: block, range: NSRange(block.startIndex..., in: block)).compactMap { m in
-            Range(m.range(at: 1), in: block).map { snake(String(block[$0])) }
-        }
-    }
+    private func daemonStates() throws -> [String] { try vocabulary().results }
 
     private func entry(result: String?, reason: String?) -> DeviceActivityEntryWire {
         DeviceActivityEntryWire(ts: Date(timeIntervalSince1970: 1_800_000_000), deviceId: "d1", deviceName: "Ada's iPhone",
                                 kind: "refused_action", actionId: "a1", result: result, reason: reason)
     }
 
-    func testTheParsersFindTheDaemonsEnumsSoTheChecksBelowAreNotVacuous() throws {
+    func testTheDaemonsVocabularyFileIsReadSoTheChecksBelowAreNotVacuous() throws {
         let refusals = try daemonRefusals(), states = try daemonStates()
         XCTAssertGreaterThanOrEqual(refusals.count, 19, "refusals read: \(refusals)")
         XCTAssertGreaterThanOrEqual(states.count, 9, "states read: \(states)")
