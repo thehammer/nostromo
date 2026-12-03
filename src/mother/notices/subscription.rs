@@ -13,6 +13,11 @@
 //! action = "/standup-report --instance {instance_id} --meeting-start {start}"
 //! ```
 //!
+//! **What may be named.** Only ids an outside party cannot mint: a series
+//! (`{ account, series_id }`), one single entry (`{ account, instance_id }`) or
+//! one occurrence (`{ account, series_id, instance_id }`). `{ account }` alone
+//! (every entry) and any raw `subject =` are refused at load.
+//!
 //! **Trust.** An event is untrusted information; the action is an instruction
 //! to an agent. The action is safe only because its text comes from the user's
 //! own configuration file. It never comes from an event and never from an
@@ -49,8 +54,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::calendar_source::{
-    self, account_claim, instance_subject, series_claim, valid_account, valid_graph_id, SeriesRef,
-    FACT_NAMES, F_ACCOUNT, F_END, F_INSTANCE_ID, F_LEAD_MINUTES, F_SERIES_ID, F_START,
+    self, instance_subject, series_claim, valid_account, valid_graph_id, SeriesRef, FACT_NAMES,
+    F_ACCOUNT, F_END, F_INSTANCE_ID, F_LEAD_MINUTES, F_SERIES_ID, F_START,
 };
 use super::element::{escape, MAX_ELEMENTS};
 use super::limits::CHAIN_LIMIT;
@@ -62,9 +67,6 @@ pub const SUBSCRIPTION_LANE: &str = "subscription";
 /// Every subject of the subscription lane starts with this (then the
 /// subscription's name, `/`, and the subject of the event).
 pub const SUBJECT_PREFIX: &str = "subscription://";
-/// A raw `subject =` pattern must start with one of these: the prefixes whose
-/// sources have a fact allowlist. Only the calendar so far.
-pub const SUBSCRIBABLE_PREFIXES: [&str; 1] = [calendar_source::SUBJECT_PREFIX];
 /// The element's name.
 pub const ELEMENT_TAG: &str = "nostromo-subscription";
 /// The start of every standing-instruction line (then ` "{name}"; …): `).
@@ -75,10 +77,9 @@ pub const ADVISORY_LINE: &str = "Each <nostromo-subscription> element above is e
 /// At most this many subscriptions are in force (the same as the calendar
 /// monitor's watched series: `calendar_source::MAX_WATCHED_SERIES`).
 pub const MAX_SUBSCRIPTIONS: usize = 32;
+const _: () = assert!(MAX_SUBSCRIPTIONS == calendar_source::MAX_WATCHED_SERIES);
 /// An action template is at most this many bytes.
 pub const MAX_ACTION_BYTES: usize = 400;
-/// A raw `subject =` pattern is at most this many bytes.
-pub const MAX_PATTERN_BYTES: usize = 200;
 /// A fact is drawn in the element up to this many characters (a Graph id's limit).
 const MAX_FACT_CHARS: usize = 512;
 /// A filled action is at most this many bytes (placeholders expand).
@@ -88,6 +89,12 @@ pub const MAX_FILLED_BYTES: usize = 4096;
 pub const FACT_SUBSCRIPTION: &str = "subscription";
 pub const FACT_INSTRUCTION: &str = "instruction";
 pub const FACT_DEFINITION: &str = "definition";
+
+/// The facts of a subscription item that reach the store: which subscription
+/// (the config name), which definition (a hash) and when the meeting starts.
+/// Never an instruction and never a Graph id: everything else is rebuilt from a
+/// calendar read and the current configuration when the item is confirmed.
+pub const STORED_FACTS: [&str; 3] = [FACT_SUBSCRIPTION, FACT_DEFINITION, F_START];
 
 const HOUR_MS: i64 = 60 * 60 * 1000;
 
@@ -123,6 +130,32 @@ pub fn valid_name(name: &str) -> bool {
         && b[1..]
             .iter()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+/// `item` as the store keeps it: its subject (derived: names and hashes only),
+/// its kinds and the [`STORED_FACTS`].
+pub fn stored_form(item: &EventItem) -> EventItem {
+    let mut stored = EventItem::new(item.subject.clone());
+    stored.states = item.states.clone();
+    stored.facts = item
+        .facts
+        .iter()
+        .filter(|(name, _)| STORED_FACTS.contains(&name.as_str()))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    stored
+}
+
+/// Is `item`, read back from the store, in the form [`stored_form`] writes:
+/// exactly the three facts (a valid name, a definition, an instant) and the
+/// calendar kind? Anything else was not written by this daemon.
+pub fn is_stored_form(item: &EventItem) -> bool {
+    let text = |name: &str| item.facts.get(name).and_then(Value::as_str);
+    item.facts.len() == STORED_FACTS.len()
+        && text(FACT_SUBSCRIPTION).is_some_and(valid_name)
+        && text(FACT_DEFINITION).is_some()
+        && text(F_START).is_some_and(valid_instant)
+        && item.states.last().map(String::as_str) == Some(calendar_source::STARTING_SOON)
 }
 
 // ── the template ─────────────────────────────────────────────────────────────
@@ -229,7 +262,16 @@ impl Template {
                 Part::Text(t) => out.push_str(t),
                 Part::Fact(name) => {
                     let value = facts.get(*name).ok_or(Refused)?;
-                    out.push_str(&valid_fact(name, value).ok_or(Refused)?);
+                    let drawn = valid_fact(name, value).ok_or(Refused)?;
+                    // An id filled into an action must not read as a flag
+                    // (`--instance -x`, `--force`): the source accepts `-` and
+                    // `=` anywhere, an action's command line must not.
+                    if matches!(*name, F_SERIES_ID | F_INSTANCE_ID)
+                        && !drawn.starts_with(|c: char| c.is_ascii_alphanumeric())
+                    {
+                        return Err(Refused);
+                    }
+                    out.push_str(&drawn);
                 }
             }
         }
@@ -376,6 +418,17 @@ impl SubscriptionSet {
     }
 }
 
+/// The calendar monitor's watched series after `set` was applied: `Some` only
+/// when they differ from `current` (an action that changed, or a focus, does
+/// not move what the monitor reads).
+pub fn next_watched(
+    current: &BTreeSet<SeriesRef>,
+    set: &SubscriptionSet,
+) -> Option<BTreeSet<SeriesRef>> {
+    let next = set.calendar_series();
+    (next != *current).then_some(next)
+}
+
 /// Resolve the top-level `subscriptions` value of `config.toml`. Returns the
 /// subscriptions in force and one warning per rejected entry, naming
 /// `subscriptions[<i>].<key>` and the rule, never a value. A malformed entry
@@ -424,22 +477,19 @@ fn resolve_one(
         .filter(|f| is_tag_like(f))
         .ok_or_else(|| bad("focus", "must be a focus tag"))?;
 
+    // The raw `subject` key is not accepted in any form: the `calendar`
+    // selector covers every subject a subscription may safely name.
     let (pattern, series) = match (table.get("calendar"), table.get("subject")) {
-        (Some(calendar), None) => calendar_selector(calendar).map_err(|rule| bad("calendar", rule))?,
-        (None, Some(subject)) => (
-            subject
-                .as_str()
-                .filter(|s| valid_pattern(s))
-                .ok_or_else(|| {
-                    bad(
-                        "subject",
-                        "must start with calendar:// and hold only [a-z0-9:/_-] and an optional trailing * (at most 200 bytes)",
-                    )
-                })?
-                .to_owned(),
-            None,
-        ),
-        _ => return Err(bad("calendar", "exactly one of calendar or subject is required")),
+        (_, Some(_)) => {
+            return Err(bad(
+                "subject",
+                "is not accepted; use calendar = { account, series_id }",
+            ))
+        }
+        (Some(calendar), None) => {
+            calendar_selector(calendar).map_err(|rule| bad("calendar", rule))?
+        }
+        (None, None) => return Err(bad("calendar", "is required")),
     };
 
     let action = text("action")
@@ -457,8 +507,15 @@ fn resolve_one(
 }
 
 /// The pattern a `calendar` selector means, and the series it names.
+///
+/// Only a selector that names ids an outside party (an invite, an agent with a
+/// calendar connector) cannot mint is accepted: a series, one single entry or
+/// one occurrence. `{ account }` alone would claim every entry of the account,
+/// including any a stranger or a new event creates, and the instruction would
+/// follow whatever times they choose.
 fn calendar_selector(value: &toml::Value) -> Result<(String, Option<SeriesRef>), &'static str> {
-    const RULE: &str = "must be { account }, { account, series_id }, { account, instance_id } or { account, series_id, instance_id } with valid ids";
+    const RULE: &str = "must be { account, series_id }, { account, instance_id } or { account, series_id, instance_id } with valid ids";
+    const ACCOUNT_WIDE: &str = "names every entry of the account; name a series with { account, series_id } (see docs/mother-focus.md, Subscriptions)";
     let table = value.as_table().ok_or(RULE)?;
     if table
         .keys()
@@ -474,22 +531,12 @@ fn calendar_selector(value: &toml::Value) -> Result<(String, Option<SeriesRef>),
     let series = text("series_id")?;
     let instance = text("instance_id")?;
     let pattern = match (series, instance) {
-        (None, None) => account_claim(account),
+        (None, None) => return Err(ACCOUNT_WIDE),
         (Some(s), None) => series_claim(account, s),
         (series, Some(inst)) => instance_subject(account, series, inst),
     }
     .ok_or(RULE)?;
     Ok((pattern, series.and_then(|s| SeriesRef::new(account, s))))
-}
-
-/// A raw pattern: a subscribable prefix, `[a-z0-9:/_-]`, at most one trailing `*`.
-fn valid_pattern(s: &str) -> bool {
-    let body = s.strip_suffix('*').unwrap_or(s);
-    s.len() <= MAX_PATTERN_BYTES
-        && SUBSCRIBABLE_PREFIXES.iter().any(|p| body.starts_with(p))
-        && body.bytes().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b':' | b'/' | b'_' | b'-')
-        })
 }
 
 // ── the message ──────────────────────────────────────────────────────────────
@@ -576,7 +623,7 @@ mod tests {
 
     use super::*;
     use crate::mother::notices::calendar_source::{
-        account_claim, instance_subject, key_of, series_claim, SeriesRef,
+        instance_subject, key_of, series_claim, SeriesRef,
     };
 
     const SERIES: &str = "AAMkSeries+/=_-";
@@ -662,7 +709,6 @@ mod tests {
     fn the_lane_is_named_and_keyed_as_the_rest_of_the_system_expects() {
         assert_eq!(SUBSCRIPTION_LANE, "subscription");
         assert_eq!(SUBJECT_PREFIX, "subscription://");
-        assert_eq!(SUBSCRIBABLE_PREFIXES, ["calendar://"]);
         assert_eq!(ELEMENT_TAG, "nostromo-subscription");
         assert_eq!(MAX_SUBSCRIPTIONS, 32);
         assert_eq!(MAX_ACTION_BYTES, 400);
@@ -695,16 +741,31 @@ mod tests {
 
     // ── resolve: the selectors ───────────────────────────────────────────────
 
+    /// The one warning `entry` is refused with (nothing is in force).
+    fn the_warning_of(entry: toml::Value) -> String {
+        let (set, mut warnings) = resolve_one(entry.clone());
+        assert!(set.subscriptions().is_empty(), "{entry}: {:?}", names(&set));
+        assert_eq!(warnings.len(), 1, "{entry}: {warnings:?}");
+        warnings.remove(0)
+    }
+
     #[test]
-    fn an_account_selector_claims_every_entry_of_the_account() {
-        let pattern = pattern_of(entry(
+    fn an_account_selector_alone_is_rejected_and_the_warning_says_how_to_name_a_series() {
+        // It would claim every entry of the account, whoever made it.
+        let warning = the_warning_of(entry(
             "all",
             "teri",
             ("calendar", table(&[("account", s("work"))])),
             "/x",
         ));
-        assert_eq!(pattern, "calendar://work/*");
-        assert_eq!(Some(pattern), account_claim("work"));
+        assert!(
+            warning.starts_with("subscriptions[0].calendar: "),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("names every entry of the account; name a series with { account, series_id } (see docs/mother-focus.md, Subscriptions)"),
+            "{warning}"
+        );
     }
 
     #[test]
@@ -713,6 +774,15 @@ mod tests {
         assert_eq!(Some(pattern.clone()), series_claim("work", SERIES));
         assert_eq!(pattern, format!("calendar://work/{}/*", key_of(SERIES)));
         assert!(!pattern.contains(SERIES), "the raw id is never in a claim");
+    }
+
+    #[test]
+    fn a_series_selector_names_the_series_the_monitor_keeps_history_of() {
+        let (set, warnings) = resolve_one(standup());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let sub = &set.subscriptions()[0];
+        assert_eq!(sub.pattern, format!("calendar://work/{}/*", key_of(SERIES)));
+        assert_eq!(sub.series(), SeriesRef::new("work", SERIES).as_ref());
     }
 
     #[test]
@@ -748,54 +818,71 @@ mod tests {
     }
 
     #[test]
-    fn a_raw_subject_is_taken_as_written_when_it_is_a_calendar_subject() {
+    fn a_subject_key_is_rejected_whatever_its_value() {
+        let too_long = format!("calendar://{}", "a".repeat(190));
         for subject in [
-            "calendar://work/*",
-            "calendar://*",
-            "calendar://work/abc123/*",
-            "calendar://work/abc123/def456",
-            "calendar://work_2/single/x-y",
+            // What a raw subject used to be taken as written for.
+            "calendar://canary-77/*".to_owned(),
+            "calendar://*".to_owned(),
+            "calendar://canary-77/abc123/*".to_owned(),
+            "calendar://canary-77/abc123/def456".to_owned(),
+            // And what it never was.
+            "".to_owned(),
+            "github://canary-77/pull/1".to_owned(),
+            "subscription://standup/calendar://canary-77/*".to_owned(),
+            "calendar://canary-77/a\"b".to_owned(),
+            too_long,
         ] {
-            assert_eq!(
-                pattern_of(entry("raw", "teri", ("subject", s(subject)), "/x")),
-                subject
+            let warning = the_warning_of(entry("raw", "teri", ("subject", s(&subject)), "/x"));
+            assert!(
+                warning.starts_with("subscriptions[0].subject: "),
+                "{warning}"
             );
+            assert!(
+                warning.ends_with("is not accepted; use calendar = { account, series_id }"),
+                "{warning}"
+            );
+            assert!(!warning.contains("canary-77"), "never a value: {warning}");
         }
-        // 200 bytes is the longest.
-        let longest = format!("calendar://{}", "a".repeat(189));
-        assert_eq!(longest.len(), 200);
-        assert_eq!(
-            pattern_of(entry("raw", "teri", ("subject", s(&longest)), "/x")),
-            longest
+        // Not a string at all.
+        let warning = the_warning_of(entry(
+            "raw",
+            "teri",
+            ("subject", toml::Value::Integer(5)),
+            "/x",
+        ));
+        assert!(
+            warning.contains("subscriptions[0].subject: is not accepted"),
+            "{warning}"
         );
     }
 
     #[test]
-    fn a_raw_subject_that_is_not_a_calendar_subject_is_rejected() {
-        let too_long = format!("calendar://{}", "a".repeat(190));
-        assert_eq!(too_long.len(), 201);
-        for subject in [
-            "".to_owned(),
-            "github://canary-77/pull/1".to_owned(),
-            "subscription://standup/calendar://work/*".to_owned(),
-            "calendar:/canary-77".to_owned(),
-            "Calendar://canary-77/*".to_owned(),
-            "calendar://Canary-77/*".to_owned(),
-            "calendar://canary-77/a*b".to_owned(),
-            "calendar://canary-77/**".to_owned(),
-            "calendar://canary-77/*/x".to_owned(),
-            "calendar://canary-77/a b".to_owned(),
-            "calendar://canary-77/a?b".to_owned(),
-            "calendar://canary-77/a\"b".to_owned(),
-            "calendar://canary-77/a\nb".to_owned(),
-            too_long,
-        ] {
-            assert_rejected(
-                entry("raw", "teri", ("subject", s(&subject)), "/x"),
-                "subscriptions[0].subject",
-                Some("canary-77"),
-            );
-        }
+    fn a_subject_key_is_rejected_even_beside_a_calendar_selector() {
+        let both = table(&[
+            ("name", s("both")),
+            ("focus", s("teri")),
+            ("calendar", series_cal()),
+            ("subject", s("calendar://canary-77/*")),
+            ("action", s("/x")),
+        ]);
+        let warning = the_warning_of(both);
+        assert!(
+            warning.starts_with("subscriptions[0].subject: "),
+            "{warning}"
+        );
+        assert!(warning.contains("is not accepted"), "{warning}");
+        assert!(!warning.contains("canary-77"), "{warning}");
+    }
+
+    #[test]
+    fn an_entry_without_a_selector_is_rejected() {
+        let neither = table(&[
+            ("name", s("neither")),
+            ("focus", s("teri")),
+            ("action", s("/x")),
+        ]);
+        assert_rejected(neither, "subscriptions[0]", None);
     }
 
     #[test]
@@ -1133,13 +1220,7 @@ mod tests {
                 ),
                 "/x",
             ),
-            // An account, a single entry and a raw subject name no series.
-            entry(
-                "e",
-                "teri",
-                ("calendar", table(&[("account", s("work"))])),
-                "/x",
-            ),
+            // A single entry names no series.
             entry(
                 "f",
                 "teri",
@@ -1149,7 +1230,6 @@ mod tests {
                 ),
                 "/x",
             ),
-            entry("g", "teri", ("subject", s("calendar://work/*")), "/x"),
         ]);
         assert!(warnings.is_empty(), "{warnings:?}");
         let expected: BTreeSet<SeriesRef> = [
@@ -1165,6 +1245,96 @@ mod tests {
         fred.sort();
         assert_eq!(set.calendar_series_for("fred"), fred);
         assert!(set.calendar_series_for("nobody").is_empty());
+    }
+
+    // ── when the monitor is told to watch something else ─────────────────────
+
+    fn series_ref(id: &str) -> SeriesRef {
+        SeriesRef::new("work", id).unwrap()
+    }
+
+    fn watching(ids: &[&str]) -> BTreeSet<SeriesRef> {
+        ids.iter().map(|id| series_ref(id)).collect()
+    }
+
+    /// A subscription to the series `id` with `action`.
+    fn on_series(name: &str, id: &str, action: &str) -> toml::Value {
+        let cal = table(&[("account", s("work")), ("series_id", s(id))]);
+        entry(name, "teri", ("calendar", cal), action)
+    }
+
+    fn set_of(entries: Vec<toml::Value>) -> SubscriptionSet {
+        let (set, warnings) = resolve_all(entries);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        set
+    }
+
+    #[test]
+    fn the_same_series_are_not_offered_again() {
+        let set = set_of(vec![on_series("a", "SeriesA=", "/x")]);
+        assert_eq!(next_watched(&watching(&["SeriesA="]), &set), None);
+        // Nothing watched, nothing subscribed to.
+        assert_eq!(
+            next_watched(&BTreeSet::new(), &SubscriptionSet::default()),
+            None
+        );
+    }
+
+    #[test]
+    fn an_added_series_is_offered() {
+        let set = set_of(vec![
+            on_series("a", "SeriesA=", "/x"),
+            on_series("b", "SeriesB=", "/x"),
+        ]);
+        assert_eq!(
+            next_watched(&watching(&["SeriesA="]), &set),
+            Some(watching(&["SeriesA=", "SeriesB="]))
+        );
+        assert_eq!(
+            next_watched(&BTreeSet::new(), &set),
+            Some(watching(&["SeriesA=", "SeriesB="]))
+        );
+    }
+
+    #[test]
+    fn a_removed_series_is_offered() {
+        let set = set_of(vec![on_series("a", "SeriesA=", "/x")]);
+        assert_eq!(
+            next_watched(&watching(&["SeriesA=", "SeriesB="]), &set),
+            Some(watching(&["SeriesA="]))
+        );
+        assert_eq!(
+            next_watched(&watching(&["SeriesA="]), &SubscriptionSet::default()),
+            Some(BTreeSet::new())
+        );
+    }
+
+    #[test]
+    fn a_subscription_that_changes_and_names_the_same_series_is_not_offered() {
+        // The action edited, the subscription renamed, a second one for the same
+        // series: the monitor has nothing new to read.
+        let current = watching(&["SeriesA="]);
+        for set in [
+            set_of(vec![on_series("a", "SeriesA=", "/x-v2 {instance_id}")]),
+            set_of(vec![on_series("renamed", "SeriesA=", "/x")]),
+            set_of(vec![
+                on_series("a", "SeriesA=", "/x"),
+                on_series("b", "SeriesA=", "/y"),
+            ]),
+        ] {
+            assert_eq!(next_watched(&current, &set), None);
+        }
+        // A subscription that names no series (one single entry) adds none.
+        let single = entry(
+            "one",
+            "teri",
+            (
+                "calendar",
+                table(&[("account", s("work")), ("instance_id", s(INST))]),
+            ),
+            "/x",
+        );
+        assert_eq!(next_watched(&BTreeSet::new(), &set_of(vec![single])), None);
     }
 
     // ── the definition ───────────────────────────────────────────────────────
@@ -1401,6 +1571,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_filled_id_starts_with_a_letter_or_a_digit_so_it_cannot_read_as_a_flag() {
+        for name in ["series_id", "instance_id"] {
+            let template = format!("/x {{{name}}}");
+            for bad in ["-x", "--force", "-", "=x", "/x", "+x", "_x"] {
+                assert!(
+                    filled(&template, &with(name, bad.into())).is_none(),
+                    "{name} {bad:?}"
+                );
+            }
+            // Inside the id, and at its end, these are what a Graph id holds.
+            for good in ["a-x", "0-", "Zx=", "9/x", "A+b_c=", "AAMkInst1="] {
+                assert_eq!(
+                    filled(&template, &with(name, good.into())).as_deref(),
+                    Some(format!("/x {good}").as_str()),
+                    "{name} {good:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_id_that_could_read_as_a_flag_matters_only_to_a_template_that_uses_it() {
+        // The flag-like id is not the one this template asks for.
+        let f = with("series_id", "-x".into());
+        assert_eq!(
+            filled("/x {instance_id} {start}", &f).as_deref(),
+            Some("/x AAMkInst1= 2026-10-20T12:20:00Z")
+        );
+        assert_eq!(filled("/plain", &f).as_deref(), Some("/plain"));
+        let f = with("instance_id", "--force".into());
+        let expected = format!("/x {SERIES}");
+        assert_eq!(
+            filled("/x {series_id}", &f).as_deref(),
+            Some(expected.as_str())
+        );
+        assert!(filled("/x {instance_id}", &f).is_none());
     }
 
     #[test]

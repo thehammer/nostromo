@@ -18,8 +18,6 @@
 //! runs on the rig's `ManualClock`; the meeting starts at `START` (T0 + 20
 //! min) and is announced when its lead (15 min) is reached, at T0 + 5 min.
 
-use std::io::Write;
-
 use jonesy_core::{Event, Facts};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -28,6 +26,7 @@ use crate::mother::notices::calendar_source::{
     instance_subject, key_of, CalendarInstance, CalendarRead, ReadOutcome,
 };
 use crate::mother::notices::{subscription, subscription_key, NoticeScope};
+use crate::test_log::{capture_logs, Logged};
 
 // ── constants ────────────────────────────────────────────────────────────────
 
@@ -38,6 +37,8 @@ const SERIES: &str = "AAMkSeries+/=_-";
 const SERIES_B: &str = "AAMkSeriesB=";
 const INST: &str = "AAMkInst1=";
 const INST2: &str = "AAMkInst2=";
+const INST3: &str = "AAMkInst3=";
+const INST4: &str = "AAMkInst4=";
 
 /// The meeting's length.
 const LENGTH: i64 = 45 * MIN;
@@ -235,53 +236,45 @@ fn sub_audit(r: &Rig) -> Vec<Value> {
 }
 
 fn dropped_for(r: &Rig, reason: &str) -> Vec<Value> {
+    dropped_for_focus(r, TERI, reason)
+}
+
+fn dropped_for_focus(r: &Rig, focus: &str, reason: &str) -> Vec<Value> {
     r.audit_events("subscription_dropped")
         .into_iter()
-        .filter(|l| l["focus"] == TERI && l["reason"] == reason)
+        .filter(|l| l["focus"] == focus && l["reason"] == reason)
         .collect()
+}
+
+/// The user's `toml` as the daemon resolves it: what is in force, and one
+/// warning for each entry it refused.
+fn resolved(toml: &str) -> (subscription::SubscriptionSet, Vec<String>) {
+    let doc: toml::Value = toml::from_str(toml).expect("the test config parses");
+    subscription::resolve(doc.get("subscriptions"))
 }
 
 // ── a log we can read ────────────────────────────────────────────────────────
 
-#[derive(Clone, Default)]
-struct Logged(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Logged {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+/// What the log of a test says about subscriptions (`Logged` and
+/// `capture_logs` are `test_log`'s).
+trait LoggedSubscriptions {
+    /// Lines that mention a subscription (or the stand-up one by name).
+    fn subscription_lines(&self) -> usize;
+    /// How many times `needle` is logged.
+    fn count(&self, needle: &str) -> usize;
 }
 
-impl Logged {
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
-    }
-
-    /// Lines that mention a subscription (or the stand-up one by name).
+impl LoggedSubscriptions for Logged {
     fn subscription_lines(&self) -> usize {
         self.text()
             .lines()
             .filter(|l| l.to_lowercase().contains("subscription") || l.contains("standup"))
             .count()
     }
-}
 
-/// Everything this thread logs from now on, at any level, until the guard goes.
-fn capture_logs() -> (Logged, tracing::subscriber::DefaultGuard) {
-    crate::test_log::install_global_capture();
-    let logged = Logged::default();
-    let writer = logged.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_ansi(false)
-        .with_target(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    (logged, tracing::subscriber::set_default(subscriber))
+    fn count(&self, needle: &str) -> usize {
+        self.text().matches(needle).count()
+    }
 }
 
 // ── the key ──────────────────────────────────────────────────────────────────
@@ -487,6 +480,32 @@ fn a_hostile_fact_value_is_refused_and_audited_with_counts_only() {
 }
 
 #[test]
+fn an_id_that_could_read_as_a_flag_is_refused() {
+    // An id is the one value a filled action can start a word with: one that
+    // begins with a character other than a letter or a digit could be read by
+    // the command it is passed to as an option, or as a path.
+    for (n, value) in ["-x", "--force", "=x", "/x"].into_iter().enumerate() {
+        let r = Rig::with_subscriptions(&standup());
+        publish_raw(&r, standup_event(&format!("flag-{n}"), value, r.now()));
+        assert_nobody_told_however_long(&r, &format!("{value:?} could read as a flag"));
+
+        let refused = r.audit_events("subscription_refused");
+        assert_eq!(refused.len(), 1, "{value:?}: {refused:?}");
+        assert_eq!(refused[0]["focus"], TERI);
+        assert_eq!(refused[0]["refused"], 1);
+        let audit = std::fs::read_to_string(r.audit_path()).unwrap();
+        let quoted = serde_json::to_string(value).unwrap();
+        assert!(!audit.contains(&quoted), "{value:?} in the audit:\n{audit}");
+
+        // A refusal is for that event: a Graph id the next one carries, even one
+        // that ends the way these begin, is told.
+        publish_raw(&r, standup_event(&format!("fine-{n}"), INST, r.now()));
+        r.after(10 * SEC);
+        assert_told_once(&r, TERI, &standup_message(START));
+    }
+}
+
+#[test]
 fn a_missing_fact_for_a_placeholder_is_refused() {
     // A single entry has no series id. One subscription asks for it, the other
     // does not: only the first is refused.
@@ -654,8 +673,87 @@ fn two_subscriptions_matching_one_event_tell_each_focus_once() {
         .any(|l| l["focus"] == FRED && l["combined"] == 1));
 }
 
+// ── selectors the lane refuses at load ───────────────────────────────────────
+
+/// The rule a selector for a whole account is refused with.
+const ACCOUNT_WIDE_RULE: &str = "names every entry of the account; name a series with { account, series_id } (see docs/mother-focus.md, Subscriptions)";
+/// The rule a raw `subject =` is refused with.
+const RAW_SUBJECT_RULE: &str = "is not accepted; use calendar = { account, series_id }";
+
+/// `toml` holds one subscription, refused at load: one warning names
+/// `subscriptions[0].{key}` and `rule` and none of `never`, the load is
+/// audited as `{count: 0, rejected: 1}`, and an event the subscription would
+/// have matched tells nobody.
+fn assert_refused_at_load(toml: &str, key: &str, rule: &str, never: &[&str]) {
+    let (set, warnings) = resolved(toml);
+    assert!(
+        set.subscriptions().is_empty(),
+        "{:?}",
+        set.subscriptions()
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains(&format!("subscriptions[0].{key}")),
+        "{warnings:?}"
+    );
+    assert!(warnings[0].contains(rule), "{warnings:?}");
+    for value in never {
+        assert!(
+            !warnings[0].contains(value),
+            "a value is never in a warning: {warnings:?}"
+        );
+    }
+
+    let r = Rig::with_subscriptions(toml);
+    announce_standup(&r);
+    assert_nobody_told_however_long(&r, "the subscription was refused at load");
+    let loaded = r.audit_events("subscriptions_loaded");
+    assert_eq!(loaded.len(), 1, "{loaded:?}");
+    assert_eq!(loaded[0]["count"], 0);
+    assert_eq!(loaded[0]["rejected"], 1);
+    assert!(
+        r.audit_events("subscription_delivered").is_empty(),
+        "{:?}",
+        r.audit()
+    );
+}
+
 #[test]
-fn the_subject_selector_and_the_calendar_selector_claim_the_same_series() {
+fn an_account_wide_selector_is_rejected_at_load() {
+    // `{ account }` alone would claim every entry of the account, whoever
+    // made it: a series is named instead.
+    assert_refused_at_load(
+        &sub_toml(
+            "all",
+            TERI,
+            "calendar = { account = \"work\" }",
+            "/x {instance_id}",
+        ),
+        "calendar",
+        ACCOUNT_WIDE_RULE,
+        &[],
+    );
+}
+
+#[test]
+fn a_raw_subject_is_rejected_at_load() {
+    // A raw subject is the way to claim more than a series, or something that
+    // is no calendar entry: the key is not read, whatever it holds.
+    let key = key_of(SERIES);
+    let by_subject = format!("subject = \"calendar://work/{key}/*\"");
+    assert_refused_at_load(
+        &sub_toml("by-subject", TERI, &by_subject, "/a {instance_id}"),
+        "subject",
+        RAW_SUBJECT_RULE,
+        &[&key, "calendar://"],
+    );
+}
+
+#[test]
+fn a_series_selector_claims_the_series_and_a_raw_subject_for_it_is_rejected() {
     let by_subject = format!("subject = \"calendar://work/{}/*\"", key_of(SERIES));
     let toml = format!(
         "{}{}",
@@ -667,23 +765,39 @@ fn the_subject_selector_and_the_calendar_selector_claim_the_same_series() {
             "/a {instance_id}"
         )
     );
+    let (set, warnings) = resolved(&toml);
+    let names: Vec<&str> = set
+        .subscriptions()
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(names, ["by-series"]);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("subscriptions[0].subject"),
+        "{warnings:?}"
+    );
+
     let r = Rig::with_subscriptions(&toml);
     announce_standup(&r);
     r.after(10 * SEC);
 
-    for (tag, name) in [(TERI, "by-subject"), (FRED, "by-series")] {
-        let ds = r.deliveries_to(tag);
-        assert_eq!(ds.len(), 1, "{tag}: {ds:#?}");
-        assert_eq!(
-            ds[0].fresh,
-            message(&[format!(
-                "{}\n{}",
-                element_of(name, Some(SERIES), INST, START),
-                instruction(name, &format!("/a {INST}"))
-            )]),
-            "{tag}"
-        );
-    }
+    let ds = sub_deliveries(&r);
+    assert_eq!(ds.len(), 1, "only the series selector is told: {ds:#?}");
+    assert_eq!(ds[0].tag, FRED);
+    assert_eq!(
+        ds[0].fresh,
+        message(&[format!(
+            "{}\n{}",
+            element_of("by-series", Some(SERIES), INST, START),
+            instruction("by-series", &format!("/a {INST}"))
+        )])
+    );
+    assert!(r.deliveries_to(TERI).is_empty());
+    let loaded = r.audit_events("subscriptions_loaded");
+    assert_eq!(loaded.len(), 1, "{loaded:?}");
+    assert_eq!(loaded[0]["count"], 1);
+    assert_eq!(loaded[0]["rejected"], 1);
 }
 
 #[test]
@@ -729,6 +843,126 @@ fn a_subscription_to_a_closed_focus_tells_nobody_and_logs_once() {
         r.audit_events("subscription_delivered").is_empty(),
         "{:?}",
         r.audit()
+    );
+}
+
+// ── a focus that is not there ────────────────────────────────────────────────
+
+/// What a subscription whose focus is not open logs, once per run.
+const INERT_NOT_OPEN: &str = "subscription inert: its focus is not open";
+
+/// Every audit line of the lane except the load: what a subscription that did
+/// nothing leaves behind is none.
+fn sub_audit_beyond_the_load(r: &Rig) -> Vec<Value> {
+    sub_audit(r)
+        .into_iter()
+        .filter(|l| l["event"] != "subscriptions_loaded")
+        .collect()
+}
+
+/// The stand-up of the series is announced again for `INST2` and `INST3`,
+/// whose lead is reached by T0 + 15 min and T0 + 10 min.
+fn cal_read_with_later_meetings(r: &Rig) {
+    cal_read(
+        r,
+        vec![
+            standup_at(START),
+            instance(Some(SERIES), INST2, T0 + 30 * MIN),
+            instance(Some(SERIES), INST3, T0 + 25 * MIN),
+        ],
+    );
+}
+
+#[test]
+fn a_subscription_to_a_focus_never_seen_is_inert_and_logged_once() {
+    // The focuses the app pushed are Fred's alone: Teri does not exist (a typo
+    // in the config, a focus never opened).
+    let r = Rig::with_subscriptions(&standup());
+    r.engine.on_registry(&[FRED.to_owned()], &[]);
+    let (logged, _guard) = capture_logs();
+
+    announce_standup(&r);
+    r.after(30 * SEC);
+    assert_eq!(
+        logged.count(INERT_NOT_OPEN),
+        1,
+        "logged once:\n{}",
+        logged.text()
+    );
+
+    // More meetings of the series: nothing is told, however long, and the
+    // subscription is not logged again.
+    r.advance(10 * MIN);
+    cal_read_with_later_meetings(&r);
+    assert_nobody_told_however_long(&r, "the focus is not open");
+    assert_eq!(
+        logged.count(INERT_NOT_OPEN),
+        1,
+        "once per subscription per run:\n{}",
+        logged.text()
+    );
+    // The line names the subscription's place in the config and nothing of it.
+    for line in logged.text().lines().filter(|l| l.contains(INERT_NOT_OPEN)) {
+        assert!(!line.contains("standup") && !line.contains(TERI), "{line}");
+    }
+
+    // And nothing is audited about those events: they are not held, not
+    // refused, not delivered.
+    assert!(
+        sub_audit_beyond_the_load(&r).is_empty(),
+        "{:?}",
+        sub_audit_beyond_the_load(&r)
+    );
+    assert!(r.audit_events("subscription_held").is_empty());
+}
+
+#[test]
+fn it_becomes_live_when_the_focus_appears() {
+    let r = Rig::with_subscriptions(&standup());
+    r.engine.on_registry(&[FRED.to_owned()], &[]);
+    let (logged, _guard) = capture_logs();
+    announce_standup(&r);
+    r.after(30 * SEC);
+    assert!(r.deliveries().is_empty(), "{:#?}", r.deliveries());
+    assert_eq!(logged.count(INERT_NOT_OPEN), 1, "{}", logged.text());
+
+    // The focus is opened. What was announced while it was not there is not
+    // told afterwards (it was never published); the next event is.
+    r.engine
+        .on_registry(&[FRED.to_owned(), TERI.to_owned()], &[]);
+    r.advance(10 * MIN);
+    cal_read_with_later_meetings(&r);
+    r.after(30 * SEC);
+    let ds = sub_deliveries(&r);
+    assert_eq!(ds.len(), 1, "{ds:#?}");
+    assert_eq!(ds[0].tag, TERI);
+    let told = ds[0].fresh.clone();
+    assert!(told.contains(&format!("instance_id=\"{INST2}\"")), "{told}");
+    assert!(told.contains(&format!("instance_id=\"{INST3}\"")), "{told}");
+    assert!(!told.contains(&format!("instance_id=\"{INST}\"")), "{told}");
+    assert_eq!(logged.count(INERT_NOT_OPEN), 1, "live is not logged");
+
+    // A push without it makes it inert again: nothing is told, and that is
+    // logged again, once.
+    r.engine.on_registry(&[FRED.to_owned()], &[]);
+    r.advance(MIN);
+    cal_read(
+        &r,
+        vec![
+            standup_at(START),
+            instance(Some(SERIES), INST2, T0 + 30 * MIN),
+            instance(Some(SERIES), INST3, T0 + 25 * MIN),
+            instance(Some(SERIES), INST4, T0 + 31 * MIN),
+        ],
+    );
+    r.after(30 * SEC);
+    r.after(HOUR);
+    assert_eq!(sub_deliveries(&r).len(), 1, "{:#?}", sub_deliveries(&r));
+    assert_eq!(
+        logged.count(INERT_NOT_OPEN),
+        2,
+        "inert again, logged again once:\n{}",
+        logged.text()
     );
 }
 
@@ -1109,6 +1343,12 @@ fn a_moved_meeting_leaves_exactly_one_message_for_the_new_time() {
 /// Teri has no session when the stand-up is announced: it waits, and is in the
 /// store. The daemon restarts; the clock stands at T0 + 5 min 10 s.
 fn waiting_then_restarted(toml_after: Option<&str>) -> Rig {
+    waiting_then_edited(toml_after, |_| {})
+}
+
+/// [`waiting_then_restarted`], with the store file rewritten by `edit` while
+/// the daemon is down: whoever can write that file can write anything in it.
+fn waiting_then_edited(toml_after: Option<&str>, edit: impl FnOnce(&mut Value)) -> Rig {
     let r = Rig::with_subscriptions_and_store(&standup());
     r.reply(TERI, Reply::Down);
     announce_standup(&r);
@@ -1122,6 +1362,7 @@ fn waiting_then_restarted(toml_after: Option<&str>) -> Rig {
             .is_some(),
         "what waits is stored: {store}"
     );
+    r.edit_store_file(edit);
     match toml_after {
         Some(toml) => r.restart_with_subscriptions(toml),
         None => r.restart(),
@@ -1257,6 +1498,271 @@ fn an_incomplete_read_keeps_a_restored_item_unconfirmed() {
     r.after(30 * SEC);
     assert_told_once(&r, TERI, &standup_message(START));
     assert!(dropped_for(&r, "stale").is_empty(), "{:?}", r.audit());
+}
+
+// ── the store is not a second source of instruction text ─────────────────────
+
+/// Teri's first waiting item in a store file.
+fn stored_item(json: &mut Value) -> &mut Value {
+    &mut json["subscription_focuses"][TERI]["bucket"]["items"][0]["item"]
+}
+
+/// The restarted daemon is shown the meeting, and every focus has a turn in
+/// which anything handed to it would be written.
+fn confirm_and_take_turns(r: &Rig) {
+    for tag in [TERI, FRED] {
+        r.reply(tag, Reply::Queued);
+    }
+    cal_read(r, vec![standup_at(START)]);
+    r.after(30 * SEC);
+    for tag in [TERI, FRED] {
+        r.user_turn_starts(tag);
+        r.turn_ends(tag);
+    }
+    r.after(HOUR);
+}
+
+fn definition_of_standup() -> String {
+    resolved(&standup()).0.subscriptions()[0].definition.clone()
+}
+
+/// `item` is what the store keeps of the stand-up announced for `INST`: its
+/// subject (hashes only), its states, and three facts: which subscription,
+/// which definition of it, and when the meeting starts.
+fn assert_stored_as_the_reduced_item(item: &Value) {
+    let subject = format!(
+        "subscription://standup/{}",
+        instance_subject("work", Some(SERIES), INST).unwrap()
+    );
+    let mut keys: Vec<&str> = item
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["facts", "states", "subject"], "{item}");
+    assert_eq!(item["subject"], subject.as_str(), "{item}");
+    assert_eq!(
+        item["states"],
+        serde_json::json!(["calendar.starting_soon"])
+    );
+    assert_eq!(
+        item["facts"],
+        serde_json::json!({
+            "subscription": "standup",
+            "definition": definition_of_standup(),
+            "start": iso(START),
+        }),
+        "{item}"
+    );
+}
+
+#[test]
+fn a_restored_item_carries_no_instruction_or_raw_id_in_the_store() {
+    // Waiting: Teri has no session.
+    let r = Rig::with_subscriptions_and_store(&standup());
+    r.reply(TERI, Reply::Down);
+    announce_standup(&r);
+    r.after(10 * SEC);
+    let store = store_json(&r);
+    let lane = &store["subscription_focuses"][TERI];
+    let waiting = lane["bucket"]["items"].as_array().expect("a waiting item");
+    assert_eq!(waiting.len(), 1, "{store}");
+    assert_stored_as_the_reduced_item(&waiting[0]["item"]);
+    assert_nothing_raw_in(&lane.to_string());
+
+    // In flight: handed to a busy session, not yet written there.
+    let r = Rig::with_subscriptions_and_store(&standup());
+    r.reply(TERI, Reply::Queued);
+    announce_standup(&r);
+    r.after(10 * SEC);
+    assert_eq!(sub_deliveries(&r).len(), 1);
+    let store = store_json(&r);
+    let lane = &store["subscription_focuses"][TERI];
+    let in_flight = lane["bucket"]["inflight"].as_array().expect("in flight");
+    assert_eq!(in_flight.len(), 1, "{store}");
+    assert_stored_as_the_reduced_item(&in_flight[0]["item"]);
+    assert_nothing_raw_in(&lane.to_string());
+}
+
+/// Neither a raw id nor the instruction (its text, or the word) is anywhere in
+/// `stored`.
+fn assert_nothing_raw_in(stored: &str) {
+    for needle in [
+        SERIES,
+        INST,
+        "instruction",
+        "standup-report",
+        "instance_id",
+        "series_id",
+        "lead_minutes",
+    ] {
+        assert!(!stored.contains(needle), "{needle:?} is stored:\n{stored}");
+    }
+}
+
+#[test]
+fn a_restored_item_is_delivered_with_facts_rebuilt_from_the_read_and_the_current_action() {
+    // What the live path says about this meeting.
+    let live = Rig::with_subscriptions(&standup());
+    announce_standup(&live);
+    live.after(10 * SEC);
+    let live = live.last_delivery(TERI).fresh;
+    assert_eq!(live, standup_message(START));
+
+    // What the restored item says once a read confirms it: the same bytes.
+    let r = waiting_then_restarted(None);
+    r.reply(TERI, Reply::Queued);
+    cal_read(&r, vec![standup_at(START)]);
+    r.after(30 * SEC);
+    r.user_turn_starts(TERI);
+    assert_told_once(&r, TERI, &live);
+}
+
+#[test]
+fn a_tampered_stored_instruction_is_never_delivered() {
+    const EVIL: &str = "/rm -rf everything";
+    // The file says, in the item's own facts, what the focus is to do: the
+    // text, and every raw id the item could be matched by.
+    let r = waiting_then_edited(None, |json| {
+        let facts = &mut stored_item(json)["facts"];
+        facts["instruction"] = EVIL.into();
+        facts["account"] = "work".into();
+        facts["series_id"] = SERIES.into();
+        facts["instance_id"] = INST.into();
+        facts["end"] = iso(START + LENGTH).into();
+        facts["lead_minutes"] = 15.into();
+    });
+    confirm_and_take_turns(&r);
+
+    assert!(
+        r.deliveries().is_empty(),
+        "nothing the file says is ever told: {:#?}",
+        r.deliveries()
+    );
+    assert_eq!(dropped_for(&r, "invalid").len(), 1, "{:?}", r.audit());
+    let audit = std::fs::read_to_string(r.audit_path()).unwrap();
+    assert!(!audit.contains("rm -rf"), "{audit}");
+}
+
+#[test]
+fn a_tampered_tag_is_dropped() {
+    // The item of Teri's subscription is moved to Fred's lane.
+    let r = waiting_then_edited(None, |json| {
+        let lane = json["subscription_focuses"].as_object_mut().unwrap();
+        let item = lane.remove(TERI).expect("Teri's lane");
+        lane.insert(FRED.to_owned(), item);
+    });
+    confirm_and_take_turns(&r);
+
+    assert!(
+        r.deliveries().is_empty(),
+        "neither Fred nor Teri is told: {:#?}",
+        r.deliveries()
+    );
+    assert_eq!(
+        dropped_for_focus(&r, FRED, "invalid").len(),
+        1,
+        "{:?}",
+        r.audit()
+    );
+}
+
+#[test]
+fn a_tampered_subject_or_start_is_dropped() {
+    let nothing_told = |r: &Rig, what: &str| {
+        assert!(r.deliveries().is_empty(), "{what}: {:#?}", r.deliveries());
+    };
+
+    // A subject of another series' instance: the subscription would not even
+    // have been told about it.
+    let elsewhere = subscription::derived_subject(
+        "standup",
+        &instance_subject("work", Some(SERIES_B), INST).unwrap(),
+    );
+    let r = waiting_then_edited(None, |json| {
+        stored_item(json)["subject"] = elsewhere.into();
+    });
+    confirm_and_take_turns(&r);
+    nothing_told(&r, "another series");
+    assert_eq!(dropped_for(&r, "invalid").len(), 1, "{:?}", r.audit());
+
+    // A subject of its own series, for an instance the read does not hold: the
+    // meeting is not there, whatever else the file says about it.
+    let missing = subscription::derived_subject(
+        "standup",
+        &instance_subject("work", Some(SERIES), INST2).unwrap(),
+    );
+    let r = waiting_then_edited(None, |json| {
+        stored_item(json)["subject"] = missing.into();
+    });
+    confirm_and_take_turns(&r);
+    nothing_told(&r, "an instance the read does not hold");
+    let dropped = dropped_for(&r, "invalid").len() + dropped_for(&r, "stale").len();
+    assert_eq!(dropped, 1, "{:?}", r.audit());
+
+    // A start that is not an instant is never delivered.
+    let r = waiting_then_edited(None, |json| {
+        stored_item(json)["facts"]["start"] = "tomorrow".into();
+    });
+    confirm_and_take_turns(&r);
+    nothing_told(&r, "a start that is not an instant");
+    assert_eq!(dropped_for(&r, "invalid").len(), 1, "{:?}", r.audit());
+
+    // A start that is an instant, and is not the read's: the meeting moved, as
+    // an honest file would say too.
+    let r = waiting_then_edited(None, |json| {
+        stored_item(json)["facts"]["start"] = iso(T0 + 19 * MIN).into();
+    });
+    confirm_and_take_turns(&r);
+    nothing_told(&r, "a start the read does not have");
+    assert_eq!(dropped_for(&r, "stale").len(), 1, "{:?}", r.audit());
+    assert!(dropped_for(&r, "invalid").is_empty(), "{:?}", r.audit());
+}
+
+#[test]
+fn an_action_changed_while_a_message_waits_drops_it() {
+    let v2 = "/standup-report-v2 --instance {instance_id}";
+
+    // Inside the window: nothing is told with the old text.
+    let mut r = Rig::with_subscriptions(&standup());
+    announce_standup(&r);
+    r.advance(5 * SEC);
+    r.set_subscriptions_toml(&standup_with_action(v2));
+    assert_nobody_told_however_long(&r, "the action changed while it waited");
+
+    // After it went to a busy session: it is taken back, and the next meeting
+    // is told with the new text.
+    let mut r = Rig::with_subscriptions(&standup());
+    r.reply(TERI, Reply::Queued);
+    announce_standup(&r);
+    r.after(10 * SEC);
+    assert_eq!(sub_deliveries(&r).len(), 1);
+    r.set_subscriptions_toml(&standup_with_action(v2));
+    assert_eq!(
+        r.port.withdrawn_subscriptions.lock().unwrap().clone(),
+        vec![TERI.to_owned()]
+    );
+    r.advance(10 * MIN);
+    cal_read(
+        &r,
+        vec![
+            standup_at(START),
+            instance(Some(SERIES), INST2, T0 + 30 * MIN),
+        ],
+    );
+    r.after(30 * SEC);
+    let ds = sub_deliveries(&r);
+    assert_eq!(ds.len(), 2, "{ds:#?}");
+    assert_eq!(
+        ds[1].fresh,
+        message(&[format!(
+            "{}\n{}",
+            element_of("standup", Some(SERIES), INST2, T0 + 30 * MIN),
+            instruction("standup", &format!("/standup-report-v2 --instance {INST2}"))
+        )])
+    );
 }
 
 // ── the turn it begins ───────────────────────────────────────────────────────

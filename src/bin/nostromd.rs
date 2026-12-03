@@ -817,8 +817,18 @@ async fn main() -> Result<()> {
         tokio::spawn(async move {
             let mut rx = rx;
             loop {
-                let series = rx.borrow_and_update().calendar_series();
-                watched_series_tx.send_replace(series);
+                let set = rx.borrow_and_update().clone();
+                // The monitor re-reads every watched series whenever its channel
+                // changes: send only when the series themselves differ.
+                watched_series_tx.send_if_modified(|current| {
+                    match nostromo::mother::notices::subscription::next_watched(current, &set) {
+                        Some(next) => {
+                            *current = next;
+                            true
+                        }
+                        None => false,
+                    }
+                });
                 if rx.changed().await.is_err() {
                     break;
                 }

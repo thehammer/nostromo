@@ -402,6 +402,11 @@ impl CalendarSource {
         changed
     }
 
+    /// How long before a start an instance is announced.
+    pub fn lead_minutes(&self) -> u32 {
+        self.lead_minutes
+    }
+
     pub fn announced(&self) -> &[Announced] {
         &self.announced
     }
@@ -444,15 +449,11 @@ fn instant(ms: i64) -> Option<String> {
     DateTime::<Utc>::from_timestamp_millis(ms).map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
-/// The event announcing `inst`, at `now`; `None` when an id is invalid.
-fn event_of(
-    account: &str,
-    inst: &CalendarInstance,
-    lead: u32,
-    now: i64,
-    round: u32,
-) -> Option<Event> {
-    let subject = instance_subject(account, inst.series_id.as_deref(), &inst.instance_id)?;
+/// The facts of the event announcing `inst`; `None` when an id is invalid or an
+/// instant cannot be drawn. The one place they are built: a consumer that
+/// re-derives an announcement from a read gets exactly the source's facts.
+pub fn facts_of(account: &str, inst: &CalendarInstance, lead: u32) -> Option<Facts> {
+    instance_subject(account, inst.series_id.as_deref(), &inst.instance_id)?;
     let mut facts = Facts::new();
     facts.insert(F_ACCOUNT.to_owned(), account.into());
     if let Some(series) = &inst.series_id {
@@ -462,6 +463,19 @@ fn event_of(
     facts.insert(F_START.to_owned(), instant(inst.start_ms)?.into());
     facts.insert(F_END.to_owned(), instant(inst.end_ms)?.into());
     facts.insert(F_LEAD_MINUTES.to_owned(), lead.into());
+    Some(facts)
+}
+
+/// The event announcing `inst`, at `now`; `None` when an id is invalid.
+fn event_of(
+    account: &str,
+    inst: &CalendarInstance,
+    lead: u32,
+    now: i64,
+    round: u32,
+) -> Option<Event> {
+    let subject = instance_subject(account, inst.series_id.as_deref(), &inst.instance_id)?;
+    let facts = facts_of(account, inst, lead)?;
     let mut id = format!(
         "{account}/{}/{}/{lead}",
         key_of(&inst.instance_id),

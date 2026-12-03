@@ -17,10 +17,19 @@
 //! What waits in the subscription lane (an event a focus subscribed to in the
 //! user's configuration) is kept per focus under `subscription_focuses`,
 //! likewise absent while empty and only ever written with `focus_subscriptions`
-//! on.
-//! The calendar entries already announced as starting soon (`calendar_announced`,
-//! hashed instance keys only, never a Graph id) are kept the same way: absent
-//! while empty and only ever written with Fred's calendar monitor on.
+//! on. Per focus it holds the lane's counters and, per waiting (or handed-over,
+//! not yet written) item, exactly: the derived subject (`subscription://<name>/`
+//! then the calendar subject: the account label and hashed keys), the kinds, and
+//! the facts `subscription` (the configuration's name for it), `definition` (a
+//! hash of the subscription) and `start` (an instant). Never a Graph id, a title
+//! or an instruction: after a restart every other fact is rebuilt from a
+//! calendar read and the instruction from the configuration in force then, so
+//! this file is not a source of text for anyone (see `State::confirm`).
+//! The calendar entries already announced as starting soon (`calendar_announced`)
+//! are kept the same way: absent while empty and only ever written with Fred's
+//! calendar monitor on. Each holds the account label, the hashed instance key,
+//! the start instant, the lead in minutes and the retracted and round markers;
+//! never a Graph id.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
