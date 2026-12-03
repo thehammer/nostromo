@@ -320,18 +320,24 @@ final class TerminalFitnessTests: XCTestCase {
         "focusStagedCommands", "copyStagedCommand", "removeStagedCommand", "clearAllStaged",
         "archiveStagedCommand", "archivePlacedStaged", "toggleAutoArchive", "toggleStagingHere", "stagingSwitchChosen",
         "hideStaged", "showStagedCommandsChosen", "stagedChipTapped", "insertTapped",
-        "runPressed", "stopPressed",
+        "runPressed", "stopPressed", "acknowledgePressed", "checkPressed",
     ]
 
-    /// `runPressed` and `stopPressed` (the Run Command sheet's Run and Stop) are exempt above only because they
-    /// hand the press to `performRun(event:)` and `performStop(event:)`, which ask `RunCommandGate`, whose one
-    /// call is `TerminalInputGuard.allowsControl`. This pins each link, so the exemption cannot hide a missing gate.
+    /// `runPressed`, `stopPressed`, `acknowledgePressed` and `checkPressed` (the Run Command sheet's Run, Stop,
+    /// "Run it as shown" and Check) are exempt above only because they hand the press to `performRun(event:)`,
+    /// `performStop(event:)`, `performAcknowledge(_:event:)` and `performCheck(event:)`, which ask
+    /// `RunCommandGate`, whose one call is `TerminalInputGuard.allowsControl`. This pins each link, so the
+    /// exemption cannot hide a missing gate.
     func testRunCommandsControlsReachTheInputGuardThroughTheGate() throws {
         let sheet = try Repo.read(Repo.app.appendingPathComponent("UI/Terminal/RunCommandSheet.swift"))
         let card = try Repo.read(Repo.app.appendingPathComponent("UI/Views/RunResultCardView.swift"))
         let gate = try Repo.read(Repo.app.appendingPathComponent("UI/Terminal/RunCommandGate.swift"))
         XCTAssertTrue(sheet.contains("@objc private func runPressed(_ sender: Any?) { performRun(event: NSApp.currentEvent) }"))
         XCTAssertTrue(sheet.contains("@objc private func stopPressed(_ sender: Any?) { performStop(event: NSApp.currentEvent) }"))
+        XCTAssertTrue(sheet.contains("performAcknowledge(acknowledgeButton.state == .on, event: NSApp.currentEvent)"))
+        XCTAssertTrue(sheet.contains("@objc private func checkPressed(_ sender: Any?) { performCheck(event: NSApp.currentEvent) }"))
+        XCTAssertTrue(sheet.contains("guard gate.permit(.run, event: event, control: acknowledgeButton) else {"))
+        XCTAssertTrue(sheet.contains("guard gate.permit(.run, event: event, control: checkButton) else { return }"))
         XCTAssertTrue(sheet.contains("guard gate.permit(.run, event: event, control: runButton) else { return }"))
         XCTAssertTrue(sheet.contains("guard gate.permit(.stop, event: event, control: stopButton) else { return }"))
         XCTAssertTrue(card.contains("guard gate.permit(.stop, event: event, control: stopButton) else { return }"))

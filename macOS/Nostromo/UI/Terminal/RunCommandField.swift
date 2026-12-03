@@ -83,7 +83,8 @@ final class RunCommandTextView: NSTextView {
     /// Whether input judged by `event` (nil: the current event) may change the text. A refusal is reported.
     private func permit(_ event: NSEvent? = nil) -> Bool {
         if isLoadingReviewedText { return true }
-        if !isSynthetic(event ?? currentEvent()) || allowsSynthetic() { return true }
+        if TerminalInputGuard.allowsKeystroke(event: event ?? currentEvent(), isSynthetic: isSynthetic,
+                                              allowsSynthetic: allowsSynthetic) { return true }
         onRefusal()
         return false
     }
@@ -120,7 +121,11 @@ final class RunCommandTextView: NSTextView {
     }
 
     override func insertText(_ string: Any, replacementRange: NSRange) {
-        guard permit() else { return }
+        guard isLoadingReviewedText || TerminalInputGuard.allowsKeystroke(
+            event: currentEvent(), isSynthetic: isSynthetic, allowsSynthetic: allowsSynthetic) else {
+            onRefusal()
+            return
+        }
         super.insertText(string, replacementRange: replacementRange)
     }
 
@@ -135,7 +140,11 @@ final class RunCommandTextView: NSTextView {
     }
 
     override func paste(_ sender: Any?) {
-        guard permit() else { return }
+        guard isLoadingReviewedText || TerminalInputGuard.allowsKeystroke(
+            event: currentEvent(), isSynthetic: isSynthetic, allowsSynthetic: allowsSynthetic) else {
+            onRefusal()
+            return
+        }
         super.paste(sender)
     }
 
