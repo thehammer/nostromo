@@ -675,8 +675,28 @@ async fn main() -> Result<()> {
             // Fred's calendar monitor announces upcoming entries (observers
             // only for now); off by default.
             calendar_lead_minutes: calendar_monitor_on.then_some(fred_monitor.lead_minutes),
+            // A focus subscribes to events in `config.toml`, with a standing
+            // instruction; off by default.
+            subscriptions: config.focus_subscriptions,
         });
     nostromo::mother::notices::attach(&notice_engine, &session_mgr);
+    // The subscriptions the user configured: applied now, then followed while
+    // the daemon runs. Everything that needs to know which series matter reads
+    // this one channel.
+    let subscriptions_rx = if config.focus_subscriptions {
+        let (set, warnings) = config.resolve_subscriptions();
+        for warning in &warnings {
+            warn!("{warning}");
+        }
+        notice_engine.set_subscriptions(&set, warnings.len());
+        Some(nostromo::mother::notices::spawn_subscription_reloader(
+            nostromo::config::default_config_path().context("locating config.toml")?,
+            Arc::new(set),
+            Arc::clone(&notice_engine),
+        ))
+    } else {
+        None
+    };
     if config.perri_review_wake {
         // The engine tells nothing until it knows the user's login.
         let engine = Arc::clone(&notice_engine);
@@ -762,11 +782,12 @@ async fn main() -> Result<()> {
         huey_rx,
         mut parked,
     } = nostromo::agents::wire_agents(enabled_agents, &mut spawner);
-    // Fred's calendar monitor. Nothing feeds its watched-series set yet (a
-    // parked, empty channel). The Stand-up tab's reader takes a clone of
-    // `calendar_view_rx`; until then nothing reads it. With the switch off or
-    // Fred disabled no task runs: the view is a parked channel saying why.
-    let (_watched_series_tx, watched_series_rx) =
+    // Fred's calendar monitor. Its watched-series set is the series the
+    // subscriptions name (empty without subscriptions). The Stand-up tab's
+    // reader takes a clone of `calendar_view_rx`; until then nothing reads it.
+    // With the switch off or Fred disabled no task runs: the view is a parked
+    // channel saying why.
+    let (watched_series_tx, watched_series_rx) =
         tokio::sync::watch::channel(std::collections::BTreeSet::new());
     let calendar_view_rx = match nostromo::data::calendar_monitor::config::not_set_up_why(
         fred_monitor.enabled,
@@ -782,6 +803,39 @@ async fn main() -> Result<()> {
             watched_series_rx,
         ),
     };
+    // Feed the monitor the series the subscriptions name, only while it runs.
+    // Another daemon component (the Stand-up tab's reader) takes a clone of
+    // `subscriptions_rx` and calls `calendar_series_for(focus_tag)`: there is
+    // no second copy of which series matter.
+    if let Some(rx) = subscriptions_rx.clone().filter(|_| {
+        nostromo::data::calendar_monitor::config::not_set_up_why(
+            fred_monitor.enabled,
+            enabled_agents.fred,
+        )
+        .is_none()
+    }) {
+        tokio::spawn(async move {
+            let mut rx = rx;
+            loop {
+                let set = rx.borrow_and_update().clone();
+                // The monitor re-reads every watched series whenever its channel
+                // changes: send only when the series themselves differ.
+                watched_series_tx.send_if_modified(|current| {
+                    match nostromo::mother::notices::subscription::next_watched(current, &set) {
+                        Some(next) => {
+                            *current = next;
+                            true
+                        }
+                        None => false,
+                    }
+                });
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let _subscriptions_rx = subscriptions_rx;
     // Keep the parked senders of disabled agents alive for the daemon's lifetime.
     let _parked = parked;
     let _calendar_view_rx = calendar_view_rx;
