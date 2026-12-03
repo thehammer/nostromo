@@ -1455,3 +1455,31 @@ fn the_pinned_dates_used_here_are_what_they_claim() {
         "2026-12-03T04:30:00+00:00"
     );
 }
+
+// ── dotfiles ──────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_dotfile_named_like_a_report_is_not_a_report() {
+    use nostromo::data::standup::folder::{list, parse_name};
+    for name in [
+        ".2026-12-05.json",
+        ".2026-12-05.md",
+        ".2026-12-05.json.tmp",
+        ".2026-12-05.claim",
+        "2026-12-05.json.tmp",
+        "2026-12-5.json",
+        "2026-13-45.json",
+        " 2026-12-05.json",
+    ] {
+        assert!(parse_name(name).is_none(), "{name} must not be a report name");
+    }
+    assert!(parse_name("2026-12-05.json").is_some());
+    assert!(parse_name("2026-12-05.md").is_some());
+
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join(".2026-12-05.json"), b"{}").unwrap();
+    std::fs::write(tmp.path().join(".2026-12-06.md"), b"# x").unwrap();
+    std::fs::write(tmp.path().join("2026-12-07.json"), b"{}").unwrap();
+    let days = list(tmp.path()).unwrap();
+    assert_eq!(days.len(), 1, "only the real name is listed: {days:?}");
+}
