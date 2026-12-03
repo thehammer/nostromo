@@ -63,7 +63,10 @@ final class RunOutputView: NSView, TerminalPixelSource {
         textView.textColor = Theme.fg
         textView.font = Self.font
         textView.textContainerInset = NSSize(width: 6, height: 6)
-        // Plain text and nothing more: output is never turned into a link, a quote or a correction.
+        // Plain text and nothing more: output is never turned into a link, a quote or a correction. No text
+        // checking at all, set first so each flag below is a setting of its own (a flag turned on later would
+        // show: `enabledTextCheckingTypes` follows them).
+        textView.enabledTextCheckingTypes = 0
         textView.isAutomaticLinkDetectionEnabled = false
         textView.isAutomaticDataDetectionEnabled = false
         textView.isAutomaticQuoteSubstitutionEnabled = false
@@ -72,7 +75,6 @@ final class RunOutputView: NSView, TerminalPixelSource {
         textView.isAutomaticSpellingCorrectionEnabled = false
         textView.isContinuousSpellCheckingEnabled = false
         textView.isGrammarCheckingEnabled = false
-        textView.enabledTextCheckingTypes = 0
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]

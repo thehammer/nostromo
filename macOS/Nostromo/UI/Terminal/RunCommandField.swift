@@ -61,6 +61,9 @@ final class RunCommandTextView: NSTextView {
     /// capitalisation) or substitution of quotes, dashes, links or text. What is typed is what runs.
     func configureAsPlainCommandField() {
         isRichText = false
+        // No text checking at all, set first so each flag below is a setting of its own (`enabledTextCheckingTypes`
+        // follows them: a flag turned on later shows).
+        enabledTextCheckingTypes = 0
         isAutomaticQuoteSubstitutionEnabled = false
         isAutomaticDashSubstitutionEnabled = false
         isAutomaticTextReplacementEnabled = false
@@ -71,7 +74,6 @@ final class RunCommandTextView: NSTextView {
         isContinuousSpellCheckingEnabled = false
         isGrammarCheckingEnabled = false
         smartInsertDeleteEnabled = false
-        enabledTextCheckingTypes = 0
         if #available(macOS 14.0, *) { inlinePredictionType = .no }
         if #available(macOS 15.0, *) { writingToolsBehavior = .none }
     }
