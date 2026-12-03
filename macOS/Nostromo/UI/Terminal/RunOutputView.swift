@@ -18,6 +18,14 @@ final class RunOutputView: NSView, TerminalPixelSource {
 
     var pixelAreaLabel: String { Self.hiddenText }
 
+    // One accessibility element with no children: the walks app-control makes stop here (the text view inside
+    // is never met). VoiceOver reads the output as the element's value.
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .group }
+    override func accessibilityLabel() -> String? { "Command output" }
+    override func accessibilityValue() -> Any? { text }
+    override func accessibilityChildren() -> [Any]? { [] }
+
     let textView = NSTextView(frame: .zero)
     private let scroll = NSScrollView(frame: .zero)
     private var heightConstraint: NSLayoutConstraint!

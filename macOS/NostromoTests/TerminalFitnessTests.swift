@@ -320,7 +320,23 @@ final class TerminalFitnessTests: XCTestCase {
         "focusStagedCommands", "copyStagedCommand", "removeStagedCommand", "clearAllStaged",
         "archiveStagedCommand", "archivePlacedStaged", "toggleAutoArchive", "toggleStagingHere", "stagingSwitchChosen",
         "hideStaged", "showStagedCommandsChosen", "stagedChipTapped", "insertTapped",
+        "runPressed", "stopPressed",
     ]
+
+    /// `runPressed` and `stopPressed` (the Run Command sheet's Run and Stop) are exempt above only because they
+    /// hand the press to `performRun(event:)` and `performStop(event:)`, which ask `RunCommandGate`, whose one
+    /// call is `TerminalInputGuard.allowsControl`. This pins each link, so the exemption cannot hide a missing gate.
+    func testRunCommandsControlsReachTheInputGuardThroughTheGate() throws {
+        let sheet = try Repo.read(Repo.app.appendingPathComponent("UI/Terminal/RunCommandSheet.swift"))
+        let card = try Repo.read(Repo.app.appendingPathComponent("UI/Views/RunResultCardView.swift"))
+        let gate = try Repo.read(Repo.app.appendingPathComponent("UI/Terminal/RunCommandGate.swift"))
+        XCTAssertTrue(sheet.contains("@objc private func runPressed(_ sender: Any?) { performRun(event: NSApp.currentEvent) }"))
+        XCTAssertTrue(sheet.contains("@objc private func stopPressed(_ sender: Any?) { performStop(event: NSApp.currentEvent) }"))
+        XCTAssertTrue(sheet.contains("guard gate.permit(.run, event: event, control: runButton) else { return }"))
+        XCTAssertTrue(sheet.contains("guard gate.permit(.stop, event: event, control: stopButton) else { return }"))
+        XCTAssertTrue(card.contains("guard gate.permit(.stop, event: event, control: stopButton) else { return }"))
+        XCTAssertTrue(gate.contains("TerminalInputGuard.allowsControl("))
+    }
 
     func testEveryObjcActionInTheTerminalViewsAsksTheInputGuard() throws {
         var actions: [Declaration] = []

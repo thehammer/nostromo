@@ -5,8 +5,19 @@ import Combine
 /// directory, the output. A `TerminalPixelSource` and a withheld root (`AppControlAX.isWithheldRoot`): in the
 /// real app app-control reads "command output hidden from app-control" instead and a screenshot paints over
 /// it. The QA instance reads it.
+///
+/// It is one accessibility element of its own (a group with no children), so the accessibility walks that
+/// app-control makes (`hits`, `dump`) meet this view and stop at it, instead of meeting the text fields inside
+/// it. VoiceOver reads `spokenText` (the system accessibility API is not app-control).
 final class RunCardRedactedView: NSView, TerminalPixelSource {
     var pixelAreaLabel: String { RunOutputView.hiddenText }
+    /// What VoiceOver reads for this block: the command, or the directory and times.
+    var spokenText = ""
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .group }
+    override func accessibilityLabel() -> String? { spokenText }
+    override func accessibilityChildren() -> [Any]? { [] }
 }
 
 /// A run's card in the conversation: the operator's own run, never sent to the session.
@@ -274,6 +285,7 @@ final class RunResultCardView: NSView {
     private func render() {
         titleText = Self.firstLine(of: record.script)
         titleField.stringValue = titleText
+        commandBlock.spokenText = "Command: \(titleText)"
         switch record.status {
         case .running:
             statusText = "Running"
@@ -293,6 +305,7 @@ final class RunResultCardView: NSView {
         commandField.stringValue = Self.visible(record.script)
         let started = Self.startFormatter.string(from: record.startedAt)
         metaField.stringValue = "Directory: \(Self.visible(record.cwd))\nStarted: \(started)\nSource: \(record.source.label)"
+        detailBlock.spokenText = "\(commandField.stringValue). \(metaField.stringValue)"
         shownOutput = record.isRunning ? store.liveText(runId) : Self.outputText(for: record.output)
         output.setText(shownOutput)
         incompleteField.isHidden = !record.outputIncomplete

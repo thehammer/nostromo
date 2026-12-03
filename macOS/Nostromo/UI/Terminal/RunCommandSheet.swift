@@ -88,7 +88,7 @@ final class RunCommandSheet: NSWindowController {
         win.appearance = NSAppearance(named: .darkAqua)
         super.init(window: win)
         win.contentView = NSView(frame: NSRect(x: 0, y: 0, width: Self.contentWidth, height: 300))
-        win.onCancel = { [weak self] in self?.cancelPressed(nil) }
+        win.onCancel = { [weak self] in self?.cancelTapped(nil) }
         win.onCommandReturn = { [weak self] event in self?.performRun(event: event) }
         focusLineText = "Focus: \(focusName)"
         directoryLineText = "Directory: \(cwd ?? Self.homeDirectoryLabel)"
@@ -143,7 +143,7 @@ final class RunCommandSheet: NSWindowController {
 
     @objc private func runPressed(_ sender: Any?) { performRun(event: NSApp.currentEvent) }
     @objc private func stopPressed(_ sender: Any?) { performStop(event: NSApp.currentEvent) }
-    @objc private func cancelPressed(_ sender: Any?) { dismiss() }
+    @objc private func cancelTapped(_ sender: Any?) { dismiss() }
 
     // MARK: - Store
 
@@ -318,7 +318,7 @@ final class RunCommandSheet: NSWindowController {
         cancelButton.bezelStyle = .rounded
         cancelButton.keyEquivalent = "\u{1b}"
         cancelButton.target = self
-        cancelButton.action = #selector(cancelPressed(_:))
+        cancelButton.action = #selector(cancelTapped(_:))
         cancelButton.setAccessibilityIdentifier("run-cancel")
         stopButton.title = "Stop"
         stopButton.bezelStyle = .rounded
