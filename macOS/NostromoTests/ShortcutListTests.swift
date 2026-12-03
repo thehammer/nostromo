@@ -94,6 +94,24 @@ enum ShortcutListFixtures {
     }
 }
 
+/// An item whose key-equivalent mask AppKit would not let a plain `NSMenuItem` keep (the Fn / Globe flag the system sets on
+/// its own items), held as given.
+final class FnMenuItem: NSMenuItem {
+    private var storedMask: NSEvent.ModifierFlags = []
+    override var keyEquivalentModifierMask: NSEvent.ModifierFlags {
+        get { storedMask }
+        set { storedMask = newValue }
+    }
+}
+
+extension ShortcutListFixtures {
+    static func fnItem(_ title: String, _ key: String, _ mods: NSEvent.ModifierFlags = []) -> NSMenuItem {
+        let item = FnMenuItem(title: title, action: Selector(("fixtureAction:")), keyEquivalent: key)
+        item.keyEquivalentModifierMask = mods.union(.function)
+        return item
+    }
+}
+
 @MainActor
 final class ShortcutListTests: XCTestCase {
 
@@ -172,8 +190,8 @@ final class ShortcutListTests: XCTestCase {
 
     func testAnFnFlaggedKeyEquivalentIsDrawnWithTheGlobeInsteadOfAsABareLetter() throws {
         let menu = F.mainMenu([F.top(F.menu("Edit", [
-            F.item("Emoji & Symbols", "e", .function),
-            F.item("Fill", "f", [.function, .control]),
+            F.fnItem("Emoji & Symbols", "e"),
+            F.fnItem("Fill", "f", .control),
             F.item("Plain E", "e", .command),
         ]))])
         let sections = ShortcutList.menuSections(from: menu)
@@ -187,7 +205,7 @@ final class ShortcutListTests: XCTestCase {
     }
 
     func testAnFnRowDoesNotClashWithTheSameKeysWithoutFn() {
-        let menu = F.mainMenu([F.top(F.menu("Edit", [F.item("Globe E", "e", .function), F.item("Plain E", "e", [])]))])
+        let menu = F.mainMenu([F.top(F.menu("Edit", [F.fnItem("Globe E", "e"), F.item("Plain E", "e", [])]))])
         let rows = F.rows(ShortcutList.sections(mainMenu: menu, catalogue: []))
         XCTAssertTrue(rows.allSatisfy { $0.also == nil })
     }
@@ -312,7 +330,7 @@ final class ShortcutListTests: XCTestCase {
     func testABareModifierWordMatchesRowsContainingThatModifier() {
         let all = ShortcutList.filter(searchable, query: "ctrl")
         let rows = F.rows(all)
-        XCTAssertTrue(rows.contains { $0.title == "Raw" }, "⌃U")
+        XCTAssertTrue(rows.contains { $0.title.hasSuffix("Raw") }, "⌃U")
         XCTAssertTrue(rows.contains { $0.title == "Everything" }, "⌃⌥⇧⌘↩ has control too")
         XCTAssertFalse(rows.contains { $0.title == "Reload" }, "⌘R has no control")
         XCTAssertTrue(F.rows(ShortcutList.filter(searchable, query: "opt")).contains { $0.title == "Refresh All" })

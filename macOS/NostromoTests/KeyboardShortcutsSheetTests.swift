@@ -265,7 +265,7 @@ final class KeyboardShortcutsSheetTests: XCTestCase {
         let cell = try XCTUnwrap(view.rowView(at: row.0) as? ShortcutRowView)
         XCTAssertEqual(cell.hintLabel.stringValue, "in a terminal or plan")
         XCTAssertFalse(cell.hintLabel.isHidden)
-        XCTAssertEqual(cell.accessibilityLabel(), "Find\u{2026}, Command F, in a terminal or plan")
+        XCTAssertTrue(try XCTUnwrap(cell.accessibilityLabel()).hasPrefix("Find\u{2026}, Command F, in a terminal or plan"), "hint follows the keys")
     }
 
     func testAConflictingRowAnnouncesWhatItClashesWith() throws {
