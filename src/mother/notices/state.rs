@@ -11,6 +11,10 @@
 //!   claimed its subject and decides when they are told: batch windows, the
 //!   switches, holds, the cap, the loop guard. The focus is its actor.
 //!
+//! The calendar source (`calendar_source`, with `NoticeConfig::calendar_lead_minutes`)
+//! has no lane: nobody claims `calendar://`, so what it announces is shown to
+//! observers only.
+//!
 //! The hub has three lanes (a fourth, `review`, with `perri_review_wake`). Job notices (and a job's PR, told as a change of
 //! the job) go in the main lane. A PR a focus opened itself is told in the
 //! `pr` lane (`pr_notice`): a message of its own kind with its own hourly cap,
@@ -40,6 +44,7 @@ use jonesy_core::{
 };
 use jonesy_github::{PullOutcome, Pulls};
 
+use super::calendar_source::{self, CalendarRead, CalendarSource, ReadOutcome};
 use super::detect::JobEvent;
 use super::element::{self, job_id_of};
 use super::pr_claims::{
@@ -423,6 +428,10 @@ pub(super) struct State {
     claims_dirty: bool,
     /// How many hand-overs the terminal lane has taken: their order.
     terminal_seq: u64,
+    /// Fred's calendar monitor's source; `None` while it is off.
+    calendar: Option<CalendarSource>,
+    /// The announced set changed in a way the store file must record.
+    calendar_dirty: bool,
     /// Store snapshots taken, so a write can tell it is stale.
     pub(super) saves: u64,
 }
@@ -437,6 +446,7 @@ impl State {
         now: i64,
         pr_routing: bool,
         review_wake: bool,
+        calendar_lead_minutes: Option<u32>,
     ) -> Self {
         let mut mother = MotherSource::new(store.jobs, existed);
         // Messages in flight died with the previous daemon's queue: the
@@ -555,6 +565,9 @@ impl State {
             turns: BTreeMap::new(),
             claims_dirty: false,
             terminal_seq: 0,
+            calendar: calendar_lead_minutes
+                .map(|lead| CalendarSource::new(lead, store.calendar_announced)),
+            calendar_dirty: false,
             saves: 0,
         }
     }
@@ -591,6 +604,11 @@ impl State {
             } else {
                 BTreeMap::new()
             },
+            calendar_announced: self
+                .calendar
+                .as_ref()
+                .map(|c| c.announced().to_vec())
+                .unwrap_or_default(),
             jobs: self.mother.jobs.clone(),
         }
     }
@@ -621,7 +639,8 @@ impl State {
             lane.take_dirty();
         }
         let claims = std::mem::take(&mut self.claims_dirty);
-        self.mother.take_dirty() | delivery | prs | review | claims
+        let calendar = std::mem::take(&mut self.calendar_dirty);
+        self.mother.take_dirty() | delivery | prs | review | claims | calendar
     }
 
     /// Did something the app or the feed shows change? Clears the flag.
@@ -1088,7 +1107,8 @@ impl State {
         }
     }
 
-    pub(super) fn tick(&mut self, now: i64) -> Vec<LaneEffect> {
+    pub(super) fn tick(&mut self, now: i64) -> (Vec<LaneEffect>, Vec<(ObserverId, Observed)>) {
+        let shown = self.calendar_due(now);
         let mut effects = self.hub.tick(
             &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
             now,
@@ -1112,7 +1132,47 @@ impl State {
         let (claims, prs) = (&self.pr_claims, &self.prs);
         self.told
             .retain(|subject, _| claims.contains_key(subject) || prs.contains_key(subject));
-        effects
+        (effects, shown)
+    }
+
+    /// Watch every calendar announcement.
+    pub(super) fn observe_calendar(&mut self) -> ObserverId {
+        self.hub.observe(calendar_source::SUBJECT_PREFIX)
+    }
+
+    /// A fresh read of an account's calendar: what it makes due is announced
+    /// to observers now. Returns what it takes back (withdrawn and moved
+    /// subjects). The take-back set is complete before anything is announced
+    /// (`source.read` runs first, then `calendar_due`): a consumer routing
+    /// announcements must apply the take-backs of this call before routing the
+    /// announcements of the same call. A no-op while the monitor is off.
+    pub(super) fn calendar_read(
+        &mut self,
+        read: CalendarRead,
+        now: i64,
+    ) -> (Vec<(ObserverId, Observed)>, ReadOutcome) {
+        let Some(source) = self.calendar.as_mut() else {
+            return (Vec::new(), ReadOutcome::default());
+        };
+        let outcome = source.read(read);
+        (self.calendar_due(now), outcome)
+    }
+
+    /// Announce what is due: observers only (nobody claims `calendar://`).
+    fn calendar_due(&mut self, now: i64) -> Vec<(ObserverId, Observed)> {
+        let Some(source) = self.calendar.as_mut() else {
+            return Vec::new();
+        };
+        source.prune(now);
+        let events = source.due(now);
+        self.calendar_dirty |= source.take_dirty();
+        let mut shown = Vec::new();
+        for event in events {
+            if self.hub.first_report(&event) {
+                shown.extend(self.hub.observed(&event));
+            }
+        }
+        shown
     }
 
     /// The switches are one set: the PR and review lanes follow the job lane's.

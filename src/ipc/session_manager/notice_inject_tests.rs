@@ -1265,6 +1265,7 @@ fn with_plane(mgr: SessionManager) -> (Arc<Mutex<SessionManager>>, Arc<NoticeEng
         clock: Arc::new(SystemClock),
         pr_routing: false,
         review_wake: false,
+        calendar_lead_minutes: None,
     });
     notices::attach(&engine, &sessions);
     let sink = PlaneSink::new(&sessions);

@@ -151,6 +151,7 @@ impl E2e {
             clock: Arc::new(clock.clone()),
             pr_routing: false,
             review_wake: false,
+            calendar_lead_minutes: None,
         });
         attach(&engine, &sessions);
         E2e {

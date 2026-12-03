@@ -311,6 +311,7 @@ async fn tracker_commands(with_feature: bool) -> Vec<Vec<String>> {
         clock: Arc::new(clock.clone()),
         pr_routing: false,
         review_wake: false,
+        calendar_lead_minutes: None,
     });
     engine.on_jobs(&[mother_job()]);
     let runner = Arc::new(RecordingRunner::default());

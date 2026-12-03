@@ -14,6 +14,9 @@
 //! What waits in the review lane (a review requested of the user, told to the
 //! built-in Perri focus) is kept per focus under `review_focuses`, likewise
 //! absent while empty and only ever written with `perri_review_wake` on.
+//! The calendar entries already announced as starting soon (`calendar_announced`,
+//! hashed instance keys only, never a Graph id) are kept the same way: absent
+//! while empty and only ever written with Fred's calendar monitor on.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -22,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use jonesy_core::EventItem;
 
+use super::calendar_source::Announced;
 use super::element::NoticeItem;
 use super::pr_claims::PrClaimRecord;
 use super::NoticeView;
@@ -61,6 +65,9 @@ pub struct Store {
     /// The PRs a focus claimed (it opened them itself), by PR subject.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pr_claims: BTreeMap<String, PrClaimRecord>,
+    /// Calendar entries already announced as starting soon (hashed keys).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calendar_announced: Vec<Announced>,
     #[serde(default)]
     pub jobs: BTreeMap<String, JobRecord>,
 }
@@ -73,6 +80,7 @@ impl Default for Store {
             pr_focuses: BTreeMap::new(),
             review_focuses: BTreeMap::new(),
             pr_claims: BTreeMap::new(),
+            calendar_announced: Vec::new(),
             jobs: BTreeMap::new(),
         }
     }
@@ -166,6 +174,8 @@ struct StoreFile {
     #[serde(default)]
     pr_claims: BTreeMap<String, PrClaimRecord>,
     #[serde(default)]
+    calendar_announced: Vec<Announced>,
+    #[serde(default)]
     jobs: BTreeMap<String, JobRecord>,
 }
 
@@ -177,6 +187,7 @@ impl Default for StoreFile {
             pr_focuses: BTreeMap::new(),
             review_focuses: BTreeMap::new(),
             pr_claims: BTreeMap::new(),
+            calendar_announced: Vec::new(),
             jobs: BTreeMap::new(),
         }
     }
@@ -197,6 +208,7 @@ pub fn load(path: &Path) -> (Store, bool) {
         pr_focuses: file.pr_focuses,
         review_focuses: file.review_focuses,
         pr_claims: file.pr_claims,
+        calendar_announced: file.calendar_announced,
         jobs: file.jobs,
     };
     (store, existed)
