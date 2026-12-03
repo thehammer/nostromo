@@ -215,9 +215,12 @@ final class SidebarLayoutTests: XCTestCase {
         let layout = makeLayout()
         let pin = layout.sidebar.container.pinButton
         let before = windowRect(pin)
+        assertRect(before, CGRect(x: before.minX, y: before.minY, width: 24, height: 24), "pin button is 24 x 24")
         for (pinned, name) in [(false, "floating"), (true, "pinned again"), (false, "floating again")] {
             setState(layout, open: true, pinned: pinned)
             assertRect(windowRect(pin), before, name)
+            XCTAssertEqual(windowRect(pin).width, 24, accuracy: 0.5, "\(name): width")
+            XCTAssertEqual(windowRect(pin).height, 24, accuracy: 0.5, "\(name): height")
         }
     }
 

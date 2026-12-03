@@ -10,8 +10,8 @@ import AppKit
 /// is narrower, never laid out narrower.
 final class SidebarContainerView: NSView {
 
-    let toggleButton = NSButton()
-    let pinButton = NSButton()
+    let toggleButton = SidebarIconButton()
+    let pinButton = SidebarIconButton()
     let titleLabel = NSTextField(labelWithString: "Focuses")
 
     /// The width constraint `SidebarController` animates.
@@ -331,4 +331,11 @@ private final class ShadowView: NSView {
         cutout.frame = bounds
         cutout.path = outside
     }
+}
+
+/// An icon button whose frame is exactly what Auto Layout says. A stock `NSButton` reports alignment-rect
+/// insets that depend on the macOS version, so the 24 x 24 size constraints were applied to an inner rect and
+/// the drawn frame came out larger (29 pt tall on the macOS 26 runner). Zero insets make frame == constraint.
+final class SidebarIconButton: NSButton {
+    override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsetsZero }
 }
