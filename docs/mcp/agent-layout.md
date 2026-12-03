@@ -235,11 +235,12 @@ TCP → `Tcp`. A network (`Tcp`) peer is **never** sent Teri/Fred data, whatever
 topics it subscribed to (an empty topic list means "everything"):
 
 - `fred_state`, `teri_state`, `work_source_status`, `work_snapshot`,
-  `teri_picks`, `work_detail`, `work_send_preview` and `work_send_result` frames
+  `teri_picks`, `work_detail`, `work_send_preview`, `work_send_result`,
+  `standup_state` and `standup_day` frames
   are dropped before topic matching, and are never replayed from the retained
   cache. After subscribing, a network peer gets one `withheld` frame naming
   the topics (`fred`, `teri`, `work`).
-- `work_detail_request`, `work_refresh`, `picks_refresh`,
+- `work_detail_request`, `standup_day_request`, `work_refresh`, `picks_refresh`,
   `work_send_preview_request`, `work_send` and `fred_seed` are refused with
   `requires_secure_connection` (in the matching targeted result frame) and
   change nothing.
