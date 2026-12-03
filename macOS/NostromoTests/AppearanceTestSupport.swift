@@ -68,17 +68,17 @@ enum AppearanceTestSupport {
     static var secondaryText: [(name: String, colour: NSColor)] { [("fgMuted", Theme.fgMuted)] }
 
     /// The colour the floor takes for the backdrop of these settings (before any dim).
-    static func backdropColour(for settings: AppearanceSettings) -> RGB {
+    static func backdropColour(for settings: AppearanceSettings) -> AppearanceRGB {
         settings.backdrop == .customColor ? settings.customColor : LegibilityFloor.systemMaterialAssumed
     }
 
     /// The backdrop as drawn at `dim`: B = C * (1 - d).
-    static func drawnBackdrop(_ colour: RGB, dim: Double) -> NSColor {
+    static func drawnBackdrop(_ colour: AppearanceRGB, dim: Double) -> NSColor {
         NSColor(srgbRed: colour.r * (1 - dim), green: colour.g * (1 - dim), blue: colour.b * (1 - dim), alpha: 1)
     }
 
     /// What a pane of `kind` shows behind its text when the backdrop is drawn at `dim`.
-    static func wash(of kind: PaneKind, in resolved: ResolvedAppearance, backdrop: RGB, dim: Double) -> NSColor {
+    static func wash(of kind: PaneKind, in resolved: ResolvedAppearance, backdrop: AppearanceRGB, dim: Double) -> NSColor {
         over(resolved.washColor(for: kind), drawnBackdrop(backdrop, dim: dim))
     }
 
@@ -111,7 +111,7 @@ enum AppearanceTestSupport {
 
     /// The worst case the PRD names: a pale custom colour, no dim, 50% panes.
     static var paleCustom: AppearanceSettings {
-        AppearanceSettings(paneOpacity: 0.50, backdropDim: 0, backdrop: .customColor, customColor: RGB(r: 1, g: 1, b: 1))
+        AppearanceSettings(paneOpacity: 0.50, backdropDim: 0, backdrop: .customColor, customColor: AppearanceRGB(r: 1, g: 1, b: 1))
     }
 }
 

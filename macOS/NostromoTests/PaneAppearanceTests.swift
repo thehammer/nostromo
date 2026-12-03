@@ -27,7 +27,7 @@ final class PaneAppearanceTests: XCTestCase {
         XCTAssertEqual(d.paneOpacity, 0.70, accuracy: 1e-9)
         XCTAssertEqual(d.backdropDim, 0.70, accuracy: 1e-9)
         XCTAssertEqual(d.backdrop, .systemMaterial)
-        XCTAssertEqual(d.customColor, RGB(r: 0.16, g: 0.13, b: 0.11))
+        XCTAssertEqual(d.customColor, AppearanceRGB(r: 0.16, g: 0.13, b: 0.11))
     }
 
     func testClampingPinsPaneOpacityToFiftyToOneHundredPercent() {
@@ -63,11 +63,11 @@ final class PaneAppearanceTests: XCTestCase {
     func testClampingLeavesTheBackdropChoiceAndColourAlone() {
         var s = AppearanceSettings.defaults
         s.backdrop = .customColor
-        s.customColor = RGB(r: 0.2, g: 0.4, b: 0.6)
+        s.customColor = AppearanceRGB(r: 0.2, g: 0.4, b: 0.6)
         s.paneOpacity = 9
         let clamped = s.clamped()
         XCTAssertEqual(clamped.backdrop, .customColor)
-        XCTAssertEqual(clamped.customColor, RGB(r: 0.2, g: 0.4, b: 0.6))
+        XCTAssertEqual(clamped.customColor, AppearanceRGB(r: 0.2, g: 0.4, b: 0.6))
     }
 
     func testSettingsSurviveAJSONRoundTrip() throws {
@@ -75,7 +75,7 @@ final class PaneAppearanceTests: XCTestCase {
         s.paneOpacity = 0.55
         s.backdropDim = 0.2
         s.backdrop = .customColor
-        s.customColor = RGB(r: 0.25, g: 0.5, b: 0.75)
+        s.customColor = AppearanceRGB(r: 0.25, g: 0.5, b: 0.75)
         let back = try JSONDecoder().decode(AppearanceSettings.self, from: JSONEncoder().encode(s))
         XCTAssertEqual(back, s)
     }
@@ -102,7 +102,7 @@ final class PaneAppearanceTests: XCTestCase {
     func testTheFloorsTargetsAreFourPointFiveAndTheSystemMaterialIsAssumedMidDarkGrey() {
         XCTAssertEqual(LegibilityFloor.bodyTarget, 4.5, accuracy: 1e-9)
         XCTAssertEqual(LegibilityFloor.secondaryTarget, 4.5, accuracy: 1e-9)
-        XCTAssertEqual(LegibilityFloor.systemMaterialAssumed, RGB(r: 0.30, g: 0.30, b: 0.30))
+        XCTAssertEqual(LegibilityFloor.systemMaterialAssumed, AppearanceRGB(r: 0.30, g: 0.30, b: 0.30))
     }
 
     // MARK: Pane opacity is the wash's alpha
@@ -163,7 +163,7 @@ final class PaneAppearanceTests: XCTestCase {
 
     func testTheFloorHoldsAcrossAGridOfSettingsAndNeverDrawsLighterThanAsked() {
         for source in [BackdropSource.systemMaterial, .customColor] {
-            for colour in [RGB(r: 1, g: 1, b: 1), RGB(r: 0.9, g: 0.8, b: 0.2), RGB(r: 0.16, g: 0.13, b: 0.11), RGB(r: 0, g: 0, b: 0)] {
+            for colour in [AppearanceRGB(r: 1, g: 1, b: 1), AppearanceRGB(r: 0.9, g: 0.8, b: 0.2), AppearanceRGB(r: 0.16, g: 0.13, b: 0.11), AppearanceRGB(r: 0, g: 0, b: 0)] {
                 for opacity in [0.5, 0.6, 0.75, 0.9, 1.0] {
                     for dim in [0.0, 0.25, 0.5, 0.7, 0.9, 1.0] {
                         let s = AppearanceSettings(paneOpacity: opacity, backdropDim: dim, backdrop: source, customColor: colour)
@@ -180,7 +180,7 @@ final class PaneAppearanceTests: XCTestCase {
     }
 
     func testAtFullDimEveryPairingPassesForEveryKindWhateverTheColourAndOpacity() {
-        for colour in [RGB(r: 1, g: 1, b: 1), RGB(r: 0.16, g: 0.13, b: 0.11)] {
+        for colour in [AppearanceRGB(r: 1, g: 1, b: 1), AppearanceRGB(r: 0.16, g: 0.13, b: 0.11)] {
             for opacity in [0.5, 0.7, 1.0] {
                 let s = AppearanceSettings(paneOpacity: opacity, backdropDim: 1, backdrop: .customColor, customColor: colour)
                 let resolved = resolve(s)

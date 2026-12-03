@@ -12,7 +12,7 @@ enum BackdropSource: String, Codable {
 }
 
 /// sRGB components 0...1, always opaque.
-struct RGB: Codable, Equatable {
+struct AppearanceRGB: Codable, Equatable {
     var r: Double
     var g: Double
     var b: Double
@@ -35,8 +35,8 @@ struct RGB: Codable, Equatable {
         self.b = b
     }
 
-    fileprivate func clamped() -> RGB {
-        RGB(r: min(max(r, 0), 1), g: min(max(g, 0), 1), b: min(max(b, 0), 1))
+    fileprivate func clamped() -> AppearanceRGB {
+        AppearanceRGB(r: min(max(r, 0), 1), g: min(max(g, 0), 1), b: min(max(b, 0), 1))
     }
 }
 
@@ -46,7 +46,7 @@ struct AppearanceSettings: Codable, Equatable {
     /// 0.00...1.00. How far the backdrop is darkened (black at this alpha over it).
     var backdropDim: Double
     var backdrop: BackdropSource
-    var customColor: RGB
+    var customColor: AppearanceRGB
 
     static let paneOpacityRange = 0.50...1.00
     static let backdropDimRange = 0.00...1.00
@@ -54,7 +54,7 @@ struct AppearanceSettings: Codable, Equatable {
     /// The scratch app's warm grey is the custom colour, so switching source for the first time looks close
     /// to what the operator judged.
     static let defaults = AppearanceSettings(paneOpacity: 0.70, backdropDim: 0.70, backdrop: .systemMaterial,
-                                             customColor: RGB(r: 0.16, g: 0.13, b: 0.11))
+                                             customColor: AppearanceRGB(r: 0.16, g: 0.13, b: 0.11))
 
     func clamped() -> AppearanceSettings {
         AppearanceSettings(paneOpacity: min(max(paneOpacity, Self.paneOpacityRange.lowerBound), Self.paneOpacityRange.upperBound),
@@ -109,27 +109,27 @@ enum LegibilityFloor {
 
     /// The colour the system material is assumed to draw. Its real colour cannot be read, so the floor
     /// assumes a mid grey. An assumption the operator may change.
-    static let systemMaterialAssumed = RGB(r: 0.30, g: 0.30, b: 0.30)
+    static let systemMaterialAssumed = AppearanceRGB(r: 0.30, g: 0.30, b: 0.30)
 
     /// Text that sits directly on the wash, with its target.
-    static var texts: [(color: RGB, target: Double)] {
-        var out: [(color: RGB, target: Double)] = [(RGB(Theme.fg), bodyTarget), (RGB(Theme.sage), bodyTarget),
-                                                   (RGB(Theme.redSweater), bodyTarget)]
-        for kind in SyntaxTokenKind.allCases { out.append((RGB(Theme.syntaxColor(kind, dimmed: false)), bodyTarget)) }
-        out.append((RGB(Theme.fgMuted), secondaryTarget))
+    static var texts: [(color: AppearanceRGB, target: Double)] {
+        var out: [(color: AppearanceRGB, target: Double)] = [(AppearanceRGB(Theme.fg), bodyTarget), (AppearanceRGB(Theme.sage), bodyTarget),
+                                                   (AppearanceRGB(Theme.redSweater), bodyTarget)]
+        for kind in SyntaxTokenKind.allCases { out.append((AppearanceRGB(Theme.syntaxColor(kind, dimmed: false)), bodyTarget)) }
+        out.append((AppearanceRGB(Theme.fgMuted), secondaryTarget))
         return out
     }
 
     /// The backdrop colour the floor reasons about.
-    static func backdropColor(for settings: AppearanceSettings) -> RGB {
+    static func backdropColor(for settings: AppearanceSettings) -> AppearanceRGB {
         settings.backdrop == .customColor ? settings.customColor : systemMaterialAssumed
     }
 
     /// The smallest backdrop dim, not below `settings.backdropDim`, at which every text colour meets its
     /// target on every wash in `kinds`. 1 if even 1 fails (it cannot with today's palette).
-    static func drawnDim(for settings: AppearanceSettings, kinds: [PaneKind], backdropColor: RGB) -> Double {
+    static func drawnDim(for settings: AppearanceSettings, kinds: [PaneKind], backdropColor: AppearanceRGB) -> Double {
         let stored = settings.backdropDim
-        let bases = kinds.map { RGB($0.base) }
+        let bases = kinds.map { AppearanceRGB($0.base) }
         let texts = Self.texts
         func passes(_ dim: Double) -> Bool {
             let backdrop = scaled(backdropColor, by: 1 - dim)
@@ -151,20 +151,20 @@ enum LegibilityFloor {
 
     // MARK: Arithmetic
 
-    private static func scaled(_ c: RGB, by k: Double) -> RGB { RGB(r: c.r * k, g: c.g * k, b: c.b * k) }
+    private static func scaled(_ c: AppearanceRGB, by k: Double) -> AppearanceRGB { AppearanceRGB(r: c.r * k, g: c.g * k, b: c.b * k) }
 
-    private static func mixed(_ base: RGB, over backdrop: RGB, opacity op: Double) -> RGB {
-        RGB(r: base.r * op + backdrop.r * (1 - op), g: base.g * op + backdrop.g * (1 - op),
+    private static func mixed(_ base: AppearanceRGB, over backdrop: AppearanceRGB, opacity op: Double) -> AppearanceRGB {
+        AppearanceRGB(r: base.r * op + backdrop.r * (1 - op), g: base.g * op + backdrop.g * (1 - op),
             b: base.b * op + backdrop.b * (1 - op))
     }
 
     /// WCAG contrast ratio (1...21).
-    private static func contrast(_ a: RGB, _ b: RGB) -> Double {
+    private static func contrast(_ a: AppearanceRGB, _ b: AppearanceRGB) -> Double {
         let (la, lb) = (luminance(a), luminance(b))
         return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
     }
 
-    private static func luminance(_ c: RGB) -> Double {
+    private static func luminance(_ c: AppearanceRGB) -> Double {
         func lin(_ v: Double) -> Double { v <= 0.03928 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
         return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
     }

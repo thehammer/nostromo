@@ -146,7 +146,7 @@ final class AppearanceSettingsViewController: NSViewController {
         customColourButton.state = custom ? .on : .off
         colorWell.isEnabled = custom
         // Not while the colour is being picked: setting the well's colour back could nudge what the panel shows.
-        let current = RGB((colorWell.color.usingColorSpace(.sRGB) ?? colorWell.color))
+        let current = AppearanceRGB((colorWell.color.usingColorSpace(.sRGB) ?? colorWell.color))
         if !Self.close(current, settings.customColor) { colorWell.color = settings.customColor.nsColor }
 
         let lines = Self.notes(for: resolved)
@@ -169,7 +169,7 @@ final class AppearanceSettingsViewController: NSViewController {
         slider.setAccessibilityValueDescription("\(percent) percent")
     }
 
-    private static func close(_ a: RGB, _ b: RGB) -> Bool {
+    private static func close(_ a: AppearanceRGB, _ b: AppearanceRGB) -> Bool {
         abs(a.r - b.r) < 1e-4 && abs(a.g - b.g) < 1e-4 && abs(a.b - b.b) < 1e-4
     }
 

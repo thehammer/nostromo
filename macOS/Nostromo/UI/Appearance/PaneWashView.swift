@@ -68,7 +68,7 @@ final class PaneWashView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         subscription = nil
-        guard let store = (window?.contentView as? MainLayout)?.appearance else {
+        guard let store = (window?.contentView as? MainLayout)?.appearanceStore else {
             latest = nil
             setColor(kind.base)
             return

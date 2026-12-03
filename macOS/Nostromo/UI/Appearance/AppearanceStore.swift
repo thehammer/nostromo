@@ -77,7 +77,7 @@ final class AppearanceStore: ObservableObject {
     /// Stores the colour's own components, alpha dropped.
     func setCustomColor(_ color: NSColor) {
         var next = settings
-        next.customColor = RGB(color)
+        next.customColor = AppearanceRGB(color)
         apply(next)
     }
 

@@ -19,7 +19,7 @@ class MainLayout: NSView {
     private(set) var sidebar: SidebarController!
     private let sidebarEnvironment: SidebarController.Environment
     /// The app-wide appearance. Read by every `PaneWashView` in this window.
-    let appearance: AppearanceStore
+    let appearanceStore: AppearanceStore
     /// Where panes, usage bars and the status bar start (driven by `sidebar`).
     private let contentGuide = NSLayoutGuide()
     private let paceBars  = PaceBarsView()
@@ -189,7 +189,7 @@ class MainLayout: NSView {
          sidebarEnvironment: SidebarController.Environment = .init(),
          appearance: AppearanceStore = .shared) {
         self.windowIndex = windowIndex
-        self.appearance = appearance
+        self.appearanceStore = appearance
         self.displayUUID = displayUUID
         self.focusStore = focusStore
         self.sidebarEnvironment = sidebarEnvironment
@@ -317,7 +317,7 @@ class MainLayout: NSView {
 
         // Appearance reaches views only through the store's publications: the backdrop and the bottom bars
         // here, each pane's and tab strip's `PaneWashView` on its own.
-        appearance.$resolved
+        appearanceStore.$resolved
             .sink { [weak self] resolved in self?.applyAppearance(resolved) }
             .store(in: &cancellables)
 
