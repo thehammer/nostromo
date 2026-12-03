@@ -2027,7 +2027,8 @@ class AppStore: ObservableObject {
             SlashCommandStore.shared.ingest(msg)
 
         // The author's open PRs: the Mother pane's Overview reads them from here.
-        case .devicePairing, .devicePairOutcome, .devices, .deviceRevoked, .deviceAdminError, .deviceAdminLevel:
+        case .devicePairing, .devicePairOutcome, .devices, .deviceRevoked, .deviceAdminError, .deviceAdminLevel,
+             .deviceActAcceptances, .deviceActivity, .focusDevicePresence, .focusDeviceGates:
             deviceAdmin.handle(msg)
 
         case .authoredPrs(let snapshot):

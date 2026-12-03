@@ -92,8 +92,14 @@ final class DeviceWindowGestureTests: MouseQueueTestCase {
     /// A model connected to `transport` (ids r1, r2, ...), at `level` and with `devices` listed.
     private func makeModel(_ transport: FakeTransport, level: String = "full", devices: [DeviceSummary] = []) -> DeviceAdminModel {
         var n = 0
-        let model = DeviceAdminModel(transport: transport, makeId: { n += 1; return "r\(n)" })
+        var connecting = true   // connecting asks the daemon for its acceptances: an id of its own, not r1
+        let model = DeviceAdminModel(transport: transport, makeId: {
+            if connecting { return "connect-ask" }
+            n += 1
+            return "r\(n)"
+        })
         model.connectionChanged(connected: true, devicesSupported: true)
+        connecting = false
         model.handle(.deviceAdminLevel(DeviceAdminLevelWire(level: level)))
         if !devices.isEmpty { model.handle(.devices(DevicesWire(devices: devices))) }
         return model

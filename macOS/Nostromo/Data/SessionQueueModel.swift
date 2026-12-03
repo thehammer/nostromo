@@ -32,9 +32,12 @@ struct SessionQueueEntryWire: Decodable, Equatable {
     let canTakeBack: Bool
     /// Entries with the same value will be written together as one frame (merged turns).
     let mergeGroup: Int?
+    /// With `kind == "device"`: the name of the phone or iPad that sent it.
+    let deviceName: String?
 
     enum CodingKeys: String, CodingKey {
         case id, kind, text, command
+        case deviceName = "device_name"
         case imageCount = "image_count"
         case appLabel = "app_label"
         case clientRef = "client_ref"
@@ -122,6 +125,9 @@ struct QueuedMessage: Equatable, Identifiable {
     let canTakeBack: Bool
     /// Present when this message will be written together with its neighbours (one turn).
     let mergeGroup: Int?
+    /// The device that sent it, for a `kind == "device"` entry.
+    let deviceName: String?
+    var isFromDevice: Bool { deviceName != nil }
 
     init(_ wire: SessionQueueEntryWire) {
         id = wire.id
@@ -133,6 +139,7 @@ struct QueuedMessage: Equatable, Identifiable {
         clientRef = wire.clientRef
         canTakeBack = wire.canTakeBack
         mergeGroup = wire.mergeGroup
+        deviceName = wire.kind == "device" ? (wire.deviceName ?? "a device") : nil
     }
 }
 
@@ -168,6 +175,13 @@ struct SessionQueueApplied: Equatable {
 enum SessionQueueEvent: Equatable {
     case queued(waiting: Int)
     case delivered
+}
+
+/// Typed messages a device's Stop dropped (`reason: "stopped_from_device"`). Any composer of the focus
+/// may restore them, the first to `claimDeviceReturn()` does.
+struct SessionQueueDeviceReturn: Equatable {
+    let deviceName: String?
+    let entries: [SessionQueueReturn.Entry]
 }
 
 /// The typed messages Stop dropped, for the composer that pressed it.
@@ -206,6 +220,8 @@ final class SessionQueueModel: ObservableObject {
     let events = PassthroughSubject<SessionQueueEvent, Never>()
     /// Stop's dropped messages, for the composer that pressed Stop (others ignore it).
     let returned = PassthroughSubject<SessionQueueReturn, Never>()
+    /// What a device's Stop dropped from this Mac's typed messages: restored like the Mac's own Stop.
+    let deviceStopReturned = PassthroughSubject<SessionQueueDeviceReturn, Never>()
     /// Text that left the queue after its composer had stopped waiting (a take-back answered after the
     /// timeout, or Stop's frame arriving after the window). Composers keep it in history so it is not lost.
     let recoveredLate = PassthroughSubject<[String], Never>()
@@ -229,6 +245,7 @@ final class SessionQueueModel: ObservableObject {
     /// Entry ids with a request in flight, so two windows of this process cannot both act on one entry.
     private var inFlight: [String: String] = [:]
     private var returnClaimed = false
+    private var deviceReturnOpen = false
     private var stopRequester: (who: ObjectIdentifier, at: Date)?
     /// Request ids that timed out, so a late `taken_back` can still be recovered.
     private var timedOutRequests: Set<String> = []
@@ -370,7 +387,17 @@ final class SessionQueueModel: ObservableObject {
         stopRequester = (requester, now())
     }
 
-    func handle(_ wire: SessionQueueReturnedWire) {
+    /// `deviceName`: who stopped it, when the session knows (from the transcript's "Stopped from" note).
+    func handle(_ wire: SessionQueueReturnedWire, deviceName: String? = nil) {
+        if wire.reason == "stopped_from_device" {
+            guard !wire.entries.isEmpty else { return }
+            let entries = wire.entries.map { SessionQueueReturn.Entry(text: $0.text, images: $0.images ?? []) }
+            deviceReturnOpen = true
+            deviceStopReturned.send(SessionQueueDeviceReturn(deviceName: deviceName, entries: entries))
+            // No composer took the text: keep it in history so it is not lost.
+            if deviceReturnOpen { deviceReturnOpen = false; recoveredLate.send(entries.map { $0.text }) }
+            return
+        }
         guard let stop = stopRequester else { return }
         stopRequester = nil
         guard !wire.entries.isEmpty else { return }
@@ -388,4 +415,10 @@ final class SessionQueueModel: ObservableObject {
 
     /// The requester's composer calls this from its `returned` subscription: the text is its to restore.
     func claimReturn() { returnClaimed = true }
+
+    /// True for the first composer to ask for a device Stop's returned messages; later ones get false.
+    func claimDeviceReturn() -> Bool {
+        defer { deviceReturnOpen = false }
+        return deviceReturnOpen
+    }
 }

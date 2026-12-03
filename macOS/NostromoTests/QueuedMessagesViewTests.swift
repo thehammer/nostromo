@@ -839,4 +839,72 @@ extension QueuedMessagesViewTests {
             #"{"id":"q1","kind":"typed","text":"x","image_count":0,"command":false,"can_take_back":true}"#.utf8))
         XCTAssertNil(without.mergeGroup)
     }
+
+    // MARK: The device line above the composer
+
+    func testWithNoChipsAndNoLineTheAreaTakesNoHeight() {
+        let rig = makeRig(entries: [])
+        XCTAssertEqual(rig.view.preferredHeight, 0)
+        XCTAssertTrue(rig.view.isHidden)
+    }
+
+    func testALineGivesTheAreaHeightAndIsShownAsPlainText() {
+        let rig = makeRig(entries: [])
+        rig.view.setDeviceLine("iPhone can send here")
+        layout(rig.view)
+        XCTAssertGreaterThan(rig.view.preferredHeight, 0)
+        XCTAssertFalse(rig.view.isHidden)
+        XCTAssertEqual(rig.view.deviceLabel.stringValue, "iPhone can send here")
+        XCTAssertFalse(rig.view.deviceLabel.isHidden)
+        XCTAssertTrue(rig.view.bounds.contains(rig.view.deviceLabel.frame), "the line sits inside the area: \(rig.view.deviceLabel.frame)")
+    }
+
+    func testTheLineStaysWhileTheTransientStatusComesAndGoes() {
+        let rig = makeRig(entries: [])
+        rig.view.setDeviceLine("iPhone can send here")
+        rig.view.setStatus("Already sent")
+        layout(rig.view)
+        XCTAssertFalse(rig.view.deviceLabel.isHidden)
+        XCTAssertFalse(rig.view.statusLabel.isHidden)
+        XCTAssertFalse(rig.view.deviceLabel.frame.intersects(rig.view.statusLabel.frame), "the two lines do not overlap")
+
+        rig.view.setStatus(nil)
+        layout(rig.view)
+        XCTAssertTrue(rig.view.statusLabel.isHidden)
+        XCTAssertFalse(rig.view.deviceLabel.isHidden, "the status going away does not take the device line with it")
+        XCTAssertEqual(rig.view.deviceLabel.stringValue, "iPhone can send here")
+        XCTAssertGreaterThan(rig.view.preferredHeight, 0)
+    }
+
+    func testClearingTheLineReturnsTheAreaToNothing() {
+        let rig = makeRig(entries: [])
+        rig.view.setDeviceLine("iPhone can send here")
+        rig.view.setDeviceLine(nil)
+        XCTAssertEqual(rig.view.preferredHeight, 0)
+        XCTAssertTrue(rig.view.deviceLabel.isHidden)
+        XCTAssertTrue(rig.view.isHidden)
+        rig.view.setDeviceLine("iPhone can send here")
+        rig.view.setDeviceLine("")
+        XCTAssertEqual(rig.view.preferredHeight, 0, "an empty line is no line")
+    }
+
+    func testTheHostIsToldWhenTheLineChangesTheHeight() {
+        let rig = makeRig(entries: [])
+        var changes = 0
+        rig.view.onHeightChange = { changes += 1 }
+        rig.view.setDeviceLine("iPhone can send here")
+        XCTAssertEqual(changes, 1)
+        rig.view.setDeviceLine(nil)
+        XCTAssertEqual(changes, 2)
+    }
+
+    func testALineAddsToTheHeightOfTheChips() {
+        let rig = makeRig(entries: typed(2))
+        let without = rig.view.preferredHeight
+        rig.view.setDeviceLine("iPhone can send here")
+        XCTAssertGreaterThan(rig.view.preferredHeight, without)
+        layout(rig.view)
+        XCTAssertFalse(rig.view.deviceLabel.isHidden)
+        XCTAssertEqual(rig.view.chips.count, 2, "the chips are still all there")
+    }
 }

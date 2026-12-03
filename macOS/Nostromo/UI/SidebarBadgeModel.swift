@@ -50,6 +50,23 @@ struct SidebarBadgeModel {
         needsYouTags = live
     }
 
+    /// Tags the device-presence source last published a badge for.
+    private var devicePresenceTags: Set<String> = []
+    private static let devicePresenceSource = "device-presence"
+
+    /// "<device> can send here" on the focuses that have an accepted device attached (`FocusDevicePresence`).
+    /// A focus with none loses it. Display only.
+    mutating func setDevicePresence(_ presence: [String: String]) {
+        for tag in devicePresenceTags.subtracting(presence.keys) {
+            registry.clear(tag: tag, sourceKey: Self.devicePresenceSource)
+        }
+        for (tag, label) in presence {
+            registry.publish(tag: tag, sourceKey: Self.devicePresenceSource,
+                             badge: FocusBadge(detail: label, level: .info, accessibilityLabel: label, devicePresence: label))
+        }
+        devicePresenceTags = Set(presence.keys)
+    }
+
     /// Which pill an item feeds. Exhaustive on purpose: a new `NeedsYouReason` has to be classified here.
     /// BLOCKING: an agent is stopped until the operator acts (a pending approval). WAITING: nothing is
     /// stalled, but something wants the operator. EXCLUDED: open decisions already show the purple
