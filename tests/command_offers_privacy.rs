@@ -721,3 +721,162 @@ async fn the_audit_file_holds_ids_a_digest_and_counts_never_the_offered_command_
         "the command's text is in the audit file:\n{text}"
     );
 }
+
+// ── an operator connection whose re-check failed ─────────────────────────────
+
+/// The pid the connection that will fail its re-check is accepted with.
+const REVOKED_PID: i32 = 9001;
+
+/// One live offer, with a marker in its command and one in its note.
+struct MadeOffer {
+    generation: u64,
+    offer_id: String,
+    marker: String,
+    note_marker: String,
+}
+
+/// Make an offer for focus `tag` the way an agent does (the MCP tool, then the
+/// focus's own stdout showing the call), and wait until `watchers` are sent it
+/// live.
+async fn make_live_offer(env: &Env, tag: &str, watchers: &mut [&mut Unix]) -> MadeOffer {
+    let marker = format!("OFFERMARK{}", uuid::Uuid::new_v4().simple());
+    let note_marker = format!("NOTEMARK{}", uuid::Uuid::new_v4().simple());
+    let args = json!({ "command": format!("echo {marker}"), "note": note_marker });
+    let generation = env.offers.begin_session(tag, Some(&env.d.work));
+    let out = env.call(tag, args.clone()).await;
+    let offer_id = out["offer_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the offer was refused: {out}"))
+        .to_string();
+    env.offers
+        .observe(tag, generation, "toolu_revoked", &args, env.now());
+    for w in watchers.iter_mut() {
+        let id = offer_id.clone();
+        w.wait_since(0, "the live card", |m| {
+            matches!(m, ServerMsg::CommandOffers { offers, .. }
+                if offers.iter().any(|o| o.offer_id == id && o.state == OfferState::Live))
+        })
+        .await;
+    }
+    MadeOffer {
+        generation,
+        offer_id,
+        marker,
+        note_marker,
+    }
+}
+
+/// Nothing at or after log index `from` of `c` is an offer frame or carries
+/// any of `secrets`.
+fn assert_no_offer_since(c: &Unix, from: usize, secrets: &[&str], what: &str) {
+    let frames: Vec<&ServerMsg> = c.log[from..]
+        .iter()
+        .filter(|m| is_offers_frame(m))
+        .collect();
+    assert!(
+        frames.is_empty(),
+        "{what}: the revoked connection was sent an offer frame: {frames:?}"
+    );
+    for raw in &c.raw[from..] {
+        for secret in secrets {
+            assert!(
+                !contains(raw, secret),
+                "{what}: the revoked connection was sent the offer's text ({secret}): {}",
+                &raw[..raw.len().min(300)]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_operator_connection_that_failed_its_re_check_is_sent_no_offer_made_or_changed_after_it()
+{
+    let env = Env::start(&[Peer::App, Peer::AppPid(REVOKED_PID)]).await;
+    let mut control = env.app().await;
+    let mut revoked = env.app().await;
+
+    // An offer exists before the revocation: the connection is the operator's
+    // and is shown it (the control for everything below).
+    let first = make_live_offer(&env, TAG, &mut [&mut control, &mut revoked]).await;
+
+    // Its re-check fails (the daemon makes one before it acts on a stop): the
+    // capability is revoked for good.
+    env.d.verifier.fail(REVOKED_PID);
+    revoked.stop("no-such-run").await;
+    revoked.sync().await;
+    let revoked_at = revoked.mark();
+
+    // A new offer in another focus, then the first offer's session ending.
+    let second = make_live_offer(&env, OTHER_TAG, &mut [&mut control]).await;
+    env.offers.session_ended(TAG, first.generation);
+    let id = first.offer_id.clone();
+    control
+        .wait_since(0, "the first offer expiring", |m| {
+            matches!(m, ServerMsg::CommandOffers { offers, .. }
+                if offers.iter().any(|o| o.offer_id == id && o.state == OfferState::ExpiredSession))
+        })
+        .await;
+
+    revoked.sync().await;
+    revoked.settle_ms(300).await;
+    assert_no_offer_since(
+        &revoked,
+        revoked_at,
+        &[
+            &first.marker,
+            &first.note_marker,
+            &second.marker,
+            &second.note_marker,
+        ],
+        "after the re-check failed",
+    );
+    // The control app was sent the live card for the second offer.
+    assert!(card_of(&control.log, &second.offer_id).is_some());
+}
+
+#[tokio::test]
+async fn an_offer_frame_queued_for_a_connection_when_its_re_check_fails_is_never_written() {
+    let env = Env::start(&[Peer::App, Peer::AppPid(REVOKED_PID)]).await;
+    let mut control = env.app().await;
+    let mut revoked = env.app().await;
+    let first = make_live_offer(&env, TAG, &mut [&mut control, &mut revoked]).await;
+
+    // Freeze the daemon inside the re-check of the next stop, and make the
+    // check fail when it is let go.
+    env.d.verifier.hold(REVOKED_PID);
+    env.d.verifier.fail(REVOKED_PID);
+    revoked.stop("no-such-run").await;
+    eventually("the daemon to be inside the re-check", || {
+        env.d.verifier.blocked() == 1
+    })
+    .await;
+    revoked.settle_ms(300).await;
+    let revoked_at = revoked.mark();
+
+    // While it is frozen the connection is still attached, so the offers pile
+    // up behind the check: a new offer, and the first one's session ending.
+    let second = make_live_offer(&env, OTHER_TAG, &mut [&mut control]).await;
+    env.offers.session_ended(TAG, first.generation);
+    let id = first.offer_id.clone();
+    control
+        .wait_since(0, "the first offer expiring", |m| {
+            matches!(m, ServerMsg::CommandOffers { offers, .. }
+                if offers.iter().any(|o| o.offer_id == id && o.state == OfferState::ExpiredSession))
+        })
+        .await;
+
+    env.d.verifier.release(REVOKED_PID);
+    revoked.sync().await;
+    revoked.settle_ms(500).await;
+    assert_no_offer_since(
+        &revoked,
+        revoked_at,
+        &[
+            &first.marker,
+            &first.note_marker,
+            &second.marker,
+            &second.note_marker,
+        ],
+        "queued behind the re-check",
+    );
+}
