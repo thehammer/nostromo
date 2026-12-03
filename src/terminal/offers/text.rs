@@ -3,13 +3,12 @@
 //! The command is shown whole on a card and runs on a person's one click, so it
 //! is held to what a person can read and judge: printable text, no secrets, no
 //! production shell. The rules are staging's ([`crate::terminal::staging::text`]),
-//! applied line by line, with two differences: indentation (at most four leading
+//! applied line by line and to the text as a shell reads it (line continuations
+//! joined), with two differences: indentation (at most four leading
 //! spaces per line) is allowed and a command may have several lines.
 
 use crate::data::work::is_invisible;
-use crate::terminal::staging::text::{
-    clean_note, looks_like_secret, validate_line_in, StagingTextCode,
-};
+use crate::terminal::staging::text::{clean_note, hazard_code, validate_line_in, StagingTextCode};
 
 /// The most lines an offered command may have.
 pub const MAX_LINES: usize = 40;
@@ -117,14 +116,37 @@ fn validate_command(text: &str) -> Result<(), OfferTextCode> {
         // The whole text is bounded above; a line is bounded by that.
         validate_line_in(body, false, MAX_CHARS).map_err(Code::from)?;
     }
-    // The whole text: a secret or a remote shell that spans lines.
-    if looks_like_secret(text) {
-        return Err(Code::LooksLikeSecret);
-    }
-    if crate::approvals::guard::remote_shell_marker(text).is_some() {
-        return Err(Code::RemoteShellCommand);
+    // What the text does, on the whole text and on each line, as written and as
+    // a shell reads it: a backslash-newline is no break at all to a shell, so
+    // `tmux \<newline>send-keys` is one command. A rule that only saw the lines
+    // could be split around.
+    for view in shell_views(text) {
+        let whole = std::iter::once(view.as_str());
+        for part in whole.chain(view.split('\n')) {
+            if let Some(code) = hazard_code(part) {
+                return Err(code.into());
+            }
+        }
     }
     Ok(())
+}
+
+/// The text as written and with every backslash-newline joined, once to a single
+/// space (runs of spaces collapsed, so extra indentation cannot hide a word
+/// boundary) and once to nothing (`send-\<newline>keys`).
+fn shell_views(text: &str) -> Vec<String> {
+    const CONTINUATION: &str = "\\\n";
+    if !text.contains(CONTINUATION) {
+        return vec![text.to_owned()];
+    }
+    let spaced = text.replace(CONTINUATION, " ");
+    let mut collapsed = String::with_capacity(spaced.len());
+    for c in spaced.chars() {
+        if !(c == ' ' && collapsed.ends_with(' ')) {
+            collapsed.push(c);
+        }
+    }
+    vec![text.to_owned(), collapsed, text.replace(CONTINUATION, "")]
 }
 
 /// A note is shown as written, so it must be what staging would keep: one line

@@ -102,19 +102,28 @@ pub fn validate_line_in(
     if hides_behind_whitespace(text) {
         return Err(Code::InvalidText);
     }
-    if looks_like_secret(text) {
-        return Err(Code::LooksLikeSecret);
-    }
-    if crate::approvals::guard::remote_shell_marker(text).is_some() {
-        return Err(Code::RemoteShellCommand);
-    }
-    if types_into_another_terminal(text) {
-        return Err(Code::TypesIntoAnotherTerminal);
+    if let Some(code) = hazard_code(text) {
+        return Err(code);
     }
     if no_history_expansion && uses_history_expansion(text) {
         return Err(Code::HistoryExpansion);
     }
     Ok(())
+}
+
+/// The rules about what text may *do*, as opposed to how it is written: a secret, a remote or production shell, a
+/// keystroke into another pane. The first that applies, in that order. A caller whose text spans several lines
+/// (an offered command) runs this on the text as a shell would read it too (see `offers::text`).
+pub(crate) fn hazard_code(text: &str) -> Option<StagingTextCode> {
+    if looks_like_secret(text) {
+        Some(StagingTextCode::LooksLikeSecret)
+    } else if crate::approvals::guard::remote_shell_marker(text).is_some() {
+        Some(StagingTextCode::RemoteShellCommand)
+    } else if types_into_another_terminal(text) {
+        Some(StagingTextCode::TypesIntoAnotherTerminal)
+    } else {
+        None
+    }
 }
 
 /// Expansions that are empty at run time, so a shell sees right through them: `rm${IFS}-rf` is `rm -rf`
