@@ -465,7 +465,7 @@ final class CommandOfferAccessibilityTests: RunCommandTestCase {
         XCTAssertNil(AppControlAX.text(of: status, allowsSynthetic: false))
         XCTAssertNil(AppControlAX.text(of: result.stopButton, allowsSynthetic: false))
         let read = appControlReads(rig)
-        XCTAssertTrue(read.contains(AppControlAX.runOutputHiddenText), "the outcome reads as the fixed text: \(read)")
+        XCTAssertFalse(read.contains(AppControlAX.runOutputHiddenText), "no placeholder: the outcome is not there at all: \(read)")
         for text in ["Running", "Stop", "exit"] {
             XCTAssertFalse(read.contains { $0.contains(text) }, "app-control reads \(text.debugDescription): \(read)")
         }
@@ -483,7 +483,7 @@ final class CommandOfferAccessibilityTests: RunCommandTestCase {
         XCTAssertTrue(AppControlAX.isWithheld(status, allowsSynthetic: false))
         XCTAssertNil(AppControlAX.text(of: status, allowsSynthetic: false))
         let read = appControlReads(rig)
-        XCTAssertTrue(read.contains(AppControlAX.runOutputHiddenText), "the status reads as the fixed text: \(read)")
+        XCTAssertFalse(read.contains(AppControlAX.runOutputHiddenText), "no placeholder: the status is not there at all: \(read)")
         XCTAssertFalse(read.contains { $0.contains("Review first") }, "app-control reads the reason: \(read)")
     }
 
@@ -496,7 +496,7 @@ final class CommandOfferAccessibilityTests: RunCommandTestCase {
         XCTAssertTrue(AppControlAX.isWithheld(edited, allowsSynthetic: false))
         XCTAssertNil(AppControlAX.text(of: edited, allowsSynthetic: false))
         let read = appControlReads(rig)
-        XCTAssertTrue(read.contains(AppControlAX.runOutputHiddenText), "\(read)")
+        XCTAssertFalse(read.contains(AppControlAX.runOutputHiddenText), "no placeholder: \(read)")
         XCTAssertFalse(read.contains { $0.contains("Edited before") }, "app-control reads that it was edited: \(read)")
         XCTAssertFalse(read.contains { $0.contains("SECRET") }, "or what the operator ran instead: \(read)")
     }
@@ -511,7 +511,20 @@ final class CommandOfferAccessibilityTests: RunCommandTestCase {
         let read = appControlReads(rig)
         XCTAssertTrue(read.contains { $0.contains("git status") && $0.contains("cody") },
                       "the card's own label (who offered it, the command) is readable: \(read)")
-        XCTAssertTrue(read.contains(AppControlAX.runOutputHiddenText), "and the outcome is the one fixed entry: \(read)")
+        XCTAssertFalse(read.contains(AppControlAX.runOutputHiddenText), "and the outcome leaves no entry: \(read)")
+    }
+
+    /// A fixed entry that showed up only once something happened would tell an agent that its offer was acted on:
+    /// what app-control reads is the same with and without an outcome (frames aside).
+    func testWhatAppControlReadsIsTheSameBeforeAndAfterTheOfferWasRunOrRefusedOrEdited() throws {
+        let before = appControlReads(makeOfferCard())
+        XCTAssertEqual(appControlReads(runningOffer()).sorted(), before.sorted(), "after a run")
+        XCTAssertEqual(appControlReads(try editedOffer()).sorted(), before.sorted(), "after an edited run")
+        let tall = Fx.lines(7)
+        let refusedBefore = appControlReads(makeOfferCard(offers: [Fx.offer(command: tall)], call: Fx.call(command: tall)))
+        let refused = makeOfferCard(offers: [Fx.offer(command: tall)], call: Fx.call(command: tall))
+        refused.commandClick()
+        XCTAssertEqual(appControlReads(refused).sorted(), refusedBefore.sorted(), "after a refusal")
     }
 
     func testTheQAInstanceReadsTheOutcomeOfAnOfferAsBefore() throws {
