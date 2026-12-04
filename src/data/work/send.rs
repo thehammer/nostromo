@@ -25,6 +25,7 @@ use super::hub::WorkHub;
 use super::model::{SendOutcome, SendPreview, WorkDetail, WorkError, WorkItem, WorkSource};
 use super::service::{SendRequest, WorkService};
 use super::untrusted::one_line;
+use crate::data::standup;
 use crate::mcp::tools::create_focus::{
     create_focus_on, CreateFocusRequest, Destination, FocusHost, OutcomeKind, SourceItemRef,
 };
@@ -74,17 +75,50 @@ impl RecentSends {
 /// instruction and (read-only) what the agent will also be given, plus the
 /// markers that make a resend a duplicate, judged as `send` will judge them.
 pub async fn preview(hub: &WorkHub, item_id: &str) -> Result<SendPreview, WorkError> {
+    let subject = resolve(hub, item_id).await?;
+    Ok(SendPreview {
+        item_id: subject.id.clone(),
+        agent: subject.agent.to_owned(),
+        working_directory: subject.directory.map(|p| p.to_string_lossy().into_owned()),
+        label: subject.label,
+        instruction: DEFAULT_INSTRUCTION.to_owned(),
+        context: subject.material,
+        existing: hub.live_markers_for_send(&subject.id).await,
+    })
+}
+
+/// What a send is about: one item (a hub item or a stand-up report item) with
+/// its defaults and its text, rebuilt in the daemon.
+struct SendSubject {
+    id: String,
+    title: String,
+    label: String,
+    agent: &'static str,
+    directory: Option<PathBuf>,
+    material: String,
+}
+
+async fn resolve(hub: &WorkHub, item_id: &str) -> Result<SendSubject, WorkError> {
+    if item_id.starts_with(standup::send::ID_PREFIX) {
+        let s = standup::send::subject(item_id).await?;
+        return Ok(SendSubject {
+            id: item_id.to_owned(),
+            title: s.title,
+            label: s.label,
+            agent: "claudia",
+            directory: None,
+            material: s.material,
+        });
+    }
     let item = hub.item(item_id).ok_or_else(unknown_item)?;
     let detail = hub.detail(item_id).await?;
-    let working_directory = suggested_directory(hub, &item).await;
-    Ok(SendPreview {
-        item_id: item.id.clone(),
-        agent: suggested_agent(&item).to_owned(),
-        working_directory: working_directory.map(|p| p.to_string_lossy().into_owned()),
+    Ok(SendSubject {
+        id: item.id.clone(),
+        agent: suggested_agent(&item),
+        directory: suggested_directory(hub, &item).await,
         label: suggested_label(&item),
-        instruction: DEFAULT_INSTRUCTION.to_owned(),
-        context: shared_material(hub, &item, &detail),
-        existing: hub.live_markers_for_send(&item.id).await,
+        material: shared_material(hub, &item, &detail),
+        title: item.title,
     })
 }
 
@@ -111,7 +145,7 @@ async fn send_once(hub: &WorkHub, request: SendRequest) -> Result<SendOutcome, W
             ))
         }
     };
-    let item = hub.item(&request.item_id).ok_or_else(unknown_item)?;
+    let subject = resolve(hub, &request.item_id).await?;
     let ctx = hub.context();
     let session_mgr = ctx
         .session_mgr
@@ -123,7 +157,7 @@ async fn send_once(hub: &WorkHub, request: SendRequest) -> Result<SendOutcome, W
     };
 
     let label = match request.label.trim() {
-        "" => suggested_label(&item),
+        "" => subject.label,
         label => label.to_owned(),
     };
     let working_directory = request
@@ -132,10 +166,10 @@ async fn send_once(hub: &WorkHub, request: SendRequest) -> Result<SendOutcome, W
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .map(PathBuf::from);
-    // The item's text is rebuilt here, from the hub, never taken from the
-    // client: whatever the client sends is only ever the user's instruction.
-    let detail = hub.detail(&item.id).await?;
-    let initial_context = Some(shared_material(hub, &item, &detail));
+    // The item's text was rebuilt in `resolve`, from the hub or the report on
+    // disk, never taken from the client: whatever the client sends is only
+    // ever the user's instruction.
+    let initial_context = Some(subject.material);
     let instruction = match request.instruction.trim() {
         "" => DEFAULT_INSTRUCTION.to_owned(),
         _ => request.instruction,
@@ -150,8 +184,8 @@ async fn send_once(hub: &WorkHub, request: SendRequest) -> Result<SendOutcome, W
         initial_context,
         instruction: Some(instruction),
         source_item: Some(SourceItemRef {
-            id: item.id.clone(),
-            title: item.title.clone(),
+            id: subject.id,
+            title: subject.title,
         }),
         allow_duplicate: request.allow_duplicate,
         destination,

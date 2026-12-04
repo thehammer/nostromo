@@ -7,6 +7,7 @@
 //! - [`folder`]    which files count and how they are read safely
 //! - [`central`]   Central-time formatting, independent of the process zone
 //! - [`day_facts`] what the calendar says about a day without a report
+//! - [`send`]      Send to agent for one item
 //! - [`wire`]      the frames
 //!
 //! **Nostromo never writes to the folder.** The Teri skill is the only writer.
@@ -19,6 +20,7 @@ pub mod central;
 pub mod contract;
 pub mod day_facts;
 pub mod folder;
+pub mod send;
 pub mod wire;
 
 use std::path::{Path, PathBuf};
@@ -34,6 +36,7 @@ use tracing::{debug, warn};
 use self::contract::ParseCtx;
 use self::day_facts::{derive_today, DayFacts, DerivedDay, StandupDayFacts};
 use self::folder::{FolderCheck, ParseCache, Reader};
+pub use self::send::item_plain_text;
 use self::wire::{
     DaySummary, ErrorClass, FolderState, StandupDay, StandupOutcome, StandupState, TodayKind,
     TodayState, MAX_DAYS,

@@ -129,6 +129,24 @@ Frames (all `Sensitive`, topic `Work`, never sent to a network peer or the uplin
   (`Tue 12-29-2026 10:00 am CT → Mon 1-4-2027 10:00 am CT`).
 - Welcome feature: `standup_reports_v1`. An older Mac ignores the new frame types.
 
+## Send to agent
+
+The Mac's existing Send to agent sheet can send one report item. It reuses `work_send_preview_request` and
+`work_send` with the item id `standup:<YYYY-MM-DD>:<item id>` (the item id percent-escaped as other work ids are,
+see `standup::send::item_id`). No new frame exists.
+
+- The client sends only that id and the operator's own instruction. The item's text is **rebuilt by the daemon**
+  from the file on disk at preview and again at send (`standup_service().day(date)`, all of the reader's bounds):
+  the day must be `ok` and still contain the item, else `unknown_item` (malformed id, no such date or item,
+  `malformed`/`too_large`/`skipped` day, a symlinked file, no service).
+- The text is `standup::item_plain_text`: the headline with flags in brackets, `ticket_line`, `Related: ` tickets
+  and (when a ticket took the line above) `PRs: ` labels, then the details as `- ` bullets with two spaces per
+  level and labels as `Cause: `. The preview shows it read-only and unfenced; `create_focus` seeds the agent with
+  it inside the untrusted-data fence, the operator's instruction outside it.
+- Defaults: agent `claudia`, no suggested directory, label = the ticket key, else the headline cut to 32 characters.
+  Destinations, the duplicate rule and the work-derived focus registration are those of every other item.
+- Both requests are refused for network peers (`requires_secure_connection`) before any file is read.
+
 ## Audience rule
 
 Report content is third-party text about the operator's work. `StandupState` and `StandupDay` are classified
