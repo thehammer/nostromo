@@ -39,7 +39,7 @@ class QuickActionStripView: NSView {
 
     private func setup() {
         wantsLayer = true
-        layer?.backgroundColor = Theme.bgBar.cgColor
+        layer?.backgroundColor = nil   // a strip of the pane: the wash shows
 
         // 1pt top border to match input bar / toolbar style
         let border = NSView()

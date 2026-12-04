@@ -50,7 +50,7 @@ use super::{
         FEATURE_AUTHORED_PRS_MERGE_QUEUE, FEATURE_AUTHORED_PRS_NOTIFY, FEATURE_AUTHORED_PRS_PERRI,
         FEATURE_COMMAND_OFFERS, FEATURE_CONVERSATION_HISTORY, FEATURE_FOCUS_ACTIVITY,
         FEATURE_LOGIN, FEATURE_MERGED_TURNS, FEATURE_RUN_COMMAND, FEATURE_SESSION_MCP,
-        FEATURE_SESSION_QUEUE, FEATURE_SLASH_COMMANDS, FEATURE_STANDUP,
+        FEATURE_SESSION_QUEUE, FEATURE_SLASH_COMMANDS, FEATURE_STANDUP, FEATURE_STANDUP_SEND,
         FEATURE_TERMINAL_STAGING_ONLY, FEATURE_TRACKER_ACK_DROPPED, FEATURE_TRACKER_CONFLICT_IDS,
         FEATURE_TRACKER_EDIT, MAX_FRAME_LEN, MIN_CLIENT_VERSION, PROTOCOL_VERSION,
     },
@@ -1064,6 +1064,11 @@ fn welcome_msg(mgr: &SessionManager, operator_nonce: Option<String>) -> ServerMs
         FEATURE_SEQ.to_string(),
         crate::push::FEATURE_PRESENCE.to_string(),
     ];
+    if crate::data::standup::standup_service().is_some()
+        && crate::data::work::service::work_service_installed()
+    {
+        features.push(FEATURE_STANDUP_SEND.to_string());
+    }
     if mgr.authored_prs().is_some() {
         features.push(FEATURE_AUTHORED_PRS.to_string());
         features.push(FEATURE_AUTHORED_PRS_PERRI.to_string());
@@ -2141,6 +2146,26 @@ where
                         if let Some(h) = hub.get() {
                             if h.act_dispatch(&msg, trust, origin.ws_device(), &targeted_tx)
                                 == Dispatched::Handled
+                            {
+                                continue;
+                            }
+                        }
+                        // A paired device's report of the interface version it drew
+                        // (A2UI Observe), recorded under its own device id; outside Act.
+                        // Guarded first so no other frame takes the session lock here.
+                        if matches!(msg, ClientMsg::DescribedInterfaceDrawn { .. })
+                            && matches!((trust, origin.ws_device()), (PeerTrust::Paired, Some(_)))
+                        {
+                            let registry = session_mgr.lock().unwrap().pane_registry();
+                            if crate::ipc::drawn_reports::dispatch(
+                                &msg,
+                                trust,
+                                origin.ws_device(),
+                                &conn_key,
+                                &sensitive,
+                                registry.as_ref(),
+                                std::time::Instant::now(),
+                            ) == Dispatched::Handled
                             {
                                 continue;
                             }
@@ -4050,6 +4075,33 @@ fn handle_client_msg(
                     rendered_at,
                 );
             }
+        }
+
+        // A renderer's report of the described-interface version it drew: the
+        // verified Mac app's, by window id; any other local process is ignored.
+        // No reply. (A paired device's is taken by its pre-dispatch hook.)
+        ClientMsg::DescribedInterfaceDrawn {
+            tag,
+            pane_id,
+            window_id,
+            version,
+            errors,
+        } => {
+            let registry = session_mgr.lock().unwrap().pane_registry();
+            let _ = crate::ipc::drawn_reports::from_local(
+                trust,
+                conn_key,
+                &crate::ipc::drawn_reports::Drawn {
+                    tag: &tag,
+                    pane_id: &pane_id,
+                    window_id: &window_id,
+                    version,
+                    errors,
+                },
+                sensitive,
+                registry.as_ref(),
+                std::time::Instant::now(),
+            );
         }
 
         // ── Teri/Fred work views (local peers only; network refused above) ───

@@ -39,3 +39,4 @@ pane, stable across pushes and restarts.
 | `json_snapshot_numbers.json` | integers, floats (`1.0`, `1e+21`) and booleans as serde_json prints them |
 | `json_snapshot_forty_rows.json` | 40 rows (`k00`..`k39`), interface version 1 |
 | `json_snapshot_forty_rows_one_changed.json` | the same with only `k17` changed, interface version 2 |
+| `client-described-interface-drawn.json` | the client-to-daemon `described_interface_drawn` frame (a renderer's report that it drew interface `version` of a pane; the Mac and iOS encode against it). Written by `tests/described_interface_drawn.rs` with `UPDATE_GOLDEN=1` |

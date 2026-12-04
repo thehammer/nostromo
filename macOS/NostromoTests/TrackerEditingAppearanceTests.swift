@@ -172,8 +172,11 @@ final class TrackerEditingAppearanceTests: XCTestCase {
     private let id = "verif-1037"
 
     private func harness(width: CGFloat, configure: @escaping (inout TrackerBoardScript) throws -> Void = { _ in }) throws -> TrackerEditHarness {
-        try TrackerEditHarness(self, size: NSSize(width: width, height: Self.paneHeight),
-                               appearance: NSAppearance(named: .darkAqua), configure: configure)
+        let h = try TrackerEditHarness(self, size: NSSize(width: width, height: Self.paneHeight),
+                                       appearance: NSAppearance(named: .darkAqua), configure: configure)
+        // The pane's background is the wash at its back, as in the app (opaque `Theme.bg` outside a main window).
+        PaneWashView.install(in: h.pane, kind: .list)
+        return h
     }
 
     private func conflictJSON() -> [[String: Any]] {

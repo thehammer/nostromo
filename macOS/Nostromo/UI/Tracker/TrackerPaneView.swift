@@ -273,7 +273,7 @@ final class TrackerPaneView: NSView {
 
     private func setUp() {
         wantsLayer = true
-        layer?.backgroundColor = TrackerTheme.background.cgColor
+        layer?.backgroundColor = nil   // the pane's wash (PaneWashView) is the background
 
         header.onFilter = { [weak self] filter in self?.setFilter(filter) }
         header.onCopyBoard = { [weak self] in self?.copyBoardMarkdown() }

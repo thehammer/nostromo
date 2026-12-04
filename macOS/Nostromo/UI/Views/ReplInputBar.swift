@@ -133,7 +133,7 @@ class ReplInputBar: NSView, NSTextViewDelegate, NSMenuItemValidation, ModelShort
         super.init(frame: frame)
 
         wantsLayer = true
-        layer?.backgroundColor = Theme.bgBar.cgColor
+        layer?.backgroundColor = nil   // a strip of the pane: the wash shows
 
         // Top border
         let border = NSView()

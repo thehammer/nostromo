@@ -1282,7 +1282,12 @@ pub enum NetworkPolicy {
 /// is not read-only), `PtyInput`, `PtyResize`, every model mutation
 /// (`SessionModelSet`, `ModelDefaultSet` and `ModelCatalogRefresh`, which
 /// starts a process),
-/// `RenderedShape` (it overwrites what `get_view_state` reports to agents) and
+/// `RenderedShape` (it overwrites what `get_view_state` reports to agents),
+/// `DescribedInterfaceDrawn` (a renderer's report of the interface version it
+/// drew; a paired device's is taken by `drawn_reports::dispatch` before this
+/// policy applies and changes only that device's own render-state rows, and it
+/// is not `Allowed` because this list is every network peer, including an
+/// unauthenticated TCP one) and
 /// the work/picks/seed verbs, and every `Terminal*` verb (open, attach, detach,
 /// input, resize, close, restart, refusal report: a terminal is the operator
 /// app's alone). An iOS client over the LAN is therefore read-only until
@@ -1473,7 +1478,14 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         | ClientMsg::PushSentLog
         | ClientMsg::PushWaiting
         | ClientMsg::PushDetail { .. }
-        | ClientMsg::OperatorPresence { .. } => NetworkPolicy::Refused,
+        | ClientMsg::OperatorPresence { .. }
+        // A paired device's report of what it drew (A2UI Observe), handled by
+        // `drawn_reports::dispatch` for `(Paired, Some(device_id))` only; the
+        // verified Mac app's is handled in `handle_client_msg`. Outside Act: it
+        // starts, answers, sends and injects nothing and changes only that
+        // device's own render-state rows. Not in the `Allowed` list: that list
+        // is any network peer, including an unauthenticated TCP one.
+        | ClientMsg::DescribedInterfaceDrawn { .. } => NetworkPolicy::Refused,
     }
 }
 
@@ -1505,6 +1517,7 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::ClosePane { tag, .. }
         | ClientMsg::ActivitySnapshotRequest { tag, .. }
         | ClientMsg::RenderedShape { tag, .. }
+        | ClientMsg::DescribedInterfaceDrawn { tag, .. }
         | ClientMsg::SessionModelGet { tag, .. }
         | ClientMsg::SessionModelSet { tag, .. }
         | ClientMsg::ApprovalRevokeSessionRule { tag, .. }
@@ -3049,6 +3062,13 @@ mod tests {
                 pane_ids: vec![],
                 rendered_at: chrono::Utc::now(),
             },
+            ClientMsg::DescribedInterfaceDrawn {
+                tag: "x1".into(),
+                pane_id: "p".into(),
+                window_id: "w".into(),
+                version: 1,
+                errors: 0,
+            },
             ClientMsg::StandupDayRequest {
                 request_id: "r".into(),
                 date: "2026-12-02".into(),
@@ -3574,7 +3594,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 129;
+    const CLIENT_MSG_VARIANTS: usize = 130;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -3707,7 +3727,8 @@ mod tests {
             ClientMsg::RunCommandRefusalReport { .. } => 125,
             ClientMsg::CommandOffersSetEnabled { .. } => 126,
             ClientMsg::StandupDayRequest { .. } => 127,
-            ClientMsg::AuthoredPrMarkHandled { .. } => 128,
+            ClientMsg::DescribedInterfaceDrawn { .. } => 128,
+            ClientMsg::AuthoredPrMarkHandled { .. } => 129,
         }
     }
 
@@ -3762,9 +3783,36 @@ mod tests {
         // 126 with the three Run Command verbs;
         // 127 with the offers switch;
         // 128 with `StandupDayRequest`;
-        // 129 with `AuthoredPrMarkHandled`.
-        assert_eq!(CLIENT_MSG_VARIANTS, 129);
-        assert_eq!(every_client_msg().len(), 129);
+        // 129 with `DescribedInterfaceDrawn`.
+        // 130 with `AuthoredPrMarkHandled`.
+        assert_eq!(CLIENT_MSG_VARIANTS, 130);
+        assert_eq!(every_client_msg().len(), 130);
+    }
+
+    #[test]
+    fn a_described_interface_report_is_a_paired_devices_verb_not_a_network_one() {
+        let report = ClientMsg::DescribedInterfaceDrawn {
+            tag: "x1".into(),
+            pane_id: "p".into(),
+            window_id: "w".into(),
+            version: 1,
+            errors: 0,
+        };
+        assert_eq!(network_policy(&report), NetworkPolicy::Refused);
+        assert!(!satellite_allowed(&report));
+        let tags = SensitiveTags::default();
+        assert!(!targets_sensitive_session(&report, &tags));
+        tags.mark_tag("x1");
+        assert!(targets_sensitive_session(&report, &tags));
+        // Bites: the Mac's shape report stays refused too.
+        let shape = ClientMsg::RenderedShape {
+            tag: "x1".into(),
+            window_id: "w".into(),
+            pane_ids: vec![],
+            rendered_at: chrono::Utc::now(),
+        };
+        assert_eq!(network_policy(&shape), NetworkPolicy::Refused);
+        assert!(!satellite_allowed(&shape));
     }
 
     #[test]

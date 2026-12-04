@@ -488,7 +488,7 @@ final class FredDetailView: NSView {
 
     private func build() {
         wantsLayer = true
-        layer?.backgroundColor = Theme.bg.cgColor
+        layer?.backgroundColor = nil   // the pane's wash (PaneWashView) is the background
         setAccessibilityIdentifier("fred.detail")
 
         titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
