@@ -34,10 +34,17 @@ final class ReviewMessageView: NSView {
     /// Whether the message is a "Loading…" cover (as opposed to an error or crash message).
     private(set) var isLoading = false
 
-    init(opaque: Bool) {
+    /// Called with `true` when a message is shown and `false` when it is dismissed. The tab's full cover uses
+    /// it to hide the web view beneath, so a clear cover never shows a page's white through.
+    var onShownChange: ((Bool) -> Void)?
+
+    /// `opaque` picks the centred full-cover layout (else the top-bar layout). `clearFill` leaves the cover
+    /// unpainted so the side pane's wash shows; the caller must hide whatever lies beneath it.
+    init(opaque: Bool, clearFill: Bool = false) {
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.backgroundColor = (opaque ? NSColor(white: 0.11, alpha: 1) : NSColor(white: 0.16, alpha: 1)).cgColor
+        layer?.backgroundColor = clearFill ? nil
+            : (opaque ? NSColor(white: 0.11, alpha: 1) : NSColor(white: 0.16, alpha: 1)).cgColor
         label.textColor = NSColor(white: 0.92, alpha: 1)
         label.font = .systemFont(ofSize: 12)
         label.alignment = opaque ? .center : .left
@@ -84,10 +91,11 @@ final class ReviewMessageView: NSView {
         if spinning { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
         isLoading = spinning
         isHidden = false
+        onShownChange?(true)
         setAccessibilityLabel(text)
     }
 
-    func dismiss() { isHidden = true; isLoading = false; spinner.stopAnimation(nil) }
+    func dismiss() { isHidden = true; isLoading = false; spinner.stopAnimation(nil); onShownChange?(false) }
 
     func press() { action?() }
     @objc private func pressed() { action?() }
@@ -97,7 +105,9 @@ final class ReviewMessageView: NSView {
 final class ReviewTabContentView: NSView {
     let webView: ReviewWebView
     let notice = ReviewMessageView(opaque: false)     // top bar: blocked host, download, upload
-    let cover = ReviewMessageView(opaque: true)       // full cover: loading, error, crash
+    /// Full cover: loading, error, crash. Clear: the web view is hidden while it shows, and the side pane's
+    /// wash is what the message sits on (a page's own white never shows through a translucent cover).
+    let cover = ReviewMessageView(opaque: true, clearFill: true)
 
     init(webView: ReviewWebView) {
         self.webView = webView
@@ -106,6 +116,7 @@ final class ReviewTabContentView: NSView {
             sub.translatesAutoresizingMaskIntoConstraints = false
             addSubview(sub)
         }
+        cover.onShownChange = { [weak webView] shown in webView?.isHidden = shown }
         NSLayoutConstraint.activate([
             webView.leadingAnchor.constraint(equalTo: leadingAnchor), webView.trailingAnchor.constraint(equalTo: trailingAnchor),
             webView.topAnchor.constraint(equalTo: topAnchor), webView.bottomAnchor.constraint(equalTo: bottomAnchor),

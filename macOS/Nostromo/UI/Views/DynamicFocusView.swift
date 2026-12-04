@@ -1395,7 +1395,7 @@ final class PaneContentNSView: NSView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         wantsLayer = true
-        layer?.backgroundColor = NSColor.black.cgColor
+        layer?.backgroundColor = nil   // the pane's PaneWashView (kind .document) paints the body
 
         let hosting = NSHostingView(rootView: PaneContentHost(model: model))
         // The pane is sized by the split that holds it, never by its content. With SwiftUI's
