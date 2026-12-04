@@ -258,7 +258,7 @@ final class DocumentPaneWashTests: XCTestCase {
     func testTheRowTextBehindTheControlsIsCutOut() throws {
         let size = CGSize(width: 100, height: 60)
         let host = NSHostingView(rootView: Rectangle().fill(Color.red).frame(width: size.width, height: size.height)
-            .hidingBehindControls(CGSize(width: 40, height: 20)))
+            .hidingBehindControls { Color.clear.frame(width: 40, height: 20) })
         host.frame = NSRect(origin: .zero, size: size)
         host.layoutSubtreeIfNeeded()
         let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
