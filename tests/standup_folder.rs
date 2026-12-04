@@ -275,9 +275,17 @@ fn mkfifo(path: &Path) {
 }
 
 /// Let the source task run what is due (time is paused; nothing else moves it).
+/// A state build runs on a blocking thread, which yielding cannot wait for, so
+/// this also spends a little real time on a blocking task of its own (tokio
+/// does not auto-advance paused time while one runs).
 async fn let_source_run() {
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
+    for _ in 0..3 {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(100)))
+            .await
+            .unwrap();
     }
 }
 
@@ -1539,6 +1547,67 @@ async fn a_burst_of_rewrites_is_one_read_and_one_publication_after_the_debounce(
 // ── errors and odd days ───────────────────────────────────────────────────────
 
 #[test]
+fn a_read_error_is_not_cached_and_the_file_is_tried_again() {
+    use nostromo::data::standup::contract::ParseCtx;
+    use nostromo::data::standup::folder::{list, ParseCache, Reader};
+    let tmp = TempDir::new().unwrap();
+    let d = date("2026-12-02");
+    let path = tmp.path().join("2026-12-02.json");
+    let bytes = ok_report("2026-12-02");
+    std::fs::write(&path, &bytes).unwrap();
+    let key = list(tmp.path())
+        .unwrap()
+        .remove(&d)
+        .and_then(|f| f.json)
+        .expect("listed");
+    let reader = Reader::default();
+    let ctx = ParseCtx::default();
+    let mut cache = ParseCache::default();
+
+    // The read fails (the file is gone), the fingerprint is the same.
+    std::fs::remove_file(&path).unwrap();
+    let first = cache.day(&reader, tmp.path(), d, &key, &ctx);
+    assert_eq!(first.summary.outcome, StandupOutcome::Malformed);
+    assert_eq!(
+        first.day.malformed_code,
+        Some(nostromo::data::standup::wire::MalformedCode::Unreadable)
+    );
+
+    // Readable again under the very same fingerprint: the failure was not kept.
+    std::fs::write(&path, &bytes).unwrap();
+    let second = cache.day(&reader, tmp.path(), d, &key, &ctx);
+    assert_eq!(second.summary.outcome, StandupOutcome::Ok);
+}
+
+#[tokio::test]
+async fn an_unreadable_file_becomes_readable_on_the_next_build_after_chmod() {
+    use std::os::unix::fs::PermissionsExt;
+    // Root reads through mode 0; the cache-level test above covers that case.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("running as root: permissions cannot make a file unreadable");
+        return;
+    }
+    let mut env = Env::pinned(|dir| {
+        put(dir, "2026-12-02.json", &ok_report("2026-12-02"));
+        std::fs::set_permissions(
+            dir.join("2026-12-02.json"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+    });
+    let path = env.dir.join("2026-12-02.json");
+    let state = env.next_state().await;
+    assert_eq!(state.today_state.kind, TodayKind::Unreadable);
+    // chmod changes only ctime: size, mtime and inode are as they were.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    env.handle.refresh();
+    let state = env
+        .next_state_where("readable", |s| s.today_state.kind == TodayKind::Ok)
+        .await;
+    assert_eq!(state.days[0].outcome, StandupOutcome::Ok);
+}
+
+#[test]
 fn a_file_that_cannot_be_read_is_an_unreadable_day() {
     use nostromo::data::standup::contract::ParseCtx;
     use nostromo::data::standup::folder::{read_day, Reader};
@@ -1633,16 +1702,85 @@ async fn a_crashed_source_says_so_instead_of_going_quiet() {
 }
 
 #[tokio::test]
-async fn a_report_dated_after_today_is_listed_but_never_the_latest() {
+async fn a_report_dated_tomorrow_is_listed_but_never_the_latest() {
     let mut env = Env::pinned(|dir| {
         put(dir, "2026-12-01.json", &ok_report("2026-12-01"));
-        put(dir, "2026-12-09.json", &ok_report("2026-12-09"));
+        put(dir, "2026-12-03.json", &ok_report("2026-12-03"));
     });
     let state = env.next_state().await;
-    assert!(day_dates(&state).contains(&"2026-12-09".to_string()));
+    assert!(day_dates(&state).contains(&"2026-12-03".to_string()));
     assert_eq!(state.last_good.as_deref(), Some("2026-12-01"));
     assert_eq!(state.latest.as_ref().unwrap().date, "2026-12-01");
     assert_eq!(state.today_state.kind, TodayKind::None);
+}
+
+#[tokio::test]
+async fn files_dated_after_tomorrow_take_no_slot_and_are_counted_in_one_log_fact() {
+    let mut env = Env::pinned(|dir| {
+        // 365 real days ending today, and 30 days of a wrong clock after tomorrow.
+        for back in 0..365 {
+            let d = date("2026-12-02") - chrono::Duration::days(back);
+            put(dir, &format!("{d}.json"), &skipped_report(&d.to_string()));
+        }
+        for ahead in 2..32 {
+            let d = date("2026-12-02") + chrono::Duration::days(ahead);
+            put(dir, &format!("{d}.json"), &ok_report(&d.to_string()));
+        }
+        put(dir, "2026-12-03.json", &ok_report("2026-12-03"));
+        put(dir, "2026-12-04.md", b"# a wrong clock");
+    });
+    let state = env.next_state().await;
+    let dates = day_dates(&state);
+    assert_eq!(dates.len(), 365);
+    assert_eq!(dates[0], "2026-12-03", "tomorrow is the newest listed");
+    assert_eq!(dates[1], "2026-12-02");
+    assert!(
+        dates.contains(&"2026-12-02".to_string())
+            && dates.iter().all(|d| d.as_str() <= "2026-12-03"),
+        "{dates:?}"
+    );
+    assert_eq!(
+        dates.last().unwrap(),
+        "2025-12-04",
+        "the oldest real days are not pushed out beyond the one tomorrow takes"
+    );
+    assert_eq!(state.last_good, None, "no ok day dated today or before");
+    assert_eq!(state.latest.as_ref().unwrap().date, "2026-12-02");
+    let logs = captured_logs();
+    let facts = logs
+        .lines()
+        .filter(|l| l.contains("future-dated files ignored"))
+        .collect::<Vec<_>>();
+    assert!(!facts.is_empty(), "no log fact for the ignored files");
+    assert!(facts.iter().all(|l| l.contains("count=30")), "{facts:?}");
+    assert!(
+        facts
+            .iter()
+            .all(|l| !l.contains("2026-") && !l.contains("2027-")),
+        "no name beyond a count: {facts:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_burst_of_day_requests_is_all_answered() {
+    let env = Env::pinned(|dir| {
+        for i in 0..30 {
+            let d = date("2026-11-01") + chrono::Duration::days(i);
+            put(dir, &format!("{d}.json"), &ok_report(&d.to_string()));
+        }
+    });
+    let mut tasks = Vec::new();
+    for i in 0..120 {
+        let handle = env.handle.clone();
+        let d = date("2026-11-01") + chrono::Duration::days(i % 30);
+        tasks.push(tokio::spawn(async move {
+            (d.to_string(), handle.day(&d.to_string()).await)
+        }));
+    }
+    for t in tasks {
+        let (d, answer) = t.await.unwrap();
+        assert_eq!(answer.expect("answered").date, d);
+    }
 }
 
 #[tokio::test]
