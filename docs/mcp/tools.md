@@ -204,7 +204,10 @@ predates the field." It is exposed through the same request-scoped accessor
 - `review_rules` — the queue's review-rules path health, enums and counts only
   (always present; the default when the queue has not published yet):
   `state` (`not_checked` | `ok` | `degraded`), `rules_unreadable` and
-  `teams_unreadable` (counts of repo/branch pairs and teams on the fallback),
+  `teams_unreadable` (counts of repo/branch pairs and teams on the fallback;
+  a source that was readable and whose refresh failed keeps serving its last
+  good content, shows only in `last_failure`, and joins these counts after 24
+  hours (rules) or 7 days (membership)),
   `last_failure` (an object with `rules`, `membership`, `reviews` and `search`,
   each `forbidden` | `not_found` | `rate_limited` | `server` | `transport` |
   `unparseable` | `too_large`, or `null`), `approved_search`

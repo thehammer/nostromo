@@ -1993,6 +1993,7 @@ async fn evaluate_rule_candidate(
     caches: &mut QueueCaches,
     repo: &str,
     number: u64,
+    was_listed: bool,
     now: u64,
 ) -> Result<RuleEval, Unsettled> {
     let etags = Arc::clone(&caches.endpoint_etags);
@@ -2093,6 +2094,12 @@ async fn evaluate_rule_candidate(
         _ => fallback_verdict(&facts),
     };
     if !rule_review {
+        // A fallback verdict is a guess made without the rules or the team: it
+        // may add a PR but never removes one that was listed. Unsettled, like a
+        // cap: the PR stays listed on its previous verdict.
+        if use_fallback && was_listed {
+            return Err(Unsettled::Deferred);
+        }
         return not_listed(sha, sources);
     }
 
@@ -2274,7 +2281,8 @@ async fn run_rule_pass(
         let outcome = if caches.review_rules.read_blocked(&key, now) {
             Err(Unsettled::Deferred)
         } else {
-            evaluate_rule_candidate(client, me, caches, repo, item.number, now).await
+            evaluate_rule_candidate(client, me, caches, repo, item.number, was_listed(prev), now)
+                .await
         };
         match outcome {
             Ok(eval) => {

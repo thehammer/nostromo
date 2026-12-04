@@ -45,6 +45,7 @@ use nostromo::data::perri_queue_native::{
 use nostromo::data::perri_queue_targeted::{
     apply_relay_event, classify_event, Action, Outcome, TargetedState,
 };
+use nostromo::data::perri_review_rules::current_get;
 use nostromo::data::perri_suppress::{unix_now_secs, SuppressStore};
 use nostromo::data::relay_client::RelayEvent;
 
@@ -3299,4 +3300,565 @@ async fn a_team_of_a_full_page_is_re_read_unconditionally_at_the_day_mark() {
         None,
         "a team that may span pages is never trusted to a page-1 ETag"
     );
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// RR-17  A source that goes bad keeps serving what it last said, for a while
+// ═════════════════════════════════════════════════════════════════════════════
+//
+// A rules or membership read that worked once and then fails is not the same as
+// one that never worked. The last good answer keeps being used (and the failure
+// is reported, and retried under the back-off) until it is a day (rules) or a
+// week (members) old. Only then does the source count as unreadable and the
+// fallback take over, and even then the fallback may add a PR but never takes
+// one off the list.
+
+/// A poll `secs` later in which GitHub says the approved PRs were touched.
+async fn poll_after(rig: &mut Rig, secs: u64) -> PrQueueSnapshot {
+    rig.age(secs);
+    rig.bump().await;
+    rig.fetch().await
+}
+
+/// What `last_failure` says for the two sources a refresh can fail.
+fn last_failures_of(f: &Value) -> (Value, Value) {
+    (
+        f["last_failure"]["rules"].clone(),
+        f["last_failure"]["membership"].clone(),
+    )
+}
+
+#[tokio::test]
+async fn a_failed_rules_refresh_keeps_the_pr_listed_and_is_retried_once_after_the_backoff() {
+    for f in [server_error(), unparseable(), forbidden(), not_found()] {
+        // #42 is listed only because the cached rules count the outsider's
+        // approval for nothing; the fallback would trust it and clear the PR.
+        let mut rig = warm_world().await;
+        let mark = rig.counts().await;
+
+        rig.rules_fail(REPO, BASE, &f).await;
+        let snap = poll_after(&mut rig, HOUR + 1).await;
+        assert_eq!(
+            numbers(&snap.items),
+            vec![42],
+            "{}: listed after a failed refresh",
+            f.label
+        );
+        let fa = fact(&snap);
+        assert_eq!(
+            fa["state"], "ok",
+            "{}: stale is not degraded: {fa}",
+            f.label
+        );
+        assert_eq!(fa["rules_unreadable"], 0, "{}: {fa}", f.label);
+        assert_eq!(fa["teams_unreadable"], 0, "{}: {fa}", f.label);
+        assert_eq!(deferred_of(&fa), 0, "{}: {fa}", f.label);
+        assert_eq!(
+            last_failures_of(&fa),
+            (json!(f.last_failure), Value::Null),
+            "{}: the failure is reported while it lasts",
+            f.label
+        );
+        assert_eq!(rig.counts().await.since(mark).rules, 1, "{}", f.label);
+
+        // Inside the back-off the PR changes again: judged again, still listed,
+        // and the rules are not asked for.
+        let snap = poll_after(&mut rig, 60).await;
+        assert_eq!(
+            numbers(&snap.items),
+            vec![42],
+            "{}: inside back-off",
+            f.label
+        );
+        assert_eq!(fact(&snap)["state"], "ok", "{}", f.label);
+        assert_eq!(
+            last_failures_of(&fact(&snap)).0,
+            json!(f.last_failure),
+            "{}: still reported",
+            f.label
+        );
+        assert_eq!(
+            rig.counts().await.since(mark).rules,
+            1,
+            "{}: no rules request inside the back-off",
+            f.label
+        );
+
+        // GitHub is back. One retry once the back-off has passed.
+        rig.rules(REPO, BASE, "rules-team-rule.json").await;
+        let snap = poll_after(&mut rig, FIVE_MIN).await;
+        assert_eq!(
+            numbers(&snap.items),
+            vec![42],
+            "{}: after recovery",
+            f.label
+        );
+        assert_eq!(
+            fact(&snap),
+            healthy_fact(),
+            "{}: the failure clears once a read works",
+            f.label
+        );
+        assert_eq!(
+            rig.counts().await.since(mark).rules,
+            2,
+            "{}: exactly one retry",
+            f.label
+        );
+        let rules_reqs = rig.requests_of(Kind::Rules).await;
+        assert_eq!(
+            header_of(rules_reqs.last().unwrap(), "if-none-match").as_deref(),
+            Some(RULES_ETAG),
+            "{}: the retry is still conditional on the last good read",
+            f.label
+        );
+
+        let snap = poll_after(&mut rig, 60).await;
+        assert_eq!(numbers(&snap.items), vec![42], "{}", f.label);
+        assert_eq!(rig.counts().await.since(mark).rules, 2, "{}", f.label);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_membership_refresh_keeps_the_pr_listed_and_is_retried_once_after_the_backoff() {
+    for f in [server_error(), unparseable(), forbidden(), not_found()] {
+        let mut rig = warm_world().await;
+
+        // Half a day on: nothing is due yet but the rules (a 304).
+        rig.age(12 * HOUR);
+        rig.fetch().await;
+        let mark = rig.counts().await;
+
+        // A day since the last read of the team: it is due, and fails.
+        rig.respond(members_path(TEAM_ID), f.status, &f.headers, f.body)
+            .await;
+        let snap = poll_after(&mut rig, 12 * HOUR + 1).await;
+        assert_eq!(
+            numbers(&snap.items),
+            vec![42],
+            "{}: listed after a failed refresh",
+            f.label
+        );
+        let fa = fact(&snap);
+        assert_eq!(
+            fa["state"], "ok",
+            "{}: stale is not degraded: {fa}",
+            f.label
+        );
+        assert_eq!(fa["teams_unreadable"], 0, "{}: {fa}", f.label);
+        assert_eq!(fa["rules_unreadable"], 0, "{}: {fa}", f.label);
+        assert_eq!(deferred_of(&fa), 0, "{}: {fa}", f.label);
+        assert_eq!(
+            last_failures_of(&fa),
+            (Value::Null, json!(f.last_failure)),
+            "{}",
+            f.label
+        );
+        let d = rig.counts().await.since(mark);
+        assert_eq!((d.members, d.org), (1, 0), "{}", f.label);
+
+        let snap = poll_after(&mut rig, 60).await;
+        assert_eq!(
+            numbers(&snap.items),
+            vec![42],
+            "{}: inside back-off",
+            f.label
+        );
+        assert_eq!(
+            last_failures_of(&fact(&snap)).1,
+            json!(f.last_failure),
+            "{}",
+            f.label
+        );
+        assert_eq!(
+            rig.counts().await.since(mark).members,
+            1,
+            "{}: no members request inside the back-off",
+            f.label
+        );
+
+        rig.members(TEAM_ID, "team-members.json").await;
+        let snap = poll_after(&mut rig, FIVE_MIN).await;
+        assert_eq!(
+            numbers(&snap.items),
+            vec![42],
+            "{}: after recovery",
+            f.label
+        );
+        assert_eq!(fact(&snap), healthy_fact(), "{}", f.label);
+        assert_eq!(
+            rig.counts().await.since(mark).members,
+            2,
+            "{}: exactly one retry",
+            f.label
+        );
+        let reqs = rig.requests_of(Kind::Members).await;
+        assert_eq!(
+            header_of(reqs.last().unwrap(), "if-none-match").as_deref(),
+            Some(MEMBERS_ETAG),
+            "{}",
+            f.label
+        );
+    }
+}
+
+/// A source that was never read has nothing to keep serving: it is unreadable
+/// at once, the fact says so, and the fallback judges. The fallback adds a PR
+/// that only a bot approved and leaves one a human approved.
+#[tokio::test]
+async fn a_source_never_read_is_unreadable_at_once_and_the_fallback_can_still_add_a_pr() {
+    for source in ["rules", "membership"] {
+        let mut rig = if source == "rules" {
+            rules_failing(&server_error(), "reviews-bot-only.json").await
+        } else {
+            let mut rig = Rig::world(
+                "reviews-bot-only.json",
+                Some("rules-team-rule.json"),
+                "team-members.json",
+            )
+            .await;
+            rig.respond(members_path(TEAM_ID), 500, &[], r#"{"message":"boom"}"#)
+                .await;
+            rig
+        };
+        rig.add_approved(REPO, 43, "bob", BASE, "reviews-bot-then-outsider.json")
+            .await;
+
+        let snap = rig.fetch().await;
+
+        assert_eq!(
+            numbers(&snap.items),
+            vec![42],
+            "{source}: the bot-only PR is added, the human-approved one is not"
+        );
+        let (rules, teams) = if source == "rules" { (1, 0) } else { (0, 1) };
+        assert_degraded(&fact(&snap), rules, teams, source, "server", source);
+        assert_eq!(deferred_of(&fact(&snap)), 0, "{source}");
+    }
+}
+
+// ── The hard limits ───────────────────────────────────────────────────────────
+
+/// #42 is listed by cached rules (an outsider's approval does not count), then
+/// the rules refresh fails on every poll across 23 hours, polling every six or
+/// so. The entry is still served. A poll at 25 hours is the first past the limit.
+async fn rules_failing_for_23_hours() -> Rig {
+    let mut rig = warm_world().await;
+    rig.rules_fail(REPO, BASE, &server_error()).await;
+    for step in [6, 6, 6, 5] {
+        rig.age(step * HOUR);
+        let snap = rig.fetch().await;
+        assert_eq!(numbers(&snap.items), vec![42], "still served under 24h");
+        let fa = fact(&snap);
+        assert_eq!(fa["state"], "ok", "{fa}");
+        assert_eq!(fa["rules_unreadable"], 0, "{fa}");
+        assert_eq!(last_failures_of(&fa).0, json!("server"), "{fa}");
+    }
+    rig
+}
+
+/// The same for the team's members: a week less eight hours.
+async fn members_failing_for_160_hours() -> Rig {
+    let mut rig = warm_world().await;
+    rig.respond(members_path(TEAM_ID), 500, &[], r#"{"message":"boom"}"#)
+        .await;
+    for i in 0..8 {
+        rig.age(20 * HOUR);
+        let snap = rig.fetch().await;
+        assert_eq!(numbers(&snap.items), vec![42], "still served under a week");
+        let fa = fact(&snap);
+        assert_eq!(fa["state"], "ok", "{fa}");
+        assert_eq!(fa["teams_unreadable"], 0, "{fa}");
+        if i == 0 {
+            // Not due yet: nothing has failed.
+            assert_eq!(fa, healthy_fact());
+        } else {
+            assert_eq!(last_failures_of(&fa).1, json!("server"), "{fa}");
+        }
+    }
+    rig
+}
+
+/// Past the limit: #43 (an outsider approved, which the rules would list) and
+/// #44 (only the bot approved) arrive and are judged by the fallback.
+async fn add_fallback_probes(rig: &mut Rig) {
+    rig.add_approved(REPO, 43, "bob", BASE, "reviews-bot-then-outsider.json")
+        .await;
+    rig.add_approved(REPO, 44, "carol", BASE, "reviews-bot-only.json")
+        .await;
+}
+
+#[tokio::test]
+async fn rules_failing_past_a_day_become_unreadable_and_the_fallback_judges() {
+    let mut rig = rules_failing_for_23_hours().await;
+    let mark = rig.counts().await;
+    add_fallback_probes(&mut rig).await;
+
+    rig.age(2 * HOUR);
+    let snap = rig.fetch().await;
+
+    let fa = fact(&snap);
+    assert_degraded(&fa, 1, 0, "rules", "server", "past the limit");
+    assert_eq!(
+        sorted_numbers(&snap.items),
+        vec![42, 44],
+        "the fallback adds the bot-only PR and does not add the human-approved one"
+    );
+    assert_eq!(
+        rig.counts().await.since(mark).rules,
+        1,
+        "the refresh was attempted once this poll"
+    );
+}
+
+#[tokio::test]
+async fn membership_failing_past_a_week_becomes_unreadable_and_the_fallback_judges() {
+    let mut rig = members_failing_for_160_hours().await;
+    let mark = rig.counts().await;
+    add_fallback_probes(&mut rig).await;
+
+    rig.age(20 * HOUR);
+    let snap = rig.fetch().await;
+
+    let fa = fact(&snap);
+    assert_degraded(&fa, 0, 1, "membership", "server", "past the limit");
+    assert_eq!(
+        sorted_numbers(&snap.items),
+        vec![42, 44],
+        "the fallback adds the bot-only PR and does not add the human-approved one"
+    );
+    assert_eq!(
+        rig.counts().await.since(mark).members,
+        1,
+        "the refresh was attempted once this poll"
+    );
+}
+
+// ── The fallback never takes a PR off the list ────────────────────────────────
+
+/// Rules never readable: the bot-only PR is listed by the fallback. A human
+/// outsider then approves it. The fallback would call that cleared, but it is a
+/// guess, so the PR stays listed (counted as deferred) until the rules can say.
+#[tokio::test]
+async fn a_listed_pr_stays_listed_when_only_the_fallback_would_clear_it() {
+    let mut rig = rules_failing(&server_error(), "reviews-bot-only.json").await;
+    assert_eq!(numbers(&rig.fetch().await.items), vec![42], "setup");
+
+    rig.reviews(REPO, 42, "reviews-bot-then-outsider.json")
+        .await;
+    rig.bump().await;
+    let snap = rig.fetch().await;
+    assert_eq!(
+        numbers(&snap.items),
+        vec![42],
+        "kept, not removed by a guess"
+    );
+    assert_eq!(bucket_of(&snap.items, 42), Some("needs_review"));
+    let fa = fact(&snap);
+    assert_degraded(&fa, 1, 0, "rules", "server", "fallback");
+    assert_eq!(deferred_of(&fa), 1, "counted as unsettled: {fa}");
+
+    let snap = rig.fetch().await;
+    assert_eq!(numbers(&snap.items), vec![42], "and on the next poll");
+
+    // The rules come back and a teammate has approved: now it is cleared.
+    rig.rules(REPO, BASE, "rules-team-rule.json").await;
+    rig.reviews(REPO, 42, MEMBER_APPROVED).await;
+    let snap = poll_after(&mut rig, FIVE_MIN + 1).await;
+    assert!(
+        snap.items.is_empty(),
+        "the rules' verdict is final; got {:?}",
+        numbers(&snap.items)
+    );
+    assert_eq!(fact(&snap), healthy_fact());
+}
+
+/// A bot's approval never clears a PR, and a new PR the fallback lists is added:
+/// the fallback is not only a brake.
+#[tokio::test]
+async fn a_pr_the_fallback_lists_is_added_even_though_it_never_removes_one() {
+    let mut rig = rules_failing(&server_error(), "reviews-bot-then-outsider.json").await;
+    assert!(rig.fetch().await.items.is_empty(), "setup: not listed");
+
+    rig.reviews(REPO, 42, "reviews-bot-only.json").await;
+    rig.bump().await;
+    let snap = rig.fetch().await;
+
+    assert_eq!(numbers(&snap.items), vec![42]);
+    assert_eq!(deferred_of(&fact(&snap)), 0);
+}
+
+#[tokio::test]
+async fn a_listed_pr_stays_listed_after_its_rules_expire_and_the_rules_decide_again_once_readable()
+{
+    let mut rig = rules_failing_for_23_hours().await;
+    rig.age(2 * HOUR);
+
+    let snap = rig.fetch().await;
+    assert_eq!(numbers(&snap.items), vec![42], "kept past the hard limit");
+    let fa = fact(&snap);
+    assert_degraded(&fa, 1, 0, "rules", "server", "expired");
+    assert_eq!(
+        deferred_of(&fa),
+        1,
+        "re-judged by the fallback, which may not clear it: {fa}"
+    );
+
+    // The PR changes: the fallback would clear it, but it may not.
+    let snap = poll_after(&mut rig, 60).await;
+    assert_eq!(numbers(&snap.items), vec![42], "still listed");
+    let fa = fact(&snap);
+    assert_degraded(&fa, 1, 0, "rules", "server", "expired, changed");
+    assert_eq!(deferred_of(&fa), 1, "{fa}");
+
+    // The rules come back; a teammate approved in the meantime.
+    rig.rules(REPO, BASE, "rules-team-rule.json").await;
+    rig.reviews(REPO, 42, MEMBER_APPROVED).await;
+    let snap = poll_after(&mut rig, HOUR + 1).await;
+    assert!(
+        snap.items.is_empty(),
+        "the rules decide; got {:?}",
+        numbers(&snap.items)
+    );
+    assert_eq!(fact(&snap), healthy_fact());
+}
+
+#[tokio::test]
+async fn a_listed_pr_stays_listed_after_its_membership_expires_and_the_team_decides_again_once_readable(
+) {
+    let mut rig = members_failing_for_160_hours().await;
+    rig.age(20 * HOUR);
+
+    let snap = rig.fetch().await;
+    assert_eq!(numbers(&snap.items), vec![42], "kept past the hard limit");
+    assert_degraded(&fact(&snap), 0, 1, "membership", "server", "expired");
+
+    let snap = poll_after(&mut rig, 60).await;
+    assert_eq!(numbers(&snap.items), vec![42], "still listed");
+    let fa = fact(&snap);
+    assert_degraded(&fa, 0, 1, "membership", "server", "expired, changed");
+    assert_eq!(deferred_of(&fa), 1, "{fa}");
+
+    rig.members(TEAM_ID, "team-members.json").await;
+    rig.reviews(REPO, 42, MEMBER_APPROVED).await;
+    let snap = poll_after(&mut rig, HOUR + 1).await;
+    assert!(
+        snap.items.is_empty(),
+        "the team decides; got {:?}",
+        numbers(&snap.items)
+    );
+    assert_eq!(fact(&snap), healthy_fact());
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// RR-18  A read that dies mid-body is not remembered as read
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// A fake GitHub that can cut a body short, which wiremock cannot. It answers
+/// one resource whose current version is `B` (ETag "v2"):
+///   1st request: `A` in full, ETag "v1".
+///   2nd request: ETag "v2" and a Content-Length it never delivers.
+///   after that: 304 to "v2", otherwise `B` in full with ETag "v2".
+/// Every request's `If-None-Match` is recorded.
+async fn start_truncating_server(
+    a: &'static str,
+    b: &'static str,
+) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/repos/Carefeed/payments/pulls/42",
+        listener.local_addr().unwrap()
+    );
+    let seen: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+    let log = Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match sock.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let head = String::from_utf8_lossy(&buf).to_lowercase();
+            let inm = head
+                .lines()
+                .find_map(|l| l.strip_prefix("if-none-match:"))
+                .map(|v| v.trim().to_owned());
+            let n = {
+                let mut seen = log.lock().unwrap();
+                seen.push(inm.clone());
+                seen.len() - 1
+            };
+            let full = |body: &str, etag: &str| {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            let reply = match (n, inm.as_deref()) {
+                (0, _) => full(a, "\"v1\""),
+                (1, _) => "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"v2\"\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n[{\"id\"".to_owned(),
+                (_, Some("\"v2\"")) => {
+                    "HTTP/1.1 304 Not Modified\r\nETag: \"v2\"\r\nConnection: close\r\n\r\n"
+                        .to_owned()
+                }
+                _ => full(b, "\"v2\""),
+            };
+            let _ = sock.write_all(reply.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+    (url, seen)
+}
+
+/// An ETag whose body never arrived must not be sent back: GitHub would answer
+/// 304 and the previous body would be judged as the current one.
+#[tokio::test]
+async fn a_body_cut_short_does_not_let_a_later_not_modified_serve_the_previous_body() {
+    const A: &str = r#"[{"id":1}]"#;
+    const B: &str = r#"[{"id":2}]"#;
+    let (url, seen) = start_truncating_server(A, B).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let hosts_path = dir.path().join("hosts.yml");
+    std::fs::write(
+        &hosts_path,
+        "github.com:\n  oauth_token: test-token\n  user: tester\n  git_protocol: https\n",
+    )
+    .unwrap();
+    std::env::remove_var("GITHUB_TOKEN");
+    let client = GithubClient::new(Some(&hosts_path)).unwrap();
+    let etags = Arc::default();
+    let bodies = Arc::default();
+    let get = || current_get(&client, &url, "pulls", &etags, &bodies);
+
+    assert_eq!(get().await, Ok(A.to_owned()), "setup: a full read");
+    assert!(
+        get().await.is_err(),
+        "a body cut short is a failed read, not an answer"
+    );
+
+    assert_eq!(
+        get().await,
+        Ok(B.to_owned()),
+        "the next read gets the current body, not the previous one"
+    );
+    assert_eq!(
+        seen.lock().unwrap()[2].as_deref(),
+        Some("\"v1\""),
+        "the ETag of the body that never arrived was not remembered"
+    );
+
+    assert_eq!(
+        get().await,
+        Ok(B.to_owned()),
+        "and a complete read does remember its ETag"
+    );
+    assert_eq!(seen.lock().unwrap()[3].as_deref(), Some("\"v2\""));
 }

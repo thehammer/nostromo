@@ -403,6 +403,16 @@ listed. The entry is retried after 5 minutes, doubling to a 60 minute cap, never
 rate-limit answer pauses the rules/org/members reads until `Retry-After` / `x-ratelimit-reset`
 (capped at an hour).
 
+**A failed refresh does not delist.** An entry that was read successfully and whose refresh then
+fails (any non-2xx other than 304, a timeout, a parse failure) keeps serving its last good content
+and version: it is *stale*, `last_failure` names the failure, and it is retried under the same
+back-off (5 minutes doubling to 60). Stale entries do not make `state` `degraded`. Only an entry
+that was never read is unreadable and uses the fallback. A stale entry older than a hard limit
+(24 hours for rules, 7 days for membership, counted from its last good read) becomes unreadable,
+so a permanent loss of access shows as `degraded`. Independently, a verdict produced by the
+fallback never removes a PR that was listed: it counts in `deferred` and the PR stays listed on its
+previous verdict. The fallback may still add a PR.
+
 **Caches.** Rules per `(repo, base)`: 1 hour (conditional GET), re-read early on a manual refresh
 (`dirty` / `refresh`) at most once per 5 minutes. Team members per team id: 24 hours, re-read on a
 manual refresh if older than an hour. Org id per owner: the daemon's life. Entries unused for 24

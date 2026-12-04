@@ -103,6 +103,11 @@ pub const MEMBERS_MANUAL_MIN_AGE_SECS: u64 = 3600;
 /// First retry delay after an unreadable answer; doubles to the cap.
 pub const BACKOFF_BASE_SECS: u64 = 300;
 pub const BACKOFF_MAX_SECS: u64 = 3600;
+/// A rules entry whose refresh keeps failing is served this long past its last
+/// good read; after that it is Unreadable and uses the fallback.
+pub const RULES_HARD_LIMIT_SECS: u64 = 24 * 3600;
+/// The same for a team's membership.
+pub const MEMBERS_HARD_LIMIT_SECS: u64 = 7 * 24 * 3600;
 /// Entries unused this long are dropped.
 pub const ENTRY_IDLE_DROP_SECS: u64 = 24 * 3600;
 /// The longest a rate-limit answer pauses the rule path.
@@ -457,11 +462,20 @@ pub struct CachedVerdict {
 
 // ── Cache ────────────────────────────────────────────────────────────────────
 
+/// A readable entry whose last refresh failed: it keeps serving its previous
+/// content and is retried at `retry_at`.
+#[derive(Clone, Copy)]
+struct Stale {
+    retry_at: u64,
+    failures: u32,
+}
+
 enum RulesEntry {
     Readable {
         rules: RuleSet,
         etag: Option<String>,
         fetched_at: u64,
+        stale: Option<Stale>,
     },
     Unreadable {
         retry_at: u64,
@@ -474,6 +488,7 @@ enum MembersEntry {
         logins: HashSet<String>,
         etag: Option<String>,
         fetched_at: u64,
+        stale: Option<Stale>,
     },
     Unreadable {
         retry_at: u64,
@@ -672,11 +687,16 @@ impl ReviewRulesCache {
     /// its TTL, refreshed manually since it was read, or retry-able).
     pub fn rules_due(&mut self, repo: &str, base: &str, now: u64) -> bool {
         let manual = self.manual_refresh_at;
-        let Some(slot) = self.rules.get_mut(&(repo.to_owned(), base.to_owned())) else {
+        let key = (repo.to_owned(), base.to_owned());
+        self.expire_rules(&key, now);
+        let Some(slot) = self.rules.get_mut(&key) else {
             return false;
         };
         slot.last_used = now;
         match &slot.entry {
+            RulesEntry::Readable {
+                stale: Some(stale), ..
+            } => now >= stale.retry_at,
             RulesEntry::Readable { fetched_at, .. } => is_due(
                 *fetched_at,
                 manual,
@@ -691,11 +711,15 @@ impl ReviewRulesCache {
     /// [`rules_due`](Self::rules_due) for a team's members.
     pub fn members_due(&mut self, team_id: u64, now: u64) -> bool {
         let manual = self.manual_refresh_at;
+        self.expire_members(team_id, now);
         let Some(slot) = self.members.get_mut(&team_id) else {
             return false;
         };
         slot.last_used = now;
         match &slot.entry {
+            MembersEntry::Readable {
+                stale: Some(stale), ..
+            } => now >= stale.retry_at,
             MembersEntry::Readable { fetched_at, .. } => is_due(
                 *fetched_at,
                 manual,
@@ -811,39 +835,44 @@ impl ReviewRulesCache {
         self.checked = true;
         let key = (repo.to_owned(), base.to_owned());
         let manual = self.manual_refresh_at;
+        self.expire_rules(&key, now);
 
-        let (etag, stale_rules, prev_failures, was_readable, prev_version) =
-            match self.rules.get_mut(&key) {
-                Some(slot) => {
-                    slot.last_used = now;
-                    let version = Some(slot.version);
-                    match &slot.entry {
-                        RulesEntry::Readable {
-                            rules,
-                            etag,
-                            fetched_at,
-                        } => {
-                            if !is_due(
+        let (etag, stale_rules, was_readable, prev_version) = match self.rules.get_mut(&key) {
+            Some(slot) => {
+                slot.last_used = now;
+                let version = Some(slot.version);
+                match &slot.entry {
+                    RulesEntry::Readable {
+                        rules,
+                        etag,
+                        fetched_at,
+                        stale,
+                    } => {
+                        let due = match stale {
+                            Some(stale) => now >= stale.retry_at,
+                            None => is_due(
                                 *fetched_at,
                                 manual,
                                 now,
                                 RULES_TTL_SECS,
                                 RULES_MANUAL_MIN_AGE_SECS,
-                            ) {
-                                return RulesLookup::Known(rules.clone());
-                            }
-                            (etag.clone(), Some(rules.clone()), 0, true, version)
+                            ),
+                        };
+                        if !due {
+                            return RulesLookup::Known(rules.clone());
                         }
-                        RulesEntry::Unreadable { retry_at, failures } => {
-                            if now < *retry_at {
-                                return RulesLookup::Unreadable;
-                            }
-                            (None, None, *failures, false, version)
+                        (etag.clone(), Some(rules.clone()), true, version)
+                    }
+                    RulesEntry::Unreadable { retry_at, .. } => {
+                        if now < *retry_at {
+                            return RulesLookup::Unreadable;
                         }
+                        (None, None, false, version)
                     }
                 }
-                None => (None, None, 0, false, None),
-            };
+            }
+            None => (None, None, false, None),
+        };
         let existed = self.rules.contains_key(&key);
 
         if self.budget.rules_reads >= RULES_READS_MAX_PER_POLL || !self.budget.reserve(now, 1, true)
@@ -868,6 +897,7 @@ impl ReviewRulesCache {
                             rules: rules.clone(),
                             etag,
                             fetched_at: now,
+                            stale: None,
                         },
                         last_used: now,
                         version,
@@ -889,6 +919,7 @@ impl ReviewRulesCache {
                             rules: rules.clone(),
                             etag,
                             fetched_at: now,
+                            stale: None,
                         },
                         last_used: now,
                         version,
@@ -897,26 +928,93 @@ impl ReviewRulesCache {
                 self.note_read(Source::Rules, None);
                 RulesLookup::Known(rules)
             }
-            Err(failure) => {
-                let failures = prev_failures + 1;
-                let retry_at = self.retry_at(now, failures, failure);
-                // Still unreadable: same version, so a fallback verdict stays
-                // valid across retries. Newly unreadable: a new version.
-                let version = match prev_version {
-                    Some(v) if !was_readable => v,
-                    _ => self.next_version(),
-                };
-                self.note_read(Source::Rules, Some(failure));
-                self.rules.insert(
-                    key,
-                    Slot {
-                        entry: RulesEntry::Unreadable { retry_at, failures },
-                        last_used: now,
-                        version,
-                    },
-                );
-                RulesLookup::Unreadable
+            Err(failure) => self.rules_failed(key, failure, now),
+        }
+    }
+
+    /// A rules read failed. A readable entry keeps serving its last good
+    /// content (stale, retried under the back-off); an entry never read, or
+    /// stale past the hard limit, becomes Unreadable.
+    fn rules_failed(
+        &mut self,
+        key: (String, String),
+        failure: ReadFailure,
+        now: u64,
+    ) -> RulesLookup {
+        self.note_read(Source::Rules, Some(failure));
+        let (prev_failures, version, was_unreadable) = match self.rules.get(&key) {
+            Some(Slot {
+                entry: RulesEntry::Readable { stale, .. },
+                version,
+                ..
+            }) => (stale.map_or(0, |s| s.failures), Some(*version), false),
+            Some(Slot {
+                entry: RulesEntry::Unreadable { failures, .. },
+                version,
+                ..
+            }) => (*failures, Some(*version), true),
+            None => (0, None, false),
+        };
+        let failures = prev_failures + 1;
+        let retry_at = self.retry_at(now, failures, failure);
+        if let Some(Slot {
+            entry:
+                RulesEntry::Readable {
+                    rules,
+                    fetched_at,
+                    stale,
+                    ..
+                },
+            ..
+        }) = self.rules.get_mut(&key)
+        {
+            if now.saturating_sub(*fetched_at) < RULES_HARD_LIMIT_SECS {
+                *stale = Some(Stale { retry_at, failures });
+                return RulesLookup::Known(rules.clone());
             }
+        }
+        // Still unreadable: same version, so a fallback verdict stays valid
+        // across retries. Newly unreadable: a new version.
+        let version = match version {
+            Some(v) if was_unreadable => v,
+            _ => self.next_version(),
+        };
+        self.rules.insert(
+            key,
+            Slot {
+                entry: RulesEntry::Unreadable { retry_at, failures },
+                last_used: now,
+                version,
+            },
+        );
+        RulesLookup::Unreadable
+    }
+
+    /// A stale rules entry past the hard limit becomes Unreadable.
+    fn expire_rules(&mut self, key: &(String, String), now: u64) {
+        let Some(Slot {
+            entry:
+                RulesEntry::Readable {
+                    fetched_at,
+                    stale: Some(stale),
+                    ..
+                },
+            ..
+        }) = self.rules.get(key)
+        else {
+            return;
+        };
+        if now.saturating_sub(*fetched_at) < RULES_HARD_LIMIT_SECS {
+            return;
+        }
+        let entry = RulesEntry::Unreadable {
+            retry_at: stale.retry_at,
+            failures: stale.failures,
+        };
+        let version = self.next_version();
+        if let Some(slot) = self.rules.get_mut(key) {
+            slot.entry = entry;
+            slot.version = version;
         }
     }
 
@@ -943,42 +1041,47 @@ impl ReviewRulesCache {
     ) -> MembersLookup {
         self.checked = true;
         let manual = self.manual_refresh_at;
+        self.expire_members(team_id, now);
 
-        let (etag, stale, prev_failures, was_readable, prev_version) =
-            match self.members.get_mut(&team_id) {
-                Some(slot) => {
-                    slot.last_used = now;
-                    let version = Some(slot.version);
-                    match &slot.entry {
-                        MembersEntry::Readable {
-                            logins,
-                            etag,
-                            fetched_at,
-                        } => {
-                            if !is_due(
+        let (etag, stale, was_readable, prev_version) = match self.members.get_mut(&team_id) {
+            Some(slot) => {
+                slot.last_used = now;
+                let version = Some(slot.version);
+                match &slot.entry {
+                    MembersEntry::Readable {
+                        logins,
+                        etag,
+                        fetched_at,
+                        stale,
+                    } => {
+                        let due = match stale {
+                            Some(stale) => now >= stale.retry_at,
+                            None => is_due(
                                 *fetched_at,
                                 manual,
                                 now,
                                 MEMBERS_TTL_SECS,
                                 MEMBERS_MANUAL_MIN_AGE_SECS,
-                            ) {
-                                return MembersLookup::Known(logins.clone());
-                            }
-                            // The ETag covers page 1 only: a team known to span
-                            // more than one page is re-read unconditionally.
-                            let etag = etag.clone().filter(|_| logins.len() < MEMBERS_PAGE_SIZE);
-                            (etag, Some(logins.clone()), 0, true, version)
+                            ),
+                        };
+                        if !due {
+                            return MembersLookup::Known(logins.clone());
                         }
-                        MembersEntry::Unreadable { retry_at, failures } => {
-                            if now < *retry_at {
-                                return MembersLookup::Unreadable;
-                            }
-                            (None, None, *failures, false, version)
+                        // The ETag covers page 1 only: a team known to span
+                        // more than one page is re-read unconditionally.
+                        let etag = etag.clone().filter(|_| logins.len() < MEMBERS_PAGE_SIZE);
+                        (etag, Some(logins.clone()), true, version)
+                    }
+                    MembersEntry::Unreadable { retry_at, .. } => {
+                        if now < *retry_at {
+                            return MembersLookup::Unreadable;
                         }
+                        (None, None, false, version)
                     }
                 }
-                None => (None, None, 0, false, None),
-            };
+            }
+            None => (None, None, false, None),
+        };
         let existed = self.members.contains_key(&team_id);
 
         let unavailable = |stale: Option<HashSet<String>>| match (stale, existed) {
@@ -1002,16 +1105,7 @@ impl ReviewRulesCache {
                         self.org_ids.insert(owner.to_owned(), id);
                         id
                     }
-                    Err(failure) => {
-                        return self.members_failed(
-                            team_id,
-                            failure,
-                            prev_failures,
-                            prev_version,
-                            was_readable,
-                            now,
-                        );
-                    }
+                    Err(failure) => return self.members_failed(team_id, failure, now),
                 }
             }
         };
@@ -1037,6 +1131,7 @@ impl ReviewRulesCache {
                             logins: logins.clone(),
                             etag,
                             fetched_at: now,
+                            stale: None,
                         },
                         last_used: now,
                         version,
@@ -1058,6 +1153,7 @@ impl ReviewRulesCache {
                             logins: logins.clone(),
                             etag,
                             fetched_at: now,
+                            stale: None,
                         },
                         last_used: now,
                         version,
@@ -1066,14 +1162,7 @@ impl ReviewRulesCache {
                 self.note_read(Source::Membership, None);
                 MembersLookup::Known(logins)
             }
-            Err(failure) => self.members_failed(
-                team_id,
-                failure,
-                prev_failures,
-                prev_version,
-                was_readable,
-                now,
-            ),
+            Err(failure) => self.members_failed(team_id, failure, now),
         }
     }
 
@@ -1089,22 +1178,44 @@ impl ReviewRulesCache {
         }
     }
 
-    fn members_failed(
-        &mut self,
-        team_id: u64,
-        failure: ReadFailure,
-        prev_failures: u32,
-        prev_version: Option<u64>,
-        was_readable: bool,
-        now: u64,
-    ) -> MembersLookup {
+    /// A membership read failed: the same policy as [`Self::rules_failed`].
+    fn members_failed(&mut self, team_id: u64, failure: ReadFailure, now: u64) -> MembersLookup {
+        self.note_read(Source::Membership, Some(failure));
+        let (prev_failures, version, was_unreadable) = match self.members.get(&team_id) {
+            Some(Slot {
+                entry: MembersEntry::Readable { stale, .. },
+                version,
+                ..
+            }) => (stale.map_or(0, |s| s.failures), Some(*version), false),
+            Some(Slot {
+                entry: MembersEntry::Unreadable { failures, .. },
+                version,
+                ..
+            }) => (*failures, Some(*version), true),
+            None => (0, None, false),
+        };
         let failures = prev_failures + 1;
         let retry_at = self.retry_at(now, failures, failure);
-        let version = match prev_version {
-            Some(v) if !was_readable => v,
+        if let Some(Slot {
+            entry:
+                MembersEntry::Readable {
+                    logins,
+                    fetched_at,
+                    stale,
+                    ..
+                },
+            ..
+        }) = self.members.get_mut(&team_id)
+        {
+            if now.saturating_sub(*fetched_at) < MEMBERS_HARD_LIMIT_SECS {
+                *stale = Some(Stale { retry_at, failures });
+                return MembersLookup::Known(logins.clone());
+            }
+        }
+        let version = match version {
+            Some(v) if was_unreadable => v,
             _ => self.next_version(),
         };
-        self.note_read(Source::Membership, Some(failure));
         self.members.insert(
             team_id,
             Slot {
@@ -1114,6 +1225,34 @@ impl ReviewRulesCache {
             },
         );
         MembersLookup::Unreadable
+    }
+
+    /// A stale members entry past the hard limit becomes Unreadable.
+    fn expire_members(&mut self, team_id: u64, now: u64) {
+        let Some(Slot {
+            entry:
+                MembersEntry::Readable {
+                    fetched_at,
+                    stale: Some(stale),
+                    ..
+                },
+            ..
+        }) = self.members.get(&team_id)
+        else {
+            return;
+        };
+        if now.saturating_sub(*fetched_at) < MEMBERS_HARD_LIMIT_SECS {
+            return;
+        }
+        let entry = MembersEntry::Unreadable {
+            retry_at: stale.retry_at,
+            failures: stale.failures,
+        };
+        let version = self.next_version();
+        if let Some(slot) = self.members.get_mut(&team_id) {
+            slot.entry = entry;
+            slot.version = version;
+        }
     }
 
     fn retry_at(&self, now: u64, failures: u32, failure: ReadFailure) -> u64 {
@@ -1137,6 +1276,14 @@ impl ReviewRulesCache {
             .values()
             .filter(|s| matches!(s.entry, MembersEntry::Unreadable { .. }))
             .count() as u32;
+        let rules_stale = self
+            .rules
+            .values()
+            .any(|s| matches!(s.entry, RulesEntry::Readable { stale: Some(_), .. }));
+        let teams_stale = self
+            .members
+            .values()
+            .any(|s| matches!(s.entry, MembersEntry::Readable { stale: Some(_), .. }));
         let unreadable = rules_unreadable + teams_unreadable;
         let state = if unreadable > 0 {
             RulesState::Degraded
@@ -1150,11 +1297,14 @@ impl ReviewRulesCache {
             rules_unreadable,
             teams_unreadable,
             last_failure: LastFailures {
-                rules: self.last_failures.rules.filter(|_| rules_unreadable > 0),
+                rules: self
+                    .last_failures
+                    .rules
+                    .filter(|_| rules_unreadable > 0 || rules_stale),
                 membership: self
                     .last_failures
                     .membership
-                    .filter(|_| teams_unreadable > 0),
+                    .filter(|_| teams_unreadable > 0 || teams_stale),
                 reviews: self.last_failures.reviews,
                 search: self
                     .last_failures
@@ -1179,8 +1329,13 @@ impl ReviewRulesCache {
         for slot in self.rules.values_mut() {
             slot.last_used = slot.last_used.saturating_sub(secs);
             match &mut slot.entry {
-                RulesEntry::Readable { fetched_at, .. } => {
-                    *fetched_at = fetched_at.saturating_sub(secs)
+                RulesEntry::Readable {
+                    fetched_at, stale, ..
+                } => {
+                    *fetched_at = fetched_at.saturating_sub(secs);
+                    if let Some(st) = stale {
+                        st.retry_at = st.retry_at.saturating_sub(secs);
+                    }
                 }
                 RulesEntry::Unreadable { retry_at, .. } => {
                     *retry_at = retry_at.saturating_sub(secs)
@@ -1190,8 +1345,13 @@ impl ReviewRulesCache {
         for slot in self.members.values_mut() {
             slot.last_used = slot.last_used.saturating_sub(secs);
             match &mut slot.entry {
-                MembersEntry::Readable { fetched_at, .. } => {
-                    *fetched_at = fetched_at.saturating_sub(secs)
+                MembersEntry::Readable {
+                    fetched_at, stale, ..
+                } => {
+                    *fetched_at = fetched_at.saturating_sub(secs);
+                    if let Some(st) = stale {
+                        st.retry_at = st.retry_at.saturating_sub(secs);
+                    }
                 }
                 MembersEntry::Unreadable { retry_at, .. } => {
                     *retry_at = retry_at.saturating_sub(secs)
@@ -1367,9 +1527,6 @@ pub async fn current_get(
         Err(_) => return fail(ReadFailure::Transport),
     };
     let status = resp.status();
-    if let Some(etag) = resp.headers().get("etag").and_then(|v| v.to_str().ok()) {
-        etags.lock().unwrap().insert(key.clone(), etag.to_owned());
-    }
     if status == reqwest::StatusCode::NOT_MODIFIED {
         let cached = bodies.lock().unwrap().get(&key).cloned();
         return match cached {
@@ -1384,8 +1541,18 @@ pub async fn current_get(
     if !status.is_success() {
         return fail(failure_for_status(status.as_u16()));
     }
+    // The ETag is stored only together with a fully read body: a body that dies
+    // mid-stream must not let a later 304 serve the previous body as current.
+    let new_etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     match resp.text().await {
         Ok(body) => {
+            if let Some(etag) = new_etag {
+                etags.lock().unwrap().insert(key.clone(), etag);
+            }
             bodies.lock().unwrap().insert(key, body.clone());
             Ok(body)
         }
