@@ -977,6 +977,9 @@ async fn main() -> Result<()> {
             // waiting for the next source change or a client re-running
             // apply_layout.
             nostromo::mcp::pane_sources::repaint_bound_panes(&state);
+            // A2UI slice 1: the same for what agents put in panes with no
+            // source (a kept json_snapshot), under its stored author.
+            nostromo::mcp::pane_sources::repaint_stored_agent_content(&state);
             // D7: keep every bound pane's content live in the background, with
             // no agent/tool-call involved.
             tokio::spawn(nostromo::mcp::pane_sources::run_pane_source_broadcaster(

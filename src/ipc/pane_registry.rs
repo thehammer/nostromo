@@ -50,7 +50,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{debug, warn};
 
-use super::protocol::{PaneTree, ServerMsg, SplitDirection};
+use super::pane_content_store::PaneContentStore;
+use super::protocol::{PaneAuthor, PaneContentWire, PaneTree, ServerMsg, SplitDirection};
 
 /// The reserved pane id that is always present in a focus.
 pub const REPL_PANE_ID: &str = "repl";
@@ -67,7 +68,8 @@ pub const MIN_TERMINAL_RATIO: f32 = 0.1;
 #[allow(clippy::double_must_use)]
 #[async_trait::async_trait]
 pub trait PaneContentProvider: Send + Sync {
-    /// Current content for every live binding, for replay to a new client.
+    /// Current content for every live binding and every kept agent snapshot,
+    /// for replay to a new client.
     fn bound_pane_contents(&self) -> Vec<ServerMsg>;
 
     /// Carry out a document pane's action (`ClientMsg::PaneAction`), after the
@@ -326,6 +328,10 @@ pub struct PaneRegistry {
     /// of what a pane *is*. A report surviving a daemon restart would claim a
     /// client-side fact the daemon has no way to still vouch for.
     rendered_shapes: hudson_core::observe::Reports<chrono::DateTime<chrono::Utc>>,
+    /// Agent-authored content the daemon keeps with its pane (A2UI slice 1):
+    /// replayed to a late attach and restored after a restart. Persisted, one
+    /// file per pane, beside the store (see [`PaneContentStore`]).
+    agent_content: PaneContentStore,
     /// Told when a mutation changes a focus's pane ids. Not persisted.
     pane_set_hook: Option<PaneSetHook>,
     /// tag → the terminal leaves (`terminal-<8 hex>`) the `TerminalManager`
@@ -384,9 +390,14 @@ impl PaneRegistry {
             pane_set_hook: None,
             terminal_leaves: HashMap::new(),
             migrations,
-            store_path: Some(store_path),
+            agent_content: PaneContentStore::in_memory(),
+            store_path: Some(store_path.clone()),
         };
         registry.run_one_time_migrations();
+        // After the migrations, so a record is checked against the final trees.
+        registry.agent_content = PaneContentStore::load(content_dir(&store_path), |tag, pane| {
+            registry.is_keepable_pane(tag, pane)
+        });
         registry
     }
 
@@ -402,6 +413,7 @@ impl PaneRegistry {
             pane_set_hook: None,
             terminal_leaves: HashMap::new(),
             migrations: BTreeSet::new(),
+            agent_content: PaneContentStore::in_memory(),
             store_path: None,
         }
     }
@@ -486,6 +498,9 @@ impl PaneRegistry {
             );
             return;
         }
+        // A binding now feeds this pane: a kept agent snapshot must not come
+        // back over it on the next replay.
+        self.agent_content.drop_pane(tag, pane_id);
         self.bindings.entry(tag.to_string()).or_default().insert(
             pane_id.to_string(),
             SourceBinding {
@@ -510,6 +525,62 @@ impl PaneRegistry {
         if removed {
             self.persist();
         }
+    }
+
+    // ── kept agent content (A2UI slice 1) ───────────────────────────────────────
+
+    /// Build the described interface for an agent's `json_snapshot` `value` in
+    /// `(tag, pane_id)` and keep the content with the pane, stamped with
+    /// `author`. Returns the content to broadcast and whether it was kept: only
+    /// a pane that is a leaf of `tag`'s tree (never `repl`) is kept; any other
+    /// is broadcast as today and not kept. `Err` (nothing changed) when the
+    /// drawn data is over the limits.
+    pub fn store_agent_snapshot(
+        &mut self,
+        tag: &str,
+        pane_id: &str,
+        value: Value,
+        author: &PaneAuthor,
+    ) -> Result<(PaneContentWire, bool), crate::a2ui::Refusal> {
+        let keep = self.is_keepable_pane(tag, pane_id);
+        let wire = self.agent_content.put(tag, pane_id, value, author, keep)?;
+        Ok((wire, keep))
+    }
+
+    /// Forget the agent content kept for `(tag, pane_id)`, memory and file.
+    pub fn drop_agent_content(&mut self, tag: &str, pane_id: &str) {
+        self.agent_content.drop_pane(tag, pane_id);
+    }
+
+    /// Forget all the agent content kept for `tag`, memory and files.
+    pub fn drop_agent_content_for_tag(&mut self, tag: &str) {
+        self.agent_content.drop_tag(tag);
+    }
+
+    /// One `PaneContent` frame per kept agent snapshot, with its stored author,
+    /// for attach replay and the startup repaint.
+    pub fn stored_agent_contents(&self) -> Vec<ServerMsg> {
+        self.agent_content.frames()
+    }
+
+    /// The kept agent content of `(tag, pane_id)` (test and diagnostics read).
+    pub fn agent_content_for(
+        &self,
+        tag: &str,
+        pane_id: &str,
+    ) -> Option<&crate::ipc::pane_content_store::StoredContent> {
+        self.agent_content.get(tag, pane_id)
+    }
+
+    /// The file `(tag, pane_id)`'s kept content lives in, for a registry on disk.
+    pub fn agent_content_file(&self, tag: &str, pane_id: &str) -> Option<PathBuf> {
+        self.agent_content.file_for(tag, pane_id)
+    }
+
+    /// Whether agent content may be kept for `(tag, pane_id)`: a leaf of the
+    /// tree, the same guard as a binding, and never the `repl` pane.
+    fn is_keepable_pane(&self, tag: &str, pane_id: &str) -> bool {
+        pane_id != REPL_PANE_ID && self.pane_ids(tag).iter().any(|id| id == pane_id)
     }
 
     /// Close the tab `pane_id` in `tag`'s layout (the tab's × button) and return
@@ -993,6 +1064,9 @@ impl PaneRegistry {
         }
         let tree =
             crate::mcp::views::tree::default_native_tree(tag).unwrap_or_else(PaneTree::repl_leaf);
+        // A reset discards what agents put in the focus's panes, even in a pane
+        // id the default tree keeps.
+        self.agent_content.drop_tag(tag);
         self.replace_tree(tag, tree.clone());
         self.prune_to_tree(tag);
         self.bind_huey_panes(tag);
@@ -1013,6 +1087,7 @@ impl PaneRegistry {
     pub fn remove_focus(&mut self, tag: &str) -> bool {
         let had_tree = self.trees.remove(tag).is_some();
         let had_bindings = self.bindings.remove(tag).is_some();
+        self.agent_content.drop_tag(tag);
         // A tag that is reused must not inherit the dead focus's terminals.
         self.terminal_leaves.remove(tag);
         self.painted.remove(tag);
@@ -1206,6 +1281,12 @@ impl PaneRegistry {
     /// no tree at all. Called at the end of every mutation that can change
     /// which panes exist for `tag` (`create_pane`, `reset`, `set_layout`).
     fn prune_to_tree(&mut self, tag: &str) {
+        let live: HashSet<String> = self
+            .trees
+            .get(tag)
+            .map(|tree| tree.pane_ids().into_iter().collect())
+            .unwrap_or_default();
+        self.agent_content.retain_panes(tag, &live);
         let Some(tag_bindings) = self.bindings.get_mut(tag) else {
             return;
         };
@@ -1273,6 +1354,15 @@ fn is_reserved_pane_id(pane_id: &str) -> bool {
 }
 
 // ── persistence helpers ──────────────────────────────────────────────────────
+
+/// Where kept agent content lives for a store at `store_path`:
+/// `<dir of the store>/pane-content/` (`~/.nostromo/pane-content/` by default).
+fn content_dir(store_path: &std::path::Path) -> PathBuf {
+    store_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("pane-content")
+}
 
 /// Default store path: `~/.nostromo/daemon-panes.json`, alongside the session
 /// id store.

@@ -67,9 +67,33 @@ pub async fn set_pane_content(state: &McpSharedState, args: &Value, pty_id: Opti
         ) {
             return refusal;
         }
+        // Other content replaces what the pane showed: a later replay must not
+        // bring a kept snapshot back over it.
+        if !matches!(content, PaneContent::JsonSnapshot(_)) {
+            daemon
+                .pane_registry
+                .lock()
+                .unwrap()
+                .drop_agent_content(&view_id, &pane_id);
+        }
         let wire = match content {
             PaneContent::Text(t) => PaneContentWire::Text { text: t },
-            PaneContent::JsonSnapshot(v) => PaneContentWire::JsonSnapshot { value: v },
+            // The daemon builds the described interface from `value` and keeps
+            // it with the pane. Too large is refused here, before anything is
+            // unbound, kept or broadcast.
+            PaneContent::JsonSnapshot(value) => {
+                let stored = daemon
+                    .pane_registry
+                    .lock()
+                    .unwrap()
+                    .store_agent_snapshot(&view_id, &pane_id, value, &author);
+                match stored {
+                    Ok((wire, _kept)) => wire,
+                    Err(refusal) => {
+                        return json!({ "error": refusal.code(), "detail": refusal.detail() });
+                    }
+                }
+            }
             PaneContent::PrList(items) => PaneContentWire::PrList { items },
             PaneContent::Loading => PaneContentWire::Loading,
             PaneContent::Error(msg) => PaneContentWire::Error { message: msg },
