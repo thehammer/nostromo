@@ -19,9 +19,11 @@ import Combine
 /// "Run it as shown" (which un-ticks whenever the text changes). The field and the directory are withheld
 /// from app-control.
 ///
-/// `initialText` and `source` are for offered commands (a later slice) that open this sheet pre-filled: the
-/// text goes in through `RunCommandTextView.setReviewedText`, and the warning and the acknowledgement treat
-/// it exactly as typed text.
+/// `initialText`, `source` and `offer` are for an offered command that Shift+click (or Return, Space, VoiceOver,
+/// the menu) opens here to review: the text goes in through `RunCommandTextView.setReviewedText`, and the warning
+/// and the acknowledgement treat it exactly as typed text. Run then sends the offer (its id and the SHA-256 of
+/// the text that was shown, gesture `shift_review`) when the text is byte-for-byte what was offered, and the
+/// operator's own typed run naming the offer (`edited_from_offer`) when it was edited.
 final class RunCommandSheet: NSWindowController {
 
     static let fixedLine = "Runs without a terminal: no input, no prompts. Stops after 30 minutes."
@@ -89,6 +91,7 @@ final class RunCommandSheet: NSWindowController {
 
     private let tag: String
     private let cwd: String?
+    private let offer: CommandOfferReview?
     private let store: RunCommandStore
     private let gate: RunCommandGate
     private let clock: () -> Date
@@ -104,15 +107,21 @@ final class RunCommandSheet: NSWindowController {
     /// What was sent when the connection dropped, to find the run again in a snapshot.
     private var lostStart: (script: String, sentAt: Date)?
     private var isChecking = false
+    /// The text "Run it as shown" was ticked for.
+    private var acknowledgedText: String?
+    /// Check could not tell whether the lost start ran: Run stays off for good.
+    private var couldNotConfirm = false
     private let statusField = NSTextField(labelWithString: "")
     private var isClosed = false
 
     /// `cwd` is the directory ⌘T uses (`MainLayout.activeFocusProjectPath`); nil: the daemon's home directory.
     init(tag: String, focusName: String, cwd: String?, initialText: String? = nil, source: RunSource = .you,
+         offer: CommandOfferReview? = nil,
          store: RunCommandStore = .shared, gate: RunCommandGate? = nil,
          clock: @escaping () -> Date = Date.init, onClose: @escaping () -> Void = {}) {
         self.tag = tag
         self.cwd = cwd
+        self.offer = offer
         self.store = store
         self.gate = gate ?? RunCommandGate(store: store)
         self.clock = clock
@@ -170,15 +179,37 @@ final class RunCommandSheet: NSWindowController {
             show(error: "Not connected")
             return
         }
+        // What was acknowledged is what the field held then: look at the text as it is now, not at what the
+        // last change computed (an edit that skipped the field's change notifications leaves that stale).
+        // A tick is for the exact text it was given for: other text with the same kind of warning is not it.
+        let unchanged = RunVisibleText.warning(for: script) == warningText
+            && (!isAcknowledged || acknowledgedText.map { Array($0.utf8) == Array(script.utf8) } == true)
+        guard unchanged else {
+            textChanged()
+            show(error: "The command changed. Check it again before running.")
+            return
+        }
         guard warningText == nil || isAcknowledged else {
             show(error: "This command has characters you cannot see. Tick \u{201C}Run it as shown\u{201D} to run it.")
             return
         }
         show(error: "")
         lostStart = (script, clock())
-        let requestId = store.start(tag: tag, script: script, cwd: cwd, gesture: .modal)
+        let requestId = startRequest(script: script)
         phase = .starting(requestId: requestId)
         refreshControls()
+    }
+
+    /// Sends the start. An offered command whose text is untouched runs as the offer (its id and the hash of
+    /// the text shown); an edited one runs as the operator's own text, named for the offer it began as.
+    private func startRequest(script: String) -> String {
+        guard let offer else { return store.start(tag: tag, script: script, cwd: cwd, gesture: .modal) }
+        if Array(script.utf8) == Array(offer.command.utf8) {  // bytes, not Swift string equality
+            return store.startOffer(tag: tag, offerId: offer.offerId, sha256: offer.sha256, toolUseId: offer.toolUseId,
+                                    agent: offer.agent, gesture: .shiftReview)
+        }
+        return store.startEdited(tag: tag, script: script, cwd: cwd, editedFromOffer: offer.offerId,
+                                 toolUseId: offer.toolUseId, agent: offer.agent)
     }
 
     /// "Run it as shown" ticked or cleared with `event` as the gesture. Only a person's gesture counts: an
@@ -275,6 +306,7 @@ final class RunCommandSheet: NSWindowController {
     }
 
     static let lostText = "Connection lost; the command may have started. See the conversation."
+    static let couldNotConfirmText = "Could not confirm whether it started. See the conversation."
 
     /// Once the daemon's snapshot is complete: the run is there (the sheet shows it) or it never started.
     private func evaluateCheckIfReady() {
@@ -288,8 +320,17 @@ final class RunCommandSheet: NSWindowController {
             return record
         }.last
         guard let record = found else {
-            phase = .editing
+            // A run the daemon could not send whole is a note, not a card: the start may be that run. Never say
+            // "it did not start" (and offer Run again) while such a note could be this focus's, or is unknown.
+            let unloadedNote = store.entries(forTag: tag).contains { if case .unloaded = $0 { return true } else { return false } }
             lostStart = nil
+            if unloadedNote {
+                couldNotConfirm = true
+                show(error: "")
+                refreshControls()
+                return
+            }
+            phase = .editing
             show(error: "It did not start. You can run it again.")
             refreshControls()
             return
@@ -356,6 +397,7 @@ final class RunCommandSheet: NSWindowController {
 
     private func setAcknowledged(_ on: Bool) {
         isAcknowledged = on
+        acknowledgedText = on ? editor.string : nil
         acknowledgeButton.state = on ? .on : .off
         guard isBuilt else { return }
         refreshControls()
@@ -375,9 +417,9 @@ final class RunCommandSheet: NSWindowController {
         if case .running = phase { stopButton.isHidden = false } else { stopButton.isHidden = true }
         if case .running = phase { stopButton.isEnabled = !stopRequested }
         if case .lost = phase {
-            checkButton.isHidden = false
+            checkButton.isHidden = couldNotConfirm
             checkButton.isEnabled = !isChecking
-            if !isChecking { setStatus(Self.lostText) }
+            if couldNotConfirm { setStatus(Self.couldNotConfirmText) } else if !isChecking { setStatus(Self.lostText) }
         } else {
             checkButton.isHidden = true
         }

@@ -30,8 +30,21 @@ struct RunRecord: Equatable {
     var outputIncomplete: Bool
     /// Arrival order, for stable sorting.
     let sequence: Int
+    /// The `tool_use_id` of the command card this run was started from (an offered command, run as offered
+    /// or edited in the review sheet). Its result card sits under that card. Nil for the operator's own run.
+    var offerToolUseId: String? = nil
+    /// The run was an offered command the operator edited before running it (a typed run of the edited text).
+    var offerEdited: Bool = false
 
     var isRunning: Bool { status == .running }
+}
+
+/// The command card a run came from: its call's `tool_use_id`, the offering agent, and whether the operator
+/// edited the text first.
+struct OfferBinding: Equatable {
+    let toolUseId: String
+    let agent: String
+    let edited: Bool
 }
 
 /// What a focus's card list holds: a run, or the note for one the daemon could not send.
@@ -110,6 +123,10 @@ final class RunCommandStore {
     private var runTagOrder: [String] = []
     /// The anchor a run this app started will get, by `client_request_id`.
     private var pendingAnchors: [String: UUID?] = [:]
+    /// Which command card a run this app started from an offer belongs to, by `client_request_id`.
+    private var pendingOffers: [String: OfferBinding] = [:]
+    /// The same for a run once it started. Survives a snapshot's `begin`, not a disconnect (as anchors).
+    private var offerBindings: [String: OfferBinding] = [:]
     /// Anchors survive a snapshot's `begin` (a window's second connection), not a disconnect.
     private var anchors: [String: UUID] = [:]
     private var expanded: Set<String> = []
@@ -126,21 +143,28 @@ final class RunCommandStore {
     // MARK: - Reading
 
     /// The focus's cards, in the order the runs started: the notes for runs that could not be loaded last. A
-    /// note shows only in its run's focus; one whose focus is unknown shows only in the focus that is showing
-    /// the Run Command sheet (`presentingTag`), never in every focus.
+    /// note for a run of a known focus shows in that focus; a note for a run whose focus this app never saw
+    /// shows in every focus's fallback stack (one neutral, always visible place: never a guessed focus and
+    /// never nothing).
     func entries(forTag tag: String) -> [RunCardEntry] {
         records.values.filter { $0.tag == tag }.sorted { $0.sequence < $1.sequence }.map(RunCardEntry.run)
-            + unloaded.filter { $0.tag == tag || ($0.tag == nil && presentingTag == tag) }
-                .map { RunCardEntry.unloaded(runId: $0.runId) }
+            + unloaded.filter { $0.tag == tag || $0.tag == nil }.map { RunCardEntry.unloaded(runId: $0.runId) }
     }
 
-    /// The Run Command sheet of focus `tag` opened or closed (nil). Shows or hides the notes with no known focus.
+    /// The result cards of runs started from the command card of call `toolUseId` in focus `tag`, oldest first.
+    func entries(forOfferToolUseId toolUseId: String, tag: String) -> [RunCardEntry] {
+        records.values.filter { $0.tag == tag && $0.offerToolUseId == toolUseId }
+            .sorted { $0.sequence < $1.sequence }.map(RunCardEntry.run)
+    }
+
+    /// The `tool_use_id`s of the command cards that have a run of focus `tag` under them.
+    func offerToolUseIds(forTag tag: String) -> Set<String> {
+        Set(records.values.compactMap { $0.tag == tag ? $0.offerToolUseId : nil })
+    }
+
+    /// The Run Command sheet of focus `tag` opened or closed (nil).
     func setPresenting(tag: String?) {
-        guard presentingTag != tag else { return }
-        let old = presentingTag
         presentingTag = tag
-        guard unloaded.contains(where: { $0.tag == nil }) else { return }
-        for changed in [old, tag].compactMap({ $0 }) { changes.send(.card(runId: "", tag: changed)) }
     }
 
     func record(_ runId: String) -> RunRecord? { records[runId] }
@@ -148,16 +172,23 @@ final class RunCommandStore {
     /// What a running run has printed so far (bounded); empty once it finished.
     func liveText(_ runId: String) -> String { live[runId] ?? "" }
 
-    /// The cards that sit at the end of turn `turnId`.
-    func records(anchoredTo turnId: UUID, tag: String) -> [RunRecord] {
-        records.values.filter { $0.tag == tag && $0.anchorTurnId == turnId }.sorted { $0.sequence < $1.sequence }
+    /// The cards that sit at the end of turn `turnId`, except those of runs that sit under a command card
+    /// (`offerToolUseIds`: the cards the transcript shows).
+    func records(anchoredTo turnId: UUID, tag: String, excludingOfferToolUseIds: Set<String> = []) -> [RunRecord] {
+        records.values.filter {
+            $0.tag == tag && $0.anchorTurnId == turnId
+                && !($0.offerToolUseId.map(excludingOfferToolUseIds.contains) ?? false)
+        }.sorted { $0.sequence < $1.sequence }
     }
 
     /// The cards with no turn to sit at: the focus's runs without a loaded anchor, then unloaded notes.
-    func entriesWithoutAnchor(forTag tag: String, loadedTurns: Set<UUID>) -> [RunCardEntry] {
+    func entriesWithoutAnchor(forTag tag: String, loadedTurns: Set<UUID>,
+                              shownUnderOfferToolUseIds: Set<String> = []) -> [RunCardEntry] {
         entries(forTag: tag).filter {
             switch $0 {
-            case .run(let r): return r.anchorTurnId.map { !loadedTurns.contains($0) } ?? true
+            case .run(let r):
+                if let id = r.offerToolUseId, shownUnderOfferToolUseIds.contains(id) { return false }
+                return r.anchorTurnId.map { !loadedTurns.contains($0) } ?? true
             case .unloaded: return true
             }
         }
@@ -185,8 +216,40 @@ final class RunCommandStore {
         return requestId
     }
 
+    /// Run an agent's offered command (`offerId`, whose command the card showed as `sha256`) for the card of call
+    /// `toolUseId`. The daemon runs the text it stored, only if it hashes the same. One call, one request id,
+    /// one send: a refused or lost start is never re-sent from here. The caller has passed the gate and the
+    /// card's own checks.
+    @discardableResult
+    func startOffer(tag: String, offerId: String, sha256: String, toolUseId: String, agent: String,
+                    gesture: RunGesture) -> String {
+        let requestId = UUID().uuidString
+        remember(offer: OfferBinding(toolUseId: toolUseId, agent: agent, edited: false), for: requestId, tag: tag)
+        transport(.startOffer(clientRequestId: requestId, tag: tag, offerId: offerId, sha256: sha256, gesture: gesture))
+        return requestId
+    }
+
+    /// Run text the operator edited from offer `editedFromOffer` (card of call `toolUseId`): the operator's own
+    /// typed run, named for the offer it began as.
+    @discardableResult
+    func startEdited(tag: String, script: String, cwd: String?, editedFromOffer: String, toolUseId: String,
+                     agent: String, gesture: RunGesture = .shiftReview) -> String {
+        let requestId = UUID().uuidString
+        remember(offer: OfferBinding(toolUseId: toolUseId, agent: agent, edited: true), for: requestId, tag: tag)
+        transport(.startEdited(clientRequestId: requestId, tag: tag, script: script, cwd: cwd, gesture: gesture,
+                               editedFromOffer: editedFromOffer))
+        return requestId
+    }
+
     func stop(runId: String) {
         transport(.stop(runId: runId))
+    }
+
+    private func remember(offer: OfferBinding, for requestId: String, tag: String) {
+        if pendingAnchors.count >= 16 { pendingAnchors.removeAll() }
+        if pendingOffers.count >= 16 { pendingOffers.removeAll() }
+        pendingAnchors.updateValue(anchorProvider(tag), forKey: requestId)
+        pendingOffers[requestId] = offer
     }
 
     /// Tell the daemon an input that was not a person's was refused here (audited as `app_control`).
@@ -209,6 +272,8 @@ final class RunCommandStore {
         anchors.removeAll()
         expanded.removeAll()
         pendingAnchors.removeAll()
+        pendingOffers.removeAll()
+        offerBindings.removeAll()
         snapshotComplete = false
         changes.send(.reset)
     }
@@ -249,6 +314,9 @@ final class RunCommandStore {
 
     private func started(_ run: RunCommandRunWire) {
         guard records[run.runId] == nil else { return }
+        if let id = run.clientRequestId, let binding = pendingOffers.removeValue(forKey: id) {
+            offerBindings[run.runId] = binding
+        }
         var record = makeRecord(run)
         if let id = run.clientRequestId, let pending = pendingAnchors.removeValue(forKey: id) {
             record.anchorTurnId = pending
@@ -286,11 +354,16 @@ final class RunCommandStore {
         let status: RunStatus
         if let outcome = run.outcome { status = .finished(outcome, durationMs: run.durationMs ?? 0) } else { status = .running }
         nextSequence += 1
+        let binding = offerBindings[run.runId]
+        // An offer this app never saw (a snapshot after a reconnect) is still shown as an agent's.
+        let source: RunSource = binding?.edited == true ? .you
+            : (binding != nil || run.source == "offer" ? .offered(agent: binding?.agent ?? "", focus: "") : .you)
         return RunRecord(runId: run.runId, tag: run.tag, script: run.script, cwd: run.cwd, startedAt: run.startedAt,
-                         source: .you,
+                         source: source,
                          status: status, liveOmitted: 0,
                          output: run.outcome == nil ? .empty : run.output,
-                         anchorTurnId: nil, outputIncomplete: false, sequence: nextSequence)
+                         anchorTurnId: nil, outputIncomplete: false, sequence: nextSequence,
+                         offerToolUseId: binding?.toolUseId, offerEdited: binding?.edited ?? false)
     }
 
     private func output(_ out: RunCommandOutputWire) {
@@ -326,8 +399,9 @@ final class RunCommandStore {
         if unloaded.count >= Self.unloadedLimit { unloaded.removeFirst() }
         let tag = runTags[runId]
         unloaded.append((runId, tag))
-        // Only the focus that shows the note refreshes; a run of unknown focus shows with the open sheet, if any.
-        if let shownIn = tag ?? presentingTag { changes.send(.card(runId: runId, tag: shownIn)) }
+        // A note of a known focus refreshes that focus; one of an unknown focus shows in every focus's fallback
+        // stack (`tag: nil` refreshes them all).
+        changes.send(.card(runId: runId, tag: tag))
     }
 
     /// Keep the newest `finishedLimit` finished runs of `tag`.
@@ -338,6 +412,7 @@ final class RunCommandStore {
             records.removeValue(forKey: old.runId)
             expanded.remove(old.runId)
             anchors.removeValue(forKey: old.runId)
+            offerBindings.removeValue(forKey: old.runId)
             changes.send(.card(runId: old.runId, tag: tag))
         }
     }
