@@ -201,10 +201,22 @@ enum ToolFoldAdapter {
     /// One block as fold input. An exhaustive switch with no `default`: a new `TurnBlock`
     /// case does not compile until it is classified.
     static func foldBlock(_ block: TurnBlock, at index: Int, in turn: ChatTurn) -> FoldBlock {
+        foldBlock(block, at: index, in: turn, offerCallIds: offerCallIds(in: turn))
+    }
+
+    /// The `tool_use_id`s of the turn's offered-command calls (built once per turn, not once per result).
+    private static func offerCallIds(in turn: ChatTurn) -> Set<String> {
+        Set(turn.blocks.compactMap { block in
+            guard let call = block.toolCall, CommandOfferTool.isOffer(call), call.parentToolUseId == nil else { return nil }
+            return call.toolUseId
+        })
+    }
+
+    private static func foldBlock(_ block: TurnBlock, at index: Int, in turn: ChatTurn,
+                                  offerCallIds: Set<String>) -> FoldBlock {
         // The answer of an offered command's tool call ({ok, offer_id, expires_at}) belongs to its card, which has
         // no group to put it in: it is not drawn (an error stays visible, as for any call).
-        if case .toolResult(let result) = block, !result.isError, let id = result.toolUseId,
-           turn.blocks.contains(where: { $0.toolCall.map { CommandOfferTool.isOffer($0) && $0.parentToolUseId == nil && $0.toolUseId == id } ?? false }) {
+        if case .toolResult(let result) = block, !result.isError, let id = result.toolUseId, offerCallIds.contains(id) {
             return .hidden
         }
         return foldBlock(block, parentId: turn.subagentTextParents[index])
@@ -234,7 +246,8 @@ enum ToolFoldAdapter {
     }
 
     static func foldBlocks(of turn: ChatTurn) -> [FoldBlock] {
-        turn.blocks.enumerated().map { foldBlock($1, at: $0, in: turn) }
+        let offerCallIds = offerCallIds(in: turn)
+        return turn.blocks.enumerated().map { foldBlock($1, at: $0, in: turn, offerCallIds: offerCallIds) }
     }
 
     /// Open until the turn completes; then interrupted, an error chip, an error message, or ok.

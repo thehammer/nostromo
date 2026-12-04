@@ -645,6 +645,52 @@ final class ToolFoldAdapterTests: XCTestCase {
                        .toolResult(FoldResult(toolUseId: "toolu_offer")))
     }
 
+    func testInATurnWithSeveralOffersOnlyTheOffersOkResultsAreHidden() {
+        let blocks: [TurnBlock] = [
+            offerCall(id: "toolu_offer_a"),
+            offerCall(id: "toolu_offer_b", name: "mcp__nostromo__nostromo.offer_command"),
+            F.call("Bash", id: "toolu_bash", summary: "git status"),
+            offerCall(id: "toolu_offer_c"),
+            F.result("{\"ok\":true}", id: "toolu_offer_a"),
+            F.result("clean", id: "toolu_bash"),
+            F.result("refused", id: "toolu_offer_b", isError: true),
+            F.result("{\"ok\":true}", id: "toolu_offer_c"),
+            F.result("a result nobody asked for", id: "toolu_unknown"),
+            F.result("{\"ok\":true}", id: nil),
+        ]
+        let turn = F.turn(blocks)
+
+        let folded = ToolFoldAdapter.foldBlocks(of: turn)
+
+        XCTAssertEqual(folded.count, blocks.count)
+        XCTAssertEqual(folded[4], .hidden, "offer a's ok result")
+        XCTAssertEqual(folded[7], .hidden, "offer c's ok result")
+        XCTAssertEqual(folded[5], .toolResult(FoldResult(toolUseId: "toolu_bash")), "the Bash result stays")
+        XCTAssertEqual(folded[6], .toolResult(FoldResult(toolUseId: "toolu_offer_b", isError: true)), "an offer's error stays")
+        XCTAssertEqual(folded[8], .toolResult(FoldResult(toolUseId: "toolu_unknown")), "a result of no call in the turn stays")
+        XCTAssertEqual(folded[9], .toolResult(FoldResult(toolUseId: nil)), "a result with no id stays")
+        for (index, block) in blocks.enumerated() {
+            XCTAssertEqual(ToolFoldAdapter.foldBlock(block, at: index, in: turn), folded[index], "block \(index) folds alone as it does with the turn")
+        }
+    }
+
+    func testATurnWithManyOffersHidesEveryOkResultAndNoOther() {
+        var blocks: [TurnBlock] = []
+        for i in 0 ..< 60 { blocks.append(offerCall(id: "toolu_offer_\(i)")) }
+        for i in 0 ..< 60 {
+            blocks.append(i % 10 == 3 ? F.result("refused", id: "toolu_offer_\(i)", isError: true)
+                                      : F.result("{\"ok\":true}", id: "toolu_offer_\(i)"))
+        }
+        let turn = F.turn(blocks)
+
+        let folded = ToolFoldAdapter.foldBlocks(of: turn)
+
+        for i in 0 ..< 60 {
+            let expected: FoldBlock = i % 10 == 3 ? .toolResult(FoldResult(toolUseId: "toolu_offer_\(i)", isError: true)) : .hidden
+            XCTAssertEqual(folded[60 + i], expected, "result of offer \(i)")
+        }
+    }
+
     func testAnOfferedCommandsOkResultCreatesNoItemAndLeavesTheNeighbouringGroupsAlone() {
         // Bash a0..a2 (a1 fails), the offer and its ok result, Bash b0..b2.
         let before: [TurnBlock] = [

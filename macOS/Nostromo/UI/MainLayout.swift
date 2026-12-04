@@ -726,7 +726,8 @@ class MainLayout: NSView {
         guard let window else { return }
         guard presentedRunSheet == nil, window.attachedSheet == nil else { NSSound.beep(); return }
         // An offered command runs where its card said it would: its own directory, in its own focus.
-        let sheet = RunCommandSheet(tag: offer?.tag ?? activeFocusTag, focusName: activeFocus.displayName,
+        let sheet = RunCommandSheet(tag: offer?.tag ?? activeFocusTag,
+                                    focusName: offer.map { focusDisplayName(forTag: $0.tag) } ?? activeFocus.displayName,
                                     cwd: offer.map { $0.cwd.isEmpty ? nil : $0.cwd } ?? activeFocusProjectPath,
                                     initialText: initialText, source: source, offer: offer)
         presentedRunSheet = sheet  // retain for the sheet's lifetime
@@ -740,7 +741,14 @@ class MainLayout: NSView {
     /// the offered text and labelled "Offered by <agent> in <focus>". Nothing runs until Run is pressed.
     func presentOfferReview(_ review: CommandOfferReview) {
         presentRunCommandSheet(initialText: review.command,
-                               source: .offered(agent: review.agent, focus: activeFocus.displayName), offer: review)
+                               source: .offered(agent: review.agent, focus: focusDisplayName(forTag: review.tag)),
+                               offer: review)
+    }
+
+    /// The name of the focus whose session tag is `tag`: the offer's own focus, which is not always the one this
+    /// window shows (a second window, a split pane). With no such focus, the tag itself rather than a wrong name.
+    private func focusDisplayName(forTag tag: String) -> String {
+        focusStore.focuses.first(where: { $0.sessionTag == tag })?.displayName ?? tag
     }
 
     /// The Run Command sheet this window shows (tests).

@@ -405,4 +405,77 @@ final class RunCommandMenuTests: MouseQueueTestCase {
         client.setAdvertisedFeaturesForTesting(["tasks"])
         XCTAssertFalse(client.daemonAdvertisesRunCommand)
     }
+
+    // MARK: The review of an offered command names the focus that offered it
+
+    /// A main window whose focus store also holds `others`; the window shows Mother.
+    private func makeMainWindow(also others: [Focus]) -> (window: NSWindow, layout: MainLayout) {
+        _ = NSApplication.shared
+        let name = "RunCommandMenuTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: name) }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let env = SidebarController.Environment(defaults: defaults, reduceMotion: { true },
+                                                reduceTransparency: { false }, increaseContrast: { false })
+        let store = FocusStore(storageURL: dir.appendingPathComponent("focuses.json"))
+        for focus in others { store.add(focus) }
+        let layout = MainLayout(windowIndex: 0, displayUUID: "offer-\(UUID().uuidString)", focusStore: store,
+                                sidebarEnvironment: env)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 700), styleMask: [.titled],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.animationBehavior = .none
+        window.contentView = layout
+        window.setFrameOrigin(NSPoint(x: -30000, y: -30000))
+        window.alphaValue = 0
+        window.orderFrontRegardless()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        windows.append(window)
+        addTeardownBlock { layout.runCommandSheet?.dismiss() }
+        return (window, layout)
+    }
+
+    private let billing = Focus(id: "dyn-billing-1", agentTag: "cody", projectPath: "/Users/dev/billing", isBuiltIn: false,
+                                daemonTag: "cody-billing-7", label: "Billing work")
+
+    func testTheReviewOfAnOfferFromAnotherFocusIsLabelledWithThatFocusNotTheActiveOne() throws {
+        let main = makeMainWindow(also: [billing])
+        let offer = CardOfferFixtures.offer(agent: "cody")
+        let review = CardOfferFixtures.review(of: offer, tag: "cody-billing-7")
+        XCTAssertNotEqual(main.layout.activeFocusTag, "cody-billing-7", "harness: the window shows another focus")
+
+        main.layout.presentOfferReview(review)
+
+        let sheet = try XCTUnwrap(main.layout.runCommandSheet)
+        XCTAssertEqual(sheet.sourceLineText, "Source: Offered by cody in Billing work")
+        XCTAssertEqual(sheet.focusLineText, "Focus: Billing work")
+        XCTAssertEqual(RunCommandStore.shared.presentingTag, "cody-billing-7", "the sheet is the offering focus's")
+        XCTAssertTrue(RunViews.sameBytes(sheet.editor.string, offer.command), "pre-filled with exactly the offered text")
+        XCTAssertTrue(RunViews.visibleTexts(in: try XCTUnwrap(sheet.window?.contentView))
+            .contains("Source: Offered by cody in Billing work"))
+    }
+
+    func testTheReviewOfAnOfferFromAFocusThisWindowDoesNotKnowNamesTheTagNotTheActiveFocus() throws {
+        let main = makeMainWindow(also: [billing])
+        let review = CardOfferFixtures.review(of: CardOfferFixtures.offer(agent: "cody"), tag: "cody-elsewhere-9")
+
+        main.layout.presentOfferReview(review)
+
+        let sheet = try XCTUnwrap(main.layout.runCommandSheet)
+        XCTAssertEqual(sheet.sourceLineText, "Source: Offered by cody in cody-elsewhere-9")
+        XCTAssertEqual(sheet.focusLineText, "Focus: cody-elsewhere-9")
+        XCTAssertFalse(sheet.focusLineText.contains("Mother"), "never the wrong focus's name")
+    }
+
+    func testTheReviewOfAnOfferFromTheActiveFocusStillNamesIt() throws {
+        let main = makeMainWindow(also: [billing])
+        let review = CardOfferFixtures.review(of: CardOfferFixtures.offer(agent: "cody"), tag: main.layout.activeFocusTag)
+
+        main.layout.presentOfferReview(review)
+
+        let sheet = try XCTUnwrap(main.layout.runCommandSheet)
+        XCTAssertEqual(sheet.sourceLineText, "Source: Offered by cody in \(Focus.mother.displayName)")
+    }
 }

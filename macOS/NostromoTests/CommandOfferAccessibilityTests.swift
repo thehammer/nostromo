@@ -355,4 +355,219 @@ final class CommandOfferAccessibilityTests: RunCommandTestCase {
         XCTAssertFalse(AppControlAX.isWithheld(rig.icon, allowsSynthetic: true), "a QA build keeps everything readable")
         XCTAssertFalse(rig.icon.isAccessibilityElement())
     }
+
+    // MARK: VoiceOver's Run now: not held to the command being in view (it reads the command aloud)
+
+    private func runNowAction(_ rig: OfferCardRig) throws -> NSAccessibilityCustomAction {
+        try XCTUnwrap(rig.card.accessibilityCustomActions()?.first { $0.name == "Run now" })
+    }
+
+    private func scrolledCard(voiceOver: Bool, viewport: (OfferCardRig) -> CGFloat) -> OfferCardRig {
+        let command = Fx.lines(6)
+        let rig = makeOfferCard(offers: [Fx.offer(command: command)], call: Fx.call(command: command),
+                                voiceOver: voiceOver, settle: false,
+                                scroll: OfferCardScroll(viewport: 800, documentHeight: 2000, cardTop: 20))
+        rig.setViewportHeight(viewport(rig))
+        rig.advance(CommandOfferStore.renderGuardInterval)
+        return rig
+    }
+
+    func testM2_12_runNowWithVoiceOverOnStillRunsACommandCutOffByTheScrollView() throws {
+        let rig = scrolledCard(voiceOver: true) { $0.iconFrameInDocument.maxY + 6 }
+        let action = try runNowAction(rig)
+        XCTAssertLessThan(rig.scrollView!.contentView.bounds.height, rig.cardFrameInDocument.maxY, "harness: lines are cut off")
+
+        XCTAssertEqual(action.handler?(), true)
+
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1, "\(rig.sent.frames)")
+        XCTAssertEqual(rig.sent.cardOfferStarts.first?.gesture, .cmdRun)
+        XCTAssertEqual(rig.card.statusText, "")
+        XCTAssertTrue(rig.sent.refusalReports.isEmpty)
+    }
+
+    func testM2_12_runNowWithVoiceOverOnStillRunsWhenNoneOfTheCommandIsInView() throws {
+        let rig = scrolledCard(voiceOver: true) { $0.iconFrameInDocument.minY + 6 }
+        let action = try runNowAction(rig)
+
+        XCTAssertEqual(action.handler?(), true)
+
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1, "\(rig.sent.frames)")
+    }
+
+    func testM2_12_runNowWithVoiceOverOnIsStillHeldToTheFirstSecondOfACardThatJustCameIntoView() throws {
+        let rig = scrolledCard(voiceOver: true) { $0.iconFrameInDocument.maxY + 6 }
+        let action = try runNowAction(rig)
+        rig.moveCard(by: 20)
+
+        XCTAssertEqual(action.handler?(), false)
+        XCTAssertEqual(rig.sent.anyStartCount, 0)
+
+        rig.advance(CommandOfferStore.renderGuardInterval)
+        XCTAssertEqual(action.handler?(), true)
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1)
+    }
+
+    // MARK: What app-control cannot learn about what became of an offer
+
+    private func strings(in value: Any) -> [String] {
+        switch value {
+        case let s as String: return [s]
+        case let d as [String: Any]: return d.values.flatMap { strings(in: $0) }
+        case let a as [Any]: return a.flatMap { strings(in: $0) }
+        default: return []
+        }
+    }
+
+    /// Everything app-control's accessibility walk and raw dump read over the card's window, in the real app.
+    private func appControlReads(_ rig: OfferCardRig, allowsSynthetic: Bool = false) -> [String] {
+        rig.relayout()
+        let content = rig.window.contentView!
+        let hits = AppControlAX.hits(under: content, in: rig.window, allowsSynthetic: allowsSynthetic).compactMap(\.text)
+        return hits + strings(in: AppControlAX.dump(content, 0, allowsSynthetic: allowsSynthetic))
+    }
+
+    private func outcomeView(_ rig: OfferCardRig) throws -> CommandOfferOutcomeView {
+        try XCTUnwrap(RunViews.first(CommandOfferOutcomeView.self, in: rig.card), "the card has an outcome container")
+    }
+
+    /// A ⌘+click run the daemon has accepted: a result card under the card, "Running".
+    private func runningOffer() -> OfferCardRig {
+        let rig = makeOfferCard()
+        rig.commandClick()
+        rig.runs.daemonStartsLastOfferRequest(script: Fx.command)
+        rig.relayout()
+        return rig
+    }
+
+    /// A run of the operator's edited text, begun from the card's review: "Edited before running".
+    private func editedOffer() throws -> OfferCardRig {
+        let rig = makeOfferCard()
+        rig.shiftClick()
+        let review = try XCTUnwrap(rig.log.reviews.first)
+        let sheet = makeSheet(rig.runs, focusName: "Billing", cwd: review.cwd, initialText: review.command,
+                              source: .offered(agent: review.agent, focus: "Billing"), offer: review, tag: review.tag)
+        sheet.sheet.editor.typeAsPerson("git status --short-SECRET")
+        sheet.sheet.performRun(event: RunEvents.human(in: sheet.window))
+        rig.runs.daemonStartsLastOfferRequest(script: "git status --short-SECRET")
+        rig.relayout()
+        return rig
+    }
+
+    func testAppControlCannotReadTheResultCardsOfARunFromTheCard() throws {
+        let rig = runningOffer()
+        let result = try XCTUnwrap(rig.card.resultCardViews.first, "harness: a result card")
+        let status = try XCTUnwrap(RunViews.label("run-card-status", in: result))
+        XCTAssertEqual(status.stringValue, "Running", "harness")
+
+        XCTAssertTrue(AppControlAX.isWithheld(result, allowsSynthetic: false))
+        XCTAssertTrue(AppControlAX.isWithheld(status, allowsSynthetic: false))
+        XCTAssertTrue(AppControlAX.isWithheld(result.stopButton, allowsSynthetic: false))
+        XCTAssertNil(AppControlAX.text(of: status, allowsSynthetic: false))
+        XCTAssertNil(AppControlAX.text(of: result.stopButton, allowsSynthetic: false))
+        let read = appControlReads(rig)
+        XCTAssertTrue(read.contains(AppControlAX.runOutputHiddenText), "the outcome reads as the fixed text: \(read)")
+        for text in ["Running", "Stop", "exit"] {
+            XCTAssertFalse(read.contains { $0.contains(text) }, "app-control reads \(text.debugDescription): \(read)")
+        }
+    }
+
+    func testAppControlCannotReadTheTextThatSaysWhyACardRefusedOrWhatTheDaemonRefused() throws {
+        let command = Fx.lines(7)
+        let rig = makeOfferCard(offers: [Fx.offer(command: command)], call: Fx.call(command: command))
+        rig.commandClick()
+        let reason = rig.card.statusText
+        XCTAssertTrue(reason.hasPrefix("Review first"), "harness: \(reason)")
+        let status = try XCTUnwrap(RunViews.label("command-offer-status", in: rig.card))
+        XCTAssertEqual(status.stringValue, reason, "harness: the reason is drawn")
+
+        XCTAssertTrue(AppControlAX.isWithheld(status, allowsSynthetic: false))
+        XCTAssertNil(AppControlAX.text(of: status, allowsSynthetic: false))
+        let read = appControlReads(rig)
+        XCTAssertTrue(read.contains(AppControlAX.runOutputHiddenText), "the status reads as the fixed text: \(read)")
+        XCTAssertFalse(read.contains { $0.contains("Review first") }, "app-control reads the reason: \(read)")
+    }
+
+    func testAppControlCannotReadThatARunWasEditedBeforeRunning() throws {
+        let rig = try editedOffer()
+        let edited = try XCTUnwrap(RunViews.label("command-offer-edited", in: rig.card))
+        XCTAssertEqual(edited.stringValue, "Edited before running", "harness")
+        XCTAssertTrue(RunViews.isVisible(edited), "harness: it is on screen")
+
+        XCTAssertTrue(AppControlAX.isWithheld(edited, allowsSynthetic: false))
+        XCTAssertNil(AppControlAX.text(of: edited, allowsSynthetic: false))
+        let read = appControlReads(rig)
+        XCTAssertTrue(read.contains(AppControlAX.runOutputHiddenText), "\(read)")
+        XCTAssertFalse(read.contains { $0.contains("Edited before") }, "app-control reads that it was edited: \(read)")
+        XCTAssertFalse(read.contains { $0.contains("SECRET") }, "or what the operator ran instead: \(read)")
+    }
+
+    func testTheCommandTextAndTheCardStayReadableToAppControlWhileTheOutcomeIsWithheld() throws {
+        let rig = runningOffer()
+        let label = try XCTUnwrap(RunViews.label("command-offer-command", in: rig.card))
+
+        XCTAssertFalse(AppControlAX.isWithheld(rig.card, allowsSynthetic: false))
+        XCTAssertFalse(AppControlAX.isWithheld(label, allowsSynthetic: false))
+        XCTAssertTrue(AppControlAX.text(of: label, allowsSynthetic: false)?.contains("git status") == true)
+        let read = appControlReads(rig)
+        XCTAssertTrue(read.contains { $0.contains("git status") && $0.contains("cody") },
+                      "the card's own label (who offered it, the command) is readable: \(read)")
+        XCTAssertTrue(read.contains(AppControlAX.runOutputHiddenText), "and the outcome is the one fixed entry: \(read)")
+    }
+
+    func testTheQAInstanceReadsTheOutcomeOfAnOfferAsBefore() throws {
+        let rig = try editedOffer()
+        let result = try XCTUnwrap(rig.card.resultCardViews.first)
+        let status = try XCTUnwrap(RunViews.label("run-card-status", in: result))
+        let edited = try XCTUnwrap(RunViews.label("command-offer-edited", in: rig.card))
+
+        let outcome = try outcomeView(rig)
+        for view in [status, edited, result, outcome] as [NSView] {
+            XCTAssertFalse(AppControlAX.isWithheld(view, allowsSynthetic: true), "\(type(of: view)): the QA instance reads it")
+        }
+        XCTAssertEqual(AppControlAX.text(of: status, allowsSynthetic: true), "Running")
+        XCTAssertEqual(AppControlAX.text(of: edited, allowsSynthetic: true), "Edited before running")
+        XCTAssertFalse(appControlReads(rig, allowsSynthetic: true).contains(AppControlAX.runOutputHiddenText),
+                       "no fixed entry in the QA build")
+    }
+
+    func testVoiceOverStillReadsAndReachesEverythingInTheOutcome() throws {
+        let rig = runningOffer()
+        let outcome = try outcomeView(rig)
+        let result = try XCTUnwrap(rig.card.resultCardViews.first)
+
+        let children = try XCTUnwrap(rig.card.accessibilityChildren())
+        XCTAssertTrue(children.contains { ($0 as AnyObject) === outcome }, "the outcome is one of the card's children")
+        XCTAssertTrue(children.contains { ($0 as AnyObject) === rig.card.copyButton }, "and so is Copy")
+        XCTAssertFalse(outcome.isAccessibilityElement(), "a plain container: VoiceOver goes through it to what it holds")
+        XCTAssertTrue(result.isDescendant(of: outcome), "the result card is still in the card")
+        XCTAssertTrue(result.stopButton.isDescendant(of: outcome), "Stop is still inside it")
+        XCTAssertTrue(RunViews.isVisible(result.stopButton), "and shown")
+        XCTAssertTrue(result.stopButton.isEnabled)
+    }
+
+    func testAClickStillReachesStopInsideTheOutcome() throws {
+        let rig = runningOffer()
+        let result = try XCTUnwrap(rig.card.resultCardViews.first)
+        let stop = result.stopButton
+        let parent = try XCTUnwrap(stop.superview)
+        let point = try XCTUnwrap(parent.superview).convert(NSPoint(x: stop.bounds.midX, y: stop.bounds.midY), from: stop)
+
+        let hit = parent.hitTest(point)
+
+        XCTAssertTrue(hit === stop || hit?.isDescendant(of: stop) == true, "a click on Stop reaches it, got \(String(describing: hit))")
+    }
+
+    func testTheOutcomeContainerIsOnlyThereWhileThereIsSomethingToSay() throws {
+        let rig = makeOfferCard()
+        let outcome = try outcomeView(rig)
+        XCTAssertFalse(rig.card.accessibilityChildren()?.contains { ($0 as AnyObject) === outcome } ?? false,
+                       "nothing happened to the offer: no outcome for VoiceOver to stop at")
+        XCTAssertTrue(outcome.isHidden)
+
+        rig.commandClick()
+        rig.runs.daemonStartsLastOfferRequest(script: Fx.command)
+
+        XCTAssertFalse(outcome.isHidden)
+        XCTAssertTrue(rig.card.accessibilityChildren()?.contains { ($0 as AnyObject) === outcome } ?? false)
+    }
 }

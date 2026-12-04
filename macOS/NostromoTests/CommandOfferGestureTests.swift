@@ -741,6 +741,253 @@ final class CommandOfferGestureTests: RunCommandTestCase {
         rig.assertNothingHappened("when the gesture was replaced by a plain click")
     }
 
+    // MARK: M2-8 The first second follows the run icon, and a press must begin after it
+
+    /// ⌘+click and Shift+click, as a person's, do nothing at all.
+    private func assertBothClicksDoNothing(_ rig: OfferCardRig, _ when: String, file: StaticString = #filePath,
+                                           line: UInt = #line) {
+        rig.commandClick()
+        rig.shiftClick()
+        rig.assertNothingHappened(when, file: file, line: line)
+    }
+
+    /// ⌘+click sends one start and Shift+click opens one review, each in addition to what had happened.
+    private func assertBothClicksWork(_ rig: OfferCardRig, _ when: String, file: StaticString = #filePath,
+                                      line: UInt = #line) {
+        let starts = rig.sent.cardOfferStarts.count
+        let reviews = rig.log.reviews.count
+        rig.commandClick()
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, starts + 1, "\u{2318}+click \(when) runs", file: file, line: line)
+        XCTAssertEqual(rig.log.reviews.count, reviews, "\u{2318}+click \(when) opens no review", file: file, line: line)
+        rig.shiftClick()
+        XCTAssertEqual(rig.log.reviews.count, reviews + 1, "Shift+click \(when) opens the review", file: file, line: line)
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, starts + 1, "Shift+click \(when) sends nothing", file: file, line: line)
+    }
+
+    func testM2_8_aCardThatMovesUnderAStationaryPointerHasItsFirstSecondAgain() {
+        let rig = makeOfferCard()
+        rig.commandClick()
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1, "harness: a settled card runs at 1.0 s")
+        rig.sent.frames.removeAll()
+
+        let iconBefore = rig.iconFrameInWindow
+        let moved = rig.clock.date
+        rig.moveCard(by: 40)
+        XCTAssertNotEqual(rig.iconFrameInWindow.minY, iconBefore.minY, "harness: the run icon moved")
+
+        rig.clock.date = moved.addingTimeInterval(0.5)
+        assertBothClicksDoNothing(rig, "0.5 s after the card moved")
+        rig.clock.date = moved.addingTimeInterval(0.99)
+        assertBothClicksDoNothing(rig, "0.99 s after the card moved")
+
+        rig.clock.date = moved.addingTimeInterval(1.0)
+        assertBothClicksWork(rig, "1.0 s after the card moved")
+        XCTAssertTrue(rig.sent.refusalReports.isEmpty, "waiting out the guard is not a refusal")
+    }
+
+    func testM2_8_aCardThatMovesSidewaysHasItsFirstSecondAgainToo() throws {
+        let rig = makeOfferCard()
+        let leading = try XCTUnwrap(rig.card.superview?.constraints.first {
+            ($0.firstItem as? NSView) === rig.card && $0.firstAttribute == .leading
+        })
+        let moved = rig.clock.date
+
+        leading.constant += 30
+        rig.relayout()
+
+        rig.clock.date = moved.addingTimeInterval(0.5)
+        assertBothClicksDoNothing(rig, "0.5 s after the card moved sideways")
+        rig.clock.date = moved.addingTimeInterval(1.0)
+        assertBothClicksWork(rig, "1.0 s after the card moved sideways")
+    }
+
+    func testM2_8_aKeyOrAccessibilityActionRightAfterTheCardMovedDoesNothingEither() {
+        let rig = makeOfferCard(voiceOver: true)
+        let moved = rig.clock.date
+        rig.moveCard(by: 40)
+
+        rig.clock.date = moved.addingTimeInterval(0.99)
+        for op in operations(rig) { op.act() }
+        rig.assertNothingHappened("for any gesture within a second of the card moving")
+
+        rig.clock.date = moved.addingTimeInterval(1.0)
+        assertAllWorkForAPerson(rig, "a second after the card moved", includeAccessibility: true)
+    }
+
+    func testM2_8_aCardTakenOutOfTheWindowAndPutBackHasItsFirstSecondAgain() {
+        let rig = makeOfferCard()
+        let content = rig.window.contentView!
+
+        rig.card.removeFromSuperview()
+        rig.advance(120)
+        rig.putCardBack(into: content)
+        let putBack = rig.clock.date
+
+        assertBothClicksDoNothing(rig, "when the card was just put back")
+        rig.clock.date = putBack.addingTimeInterval(0.5)
+        assertBothClicksDoNothing(rig, "0.5 s after the card was put back")
+
+        rig.clock.date = putBack.addingTimeInterval(1.0)
+        assertBothClicksWork(rig, "1.0 s after the card was put back")
+    }
+
+    func testM2_8_aCardScrolledUnderAStationaryPointerHasItsFirstSecondAgain() {
+        let rig = makeOfferCard(scroll: OfferCardScroll(viewport: 400, documentHeight: 2000, cardTop: 100))
+        rig.commandClick()
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1, "harness: a settled card in a scroll view runs")
+        rig.sent.frames.removeAll()
+
+        let iconBefore = rig.iconFrameInWindow
+        let scrolled = rig.clock.date
+        rig.scroll(to: 30)
+        XCTAssertNotEqual(rig.iconFrameInWindow.minY, iconBefore.minY, "harness: scrolling moved the run icon")
+
+        rig.clock.date = scrolled.addingTimeInterval(0.5)
+        assertBothClicksDoNothing(rig, "0.5 s after the scroll")
+        rig.clock.date = scrolled.addingTimeInterval(0.99)
+        assertBothClicksDoNothing(rig, "0.99 s after the scroll")
+
+        rig.clock.date = scrolled.addingTimeInterval(1.0)
+        assertBothClicksWork(rig, "1.0 s after the scroll")
+    }
+
+    /// A move nobody was told about (no layout, no scroll, no notification) still costs the click that follows it.
+    func testM2_8_aMoveNoNotificationReachedStillRefusesTheNextClickAndGestures() throws {
+        let rig = makeOfferCard(voiceOver: true, scroll: OfferCardScroll(viewport: 400, documentHeight: 2000, cardTop: 100))
+        let iconBefore = rig.iconFrameInWindow
+
+        // Scroll the transcript with every notification the card listens to switched off, and without letting the
+        // run loop turn (no layout, no deferred sample): nothing tells the card.
+        var ancestor = rig.card.superview
+        while let view = ancestor {
+            view.postsFrameChangedNotifications = false
+            (view as? NSClipView)?.postsBoundsChangedNotifications = false
+            ancestor = view.superview
+        }
+        let clip = try XCTUnwrap(rig.scrollView).contentView
+        clip.scroll(to: NSPoint(x: 0, y: 25))
+        XCTAssertNotEqual(rig.iconFrameInWindow.minY, iconBefore.minY, "harness: the run icon moved")
+        let moved = rig.clock.date
+
+        for op in operations(rig) { op.act() }
+        rig.assertNothingHappened("for the first gesture after an unobserved move")
+        rig.clock.date = moved.addingTimeInterval(0.99)
+        for op in operations(rig) { op.act() }
+        rig.assertNothingHappened("0.99 s after an unobserved move")
+
+        rig.clock.date = moved.addingTimeInterval(1.0)
+        assertAllWorkForAPerson(rig, "1.0 s after an unobserved move", includeAccessibility: true)
+    }
+
+    func testM2_8_aCardBuiltOutOfSightInAScrollViewHasItsFirstSecondWhenItScrollsIntoView() {
+        let rig = makeOfferCard(settle: false,
+                                scroll: OfferCardScroll(viewport: 300, documentHeight: 3000, cardTop: 1500))
+        XCTAssertTrue(rig.card.hasRunControl, "harness: the offer is live")
+        rig.advance(10)
+
+        assertBothClicksDoNothing(rig, "on a card 10 s old that nobody has seen")
+
+        rig.scroll(to: 1400)
+        let seen = rig.clock.date
+        assertBothClicksDoNothing(rig, "the moment the card scrolled into view")
+        rig.clock.date = seen.addingTimeInterval(0.5)
+        assertBothClicksDoNothing(rig, "0.5 s after the card scrolled into view")
+        rig.clock.date = seen.addingTimeInterval(0.99)
+        assertBothClicksDoNothing(rig, "0.99 s after the card scrolled into view")
+
+        rig.clock.date = seen.addingTimeInterval(1.0)
+        assertBothClicksWork(rig, "1.0 s after the card scrolled into view")
+    }
+
+    func testM2_8_aCardScrolledOutOfSightAndBackHasItsFirstSecondAgain() {
+        let rig = makeOfferCard(scroll: OfferCardScroll(viewport: 300, documentHeight: 3000, cardTop: 200))
+        rig.commandClick()
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1, "harness: the card in view runs")
+        rig.sent.frames.removeAll()
+
+        rig.scroll(to: 1500)
+        rig.advance(30)
+        assertBothClicksDoNothing(rig, "while the card is out of sight")
+
+        rig.scroll(to: 0)
+        let back = rig.clock.date
+        assertBothClicksDoNothing(rig, "the moment the card is back")
+        rig.clock.date = back.addingTimeInterval(1.0)
+        assertBothClicksWork(rig, "1.0 s after the card is back")
+    }
+
+    func testM2_8_aCardThatSitsStillOnScreenKeepsRunningThroughLayoutsAndAScrollThatLeavesItWhereItIs() {
+        let rig = makeOfferCard(voiceOver: true,
+                                scroll: OfferCardScroll(viewport: 400, documentHeight: 1000, cardTop: 100))
+        rig.advance(30)
+
+        for _ in 0..<3 { rig.relayout() }
+        rig.setWidth(520)
+        rig.scroll(to: rig.scrollOffset)
+        rig.card.refresh()
+        rig.relayout()
+
+        assertAllWorkForAPerson(rig, "after layouts and a scroll that moved nothing", includeAccessibility: true)
+    }
+
+    func testM2_8_aCardThatGrowsBelowItsRunIconDoesNotStartTheFirstSecondAgain() {
+        let rig = makeOfferCard()
+        rig.commandClick()
+        rig.runs.daemonStartsLastOfferRequest(script: Fx.command)
+        rig.relayout()
+        XCTAssertEqual(rig.card.resultCardViews.count, 1, "harness: a result card grew the card")
+
+        rig.commandClick()
+
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 2, "the run icon did not move, so the next click is not held")
+    }
+
+    // A press that begins in the guard never runs, whenever it is released.
+
+    func testM2_8_aPressBegunInsideTheFirstSecondDoesNothingEvenWhenReleasedAfterIt() {
+        for (name, modifiers) in [("\u{2318}+click", NSEvent.ModifierFlags.command), ("Shift+click", .shift)] {
+            let rig = makeOfferCard(settle: false)
+            rig.setClock(secondsAfterAppearance: 0.3)
+
+            rig.down(modifiers)
+            rig.setClock(secondsAfterAppearance: 1.05)
+            rig.up(modifiers)
+
+            rig.assertNothingHappened("for a \(name) pressed at 0.3 s and released at 1.05 s")
+            XCTAssertTrue(rig.sent.refusalReports.isEmpty, name)
+        }
+    }
+
+    func testM2_8_aPressBegunAfterTheGuardAndReleasedLaterStillWorks() {
+        for (name, modifiers) in [("\u{2318}+click", NSEvent.ModifierFlags.command), ("Shift+click", .shift)] {
+            let rig = makeOfferCard(settle: false)
+            rig.setClock(secondsAfterAppearance: 1.0)
+
+            rig.down(modifiers)
+            rig.setClock(secondsAfterAppearance: 3.0)
+            rig.up(modifiers)
+
+            if modifiers == .command {
+                XCTAssertEqual(rig.sent.cardOfferStarts.count, 1, "\(name) pressed at 1.0 s and released at 3.0 s runs")
+            } else {
+                XCTAssertEqual(rig.log.reviews.count, 1, "\(name) pressed at 1.0 s and released at 3.0 s reviews")
+                XCTAssertEqual(rig.sent.anyStartCount, 0)
+            }
+        }
+    }
+
+    func testM2_8_aCardThatMovesBetweenMouseDownAndMouseUpDoesNothing() {
+        for (name, modifiers) in [("\u{2318}+click", NSEvent.ModifierFlags.command), ("Shift+click", .shift)] {
+            let rig = makeOfferCard()
+
+            rig.down(modifiers)
+            rig.moveCard(by: 40)
+            rig.up(modifiers)
+
+            rig.assertNothingHappened("for a \(name) whose card moved before the release")
+        }
+    }
+
     // MARK: M2-9 Control+click: the menu
 
     private let menuTitles = ["Copy", "Review and Run\u{2026}"]
@@ -844,5 +1091,105 @@ final class CommandOfferGestureTests: RunCommandTestCase {
         let items = try XCTUnwrap(live.card.makeMenu()).items
         XCTAssertTrue(items[0].isEnabled)
         XCTAssertTrue(items[1].isEnabled, "a live offer can be reviewed")
+    }
+
+    // MARK: M2-9 Choosing Review and Run… from the menu: the right button's release and the keyboard count
+
+    private func contextMenuEvent(_ rig: OfferCardRig, _ type: NSEvent.EventType, windowNumber: Int? = nil,
+                                  age: TimeInterval = 0) -> NSEvent {
+        let number = windowNumber ?? rig.window.windowNumber
+        let timestamp = ProcessInfo.processInfo.systemUptime - age
+        if type == .keyDown {
+            return NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: timestamp,
+                                    windowNumber: number, context: nil, characters: "\r",
+                                    charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!
+        }
+        return NSEvent.mouseEvent(with: type, location: .zero, modifierFlags: [], timestamp: timestamp,
+                                  windowNumber: number, context: nil, eventNumber: 4243, clickCount: 1,
+                                  pressure: type == .rightMouseUp ? 0 : 1)!
+    }
+
+    func testM2_9_reviewAndRunChosenByTheRightButtonsReleaseOrTheKeyboardOpensTheReviewAndReportsNothing() {
+        let cases: [(String, (OfferCardRig) -> NSEvent)] = [
+            ("right button released over the item, no window", { self.contextMenuEvent($0, .rightMouseUp, windowNumber: 0) }),
+            ("right button released, in the card's window", { self.contextMenuEvent($0, .rightMouseUp) }),
+            ("Return in the menu, no window", { self.contextMenuEvent($0, .keyDown, windowNumber: 0) }),
+            ("Return, in the card's window", { self.contextMenuEvent($0, .keyDown) }),
+            ("left button released", { self.contextMenuEvent($0, .leftMouseUp, windowNumber: 0) }),
+        ]
+        for (name, makeEvent) in cases {
+            let rig = makeOfferCard()
+            makeCurrent(makeEvent(rig))
+
+            chooseMenuItem(rig, titled: "Review and Run\u{2026}")
+
+            XCTAssertEqual(rig.log.reviews.count, 1, "\(name): opens the review")
+            XCTAssertTrue(RunViews.sameBytes(rig.log.reviews.first?.command ?? "", Fx.command), name)
+            XCTAssertTrue(rig.sent.frames.isEmpty, "\(name): sends nothing, not even a refusal report: \(rig.sent.frames)")
+        }
+    }
+
+    func testM2_9_aMenuChoiceMadeByAStaleOrASyntheticEventIsStillRefusedAndReported() {
+        let rig = makeOfferCard()
+
+        assertRefused(rig, "stale right-button release") {
+            makeCurrent(contextMenuEvent(rig, .rightMouseUp, windowNumber: 0, age: 10))
+            chooseMenuItem(rig, titled: "Review and Run\u{2026}")
+        }
+        assertRefused(rig, "stale Return") {
+            makeCurrent(contextMenuEvent(rig, .keyDown, windowNumber: 0, age: 10))
+            chooseMenuItem(rig, titled: "Review and Run\u{2026}")
+        }
+        assertRefused(rig, "right-button release while app-control runs a request") {
+            rig.asAppControl {
+                makeCurrent(contextMenuEvent(rig, .rightMouseUp, windowNumber: 0))
+                chooseMenuItem(rig, titled: "Review and Run\u{2026}")
+            }
+        }
+        assertRefused(rig, "Return while app-control runs a request") {
+            rig.asAppControl {
+                makeCurrent(contextMenuEvent(rig, .keyDown, windowNumber: 0))
+                chooseMenuItem(rig, titled: "Review and Run\u{2026}")
+            }
+        }
+        XCTAssertEqual(rig.sent.refusalReports, [.menu, .menu, .menu, .menu])
+    }
+
+    func testM2_9_aKeyStampedByAppControlOrOfAnotherWindowDoesNotChooseReviewAndRun() throws {
+        let rig = makeOfferCard()
+        let snapshot = try XCTUnwrap(rig.card.currentSnapshot())
+        let other = makeHostWindow()
+
+        assertRefused(rig, "a stamped Return") {
+            let stamped = rig.key(36, "\r", appControl: true)
+            XCTAssertFalse(rig.card.performReview(snapshot, event: stamped, fromMenu: true))
+        }
+        assertRefused(rig, "a Return typed in another window") {
+            let event = contextMenuEvent(rig, .keyDown, windowNumber: other.windowNumber)
+            XCTAssertFalse(rig.card.performReview(snapshot, event: event, fromMenu: true))
+        }
+    }
+
+    func testM2_9_aRightButtonReleaseIsNoGestureForRunNowOrForAReviewThatDidNotComeFromTheMenu() throws {
+        let rig = makeOfferCard()
+        let snapshot = try XCTUnwrap(rig.card.currentSnapshot())
+
+        assertRefused(rig, "run now by a right-button release") {
+            let event = contextMenuEvent(rig, .rightMouseUp)
+            XCTAssertFalse(rig.card.performRunNow(snapshot, event: event))
+        }
+        assertRefused(rig, "review, not from the menu, by a right-button release") {
+            let event = contextMenuEvent(rig, .rightMouseUp)
+            XCTAssertFalse(rig.card.performReview(snapshot, event: event))
+        }
+    }
+
+    func testM2_9_theMenuIsStillCopyAndReviewAndRunAndHasNoRunNow() throws {
+        let rig = makeOfferCard()
+
+        let menu = try XCTUnwrap(rig.card.makeMenu())
+
+        XCTAssertEqual(menu.items.map(\.title), menuTitles)
+        XCTAssertFalse(menu.items.contains { $0.title.localizedCaseInsensitiveContains("run now") })
     }
 }

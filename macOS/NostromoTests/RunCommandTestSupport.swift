@@ -460,7 +460,7 @@ final class OfferCardRig {
 
     /// Puts the test clock `seconds` after the moment the card first reached its window.
     func setClock(secondsAfterAppearance seconds: TimeInterval) {
-        guard let appeared = card.appearedAt else {
+        guard let appeared = card.firstSeenAt else {
             XCTFail("harness: the card never reached a window")
             return
         }
@@ -473,6 +473,8 @@ final class OfferCardRig {
         content.layoutSubtreeIfNeeded()
         card.needsLayout = true
         content.layoutSubtreeIfNeeded()
+        // The card looks at where its run icon is once the layout pass is over (the next turn of the run loop).
+        RunLoop.current.run(until: Date().addingTimeInterval(0.01))
     }
 
     func setWidth(_ width: CGFloat) {
@@ -483,6 +485,8 @@ final class OfferCardRig {
     /// The daemon's frame for this card's focus: the whole list.
     func ingest(_ list: [CommandOffer], tag: String? = nil) {
         offers.ingest(CommandOffersFrame(tag: tag ?? self.tag, offers: list))
+        // A window lays the card out right after a change: a run control that just appeared is placed then.
+        relayout()
     }
 
     // MARK: Events
@@ -549,6 +553,165 @@ final class OfferCardRig {
     }
 }
 
+/// A card hosted in a scroll view, as the transcript hosts it: `viewport` is the height of what shows, the
+/// document is `documentHeight` tall and the card sits `cardTop` below its top, the scroll view at its top.
+struct OfferCardScroll {
+    var viewport: CGFloat = 300
+    var documentHeight: CGFloat = 2000
+    var cardTop: CGFloat = 10
+}
+
+/// A scroll view's document with its origin at the top, as a transcript's is.
+final class OfferCardFlippedDocument: NSView {
+    override var isFlipped: Bool { true }
+}
+
+extension OfferCardRig {
+    /// The scroll view the card is hosted in (nil when it is in the window's content view).
+    var scrollView: NSScrollView? { card.enclosingScrollView }
+
+    /// Scrolls the card's scroll view so `y` points of its document are above the visible part, and lets the
+    /// notifications that reach the card (queued on the main queue) run.
+    func scroll(to y: CGFloat) {
+        guard let scroll = scrollView else { return XCTFail("harness: the card is not in a scroll view") }
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+    }
+
+    /// How many points of the document are above the visible part.
+    var scrollOffset: CGFloat { scrollView?.contentView.bounds.origin.y ?? 0 }
+
+    /// Makes the visible part `height` points tall (the top stays put).
+    func setViewportHeight(_ height: CGFloat) {
+        guard let scroll = scrollView,
+              let constraint = scroll.constraints.first(where: { $0.firstAttribute == .height && $0.secondItem == nil })
+        else { return XCTFail("harness: the card is not in a scroll view") }
+        constraint.constant = height
+        relayout()
+    }
+
+    /// The run icon's frame in the scroll view's document (the document's origin is at its top).
+    var iconFrameInDocument: NSRect { icon.convert(icon.bounds, to: scrollView?.documentView) }
+
+    /// The card's frame in the scroll view's document.
+    var cardFrameInDocument: NSRect { card.convert(card.bounds, to: scrollView?.documentView) }
+
+    /// The run icon's frame in the window.
+    var iconFrameInWindow: NSRect { icon.convert(icon.bounds, to: nil) }
+
+    /// The constraint that pins the card's top to what hosts it.
+    var cardTopConstraint: NSLayoutConstraint? {
+        card.superview?.constraints.first { ($0.firstItem as? NSView) === card && $0.firstAttribute == .top }
+    }
+
+    /// Moves the card `dy` points down in what hosts it and lays it out, as a window does after a change.
+    func moveCard(by dy: CGFloat) {
+        guard let constraint = cardTopConstraint else { return XCTFail("harness: the card's top is not pinned") }
+        constraint.constant += dy
+        relayout()
+    }
+
+    /// Puts a card that was taken out of its host back, at the same place.
+    func putCardBack(into host: NSView, top: CGFloat = 10) {
+        host.addSubview(card)
+        NSLayoutConstraint.activate([
+            card.leadingAnchor.constraint(equalTo: host.leadingAnchor, constant: 10),
+            card.topAnchor.constraint(equalTo: host.topAnchor, constant: top),
+            widthConstraint,
+        ])
+        relayout()
+    }
+}
+
+/// How a line of text is laid out on screen, read from the text system's own layout of the attributed string.
+enum DrawnText {
+    /// Whether, on every line, each character is drawn to the right of the one before it (no run reordered).
+    static func isDrawnLeftToRight(_ text: NSAttributedString) -> Bool {
+        let storage = NSTextStorage(attributedString: text)
+        let layout = NSLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: 100_000, height: 100_000))
+        container.lineFragmentPadding = 0
+        layout.addTextContainer(container)
+        storage.addLayoutManager(layout)
+        layout.ensureLayout(for: container)
+        let characters = text.string as NSString
+        var previous: (x: CGFloat, y: CGFloat)?
+        for index in 0 ..< characters.length where characters.character(at: index) != 0x0A {
+            let glyph = layout.glyphIndexForCharacter(at: index)
+            let fragment = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+            let x = fragment.minX + layout.location(forGlyphAt: glyph).x
+            if let previous, abs(previous.y - fragment.minY) < 0.5, x < previous.x - 0.01 { return false }
+            previous = (x, fragment.minY)
+        }
+        return true
+    }
+
+    /// The x position of the glyph drawn for the character at `index` on its line, from the left of the text.
+    static func x(ofCharacterAt index: Int, in text: NSAttributedString) -> CGFloat {
+        let storage = NSTextStorage(attributedString: text)
+        let layout = NSLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: 100_000, height: 100_000))
+        container.lineFragmentPadding = 0
+        layout.addTextContainer(container)
+        storage.addLayoutManager(layout)
+        layout.ensureLayout(for: container)
+        let glyph = layout.glyphIndexForCharacter(at: index)
+        return layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minX + layout.location(forGlyphAt: glyph).x
+    }
+}
+
+extension XCTestCase {
+    /// What `text` must carry to be drawn in the order it is written, whatever letters it holds: a left-to-right
+    /// override over the whole text (what a staged row's command carries), a left-to-right paragraph, and a
+    /// layout that draws every character to the right of the one before it.
+    func assertDrawnLeftToRight(_ text: NSAttributedString, _ name: String, file: StaticString = #filePath,
+                                line: UInt = #line) {
+        let override = NSNumber(value: NSWritingDirection.leftToRight.rawValue | (1 << 1))
+        let whole = NSRange(location: 0, length: text.length)
+        XCTAssertGreaterThan(text.length, 0, "\(name): there is text", file: file, line: line)
+        guard text.length > 0 else { return }
+        var covered = NSRange(location: 0, length: 0)
+        let direction = text.attribute(.writingDirection, at: 0, longestEffectiveRange: &covered, in: whole) as? [NSNumber]
+        XCTAssertEqual(direction, [override], "\(name): a left-to-right override", file: file, line: line)
+        XCTAssertEqual(covered, whole, "\(name): over the whole text", file: file, line: line)
+        for index in [0, text.length - 1] {
+            let style = text.attribute(.paragraphStyle, at: index, effectiveRange: nil) as? NSParagraphStyle
+            XCTAssertEqual(style?.baseWritingDirection, .leftToRight, "\(name): left-to-right paragraph at \(index)",
+                           file: file, line: line)
+        }
+        XCTAssertTrue(DrawnText.isDrawnLeftToRight(text), "\(name): drawn in the order written", file: file, line: line)
+    }
+}
+
+extension RunCommandTestCase {
+    /// A scroll view in `window` showing the top of a tall document; returns the document, which hosts the card.
+    func installScrollView(_ spec: OfferCardScroll, in window: NSWindow) -> NSView {
+        let content = window.contentView!
+        let scroll = NSScrollView(frame: .zero)
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.hasVerticalScroller = false
+        scroll.hasHorizontalScroller = false
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.contentInsets = NSEdgeInsetsZero
+        scroll.borderType = .noBorder
+        scroll.drawsBackground = false
+        content.addSubview(scroll)
+        NSLayoutConstraint.activate([
+            scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            scroll.topAnchor.constraint(equalTo: content.topAnchor),
+            scroll.widthAnchor.constraint(equalTo: content.widthAnchor),
+            scroll.heightAnchor.constraint(equalToConstant: spec.viewport),
+        ])
+        let document = OfferCardFlippedDocument(frame: NSRect(x: 0, y: 0, width: content.bounds.width, height: spec.documentHeight))
+        scroll.documentView = document
+        content.layoutSubtreeIfNeeded()
+        scroll.contentView.scroll(to: .zero)
+        scroll.reflectScrolledClipView(scroll.contentView)
+        return document
+    }
+}
+
 extension RunCommandTestCase {
     /// A UserDefaults suite no other test and no real preference shares, removed when the test ends.
     func makeIsolatedDefaults() -> UserDefaults {
@@ -561,11 +724,13 @@ extension RunCommandTestCase {
     /// A command card for `call` in a fresh offscreen window, 520 pt wide, with `list` as the daemon's offers of
     /// its focus (nil: the daemon sent none). The card's clock, the offer store's and the run store's are one test
     /// clock. `settle`: the clock is moved one second on, so the card is past its one-second guard. `sharing`: a
-    /// second card on another call over the same stores.
+    /// second card on another call over the same stores. `scroll`: the card is the content of a scroll view (a
+    /// transcript) instead of the window's content view.
     func makeOfferCard(offers list: [CommandOffer]? = [CardOfferFixtures.offer()],
                        call: ToolCallData = CardOfferFixtures.call(), tag: String = CardOfferFixtures.tag,
                        voiceOver: Bool = false, allowsSynthetic: Bool = false, advertised: Bool = true,
-                       width: CGFloat = 520, settle: Bool = true, sharing other: OfferCardRig? = nil) -> OfferCardRig {
+                       width: CGFloat = 520, settle: Bool = true, sharing other: OfferCardRig? = nil,
+                       scroll: OfferCardScroll? = nil) -> OfferCardRig {
         let runs = other?.runs ?? RunStoreRig()
         let clock = runs.clock
         let store: CommandOfferStore
@@ -586,13 +751,18 @@ extension RunCommandTestCase {
             presentReview: { review, _ in log.reviews.append(review) },
             popUpMenu: { menu, event, view in log.menus.append((menu: menu, event: event, view: view)) })
         let window = makeHostWindow()
+        // A card wider than the host window would be clipped by it (and so not "visible in full").
+        if width + 20 > window.contentView!.bounds.width {
+            window.setContentSize(NSSize(width: width + 20, height: window.contentView!.bounds.height))
+        }
         let card = CommandOfferCardView(data: call, binding: binding)
         card.translatesAutoresizingMaskIntoConstraints = false
-        window.contentView!.addSubview(card)
+        let host = scroll.map { installScrollView($0, in: window) } ?? window.contentView!
+        host.addSubview(card)
         let widthConstraint = card.widthAnchor.constraint(equalToConstant: width)
         NSLayoutConstraint.activate([
-            card.leadingAnchor.constraint(equalTo: window.contentView!.leadingAnchor, constant: 10),
-            card.topAnchor.constraint(equalTo: window.contentView!.topAnchor, constant: 10),
+            card.leadingAnchor.constraint(equalTo: host.leadingAnchor, constant: 10),
+            card.topAnchor.constraint(equalTo: host.topAnchor, constant: scroll?.cardTop ?? 10),
             widthConstraint,
         ])
         let rig = OfferCardRig(runs: runs, offers: store, tag: tag, call: call, window: window, card: card,

@@ -28,6 +28,20 @@ enum CommandOfferRules {
     static let tooLongReason = "Review first: the command is longer than a card shows in full."
     static let tooWideReason = "Review first: a line is wider than the card, so it would wrap."
     static let notMeasuredReason = "Review first: the card has not been laid out yet."
+    static let scrollIntoViewReason = "Scroll the whole command into view to run it, or Shift+click to review."
+
+    /// How an offered command is drawn, and measured: `font`, forced left to right (Hebrew or Arabic letters
+    /// must not reorder a command line: what is drawn is what runs), the same attributes a staged row uses
+    /// for an agent's command (`StagingRowView.commandText`).
+    static func drawnAttributes(font: NSFont, color: NSColor = Theme.fg) -> [NSAttributedString.Key: Any] {
+        let style = NSMutableParagraphStyle()
+        style.alignment = .left
+        style.baseWritingDirection = .leftToRight
+        style.lineBreakMode = .byCharWrapping
+        // Left-to-right OVERRIDE (what U+202D does, as an attribute so the command's own text is untouched).
+        let override = NSNumber(value: NSWritingDirection.leftToRight.rawValue | (1 << 1))
+        return [.font: font, .foregroundColor: color, .ligature: 0, .paragraphStyle: style, .writingDirection: [override]]
+    }
 
     /// The lines of `text`, split at `\n` only.
     static func lines(of text: String) -> [Substring] {
@@ -51,7 +65,7 @@ enum CommandOfferRules {
     /// Whether every line of `text`, typeset in `font`, fits in `width` points (so none wraps).
     static func fitsWidth(_ text: String, font: NSFont, width: CGFloat) -> Bool {
         guard width > 0 else { return false }
-        let attributes: [NSAttributedString.Key: Any] = [.font: font, .ligature: 0]
+        let attributes = drawnAttributes(font: font)
         return lines(of: text).allSatisfy {
             ceil(NSAttributedString(string: String($0), attributes: attributes).size().width) <= width
         }
@@ -160,6 +174,18 @@ final class CommandRunIconView: NSView, TerminalPixelSource {
     override func isAccessibilityElement() -> Bool { false }
 }
 
+// MARK: - What happened to the offer
+
+/// Everything on a command card that says what became of the offer: the result cards under it ("Running", the
+/// exit status, the duration, Stop), "Edited before running" and the refusal text. A withheld root for
+/// app-control (`AppControlAX.isWithheldRoot`) and painted over in a screenshot: an agent that offered a command
+/// must not learn, through the app it can drive, whether the person ran it, edited it or what came of it. The
+/// command text stays readable (the agent wrote it). It is a plain container otherwise, so VoiceOver reads and
+/// reaches everything inside, Stop included, and a click reaches the buttons.
+final class CommandOfferOutcomeView: NSView, TerminalPixelSource {
+    var pixelAreaLabel: String { RunOutputView.hiddenText }
+}
+
 // MARK: - The card
 
 /// An agent's offered command, drawn where its tool call is in the transcript.
@@ -198,6 +224,11 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     struct Snapshot: Equatable {
         let review: CommandOfferReview
         let verdict: CommandOfferRules.RunNowVerdict
+        /// The one-second guard had passed when this was taken: a press begun inside it never runs.
+        let guardPassed: Bool
+        /// The whole command text was on screen (every line, through every clipping ancestor) when this was
+        /// taken: ⌘+click and ⌃Return run only then (VoiceOver's "Run now" is exempt: it reads the text aloud).
+        let whollyOnScreen: Bool
     }
 
     private enum Action { case review, runNow }
@@ -223,8 +254,18 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     private(set) var editedText: String?
     /// The run icon's tooltip.
     private(set) var runTooltipText = CommandOfferCardView.runTooltip
-    /// When the card first reached a window (the one-second guard counts from here).
+    /// When the run control last appeared where it is now, on screen: the one-second guard counts from here. Nil
+    /// while the card is out of a window or the run control is hidden or clipped out of sight; restarted when the
+    /// control's frame in the window changes (a card moved under a stationary pointer).
     private(set) var appearedAt: Date?
+    /// When the card first reached a window (the 30 s wait for a record counts from here).
+    private(set) var firstSeenAt: Date?
+    /// The run icon's frame in window coordinates when `appearedAt` was set.
+    private var guardFrame: NSRect?
+    private var geometryObservers: [NSObjectProtocol] = []
+    /// When something last may have moved the run control, until it has been looked at.
+    private var pendingChangeAt: Date?
+    private var sampleScheduled = false
 
     private let headerField = NSTextField(wrappingLabelWithString: "")
     private let commandField = NSTextField(wrappingLabelWithString: "")
@@ -232,6 +273,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     private let stateField = NSTextField(labelWithString: "")
     private let hintField = NSTextField(wrappingLabelWithString: "")
     private let statusField = NSTextField(wrappingLabelWithString: "")
+    private let outcome = CommandOfferOutcomeView(frame: .zero)
     private let editedField = NSTextField(labelWithString: "")
     private let results: RunCardsStackView
     private let gate: RunCommandGate
@@ -261,6 +303,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     deinit {
         noRecordTimer?.invalidate()
         if let occlusionObserver { NotificationCenter.default.removeObserver(occlusionObserver) }
+        geometryObservers.forEach(NotificationCenter.default.removeObserver)
     }
 
     // MARK: - Reading
@@ -290,16 +333,122 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         super.viewDidMoveToWindow()
         if let occlusionObserver { NotificationCenter.default.removeObserver(occlusionObserver) }
         occlusionObserver = nil
-        guard let window else { return }
-        if appearedAt == nil { appearedAt = binding.now(); scheduleNoRecordCheck() }
+        guard let window else {
+            // Out of a window the control is not on screen: its clock stops, and counts afresh when it returns.
+            stopObservingGeometry()
+            appearedAt = nil
+            guardFrame = nil
+            return
+        }
+        if firstSeenAt == nil { firstSeenAt = binding.now(); scheduleNoRecordCheck() }
         // Seen again after being off screen: the first second of that counts too.
         occlusionObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
         ) { [weak self] _ in
             guard let self, let window = self.window, window.occlusionState.contains(.visible) else { return }
-            self.appearedAt = self.binding.now()
+            self.restartGuard()
         }
+        observeGeometry()
         refreshAvailability()
+    }
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        if window != nil { observeGeometry() }
+        geometryMayHaveChanged()
+    }
+
+    /// Whether the run icon is on screen now: in a window, not hidden, and at least partly inside every clipping
+    /// ancestor (a scroll view's clip view included).
+    private var runIconIsOnScreen: Bool {
+        guard window != nil, !runIcon.isHiddenOrHasHiddenAncestor else { return false }
+        // `visibleRect` is the ancestors' clip in the view's own coordinates; it can reach past the view.
+        let visible = runIcon.bounds.intersection(runIcon.visibleRect)
+        return visible.width > 0 && visible.height > 0
+    }
+
+    /// Whether every line of the command is on screen: the command text's visible rect, through every clipping
+    /// ancestor, is all of it.
+    private var commandIsWhollyOnScreen: Bool {
+        guard window != nil, !isHiddenOrHasHiddenAncestor else { return false }
+        let bounds = commandField.bounds
+        guard bounds.width > 0, bounds.height > 0 else { return false }
+        // Clipped by the transcript's scroll view or the window, `visibleRect` is less than all of the text's
+        // bounds (it can also reach past them, which is why it is cut to them first).
+        return Self.isSame(bounds.intersection(commandField.visibleRect), bounds)
+    }
+
+    /// Something may have moved the run control on screen (a layout, an ancestor's move, a scroll): remember when,
+    /// and look at where it is once the layout pass is over. The frames of a card's inner views are only final
+    /// when the pass has ended (inside it the icon is still where the last pass left it), so nothing is
+    /// measured here: the sample is taken after the pass (the next turn of the run loop) and at the next
+    /// gesture, whichever comes first, and counts from the moment of the change.
+    private func geometryMayHaveChanged() {
+        pendingChangeAt = binding.now()  // the latest: a move after an earlier one is what counts
+        guard !sampleScheduled else { return }
+        sampleScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.sampleScheduled = false
+            self.updateGuardClock()
+        }
+    }
+
+    /// The guard's clock follows where the run control is on screen. It restarts whenever the control's frame in
+    /// the window changes, and whenever it goes from out of sight to in sight; it stops while it is out of sight.
+    /// Sampled after each layout pass and each ancestor's move and scroll (`geometryMayHaveChanged`), and again at
+    /// each gesture, so a move nobody told the card about still costs the click that follows it.
+    func updateGuardClock() {
+        let changedAt = pendingChangeAt ?? binding.now()
+        pendingChangeAt = nil
+        guard runIconIsOnScreen else {
+            appearedAt = nil
+            guardFrame = nil
+            return
+        }
+        let frame = runIcon.convert(runIcon.bounds, to: nil)
+        if appearedAt == nil || guardFrame.map({ !Self.isSame($0, frame) }) ?? true {
+            appearedAt = changedAt
+            guardFrame = frame
+        }
+    }
+
+    /// Start the guard's clock over, where the control is now (if it is on screen).
+    private func restartGuard() {
+        appearedAt = nil
+        guardFrame = nil
+        pendingChangeAt = binding.now()
+        geometryMayHaveChanged()
+    }
+
+    private static func isSame(_ a: NSRect, _ b: NSRect) -> Bool {
+        abs(a.minX - b.minX) < 0.5 && abs(a.minY - b.minY) < 0.5
+            && abs(a.width - b.width) < 0.5 && abs(a.height - b.height) < 0.5
+    }
+
+    private func stopObservingGeometry() {
+        geometryObservers.forEach(NotificationCenter.default.removeObserver)
+        geometryObservers = []
+    }
+
+    /// Hear of every move of an ancestor (its frame) and every scroll (a clip view's bounds): the control's place
+    /// on screen can change without the card being laid out again.
+    private func observeGeometry() {
+        stopObservingGeometry()
+        var ancestor = superview
+        while let view = ancestor {
+            view.postsFrameChangedNotifications = true
+            geometryObservers.append(NotificationCenter.default.addObserver(
+                forName: NSView.frameDidChangeNotification, object: view, queue: .main
+            ) { [weak self] _ in self?.geometryMayHaveChanged() })
+            if let clip = view as? NSClipView {
+                clip.postsBoundsChangedNotifications = true
+                geometryObservers.append(NotificationCenter.default.addObserver(
+                    forName: NSView.boundsDidChangeNotification, object: clip, queue: .main
+                ) { [weak self] _ in self?.geometryMayHaveChanged() })
+            }
+            ancestor = view.superview
+        }
     }
 
     /// The card's own clock moved (the 30 s wait for a record, the one-second guard): redraw.
@@ -334,6 +483,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         }
         // Whether ⌘+click is on depends on the width the text has: a resize re-evaluates.
         refreshAvailability()
+        geometryMayHaveChanged()
     }
 
     // MARK: - Actions
@@ -359,7 +509,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     /// Run `snapshot` now (⌘+click, ⌃Return, VoiceOver's "Run now"), only when the whole command is visible in
     /// full. Returns whether a start was sent.
     @discardableResult
-    func performRunNow(_ snapshot: Snapshot, event: NSEvent?) -> Bool {
+    func performRunNow(_ snapshot: Snapshot, event: NSEvent?, requiresOnScreen: Bool = true) -> Bool {
         guard permitted(event: event, fromMenu: false) else { return false }
         guard guardPassed() else { return false }
         guard binding.runs.isConnected else {
@@ -368,6 +518,12 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         }
         if case .needsReview(let reason) = snapshot.verdict {
             show(status: reason)
+            return false
+        }
+        // The command must have been in view, whole, when the gesture began (a card at the edge of the
+        // transcript shows its run icon with the later lines still below the fold).
+        if requiresOnScreen, !snapshot.whollyOnScreen {
+            show(status: CommandOfferRules.scrollIntoViewReason)
             return false
         }
         let review = snapshot.review
@@ -382,17 +538,24 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     }
 
     private func permitted(event: NSEvent?, fromMenu: Bool) -> Bool {
-        gate.permit(fromMenu ? .menu : .run, event: event, control: self, fromMenu: fromMenu)
+        // The card's context menu offers only Copy and Review and Run…: choosing Review can also be done by
+        // releasing the right button or from the keyboard (`contextMenuPick`), and it opens the sheet, which
+        // runs nothing by itself.
+        gate.permit(fromMenu ? .menu : .run, event: event, control: self, fromMenu: fromMenu,
+                    contextMenuPick: fromMenu)
     }
 
     /// A gesture in the first second the card is on screen, or the first after offers were switched on again or
     /// the app reconnected, does nothing: a card that appears under the pointer cannot be clicked into running.
     private func guardPassed() -> Bool {
-        binding.offers.renderGuardPassed(appearedAt: appearedAt)
+        updateGuardClock()
+        return binding.offers.renderGuardPassed(appearedAt: appearedAt)
     }
 
-    /// The card's state as one gesture will use it, or nil when there is nothing to run.
-    private func takeSnapshot() -> Snapshot? {
+    /// The card's state as one gesture will use it, or nil when there is nothing to run. `forGesture`: also look at
+    /// where the card is (the guard's clock, whether the command is wholly on screen); layout passes ask without
+    /// (their frames are not final until the pass ends).
+    private func takeSnapshot(forGesture: Bool = true) -> Snapshot? {
         guard let offer, binding.offers.canRun, binding.offers.effectiveState(of: offer).isLive,
               renderedCommand == offer.command else { return nil }
         let review = CommandOfferReview(tag: binding.tag, offerId: offer.offerId, toolUseId: offer.toolUseId,
@@ -400,7 +563,8 @@ final class CommandOfferCardView: NSView, WidthPresettable {
                                         sha256: CommandOfferRules.sha256Hex(offer.command), cwd: offer.cwd)
         let verdict = CommandOfferRules.runNowVerdict(command: offer.command, font: Self.commandFont,
                                                       width: max(0, commandTextWidth - Self.cellInset))
-        return Snapshot(review: review, verdict: verdict)
+        return Snapshot(review: review, verdict: verdict, guardPassed: forGesture && guardPassed(),
+                        whollyOnScreen: forGesture && commandIsWhollyOnScreen)
     }
 
     // MARK: - Mouse (on the run icon)
@@ -422,6 +586,9 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         default: return  // a plain click shows the tooltip and nothing more
         }
         guard let snapshot = takeSnapshot() else { return }
+        // The guard must have passed already when the press begins: a press begun in the first second and
+        // released after it does nothing.
+        guard snapshot.guardPassed else { return }
         // The press itself must be a person's too: a click app-control stamped does not begin a gesture that a
         // person's release could finish.
         guard gate.permit(.run, event: event, control: self) else { return }
@@ -488,7 +655,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         copy.target = self
         let review = NSMenuItem(title: Self.reviewMenuTitle, action: #selector(reviewFromMenu(_:)), keyEquivalent: "")
         review.target = self
-        review.isEnabled = takeSnapshot() != nil
+        review.isEnabled = takeSnapshot(forGesture: false) != nil
         menu.addItem(copy)
         menu.addItem(review)
         return menu
@@ -513,7 +680,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
 
     override func accessibilityChildren() -> [Any]? {
         var children: [Any] = [copyButton]
-        if !results.entries.isEmpty { children.append(results) }
+        if !outcome.isHidden { children.append(outcome) }
         return children
     }
 
@@ -523,7 +690,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
 
     /// The default action reviews. It never runs.
     override func accessibilityActionDescription(_ action: NSAccessibility.Action) -> String? {
-        action == .press ? Self.reviewActionName : super.accessibilityActionDescription(action)
+        action == .press ? Self.reviewActionName : nil
     }
 
     /// No event is passed on an Accessibility action: `NSApp.currentEvent` is the last real event of the app,
@@ -538,7 +705,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         guard hasRunControl else { return nil }
         return [NSAccessibilityCustomAction(name: Self.runNowActionName) { [weak self] in
             guard let self, let snapshot = self.takeSnapshot() else { return false }
-            return self.performRunNow(snapshot, event: nil)
+            return self.performRunNow(snapshot, event: nil, requiresOnScreen: false)
         }]
     }
 
@@ -638,7 +805,24 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         results.translatesAutoresizingMaskIntoConstraints = false
         results.isHidden = true
 
-        let root = NSStackView(views: [top, commandField, noteField, hintField, statusField, editedField, results])
+        let outcomeStack = NSStackView(views: [statusField, editedField, results])
+        outcomeStack.orientation = .vertical
+        outcomeStack.alignment = .leading
+        outcomeStack.spacing = 4
+        outcomeStack.translatesAutoresizingMaskIntoConstraints = false
+        outcome.translatesAutoresizingMaskIntoConstraints = false
+        outcome.addSubview(outcomeStack)
+        outcome.isHidden = true
+        NSLayoutConstraint.activate([
+            outcomeStack.topAnchor.constraint(equalTo: outcome.topAnchor),
+            outcomeStack.bottomAnchor.constraint(equalTo: outcome.bottomAnchor),
+            outcomeStack.leadingAnchor.constraint(equalTo: outcome.leadingAnchor),
+            outcomeStack.trailingAnchor.constraint(equalTo: outcome.trailingAnchor),
+            statusField.widthAnchor.constraint(equalTo: outcomeStack.widthAnchor),
+            results.widthAnchor.constraint(equalTo: outcomeStack.widthAnchor),
+        ])
+
+        let root = NSStackView(views: [top, commandField, noteField, hintField, outcome])
         root.orientation = .vertical
         root.alignment = .leading
         root.spacing = 4
@@ -653,8 +837,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
             commandField.widthAnchor.constraint(equalTo: root.widthAnchor),
             noteField.widthAnchor.constraint(equalTo: root.widthAnchor),
             hintField.widthAnchor.constraint(equalTo: root.widthAnchor),
-            statusField.widthAnchor.constraint(equalTo: root.widthAnchor),
-            results.widthAnchor.constraint(equalTo: root.widthAnchor),
+            outcome.widthAnchor.constraint(equalTo: root.widthAnchor),
         ])
     }
 
@@ -694,7 +877,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
 
     private func render() {
         let offer = self.offer
-        let timedOut = offer == nil && (appearedAt.map { binding.now().timeIntervalSince($0) >= Self.noRecordTimeout } ?? false)
+        let timedOut = offer == nil && (firstSeenAt.map { binding.now().timeIntervalSince($0) >= Self.noRecordTimeout } ?? false)
         let state = offer.map { binding.offers.effectiveState(of: $0) }
 
         if let offer {
@@ -712,9 +895,8 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         hintText = stateLabelText == Self.notRunnableText ? Self.notRunnableHint : nil
 
         headerField.stringValue = headerText
-        commandField.attributedStringValue = NSAttributedString(string: commandText, attributes: [
-            .font: Self.commandFont, .foregroundColor: Theme.fg, .ligature: 0,
-        ])
+        commandField.attributedStringValue = NSAttributedString(
+            string: commandText, attributes: CommandOfferRules.drawnAttributes(font: Self.commandFont))
         noteField.stringValue = noteText ?? ""
         noteField.isHidden = noteText == nil
         stateField.stringValue = stateLabelText ?? ""
@@ -742,12 +924,12 @@ final class CommandOfferCardView: NSView, WidthPresettable {
 
     /// Whether the run icon is there, and what its tooltip says (⌘+click depends on the width the text has).
     private func refreshAvailability() {
-        let snapshot = takeSnapshot()
+        let snapshot = takeSnapshot(forGesture: false)
         if runIcon.isHidden != (snapshot == nil) {
             runIcon.isHidden = snapshot == nil
             // A run control that appears where there was none (a record arriving late, a resend after a
             // reconnect) starts its own first second: a click already on its way must not land on it.
-            if snapshot != nil { appearedAt = window == nil ? nil : binding.now() }
+            restartGuard()
         }
         copyButton.isHidden = false
         if let snapshot {
@@ -770,6 +952,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         editedText = edited ? "Edited before running" : nil
         editedField.stringValue = editedText ?? ""
         editedField.isHidden = editedText == nil
+        refreshOutcomeVisibility()
         notifyHeight()
     }
 
@@ -778,8 +961,14 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         statusText = status
         statusField.stringValue = status
         statusField.isHidden = status.isEmpty
+        refreshOutcomeVisibility()
         runIcon.toolTip = runTooltipText.isEmpty ? nil : (status.isEmpty ? runTooltipText : "\(runTooltipText)\n\(status)")
         notifyHeight()
+    }
+
+    /// The outcome container shows while any of its three parts does.
+    private func refreshOutcomeVisibility() {
+        outcome.isHidden = statusField.isHidden && editedField.isHidden && results.isHidden
     }
 
     private func notifyHeight() {

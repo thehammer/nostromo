@@ -35,6 +35,7 @@ enum AppControlAX {
     static func isWithheldRoot(_ view: NSView) -> Bool {
         view is StagingDrawerView || view is StagingConfirmContentView || view is ReviewSidePaneView
             || view is RunOutputView || view is RunCardRedactedView || view is CommandRunIconView
+            || view is CommandOfferOutcomeView
     }
 
     /// The one fixed entry a withheld region reads as.
@@ -42,7 +43,9 @@ enum AppControlAX {
         var current: NSView? = view
         while let v = current {
             if v is ReviewSidePaneView { return reviewPaneHiddenText }
-            if v is RunOutputView || v is RunCardRedactedView || v is CommandRunIconView { return runOutputHiddenText }
+            if v is RunOutputView || v is RunCardRedactedView || v is CommandRunIconView || v is CommandOfferOutcomeView {
+                return runOutputHiddenText
+            }
             current = v.superview
         }
         return stagedHiddenText

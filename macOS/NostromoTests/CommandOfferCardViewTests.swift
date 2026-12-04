@@ -433,6 +433,8 @@ final class CommandOfferCardViewTests: RunCommandTestCase {
         XCTAssertTrue(rig.card.currentSnapshot()?.verdict.isAllowed == true)
 
         rig.setWidth(CardTextMetrics.cardWidth(fitting: 20))
+        // The run icon sits at the card's trailing edge, so a resize moves it: it has its first second again.
+        rig.advance(CommandOfferStore.renderGuardInterval)
 
         XCTAssertTrue(rig.card.currentSnapshot()?.verdict.isAllowed == false, "a line that would wrap is not visible in full")
         XCTAssertTrue(rig.card.runIcon.toolTip?.contains("Review first") == true, "\(rig.card.runIcon.toolTip ?? "nil")")
@@ -444,6 +446,10 @@ final class CommandOfferCardViewTests: RunCommandTestCase {
 
         XCTAssertTrue(rig.card.currentSnapshot()?.verdict.isAllowed == true, "wide again: allowed again")
         XCTAssertEqual(rig.card.runIcon.toolTip, runTooltip)
+        // The run icon sits at the card's trailing edge, so the resize moved it: it has its first second again.
+        rig.commandClick()
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 0, "the icon moved a moment ago: not yet")
+        rig.advance(CommandOfferStore.renderGuardInterval)
         rig.commandClick()
         XCTAssertEqual(rig.sent.cardOfferStarts.count, 1, "and ⌘+click runs it")
     }
@@ -584,5 +590,200 @@ final class CommandOfferCardViewTests: RunCommandTestCase {
         XCTAssertFalse(rig.card.hasRunControl, "until the daemon sends the list again")
         rig.ingest([Fx.offer()])
         XCTAssertTrue(rig.card.hasRunControl)
+    }
+
+    // MARK: Drawn in the order written, whatever letters the command holds
+
+    private let rightToLeftCommands: [(name: String, command: String)] = [
+        ("Hebrew at both ends", "\u{05D0}bc echo \u{05EA}"),
+        ("Arabic at both ends", "\u{0627}abc \u{0645}"),
+        ("Hebrew on a later line", "echo ok\n\u{05D0}bc \u{05EA}"),
+    ]
+
+    func testTheCommandIsDrawnLeftToRightWhateverLettersItHolds() throws {
+        for (name, command) in rightToLeftCommands {
+            let rig = card(command)
+            let field = try XCTUnwrap(RunViews.label("command-offer-command", in: rig.card), name)
+
+            XCTAssertEqual(field.attributedStringValue.string, command, "\(name): the text itself is not changed")
+            assertDrawnLeftToRight(field.attributedStringValue, name)
+        }
+    }
+
+    func testWithoutTheOverrideTheTextSystemWouldDrawTheFirstHebrewLetterAtTheRight() {
+        // The check above sees reordering: the same text, with nothing forcing its direction, is drawn reversed.
+        let command = "\u{05D0}bc echo \u{05EA}"
+        let plain = NSAttributedString(string: command, attributes: [.font: CommandOfferCardView.commandFont])
+
+        XCTAssertFalse(DrawnText.isDrawnLeftToRight(plain), "harness: a plain Hebrew-first line is reordered")
+        XCTAssertGreaterThan(DrawnText.x(ofCharacterAt: 0, in: plain),
+                             DrawnText.x(ofCharacterAt: (command as NSString).length - 1, in: plain), "harness")
+    }
+
+    func testTheFirstLetterOfAHebrewCommandIsTheLeftMostThingDrawn() throws {
+        let command = "\u{05D0}bc echo \u{05EA}"
+        let rig = card(command)
+        let field = try XCTUnwrap(RunViews.label("command-offer-command", in: rig.card))
+        let drawn = field.attributedStringValue
+        let last = (command as NSString).length - 1
+
+        XCTAssertLessThan(DrawnText.x(ofCharacterAt: 0, in: drawn), DrawnText.x(ofCharacterAt: 1, in: drawn))
+        XCTAssertLessThan(DrawnText.x(ofCharacterAt: 0, in: drawn), DrawnText.x(ofCharacterAt: last, in: drawn),
+                          "the letter written first is drawn left of the one written last")
+    }
+
+    func testM2_6_rules_theCardMeasuresACommandWithTheAttributesItDrawsWith() {
+        let font = CommandOfferCardView.commandFont
+        let attributes = CommandOfferRules.drawnAttributes(font: font)
+
+        XCTAssertEqual(attributes[.font] as? NSFont, font)
+        XCTAssertEqual(attributes[.ligature] as? Int, 0)
+        XCTAssertEqual((attributes[.paragraphStyle] as? NSParagraphStyle)?.baseWritingDirection, .leftToRight)
+        let override = NSNumber(value: NSWritingDirection.leftToRight.rawValue | (1 << 1))
+        XCTAssertEqual(attributes[.writingDirection] as? [NSNumber], [override])
+        for (name, command) in rightToLeftCommands {
+            let first = String(CommandOfferRules.lines(of: command)[0])
+            let exact = ceil(NSAttributedString(string: first, attributes: attributes).size().width)
+
+            XCTAssertTrue(CommandOfferRules.fitsWidth(command, font: font, width: exact + 400), "\(name): fits when wide")
+            XCTAssertTrue(CommandOfferRules.fitsWidth(first, font: font, width: exact), "\(name): exactly as wide as drawn")
+            XCTAssertFalse(CommandOfferRules.fitsWidth(first, font: font, width: exact - 2), "\(name): a little narrower wraps")
+        }
+    }
+
+    // MARK: M2-6 Wholly on screen: ⌘+click and ⌃Return run only a command whose every line is in view
+
+    /// A card in a scroll view of height `viewport`, settled where it is (past its first second).
+    private func scrolledCard(_ command: String = Fx.lines(6), voiceOver: Bool = false,
+                              viewport: (OfferCardRig) -> CGFloat) -> OfferCardRig {
+        let rig = makeOfferCard(offers: [Fx.offer(command: command)], call: Fx.call(command: command),
+                                voiceOver: voiceOver, settle: false,
+                                scroll: OfferCardScroll(viewport: 800, documentHeight: 2000, cardTop: 20))
+        rig.setViewportHeight(viewport(rig))
+        rig.advance(CommandOfferStore.renderGuardInterval)
+        return rig
+    }
+
+    /// Only the first sliver of the command shows under the run icon; the rest is below the fold.
+    private func halfClippedCard(voiceOver: Bool = false) -> OfferCardRig {
+        scrolledCard(voiceOver: voiceOver) { $0.iconFrameInDocument.maxY + 6 }
+    }
+
+    /// Only the top of the run icon shows: the icon is in view, the whole command is not.
+    private func commandOutOfViewCard(voiceOver: Bool = false) -> OfferCardRig {
+        scrolledCard(voiceOver: voiceOver) { $0.iconFrameInDocument.minY + 6 }
+    }
+
+    func testM2_6_aCommandCutOffByTheScrollViewIsNotRunByCommandClickAndTheCardSaysToScrollIt() {
+        let rig = halfClippedCard()
+        XCTAssertTrue(rig.card.hasRunControl, "harness")
+        XCTAssertLessThan(rig.scrollView!.contentView.bounds.height, rig.cardFrameInDocument.maxY, "harness: lines are cut off")
+
+        rig.commandClick()
+
+        XCTAssertEqual(rig.sent.anyStartCount, 0, "a command with lines below the fold is not run: \(rig.sent.frames)")
+        XCTAssertEqual(rig.card.statusText, CommandOfferRules.scrollIntoViewReason)
+        XCTAssertEqual(CommandOfferRules.scrollIntoViewReason,
+                       "Scroll the whole command into view to run it, or Shift+click to review.")
+        XCTAssertTrue(rig.visibleTexts.contains(CommandOfferRules.scrollIntoViewReason), "on screen: \(rig.visibleTexts)")
+        XCTAssertTrue(rig.sent.refusalReports.isEmpty, "this is the card's own rule, not a refused gesture")
+        XCTAssertTrue(rig.log.reviews.isEmpty)
+    }
+
+    func testM2_6_aCommandCutOffByTheScrollViewIsNotRunByControlReturnEither() {
+        let rig = halfClippedCard()
+
+        rig.card.keyDown(with: rig.key(36, "\r", [.control]))
+
+        XCTAssertEqual(rig.sent.anyStartCount, 0, "\(rig.sent.frames)")
+        XCTAssertEqual(rig.card.statusText, CommandOfferRules.scrollIntoViewReason)
+    }
+
+    func testM2_6_aCommandWhollyOutOfViewWithTheRunIconInViewIsNotRunEither() {
+        let rig = commandOutOfViewCard()
+        XCTAssertTrue(rig.card.hasRunControl, "harness")
+
+        rig.commandClick()
+        rig.card.keyDown(with: rig.key(36, "\r", [.control]))
+
+        XCTAssertEqual(rig.sent.anyStartCount, 0, "\(rig.sent.frames)")
+        XCTAssertEqual(rig.card.statusText, CommandOfferRules.scrollIntoViewReason)
+    }
+
+    func testM2_6_shiftClickAndTheKeysStillReviewACommandCutOffByTheScrollView() {
+        let rig = halfClippedCard()
+
+        rig.shiftClick()
+        XCTAssertEqual(rig.log.reviews.count, 1, "Shift+click reviews")
+        rig.card.keyDown(with: rig.key(36, "\r"))
+        XCTAssertEqual(rig.log.reviews.count, 2, "Return reviews")
+        rig.card.keyDown(with: rig.key(49, " "))
+        XCTAssertEqual(rig.log.reviews.count, 3, "Space reviews")
+        XCTAssertTrue(RunViews.sameBytes(rig.log.reviews.last?.command ?? "", Fx.lines(6)), "the whole text goes to the review")
+        XCTAssertEqual(rig.sent.anyStartCount, 0)
+    }
+
+    func testM2_6_theMenusReviewAndRunStillOpensTheReviewForACommandCutOffByTheScrollView() {
+        let rig = halfClippedCard()
+        guard let item = rig.card.makeMenu()?.items.first(where: { $0.title == "Review and Run\u{2026}" }),
+              let action = item.action else { return XCTFail("no menu item") }
+        makeCurrent(rig.mouse(.leftMouseUp))
+
+        _ = NSApp.sendAction(action, to: item.target, from: item)
+
+        XCTAssertEqual(rig.log.reviews.count, 1)
+        XCTAssertEqual(rig.sent.anyStartCount, 0)
+    }
+
+    func testM2_6_scrollingTheWholeCommandIntoViewMakesCommandClickAndControlReturnRunIt() {
+        let rig = halfClippedCard()
+        rig.commandClick()
+        XCTAssertEqual(rig.sent.anyStartCount, 0, "harness: refused while cut off")
+        XCTAssertEqual(rig.card.statusText, CommandOfferRules.scrollIntoViewReason, "harness")
+
+        rig.setViewportHeight(rig.cardFrameInDocument.maxY + 20)
+        rig.commandClick()
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1, "\u{2318}+click runs once the whole command shows")
+        XCTAssertEqual(rig.card.statusText, "", "and the reason is gone")
+
+        rig.card.keyDown(with: rig.key(36, "\r", [.control]))
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 2, "\u{2303}Return runs too")
+        XCTAssertEqual(rig.sent.cardOfferStarts.last?.gesture, .cmdRun)
+        XCTAssertTrue(rig.sent.refusalReports.isEmpty)
+    }
+
+    func testM2_6_aCommandWhollyInAScrollViewRunsByCommandClickAndControlReturn() {
+        let rig = scrolledCard { $0.cardFrameInDocument.maxY + 40 }
+
+        rig.commandClick()
+        rig.card.keyDown(with: rig.key(36, "\r", [.control]))
+
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 2, "\(rig.sent.frames)")
+        XCTAssertEqual(rig.card.statusText, "")
+    }
+
+    func testM2_6_aCardTabbedToWithNoneOfItInViewDoesNotRunByControlReturn() {
+        let rig = makeOfferCard(settle: false,
+                                scroll: OfferCardScroll(viewport: 300, documentHeight: 3000, cardTop: 1500))
+        XCTAssertTrue(rig.window.makeFirstResponder(rig.card), "harness: the card has the keyboard")
+        rig.advance(30)
+
+        rig.card.keyDown(with: rig.key(36, "\r", [.control]))
+
+        XCTAssertEqual(rig.sent.anyStartCount, 0, "\(rig.sent.frames)")
+    }
+
+    func testM2_6_aCardPartlyBelowTheWindowEdgeIsNotRunByCommandClick() {
+        // No scroll view: the window itself clips the card (a short window, the card at its bottom edge).
+        let rig = makeOfferCard(offers: [Fx.offer(command: Fx.lines(6))], call: Fx.call(command: Fx.lines(6)),
+                                settle: false)
+        rig.window.setContentSize(NSSize(width: 700, height: 80))
+        rig.relayout()
+        rig.advance(CommandOfferStore.renderGuardInterval)
+        XCTAssertLessThan(rig.window.contentView!.bounds.height, rig.card.frame.height + 10, "harness: the card is cut by the window")
+
+        rig.commandClick()
+
+        XCTAssertEqual(rig.sent.anyStartCount, 0, "\(rig.sent.frames)")
     }
 }
