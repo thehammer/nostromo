@@ -1020,11 +1020,20 @@
 		RT000000000000000000063 /* PerriTicketControlRenderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = RT000000000000000000062 /* PerriTicketControlRenderTests.swift */; };
 		RT000000000000000000065 /* GitHubSignedOut404HintTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = RT000000000000000000064 /* GitHubSignedOut404HintTests.swift */; };
 		RC00000000000000000A0001 /* RunCommandWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = RC00000000000000000F0001 /* RunCommandWire.swift */; };
+		C0FA00000000000000A00002 /* CommandOffersWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FA00000000000000F00001 /* CommandOffersWire.swift */; };
 		RC00000000000000000T0001 /* RunCommandWire.swift in TestSources */ = {isa = PBXBuildFile; fileRef = RC00000000000000000F0001 /* RunCommandWire.swift */; };
+		C0FA00000000000000T00003 /* CommandOffersWire.swift in TestSources */ = {isa = PBXBuildFile; fileRef = C0FA00000000000000F00001 /* CommandOffersWire.swift */; };
 		RC00000000000000000A0003 /* RunCommandStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = RC00000000000000000F0003 /* RunCommandStore.swift */; };
+		C0FA00000000000000A00005 /* CommandOfferStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FA00000000000000F00004 /* CommandOfferStore.swift */; };
 		RC00000000000000000T0003 /* RunCommandStore.swift in TestSources */ = {isa = PBXBuildFile; fileRef = RC00000000000000000F0003 /* RunCommandStore.swift */; };
+		C0FA00000000000000T00006 /* CommandOfferStore.swift in TestSources */ = {isa = PBXBuildFile; fileRef = C0FA00000000000000F00004 /* CommandOfferStore.swift */; };
 		RC00000000000000000T0004 /* RunCommandWireTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = RC00000000000000000F0004 /* RunCommandWireTests.swift */; };
 		RC00000000000000000T0005 /* RunCommandStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = RC00000000000000000F0005 /* RunCommandStoreTests.swift */; };
+		C0FA00000000000000T00013 /* CommandOfferAccessibilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FA00000000000000F00012 /* CommandOfferAccessibilityTests.swift */; };
+		C0FA00000000000000T00011 /* CommandOfferGestureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FA00000000000000F00010 /* CommandOfferGestureTests.swift */; };
+		C0FA00000000000000T0000F /* CommandOfferCardViewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FA00000000000000F0000E /* CommandOfferCardViewTests.swift */; };
+		C0FA00000000000000T0000D /* CommandOfferStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FA00000000000000F0000C /* CommandOfferStoreTests.swift */; };
+		C0FA00000000000000T0000B /* CommandOffersWireTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FA00000000000000F0000A /* CommandOffersWireTests.swift */; };
 		RC00000000000000000A0006 /* RunCommandGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = RC00000000000000000F0006 /* RunCommandGate.swift */; };
 		RC00000000000000000A0021 /* RunVisibleText.swift in Sources */ = {isa = PBXBuildFile; fileRef = RC00000000000000000F0021 /* RunVisibleText.swift */; };
 		RC00000000000000000A0020 /* RunCommandField.swift in Sources */ = {isa = PBXBuildFile; fileRef = RC00000000000000000F0020 /* RunCommandField.swift */; };
@@ -1036,7 +1045,9 @@
 		RC00000000000000000A0008 /* RunCommandSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = RC00000000000000000F0008 /* RunCommandSheet.swift */; };
 		RC00000000000000000T0008 /* RunCommandSheet.swift in TestSources */ = {isa = PBXBuildFile; fileRef = RC00000000000000000F0008 /* RunCommandSheet.swift */; };
 		RC00000000000000000A0009 /* RunResultCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = RC00000000000000000F0009 /* RunResultCardView.swift */; };
+		C0FA00000000000000A00008 /* CommandOfferCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FA00000000000000F00007 /* CommandOfferCardView.swift */; };
 		RC00000000000000000T0009 /* RunResultCardView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = RC00000000000000000F0009 /* RunResultCardView.swift */; };
+		C0FA00000000000000T00009 /* CommandOfferCardView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = C0FA00000000000000F00007 /* CommandOfferCardView.swift */; };
 		RC00000000000000000T0010 /* RunCommandTestSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = RC00000000000000000F0010 /* RunCommandTestSupport.swift */; };
 		RC00000000000000000T0011 /* RunCommandSheetTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = RC00000000000000000F0011 /* RunCommandSheetTests.swift */; };
 		RC00000000000000000T0031 /* RunVisibleTextTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = RC00000000000000000F0031 /* RunVisibleTextTests.swift */; };
@@ -1747,15 +1758,23 @@
 		RT000000000000000000062 /* PerriTicketControlRenderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriTicketControlRenderTests.swift; sourceTree = "<group>"; };
 		RT000000000000000000064 /* GitHubSignedOut404HintTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitHubSignedOut404HintTests.swift; sourceTree = "<group>"; };
 		RC00000000000000000F0001 /* RunCommandWire.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunCommandWire.swift; sourceTree = "<group>"; };
+		C0FA00000000000000F00001 /* CommandOffersWire.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandOffersWire.swift; sourceTree = "<group>"; };
 		RC00000000000000000F0003 /* RunCommandStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunCommandStore.swift; sourceTree = "<group>"; };
+		C0FA00000000000000F00004 /* CommandOfferStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandOfferStore.swift; sourceTree = "<group>"; };
 		RC00000000000000000F0004 /* RunCommandWireTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunCommandWireTests.swift; sourceTree = "<group>"; };
 		RC00000000000000000F0005 /* RunCommandStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunCommandStoreTests.swift; sourceTree = "<group>"; };
+		C0FA00000000000000F00012 /* CommandOfferAccessibilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandOfferAccessibilityTests.swift; sourceTree = "<group>"; };
+		C0FA00000000000000F00010 /* CommandOfferGestureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandOfferGestureTests.swift; sourceTree = "<group>"; };
+		C0FA00000000000000F0000E /* CommandOfferCardViewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandOfferCardViewTests.swift; sourceTree = "<group>"; };
+		C0FA00000000000000F0000C /* CommandOfferStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandOfferStoreTests.swift; sourceTree = "<group>"; };
+		C0FA00000000000000F0000A /* CommandOffersWireTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandOffersWireTests.swift; sourceTree = "<group>"; };
 		RC00000000000000000F0006 /* RunCommandGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunCommandGate.swift; sourceTree = "<group>"; };
 		RC00000000000000000F0021 /* RunVisibleText.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunVisibleText.swift; sourceTree = "<group>"; };
 		RC00000000000000000F0020 /* RunCommandField.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunCommandField.swift; sourceTree = "<group>"; };
 		RC00000000000000000F0007 /* RunOutputView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunOutputView.swift; sourceTree = "<group>"; };
 		RC00000000000000000F0008 /* RunCommandSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunCommandSheet.swift; sourceTree = "<group>"; };
 		RC00000000000000000F0009 /* RunResultCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunResultCardView.swift; sourceTree = "<group>"; };
+		C0FA00000000000000F00007 /* CommandOfferCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandOfferCardView.swift; sourceTree = "<group>"; };
 		RC00000000000000000F0010 /* RunCommandTestSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunCommandTestSupport.swift; sourceTree = "<group>"; };
 		RC00000000000000000F0011 /* RunCommandSheetTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunCommandSheetTests.swift; sourceTree = "<group>"; };
 		RC00000000000000000F0031 /* RunVisibleTextTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunVisibleTextTests.swift; sourceTree = "<group>"; };
@@ -1826,8 +1845,10 @@
 				TP000000000000000000F001 /* TerminalWire.swift */,
 				TS000000000000000000F001 /* TerminalStagingWire.swift */,
 				RC00000000000000000F0001 /* RunCommandWire.swift */,
+				C0FA00000000000000F00001 /* CommandOffersWire.swift */,
 				TS000000000000000000F002 /* TerminalStagingStore.swift */,
 				RC00000000000000000F0003 /* RunCommandStore.swift */,
+				C0FA00000000000000F00004 /* CommandOfferStore.swift */,
 				TS000000000000000000F016 /* TerminalStagingStats.swift */,
 				TS000000000000000000F003 /* AgentDisplayText.swift */,
 				TP000000000000000000F002 /* TerminalSessionStore.swift */,
@@ -2113,6 +2134,7 @@
 				II000000000000000000030 /* ToolResultView.swift */,
 				TT000000000000000000010 /* ChatTurnView.swift */,
 				RC00000000000000000F0009 /* RunResultCardView.swift */,
+				C0FA00000000000000F00007 /* CommandOfferCardView.swift */,
 				ZZ0000000000000000SC0300 /* SlashCommandPicker.swift */,
 				ZZ0000000000000000MC0300 /* McpPanel.swift */,
 				ZZ0000000000000000SC0200 /* LocalCommandRecordView.swift */,
@@ -2167,6 +2189,11 @@
 				RC00000000000000000F0030 /* RunCommandFieldTests.swift */,
 				RC00000000000000000F0010 /* RunCommandTestSupport.swift */,
 				RC00000000000000000F0005 /* RunCommandStoreTests.swift */,
+				C0FA00000000000000F00012 /* CommandOfferAccessibilityTests.swift */,
+				C0FA00000000000000F00010 /* CommandOfferGestureTests.swift */,
+				C0FA00000000000000F0000E /* CommandOfferCardViewTests.swift */,
+				C0FA00000000000000F0000C /* CommandOfferStoreTests.swift */,
+				C0FA00000000000000F0000A /* CommandOffersWireTests.swift */,
 				RC00000000000000000F0004 /* RunCommandWireTests.swift */,
 				TS000000000000000000F009 /* TerminalStagingStoreTests.swift */,
 				BP000000000000000000F001 /* BudgetPostureTests.swift */,
@@ -2786,8 +2813,10 @@
 				TP000000000000000000A018 /* FollowModel.swift in Sources */,
 				TS000000000000000000A001 /* TerminalStagingWire.swift in Sources */,
 				RC00000000000000000A0001 /* RunCommandWire.swift in Sources */,
+				C0FA00000000000000A00002 /* CommandOffersWire.swift in Sources */,
 				TS000000000000000000A002 /* TerminalStagingStore.swift in Sources */,
 				RC00000000000000000A0003 /* RunCommandStore.swift in Sources */,
+				C0FA00000000000000A00005 /* CommandOfferStore.swift in Sources */,
 				TS000000000000000000A003 /* AgentDisplayText.swift in Sources */,
 				TS000000000000000000A004 /* StagingDrawerModel.swift in Sources */,
 				TS000000000000000000A005 /* StagingInsertController.swift in Sources */,
@@ -3000,6 +3029,7 @@
 				II000000000000000000031 /* ToolResultView.swift in Sources */,
 				TT000000000000000000011 /* ChatTurnView.swift in Sources */,
 				RC00000000000000000A0009 /* RunResultCardView.swift in Sources */,
+				C0FA00000000000000A00008 /* CommandOfferCardView.swift in Sources */,
 				ZZ0000000000000000SC0301 /* SlashCommandPicker.swift in Sources */,
 				ZZ0000000000000000MC0301 /* McpPanel.swift in Sources */,
 				ZZ0000000000000000SC0201 /* LocalCommandRecordView.swift in Sources */,
@@ -3117,8 +3147,10 @@
 				TP000000000000000000T025 /* FollowControlView.swift in TestSources */,
 				TS000000000000000000T001 /* TerminalStagingWire.swift in TestSources */,
 				RC00000000000000000T0001 /* RunCommandWire.swift in TestSources */,
+				C0FA00000000000000T00003 /* CommandOffersWire.swift in TestSources */,
 				TS000000000000000000T002 /* TerminalStagingStore.swift in TestSources */,
 				RC00000000000000000T0003 /* RunCommandStore.swift in TestSources */,
+				C0FA00000000000000T00006 /* CommandOfferStore.swift in TestSources */,
 				TS000000000000000000T003 /* AgentDisplayText.swift in TestSources */,
 				TS000000000000000000T004 /* StagingDrawerModel.swift in TestSources */,
 				TS000000000000000000T005 /* StagingInsertController.swift in TestSources */,
@@ -3135,6 +3167,11 @@
 				RC00000000000000000T0030 /* RunCommandFieldTests.swift in Sources */,
 				RC00000000000000000T0010 /* RunCommandTestSupport.swift in Sources */,
 				RC00000000000000000T0005 /* RunCommandStoreTests.swift in Sources */,
+				C0FA00000000000000T00013 /* CommandOfferAccessibilityTests.swift in Sources */,
+				C0FA00000000000000T00011 /* CommandOfferGestureTests.swift in Sources */,
+				C0FA00000000000000T0000F /* CommandOfferCardViewTests.swift in Sources */,
+				C0FA00000000000000T0000D /* CommandOfferStoreTests.swift in Sources */,
+				C0FA00000000000000T0000B /* CommandOffersWireTests.swift in Sources */,
 				RC00000000000000000T0004 /* RunCommandWireTests.swift in Sources */,
 				TS000000000000000000T009 /* TerminalStagingStoreTests.swift in Sources */,
 				BP000000000000000000T001 /* BudgetPostureTests.swift in TestSources */,
@@ -3424,6 +3461,7 @@
 				II000000000000000000032 /* ToolResultView.swift in TestSources */,
 				TT000000000000000000012 /* ChatTurnView.swift in TestSources */,
 				RC00000000000000000T0009 /* RunResultCardView.swift in TestSources */,
+				C0FA00000000000000T00009 /* CommandOfferCardView.swift in TestSources */,
 				ZZ0000000000000000SC0302 /* SlashCommandPicker.swift in TestSources */,
 				ZZ0000000000000000MC0302 /* McpPanel.swift in TestSources */,
 				ZZ0000000000000000SC0202 /* LocalCommandRecordView.swift in TestSources */,

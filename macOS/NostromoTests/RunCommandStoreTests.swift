@@ -396,8 +396,7 @@ final class RunCommandStoreTests: XCTestCase {
     // MARK: A run the daemon could not send whole
 
     func testARunErrorForARunNotHeldIsANoteThatItCouldNotBeLoaded() {
-        store.setPresenting(tag: "focus")  // a run of unknown focus shows with the open sheet's focus
-        store.ingest(.snapshotBegin(runs: 1))
+        store.ingest(.snapshotBegin(runs: 1))     // a run of unknown focus shows in every focus
         store.ingest(.runError(runId: "lost", code: "frame_too_large"))
         store.ingest(.snapshotEnd(delivered: 0, failed: 1))
 
@@ -415,7 +414,6 @@ final class RunCommandStoreTests: XCTestCase {
     }
 
     func testTheSameRunErrorTwiceIsOneNote() {
-        store.setPresenting(tag: "focus")
         store.ingest(.runError(runId: "lost", code: "frame_too_large"))
         store.ingest(.runError(runId: "lost", code: "frame_too_large"))
 
@@ -649,7 +647,8 @@ final class RunCommandStoreTests: XCTestCase {
 
     // An error frame names only a run id. The store remembers each run's focus from the frames that named it,
     // so the note shows in that focus (and only there) even after the run's card was dropped; a run it never
-    // heard of shows only in the focus that has the Run Command sheet open, and nowhere when none is.
+    // heard of shows as ONE neutral note in every focus's list (never a guessed focus, never nothing), whether or
+    // not a Run Command sheet is open.
 
     /// The ids of the "could not be loaded" notes `entries(forTag:)` holds for `tag`.
     private func notes(_ tag: String) -> [String] {
@@ -738,32 +737,58 @@ final class RunCommandStoreTests: XCTestCase {
         assertNoteShowsOnlyIn("A", others: ["B"], runId: "r1", "a known run while B's sheet is open")
     }
 
-    func testAnErrorForARunNeverSeenShowsInNoFocusWhenNoSheetIsOpen() {
-        store.ingest(.runError(runId: "never-seen", code: "frame_too_large"))
-
-        for tag in ["A", "B", "focus"] {
-            XCTAssertEqual(notes(tag), [], "no sheet is open: the note belongs to no focus (\(tag))")
-            XCTAssertEqual(notesWithoutAnchor(tag), [], tag)
+    /// `notes(tag)` and `notesWithoutAnchor(tag)` are exactly `[runId]` (the note once, not twice) for every focus.
+    private func assertNoteShowsOnceInEveryFocus(_ tags: [String], runId: String, _ why: String,
+                                                 file: StaticString = #filePath, line: UInt = #line) {
+        for tag in tags {
+            XCTAssertEqual(notes(tag), [runId], "\(why): one note in \(tag)", file: file, line: line)
+            XCTAssertEqual(notesWithoutAnchor(tag), [runId], "\(why): and in \(tag)'s cards with no anchor",
+                           file: file, line: line)
         }
     }
 
-    func testAnErrorForARunNeverSeenShowsOnlyInTheFocusWhoseSheetIsOpenAndHidesAgainWhenItCloses() {
+    func testAnErrorForARunNeverSeenIsOneNeutralNoteInEveryFocusWhenNoSheetIsOpen() {
+        XCTAssertNil(store.presentingTag, "harness: no sheet is open")
+
         store.ingest(.runError(runId: "never-seen", code: "frame_too_large"))
 
-        store.setPresenting(tag: "B")
-        assertNoteShowsOnlyIn("B", others: ["A"], runId: "never-seen", "B's sheet opened")
-
-        store.setPresenting(tag: nil)
-        XCTAssertEqual(notes("B"), [], "the sheet closed: the note is gone from B")
-        XCTAssertEqual(notes("A"), [])
+        assertNoteShowsOnceInEveryFocus(["A", "B", "focus", "focus-1", "focus-2"], runId: "never-seen", "no sheet open")
+        XCTAssertTrue(store.hasRuns, "a missing run is not the same as none")
     }
 
-    func testAnErrorForARunNeverSeenWhileASheetIsOpenShowsOnlyInThatFocus() {
+    func testAnErrorForARunNeverSeenShowsInEveryFocusWhetherOrNotASheetIsOpen() {
+        store.ingest(.runError(runId: "never-seen", code: "frame_too_large"))
+
+        store.setPresenting(tag: "B")
+        assertNoteShowsOnceInEveryFocus(["A", "B"], runId: "never-seen", "B's sheet opened")
+
+        store.setPresenting(tag: nil)
+        assertNoteShowsOnceInEveryFocus(["A", "B"], runId: "never-seen", "the sheet closed")
+    }
+
+    func testAnErrorForARunNeverSeenWhileASheetIsOpenStillShowsInEveryFocus() {
         store.setPresenting(tag: "B")
 
         store.ingest(.runError(runId: "never-seen", code: "frame_too_large"))
 
-        assertNoteShowsOnlyIn("B", others: ["A"], runId: "never-seen", "an error while B's sheet is open")
+        assertNoteShowsOnceInEveryFocus(["A", "B"], runId: "never-seen", "an error while B's sheet is open")
+    }
+
+    func testTheSameErrorForARunNeverSeenTwiceIsStillOneNoteInEveryFocus() {
+        store.ingest(.runError(runId: "never-seen", code: "frame_too_large"))
+        store.ingest(.runError(runId: "never-seen", code: "frame_too_large"))
+
+        assertNoteShowsOnceInEveryFocus(["focus-1", "focus-2"], runId: "never-seen", "reported twice")
+    }
+
+    func testANeverSeenRunsNoteAndAKnownRunsNoteShowWhereEachBelongs() {
+        started("r1", tag: "A")
+        store.ingest(.snapshotBegin(runs: 1))
+        store.ingest(.runError(runId: "r1", code: "frame_too_large"))
+        store.ingest(.runError(runId: "never-seen", code: "frame_too_large"))
+
+        XCTAssertEqual(Set(notes("A")), ["r1", "never-seen"], "A: its own run's note and the neutral one")
+        XCTAssertEqual(notes("B"), ["never-seen"], "B: only the neutral one")
     }
 
     func testAnErrorFrameRefreshesOnlyTheFocusOfTheRun() {
@@ -788,37 +813,37 @@ final class RunCommandStoreTests: XCTestCase {
         XCTAssertFalse(cardTags().contains { $0 == nil }, "\(changes)")
     }
 
-    func testAnErrorForARunNeverSeenAnnouncesNoCardWithoutAFocus() {
+    func testAnErrorForARunNeverSeenAnnouncesACardChangeForEveryFocus() {
         store.ingest(.runError(runId: "never-seen", code: "frame_too_large"))
 
-        XCTAssertFalse(cardTags().contains { $0 == nil }, "a card change with no focus would redraw every one: \(changes)")
+        XCTAssertTrue(changes.contains(.card(runId: "never-seen", tag: nil)),
+                      "a card change with no focus redraws every focus's list: \(changes)")
+        XCTAssertEqual(cardTags().count, 1, "once: \(changes)")
     }
 
-    func testAnErrorForARunNeverSeenRefreshesOnlyTheFocusWhoseSheetIsOpen() {
+    func testAnErrorForARunNeverSeenAnnouncesTheSameWhileASheetIsOpen() {
         store.setPresenting(tag: "B")
         changes.removeAll()
 
         store.ingest(.runError(runId: "never-seen", code: "frame_too_large"))
 
-        XCTAssertEqual(Set(cardTags().compactMap { $0 }), ["B"], "\(changes)")
-        XCTAssertFalse(cardTags().contains { $0 == nil }, "\(changes)")
+        XCTAssertTrue(changes.contains(.card(runId: "never-seen", tag: nil)), "\(changes)")
+        XCTAssertEqual(cardTags().count, 1, "\(changes)")
     }
 
-    func testOpeningAndClosingASheetRefreshesOnlyTheFociItChangesAndOnlyWhenANoteIsAffected() {
+    func testOpeningAndClosingASheetChangesNoNoteAndAnnouncesNothing() {
         changes.removeAll()
         store.setPresenting(tag: "B")
         store.setPresenting(tag: nil)
-        XCTAssertTrue(changes.isEmpty, "no note without a focus: nothing to redraw (\(changes))")
+        XCTAssertTrue(changes.isEmpty, "no note, nothing to redraw (\(changes))")
 
         store.ingest(.runError(runId: "never-seen", code: "frame_too_large"))
         changes.removeAll()
 
         store.setPresenting(tag: "B")
-        XCTAssertEqual(Set(cardTags().compactMap { $0 }), ["B"], "B shows the note now: \(changes)")
-        changes.removeAll()
         store.setPresenting(tag: nil)
-        XCTAssertEqual(Set(cardTags().compactMap { $0 }), ["B"], "B loses it again: \(changes)")
-        XCTAssertFalse(cardTags().contains { $0 == nil })
+        XCTAssertTrue(changes.isEmpty, "the neutral note shows the same with or without a sheet: \(changes)")
+        assertNoteShowsOnceInEveryFocus(["A", "B"], runId: "never-seen", "after a sheet opened and closed")
     }
 
     // MARK: Connection state

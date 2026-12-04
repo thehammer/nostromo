@@ -763,10 +763,18 @@ class AppStore: ObservableObject {
         // A person's own input feeds auto-archive (Archive Commands After I Run Them; on at every launch, memory only).
         TerminalSessionStore.shared.onPersonInput = { TerminalStagingStore.shared.personTyped(terminalId: $0, bytes: $1) }
         // The global staging switch goes to the daemon right after every Subscribe that declares `terminal_staging_ui`.
-        client.onStagingUISubscribed = { TerminalStagingStore.shared.resendGlobal() }
+        client.onStagingUISubscribed = {
+            TerminalStagingStore.shared.resendGlobal()
+            // The same Subscribe declared `command_offers_ui`: the daemon needs the offers switch too.
+            CommandOfferStore.shared.resendEnabled()
+        }
         RemoteShellStore.shared.transport = { [client] in client.sendRemoteShell($0) }
         RunCommandStore.shared.transport = { [client] in client.sendRunCommand($0) }
         RunCommandStore.shared.connectionChanged(client.connected.value)  // not connected until the first welcome
+        // Command cards for offered commands read the daemon's offers, and send the operator's switch.
+        CommandOfferStore.shared.transport = { [client] in client.sendCommandOffers($0) }
+        CommandOfferStore.shared.featureAdvertised = { [client] in client.daemonAdvertisesCommandOffers }
+        CommandOfferStore.shared.connectionChanged(client.connected.value)
         // A result card sits at the end of the focus's newest turn when the run starts.
         RunCommandStore.shared.anchorProvider = { [weak self] tag in
             self?.sessionForHealthView(tag: tag)?.turns.last?.id
@@ -811,6 +819,8 @@ class AppStore: ObservableObject {
                 TerminalStagingStore.shared.connectionChanged(connected)
                 // Run Command results are memory only: dropped with the connection, rebuilt from its snapshot.
                 RunCommandStore.shared.connectionChanged(connected)
+                // Offers are memory only too: dropped with the connection, sent again after the next Subscribe.
+                CommandOfferStore.shared.connectionChanged(connected)
                 if connected {
                     // What the New Remote Shell picker offers (read from the user's ECS data per request).
                     RemoteShellStore.shared.requestTargets()
@@ -2118,6 +2128,10 @@ class AppStore: ObservableObject {
         // Run Command: `RunCommandStore` keeps the runs; the sheet and every window's result cards show them.
         case .runCommand(let frame):
             RunCommandStore.shared.ingest(frame)
+
+        // Offered commands: `CommandOfferStore` keeps each focus's list; the command cards in the transcript read it.
+        case .commandOffers(let frame):
+            CommandOfferStore.shared.ingest(frame)
 
         // Remote shells (2c): the store keeps the vocabulary; `RemoteShellPresenter` shows the sheets.
         case .remoteShellTargets(let targets):

@@ -388,6 +388,10 @@ enum ServerMsg {
     /// A Run Command frame (`run_command_*`): local operator clients that declared `run_command_ui` only.
     case runCommand(RunCommandFrame)
 
+    /// The commands agents have offered in one focus (`command_offers`, the focus's whole list). Local operator
+    /// clients that declared `command_offers_ui` only.
+    case commandOffers(CommandOffersFrame)
+
     // ── remote shells (2c) ────────────────────────────────────────────────────
     /// What the picker offers: projects, environments, services, shell types.
     case remoteShellTargets(RemoteShellTargets)
@@ -1188,9 +1192,12 @@ class NostromodClient {
     /// The client capability that says this app shows the Run Command sheet and result cards. The daemon
     /// sends `run_command_*` frames, and honours `run_command_start`, only for a connection that declared it.
     static let runCommandUICapability = "run_command_ui"
+    /// The client capability that says this app shows command cards for offered commands. The daemon sends
+    /// `command_offers` only to a connection that declared it (running an offer also needs `run_command_ui`).
+    static let commandOffersUICapability = "command_offers_ui"
     static let operatorCapabilities = [terminalUICapability, remoteShellConfirmCapability, terminalFollowUICapability,
                                        terminalStagingUICapability, terminalStagingOnlyUICapability,
-                                       runCommandUICapability]
+                                       runCommandUICapability, commandOffersUICapability]
 
     /// Clean, unambiguous round-trip probe: no side effects, no fan-out
     /// ambiguity (unlike `session_send`, which is answered by a broadcast
@@ -1728,6 +1735,20 @@ class NostromodClient {
         return NostromodClient.supportsRunCommand(features: advertisedFeatures)
     }
 
+    /// The `welcome.features` entry that says the daemon binds and runs offered commands (`command_offers_v1`).
+    /// An older daemon ignores an offer source and would run `script` as typed text, so no offer is run without it.
+    static let commandOffersFeature = "command_offers_v1"
+
+    static func supportsCommandOffers(features: [String]?) -> Bool {
+        features?.contains(commandOffersFeature) == true
+    }
+
+    /// Whether the connection's last `welcome` advertised `command_offers_v1`.
+    var daemonAdvertisesCommandOffers: Bool {
+        sendLock.lock(); defer { sendLock.unlock() }
+        return NostromodClient.supportsCommandOffers(features: advertisedFeatures)
+    }
+
     /// Whether the daemon verified this app as the operator on the current connection (its `welcome` carried
     /// an `operator_nonce` for this socket). Run Command starts only from a verified app.
     var isOperatorVerified: Bool {
@@ -1923,6 +1944,15 @@ class NostromodClient {
 
     /// Send one Run Command frame. Dropped when not connected.
     func sendRunCommand(_ msg: RunCommandClientMessage) {
+        guard let body = msg.encoded() else { return }
+        sendLock.lock(); defer { sendLock.unlock() }
+        let curFd = fd
+        guard curFd >= 0 else { return }
+        writeFrameLocked(body, to: curFd, type: msg.wireType, tag: nil)
+    }
+
+    /// Send one offered-command frame (the operator switch). Dropped when not connected.
+    func sendCommandOffers(_ msg: CommandOffersClientMessage) {
         guard let body = msg.encoded() else { return }
         sendLock.lock(); defer { sendLock.unlock() }
         let curFd = fd
@@ -2811,6 +2841,14 @@ class NostromodClient {
                 return .runCommand(frame)
             }
             log.warning("a run_command frame did not decode (\(type, privacy: .public))")
+
+        // ── Offered commands ────────────────────────────────────────────────
+        // Never logged beyond the frame type: a frame carries commands an agent wrote.
+        case CommandOffersFrame.wireType:
+            if let frame = CommandOffersFrame.decode(raw: raw) {
+                return .commandOffers(frame)
+            }
+            log.warning("a command_offers frame did not decode")
 
         case "remote_shell_targets":
             if let m = try? decoder.decode(RemoteShellTargets.self, from: raw) {
