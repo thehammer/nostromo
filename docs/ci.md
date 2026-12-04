@@ -144,8 +144,11 @@ covers every simulator architecture.
 - **There is no dependency cache.** The Mac app has one remote package, SwiftTerm,
   pinned exactly to 1.18.0 in the project and in
   `macOS/Nostromo.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved`
-  (plus swift-argument-parser); NostromoKit is a local package with nothing to
-  fetch. A cache of the SwiftPM source checkouts was built and measured and did
+  (plus swift-argument-parser); NostromoKit fetches Hudson and, through the
+  vendored `Shared/A2UI` package, swift-collections (pinned exactly to 1.2.1). A2UI
+  is vendored (`Shared/A2UI`, see its README) rather than a package dependency: its
+  package runs a build-tool plugin, which would need `-skipPackagePluginValidation`,
+  and is a ~620 MB monorepo clone. A cache of the SwiftPM source checkouts was built and measured and did
   not help (33 s with a hit, 19-45 s without: the time is `xcodebuild` resolving
   the package graph, not the download), so it was removed. See "Measured and not
   shipped" below.
