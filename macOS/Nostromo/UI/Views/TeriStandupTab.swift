@@ -1156,8 +1156,10 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
     /// The width a row's text gets: the column, less the indent for the row's depth and the cell's insets.
     private func textWidth(forLevel level: Int) -> CGFloat {
         // The column's width is what the cells get; it follows the outline after layout (see `columnResizeObserver`).
-        let columnWidth = outline.tableColumns.first?.width ?? 0
-        let column = columnWidth > 0 ? columnWidth : outline.bounds.width
+        // Either can lag the other for a moment (a scroller appearing narrows the outline first), so take the
+        // narrower: a row is then never measured wider than it is drawn.
+        let widths = [outline.tableColumns.first?.width ?? 0, outline.bounds.width].filter { $0 > 0 }
+        let column = widths.min() ?? 0
         let width = column > 0 ? column : 400
         // Conservative: a few points more indent than the outline draws, so a row is never too short.
         let indent = CGFloat(level + 1) * Self.indentationPerLevel + 14
