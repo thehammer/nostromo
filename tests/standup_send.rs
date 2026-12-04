@@ -32,15 +32,23 @@ use nostromo::data::work::{
 };
 use nostromo::ipc::codec::{read_frame, write_frame};
 use nostromo::ipc::decisions::DecisionRegistry;
+use nostromo::ipc::device_hub::DeviceHub;
+use nostromo::ipc::devices::{DeviceKind, DeviceRegistry, Egress, SatelliteAdmin};
 use nostromo::ipc::peer_verify::{testing::FakePeerVerifier, MAC_APP_CLIENT_KIND};
-use nostromo::ipc::protocol::{ClientMsg, ServerMsg, Topic, PROTOCOL_VERSION};
+use nostromo::ipc::protocol::{ClientMsg, HelloRole, ServerMsg, Topic, PROTOCOL_VERSION};
 use nostromo::ipc::server::Server;
 use nostromo::ipc::session_manager::CLAUDE_BIN_ENV;
+use nostromo::ipc::uplink_wire::UplinkFrame;
 use nostromo::ipc::SessionManager;
+use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{broadcast, watch};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 #[allow(dead_code)]
 #[path = "support/message_fence.rs"]
@@ -743,6 +751,19 @@ async fn the_label_a_client_sends_never_becomes_part_of_the_fenced_material() {
 // SS-4: anything that is not a readable item is unknown_item and creates nothing
 // ═════════════════════════════════════════════════════════════════════════════
 
+/// A refusal for a report item speaks of the report, never of Teri's list.
+fn assert_says_report_not_teris_list<T: std::fmt::Debug>(what: &str, r: &Result<T, WorkError>) {
+    let e = r.as_ref().err().expect("a refusal");
+    assert!(
+        e.message.contains("report"),
+        "{what}: the message names the report: {e:?}"
+    );
+    assert!(
+        !e.message.contains("Teri's list"),
+        "{what}: a stand-up item is not on Teri's list: {e:?}"
+    );
+}
+
 /// Preview and both kinds of send of `id` are `unknown_item`, and nothing was started.
 async fn assert_unknown_and_nothing_created(rig: &mut Rig, id: &str, what: &str) {
     let _ = rig.frames();
@@ -751,6 +772,7 @@ async fn assert_unknown_and_nothing_created(rig: &mut Rig, id: &str, what: &str)
         is_unknown_item(&preview),
         "{what}: preview of {id}: {preview:?}"
     );
+    assert_says_report_not_teris_list(what, &preview);
     let alpha = rig.alpha();
     for (dest, cwd) in [("focus", None), ("mother_job", Some(alpha.as_path()))] {
         let sent = rig
@@ -760,6 +782,7 @@ async fn assert_unknown_and_nothing_created(rig: &mut Rig, id: &str, what: &str)
             is_unknown_item(&sent),
             "{what}: send of {id} to {dest}: {sent:?}"
         );
+        assert_says_report_not_teris_list(what, &sent);
     }
     assert_eq!(rig.created_focuses(), 0, "{what}: a focus was created");
     assert!(rig.mother_adds().is_empty(), "{what}: a job was queued");
@@ -809,7 +832,9 @@ async fn a_day_that_is_not_an_ok_report_has_no_sendable_items() {
     rig.put(&format!("{DAY}.json"), &big);
     assert_unknown_and_nothing_created(&mut rig, &id, "a too-large day").await;
 
-    // A skipped report that still carries items: only an `ok` day is sendable.
+    // The parser already drops the sections of a day that is not `ok`, so a
+    // skipped day has no items to send. (The daemon's own status check is a
+    // second guard, covered by a unit test in `src/data/standup/send.rs`.)
     rig.install("f05-skipped-with-sections.json");
     assert_unknown_and_nothing_created(&mut rig, &sid("min-1"), "a skipped day").await;
 }
@@ -1068,6 +1093,374 @@ async fn a_tcp_peer_s_preview_and_send_of_a_report_item_are_refused_and_read_no_
     assert_eq!(rig.created_focuses(), 0, "a refused send created a focus");
     assert!(!agent_ever_started("ss-tcp"));
     assert!(rig.mother_adds().is_empty());
+}
+
+// ── paired devices, satellites and routed reads ──────────────────────────────
+
+/// A daemon with a Unix socket (the Mac app) and a device WebSocket listener.
+struct Served {
+    ws_port: u16,
+    registry: Arc<DeviceRegistry>,
+    _server: Server,
+}
+
+/// The device listener keeps its activity log under `$HOME/.nostromo`: point
+/// `$HOME` at a temp dir, once per process.
+fn isolate_home() {
+    static HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
+    HOME.get_or_init(|| {
+        let dir = tempfile::tempdir().expect("tempdir for $HOME");
+        std::fs::create_dir_all(dir.path().join(".nostromo")).unwrap();
+        std::env::set_var("HOME", dir.path());
+        dir
+    });
+}
+
+fn serve(rig: &Rig) -> Served {
+    isolate_home();
+    install_work_service(rig.hub.clone());
+    let socket = rig.dir.path().join("dev.sock");
+    let decisions = Arc::new(Mutex::new(DecisionRegistry::new()));
+    let perri = rig.dir.path().join("perri-state");
+    let server = Server::bind(
+        &socket,
+        Arc::clone(&rig.sessions),
+        perri.clone(),
+        Arc::clone(&decisions),
+        Arc::new(FakePeerVerifier::always_app()),
+        false,
+        nostromo::terminal::TerminalManager::in_memory(),
+    )
+    .expect("bind unix socket");
+    let ws = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    ws.set_nonblocking(true).unwrap();
+    let ws_port = ws.local_addr().unwrap().port();
+    let ws = tokio::net::TcpListener::from_std(ws).unwrap();
+    let registry = Arc::new(
+        DeviceRegistry::load(&rig.dir.path().join("devices.json")).expect("a new registry"),
+    );
+    let hub = DeviceHub::new(
+        Arc::clone(&registry),
+        Duration::from_secs(300),
+        "127.0.0.1".into(),
+        ws_port,
+    );
+    server.bind_ws_with_limits(
+        ws,
+        hub,
+        Arc::clone(&rig.sessions),
+        perri,
+        decisions,
+        nostromo::ipc::ws::WsLimits::default(),
+    );
+    Served {
+        ws_port,
+        registry,
+        _server: server,
+    }
+}
+
+async fn ws_connect(port: u16, token: &str) -> WebSocketStream<MaybeTlsStream<TcpStream>> {
+    let mut req = format!("ws://127.0.0.1:{port}")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "Authorization",
+        HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+    );
+    tokio_tungstenite::connect_async(req)
+        .await
+        .expect("the upgrade")
+        .0
+}
+
+async fn ws_text<S>(ws: &mut WebSocketStream<S>) -> String
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    loop {
+        let next = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("timed out waiting for a frame")
+            .expect("the socket stayed open")
+            .expect("a frame");
+        match next {
+            Message::Text(t) => return t,
+            Message::Close(c) => panic!("the daemon closed the socket: {c:?}"),
+            _ => {}
+        }
+    }
+}
+
+/// The number of files the source has read once its own watcher has finished
+/// with the report just installed (so a later change is a request's doing).
+async fn settled_reads(rig: &Rig) -> u64 {
+    let mut last = rig.standup.files_read();
+    let mut stable = 0;
+    while stable < 8 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let now = rig.standup.files_read();
+        if now == last && now > 0 {
+            stable += 1;
+        } else {
+            stable = 0;
+            last = now;
+        }
+    }
+    last
+}
+
+fn preview_frame(request_id: &str, item_id: &str) -> ClientMsg {
+    ClientMsg::WorkSendPreviewRequest {
+        request_id: request_id.into(),
+        item_id: item_id.into(),
+    }
+}
+
+fn send_frame(request_id: &str, item_id: &str, agent: &str) -> ClientMsg {
+    ClientMsg::WorkSend {
+        request_id: request_id.into(),
+        item_id: item_id.into(),
+        destination: "focus".into(),
+        agent: agent.into(),
+        working_directory: None,
+        label: "x".into(),
+        instruction: "do it".into(),
+        allow_duplicate: false,
+    }
+}
+
+/// What the daemon answered for `msg`'s request id, as `(frame type, error code)`.
+fn answer_of(frame: &Value, request_id: &str) -> Option<(String, Option<String>)> {
+    let msg = if frame.get("uplink").is_some() {
+        &frame["msg"]
+    } else {
+        frame
+    };
+    if msg["request_id"] != request_id {
+        return None;
+    }
+    Some((
+        msg["type"].as_str()?.to_owned(),
+        msg["result"]["value"]["code"].as_str().map(str::to_owned),
+    ))
+}
+
+async fn expect_refused<S>(ws: &mut WebSocketStream<S>, wrap: bool, msg: ClientMsg, who: &str)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let request_id = match &msg {
+        ClientMsg::WorkSendPreviewRequest { request_id, .. }
+        | ClientMsg::WorkSend { request_id, .. } => request_id.clone(),
+        _ => unreachable!(),
+    };
+    let text = if wrap {
+        serde_json::to_string(&UplinkFrame::Client { msg }).unwrap()
+    } else {
+        serde_json::to_string(&msg).unwrap()
+    };
+    ws.send(Message::Text(text)).await.expect("send");
+    loop {
+        let frame: Value = serde_json::from_str(&ws_text(ws).await).expect("JSON");
+        if let Some((ty, code)) = answer_of(&frame, &request_id) {
+            assert!(
+                ty == "work_send_preview" || ty == "work_send_result",
+                "{who}: {frame}"
+            );
+            assert_eq!(
+                code.as_deref(),
+                Some("requires_secure_connection"),
+                "{who}: {frame}"
+            );
+            assert!(
+                !frame.to_string().contains("RM-1244"),
+                "{who}: report text in the refusal: {frame}"
+            );
+            return;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paired_device_s_preview_and_send_of_a_report_item_are_refused_and_read_no_file() {
+    let mut rig = Rig::with_report("f01-teri-structure.json").await;
+    let served = serve(&rig);
+    let id = sid(WITH_DETAILS);
+    let _ = rig.frames();
+
+    let token = served
+        .registry
+        .redeem("phone", DeviceKind::Iphone, None, None)
+        .expect("redeem")
+        .token;
+    let mut ws = ws_connect(served.ws_port, &token).await;
+    ws.send(Message::Text(
+        serde_json::to_string(&ClientMsg::Hello {
+            capabilities: vec![],
+            client_id: "phone-it".into(),
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: None,
+            role: None,
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        if ws_text(&mut ws).await.contains("\"welcome\"") {
+            break;
+        }
+    }
+    ws.send(Message::Text(serde_json::to_string(&ClientMsg::Subscribe {
+        topics: Vec::<Topic>::new(),
+        renders_decisions: false,
+        renders_approvals: false,
+        capabilities: vec![],
+        operator_nonce: None,
+        resume: Default::default(),
+        seq_epoch: None,
+    }).unwrap()))
+        .await
+        .unwrap();
+    let reads = settled_reads(&rig).await;
+
+    expect_refused(&mut ws, false, preview_frame("p-prev", &id), "paired preview").await;
+    expect_refused(&mut ws, false, send_frame("p-send", &id, "ss-paired"), "paired send").await;
+
+    assert_eq!(rig.standup.files_read(), reads, "a refused request read a report file");
+    assert_eq!(rig.created_focuses(), 0);
+    assert!(!agent_ever_started("ss-paired"));
+    assert!(rig.mother_adds().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_satellite_uplink_s_preview_and_send_of_a_report_item_are_refused_and_read_no_file() {
+    let mut rig = Rig::with_report("f01-teri-structure.json").await;
+    let served = serve(&rig);
+    let id = sid(WITH_DETAILS);
+    let _ = rig.frames();
+
+    let token = served
+        .registry
+        .redeem_with_egress(
+            "kobe",
+            DeviceKind::Satellite,
+            Some(SatelliteAdmin::RevokeOnly),
+            Some(Egress::Work),
+            None,
+        )
+        .expect("a satellite record")
+        .token;
+    let mut ws = ws_connect(served.ws_port, &token).await;
+    ws.send(Message::Text(
+        serde_json::to_string(&UplinkFrame::Client {
+            msg: ClientMsg::Hello {
+                capabilities: vec![],
+                client_id: "raw-kobe".into(),
+                protocol_version: PROTOCOL_VERSION,
+                client_kind: None,
+                role: Some(HelloRole::Satellite {
+                    host: "kobe".into(),
+                    egress: Egress::Work,
+                }),
+            },
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        let t = ws_text(&mut ws).await;
+        if serde_json::from_str::<Value>(&t).is_ok_and(|v| v["msg"]["type"] == "welcome") {
+            break;
+        }
+    }
+    ws.send(Message::Text(
+        serde_json::to_string(&UplinkFrame::Client {
+            msg: ClientMsg::Subscribe {
+        topics: Vec::<Topic>::new(),
+        renders_decisions: false,
+        renders_approvals: false,
+        capabilities: vec![],
+        operator_nonce: None,
+        resume: Default::default(),
+        seq_epoch: None,
+    },
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+    let reads = settled_reads(&rig).await;
+
+    expect_refused(&mut ws, true, preview_frame("s-prev", &id), "satellite preview").await;
+    expect_refused(&mut ws, true, send_frame("s-send", &id, "ss-sat"), "satellite send").await;
+
+    assert_eq!(rig.standup.files_read(), reads, "a refused request read a report file");
+    assert_eq!(rig.created_focuses(), 0);
+    assert!(!agent_ever_started("ss-sat"));
+    assert!(rig.mother_adds().is_empty());
+}
+
+#[test]
+fn a_routed_read_of_a_report_item_is_refused_like_a_network_peer_s() {
+    use nostromo::ipc::peer::{network_policy, NetworkPolicy};
+    // A read routed down a satellite's uplink runs under exactly the network
+    // peer policy; preview and send of a report item are not allowed to it.
+    let id = sid(WITH_DETAILS);
+    assert_eq!(
+        network_policy(&preview_frame("r-prev", &id)),
+        NetworkPolicy::Refused
+    );
+    assert_eq!(
+        network_policy(&send_frame("r-send", &id, "ss-routed")),
+        NetworkPolicy::Refused
+    );
+}
+
+// ── one item, two spellings of its id ────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_spellings_of_one_item_id_are_one_item_for_the_sent_record() {
+    let mut rig = Rig::with_report("f01-teri-structure.json").await;
+    let canonical = sid(WITH_DETAILS);
+    // `-` needs no escaping; `%2D` is another spelling of the same byte.
+    let spelled = format!("standup:{DAY}:rm%2D1244");
+    assert_ne!(canonical, spelled);
+    let _ = rig.frames();
+
+    let p = rig.preview(&spelled).await;
+    assert_eq!(p.item_id, canonical, "the preview names the canonical id");
+    assert_eq!(p.label, "RM-1244");
+
+    let first = rig
+        .send(send_req(&spelled, "focus", "ss-canon-a", None, "go"))
+        .await
+        .expect("send");
+    assert_eq!(first.kind, "created", "{first:?}");
+
+    // The same item, spelled the usual way: it already has a live focus.
+    let shown = rig.preview(&canonical).await;
+    assert_eq!(shown.existing.len(), 1, "{:?}", shown.existing);
+    let again = rig
+        .send(send_req(&canonical, "focus", "ss-canon-b", None, "go"))
+        .await
+        .expect("send");
+    assert_eq!(again.kind, "existing", "{again:?}");
+    assert_eq!(again.focus_tag, first.focus_tag);
+
+    // And the other way round: the escaped spelling sees it too.
+    let via_escape = rig.preview(&spelled).await;
+    assert_eq!(via_escape.existing.len(), 1, "{:?}", via_escape.existing);
+    let third = rig
+        .send(send_req(&spelled, "focus", "ss-canon-c", None, "go"))
+        .await
+        .expect("send");
+    assert_eq!(third.kind, "existing", "{third:?}");
+
+    assert_eq!(rig.created_focuses(), 1, "only the first send made a focus");
+    assert!(!agent_ever_started("ss-canon-b") && !agent_ever_started("ss-canon-c"));
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

@@ -102,7 +102,7 @@ async fn resolve(hub: &WorkHub, item_id: &str) -> Result<SendSubject, WorkError>
     if item_id.starts_with(standup::send::ID_PREFIX) {
         let s = standup::send::subject(item_id).await?;
         return Ok(SendSubject {
-            id: item_id.to_owned(),
+            id: s.id,
             title: s.title,
             label: s.label,
             agent: "claudia",

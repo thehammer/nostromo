@@ -1204,6 +1204,13 @@ pub const FEATURE_COMMAND_OFFERS: &str = "command_offers_v1";
 /// sent to a network peer). An older Mac ignores the new frame types.
 pub const FEATURE_STANDUP: &str = "standup_reports_v1";
 
+/// The daemon takes a `standup:<date>:<item id>` item id in
+/// `work_send_preview_request` and `work_send` (Send to agent for a report
+/// item). Advertised only when the stand-up source and the work send path are
+/// both installed; a Mac shows "Send to agent…" on report items only when it
+/// is present (an older daemon would answer `unknown_item`).
+pub const FEATURE_STANDUP_SEND: &str = "standup_send_v1";
+
 /// The optional capability advertised in `Welcome.features`: this daemon fills
 /// `SessionInfo`'s per-session activity counters (`agent_turns`,
 /// `agent_messages`, `agent_problems`, `activity_epoch`, `last_problem`).
