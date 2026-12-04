@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "report_date": "2026-12-02",
+  "status": "ok",
+  "reason": null,
+  "generated_at": "2026-12-02T09:45:00-06:00",
+  "window": {
+    "start": "2026-12-01T10:00:00-06:00",
+    "end": "2026-12-02T10:00:00-06:00"
+  },
+  "sections": [
+    {
+      "key": "l1",
+      "title": "L1",
+      "sections": [
+        {
+          "key": "l2",
+          "title": "L2",
+          "sections": [
+            {
+              "key": "l3",
+              "title": "L3",
+              "sections": [
+                {
+                  "key": "l4",
+                  "title": "L4",
+                  "items": [
+                    {
+                      "id": "fl-1",
+                      "headline": "Synthetic."
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

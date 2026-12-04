@@ -1,0 +1,34 @@
+{
+  "type": "standup_state",
+  "state": {
+    "folder": "ready",
+    "today": "2026-12-02",
+    "today_state": {
+      "kind": "failed"
+    },
+    "days": [
+      {
+        "date": "2026-12-02",
+        "outcome": "failed",
+        "has_json": true,
+        "has_md": false
+      }
+    ],
+    "latest": {
+      "date": "2026-12-02",
+      "outcome": "failed",
+      "has_md": false,
+      "digest": "e373d52986b9e8d57446534fd99aadacddf3991553535d49bb3a2d32cf83ef55",
+      "report": {
+        "status": "failed",
+        "reason": "calendar_unavailable",
+        "reason_text": "The calendar could not be read at 9:45.",
+        "generated_line": "generated 9:45 am CT",
+        "late": false,
+        "date_line": "Wed 12-2",
+        "warnings": []
+      }
+    },
+    "jira_host": "example.atlassian.net"
+  }
+}

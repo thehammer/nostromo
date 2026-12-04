@@ -1,0 +1,823 @@
+{
+  "schema_version": 1,
+  "report_date": "2026-12-02",
+  "status": "ok",
+  "reason": null,
+  "generated_at": "2026-12-02T09:45:00-06:00",
+  "window": {
+    "start": "2026-12-01T10:00:00-06:00",
+    "end": "2026-12-02T10:00:00-06:00"
+  },
+  "sections": [
+    {
+      "key": "carefeed",
+      "title": "Carefeed",
+      "items": [
+        {
+          "id": "i-0",
+          "headline": "Synthetic: item 0."
+        },
+        {
+          "id": "i-1",
+          "headline": "Synthetic: item 1."
+        },
+        {
+          "id": "i-2",
+          "headline": "Synthetic: item 2."
+        },
+        {
+          "id": "i-3",
+          "headline": "Synthetic: item 3."
+        },
+        {
+          "id": "i-4",
+          "headline": "Synthetic: item 4."
+        },
+        {
+          "id": "i-5",
+          "headline": "Synthetic: item 5."
+        },
+        {
+          "id": "i-6",
+          "headline": "Synthetic: item 6."
+        },
+        {
+          "id": "i-7",
+          "headline": "Synthetic: item 7."
+        },
+        {
+          "id": "i-8",
+          "headline": "Synthetic: item 8."
+        },
+        {
+          "id": "i-9",
+          "headline": "Synthetic: item 9."
+        },
+        {
+          "id": "i-10",
+          "headline": "Synthetic: item 10."
+        },
+        {
+          "id": "i-11",
+          "headline": "Synthetic: item 11."
+        },
+        {
+          "id": "i-12",
+          "headline": "Synthetic: item 12."
+        },
+        {
+          "id": "i-13",
+          "headline": "Synthetic: item 13."
+        },
+        {
+          "id": "i-14",
+          "headline": "Synthetic: item 14."
+        },
+        {
+          "id": "i-15",
+          "headline": "Synthetic: item 15."
+        },
+        {
+          "id": "i-16",
+          "headline": "Synthetic: item 16."
+        },
+        {
+          "id": "i-17",
+          "headline": "Synthetic: item 17."
+        },
+        {
+          "id": "i-18",
+          "headline": "Synthetic: item 18."
+        },
+        {
+          "id": "i-19",
+          "headline": "Synthetic: item 19."
+        },
+        {
+          "id": "i-20",
+          "headline": "Synthetic: item 20."
+        },
+        {
+          "id": "i-21",
+          "headline": "Synthetic: item 21."
+        },
+        {
+          "id": "i-22",
+          "headline": "Synthetic: item 22."
+        },
+        {
+          "id": "i-23",
+          "headline": "Synthetic: item 23."
+        },
+        {
+          "id": "i-24",
+          "headline": "Synthetic: item 24."
+        },
+        {
+          "id": "i-25",
+          "headline": "Synthetic: item 25."
+        },
+        {
+          "id": "i-26",
+          "headline": "Synthetic: item 26."
+        },
+        {
+          "id": "i-27",
+          "headline": "Synthetic: item 27."
+        },
+        {
+          "id": "i-28",
+          "headline": "Synthetic: item 28."
+        },
+        {
+          "id": "i-29",
+          "headline": "Synthetic: item 29."
+        },
+        {
+          "id": "i-30",
+          "headline": "Synthetic: item 30."
+        },
+        {
+          "id": "i-31",
+          "headline": "Synthetic: item 31."
+        },
+        {
+          "id": "i-32",
+          "headline": "Synthetic: item 32."
+        },
+        {
+          "id": "i-33",
+          "headline": "Synthetic: item 33."
+        },
+        {
+          "id": "i-34",
+          "headline": "Synthetic: item 34."
+        },
+        {
+          "id": "i-35",
+          "headline": "Synthetic: item 35."
+        },
+        {
+          "id": "i-36",
+          "headline": "Synthetic: item 36."
+        },
+        {
+          "id": "i-37",
+          "headline": "Synthetic: item 37."
+        },
+        {
+          "id": "i-38",
+          "headline": "Synthetic: item 38."
+        },
+        {
+          "id": "i-39",
+          "headline": "Synthetic: item 39."
+        },
+        {
+          "id": "i-40",
+          "headline": "Synthetic: item 40."
+        },
+        {
+          "id": "i-41",
+          "headline": "Synthetic: item 41."
+        },
+        {
+          "id": "i-42",
+          "headline": "Synthetic: item 42."
+        },
+        {
+          "id": "i-43",
+          "headline": "Synthetic: item 43."
+        },
+        {
+          "id": "i-44",
+          "headline": "Synthetic: item 44."
+        },
+        {
+          "id": "i-45",
+          "headline": "Synthetic: item 45."
+        },
+        {
+          "id": "i-46",
+          "headline": "Synthetic: item 46."
+        },
+        {
+          "id": "i-47",
+          "headline": "Synthetic: item 47."
+        },
+        {
+          "id": "i-48",
+          "headline": "Synthetic: item 48."
+        },
+        {
+          "id": "i-49",
+          "headline": "Synthetic: item 49."
+        },
+        {
+          "id": "i-50",
+          "headline": "Synthetic: item 50."
+        },
+        {
+          "id": "i-51",
+          "headline": "Synthetic: item 51."
+        },
+        {
+          "id": "i-52",
+          "headline": "Synthetic: item 52."
+        },
+        {
+          "id": "i-53",
+          "headline": "Synthetic: item 53."
+        },
+        {
+          "id": "i-54",
+          "headline": "Synthetic: item 54."
+        },
+        {
+          "id": "i-55",
+          "headline": "Synthetic: item 55."
+        },
+        {
+          "id": "i-56",
+          "headline": "Synthetic: item 56."
+        },
+        {
+          "id": "i-57",
+          "headline": "Synthetic: item 57."
+        },
+        {
+          "id": "i-58",
+          "headline": "Synthetic: item 58."
+        },
+        {
+          "id": "i-59",
+          "headline": "Synthetic: item 59."
+        },
+        {
+          "id": "i-60",
+          "headline": "Synthetic: item 60."
+        },
+        {
+          "id": "i-61",
+          "headline": "Synthetic: item 61."
+        },
+        {
+          "id": "i-62",
+          "headline": "Synthetic: item 62."
+        },
+        {
+          "id": "i-63",
+          "headline": "Synthetic: item 63."
+        },
+        {
+          "id": "i-64",
+          "headline": "Synthetic: item 64."
+        },
+        {
+          "id": "i-65",
+          "headline": "Synthetic: item 65."
+        },
+        {
+          "id": "i-66",
+          "headline": "Synthetic: item 66."
+        },
+        {
+          "id": "i-67",
+          "headline": "Synthetic: item 67."
+        },
+        {
+          "id": "i-68",
+          "headline": "Synthetic: item 68."
+        },
+        {
+          "id": "i-69",
+          "headline": "Synthetic: item 69."
+        },
+        {
+          "id": "i-70",
+          "headline": "Synthetic: item 70."
+        },
+        {
+          "id": "i-71",
+          "headline": "Synthetic: item 71."
+        },
+        {
+          "id": "i-72",
+          "headline": "Synthetic: item 72."
+        },
+        {
+          "id": "i-73",
+          "headline": "Synthetic: item 73."
+        },
+        {
+          "id": "i-74",
+          "headline": "Synthetic: item 74."
+        },
+        {
+          "id": "i-75",
+          "headline": "Synthetic: item 75."
+        },
+        {
+          "id": "i-76",
+          "headline": "Synthetic: item 76."
+        },
+        {
+          "id": "i-77",
+          "headline": "Synthetic: item 77."
+        },
+        {
+          "id": "i-78",
+          "headline": "Synthetic: item 78."
+        },
+        {
+          "id": "i-79",
+          "headline": "Synthetic: item 79."
+        },
+        {
+          "id": "i-80",
+          "headline": "Synthetic: item 80."
+        },
+        {
+          "id": "i-81",
+          "headline": "Synthetic: item 81."
+        },
+        {
+          "id": "i-82",
+          "headline": "Synthetic: item 82."
+        },
+        {
+          "id": "i-83",
+          "headline": "Synthetic: item 83."
+        },
+        {
+          "id": "i-84",
+          "headline": "Synthetic: item 84."
+        },
+        {
+          "id": "i-85",
+          "headline": "Synthetic: item 85."
+        },
+        {
+          "id": "i-86",
+          "headline": "Synthetic: item 86."
+        },
+        {
+          "id": "i-87",
+          "headline": "Synthetic: item 87."
+        },
+        {
+          "id": "i-88",
+          "headline": "Synthetic: item 88."
+        },
+        {
+          "id": "i-89",
+          "headline": "Synthetic: item 89."
+        },
+        {
+          "id": "i-90",
+          "headline": "Synthetic: item 90."
+        },
+        {
+          "id": "i-91",
+          "headline": "Synthetic: item 91."
+        },
+        {
+          "id": "i-92",
+          "headline": "Synthetic: item 92."
+        },
+        {
+          "id": "i-93",
+          "headline": "Synthetic: item 93."
+        },
+        {
+          "id": "i-94",
+          "headline": "Synthetic: item 94."
+        },
+        {
+          "id": "i-95",
+          "headline": "Synthetic: item 95."
+        },
+        {
+          "id": "i-96",
+          "headline": "Synthetic: item 96."
+        },
+        {
+          "id": "i-97",
+          "headline": "Synthetic: item 97."
+        },
+        {
+          "id": "i-98",
+          "headline": "Synthetic: item 98."
+        },
+        {
+          "id": "i-99",
+          "headline": "Synthetic: item 99."
+        },
+        {
+          "id": "i-100",
+          "headline": "Synthetic: item 100."
+        },
+        {
+          "id": "i-101",
+          "headline": "Synthetic: item 101."
+        },
+        {
+          "id": "i-102",
+          "headline": "Synthetic: item 102."
+        },
+        {
+          "id": "i-103",
+          "headline": "Synthetic: item 103."
+        },
+        {
+          "id": "i-104",
+          "headline": "Synthetic: item 104."
+        },
+        {
+          "id": "i-105",
+          "headline": "Synthetic: item 105."
+        },
+        {
+          "id": "i-106",
+          "headline": "Synthetic: item 106."
+        },
+        {
+          "id": "i-107",
+          "headline": "Synthetic: item 107."
+        },
+        {
+          "id": "i-108",
+          "headline": "Synthetic: item 108."
+        },
+        {
+          "id": "i-109",
+          "headline": "Synthetic: item 109."
+        },
+        {
+          "id": "i-110",
+          "headline": "Synthetic: item 110."
+        },
+        {
+          "id": "i-111",
+          "headline": "Synthetic: item 111."
+        },
+        {
+          "id": "i-112",
+          "headline": "Synthetic: item 112."
+        },
+        {
+          "id": "i-113",
+          "headline": "Synthetic: item 113."
+        },
+        {
+          "id": "i-114",
+          "headline": "Synthetic: item 114."
+        },
+        {
+          "id": "i-115",
+          "headline": "Synthetic: item 115."
+        },
+        {
+          "id": "i-116",
+          "headline": "Synthetic: item 116."
+        },
+        {
+          "id": "i-117",
+          "headline": "Synthetic: item 117."
+        },
+        {
+          "id": "i-118",
+          "headline": "Synthetic: item 118."
+        },
+        {
+          "id": "i-119",
+          "headline": "Synthetic: item 119."
+        },
+        {
+          "id": "i-120",
+          "headline": "Synthetic: item 120."
+        },
+        {
+          "id": "i-121",
+          "headline": "Synthetic: item 121."
+        },
+        {
+          "id": "i-122",
+          "headline": "Synthetic: item 122."
+        },
+        {
+          "id": "i-123",
+          "headline": "Synthetic: item 123."
+        },
+        {
+          "id": "i-124",
+          "headline": "Synthetic: item 124."
+        },
+        {
+          "id": "i-125",
+          "headline": "Synthetic: item 125."
+        },
+        {
+          "id": "i-126",
+          "headline": "Synthetic: item 126."
+        },
+        {
+          "id": "i-127",
+          "headline": "Synthetic: item 127."
+        },
+        {
+          "id": "i-128",
+          "headline": "Synthetic: item 128."
+        },
+        {
+          "id": "i-129",
+          "headline": "Synthetic: item 129."
+        },
+        {
+          "id": "i-130",
+          "headline": "Synthetic: item 130."
+        },
+        {
+          "id": "i-131",
+          "headline": "Synthetic: item 131."
+        },
+        {
+          "id": "i-132",
+          "headline": "Synthetic: item 132."
+        },
+        {
+          "id": "i-133",
+          "headline": "Synthetic: item 133."
+        },
+        {
+          "id": "i-134",
+          "headline": "Synthetic: item 134."
+        },
+        {
+          "id": "i-135",
+          "headline": "Synthetic: item 135."
+        },
+        {
+          "id": "i-136",
+          "headline": "Synthetic: item 136."
+        },
+        {
+          "id": "i-137",
+          "headline": "Synthetic: item 137."
+        },
+        {
+          "id": "i-138",
+          "headline": "Synthetic: item 138."
+        },
+        {
+          "id": "i-139",
+          "headline": "Synthetic: item 139."
+        },
+        {
+          "id": "i-140",
+          "headline": "Synthetic: item 140."
+        },
+        {
+          "id": "i-141",
+          "headline": "Synthetic: item 141."
+        },
+        {
+          "id": "i-142",
+          "headline": "Synthetic: item 142."
+        },
+        {
+          "id": "i-143",
+          "headline": "Synthetic: item 143."
+        },
+        {
+          "id": "i-144",
+          "headline": "Synthetic: item 144."
+        },
+        {
+          "id": "i-145",
+          "headline": "Synthetic: item 145."
+        },
+        {
+          "id": "i-146",
+          "headline": "Synthetic: item 146."
+        },
+        {
+          "id": "i-147",
+          "headline": "Synthetic: item 147."
+        },
+        {
+          "id": "i-148",
+          "headline": "Synthetic: item 148."
+        },
+        {
+          "id": "i-149",
+          "headline": "Synthetic: item 149."
+        },
+        {
+          "id": "i-150",
+          "headline": "Synthetic: item 150."
+        },
+        {
+          "id": "i-151",
+          "headline": "Synthetic: item 151."
+        },
+        {
+          "id": "i-152",
+          "headline": "Synthetic: item 152."
+        },
+        {
+          "id": "i-153",
+          "headline": "Synthetic: item 153."
+        },
+        {
+          "id": "i-154",
+          "headline": "Synthetic: item 154."
+        },
+        {
+          "id": "i-155",
+          "headline": "Synthetic: item 155."
+        },
+        {
+          "id": "i-156",
+          "headline": "Synthetic: item 156."
+        },
+        {
+          "id": "i-157",
+          "headline": "Synthetic: item 157."
+        },
+        {
+          "id": "i-158",
+          "headline": "Synthetic: item 158."
+        },
+        {
+          "id": "i-159",
+          "headline": "Synthetic: item 159."
+        },
+        {
+          "id": "i-160",
+          "headline": "Synthetic: item 160."
+        },
+        {
+          "id": "i-161",
+          "headline": "Synthetic: item 161."
+        },
+        {
+          "id": "i-162",
+          "headline": "Synthetic: item 162."
+        },
+        {
+          "id": "i-163",
+          "headline": "Synthetic: item 163."
+        },
+        {
+          "id": "i-164",
+          "headline": "Synthetic: item 164."
+        },
+        {
+          "id": "i-165",
+          "headline": "Synthetic: item 165."
+        },
+        {
+          "id": "i-166",
+          "headline": "Synthetic: item 166."
+        },
+        {
+          "id": "i-167",
+          "headline": "Synthetic: item 167."
+        },
+        {
+          "id": "i-168",
+          "headline": "Synthetic: item 168."
+        },
+        {
+          "id": "i-169",
+          "headline": "Synthetic: item 169."
+        },
+        {
+          "id": "i-170",
+          "headline": "Synthetic: item 170."
+        },
+        {
+          "id": "i-171",
+          "headline": "Synthetic: item 171."
+        },
+        {
+          "id": "i-172",
+          "headline": "Synthetic: item 172."
+        },
+        {
+          "id": "i-173",
+          "headline": "Synthetic: item 173."
+        },
+        {
+          "id": "i-174",
+          "headline": "Synthetic: item 174."
+        },
+        {
+          "id": "i-175",
+          "headline": "Synthetic: item 175."
+        },
+        {
+          "id": "i-176",
+          "headline": "Synthetic: item 176."
+        },
+        {
+          "id": "i-177",
+          "headline": "Synthetic: item 177."
+        },
+        {
+          "id": "i-178",
+          "headline": "Synthetic: item 178."
+        },
+        {
+          "id": "i-179",
+          "headline": "Synthetic: item 179."
+        },
+        {
+          "id": "i-180",
+          "headline": "Synthetic: item 180."
+        },
+        {
+          "id": "i-181",
+          "headline": "Synthetic: item 181."
+        },
+        {
+          "id": "i-182",
+          "headline": "Synthetic: item 182."
+        },
+        {
+          "id": "i-183",
+          "headline": "Synthetic: item 183."
+        },
+        {
+          "id": "i-184",
+          "headline": "Synthetic: item 184."
+        },
+        {
+          "id": "i-185",
+          "headline": "Synthetic: item 185."
+        },
+        {
+          "id": "i-186",
+          "headline": "Synthetic: item 186."
+        },
+        {
+          "id": "i-187",
+          "headline": "Synthetic: item 187."
+        },
+        {
+          "id": "i-188",
+          "headline": "Synthetic: item 188."
+        },
+        {
+          "id": "i-189",
+          "headline": "Synthetic: item 189."
+        },
+        {
+          "id": "i-190",
+          "headline": "Synthetic: item 190."
+        },
+        {
+          "id": "i-191",
+          "headline": "Synthetic: item 191."
+        },
+        {
+          "id": "i-192",
+          "headline": "Synthetic: item 192."
+        },
+        {
+          "id": "i-193",
+          "headline": "Synthetic: item 193."
+        },
+        {
+          "id": "i-194",
+          "headline": "Synthetic: item 194."
+        },
+        {
+          "id": "i-195",
+          "headline": "Synthetic: item 195."
+        },
+        {
+          "id": "i-196",
+          "headline": "Synthetic: item 196."
+        },
+        {
+          "id": "i-197",
+          "headline": "Synthetic: item 197."
+        },
+        {
+          "id": "i-198",
+          "headline": "Synthetic: item 198."
+        },
+        {
+          "id": "i-199",
+          "headline": "Synthetic: item 199."
+        },
+        {
+          "id": "i-200",
+          "headline": "Synthetic: item 200."
+        }
+      ]
+    }
+  ]
+}

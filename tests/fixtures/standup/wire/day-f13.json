@@ -1,0 +1,52 @@
+{
+  "type": "standup_day",
+  "request_id": "req-1",
+  "result": {
+    "status": "ok",
+    "value": {
+      "date": "2026-12-02",
+      "outcome": "ok",
+      "has_md": false,
+      "digest": "a889a7918f40edc1ed5244dc2a7ec6d24bb9786fe0d8ae1103e338feab157b2d",
+      "report": {
+        "status": "ok",
+        "generated_line": "generated 9:45 am CT",
+        "late": false,
+        "window_line": "Tue 12-1 10:00 am CT → Wed 12-2 10:00 am CT",
+        "date_line": "Wed 12-2",
+        "warnings": [],
+        "sections": [
+          {
+            "path": "plain",
+            "level": 1,
+            "title": "Plain **bold** title second line",
+            "summary": "Summary with <b>tags</b> and [x](https://example.com) and a line break",
+            "flags": [],
+            "count": 1,
+            "sections": [],
+            "items": [
+              {
+                "id": "t-1",
+                "headline": "Headline **bold** <b>tag</b> [x](https://example.com) https://example.com/raw second",
+                "flags": [],
+                "related": [],
+                "prs": [],
+                "details": [
+                  {
+                    "label": "note",
+                    "text": "Detail **bold**\nline two with a bare URL https://example.com/x",
+                    "children": []
+                  },
+                  {
+                    "text": "Plain string with <i>tags</i>",
+                    "children": []
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

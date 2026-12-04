@@ -1,0 +1,26 @@
+{
+  "type": "standup_state",
+  "state": {
+    "folder": "ready",
+    "today": "2026-12-02",
+    "today_state": {
+      "kind": "unreadable"
+    },
+    "days": [
+      {
+        "date": "2026-12-02",
+        "outcome": "malformed",
+        "has_json": true,
+        "has_md": false
+      }
+    ],
+    "latest": {
+      "date": "2026-12-02",
+      "outcome": "malformed",
+      "malformed_code": "duplicate_id",
+      "has_md": false,
+      "digest": "ccb6bb667e3fe85da3b461dd6131bbdfb7454dfb7aef02bc607bffb93af041fd"
+    },
+    "jira_host": "example.atlassian.net"
+  }
+}

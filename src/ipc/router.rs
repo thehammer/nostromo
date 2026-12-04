@@ -275,6 +275,8 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::WorkSnapshot { .. }
         | ServerMsg::TeriPicks { .. }
         | ServerMsg::WorkDetail { .. }
+        | ServerMsg::StandupState { .. }
+        | ServerMsg::StandupDay { .. }
         | ServerMsg::WorkSendPreview { .. }
         | ServerMsg::WorkSendResult { .. }
         | ServerMsg::Withheld { .. }

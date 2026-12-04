@@ -1178,6 +1178,11 @@ pub const FEATURE_RUN_COMMAND: &str = "run_command_v1";
 /// app only. Run Command (`run_command_v1`) is the runner it uses.
 pub const FEATURE_COMMAND_OFFERS: &str = "command_offers_v1";
 
+/// The daemon sends `standup_state` and answers `standup_day_request`: the
+/// Stand-up tab's reports, parsed and linked by the daemon (Sensitive; never
+/// sent to a network peer). An older Mac ignores the new frame types.
+pub const FEATURE_STANDUP: &str = "standup_reports_v1";
+
 /// The optional capability advertised in `Welcome.features`: this daemon fills
 /// `SessionInfo`'s per-session activity counters (`agent_turns`,
 /// `agent_messages`, `agent_problems`, `activity_epoch`, `last_problem`).
@@ -2389,6 +2394,13 @@ pub enum ClientMsg {
     WorkDetailRequest {
         request_id: String,
         item_id: String,
+    },
+    /// One stand-up report day (`YYYY-MM-DD`), read fresh from disk. Answered
+    /// with `ServerMsg::StandupDay`; `unknown_item` when no file exists for
+    /// the date. Refused for network peers, and nothing is read for them.
+    StandupDayRequest {
+        request_id: String,
+        date: String,
     },
     /// Manual refresh (⌘R). `source: None` refreshes every source.
     WorkRefresh {
@@ -4127,6 +4139,17 @@ pub enum ServerMsg {
         request_id: String,
         result: crate::data::work::WorkResult<crate::data::work::WorkDetail>,
     },
+    /// The Stand-up tab's state: the reports folder, today, every day's
+    /// outcome and the latest report, already parsed and linked by the daemon.
+    /// Retained. Third-party text: never sent to a network peer or the uplink.
+    StandupState {
+        state: crate::data::standup::wire::StandupState,
+    },
+    /// Targeted answer to `StandupDayRequest`.
+    StandupDay {
+        request_id: String,
+        result: crate::data::work::WorkResult<crate::data::standup::wire::StandupDay>,
+    },
     /// Targeted answer to `WorkSendPreviewRequest`.
     WorkSendPreview {
         request_id: String,
@@ -4911,6 +4934,8 @@ impl ServerMsg {
             ServerMsg::TeriState { .. } => Some(Topic::Teri),
             ServerMsg::WorkSourceStatus { .. }
             | ServerMsg::WorkSnapshot { .. }
+            | ServerMsg::StandupState { .. }
+            | ServerMsg::StandupDay { .. }
             | ServerMsg::TeriPicks { .. } => Some(Topic::Work),
             ServerMsg::FocusRegistryUpdated { .. } => Some(Topic::Focuses),
             ServerMsg::PerriState { .. } => Some(Topic::Perri),

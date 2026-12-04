@@ -1,0 +1,283 @@
+{
+  "note": "f10-too-big and the f14 folder cases are built by the tests at runtime.",
+  "files": [
+    {
+      "file": "f01-teri-structure.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "ok",
+      "item_count": 14,
+      "notes": "PRD F1: three levels, Reviews summary, needs_ticket leaf, 280-char headline, 4-deep details with every label, CORE- ticket with related tickets."
+    },
+    {
+      "file": "f01b-themes.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "ok",
+      "item_count": 15,
+      "notes": "F1 with Work without a ticket split into theme subsections (depth 3); one theme flagged needs_ticket at section level."
+    },
+    {
+      "file": "f02-carefeed-only.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "ok",
+      "item_count": 10,
+      "notes": "No Ops and incidents section and no Personal section."
+    },
+    {
+      "file": "f03-minimum-items.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "ok",
+      "item_count": 2,
+      "notes": "Items with id and headline only: no ticket_line, no links, no error."
+    },
+    {
+      "file": "f04-empty-and-summary-only.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "ok",
+      "item_count": 1,
+      "notes": "An empty section with no summary is hidden; Reviews with a summary and no items is shown."
+    },
+    {
+      "file": "f05-skipped-manual.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "skipped",
+      "notes": "reason manual: shows its sentence."
+    },
+    {
+      "file": "f05-skipped-no-reason.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "skipped",
+      "notes": "No reason: plain Skipped."
+    },
+    {
+      "file": "f05-skipped-unknown-reason.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "skipped",
+      "notes": "An earlier draft's reason: plain Skipped, valid."
+    },
+    {
+      "file": "f05-skipped-with-sections.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "skipped",
+      "notes": "sections are ignored and absent from the wire."
+    },
+    {
+      "file": "f06-failed-calendar.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "failed",
+      "notes": "Known reason with reason_text kept."
+    },
+    {
+      "file": "f06-failed-unknown-reason.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "failed",
+      "notes": "Unknown reason: plain Failed."
+    },
+    {
+      "file": "f07-warnings.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "ok",
+      "item_count": 2,
+      "notes": "github unavailable, jira partial, and an unknown source shown generically."
+    },
+    {
+      "file": "f08-date-mismatch.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "malformed",
+      "malformed_code": "date_mismatch",
+      "notes": "report_date 2026-12-01 installed as 2026-12-02.json."
+    },
+    {
+      "file": "f08-duplicate-id.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "malformed",
+      "malformed_code": "duplicate_id",
+      "notes": "Two items share id d-1."
+    },
+    {
+      "file": "f08-four-levels.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "malformed",
+      "malformed_code": "too_deep",
+      "notes": "Four section levels."
+    },
+    {
+      "file": "f08-headline-281.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "malformed",
+      "malformed_code": "field_too_long",
+      "notes": "A 281-character headline."
+    },
+    {
+      "file": "f08-invalid-json.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "malformed",
+      "malformed_code": "invalid_json",
+      "notes": "Truncated JSON."
+    },
+    {
+      "file": "f08-missing-headline.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "malformed",
+      "malformed_code": "missing_field",
+      "notes": "Item without a headline."
+    },
+    {
+      "file": "f08-mixed-section.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "malformed",
+      "malformed_code": "mixed_section",
+      "notes": "A section with both items and sections."
+    },
+    {
+      "file": "f08-no-generated-at.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "malformed",
+      "malformed_code": "missing_field",
+      "notes": "No generated_at."
+    },
+    {
+      "file": "f08-ok-without-window.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "malformed",
+      "malformed_code": "missing_field",
+      "notes": "status ok without a window."
+    },
+    {
+      "file": "f08-unknown-status.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "malformed",
+      "malformed_code": "unknown_status",
+      "notes": "status 'pending'."
+    },
+    {
+      "file": "f08-window-reversed.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "malformed",
+      "malformed_code": "bad_window",
+      "notes": "window.start after window.end."
+    },
+    {
+      "file": "f09-v1-unknowns.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "ok",
+      "item_count": 1,
+      "notes": "Unknown field, label and flag at schema 1."
+    },
+    {
+      "file": "f09-version-2.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "newer_version",
+      "notes": "schema_version 2: shown as made by a newer generator; not rendered."
+    },
+    {
+      "file": "f10-201-items.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "too_large",
+      "notes": "201 items."
+    },
+    {
+      "file": "f10-81-sections.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "too_large",
+      "notes": "81 sections (1 + 80)."
+    },
+    {
+      "file": "f10-at-limits.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "ok",
+      "item_count": 200,
+      "notes": "Exactly 200 items, under 512 KiB, with full-size links: the frame-size check. (351318 bytes)"
+    },
+    {
+      "file": "f11-fall-dst.json",
+      "install_as": "2027-11-08.json",
+      "outcome": "ok",
+      "item_count": 2,
+      "notes": "Window crosses the fall DST change."
+    },
+    {
+      "file": "f11-spring-dst.json",
+      "install_as": "2027-03-15.json",
+      "outcome": "ok",
+      "item_count": 2,
+      "notes": "Window crosses the spring DST change."
+    },
+    {
+      "file": "f12-invalid-structured.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "ok",
+      "item_count": 3,
+      "notes": "Invalid keys, repos and numbers are dropped; the item stays. Only RM-1221, RM-1190 and Carefeed/referral-monitor#7 survive."
+    },
+    {
+      "file": "f13-plain-text.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "ok",
+      "item_count": 1,
+      "notes": "Markup carried as typed; control and bidi characters removed; line breaks in title, headline, summary become spaces; detail keeps newlines."
+    },
+    {
+      "file": "f15-exactly-at-end.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "ok",
+      "item_count": 2,
+      "notes": "generated_at equals window.end: also late."
+    },
+    {
+      "file": "f15-late.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "ok",
+      "item_count": 2,
+      "notes": "generated_at after window.end: late."
+    },
+    {
+      "file": "f16-empty-sections.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "ok",
+      "item_count": 0,
+      "notes": "ok with sections: [] is valid."
+    },
+    {
+      "file": "f17-weekend-window.json",
+      "install_as": "2026-12-07.json",
+      "outcome": "ok",
+      "item_count": 2,
+      "notes": "Fri to Mon window: not late, no warning."
+    },
+    {
+      "file": "f18-skipped-days-window.json",
+      "install_as": "2026-12-08.json",
+      "outcome": "ok",
+      "item_count": 2,
+      "notes": "An 8-day window: valid, not late, no warning."
+    },
+    {
+      "file": "f19-replace-a.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "ok",
+      "item_count": 3,
+      "notes": "Live replace test, first version."
+    },
+    {
+      "file": "f19-replace-b.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "ok",
+      "item_count": 4,
+      "notes": "Live replace test, second version: shares k-1, changes k-2, replaces the Changing section's items."
+    },
+    {
+      "file": "f20-log-marker-malformed.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "malformed",
+      "malformed_code": "duplicate_id",
+      "notes": "Malformed twin: the marker is in a duplicate id."
+    },
+    {
+      "file": "f20-log-marker.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "ok",
+      "item_count": 1,
+      "notes": "A unique marker in every text field the parser reads; nothing may reach a log."
+    }
+  ]
+}

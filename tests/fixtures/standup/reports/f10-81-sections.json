@@ -1,0 +1,819 @@
+{
+  "schema_version": 1,
+  "report_date": "2026-12-02",
+  "status": "ok",
+  "reason": null,
+  "generated_at": "2026-12-02T09:45:00-06:00",
+  "window": {
+    "start": "2026-12-01T10:00:00-06:00",
+    "end": "2026-12-02T10:00:00-06:00"
+  },
+  "sections": [
+    {
+      "key": "carefeed",
+      "title": "Carefeed",
+      "sections": [
+        {
+          "key": "s0",
+          "title": "S0",
+          "items": [
+            {
+              "id": "s-0",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s1",
+          "title": "S1",
+          "items": [
+            {
+              "id": "s-1",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s2",
+          "title": "S2",
+          "items": [
+            {
+              "id": "s-2",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s3",
+          "title": "S3",
+          "items": [
+            {
+              "id": "s-3",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s4",
+          "title": "S4",
+          "items": [
+            {
+              "id": "s-4",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s5",
+          "title": "S5",
+          "items": [
+            {
+              "id": "s-5",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s6",
+          "title": "S6",
+          "items": [
+            {
+              "id": "s-6",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s7",
+          "title": "S7",
+          "items": [
+            {
+              "id": "s-7",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s8",
+          "title": "S8",
+          "items": [
+            {
+              "id": "s-8",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s9",
+          "title": "S9",
+          "items": [
+            {
+              "id": "s-9",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s10",
+          "title": "S10",
+          "items": [
+            {
+              "id": "s-10",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s11",
+          "title": "S11",
+          "items": [
+            {
+              "id": "s-11",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s12",
+          "title": "S12",
+          "items": [
+            {
+              "id": "s-12",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s13",
+          "title": "S13",
+          "items": [
+            {
+              "id": "s-13",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s14",
+          "title": "S14",
+          "items": [
+            {
+              "id": "s-14",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s15",
+          "title": "S15",
+          "items": [
+            {
+              "id": "s-15",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s16",
+          "title": "S16",
+          "items": [
+            {
+              "id": "s-16",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s17",
+          "title": "S17",
+          "items": [
+            {
+              "id": "s-17",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s18",
+          "title": "S18",
+          "items": [
+            {
+              "id": "s-18",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s19",
+          "title": "S19",
+          "items": [
+            {
+              "id": "s-19",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s20",
+          "title": "S20",
+          "items": [
+            {
+              "id": "s-20",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s21",
+          "title": "S21",
+          "items": [
+            {
+              "id": "s-21",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s22",
+          "title": "S22",
+          "items": [
+            {
+              "id": "s-22",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s23",
+          "title": "S23",
+          "items": [
+            {
+              "id": "s-23",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s24",
+          "title": "S24",
+          "items": [
+            {
+              "id": "s-24",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s25",
+          "title": "S25",
+          "items": [
+            {
+              "id": "s-25",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s26",
+          "title": "S26",
+          "items": [
+            {
+              "id": "s-26",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s27",
+          "title": "S27",
+          "items": [
+            {
+              "id": "s-27",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s28",
+          "title": "S28",
+          "items": [
+            {
+              "id": "s-28",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s29",
+          "title": "S29",
+          "items": [
+            {
+              "id": "s-29",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s30",
+          "title": "S30",
+          "items": [
+            {
+              "id": "s-30",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s31",
+          "title": "S31",
+          "items": [
+            {
+              "id": "s-31",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s32",
+          "title": "S32",
+          "items": [
+            {
+              "id": "s-32",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s33",
+          "title": "S33",
+          "items": [
+            {
+              "id": "s-33",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s34",
+          "title": "S34",
+          "items": [
+            {
+              "id": "s-34",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s35",
+          "title": "S35",
+          "items": [
+            {
+              "id": "s-35",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s36",
+          "title": "S36",
+          "items": [
+            {
+              "id": "s-36",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s37",
+          "title": "S37",
+          "items": [
+            {
+              "id": "s-37",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s38",
+          "title": "S38",
+          "items": [
+            {
+              "id": "s-38",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s39",
+          "title": "S39",
+          "items": [
+            {
+              "id": "s-39",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s40",
+          "title": "S40",
+          "items": [
+            {
+              "id": "s-40",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s41",
+          "title": "S41",
+          "items": [
+            {
+              "id": "s-41",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s42",
+          "title": "S42",
+          "items": [
+            {
+              "id": "s-42",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s43",
+          "title": "S43",
+          "items": [
+            {
+              "id": "s-43",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s44",
+          "title": "S44",
+          "items": [
+            {
+              "id": "s-44",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s45",
+          "title": "S45",
+          "items": [
+            {
+              "id": "s-45",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s46",
+          "title": "S46",
+          "items": [
+            {
+              "id": "s-46",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s47",
+          "title": "S47",
+          "items": [
+            {
+              "id": "s-47",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s48",
+          "title": "S48",
+          "items": [
+            {
+              "id": "s-48",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s49",
+          "title": "S49",
+          "items": [
+            {
+              "id": "s-49",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s50",
+          "title": "S50",
+          "items": [
+            {
+              "id": "s-50",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s51",
+          "title": "S51",
+          "items": [
+            {
+              "id": "s-51",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s52",
+          "title": "S52",
+          "items": [
+            {
+              "id": "s-52",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s53",
+          "title": "S53",
+          "items": [
+            {
+              "id": "s-53",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s54",
+          "title": "S54",
+          "items": [
+            {
+              "id": "s-54",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s55",
+          "title": "S55",
+          "items": [
+            {
+              "id": "s-55",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s56",
+          "title": "S56",
+          "items": [
+            {
+              "id": "s-56",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s57",
+          "title": "S57",
+          "items": [
+            {
+              "id": "s-57",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s58",
+          "title": "S58",
+          "items": [
+            {
+              "id": "s-58",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s59",
+          "title": "S59",
+          "items": [
+            {
+              "id": "s-59",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s60",
+          "title": "S60",
+          "items": [
+            {
+              "id": "s-60",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s61",
+          "title": "S61",
+          "items": [
+            {
+              "id": "s-61",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s62",
+          "title": "S62",
+          "items": [
+            {
+              "id": "s-62",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s63",
+          "title": "S63",
+          "items": [
+            {
+              "id": "s-63",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s64",
+          "title": "S64",
+          "items": [
+            {
+              "id": "s-64",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s65",
+          "title": "S65",
+          "items": [
+            {
+              "id": "s-65",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s66",
+          "title": "S66",
+          "items": [
+            {
+              "id": "s-66",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s67",
+          "title": "S67",
+          "items": [
+            {
+              "id": "s-67",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s68",
+          "title": "S68",
+          "items": [
+            {
+              "id": "s-68",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s69",
+          "title": "S69",
+          "items": [
+            {
+              "id": "s-69",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s70",
+          "title": "S70",
+          "items": [
+            {
+              "id": "s-70",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s71",
+          "title": "S71",
+          "items": [
+            {
+              "id": "s-71",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s72",
+          "title": "S72",
+          "items": [
+            {
+              "id": "s-72",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s73",
+          "title": "S73",
+          "items": [
+            {
+              "id": "s-73",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s74",
+          "title": "S74",
+          "items": [
+            {
+              "id": "s-74",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s75",
+          "title": "S75",
+          "items": [
+            {
+              "id": "s-75",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s76",
+          "title": "S76",
+          "items": [
+            {
+              "id": "s-76",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s77",
+          "title": "S77",
+          "items": [
+            {
+              "id": "s-77",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s78",
+          "title": "S78",
+          "items": [
+            {
+              "id": "s-78",
+              "headline": "Synthetic."
+            }
+          ]
+        },
+        {
+          "key": "s79",
+          "title": "S79",
+          "items": [
+            {
+              "id": "s-79",
+              "headline": "Synthetic."
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

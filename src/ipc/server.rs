@@ -50,9 +50,9 @@ use super::{
         FEATURE_AUTHORED_PRS_MERGE_QUEUE, FEATURE_AUTHORED_PRS_NOTIFY, FEATURE_AUTHORED_PRS_PERRI,
         FEATURE_COMMAND_OFFERS, FEATURE_CONVERSATION_HISTORY, FEATURE_FOCUS_ACTIVITY,
         FEATURE_LOGIN, FEATURE_MERGED_TURNS, FEATURE_RUN_COMMAND, FEATURE_SESSION_MCP,
-        FEATURE_SESSION_QUEUE, FEATURE_SLASH_COMMANDS, FEATURE_TERMINAL_STAGING_ONLY,
-        FEATURE_TRACKER_ACK_DROPPED, FEATURE_TRACKER_CONFLICT_IDS, FEATURE_TRACKER_EDIT,
-        MAX_FRAME_LEN, MIN_CLIENT_VERSION, PROTOCOL_VERSION,
+        FEATURE_SESSION_QUEUE, FEATURE_SLASH_COMMANDS, FEATURE_STANDUP,
+        FEATURE_TERMINAL_STAGING_ONLY, FEATURE_TRACKER_ACK_DROPPED, FEATURE_TRACKER_CONFLICT_IDS,
+        FEATURE_TRACKER_EDIT, MAX_FRAME_LEN, MIN_CLIENT_VERSION, PROTOCOL_VERSION,
     },
     router::{client_host, Routed},
     seq::{
@@ -1041,6 +1041,7 @@ async fn accept_loop_tcp(
 fn welcome_msg(mgr: &SessionManager, operator_nonce: Option<String>) -> ServerMsg {
     let mut features = vec![
         FEATURE_WORK.to_string(),
+        FEATURE_STANDUP.to_string(),
         FEATURE_MODEL.to_string(),
         FEATURE_TASKS.to_string(),
         FEATURE_APPROVALS.to_string(),
@@ -4069,6 +4070,20 @@ fn handle_client_msg(
             });
         }
 
+        ClientMsg::StandupDayRequest { request_id, date } => {
+            let tx = targeted_tx.clone();
+            tokio::spawn(async move {
+                let result = match crate::data::standup::standup_service() {
+                    Some(source) => source.day(&date).await,
+                    None => Err(WorkError::not_available()),
+                };
+                let _ = tx.send(ServerMsg::StandupDay {
+                    request_id,
+                    result: result.into(),
+                });
+            });
+        }
+
         ClientMsg::WorkRefresh { source, fred } => {
             tokio::spawn(async move {
                 if let Err(e) = work_service().refresh(source, fred).await {
@@ -6086,6 +6101,10 @@ fn network_refusal_reply(msg: &ClientMsg) -> ServerMsg {
             request_id: request_id.clone(),
             result: WorkResult::Err(refusal),
         },
+        ClientMsg::StandupDayRequest { request_id, .. } => ServerMsg::StandupDay {
+            request_id: request_id.clone(),
+            result: WorkResult::Err(refusal),
+        },
         ClientMsg::WorkSendPreviewRequest { request_id, .. } => ServerMsg::WorkSendPreview {
             request_id: request_id.clone(),
             result: WorkResult::Err(refusal),
@@ -6200,6 +6219,7 @@ fn retain_key(msg: &ServerMsg) -> Option<String> {
             group.as_deref().unwrap_or("")
         )),
         ServerMsg::TeriPicks { .. } => Some("picks".to_string()),
+        ServerMsg::StandupState { .. } => Some("standup".to_string()),
         // Replayed to a local client that subscribes after the last change.
         ServerMsg::MotherNoticeState { .. } => Some("mother_notice_state".to_string()),
         ServerMsg::AuthoredPrs { .. } => Some("authored_prs".to_string()),
@@ -6486,6 +6506,8 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         ServerMsg::TeriState { .. } => subscribed(topics, Topic::Teri),
         ServerMsg::WorkSourceStatus { .. }
         | ServerMsg::WorkSnapshot { .. }
+        | ServerMsg::StandupState { .. }
+        | ServerMsg::StandupDay { .. }
         | ServerMsg::TeriPicks { .. } => subscribed(topics, Topic::Work),
         ServerMsg::FocusRegistryUpdated { .. } => subscribed(topics, Topic::Focuses),
         ServerMsg::PerriState { .. } => subscribed(topics, Topic::Perri),

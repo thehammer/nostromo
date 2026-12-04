@@ -1,0 +1,100 @@
+{
+  "type": "standup_state",
+  "state": {
+    "folder": "ready",
+    "today": "2026-12-02",
+    "today_state": {
+      "kind": "none",
+      "derived": "unknown"
+    },
+    "days": [
+      {
+        "date": "2026-12-01",
+        "outcome": "ok",
+        "item_count": 3,
+        "has_json": true,
+        "has_md": false
+      }
+    ],
+    "latest": {
+      "date": "2026-12-01",
+      "outcome": "ok",
+      "has_md": false,
+      "digest": "05893052b0dda61b192407596581da1b367e5625d3905e23a32657f2338a0a9f",
+      "report": {
+        "status": "ok",
+        "generated_line": "generated 9:45 am CT",
+        "late": false,
+        "window_line": "Mon 11-30 10:00 am CT → Tue 12-1 10:00 am CT",
+        "date_line": "Tue 12-1",
+        "warnings": [],
+        "sections": [
+          {
+            "path": "carefeed",
+            "level": 1,
+            "title": "Carefeed",
+            "flags": [],
+            "count": 3,
+            "sections": [
+              {
+                "path": "carefeed/shared",
+                "level": 2,
+                "title": "Shared",
+                "flags": [],
+                "count": 2,
+                "sections": [],
+                "items": [
+                  {
+                    "id": "k-1",
+                    "headline": "Synthetic: kept item.",
+                    "flags": [],
+                    "ticket": "RM-1300",
+                    "ticket_url": "https://example.atlassian.net/browse/RM-1300",
+                    "status": "Open",
+                    "ticket_line": "RM-1300 · Open",
+                    "related": [],
+                    "prs": [],
+                    "details": []
+                  },
+                  {
+                    "id": "k-2",
+                    "headline": "Synthetic: changed in b.",
+                    "flags": [],
+                    "ticket": "RM-1301",
+                    "ticket_url": "https://example.atlassian.net/browse/RM-1301",
+                    "status": "Open",
+                    "ticket_line": "RM-1301 · Open",
+                    "related": [],
+                    "prs": [],
+                    "details": []
+                  }
+                ]
+              },
+              {
+                "path": "carefeed/changing",
+                "level": 2,
+                "title": "Changing",
+                "flags": [],
+                "count": 1,
+                "sections": [],
+                "items": [
+                  {
+                    "id": "c-1",
+                    "headline": "Synthetic: only in a.",
+                    "flags": [],
+                    "related": [],
+                    "prs": [],
+                    "details": []
+                  }
+                ]
+              }
+            ],
+            "items": []
+          }
+        ]
+      }
+    },
+    "last_good": "2026-12-01",
+    "jira_host": "example.atlassian.net"
+  }
+}
