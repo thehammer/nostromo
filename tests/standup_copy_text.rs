@@ -4,9 +4,7 @@
 //! Pure: no service, no disk beyond the parser.
 
 use chrono::NaiveDate;
-use nostromo::data::standup::contract::{
-    flag_display_name, parse, ParseCtx, FLAG_DISPLAY_NAMES,
-};
+use nostromo::data::standup::contract::{flag_display_name, parse, ParseCtx, FLAG_DISPLAY_NAMES};
 use nostromo::data::standup::item_plain_text;
 use nostromo::data::standup::wire::{Item, Node, StandupOutcome};
 use serde_json::{json, Value};

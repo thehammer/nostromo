@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use futures::{SinkExt, StreamExt};
 use nostromo::data::authored_prs::TokioClock;
 use nostromo::data::standup::day_facts::UnknownDayFacts;
 use nostromo::data::standup::wire::{Item, Section};
@@ -40,7 +41,6 @@ use nostromo::ipc::server::Server;
 use nostromo::ipc::session_manager::CLAUDE_BIN_ENV;
 use nostromo::ipc::uplink_wire::UplinkFrame;
 use nostromo::ipc::SessionManager;
-use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, UnixStream};
@@ -753,7 +753,7 @@ async fn the_label_a_client_sends_never_becomes_part_of_the_fenced_material() {
 
 /// A refusal for a report item speaks of the report, never of Teri's list.
 fn assert_says_report_not_teris_list<T: std::fmt::Debug>(what: &str, r: &Result<T, WorkError>) {
-    let e = r.as_ref().err().expect("a refusal");
+    let e = r.as_ref().expect_err("a refusal");
     assert!(
         e.message.contains("report"),
         "{what}: the message names the report: {e:?}"
@@ -1137,7 +1137,7 @@ fn serve(rig: &Rig) -> Served {
     let ws_port = ws.local_addr().unwrap().port();
     let ws = tokio::net::TcpListener::from_std(ws).unwrap();
     let registry = Arc::new(
-        DeviceRegistry::load(&rig.dir.path().join("devices.json")).expect("a new registry"),
+        DeviceRegistry::load(rig.dir.path().join("devices.json")).expect("a new registry"),
     );
     let hub = DeviceHub::new(
         Arc::clone(&registry),
@@ -1312,23 +1312,42 @@ async fn a_paired_device_s_preview_and_send_of_a_report_item_are_refused_and_rea
             break;
         }
     }
-    ws.send(Message::Text(serde_json::to_string(&ClientMsg::Subscribe {
-        topics: Vec::<Topic>::new(),
-        renders_decisions: false,
-        renders_approvals: false,
-        capabilities: vec![],
-        operator_nonce: None,
-        resume: Default::default(),
-        seq_epoch: None,
-    }).unwrap()))
-        .await
-        .unwrap();
+    ws.send(Message::Text(
+        serde_json::to_string(&ClientMsg::Subscribe {
+            topics: Vec::<Topic>::new(),
+            renders_decisions: false,
+            renders_approvals: false,
+            capabilities: vec![],
+            operator_nonce: None,
+            resume: Default::default(),
+            seq_epoch: None,
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
     let reads = settled_reads(&rig).await;
 
-    expect_refused(&mut ws, false, preview_frame("p-prev", &id), "paired preview").await;
-    expect_refused(&mut ws, false, send_frame("p-send", &id, "ss-paired"), "paired send").await;
+    expect_refused(
+        &mut ws,
+        false,
+        preview_frame("p-prev", &id),
+        "paired preview",
+    )
+    .await;
+    expect_refused(
+        &mut ws,
+        false,
+        send_frame("p-send", &id, "ss-paired"),
+        "paired send",
+    )
+    .await;
 
-    assert_eq!(rig.standup.files_read(), reads, "a refused request read a report file");
+    assert_eq!(
+        rig.standup.files_read(),
+        reads,
+        "a refused request read a report file"
+    );
     assert_eq!(rig.created_focuses(), 0);
     assert!(!agent_ever_started("ss-paired"));
     assert!(rig.mother_adds().is_empty());
@@ -1379,14 +1398,14 @@ async fn a_satellite_uplink_s_preview_and_send_of_a_report_item_are_refused_and_
     ws.send(Message::Text(
         serde_json::to_string(&UplinkFrame::Client {
             msg: ClientMsg::Subscribe {
-        topics: Vec::<Topic>::new(),
-        renders_decisions: false,
-        renders_approvals: false,
-        capabilities: vec![],
-        operator_nonce: None,
-        resume: Default::default(),
-        seq_epoch: None,
-    },
+                topics: Vec::<Topic>::new(),
+                renders_decisions: false,
+                renders_approvals: false,
+                capabilities: vec![],
+                operator_nonce: None,
+                resume: Default::default(),
+                seq_epoch: None,
+            },
         })
         .unwrap(),
     ))
@@ -1394,10 +1413,26 @@ async fn a_satellite_uplink_s_preview_and_send_of_a_report_item_are_refused_and_
     .unwrap();
     let reads = settled_reads(&rig).await;
 
-    expect_refused(&mut ws, true, preview_frame("s-prev", &id), "satellite preview").await;
-    expect_refused(&mut ws, true, send_frame("s-send", &id, "ss-sat"), "satellite send").await;
+    expect_refused(
+        &mut ws,
+        true,
+        preview_frame("s-prev", &id),
+        "satellite preview",
+    )
+    .await;
+    expect_refused(
+        &mut ws,
+        true,
+        send_frame("s-send", &id, "ss-sat"),
+        "satellite send",
+    )
+    .await;
 
-    assert_eq!(rig.standup.files_read(), reads, "a refused request read a report file");
+    assert_eq!(
+        rig.standup.files_read(),
+        reads,
+        "a refused request read a report file"
+    );
     assert_eq!(rig.created_focuses(), 0);
     assert!(!agent_ever_started("ss-sat"));
     assert!(rig.mother_adds().is_empty());

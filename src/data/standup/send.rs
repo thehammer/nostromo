@@ -53,7 +53,10 @@ pub(crate) fn subject_in(day: &StandupDay, date: &str, wanted: &str) -> Option<S
     if day.outcome != StandupOutcome::Ok {
         return None;
     }
-    let item = day.report.as_ref().and_then(|r| find(&r.sections, wanted))?;
+    let item = day
+        .report
+        .as_ref()
+        .and_then(|r| find(&r.sections, wanted))?;
     let id = item_id(date, &item.id)?;
     let title = one_line(&item.headline, MAX_LINE_CHARS);
     let label = match item.ticket.as_deref().filter(|t| !t.is_empty()) {
