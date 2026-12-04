@@ -383,7 +383,7 @@ final class WorkListView: NSView {
         outline.floatsGroupRows = false
         outline.usesAutomaticRowHeights = false
         outline.allowsMultipleSelection = false
-        outline.backgroundColor = Theme.bg
+        outline.backgroundColor = .clear
         outline.selectionHighlightStyle = .regular
         outline.dataSource = self
         outline.delegate = self
@@ -948,8 +948,6 @@ private final class WorkSkeletonView: NSView {
     override var isFlipped: Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
-        Theme.bg.setFill()
-        bounds.fill()
         Theme.borderInactive.withAlphaComponent(0.6).setFill()
         var y: CGFloat = 12
         var widthFactor: [CGFloat] = [0.7, 0.55, 0.8, 0.45, 0.65, 0.5, 0.75]

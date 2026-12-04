@@ -2409,6 +2409,20 @@ pub enum ClientMsg {
         rendered_at: chrono::DateTime<chrono::Utc>,
     },
 
+    /// A renderer's report that it drew `version` of the described interface in
+    /// `pane_id` (A2UI PRD, Observe). `errors`: renderer errors for that version
+    /// (0 = drawn cleanly). Fire-and-forget: never answered. Applied from the
+    /// verified Mac app (labelled by `window_id`) and from any paired device
+    /// (recorded under the daemon's own device id, never a client-chosen name);
+    /// see `ipc::drawn_reports`.
+    DescribedInterfaceDrawn {
+        tag: String,
+        pane_id: String,
+        window_id: String,
+        version: u64,
+        errors: u32,
+    },
+
     // ── Teri/Fred work views (refused over TCP) ──────────────────────────────
     /// Fetch the detail for one work item (`todo:`/`doc:`/`jira:`/`sentry:`) or
     /// Fred mail/event (`mail:`/`event:`). Answered with `ServerMsg::WorkDetail`.
@@ -6672,6 +6686,25 @@ mod tests {
             pane_ids: vec![],
             rendered_at: chrono::Utc::now(),
         });
+    }
+
+    #[test]
+    fn described_interface_drawn_round_trips_and_has_a_snake_case_type() {
+        let msg = ClientMsg::DescribedInterfaceDrawn {
+            tag: "notes-1".into(),
+            pane_id: "notes".into(),
+            window_id: "0".into(),
+            version: 12,
+            errors: 0,
+        };
+        round_trip_client(msg.clone());
+        let json: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&msg).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"type":"described_interface_drawn","tag":"notes-1",
+                "pane_id":"notes","window_id":"0","version":12,"errors":0})
+        );
     }
 
     #[test]

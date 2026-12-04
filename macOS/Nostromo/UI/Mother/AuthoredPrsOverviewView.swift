@@ -270,7 +270,7 @@ final class AuthoredPrsOverviewView: NSView, NSOutlineViewDataSource, NSOutlineV
 
     private func build() {
         wantsLayer = true
-        layer?.backgroundColor = AuthoredPrsPalette.background.cgColor
+        layer?.backgroundColor = nil   // the pane's wash (PaneWashView) is the background
         setAccessibilityElement(false)
 
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("pr"))

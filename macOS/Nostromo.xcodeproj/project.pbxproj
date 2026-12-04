@@ -646,6 +646,7 @@
 		APA09B000000000000000000 /* AppearanceLayoutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = APA09F000000000000000000 /* AppearanceLayoutTests.swift */; };
 		APA10B000000000000000000 /* AppearanceWiringTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = APA10F000000000000000000 /* AppearanceWiringTests.swift */; };
 		APD00D0000000000000000001 /* DocumentPaneWashTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = APD00D0000000000000000002 /* DocumentPaneWashTests.swift */; };
+		APC01B000000000000000000 /* TranscriptAndListWashTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = APC01F000000000000000000 /* TranscriptAndListWashTests.swift */; };
 		APA11B000000000000000000 /* TerminalWashTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = APA11F000000000000000000 /* TerminalWashTests.swift */; };
 		APA12B000000000000000000 /* AppearanceSettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = APA12F000000000000000000 /* AppearanceSettingsTests.swift */; };
 		SBC04T000000000000000000 /* KeyboardSettingsViewController.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBC04F000000000000000000 /* KeyboardSettingsViewController.swift */; };
@@ -1492,6 +1493,7 @@
 		APA09F000000000000000000 /* AppearanceLayoutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceLayoutTests.swift; sourceTree = "<group>"; };
 		APA10F000000000000000000 /* AppearanceWiringTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceWiringTests.swift; sourceTree = "<group>"; };
 		APD00D0000000000000000002 /* DocumentPaneWashTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DocumentPaneWashTests.swift; sourceTree = "<group>"; };
+		APC01F000000000000000000 /* TranscriptAndListWashTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptAndListWashTests.swift; sourceTree = "<group>"; };
 		APA11F000000000000000000 /* TerminalWashTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalWashTests.swift; sourceTree = "<group>"; };
 		APA12F000000000000000000 /* AppearanceSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceSettingsTests.swift; sourceTree = "<group>"; };
 		SBC05F000000000000000000 /* ShortcutRecorderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutRecorderView.swift; sourceTree = "<group>"; };
@@ -2338,6 +2340,7 @@
 				APA09F000000000000000000 /* AppearanceLayoutTests.swift */,
 				APA10F000000000000000000 /* AppearanceWiringTests.swift */,
 				APD00D0000000000000000002 /* DocumentPaneWashTests.swift */,
+				APC01F000000000000000000 /* TranscriptAndListWashTests.swift */,
 				APA11F000000000000000000 /* TerminalWashTests.swift */,
 				APA12F000000000000000000 /* AppearanceSettingsTests.swift */,
 				FIX02F000000000000000000 /* TerminalOpacityGateTests.swift */,
@@ -3541,6 +3544,7 @@
 				APA09B000000000000000000 /* AppearanceLayoutTests.swift in Sources */,
 				APA10B000000000000000000 /* AppearanceWiringTests.swift in Sources */,
 				APD00D0000000000000000001 /* DocumentPaneWashTests.swift in Sources */,
+				APC01B000000000000000000 /* TranscriptAndListWashTests.swift in Sources */,
 				APA11B000000000000000000 /* TerminalWashTests.swift in Sources */,
 				APA12B000000000000000000 /* AppearanceSettingsTests.swift in Sources */,
 				FIX02B000000000000000000 /* TerminalOpacityGateTests.swift in Sources */,
