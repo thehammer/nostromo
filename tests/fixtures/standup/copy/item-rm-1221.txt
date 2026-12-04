@@ -1,0 +1,4 @@
+Facility A: accepted referrals no longer move to Lost when the hospital drops them; the nightly reconciliation now keeps the accepted state, records the drop as a note on the referral, and surfaces it in the weekly digest instead of silently demoting the referral to Lost. xxxxxxx [Series]
+RM-1221 · Done
+Related: RM-1190, CORE-88
+PRs: referral-monitor#911
