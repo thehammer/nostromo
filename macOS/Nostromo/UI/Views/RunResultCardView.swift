@@ -311,7 +311,10 @@ final class RunResultCardView: NSView {
         detailStack.isHidden = !isExpanded
         guard isExpanded else { return }
 
-        commandField.stringValue = Self.visible(record.script)
+        // Drawn left to right whatever letters it holds (an offered command's order on screen is its byte order).
+        commandField.attributedStringValue = NSAttributedString(
+            string: Self.visible(record.script),
+            attributes: CommandOfferRules.drawnAttributes(font: .monospacedSystemFont(ofSize: 12, weight: .regular)))
         let started = Self.startFormatter.string(from: record.startedAt)
         metaField.stringValue = "Directory: \(Self.visible(record.cwd))\nStarted: \(started)\nSource: \(record.source.label)"
         detailBlock.spokenText = "\(commandField.stringValue). \(metaField.stringValue)"

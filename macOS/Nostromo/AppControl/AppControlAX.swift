@@ -34,7 +34,15 @@ enum AppControlAX {
     /// Whether `view` itself is the root of a withheld region (not merely inside one).
     static func isWithheldRoot(_ view: NSView) -> Bool {
         view is StagingDrawerView || view is StagingConfirmContentView || view is ReviewSidePaneView
-            || view is RunOutputView || view is RunCardRedactedView
+            || view is RunOutputView || view is RunCardRedactedView || view is CommandRunIconView
+            || view is CommandOfferOutcomeView
+    }
+
+    /// Whether `view` is left out of app-control's reads altogether, with no placeholder: a card's outcome
+    /// container (`CommandOfferOutcomeView`). A fixed entry that appears only once something happened would
+    /// itself tell an agent that its offer was acted on; absent always, it tells nothing. (A QA build reads it.)
+    static func isOmitted(_ view: NSView, allowsSynthetic: Bool = SyntheticInputGate.allowsSynthetic) -> Bool {
+        !allowsSynthetic && view is CommandOfferOutcomeView
     }
 
     /// The one fixed entry a withheld region reads as.
@@ -42,7 +50,9 @@ enum AppControlAX {
         var current: NSView? = view
         while let v = current {
             if v is ReviewSidePaneView { return reviewPaneHiddenText }
-            if v is RunOutputView || v is RunCardRedactedView { return runOutputHiddenText }
+            if v is RunOutputView || v is RunCardRedactedView || v is CommandRunIconView || v is CommandOfferOutcomeView {
+                return runOutputHiddenText
+            }
             current = v.superview
         }
         return stagedHiddenText
@@ -89,6 +99,7 @@ enum AppControlAX {
         var out: [AppControlHit] = []
         func walk(_ element: AnyObject, depth: Int) {
             guard depth < 14 else { return }
+            if let omitted = element as? NSView, isOmitted(omitted, allowsSynthetic: allowsSynthetic) { return }
             let frame = (value(element, "accessibilityFrame") as? NSValue)?.rectValue ?? .zero
             if let drawer = element as? NSView, isWithheld(drawer, allowsSynthetic: allowsSynthetic) {
                 let fixed = withheldText(for: drawer)
@@ -108,6 +119,7 @@ enum AppControlAX {
             }
             for child in (value(element, "accessibilityChildren") as? [AnyObject]) ?? [] { walk(child, depth: depth + 1) }
         }
+        if isOmitted(view, allowsSynthetic: allowsSynthetic) { return [] }
         if isWithheld(view, allowsSynthetic: allowsSynthetic) {
             let frame = w.convertFromScreen(view.accessibilityFrame())
             return frame.width > 0 && frame.height > 0
@@ -127,7 +139,11 @@ enum AppControlAX {
         var n: [String: Any] = ["type": "\(Swift.type(of: ax))", "role": ax.accessibilityRole()?.rawValue ?? ""]
         if let l = ax.accessibilityLabel() { n["label"] = l }
         if let v = ax.accessibilityValue() as? String { n["value"] = v }
-        if d < 6 { n["children"] = (ax.accessibilityChildren() ?? []).map { dump($0, d + 1, allowsSynthetic: allowsSynthetic) } }
+        if d < 6 {
+            n["children"] = (ax.accessibilityChildren() ?? [])
+                .filter { child in !((child as? NSView).map { isOmitted($0, allowsSynthetic: allowsSynthetic) } ?? false) }
+                .map { dump($0, d + 1, allowsSynthetic: allowsSynthetic) }
+        }
         return n
     }
 }

