@@ -244,7 +244,7 @@ final class TeriPicksView: NSView {
 
     private func buildViews() {
         wantsLayer = true
-        layer?.backgroundColor = Theme.bg.cgColor
+        layer?.backgroundColor = nil   // the pane's wash (PaneWashView) is the background
 
         headerLabel.font = Theme.statusFont
         headerLabel.textColor = Theme.fgMuted

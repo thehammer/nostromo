@@ -30,14 +30,27 @@ const MAX_DETAIL_LEVELS: usize = 4;
 const MAX_LIST: usize = 20;
 const MAX_WARNINGS: usize = 20;
 
-const KNOWN_FLAGS: [&str; 6] = [
-    "needs_ticket",
-    "changes_requested",
-    "multi_pr_series",
-    "security_sensitive",
-    "phi_sensitive_change",
-    "touches_my_ticket",
+/// Every flag code a report may carry, with the short name shown to the
+/// operator and used in copied text. The one table: the Mac and the copy
+/// format take their names from here (see `docs/standup-reports.md`). A code
+/// not in it is dropped by the parser, so it never reaches a copy.
+pub const FLAG_DISPLAY_NAMES: [(&str, &str); 6] = [
+    ("needs_ticket", "Needs a ticket"),
+    ("changes_requested", "Changes requested"),
+    ("multi_pr_series", "Series"),
+    ("security_sensitive", "Security"),
+    ("phi_sensitive_change", "PHI-sensitive change"),
+    ("touches_my_ticket", "Your ticket"),
 ];
+
+/// The display name of a flag code; `None` for a code outside the closed set.
+pub fn flag_display_name(code: &str) -> Option<&'static str> {
+    FLAG_DISPLAY_NAMES
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map(|(_, name)| *name)
+}
+
 const KNOWN_LABELS: [&str; 7] = [
     "cause", "fix", "evidence", "next", "decision", "question", "note",
 ];
@@ -503,7 +516,7 @@ fn list_field<'a>(obj: &'a Map<String, Value>, key: &str) -> Check<&'a [Value]> 
 fn flags(obj: &Map<String, Value>) -> Check<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
     for v in list_field(obj, "flags")? {
-        if let Some(f) = v.as_str().filter(|f| KNOWN_FLAGS.contains(f)) {
+        if let Some(f) = v.as_str().filter(|f| flag_display_name(f).is_some()) {
             if !out.iter().any(|o| o == f) {
                 out.push(f.to_string());
             }

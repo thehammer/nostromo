@@ -65,6 +65,8 @@ final class QuickActionStripAppearanceTests: XCTestCase {
         let host = StripHost(frame: NSRect(origin: .zero, size: size))
         window.contentView = host
         strip.frame = host.bounds
+        // The strip draws nothing of its own: the transcript's wash is behind it (opaque `Theme.bg` outside a main window).
+        PaneWashView.install(in: host, kind: .transcript)
         host.addSubview(strip)
         host.layoutSubtreeIfNeeded()
         strip.layoutSubtreeIfNeeded()
@@ -218,7 +220,7 @@ final class QuickActionStripAppearanceTests: XCTestCase {
 
     func testTheDisabledLabelColourIsAtLeastThreeToOneAgainstTheStripBackgroundByColour() {
         // The label's alpha composited over the strip's background, the way it is drawn.
-        let bg = Theme.bgBar.usingColorSpace(.sRGB)!
+        let bg = Theme.bg.usingColorSpace(.sRGB)!   // the transcript wash's base: the strip draws no fill of its own
         let label = QuickActionStripView.disabledLabelColor.usingColorSpace(.sRGB)!
         let a = label.alphaComponent
         let over = NSColor(srgbRed: label.redComponent * a + bg.redComponent * (1 - a),

@@ -431,7 +431,7 @@ final class FredSurfaceView: NSView {
 
     private func buildHierarchy() {
         wantsLayer = true
-        layer?.backgroundColor = Theme.bg.cgColor
+        layer?.backgroundColor = nil   // the pane's wash (PaneWashView) is the background
 
         disconnectedBanner.setAccessibilityIdentifier("fred.disconnected.banner")
         disconnectedBanner.allowsRetry = false
@@ -559,10 +559,10 @@ private final class FredPane: NSView {
         super.init(frame: .zero)
         setAccessibilityIdentifier("\(idPrefix).pane")
         wantsLayer = true
-        layer?.backgroundColor = Theme.bg.cgColor
+        layer?.backgroundColor = nil   // the pane's wash (PaneWashView) is the background
 
         headerBar.wantsLayer = true
-        headerBar.layer?.backgroundColor = NSColor(white: 0.09, alpha: 1).cgColor
+        headerBar.layer?.backgroundColor = nil   // a full-width header of the pane: the wash shows
 
         headerLabel.font = .systemFont(ofSize: 11, weight: .semibold)
         headerLabel.textColor = Theme.fg

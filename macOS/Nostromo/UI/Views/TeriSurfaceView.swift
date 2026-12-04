@@ -321,7 +321,7 @@ final class TeriSurfaceView: NSView {
             splitView.widthAnchor.constraint(equalTo: column.widthAnchor),
         ])
         wantsLayer = true
-        layer?.backgroundColor = Theme.bg.cgColor
+        layer?.backgroundColor = nil   // the pane's wash (PaneWashView) is the background
     }
 
     private func observe() {
