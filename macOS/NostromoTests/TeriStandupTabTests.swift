@@ -424,10 +424,11 @@ final class TeriStandupTabTests: XCTestCase {
 
         XCTAssertEqual(detail.menuTitles.first, "Open RM-1221 in Jira")
         XCTAssertTrue(detail.menuTitles.contains("Open referral-monitor#911"))
+        let prIndex = try XCTUnwrap(detail.openTargets.firstIndex { $0.label == "Open referral-monitor#911" })
         XCTAssertTrue(detail.openPrimary())
         XCTAssertEqual(opened(), [.url(label: "Open RM-1221 in Jira",
                                        url: URL(string: "https://example.atlassian.net/browse/RM-1221")!)])
-        detail.open(at: 1)
+        detail.open(at: prIndex)
         XCTAssertEqual(opened().last?.label, "Open referral-monitor#911")
         guard case .url(_, let url)? = opened().last else { return XCTFail("a PR opens as a URL") }
         XCTAssertEqual(url.scheme, "https")
@@ -444,7 +445,7 @@ final class TeriStandupTabTests: XCTestCase {
         frame = try F.editLatest(frame) { $0["md_path"] = "/tmp/standup-2026-12-02.md"; $0["has_md"] = true }
         let bare = try F.decodeState(frame)
         let (detail, openedBare) = detailRig(bare, select: .item(try item("nt-1", in: bare)))
-        XCTAssertNil(try item("nt-1", in: bare).ticketLine)
+        XCTAssertNil(try item("nt-1", in: bare).ticket)
         XCTAssertEqual(detail.openTargets, [.path(label: "Open the Markdown file", path: "/tmp/standup-2026-12-02.md")])
         XCTAssertTrue(detail.openPrimary())
         XCTAssertEqual(openedBare().count, 1)
@@ -454,6 +455,7 @@ final class TeriStandupTabTests: XCTestCase {
         for bad in ["http://example.atlassian.net/browse/RM-1221", "https://evil.example/browse/RM-1221"] {
             let frame = try F.editItem(try todayFrame(), id: "rm-1221") {
                 $0["ticket_url"] = bad
+                $0["related"] = [Any]()
                 $0["prs"] = [["repo": "x/y", "number": 1, "label": "y#1", "url": bad]]
             }
             let state = try F.decodeState(frame)
@@ -709,6 +711,12 @@ final class TeriStandupTabTests: XCTestCase {
         waitUntil(3) { condition(TeriViewState.load(from: rig.defaults)) }
     }
 
+    /// The remembered collapsed section paths, once they equal `expected` (the failure message shows what was stored).
+    private func expectCollapsed(_ rig: Rig, _ expected: [String], line: UInt = #line) {
+        _ = flushed(rig) { $0[.standup].collapsedSectionPaths == expected }
+        XCTAssertEqual(TeriViewState.load(from: rig.defaults)[.standup].collapsedSectionPaths, expected, line: line)
+    }
+
     /// The golden's report, dated another day.
     private func otherDay() throws -> StandupState {
         try F.decodeState(try F.editLatest(try todayFrame()) {
@@ -723,7 +731,7 @@ final class TeriStandupTabTests: XCTestCase {
         XCTAssertTrue(waitUntil { rig.view.isTreeVisible })
         rig.view.outline.collapseItem(try XCTUnwrap(rig.view.nodeAt(row: try XCTUnwrap(rig.view.row(forKey: "personal")))))
         rig.view.outline.expandItem(try XCTUnwrap(rig.view.nodeAt(row: try XCTUnwrap(rig.view.row(forKey: "item:rm-1244")))))
-        XCTAssertTrue(flushed(rig) { $0[.standup].collapsedSectionPaths == ["personal"] })
+        expectCollapsed(rig, ["personal"])
         XCTAssertTrue(flushed(rig) { $0[.standup].expandedItems == StandupExpansion(date: "2026-12-02", ids: ["rm-1244"]) })
 
         // A report for another date: personal stays collapsed, item expansion starts empty.
@@ -763,11 +771,11 @@ final class TeriStandupTabTests: XCTestCase {
         rig.surface.select(.standup)
         XCTAssertTrue(waitUntil { rig.view.isTreeVisible })
         rig.view.outline.collapseItem(try XCTUnwrap(rig.view.nodeAt(row: try XCTUnwrap(rig.view.row(forKey: "personal")))))
-        XCTAssertTrue(flushed(rig) { $0[.standup].collapsedSectionPaths == ["personal"] })
+        expectCollapsed(rig, ["personal"])
 
         rig.view.collapseAllControl.performClick(nil)
 
-        XCTAssertTrue(flushed(rig) { $0[.standup].collapsedSectionPaths == [] })
+        expectCollapsed(rig, [])
     }
 
     // MARK: - SM-13: VoiceOver
@@ -933,7 +941,7 @@ final class TeriStandupTabTests: XCTestCase {
         first.surface.select(.standup)
         XCTAssertTrue(waitUntil { first.view.isTreeVisible })
         first.view.outline.collapseItem(try XCTUnwrap(first.view.nodeAt(row: try XCTUnwrap(first.view.row(forKey: "personal")))))
-        XCTAssertTrue(flushed(first) { $0[.standup].collapsedSectionPaths == ["personal"] })
+        expectCollapsed(first, ["personal"])
         first.surface.select(.todos)
         _ = flushed(first) { $0.selectedTab == .todos }
 

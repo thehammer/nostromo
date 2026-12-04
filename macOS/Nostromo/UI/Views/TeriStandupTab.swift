@@ -1113,7 +1113,8 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
 
     /// The width a row's text gets: the column, less the indent for the row's depth and the cell's insets.
     private func textWidth(forLevel level: Int) -> CGFloat {
-        let column = outline.tableColumns.first?.width ?? outline.bounds.width
+        // The outline's own width: the column follows it, but only after layout, so it can be stale here.
+        let column = outline.bounds.width > 0 ? outline.bounds.width : (outline.tableColumns.first?.width ?? 0)
         let width = column > 0 ? column : 400
         // Conservative: a few points more indent than the outline draws, so a row is never too short.
         let indent = CGFloat(level + 1) * Self.indentationPerLevel + 14
@@ -1189,8 +1190,19 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
         foldChanged()
     }
 
+    /// False when a row above `node` is closed: `node` was hidden by that, not collapsed by the user.
+    private func ancestorsExpanded(_ node: StandupOutlineNode) -> Bool {
+        var ancestor = node.parent
+        while let current = ancestor {
+            if !outline.isItemExpanded(current) { return false }
+            ancestor = current.parent
+        }
+        return true
+    }
+
     func outlineViewItemDidCollapse(_ notification: Notification) {
-        guard !isApplying, let node = notification.userInfo?["NSObject"] as? StandupOutlineNode else { return }
+        guard !isApplying, let node = notification.userInfo?["NSObject"] as? StandupOutlineNode,
+              ancestorsExpanded(node) else { return }
         switch node.kind {
         case .section: collapsedSections.insert(node.key)
         case .item(let i): expandedItems.remove(i.id)
