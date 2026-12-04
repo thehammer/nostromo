@@ -1310,6 +1310,10 @@ final class CommandOfferGuardFollowupTests: RunCommandTestCase {
                      NSWindow.didEndLiveResizeNotification]
         for name in names {
             let rig = makeOfferCard()
+            // Let the window server's own late notifications for a fresh window (occlusion, screen) land first:
+            // one of those restarts the guard on a CI runner, and this test is about the posted one.
+            spin(0.3)
+            rig.clock.date = rig.clock.date.addingTimeInterval(1.0)
             let origin = rig.window.frame.origin
 
             NotificationCenter.default.post(name: name, object: rig.window)
