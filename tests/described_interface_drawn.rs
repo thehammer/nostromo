@@ -129,9 +129,9 @@ async fn a_frame_cannot_choose_the_identity_it_is_recorded_under() {
     let (_other, other_id) = net.device("phone-c").await;
     // The window id tries to name another device and another renderer.
     for window in [
-        format!("device:{other_id}/main"),
+        format!("device:{other_id}:main"),
         "0".to_string(),
-        "device:evil/x".to_string(),
+        "device:evil:x".to_string(),
     ] {
         phone.send(&net.report(&window, 0)).await;
     }
@@ -286,4 +286,71 @@ fn the_golden_frame_is_what_serde_writes() {
     );
     let back: ClientMsg = serde_json::from_str(&have).unwrap();
     assert_eq!(serde_json::to_value(&back).unwrap(), value);
+}
+
+// ── the warning is rate limited per renderer ──────────────────────────────────
+
+#[test]
+fn the_abuse_warning_is_once_a_minute_per_identity_with_the_dropped_count() {
+    use nostromo::ipc::drawn_reports::{DrawnDrop, DrawnReports};
+    use std::time::{Duration, Instant};
+
+    rig::install_log_capture();
+    let mut reports = DrawnReports::default();
+    let t0 = Instant::now();
+    for _ in 0..5 {
+        reports.note_drop(
+            "device:warn-a",
+            "device:warn-a/\"main\"",
+            DrawnDrop::RateLimited,
+            t0,
+        );
+    }
+    reports.note_drop(
+        "device:warn-b",
+        "device:warn-b/\"main\"",
+        DrawnDrop::Oversize,
+        t0,
+    );
+    // Inside the minute: silent. A reason that is not abuse is never logged.
+    reports.note_drop(
+        "device:warn-a",
+        "device:warn-a/\"main\"",
+        DrawnDrop::Oversize,
+        t0 + Duration::from_secs(59),
+    );
+    reports.note_drop(
+        "device:warn-a",
+        "device:warn-a/\"main\"",
+        DrawnDrop::UnknownPane,
+        t0 + Duration::from_secs(70),
+    );
+    // Past it, the first drop warns again with the count since the last warning.
+    reports.note_drop(
+        "device:warn-a",
+        "device:warn-a/\"main\"",
+        DrawnDrop::TooManyRows,
+        t0 + Duration::from_secs(61),
+    );
+
+    let logs = rig::captured_logs();
+    let of = |who: &str| -> Vec<String> {
+        logs.lines()
+            .filter(|l| l.contains("reports dropped") && l.contains(who))
+            .map(str::to_string)
+            .collect()
+    };
+    let a = of("device:warn-a");
+    assert_eq!(a.len(), 2, "{a:?}");
+    assert!(
+        a[0].contains("dropped=1") && a[0].contains("rate_limited"),
+        "{}",
+        a[0]
+    );
+    assert!(
+        a[1].contains("dropped=6") && a[1].contains("too_many_rows"),
+        "{}",
+        a[1]
+    );
+    assert_eq!(of("device:warn-b").len(), 1);
 }
