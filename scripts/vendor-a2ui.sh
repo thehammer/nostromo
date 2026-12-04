@@ -23,10 +23,10 @@ JSON_SCHEMA_REV=c0a9375ea9cd3fd47d875c98ed7f027ea61c03cb
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGET="$REPO/Shared/A2UI"
 
-mode=write
+mode="write"
 case "${1:-}" in
   "") ;;
-  --check) mode=check ;;
+  --check) mode="check" ;;
   *) echo "usage: $0 [--check]" >&2; exit 2 ;;
 esac
 
@@ -116,8 +116,18 @@ generate BasicCatalog GeneratedBasicCatalogComponents.swift
 (cd "$OUT" && find a2ui swift-json-schema -type f | LC_ALL=C sort | xargs shasum -a 256) \
   > "$OUT/MANIFEST.sha256"
 
-if [ "$mode" = check ]; then
+if [ "$mode" = "check" ]; then
   status=0
+  echo "pinned: a2ui $A2UI_TAG ($A2UI_REV), swift-json-schema $JSON_SCHEMA_TAG ($JSON_SCHEMA_REV)"
+  # The README's pin block must name the same URLs, tags and revisions as the lines above.
+  for line in "A2UI_URL=$A2UI_URL" "A2UI_TAG=$A2UI_TAG" "A2UI_REV=$A2UI_REV" \
+              "JSON_SCHEMA_URL=$JSON_SCHEMA_URL" "JSON_SCHEMA_TAG=$JSON_SCHEMA_TAG" \
+              "JSON_SCHEMA_REV=$JSON_SCHEMA_REV"; do
+    if ! grep -qxF -- "$line" "$TARGET/README.md"; then
+      echo "DRIFT: Shared/A2UI/README.md does not contain the pin line: $line" >&2
+      status=1
+    fi
+  done
   for part in a2ui swift-json-schema; do
     diff -r "$OUT/$part" "$TARGET/$part" || status=1
   done
@@ -136,5 +146,6 @@ cp -R "$OUT/a2ui" "$TARGET/a2ui"
 cp -R "$OUT/swift-json-schema" "$TARGET/swift-json-schema"
 cp "$OUT/MANIFEST.sha256" "$TARGET/MANIFEST.sha256"
 
+echo "Vendored a2ui $A2UI_TAG ($A2UI_REV), swift-json-schema $JSON_SCHEMA_TAG ($JSON_SCHEMA_REV)"
 echo "MANIFEST.sha256 sha256: $(shasum -a 256 "$TARGET/MANIFEST.sha256" | cut -d' ' -f1)"
 echo "Update Shared/A2UI/README.md (Manifest SHA-256, pins) in the same commit."
