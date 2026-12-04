@@ -51,18 +51,28 @@ func perriTicketKeys(_ tickets: [String], actions: PerriRowActions) -> [String] 
     actions.jiraSite() == nil ? [] : TicketKeys.sanitize(tickets)
 }
 
+private struct PerriControlsPunchHole: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    /// True inside the hidden copy `hidingBehindControls` lays out: the controls draw nothing, and their
+    /// backing is a hole.
+    fileprivate var perriControlsPunchHole: Bool {
+        get { self[PerriControlsPunchHole.self] }
+        set { self[PerriControlsPunchHole.self] = newValue }
+    }
+}
+
 extension View {
-    /// Cuts a hole out of this view's bottom-trailing corner exactly where `controls` will be drawn over it,
-    /// so what lies beneath them (the row's second line) is not visible around their translucent surroundings.
-    /// The hole is the size of a hidden copy of `controls` laid out in the same pass (nothing is measured and
-    /// fed back, so there is no frame in which the text shows). An empty builder (`if` false): no hole.
+    /// Cuts a hole out of this view's bottom-trailing corner exactly where `controls` draw their backing (the
+    /// buttons and the 3 pt around them), so the row's second line is not visible around their translucent
+    /// surroundings. The hole comes from a copy of `controls` laid out in the same pass (nothing is measured and
+    /// fed back, so there is no frame in which the text shows). It is the copy's backing, not its whole frame:
+    /// the controls' minimum-width frame is wider than the buttons and must not cut into the row's title.
+    /// An empty builder (`if` false): no hole.
     func hidingBehindControls<Controls: View>(@ViewBuilder _ controls: () -> Controls) -> some View {
-        let copy = controls()
+        let copy = controls().environment(\.perriControlsPunchHole, true)
         return mask {
             Rectangle()
-                .overlay(alignment: .bottomTrailing) {
-                    copy.hidden().background(Rectangle().blendMode(.destinationOut))
-                }
+                .overlay(alignment: .bottomTrailing) { copy }
                 .compositingGroup()
         }
     }
@@ -84,12 +94,19 @@ struct PerriRowControls: View {
     static let conversationLabel = "Conversation"
     static let diffLabel = "Diff"
 
+    @Environment(\.perriControlsPunchHole) private var punchesHole
+
     private var ticketKeys: [String] { perriTicketKeys(tickets, actions: actions) }
 
     /// The label on the first ticket's button.
     static func ticketLabel(_ key: String) -> String { "Ticket \(key)" }
     /// The disclosure's label for `count` further tickets.
     static func moreLabel(_ count: Int) -> String { "\(count) more ticket\(count == 1 ? "" : "s")" }
+
+    @ViewBuilder
+    private var behind: some View {
+        if punchesHole { Rectangle().blendMode(.destinationOut) } else { backing }
+    }
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -106,8 +123,9 @@ struct PerriRowControls: View {
             button(Self.diffLabel, symbol: "doc.plaintext", showsText: true) { actions.openDiff(repo, number) }
             ticketControls(showsText: true)
         }
+        .opacity(punchesHole ? 0 : 1)
         .padding(3)
-        .background(backing)
+        .background(behind)
         // Needs room: below ~290 pt of row (more with a ticket) the icon buttons are used instead.
         .frame(minWidth: 290 + (ticketKeys.isEmpty ? 0 : 130) + (ticketKeys.count > 1 ? 36 : 0),
                alignment: .trailing)
@@ -119,8 +137,9 @@ struct PerriRowControls: View {
             button(Self.diffLabel, symbol: "doc.plaintext", showsText: false) { actions.openDiff(repo, number) }
             ticketControls(showsText: false)
         }
+        .opacity(punchesHole ? 0 : 1)
         .padding(3)
-        .background(backing)
+        .background(behind)
     }
 
     /// **Ticket KEY** for the first key, and a `+N` menu for the rest.

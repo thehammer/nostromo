@@ -153,6 +153,28 @@ final class PerriRowControlsRenderTests: XCTestCase {
         }
     }
 
+    func testNothingBrightShowsInTheGapsBetweenAndAroundTheButtonsAtEveryWidth() throws {
+        for width in widths {
+            let r = rig(width: width)
+            let (pixels, scale) = try r.render()
+            let boxes = r.buttonBoxes(pixels, scale: scale)
+            XCTAssertEqual(boxes.count, 2, "\(Int(width)) pt")
+            guard let first = boxes.first else { continue }
+            let pad = Int(3 * scale)       // the controls' own padding around the buttons
+            let x0 = boxes.map(\.x0).min()! - pad, x1 = boxes.map(\.x1).max()! + pad
+            let y0 = boxes.map(\.y0).min()! - pad, y1 = boxes.map(\.y1).max()! + pad
+            var stray = 0
+            for y in max(0, y0)...min(pixels.height - 1, y1) {
+                for x in max(0, x0)...min(pixels.width - 1, x1)
+                where !boxes.contains(where: { x >= $0.x0 && x <= $0.x1 && y >= $0.y0 && y <= $0.y1 })
+                    && pixels.rgb(x, y).luminance > 150 {
+                    stray += 1
+                }
+            }
+            XCTAssertEqual(stray, 0, "row text showing between or around the buttons (first \(first)) at \(Int(width)) pt")
+        }
+    }
+
     func testTheControlsStayInsideTheListAtEveryWidth() throws {
         for width in widths {
             let r = rig(width: width)
