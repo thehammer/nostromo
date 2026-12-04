@@ -809,8 +809,9 @@ async fn a_day_that_is_not_an_ok_report_has_no_sendable_items() {
     rig.put(&format!("{DAY}.json"), &big);
     assert_unknown_and_nothing_created(&mut rig, &id, "a too-large day").await;
 
-    rig.install("f05-skipped-manual.json");
-    assert_unknown_and_nothing_created(&mut rig, &id, "a skipped day").await;
+    // A skipped report that still carries items: only an `ok` day is sendable.
+    rig.install("f05-skipped-with-sections.json");
+    assert_unknown_and_nothing_created(&mut rig, &sid("min-1"), "a skipped day").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
