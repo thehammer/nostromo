@@ -24,6 +24,11 @@ class SessionHealthStatusView: NSView {
 
     private weak var chatSession: ChatSession?
 
+    /// The chrome wash (`PaceBarsView` forwards it from `MainLayout`).
+    func setFill(_ color: NSColor) {
+        layer?.backgroundColor = color.cgColor
+    }
+
     // MARK: - Init
 
     override init(frame: NSRect) {

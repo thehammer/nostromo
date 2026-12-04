@@ -55,6 +55,8 @@ final class KeyboardSettingsViewController: NSViewController {
             container.heightAnchor.constraint(greaterThanOrEqualToConstant: 150),
         ])
         view = container
+        container.layoutSubtreeIfNeeded()
+        preferredContentSize = container.fittingSize
         recorder.shortcut = settings.showSidebar
         recorder.onCapture = { [weak self] in self?.captured($0) }
         cancellable = settings.$showSidebar.sink { [weak self] in self?.recorder.shortcut = $0 }

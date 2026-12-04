@@ -245,7 +245,7 @@ break prefix claims). Claims that work: `calendar://work/*`, `calendar://work/<s
 `instance_subject(...)` hash for a caller who knows the Graph id.
 
 **Facts**, exactly: `account`, `series_id` (absent for a single entry), `instance_id` (the raw Graph ids),
-`start` and `end` (RFC 3339 UTC, `%Y-%m-%dT%H:%M:%SZ`), `lead_minutes` (a number). The event id is
+`start` and `end` (RFC 3339 UTC, `%Y-%m-%dT%H:%M:%SZ`), `lead_minutes` (a number), `announced_at` (the instant the announcement was made, same form as `start`; a re-announcement carries its own). The event id is
 `<account>/<instance_key>/<start_ms>/<lead>`, with `/r<round>` appended for an announcement made again
 after a take-back (see below). No title: it is never read.
 
@@ -296,7 +296,7 @@ runs and nothing reads Graph; the view says `NotSetUp(MonitorOff | FredOff)`.
 The first claims a user configures. With `focus_subscriptions = true` in `config.toml` (default off, read at
 start), each `[[subscriptions]]` table gives a focus a claim on a subject (a `calendar` selector: a series, one
 single entry or one occurrence; `{ account }` alone and a raw `subject =` are refused, see below) with a standing **action** (a template with the placeholders
-`{account}`, `{series_id}`, `{instance_id}`, `{start}`, `{end}`, `{lead_minutes}`, each filled only from a fact
+`{account}`, `{series_id}`, `{instance_id}`, `{start}`, `{end}`, `{lead_minutes}`, `{announced_at}`, each filled only from a fact
 that passes its own check; a fact that fails refuses the message). The `subscription` lane tells the focus
 each matching event with the action. The first user: the built-in Teri focus subscribes to one series with
 `/standup-report --instance {instance_id} --meeting-start {start}`; nothing in the daemon knows about
@@ -321,7 +321,7 @@ trust rule, message bytes, lane rules): `docs/mother-focus.md`, "Subscriptions (
   a call run before that call's announcements are routed (the order contract above), so a moved meeting
   leaves one message, for the new time, and a message already handed to a busy session is withdrawn.
 - **A restart.** What waited is kept in `subscription_focuses`: the derived subject, the kinds and the facts
-  `subscription`, `definition` and `start`, nothing else (no instruction, no Graph id: the store is not a
+  `subscription`, `definition`, `start` and `announced_at` (an instant, checked against the lead window at confirmation; a legacy item without it is restored without it), nothing else (no instruction, no Graph id: the store is not a
   source of text). It is not delivered until a calendar read confirms its instance unchanged and not
   started, and then it is **rebuilt**: the facts from the read (`calendar_source::facts_of`), the
   instruction from the current configuration (`Template::fill`); `confirm` is the only way back into the
