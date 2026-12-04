@@ -209,7 +209,7 @@ final class AppControlServer {
              "visible": w.occlusionState.contains(.visible),
              "windowNumber": w.windowNumber,
              "sheet": w.attachedSheet.map { $0.title.isEmpty ? String(describing: type(of: $0)) : $0.title } as Any,
-             "firstResponder": w.firstResponder.map { String(describing: type(of: $0)) } ?? "none",
+             "firstResponder": AppControlAX.reportableClassName(ofResponder: w.firstResponder),
              // How far the content view pokes past the window, in points; 0 on an axis that
              // fits. A QA script asserts both are 0 (the 2026-10-21 overflow was 795 x 70).
              "contentOverflow": ["w": overflow.width, "h": overflow.height],
@@ -441,7 +441,7 @@ final class AppControlServer {
         try AppControlMouse.click(in: w, at: p, flags: flags, count: req.int("count") ?? 1)
         // Let the run loop drain any resulting work.
         RunLoop.current.run(until: Date().addingTimeInterval(0.1))
-        return ["hit": hit.map { String(describing: type(of: $0)) } ?? "none"]
+        return ["hit": AppControlAX.reportableClassName(hit)]
     }
 
     /// Which view a click at x/y would land on, and the focus state around it.
@@ -744,7 +744,7 @@ final class AppControlServer {
         let hit = w.contentView?.hitTest(w.contentView!.convert(from, from: nil))
         try AppControlMouse.drag(in: w, from: from, to: to, steps: req.int("steps") ?? 8, flags: flags)
         RunLoop.current.run(until: Date().addingTimeInterval(0.1))
-        return ["hit": hit.map { String(describing: type(of: $0)) } ?? "none"]
+        return ["hit": AppControlAX.reportableClassName(hit)]
     }
 
     // MARK: - Keyboard
@@ -770,7 +770,7 @@ final class AppControlServer {
         let w = try window(req)
         guard let text = req.string("text") else { throw AppControlError.badRequest("type needs \"text\"") }
         guard let client = w.firstResponder as? NSTextInputClient else {
-            throw AppControlError.failed("first responder is not a text input: \(String(describing: w.firstResponder))")
+            throw AppControlError.failed("first responder is not a text input: \(AppControlAX.reportableClassName(ofResponder: w.firstResponder))")
         }
         client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
         return ["typed": text.count]
@@ -808,10 +808,11 @@ final class AppControlServer {
         pb.writeObjects(files.map { URL(fileURLWithPath: $0) as NSURL })
         let info = FakeDraggingInfo(pasteboard: pb, window: w, location: p)
         let op = dest.draggingEntered(info)
-        guard !op.isEmpty else { throw AppControlError.failed("\(type(of: dest)) refused the drag") }
+        let destName = AppControlAX.reportableClassName(dest)
+        guard !op.isEmpty else { throw AppControlError.failed("\(destName) refused the drag") }
         let accepted = dest.performDragOperation(info)
         dest.concludeDragOperation(info)
-        return ["target": String(describing: type(of: dest)), "accepted": accepted]
+        return ["target": destName, "accepted": accepted]
     }
 
     // MARK: - Screenshot

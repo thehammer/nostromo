@@ -71,6 +71,33 @@ enum AppControlAX {
         return false
     }
 
+    /// The nearest view at or above `view` that app-control may name: `view` itself unless it is omitted or
+    /// withheld (or inside a withheld root), else its nearest ancestor that is not. Nothing at or below a
+    /// withheld root is ever named by a reply that reports views under a point or along a responder chain
+    /// (`hittest`, `click`, `drag`, `drop`, first responders); nil when every ancestor is withheld.
+    static func reportable(_ view: NSView?, allowsSynthetic: Bool = SyntheticInputGate.allowsSynthetic) -> NSView? {
+        var current = view
+        while let v = current, isOmitted(v, allowsSynthetic: allowsSynthetic) || isWithheld(v, allowsSynthetic: allowsSynthetic) {
+            // A window whose own content is withheld (a confirm sheet) names nothing: never climb into AppKit's frame view.
+            if v === v.window?.contentView { return nil }
+            current = v.superview
+        }
+        return current
+    }
+
+    /// The class name a reply may give for `view` (see `reportable`), or "none".
+    static func reportableClassName(_ view: NSView?, allowsSynthetic: Bool = SyntheticInputGate.allowsSynthetic) -> String {
+        reportable(view, allowsSynthetic: allowsSynthetic).map { String(describing: type(of: $0)) } ?? "none"
+    }
+
+    /// The class name a reply may give for a responder: a view goes through `reportable`.
+    static func reportableClassName(ofResponder responder: NSResponder?,
+                                    allowsSynthetic: Bool = SyntheticInputGate.allowsSynthetic) -> String {
+        guard let responder else { return "none" }
+        if let view = responder as? NSView { return reportableClassName(view, allowsSynthetic: allowsSynthetic) }
+        return String(describing: type(of: responder))
+    }
+
     /// The text a view shows (a text field, button or text view), cut at 160 characters. Nil for a view that
     /// is, or is inside, a staging drawer in the real app: staged commands are never read from a view,
     /// whichever tool asks (`isWithheld`).

@@ -1193,3 +1193,393 @@ final class CommandOfferGestureTests: RunCommandTestCase {
         XCTAssertFalse(menu.items.contains { $0.title.localizedCaseInsensitiveContains("run now") })
     }
 }
+
+/// A view that is on top of what is under it but lets every click through (as a hidden jump-to-bottom pill does).
+private final class PassThroughOverlay: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+// Follow-ups to the gesture guard and the "whole command visible" rule, judged from outside:
+//   * the one-second guard follows the run icon as the pointer sees it, on screen: a window that moves under a
+//     stationary pointer costs the click that follows it, just as a card that moves in its window does;
+//   * a gesture the guard refuses says why on the card ("Just appeared: try again in a moment"), in the part of
+//     the card app-control cannot read, until the guard has passed;
+//   * ⌘+click runs only a command nothing is drawn over: a view over any part of the command text, or a sheet,
+//     refuses it with the "scroll into view" reason and sends nothing.
+final class CommandOfferGuardFollowupTests: RunCommandTestCase {
+
+    private typealias Fx = CardOfferFixtures
+
+    // MARK: Helpers
+
+    private func assertBothClicksDoNothing(_ rig: OfferCardRig, _ when: String, file: StaticString = #filePath,
+                                           line: UInt = #line) {
+        rig.commandClick()
+        rig.shiftClick()
+        rig.assertNothingHappened(when, file: file, line: line)
+    }
+
+    private func assertBothClicksWork(_ rig: OfferCardRig, _ when: String, file: StaticString = #filePath,
+                                      line: UInt = #line) {
+        let starts = rig.sent.cardOfferStarts.count
+        let reviews = rig.log.reviews.count
+        rig.commandClick()
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, starts + 1, "\u{2318}+click \(when) runs", file: file, line: line)
+        XCTAssertEqual(rig.log.reviews.count, reviews, "\u{2318}+click \(when) opens no review", file: file, line: line)
+        rig.shiftClick()
+        XCTAssertEqual(rig.log.reviews.count, reviews + 1, "Shift+click \(when) opens the review", file: file, line: line)
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, starts + 1, "Shift+click \(when) sends nothing", file: file, line: line)
+    }
+
+    private func spin(_ seconds: TimeInterval = 0.02) { RunLoop.current.run(until: Date().addingTimeInterval(seconds)) }
+
+    private func moveWindow(_ rig: OfferCardRig, dx: CGFloat = 120, dy: CGFloat = 45) {
+        let before = rig.window.frame.origin
+        rig.window.setFrameOrigin(NSPoint(x: before.x + dx, y: before.y + dy))
+        XCTAssertNotEqual(rig.window.frame.origin, before, "harness: the window moved")
+    }
+
+    private func commandField(_ rig: OfferCardRig) throws -> NSTextField {
+        try XCTUnwrap(RunViews.label("command-offer-command", in: rig.card), "the card shows its command")
+    }
+
+    private func strings(in value: Any) -> [String] {
+        switch value {
+        case let s as String: return [s]
+        case let d as [String: Any]: return d.values.flatMap { strings(in: $0) }
+        case let a as [Any]: return a.flatMap { strings(in: $0) }
+        default: return []
+        }
+    }
+
+    // MARK: The guard follows the window (c)
+
+    func testAWindowThatMovedUnderAStationaryPointerGivesTheRunIconItsFirstSecondAgain() {
+        let extras: [Notification.Name?] = [nil, NSWindow.didMoveNotification, NSWindow.didChangeScreenNotification,
+                                            NSWindow.didEndLiveResizeNotification]
+        for extra in extras {
+            let rig = makeOfferCard()
+            moveWindow(rig)
+            if let extra { NotificationCenter.default.post(name: extra, object: rig.window) }
+            spin()
+            let moved = rig.clock.date
+            let what = extra.map { "after the window moved and \($0.rawValue) was posted" } ?? "after the window moved"
+
+            assertBothClicksDoNothing(rig, "at once \(what)")
+            rig.clock.date = moved.addingTimeInterval(0.5)
+            assertBothClicksDoNothing(rig, "0.5 s \(what)")
+            rig.clock.date = moved.addingTimeInterval(0.99)
+            assertBothClicksDoNothing(rig, "0.99 s \(what)")
+
+            rig.clock.date = moved.addingTimeInterval(1.0)
+            assertBothClicksWork(rig, "1.0 s \(what)")
+            XCTAssertTrue(rig.sent.refusalReports.isEmpty, "waiting out the guard is not a refusal")
+        }
+    }
+
+    func testAWindowMoveNoNotificationHasReachedYetStillRefusesTheNextClick() {
+        let rig = makeOfferCard()
+        let moved = rig.clock.date
+
+        // No run loop turn between the move and the click: whatever the window posted has not been delivered.
+        moveWindow(rig, dx: -200, dy: 80)
+        assertBothClicksDoNothing(rig, "for the first gesture after an unannounced window move")
+
+        spin()   // the notice arrives late; it must not make things worse or better
+        rig.clock.date = moved.addingTimeInterval(0.99)
+        assertBothClicksDoNothing(rig, "0.99 s after the window moved")
+        rig.clock.date = moved.addingTimeInterval(1.0)
+        assertBothClicksWork(rig, "1.0 s after the window moved")
+    }
+
+    func testAWindowThatMovesBetweenMouseDownAndMouseUpDoesNothing() {
+        for (name, modifiers) in [("\u{2318}+click", NSEvent.ModifierFlags.command), ("Shift+click", .shift)] {
+            let rig = makeOfferCard()
+
+            rig.down(modifiers)
+            moveWindow(rig)
+            spin()
+            rig.up(modifiers)
+
+            rig.assertNothingHappened("for a \(name) whose window moved before the release")
+        }
+    }
+
+    func testAWindowNotificationWithNoMoveDoesNotCostTheClickItsFirstSecond() {
+        let names = [NSWindow.didMoveNotification, NSWindow.didChangeScreenNotification,
+                     NSWindow.didEndLiveResizeNotification]
+        for name in names {
+            let rig = makeOfferCard()
+            let origin = rig.window.frame.origin
+
+            NotificationCenter.default.post(name: name, object: rig.window)
+            spin()
+
+            XCTAssertEqual(rig.window.frame.origin, origin, "harness: nothing moved")
+            assertBothClicksWork(rig, "after \(name.rawValue) with the window where it was")
+        }
+    }
+
+    func testAMoveOfAnotherWindowDoesNotTouchTheCardsGuard() {
+        let rig = makeOfferCard()
+        let other = makeHostWindow()
+
+        other.setFrameOrigin(NSPoint(x: other.frame.origin.x + 300, y: other.frame.origin.y + 10))
+        NotificationCenter.default.post(name: NSWindow.didMoveNotification, object: other)
+        spin()
+
+        assertBothClicksWork(rig, "after another window moved")
+    }
+
+    func testALayoutThatMovesNothingOnScreenDoesNotCostTheClickItsFirstSecond() {
+        let rig = makeOfferCard()
+
+        for _ in 0..<3 { rig.relayout() }
+        rig.setWidth(520)
+
+        assertBothClicksWork(rig, "after layouts that moved nothing")
+    }
+
+    // MARK: Why a gesture did nothing in the guard (d)
+
+    private struct Gesture {
+        let name: String
+        let runsNow: Bool
+        let act: (OfferCardRig) -> Void
+    }
+
+    private let gestures: [Gesture] = [
+        Gesture(name: "Shift+click", runsNow: false) { $0.shiftClick() },
+        Gesture(name: "\u{2318}+click", runsNow: true) { $0.commandClick() },
+        Gesture(name: "\u{2303}Return", runsNow: true) { $0.card.keyDown(with: $0.key(36, "\r", [.control])) },
+        Gesture(name: "Return", runsNow: false) { $0.card.keyDown(with: $0.key(36, "\r")) },
+        Gesture(name: "Space", runsNow: false) { $0.card.keyDown(with: $0.key(49, " ")) },
+    ]
+
+    func testAGestureTheGuardRefusesSaysWhyOnTheCardAndSendsNothing() {
+        for gesture in gestures {
+            let rig = makeOfferCard(settle: false)
+            rig.setClock(secondsAfterAppearance: 0.3)
+
+            gesture.act(rig)
+
+            rig.assertNothingHappened("for \(gesture.name) in the first second")
+            XCTAssertEqual(rig.card.statusText, CommandOfferCardView.guardReason, gesture.name)
+            XCTAssertEqual(CommandOfferCardView.guardReason, "Just appeared: try again in a moment")
+            XCTAssertTrue(rig.visibleTexts.contains(CommandOfferCardView.guardReason), "\(gesture.name): on screen: \(rig.visibleTexts)")
+            XCTAssertTrue(rig.sent.refusalReports.isEmpty, "\(gesture.name): waiting out the guard is not reported as a refusal")
+        }
+    }
+
+    func testAPlainClickInTheFirstSecondIsNoGestureAndSaysNothing() {
+        let rig = makeOfferCard(settle: false)
+        rig.setClock(secondsAfterAppearance: 0.3)
+
+        rig.click()
+
+        rig.assertNothingHappened("for a plain click")
+        XCTAssertEqual(rig.card.statusText, "")
+    }
+
+    func testTheGuardsReasonClearsWhenTheNextGestureThatPassesTheGuardIsMade() {
+        for gesture in gestures {
+            let rig = makeOfferCard(settle: false)
+            rig.setClock(secondsAfterAppearance: 0.3)
+            gesture.act(rig)
+            XCTAssertEqual(rig.card.statusText, CommandOfferCardView.guardReason, "harness: \(gesture.name)")
+            let starts = rig.sent.cardOfferStarts.count
+            let reviews = rig.log.reviews.count
+
+            rig.setClock(secondsAfterAppearance: 1.0)
+            gesture.act(rig)
+
+            if gesture.runsNow {
+                XCTAssertEqual(rig.sent.cardOfferStarts.count, starts + 1, "\(gesture.name) runs once the guard has passed")
+            } else {
+                XCTAssertEqual(rig.log.reviews.count, reviews + 1, "\(gesture.name) opens the review once the guard has passed")
+            }
+            XCTAssertEqual(rig.card.statusText, "", "\(gesture.name): the reason is gone")
+            XCTAssertFalse(rig.visibleTexts.contains(CommandOfferCardView.guardReason), "\(gesture.name): and off the screen")
+        }
+    }
+
+    func testTheGuardsReasonStaysWhileTheGuardHoldsAndClearsByItselfOnceItHasPassed() {
+        let rig = makeOfferCard(settle: false)
+        rig.setClock(secondsAfterAppearance: 0.3)
+        rig.commandClick()
+        XCTAssertEqual(rig.card.statusText, CommandOfferCardView.guardReason, "harness")
+
+        spin(1.3)   // the card's own timer runs on real time; the card's clock has not reached a second
+        XCTAssertEqual(rig.card.statusText, CommandOfferCardView.guardReason, "the guard still holds")
+
+        rig.setClock(secondsAfterAppearance: 1.0)
+        spin(1.3)
+
+        XCTAssertEqual(rig.card.statusText, "", "no gesture was made, and the reason went when the guard passed")
+        XCTAssertFalse(rig.visibleTexts.contains(CommandOfferCardView.guardReason))
+    }
+
+    func testTheGuardsReasonIsDrawnInsideThePartOfTheCardAppControlCannotRead() throws {
+        let rig = makeOfferCard(settle: false)
+        rig.setClock(secondsAfterAppearance: 0.3)
+        rig.commandClick()
+        rig.relayout()
+        let status = try XCTUnwrap(RunViews.label("command-offer-status", in: rig.card))
+        XCTAssertEqual(status.stringValue, CommandOfferCardView.guardReason, "harness: the reason is drawn")
+        XCTAssertTrue(RunViews.isVisible(status), "harness: and shown")
+        let outcome = try XCTUnwrap(RunViews.first(CommandOfferOutcomeView.self, in: rig.card))
+
+        XCTAssertTrue(status.isDescendant(of: outcome), "the status line is inside the outcome container")
+        XCTAssertTrue(AppControlAX.isWithheld(status, allowsSynthetic: false))
+        XCTAssertNil(AppControlAX.text(of: status, allowsSynthetic: false))
+        let content = try XCTUnwrap(rig.window.contentView)
+        let hits = AppControlAX.hits(under: content, in: rig.window, allowsSynthetic: false).compactMap(\.text)
+        let dump = strings(in: AppControlAX.dump(content, 0, allowsSynthetic: false))
+        XCTAssertFalse((hits + dump).contains { $0.contains("Just appeared") }, "app-control reads the reason: \(hits + dump)")
+        let point = status.convert(NSPoint(x: status.bounds.midX, y: status.bounds.midY), to: nil)
+        let report = AppControlHitTest.report(in: rig.window, at: point, allowsSynthetic: false)
+        XCTAssertFalse(strings(in: report).contains { $0.contains("Just appeared") }, "the hit-test report carries the reason")
+        XCTAssertFalse(strings(in: report).contains("CommandOfferOutcomeView"), "or names the outcome container: \(report)")
+
+        XCTAssertFalse(AppControlAX.isWithheld(status, allowsSynthetic: true), "the QA instance reads it")
+        XCTAssertEqual(AppControlAX.text(of: status, allowsSynthetic: true), CommandOfferCardView.guardReason)
+    }
+
+    // MARK: Nothing drawn over the command text (d)
+
+    /// A button, as the transcript's jump-to-bottom button is, over `rect` (in the command text's coordinates), in `host`.
+    @discardableResult
+    private func cover(_ rig: OfferCardRig, _ rect: NSRect, in host: NSView? = nil) throws -> NSButton {
+        let field = try commandField(rig)
+        let host = try host ?? XCTUnwrap(rig.card.superview)
+        let button = NSButton(frame: field.convert(rect, to: host))
+        button.title = "Jump"
+        host.addSubview(button, positioned: .above, relativeTo: nil)
+        return button
+    }
+
+    private func assertCommandClickRefusedAsHidden(_ rig: OfferCardRig, _ what: String, file: StaticString = #filePath,
+                                                   line: UInt = #line) {
+        rig.commandClick()
+        XCTAssertEqual(rig.sent.anyStartCount, 0, "\(what): a start was sent", file: file, line: line)
+        XCTAssertTrue(rig.sent.frames.isEmpty, "\(what): frames went out: \(rig.sent.frames)", file: file, line: line)
+        XCTAssertEqual(rig.card.statusText, CommandOfferRules.scrollIntoViewReason, what, file: file, line: line)
+    }
+
+    func testAViewDrawnOverPartOfTheCommandTextRefusesCommandClickAndRemovingItLetsItRun() throws {
+        let rig = makeOfferCard()
+        let field = try commandField(rig)
+        let b = field.bounds
+        let overlay = try cover(rig, NSRect(x: b.minX + 20, y: b.minY, width: 60, height: b.height))
+
+        assertCommandClickRefusedAsHidden(rig, "a button over part of the command")
+        rig.advance(1.5)
+        assertCommandClickRefusedAsHidden(rig, "a button over part of the command, a second time")
+
+        overlay.removeFromSuperview()
+        rig.commandClick()
+
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1, "with the button gone \u{2318}+click runs")
+        XCTAssertEqual(rig.sent.cardOfferStarts.first?.gesture, .cmdRun)
+        XCTAssertEqual(rig.card.statusText, "")
+    }
+
+    func testAViewOverOnlyACornerOfTheCommandTextRefusesCommandClick() throws {
+        let size: CGFloat = 4
+        for corner in ["bottom-left", "bottom-right", "top-left", "top-right"] {
+            let rig = makeOfferCard()
+            let b = try commandField(rig).bounds
+            let x = corner.hasSuffix("left") ? b.minX : b.maxX - size
+            let y = corner.hasPrefix("bottom") ? b.minY : b.maxY - size
+            try cover(rig, NSRect(x: x, y: y, width: size, height: size))
+
+            assertCommandClickRefusedAsHidden(rig, "a view over the \(corner) corner")
+        }
+    }
+
+    func testAViewOverOnlyTheCentreLineOfTheCommandTextRefusesCommandClick() throws {
+        let rig = makeOfferCard()
+        let b = try commandField(rig).bounds
+        try cover(rig, NSRect(x: b.midX - 10, y: b.midY - 3, width: 20, height: 6))
+
+        assertCommandClickRefusedAsHidden(rig, "a view over the middle of the command")
+    }
+
+    func testAShiftClickStillOpensTheReviewWhileSomethingCoversTheCommand() throws {
+        let rig = makeOfferCard()
+        try cover(rig, try commandField(rig).bounds)
+
+        rig.shiftClick()
+
+        XCTAssertEqual(rig.log.reviews.count, 1, "the review shows the whole command whatever is over the card")
+        XCTAssertEqual(rig.sent.anyStartCount, 0)
+    }
+
+    func testAViewOverTheCardButNotOverTheCommandTextDoesNotRefuseCommandClick() throws {
+        let rig = makeOfferCard()
+        let host = try XCTUnwrap(rig.card.superview)
+        let field = try commandField(rig)
+        let fieldFrame = field.convert(field.bounds, to: host)
+        let iconFrame = rig.icon.convert(rig.icon.bounds, to: host).insetBy(dx: -2, dy: -2)
+        XCTAssertFalse(iconFrame.intersects(fieldFrame), "harness: the icons are not over the command")
+        let overlay = NSButton(frame: iconFrame)
+        overlay.title = "x"
+        host.addSubview(overlay, positioned: .above, relativeTo: nil)
+
+        rig.commandClick()
+
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1, "a view over the icons only leaves \u{2318}+click working")
+        XCTAssertEqual(rig.card.statusText, "")
+    }
+
+    func testAViewThatLetsEveryClickThroughDoesNotCountAsCoveringTheCommand() throws {
+        let rig = makeOfferCard()
+        let host = try XCTUnwrap(rig.card.superview)
+        let overlay = PassThroughOverlay(frame: host.bounds)
+        host.addSubview(overlay, positioned: .above, relativeTo: nil)
+
+        rig.commandClick()
+
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1)
+        XCTAssertEqual(rig.card.statusText, "")
+    }
+
+    func testAViewOverTheCommandInAWindowAboveTheTranscriptRefusesCommandClickToo() throws {
+        let rig = makeOfferCard(scroll: OfferCardScroll(viewport: 400, documentHeight: 1000, cardTop: 100))
+        let content = try XCTUnwrap(rig.window.contentView)
+        rig.commandClick()
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1, "harness: the card in its scroll view runs")
+        rig.sent.frames.removeAll()
+        rig.advance(1.5)
+        let b = try commandField(rig).bounds
+
+        let overlay = try cover(rig, NSRect(x: b.midX - 20, y: b.minY, width: 40, height: b.height), in: content)
+        assertCommandClickRefusedAsHidden(rig, "a button over the transcript, over the command")
+
+        overlay.removeFromSuperview()
+        rig.commandClick()
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1, "and it runs again with the button gone")
+        XCTAssertEqual(rig.card.statusText, "")
+    }
+
+    func testASheetAttachedToTheWindowRefusesCommandClickUntilItIsGone() throws {
+        let rig = makeOfferCard()
+        let sheet = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 120), styleMask: [.titled],
+                             backing: .buffered, defer: false)
+        sheet.isReleasedWhenClosed = false
+        addTeardownBlock { sheet.close() }
+
+        rig.window.beginSheet(sheet, completionHandler: nil)
+        XCTAssertNotNil(rig.window.attachedSheet, "harness: the sheet is attached")
+
+        assertCommandClickRefusedAsHidden(rig, "a sheet on the card's window")
+
+        rig.window.endSheet(sheet)
+        spin(0.6)
+        XCTAssertNil(rig.window.attachedSheet, "harness: the sheet is gone")
+        rig.advance(1.5)
+        rig.commandClick()
+
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1, "with the sheet gone \u{2318}+click runs")
+    }
+}

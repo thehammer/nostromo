@@ -256,11 +256,12 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     private(set) var runTooltipText = CommandOfferCardView.runTooltip
     /// When the run control last appeared where it is now, on screen: the one-second guard counts from here. Nil
     /// while the card is out of a window or the run control is hidden or clipped out of sight; restarted when the
-    /// control's frame in the window changes (a card moved under a stationary pointer).
+    /// control's frame on screen changes (a card, or its whole window, moved under a stationary pointer).
     private(set) var appearedAt: Date?
     /// When the card first reached a window (the 30 s wait for a record counts from here).
     private(set) var firstSeenAt: Date?
-    /// The run icon's frame in window coordinates when `appearedAt` was set.
+    /// The run icon's frame in SCREEN coordinates when `appearedAt` was set: a window that slides on screen under
+    /// a stationary pointer moves the control as the pointer sees it, though not in its window.
     private var guardFrame: NSRect?
     private var geometryObservers: [NSObjectProtocol] = []
     /// When something last may have moved the run control, until it has been looked at.
@@ -279,6 +280,9 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     private let gate: RunCommandGate
     private var cancellables = Set<AnyCancellable>()
     private var occlusionObserver: NSObjectProtocol?
+    private var windowMoveObservers: [NSObjectProtocol] = []
+    /// Whether the status line is the guard's "just appeared" reason (cleared when the guard passes).
+    private var showingGuardReason = false
     private var noRecordTimer: Timer?
     private var pending: (snapshot: Snapshot, action: Action)?
     private var lastRequestId: String?
@@ -303,6 +307,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     deinit {
         noRecordTimer?.invalidate()
         if let occlusionObserver { NotificationCenter.default.removeObserver(occlusionObserver) }
+        windowMoveObservers.forEach(NotificationCenter.default.removeObserver)
         geometryObservers.forEach(NotificationCenter.default.removeObserver)
     }
 
@@ -333,6 +338,8 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         super.viewDidMoveToWindow()
         if let occlusionObserver { NotificationCenter.default.removeObserver(occlusionObserver) }
         occlusionObserver = nil
+        windowMoveObservers.forEach(NotificationCenter.default.removeObserver)
+        windowMoveObservers = []
         guard let window else {
             // Out of a window the control is not on screen: its clock stops, and counts afresh when it returns.
             stopObservingGeometry()
@@ -347,6 +354,15 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         ) { [weak self] _ in
             guard let self, let window = self.window, window.occlusionState.contains(.visible) else { return }
             self.restartGuard()
+        }
+        // The window itself moved (keyboard tiling, a display change, Stage Manager, a drag or a live resize):
+        // the control is somewhere else under the pointer. Each change restarts the guard; a pointer that is
+        // dragging the window cannot click.
+        windowMoveObservers = [NSWindow.didMoveNotification, NSWindow.didChangeScreenNotification,
+                               NSWindow.didEndLiveResizeNotification].map { name in
+            NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                self?.geometryMayHaveChanged()
+            }
         }
         observeGeometry()
         refreshAvailability()
@@ -375,7 +391,32 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         guard bounds.width > 0, bounds.height > 0 else { return false }
         // Clipped by the transcript's scroll view or the window, `visibleRect` is less than all of the text's
         // bounds (it can also reach past them, which is why it is cut to them first).
-        return Self.isSame(bounds.intersection(commandField.visibleRect), bounds)
+        guard Self.isSame(bounds.intersection(commandField.visibleRect), bounds) else { return false }
+        return commandFieldIsUncovered
+    }
+
+    /// Whether nothing else in the window is drawn over the command text (the jump-to-bottom button, a floating
+    /// panel, a sheet): along the top edge, the centre line and the bottom edge of the field (every 8 points, so a
+    /// narrow button cannot hide between samples) the hit view must be the field, a view inside it, or one of its
+    /// ancestors (a label hit-tests only over its glyphs; what is under it is then its own card). Anything else
+    /// is another view drawn over the text.
+    private var commandFieldIsUncovered: Bool {
+        guard let window, window.attachedSheet == nil, let content = window.contentView else { return false }
+        let root = content.superview ?? content
+        let b = commandField.bounds
+        let inset: CGFloat = 1
+        let step: CGFloat = 8
+        var xs = Array(stride(from: b.minX + inset, to: b.maxX - inset, by: step))
+        xs.append(b.maxX - inset)
+        for y in [b.minY + inset, b.midY, b.maxY - inset] {
+            for x in xs {
+                let inWindow = commandField.convert(NSPoint(x: x, y: y), to: nil)
+                guard let hit = root.hitTest(root.convert(inWindow, from: nil)) else { return false }
+                if hit === commandField || hit.isDescendant(of: commandField) || commandField.isDescendant(of: hit) { continue }
+                return false
+            }
+        }
+        return true
     }
 
     /// Something may have moved the run control on screen (a layout, an ancestor's move, a scroll): remember when,
@@ -406,7 +447,8 @@ final class CommandOfferCardView: NSView, WidthPresettable {
             guardFrame = nil
             return
         }
-        let frame = runIcon.convert(runIcon.bounds, to: nil)
+        guard let window else { return }
+        let frame = window.convertToScreen(runIcon.convert(runIcon.bounds, to: nil))
         if appearedAt == nil || guardFrame.map({ !Self.isSame($0, frame) }) ?? true {
             appearedAt = changedAt
             guardFrame = frame
@@ -493,7 +535,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     @discardableResult
     func performReview(_ snapshot: Snapshot, event: NSEvent?, fromMenu: Bool = false) -> Bool {
         guard permitted(event: event, fromMenu: fromMenu) else { return false }
-        guard guardPassed() else { return false }
+        guard guardPassed() else { showGuardReason(); return false }
         if let present = binding.presentReview {
             present(snapshot.review, self)
         } else if let layout = window?.contentView as? MainLayout {
@@ -511,7 +553,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     @discardableResult
     func performRunNow(_ snapshot: Snapshot, event: NSEvent?, requiresOnScreen: Bool = true) -> Bool {
         guard permitted(event: event, fromMenu: false) else { return false }
-        guard guardPassed() else { return false }
+        guard guardPassed() else { showGuardReason(); return false }
         guard binding.runs.isConnected else {
             show(status: "Not connected")
             return false
@@ -549,7 +591,33 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     /// the app reconnected, does nothing: a card that appears under the pointer cannot be clicked into running.
     private func guardPassed() -> Bool {
         updateGuardClock()
-        return binding.offers.renderGuardPassed(appearedAt: appearedAt)
+        let passed = binding.offers.renderGuardPassed(appearedAt: appearedAt)
+        if passed { clearGuardReason() }
+        return passed
+    }
+
+    static let guardReason = "Just appeared: try again in a moment"
+
+    /// The guard refused a gesture: say why, on the card's outcome area (withheld from app-control), until the
+    /// guard has passed.
+    private func showGuardReason() {
+        guard !showingGuardReason else { return }
+        show(status: Self.guardReason)
+        scheduleGuardReasonCheck()
+    }
+
+    private func clearGuardReason() {
+        guard showingGuardReason else { return }
+        show(status: "")
+    }
+
+    private func scheduleGuardReasonCheck() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + CommandOfferStore.renderGuardInterval + 0.05) { [weak self] in
+            guard let self, self.showingGuardReason else { return }
+            self.updateGuardClock()
+            if self.binding.offers.renderGuardPassed(appearedAt: self.appearedAt) { self.clearGuardReason() }
+            else { self.scheduleGuardReasonCheck() }
+        }
     }
 
     /// The card's state as one gesture will use it, or nil when there is nothing to run. `forGesture`: also look at
@@ -588,7 +656,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         guard let snapshot = takeSnapshot() else { return }
         // The guard must have passed already when the press begins: a press begun in the first second and
         // released after it does nothing.
-        guard snapshot.guardPassed else { return }
+        guard snapshot.guardPassed else { showGuardReason(); return }
         // The press itself must be a person's too: a click app-control stamped does not begin a gesture that a
         // person's release could finish.
         guard gate.permit(.run, event: event, control: self) else { return }
@@ -957,6 +1025,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     }
 
     private func show(status: String) {
+        showingGuardReason = status == Self.guardReason
         guard statusText != status else { return }
         statusText = status
         statusField.stringValue = status
