@@ -411,7 +411,10 @@ that was never read is unreadable and uses the fallback. A stale entry older tha
 (24 hours for rules, 7 days for membership, counted from its last good read) becomes unreadable,
 so a permanent loss of access shows as `degraded`. Independently, a verdict produced by the
 fallback never removes a PR that was listed: it counts in `deferred` and the PR stays listed on its
-previous verdict. The fallback may still add a PR.
+previous verdict. That kept verdict is stored against the PR's current `updated_at` and the source
+versions, so the PR is not read again (no `/pulls`, no `/reviews`) until its `updated_at` changes or
+the rules or membership become readable; it counts in `deferred` only for the poll that evaluated
+it. The fallback may still add a PR.
 
 **Caches.** Rules per `(repo, base)`: 1 hour (conditional GET), re-read early on a manual refresh
 (`dirty` / `refresh`) at most once per 5 minutes. Team members per team id: 24 hours, re-read on a

@@ -1032,3 +1032,174 @@ async fn at_the_hourly_ceiling_the_rule_path_stops_reading_keeps_its_listings_an
     assert_eq!(snap.items.len(), 20);
     assert_eq!(fact(&snap)["budget_paused"], false, "{}", fact(&snap));
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// RR-14  A suppressed fallback delist is remembered, not re-read every poll
+// ═════════════════════════════════════════════════════════════════════════════
+
+const OUTSIDER_APPROVED: &str = "reviews-bot-then-outsider.json";
+
+/// Rules that never read (a 500), PRs listed by the fallback because only a bot
+/// approved them. A non-member human then approves each and its `updated_at`
+/// moves: the fallback would delist it, which it may not do to a listed PR, so
+/// it stays listed. That answer must not cost a `/pulls` and a `/reviews` read
+/// on every poll thereafter.
+async fn held_fallback_world(n: u64) -> World {
+    let repos = vec![RepoSpec {
+        name: "Carefeed/repo-a".to_owned(),
+        team: 100_001,
+        rules_fx: "rules-team-rule.json",
+    }];
+    let prs: Vec<PrSpec> = (0..n)
+        .map(|j| PrSpec {
+            repo: 0,
+            number: 2000 + j,
+            reviews_fx: LISTED,
+        })
+        .collect();
+    let mut w = World::build(repos, prs, false).await;
+    let rules = Mock::given(method("GET"))
+        .and(path(format!(
+            "/repos/Carefeed/repo-a/rules/branches/{BASE}"
+        )))
+        .respond_with(ResponseTemplate::new(500));
+    w.mount(rules).await;
+
+    let mut snap = w.fetch().await;
+    for _ in 0..4 {
+        if deferred(&snap) == 0 {
+            break;
+        }
+        snap = w.fetch().await;
+    }
+    assert_eq!(
+        snap.items.len(),
+        n as usize,
+        "setup: listed by the fallback"
+    );
+    assert_eq!(deferred(&snap), 0, "setup: nothing outstanding");
+
+    // A non-member human approves each PR.
+    for j in 0..n {
+        let number = 2000 + j;
+        w.mount_json(
+            format!("/repos/Carefeed/repo-a/pulls/{number}/reviews"),
+            fx(OUTSIDER_APPROVED),
+        )
+        .await;
+        w.touch(number).await;
+    }
+    w
+}
+
+async fn held_fallback_scenario(n: u64, idle_polls: usize) {
+    let mut w = held_fallback_world(n).await;
+    let approved = w.approved_numbers();
+    let numbers: Vec<u64> = (0..n).map(|j| 2000 + j).collect();
+
+    // One evaluation each; the PR stays listed.
+    let mark = w.log().await.len();
+    let snap = w.fetch().await;
+    {
+        let log = w.log().await;
+        let win = Window {
+            reqs: &log[mark..],
+            approved: &approved,
+        };
+        for &number in &numbers {
+            assert_eq!(win.pulls_of(number), 1, "PR {number} evaluated once");
+            assert_eq!(win.reviews_of(number), 1, "PR {number} reviews read once");
+        }
+    }
+    assert_eq!(
+        sorted_numbers(&snap.items),
+        numbers,
+        "a fallback verdict never delists a listed PR"
+    );
+
+    // Idle polls: nothing changed, nothing is read for any PR, nothing delists,
+    // and the rule path is never driven into its hourly ceiling.
+    let mark = w.log().await.len();
+    let mut peak_core = 0;
+    for poll in 1..=idle_polls {
+        let before = w.log().await.len();
+        let snap = w.fetch().await;
+        assert_eq!(sorted_numbers(&snap.items), numbers, "idle poll {poll}");
+        assert_eq!(
+            fact(&snap)["budget_paused"],
+            false,
+            "idle poll {poll}: {}",
+            fact(&snap)
+        );
+        let log = w.log().await;
+        peak_core = peak_core.max(
+            Window {
+                reqs: &log[before..],
+                approved: &approved,
+            }
+            .core(),
+        );
+    }
+    let log = w.log().await;
+    let win = Window {
+        reqs: &log[mark..],
+        approved: &approved,
+    };
+    for &number in &numbers {
+        assert_eq!(win.pulls_of(number), 0, "idle: no /pulls read for {number}");
+        assert_eq!(
+            win.reviews_of(number),
+            0,
+            "idle: no /reviews read for {number}"
+        );
+    }
+    assert!(
+        win.core() < HOURLY_CEILING,
+        "{} rule-path core reads over {idle_polls} idle polls",
+        win.core()
+    );
+    assert!(peak_core <= POLL_CORE_CEILING);
+
+    // The rules become readable (and name no team): the PRs are re-evaluated
+    // once each and get the real verdict, which replaces the held one.
+    w.mount_json(
+        format!("/repos/Carefeed/repo-a/rules/branches/{BASE}"),
+        fx("rules-no-team-rule.json"),
+    )
+    .await;
+    w.age(HOUR + 1);
+    let mark = w.log().await.len();
+    let mut snap = w.fetch().await;
+    for _ in 0..3 {
+        if snap.items.is_empty() {
+            break;
+        }
+        snap = w.fetch().await;
+    }
+    assert!(
+        snap.items.is_empty(),
+        "the real verdict replaces the held one"
+    );
+    for _ in 0..3 {
+        w.fetch().await;
+    }
+    let log = w.log().await;
+    let win = Window {
+        reqs: &log[mark..],
+        approved: &approved,
+    };
+    for &number in &numbers {
+        assert_eq!(win.pulls_of(number), 1, "PR {number} re-evaluated once");
+    }
+}
+
+#[tokio::test]
+async fn a_suppressed_fallback_delist_is_not_re_read_until_the_pr_or_its_sources_change() {
+    held_fallback_scenario(1, 5).await;
+}
+
+#[tokio::test]
+async fn several_held_fallback_prs_never_drive_the_rule_path_to_its_hourly_ceiling() {
+    // 3 PRs x (pulls + reviews) x 60 polls would be 360 reads if re-read every poll.
+    held_fallback_scenario(3, 60).await;
+}

@@ -1951,6 +1951,10 @@ enum Unsettled {
     Deferred,
     /// One of the candidate's own reads failed: retried after a back-off.
     ReadFailed,
+    /// A fallback verdict wanted to delist a listed PR and was suppressed. The
+    /// kept verdict is stored against the PR's current `updated_at` and these
+    /// sources, so it is not read again until one of them changes.
+    Held(SourceStamp),
 }
 
 /// Every review on a PR, as the rule evaluator needs it. Shares the
@@ -2098,7 +2102,7 @@ async fn evaluate_rule_candidate(
         // may add a PR but never removes one that was listed. Unsettled, like a
         // cap: the PR stays listed on its previous verdict.
         if use_fallback && was_listed {
-            return Err(Unsettled::Deferred);
+            return Err(Unsettled::Held(sources));
         }
         return not_listed(sha, sources);
     }
@@ -2306,11 +2310,22 @@ async fn run_rule_pass(
                 if matches!(why, Unsettled::ReadFailed) {
                     caches.review_rules.note_read_failure(key.clone(), now);
                 }
+                let held = match why {
+                    Unsettled::Held(sources) => Some(sources),
+                    _ => None,
+                };
                 // When unsure, show it: a PR that was listed stays listed on
                 // its previous verdict until a new one replaces it.
                 if let Some(prev) = prev {
                     let mut kept = prev.clone();
                     kept.stale = true;
+                    if let Some(sources) = held {
+                        // Not evaluated again until `updated_at` or a source
+                        // version changes. Counted in `deferred` only for this
+                        // poll, the one that evaluated it.
+                        kept.updated_at = item.updated_at.clone();
+                        kept.sources = sources;
+                    }
                     if kept.rule_review {
                         let ci = caches
                             .ci_state_cache

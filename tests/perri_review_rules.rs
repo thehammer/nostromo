@@ -1169,6 +1169,54 @@ async fn a_pr_is_not_queued_when_the_operator_is_not_in_the_required_team() {
     );
 }
 
+const TEAM_B: u64 = 10482148;
+
+/// One repo whose rules require two teams (A and B), PR 42 approved by a member
+/// of A (and a bot) only. `a` and `b` are the two teams' member fixtures.
+async fn two_team_world(a: &str, b: &str) -> Rig {
+    let mut rig = Rig::world(
+        "reviews-bot-then-member.json",
+        Some("rules-two-team-rules.json"),
+        a,
+    )
+    .await;
+    rig.members(TEAM_B, b).await;
+    rig
+}
+
+/// Team A's requirement is met, team B's is not. The operator is on A, which
+/// is not the team still owed a review: he cannot satisfy what is missing.
+#[tokio::test]
+async fn a_pr_is_not_queued_when_the_only_unmet_team_rule_is_for_a_team_the_operator_is_not_in() {
+    let mut rig = two_team_world(
+        "team-members-a-with-operator.json",
+        "team-members-b-without-operator.json",
+    )
+    .await;
+
+    let snap = rig.fetch().await;
+
+    assert!(
+        snap.items.is_empty(),
+        "team B owes this review and the operator is not in B; got {:?}",
+        numbers(&snap.items)
+    );
+}
+
+/// The same PR, but the operator is on B, the team still owed a review.
+#[tokio::test]
+async fn a_pr_is_queued_when_the_unmet_team_rule_is_for_a_team_the_operator_is_in() {
+    let mut rig = two_team_world(
+        "team-members-a-without-operator.json",
+        "team-members-b-with-operator.json",
+    )
+    .await;
+
+    let snap = rig.fetch().await;
+
+    assert_eq!(numbers(&snap.items), vec![42]);
+}
+
 #[tokio::test]
 async fn an_unmet_two_approval_rule_stays_out_of_the_queue_once_the_operator_has_approved() {
     let listed = listed_with(
