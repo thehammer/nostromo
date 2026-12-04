@@ -102,6 +102,7 @@ enum TeriBindings {
         isWired = true
         let client = AppStore.shared.client
         WorkStore.shared.sendFrame = { client.send($0) }
+        StandupStore.shared.sendFrame = { client.send($0) }
         client.connected
             .receive(on: DispatchQueue.main)
             .sink { WorkStore.shared.setConnected($0) }

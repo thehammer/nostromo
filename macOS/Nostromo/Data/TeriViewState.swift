@@ -8,6 +8,7 @@ enum TeriTab: String, Codable, CaseIterable {
     case jira
     case sentry
     case repoDocs = "repo_docs"
+    case standup
 
     var title: String {
         switch self {
@@ -16,13 +17,14 @@ enum TeriTab: String, Codable, CaseIterable {
         case .jira:     return "Jira"
         case .sentry:   return "Sentry"
         case .repoDocs: return "Repo docs"
+        case .standup:  return "Stand-up"
         }
     }
 
-    /// The work source behind the tab (nil for Picks, which are Teri's own).
+    /// The work source behind the tab (nil for Picks, which are Teri's own, and for Stand-up, which has its own store).
     var source: WorkSource? {
         switch self {
-        case .picks:    return nil
+        case .picks, .standup: return nil
         case .todos:    return .todos
         case .jira:     return .jira
         case .sentry:   return .sentry
@@ -43,6 +45,12 @@ extension TeriTab {
     }
 }
 
+/// Which items of one day's stand-up report the user has expanded. Resets when the date differs.
+struct StandupExpansion: Codable, Equatable {
+    var date: String
+    var ids: [String]
+}
+
 /// What one tab remembers between visits and relaunches.
 struct TeriTabViewState: Codable, Equatable {
     var filter = WorkFilter()
@@ -53,6 +61,12 @@ struct TeriTabViewState: Codable, Equatable {
     /// (or `environments`) means an explicit "All" rather than "never chosen" (state saved
     /// before the Mine / Unassigned / All control existed has no assignee scope at all).
     var filterChosen = false
+    /// Stand-up: section key paths the user collapsed (kept across reports).
+    var collapsedSectionPaths: [String]?
+    /// Stand-up: the items expanded in one day's report.
+    var expandedItems: StandupExpansion?
+    /// Stand-up: the selected section path, or `item:<id>`.
+    var selectedPath: String?
 
     init() {}
 
@@ -63,6 +77,9 @@ struct TeriTabViewState: Codable, Equatable {
         collapsedGroups = try c.decodeIfPresent([String].self, forKey: .collapsedGroups) ?? []
         selectedItemId  = try c.decodeIfPresent(String.self, forKey: .selectedItemId)
         filterChosen    = try c.decodeIfPresent(Bool.self, forKey: .filterChosen) ?? false
+        collapsedSectionPaths = try c.decodeIfPresent([String].self, forKey: .collapsedSectionPaths)
+        expandedItems   = try c.decodeIfPresent(StandupExpansion.self, forKey: .expandedItems)
+        selectedPath    = try c.decodeIfPresent(String.self, forKey: .selectedPath)
     }
 }
 

@@ -256,6 +256,9 @@ enum ServerMsg {
     case workDetail(requestId: String, result: WorkResult<WorkItemDetail>)
     case workSendPreview(requestId: String, result: WorkResult<SendPreview>)
     case workSendResult(requestId: String, result: WorkResult<SendOutcome>)
+    /// The retained stand-up report state (topic `work`), and the targeted answer to `standup_day_request`.
+    case standupState(StandupState)
+    case standupDay(requestId: String, day: StandupDay?)
     /// The daemon withheld these topics from this (network) connection. Informational.
     case withheld(topics: [String], reason: String)
 
@@ -2059,6 +2062,11 @@ class NostromodClient {
         send(msg, type: msg.wireType)
     }
 
+    /// Ask the daemon for one stand-up day (answered by `ServerMsg.standupDay`).
+    func send(_ msg: StandupDayRequestFrame) {
+        send(msg, type: "standup_day_request")
+    }
+
     /// Send a per-focus `perri_action` (`load_pr` pins the PR for `tag`'s focus
     /// and opens nothing).
     func sendPerriAction(action: String, prNumber: Int?, repo: String?, tag: String?) {
@@ -2416,6 +2424,18 @@ class NostromodClient {
             if let m = try? decoder.decode(TeriPicksResp.self, from: raw) {
                 return .teriPicks(m.picks)
             }
+
+        case "standup_state":
+            if let m = try? decoder.decode(StandupStateFrame.self, from: raw) {
+                return .standupState(m.state)
+            }
+            log.error("failed to decode standup_state")
+
+        case "standup_day":
+            if let m = try? decoder.decode(StandupDayReply.self, from: raw) {
+                return .standupDay(requestId: m.requestId, day: m.day)
+            }
+            log.error("failed to decode standup_day")
 
         case "work_detail":
             if let m = try? decoder.decode(WorkDetailResp.self, from: raw) {

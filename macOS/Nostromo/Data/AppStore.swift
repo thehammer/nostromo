@@ -817,6 +817,7 @@ class AppStore: ObservableObject {
                     WorkStore.shared.reset()
                 } else {
                     WorkStore.shared.failPendingRequests(reason: "The daemon connection was lost")
+                    StandupStore.shared.connectionLost()
                     TaskRequests.shared.failPendingRequests(reason: "The daemon connection was lost")
                     McpRequests.shared.failPendingRequests(reason: "The daemon connection was lost")
                     ApprovalsLogStore.shared.failPendingRequests(reason: "The daemon connection was lost")
@@ -1716,6 +1717,7 @@ class AppStore: ObservableObject {
             // A new connection starts with no session rules: the daemon replays what it has, and a
             // restarted daemon has none, so a stale chip can never outlive the rules it counts.
             approvalEvents.send(.connectionStarted)
+            StandupStore.shared.featureAvailable = client.daemonFeatures.contains(StandupStore.featureName)
 
         case .motherJobs(let jobs):
             // Ignored — jobs now come from the broker
@@ -2005,6 +2007,12 @@ class AppStore: ObservableObject {
 
         case .workSendResult(let requestId, let result):
             WorkStore.shared.resolve(requestId: requestId, with: .sendResult(result))
+
+        case .standupState(let state):
+            StandupStore.shared.apply(state: state)
+
+        case .standupDay(let requestId, let day):
+            StandupStore.shared.resolve(day: day, requestId: requestId)
 
         case .withheld:
             break   // Only sent to network peers; the Mac's local connection never gets one.
