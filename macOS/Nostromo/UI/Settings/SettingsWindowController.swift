@@ -4,6 +4,8 @@ import AppKit
 /// full-screen main window on that display without switching Spaces, and never becomes main.
 final class SettingsPanel: NSPanel {
     var keyboardRecorder: ShortcutRecorderView?
+    /// Called when the panel closes, or loses key to anything but the colour panel.
+    var onDismiss: (() -> Void)?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
@@ -20,10 +22,16 @@ final class SettingsPanel: NSPanel {
     override func resignKey() {
         keyboardRecorder?.cancelRecording()
         super.resignKey()
+        // The new key window is not known yet; once it is, the colour panel keeping key is not a dismissal.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isKeyWindow, !NSColorPanel.shared.isKeyWindow else { return }
+            self.onDismiss?()
+        }
     }
 
     override func close() {
         keyboardRecorder?.cancelRecording()
+        onDismiss?()
         super.close()
     }
 
@@ -126,7 +134,8 @@ final class SettingsWindowController {
         tabs.tabStyle = .toolbar
         for item in Self.makeSections() { tabs.addTabViewItem(item) }
         // Notes under the Appearance controls change that section's height.
-        (tabs.tabViewItems.last?.viewController as? AppearanceSettingsViewController)?.onContentSizeChange = { [weak tabs] in
+        let appearance = tabs.tabViewItems.last?.viewController as? AppearanceSettingsViewController
+        appearance?.onContentSizeChange = { [weak tabs] in
             tabs?.fitWindowToSelection()
         }
         let panel = SettingsPanel(contentRect: NSRect(x: 0, y: 0, width: 520, height: 220),
@@ -142,6 +151,7 @@ final class SettingsWindowController {
         panel.tabbingMode = .disallowed
         panel.title = "Settings"
         panel.contentViewController = tabs
+        panel.onDismiss = { [weak appearance] in appearance?.settingsDidDismiss() }
         panel.keyboardRecorder = (tabs.tabViewItems.first?.viewController as? KeyboardSettingsViewController)?.recorder
         tabs.fitWindowToSelection()
         return panel

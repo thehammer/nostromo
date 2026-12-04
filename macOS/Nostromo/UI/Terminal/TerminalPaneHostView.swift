@@ -60,6 +60,7 @@ final class TerminalPaneHostView: NSView, TerminalByteSink, TerminalPaneLeaf, Te
     private let terminalContainer = ClickableClipView()
     /// Someone asked for the keyboard (or had it) while the pane was still connecting.
     private var focusWhenConnected = false
+    private var opacityGate = TerminalOpacityGate()
     /// Shown instead of the terminal while a remote shell connects.
     private let connectingView = NSView()
     private let connectingLabel = NSTextField(labelWithString: "")
@@ -588,8 +589,12 @@ final class TerminalPaneHostView: NSView, TerminalByteSink, TerminalPaneLeaf, Te
     /// compositor: its own default background goes to alpha 1 over the same `Theme.bg` at 1.
     private func installWash() {
         let wash = PaneWashView.install(in: self, kind: .terminal)
+        // SwiftTerm's setter refreshes the whole terminal, so set it only when the value really changes.
         wash.onWashChange = { [weak self] resolved in
-            self?.terminalView.backgroundOpacity = resolved.opacity(for: .terminal) < 1 ? 0 : 1
+            guard let self,
+                  let opacity = self.opacityGate.valueToApply(forPaneOpacity: resolved.opacity(for: .terminal))
+            else { return }
+            self.terminalView.backgroundOpacity = opacity
         }
     }
 

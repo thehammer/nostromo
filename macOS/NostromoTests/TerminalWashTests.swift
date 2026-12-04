@@ -63,8 +63,10 @@ final class TerminalWashTests: XCTestCase {
     func testTheHostDrivesItsTerminalsOpacityFromTheTerminalWash() throws {
         let host = try code("UI/Terminal/TerminalPaneHostView.swift")
         XCTAssertTrue(matches(#"onWashChange"#, in: host), "the host listens to its wash")
-        XCTAssertTrue(matches(#"backgroundOpacity\s*=[^\n]*opacity\(for:\s*\.terminal\)"#, in: host),
-                      "the terminal's opacity follows the resolved opacity for terminals")
+        XCTAssertTrue(matches(#"valueToApply\(forPaneOpacity:[^\n]*opacity\(for:\s*\.terminal\)"#, in: host),
+                      "the terminal's opacity follows the resolved opacity for terminals, through the gate")
+        XCTAssertEqual(host.components(separatedBy: "backgroundOpacity =").count - 1, 1,
+                       "the only write to the terminal's opacity is the gated one (each write is a full refresh)")
     }
 
     // MARK: The terminal view
