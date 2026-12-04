@@ -76,11 +76,11 @@ final class DescribedInterfaceRedrawTests: XCTestCase {
         XCTAssertTrue(n0.values.allSatisfy { $0 >= 1 })
         print("REDRAW first-appearance counts per row (whole-model test): \(n0.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))")
 
-        let processor = try XCTUnwrap(model.processorIdentity)
+        let processor = try XCTUnwrap(model.currentProcessor)
         model.apply(try DescribedFixtures.payload(named: "json_snapshot_forty_rows_one_changed.json"))
         settle(hosting)
 
-        XCTAssertEqual(model.processorIdentity, processor)
+        XCTAssertTrue(model.currentProcessor === processor)
         XCTAssertEqual(DescribedFixtures.rowNodeIDs(of: model), ids, "row identities are stable")
         let n1 = countsByKey(ids)
         print("REDRAW after whole-model replacement: \(n1.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))")

@@ -66,10 +66,10 @@ final class DescribedInterfaceNoNetworkTests: XCTestCase {
     }
 
     func testTheRecorderSeesARequestWhenOneIsMade() {
-        // Guards the guard: the protocol is consulted for a session built on the default configuration.
+        // Guards the guard: the protocol is consulted for `URLSession.shared`, which honours registered classes.
         let url = URL(string: "https://example.invalid/probe")!
         let done = expectation(description: "request finished")
-        let session = URLSession(configuration: .default)
+        let session = URLSession.shared
         session.dataTask(with: url) { _, _, _ in done.fulfill() }.resume()
         wait(for: [done], timeout: 10)
         // Registered classes are consulted for `URLSession.shared`-style defaults; if this platform

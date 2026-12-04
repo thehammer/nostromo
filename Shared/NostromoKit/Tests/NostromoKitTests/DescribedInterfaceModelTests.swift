@@ -12,12 +12,12 @@ final class DescribedInterfaceModelTests: XCTestCase {
     func testAnIdenticalStructureProcessesOnlyTheDataModel() throws {
         let model = DescribedInterfaceModel()
         model.apply(try DescribedFixtures.makePayload(version: 1, rows: [["a", "1"], ["b", "2"]]))
-        let processor = try XCTUnwrap(model.processorIdentity)
+        let processor = try XCTUnwrap(model.currentProcessor)
         let surface = try XCTUnwrap(model.viewModel)
 
         model.apply(try DescribedFixtures.makePayload(version: 2, rows: [["a", "1"], ["b", "3"]]))
 
-        XCTAssertEqual(model.processorIdentity, processor, "the processor survives")
+        XCTAssertTrue(model.currentProcessor === processor, "the processor survives")
         XCTAssertTrue(model.viewModel === surface, "the surface survives")
         let values = (model.viewModel?.rootNode?.allChildNodes ?? []).map { $0.string(for: "value") }
         XCTAssertEqual(values, ["1", "3"])
@@ -27,7 +27,7 @@ final class DescribedInterfaceModelTests: XCTestCase {
     func testDifferentComponentsMakeANewProcessor() throws {
         let model = DescribedInterfaceModel()
         model.apply(try DescribedFixtures.makePayload(version: 1, rows: [["a", "1"]]))
-        let first = try XCTUnwrap(model.processorIdentity)
+        let first = try XCTUnwrap(model.currentProcessor)
         let other = """
         [{"children":{"componentId":"r2","path":"/rows"},"component":"List","id":"root"},\
         {"@catalogId":"\(InterfaceCatalogsIDs.instruments)","component":"KeyValueRow","id":"r2","key":{"@path":"key"},"value":{"@path":"value"}}]
@@ -35,7 +35,7 @@ final class DescribedInterfaceModelTests: XCTestCase {
 
         model.apply(try DescribedFixtures.makePayload(version: 2, rows: [["a", "1"]], componentsJSON: other))
 
-        XCTAssertNotEqual(model.processorIdentity, first)
+        XCTAssertFalse(model.currentProcessor === first)
         XCTAssertEqual(model.errorCount, 0)
         XCTAssertNotNil(model.viewModel?.rootNode)
     }

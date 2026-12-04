@@ -30,6 +30,7 @@ final class KeyValueRowTests: XCTestCase {
         let url = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()   // NostromoKitTests
             .deletingLastPathComponent()   // Tests
+            .deletingLastPathComponent()   // package root
             .appendingPathComponent("Sources/NostromoKit/DescribedInterface/KeyValueRow.swift")
         let code = try String(contentsOf: url, encoding: .utf8)
             .split(separator: "\n", omittingEmptySubsequences: false)

@@ -36,7 +36,7 @@ public final class DescribedInterfaceModel: ObservableObject {
     }
 
     /// Identity of the processor in use, for tests.
-    var processorIdentity: ObjectIdentifier? { processor.map(ObjectIdentifier.init) }
+    var currentProcessor: AnyObject? { processor }
 
     public func apply(_ payload: DescribedInterfacePayload) {
         if payload == lastPayload { return }
