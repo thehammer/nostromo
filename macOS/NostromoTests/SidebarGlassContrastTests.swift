@@ -1,10 +1,18 @@
 import XCTest
 import AppKit
 
-// The unpinned panel is glass under a dark scrim. Whatever the panes beneath draw, row labels must keep
-// 4.5:1 and the leading bars 3:1. The worst case is the brightest backdrop a pane draws
-// (`SidebarGlass.worstCaseBackdrop`); the scrim (`Theme.bgBar` at `scrimAlpha`) sits over it, then the
-// row's own fill over that. `scrimAlpha` must be the smallest step of 0.50...0.95 (steps of 0.05) that passes.
+// The unpinned panel is glass under a dark scrim (`Theme.bgBar` at `SidebarGlass.scrimAlpha`), then the
+// row's own fill over that. Row labels should keep 4.5:1 and the leading bars 3:1.
+//
+// The scrim is 0.65: the operator's choice. The measurement showed that no even scrim below about 0.92
+// holds every target over every bright backdrop, and a scrim that dark would stop being glass. So what is
+// guaranteed is narrower: over the app's ordinary pane backgrounds (`Theme.bg`, `Theme.bgBar`, blurred, so
+// mixed 10% toward white) every label and bar keeps its target. Over the brighter fills a pane can draw
+// (code blocks, a selection, pure white) some pairings fall short; those figures are recorded below as data
+// so a change to the scrim, the theme or the row styles shows up as a difference, not as a surprise.
+//
+// All arithmetic uses each colour's own components with no colour-space conversion, so the figures are the
+// same on every machine.
 
 final class SidebarGlassContrastTests: XCTestCase {
 
@@ -16,6 +24,15 @@ final class SidebarGlassContrastTests: XCTestCase {
         if comps.count == 2 { return (comps[0], comps[0], comps[0], comps[1]) }   // gray + alpha
         return (0, 0, 0, 1)
     }
+
+    /// What a pane's fill looks like once blurred under the glass: its own components mixed 10% toward white.
+    private func backdrop(_ color: NSColor) -> NSColor {
+        let c = rgb(color)
+        func mixed(_ v: Double) -> CGFloat { CGFloat(v * 0.9 + 0.1) }
+        return NSColor(srgbRed: mixed(c.0), green: mixed(c.1), blue: mixed(c.2), alpha: 1)
+    }
+
+    private var pureWhite: NSColor { NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1) }
 
     /// `top` (with its own alpha) over opaque `bottom`.
     private func over(_ top: NSColor, _ bottom: NSColor) -> NSColor {
@@ -36,8 +53,8 @@ final class SidebarGlassContrastTests: XCTestCase {
         return (hi + 0.05) / (lo + 0.05)
     }
 
-    private func surface(scrimAlpha: Double, fill: NSColor?) -> NSColor {
-        let scrim = over(Theme.bgBar.withAlphaComponent(CGFloat(scrimAlpha)), SidebarGlass.worstCaseBackdrop)
+    private func surface(scrimAlpha: Double, fill: NSColor?, over backdrop: NSColor) -> NSColor {
+        let scrim = over(Theme.bgBar.withAlphaComponent(CGFloat(scrimAlpha)), backdrop)
         guard let fill else { return scrim }
         return over(fill, scrim)
     }
@@ -48,11 +65,11 @@ final class SidebarGlassContrastTests: XCTestCase {
     private var active: Row { Row(name: "active", fill: NavRowHighlight.style(isActive: true, isBlocking: false).fill) }
     private var blocking: Row { Row(name: "blocking", fill: NavRowHighlight.style(isActive: false, isBlocking: true).fill) }
 
-    /// Every (description, ratio, required) at `alpha`.
-    private func checks(at alpha: Double) -> [(String, Double, Double)] {
+    /// Every (description, ratio, required) at `alpha`, over the given backdrop.
+    private func checks(at alpha: Double, over backdrop: NSColor) -> [(String, Double, Double)] {
         var out: [(String, Double, Double)] = []
         func add(_ what: String, _ fg: NSColor, _ row: Row, _ need: Double) {
-            let bg = surface(scrimAlpha: alpha, fill: row.fill)
+            let bg = surface(scrimAlpha: alpha, fill: row.fill, over: backdrop)
             out.append(("\(what) on \(row.name) row", contrast(fg, bg), need))
         }
         add("white label", .white, active, 4.5)
@@ -71,22 +88,115 @@ final class SidebarGlassContrastTests: XCTestCase {
         return out
     }
 
-    private func failures(at alpha: Double) -> [String] {
-        checks(at: alpha).filter { $0.1 < $0.2 }.map { "\($0.0): \(String(format: "%.2f", $0.1)) < \($0.2)" }
+    private func failures(at alpha: Double, over backdrop: NSColor) -> [String] {
+        checks(at: alpha, over: backdrop).filter { $0.1 < $0.2 }.map { "\($0.0): \(String(format: "%.2f", $0.1)) < \($0.2)" }
     }
 
-    func testEveryLabelAndBarKeepsItsContrastOverTheWorstBackdropAtTheShippedScrim() {
+    private func failingNames(at alpha: Double, over backdrop: NSColor) -> Set<String> {
+        Set(checks(at: alpha, over: backdrop).filter { $0.1 < $0.2 }.map { $0.0 })
+    }
+
+    // MARK: The guarantee
+
+    func testEveryLabelAndBarKeepsItsContrastOverTheOrdinaryPaneBackgroundsAtTheShippedScrim() {
         let alpha = Double(SidebarGlass.scrimAlpha)
-        XCTAssertEqual(failures(at: alpha), [])
+        let panes: [(String, NSColor)] = [("Theme.bg", Theme.bg), ("Theme.bgBar", Theme.bgBar)]
+        for (name, color) in panes {
+            XCTAssertEqual(failures(at: alpha, over: backdrop(color)), [], "over \(name)")
+        }
     }
 
-    func testTheShippedScrimIsTheSmallestStepThatPasses() {
-        XCTAssertEqual(Double(SidebarGlass.scrimAlpha), 0.95, accuracy: 0.0001)
-        let steps = stride(from: 50, through: 95, by: 5).map { Double($0) / 100 }
-        let passing = steps.filter { failures(at: $0).isEmpty }
-        XCTAssertEqual(passing.first, 0.95, "the smallest passing step; passing steps: \(passing)")
-        for lower in steps where lower < 0.95 {
-            XCTAssertFalse(failures(at: lower).isEmpty, "scrim \(lower) should fail at least one pairing")
+    // MARK: The recorded data
+
+    /// The ratios of one backdrop's checks, keyed by the check's name, from the figures in the order the
+    /// rows are listed: bars are plain / active / blocking, labels as named.
+    private func recorded(white: Double, navRepo: (Double, Double), fgMuted: (Double, Double),
+                          cornflower: (Double, Double, Double), amber: (Double, Double, Double),
+                          focusMark: (Double, Double, Double), focusActivity: (Double, Double, Double),
+                          needsYouNow: (Double, Double, Double)) -> [String: Double] {
+        var t: [String: Double] = [
+            "white label on active row": white,
+            "navRepoColor on plain row": navRepo.0, "navRepoColor on blocking row": navRepo.1,
+            "fgMuted on plain row": fgMuted.0, "fgMuted on blocking row": fgMuted.1,
+        ]
+        func bar(_ name: String, _ v: (Double, Double, Double)) {
+            t["\(name) on plain row"] = v.0
+            t["\(name) on active row"] = v.1
+            t["\(name) on blocking row"] = v.2
         }
+        bar("cornflower bar", cornflower)
+        bar("waitingPillText bar", amber)
+        bar("focusMark", focusMark)
+        bar("focusActivityBar", focusActivity)
+        bar("needsYouNow bar", needsYouNow)
+        return t
+    }
+
+    private struct Recorded {
+        let name: String
+        let backdrop: NSColor
+        let ratios: [String: Double]
+        let failing: Set<String>
+    }
+
+    private var recordedAtShippedScrim: [Recorded] {
+        [
+            Recorded(name: "Theme.bg", backdrop: backdrop(Theme.bg),
+                     ratios: recorded(white: 14.90, navRepo: (8.05, 7.07), fgMuted: (5.25, 4.61),
+                                      cornflower: (5.94, 5.01, 5.22), amber: (9.21, 7.77, 8.08),
+                                      focusMark: (5.93, 5.01, 5.21), focusActivity: (12.81, 10.81, 11.25),
+                                      needsYouNow: (3.70, 3.12, 3.25)),
+                     failing: []),
+            Recorded(name: "Theme.bgBar", backdrop: backdrop(Theme.bgBar),
+                     ratios: recorded(white: 14.63, navRepo: (7.92, 6.95), fgMuted: (5.17, 4.54),
+                                      cornflower: (5.85, 4.92, 5.13), amber: (9.06, 7.63, 7.95),
+                                      focusMark: (5.84, 4.91, 5.12), focusActivity: (12.61, 10.61, 11.06),
+                                      needsYouNow: (3.64, 3.06, 3.20)),
+                     failing: []),
+            Recorded(name: "Theme.codeBlockBackground", backdrop: backdrop(Theme.codeBlockBackground),
+                     ratios: recorded(white: 13.40, navRepo: (7.31, 6.43), fgMuted: (4.77, 4.19),
+                                      cornflower: (5.39, 4.51, 4.74), amber: (8.36, 6.99, 7.35),
+                                      focusMark: (5.39, 4.50, 4.74), focusActivity: (11.63, 9.72, 10.23),
+                                      needsYouNow: (3.36, 2.81, 2.95)),
+                     failing: ["fgMuted on blocking row", "needsYouNow bar on active row", "needsYouNow bar on blocking row"]),
+            Recorded(name: "Theme.selectionBackground", backdrop: backdrop(Theme.selectionBackground),
+                     ratios: recorded(white: 9.35, navRepo: (5.04, 4.73), fgMuted: (3.29, 3.09),
+                                      cornflower: (3.72, 3.14, 3.49), amber: (5.76, 4.87, 5.42),
+                                      focusMark: (3.71, 3.14, 3.49), focusActivity: (8.01, 6.78, 7.54),
+                                      needsYouNow: (2.31, 1.96, 2.18)),
+                     failing: ["fgMuted on plain row", "fgMuted on blocking row",
+                               "needsYouNow bar on plain row", "needsYouNow bar on active row", "needsYouNow bar on blocking row"]),
+            Recorded(name: "pure white", backdrop: pureWhite,
+                     ratios: recorded(white: 5.39, navRepo: (2.66, 2.73), fgMuted: (1.74, 1.78),
+                                      cornflower: (1.97, 1.81, 2.01), amber: (3.05, 2.81, 3.12),
+                                      focusMark: (1.96, 1.81, 2.01), focusActivity: (4.24, 3.91, 4.34),
+                                      needsYouNow: (1.22, 1.13, 1.25)),
+                     failing: ["navRepoColor on plain row", "navRepoColor on blocking row",
+                               "fgMuted on plain row", "fgMuted on blocking row",
+                               "cornflower bar on plain row", "cornflower bar on active row", "cornflower bar on blocking row",
+                               "waitingPillText bar on active row",
+                               "focusMark on plain row", "focusMark on active row", "focusMark on blocking row",
+                               "needsYouNow bar on plain row", "needsYouNow bar on active row", "needsYouNow bar on blocking row"]),
+        ]
+    }
+
+    func testTheShippedScrimIs0Point65AndItsMeasuredContrastsAreRecorded() {
+        XCTAssertEqual(Double(SidebarGlass.scrimAlpha), 0.65, accuracy: 0.0001)
+        let alpha = Double(SidebarGlass.scrimAlpha)
+        for entry in recordedAtShippedScrim {
+            let measured = checks(at: alpha, over: entry.backdrop)
+            XCTAssertEqual(Set(measured.map { $0.0 }), Set(entry.ratios.keys), "the checks measured over \(entry.name)")
+            for (name, ratio, _) in measured {
+                guard let expected = entry.ratios[name] else { continue }
+                XCTAssertEqual(ratio, expected, accuracy: 0.011, "\(name) over \(entry.name)")
+            }
+            XCTAssertEqual(failingNames(at: alpha, over: entry.backdrop), entry.failing, "the pairings that fall short over \(entry.name)")
+        }
+    }
+
+    func testTheStatedExceptionsAreRealAtTheShippedScrim() {
+        let alpha = Double(SidebarGlass.scrimAlpha)
+        XCTAssertFalse(failures(at: alpha, over: pureWhite).isEmpty, "over pure white")
+        XCTAssertFalse(failures(at: alpha, over: backdrop(Theme.selectionBackground)).isEmpty, "over the selection colour")
     }
 }

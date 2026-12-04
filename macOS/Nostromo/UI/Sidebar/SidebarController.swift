@@ -13,13 +13,14 @@ final class SidebarController {
         var increaseContrast: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast }
         /// Whose changes can bring a card under the panel.
         var approvals: ApprovalStore = .shared
-        /// Animates the container's width constraint to `width`, then calls `completion`. Tests replace it.
-        var slide: (_ constraint: NSLayoutConstraint, _ width: CGFloat, _ completion: @escaping () -> Void) -> Void = { constraint, width, completion in
+        /// Animates a constraint of the container (its width, or the floating card's leading offset) to
+        /// `constant`, then calls `completion`. Tests replace it.
+        var slide: (_ constraint: NSLayoutConstraint, _ constant: CGFloat, _ completion: @escaping () -> Void) -> Void = { constraint, constant, completion in
             NSAnimationContext.runAnimationGroup({ context in
                 context.duration = SidebarController.slideDuration
                 context.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 context.allowsImplicitAnimation = true
-                constraint.animator().constant = width
+                constraint.animator().constant = constant
             }, completionHandler: completion)
         }
     }
@@ -50,6 +51,8 @@ final class SidebarController {
     private var cardsSeenAtOpen: Set<String> = []
     /// Whether `cardsSeenAtOpen` has been taken for the current open-unpinned stretch (reset when the mode leaves it).
     private var cardsSeenSeeded = false
+    /// Which layout change is the latest: only its slide's completion settles the layout.
+    private var layoutGeneration = 0
 
     /// Switch to the focus with this id, the keyboard having been in the given responder (`MainLayout`).
     var switchToFocus: ((_ focusId: String, _ outgoingResponder: NSResponder?) -> Void)?
@@ -152,10 +155,10 @@ final class SidebarController {
             cardsSeenAtOpen = []
             cardsSeenSeeded = false
         }
-        let closingSlide = slides(to: new) && SidebarMetrics.containerWidth(new) < container.widthConstraint.constant
+        let change = transition(from: old, to: new)
         // A closing slide keeps the open visuals until it ends, so the panel slides away drawn.
-        if !closingSlide { refreshVisuals() }
-        updateLayout(to: new)
+        if !change.isClosing(to: new) { refreshVisuals() }
+        updateLayout(to: new, by: change)
         updateClickMonitor()
     }
 
@@ -232,28 +235,66 @@ final class SidebarController {
 
     // MARK: - Layout
 
-    private func slides(to new: SidebarState) -> Bool {
-        SidebarMetrics.containerWidth(new) != container.widthConstraint.constant
-            && !environment.reduceMotion() && container.window != nil
+    private enum Transition {
+        /// Everything lands at once (Reduce Motion, no window yet, or a change that is not a slide).
+        case snap
+        /// The container's width wipes between the column and the pinned panel.
+        case widthWipe
+        /// The floating card slides in from, or out to, the window's leading edge.
+        case floatIn, floatOut
+
+        func isClosing(to new: SidebarState) -> Bool {
+            self == .floatOut || (self == .widthWipe && !new.isOpen)
+        }
     }
 
-    /// Panes are never resized frame by frame: the container slides, and the content leading snaps at the
-    /// end of an opening slide or the start of a closing one. Reduce Motion (or no window yet) snaps everything.
-    private func updateLayout(to new: SidebarState) {
+    private func transition(from old: SidebarState, to new: SidebarState) -> Transition {
+        guard !environment.reduceMotion(), container.window != nil else { return .snap }
+        switch (old.mode, new.mode) {
+        case (.collapsed, .openPinned), (.openPinned, .collapsed): return .widthWipe
+        case (.collapsed, .openUnpinned): return .floatIn
+        case (.openUnpinned, .collapsed): return .floatOut
+        default: return .snap   // pinning or unpinning an open panel: the card becomes the panel, or the reverse
+        }
+    }
+
+    /// Panes are never resized frame by frame: the container wipes (or the card slides), and the content
+    /// leading snaps at the end of an opening slide or the start of a closing one.
+    private func updateLayout(to new: SidebarState, by transition: Transition) {
+        layoutGeneration += 1
+        let generation = layoutGeneration
         let leading = SidebarMetrics.contentLeading(new)
         let width = SidebarMetrics.containerWidth(new)
-        let widens = leading > contentLeading.constant
+        let offscreen = -(SidebarMetrics.panelWidth + SidebarMetrics.floatingMargin)
+        let panelLeading = container.panelLeadingConstraint!
 
-        guard slides(to: new) else {
+        let slideTarget: (constraint: NSLayoutConstraint, constant: CGFloat)
+        switch transition {
+        case .snap:
             container.widthConstraint.constant = width
             contentLeading.constant = leading
             return
+        case .widthWipe:
+            if leading <= contentLeading.constant { contentLeading.constant = leading }
+            slideTarget = (container.widthConstraint, width)
+        case .floatIn:
+            // The container is as wide as the card needs at once; the card starts off the window's edge
+            // (unless it is still sliding out: it turns around from where it is).
+            if container.widthConstraint.constant < width {
+                container.widthConstraint.constant = width
+                panelLeading.constant = offscreen
+                (container.superview ?? container).layoutSubtreeIfNeeded()
+            }
+            slideTarget = (panelLeading, SidebarMetrics.floatingMargin)
+        case .floatOut:
+            slideTarget = (panelLeading, offscreen)
         }
-        if !widens { contentLeading.constant = leading }
-        environment.slide(container.widthConstraint, width) { [weak self] in
-            guard let self else { return }
-            // Whatever state the slide ended in decides where the panes start and what the panel shows.
+        environment.slide(slideTarget.constraint, slideTarget.constant) { [weak self] in
+            // Whatever state the slide ended in decides where the panes start, how wide the container is
+            // and what the panel shows. A slide that has been superseded leaves that to the newer one.
+            guard let self, generation == self.layoutGeneration else { return }
             self.contentLeading.constant = SidebarMetrics.contentLeading(self.state)
+            self.container.widthConstraint.constant = SidebarMetrics.containerWidth(self.state)
             self.refreshVisuals()
         }
     }
@@ -289,7 +330,7 @@ final class SidebarController {
             state: state,
             eventInThisWindow: window != nil && event.window === window,
             pointInWindow: event.locationInWindow,
-            panelRectInWindow: container.convert(container.bounds, to: nil),
+            exemptRects: [container.panelRectInWindow, container.toggleRectInWindow],
             sheetAttached: window?.attachedSheet != nil)
         if close { apply(.clickOutside) }
     }
@@ -317,7 +358,7 @@ final class SidebarController {
         let cards = visibleCards()
         // A card that has gone is forgotten: a new request for the same pane is new.
         cardsSeenAtOpen.formIntersection(cards.map(\.id))
-        if SidebarOverlayPolicy.shouldYield(panelRect: container.frame, cards: cards, seenAtOpen: cardsSeenAtOpen) {
+        if SidebarOverlayPolicy.shouldYield(panelRect: container.panelFrameInSuperview, cards: cards, seenAtOpen: cardsSeenAtOpen) {
             apply(.approvalCardUnderPanel)
         }
     }

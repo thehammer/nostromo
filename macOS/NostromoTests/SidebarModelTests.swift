@@ -72,7 +72,7 @@ final class SidebarModelTests: XCTestCase {
 
     func testContainerIsThePanelWidthWhenOpenAndTheColumnWidthWhenCollapsed() {
         XCTAssertEqual(SidebarMetrics.containerWidth(state(.openPinned)), 160)
-        XCTAssertEqual(SidebarMetrics.containerWidth(state(.openUnpinned)), 160)
+        XCTAssertEqual(SidebarMetrics.containerWidth(state(.openUnpinned)), 166)   // the floating card's 6 pt margin + 160
         XCTAssertEqual(SidebarMetrics.containerWidth(state(.collapsed)), 36)
     }
 
@@ -141,7 +141,7 @@ final class SidebarModelTests: XCTestCase {
     private func shouldClose(_ s: SidebarState, sameWindow: Bool = true, at p: CGPoint = CGPoint(x: 500, y: 400),
                              sheet: Bool = false) -> Bool {
         SidebarClickOutside.shouldClose(state: s, eventInThisWindow: sameWindow, pointInWindow: p,
-                                        panelRectInWindow: panel, sheetAttached: sheet)
+                                        exemptRects: [panel], sheetAttached: sheet)
     }
 
     func testAClickOutsideAnOpenUnpinnedPanelInThisWindowClosesIt() {
