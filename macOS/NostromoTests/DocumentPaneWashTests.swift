@@ -105,7 +105,7 @@ final class DocumentPaneWashTests: XCTestCase {
         let ticket = TicketPayload(
             provider: "jira", key: "PROJ-42", summary: "Fix the login bug", status: "In Progress", assignee: "alice",
             url: "https://example.atlassian.net/browse/PROJ-42",
-            sections: [TicketSectionModel(name: "description", heading: "Description", blocks: [.paragraph([.text("Body")])])],
+            sections: [TicketSectionModel(name: "description", heading: [.text("Description")], blocks: [.paragraph([.text("Body")])])],
             comments: [])
         let item = PrListItemModel(repo: "acme/web", number: 42, title: "feat: auth", author: "alice", bucket: "requested",
                                    ciState: NostromoKit.CiState.success, newActivity: true,
