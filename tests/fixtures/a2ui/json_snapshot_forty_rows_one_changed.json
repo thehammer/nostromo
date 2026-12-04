@@ -52,7 +52,7 @@
         {
           "createSurface": {
             "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
-            "surfaceId": "notes"
+            "surfaceId": "pane-cef5b37a07a3a04b07ba9fe4514f3d269fa2cf2dbaba737ef51e52c0ec9b02af"
           },
           "version": "1.0"
         },
@@ -79,13 +79,13 @@
                 }
               }
             ],
-            "surfaceId": "notes"
+            "surfaceId": "pane-cef5b37a07a3a04b07ba9fe4514f3d269fa2cf2dbaba737ef51e52c0ec9b02af"
           },
           "version": "1.0"
         },
         {
           "updateDataModel": {
-            "surfaceId": "notes",
+            "surfaceId": "pane-cef5b37a07a3a04b07ba9fe4514f3d269fa2cf2dbaba737ef51e52c0ec9b02af",
             "value": {
               "rows": [
                 {
