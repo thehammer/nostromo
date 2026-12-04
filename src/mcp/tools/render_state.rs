@@ -18,8 +18,11 @@
 //! there is exactly one place that can get "does a missing report count as
 //! agreement" wrong.
 
+use std::collections::BTreeSet;
+
 use serde_json::{json, Value};
 
+use crate::ipc::pane_registry::PaneRegistry;
 use crate::mcp::{state::McpSharedState, tools::apply_layout::target_tag};
 
 /// Handle `nostromo.get_render_state({ view_id? })`. `view_id` defaults to the
@@ -46,7 +49,8 @@ pub fn compute(state: &McpSharedState, tag: &str) -> Value {
         });
     };
 
-    let (expected, reports) = {
+    let now = chrono::Utc::now();
+    let (expected, reports, interfaces) = {
         let reg = daemon.pane_registry.lock().unwrap();
         let expected = reg.pane_ids(tag);
         let reports: Vec<(String, Vec<String>, chrono::DateTime<chrono::Utc>)> = reg
@@ -54,10 +58,10 @@ pub fn compute(state: &McpSharedState, tag: &str) -> Value {
             .into_iter()
             .map(|(window_id, report)| (window_id, report.pane_ids.clone(), report.reported_at))
             .collect();
-        (expected, reports)
+        let interfaces = interfaces_section(&reg, tag, now);
+        (expected, reports, interfaces)
     };
 
-    let now = chrono::Utc::now();
     let windows: Vec<Value> = reports
         .into_iter()
         .map(|(window_id, rendered, reported_at)| {
@@ -87,7 +91,69 @@ pub fn compute(state: &McpSharedState, tag: &str) -> Value {
         "windows": windows,
         "windows_reporting": windows.len(),
         "agrees_everywhere": agrees_everywhere,
+        "interfaces": interfaces,
+        "interfaces_note": INTERFACES_NOTE,
     })
+}
+
+const INTERFACES_NOTE: &str = "A renderer not listed, or listed as no_report, has not said it drew this pane: treat it as unknown, never as drawn.";
+
+/// Per pane of `tag` holding a kept described interface: its current version
+/// and, for every renderer known for the tag, whether it drew it. A renderer is
+/// known from a rendered-shape report or from an interface report on any pane of
+/// the tag; one with no report for a pane is `no_report`, never `drawn`. `[]`
+/// when the focus holds no described interface.
+pub fn interfaces_section(
+    reg: &PaneRegistry,
+    tag: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Value {
+    let panes = reg.described_interface_versions(tag);
+    if panes.is_empty() {
+        return json!([]);
+    }
+    let reports = reg.interface_reports_for_tag(tag);
+    let mut known: BTreeSet<String> = reg
+        .rendered_shapes_for_tag(tag)
+        .into_iter()
+        .map(|(window_id, _)| window_id)
+        .collect();
+    known.extend(reports.iter().map(|r| r.renderer.clone()));
+
+    let entries: Vec<Value> = panes
+        .into_iter()
+        .map(|(pane_id, version)| {
+            let renderers: Vec<Value> = known
+                .iter()
+                .map(|renderer| {
+                    match reports
+                        .iter()
+                        .find(|r| r.pane_id == pane_id && &r.renderer == renderer)
+                    {
+                        None => json!({ "renderer": renderer, "state": "no_report" }),
+                        Some(r) => {
+                            let state = if r.version < version {
+                                "behind"
+                            } else if r.errors > 0 {
+                                "drawn_with_errors"
+                            } else {
+                                "drawn"
+                            };
+                            json!({
+                                "renderer": renderer,
+                                "state": state,
+                                "drawn_version": r.version,
+                                "errors": r.errors,
+                                "age_ms": (now - r.reported_at).num_milliseconds().max(0),
+                            })
+                        }
+                    }
+                })
+                .collect();
+            json!({ "pane_id": pane_id, "version": version, "renderers": renderers })
+        })
+        .collect();
+    Value::Array(entries)
 }
 
 /// The expected/rendered comparison for one window: which expected pane ids
@@ -177,6 +243,122 @@ mod tests {
         assert!(diff.agrees);
         assert!(diff.missing.is_empty());
         assert!(diff.extra.is_empty());
+    }
+
+    // ── interfaces: what each renderer says it drew ──────────────────────────
+
+    fn registry_with_interface() -> (PaneRegistry, u64) {
+        use crate::ipc::protocol::PaneAuthor;
+        let mut reg = PaneRegistry::in_memory();
+        reg.init_focus("cody-1");
+        reg.create_pane(
+            "cody-1",
+            "notes",
+            crate::ipc::pane_registry::SplitPosition::Right,
+            "repl",
+        )
+        .unwrap();
+        let by = PaneAuthor {
+            tag: "cody-1".into(),
+            local_only: false,
+        };
+        reg.store_agent_snapshot("cody-1", "notes", json!({"a": 1}), &by)
+            .unwrap();
+        let v = reg.agent_content_for("cody-1", "notes").unwrap().version;
+        (reg, v)
+    }
+
+    fn report_as_app(reg: &mut PaneRegistry, window: &str, version: u64, errors: u32) {
+        use crate::ipc::drawn_reports::{Drawn, Renderer, RendererKind};
+        let who = Renderer {
+            kind: RendererKind::OperatorApp,
+            conn_key: "op",
+        };
+        let d = Drawn {
+            tag: "cody-1",
+            pane_id: "notes",
+            window_id: window,
+            version,
+            errors,
+        };
+        reg.record_interface_drawn(
+            &who,
+            &d,
+            &crate::ipc::peer::SensitiveTags::default(),
+            std::time::Instant::now(),
+        )
+        .unwrap();
+    }
+
+    fn states(section: &Value) -> Vec<(String, String)> {
+        section[0]["renderers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["renderer"].as_str().unwrap().into(),
+                    r["state"].as_str().unwrap().into(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn interfaces_report_drawn_with_errors_behind_and_no_report() {
+        let (mut reg, v) = registry_with_interface();
+        // Known renderers: "0" and "2" reported a shape; "3" reported a draw.
+        let now = chrono::Utc::now();
+        reg.record_rendered_shape("c", "0", "cody-1", vec!["notes".into()], now);
+        reg.record_rendered_shape("c", "1", "cody-1", vec!["notes".into()], now);
+        reg.record_rendered_shape("c", "2", "cody-1", vec!["notes".into()], now);
+        reg.record_rendered_shape("c", "4", "cody-1", vec!["notes".into()], now);
+        report_as_app(&mut reg, "0", v, 0);
+        report_as_app(&mut reg, "2", v, 2);
+        // A window behind the daemon: needs an older version than the current one.
+        report_as_app(&mut reg, "3", v.saturating_sub(1), 0);
+        let section = interfaces_section(&reg, "cody-1", now);
+        assert_eq!(section[0]["pane_id"], "notes");
+        assert_eq!(section[0]["version"], v);
+        let got = states(&section);
+        let state_of = |r: &str| got.iter().find(|(n, _)| n == r).unwrap().1.clone();
+        assert_eq!(state_of("0"), "drawn");
+        assert_eq!(state_of("1"), "no_report");
+        assert_eq!(state_of("2"), "drawn_with_errors");
+        assert_eq!(state_of("4"), "no_report");
+        // Version 0 is never the current one, so "3" is behind.
+        assert_eq!(state_of("3"), "behind");
+        let zero = &section[0]["renderers"][0];
+        assert_eq!(zero["drawn_version"], v);
+        assert_eq!(zero["errors"], 0);
+        assert!(zero["age_ms"].as_i64().unwrap() >= 0);
+    }
+
+    #[test]
+    fn a_renderer_with_no_report_is_never_drawn() {
+        let (mut reg, _v) = registry_with_interface();
+        let now = chrono::Utc::now();
+        reg.record_rendered_shape("c", "0", "cody-1", vec!["notes".into()], now);
+        let section = interfaces_section(&reg, "cody-1", now);
+        assert_eq!(
+            states(&section),
+            vec![("0".to_string(), "no_report".to_string())]
+        );
+        assert!(section[0]["renderers"][0].get("drawn_version").is_none());
+    }
+
+    #[test]
+    fn a_focus_holding_no_interface_has_an_empty_section() {
+        let mut reg = PaneRegistry::in_memory();
+        reg.init_focus("cody-1");
+        assert_eq!(
+            interfaces_section(&reg, "cody-1", chrono::Utc::now()),
+            json!([])
+        );
+        assert_eq!(
+            interfaces_section(&reg, "nobody", chrono::Utc::now()),
+            json!([])
+        );
     }
 
     // ── compute: the D3 lying-by-omission guard ───────────────────────────────

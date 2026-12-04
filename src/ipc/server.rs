@@ -2144,6 +2144,23 @@ where
                                 continue;
                             }
                         }
+                        // A paired device's report of the interface version it drew
+                        // (A2UI Observe), recorded under its own device id; outside Act.
+                        {
+                            let registry = session_mgr.lock().unwrap().pane_registry();
+                            if crate::ipc::drawn_reports::dispatch(
+                                &msg,
+                                trust,
+                                origin.ws_device(),
+                                &conn_key,
+                                &sensitive,
+                                registry.as_ref(),
+                                std::time::Instant::now(),
+                            ) == Dispatched::Handled
+                            {
+                                continue;
+                            }
+                        }
                         // Pairing and device administration (see `DeviceHub::dispatch`).
                         match hub.get() {
                             Some(h) => match h.dispatch(&msg, trust, origin.ws_device(), &conn_key, &targeted_tx) {
@@ -4049,6 +4066,33 @@ fn handle_client_msg(
                     rendered_at,
                 );
             }
+        }
+
+        // A renderer's report of the described-interface version it drew: the
+        // verified Mac app's, by window id; any other local process is ignored.
+        // No reply. (A paired device's is taken by its pre-dispatch hook.)
+        ClientMsg::DescribedInterfaceDrawn {
+            tag,
+            pane_id,
+            window_id,
+            version,
+            errors,
+        } => {
+            let registry = session_mgr.lock().unwrap().pane_registry();
+            let _ = crate::ipc::drawn_reports::from_local(
+                trust,
+                conn_key,
+                &crate::ipc::drawn_reports::Drawn {
+                    tag: &tag,
+                    pane_id: &pane_id,
+                    window_id: &window_id,
+                    version,
+                    errors,
+                },
+                sensitive,
+                registry.as_ref(),
+                std::time::Instant::now(),
+            );
         }
 
         // ── Teri/Fred work views (local peers only; network refused above) ───

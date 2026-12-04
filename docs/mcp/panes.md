@@ -66,6 +66,11 @@ does not relax if the author's focus becomes ordinary later. A focus that
 becomes sensitive later tightens it. See the A2UI PRD, rule T7
 (`docs/prds/a2ui-adoption.md`).
 
+`get_render_state` also says, for a pane holding a `json_snapshot`, which
+renderers drew its current described-interface version (`drawn`,
+`drawn_with_errors`, `behind`, `no_report`); no report is unknown, never drawn.
+See `docs/mcp/tools.md`.
+
 Reading is different: `get_view_state`, `get_render_state`, `list_views`,
 `get_self` and the Perri `get_*` tools return structure and PR/queue state, not
 another focus's pane content, so they may name another focus.
