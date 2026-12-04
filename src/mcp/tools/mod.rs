@@ -385,7 +385,7 @@ pub fn tool_descriptors() -> Vec<Value> {
         // ── Phase 3: pane / view mutations ────────────────────────────────
         json!({
             "name": "nostromo.set_pane_content",
-            "description": "Set the content of a named pane in your own focus. Acts on YOUR OWN focus only: `view_id` must be your own focus (get_self returns it); another focus is refused with not_your_focus and nothing changes. Errors: not_your_focus, unidentified_caller, unknown_view, unknown_pane, readonly_pane, not_supported.",
+            "description": "Set the content of a named pane in your own focus. Acts on YOUR OWN focus only: `view_id` must be your own focus (get_self returns it); another focus is refused with not_your_focus and nothing changes. A json_snapshot is drawn as a list of keys and values (an object's keys in sorted order, an array's items by index, nested values written inline) and is kept with the pane: devices that connect later and the app after a relaunch or a daemon restart show it, until the pane is removed, the focus's panes are reset, or you put other content there. Values are shown as plain text: markdown and links are not rendered. Limit: at most 1 MB of drawn data; over it the call is refused with too_large and the pane keeps what it showed. Errors: not_your_focus, unidentified_caller, unknown_view, unknown_pane, readonly_pane, too_large, not_supported.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -393,7 +393,7 @@ pub fn tool_descriptors() -> Vec<Value> {
                     "pane_id": { "type": "string", "description": "Pane id within your focus (e.g. 'diff', 'mailbox')" },
                     "content": {
                         "type": "object",
-                        "description": "{ type: 'text', text: '...' } or { type: 'json_snapshot', value: ... }"
+                        "description": "{ type: 'text', text: '...' } or { type: 'json_snapshot', value: ... } (json_snapshot: at most 1 MB of drawn data)"
                     }
                 },
                 "required": ["view_id", "pane_id", "content"]

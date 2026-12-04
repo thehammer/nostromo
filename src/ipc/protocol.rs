@@ -657,7 +657,14 @@ pub enum PaneContentWire {
     /// Plain/markdown/mono text.
     Text { text: String },
     /// A structured JSON snapshot the client renders generically.
-    JsonSnapshot { value: serde_json::Value },
+    JsonSnapshot {
+        value: serde_json::Value,
+        /// The described interface the daemon built from `value` (A2UI v1.0).
+        /// Absent from an older daemon; an older client ignores it and draws
+        /// `value` as before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interface: Option<DescribedInterfaceWire>,
+    },
     /// A typed list of PR queue items, rendered by `PerriPRRow`.
     PrList { items: Vec<PrListItem> },
     /// Transient loading state — agent signals "I'm refreshing this pane"
@@ -1094,6 +1101,20 @@ pub struct PaneAddress {
     pub reason: Option<String>,
 }
 
+/// One A2UI described interface as the daemon holds it: its current state,
+/// never a history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DescribedInterfaceWire {
+    /// The daemon's version of this interface. Strictly increasing within a
+    /// daemon run across every pane; persisted with the content; bumped only
+    /// when the built interface changes.
+    pub version: u64,
+    /// A2UI v1.0 agent-to-renderer messages, in order: createSurface,
+    /// updateComponents, updateDataModel. A renderer that already shows the
+    /// same first two applies the third only.
+    pub messages: Vec<serde_json::Value>,
+}
+
 /// Who authored the content of a `ServerMsg::PaneContent`, and whether that
 /// author's focus keeps it off the network (A2UI PRD rule T7: the audience is
 /// the stricter of the pane's focus and the author's).
@@ -1177,6 +1198,11 @@ pub const FEATURE_RUN_COMMAND: &str = "run_command_v1";
 /// `command_offers` frame and `command_offers_set_enabled`, for the verified Mac
 /// app only. Run Command (`run_command_v1`) is the runner it uses.
 pub const FEATURE_COMMAND_OFFERS: &str = "command_offers_v1";
+
+/// The daemon sends `standup_state` and answers `standup_day_request`: the
+/// Stand-up tab's reports, parsed and linked by the daemon (Sensitive; never
+/// sent to a network peer). An older Mac ignores the new frame types.
+pub const FEATURE_STANDUP: &str = "standup_reports_v1";
 
 /// The optional capability advertised in `Welcome.features`: this daemon fills
 /// `SessionInfo`'s per-session activity counters (`agent_turns`,
@@ -2395,6 +2421,13 @@ pub enum ClientMsg {
     WorkDetailRequest {
         request_id: String,
         item_id: String,
+    },
+    /// One stand-up report day (`YYYY-MM-DD`), read fresh from disk. Answered
+    /// with `ServerMsg::StandupDay`; `unknown_item` when no file exists for
+    /// the date. Refused for network peers, and nothing is read for them.
+    StandupDayRequest {
+        request_id: String,
+        date: String,
     },
     /// Manual refresh (⌘R). `source: None` refreshes every source.
     WorkRefresh {
@@ -4145,6 +4178,17 @@ pub enum ServerMsg {
         request_id: String,
         result: crate::data::work::WorkResult<crate::data::work::WorkDetail>,
     },
+    /// The Stand-up tab's state: the reports folder, today, every day's
+    /// outcome and the latest report, already parsed and linked by the daemon.
+    /// Retained. Third-party text: never sent to a network peer or the uplink.
+    StandupState {
+        state: crate::data::standup::wire::StandupState,
+    },
+    /// Targeted answer to `StandupDayRequest`.
+    StandupDay {
+        request_id: String,
+        result: crate::data::work::WorkResult<crate::data::standup::wire::StandupDay>,
+    },
     /// Targeted answer to `WorkSendPreviewRequest`.
     WorkSendPreview {
         request_id: String,
@@ -4936,6 +4980,8 @@ impl ServerMsg {
             ServerMsg::TeriState { .. } => Some(Topic::Teri),
             ServerMsg::WorkSourceStatus { .. }
             | ServerMsg::WorkSnapshot { .. }
+            | ServerMsg::StandupState { .. }
+            | ServerMsg::StandupDay { .. }
             | ServerMsg::TeriPicks { .. } => Some(Topic::Work),
             ServerMsg::FocusRegistryUpdated { .. } => Some(Topic::Focuses),
             ServerMsg::PerriState { .. } => Some(Topic::Perri),
@@ -5784,6 +5830,7 @@ mod tests {
             pane_id: "jobs".into(),
             content: PaneContentWire::JsonSnapshot {
                 value: serde_json::json!({ "jobs": [1, 2, 3] }),
+                interface: None,
             },
             freshness: None,
             address: None,

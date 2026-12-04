@@ -35,6 +35,7 @@ import AppKit
     func showPairDevice(_ sender: Any?)
     func showDevices(_ sender: Any?)
     func resumeConversation(_ sender: Any?)
+    func showKeyboardShortcuts(_ sender: Any?)
 }
 
 enum MainMenu {
@@ -296,6 +297,20 @@ enum MainMenu {
         rulesItem.target = target
         windowMenu.addItem(rulesItem)
         NSApplication.shared.windowsMenu = windowMenu
+
+        // ---- Help menu: Keyboard Shortcuts… (⌘H). Its own block; the list it opens is generated from this menu. ----
+        // ⌘H is the system's Hide, which this app does not offer, so it is free here.
+        let helpMenuItem = NSMenuItem()
+        mainMenu.addItem(helpMenuItem)
+        let helpMenu = NSMenu(title: KeyboardShortcutsController.helpMenuTitle)
+        helpMenuItem.submenu = helpMenu
+        let shortcutsItem = NSMenuItem(title: KeyboardShortcutsController.menuItemTitle,
+                                       action: #selector(MainMenuActions.showKeyboardShortcuts(_:)), keyEquivalent: "h")
+        shortcutsItem.keyEquivalentModifierMask = [.command]
+        shortcutsItem.target = target
+        helpMenu.addItem(shortcutsItem)
+        NSApplication.shared.helpMenu = helpMenu
+        // ---- end Help menu ----
 
         return mainMenu
     }

@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "report_date": "2026-12-02",
+  "status": "ok",
+  "reason": null,
+  "generated_at": "2026-12-02T09:45:00-06:00",
+  "window": {
+    "start": "2026-12-01T10:00:00-06:00",
+    "end": "2026-12-02T10:00:00-06:00"
+  },
+  "sections": [
+    {
+      "key": "plain",
+      "title": "Plain **bold** title\nsecond line‮",
+      "summary": "Summary with <b>tags</b> and [x](https://example.com)\r\nand a line break​",
+      "items": [
+        {
+          "id": "t-1",
+          "headline": "Headline **bold** <b>tag</b> [x](https://example.com) https://example.com/raw‮\u0007\nsecond⁦",
+          "details": [
+            {
+              "label": "note",
+              "text": "Detail **bold**\nline two with a bare URL https://example.com/x‮​\u0007"
+            },
+            "Plain string with <i>tags</i>⁦"
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,322 @@
+{
+  "schema_version": 1,
+  "report_date": "2026-12-02",
+  "status": "ok",
+  "reason": null,
+  "generated_at": "2026-12-02T09:45:00-06:00",
+  "window": {
+    "start": "2026-12-01T10:00:00-06:00",
+    "end": "2026-12-02T10:00:00-06:00"
+  },
+  "sections": [
+    {
+      "key": "carefeed",
+      "title": "Carefeed",
+      "sections": [
+        {
+          "key": "referrals",
+          "title": "Referrals (RM)",
+          "sections": [
+            {
+              "key": "done",
+              "title": "Done",
+              "items": [
+                {
+                  "id": "rm-1221",
+                  "headline": "Facility A: accepted referrals no longer move to Lost when the hospital drops them; the nightly reconciliation now keeps the accepted state, records the drop as a note on the referral, and surfaces it in the weekly digest instead of silently demoting the referral to Lost. xxxxxxx",
+                  "ticket": "RM-1221",
+                  "status": "Done",
+                  "related_tickets": [
+                    "RM-1190",
+                    "CORE-88"
+                  ],
+                  "prs": [
+                    {
+                      "repo": "Carefeed/referral-monitor",
+                      "number": 911
+                    }
+                  ],
+                  "flags": [
+                    "multi_pr_series"
+                  ]
+                },
+                {
+                  "id": "rm-1230",
+                  "headline": "Synthetic: the referral list keeps its sort order after a status change.",
+                  "ticket": "RM-1230",
+                  "status": "Done",
+                  "prs": [
+                    {
+                      "repo": "Carefeed/referral-monitor",
+                      "number": 915
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "key": "in-progress",
+              "title": "In progress",
+              "items": [
+                {
+                  "id": "rm-1244",
+                  "headline": "Synthetic: retry the partner fetch with backoff and surface the last error.",
+                  "ticket": "RM-1244",
+                  "status": "In Review",
+                  "flags": [
+                    "changes_requested"
+                  ],
+                  "prs": [
+                    {
+                      "repo": "Carefeed/referral-monitor",
+                      "number": 920
+                    }
+                  ],
+                  "details": [
+                    {
+                      "label": "cause",
+                      "text": "The reconciliation treated a hospital-side drop as a lost referral.",
+                      "children": [
+                        {
+                          "label": "evidence",
+                          "text": "Three referrals in the sample moved to Lost with an accepted history.\nSee the reconciliation log lines for the run.",
+                          "children": [
+                            {
+                              "label": "fix",
+                              "text": "Keep the accepted state and add a note.",
+                              "children": [
+                                {
+                                  "label": "next",
+                                  "text": "Backfill the affected referrals once the change ships."
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "label": "decision",
+                      "text": "Ship behind the existing reconciliation flag."
+                    },
+                    {
+                      "label": "question",
+                      "text": "Should the weekly digest list dropped referrals separately?"
+                    },
+                    {
+                      "label": "note",
+                      "text": "No schema change."
+                    },
+                    "A plain string detail with no label."
+                  ]
+                },
+                {
+                  "id": "rm-1250",
+                  "headline": "Synthetic: split the intake parser so each partner format has its own module.",
+                  "ticket": "RM-1250",
+                  "status": "In Progress",
+                  "flags": [
+                    "touches_my_ticket"
+                  ]
+                }
+              ]
+            },
+            {
+              "key": "open-questions",
+              "title": "Open questions",
+              "items": [
+                {
+                  "id": "rm-1260",
+                  "headline": "Synthetic: confirm which statuses count as accepted for the weekly digest.",
+                  "ticket": "RM-1260",
+                  "status": "Open",
+                  "details": [
+                    {
+                      "label": "question",
+                      "text": "Does an accepted-then-withdrawn referral count?"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "key": "other",
+          "title": "Other tickets",
+          "sections": [
+            {
+              "key": "done",
+              "title": "Done",
+              "items": [
+                {
+                  "id": "core-88",
+                  "headline": "Synthetic: pin the shared config loader to the new schema version.",
+                  "ticket": "CORE-88",
+                  "status": "Done",
+                  "related_tickets": [
+                    "RM-1221"
+                  ],
+                  "prs": [
+                    {
+                      "repo": "Carefeed/portal",
+                      "number": 4410
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "key": "in-progress",
+              "title": "In progress",
+              "items": [
+                {
+                  "id": "core-91",
+                  "headline": "Synthetic: remove the unused feature gate from the settings page.",
+                  "ticket": "CORE-91",
+                  "status": "In Progress",
+                  "flags": [
+                    "security_sensitive"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "key": "no-ticket",
+          "title": "Work without a ticket",
+          "sections": [
+            {
+              "key": "tooling",
+              "title": "Tooling",
+              "flags": [
+                "needs_ticket"
+              ],
+              "items": [
+                {
+                  "id": "nt-1",
+                  "headline": "Synthetic: tidied the staging seed script; no ticket yet.",
+                  "prs": [
+                    {
+                      "repo": "Carefeed/referral-monitor",
+                      "number": 923
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "key": "cleanup",
+              "title": "Cleanup",
+              "items": [
+                {
+                  "id": "nt-2",
+                  "headline": "Synthetic: removed dead fixtures from the intake tests.",
+                  "prs": [
+                    {
+                      "repo": "Carefeed/referral-monitor",
+                      "number": 924
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "key": "reviews",
+          "title": "Reviews",
+          "summary": "Reviewed 14 PRs from 6 people",
+          "items": [
+            {
+              "id": "rv-1",
+              "headline": "Review of referral-monitor#905",
+              "flags": [
+                "changes_requested"
+              ],
+              "prs": [
+                {
+                  "repo": "Carefeed/referral-monitor",
+                  "number": 905
+                }
+              ]
+            },
+            {
+              "id": "rv-2",
+              "headline": "Review of portal#4402",
+              "prs": [
+                {
+                  "repo": "Carefeed/portal",
+                  "number": 4402
+                }
+              ],
+              "flags": [
+                "phi_sensitive_change"
+              ]
+            }
+          ]
+        },
+        {
+          "key": "ops",
+          "title": "Ops and incidents",
+          "items": [
+            {
+              "id": "ops-1",
+              "headline": "Synthetic: restarted a stuck queue worker; no customer impact.",
+              "status": "Resolved"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "key": "personal",
+      "title": "Personal",
+      "sections": [
+        {
+          "key": "nostromo",
+          "title": "thehammer/nostromo",
+          "items": [
+            {
+              "id": "p-1",
+              "headline": "thehammer/nostromo#620",
+              "prs": [
+                {
+                  "repo": "thehammer/nostromo",
+                  "number": 620
+                }
+              ]
+            },
+            {
+              "id": "p-2",
+              "headline": "thehammer/nostromo#624",
+              "prs": [
+                {
+                  "repo": "thehammer/nostromo",
+                  "number": 624
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "key": "dotfiles",
+          "title": "thehammer/dotfiles",
+          "items": [
+            {
+              "id": "p-3",
+              "headline": "thehammer/dotfiles#12",
+              "prs": [
+                {
+                  "repo": "thehammer/dotfiles",
+                  "number": 12
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

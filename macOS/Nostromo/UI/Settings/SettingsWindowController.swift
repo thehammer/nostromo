@@ -53,17 +53,43 @@ final class SettingsPanel: NSPanel {
     }
 }
 
+/// The sections as toolbar tabs. The panel follows the selected section's size, keeping its top-left fixed
+/// (the toolbar style does not do it for a panel built this way).
+final class SettingsTabViewController: NSTabViewController {
+    override func tabView(_ tabView: NSTabView, didSelect tabViewItem: NSTabViewItem?) {
+        super.tabView(tabView, didSelect: tabViewItem)
+        fitWindowToSelection()
+    }
+
+    func fitWindowToSelection() {
+        guard let window = view.window, tabViewItems.indices.contains(selectedTabViewItemIndex),
+              let content = tabViewItems[selectedTabViewItemIndex].viewController else { return }
+        _ = content.view   // loads the section, which declares its size
+        let size = content.preferredContentSize
+        guard size != .zero else { return }
+        let target = window.frameRect(forContentRect: NSRect(origin: .zero, size: size)).size
+        guard target != window.frame.size else { return }
+        var frame = window.frame
+        frame.origin.y += frame.height - target.height
+        frame.size = target
+        window.setFrame(frame, display: window.isVisible, animate: false)
+    }
+}
+
 final class SettingsWindowController {
     static let shared = SettingsWindowController()
 
     private(set) lazy var panel: SettingsPanel = makePanel()
 
-    /// The Settings sections, in order. Slice 2 appends Appearance here.
+    /// The Settings sections, in order. Keyboard stays first: the panel reads its recorder from the first item.
     static func makeSections() -> [NSTabViewItem] {
         let keyboard = NSTabViewItem(viewController: KeyboardSettingsViewController())
         keyboard.label = "Keyboard"
         keyboard.image = NSImage(systemSymbolName: "keyboard", accessibilityDescription: "Keyboard")
-        return [keyboard]
+        let appearance = NSTabViewItem(viewController: AppearanceSettingsViewController())
+        appearance.label = "Appearance"
+        appearance.image = NSImage(systemSymbolName: "circle.lefthalf.filled", accessibilityDescription: "Appearance")
+        return [keyboard, appearance]
     }
 
     /// Centres the panel on the display the operator is on and brings it forward. No app activation:
@@ -96,9 +122,13 @@ final class SettingsWindowController {
     }
 
     private func makePanel() -> SettingsPanel {
-        let tabs = NSTabViewController()
+        let tabs = SettingsTabViewController()
         tabs.tabStyle = .toolbar
         for item in Self.makeSections() { tabs.addTabViewItem(item) }
+        // Notes under the Appearance controls change that section's height.
+        (tabs.tabViewItems.last?.viewController as? AppearanceSettingsViewController)?.onContentSizeChange = { [weak tabs] in
+            tabs?.fitWindowToSelection()
+        }
         let panel = SettingsPanel(contentRect: NSRect(x: 0, y: 0, width: 520, height: 220),
                                   styleMask: [.titled, .closable], backing: .buffered, defer: true)
         panel.toolbarStyle = .preference
@@ -113,6 +143,7 @@ final class SettingsWindowController {
         panel.title = "Settings"
         panel.contentViewController = tabs
         panel.keyboardRecorder = (tabs.tabViewItems.first?.viewController as? KeyboardSettingsViewController)?.recorder
+        tabs.fitWindowToSelection()
         return panel
     }
 }

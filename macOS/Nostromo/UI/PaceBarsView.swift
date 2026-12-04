@@ -47,6 +47,15 @@ class PaceBarsView: NSView {
 
     private var cancellables     = Set<AnyCancellable>()
     private var healthView:      SessionHealthStatusView?
+
+    /// What the bar is filled with: the chrome wash (`MainLayout` sets it from the appearance store). The
+    /// health overlay carries the fill while it shows, so the two never stack.
+    var fill: NSColor = Theme.bg {
+        didSet {
+            needsDisplay = true
+            healthView?.setFill(fill)
+        }
+    }
     /// "Tools offline" for the active focus; sits in the bottom-right corner, above the bars.
     let toolsOfflineBadge = ToolsOfflineBadgeView()
 
@@ -130,6 +139,7 @@ class PaceBarsView: NSView {
                     hv.trailingAnchor.constraint(equalTo: trailingAnchor),
                     hv.bottomAnchor.constraint(equalTo: bottomAnchor),
                 ])
+                hv.setFill(fill)
                 healthView = hv
                 // Erase the pace-bars drawing underneath.
                 needsDisplay = true
@@ -141,23 +151,22 @@ class PaceBarsView: NSView {
     // MARK: - Drawing (normal mode)
 
     override func draw(_ dirtyRect: NSRect) {
-        // When the health overlay is active, just fill with bg so the bar drawing
-        // doesn't bleed through the transparent overlay.
+        // `.copy` replaces what was there, so a translucent fill is the wash itself and never darkens
+        // the previous frame.
+        //
+        // When the health overlay is active, it carries the fill: clear the bar drawing so it doesn't
+        // bleed through the overlay and the two fills don't stack.
         if healthView != nil {
-            Theme.bg.setFill()
-            bounds.fill()
+            NSColor.clear.setFill()
+            bounds.fill(using: .copy)
             return
         }
 
-        guard let posture = AppStore.shared.posture else {
-            // No data — fill with background so the row doesn't flash white.
-            Theme.bg.setFill()
-            bounds.fill()
-            return
-        }
+        fill.setFill()
+        bounds.fill(using: .copy)
 
-        Theme.bg.setFill()
-        bounds.fill()
+        // No data — just the fill, so the row doesn't flash white.
+        guard let posture = AppStore.shared.posture else { return }
 
         var bars: [(label: String, window: WindowPace)] = []
         if let w = posture.fiveHour       { bars.append(("5h",  w)) }

@@ -59,7 +59,12 @@ final class NostromoTerminalView: TerminalView, TerminalViewDelegate, TerminalPi
         self.pasteGate = RemotePasteGate(store: store)
         super.init(frame: .zero, font: Theme.codeFont(size: 13), options: TerminalOptions(scrollback: Self.scrollbackLines))
         terminalDelegate = self
+        // Programs that ask for the terminal's background get 0.05 grey, but cells with the default
+        // background are not drawn opaque: they show the pane's wash beneath (SwiftTerm 1.18.0 fills only cells
+        // whose background differs from `nativeBackgroundColor`; cells a program colours, reverse video, the
+        // caret and the selection stay opaque). The host raises this to 1 when its pane is drawn opaque.
         nativeBackgroundColor = Theme.bg
+        backgroundOpacity = 0
         nativeForegroundColor = Theme.fg
     }
 

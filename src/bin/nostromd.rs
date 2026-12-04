@@ -977,6 +977,9 @@ async fn main() -> Result<()> {
             // waiting for the next source change or a client re-running
             // apply_layout.
             nostromo::mcp::pane_sources::repaint_bound_panes(&state);
+            // A2UI slice 1: the same for what agents put in panes with no
+            // source (a kept json_snapshot), under its stored author.
+            nostromo::mcp::pane_sources::repaint_stored_agent_content(&state);
             // D7: keep every bound pane's content live in the background, with
             // no agent/tool-call involved.
             tokio::spawn(nostromo::mcp::pane_sources::run_pane_source_broadcaster(
@@ -1527,6 +1530,22 @@ impl nostromo::agents::AgentSpawner for RealAgentSpawner {
                 picks_host: None,
                 picks_timeout: None,
             });
+        // The Stand-up tab's reports (`~/.claude/standup-reports/`, written only
+        // by the Teri skill). Day facts are a stub that answers "unknown".
+        nostromo::data::standup::install_standup_service(nostromo::data::standup::spawn(
+            nostromo::data::standup::StandupDeps {
+                dir: dirs_next::home_dir()
+                    .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+                    .join(".claude")
+                    .join("standup-reports"),
+                broadcast_tx: self.broadcast_tx.clone(),
+                republish_rx: Some(self.republish_rx.clone()),
+                jira_site: nostromo::data::work::credentials::JiraSite::from_config(&self.config),
+                facts: Arc::new(nostromo::data::standup::day_facts::UnknownDayFacts),
+                clock: Arc::new(nostromo::data::authored_prs::SystemClock),
+                debounce: None,
+            },
+        ));
         nostromo::agents::TeriSources {
             todos_rx,
             work_hub: Some(work_hub),

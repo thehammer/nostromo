@@ -123,8 +123,8 @@ final class TranscriptViewMenuTests: XCTestCase {
     func testTheViewMenuSitsBetweenEditAndTerminal() {
         let titles = MainMenu.make(target: nil).items.map { $0.submenu?.title ?? "" }
 
-        XCTAssertEqual(titles.count, 8, "App, File, Edit, View, Terminal, Debug, Session, Window: \(titles)")
-        XCTAssertEqual(Array(titles.dropFirst()), ["File", "Edit", "View", "Terminal", "Debug", "Session", "Window"])
+        XCTAssertEqual(titles.count, 9, "App, File, Edit, View, Terminal, Debug, Session, Window, Help: \(titles)")
+        XCTAssertEqual(Array(titles.dropFirst()), ["File", "Edit", "View", "Terminal", "Debug", "Session", "Window", "Help"])
     }
 
     func testTheViewMenuHoldsFocusShowAllActivityAndTheDefaultSubmenu() throws {

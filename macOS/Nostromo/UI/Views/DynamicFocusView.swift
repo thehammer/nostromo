@@ -402,6 +402,25 @@ final class DynamicFocusView: NSView {
     }
 
     func makeLeafView(paneId: String, reusing existing: NSView?) -> NSView {
+        let leaf = buildLeafView(paneId: paneId, reusing: existing)
+        // Every pane body carries one wash at its back (a terminal host installed its own). A pane that
+        // still paints an opaque background of its own covers the wash and looks as it always did.
+        if PaneWashView.kind(in: leaf) == nil {
+            PaneWashView.install(in: leaf, kind: Self.washKind(forPaneId: paneId))
+        }
+        return leaf
+    }
+
+    /// What a pane's body is, for its wash. A terminal host installs its own (`.terminal`) before this runs.
+    static func washKind(forPaneId paneId: String) -> PaneKind {
+        switch paneId {
+        case "repl":                                             return .transcript
+        case "mother_queue", "teri_surface", "fred_hud", "tracker": return .list
+        default:                                                 return .document
+        }
+    }
+
+    private func buildLeafView(paneId: String, reusing existing: NSView?) -> NSView {
         if let existing {
             // Same pane_id as before this structural change — reuse the
             // instance verbatim (already detached from its old superview by

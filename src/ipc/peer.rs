@@ -788,7 +788,10 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         | ServerMsg::TeriPicks { .. }
         | ServerMsg::WorkDetail { .. }
         | ServerMsg::WorkSendPreview { .. }
-        | ServerMsg::WorkSendResult { .. } => ServerClass::Sensitive,
+        | ServerMsg::WorkSendResult { .. }
+        // The stand-up reports: third-party text about the operator's work.
+        | ServerMsg::StandupState { .. }
+        | ServerMsg::StandupDay { .. } => ServerClass::Sensitive,
 
         // A document pane (Huey's report and digest) holds personal notes and
         // idea titles, whichever focus it is bound in: never to a network peer.
@@ -1074,6 +1077,10 @@ pub fn is_refusal(msg: &ServerMsg) -> bool {
             result: WorkResult::Err(e),
             ..
         }
+        | ServerMsg::StandupDay {
+            result: WorkResult::Err(e),
+            ..
+        }
         | ServerMsg::WorkSendPreview {
             result: WorkResult::Err(e),
             ..
@@ -1336,6 +1343,7 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         | ClientMsg::PaneAction { .. }
         | ClientMsg::RenderedShape { .. }
         | ClientMsg::WorkDetailRequest { .. }
+        | ClientMsg::StandupDayRequest { .. }
         | ClientMsg::WorkRefresh { .. }
         | ClientMsg::PicksRefresh { .. }
         | ClientMsg::WorkSendPreviewRequest { .. }
@@ -1567,6 +1575,7 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::ApprovalsLogQuery { .. }
         | ClientMsg::ApprovalsLogEntry { .. }
         | ClientMsg::WorkDetailRequest { .. }
+        | ClientMsg::StandupDayRequest { .. }
         | ClientMsg::WorkRefresh { .. }
         | ClientMsg::PicksRefresh { .. }
         | ClientMsg::WorkSendPreviewRequest { .. }
@@ -1920,6 +1929,15 @@ mod tests {
                 request_id: "r".into(),
                 result: WorkResult::err("x", "y"),
             },
+            ServerMsg::StandupState {
+                state: crate::data::standup::loading_state(
+                    chrono::NaiveDate::from_ymd_opt(2026, 12, 2).unwrap(),
+                ),
+            },
+            ServerMsg::StandupDay {
+                request_id: "r".into(),
+                result: WorkResult::err("x", "y"),
+            },
         ];
         for msg in &sensitive {
             assert!(is_sensitive_server_msg(msg).is_sensitive(), "{msg:?}");
@@ -1947,6 +1965,10 @@ mod tests {
             ClientMsg::WorkDetailRequest {
                 request_id: "r".into(),
                 item_id: "i".into(),
+            },
+            ClientMsg::StandupDayRequest {
+                request_id: "r".into(),
+                date: "2026-12-02".into(),
             },
             ClientMsg::WorkRefresh {
                 source: None,
@@ -3027,6 +3049,10 @@ mod tests {
                 pane_ids: vec![],
                 rendered_at: chrono::Utc::now(),
             },
+            ClientMsg::StandupDayRequest {
+                request_id: "r".into(),
+                date: "2026-12-02".into(),
+            },
             ClientMsg::WorkDetailRequest {
                 request_id: "r".into(),
                 item_id: "i".into(),
@@ -3680,7 +3706,8 @@ mod tests {
             ClientMsg::RunCommandStop { .. } => 124,
             ClientMsg::RunCommandRefusalReport { .. } => 125,
             ClientMsg::CommandOffersSetEnabled { .. } => 126,
-            ClientMsg::AuthoredPrMarkHandled { .. } => 127,
+            ClientMsg::StandupDayRequest { .. } => 127,
+            ClientMsg::AuthoredPrMarkHandled { .. } => 128,
         }
     }
 
@@ -3734,9 +3761,10 @@ mod tests {
         // 123 with the answer and the per-focus switch (Act slice 3);
         // 126 with the three Run Command verbs;
         // 127 with the offers switch;
-        // 128 with `AuthoredPrMarkHandled`.
-        assert_eq!(CLIENT_MSG_VARIANTS, 128);
-        assert_eq!(every_client_msg().len(), 128);
+        // 128 with `StandupDayRequest`;
+        // 129 with `AuthoredPrMarkHandled`.
+        assert_eq!(CLIENT_MSG_VARIANTS, 129);
+        assert_eq!(every_client_msg().len(), 129);
     }
 
     #[test]

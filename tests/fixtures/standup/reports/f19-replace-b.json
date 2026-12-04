@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "report_date": "2026-12-02",
+  "status": "ok",
+  "reason": null,
+  "generated_at": "2026-12-02T09:50:00-06:00",
+  "window": {
+    "start": "2026-12-01T10:00:00-06:00",
+    "end": "2026-12-02T10:00:00-06:00"
+  },
+  "sections": [
+    {
+      "key": "carefeed",
+      "title": "Carefeed",
+      "sections": [
+        {
+          "key": "shared",
+          "title": "Shared",
+          "items": [
+            {
+              "id": "k-1",
+              "headline": "Synthetic: kept item.",
+              "ticket": "RM-1300",
+              "status": "Open"
+            },
+            {
+              "id": "k-2",
+              "headline": "Synthetic: changed in b, now done.",
+              "ticket": "RM-1301",
+              "status": "Done"
+            }
+          ]
+        },
+        {
+          "key": "changing",
+          "title": "Changing",
+          "items": [
+            {
+              "id": "c-2",
+              "headline": "Synthetic: only in b."
+            },
+            {
+              "id": "c-3",
+              "headline": "Synthetic: also only in b."
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

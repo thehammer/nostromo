@@ -20,6 +20,8 @@ macOS/icon/build/
 
 # Swift Package Manager build artifacts
 Shared/NostromoKit/.build/
+Shared/A2UI/.build/
+Shared/A2UI/Package.resolved
 iOS/Nostromo.xcodeproj/project.xcworkspace/
 iOS/Nostromo.xcodeproj/xcuserdata/
 

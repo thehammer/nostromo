@@ -18,6 +18,8 @@ class MainLayout: NSView {
     /// The 36 pt column and the panel that grows from it; holds `tabBar`.
     private(set) var sidebar: SidebarController!
     private let sidebarEnvironment: SidebarController.Environment
+    /// The app-wide appearance. Read by every `PaneWashView` in this window.
+    let appearanceStore: AppearanceStore
     /// Where panes, usage bars and the status bar start (driven by `sidebar`).
     private let contentGuide = NSLayoutGuide()
     private let paceBars  = PaceBarsView()
@@ -30,6 +32,8 @@ class MainLayout: NSView {
 
     // MARK: - Content
 
+    /// Behind everything: the system material or the custom colour, dimmed (see `AppearanceStore`).
+    private let backdrop = AppearanceBackdropView()
     private let contentContainer = NSView()
     private var currentContentView: NSView?
     private var viewCache: [String: NSView] = [:]  // keyed by focus.id
@@ -179,10 +183,13 @@ class MainLayout: NSView {
 
     /// `focusStore` is the app's (`FocusStore.shared`) except in tests, which pass one backed by a temp file.
     /// `sidebarEnvironment` carries the defaults the sidebar's open/pinned state is kept in and the
-    /// accessibility settings it reads; tests replace it.
+    /// accessibility settings it reads; tests replace it. `appearance` is the app's (`AppearanceStore.shared`)
+    /// except in tests.
     init(windowIndex: Int, displayUUID: String, focusStore: FocusStore = .shared,
-         sidebarEnvironment: SidebarController.Environment = .init()) {
+         sidebarEnvironment: SidebarController.Environment = .init(),
+         appearance: AppearanceStore = .shared) {
         self.windowIndex = windowIndex
+        self.appearanceStore = appearance
         self.displayUUID = displayUUID
         self.focusStore = focusStore
         self.sidebarEnvironment = sidebarEnvironment
@@ -211,9 +218,21 @@ class MainLayout: NSView {
 
     private func setup() {
         wantsLayer = true
-        layer?.backgroundColor = Theme.bg.cgColor
+        // Clear: the backdrop is behind every pane, and each pane and tab strip carries its own wash
+        // (`PaneWashView`), so no ancestor may add a second translucent fill.
+        layer?.backgroundColor = nil
 
-        // Pin all chrome views explicitly. Back to front: content, usage bars, status bar, activity
+        // The backdrop is the back-most subview, pinned to every edge.
+        backdrop.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(backdrop)
+        NSLayoutConstraint.activate([
+            backdrop.topAnchor.constraint(equalTo: topAnchor),
+            backdrop.leadingAnchor.constraint(equalTo: leadingAnchor),
+            backdrop.trailingAnchor.constraint(equalTo: trailingAnchor),
+            backdrop.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+
+        // Pin all chrome views explicitly. Back to front: the backdrop, content, usage bars, status bar, activity
         // ticker, the sidebar, then toasts. The ticker sits below the sidebar (its 22 pt line is where an
         // unpinned panel's "+" is, and the panel must win clicks there); toasts stay above it, so a toast
         // is never hidden. Both overlay the content area's top / bottom edges, so swapping them changes nothing visible.
@@ -294,7 +313,13 @@ class MainLayout: NSView {
         ])
 
         contentContainer.wantsLayer = true
-        contentContainer.layer?.backgroundColor = Theme.bg.cgColor
+        contentContainer.layer?.backgroundColor = nil
+
+        // Appearance reaches views only through the store's publications: the backdrop and the bottom bars
+        // here, each pane's and tab strip's `PaneWashView` on its own.
+        appearanceStore.$resolved
+            .sink { [weak self] resolved in self?.applyAppearance(resolved) }
+            .store(in: &cancellables)
 
         // Wire TabBarView callbacks
         tabBar.onSwitch      = { [weak self] focus in
@@ -407,6 +432,19 @@ class MainLayout: NSView {
         AppStore.shared.setActiveFocusSessionTag(activeFocus.sessionTag)
 
         showContent(for: activeFocus)
+    }
+
+    // MARK: - Appearance
+
+    /// The backdrop, and the usage bars, health line, ticker line and status bar, which take the same
+    /// treatment as the panes (the chrome wash). The ticker's expanded panel, the status bar's top border,
+    /// toasts and approval cards keep their opaque fills.
+    private func applyAppearance(_ resolved: ResolvedAppearance) {
+        backdrop.apply(resolved)
+        let chrome = resolved.washColor(for: .chrome)
+        paceBars.fill = chrome
+        statusBar.setFill(chrome)
+        activityTicker.setLineFill(chrome)
     }
 
     // MARK: - Focus switching

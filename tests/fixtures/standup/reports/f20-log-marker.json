@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "report_date": "2026-12-02",
+  "status": "ok",
+  "reason": null,
+  "generated_at": "2026-12-02T09:45:00-06:00",
+  "window": {
+    "start": "2026-12-01T10:00:00-06:00",
+    "end": "2026-12-02T10:00:00-06:00"
+  },
+  "sections": [
+    {
+      "key": "SUMARK-6612 key",
+      "title": "SUMARK-6612 title",
+      "summary": "SUMARK-6612 summary",
+      "items": [
+        {
+          "id": "SUMARK-6612-id",
+          "headline": "SUMARK-6612 headline",
+          "status": "SUMARK-6612 status",
+          "ticket": "SUMARK-6612",
+          "prs": [
+            {
+              "repo": "sumark6612/sumark6612",
+              "number": 6612
+            }
+          ],
+          "details": [
+            {
+              "label": "note",
+              "text": "SUMARK-6612 detail"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "reason_text": "SUMARK-6612 reason text"
+}

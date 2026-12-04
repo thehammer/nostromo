@@ -52,6 +52,11 @@ final class TerminalPaneHeaderViewTests: XCTestCase {
         XCTAssertEqual(a.blueComponent, b.blueComponent, accuracy: 0.01, file: file, line: line)
     }
 
+    /// The header is part of the pane: nothing is painted, so the pane's wash shows through it.
+    private func assertClear(_ cgColor: CGColor?, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(cgColor == nil || cgColor!.alpha == 0, "expected no fill, got \(String(describing: cgColor))", file: file, line: line)
+    }
+
     // MARK: The token at narrow widths
 
     func testTheEnvironmentTokenIsShownInFullAtEveryWidthNextToALongTitleAndAHint() throws {
@@ -163,14 +168,14 @@ final class TerminalPaneHeaderViewTests: XCTestCase {
     func testALocalPaneHasNoTokenAndAPlainHeader() throws {
         let header = makeHeader(info(kind: .local, target: nil, label: "zsh"), width: 400)
         XCTAssertTrue(try label("terminal-environment", in: header).isHidden)
-        sameColor(header.layer?.backgroundColor, Theme.bgBar)
+        assertClear(header.layer?.backgroundColor)
     }
 
     func testAPaneNotYetDescribedIsAPlainTerminalHeader() throws {
         let header = makeHeader(nil, width: 400)
         XCTAssertTrue(try label("terminal-environment", in: header).isHidden)
         XCTAssertEqual(try label("terminal-title", in: header).stringValue, "Terminal")
-        sameColor(header.layer?.backgroundColor, Theme.bgBar)
+        assertClear(header.layer?.backgroundColor)
     }
 
     func testTheHeaderBecomesRedWhenALocalPaneIsReplacedByARemoteOne() throws {
@@ -181,7 +186,7 @@ final class TerminalPaneHeaderViewTests: XCTestCase {
         XCTAssertFalse(try label("terminal-environment", in: header).isHidden)
         header.apply(info: info(kind: .local, target: nil, label: "zsh"), mirrorHint: "")
         XCTAssertTrue(try label("terminal-environment", in: header).isHidden)
-        sameColor(header.layer?.backgroundColor, Theme.bgBar)
+        assertClear(header.layer?.backgroundColor)
     }
 
     func testTheMirrorHintIsHiddenWithoutHintText() throws {

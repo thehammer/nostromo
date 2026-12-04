@@ -514,7 +514,7 @@ enum Verdict<'r> {
 
 /// A subscription item restored from the store, waiting for a read to confirm
 /// it. Kept in memory only. Its item is in the stored form
-/// (`subscription::is_stored_form`): a derived subject, a kind and three facts.
+/// (`subscription::is_stored_form`): a derived subject, a kind and four facts (three on a legacy item).
 struct Unconfirmed {
     tag: String,
     item: EventItem,
@@ -2132,7 +2132,23 @@ impl State {
         let Some(lead) = self.calendar.as_ref().map(CalendarSource::lead_minutes) else {
             return false;
         };
-        let Some(mut facts) = calendar_source::facts_of(&read.account, instance, lead) else {
+        // The announcement's own instant (absent on a legacy item): it must lie
+        // in the due rule's window, `start - lead <= at < start`, and not in
+        // the future; it is a bounded instant, never other text.
+        let announced_at = instant_ms(&u.item.facts, calendar_source::F_ANNOUNCED_AT);
+        if u.item.facts.contains_key(calendar_source::F_ANNOUNCED_AT) {
+            let in_window = announced_at.is_some_and(|at| {
+                at >= instance.start_ms - i64::from(lead) * 60_000
+                    && at < instance.start_ms
+                    && at <= now
+            });
+            if !in_window {
+                return false;
+            }
+        }
+        let Some(mut facts) =
+            calendar_source::facts_of(&read.account, instance, lead, announced_at)
+        else {
             return false;
         };
         let Ok(instruction) = sub.action.fill(&facts) else {
