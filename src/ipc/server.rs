@@ -2146,6 +2146,9 @@ where
                         }
                         // A paired device's report of the interface version it drew
                         // (A2UI Observe), recorded under its own device id; outside Act.
+                        // Guarded first so no other frame takes the session lock here.
+                        if matches!(msg, ClientMsg::DescribedInterfaceDrawn { .. })
+                            && matches!((trust, origin.ws_device()), (PeerTrust::Paired, Some(_)))
                         {
                             let registry = session_mgr.lock().unwrap().pane_registry();
                             if crate::ipc::drawn_reports::dispatch(

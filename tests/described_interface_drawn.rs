@@ -208,16 +208,20 @@ async fn a_flood_from_one_device_is_bounded_and_serves_everyone() {
     let net = net().await;
     let (mut flooder, id) = net.device("phone-flood").await;
     let (mut other, other_id) = net.device("phone-calm").await;
+    // The exact burst (120) and refill (20 a second) arithmetic is pinned by the
+    // unit tests in `drawn_reports` with injected `Instant`s. Here the daemon
+    // uses the real clock, so nothing below depends on how fast the sends run.
     for i in 0..500u32 {
         flooder.send(&net.report("main", i)).await;
     }
     flooder.sync().await; // the daemon still answers the flooder's Ping
     let rows = net.rows();
     assert_eq!(rows.len(), 1);
+    // Each report carries its index; any 120 recorded include an index >= 119.
     let last_recorded = rows[0].2;
     assert!(
-        (119..130).contains(&last_recorded),
-        "about 120 reports recorded, the last carrying errors={last_recorded}"
+        last_recorded >= 119,
+        "the burst of 120 is honoured, the last recorded carrying errors={last_recorded}"
     );
     assert!(replies(&mut flooder).is_empty());
 
@@ -231,7 +235,8 @@ async fn a_flood_from_one_device_is_bounded_and_serves_everyone() {
         .iter()
         .any(|(r, _, _)| *r == format!("device:{id}/main")));
 
-    // One warning for the device, naming it and what was dropped, with no content.
+    // The flood is bounded at any speed: the daemon dropped at least one report,
+    // and says so once for the device, naming it and what was dropped, with no content.
     let logs = rig::captured_logs();
     let warned: Vec<&str> = logs
         .lines()
