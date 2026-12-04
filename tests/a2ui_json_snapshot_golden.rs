@@ -57,7 +57,7 @@ fn check_golden(name: &str, msg: &ServerMsg) -> String {
 /// The frame the daemon sends for `value` pushed by an ordinary agent into
 /// pane `notes` of focus `notes-1`, as interface `version`.
 fn frame(value: Value, version: u64) -> ServerMsg {
-    let interface = build_json_snapshot_interface(PANE, &value, version)
+    let interface = build_json_snapshot_interface(TAG, PANE, &value, version)
         .expect("the fixture is within the limits");
     ServerMsg::PaneContent {
         tag: TAG.into(),
@@ -310,12 +310,34 @@ fn changing_one_of_forty_values_changes_one_row_and_the_version() {
     assert_eq!(differing[0]["key"], "k17");
 }
 
+// ── the surface id ───────────────────────────────────────────────────────────
+
+#[test]
+fn every_fixture_draws_on_the_surface_of_its_focus_and_pane() {
+    let want = nostromo::a2ui::surface_id(TAG, PANE);
+    assert!(want.starts_with("pane-") && want.len() == "pane-".len() + 64);
+    assert!(!want.contains(TAG) && !want.contains(PANE));
+    for (name, msg) in fixtures() {
+        let frame = parse(&rendered(&msg));
+        let messages = frame["content"]["interface"]["messages"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name}: an interface"));
+        for (message, kind) in
+            messages
+                .iter()
+                .zip(["createSurface", "updateComponents", "updateDataModel"])
+        {
+            assert_eq!(message[kind]["surfaceId"], want, "{name} {kind}");
+        }
+    }
+}
+
 // ── the limit, as a frame ────────────────────────────────────────────────────
 
 #[test]
 fn the_frame_for_a_data_model_at_the_limit_is_under_the_wire_frame_limit() {
     let measure = |value: &Value| -> usize {
-        let interface = build_json_snapshot_interface(PANE, value, 1).unwrap();
+        let interface = build_json_snapshot_interface(TAG, PANE, value, 1).unwrap();
         serde_json::to_vec(&interface.messages[2]["updateDataModel"]["value"])
             .unwrap()
             .len()

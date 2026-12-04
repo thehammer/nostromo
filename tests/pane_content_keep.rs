@@ -12,9 +12,14 @@
 //!   when it does not; it only goes up, across panes and across a restart.
 //! * Over the data-model limit the call is refused as `too_large` and nothing
 //!   moves: no frame, kept content, layout or source binding.
+//! * The surface id of the interface is unique per (focus, pane) and stable.
 //! * What is kept survives a reload with its author's stamp and version, one
 //!   private file per pane named by a hash; it goes (memory and file) when the
 //!   pane is reset, closed, removed, bound to a source, or given other content.
+//! * The content directory is private (0700), and nothing in it the daemon
+//!   cannot manage survives a load: stray files, temp files, damaged and
+//!   newer-format records are deleted; a pane's file goes when its content
+//!   does, even when the record was never loaded.
 //!
 //! "Nothing was broadcast" is proven with a barrier: a frame with no content
 //! published after the call on the same ordered channel, read to its end.
@@ -256,7 +261,7 @@ fn kept_files(dir: &Path) -> Vec<PathBuf> {
 /// A single-string value whose drawn data model serializes to `target` bytes.
 fn string_drawn_at(target: usize) -> Value {
     let drawn = |v: &Value| -> usize {
-        let i = build_json_snapshot_interface("notes", v, 1).unwrap();
+        let i = build_json_snapshot_interface("cody-1", "notes", v, 1).unwrap();
         serde_json::to_vec(&i.messages[2]["updateDataModel"]["value"])
             .unwrap()
             .len()
@@ -311,7 +316,8 @@ async fn a_json_snapshot_push_is_broadcast_with_the_agents_value_and_the_interfa
     );
     assert_eq!(*frame.value(), value, "the agent's value is sent as it was");
     let interface = frame.interface();
-    let built = build_json_snapshot_interface("notes", &value, interface.version).unwrap();
+    let built =
+        build_json_snapshot_interface("cody-1", "notes", &value, interface.version).unwrap();
     assert_eq!(*interface, built, "the interface is the daemon's own build");
     assert_eq!(frame.author, Some(ordinary("cody-1")));
 }
@@ -346,13 +352,93 @@ async fn an_interface_the_agent_sends_along_is_ignored_and_the_frame_carries_the
     assert_ne!(interface.version, 99);
     assert_eq!(
         *interface,
-        build_json_snapshot_interface("notes", &value, interface.version).unwrap()
+        build_json_snapshot_interface("cody-1", "notes", &value, interface.version).unwrap()
     );
     let text = serde_json::to_string(interface).unwrap();
     assert!(!text.contains("evil") && !text.contains("Button"), "{text}");
     // And the kept content is the daemon's too.
     let kept = d.kept("cody-1", "notes").expect("kept");
     assert_eq!(kept.interface, *interface);
+}
+
+// ── the surface id ────────────────────────────────────────────────────────────
+
+/// The `surfaceId` the three messages of `interface` all carry.
+fn surface_id_of(interface: &DescribedInterfaceWire) -> String {
+    let ids: Vec<&str> = ["createSurface", "updateComponents", "updateDataModel"]
+        .iter()
+        .zip(&interface.messages)
+        .map(|(name, message)| message[name]["surfaceId"].as_str().expect("a surfaceId"))
+        .collect();
+    assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+    ids[0].to_string()
+}
+
+/// A2UI `agent_to_renderer.json`, `createSurface.surfaceId`: a string, "globally
+/// unique for the renderer's lifetime"; the schema sets no character pattern.
+/// The daemon's form is `pane-` and 64 lowercase hex digits.
+fn is_allowed_surface_id(id: &str) -> bool {
+    id.strip_prefix("pane-").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+    })
+}
+
+#[tokio::test]
+async fn two_focuses_with_the_same_pane_id_draw_on_different_surfaces() {
+    let dir = TempDir::new().unwrap();
+    let mut d = daemon(dir.path());
+    d.seed("cody-1");
+    d.seed("cody-2");
+
+    d.push("cody-1", json!({ "a": 1 })).await;
+    let one = surface_id_of(d.the_frame().await.interface());
+    d.push("cody-2", json!({ "a": 1 })).await;
+    let two = surface_id_of(d.the_frame().await.interface());
+
+    assert_ne!(one, two, "the same pane id in two focuses");
+    for id in [&one, &two] {
+        assert!(is_allowed_surface_id(id), "{id}");
+        assert!(!id.contains("cody") && !id.contains("notes"), "{id}");
+    }
+    // And the stored copies carry them.
+    let kept = |tag: &str| surface_id_of(&d.kept(tag, "notes").unwrap().interface);
+    assert_eq!((kept("cody-1"), kept("cody-2")), (one, two));
+}
+
+#[tokio::test]
+async fn a_panes_surface_id_is_the_same_across_a_second_push_and_a_restart() {
+    let dir = TempDir::new().unwrap();
+    let mut d = daemon(dir.path());
+    d.seed("cody-1");
+    d.push("cody-1", json!({ "a": 1 })).await;
+    let first = surface_id_of(d.the_frame().await.interface());
+    let file_stem = d
+        .file_of("cody-1", "notes")
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(first, format!("pane-{file_stem}"), "one name for both");
+
+    // A second push, of other data and of the same data.
+    d.push("cody-1", json!({ "a": 2 })).await;
+    let changed = d.the_frame().await;
+    assert_eq!(surface_id_of(changed.interface()), first);
+    d.push("cody-1", json!({ "a": 2 })).await;
+    let same = d.the_frame().await;
+    assert_eq!(surface_id_of(same.interface()), first);
+
+    // A restart: the interface is rebuilt on load, replayed and re-pushed.
+    drop(d);
+    let mut after = daemon(dir.path());
+    let replayed = after.kept("cody-1", "notes").expect("kept");
+    assert_eq!(surface_id_of(&replayed.interface), first);
+    after.push("cody-1", json!({ "a": 3 })).await;
+    assert_eq!(surface_id_of(after.the_frame().await.interface()), first);
 }
 
 // ── versions ──────────────────────────────────────────────────────────────────
@@ -469,6 +555,41 @@ async fn a_snapshot_over_the_limit_is_refused_and_changes_nothing() {
     // And the pane still takes a push that fits.
     d.push("cody-1", json!({ "kept": "next" })).await;
     assert_eq!(d.the_frame().await.value(), &json!({ "kept": "next" }));
+}
+
+#[tokio::test]
+async fn a_snapshot_far_over_the_limit_is_refused_before_building_and_changes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let mut d = daemon(dir.path());
+    d.seed("cody-1");
+    d.push("cody-1", json!({ "kept": "this" })).await;
+    d.published().await;
+    let kept_before = d.kept("cody-1", "notes").expect("kept");
+    let file = d.file_of("cody-1", "notes");
+    let file_before = std::fs::read(&file).unwrap();
+    let replay_before = d.replayed();
+
+    // Raw JSON over twice the limit: refused by the early check, in the two
+    // shapes that matter (one huge string; a huge array of tiny ones).
+    let far_over = [
+        json!("a".repeat(MAX_DATA_MODEL_BYTES * 2 + 10)),
+        json!({ "k": vec!["x"; MAX_DATA_MODEL_BYTES] }),
+    ];
+    for value in far_over {
+        let out = d.push_in("cody-1", "notes", value).await;
+
+        assert_eq!(out["error"], "too_large", "{out}");
+        let detail = out["detail"].as_str().expect("a detail");
+        assert!(
+            detail.contains(&MAX_DATA_MODEL_BYTES.to_string()),
+            "{detail}"
+        );
+        assert!(out.get("ok").is_none(), "{out}");
+        assert!(d.published().await.is_empty(), "nothing was broadcast");
+        assert_eq!(d.kept("cody-1", "notes"), Some(kept_before.clone()));
+        assert_eq!(std::fs::read(&file).unwrap(), file_before, "the kept file");
+        assert_eq!(d.replayed(), replay_before);
+    }
 }
 
 #[tokio::test]
@@ -739,8 +860,21 @@ async fn each_pane_is_kept_in_its_own_file() {
     }
 }
 
+/// A pushed record's file text, from a daemon that is then dropped.
+async fn a_record_file(dir: &Path, tag: &str, pane: &str, value: Value) -> (PathBuf, String) {
+    let d = daemon(dir);
+    d.seed(tag);
+    if pane != "notes" {
+        d.add_pane(tag, pane);
+    }
+    d.push_in(tag, pane, value).await;
+    let file = d.file_of(tag, pane);
+    let text = std::fs::read_to_string(&file).unwrap();
+    (file, text)
+}
+
 #[tokio::test]
-async fn a_file_that_cannot_be_used_is_skipped_on_load_and_left_on_disk() {
+async fn a_record_that_cannot_be_used_is_deleted_on_load_and_never_replayed() {
     let dir = TempDir::new().unwrap();
     let file = {
         let d = daemon(dir.path());
@@ -754,15 +888,16 @@ async fn a_file_that_cannot_be_used_is_skipped_on_load_and_left_on_disk() {
     let good = daemon(dir.path()).file_of("cody-1", "notes");
     let original = std::fs::read_to_string(&file).unwrap();
     assert!(original.contains(r#""format":1"#), "set-up: {original}");
-    let junk = content_dir(dir.path()).join("not-a-record.json");
-    let other_kind = content_dir(dir.path()).join("notes.txt");
-    std::fs::write(&junk, "this is not json").unwrap();
-    std::fs::write(&other_kind, "a stray file").unwrap();
 
     for damaged in [
-        original.replace(r#""format":1"#, r#""format":2"#), // from a newer daemon
+        // From a newer daemon: deleted on purpose (privacy over convenience).
+        original.replace(r#""format":1"#, r#""format":2"#),
         "{ not json".to_string(),
         String::new(),
+        // Valid JSON with the wrong shape; a parser's message would quote it.
+        r#"{"format":1,"tag":"cody-1","pane_id":7,"secret":"do not log me"}"#.to_string(),
+        // A record under another record's name.
+        original.replace(r#""pane_id":"other""#, r#""pane_id":"elsewhere""#),
     ] {
         std::fs::write(&file, &damaged).unwrap();
 
@@ -773,24 +908,230 @@ async fn a_file_that_cannot_be_used_is_skipped_on_load_and_left_on_disk() {
             "{damaged:?}: loaded"
         );
         assert!(
-            after.kept("cody-1", "notes").is_some(),
-            "the good record still loads"
+            after.replayed().iter().all(|f| f["pane_id"] != "other"),
+            "{damaged:?}: replayed"
         );
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            damaged,
-            "left alone on disk"
+        assert!(!file.exists(), "{damaged:?}: still on disk");
+        assert!(
+            after.kept("cody-1", "notes").is_some() && good.exists(),
+            "the good record still loads and stays"
         );
-        assert!(junk.exists() && other_kind.exists() && good.exists());
-        assert_eq!(std::fs::read_to_string(&junk).unwrap(), "this is not json");
-        // The pane is usable: a new push replaces the damaged file.
-        assert!(after
-            .panes
-            .lock()
-            .unwrap()
-            .pane_ids("cody-1")
-            .contains(&"other".to_string()));
+        // The pane is usable: a new push is kept again.
+        after
+            .push_in("cody-1", "other", json!({ "fresh": 1 }))
+            .await;
+        assert!(after.kept("cody-1", "other").is_some());
+        assert!(file.exists());
     }
+}
+
+#[tokio::test]
+async fn files_that_are_not_well_formed_record_names_are_deleted_on_load() {
+    let dir = TempDir::new().unwrap();
+    let d = daemon(dir.path());
+    d.seed("cody-1");
+    d.push("cody-1", json!({ "good": "record" })).await;
+    let good = d.file_of("cody-1", "notes");
+    let stem = good.file_name().unwrap().to_str().unwrap().to_string();
+    let hash = stem.strip_suffix(".json").unwrap();
+    let content = content_dir(dir.path());
+    let strays = [
+        // A crashed write's temp file, as the store names it.
+        content.join(format!("{stem}.4242.tmp")),
+        content.join("not-a-record.json"),
+        content.join("notes.txt"),
+        content.join(format!("{}.json", hash.to_uppercase())),
+        content.join(format!("{}.json", &hash[..63])),
+        content.join(".hidden"),
+    ];
+    for stray in &strays {
+        std::fs::write(stray, r#"{"secret":"left behind"}"#).unwrap();
+    }
+    drop(d);
+
+    let after = daemon(dir.path());
+
+    for stray in &strays {
+        assert!(!stray.exists(), "{stray:?} was left behind");
+    }
+    assert!(good.exists(), "the record is untouched");
+    assert!(after.kept("cody-1", "notes").is_some());
+    assert_eq!(kept_files(dir.path()), vec![good]);
+}
+
+#[tokio::test]
+async fn a_record_that_loads_but_cannot_be_rebuilt_goes_when_its_pane_is_dropped() {
+    let dir = TempDir::new().unwrap();
+    let (file, text) = a_record_file(dir.path(), "cody-1", "notes", json!({ "a": 1 })).await;
+    // A valid record whose value draws over the limit: skipped at load.
+    let mut record: Value = serde_json::from_str(&text).unwrap();
+    record["content"]["value"] = over_the_limit();
+    std::fs::write(&file, serde_json::to_vec(&record).unwrap()).unwrap();
+
+    let after = daemon(dir.path());
+
+    assert!(after.kept("cody-1", "notes").is_none(), "not replayed");
+    assert!(after.replayed().is_empty());
+    assert!(file.exists(), "set-up: the skipped record is still on disk");
+
+    after
+        .panes
+        .lock()
+        .unwrap()
+        .drop_agent_content("cody-1", "notes");
+
+    assert!(
+        !file.exists(),
+        "its file went with the pane, though never in memory"
+    );
+}
+
+#[tokio::test]
+async fn dropping_a_focus_removes_the_files_of_records_that_were_never_loaded() {
+    let dir = TempDir::new().unwrap();
+    let (file, text) = a_record_file(dir.path(), "cody-1", "notes", json!({ "a": 1 })).await;
+    let mut record: Value = serde_json::from_str(&text).unwrap();
+    record["content"]["value"] = over_the_limit();
+    std::fs::write(&file, serde_json::to_vec(&record).unwrap()).unwrap();
+    let after = daemon(dir.path());
+    assert!(after.kept("cody-1", "notes").is_none() && file.exists());
+
+    after
+        .panes
+        .lock()
+        .unwrap()
+        .drop_agent_content_for_tag("cody-1");
+
+    assert!(!file.exists());
+}
+
+#[tokio::test]
+async fn dropping_a_pane_whose_file_is_already_missing_succeeds_quietly() {
+    let dir = TempDir::new().unwrap();
+    let d = daemon(dir.path());
+    d.seed("cody-1");
+    d.push("cody-1", json!({ "a": 1 })).await;
+    let file = d.file_of("cody-1", "notes");
+    std::fs::remove_file(&file).unwrap();
+
+    d.panes
+        .lock()
+        .unwrap()
+        .drop_agent_content("cody-1", "notes");
+    // And a pane that never had content.
+    d.panes
+        .lock()
+        .unwrap()
+        .drop_agent_content("cody-1", "never");
+    d.panes
+        .lock()
+        .unwrap()
+        .drop_agent_content("nobody", "notes");
+
+    assert!(d.kept("cody-1", "notes").is_none());
+    assert!(!file.exists());
+    // The pane takes content again afterwards.
+    d.push("cody-1", json!({ "a": 2 })).await;
+    assert!(file.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_delete_that_fails_is_retried_at_the_next_drop() {
+    let dir = TempDir::new().unwrap();
+    let d = daemon(dir.path());
+    d.seed("cody-1");
+    d.add_pane("cody-1", "other");
+    d.push("cody-1", json!({ "a": 1 })).await;
+    let file = d.file_of("cody-1", "notes");
+    // Something deleting a file cannot remove: a directory of that name.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    std::fs::write(file.join("inside"), "x").unwrap();
+
+    d.panes
+        .lock()
+        .unwrap()
+        .drop_agent_content("cody-1", "notes");
+    assert!(file.is_dir(), "set-up: the delete failed");
+
+    // The obstacle goes and a stale file takes its place; the next drop, of
+    // any pane, retries the delete and removes it.
+    std::fs::remove_dir_all(&file).unwrap();
+    std::fs::write(&file, "stale content").unwrap();
+    d.panes
+        .lock()
+        .unwrap()
+        .drop_agent_content("cody-1", "other");
+
+    assert!(!file.exists(), "the retry deleted it");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_content_directory_is_private_and_a_wider_one_is_narrowed() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode_of = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let dir = TempDir::new().unwrap();
+    let d = daemon(dir.path());
+    d.seed("ledger-7");
+    d.push("ledger-7", json!({ "a": 1 })).await;
+    let content = content_dir(dir.path());
+    assert_eq!(mode_of(&content), 0o700, "a new directory");
+    assert_eq!(mode_of(&d.file_of("ledger-7", "notes")), 0o600);
+    drop(d);
+
+    // A directory an older daemon made with the default mode.
+    std::fs::set_permissions(&content, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = daemon(dir.path());
+    assert_eq!(mode_of(&content), 0o700, "narrowed at load");
+
+    std::fs::set_permissions(&content, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let d = daemon(dir.path());
+    d.push("ledger-7", json!({ "a": 2 })).await;
+    assert_eq!(mode_of(&content), 0o700, "narrowed at a write");
+    assert_eq!(mode_of(&d.file_of("ledger-7", "notes")), 0o600);
+}
+
+#[tokio::test]
+async fn a_record_with_no_author_or_no_local_only_stamp_is_not_replayed_and_is_deleted() {
+    let dir = TempDir::new().unwrap();
+    let (no_author, no_local_only) = {
+        let d = daemon(dir.path());
+        d.seed("cody-1");
+        d.add_pane("cody-1", "other");
+        d.add_pane("cody-1", "third");
+        d.push("cody-1", json!({ "ok": 1 })).await;
+        d.push_in("cody-1", "other", json!({ "b": 2 })).await;
+        d.push_in("cody-1", "third", json!({ "c": 3 })).await;
+        (d.file_of("cody-1", "other"), d.file_of("cody-1", "third"))
+    };
+    let good = daemon(dir.path()).file_of("cody-1", "notes");
+    let edit = |path: &Path, f: &dyn Fn(&mut Value)| {
+        let mut record: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        f(&mut record);
+        std::fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+    };
+    edit(&no_author, &|r| {
+        r.as_object_mut().unwrap().remove("author");
+    });
+    edit(&no_local_only, &|r| {
+        r["author"].as_object_mut().unwrap().remove("local_only");
+    });
+
+    let after = daemon(dir.path());
+
+    for pane in ["other", "third"] {
+        assert!(after.kept("cody-1", pane).is_none(), "{pane}: loaded");
+    }
+    let replayed = after.replayed();
+    assert_eq!(replayed.len(), 1, "only the stamped record: {replayed:?}");
+    assert_eq!(replayed[0]["pane_id"], "notes");
+    assert!(
+        !no_author.exists() && !no_local_only.exists(),
+        "deleted at load"
+    );
+    assert!(good.exists());
 }
 
 #[tokio::test]
@@ -886,7 +1227,7 @@ async fn kept_snapshots_survive_a_reload_with_their_author_and_version() {
     assert_eq!(secret.value, json!({ "c": null }));
     assert_eq!(
         secret.interface,
-        build_json_snapshot_interface("notes", &secret.value, secret.version).unwrap(),
+        build_json_snapshot_interface("secret-1", "notes", &secret.value, secret.version).unwrap(),
         "the interface is rebuilt from the stored value"
     );
 }

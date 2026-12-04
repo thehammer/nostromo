@@ -4,7 +4,9 @@ Whole `ServerMsg::PaneContent` frames for a kept `json_snapshot`, exactly as
 the daemon serialises them: the agent's `value` plus the described interface
 (`content.interface`, three A2UI v1.0 messages) the daemon built from it.
 Every frame is for focus `notes-1`, pane `notes`, authored by an ordinary
-(not local-only) session in `notes-1`.
+(not local-only) session in `notes-1`. Each message's `surfaceId` is
+`pane-` and the lowercase hex SHA-256 of `notes-1\nnotes`: unique per focus and
+pane, stable across pushes and restarts.
 
 **Never edit these files by hand.**
 

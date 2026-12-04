@@ -13,6 +13,29 @@ pub mod json_snapshot;
 
 pub use json_snapshot::build_json_snapshot_interface;
 
+use ring::digest;
+
+/// The lowercase hex SHA-256 of `tag + "\n" + pane_id`: the one place that maps
+/// a pane of a focus to the name its stored file and its A2UI surface share.
+/// A hash, never the raw strings, so neither name carries anything but what is
+/// already public to a peer that sees the frame.
+pub fn pane_key_hex(tag: &str, pane_id: &str) -> String {
+    let digest = digest::digest(&digest::SHA256, format!("{tag}\n{pane_id}").as_bytes());
+    let mut hex = String::with_capacity(64);
+    for byte in digest.as_ref() {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+/// The A2UI `surfaceId` of pane `pane_id` of focus `tag`: `pane-` and
+/// [`pane_key_hex`]. A2UI requires it to be globally unique for the renderer's
+/// lifetime, and the same pane id exists in many focuses, so it is derived from
+/// both; it is stable across restarts and re-pushes and carries no content.
+pub fn surface_id(tag: &str, pane_id: &str) -> String {
+    format!("pane-{}", pane_key_hex(tag, pane_id))
+}
+
 /// The A2UI protocol version every emitted message carries.
 pub const A2UI_PROTOCOL: &str = "1.0";
 

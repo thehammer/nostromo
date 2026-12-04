@@ -9,19 +9,23 @@
 use serde_json::{json, Map, Value};
 
 use super::{
-    Refusal, A2UI_PROTOCOL, BASIC_CATALOG_ID, INSTRUMENTS_CATALOG_ID, MAX_COMPONENTS,
+    surface_id, Refusal, A2UI_PROTOCOL, BASIC_CATALOG_ID, INSTRUMENTS_CATALOG_ID, MAX_COMPONENTS,
     MAX_DATA_MODEL_BYTES,
 };
 use crate::ipc::protocol::DescribedInterfaceWire;
 
 /// Build the three A2UI v1.0 messages (`createSurface`, `updateComponents`,
-/// `updateDataModel`) that draw `value`, for the pane `surface_id`, as `version`
-/// of its interface. `Err` when the drawn data would be over the limits.
+/// `updateDataModel`) that draw `value`, for pane `pane_id` of focus `tag`, as
+/// `version` of its interface. The surface id is unique per (tag, pane id)
+/// ([`surface_id`]). `Err` when the drawn data would be over the limits.
 pub fn build_json_snapshot_interface(
-    surface_id: &str,
+    tag: &str,
+    pane_id: &str,
     value: &Value,
     version: u64,
 ) -> Result<DescribedInterfaceWire, Refusal> {
+    refuse_hopeless(value)?;
+    let surface_id = surface_id(tag, pane_id);
     let components = components();
     let data_model = json!({ "rows": rows(value) });
     check_limits(components.len(), &data_model)?;
@@ -42,6 +46,54 @@ pub fn build_json_snapshot_interface(
             }),
         ],
     })
+}
+
+/// Refuse `value` before building any row when its compact JSON alone is more
+/// than twice the data-model limit.
+///
+/// Sound because the drawn data model is never less than half of `value`'s
+/// compact JSON: a row's text drops the quotes around a string (2 bytes) but
+/// every string also gains at least a byte of separator (`,` becomes `, `;
+/// `"k":"v",` becomes `k: v, `), so the text is at least 2/3 of the raw JSON
+/// (give or take the 2 bytes of one lone string's quotes), escaping only grows
+/// it, and the rows add wrapper bytes on top. Anything over 2 x the limit
+/// therefore draws over the limit, with half the raw size to spare. A value between 1x and 2x is
+/// built and caught by the exact check in [`check_limits`].
+///
+/// The size reported is that guaranteed lower bound (half the raw size seen when
+/// counting stopped, and at least one byte over the limit), so the refusal keeps
+/// its shape: "the drawn data is N bytes; the limit is ...".
+fn refuse_hopeless(value: &Value) -> Result<(), Refusal> {
+    let ceiling = MAX_DATA_MODEL_BYTES * 2;
+    let mut counter = ByteCounter { bytes: 0, ceiling };
+    // The counter fails the write once past the ceiling, so a huge value is not
+    // serialized in full; any other failure cannot happen for a `Value`.
+    if serde_json::to_writer(&mut counter, value).is_err() {
+        return Err(Refusal::DataModelTooLarge {
+            bytes: (counter.bytes / 2).max(MAX_DATA_MODEL_BYTES + 1),
+        });
+    }
+    Ok(())
+}
+
+/// An `io::Write` that counts bytes and fails once more than `ceiling` were written.
+struct ByteCounter {
+    bytes: usize,
+    ceiling: usize,
+}
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes += buf.len();
+        if self.bytes > self.ceiling {
+            return Err(std::io::Error::other("over the ceiling"));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Refuse a described interface over the component or data-model limits.
@@ -137,7 +189,7 @@ mod tests {
     use crate::a2ui::{BASIC_CATALOG_ID, INSTRUMENTS_CATALOG_ID};
 
     fn built(value: &Value) -> DescribedInterfaceWire {
-        build_json_snapshot_interface("notes", value, 1).expect("within the limits")
+        build_json_snapshot_interface("focus-1", "notes", value, 1).expect("within the limits")
     }
 
     /// The `(key, value)` rows of the data model, in order.
@@ -375,7 +427,8 @@ mod tests {
 
     #[test]
     fn it_builds_exactly_three_messages_in_order_each_for_the_pane() {
-        let interface = build_json_snapshot_interface("my-pane", &json!({ "a": 1 }), 7).unwrap();
+        let interface =
+            build_json_snapshot_interface("focus-1", "my-pane", &json!({ "a": 1 }), 7).unwrap();
         assert_eq!(interface.version, 7);
         assert_eq!(interface.messages.len(), 3);
         for (message, name) in
@@ -391,7 +444,11 @@ mod tests {
                 2,
                 "{name} has only version and its body: {message}"
             );
-            assert_eq!(message[name]["surfaceId"], "my-pane", "{name}");
+            assert_eq!(
+                message[name]["surfaceId"],
+                surface_id("focus-1", "my-pane"),
+                "{name}"
+            );
         }
         assert_eq!(
             interface.messages[0]["createSurface"]["catalogId"],
@@ -419,7 +476,7 @@ mod tests {
     #[test]
     fn a_data_model_of_exactly_the_limit_is_accepted() {
         let value = string_value_drawn_at(MAX_DATA_MODEL_BYTES);
-        let interface = build_json_snapshot_interface("notes", &value, 1)
+        let interface = build_json_snapshot_interface("focus-1", "notes", &value, 1)
             .expect("exactly at the limit is within it");
         assert_eq!(data_model_bytes(&interface), MAX_DATA_MODEL_BYTES);
     }
@@ -427,8 +484,8 @@ mod tests {
     #[test]
     fn a_data_model_one_byte_over_the_limit_is_refused_as_too_large_naming_size_and_limit() {
         let value = string_value_drawn_at(MAX_DATA_MODEL_BYTES + 1);
-        let refusal =
-            build_json_snapshot_interface("notes", &value, 1).expect_err("one byte over the limit");
+        let refusal = build_json_snapshot_interface("focus-1", "notes", &value, 1)
+            .expect_err("one byte over the limit");
         assert_eq!(refusal.code(), "too_large");
         let detail = refusal.detail();
         assert!(
@@ -439,6 +496,109 @@ mod tests {
             detail.contains(&MAX_DATA_MODEL_BYTES.to_string()),
             "the detail names the limit: {detail}"
         );
+    }
+
+    #[test]
+    fn a_value_far_over_the_limit_is_refused_before_any_row_is_built() {
+        // 2 MB + 1 of compact JSON: refused by the early check, with the same
+        // refusal shape, naming a size over the limit.
+        let value = json!("a".repeat(MAX_DATA_MODEL_BYTES * 2));
+        let refusal = refuse_hopeless(&value).expect_err("over twice the limit");
+        assert_eq!(refusal.code(), "too_large");
+        let Refusal::DataModelTooLarge { bytes } = refusal else {
+            panic!("a data-model refusal");
+        };
+        assert!(bytes > MAX_DATA_MODEL_BYTES, "{bytes}");
+        let through_the_builder = build_json_snapshot_interface("focus-1", "notes", &value, 1)
+            .expect_err("refused through the builder too");
+        assert_eq!(through_the_builder.code(), "too_large");
+        assert!(through_the_builder
+            .detail()
+            .contains(&MAX_DATA_MODEL_BYTES.to_string()));
+    }
+
+    #[test]
+    fn the_early_check_does_not_refuse_the_densest_value_that_still_fits() {
+        // The shape whose drawn text is smallest next to its raw JSON: an array
+        // of one-byte strings. Raw `["x",...]` is 4 bytes an item, drawn
+        // `[x, x, ...]` 3, so about 349,000 items draw just under the limit.
+        let n = MAX_DATA_MODEL_BYTES / 3 - 64;
+        let value = json!({ "k": vec!["x"; n] });
+        let raw = serde_json::to_vec(&value).unwrap().len();
+        assert!(raw > MAX_DATA_MODEL_BYTES, "set-up: raw is over the limit");
+        assert!(refuse_hopeless(&value).is_ok(), "raw {raw} bytes");
+        assert!(
+            build_json_snapshot_interface("focus-1", "notes", &value, 1).is_ok(),
+            "it draws within the limit"
+        );
+    }
+
+    // ── the surface id ───────────────────────────────────────────────────────
+
+    /// A2UI `agent_to_renderer.json`, `createSurface.surfaceId`: a string that
+    /// "must be globally unique for the renderer's lifetime" (the schema sets no
+    /// character pattern). The daemon's form is `pane-` and 64 lowercase hex
+    /// digits, which is a plain string under any such pattern.
+    fn is_allowed_surface_id(id: &str) -> bool {
+        id.strip_prefix("pane-").is_some_and(|hex| {
+            hex.len() == 64 && hex.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+        })
+    }
+
+    fn surface_ids_of(interface: &DescribedInterfaceWire) -> Vec<String> {
+        ["createSurface", "updateComponents", "updateDataModel"]
+            .iter()
+            .zip(&interface.messages)
+            .map(|(name, message)| message[name]["surfaceId"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn two_focuses_with_the_same_pane_id_get_different_surface_ids() {
+        let value = json!({ "a": 1 });
+        let one = build_json_snapshot_interface("notes-1", "notes", &value, 1).unwrap();
+        let two = build_json_snapshot_interface("notes-2", "notes", &value, 1).unwrap();
+        let (one, two) = (surface_ids_of(&one), surface_ids_of(&two));
+        assert_ne!(one[0], two[0]);
+        // All three messages of one interface name the same surface.
+        assert!(one.iter().all(|id| *id == one[0]), "{one:?}");
+        assert!(two.iter().all(|id| *id == two[0]), "{two:?}");
+    }
+
+    #[test]
+    fn different_panes_of_one_focus_get_different_surface_ids() {
+        assert_ne!(surface_id("notes-1", "a"), surface_id("notes-1", "b"));
+    }
+
+    #[test]
+    fn the_tag_and_pane_boundary_is_not_ambiguous() {
+        // "a\nb" + "c" and "a" + "b\nc" must not collapse: the separator is part
+        // of the input, and a tag or pane id cannot be confused by moving it.
+        assert_ne!(surface_id("a", "bc"), surface_id("ab", "c"));
+    }
+
+    #[test]
+    fn the_surface_id_is_the_same_every_time_and_whatever_the_value() {
+        let a = build_json_snapshot_interface("notes-1", "notes", &json!({ "a": 1 }), 1).unwrap();
+        let b = build_json_snapshot_interface("notes-1", "notes", &json!([2, 3]), 9).unwrap();
+        assert_eq!(surface_ids_of(&a)[0], surface_ids_of(&b)[0]);
+        assert_eq!(surface_ids_of(&a)[0], surface_id("notes-1", "notes"));
+    }
+
+    #[test]
+    fn the_surface_id_matches_the_allowed_form_and_carries_no_text_of_the_tag_or_pane() {
+        for (tag, pane) in [
+            ("notes-1", "notes"),
+            ("tag with spaces/and \"quotes\"", "pane\nid"),
+            ("é", "🙂"),
+            ("", ""),
+        ] {
+            let id = surface_id(tag, pane);
+            assert!(is_allowed_surface_id(&id), "{id}");
+            if !tag.is_empty() {
+                assert!(!id.contains(tag), "{id}");
+            }
+        }
     }
 
     #[test]
