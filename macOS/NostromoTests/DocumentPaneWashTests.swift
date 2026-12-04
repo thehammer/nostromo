@@ -256,15 +256,23 @@ final class DocumentPaneWashTests: XCTestCase {
     }
 
     func testTheRowTextBehindTheControlsIsCutOut() throws {
-        let size = CGSize(width: 100, height: 60)
+        // The hole is the backing of real `PerriRowControls` (the buttons and the 3 pt around them), not the
+        // frame of whatever view is passed: the controls punch it themselves, so the real controls are used.
+        // They sit 4 pt in from the trailing edge and 3 pt up from the bottom; the row is wide enough for the
+        // labelled layout.
+        let size = CGSize(width: 400, height: 60)
+        let controls = PerriRowControls(repo: "acme/web", number: 1,
+                                        actions: PerriRowActions(openConversation: { _, _ in }, openDiff: { _, _ in }))
         let host = NSHostingView(rootView: Rectangle().fill(Color.red).frame(width: size.width, height: size.height)
-            .hidingBehindControls { Color.clear.frame(width: 40, height: 20) })
+            .hidingBehindControls { controls })
         host.frame = NSRect(origin: .zero, size: size)
         host.layoutSubtreeIfNeeded()
         let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: rep)
-        let covered = try XCTUnwrap(rep.colorAt(x: 90, y: 50))      // bottom trailing (top-left origin)
-        let kept = try XCTUnwrap(rep.colorAt(x: 10, y: 10))
+        let scale = CGFloat(rep.pixelsWide) / size.width
+        // Top-left origin. 8 pt in and 7 pt up from the bottom-trailing corner: inside the backing's padding.
+        let covered = try XCTUnwrap(rep.colorAt(x: Int((size.width - 8) * scale), y: Int((size.height - 7) * scale)))
+        let kept = try XCTUnwrap(rep.colorAt(x: Int(10 * scale), y: Int(10 * scale)))
         XCTAssertEqual(covered.alphaComponent, 0, accuracy: 0.01, "nothing of the row is visible under the controls")
         XCTAssertEqual(kept.alphaComponent, 1, accuracy: 0.01, "the rest of the row is unchanged")
     }
