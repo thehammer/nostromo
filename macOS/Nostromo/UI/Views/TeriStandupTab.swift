@@ -606,6 +606,7 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
     private var wantsTreeFocus = false
     private var heightCache: [ObjectIdentifier: (width: CGFloat, height: CGFloat)] = [:]
     private var shownSignature: String?
+    private var columnResizeObserver: NSObjectProtocol?
     private let measurer: NSTextField = {
         let field = NSTextField(wrappingLabelWithString: "")
         field.lineBreakMode = .byWordWrapping
@@ -640,6 +641,10 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    deinit {
+        if let columnResizeObserver { NotificationCenter.default.removeObserver(columnResizeObserver) }
+    }
 
     // MARK: Public
 
@@ -848,6 +853,11 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
         outline.onExpandAll = { [weak self] in self?.expandAll() }
         outline.onCollapseAll = { [weak self] in self?.collapseAll() }
         outline.onWidthChange = { [weak self] in self?.widthChanged() }
+        // The column takes its width from the outline in a later layout step: measure again when it has.
+        columnResizeObserver = NotificationCenter.default.addObserver(
+            forName: NSTableView.columnDidResizeNotification, object: outline, queue: .main) { [weak self] _ in
+            self?.widthChanged()
+        }
 
         scroll.documentView = outline
         scroll.hasVerticalScroller = true
@@ -1136,8 +1146,9 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
 
     /// The width a row's text gets: the column, less the indent for the row's depth and the cell's insets.
     private func textWidth(forLevel level: Int) -> CGFloat {
-        // The outline's own width: the column follows it, but only after layout, so it can be stale here.
-        let column = outline.bounds.width > 0 ? outline.bounds.width : (outline.tableColumns.first?.width ?? 0)
+        // The column's width is what the cells get; it follows the outline after layout (see `columnResizeObserver`).
+        let columnWidth = outline.tableColumns.first?.width ?? 0
+        let column = columnWidth > 0 ? columnWidth : outline.bounds.width
         let width = column > 0 ? column : 400
         // Conservative: a few points more indent than the outline draws, so a row is never too short.
         let indent = CGFloat(level + 1) * Self.indentationPerLevel + 14
