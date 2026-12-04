@@ -345,6 +345,8 @@ final class AppControlServer {
         var out: [[String: Any]] = []
         func walk(_ v: NSView) {
             if v.isHidden { return }
+            // Nothing at or below a withheld root is named (a withheld root's own layout is not app-control's to read).
+            if AppControlAX.isOmitted(v) || AppControlAX.isWithheld(v) { return }
             let h = v.constraintsAffectingLayout(for: .horizontal).count
             let vt = v.constraintsAffectingLayout(for: .vertical).count
             let zero = v.bounds.width == 0 || v.bounds.height == 0
