@@ -403,6 +403,8 @@ final class StandupRowCell: NSView {
     static let verticalInset: CGFloat = 3
 
     let field = NSTextField(wrappingLabelWithString: "")
+    /// The row is too short for its text at the width it was really given: the height that would fit.
+    var onNeedsHeight: ((CGFloat) -> Void)?
 
     init() {
         super.init(frame: .zero)
@@ -433,6 +435,12 @@ final class StandupRowCell: NSView {
         field.preferredMaxLayoutWidth = width
         field.frame = NSRect(x: Self.horizontalInset, y: Self.verticalInset, width: width,
                              height: max(0, bounds.height - 2 * Self.verticalInset))
+        // The estimate the row height came from can be a little off (the width it saw was not final yet): the
+        // text laid out at the width it really has is the truth, so ask for more room if it needs it.
+        if width > 0 {
+            let needed = ceil(field.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 100_000)).height ?? 0)
+            if needed > field.frame.height + 0.5 { onNeedsHeight?(needed + 2 * Self.verticalInset + 2) }
+        }
     }
 
     override func isAccessibilityElement() -> Bool { false }
@@ -614,6 +622,8 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
     private var isApplying = false
     private var wantsTreeFocus = false
     private var heightCache: [ObjectIdentifier: (width: CGFloat, height: CGFloat)] = [:]
+    /// Heights the drawn cells asked for (the real layout beat the estimate); dropped when the width changes.
+    private var heightFloors: [ObjectIdentifier: CGFloat] = [:]
     private var shownSignature: String?
     private var columnResizeObserver: NSObjectProtocol?
     private let measurer: NSTextField = {
@@ -1039,6 +1049,7 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
         roots = []
         nodesByKey = [:]
         heightCache = [:]
+        heightFloors = [:]
         outline.reloadData()
         isApplying = false
     }
@@ -1062,6 +1073,7 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
         nodesByKey = [:]
         for node in roots + roots.flatMap(\.descendants) { nodesByKey[node.key] = node }
         heightCache = [:]
+        heightFloors = [:]
         outline.reloadData()
         applyFoldNow()
         var selectionSurvived = false
@@ -1149,6 +1161,7 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
 
     private func widthChanged() {
         heightCache = [:]
+        heightFloors = [:]
         guard outline.numberOfRows > 0 else { return }
         outline.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<outline.numberOfRows))
     }
@@ -1175,9 +1188,22 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
         // Measured by the same kind of cell that draws the row, so its insets and wrapping are the real ones.
         measurer.attributedStringValue = node.attributedText(level: level)
         let fitted = measurer.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 100_000)).height ?? 0
-        let height = ceil(fitted) + 2 * StandupRowCell.verticalInset + 2
+        let height = max(ceil(fitted) + 2 * StandupRowCell.verticalInset + 2, heightFloors[id] ?? 0)
         heightCache[id] = (width, height)
         return height
+    }
+
+    /// A drawn row needs `height`: remember it and re-ask the outline once the current layout pass is over.
+    private func growRow(for node: StandupOutlineNode?, to height: CGFloat) {
+        guard let node, height > (heightFloors[ObjectIdentifier(node)] ?? 0) else { return }
+        heightFloors[ObjectIdentifier(node)] = height
+        DispatchQueue.main.async { [weak self, weak node] in
+            guard let self, let node else { return }
+            let row = self.outline.row(forItem: node)
+            guard row >= 0 else { return }
+            self.heightCache[ObjectIdentifier(node)] = nil
+            self.outline.noteHeightOfRows(withIndexesChanged: IndexSet(integer: row))
+        }
     }
 
     // MARK: Data source
@@ -1210,6 +1236,7 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
         let cell = outlineView.makeView(withIdentifier: StandupRowCell.identifier, owner: self) as? StandupRowCell
             ?? StandupRowCell()
         cell.configure(node, level: node.depth)
+        cell.onNeedsHeight = { [weak self, weak node] height in self?.growRow(for: node, to: height) }
         return cell
     }
 
