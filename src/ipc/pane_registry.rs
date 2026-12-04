@@ -45,12 +45,15 @@ use crate::ipc::protocol::ReplLeaf;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{debug, warn};
 
+use super::drawn_reports::{self, DrawnDrop, DrawnReports};
 use super::pane_content_store::PaneContentStore;
+use super::peer::{PeerTrust, SensitiveTags};
 use super::protocol::{PaneAuthor, PaneContentWire, PaneTree, ServerMsg, SplitDirection};
 
 /// The reserved pane id that is always present in a focus.
@@ -332,6 +335,11 @@ pub struct PaneRegistry {
     /// replayed to a late attach and restored after a restart. Persisted, one
     /// file per pane, beside the store (see [`PaneContentStore`]).
     agent_content: PaneContentStore,
+    /// What renderers reported drawing of those described interfaces (A2UI
+    /// Observe), with the bounds on them. NOT persisted, like `rendered_shapes`:
+    /// a report surviving a restart would claim a client-side fact the daemon
+    /// cannot vouch for.
+    drawn: DrawnReports,
     /// Told when a mutation changes a focus's pane ids. Not persisted.
     pane_set_hook: Option<PaneSetHook>,
     /// tag → the terminal leaves (`terminal-<8 hex>`) the `TerminalManager`
@@ -391,6 +399,7 @@ impl PaneRegistry {
             terminal_leaves: HashMap::new(),
             migrations,
             agent_content: PaneContentStore::in_memory(),
+            drawn: DrawnReports::default(),
             store_path: Some(store_path.clone()),
         };
         registry.run_one_time_migrations();
@@ -414,6 +423,7 @@ impl PaneRegistry {
             terminal_leaves: HashMap::new(),
             migrations: BTreeSet::new(),
             agent_content: PaneContentStore::in_memory(),
+            drawn: DrawnReports::default(),
             store_path: None,
         }
     }
@@ -501,6 +511,7 @@ impl PaneRegistry {
         // A binding now feeds this pane: a kept agent snapshot must not come
         // back over it on the next replay.
         self.agent_content.drop_pane(tag, pane_id);
+        self.prune_drawn_without_content();
         self.bindings.entry(tag.to_string()).or_default().insert(
             pane_id.to_string(),
             SourceBinding {
@@ -550,11 +561,13 @@ impl PaneRegistry {
     /// Forget the agent content kept for `(tag, pane_id)`, memory and file.
     pub fn drop_agent_content(&mut self, tag: &str, pane_id: &str) {
         self.agent_content.drop_pane(tag, pane_id);
+        self.prune_drawn_without_content();
     }
 
     /// Forget all the agent content kept for `tag`, memory and files.
     pub fn drop_agent_content_for_tag(&mut self, tag: &str) {
         self.agent_content.drop_tag(tag);
+        self.prune_drawn_without_content();
     }
 
     /// One `PaneContent` frame per kept agent snapshot, with its stored author,
@@ -903,6 +916,130 @@ impl PaneRegistry {
     /// reconnect already sent under a new connection for the same window id.
     pub fn prune_rendered_shapes_for_conn(&mut self, conn_key: &str) {
         self.rendered_shapes.drop_connection(conn_key);
+        self.drawn.prune_conn(conn_key);
+    }
+
+    // ── described-interface drawn reports (A2UI Observe) ───────────────────────
+
+    /// Record a renderer's report that it drew `drawn.version` of the described
+    /// interface in `(drawn.tag, drawn.pane_id)`, or say why not. Checks in
+    /// order: size, rate, sensitivity (paired only), the pane holds a kept
+    /// interface, audience (paired only), the version is not ahead of the
+    /// daemon's, row bounds. A drop stores nothing and changes nothing. Latest
+    /// report per (renderer, tag, pane) wins. Not persisted.
+    pub fn record_interface_drawn(
+        &mut self,
+        who: &drawn_reports::Renderer<'_>,
+        drawn: &drawn_reports::Drawn<'_>,
+        sensitive: &SensitiveTags,
+        now: Instant,
+    ) -> Result<(), DrawnDrop> {
+        let identity = drawn_reports::identity(who);
+        let label = drawn_reports::log_label(who, drawn.window_id);
+        let result = self.check_interface_drawn(who, drawn, &identity, sensitive, now);
+        if let Err(reason) = result {
+            self.drawn.note_drop(&identity, &label, reason, now);
+        }
+        result
+    }
+
+    fn check_interface_drawn(
+        &mut self,
+        who: &drawn_reports::Renderer<'_>,
+        drawn: &drawn_reports::Drawn<'_>,
+        identity: &str,
+        sensitive: &SensitiveTags,
+        now: Instant,
+    ) -> Result<(), DrawnDrop> {
+        let paired = matches!(who.kind, drawn_reports::RendererKind::Device(_));
+        if !drawn_reports::within_size(drawn) {
+            return Err(DrawnDrop::Oversize);
+        }
+        if !self.drawn.take_token(identity, now) {
+            return Err(DrawnDrop::RateLimited);
+        }
+        if paired && sensitive.tag_is_sensitive(drawn.tag) {
+            return Err(DrawnDrop::SensitiveFocus);
+        }
+        let kept = self
+            .agent_content
+            .get(drawn.tag, drawn.pane_id)
+            .ok_or(DrawnDrop::UnknownPane)?;
+        if paired {
+            // The frame as the daemon would send it, judged as a paired peer's.
+            let frame = ServerMsg::PaneContent {
+                tag: drawn.tag.to_string(),
+                pane_id: drawn.pane_id.to_string(),
+                content: PaneContentWire::JsonSnapshot {
+                    value: Value::Null,
+                    interface: None,
+                },
+                freshness: None,
+                address: None,
+                author: Some(kept.author.clone()),
+            };
+            if !crate::ipc::peer::may_receive(PeerTrust::Paired, &frame, sensitive) {
+                return Err(DrawnDrop::NotReceivable);
+            }
+        }
+        if drawn.version > kept.version {
+            return Err(DrawnDrop::FutureVersion);
+        }
+        let windows_max = if paired {
+            drawn_reports::DEVICE_WINDOWS_MAX
+        } else {
+            drawn_reports::OPERATOR_WINDOWS_MAX
+        };
+        let key = (
+            drawn_reports::label(who, drawn.window_id),
+            drawn.tag.to_string(),
+            drawn.pane_id.to_string(),
+        );
+        if !self
+            .drawn
+            .admits_row(&key, identity, drawn.window_id, windows_max)
+        {
+            return Err(DrawnDrop::TooManyRows);
+        }
+        self.drawn.insert(
+            key,
+            identity,
+            drawn.window_id,
+            who.conn_key,
+            drawn.version,
+            drawn.errors,
+            chrono::Utc::now(),
+        );
+        Ok(())
+    }
+
+    /// Every renderer's report about a pane of `tag`, sorted by renderer then
+    /// pane. Empty when none has reported: callers treat that as unknown.
+    pub fn interface_reports_for_tag(&self, tag: &str) -> Vec<drawn_reports::ReportRow> {
+        self.drawn.rows_for_tag(tag)
+    }
+
+    /// `(pane_id, version)` for each pane of `tag` holding a kept described
+    /// interface, in tree order.
+    pub fn described_interface_versions(&self, tag: &str) -> Vec<(String, u64)> {
+        self.pane_ids(tag)
+            .into_iter()
+            .filter_map(|pane| {
+                let version = self.agent_content.get(tag, &pane)?.version;
+                Some((pane, version))
+            })
+            .collect()
+    }
+
+    fn prune_drawn_without_content(&mut self) {
+        let content = &self.agent_content;
+        self.drawn
+            .retain_content(|tag, pane| content.get(tag, pane).is_some());
+    }
+
+    #[cfg(test)]
+    pub fn drawn_bucket_count(&self) -> usize {
+        self.drawn.bucket_count()
     }
 
     // ── mutations ──────────────────────────────────────────────────────────────
@@ -1067,6 +1204,7 @@ impl PaneRegistry {
         // A reset discards what agents put in the focus's panes, even in a pane
         // id the default tree keeps.
         self.agent_content.drop_tag(tag);
+        self.prune_drawn_without_content();
         self.replace_tree(tag, tree.clone());
         self.prune_to_tree(tag);
         self.bind_huey_panes(tag);
@@ -1088,6 +1226,7 @@ impl PaneRegistry {
         let had_tree = self.trees.remove(tag).is_some();
         let had_bindings = self.bindings.remove(tag).is_some();
         self.agent_content.drop_tag(tag);
+        self.prune_drawn_without_content();
         // A tag that is reused must not inherit the dead focus's terminals.
         self.terminal_leaves.remove(tag);
         self.painted.remove(tag);
@@ -1287,6 +1426,7 @@ impl PaneRegistry {
             .map(|tree| tree.pane_ids().into_iter().collect())
             .unwrap_or_default();
         self.agent_content.retain_panes(tag, &live);
+        self.prune_drawn_without_content();
         let Some(tag_bindings) = self.bindings.get_mut(tag) else {
             return;
         };
