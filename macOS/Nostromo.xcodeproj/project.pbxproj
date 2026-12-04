@@ -610,6 +610,16 @@
 		SBC00B000000000000000000 /* KeyShortcut.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBC00F000000000000000000 /* KeyShortcut.swift */; };
 		SBC00T000000000000000000 /* KeyShortcut.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBC00F000000000000000000 /* KeyShortcut.swift */; };
 		SBC01B000000000000000000 /* ShortcutRules.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBC01F000000000000000000 /* ShortcutRules.swift */; };
+		SBD01B000000000000000000 /* ShortcutCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBD01F000000000000000000 /* ShortcutCatalog.swift */; };
+		SBD01T000000000000000000 /* ShortcutCatalog.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBD01F000000000000000000 /* ShortcutCatalog.swift */; };
+		SBD02B000000000000000000 /* ShortcutList.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBD02F000000000000000000 /* ShortcutList.swift */; };
+		SBD02T000000000000000000 /* ShortcutList.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBD02F000000000000000000 /* ShortcutList.swift */; };
+		SBD03B000000000000000000 /* KeyboardShortcutsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBD03F000000000000000000 /* KeyboardShortcutsSheet.swift */; };
+		SBD03T000000000000000000 /* KeyboardShortcutsSheet.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBD03F000000000000000000 /* KeyboardShortcutsSheet.swift */; };
+		SBD11B000000000000000000 /* ShortcutCatalogTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBD11F000000000000000000 /* ShortcutCatalogTests.swift */; };
+		SBD12B000000000000000000 /* ShortcutListTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBD12F000000000000000000 /* ShortcutListTests.swift */; };
+		SBD13B000000000000000000 /* KeyboardShortcutsSheetTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBD13F000000000000000000 /* KeyboardShortcutsSheetTests.swift */; };
+		SBD14B000000000000000000 /* ShortcutSourceScanTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBD14F000000000000000000 /* ShortcutSourceScanTests.swift */; };
 		SBC01T000000000000000000 /* ShortcutRules.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBC01F000000000000000000 /* ShortcutRules.swift */; };
 		SBC02B000000000000000000 /* ShortcutSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBC02F000000000000000000 /* ShortcutSettings.swift */; };
 		SBC02T000000000000000000 /* ShortcutSettings.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBC02F000000000000000000 /* ShortcutSettings.swift */; };
@@ -1467,6 +1477,13 @@
 		SBC05F000000000000000000 /* ShortcutRecorderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutRecorderView.swift; sourceTree = "<group>"; };
 		SBC20F000000000000000000 /* KeyShortcutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyShortcutTests.swift; sourceTree = "<group>"; };
 		SBC21F000000000000000000 /* ShortcutRulesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutRulesTests.swift; sourceTree = "<group>"; };
+		SBD01F000000000000000000 /* ShortcutCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutCatalog.swift; sourceTree = "<group>"; };
+		SBD02F000000000000000000 /* ShortcutList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutList.swift; sourceTree = "<group>"; };
+		SBD03F000000000000000000 /* KeyboardShortcutsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardShortcutsSheet.swift; sourceTree = "<group>"; };
+		SBD11F000000000000000000 /* ShortcutCatalogTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutCatalogTests.swift; sourceTree = "<group>"; };
+		SBD12F000000000000000000 /* ShortcutListTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutListTests.swift; sourceTree = "<group>"; };
+		SBD13F000000000000000000 /* KeyboardShortcutsSheetTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardShortcutsSheetTests.swift; sourceTree = "<group>"; };
+		SBD14F000000000000000000 /* ShortcutSourceScanTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutSourceScanTests.swift; sourceTree = "<group>"; };
 		SBC22F000000000000000000 /* ShortcutSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutSettingsTests.swift; sourceTree = "<group>"; };
 		SBC23F000000000000000000 /* SettingsWindowTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsWindowTests.swift; sourceTree = "<group>"; };
 		SBC24F000000000000000000 /* SidebarMenuShortcutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarMenuShortcutTests.swift; sourceTree = "<group>"; };
@@ -1898,6 +1915,9 @@
 				SBC03F000000000000000000 /* SettingsWindowController.swift */,
 				SBC04F000000000000000000 /* KeyboardSettingsViewController.swift */,
 				SBC05F000000000000000000 /* ShortcutRecorderView.swift */,
+				SBD01F000000000000000000 /* ShortcutCatalog.swift */,
+				SBD02F000000000000000000 /* ShortcutList.swift */,
+				SBD03F000000000000000000 /* KeyboardShortcutsSheet.swift */,
 				APA05F000000000000000000 /* AppearanceSettingsViewController.swift */,
 			);
 			path = Settings;
@@ -2287,6 +2307,10 @@
 				SBA000000000000000000F14 /* SidebarMenuTests.swift */,
 				SBC20F000000000000000000 /* KeyShortcutTests.swift */,
 				SBC21F000000000000000000 /* ShortcutRulesTests.swift */,
+				SBD11F000000000000000000 /* ShortcutCatalogTests.swift */,
+				SBD12F000000000000000000 /* ShortcutListTests.swift */,
+				SBD13F000000000000000000 /* KeyboardShortcutsSheetTests.swift */,
+				SBD14F000000000000000000 /* ShortcutSourceScanTests.swift */,
 				SBC22F000000000000000000 /* ShortcutSettingsTests.swift */,
 				SBC23F000000000000000000 /* SettingsWindowTests.swift */,
 				SBC24F000000000000000000 /* SidebarMenuShortcutTests.swift */,
@@ -2851,6 +2875,9 @@
 				APA04B000000000000000000 /* AppearanceBackdropView.swift in Sources */,
 				APA05B000000000000000000 /* AppearanceSettingsViewController.swift in Sources */,
 				SBC05B000000000000000000 /* ShortcutRecorderView.swift in Sources */,
+				SBD01B000000000000000000 /* ShortcutCatalog.swift in Sources */,
+				SBD02B000000000000000000 /* ShortcutList.swift in Sources */,
+				SBD03B000000000000000000 /* KeyboardShortcutsSheet.swift in Sources */,
 				ZP0000000000000000000012 /* PlacementMachine.swift in Sources */,
 				ZP0000000000000000000013 /* WindowPlacementLog.swift in Sources */,
 				AU0000000000000000000011 /* ActivationAudit.swift in Sources */,
@@ -3148,6 +3175,9 @@
 				APA04T000000000000000000 /* AppearanceBackdropView.swift in TestSources */,
 				APA05T000000000000000000 /* AppearanceSettingsViewController.swift in TestSources */,
 				SBC05T000000000000000000 /* ShortcutRecorderView.swift in TestSources */,
+				SBD01T000000000000000000 /* ShortcutCatalog.swift in TestSources */,
+				SBD02T000000000000000000 /* ShortcutList.swift in TestSources */,
+				SBD03T000000000000000000 /* KeyboardShortcutsSheet.swift in TestSources */,
 				ZP0000000000000000000022 /* PlacementMachine.swift in TestSources */,
 				ZP0000000000000000000023 /* WindowPlacementLog.swift in TestSources */,
 				AU0000000000000000000012 /* ActivationAudit.swift in TestSources */,
@@ -3463,6 +3493,10 @@
 				SBA000000000000000000B14 /* SidebarMenuTests.swift in Sources */,
 				SBC20B000000000000000000 /* KeyShortcutTests.swift in Sources */,
 				SBC21B000000000000000000 /* ShortcutRulesTests.swift in Sources */,
+				SBD11B000000000000000000 /* ShortcutCatalogTests.swift in Sources */,
+				SBD12B000000000000000000 /* ShortcutListTests.swift in Sources */,
+				SBD13B000000000000000000 /* KeyboardShortcutsSheetTests.swift in Sources */,
+				SBD14B000000000000000000 /* ShortcutSourceScanTests.swift in Sources */,
 				SBC22B000000000000000000 /* ShortcutSettingsTests.swift in Sources */,
 				SBC23B000000000000000000 /* SettingsWindowTests.swift in Sources */,
 				SBC24B000000000000000000 /* SidebarMenuShortcutTests.swift in Sources */,
