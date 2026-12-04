@@ -145,7 +145,7 @@ final class TeriSurfaceView: NSView {
         if tab == .standup {
             return "\(tab.title) \(TeriStandupTab.tabLabel(state: standup.state, featureAvailable: standup.featureAvailable))"
         }
-        Self.tabTitle(tab, status: tab.source.flatMap { store.status(for: $0) },
+        return Self.tabTitle(tab, status: tab.source.flatMap { store.status(for: $0) },
                       itemCount: tab.source.map { store.items(for: $0).count } ?? (store.picks?.items.count ?? 0),
                       hasPicks: store.picks != nil)
     }
