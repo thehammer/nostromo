@@ -1639,7 +1639,8 @@ mod tests {
 
     #[test]
     fn bot_approval_never_meets_a_team_rule() {
-        let m = team(&[(7, &["operator", "alice"])]);
+        // Even a bot account listed as a team member does not count.
+        let m = team(&[(7, &["operator", "alice", "carefeed-ci[bot]"])]);
         let r = vec![fact("carefeed-ci[bot]", "APPROVED", "h")];
         assert_eq!(
             evaluate(&rules(1, false), &m, &r, "h", "Operator"),

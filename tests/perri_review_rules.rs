@@ -1161,6 +1161,11 @@ async fn a_pr_is_not_queued_when_the_operator_is_not_in_the_required_team() {
         healthy_fact(),
         "knowing the operator is not a member is a verdict, not a failure"
     );
+    assert_eq!(
+        rig.counts().await.reviews,
+        0,
+        "he cannot satisfy the rule, so the PR's reviews are never read"
+    );
 }
 
 #[tokio::test]
@@ -3231,5 +3236,67 @@ async fn the_device_frame_does_not_carry_the_review_rules_fact() {
     assert!(
         !wire.contains("review_rules"),
         "the frame must not grow the fact: {wire}"
+    );
+}
+
+/// A candidate whose own read failed is not read again until its back-off has
+/// passed, so a persistently failing endpoint cannot eat the hourly budget.
+#[tokio::test]
+async fn a_candidate_whose_read_failed_is_not_read_again_inside_its_backoff() {
+    let mut rig = Rig::world(
+        "reviews-bot-only.json",
+        Some("rules-team-rule.json"),
+        "team-members.json",
+    )
+    .await;
+    rig.reviews_fail(REPO, 42).await;
+    let reviews = format!("/repos/{REPO}/pulls/42/reviews");
+
+    rig.fetch().await;
+    assert_eq!(rig.requests_to(&reviews).await, 1, "the first attempt");
+    rig.fetch().await;
+    rig.fetch().await;
+    assert_eq!(
+        rig.requests_to(&reviews).await,
+        1,
+        "no retry inside the back-off"
+    );
+
+    rig.age(FIVE_MIN + 1);
+    rig.fetch().await;
+    assert_eq!(rig.requests_to(&reviews).await, 2, "retried after it");
+}
+
+/// A members ETag covers page 1 only, so a team of a full page (it may span
+/// more) is re-read without `If-None-Match` at the day mark.
+#[tokio::test]
+async fn a_team_of_a_full_page_is_re_read_unconditionally_at_the_day_mark() {
+    let mut rig = Rig::world(
+        "reviews-bot-only.json",
+        Some("rules-team-rule.json"),
+        "team-members.json",
+    )
+    .await;
+    let mut members = vec![json!({"login": ME})];
+    members.extend((1..100).map(|i| json!({"login": format!("member-{i}")})));
+    rig.conditional(
+        members_path(TEAM_ID),
+        Value::Array(members).to_string(),
+        MEMBERS_ETAG,
+    )
+    .await;
+    assert_eq!(numbers(&rig.fetch().await.items), vec![42], "setup");
+
+    for _ in 0..24 {
+        rig.age(HOUR);
+        rig.fetch().await;
+    }
+
+    let reqs = rig.requests_of(Kind::Members).await;
+    assert_eq!(reqs.len(), 2, "first read, then one at the day mark");
+    assert_eq!(
+        header_of(reqs.last().unwrap(), "if-none-match"),
+        None,
+        "a team that may span pages is never trusted to a page-1 ETag"
     );
 }
