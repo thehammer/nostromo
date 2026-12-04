@@ -15,7 +15,8 @@ use super::budget::{
     MAX_RETRY_AFTER, MERGE_SETTLE, MIN_SEARCH_GAP, RELAY_COALESCE, TOKEN_EARLY_RETRY, TOKEN_RETRY,
 };
 use super::classify::{
-    classify, group_of, new_comments_since, threads_acknowledged, Classified, RawPr,
+    classify, comments_hidden_by, group_of, new_comments_since, threads_acknowledged, Classified,
+    RawPr,
 };
 use super::exclude::ExcludedOrgs;
 use super::github::{Api, ApiError, Failure, Meta, SearchItem, SearchPage, Target, MAX_ALIASES};
@@ -68,6 +69,9 @@ struct Pr {
     updated_at: DateTime<Utc>,
     draft: bool,
     detail: Option<Classified>,
+    /// When the request that produced `detail` was sent: what the daemon had
+    /// read of this PR. No acknowledgement is ever dated later.
+    read_at: Option<DateTime<Utc>>,
     details_unavailable: bool,
     lifecycle: Lifecycle,
     ended: Option<(DateTime<Utc>, Instant)>,
@@ -1267,6 +1271,7 @@ impl Engine {
                             updated_at,
                             draft,
                             detail: None,
+                            read_at: None,
                             details_unavailable: false,
                             lifecycle: Lifecycle::Open,
                             ended: None,
@@ -1317,6 +1322,7 @@ impl Engine {
                 number: k.number,
             })
             .collect();
+        let sent_at = self.clock.now();
         match api.detail(&targets).await {
             Ok(batch) => {
                 let now = Instant::now();
@@ -1324,7 +1330,7 @@ impl Engine {
                 self.succeeded();
                 let rec = self.record(true, false, batch.cost, source);
                 self.charge(now, source, rec);
-                self.apply_detail(&keys, &targets, batch.prs, now);
+                self.apply_detail(&keys, &targets, batch.prs, now, sent_at);
                 true
             }
             Err(f) => {
@@ -1385,6 +1391,7 @@ impl Engine {
                 number: k.number,
             })
             .collect();
+        let sent_at = self.clock.now();
         match api.mergeability(&targets).await {
             Ok(batch) => {
                 let now = Instant::now();
@@ -1415,7 +1422,7 @@ impl Engine {
                         }
                     }
                 }
-                self.apply_detail(&keys, &targets, batch.prs, now);
+                self.apply_detail(&keys, &targets, batch.prs, now, sent_at);
                 let (mut checked, mut conflicting, mut unknown) = (0, 0, 0);
                 for ((key, answer), check) in keys.iter().zip(answers).zip(sent) {
                     let Some(check) = check else {
@@ -1506,6 +1513,7 @@ impl Engine {
         targets: &[Target],
         prs: Vec<Option<RawPr>>,
         now: Instant,
+        read_at: DateTime<Utc>,
     ) {
         let wall = self.clock.now();
         let me = self.me.clone().unwrap_or_default();
@@ -1578,6 +1586,7 @@ impl Engine {
                 updated_at: updated,
                 draft: false,
                 detail: None,
+                read_at: None,
                 details_unavailable: false,
                 lifecycle: Lifecycle::Open,
                 ended: None,
@@ -1599,6 +1608,7 @@ impl Engine {
             pr.head_sha = Some(raw.head_ref_oid.clone()).filter(|s| !s.is_empty());
             pr.base_name = Some(raw.base_ref_name.clone()).filter(|s| !s.is_empty());
             pr.detail = Some(classified);
+            pr.read_at = Some(read_at);
             pr.details_unavailable = false;
         }
         self.mark_publish(now);
@@ -1901,7 +1911,7 @@ impl Engine {
                 let checks = c.map_or_else(Checks::none, |c| c.checks.clone());
                 let review = c.map_or_else(Review::none, |c| c.review.clone());
                 let entry = self.store.get(&key_string(&k.repo, k.number));
-                let ack = entry.as_ref().and_then(|e| e.acked.clone());
+                let ack = entry.as_ref().and_then(|e| e.ack().cloned());
                 let ack_at = ack.as_ref().map(|a| a.at);
                 let new_comments = c.map_or(0, |c| new_comments_since(c, ack_at));
                 let unresolved = c.map_or(0, |c| c.unresolved_threads);
@@ -1937,12 +1947,31 @@ impl Engine {
                     name: focus_name(&t.tag),
                     at: t.at,
                 });
-                let threads_acknowledged = ack.filter(|_| acked_threads).map(|a| ThreadsAck {
-                    by: a.by,
-                    name: (a.by == AckBy::Focus)
-                        .then(|| focus_name(a.tag.as_deref().unwrap_or_default())),
-                    at: a.at,
-                });
+                // An acknowledgement is in force until a review with comments
+                // (thread activity) comes after it. While it is, the row says
+                // what it hides: comments after the last push, and the threads.
+                let in_force = c.is_some_and(|c| threads_acknowledged(c, ack_at));
+                let hides_comments = c
+                    .filter(|_| in_force)
+                    .map_or(0, |c| comments_hidden_by(c, ack_at));
+                let hides_threads = if acked_threads { unresolved } else { 0 };
+                // A focus's acknowledgement stays visible while it is in force
+                // and no later push has made what it handled old.
+                let focus_in_force = in_force
+                    && ack.as_ref().is_some_and(|a| {
+                        a.by == AckBy::Focus
+                            && c.is_some_and(|c| c.last_push.is_none_or(|p| p <= a.at))
+                    });
+                let acknowledged = ack
+                    .filter(|_| hides_comments > 0 || hides_threads > 0 || focus_in_force)
+                    .map(|a| Acknowledged {
+                        by: a.by,
+                        name: (a.by == AckBy::Focus)
+                            .then(|| focus_name(a.tag.as_deref().unwrap_or_default())),
+                        at: a.at,
+                        hides_comments,
+                        hides_threads,
+                    });
                 // A pill is a promise that Tell works: never raised for an owner
                 // the verbs would refuse (a built-in or a sensitive focus).
                 let known_open_owner = matches!(
@@ -1977,7 +2006,7 @@ impl Engine {
                     new_comments,
                     unresolved_threads: unresolved,
                     threads_truncated: c.is_some_and(|c| c.threads_truncated),
-                    threads_acknowledged,
+                    acknowledged,
                     owner,
                     told,
                     pill,
@@ -2065,7 +2094,15 @@ impl Engine {
         *self.heads.lock().unwrap_or_else(|e| e.into_inner()) = self
             .prs
             .iter()
-            .filter_map(|(k, p)| Some((k.clone(), p.head_sha.clone()?)))
+            .filter_map(|(k, p)| {
+                Some((
+                    k.clone(),
+                    super::HeldPr {
+                        head: p.head_sha.clone()?,
+                        read_at: p.read_at,
+                    },
+                ))
+            })
             .collect();
         if let Some(last) = &self.last_published {
             let mut same = last.clone();

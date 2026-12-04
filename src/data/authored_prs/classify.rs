@@ -600,6 +600,20 @@ pub fn new_comments_since(c: &Classified, ack: Option<DateTime<Utc>>) -> u32 {
     n.min(u64::from(MAX_NEW_COMMENTS)) as u32
 }
 
+/// Comments the acknowledgement `ack` is hiding right now: those after the
+/// last push (or any, with no push date) but not after `ack`. The counterpart
+/// of [`new_comments_since`]; capped like it.
+pub fn comments_hidden_by(c: &Classified, ack: Option<DateTime<Utc>>) -> u32 {
+    let Some(ack) = ack else { return 0 };
+    let n: u64 = c
+        .comment_events
+        .iter()
+        .filter(|e| c.last_push.is_none_or(|p| e.at > p) && e.at <= ack)
+        .map(|e| u64::from(e.weight))
+        .sum();
+    n.min(u64::from(MAX_NEW_COMMENTS)) as u32
+}
+
 /// Whether the unresolved threads are acknowledged: there is an
 /// acknowledgement and no human other than the author has submitted a review
 /// carrying comments after it. This deliberately ignores the last commit: a
@@ -1161,6 +1175,89 @@ mod tests {
             2,
             "an older acknowledgement changes nothing"
         );
+    }
+
+    // ── what an acknowledgement hides ─────────────────────────────────────
+
+    /// The last push is 10:00. Comments: 9:00 (before it), 11:00 and 13:00 by
+    /// an issue comment each; a review with 3 comments at 12:00.
+    fn hidden_pr() -> Value {
+        let mut v = pr_json();
+        v["comments"]["nodes"] = json!([
+            comment("alice", "User", at(9, 0)),
+            comment("alice", "User", at(11, 0)),
+            comment("alice", "User", at(13, 0)),
+        ]);
+        v["reviews"]["nodes"] = json!([review_event("alice", "User", at(12, 0), 3)]);
+        v
+    }
+
+    #[test]
+    fn an_acknowledgement_hides_the_comments_after_the_push_that_are_not_after_it() {
+        let c = classify(&raw(hidden_pr()));
+        // 11:00 (1) and the review at 12:00 (3): the 9:00 one is older than the
+        // push, the 13:00 one is newer than the acknowledgement.
+        assert_eq!(comments_hidden_by(&c, Some(at(12, 0))), 4);
+        assert_eq!(comments_hidden_by(&c, Some(at(11, 30))), 1);
+        assert_eq!(comments_hidden_by(&c, Some(at(14, 0))), 5);
+    }
+
+    #[test]
+    fn what_an_acknowledgement_hides_and_what_it_leaves_new_add_up_to_the_comments_since_the_push()
+    {
+        let c = classify(&raw(hidden_pr()));
+        for ack in [
+            at(10, 30),
+            at(11, 0),
+            at(11, 30),
+            at(12, 0),
+            at(12, 30),
+            at(13, 0),
+            at(14, 0),
+        ] {
+            assert_eq!(
+                comments_hidden_by(&c, Some(ack)) + new_comments_since(&c, Some(ack)),
+                5,
+                "{ack}"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_is_hidden_without_an_acknowledgement_or_by_one_older_than_the_push() {
+        let c = classify(&raw(hidden_pr()));
+        assert_eq!(comments_hidden_by(&c, None), 0);
+        assert_eq!(comments_hidden_by(&c, Some(at(8, 0))), 0);
+        assert_eq!(
+            comments_hidden_by(&c, Some(at(10, 0))),
+            0,
+            "at the moment of the push there is nothing after the push yet"
+        );
+    }
+
+    #[test]
+    fn without_a_push_date_every_comment_up_to_the_acknowledgement_is_hidden() {
+        let mut v = hidden_pr();
+        v["commits"] = json!({"nodes": []});
+        let c = classify(&raw(v));
+        assert_eq!(comments_hidden_by(&c, Some(at(9, 30))), 1);
+        assert_eq!(comments_hidden_by(&c, Some(at(14, 0))), 6);
+    }
+
+    #[test]
+    fn a_bot_or_the_author_hides_nothing_and_the_count_is_capped_at_999() {
+        let mut v = pr_json();
+        v["comments"]["nodes"] = json!([
+            comment("renovate[bot]", "Bot", at(11, 0)),
+            comment(ME, "User", at(11, 0)),
+        ]);
+        assert_eq!(comments_hidden_by(&classify(&raw(v)), Some(at(12, 0))), 0);
+        let many: Vec<Value> = (0..1200)
+            .map(|_| comment("alice", "User", at(11, 0)))
+            .collect();
+        let mut v = pr_json();
+        v["comments"]["nodes"] = json!(many);
+        assert_eq!(comments_hidden_by(&classify(&raw(v)), Some(at(12, 0))), 999);
     }
 
     // ── acknowledging threads (AT-1 .. AT-5) ──────────────────────────────

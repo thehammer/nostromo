@@ -84,7 +84,7 @@ fn pr() -> AuthoredPr {
         new_comments: 0,
         unresolved_threads: 0,
         threads_truncated: false,
-        threads_acknowledged: None,
+        acknowledged: None,
         owner: Owner::unknown(),
         told: None,
         pill: false,

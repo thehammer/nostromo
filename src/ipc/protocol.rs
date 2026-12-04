@@ -1428,7 +1428,7 @@ pub const FEATURE_AUTHORED_PRS_PERRI: &str = "authored_prs_perri_v1";
 pub const FEATURE_AUTHORED_PRS_CONFLICTS: &str = "authored_prs_conflicts_v1";
 
 /// Acknowledging a PR's comments and threads: the additive
-/// `threads_acknowledged` field on each row, the `authored_pr_mark_handled`
+/// `acknowledged` field on each row, the `authored_pr_mark_handled`
 /// verb (answered with `authored_pr_mark_handled_result`) and the agent tool
 /// `nostromo.mark_pr_handled`. An older client ignores the field.
 pub const FEATURE_AUTHORED_PRS_ACK: &str = "authored_prs_ack_v1";

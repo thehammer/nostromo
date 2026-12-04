@@ -76,7 +76,7 @@ fn base_row(repo: &str, number: u64, title: &str, group: Group) -> AuthoredPr {
         new_comments: 0,
         unresolved_threads: 0,
         threads_truncated: false,
-        threads_acknowledged: None,
+        acknowledged: None,
         owner: Owner::unknown(),
         told: None,
         pill: false,
@@ -961,17 +961,21 @@ mod acknowledged {
         let mut snap = snapshot();
         let mut by_operator = base_row("thehammer/nostromo", 1, "A change", Group::Ready);
         by_operator.unresolved_threads = 1;
-        by_operator.threads_acknowledged = Some(ThreadsAck {
+        by_operator.acknowledged = Some(Acknowledged {
             by: AckBy::Operator,
             name: None,
             at: at(14, 11, 40),
+            hides_comments: 0,
+            hides_threads: 1,
         });
         let mut by_focus = base_row("thehammer/nostromo", 2, "A change", Group::Ready);
         by_focus.unresolved_threads = 2;
-        by_focus.threads_acknowledged = Some(ThreadsAck {
+        by_focus.acknowledged = Some(Acknowledged {
             by: AckBy::Focus,
             name: Some("Cody in Nostromo".into()),
             at: at(14, 11, 50),
+            hides_comments: 3,
+            hides_threads: 2,
         });
         let open = base_row("thehammer/nostromo", 3, "A change", Group::NeedsYou);
         snap.prs = vec![open, by_operator, by_focus];
@@ -1000,7 +1004,7 @@ mod acknowledged {
         );
         match back {
             ServerMsg::AuthoredPrs { snapshot } => {
-                let by = |i: usize| snapshot.prs[i].threads_acknowledged.clone();
+                let by = |i: usize| snapshot.prs[i].acknowledged.clone();
                 assert_eq!(by(0), None);
                 assert_eq!(by(1).map(|a| (a.by, a.name)), Some((AckBy::Operator, None)));
                 assert_eq!(
@@ -1015,28 +1019,28 @@ mod acknowledged {
     /// The raw count stays on the wire; the field is absent when nothing is
     /// acknowledged and `name` only for a focus.
     #[test]
-    fn the_field_is_present_only_where_threads_are_acknowledged() {
+    fn the_field_is_present_only_where_an_acknowledgement_hides_something() {
         let v: serde_json::Value = serde_json::to_value(frame()).unwrap();
         let rows = v["snapshot"]["prs"].as_array().unwrap();
-        assert!(rows[0].get("threads_acknowledged").is_none(), "{}", rows[0]);
+        assert!(rows[0].get("acknowledged").is_none(), "{}", rows[0]);
         assert_eq!(rows[1]["unresolved_threads"], 1);
-        assert_eq!(rows[1]["threads_acknowledged"]["by"], "operator");
-        assert!(rows[1]["threads_acknowledged"].get("name").is_none());
-        assert_eq!(rows[2]["threads_acknowledged"]["by"], "focus");
-        assert_eq!(rows[2]["threads_acknowledged"]["name"], "Cody in Nostromo");
+        assert_eq!(rows[1]["acknowledged"]["by"], "operator");
+        assert_eq!(rows[1]["acknowledged"]["hides_threads"], 1);
+        assert_eq!(rows[1]["acknowledged"]["hides_comments"], 0);
+        assert!(rows[1]["acknowledged"].get("name").is_none());
+        assert_eq!(rows[2]["acknowledged"]["by"], "focus");
+        assert_eq!(rows[2]["acknowledged"]["hides_comments"], 3);
+        assert_eq!(rows[2]["acknowledged"]["name"], "Cody in Nostromo");
     }
 
     /// An older client that does not know the field decodes the row without it.
     #[test]
     fn a_row_without_the_field_decodes_and_the_existing_golden_has_none() {
-        assert!(!golden_text().contains("threads_acknowledged"));
+        assert!(!golden_text().contains("acknowledged"));
         let msg: ServerMsg = serde_json::from_str(&golden_text()).unwrap();
         match msg {
             ServerMsg::AuthoredPrs { snapshot } => {
-                assert!(snapshot
-                    .prs
-                    .iter()
-                    .all(|p| p.threads_acknowledged.is_none()));
+                assert!(snapshot.prs.iter().all(|p| p.acknowledged.is_none()));
             }
             other => panic!("{other:?}"),
         }

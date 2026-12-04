@@ -64,9 +64,11 @@
         },
         "new_comments": 0,
         "unresolved_threads": 1,
-        "threads_acknowledged": {
+        "acknowledged": {
           "by": "operator",
-          "at": "2026-11-14T11:40:00Z"
+          "at": "2026-11-14T11:40:00Z",
+          "hides_comments": 0,
+          "hides_threads": 1
         },
         "owner": {
           "kind": "unknown"
@@ -92,10 +94,12 @@
         },
         "new_comments": 0,
         "unresolved_threads": 2,
-        "threads_acknowledged": {
+        "acknowledged": {
           "by": "focus",
           "name": "Cody in Nostromo",
-          "at": "2026-11-14T11:50:00Z"
+          "at": "2026-11-14T11:50:00Z",
+          "hides_comments": 3,
+          "hides_threads": 2
         },
         "owner": {
           "kind": "unknown"

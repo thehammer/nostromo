@@ -278,7 +278,15 @@ pub type ApiSlot = Arc<Mutex<Option<github::Api>>>;
 /// The full head commit of each PR the engine holds, as of its last publish.
 /// In memory, shared with the verbs only: it never reaches the wire or a log
 /// (a row carries only the first 8 digits).
-pub type HeadBook = Arc<Mutex<HashMap<PrKey, String>>>;
+pub type HeadBook = Arc<Mutex<HashMap<PrKey, HeldPr>>>;
+
+/// What the engine holds of one PR for the verbs: its full head and when the
+/// request behind its last successful detail read was sent.
+#[derive(Debug, Clone)]
+pub struct HeldPr {
+    pub head: String,
+    pub read_at: Option<chrono::DateTime<chrono::Utc>>,
+}
 
 pub struct AuthoredPrsHandle {
     pub demand: Arc<DemandBoard>,

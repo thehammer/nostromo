@@ -160,7 +160,10 @@ offered again. No title, branch, check or comment data is stored or logged. The 
 
 An unresolved review thread used to hold a PR in **Needs you** whatever the operator did in Nostromo, and a Tell
 only moved the new-comment cutoff. A PR approved, green, with one inline comment of praise stayed there for good.
-Now each PR has **one acknowledgement**: a time plus who made it (`operator`, or a focus by tag). Code:
+Now each PR has **one acknowledgement**: a time plus who made it (`operator`, or a focus by tag). Its time is **what
+the daemon had read**: the moment the request behind the PR's last successful detail read was sent, never later (and
+for a focus, never later than its last tell, below). A review submitted after that read but before the click or the
+tool call is therefore not swallowed: it brings the PR back on the next read. No GitHub request is added. Code:
 `classify.rs` (`new_comments_since`, `threads_acknowledged`), `links.rs` (`acked`), `actions.rs` (`mark_handled`).
 
 **The rule.**
@@ -174,15 +177,18 @@ Now each PR has **one acknowledgement**: a time plus who made it (`operator`, or
   acknowledges anything**. Resolving a thread on GitHub lowers `unresolved_threads` as before.
 - *Failing checks and changes requested* are checked first and put a PR in Needs you whatever was acknowledged.
   Merge conflicts are not a Needs-you reason (they keep the PR in its group with a badge).
-- Outdated threads count like any other. The thread count on the wire stays the raw count; a new row field says
-  the threads are acknowledged and by whom.
+- Outdated threads count like any other. The thread count on the wire stays the raw count; the row's
+  `acknowledged` field says what an acknowledgement is hiding and by whom (see Wire below). It is present whenever a
+  current acknowledgement hides something (comments newer than the last push, or unresolved threads), including a
+  PR with comments and no threads, and always while the latest acknowledgement was by a focus and is still in
+  force; it is absent when a review with comments has come since or a push made the hidden comments old.
 
 **Three gestures write the acknowledgement, and nothing else does:**
 
 1. The operator's **Tell** click (preview-and-send to an open focus, and "Start a session…"): the told record
    (`source: click`) and the acknowledgement (`by: operator`) are written in one persist.
 2. The operator's **Mark as handled** (`authored_pr_mark_handled`, below).
-3. An agent's **`nostromo.mark_pr_handled`** for a PR its own focus owns (below).
+3. An agent's **`nostromo.mark_pr_handled`** for a PR its own focus owns **and was told about** (below).
 
 **Auto-tell never acknowledges** (`source: auto`): the operator has seen nothing, so a PR auto-told about a new
 comment and a thread stays in Needs you with its comment count. This deliberately changes the old behaviour, where
@@ -198,18 +204,26 @@ and the agent tool read nothing and `on_acked` only republishes. The detail quer
 seen_unresolved_threads }` (wire `authored_pr_mark_handled`) answers `AuthoredPrMarkHandledResult { request_id,
 result }` (`ok` carries `{}`, an error only `{code}`). Order: an excluded owner's repo is `unknown_pr` before
 anything else (no write, no echo); a PR not in the open list is `unknown_pr`; counts that differ from the row now
-answer `changed` and write nothing. Verified operator app only: a plain local client gets `not_operator_app`, a TCP
+answer `changed` and write nothing; a record that cannot be saved answers `not_saved` and changes nothing. Verified operator app only: a plain local client gets `not_operator_app`, a TCP
 peer `requires_secure_connection`, logged as verb (`mark_handled`) and code only. It touches no told record, tells no
 focus and raises or clears no pill by itself.
 
 **The agent tool.** `nostromo.mark_pr_handled({ repo, pr })`, modelled on `nostromo.claim_pr`: the caller (from its
 `pty_id`) must be a registered, tellable focus (`unidentified_caller`, `not_eligible`) and must own the PR: the row's
 owner tag equals the caller and its kind is `mother_job`, `linked` (a claim is `linked` via `claimed`) or
-`on_branch`; another focus, an ambiguous or unknown owner is `not_your_pr`. An unknown or excluded PR is `pr_unknown`
+`on_branch`; another focus, an ambiguous or unknown owner is `not_your_pr`.
+**A focus may acknowledge only activity up to the last time THAT focus was told about the PR** (an operator Tell
+click or an auto-tell delivered to its tag; the told record names one focus, so a later tell to another focus ends
+this one's). Its acknowledgement is dated at the earlier of that tell and the daemon's last read. A focus never told
+about the PR (a claim alone is no tell) is refused `not_told`, with nothing written. Activity newer than the last
+tell stays in Needs you until a new tell or the operator; calling again then **succeeds with `handled: false`** and
+changes nothing (it is not an error; `handled: true` means the acknowledgement advanced). A failed save of the
+record answers `not_saved` and leaves the row as it was. An unknown or excluded PR is `pr_unknown`
 (the IPC verb says `unknown_pr`; the two surfaces differ on purpose). It is withheld from sessions a network peer is
-steering. The Tell text for a PR with comments or threads ends with the line "When you have replied to or dealt
+steering. The Tell text for a PR with something left to handle (new comments, or unresolved threads no acknowledgement covers) ends with the line "When you have replied to or dealt
 with every comment and review thread, call nostromo.mark_pr_handled for this PR; not before."; the MCP
-instructions are unchanged and the tool description carries the rule. *Trust:* the caller is self-declared until MCP
+instructions are unchanged and the tool description carries the rule (its row-effect wording promises only that the PR leaves Needs you until new
+review activity and that the operator sees which focus marked it and when). *Trust:* the caller is self-declared until MCP
 caller identity is verified (plan `mcp-caller-identity.md`); the worst outcome of a false claim is a row leaving
 Needs you while it still shows its threads, and Changes requested is never overridden.
 
@@ -219,16 +233,23 @@ key is untouched: it still hashes the raw unresolved count and the newest commen
 
 **The store.** `told {tag, at, attention_key, source?}` (`source` is `click` or `auto`; absent on a record from before
 this feature) and `acked {at, by, tag?, head?}` (`tag` only for `focus`, `head` the engine's full head SHA when
-known): who acknowledged which PR, when, and at which head; never text. An acknowledgement never moves backwards.
+known): who acknowledged which PR, when, and at which head; never text. An acknowledgement never moves backwards: a
+later or equal existing one stays whole (its `by`, `tag` and `head` too), so the record always describes one
+acknowledgement. A value a newer daemon wrote that this one does not know (`source`, `by`) loads as `unknown`
+(treated as an auto-tell, and as no acknowledgement) instead of failing the file. A failed write of an
+acknowledgement rolls the in-memory record back.
 Acknowledgements of an owner excluded later are dropped on the next start with the rest of its entries.
 
 **Upgrade.** On load, a told record without `source` counts as an acknowledgement by the operator at its time, once
 (its source cannot be known), in memory until the next write; re-running changes nothing. The attention key is
 untouched, so no pill is raised and nobody is auto-told who would not have been before.
 
-**Wire.** Feature `authored_prs_ack_v1` (advertised with the hand-off verbs). Row field `threads_acknowledged
-{by: operator|focus, name?, at}`, present only while the PR has unresolved threads that an acknowledgement covers
-(`name` is the focus's name, as `told` resolves it); absent otherwise, so an older client ignores it. The Mac button
+**Wire.** Feature `authored_prs_ack_v1` (advertised with the hand-off verbs). Row field `acknowledged
+{by: operator|focus, name?, at, hides_comments, hides_threads}` (replaces the earlier `threads_acknowledged`, which
+never shipped): `hides_comments` is how many comments newer than the last push the acknowledgement is hiding,
+`hides_threads` how many unresolved threads (the raw count, or 0). Present whenever a current acknowledgement hides
+something, and always while the latest one was by a focus and is still in force (no review with comments since, no
+push since); absent otherwise, so an older client ignores it. `name` is the focus's name, as `told` resolves it. The Mac button
 and row text come in slice 2.
 
 *Device caveat.* A paired Act device's message to a focus is not a network-steered session, so that focus's agent
@@ -721,7 +742,11 @@ check name, login, repo, PR number, URL or token. The relay client's event line 
 of a merge attempt, `authored-pr merged` or `authored-pr merge refused` (with its code), which names the repo, the number, the first 8 hex of the head and who
 asked (no token, title or body). A refusal also carries GitHub's `mergeable` and `mergeStateStatus` as last read,
 each one of GitHub's own enum words or `other`, so a refusal can be explained afterwards. Nothing logs a Perri note, or a verdict's repo, number or SHA. A refused Mark as handled logs only
-`authored-pr verb refused` with `verb = mark_handled` and the code; an acknowledgement itself logs nothing.
+`authored-pr verb refused` with `verb = mark_handled` and the code. An acknowledgement by a focus logs one audit
+line, `authored-pr acknowledged` (`outcome` `acknowledged` or `unchanged`) or `authored-pr acknowledge refused`
+(with its `code`): the focus tag, the repo, the number and the first 8 hex of the head, no title and no text (a PR
+that is not listed logs the tag and the code only; an excluded owner's logs nothing). The operator's gestures log
+nothing.
 A conflict check logs one `debug!` with counts only (`checked`, `conflicting`, `unknown`); the base branch, the PR and
 the answer are never logged.
 
@@ -741,7 +766,7 @@ the answer are never logged.
   The Mac shows buttons, pickers and pills only when it is advertised.
 - Feature `authored_prs_ack_v1` (advertised with the hand-off verbs): `authored_pr_mark_handled` and
   `authored_pr_mark_handled_result` (`{request_id, result: {status: ok|err, value}}`, `LocalOnly`; `ok` carries `{}`
-  and an error only `{code}`), and the additive row field `threads_acknowledged` (see "Acknowledging comments and
+  and an error only `{code}`), and the additive row field `acknowledged` (see "Acknowledging comments and
   threads").
 - Feature `authored_prs_perri_v1` (advertised whenever the list is): the additive `head_sha_short` and `perri`
   row fields.

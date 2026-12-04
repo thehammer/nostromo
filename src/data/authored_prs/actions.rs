@@ -3,7 +3,10 @@
 //! link records, and the suggestions "Start a session…" prefills.
 //!
 //! Nothing here logs: a PR's repo, number, check names, logins, focus names and
-//! the message text never reach a log line.
+//! the message text never reach a log line. The one exception is the audit line
+//! of a focus's acknowledgement (`authored-pr acknowledged` / `acknowledge
+//! refused`): the focus tag, repo, number, the first 8 hex of the head and the
+//! outcome or code, never a title, comment or other text.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -13,12 +16,12 @@ use tokio::sync::watch;
 
 use super::auto_tell;
 use super::github::{ApiError, Target};
-use super::links::{key_string, AckBy, AuthoredPrStore, ClaimRefusal, ToldSource};
+use super::links::{key_string, AckBy, AuthoredPrStore, ClaimRefusal, NotSaved, ToldSource};
 use super::memory::FocusMemory;
 use super::merge::MergeBook;
 use super::notice::{compose, digest};
 use super::ownership::PrKey;
-use super::snapshot::{AuthoredPr, AuthoredPrsSnapshot, Lifecycle, OwnerKind, Via};
+use super::snapshot::{valid_repo, AuthoredPr, AuthoredPrsSnapshot, Lifecycle, OwnerKind, Via};
 use super::verdicts::{short_sha, Verdict, VerdictRecord, VerdictStore};
 use super::wire::{AuthoredPrResult, LastTold, StartOk};
 use super::working_copy::{find_transcript, first_cwd, working_copy_at};
@@ -329,7 +332,7 @@ impl AuthoredPrActions {
                     number,
                 };
                 let book = book.lock().unwrap_or_else(|e| e.into_inner());
-                book.get(&key).is_some_and(|held| held == head_sha)
+                book.get(&key).is_some_and(|held| held.head == head_sha)
             }
             None => match (row.head_sha_short.as_deref(), short_sha(head_sha)) {
                 (Some(held), Some(given)) => held == given,
@@ -374,11 +377,13 @@ impl AuthoredPrActions {
     /// acknowledge the PR's comments and threads in the same write, then publish.
     pub fn record_told(&self, row: &AuthoredPr, tag: &str) {
         let head = self.full_head(row);
+        let now = self.clock.now();
         self.store.told_by_operator(
             &key_string(&row.repo, row.number),
             tag,
-            self.clock.now(),
+            now,
             &row.attention_key,
+            self.read_time(row).min(now),
             head.as_deref(),
         );
         self.changed(row);
@@ -403,32 +408,61 @@ impl AuthoredPrActions {
         });
     }
 
-    /// Acknowledge the open PR's current comments and threads: its new comments
-    /// and unresolved threads stop holding it in Needs you until something new
-    /// arrives. Reads nothing from GitHub, writes nothing there, tells no focus
-    /// and leaves the told record alone. Error: a wire code.
+    /// Acknowledge the open PR's comments and threads: what they hold of it in
+    /// Needs you stops holding it until something new arrives. Reads nothing
+    /// from GitHub, writes nothing there, tells no focus and leaves the told
+    /// record alone. Error: a wire code. `Ok(true)` when the acknowledgement
+    /// advanced, `Ok(false)` when an existing one already covers everything
+    /// this caller may acknowledge.
+    ///
+    /// The acknowledgement is dated by what the daemon had read of the PR (its
+    /// last successful detail read), never later, so a review submitted after
+    /// that read is not swallowed.
     ///
     /// `seen` is, for the operator, the (new comments, unresolved threads) the
     /// app showed: when the row differs now the answer is `changed` and nothing
-    /// is written. A focus may only handle a PR it owns (`not_your_pr`).
+    /// is written. A focus may only handle a PR it owns (`not_your_pr`), and
+    /// only activity up to the last time THAT focus was told about the PR (an
+    /// operator Tell click or an auto-tell to its tag): a focus never told is
+    /// `not_told`, and the acknowledgement is dated no later than that tell.
+    /// A claim alone is no tell. A failed save of the record is `not_saved`
+    /// and changes nothing.
     pub fn mark_handled(
         &self,
         repo: &str,
         number: u64,
         by: Acker,
         seen: Option<(u32, u32)>,
-    ) -> Result<(), &'static str> {
-        // An excluded owner's repo is not in the list: no write, no echo.
+    ) -> Result<bool, &'static str> {
+        // An excluded owner's repo is not in the list: no write, no echo, no log.
         if self.exclude.covers_repo(repo) {
             return Err("unknown_pr");
         }
+        let result = self.acknowledge_row(repo, number, &by, seen);
+        if let Acker::Focus(tag) = &by {
+            let row = self.row(repo, number);
+            let head = row.as_ref().and_then(|r| self.full_head(r));
+            log_acknowledgement(tag, row.as_ref(), head.as_deref(), &result);
+        }
+        result
+    }
+
+    fn acknowledge_row(
+        &self,
+        repo: &str,
+        number: u64,
+        by: &Acker,
+        seen: Option<(u32, u32)>,
+    ) -> Result<bool, &'static str> {
         let row = self.row(repo, number).ok_or("unknown_pr")?;
-        let (ack_by, tag) = match &by {
+        let key = key_string(&row.repo, row.number);
+        let read = self.read_time(&row);
+        let (ack_by, tag, at) = match by {
             Acker::Operator => {
                 if seen.is_some_and(|s| s != (row.new_comments, row.unresolved_threads)) {
                     return Err("changed");
                 }
-                (AckBy::Operator, None)
+                (AckBy::Operator, None, read.min(self.clock.now()))
             }
             Acker::Focus(tag) => {
                 let owns = row.owner.tag.as_deref() == Some(tag.as_str())
@@ -439,22 +473,25 @@ impl AuthoredPrActions {
                 if !owns {
                     return Err("not_your_pr");
                 }
-                (AckBy::Focus, Some(tag.as_str()))
+                let told = self
+                    .store
+                    .get(&key)
+                    .and_then(|e| e.told)
+                    .filter(|t| t.tag == *tag)
+                    .ok_or("not_told")?;
+                (AckBy::Focus, Some(tag.as_str()), read.min(told.at))
             }
         };
         let head = self.full_head(&row);
-        self.store.acknowledge(
-            &key_string(&row.repo, row.number),
-            ack_by,
-            tag,
-            self.clock.now(),
-            head.as_deref(),
-        );
+        let advanced = self
+            .store
+            .acknowledge(&key, ack_by, tag, at, head.as_deref())
+            .map_err(|NotSaved| "not_saved")?;
         self.board.pr_acked(PrKey {
             repo: row.repo.to_ascii_lowercase(),
             number: row.number,
         });
-        Ok(())
+        Ok(advanced)
     }
 
     /// The full head SHA the engine holds for `row`, when it holds one.
@@ -467,7 +504,27 @@ impl AuthoredPrActions {
         book.lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
-            .cloned()
+            .map(|held| held.head.clone())
+    }
+
+    /// What the daemon had read of `row`: the time the request behind its last
+    /// successful detail read was sent. An acknowledgement is never dated later,
+    /// so a review submitted after that read is not swallowed. Without the
+    /// engine's book (a test that feeds the verbs alone) it is the clock; with
+    /// it and no read yet, the epoch (nothing was read, so nothing is covered).
+    fn read_time(&self, row: &AuthoredPr) -> chrono::DateTime<chrono::Utc> {
+        let Some(book) = self.heads.as_ref() else {
+            return self.clock.now();
+        };
+        let key = PrKey {
+            repo: row.repo.to_ascii_lowercase(),
+            number: row.number,
+        };
+        book.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .and_then(|held| held.read_at)
+            .unwrap_or(chrono::DateTime::UNIX_EPOCH)
     }
 
     /// Link the PR to `tag`, or unlink it (`None`). `false` when the PR is not
@@ -687,5 +744,49 @@ impl AuthoredPrActions {
             .get(row.owner.tag.as_deref()?)
             .map(|m| m.agent_name)
             .filter(|a| self.agent_is_known(a))
+    }
+}
+
+/// The audit line of a focus's acknowledgement. Closed facts only: the focus
+/// tag (cleaned), the repo and number of a listed PR, the first 8 hex of its
+/// head and the outcome or refusal code; never a title, comment or other text.
+fn log_acknowledgement(
+    tag: &str,
+    row: Option<&AuthoredPr>,
+    head: Option<&str>,
+    result: &Result<bool, &'static str>,
+) {
+    let tag = Some(tag)
+        .filter(|t| {
+            !t.is_empty()
+                && t.len() <= 64
+                && t.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
+        .unwrap_or("invalid");
+    let (repo, number) = row
+        .filter(|r| valid_repo(&r.repo))
+        .map_or(("none", 0), |r| (r.repo.as_str(), r.number));
+    let head = head
+        .and_then(|h| h.get(..8))
+        .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or("none");
+    match result {
+        Ok(advanced) => tracing::info!(
+            focus = %tag,
+            repo = %repo,
+            number,
+            head = %head,
+            outcome = if *advanced { "acknowledged" } else { "unchanged" },
+            "authored-pr acknowledged"
+        ),
+        Err(code) => tracing::info!(
+            focus = %tag,
+            repo = %repo,
+            number,
+            head = %head,
+            code = *code,
+            "authored-pr acknowledge refused"
+        ),
     }
 }

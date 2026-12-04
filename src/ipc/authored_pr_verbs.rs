@@ -276,7 +276,7 @@ pub fn mark_handled(
         Acker::Operator,
         Some((seen_new, seen_threads)),
     ) {
-        Ok(()) => AuthoredPrResult::Ok(Done {}),
+        Ok(_) => AuthoredPrResult::Ok(Done {}),
         Err(code) => AuthoredPrResult::err(code),
     }
 }

@@ -536,7 +536,7 @@ fn linked_row(number: u64, tag: &str) -> AuthoredPr {
         new_comments: 0,
         unresolved_threads: 0,
         threads_truncated: false,
-        threads_acknowledged: None,
+        acknowledged: None,
         owner: Owner {
             kind: OwnerKind::Linked,
             tag: Some(tag.to_owned()),

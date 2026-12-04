@@ -25,7 +25,14 @@
 //! overridden.
 //!
 //! Errors: `invalid_args`, `unidentified_caller`, `not_eligible`, `pr_unknown`,
-//! `not_your_pr`, `not_supported` (no daemon, or the authored-PR list is off).
+//! `not_your_pr`, `not_told`, `not_saved`, `not_supported` (no daemon, or the
+//! authored-PR list is off).
+//!
+//! Bounds: a focus may acknowledge only activity up to the last time THAT
+//! focus was told about the PR (a Tell click or an auto-tell to its tag), and
+//! never later than the daemon's last read of the PR. A focus never told
+//! (a claim alone is no tell) is `not_told`. A call that moves nothing (a
+//! newer review, no new tell) succeeds with `handled: false`.
 
 use serde_json::{json, Value};
 
@@ -84,11 +91,20 @@ pub async fn mark_pr_handled(state: &McpSharedState, args: &Value, pty_id: Optio
     };
 
     match actions.mark_handled(repo, number, Acker::Focus(focus.tag.clone()), None) {
-        Ok(()) => json!({
+        Ok(advanced) => json!({
             "ok": true,
             "repo": repo.to_ascii_lowercase(),
             "pr": number,
-            "handled": true
+            "handled": advanced
+        }),
+        Err("not_told") => json!({
+            "error": "not_told",
+            "detail": "a focus may only mark handled what it was told about: you have not been \
+                       told about this PR (a claim alone is no tell)"
+        }),
+        Err("not_saved") => json!({
+            "error": "not_saved",
+            "detail": "the acknowledgement could not be saved; nothing changed, try again later"
         }),
         Err("not_your_pr") => json!({
             "error": "not_your_pr",

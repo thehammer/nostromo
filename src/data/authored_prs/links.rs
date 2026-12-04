@@ -50,6 +50,10 @@ pub struct ToldRecord {
 pub enum ToldSource {
     Click,
     Auto,
+    /// A value a newer daemon wrote that this one does not know: read as an
+    /// auto-tell (not an acknowledgement), so the file still loads.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Who acknowledged a PR's comments and threads.
@@ -58,6 +62,10 @@ pub enum ToldSource {
 pub enum AckBy {
     Operator,
     Focus,
+    /// A value a newer daemon wrote that this one does not know: the record
+    /// counts as no acknowledgement, so the file still loads.
+    #[serde(other)]
+    Unknown,
 }
 
 /// The one acknowledgement of a PR: who, when, and the head at the time (the
@@ -92,6 +100,12 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// The acknowledgement in force: none when the record is one this daemon
+    /// cannot read (an `Unknown` writer).
+    pub fn ack(&self) -> Option<&AckRecord> {
+        self.acked.as_ref().filter(|a| a.by != AckBy::Unknown)
+    }
+
     fn newest(&self) -> Option<DateTime<Utc>> {
         [&self.link, &self.claim, &self.withdrawn]
             .into_iter()
@@ -128,6 +142,10 @@ pub fn key_string(repo: &str, number: u64) -> String {
     format!("{}#{number}", repo.to_ascii_lowercase())
 }
 
+/// The acknowledgement could not be written to the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotSaved;
+
 /// Links and told records. Cheap to share behind an `Arc`.
 pub struct AuthoredPrStore {
     path: Option<PathBuf>,
@@ -159,7 +177,9 @@ impl AuthoredPrStore {
         self.entries.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn persist(&self, entries: &mut BTreeMap<String, Entry>) {
+    /// Write the file; `false` when it could not be written (the in-memory
+    /// entries are kept either way, so the list keeps working).
+    fn persist(&self, entries: &mut BTreeMap<String, Entry>) -> bool {
         entries.retain(|_, e| {
             e.link.is_some()
                 || e.told.is_some()
@@ -180,8 +200,10 @@ impl AuthoredPrStore {
         if let Some(path) = &self.path {
             if write_private(path, entries).is_err() {
                 tracing::warn!("authored-pr links could not be written");
+                return false;
             }
         }
+        true
     }
 
     /// Forget the entries of excluded owners (on load), and write the file
@@ -319,36 +341,56 @@ impl AuthoredPrStore {
         self.persist(&mut g);
     }
 
-    /// The operator's Tell click: the told record (`source: click`) and the
-    /// acknowledgement (`by: operator`) in one write.
+    /// The operator's Tell click: the told record (`source: click`, at `now`)
+    /// and the acknowledgement (`by: operator`, at `acked_at`: what the daemon
+    /// had read, never later than `now`) in one write.
     pub fn told_by_operator(
         &self,
         key: &str,
         tag: &str,
         now: DateTime<Utc>,
         attention_key: &str,
+        acked_at: DateTime<Utc>,
         head: Option<&str>,
     ) {
         let mut g = self.lock();
         let e = g.entry(key.to_owned()).or_default();
         set_told(e, tag, now, attention_key, ToldSource::Click);
-        set_acked(e, AckBy::Operator, None, now, head);
+        set_acked(e, AckBy::Operator, None, acked_at, head);
         self.persist(&mut g);
     }
 
-    /// Acknowledge the PR's comments and threads. It never moves backwards: a
-    /// later existing acknowledgement keeps its time.
+    /// Acknowledge the PR's comments and threads at `at`. It never moves
+    /// backwards: an acknowledgement at or after `at` stays as it is, whole.
+    /// `Ok(true)` when the acknowledgement was written, `Ok(false)` when an
+    /// existing one already covers `at`. When the file cannot be written the
+    /// in-memory record is rolled back (`Err(NotSaved)`), so the row and the
+    /// file agree.
     pub fn acknowledge(
         &self,
         key: &str,
         by: AckBy,
         tag: Option<&str>,
-        now: DateTime<Utc>,
+        at: DateTime<Utc>,
         head: Option<&str>,
-    ) {
+    ) -> Result<bool, NotSaved> {
         let mut g = self.lock();
-        set_acked(g.entry(key.to_owned()).or_default(), by, tag, now, head);
-        self.persist(&mut g);
+        let before = g.get(key).cloned();
+        let e = g.entry(key.to_owned()).or_default();
+        if !set_acked(e, by, tag, at, head) {
+            if before.is_none() {
+                g.remove(key);
+            }
+            return Ok(false);
+        }
+        if self.persist(&mut g) {
+            return Ok(true);
+        }
+        match before {
+            Some(old) => g.insert(key.to_owned(), old),
+            None => g.remove(key),
+        };
+        Err(NotSaved)
     }
 
     /// Drop the entries of PRs that ended (`ended`), and entries older than
@@ -385,14 +427,26 @@ fn set_told(e: &mut Entry, tag: &str, now: DateTime<Utc>, attention_key: &str, s
     });
 }
 
-fn set_acked(e: &mut Entry, by: AckBy, tag: Option<&str>, now: DateTime<Utc>, head: Option<&str>) {
-    let at = e.acked.as_ref().map_or(now, |a| a.at.max(now));
+/// Record the acknowledgement unless an existing one is at or after `at`:
+/// then it stays whole (`by`, `tag` and `head` included), so the record always
+/// describes one acknowledgement. `true` when written.
+fn set_acked(
+    e: &mut Entry,
+    by: AckBy,
+    tag: Option<&str>,
+    at: DateTime<Utc>,
+    head: Option<&str>,
+) -> bool {
+    if e.ack().is_some_and(|a| a.at >= at) {
+        return false;
+    }
     e.acked = Some(AckRecord {
         at,
         by,
         tag: (by == AckBy::Focus).then(|| tag.unwrap_or_default().to_owned()),
         head: head.map(str::to_owned),
     });
+    true
 }
 
 /// A told record written before acknowledgements existed (`source` absent)
@@ -404,7 +458,7 @@ fn upgrade_told_records(entries: &mut BTreeMap<String, Entry>) {
         let Some(told) = e.told.as_ref().filter(|t| t.source.is_none()) else {
             continue;
         };
-        if e.acked.as_ref().is_some_and(|a| a.at >= told.at) {
+        if e.ack().is_some_and(|a| a.at >= told.at) {
             continue;
         }
         e.acked = Some(AckRecord {
@@ -780,8 +834,12 @@ mod tests {
     fn an_acknowledgement_survives_a_reload_and_holds_only_who_when_and_head() {
         let dir = tempfile::tempdir().unwrap();
         let store = AuthoredPrStore::open(dir.path());
-        store.acknowledge("o/n#1", AckBy::Focus, Some("cody"), t(3), Some("abc123"));
-        store.acknowledge("o/n#2", AckBy::Operator, None, t(4), None);
+        store
+            .acknowledge("o/n#1", AckBy::Focus, Some("cody"), t(3), Some("abc123"))
+            .unwrap();
+        store
+            .acknowledge("o/n#2", AckBy::Operator, None, t(4), None)
+            .unwrap();
         drop(store);
 
         let again = AuthoredPrStore::open(dir.path());
@@ -805,18 +863,26 @@ mod tests {
     #[test]
     fn a_tag_is_kept_only_for_a_focus_acknowledgement() {
         let store = AuthoredPrStore::in_memory();
-        store.acknowledge("o/n#1", AckBy::Operator, Some("cody"), t(1), None);
+        store
+            .acknowledge("o/n#1", AckBy::Operator, Some("cody"), t(1), None)
+            .unwrap();
         assert_eq!(store.get("o/n#1").unwrap().acked.unwrap().tag, None);
     }
 
     #[test]
     fn an_acknowledgement_never_moves_backwards() {
         let store = AuthoredPrStore::in_memory();
-        store.acknowledge("o/n#1", AckBy::Operator, None, t(10), None);
-        store.acknowledge("o/n#1", AckBy::Focus, Some("cody"), t(5), None);
+        store
+            .acknowledge("o/n#1", AckBy::Operator, None, t(10), None)
+            .unwrap();
+        store
+            .acknowledge("o/n#1", AckBy::Focus, Some("cody"), t(5), None)
+            .unwrap();
         let a = store.get("o/n#1").unwrap().acked.unwrap();
         assert_eq!(a.at, t(10), "the later time is kept");
-        store.acknowledge("o/n#1", AckBy::Operator, None, t(20), None);
+        store
+            .acknowledge("o/n#1", AckBy::Operator, None, t(20), None)
+            .unwrap();
         assert_eq!(store.get("o/n#1").unwrap().acked.unwrap().at, t(20));
     }
 
@@ -824,7 +890,7 @@ mod tests {
     fn the_click_writes_the_told_record_and_the_acknowledgement_together() {
         let dir = tempfile::tempdir().unwrap();
         let store = AuthoredPrStore::open(dir.path());
-        store.told_by_operator("o/n#1", "cody", t(7), "key", Some("deadbeef"));
+        store.told_by_operator("o/n#1", "cody", t(7), "key", t(7), Some("deadbeef"));
         let e = store.get("o/n#1").unwrap();
         let told = e.told.unwrap();
         assert_eq!(told.source, Some(ToldSource::Click));
@@ -896,7 +962,9 @@ mod tests {
         );
 
         // Idempotent: persist, reopen, and the same acknowledgement results.
-        store.acknowledge("o/n#9", AckBy::Operator, None, t(0), None);
+        store
+            .acknowledge("o/n#9", AckBy::Operator, None, t(0), None)
+            .unwrap();
         drop(store);
         let again = AuthoredPrStore::open(dir.path());
         assert_eq!(again.get("o/n#1").unwrap().acked.unwrap().at, nine);
@@ -907,8 +975,12 @@ mod tests {
     fn an_acknowledgement_alone_keeps_an_entry_and_is_forgotten_with_an_excluded_owner() {
         let dir = tempfile::tempdir().unwrap();
         let store = AuthoredPrStore::open(dir.path());
-        store.acknowledge("acme/app#1", AckBy::Operator, None, t(0), None);
-        store.acknowledge("other/app#1", AckBy::Operator, None, t(0), None);
+        store
+            .acknowledge("acme/app#1", AckBy::Operator, None, t(0), None)
+            .unwrap();
+        store
+            .acknowledge("other/app#1", AckBy::Operator, None, t(0), None)
+            .unwrap();
         drop(store);
         let again = AuthoredPrStore::open(dir.path());
         assert!(again.get("acme/app#1").is_some());
@@ -919,5 +991,196 @@ mod tests {
                 .unwrap()
                 .contains("acme")
         );
+    }
+
+    // ── an acknowledgement is one whole record ────────────────────────────
+
+    #[test]
+    fn an_existing_acknowledgement_at_or_after_the_new_time_is_kept_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AuthoredPrStore::open(dir.path());
+        let first = AckRecord {
+            at: t(10),
+            by: AckBy::Focus,
+            tag: Some("alpha".into()),
+            head: Some("aaaa".into()),
+        };
+        assert_eq!(
+            store.acknowledge("o/n#1", AckBy::Focus, Some("alpha"), t(10), Some("aaaa")),
+            Ok(true)
+        );
+        let on_file = std::fs::read(dir.path().join("authored-pr-links.json")).unwrap();
+
+        // Written later, dated earlier: it changes nothing, not even who or
+        // which head (the record must not be a mixture of two).
+        assert_eq!(
+            store.acknowledge("o/n#1", AckBy::Operator, None, t(5), Some("bbbb")),
+            Ok(false)
+        );
+        assert_eq!(store.get("o/n#1").unwrap().acked, Some(first.clone()));
+        // The same time is not newer either.
+        assert_eq!(
+            store.acknowledge("o/n#1", AckBy::Operator, None, t(10), Some("bbbb")),
+            Ok(false)
+        );
+        assert_eq!(store.get("o/n#1").unwrap().acked, Some(first));
+        assert_eq!(
+            std::fs::read(dir.path().join("authored-pr-links.json")).unwrap(),
+            on_file,
+            "nothing was written for a call that changed nothing"
+        );
+
+        // A newer one replaces it whole: its own who and head, no leftover tag.
+        assert_eq!(
+            store.acknowledge("o/n#1", AckBy::Operator, None, t(11), Some("cccc")),
+            Ok(true)
+        );
+        assert_eq!(
+            store.get("o/n#1").unwrap().acked,
+            Some(AckRecord {
+                at: t(11),
+                by: AckBy::Operator,
+                tag: None,
+                head: Some("cccc".into())
+            })
+        );
+    }
+
+    // ── a failed write ────────────────────────────────────────────────────
+
+    /// Make every write of the store's file fail: a directory stands where the
+    /// file goes (the write renames a temporary file over it).
+    fn break_file(dir: &std::path::Path) -> PathBuf {
+        let path = dir.join("authored-pr-links.json");
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn an_acknowledgement_that_cannot_be_written_is_rolled_back_and_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AuthoredPrStore::open(dir.path());
+        store.link("o/n#1", "alpha", t(0));
+        let saved = std::fs::read(dir.path().join("authored-pr-links.json")).unwrap();
+        let before = store.get("o/n#1").unwrap();
+        let path = break_file(dir.path());
+
+        // An entry that exists: its other records are untouched.
+        assert_eq!(
+            store.acknowledge("o/n#1", AckBy::Operator, None, t(3), Some("abc")),
+            Err(NotSaved)
+        );
+        assert_eq!(store.get("o/n#1").unwrap(), before);
+        // An entry that does not exist yet is not left behind either.
+        assert_eq!(
+            store.acknowledge("o/n#2", AckBy::Focus, Some("alpha"), t(3), None),
+            Err(NotSaved)
+        );
+        assert!(store.get("o/n#2").is_none());
+
+        // And what is in memory is what a restart would find on disk.
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, saved).unwrap();
+        let again = AuthoredPrStore::open(dir.path());
+        assert_eq!(again.get("o/n#1").unwrap(), store.get("o/n#1").unwrap());
+        assert!(again.get("o/n#2").is_none());
+
+        // The store is not wedged: with the disk back it writes.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            store.acknowledge("o/n#1", AckBy::Operator, None, t(3), None),
+            Ok(true)
+        );
+        assert_eq!(
+            AuthoredPrStore::open(dir.path())
+                .get("o/n#1")
+                .unwrap()
+                .acked
+                .unwrap()
+                .at,
+            t(3)
+        );
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_earlier_acknowledgement_standing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AuthoredPrStore::open(dir.path());
+        assert_eq!(
+            store.acknowledge("o/n#1", AckBy::Focus, Some("alpha"), t(1), Some("aaaa")),
+            Ok(true)
+        );
+        let before = store.get("o/n#1").unwrap();
+        break_file(dir.path());
+
+        assert_eq!(
+            store.acknowledge("o/n#1", AckBy::Operator, None, t(9), Some("bbbb")),
+            Err(NotSaved)
+        );
+
+        assert_eq!(
+            store.get("o/n#1").unwrap(),
+            before,
+            "the earlier one stands"
+        );
+    }
+
+    // ── a file written by a newer daemon ──────────────────────────────────
+
+    #[test]
+    fn values_this_daemon_does_not_know_still_load_and_acknowledge_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("authored-pr-links.json");
+        std::fs::write(
+            &file,
+            r#"{
+            "o/n#1": {"link": {"tag": "a", "at": "2027-01-15T08:00:00Z"},
+                      "told": {"tag": "a", "at": "2027-01-15T09:00:00Z", "attention_key": "k", "source": "carrier-pigeon"}},
+            "o/n#2": {"link": {"tag": "a", "at": "2027-01-15T08:00:00Z"},
+                      "acked": {"at": "2027-01-15T09:00:00Z", "by": "robot", "tag": "x"}},
+            "o/n#3": {"told": {"tag": "a", "at": "2027-01-15T09:00:00Z", "attention_key": "k", "source": "click"},
+                      "acked": {"at": "2027-01-15T09:00:00Z", "by": "operator"}},
+            "o/n#4": {"told": {"tag": "a", "at": "2027-01-15T09:00:00Z", "attention_key": "k"}}
+        }"#,
+        )
+        .unwrap();
+
+        let store = AuthoredPrStore::open(dir.path());
+
+        // The file loaded, and the ordinary records are all there.
+        let three = store.get("o/n#3").expect("the other entries are kept");
+        assert_eq!(three.ack().unwrap().by, AckBy::Operator);
+        assert_eq!(three.told.unwrap().source, Some(ToldSource::Click));
+        assert_eq!(store.get("o/n#1").unwrap().link.unwrap().tag, "a");
+        assert_eq!(store.get("o/n#2").unwrap().link.unwrap().tag, "a");
+        // An old record without a source is still upgraded, once.
+        assert_eq!(
+            store.get("o/n#4").unwrap().ack().unwrap().by,
+            AckBy::Operator
+        );
+        // An unknown tell source is a tell, and no acknowledgement (not upgraded).
+        let one = store.get("o/n#1").unwrap();
+        assert_eq!(one.told.as_ref().unwrap().tag, "a");
+        assert!(one.ack().is_none(), "{one:?}");
+        // An unknown acknowledgement is none.
+        assert!(store.get("o/n#2").unwrap().ack().is_none());
+
+        // A real acknowledgement takes the unknown one's place, at any time.
+        assert_eq!(
+            store.acknowledge("o/n#2", AckBy::Operator, None, t(-1_000_000), None),
+            Ok(true)
+        );
+        assert_eq!(
+            store.get("o/n#2").unwrap().ack().unwrap().by,
+            AckBy::Operator
+        );
+        // And the rest of the file survives the write.
+        let again = AuthoredPrStore::open(dir.path());
+        assert_eq!(
+            again.get("o/n#3").unwrap().ack().unwrap().by,
+            AckBy::Operator
+        );
+        assert_eq!(again.get("o/n#1").unwrap().told.unwrap().tag, "a");
     }
 }

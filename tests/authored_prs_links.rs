@@ -683,8 +683,14 @@ async fn a_comment_older_than_the_told_time_stops_counting_and_a_later_one_count
     .await;
     assert_eq!(rig.row(REPO, 1).unwrap().new_comments, 2);
 
-    rig.store
-        .told_by_operator(&key(1), "alpha", t0() + Chrono::minutes(1), "k", None);
+    rig.store.told_by_operator(
+        &key(1),
+        "alpha",
+        t0() + Chrono::minutes(1),
+        "k",
+        t0() + Chrono::minutes(1),
+        None,
+    );
     poked(&mut rig, 1).await;
     assert_eq!(
         rig.row(REPO, 1).unwrap().new_comments,

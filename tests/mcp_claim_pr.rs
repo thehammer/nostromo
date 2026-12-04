@@ -90,7 +90,7 @@ fn pr_of(repo: &str, number: u64, lifecycle: Lifecycle, owner: Owner) -> Authore
         new_comments: 0,
         unresolved_threads: 0,
         threads_truncated: false,
-        threads_acknowledged: None,
+        acknowledged: None,
         owner,
         told: None,
         pill: false,

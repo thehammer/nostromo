@@ -31,6 +31,8 @@ pub struct PrFacts {
     pub changes_requested: bool,
     pub new_comments: u32,
     pub unresolved_threads: u32,
+    /// How many of the unresolved threads an acknowledgement already covers.
+    pub acknowledged_threads: u32,
     /// The PR conflicts with this base branch (its name as the row has it);
     /// `None` is no conflict. Cleaned and defanged before it is said.
     pub conflicts_base: Option<String>,
@@ -236,7 +238,9 @@ pub fn compose(facts: &PrFacts) -> Result<String, NoticeError> {
         lines.push(format!("- {}", counts.join(", ")));
         fixable = true;
     }
-    let has_comments = facts.new_comments > 0 || facts.unresolved_threads > 0;
+    // Something left to handle: new comments, or threads no acknowledgement covers.
+    let has_comments =
+        facts.new_comments > 0 || facts.unresolved_threads > facts.acknowledged_threads;
     if !fixable {
         return Err(NoticeError::NothingToFix);
     }
@@ -316,6 +320,7 @@ mod tests {
             change_requesters: vec!["dana".into()],
             changes_requested: true,
             new_comments: 3,
+            acknowledged_threads: 0,
             unresolved_threads: 2,
             conflicts_base: None,
         }
@@ -403,6 +408,50 @@ mod tests {
             ..facts()
         };
         assert!(!compose(&checks_only).unwrap().contains(line));
+    }
+
+    #[test]
+    fn the_mark_handled_line_is_absent_once_every_thread_is_acknowledged_and_nothing_is_new() {
+        let line = "nostromo.mark_pr_handled";
+        // Failing checks are what is left to fix; both threads are acknowledged.
+        let all_acknowledged = PrFacts {
+            changes_requested: false,
+            change_requesters: vec![],
+            new_comments: 0,
+            unresolved_threads: 2,
+            acknowledged_threads: 2,
+            ..facts()
+        };
+        let text = compose(&all_acknowledged).unwrap();
+        assert!(!text.contains(line), "{text}");
+        assert!(text.contains("swift-tests"), "the rest is still said");
+
+        for (what, f) in [
+            (
+                "a thread beyond the acknowledged ones",
+                PrFacts {
+                    unresolved_threads: 3,
+                    ..all_acknowledged.clone()
+                },
+            ),
+            (
+                "nothing acknowledged",
+                PrFacts {
+                    acknowledged_threads: 0,
+                    ..all_acknowledged.clone()
+                },
+            ),
+            (
+                "a new comment beside acknowledged threads",
+                PrFacts {
+                    new_comments: 1,
+                    ..all_acknowledged.clone()
+                },
+            ),
+        ] {
+            let text = compose(&f).unwrap();
+            assert!(text.contains(line), "{what}:\n{text}");
+        }
     }
 
     #[test]
