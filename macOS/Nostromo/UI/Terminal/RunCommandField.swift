@@ -192,12 +192,23 @@ final class RunCommandTextView: NSTextView {
 
     // MARK: - Hidden characters
 
+    /// Draw the text left to right whatever letters it holds (Hebrew or Arabic letters must not reorder a command
+    /// line: what is drawn is what runs). Attributes only; the string is untouched. Typed text follows.
+    private func forceLeftToRight() {
+        baseWritingDirection = .leftToRight
+        let override = NSNumber(value: NSWritingDirection.leftToRight.rawValue | (1 << 1))
+        typingAttributes[.writingDirection] = [override]
+        guard let storage = textStorage, storage.length > 0 else { return }
+        storage.addAttribute(.writingDirection, value: [override], range: NSRange(location: 0, length: storage.length))
+    }
+
     /// Give every hidden character room for its badge (`.kern` on its last UTF-16 unit; attributes only, the
     /// string is untouched) and remember where they are.
     private func refreshHiddenCharacters() {
         guard let storage = textStorage else { return }
         let found = RunVisibleText.occurrences(in: super.string)
         defer { needsDisplay = true }
+        forceLeftToRight()
         let had = storage.length > 0 && storage.attribute(.kern, at: 0, effectiveRange: nil) != nil
         if found.isEmpty && !had && hiddenCharacters.isEmpty { return }
         storage.beginEditing()

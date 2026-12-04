@@ -18,8 +18,12 @@ struct RunCommandGate {
     /// Whether `event` is a person's gesture on `control`. `fromMenu`: the control is a main-menu item
     /// (AppKit gives a chosen item the mouse event that tracked the menu, which is not in the key window).
     /// A refusal is reported as `op`.
-    func permit(_ op: RunRefusedOp, event: NSEvent?, control: NSView, fromMenu: Bool = false) -> Bool {
+    /// `contextMenuPick`: with `fromMenu`, the item is in a context menu, which is also chosen by releasing the
+    /// right button or from the keyboard (only for a step that cannot itself run anything).
+    func permit(_ op: RunRefusedOp, event: NSEvent?, control: NSView, fromMenu: Bool = false,
+                contextMenuPick: Bool = false) -> Bool {
         if TerminalInputGuard.allowsControl(event: event, control: control, fromMenu: fromMenu,
+                                            contextMenuPick: contextMenuPick,
                                             voiceOverEnabled: voiceOverEnabled, allowsSynthetic: allowsSynthetic,
                                             now: now) {
             return true
@@ -47,6 +51,12 @@ enum RunCommandRefusalText {
         case "command_too_long": return "The command is longer than 64 KiB."
         case "run_audit_unavailable": return "The audit log is unavailable, so nothing was run."
         case "shutting_down": return "The daemon is stopping."
+        // An offered command (the card shows these by itself).
+        case "offer_not_live": return "This offer can no longer be run."
+        case "offer_wrong_gesture": return "An offered command runs from its card: Shift+click it to review and run it."
+        case "offer_needs_review": return "Review first: Shift+click the card to see the whole command."
+        case "offer_too_new": return "The offer appeared a moment ago; try again."
+        case "offer_changed": return "The command is not the one that was shown, so nothing ran. The card shows what it is now."
         default: return "The command could not be started."
         }
     }

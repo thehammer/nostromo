@@ -51,6 +51,8 @@ enum TurnHeightEstimator {
     static let cardChrome: CGFloat          = 24
     /// `ToolCallView`: one 7+7-padded row of 11 pt text.
     static let toolCallHeight: CGFloat      = 30
+    /// A command card (header, a few lines of command, the note) before it is measured.
+    static let commandOfferCardHeight: CGFloat = 110
     /// `ToolGroupRowView`: a fixed 22 pt row, whatever the group holds.
     static let groupRowHeight: CGFloat      = 22
     /// `ActivityRowView.laneInset`: an expanded activity row's members sit this far in.
@@ -236,8 +238,8 @@ enum TurnHeightEstimator {
                                               width: width - cardChrome,
                                               glyphWidth: systemGlyphWidth,
                                               lineHeight: bodyLineHeight)
-        case .toolCall:
-            return toolCallHeight
+        case .toolCall(let d):
+            return CommandOfferTool.isOffer(d) && d.parentToolUseId == nil ? commandOfferCardHeight : toolCallHeight
 
         case .toolResult(let d):
             // Non-error results stay collapsed and cost one disclosure row
