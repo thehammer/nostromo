@@ -148,6 +148,13 @@ Returns Perri's live PR review queue (all three buckets).
 }
 ```
 
+`needs_review` (and `dependabot`, for bot-authored PRs) also includes PRs the repo's own review
+rules say are still waiting on this user: a PR with a required-reviewers team rule that is unmet,
+where the user is a member of that team and his own approval isn't the one counting. GitHub's
+`review:required` drops such a PR once a bot approval meets the plain approval count, so the queue
+reads the branch rules and the team's membership itself (the "rule path"; see "Perri queue review
+rules" in [`docs/diagnostics.md`](../diagnostics.md)). The rule path only adds PRs.
+
 The queue refreshes from the event plane: a relay event that requests or removes the user's review
 updates that one PR, besides the full fetch every 60 s. With `perri_review_wake = true` the built-in
 Perri focus is also told about a new request (see "Review requests (Perri)" in
@@ -176,7 +183,7 @@ Source: `src/mcp/tools/perri.rs`
 
 ### `perri.get_state`
 
-Returns `{ queue, current_pr, other_focuses, stale, current_pin }`.
+Returns `{ queue, current_pr, other_focuses, stale, current_pin, review_rules }`.
 
 `current_pin` (W5 — current-pr-collision) is `{ repo, number }` when this
 focus has a PR loaded, else an explicit `null` — always a present key, never
@@ -193,6 +200,16 @@ predates the field." It is exposed through the same request-scoped accessor
   without being able to mistake it for its own. Never includes the caller.
 - `queue` — the PR review queue, which is **fleet-wide**: every focus sees the
   same queue. Only `current_pr` is per-focus.
+
+- `review_rules` — the queue's review-rules path health, enums and counts only
+  (always present; the default when the queue has not published yet):
+  `state` (`not_checked` | `ok` | `degraded`), `rules_unreadable` and
+  `teams_unreadable` (counts of repo/branch pairs and teams on the fallback),
+  `last_failure` (`forbidden` | `not_found` | `rate_limited` | `server` |
+  `transport` | `unparseable` | `too_large`, or `null`), `approved_search`
+  (`ok` | `failed`), `deferred` (candidates this poll that got no verdict) and
+  `budget_paused` (at the hourly ceiling or inside a rate-limit pause). It is
+  local only: it is not part of any device frame.
 
 `current_pr` and `other_focuses` are always present, as `null` and `[]`
 respectively when empty.

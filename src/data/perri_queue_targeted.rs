@@ -30,7 +30,9 @@
 //!
 //! Bucket 2 is `review:required`, a field GitHub computes for the *search
 //! index* and returns from no REST PR read. GraphQL exposes the same fact
-//! per-PR as `PullRequest.reviewDecision`, and GraphQL draws on a separate
+//! per-PR as `PullRequest.reviewDecision` (OR the rule path, evaluated from the
+//! *cached* rules and membership — no request, see `perri_review_rules`), and
+//! GraphQL draws on a separate
 //! rate-limit pool (5000 points/hour; this query costs 1) from the
 //! 30-searches-per-minute bucket that is the actual cliff. That is the whole
 //! trick: see [`probe_pr`].
@@ -58,6 +60,7 @@ use crate::data::{
         api_base, base_headers, ci_state_for_sha, classify_bucket, fetch_check_runs_state, is_bot,
         Candidate, QueueCaches,
     },
+    perri_review_rules::{rule_review_from_cache, ReviewFact},
     perri_suppress::{unix_now_secs, SuppressStore},
     relay_client::RelayEvent,
     ticket_keys::{scan_body, BodyKey},
@@ -194,7 +197,9 @@ pub fn classify_event(ev: &RelayEvent, me: &str, caches: &QueueCaches) -> Action
                 }
             } else if in_ledger {
                 // Someone else's review can end `review:required` and drop the
-                // PR out of bucket 2. It can never *add* a PR to my queue.
+                // PR out of bucket 2, or settle a rule-path PR. A review on a PR
+                // not in the ledger is still ignored here: the *poll* adds
+                // rule-path PRs, this path never does.
                 Action::Probe { key }
             } else {
                 Action::Ignore
@@ -562,7 +567,7 @@ pub(crate) async fn probe_and_upsert(
     if let ProbeResult::Open(probed) = &result {
         let (ci_state, actions_failed) =
             ci_for_probed_head(client, caches, repo, number, &probed.head_sha).await;
-        upsert_from_probe(caches, probed, ci_state, actions_failed);
+        upsert_from_probe(caches, me, probed, ci_state, actions_failed);
     }
     result
 }
@@ -729,6 +734,7 @@ fn clear_superseded_suppression(
 /// the next full poll re-derives canonical order.
 pub(crate) fn upsert_from_probe(
     caches: &mut QueueCaches,
+    me: &str,
     probed: &ProbedPr,
     ci_state: CiState,
     actions_failed: bool,
@@ -742,6 +748,25 @@ pub(crate) fn upsert_from_probe(
             seq
         }
     };
+
+    // The rule path, from the caches alone — a probe issues no rules, members
+    // or reviews request. When they can't answer, the entry keeps its previous
+    // value (false for a new PR; the next poll settles it).
+    let rule_review = rule_review_from_cache(
+        &caches.review_rules,
+        &probed.repo,
+        &probed.base_ref,
+        probed.approved,
+        &probed.review_facts,
+        &probed.head_sha,
+        me,
+    )
+    .unwrap_or_else(|| {
+        caches
+            .candidates
+            .get(&key)
+            .is_some_and(|existing| existing.rule_review)
+    });
 
     caches.candidates.insert(
         key.clone(),
@@ -765,6 +790,7 @@ pub(crate) fn upsert_from_probe(
             head_ref: probed.head_ref.clone(),
             changed_lines: probed.changed_lines,
             body_keys: probed.body_keys.clone(),
+            rule_review,
         },
     );
 
@@ -814,6 +840,13 @@ pub struct ProbedPr {
     pub in_needs_review: bool,
     /// Our most recent review, as `(state, submitted_at)`.
     pub my_review: Option<(String, Option<String>)>,
+    /// Base branch name (the rules cache key).
+    pub base_ref: String,
+    /// `reviewDecision == APPROVED` — the per-PR equivalent of the
+    /// `review:approved` search that feeds the poll's rule path.
+    pub approved: bool,
+    /// Every review on the PR, as the rule evaluator needs it (no bodies).
+    pub review_facts: Vec<ReviewFact>,
 }
 
 /// Why a probe produced no verdict.
@@ -866,6 +899,7 @@ const PR_PROBE_QUERY: &str = r#"query PrProbe($owner: String!, $name: String!, $
       updatedAt
       headRefOid
       headRefName
+      baseRefName
       additions
       deletions
       body
@@ -881,7 +915,7 @@ const PR_PROBE_QUERY: &str = r#"query PrProbe($owner: String!, $name: String!, $
         }
       }
       reviews(last: 100) {
-        nodes { state submittedAt author { login } }
+        nodes { state submittedAt author { login __typename } commit { oid } }
       }
     }
   }
@@ -994,18 +1028,37 @@ pub async fn probe_pr(client: &GithubClient, repo: &str, number: u64, me: &str) 
 
     // "Last review by me wins" — the same rule as `get_our_last_review`'s
     // `rfind`, over the same window now that both request 100 reviews.
-    let mut mine: Vec<GqlReviewNode> = pr
+    let review_nodes: Vec<GqlReviewNode> = pr
         .reviews
         .into_iter()
         .flat_map(|r| r.nodes.unwrap_or_default())
         .flatten()
-        .filter(|node| {
+        .collect();
+    let review_facts: Vec<ReviewFact> = review_nodes
+        .iter()
+        .filter_map(|node| {
+            let a = node.author.as_ref()?;
+            let typename = a.typename.as_deref().unwrap_or("");
+            Some(ReviewFact {
+                login: normalise_login(&a.login, typename),
+                is_bot: typename == "Bot",
+                state: node.state.clone(),
+                commit_sha: node
+                    .commit
+                    .as_ref()
+                    .map(|c| c.oid.clone())
+                    .unwrap_or_default(),
+            })
+        })
+        .collect();
+    let my_review = review_nodes
+        .into_iter()
+        .rfind(|node| {
             node.author
                 .as_ref()
                 .is_some_and(|a| logins_match(&a.login, me))
         })
-        .collect();
-    let my_review = mine.pop().map(|node| (node.state, node.submitted_at));
+        .map(|node| (node.state, node.submitted_at));
 
     ProbeResult::Open(Box::new(ProbedPr {
         repo: repo.to_owned(),
@@ -1027,6 +1080,9 @@ pub async fn probe_pr(client: &GithubClient, repo: &str, number: u64, me: &str) 
         // The per-PR equivalent of the `review:required` search qualifier.
         in_needs_review: pr.review_decision.as_deref() == Some("REVIEW_REQUIRED"),
         my_review,
+        base_ref: pr.base_ref_name,
+        approved: pr.review_decision.as_deref() == Some("APPROVED"),
+        review_facts,
     }))
 }
 
@@ -1090,6 +1146,8 @@ struct GqlPullRequest {
     head_ref_oid: String,
     #[serde(default)]
     head_ref_name: String,
+    #[serde(default)]
+    base_ref_name: String,
     #[serde(default)]
     additions: Option<u64>,
     #[serde(default)]
@@ -1158,6 +1216,14 @@ struct GqlReviewNode {
     submitted_at: Option<String>,
     #[serde(default)]
     author: Option<GqlActor>,
+    #[serde(default)]
+    commit: Option<GqlCommit>,
+}
+
+#[derive(Deserialize)]
+struct GqlCommit {
+    #[serde(default)]
+    oid: String,
 }
 
 // ── The divergence audit ──────────────────────────────────────────────────────

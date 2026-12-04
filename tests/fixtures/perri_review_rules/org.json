@@ -1,0 +1,12 @@
+{
+  "login": "Carefeed",
+  "id": 174511399,
+  "node_id": "O_synthetic",
+  "type": "Organization",
+  "public_repos": 12,
+  "description": "synthetic fixture, ignored fields follow",
+  "plan": {
+    "name": "enterprise"
+  },
+  "followers": 0
+}
