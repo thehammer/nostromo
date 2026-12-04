@@ -78,8 +78,9 @@ final class TranscriptModeChipAppearanceTests: XCTestCase {
 
     /// The input bar's background, resolved the way the dark UI draws it.
     private func barBackground() -> NSColor {
-        var cg = Theme.bgBar.cgColor
-        NSAppearance(named: .darkAqua)!.performAsCurrentDrawingAppearance { cg = Theme.bgBar.cgColor }
+        // The bar draws nothing of its own now: the chip sits on the transcript's wash, whose base is `Theme.bg`.
+        var cg = Theme.bg.cgColor
+        NSAppearance(named: .darkAqua)!.performAsCurrentDrawingAppearance { cg = Theme.bg.cgColor }
         return NSColor(cgColor: cg) ?? .black
     }
 
@@ -98,6 +99,8 @@ final class TranscriptModeChipAppearanceTests: XCTestCase {
         let window = windows.makeStateWindow(key: key, width: width, height: 60)
         let content = NSView(frame: NSRect(x: 0, y: 0, width: width, height: 60))
         window.contentView = content
+        // The bar draws nothing of its own: the transcript's wash is behind it (opaque `Theme.bg` outside a main window).
+        PaneWashView.install(in: content, kind: .transcript)
         let bar = ReplInputBar(frame: content.bounds)
         content.addSubview(bar)
         bar.bindMode(tag: tag, store: world.store)

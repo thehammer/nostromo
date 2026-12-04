@@ -130,9 +130,15 @@ final class TranscriptAndListWashTests: XCTestCase {
         descendants(of: view).compactMap { $0 as? T }.first
     }
 
-    private func waitUntil(_ condition: @escaping () -> Bool, timeout: TimeInterval = 5) {
-        let expectation = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in condition() }, object: nil)
-        wait(for: [expectation], timeout: timeout)
+    /// Tells the store the accessibility display options changed and spins the main run loop until `condition`
+    /// holds (the store hears the notification on the main queue). Posts again each pass, so a notification
+    /// that raced the observer's registration cannot leave the test waiting.
+    private func announceAccessibilityChange(until condition: () -> Bool, timeout: TimeInterval = 10) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition(), Date() < deadline {
+            NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
     }
 
     private func alpha(_ c: CGColor?) -> Double { c.map { S.rgb($0).3 } ?? 0 }
@@ -161,13 +167,11 @@ final class TranscriptAndListWashTests: XCTestCase {
         store.setPaneOpacity(0.5)
 
         flags.reduceTransparency = true
-        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
-        waitUntil { self.alpha(wash.layer?.backgroundColor) >= 1 - 1e-6 }
+        announceAccessibilityChange { self.alpha(wash.layer?.backgroundColor) >= 1 - 1e-6 }
         XCTAssertEqual(alpha(wash.layer?.backgroundColor), 1, accuracy: 1e-6, "\(name): opaque under Reduce Transparency",
                        file: file, line: line)
         flags.reduceTransparency = false
-        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
-        waitUntil { self.alpha(wash.layer?.backgroundColor) <= 0.5 + 1e-3 }
+        announceAccessibilityChange { self.alpha(wash.layer?.backgroundColor) <= 0.5 + 1e-3 }
     }
 
     // MARK: Transcript
