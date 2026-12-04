@@ -17,6 +17,7 @@ import AppKit
     func focusStagedCommands(_ sender: Any?)
     func toggleStagingHere(_ sender: Any?)
     func toggleStagingGlobal(_ sender: Any?)
+    func toggleCommandOffers(_ sender: Any?)
     func showTerminalAuditLog(_ sender: Any?)
     func revealTerminalAuditLog(_ sender: Any?)
     func terminalFind(_ sender: Any?)
@@ -180,6 +181,11 @@ enum MainMenu {
                                            action: #selector(MainMenuActions.toggleStagingGlobal(_:)), keyEquivalent: "")
         stagingGlobalItem.target = target
         terminalMenu.addItem(stagingGlobalItem)
+        // Whether agents may offer commands that one click runs (checkable, gated, no shortcut). Off: cards lose the run control.
+        let commandOffersItem = NSMenuItem(title: CommandOfferMenu.itemTitle,
+                                           action: #selector(MainMenuActions.toggleCommandOffers(_:)), keyEquivalent: "")
+        commandOffersItem.target = target
+        terminalMenu.addItem(commandOffersItem)
         // The daemon's trail of terminal events (no keystrokes, no output). No shortcuts.
         terminalMenu.addItem(.separator())
         let showAuditItem = NSMenuItem(title: "Show Terminal Audit Log",
