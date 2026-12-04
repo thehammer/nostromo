@@ -94,6 +94,14 @@ fn org_path(owner: &str) -> String {
     format!("/orgs/{owner}")
 }
 
+fn pulls_path(repo: &str, number: u64) -> String {
+    format!("/repos/{repo}/pulls/{number}")
+}
+
+fn reviews_path(repo: &str, number: u64) -> String {
+    format!("/repos/{repo}/pulls/{number}/reviews")
+}
+
 // ── Request accounting ────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -436,6 +444,25 @@ impl Rig {
             .await;
     }
 
+    /// GitHub answers 500 to this PR's `/reviews` from now on (until a later
+    /// `reviews()` says otherwise).
+    async fn reviews_fail(&mut self, repo: &str, number: u64) {
+        self.respond(
+            reviews_path(repo, number),
+            500,
+            &[],
+            r#"{"message":"boom"}"#,
+        )
+        .await;
+    }
+
+    /// GitHub answers 500 to this PR's `/pulls/{n}` from now on (until a later
+    /// `pr_detail()` says otherwise).
+    async fn pr_detail_fail(&mut self, repo: &str, number: u64) {
+        self.respond(pulls_path(repo, number), 500, &[], r#"{"message":"boom"}"#)
+            .await;
+    }
+
     // ── driving ───────────────────────────────────────────────────────────────
 
     async fn fetch(&mut self) -> PrQueueSnapshot {
@@ -505,6 +532,78 @@ impl Rig {
             .collect()
     }
 
+    /// Every request the approved search received, oldest first.
+    async fn approved_search_requests(&self) -> Vec<wiremock::Request> {
+        self.requests_of(Kind::Search)
+            .await
+            .into_iter()
+            .filter(|r| {
+                r.url
+                    .query_pairs()
+                    .any(|(k, v)| k == "q" && v == Q_APPROVED)
+            })
+            .collect()
+    }
+
+    /// How many PRs the poll(s) so far opened with a `/pulls/{n}` read: the ones
+    /// that were evaluated over the network.
+    async fn distinct_prs_read(&self) -> usize {
+        self.requests_of(Kind::Pulls)
+            .await
+            .iter()
+            .map(|r| r.url.path().to_owned())
+            .collect::<HashSet<_>>()
+            .len()
+    }
+
+    /// Publish the approved search the way GitHub pages it: `items` are served
+    /// 100 to a page, `total_count` is what the search reports, and every page
+    /// carries its own ETag and answers 304 to it. A page past the second is
+    /// not mounted at all (the fake GitHub answers 404 to it).
+    async fn publish_paged(&mut self, items: Vec<Value>, total_count: u64) {
+        let (first, rest) = items.split_at(items.len().min(100));
+        let second: Vec<Value> = rest.iter().take(100).cloned().collect();
+        let tag = self.prio;
+        let e1 = format!("\"approved-{tag}-page1\"");
+        let e2 = format!("\"approved-{tag}-page2\"");
+
+        let full1 = Mock::given(method("GET"))
+            .and(path("/search/issues"))
+            .and(query_param("q", Q_APPROVED))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "total_count": total_count, "items": first }))
+                    .insert_header("etag", e1.as_str()),
+            );
+        self.mount(full1).await;
+        let not_modified1 = Mock::given(method("GET"))
+            .and(path("/search/issues"))
+            .and(query_param("q", Q_APPROVED))
+            .and(header("if-none-match", e1.as_str()))
+            .respond_with(ResponseTemplate::new(304).insert_header("etag", e1.as_str()));
+        self.mount(not_modified1).await;
+
+        if !second.is_empty() {
+            let full2 = Mock::given(method("GET"))
+                .and(path("/search/issues"))
+                .and(query_param("q", Q_APPROVED))
+                .and(query_param("page", "2"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({ "total_count": total_count, "items": second }))
+                        .insert_header("etag", e2.as_str()),
+                );
+            self.mount(full2).await;
+            let not_modified2 = Mock::given(method("GET"))
+                .and(path("/search/issues"))
+                .and(query_param("q", Q_APPROVED))
+                .and(query_param("page", "2"))
+                .and(header("if-none-match", e2.as_str()))
+                .respond_with(ResponseTemplate::new(304).insert_header("etag", e2.as_str()));
+            self.mount(not_modified2).await;
+        }
+    }
+
     async fn requests_to(&self, p: &str) -> usize {
         self.server
             .received_requests()
@@ -514,6 +613,64 @@ impl Rig {
             .filter(|r| r.url.path() == p)
             .count()
     }
+}
+
+/// The `page` a search request asked for (`None` when it did not say).
+fn page_of(r: &wiremock::Request) -> Option<String> {
+    r.url
+        .query_pairs()
+        .find(|(k, _)| k == "page")
+        .map(|(_, v)| v.into_owned())
+}
+
+fn query_of(r: &wiremock::Request, name: &str) -> Option<String> {
+    r.url
+        .query_pairs()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.into_owned())
+}
+
+/// A world with `count` approved PRs (#1000 and up, newest first) in `payments`,
+/// every one held only by the CI bot's approval and so the operator's to review.
+/// The approved search is paged as GitHub would, with `total_count` as reported.
+/// Detail and reviews answer for any of the PRs.
+async fn crowded_world(count: usize, total_count: u64) -> Rig {
+    let mut rig = Rig::new().await;
+    rig.buckets(vec![], vec![], vec![]).await;
+    rig.ci("success").await;
+    rig.org(OWNER).await;
+    rig.rules(REPO, BASE, "rules-team-rule.json").await;
+    rig.members(TEAM_ID, "team-members.json").await;
+
+    let detail = Mock::given(method("GET"))
+        .and(path_regex(format!(r"^/repos/{REPO}/pulls/\d+$")))
+        .respond_with(|req: &wiremock::Request| {
+            let number: u64 = req
+                .url
+                .path()
+                .rsplit('/')
+                .next()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "number": number,
+                "state": "open",
+                "merged_at": null,
+                "head": { "sha": HEAD, "ref": format!("feature/pr-{number}") },
+                "base": { "ref": BASE },
+            }))
+        });
+    rig.mount(detail).await;
+    let reviews = Mock::given(method("GET"))
+        .and(path_regex(format!(r"^/repos/{REPO}/pulls/\d+/reviews$")))
+        .respond_with(json_response(fx("reviews-bot-only.json")));
+    rig.mount(reviews).await;
+
+    let items: Vec<Value> = (0..count)
+        .map(|i| search_item(REPO, 1000 + i as u64, "alice", false, &ts(3000 - i as u32)))
+        .collect();
+    rig.publish_paged(items, total_count).await;
+    rig
 }
 
 fn header_of(r: &wiremock::Request, name: &str) -> Option<String> {
@@ -626,6 +783,12 @@ fn bucket_of(items: &[PrQueueItem], number: u64) -> Option<&str> {
         .map(|i| i.bucket.as_str())
 }
 
+fn deferred_of(f: &Value) -> u64 {
+    f["deferred"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("`deferred` must be a count: {f}"))
+}
+
 /// The `review_rules` fact, as the JSON an operator would read.
 fn fact(snap: &PrQueueSnapshot) -> Value {
     serde_json::to_value(&snap.review_rules).expect("review_rules serialises")
@@ -636,28 +799,45 @@ fn healthy_fact() -> Value {
         "state": "ok",
         "rules_unreadable": 0,
         "teams_unreadable": 0,
-        "last_failure": null,
+        "last_failure": no_failures(),
         "approved_search": "ok",
+        "truncated": false,
         "deferred": 0,
         "budget_paused": false,
     })
 }
 
-const FACT_KEYS: [&str; 7] = [
+/// `last_failure` when every source is healthy.
+fn no_failures() -> Value {
+    json!({
+        "rules": null,
+        "membership": null,
+        "reviews": null,
+        "search": null,
+    })
+}
+
+const FACT_KEYS: [&str; 8] = [
     "state",
     "rules_unreadable",
     "teams_unreadable",
     "last_failure",
     "approved_search",
+    "truncated",
     "deferred",
     "budget_paused",
 ];
 
-fn assert_degraded(f: &Value, rules: u64, teams: u64, last_failure: &str, ctx: &str) {
+/// The sources `last_failure` reports on, one value each.
+const LAST_FAILURE_KEYS: [&str; 4] = ["rules", "membership", "reviews", "search"];
+
+/// Degraded, with `source`'s last failure (`rules` or `membership`) being
+/// `last_failure`.
+fn assert_degraded(f: &Value, rules: u64, teams: u64, source: &str, last_failure: &str, ctx: &str) {
     assert_eq!(f["state"], "degraded", "{ctx}: {f}");
     assert_eq!(f["rules_unreadable"], rules, "{ctx}: {f}");
     assert_eq!(f["teams_unreadable"], teams, "{ctx}: {f}");
-    assert_eq!(f["last_failure"], last_failure, "{ctx}: {f}");
+    assert_eq!(f["last_failure"][source], last_failure, "{ctx}: {f}");
 }
 
 /// Which PRs the queue lists for PR 42 under these rules, reviews and members.
@@ -1113,7 +1293,7 @@ async fn unreadable_rules_fall_back_to_queueing_a_pr_approved_only_by_a_bot() {
             f.label
         );
         let fact = fact(&snap);
-        assert_degraded(&fact, 1, 0, f.last_failure, f.label);
+        assert_degraded(&fact, 1, 0, "rules", f.last_failure, f.label);
         assert_eq!(fact["approved_search"], "ok", "{}", f.label);
         assert_eq!(
             fact["budget_paused"], f.pauses_everything,
@@ -1136,7 +1316,7 @@ async fn unreadable_rules_fall_back_to_trusting_a_human_approval() {
             f.label,
             numbers(&snap.items)
         );
-        assert_degraded(&fact(&snap), 1, 0, f.last_failure, f.label);
+        assert_degraded(&fact(&snap), 1, 0, "rules", f.last_failure, f.label);
     }
 }
 
@@ -1269,7 +1449,7 @@ async fn unreadable_membership_falls_back_the_same_way_and_is_counted_separately
         let snap = rig.fetch().await;
 
         assert_eq!(numbers(&snap.items), listed, "{reviews_fx}");
-        assert_degraded(&fact(&snap), 0, 1, "server", reviews_fx);
+        assert_degraded(&fact(&snap), 0, 1, "membership", "server", reviews_fx);
     }
 }
 
@@ -1316,7 +1496,10 @@ async fn an_unreadable_org_id_falls_back_and_degrades_the_fact() {
     );
     let f = fact(&snap);
     assert_eq!(f["state"], "degraded", "{f}");
-    assert_eq!(f["last_failure"], "server", "{f}");
+    assert_eq!(
+        f["last_failure"]["membership"], "server",
+        "an org id that cannot be read leaves a team unreadable: {f}"
+    );
 }
 
 /// A rate limit is everyone's problem: until it lifts, nothing on the rule path
@@ -1373,7 +1556,7 @@ async fn a_403_that_says_the_budget_is_exhausted_is_treated_as_a_rate_limit() {
     let snap = rig.fetch().await;
 
     let f = fact(&snap);
-    assert_eq!(f["last_failure"], "rate_limited", "{f}");
+    assert_eq!(f["last_failure"]["rules"], "rate_limited", "{f}");
     assert_eq!(f["budget_paused"], true, "{f}");
     assert_eq!(numbers(&snap.items), vec![42], "fallback still applies");
 }
@@ -1988,6 +2171,785 @@ async fn a_stale_commit_approval_arriving_by_relay_is_judged_by_the_rulesets_sta
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
+// RR-15  A listed PR stays listed until a new verdict replaces it
+//
+// The queue's rule: when unsure, show the PR. A PR the previous verdict listed
+// is never dropped just because this poll could not re-judge it (the per-poll
+// cap, the hourly ceiling, a failed read). It stays in the bucket it was in
+// and counts as deferred until a new verdict arrives, and then the new verdict
+// is final, including "no longer needs review".
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// PR 42, held only by the CI bot's approval, listed after one poll.
+async fn listed_42() -> Rig {
+    let mut rig = Rig::world(
+        "reviews-bot-only.json",
+        Some("rules-team-rule.json"),
+        "team-members.json",
+    )
+    .await;
+    let snap = rig.fetch().await;
+    assert_eq!(numbers(&snap.items), vec![42], "setup: #42 is listed");
+    rig
+}
+
+const MEMBER_APPROVED: &str = "reviews-bot-then-member.json";
+
+/// With candidates that were never listed competing for the eight evaluations
+/// of a poll, the PR that was listed is judged first: a change to it is
+/// noticed at once instead of waiting behind the newcomers.
+#[tokio::test]
+async fn a_previously_listed_pr_is_re_evaluated_ahead_of_candidates_that_were_never_listed() {
+    let mut rig = listed_42().await;
+    for n in 100..120 {
+        rig.add_approved(REPO, n, "bob", BASE, "reviews-bot-only.json")
+            .await;
+    }
+    // A teammate approves #42 and GitHub touches everything.
+    rig.reviews(REPO, 42, MEMBER_APPROVED).await;
+    rig.bump().await;
+    let reviews_before = rig.requests_to(&reviews_path(REPO, 42)).await;
+
+    let snap = rig.fetch().await;
+
+    assert!(
+        deferred_of(&fact(&snap)) > 0,
+        "setup: twenty-one candidates cannot all be judged in one poll"
+    );
+    assert_eq!(
+        rig.requests_to(&reviews_path(REPO, 42)).await,
+        reviews_before + 1,
+        "#42 was among the eight judged"
+    );
+    assert!(
+        !numbers(&snap.items).contains(&42),
+        "the teammate's approval cleared it; got {:?}",
+        numbers(&snap.items)
+    );
+}
+
+/// Ten listed PRs, a cap of eight evaluations a poll, and all ten change: the
+/// two the cap could not reach keep their listing (and their bucket) until the
+/// next poll judges them.
+#[tokio::test]
+async fn a_listed_pr_the_per_poll_cap_leaves_unjudged_stays_listed_until_a_verdict_replaces_it() {
+    let mut rig = Rig::world(
+        "reviews-bot-only.json",
+        Some("rules-team-rule.json"),
+        "team-members.json",
+    )
+    .await;
+    for n in 43..52 {
+        rig.add_approved(REPO, n, "alice", BASE, "reviews-bot-only.json")
+            .await;
+    }
+    let mut snap = rig.fetch().await;
+    for _ in 0..3 {
+        if deferred_of(&fact(&snap)) == 0 {
+            break;
+        }
+        snap = rig.fetch().await;
+    }
+    assert_eq!(
+        sorted_numbers(&snap.items),
+        (42..52).collect::<Vec<u64>>(),
+        "setup: all ten are listed"
+    );
+    assert_eq!(deferred_of(&fact(&snap)), 0, "setup: nothing outstanding");
+
+    // A teammate approves every one of them; GitHub touches all ten.
+    for n in 42..52 {
+        rig.reviews(REPO, n, MEMBER_APPROVED).await;
+    }
+    rig.bump().await;
+    let snap = rig.fetch().await;
+
+    assert_eq!(
+        snap.items.len(),
+        2,
+        "eight were judged and cleared; the other two keep their last verdict; got {:?}",
+        numbers(&snap.items)
+    );
+    for item in &snap.items {
+        assert_eq!(item.bucket, "needs_review", "#{}", item.number);
+    }
+    assert_eq!(
+        deferred_of(&fact(&snap)),
+        2,
+        "the two are counted as deferred"
+    );
+
+    let snap = rig.fetch().await;
+    assert!(
+        snap.items.is_empty(),
+        "the next poll judges the last two, and the verdict is final; got {:?}",
+        numbers(&snap.items)
+    );
+    assert_eq!(deferred_of(&fact(&snap)), 0);
+}
+
+/// Poll with every approved PR touched each time until the rule path runs out
+/// of its hourly budget. Seven spare PRs a teammate already cleared keep the
+/// evaluations (and so the spending) coming.
+async fn ceiling_world() -> Rig {
+    let mut rig = listed_42().await;
+    for n in 100..107 {
+        rig.add_approved(REPO, n, "bob", BASE, MEMBER_APPROVED)
+            .await;
+    }
+    rig
+}
+
+async fn poll_until_the_rule_path_is_out_of_budget(rig: &mut Rig) -> PrQueueSnapshot {
+    for _ in 0..80 {
+        rig.bump().await;
+        let snap = rig.fetch().await;
+        if fact(&snap)["budget_paused"] == true {
+            return snap;
+        }
+    }
+    panic!("the hourly ceiling was never reached in eighty polls");
+}
+
+#[tokio::test]
+async fn a_listed_pr_stays_listed_while_the_hourly_ceiling_stops_reads_and_is_judged_once_the_window_rolls(
+) {
+    let mut rig = ceiling_world().await;
+    let snap = poll_until_the_rule_path_is_out_of_budget(&mut rig).await;
+    assert_eq!(
+        numbers(&snap.items),
+        vec![42],
+        "#42 stayed listed all the way to the ceiling"
+    );
+
+    // A teammate approves #42. The rule path cannot look: no budget.
+    rig.reviews(REPO, 42, MEMBER_APPROVED).await;
+    rig.bump().await;
+    let mark = rig.counts().await;
+    let snap = rig.fetch().await;
+
+    let d = rig.counts().await.since(mark);
+    assert_eq!(
+        (d.pulls, d.reviews, d.rules, d.members, d.org, d.ci),
+        (0, 0, 0, 0, 0, 0),
+        "no rule-path read at the ceiling"
+    );
+    assert_eq!(numbers(&snap.items), vec![42], "unsure, so it stays");
+    assert_eq!(bucket_of(&snap.items, 42), Some("needs_review"));
+    let f = fact(&snap);
+    assert!(deferred_of(&f) >= 1, "{f}");
+    assert_eq!(f["budget_paused"], true, "{f}");
+
+    // The window rolls; nothing else needs to change for #42 to be judged.
+    rig.age(HOUR + 1);
+    let snap = rig.fetch().await;
+    assert!(
+        snap.items.is_empty(),
+        "with budget again, the teammate's approval clears it; got {:?}",
+        numbers(&snap.items)
+    );
+    assert_eq!(fact(&snap)["budget_paused"], false);
+}
+
+/// A read that fails gives no verdict. The listed PR keeps its listing, and the
+/// poll that can read again settles it.
+#[tokio::test]
+async fn a_listed_pr_whose_re_evaluation_hits_a_failed_read_stays_listed_until_the_read_works() {
+    for endpoint in ["/reviews", "/pulls/42"] {
+        let mut rig = listed_42().await;
+
+        // A teammate approves #42, but GitHub cannot say so right now.
+        rig.reviews(REPO, 42, MEMBER_APPROVED).await;
+        match endpoint {
+            "/reviews" => rig.reviews_fail(REPO, 42).await,
+            _ => rig.pr_detail_fail(REPO, 42).await,
+        }
+        rig.bump().await;
+        let snap = rig.fetch().await;
+
+        assert_eq!(
+            numbers(&snap.items),
+            vec![42],
+            "{endpoint}: unsure, so it stays"
+        );
+        assert_eq!(
+            bucket_of(&snap.items, 42),
+            Some("needs_review"),
+            "{endpoint}: in the bucket it was in"
+        );
+        assert_eq!(
+            deferred_of(&fact(&snap)),
+            1,
+            "{endpoint}: counted as deferred"
+        );
+
+        // The read works again (after its back-off); no further activity needed.
+        match endpoint {
+            "/reviews" => rig.reviews(REPO, 42, MEMBER_APPROVED).await,
+            _ => rig.pr_detail(REPO, 42, BASE, HEAD).await,
+        }
+        rig.age(FIVE_MIN + 1);
+        let snap = rig.fetch().await;
+
+        assert!(
+            snap.items.is_empty(),
+            "{endpoint}: the new verdict is final; got {:?}",
+            numbers(&snap.items)
+        );
+        assert_eq!(deferred_of(&fact(&snap)), 0, "{endpoint}");
+    }
+}
+
+#[tokio::test]
+async fn a_listed_dependabot_pr_with_an_unsettled_re_evaluation_stays_in_the_dependabot_bucket() {
+    let mut rig = Rig::world(
+        "reviews-bot-only.json",
+        Some("rules-team-rule.json"),
+        "team-members.json",
+    )
+    .await;
+    rig.approved[0].author = "dependabot[bot]".to_owned();
+    rig.publish_approved().await;
+    let snap = rig.fetch().await;
+    assert_eq!(bucket_of(&snap.items, 42), Some("dependabot"), "setup");
+
+    rig.reviews_fail(REPO, 42).await;
+    rig.bump().await;
+    let snap = rig.fetch().await;
+
+    assert_eq!(bucket_of(&snap.items, 42), Some("dependabot"));
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// RR-16  A verdict is good for as long as the sources it came from are
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// #42 (listed: only the bot approved) and #43 (a teammate approved: not the
+/// operator's) judged once, with the sources read once.
+async fn two_verdicts_world() -> Rig {
+    let mut rig = Rig::world(
+        "reviews-bot-only.json",
+        Some("rules-team-rule.json"),
+        "team-members.json",
+    )
+    .await;
+    rig.add_approved(REPO, 43, "bob", BASE, MEMBER_APPROVED)
+        .await;
+    let snap = rig.fetch().await;
+    assert_eq!(numbers(&snap.items), vec![42], "setup");
+    assert_eq!(rig.counts().await.rules, 1, "setup: rules read once");
+    rig
+}
+
+/// Nothing about a PR changed, yet the answer changes: its repo's rules gained
+/// a team requirement an hour ago and the next poll notices.
+#[tokio::test]
+async fn a_pr_judged_for_a_repo_without_a_team_rule_is_judged_again_when_the_rules_gain_one() {
+    let mut rig = Rig::world(
+        "reviews-bot-only.json",
+        Some("rules-no-team-rule.json"),
+        "team-members.json",
+    )
+    .await;
+    assert!(rig.fetch().await.items.is_empty(), "setup: no team rule");
+
+    rig.rules_with_etag(REPO, BASE, "rules-team-rule.json", "\"rules-v2\"")
+        .await;
+    rig.age(HOUR + 1);
+    let mark = rig.counts().await;
+    let snap = rig.fetch().await;
+
+    assert_eq!(
+        numbers(&snap.items),
+        vec![42],
+        "the rules now want the operator's team, with no activity on the PR"
+    );
+    assert_eq!(rig.counts().await.since(mark).rules, 1, "one rules read");
+    let rules_reqs = rig.requests_of(Kind::Rules).await;
+    assert_eq!(
+        header_of(rules_reqs.last().unwrap(), "if-none-match").as_deref(),
+        Some(RULES_ETAG),
+        "and it was conditional"
+    );
+}
+
+/// The operator was not on the team; a day later membership is read again and
+/// they are. Verdicts hold until then, however many polls pass.
+#[tokio::test]
+async fn a_pr_the_operator_could_not_review_is_judged_again_when_membership_is_re_read_a_day_later()
+{
+    let mut rig = Rig::world(
+        "reviews-bot-only.json",
+        Some("rules-team-rule.json"),
+        "team-members-without-operator.json",
+    )
+    .await;
+    assert!(rig.fetch().await.items.is_empty(), "setup: not on the team");
+
+    rig.members_with_etag(TEAM_ID, "team-members.json", "\"members-v2\"")
+        .await;
+    // A day of hourly polls, no activity on the PR anywhere.
+    for hour in 1..=24 {
+        rig.age(HOUR);
+        let snap = rig.fetch().await;
+        if hour < 24 {
+            assert!(
+                snap.items.is_empty(),
+                "hour {hour}: membership is good for a day; got {:?}",
+                numbers(&snap.items)
+            );
+        } else {
+            assert_eq!(
+                numbers(&snap.items),
+                vec![42],
+                "a day on, the operator is on the team"
+            );
+        }
+    }
+}
+
+/// The hourly check of the rules finds them unchanged: one conditional read,
+/// and every verdict (listed or not) stands without a single read for a PR.
+#[tokio::test]
+async fn an_hour_on_a_not_modified_answer_for_the_rules_costs_one_conditional_read_and_no_pr_reads()
+{
+    let mut rig = two_verdicts_world().await;
+    let mark = rig.counts().await;
+
+    rig.age(HOUR + 1);
+    let snap = rig.fetch().await;
+
+    let d = rig.counts().await.since(mark);
+    assert_eq!(
+        d.rules, 1,
+        "one conditional rules read for the repo and branch"
+    );
+    assert_eq!(
+        (d.pulls, d.reviews, d.members, d.org, d.ci),
+        (0, 0, 0, 0, 0),
+        "304 keeps every verdict valid and causes no further request"
+    );
+    let rules_reqs = rig.requests_of(Kind::Rules).await;
+    assert_eq!(
+        header_of(rules_reqs.last().unwrap(), "if-none-match").as_deref(),
+        Some(RULES_ETAG)
+    );
+    assert_eq!(numbers(&snap.items), vec![42]);
+    assert_eq!(fact(&snap), healthy_fact());
+}
+
+/// The same across a day of hourly polls: rules once an hour, membership once
+/// at the day mark, and a PR is never read for it.
+#[tokio::test]
+async fn a_day_of_not_modified_answers_costs_hourly_rules_reads_and_one_membership_read_and_no_pr_reads(
+) {
+    let mut rig = two_verdicts_world().await;
+
+    for hour in 1..=24 {
+        let mark = rig.counts().await;
+        rig.age(HOUR);
+        let snap = rig.fetch().await;
+
+        let d = rig.counts().await.since(mark);
+        assert_eq!(d.rules, 1, "hour {hour}: one conditional rules read");
+        assert_eq!(
+            d.members,
+            usize::from(hour == 24),
+            "hour {hour}: membership is read once, at the day mark"
+        );
+        assert_eq!(
+            (d.pulls, d.reviews, d.org, d.ci),
+            (0, 0, 0, 0),
+            "hour {hour}: no read for any PR"
+        );
+        assert_eq!(numbers(&snap.items), vec![42], "hour {hour}");
+        if hour == 24 {
+            let members_reqs = rig.requests_of(Kind::Members).await;
+            assert_eq!(
+                header_of(members_reqs.last().unwrap(), "if-none-match").as_deref(),
+                Some(MEMBERS_ETAG),
+                "the day-mark read is conditional"
+            );
+        }
+    }
+    assert_eq!(fact(&rig.fetch().await), healthy_fact());
+}
+
+/// A manual refresh asks for the sources to be checked again (rules at most
+/// every five minutes), and a PR whose answer changes is re-judged without
+/// anyone having touched it.
+#[tokio::test]
+async fn a_manual_refresh_re_judges_prs_when_the_rules_changed_without_any_activity_on_them() {
+    let mut rig = warm_world().await;
+
+    rig.rules_with_etag(REPO, BASE, "rules-no-team-rule.json", "\"rules-v2\"")
+        .await;
+    rig.age(FIVE_MIN + 1);
+    rig.caches.review_rules.note_manual_refresh(unix_now_secs());
+    let mark = rig.counts().await;
+    let snap = rig.fetch().await;
+
+    assert_eq!(rig.counts().await.since(mark).rules, 1);
+    assert!(
+        snap.items.is_empty(),
+        "the team requirement is gone; got {:?}",
+        numbers(&snap.items)
+    );
+}
+
+#[tokio::test]
+async fn a_manual_refresh_that_finds_the_rules_unchanged_reads_no_pr() {
+    let mut rig = two_verdicts_world().await;
+
+    rig.age(FIVE_MIN + 1);
+    rig.caches.review_rules.note_manual_refresh(unix_now_secs());
+    let mark = rig.counts().await;
+    let snap = rig.fetch().await;
+
+    let d = rig.counts().await.since(mark);
+    assert_eq!(d.rules, 1, "one conditional read");
+    assert_eq!(
+        (d.pulls, d.reviews, d.members, d.org, d.ci),
+        (0, 0, 0, 0, 0),
+        "unchanged sources invalidate nothing"
+    );
+    let rules_reqs = rig.requests_of(Kind::Rules).await;
+    assert_eq!(
+        header_of(rules_reqs.last().unwrap(), "if-none-match").as_deref(),
+        Some(RULES_ETAG)
+    );
+    assert_eq!(numbers(&snap.items), vec![42]);
+}
+
+#[tokio::test]
+async fn a_manual_refresh_re_judges_prs_when_membership_more_than_an_hour_old_has_changed() {
+    let mut rig = warm_world().await;
+
+    // The operator has left the team.
+    rig.members_with_etag(
+        TEAM_ID,
+        "team-members-without-operator.json",
+        "\"members-v2\"",
+    )
+    .await;
+    rig.age(HOUR + 1);
+    rig.caches.review_rules.note_manual_refresh(unix_now_secs());
+    let mark = rig.counts().await;
+    let snap = rig.fetch().await;
+
+    assert_eq!(rig.counts().await.since(mark).members, 1);
+    assert!(
+        snap.items.is_empty(),
+        "no longer on the team; got {:?}",
+        numbers(&snap.items)
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// RR-17  A failed read is not a verdict
+//
+// A read that fails must never be answered from the last body GitHub gave: that
+// body describes the PR as it was, and judging it as if it were current can hide
+// a PR that needs review.
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// #42 was judged once on a teammate's approval (not the operator's). The
+/// approval is then dismissed and GitHub shows the PR as touched, but /reviews
+/// is failing: the old approved body must not be judged as today's.
+#[tokio::test]
+async fn a_failed_reviews_read_does_not_let_the_old_reviews_hide_a_pr_and_the_pr_is_retried() {
+    let mut rig = Rig::world(
+        MEMBER_APPROVED,
+        Some("rules-team-rule.json"),
+        "team-members.json",
+    )
+    .await;
+    assert!(
+        rig.fetch().await.items.is_empty(),
+        "setup: judged, not listed"
+    );
+
+    rig.reviews(REPO, 42, "reviews-member-dismissed.json").await;
+    rig.reviews_fail(REPO, 42).await;
+    rig.bump().await;
+    rig.fetch().await;
+
+    // /reviews recovers and shows the dismissal. The PR has not changed since
+    // the failed poll, so only a retry (not new activity) can list it.
+    rig.reviews(REPO, 42, "reviews-member-dismissed.json").await;
+    rig.age(FIVE_MIN + 1);
+    let snap = rig.fetch().await;
+
+    assert_eq!(
+        numbers(&snap.items),
+        vec![42],
+        "the dismissal is seen once the read works: the failure was not cached as 'not listed'"
+    );
+}
+
+/// The same for the PR detail: #42 was judged against `develop`, which has no
+/// team rule. It is retargeted to `main` (which has one), GitHub shows it as
+/// touched, and /pulls/42 fails: the old body that says `develop` must not decide.
+#[tokio::test]
+async fn a_failed_pr_detail_read_does_not_let_the_old_detail_hide_a_pr_and_the_pr_is_retried() {
+    let mut rig = Rig::world(
+        "reviews-bot-only.json",
+        Some("rules-team-rule.json"),
+        "team-members.json",
+    )
+    .await;
+    rig.rules(REPO, "develop", "rules-no-team-rule.json").await;
+    rig.pr_detail(REPO, 42, "develop", HEAD).await;
+    assert!(
+        rig.fetch().await.items.is_empty(),
+        "setup: develop has no team rule"
+    );
+
+    rig.pr_detail(REPO, 42, BASE, HEAD).await;
+    rig.pr_detail_fail(REPO, 42).await;
+    rig.bump().await;
+    rig.fetch().await;
+
+    rig.pr_detail(REPO, 42, BASE, HEAD).await;
+    rig.age(FIVE_MIN + 1);
+    let snap = rig.fetch().await;
+
+    assert_eq!(
+        numbers(&snap.items),
+        vec![42],
+        "the PR targets main now; the failure was not cached as 'not listed'"
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// RR-18  The approved search: newest first, a second page at most, truncation
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn the_approved_search_asks_for_the_most_recently_updated_first_a_hundred_to_a_page() {
+    let mut rig = Rig::world(
+        "reviews-bot-only.json",
+        Some("rules-team-rule.json"),
+        "team-members.json",
+    )
+    .await;
+    rig.fetch().await;
+
+    let reqs = rig.approved_search_requests().await;
+    assert!(!reqs.is_empty());
+    for r in &reqs {
+        assert_eq!(query_of(r, "sort").as_deref(), Some("updated"));
+        assert_eq!(query_of(r, "order").as_deref(), Some("desc"));
+        assert_eq!(query_of(r, "per_page").as_deref(), Some("100"));
+    }
+}
+
+/// 101 results: page one is full and the search says there is one more. The
+/// second page is read in the same poll, everything is considered, and nothing
+/// is truncated.
+#[tokio::test]
+async fn a_search_one_result_over_a_page_reads_the_second_page_and_misses_nothing() {
+    let mut rig = crowded_world(101, 101).await;
+
+    let snap = rig.fetch().await;
+
+    let reqs = rig.approved_search_requests().await;
+    assert_eq!(reqs.len(), 2, "page one, and exactly one more page");
+    assert_eq!(
+        reqs.iter()
+            .filter(|r| page_of(r).as_deref() == Some("2"))
+            .count(),
+        1,
+        "the second request asks for page 2"
+    );
+    for r in &reqs {
+        assert_eq!(query_of(r, "per_page").as_deref(), Some("100"));
+    }
+    let f = fact(&snap);
+    assert_eq!(f["truncated"], false, "{f}");
+    let evaluated = rig.distinct_prs_read().await as u64;
+    assert!(
+        deferred_of(&f) + evaluated >= 101 && deferred_of(&f) <= 101,
+        "all 101 are either judged or deferred, none ignored: {f}, judged {evaluated}"
+    );
+
+    // The backlog drains, and the PR that was only on page two is listed too.
+    let mut snap = snap;
+    for _ in 0..20 {
+        if deferred_of(&fact(&snap)) == 0 {
+            break;
+        }
+        snap = rig.fetch().await;
+    }
+    assert_eq!(deferred_of(&fact(&snap)), 0, "the backlog drained");
+    assert_eq!(snap.items.len(), 101);
+    assert!(
+        numbers(&snap.items).contains(&1100),
+        "the page-two PR is judged like the others"
+    );
+
+    // And a quiet poll costs nothing on the core API: both pages answer 304.
+    let before = rig.approved_search_requests().await.len();
+    let mark = rig.counts().await;
+    let snap = rig.fetch().await;
+    let reqs = rig.approved_search_requests().await;
+    let new = &reqs[before..];
+    assert_eq!(new.len(), 2, "still two pages");
+    let etags: Vec<Option<String>> = new.iter().map(|r| header_of(r, "if-none-match")).collect();
+    assert!(
+        etags.iter().all(Option::is_some) && etags[0] != etags[1],
+        "each page is a conditional read with its own ETag: {etags:?}"
+    );
+    let d = rig.counts().await.since(mark);
+    assert_eq!(
+        (d.pulls, d.reviews, d.rules, d.members, d.org, d.ci),
+        (0, 0, 0, 0, 0, 0)
+    );
+    assert_eq!(snap.items.len(), 101);
+    assert_eq!(fact(&snap)["truncated"], false);
+}
+
+/// 250 results, 200 readable: the fact says so, and there is never a third page.
+#[tokio::test]
+async fn a_search_with_more_results_than_two_pages_is_marked_truncated_and_never_reads_a_third_page(
+) {
+    let mut rig = crowded_world(200, 250).await;
+
+    let snap = rig.fetch().await;
+
+    let f = fact(&snap);
+    assert_eq!(f["truncated"], true, "{f}");
+    let evaluated = rig.distinct_prs_read().await as u64;
+    assert!(
+        deferred_of(&f) + evaluated >= 200 && deferred_of(&f) <= 200,
+        "the 200 that were read are considered, no more: {f}, judged {evaluated}"
+    );
+
+    // A quiet poll: still truncated (the 304s carry no count), still two
+    // pages, and no more reads.
+    let before = rig.approved_search_requests().await.len();
+    let snap = rig.fetch().await;
+    assert_eq!(fact(&snap)["truncated"], true, "{}", fact(&snap));
+    assert_eq!(rig.approved_search_requests().await.len() - before, 2);
+
+    let reqs = rig.approved_search_requests().await;
+    assert_eq!(reqs.len(), 4, "two pages a poll, two polls");
+    for r in &reqs {
+        let page = page_of(r);
+        assert!(
+            matches!(page.as_deref(), None | Some("1") | Some("2")),
+            "no page beyond the second: {page:?}"
+        );
+    }
+    assert_eq!(
+        reqs.iter()
+            .filter(|r| page_of(r).as_deref() == Some("2"))
+            .count(),
+        2,
+        "exactly one extra page per poll"
+    );
+}
+
+#[tokio::test]
+async fn no_second_page_is_read_when_the_search_returned_everything_it_reported() {
+    // No `total_count` at all: the page's own length is the count.
+    let mut plain = Rig::world(
+        "reviews-bot-only.json",
+        Some("rules-team-rule.json"),
+        "team-members.json",
+    )
+    .await;
+    let snap = plain.fetch().await;
+    assert_eq!(fact(&snap)["truncated"], false);
+    let reqs = plain.approved_search_requests().await;
+    assert_eq!(reqs.len(), 1, "no total_count, one request");
+
+    // A page exactly full, and the search reports exactly that many.
+    let mut full = crowded_world(100, 100).await;
+    let snap = full.fetch().await;
+    assert_eq!(fact(&snap)["truncated"], false);
+    let reqs = full.approved_search_requests().await;
+    assert_eq!(reqs.len(), 1, "a full page with nothing more reported");
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// RR-19  Each source reports its own last failure
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn a_failing_reviews_read_is_reported_under_reviews_and_clears_when_it_works() {
+    let mut rig = listed_42().await;
+
+    rig.reviews_fail(REPO, 42).await;
+    rig.bump().await;
+    let snap = rig.fetch().await;
+    let f = fact(&snap);
+    assert_eq!(
+        f["last_failure"],
+        json!({"rules": null, "membership": null, "reviews": "server", "search": null}),
+        "only the reviews source failed: {f}"
+    );
+
+    rig.reviews(REPO, 42, "reviews-bot-only.json").await;
+    rig.age(FIVE_MIN + 1);
+    let snap = rig.fetch().await;
+    assert_eq!(fact(&snap), healthy_fact(), "its next success clears it");
+}
+
+#[tokio::test]
+async fn a_failing_approved_search_is_reported_under_search_whatever_the_rules_say() {
+    for status in [500u16, 404] {
+        let want = if status == 500 { "server" } else { "not_found" };
+        let mut rig = listed_42().await;
+        rig.search_status(Q_APPROVED, status).await;
+        let snap = rig.fetch().await;
+
+        let f = fact(&snap);
+        assert_eq!(f["approved_search"], "failed", "{status}: {f}");
+        assert_eq!(
+            f["last_failure"],
+            json!({"rules": null, "membership": null, "reviews": null, "search": want}),
+            "{status}: {f}"
+        );
+
+        rig.bump().await;
+        let snap = rig.fetch().await;
+        assert_eq!(
+            fact(&snap),
+            healthy_fact(),
+            "{status}: the search recovered"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_sources_report_their_failures_independently_of_each_other() {
+    // Rules unreadable (the fallback lists #42) while the search then fails too.
+    let mut rig = rules_failing(&forbidden(), "reviews-bot-only.json").await;
+    rig.fetch().await;
+    rig.search_status(Q_APPROVED, 500).await;
+    let snap = rig.fetch().await;
+
+    let f = fact(&snap);
+    assert_eq!(
+        f["last_failure"],
+        json!({"rules": "forbidden", "membership": null, "reviews": null, "search": "server"}),
+        "{f}"
+    );
+
+    // The search recovers; the rules are still unreadable.
+    rig.bump().await;
+    let snap = rig.fetch().await;
+    let f = fact(&snap);
+    assert_eq!(
+        f["last_failure"],
+        json!({"rules": "forbidden", "membership": null, "reviews": null, "search": null}),
+        "{f}"
+    );
+    assert_eq!(f["state"], "degraded", "{f}");
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
 // RR-14  What the rule path says about itself, and what it must not say
 // ═════════════════════════════════════════════════════════════════════════════
 
@@ -2123,6 +3085,49 @@ async fn rule_path_logs_carry_only_ids_counts_and_enums() {
         "an unreadable ruleset must leave a trace in the log"
     );
     assert_private(&lines, "RR-6 failures");
+
+    // A candidate's own reads failing: its /reviews, then its /pulls. These
+    // reads name a repo and a PR in their URLs; the log may say which kind of
+    // read failed and with what status, and nothing else.
+    for status in [500u16, 403, 404] {
+        let before = rule_path_logs(&log).len();
+
+        let mut rig = Rig::world(
+            "reviews-bot-only.json",
+            Some("rules-team-rule.json"),
+            "team-members.json",
+        )
+        .await;
+        rig.respond(reviews_path(REPO, 42), status, &[], r#"{"message":"no"}"#)
+            .await;
+        rig.fetch().await;
+        rig.age(FIVE_MIN + 1);
+        rig.bump().await;
+        rig.fetch().await;
+
+        let mut rig = Rig::world(
+            "reviews-bot-only.json",
+            Some("rules-team-rule.json"),
+            "team-members.json",
+        )
+        .await;
+        rig.respond(pulls_path(REPO, 42), status, &[], r#"{"message":"no"}"#)
+            .await;
+        rig.fetch().await;
+        rig.age(FIVE_MIN + 1);
+        rig.bump().await;
+        rig.fetch().await;
+
+        let lines = rule_path_logs(&log);
+        assert!(
+            lines.len() > before,
+            "{status}: a failed candidate read must leave a trace in the log"
+        );
+        assert_private(
+            &lines,
+            &format!("failed /reviews and /pulls reads, {status}"),
+        );
+    }
 }
 
 #[tokio::test]
@@ -2141,6 +3146,15 @@ async fn the_review_rules_fact_has_exactly_the_documented_keys() {
         let keys: HashSet<String> = f.as_object().expect("an object").keys().cloned().collect();
         let want: HashSet<String> = FACT_KEYS.iter().map(|k| (*k).to_owned()).collect();
         assert_eq!(keys, want, "{label}: {f}");
+
+        let sources: HashSet<String> = f["last_failure"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{label}: last_failure is an object per source: {f}"))
+            .keys()
+            .cloned()
+            .collect();
+        let want: HashSet<String> = LAST_FAILURE_KEYS.iter().map(|k| (*k).to_owned()).collect();
+        assert_eq!(sources, want, "{label}: {f}");
     }
 
     // Before anything has been checked, it says so.

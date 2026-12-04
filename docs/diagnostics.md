@@ -390,9 +390,10 @@ team or login; not in any device frame):
 |---|---|
 | `state` | `not_checked` (nothing consulted yet), `ok`, `degraded` (some rules or membership are unreadable) |
 | `rules_unreadable` / `teams_unreadable` | repo/branch pairs / teams currently on the fallback |
-| `last_failure` | `forbidden`, `not_found`, `rate_limited`, `server`, `transport`, `unparseable`, `too_large`, or `null` |
+| `last_failure` | an object, one entry per source kind (`rules`, `membership`, `reviews`, `search`), each `forbidden`, `not_found`, `rate_limited`, `server`, `transport`, `unparseable`, `too_large`, or `null` while that source is healthy |
 | `approved_search` | `failed` when the fourth search failed (the other buckets still publish) |
-| `deferred` | candidates this poll that got no verdict (over a cap); they settle over the next polls |
+| `truncated` | `true` when the approved search reported more results than were read (two pages of 100 at most per poll, most recently updated first) |
+| `deferred` | candidates this poll that got no verdict (over a cap, the ceiling, or a failed read); a PR that was already listed stays listed on its previous verdict until a new one replaces it |
 | `budget_paused` | at the hourly ceiling, or inside a rate-limit pause |
 
 **Fallback.** When rules (or the membership or org id a team rule needs) cannot be read (403, 404,

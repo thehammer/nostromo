@@ -12,7 +12,14 @@
 //!   fact).
 //! * **The steady state.** Nothing changed: the poll is the four searches and
 //!   nothing else. A rule-path verdict that has to be re-derived every minute
-//!   would spend the budget on answers that cannot have changed.
+//!   would spend the budget on answers that cannot have changed. Verdicts do
+//!   expire with the sources they came from, but a source that is checked and
+//!   found unchanged costs one conditional read and invalidates nothing: across
+//!   an hour, one conditional rules read per repo and branch; across a day, one
+//!   membership read per team; and no read for any PR either way.
+//! * **The hourly ceiling.** The rule path may spend 300 charged reads an hour.
+//!   At the ceiling it stops reading, keeps listing what it listed, says it is
+//!   paused, and resumes when the window rolls.
 //!
 //! Requests are counted from the fake GitHub's log by endpoint. A "rule-path
 //! core request" is a request for an approved-search PR's detail, reviews,
@@ -48,6 +55,14 @@ const Q_APPROVED: &str = "is:open is:pr review:approved draft:false org:Carefeed
 
 /// The most core requests one poll may spend on the rule path.
 const POLL_CORE_CEILING: usize = 31;
+
+/// The most charged reads the rule path may spend in a rolling hour.
+const HOURLY_CEILING: usize = 300;
+
+const HOUR: u64 = 60 * 60;
+
+const RULES_ETAG: &str = "\"rules-etag\"";
+const MEMBERS_ETAG: &str = "\"members-etag\"";
 
 // Per-poll caps the worst case must respect.
 const RULE_EVAL_MAX_PER_POLL: usize = 8;
@@ -110,6 +125,8 @@ struct World {
     /// Per-PR `updated_at` minute; absent means 0. Bumping one changes only
     /// that PR in the search.
     stamps: HashMap<u64, u32>,
+    /// Added to every PR's bump: moves every approved PR's `updated_at`.
+    all_bumps: u32,
     search_etag: bool,
     publishes: u32,
     _dir: tempfile::TempDir,
@@ -127,8 +144,14 @@ fn search_item(repo: &str, number: u64, updated_at: &str) -> Value {
     })
 }
 
-fn stamp(minute_of_hour: u32) -> String {
-    format!("2026-06-07T12:{:02}:00Z", minute_of_hour)
+/// A timestamp `secs` seconds after noon.
+fn stamp(secs: u32) -> String {
+    format!(
+        "2026-06-07T{:02}:{:02}:{:02}Z",
+        12 + secs / 3600,
+        (secs / 60) % 60,
+        secs % 60
+    )
 }
 
 impl World {
@@ -163,6 +186,7 @@ impl World {
             repos,
             prs,
             stamps: HashMap::new(),
+            all_bumps: 0,
             search_etag,
             publishes: 0,
             _dir: dir,
@@ -181,6 +205,23 @@ impl World {
             .and(path(p))
             .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"));
         self.mount(m).await;
+    }
+
+    /// A 200 with an ETag, and a 304 for a request that presents that ETag.
+    async fn mount_conditional(&mut self, p: String, body: String, etag: &str) {
+        let full = Mock::given(method("GET"))
+            .and(path(p.clone()))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(body, "application/json")
+                    .insert_header("etag", etag),
+            );
+        self.mount(full).await;
+        let not_modified = Mock::given(method("GET"))
+            .and(path(p))
+            .and(header("if-none-match", etag))
+            .respond_with(ResponseTemplate::new(304).insert_header("etag", etag));
+        self.mount(not_modified).await;
     }
 
     async fn search(&mut self, q: &str, items: Vec<Value>) {
@@ -206,11 +247,16 @@ impl World {
             };
             // Every repo's rule names its own team.
             let rules = fx(rules_fx).replace(TEAM_IN_FIXTURE, &team.to_string());
-            self.mount_json(format!("/repos/{name}/rules/branches/{BASE}"), rules)
-                .await;
-            self.mount_json(
+            self.mount_conditional(
+                format!("/repos/{name}/rules/branches/{BASE}"),
+                rules,
+                RULES_ETAG,
+            )
+            .await;
+            self.mount_conditional(
                 format!("/organizations/{ORG_ID}/team/{team}/members"),
                 fx("team-members.json"),
+                MEMBERS_ETAG,
             )
             .await;
         }
@@ -256,11 +302,11 @@ impl World {
             .iter()
             .enumerate()
             .map(|(idx, p)| {
-                let bump = self.stamps.get(&p.number).copied().unwrap_or(0);
+                let bump = self.stamps.get(&p.number).copied().unwrap_or(0) + self.all_bumps;
                 search_item(
                     &self.repos[p.repo].name,
                     p.number,
-                    &stamp(5 + (total - idx as u32) + bump * 20),
+                    &stamp(5 + (total - idx as u32) + bump * 60),
                 )
             })
             .collect();
@@ -291,6 +337,17 @@ impl World {
     async fn touch(&mut self, number: u64) {
         *self.stamps.entry(number).or_insert(0) += 1;
         self.publish().await;
+    }
+
+    /// Touch every approved PR at once, as a busy hour on GitHub would.
+    async fn touch_all(&mut self) {
+        self.all_bumps += 1;
+        self.publish().await;
+    }
+
+    /// As if `secs` had passed.
+    fn age(&mut self, secs: u64) {
+        self.caches.review_rules.age_by(secs);
     }
 
     async fn fetch(&mut self) -> PrQueueSnapshot {
@@ -344,6 +401,30 @@ impl Window<'_> {
         self.matching(|s| matches!(s, ["repos", _, _, "rules", "branches", _]))
     }
 
+    fn rules_requests(&self) -> Vec<&wiremock::Request> {
+        self.reqs
+            .iter()
+            .filter(|r| {
+                matches!(
+                    segments(r.url.path()).as_slice(),
+                    ["repos", _, _, "rules", "branches", _]
+                )
+            })
+            .collect()
+    }
+
+    fn members_requests(&self) -> Vec<&wiremock::Request> {
+        self.reqs
+            .iter()
+            .filter(|r| {
+                matches!(
+                    segments(r.url.path()).as_slice(),
+                    ["organizations", _, "team", _, "members"]
+                )
+            })
+            .collect()
+    }
+
     fn orgs(&self) -> usize {
         self.matching(|s| matches!(s, ["orgs", _]))
     }
@@ -376,6 +457,13 @@ impl Window<'_> {
         }
         seen.len()
     }
+}
+
+fn if_none_match(r: &wiremock::Request) -> Option<String> {
+    r.headers
+        .get("if-none-match")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
 }
 
 fn fact(snap: &PrQueueSnapshot) -> Value {
@@ -710,4 +798,237 @@ async fn when_one_approved_pr_changes_only_that_pr_is_read_again() {
     );
     assert!(win.core() <= 4, "one PR's worth of reads: {}", win.core());
     assert_eq!(second.items, first.items);
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// RR-12b  Steady state across the hour and the day
+//
+// Verdicts expire with their sources, but a source found unchanged costs one
+// conditional read and nothing more: the PRs are not read again.
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// An hour on, with no activity: one conditional rules read per repo and branch
+/// (two here), and no read for any PR, listed or not.
+#[tokio::test]
+async fn across_an_hour_an_unchanged_poll_makes_one_conditional_rules_read_per_repo_and_branch_and_no_pr_reads(
+) {
+    let mut w = mixed_world(false).await;
+    let approved = w.approved_numbers();
+    let first = w.fetch().await;
+    let mark = w.log().await.len();
+
+    w.age(HOUR + 1);
+    let second = w.fetch().await;
+
+    let log = w.log().await;
+    let win = Window {
+        reqs: &log[mark..],
+        approved: &approved,
+    };
+    let rules = win.rules_requests();
+    let distinct: HashSet<String> = rules.iter().map(|r| r.url.path().to_owned()).collect();
+    assert_eq!(rules.len(), 2, "one rules read per repo and branch");
+    assert_eq!(distinct.len(), 2, "not the same one twice");
+    for r in &rules {
+        assert_eq!(
+            if_none_match(r).as_deref(),
+            Some(RULES_ETAG),
+            "the re-read of {} is conditional",
+            r.url.path()
+        );
+    }
+    assert_eq!((win.members(), win.orgs()), (0, 0));
+    for n in [101, 102, 201] {
+        assert_eq!(
+            (win.pulls_of(n), win.reviews_of(n)),
+            (0, 0),
+            "#{n} is not read again"
+        );
+    }
+    assert_eq!(win.core(), 2, "the two rules reads and nothing else");
+    assert_eq!(second.items, first.items, "and the same answer");
+    assert_eq!(fact(&second)["state"], "ok");
+}
+
+/// Four approved PRs in two repos, each gated by its own team: two listed (a bot
+/// approved) and two cleared by a teammate.
+async fn two_teams_world() -> World {
+    let repos = vec![
+        RepoSpec {
+            name: "Carefeed/repo-a".into(),
+            team: 100_001,
+            rules_fx: "rules-team-rule.json",
+        },
+        RepoSpec {
+            name: "Carefeed/repo-b".into(),
+            team: 100_002,
+            rules_fx: "rules-team-rule.json",
+        },
+    ];
+    let prs = vec![
+        PrSpec {
+            repo: 0,
+            number: 101,
+            reviews_fx: LISTED,
+        },
+        PrSpec {
+            repo: 0,
+            number: 102,
+            reviews_fx: NOT_LISTED,
+        },
+        PrSpec {
+            repo: 1,
+            number: 201,
+            reviews_fx: LISTED,
+        },
+        PrSpec {
+            repo: 1,
+            number: 202,
+            reviews_fx: NOT_LISTED,
+        },
+    ];
+    World::build(repos, prs, false).await
+}
+
+/// A day of hourly polls with no activity: the rules are checked every hour
+/// (one conditional read per repo and branch), each team's membership once at
+/// the day mark, and no PR is read for any of it.
+#[tokio::test]
+async fn across_a_day_an_unchanged_poll_makes_hourly_rules_reads_and_one_members_read_per_team_and_no_pr_reads(
+) {
+    let mut w = two_teams_world().await;
+    let approved = w.approved_numbers();
+    let first = w.fetch().await;
+    assert_eq!(sorted_numbers(&first.items), vec![101, 201], "setup");
+
+    for hour in 1..=24 {
+        let mark = w.log().await.len();
+        w.age(HOUR);
+        let snap = w.fetch().await;
+
+        let log = w.log().await;
+        let win = Window {
+            reqs: &log[mark..],
+            approved: &approved,
+        };
+        let teams = if hour == 24 { 2 } else { 0 };
+        assert_eq!(win.rules(), 2, "hour {hour}: one rules read per repo");
+        for r in win.rules_requests() {
+            assert_eq!(if_none_match(r).as_deref(), Some(RULES_ETAG), "hour {hour}");
+        }
+        assert_eq!(
+            win.members(),
+            teams,
+            "hour {hour}: membership is read once per team, at the day mark"
+        );
+        for r in win.members_requests() {
+            assert_eq!(
+                if_none_match(r).as_deref(),
+                Some(MEMBERS_ETAG),
+                "hour {hour}: conditional"
+            );
+        }
+        assert_eq!(win.orgs(), 0, "hour {hour}");
+        for n in &approved {
+            assert_eq!(
+                (win.pulls_of(*n), win.reviews_of(*n)),
+                (0, 0),
+                "hour {hour}: #{n} is not read"
+            );
+        }
+        assert_eq!(
+            win.core(),
+            2 + teams,
+            "hour {hour}: nothing but the sources"
+        );
+        assert_eq!(snap.items, first.items, "hour {hour}");
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// RR-13  The hourly ceiling, end to end
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// Twenty listed PRs, every one of them touched on every poll, until the rule
+/// path runs out of its hour. It then stops reading, keeps every PR it had
+/// listed, says it is paused, and picks up again when the window rolls.
+#[tokio::test]
+async fn at_the_hourly_ceiling_the_rule_path_stops_reading_keeps_its_listings_and_resumes_when_the_window_rolls(
+) {
+    let mut w = twenty_across_five_repos(false, LISTED, false).await;
+    let approved = w.approved_numbers();
+
+    // Settle: the backlog drains and all twenty are listed.
+    let mut snap = w.fetch().await;
+    for _ in 0..6 {
+        if deferred(&snap) == 0 {
+            break;
+        }
+        snap = w.fetch().await;
+    }
+    assert_eq!(snap.items.len(), 20, "setup: all twenty listed");
+    assert_eq!(deferred(&snap), 0, "setup: nothing outstanding");
+
+    // From here on every poll finds every PR touched.
+    let mut reached_ceiling = false;
+    for poll in 1..=60 {
+        w.touch_all().await;
+        snap = w.fetch().await;
+        assert_eq!(
+            snap.items.len(),
+            20,
+            "poll {poll}: PRs not judged yet keep their listing"
+        );
+        if fact(&snap)["budget_paused"] == true {
+            reached_ceiling = true;
+            break;
+        }
+    }
+    assert!(reached_ceiling, "sixty polls never reached the ceiling");
+    {
+        let log = w.log().await;
+        let all = Window {
+            reqs: &log,
+            approved: &approved,
+        };
+        assert!(
+            all.core() <= HOURLY_CEILING + POLL_CORE_CEILING,
+            "{} rule-path core reads in the hour, ceiling {HOURLY_CEILING}",
+            all.core()
+        );
+    }
+
+    // At the ceiling: touched again and again, no reads, nothing delisted.
+    for poll in 1..=3 {
+        w.touch_all().await;
+        let mark = w.log().await.len();
+        let snap = w.fetch().await;
+
+        let log = w.log().await;
+        let win = Window {
+            reqs: &log[mark..],
+            approved: &approved,
+        };
+        assert_eq!(win.searches(), 4, "paused poll {poll}: still four searches");
+        assert_eq!(win.core(), 0, "paused poll {poll}: no rule-path core read");
+        assert_eq!(snap.items.len(), 20, "paused poll {poll}: still all listed");
+        let f = fact(&snap);
+        assert_eq!(f["budget_paused"], true, "paused poll {poll}: {f}");
+        assert!(deferred(&snap) > 0, "paused poll {poll}: says so: {f}");
+    }
+
+    // The window rolls: reads resume, and the budget is no longer exhausted.
+    w.age(HOUR + 1);
+    w.touch_all().await;
+    let mark = w.log().await.len();
+    let snap = w.fetch().await;
+
+    let log = w.log().await;
+    let win = Window {
+        reqs: &log[mark..],
+        approved: &approved,
+    };
+    assert!(win.core() > 0, "reads resume once the window has rolled");
+    assert_eq!(snap.items.len(), 20);
+    assert_eq!(fact(&snap)["budget_paused"], false, "{}", fact(&snap));
 }

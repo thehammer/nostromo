@@ -16,7 +16,7 @@
 //!   [`fallback_verdict`]. The clock is always a `now_secs` parameter.
 //! * [`ReviewRulesCache`] (lives in `QueueCaches`): rules per
 //!   `(repo, base branch)` (1 h, ETag), team members per team id (24 h, ETag),
-//!   org id per owner (daemon life), a `generation` counter, the per-poll
+//!   org id per owner (daemon life), a per-entry `version`, the per-poll
 //!   counters, the rolling-hour window of charged requests and the global
 //!   rate-limit pause.
 //! * Reads: [`read_rules`], [`read_org_id`], [`read_members`], all through one
@@ -40,19 +40,33 @@
 //! core requests in total (that overall cap also covers the commit-status read
 //! `ci_state_for_sha` makes next to check-runs). Across any rolling hour no more
 //! than [`RULE_CHARGED_MAX_PER_HOUR`] charged (non-304) requests go out. Reads
-//! that go through the shared `etag_get` cannot report a 304, so they are
-//! charged pessimistically.
+//! of a candidate's own `/pulls` and `/reviews` ([`current_get`]) cannot report
+//! a 304 to the budget, so they are charged pessimistically.
 //!
-//! # Generation
+//! Steady state (nothing changed): per poll, one search (a 304 is free) and no
+//! core reads; per hour, one conditional rules read per repo+branch a live
+//! verdict leans on; per day, one conditional members read per team (an
+//! unconditional one, up to three pages, for a team past one page). A 304 on
+//! any of them keeps every verdict valid. When the approved search reports more
+//! than one page of results, one further page is read per poll (conditional).
 //!
-//! A cached per-PR verdict is valid while the PR's `updated_at` *and* the cache
-//! `generation` are unchanged. The generation moves when an entry that already
-//! existed changes content or readability. An entry's first population does not
-//! move it: no verdict can have been computed from an entry that did not exist
-//! (the candidate was deferred), and bumping there would re-evaluate every PR
-//! on the poll after a cold start.
+//! # Verdict validity
+//!
+//! A cached per-PR verdict records the rules entry and membership entries it
+//! was judged from ([`SourceStamp`]: entry key plus entry `version`) and is
+//! valid while the PR's `updated_at` is unchanged *and* every one of those
+//! versions is current. An entry's version moves when its content or
+//! readability changes, never on a 304 or an identical re-read, so a source
+//! refresh that finds nothing new costs one conditional read and invalidates
+//! nothing. Entries are refreshed on their own clock (rules 1 h, membership
+//! 24 h, or early after a manual refresh), not only when some PR is being
+//! evaluated: the queue calls [`ReviewRulesCache::rules_due`] /
+//! [`ReviewRulesCache::members_due`] for every source a live verdict leans on.
+//! A team's members ETag covers page 1 only, so a team known to span more than
+//! one page is re-read unconditionally (at most three pages a day).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use reqwest::header::IF_NONE_MATCH;
 use serde::{Deserialize, Serialize};
@@ -60,7 +74,7 @@ use tracing::debug;
 
 use crate::data::{
     github_client::GithubClient,
-    perri_queue_native::{api_base, base_headers},
+    perri_queue_native::{api_base, base_headers, GITHUB_JSON_ACCEPT},
 };
 
 // ── Tunables ─────────────────────────────────────────────────────────────────
@@ -96,6 +110,8 @@ pub const RATE_PAUSE_MAX_SECS: u64 = 3600;
 /// Pause used when a rate-limit answer carries neither header.
 const RATE_PAUSE_DEFAULT_SECS: u64 = 60;
 const WINDOW_SECS: u64 = 3600;
+/// `per_page` of the members read.
+const MEMBERS_PAGE_SIZE: usize = 100;
 
 // ── The closed fact ──────────────────────────────────────────────────────────
 
@@ -130,6 +146,24 @@ pub enum ApprovedSearch {
     Failed,
 }
 
+/// Which source a failed read belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Rules,
+    Membership,
+    Reviews,
+    Search,
+}
+
+/// The last failure per source kind. Enums only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastFailures {
+    pub rules: Option<ReadFailure>,
+    pub membership: Option<ReadFailure>,
+    pub reviews: Option<ReadFailure>,
+    pub search: Option<ReadFailure>,
+}
+
 /// What the rule path knows about its own health: enums and counts, no text and
 /// no names. Visible locally (`perri.get_state`, daemon diagnostics) and never
 /// put in a device frame.
@@ -140,8 +174,11 @@ pub struct ReviewRulesFact {
     pub rules_unreadable: u32,
     /// Teams whose membership (or org id) can't be read.
     pub teams_unreadable: u32,
-    pub last_failure: Option<ReadFailure>,
+    /// The last failed read of each source kind; `None` while it is healthy.
+    pub last_failure: LastFailures,
     pub approved_search: ApprovedSearch,
+    /// The approved search reported more results than were read.
+    pub truncated: bool,
     /// Candidates this poll that got no verdict (over a cap, or a read refused).
     pub deferred: u32,
     /// At the hourly ceiling, or inside a rate-limit pause.
@@ -396,14 +433,26 @@ pub fn evaluate(
     RuleVerdict::UnmetOperatorCanSatisfy
 }
 
-/// A per-PR verdict kept between polls: valid while the PR's `updated_at` and
-/// the rules cache generation are both unchanged.
+/// The cache entries a verdict was judged from, with their versions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceStamp {
+    /// `((repo, base), version)`; `None` when no rules entry was consulted.
+    pub rules: Option<((String, String), Option<u64>)>,
+    /// `(team id, version)` for every team consulted.
+    pub teams: Vec<(u64, Option<u64>)>,
+}
+
+/// A per-PR verdict kept between polls: valid while the PR's `updated_at` is
+/// unchanged and every source it was judged from still has the same version.
 #[derive(Debug, Clone)]
 pub struct CachedVerdict {
     pub updated_at: Option<String>,
-    pub generation: u64,
+    pub sources: SourceStamp,
     pub head_sha: String,
     pub rule_review: bool,
+    /// Kept past its validity because the replacement verdict could not be
+    /// settled yet; it lists the PR until that verdict arrives.
+    pub stale: bool,
 }
 
 // ── Cache ────────────────────────────────────────────────────────────────────
@@ -435,6 +484,8 @@ enum MembersEntry {
 struct Slot<T> {
     entry: T,
     last_used: u64,
+    /// Moves when the entry's content or readability changes.
+    version: u64,
 }
 
 /// The answer to "what are the rules for this branch?".
@@ -537,11 +588,16 @@ pub struct ReviewRulesCache {
     rules: HashMap<(String, String), Slot<RulesEntry>>,
     members: HashMap<u64, Slot<MembersEntry>>,
     org_ids: HashMap<String, u64>,
-    generation: u64,
+    version_counter: u64,
     manual_refresh_at: Option<u64>,
     budget: Budget,
-    last_failure: Option<ReadFailure>,
+    last_failures: LastFailures,
     approved_search_failed: bool,
+    approved_total: u64,
+    approved_truncated: bool,
+    /// Candidates whose last network evaluation hit a failed read:
+    /// `(repo, number) -> (consecutive failures, retry_at)`.
+    read_failures: HashMap<(String, u64), (u32, u64)>,
     checked: bool,
 }
 
@@ -550,6 +606,13 @@ fn backoff_secs(failures: u32) -> u64 {
     BACKOFF_BASE_SECS
         .saturating_mul(1u64 << shift)
         .min(BACKOFF_MAX_SECS)
+}
+
+/// Past its TTL, or manually refreshed since it was read (and old enough).
+fn is_due(fetched_at: u64, manual: Option<u64>, now: u64, ttl: u64, manual_min_age: u64) -> bool {
+    let age = now.saturating_sub(fetched_at);
+    let early = manual.is_some_and(|m| fetched_at < m) && age >= manual_min_age;
+    age >= ttl || early
 }
 
 impl ReviewRulesCache {
@@ -562,10 +625,135 @@ impl ReviewRulesCache {
             .retain(|_, s| now.saturating_sub(s.last_used) <= ENTRY_IDLE_DROP_SECS);
     }
 
-    /// Bumped whenever an entry that already existed changes content or
-    /// readability. See the module docs.
-    pub fn generation(&self) -> u64 {
-        self.generation
+    fn next_version(&mut self) -> u64 {
+        self.version_counter += 1;
+        self.version_counter
+    }
+
+    /// The version of the rules entry for `(repo, base)`, if there is one.
+    pub fn rules_version(&self, repo: &str, base: &str) -> Option<u64> {
+        self.rules
+            .get(&(repo.to_owned(), base.to_owned()))
+            .map(|s| s.version)
+    }
+
+    /// The version of the members entry for `team_id`, if there is one.
+    pub fn members_version(&self, team_id: u64) -> Option<u64> {
+        self.members.get(&team_id).map(|s| s.version)
+    }
+
+    /// The stamp of the entries a verdict is being judged from.
+    pub fn stamp(&self, repo: &str, base: &str, teams: impl Iterator<Item = u64>) -> SourceStamp {
+        SourceStamp {
+            rules: (!base.is_empty()).then(|| {
+                (
+                    (repo.to_owned(), base.to_owned()),
+                    self.rules_version(repo, base),
+                )
+            }),
+            teams: teams.map(|t| (t, self.members_version(t))).collect(),
+        }
+    }
+
+    /// Every source `stamp` names still has the version it was judged from.
+    pub fn stamp_is_current(&self, stamp: &SourceStamp) -> bool {
+        stamp
+            .rules
+            .as_ref()
+            .is_none_or(|((r, b), v)| self.rules_version(r, b) == *v)
+            && stamp
+                .teams
+                .iter()
+                .all(|(t, v)| self.members_version(*t) == *v)
+    }
+
+    /// Mark the rules entry as in use, so a live verdict's source is never
+    /// idle-dropped, and say whether it is due for a conditional re-read (past
+    /// its TTL, refreshed manually since it was read, or retry-able).
+    pub fn rules_due(&mut self, repo: &str, base: &str, now: u64) -> bool {
+        let manual = self.manual_refresh_at;
+        let Some(slot) = self.rules.get_mut(&(repo.to_owned(), base.to_owned())) else {
+            return false;
+        };
+        slot.last_used = now;
+        match &slot.entry {
+            RulesEntry::Readable { fetched_at, .. } => is_due(
+                *fetched_at,
+                manual,
+                now,
+                RULES_TTL_SECS,
+                RULES_MANUAL_MIN_AGE_SECS,
+            ),
+            RulesEntry::Unreadable { retry_at, .. } => now >= *retry_at,
+        }
+    }
+
+    /// [`rules_due`](Self::rules_due) for a team's members.
+    pub fn members_due(&mut self, team_id: u64, now: u64) -> bool {
+        let manual = self.manual_refresh_at;
+        let Some(slot) = self.members.get_mut(&team_id) else {
+            return false;
+        };
+        slot.last_used = now;
+        match &slot.entry {
+            MembersEntry::Readable { fetched_at, .. } => is_due(
+                *fetched_at,
+                manual,
+                now,
+                MEMBERS_TTL_SECS,
+                MEMBERS_MANUAL_MIN_AGE_SECS,
+            ),
+            MembersEntry::Unreadable { retry_at, .. } => now >= *retry_at,
+        }
+    }
+
+    /// Record that a read of `source` failed or, with `None`, succeeded.
+    pub fn note_read(&mut self, source: Source, failure: Option<ReadFailure>) {
+        let f = &mut self.last_failures;
+        match source {
+            Source::Rules => f.rules = failure,
+            Source::Membership => f.membership = failure,
+            Source::Reviews => f.reviews = failure,
+            Source::Search => f.search = failure,
+        }
+    }
+
+    /// The approved search's outcome, and (when it succeeded) how many results
+    /// it reported against how many were read.
+    pub fn note_approved_truncation(&mut self, total: u64, read: usize) {
+        self.approved_total = total;
+        self.approved_truncated = total > read as u64;
+    }
+
+    /// Whether a candidate's evaluation is still inside the back-off a failed
+    /// read earned it.
+    pub fn read_blocked(&self, key: &(String, u64), now: u64) -> bool {
+        self.read_failures
+            .get(key)
+            .is_some_and(|(_, retry_at)| now < *retry_at)
+    }
+
+    /// A candidate's own read (`/pulls`, `/reviews`) failed: no verdict, and no
+    /// retry until the back-off has passed.
+    pub fn note_read_failure(&mut self, key: (String, u64), now: u64) {
+        let failures = self.read_failures.get(&key).map_or(0, |(f, _)| *f) + 1;
+        self.read_failures
+            .insert(key, (failures, now + backoff_secs(failures)));
+    }
+
+    /// The candidate settled, or is no longer a candidate.
+    pub fn clear_read_failure(&mut self, key: &(String, u64)) {
+        self.read_failures.remove(key);
+    }
+
+    /// Forget back-offs of candidates the approved search no longer returns.
+    pub fn retain_read_failures(&mut self, keep: impl Fn(&(String, u64)) -> bool) {
+        self.read_failures.retain(|k, _| keep(k));
+    }
+
+    /// The `total_count` of the last 200 answer (used on a 304).
+    pub fn approved_total(&self) -> u64 {
+        self.approved_total
     }
 
     /// A manual full refresh ("dirty" / "refresh") asks for an early re-read of
@@ -575,8 +763,9 @@ impl ReviewRulesCache {
         self.manual_refresh_at = Some(now);
     }
 
-    pub fn set_approved_search(&mut self, ok: bool) {
-        self.approved_search_failed = !ok;
+    pub fn set_approved_search(&mut self, failure: Option<ReadFailure>) {
+        self.approved_search_failed = failure.is_some();
+        self.note_read(Source::Search, failure);
     }
 
     /// Count a candidate the poll could not settle.
@@ -623,33 +812,38 @@ impl ReviewRulesCache {
         let key = (repo.to_owned(), base.to_owned());
         let manual = self.manual_refresh_at;
 
-        let (etag, stale_rules, prev_failures, was_readable) = match self.rules.get_mut(&key) {
-            Some(slot) => {
-                slot.last_used = now;
-                match &slot.entry {
-                    RulesEntry::Readable {
-                        rules,
-                        etag,
-                        fetched_at,
-                    } => {
-                        let age = now.saturating_sub(*fetched_at);
-                        let early = manual.is_some_and(|m| *fetched_at < m)
-                            && age >= RULES_MANUAL_MIN_AGE_SECS;
-                        if age < RULES_TTL_SECS && !early {
-                            return RulesLookup::Known(rules.clone());
+        let (etag, stale_rules, prev_failures, was_readable, prev_version) =
+            match self.rules.get_mut(&key) {
+                Some(slot) => {
+                    slot.last_used = now;
+                    let version = Some(slot.version);
+                    match &slot.entry {
+                        RulesEntry::Readable {
+                            rules,
+                            etag,
+                            fetched_at,
+                        } => {
+                            if !is_due(
+                                *fetched_at,
+                                manual,
+                                now,
+                                RULES_TTL_SECS,
+                                RULES_MANUAL_MIN_AGE_SECS,
+                            ) {
+                                return RulesLookup::Known(rules.clone());
+                            }
+                            (etag.clone(), Some(rules.clone()), 0, true, version)
                         }
-                        (etag.clone(), Some(rules.clone()), 0, true)
-                    }
-                    RulesEntry::Unreadable { retry_at, failures } => {
-                        if now < *retry_at {
-                            return RulesLookup::Unreadable;
+                        RulesEntry::Unreadable { retry_at, failures } => {
+                            if now < *retry_at {
+                                return RulesLookup::Unreadable;
+                            }
+                            (None, None, *failures, false, version)
                         }
-                        (None, None, *failures, false)
                     }
                 }
-            }
-            None => (None, None, 0, false),
-        };
+                None => (None, None, 0, false, None),
+            };
         let existed = self.rules.contains_key(&key);
 
         if self.budget.rules_reads >= RULES_READS_MAX_PER_POLL || !self.budget.reserve(now, 1, true)
@@ -665,6 +859,8 @@ impl ReviewRulesCache {
         match read_rules(client, &mut self.budget, repo, base, etag.as_deref(), now).await {
             Ok(RulesRead::NotModified) => {
                 let rules = stale_rules.unwrap_or_default();
+                // Unchanged: the entry keeps its version, so verdicts stay valid.
+                let version = prev_version.unwrap_or_else(|| self.next_version());
                 self.rules.insert(
                     key,
                     Slot {
@@ -674,14 +870,18 @@ impl ReviewRulesCache {
                             fetched_at: now,
                         },
                         last_used: now,
+                        version,
                     },
                 );
+                self.note_read(Source::Rules, None);
                 RulesLookup::Known(rules)
             }
             Ok(RulesRead::Fresh { rules, etag }) => {
-                if existed && (!was_readable || stale_rules.as_ref() != Some(&rules)) {
-                    self.generation += 1;
-                }
+                let unchanged = was_readable && stale_rules.as_ref() == Some(&rules);
+                let version = match prev_version {
+                    Some(v) if unchanged => v,
+                    _ => self.next_version(),
+                };
                 self.rules.insert(
                     key,
                     Slot {
@@ -691,22 +891,28 @@ impl ReviewRulesCache {
                             fetched_at: now,
                         },
                         last_used: now,
+                        version,
                     },
                 );
+                self.note_read(Source::Rules, None);
                 RulesLookup::Known(rules)
             }
             Err(failure) => {
                 let failures = prev_failures + 1;
                 let retry_at = self.retry_at(now, failures, failure);
-                if existed && was_readable {
-                    self.generation += 1;
-                }
-                self.last_failure = Some(failure);
+                // Still unreadable: same version, so a fallback verdict stays
+                // valid across retries. Newly unreadable: a new version.
+                let version = match prev_version {
+                    Some(v) if !was_readable => v,
+                    _ => self.next_version(),
+                };
+                self.note_read(Source::Rules, Some(failure));
                 self.rules.insert(
                     key,
                     Slot {
                         entry: RulesEntry::Unreadable { retry_at, failures },
                         last_used: now,
+                        version,
                     },
                 );
                 RulesLookup::Unreadable
@@ -738,33 +944,41 @@ impl ReviewRulesCache {
         self.checked = true;
         let manual = self.manual_refresh_at;
 
-        let (etag, stale, prev_failures, was_readable) = match self.members.get_mut(&team_id) {
-            Some(slot) => {
-                slot.last_used = now;
-                match &slot.entry {
-                    MembersEntry::Readable {
-                        logins,
-                        etag,
-                        fetched_at,
-                    } => {
-                        let age = now.saturating_sub(*fetched_at);
-                        let early = manual.is_some_and(|m| *fetched_at < m)
-                            && age >= MEMBERS_MANUAL_MIN_AGE_SECS;
-                        if age < MEMBERS_TTL_SECS && !early {
-                            return MembersLookup::Known(logins.clone());
+        let (etag, stale, prev_failures, was_readable, prev_version) =
+            match self.members.get_mut(&team_id) {
+                Some(slot) => {
+                    slot.last_used = now;
+                    let version = Some(slot.version);
+                    match &slot.entry {
+                        MembersEntry::Readable {
+                            logins,
+                            etag,
+                            fetched_at,
+                        } => {
+                            if !is_due(
+                                *fetched_at,
+                                manual,
+                                now,
+                                MEMBERS_TTL_SECS,
+                                MEMBERS_MANUAL_MIN_AGE_SECS,
+                            ) {
+                                return MembersLookup::Known(logins.clone());
+                            }
+                            // The ETag covers page 1 only: a team known to span
+                            // more than one page is re-read unconditionally.
+                            let etag = etag.clone().filter(|_| logins.len() < MEMBERS_PAGE_SIZE);
+                            (etag, Some(logins.clone()), 0, true, version)
                         }
-                        (etag.clone(), Some(logins.clone()), 0, true)
-                    }
-                    MembersEntry::Unreadable { retry_at, failures } => {
-                        if now < *retry_at {
-                            return MembersLookup::Unreadable;
+                        MembersEntry::Unreadable { retry_at, failures } => {
+                            if now < *retry_at {
+                                return MembersLookup::Unreadable;
+                            }
+                            (None, None, *failures, false, version)
                         }
-                        (None, None, *failures, false)
                     }
                 }
-            }
-            None => (None, None, 0, false),
-        };
+                None => (None, None, 0, false, None),
+            };
         let existed = self.members.contains_key(&team_id);
 
         let unavailable = |stale: Option<HashSet<String>>| match (stale, existed) {
@@ -793,7 +1007,7 @@ impl ReviewRulesCache {
                             team_id,
                             failure,
                             prev_failures,
-                            existed,
+                            prev_version,
                             was_readable,
                             now,
                         );
@@ -815,6 +1029,7 @@ impl ReviewRulesCache {
             Ok(MembersRead::Deferred) => unavailable(stale),
             Ok(MembersRead::NotModified) => {
                 let logins = stale.unwrap_or_default();
+                let version = prev_version.unwrap_or_else(|| self.next_version());
                 self.members.insert(
                     team_id,
                     Slot {
@@ -824,14 +1039,18 @@ impl ReviewRulesCache {
                             fetched_at: now,
                         },
                         last_used: now,
+                        version,
                     },
                 );
+                self.note_read(Source::Membership, None);
                 MembersLookup::Known(logins)
             }
             Ok(MembersRead::Fresh { logins, etag }) => {
-                if existed && (!was_readable || stale.as_ref() != Some(&logins)) {
-                    self.generation += 1;
-                }
+                let unchanged = was_readable && stale.as_ref() == Some(&logins);
+                let version = match prev_version {
+                    Some(v) if unchanged => v,
+                    _ => self.next_version(),
+                };
                 self.members.insert(
                     team_id,
                     Slot {
@@ -841,13 +1060,20 @@ impl ReviewRulesCache {
                             fetched_at: now,
                         },
                         last_used: now,
+                        version,
                     },
                 );
+                self.note_read(Source::Membership, None);
                 MembersLookup::Known(logins)
             }
-            Err(failure) => {
-                self.members_failed(team_id, failure, prev_failures, existed, was_readable, now)
-            }
+            Err(failure) => self.members_failed(
+                team_id,
+                failure,
+                prev_failures,
+                prev_version,
+                was_readable,
+                now,
+            ),
         }
     }
 
@@ -868,21 +1094,23 @@ impl ReviewRulesCache {
         team_id: u64,
         failure: ReadFailure,
         prev_failures: u32,
-        existed: bool,
+        prev_version: Option<u64>,
         was_readable: bool,
         now: u64,
     ) -> MembersLookup {
         let failures = prev_failures + 1;
         let retry_at = self.retry_at(now, failures, failure);
-        if existed && was_readable {
-            self.generation += 1;
-        }
-        self.last_failure = Some(failure);
+        let version = match prev_version {
+            Some(v) if !was_readable => v,
+            _ => self.next_version(),
+        };
+        self.note_read(Source::Membership, Some(failure));
         self.members.insert(
             team_id,
             Slot {
                 entry: MembersEntry::Unreadable { retry_at, failures },
                 last_used: now,
+                version,
             },
         );
         MembersLookup::Unreadable
@@ -921,11 +1149,19 @@ impl ReviewRulesCache {
             state,
             rules_unreadable,
             teams_unreadable,
-            last_failure: if unreadable > 0 {
-                self.last_failure
-            } else {
-                None
+            last_failure: LastFailures {
+                rules: self.last_failures.rules.filter(|_| rules_unreadable > 0),
+                membership: self
+                    .last_failures
+                    .membership
+                    .filter(|_| teams_unreadable > 0),
+                reviews: self.last_failures.reviews,
+                search: self
+                    .last_failures
+                    .search
+                    .filter(|_| self.approved_search_failed),
             },
+            truncated: self.approved_truncated,
             approved_search: if self.approved_search_failed {
                 ApprovedSearch::Failed
             } else {
@@ -961,6 +1197,9 @@ impl ReviewRulesCache {
                     *retry_at = retry_at.saturating_sub(secs)
                 }
             }
+        }
+        for (_, retry_at) in self.read_failures.values_mut() {
+            *retry_at = retry_at.saturating_sub(secs);
         }
         self.manual_refresh_at = self.manual_refresh_at.map(|t| t.saturating_sub(secs));
         self.budget.rate_pause_until = self.budget.rate_pause_until.saturating_sub(secs);
@@ -1086,12 +1325,72 @@ async fn cond_get(
         budget.pause_until(now + wait);
         return Err(ReadFailure::RateLimited);
     }
-    Err(match status.as_u16() {
+    Err(failure_for_status(status.as_u16()))
+}
+
+/// The closed reason for a non-2xx, non-304 answer.
+pub fn failure_for_status(status: u16) -> ReadFailure {
+    match status {
+        429 => ReadFailure::RateLimited,
         401 | 403 => ReadFailure::Forbidden,
         404 | 410 => ReadFailure::NotFound,
         500..=599 => ReadFailure::Server,
         _ => ReadFailure::Unparseable,
-    })
+    }
+}
+
+/// A conditional GET whose answer is always the endpoint's *current* one: a 2xx
+/// (stored in the shared caches) or a 304 (served from them). Any other answer
+/// is an error: unlike `etag_get`, a non-2xx never serves the last cached body,
+/// so a stale body is never judged as if it were fresh. Shares the ETag and
+/// body caches (and their keys) with `etag_get`. Logs only `kind` and the
+/// status, never the URL.
+pub async fn current_get(
+    client: &GithubClient,
+    url: &str,
+    kind: &'static str,
+    etags: &Arc<Mutex<HashMap<String, String>>>,
+    bodies: &Arc<Mutex<HashMap<String, String>>>,
+) -> Result<String, ReadFailure> {
+    let key = format!("{GITHUB_JSON_ACCEPT}|{url}");
+    let existing = etags.lock().unwrap().get(&key).cloned();
+    let mut headers = base_headers(client);
+    if let Some(v) = existing.and_then(|e| e.parse().ok()) {
+        headers.insert(IF_NONE_MATCH, v);
+    }
+    let fail = |failure: ReadFailure| {
+        debug!(kind, ?failure, "perri review rules: read failed");
+        Err(failure)
+    };
+    let resp = match client.http.get(url).headers(headers).send().await {
+        Ok(r) => r,
+        Err(_) => return fail(ReadFailure::Transport),
+    };
+    let status = resp.status();
+    if let Some(etag) = resp.headers().get("etag").and_then(|v| v.to_str().ok()) {
+        etags.lock().unwrap().insert(key.clone(), etag.to_owned());
+    }
+    if status == reqwest::StatusCode::NOT_MODIFIED {
+        let cached = bodies.lock().unwrap().get(&key).cloned();
+        return match cached {
+            Some(body) => Ok(body),
+            None => {
+                // An ETag for a body we no longer hold: drop it and read afresh next time.
+                etags.lock().unwrap().remove(&key);
+                fail(ReadFailure::Unparseable)
+            }
+        };
+    }
+    if !status.is_success() {
+        return fail(failure_for_status(status.as_u16()));
+    }
+    match resp.text().await {
+        Ok(body) => {
+            bodies.lock().unwrap().insert(key, body.clone());
+            Ok(body)
+        }
+        Err(_) => fail(ReadFailure::Transport),
+    }
 }
 
 /// The `rel="next"` target of a `Link` header, if it points at the API host.
@@ -1491,6 +1790,7 @@ mod tests {
         assert_eq!(f.approved_search, ApprovedSearch::Ok);
         let v = serde_json::to_value(&f).unwrap();
         assert_eq!(v["state"], "not_checked");
-        assert_eq!(v["last_failure"], serde_json::Value::Null);
+        assert_eq!(v["last_failure"]["rules"], serde_json::Value::Null);
+        assert_eq!(v["truncated"], false);
     }
 }

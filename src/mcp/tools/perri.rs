@@ -65,8 +65,9 @@ pub fn get_current_pr(state: &McpSharedState, tag: Option<&str>) -> Value {
 ///
 /// `review_rules` is the rule path's closed health fact (always present; the
 /// default when the queue has not published): `state` (`not_checked` | `ok` |
-/// `degraded`), `rules_unreadable`, `teams_unreadable`, `last_failure`,
-/// `approved_search`, `deferred`, `budget_paused`. Enums and counts only.
+/// `degraded`), `rules_unreadable`, `teams_unreadable`, `last_failure`
+/// (an object: `rules`, `membership`, `reviews`, `search`), `approved_search`,
+/// `truncated`, `deferred`, `budget_paused`. Enums, flags and counts only.
 ///
 /// `selected_index` is deliberately not included here: this handler is
 /// synchronous and the selected index lives behind the daemon backend — adding

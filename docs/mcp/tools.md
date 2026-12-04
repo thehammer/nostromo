@@ -205,9 +205,11 @@ predates the field." It is exposed through the same request-scoped accessor
   (always present; the default when the queue has not published yet):
   `state` (`not_checked` | `ok` | `degraded`), `rules_unreadable` and
   `teams_unreadable` (counts of repo/branch pairs and teams on the fallback),
-  `last_failure` (`forbidden` | `not_found` | `rate_limited` | `server` |
-  `transport` | `unparseable` | `too_large`, or `null`), `approved_search`
-  (`ok` | `failed`), `deferred` (candidates this poll that got no verdict) and
+  `last_failure` (an object with `rules`, `membership`, `reviews` and `search`,
+  each `forbidden` | `not_found` | `rate_limited` | `server` | `transport` |
+  `unparseable` | `too_large`, or `null`), `approved_search`
+  (`ok` | `failed`), `truncated` (the approved search reported more results
+  than were read), `deferred` (candidates this poll that got no verdict) and
   `budget_paused` (at the hourly ceiling or inside a rate-limit pause). It is
   local only: it is not part of any device frame.
 
