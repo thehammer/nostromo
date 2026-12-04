@@ -272,8 +272,8 @@ final class WorkDetailView: NSView, NSTextViewDelegate {
         textView.isEditable = false
         textView.isSelectable = true
         textView.delegate = self
-        textView.drawsBackground = true
-        textView.backgroundColor = Theme.bg
+        textView.drawsBackground = false
+        textView.backgroundColor = .clear
         textView.textContainerInset = NSSize(width: 12, height: 12)
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
