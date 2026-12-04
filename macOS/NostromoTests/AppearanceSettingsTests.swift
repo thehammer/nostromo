@@ -49,7 +49,7 @@ final class AppearanceSettingsTests: XCTestCase {
                                                    increaseContrast: { f.increaseContrast }))
         settings?(s)
         store = s
-        let controller = AppearanceSettingsViewController(store: s)
+        let controller = AppearanceSettingsViewController(store: s, colourPanel: FakeColourPanel())
         controller.loadViewIfNeeded()
         controller.view.layoutSubtreeIfNeeded()
         vc = controller
@@ -201,6 +201,7 @@ final class AppearanceSettingsTests: XCTestCase {
     func testThePickedColourIsStoredAsItsComponentsWithNoAlpha() {
         openSettings()
         vc.customColourButton.performClick(nil)
+        vc.colorWellActivated()
 
         vc.colorWell.color = NSColor(srgbRed: 0.2, green: 0.4, blue: 0.6, alpha: 0.35)
         vc.colorWell.sendAction(vc.colorWell.action, to: vc.colorWell.target)
@@ -249,6 +250,7 @@ final class AppearanceSettingsTests: XCTestCase {
     func testAPaleCustomColourWithNoDimAtHalfOpacityIsSaidToBeDimmedFurther() {
         openSettings()
         vc.customColourButton.performClick(nil)
+        vc.colorWellActivated()
         vc.colorWell.color = S.white
         vc.colorWell.sendAction(vc.colorWell.action, to: vc.colorWell.target)
         move(vc.backdropDimSlider, to: 0)

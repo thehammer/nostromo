@@ -468,6 +468,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMe
                                                  event: NSApp.currentEvent, control: view)
     }
 
+    /// Terminal > Let Agents Offer Commands to Run: the offers switch (gated, checkable, saved). Off removes the run
+    /// control from every command card and tells the daemon.
+    @objc func toggleCommandOffers(_ sender: Any?) {
+        // Any window will do: the gate judges the gesture, not the window (and turning offers off must not beep).
+        guard let view = (NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first)?.contentView else {
+            NSSound.beep()
+            return
+        }
+        CommandOfferMenu.setEnabled(!CommandOfferStore.shared.isEnabled, event: NSApp.currentEvent, control: view)
+    }
+
     /// Debug > Copy Terminal Staging Stats: counts from the terminal audit trail (read-only), never text.
     @objc func copyTerminalStagingStats() {
         // The audit files are read off the main thread; only the pasteboard is touched on it.
@@ -533,6 +544,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMe
     /// App menu ▸ Settings… (⌘,). Opens over the key window's display; no app activation.
     @objc func showSettings(_ sender: Any?) {
         SettingsWindowController.shared.show(over: NSApp.keyWindow)
+    }
+
+    /// Help ▸ Keyboard Shortcuts… (⌘H): the generated list of every shortcut; again to close it.
+    @objc func showKeyboardShortcuts(_ sender: Any?) {
+        KeyboardShortcutsController.shared.toggle()
     }
 
     /// App menu ▸ Pair a Device…: no shortcut. The menu pick is the human gesture behind the code.
@@ -607,6 +623,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMe
         }
         if menuItem.action == #selector(toggleStagingGlobal(_:)) {
             menuItem.state = TerminalStagingStore.shared.globalEnabled ? .on : .off
+            return true
+        }
+        if menuItem.action == #selector(toggleCommandOffers(_:)) {
+            menuItem.state = CommandOfferStore.shared.isEnabled ? .on : .off
             return true
         }
         if menuItem.action == #selector(closeTerminalPane(_:)) {

@@ -73,10 +73,12 @@ enum TerminalInputGuard {
     /// A control may act when `event` is a human gesture on it. `fromMenu`: the control is a main-menu
     /// item (its mouse event belongs to the menu; see `HumanGesture.permit`).
     static func allowsControl(event: NSEvent?, control: NSView, fromMenu: Bool = false,
+                              contextMenuPick: Bool = false,
                               voiceOverEnabled: () -> Bool = { NSWorkspace.shared.isVoiceOverEnabled },
                               allowsSynthetic: () -> Bool = { SyntheticInputGate.allowsSynthetic },
                               now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) -> Bool {
         let verdict = HumanGesture.permit(event, control: control, menuSelection: fromMenu,
+                                          contextMenuPick: contextMenuPick,
                                           voiceOverEnabled: voiceOverEnabled,
                                           allowsSynthetic: allowsSynthetic, now: now)
         if case .human = verdict { return true }

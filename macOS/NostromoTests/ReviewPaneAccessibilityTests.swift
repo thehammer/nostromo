@@ -490,6 +490,7 @@ final class MainMenuKeyEquivalentsUnchangedTests: XCTestCase {
             "1048576|c|Copy",
             "1048576|f|Find…",
             "1048576|g|Find Next",
+            "1048576|h|Keyboard Shortcuts…",   // Help ▸ Keyboard Shortcuts… (the generated shortcuts list)
             "1048576|n|New Focus…",
             "1048576|q|Quit Nostromo",
             "1048576|t|New Terminal",

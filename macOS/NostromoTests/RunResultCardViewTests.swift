@@ -723,4 +723,20 @@ final class RunResultCardViewTests: RunCommandTestCase {
 
         assertPlainOutput(r.sheet.output, "sheet output")
     }
+
+    // MARK: Drawn in the order written, whatever letters the command holds
+
+    func testAnExpandedCardDrawsTheCommandLeftToRightWhateverLettersItHolds() throws {
+        let commands = [("Hebrew at both ends", "\u{05D0}bc echo \u{05EA}"),
+                        ("Arabic at both ends", "\u{0627}abc \u{0645}"),
+                        ("Hebrew on a later line", "echo ok\n\u{05D0}bc \u{05EA}")]
+        for (name, script) in commands {
+            let rig = RunStoreRig()
+            let (card, _) = makeCard(rig, record: RunStoreRig.record(script: script), expanded: true)
+            let field = try XCTUnwrap(RunViews.label("run-card-command", in: card), name)
+
+            XCTAssertEqual(field.attributedStringValue.string, script, "\(name): the text itself is not changed")
+            assertDrawnLeftToRight(field.attributedStringValue, name)
+        }
+    }
 }

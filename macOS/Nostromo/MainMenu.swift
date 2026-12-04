@@ -17,6 +17,7 @@ import AppKit
     func focusStagedCommands(_ sender: Any?)
     func toggleStagingHere(_ sender: Any?)
     func toggleStagingGlobal(_ sender: Any?)
+    func toggleCommandOffers(_ sender: Any?)
     func showTerminalAuditLog(_ sender: Any?)
     func revealTerminalAuditLog(_ sender: Any?)
     func terminalFind(_ sender: Any?)
@@ -35,6 +36,7 @@ import AppKit
     func showPairDevice(_ sender: Any?)
     func showDevices(_ sender: Any?)
     func resumeConversation(_ sender: Any?)
+    func showKeyboardShortcuts(_ sender: Any?)
 }
 
 enum MainMenu {
@@ -179,6 +181,11 @@ enum MainMenu {
                                            action: #selector(MainMenuActions.toggleStagingGlobal(_:)), keyEquivalent: "")
         stagingGlobalItem.target = target
         terminalMenu.addItem(stagingGlobalItem)
+        // Whether agents may offer commands that one click runs (checkable, gated, no shortcut). Off: cards lose the run control.
+        let commandOffersItem = NSMenuItem(title: CommandOfferMenu.itemTitle,
+                                           action: #selector(MainMenuActions.toggleCommandOffers(_:)), keyEquivalent: "")
+        commandOffersItem.target = target
+        terminalMenu.addItem(commandOffersItem)
         // The daemon's trail of terminal events (no keystrokes, no output). No shortcuts.
         terminalMenu.addItem(.separator())
         let showAuditItem = NSMenuItem(title: "Show Terminal Audit Log",
@@ -296,6 +303,20 @@ enum MainMenu {
         rulesItem.target = target
         windowMenu.addItem(rulesItem)
         NSApplication.shared.windowsMenu = windowMenu
+
+        // ---- Help menu: Keyboard Shortcuts… (⌘H). Its own block; the list it opens is generated from this menu. ----
+        // ⌘H is the system's Hide, which this app does not offer, so it is free here.
+        let helpMenuItem = NSMenuItem()
+        mainMenu.addItem(helpMenuItem)
+        let helpMenu = NSMenu(title: KeyboardShortcutsController.helpMenuTitle)
+        helpMenuItem.submenu = helpMenu
+        let shortcutsItem = NSMenuItem(title: KeyboardShortcutsController.menuItemTitle,
+                                       action: #selector(MainMenuActions.showKeyboardShortcuts(_:)), keyEquivalent: "h")
+        shortcutsItem.keyEquivalentModifierMask = [.command]
+        shortcutsItem.target = target
+        helpMenu.addItem(shortcutsItem)
+        NSApplication.shared.helpMenu = helpMenu
+        // ---- end Help menu ----
 
         return mainMenu
     }

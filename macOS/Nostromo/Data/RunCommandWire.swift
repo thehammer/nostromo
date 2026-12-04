@@ -20,7 +20,9 @@ enum RunRefusedOp: String, Equatable {
     case run, menu, stop
 }
 
-/// Who a run's command came from, for the card and the sheet. Slice 2b adds offered commands.
+/// Who a run's command came from, for the card and the sheet. `focus` is empty where the place is obvious
+/// (a result card under the command card that offered it); `agent` is empty when this app never saw the offer
+/// (a run known only from a snapshot).
 enum RunSource: Equatable {
     case you
     case offered(agent: String, focus: String)
@@ -28,7 +30,9 @@ enum RunSource: Equatable {
     var label: String {
         switch self {
         case .you: return "You"
-        case .offered(let agent, let focus): return "Offered by \(agent) in \(focus)"
+        case .offered(let agent, let focus):
+            let by = agent.isEmpty ? "Offered by an agent" : "Offered by \(agent)"
+            return focus.isEmpty ? by : "\(by) in \(focus)"
         }
     }
 }
@@ -82,12 +86,20 @@ struct RunOutput: Equatable {
 enum RunCommandClientMessage: Equatable {
     /// `script` goes out byte for byte; `cwd` is nil for the daemon's home directory.
     case start(clientRequestId: String, tag: String, script: String, cwd: String?, gesture: RunGesture)
+    /// Run an agent's offered command: the daemon runs the text it stored for `offerId`, and only when it
+    /// hashes to `sha256` (lowercase hex of the exact bytes the card showed). No `script` goes out, so there
+    /// is no second text for a daemon to mistake for the command.
+    case startOffer(clientRequestId: String, tag: String, offerId: String, sha256: String, gesture: RunGesture)
+    /// The operator edited an offered command in the review sheet: an ordinary typed run that names the
+    /// offer it began as (audited as `edited_from_offer`).
+    case startEdited(clientRequestId: String, tag: String, script: String, cwd: String?, gesture: RunGesture,
+                     editedFromOffer: String)
     case stop(runId: String)
     case refusalReport(op: RunRefusedOp, channel: String)
 
     var wireType: String {
         switch self {
-        case .start: return "run_command_start"
+        case .start, .startOffer, .startEdited: return "run_command_start"
         case .stop: return "run_command_stop"
         case .refusalReport: return "run_command_refusal_report"
         }
@@ -102,6 +114,18 @@ enum RunCommandClientMessage: Equatable {
             o["script"] = script
             if let cwd { o["cwd"] = cwd }
             o["gesture"] = gesture.rawValue
+        case .startOffer(let requestId, let tag, let offerId, let sha256, let gesture):
+            o["client_request_id"] = requestId
+            o["tag"] = tag
+            o["gesture"] = gesture.rawValue
+            o["source"] = ["kind": "offer", "offer_id": offerId, "sha256": sha256]
+        case .startEdited(let requestId, let tag, let script, let cwd, let gesture, let offerId):
+            o["client_request_id"] = requestId
+            o["tag"] = tag
+            o["script"] = script
+            if let cwd { o["cwd"] = cwd }
+            o["gesture"] = gesture.rawValue
+            o["source"] = ["kind": "typed", "edited_from_offer": offerId]
         case .stop(let runId):
             o["run_id"] = runId
         case .refusalReport(let op, let channel):

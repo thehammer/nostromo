@@ -57,7 +57,8 @@ enum ShortcutRules {
         return .accepted
     }
 
-    private static func conflict(for s: KeyShortcut, in menu: NSMenu, path: String?, excluding: NSMenuItem?) -> String? {
+    /// The menu item (as "Menu ▸ Item") that already owns `s` in `menu`, nil when none does.
+    static func conflict(for s: KeyShortcut, in menu: NSMenu, path: String?, excluding: NSMenuItem?) -> String? {
         for item in menu.items where item !== excluding {
             if !item.isSeparatorItem, !item.keyEquivalent.isEmpty {
                 let (key, mods) = normalised(item)

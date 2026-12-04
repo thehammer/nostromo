@@ -1,6 +1,39 @@
 import AppKit
 import Combine
 
+/// What the Appearance section needs of the app's one shared colour panel, so a test can stand in for it.
+protocol ColourPanelControlling: AnyObject {
+    var showsAlpha: Bool { get set }
+    func orderOut()
+}
+
+/// `NSColorPanel.shared`. Ordering it out is not an activation: nothing here takes key or switches Spaces.
+final class SharedColourPanel: ColourPanelControlling {
+    var showsAlpha: Bool {
+        get { NSColorPanel.shared.showsAlpha }
+        set { NSColorPanel.shared.showsAlpha = newValue }
+    }
+
+    func orderOut() { NSColorPanel.shared.orderOut(nil) }
+}
+
+/// The well reports when it becomes the colour panel's target and when it lets go (a click on it, another
+/// well, `deactivate()`), so the section can scope the panel's alpha and its own lifetime to that.
+private final class BackdropColorWell: NSColorWell {
+    var onActivate: (() -> Void)?
+    var onDeactivate: (() -> Void)?
+
+    override func activate(_ exclusive: Bool) {
+        super.activate(exclusive)
+        onActivate?()
+    }
+
+    override func deactivate() {
+        super.deactivate()
+        onDeactivate?()
+    }
+}
+
 /// Settings ▸ Appearance: pane opacity, backdrop dim, backdrop source and colour, Restore Defaults, and the
 /// notes that say when what is drawn differs from what was asked. Every control changes the store at once, so
 /// every main window follows while a slider is dragged or a colour is picked; there is no Apply.
@@ -11,7 +44,7 @@ final class AppearanceSettingsViewController: NSViewController {
     let backdropDimLabel = NSTextField(labelWithString: "")
     let systemMaterialButton = NSButton(radioButtonWithTitle: "System material", target: nil, action: nil)
     let customColourButton = NSButton(radioButtonWithTitle: "Custom colour", target: nil, action: nil)
-    let colorWell = NSColorWell(style: .default)
+    let colorWell: NSColorWell = BackdropColorWell(style: .default)
     let restoreButton = NSButton(title: "Restore Defaults", target: nil, action: nil)
     /// One line per note, hidden when there are none.
     let notesLabel = NSTextField(wrappingLabelWithString: "")
@@ -20,12 +53,17 @@ final class AppearanceSettingsViewController: NSViewController {
     var onContentSizeChange: (() -> Void)?
 
     private let store: AppearanceStore
+    private let colourPanel: ColourPanelControlling
     private var cancellable: AnyCancellable?
+    /// True from the well activating until it deactivates: the only time a colour from it is stored.
+    private(set) var isEditingColour = false
+    private var showsAlphaBeforeEditing = false
 
     private static let notesWidth: CGFloat = 460
 
-    init(store: AppearanceStore = .shared) {
+    init(store: AppearanceStore = .shared, colourPanel: ColourPanelControlling = SharedColourPanel()) {
         self.store = store
+        self.colourPanel = colourPanel
         super.init(nibName: nil, bundle: nil)
         title = "Appearance"
     }
@@ -50,10 +88,8 @@ final class AppearanceSettingsViewController: NSViewController {
     }
 
     override func loadView() {
-        // The colour panel opens over the full-screen window, without alpha (the backdrop is always opaque).
-        let panel = NSColorPanel.shared
-        panel.showsAlpha = false
-        panel.collectionBehavior.formUnion([.fullScreenAuxiliary, .moveToActiveSpace])
+        // The colour panel opens over the full-screen window.
+        NSColorPanel.shared.collectionBehavior.formUnion([.fullScreenAuxiliary, .moveToActiveSpace])
 
         configureSlider(paneOpacitySlider, label: "Pane opacity", action: #selector(paneOpacityChanged(_:)))
         configureSlider(backdropDimSlider, label: "Backdrop dim", action: #selector(backdropDimChanged(_:)))
@@ -65,6 +101,10 @@ final class AppearanceSettingsViewController: NSViewController {
         for button in [systemMaterialButton, customColourButton] {
             button.target = self
             button.action = #selector(backdropSourceChosen(_:))
+        }
+        if let well = colorWell as? BackdropColorWell {
+            well.onActivate = { [weak self] in self?.colorWellActivated() }
+            well.onDeactivate = { [weak self] in self?.colorWellDeactivated() }
         }
         colorWell.isContinuous = true
         colorWell.target = self
@@ -110,6 +150,35 @@ final class AppearanceSettingsViewController: NSViewController {
         preferredContentSize = container.fittingSize
     }
 
+    // MARK: - The colour panel's lifetime
+
+    /// The well became the panel's target: the panel shows no alpha (the backdrop is always opaque) until
+    /// the well lets go.
+    func colorWellActivated() {
+        guard !isEditingColour else { return }
+        isEditingColour = true
+        showsAlphaBeforeEditing = colourPanel.showsAlpha
+        colourPanel.showsAlpha = false
+    }
+
+    /// The well let go: restore the panel's alpha and put it away, since this well was the one driving it.
+    func colorWellDeactivated() {
+        guard isEditingColour else { return }
+        isEditingColour = false
+        colourPanel.showsAlpha = showsAlphaBeforeEditing
+        colourPanel.orderOut()
+    }
+
+    /// Settings closed, or lost key to something other than the colour panel.
+    func settingsDidDismiss() {
+        endColourEditing()
+    }
+
+    private func endColourEditing() {
+        colorWell.deactivate()
+        colorWellDeactivated()   // the well may not have been active to the system, but was to us
+    }
+
     // MARK: - Actions
 
     @objc private func paneOpacityChanged(_ sender: NSSlider) {
@@ -121,15 +190,19 @@ final class AppearanceSettingsViewController: NSViewController {
     }
 
     @objc private func backdropSourceChosen(_ sender: NSButton) {
-        store.setBackdrop(sender === customColourButton ? .customColor : .systemMaterial)
+        let source: BackdropSource = sender === customColourButton ? .customColor : .systemMaterial
+        if source != .customColor { endColourEditing() }
+        store.setBackdrop(source)
     }
 
     @objc private func colorChosen(_ sender: NSColorWell) {
+        guard isEditingColour, store.settings.backdrop == .customColor else { return }
         // The panel can hand over a colour in a display space: the store keeps sRGB components.
         store.setCustomColor(sender.color.usingColorSpace(.sRGB) ?? sender.color)
     }
 
     @objc private func restoreDefaults(_ sender: Any?) {
+        endColourEditing()
         store.restoreDefaults()
     }
 
