@@ -28,6 +28,9 @@ final class TeriSurfaceView: NSView {
     private(set) var selectedTab: TeriTab
     /// The Picks tab's list pane (shown while Picks is the selected tab).
     private(set) var picksView: TeriPicksView?
+    /// The Stand-up tab's list pane and detail pane.
+    let standupView = StandupReportView()
+    let standupDetail = StandupDetailView()
     /// Open the Send to agent sheet for this item id. Set by `TeriBindings`, which owns the
     /// sheet; nil in tests that do not look at it.
     var onSendToAgent: ((String) -> Void)?
@@ -35,6 +38,7 @@ final class TeriSurfaceView: NSView {
     var onOpenSent: ((SentMarker) -> Void)?
 
     private let store: WorkStore
+    private let standup: StandupStore
     private let viewState: TeriViewStateStore
     private let center: NotificationCenter
     private let scheduler: WorkScheduler
@@ -49,6 +53,8 @@ final class TeriSurfaceView: NSView {
     private let splitView = TeriSplitView()
     private let listHost = NSView()
     private let detailView = WorkDetailView()
+    /// The right pane: the work detail, or the Stand-up detail on that tab.
+    private let detailHost = NSView()
     private let configs: [TeriTab: TeriTabConfig]
 
     private var lists: [TeriTab: WorkListView] = [:]
@@ -72,16 +78,17 @@ final class TeriSurfaceView: NSView {
 
     // MARK: Init
 
-    init(store: WorkStore, defaults: UserDefaults = .standard, center: NotificationCenter = .default,
+    init(store: WorkStore, standup: StandupStore = .shared, defaults: UserDefaults = .standard, center: NotificationCenter = .default,
          scheduler: WorkScheduler = .main, now: @escaping () -> Date = Date.init,
          calendar: Calendar = TeriPicksView.machineLocalCalendar) {
         self.store = store
+        self.standup = standup
         self.center = center
         self.scheduler = scheduler
         let viewState = TeriViewStateStore(defaults: defaults, scheduler: scheduler, center: center)
         self.viewState = viewState
         let all = [TeriPicksTab.config, TeriTodosTab.config, TeriJiraTab.config,
-                   TeriSentryTab.config, TeriRepoDocsTab.config]
+                   TeriSentryTab.config, TeriRepoDocsTab.config, TeriStandupTab.config]
         self.configs = Dictionary(uniqueKeysWithValues: all.map { ($0.tab, $0) })
         // Restored tab, else Picks once picks exist, else Todos.
         self.selectedTab = viewState.state.selectedTab
@@ -91,6 +98,7 @@ final class TeriSurfaceView: NSView {
         picksView.onSelect = { [weak self] pick in self?.pickSelected(pick) }
         picksView.onOpenSent = { [weak self] _, marker in self?.onOpenSent?(marker) }
         self.picksView = picksView
+        configureStandup()
         buildViews()
         observe()
         tabBecameVisible(selectedTab)
@@ -134,6 +142,9 @@ final class TeriSurfaceView: NSView {
 
     /// The tab strip text: "Todos 2", or a marker such as "Jira ○ Coming soon".
     func tabButtonTitle(_ tab: TeriTab) -> String {
+        if tab == .standup {
+            return "\(tab.title) \(TeriStandupTab.tabLabel(state: standup.state, featureAvailable: standup.featureAvailable))"
+        }
         Self.tabTitle(tab, status: tab.source.flatMap { store.status(for: $0) },
                       itemCount: tab.source.map { store.items(for: $0).count } ?? (store.picks?.items.count ?? 0),
                       hasPicks: store.picks != nil)
@@ -207,7 +218,11 @@ final class TeriSurfaceView: NSView {
         case "1", "2", "3", "4", "5":
             select(TeriTab.allCases[Int(key)! - 1])
             return true
+        case "6":
+            showStandupFromShortcut()
+            return true
         case "r":
+            if selectedTab == .standup { return false }   // the daemon watches the folder
             if let source = selectedTab.source { store.refresh(source: source) } else { picksView?.pressRefresh() }
             return true
         case "f":
@@ -215,7 +230,7 @@ final class TeriSurfaceView: NSView {
             list.focusSearch()
             return true
         case "o":
-            return detailView.openPrimary()
+            return selectedTab == .standup ? standupDetail.openPrimary() : detailView.openPrimary()
         default:
             return super.performKeyEquivalent(with: event)
         }
@@ -261,10 +276,22 @@ final class TeriSurfaceView: NSView {
         splitView.onDividerDragEnded = { [weak self] in self?.dividerDragEnded() }
         splitView.onLayout = { [weak self] in self?.applyRememberedSplit() }
         detailView.onSendToAgent = { [weak self] id in self?.onSendToAgent?(id) }
+        detailHost.translatesAutoresizingMaskIntoConstraints = false
+        for pane in [detailView, standupDetail] as [NSView] {
+            pane.translatesAutoresizingMaskIntoConstraints = false
+            detailHost.addSubview(pane)
+            NSLayoutConstraint.activate([
+                pane.topAnchor.constraint(equalTo: detailHost.topAnchor),
+                pane.bottomAnchor.constraint(equalTo: detailHost.bottomAnchor),
+                pane.leadingAnchor.constraint(equalTo: detailHost.leadingAnchor),
+                pane.trailingAnchor.constraint(equalTo: detailHost.trailingAnchor),
+            ])
+        }
+        standupDetail.isHidden = true
         splitView.addArrangedSubview(listHost)
-        splitView.addArrangedSubview(detailView)
+        splitView.addArrangedSubview(detailHost)
         listHost.widthAnchor.constraint(greaterThanOrEqualToConstant: 280).isActive = true
-        detailView.widthAnchor.constraint(greaterThanOrEqualToConstant: 240).isActive = true
+        detailHost.widthAnchor.constraint(greaterThanOrEqualToConstant: 240).isActive = true
         // A preference, not a requirement: the surface is given its height by the split it sits in (above the
         // chat) and by the window, so a required minimum would fight those frames in a small window
         // (unsatisfiable constraints, or a window that cannot shrink). Below the tab strip's own required
@@ -301,6 +328,9 @@ final class TeriSurfaceView: NSView {
         store.objectWillChange
             .sink { [weak self] _ in self?.scheduleReload() }
             .store(in: &cancellables)
+        standup.objectWillChange
+            .sink { [weak self] _ in self?.scheduleReload() }
+            .store(in: &cancellables)
         deepLinkObserver = center.addObserver(forName: .nostromoFocusDeepLink, object: nil, queue: .main) { [weak self] note in
             guard case .teriTab(let id)? = note.object as? FocusDeepLinkTarget, let tab = TeriTab(rawValue: id) else { return }
             self?.select(tab)
@@ -320,16 +350,30 @@ final class TeriSurfaceView: NSView {
     private func tabBecameVisible(_ tab: TeriTab) {
         configs[tab]?.onShow?()
         if tab == .picks { picksView?.tabDidShow() }
+        if tab == .standup { standupView.tabDidShow() }
     }
 
     private func tabWasLeft(_ tab: TeriTab) {
         configs[tab]?.onLeave?()
         if tab == .picks { picksView?.tabDidLeave() }
+        if tab == .standup { standupView.tabDidLeave() }
     }
 
     private func showSelectedTab() {
         for subview in listHost.subviews { subview.removeFromSuperview() }
-        if selectedTab == .picks, let picks = picksView {
+        let onStandup = selectedTab == .standup
+        detailView.isHidden = onStandup
+        standupDetail.isHidden = !onStandup
+        if onStandup {
+            standupView.translatesAutoresizingMaskIntoConstraints = false
+            listHost.addSubview(standupView)
+            NSLayoutConstraint.activate([
+                standupView.topAnchor.constraint(equalTo: listHost.topAnchor),
+                standupView.bottomAnchor.constraint(equalTo: listHost.bottomAnchor),
+                standupView.leadingAnchor.constraint(equalTo: listHost.leadingAnchor),
+                standupView.trailingAnchor.constraint(equalTo: listHost.trailingAnchor),
+            ])
+        } else if selectedTab == .picks, let picks = picksView {
             picks.translatesAutoresizingMaskIntoConstraints = false
             listHost.addSubview(picks)
             NSLayoutConstraint.activate([
@@ -383,6 +427,8 @@ final class TeriSurfaceView: NSView {
             list.focusList()
         } else if selectedTab == .picks, let picks = picksView {
             picks.focusRows()
+        } else if selectedTab == .standup, standupView.focusTree() {
+            return
         } else {
             window.makeFirstResponder(self)
         }
@@ -431,8 +477,9 @@ final class TeriSurfaceView: NSView {
         splitView.alphaValue = dim
         if store.isConnected { disconnectedBanner.isHidden = true } else { disconnectedBanner.showDisconnected() }
 
+        syncStandup()
         guard let source = selectedTab.source, let config = configs[selectedTab], let list = listView(for: selectedTab) else {
-            // Picks: its own view reads the store, and its detail follows its selection.
+            // Picks and Stand-up: their own views read their stores, and their detail follows their selection.
             sourceBanner.clear()
             return
         }
@@ -528,6 +575,45 @@ final class TeriSurfaceView: NSView {
     private func failDetail(title: String, item: WorkItem?, message: String) {
         detailItem = nil   // the next reload tries again
         detailView.show(.failed(title: title, message: message), item: item)
+    }
+
+    // MARK: Stand-up
+
+    /// Wire the Stand-up pane to the view state and the store.
+    private func configureStandup() {
+        let remembered = viewState.state[.standup]
+        standupView.restore(collapsedPaths: remembered.collapsedSectionPaths ?? [],
+                            expansion: remembered.expandedItems, selectedPath: remembered.selectedPath)
+        standupView.dayProvider = { [weak self] date in self?.standup.daysByDate[date] }
+        standupView.onSelect = { [weak self] selection in
+            guard let self else { return }
+            if let key = selection?.key { self.viewState.update { $0[.standup].selectedPath = key } }
+            self.standupDetail.show(selection, day: self.standupView.shownDay, jiraHost: self.standup.state?.jiraHost)
+        }
+        standupView.onFoldChange = { [weak self] collapsed, expansion in
+            self?.viewState.update {
+                $0[.standup].collapsedSectionPaths = collapsed
+                $0[.standup].expandedItems = expansion
+            }
+        }
+        standupView.onOpenLastGood = { [weak self] in
+            guard let self, let date = self.standup.state?.lastGood else { return }
+            self.standup.requestDay(date)
+            self.standupView.showOlder(date: date)
+        }
+    }
+
+    /// Show the store's current state in the Stand-up pane (kept current whichever tab is showing).
+    private func syncStandup() {
+        standupView.apply(state: standup.state, featureAvailable: standup.featureAvailable)
+    }
+
+    /// ⌘6: Stand-up, on the latest report, from the top, with the keyboard in the tree.
+    private func showStandupFromShortcut() {
+        if selectedTab != .standup { select(.standup) }
+        syncStandup()
+        standupView.landOnLatest()
+        if standupView.isTreeVisible == false { focusActiveList() }
     }
 
     // MARK: Tab titles

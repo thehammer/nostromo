@@ -28,6 +28,7 @@ enum ShortcutCatalog {
     private static let ret = "\r", esc = "\u{1b}", tab = "\t", space = " ", delete = "\u{7f}"
     private static let cmd = NSEvent.ModifierFlags.command
     private static let shift = NSEvent.ModifierFlags.shift
+    private static let option = NSEvent.ModifierFlags.option
 
     private static func entry(_ context: String, _ key: String, _ mods: NSEvent.ModifierFlags = [], _ detail: String,
                               _ sources: String..., shadows: String? = nil) -> CatalogShortcut {
@@ -41,6 +42,7 @@ enum ShortcutCatalog {
         let slash = "In the slash-command picker"
         let card = "On an approval card"
         let teri = "In the Teri focus"
+        let standup = "In the Stand-up tab's report"
         let prs = "In My PRs"
         let newFocus = "In the New Focus sheet"
         let staging = "In the staged-commands drawer"
@@ -72,6 +74,16 @@ enum ShortcutCatalog {
             entry(teri, "o", cmd, "Open the selected item", "TeriSurfaceView.swift"),
             entry(teri, "s", [cmd, shift], "Send the selected item to an agent", "TeriSurfaceView.swift"),
             entry(teri, ret, cmd, "Go to where the selected pick was sent", "TeriPicksTab.swift"),
+
+            entry(standup, up, [], "Previous row", "TeriStandupTab.swift"),
+            entry(standup, down, [], "Next row", "TeriStandupTab.swift"),
+            entry(standup, right, [], "Expand the row (again: go to its first child)", "TeriStandupTab.swift"),
+            entry(standup, left, [], "Collapse the row (again: go to its parent)", "TeriStandupTab.swift"),
+            entry(standup, ret, [], "Expand or collapse the row", "TeriStandupTab.swift"),
+            entry(standup, right, cmd, "Expand the selected row", "TeriStandupTab.swift"),
+            entry(standup, left, cmd, "Collapse the selected row", "TeriStandupTab.swift"),
+            entry(standup, right, [cmd, option], "Expand all, including every item's details", "TeriStandupTab.swift"),
+            entry(standup, left, [cmd, option], "Collapse all (sections open, items closed)", "TeriStandupTab.swift"),
 
             entry(prs, "o", cmd, "Open the selected PR on GitHub", "AuthoredPrsOverviewView.swift"),
             entry(prs, "r", cmd, "Refresh now", "AuthoredPrsOverviewView.swift"),
