@@ -1425,6 +1425,31 @@ instruments that *can* answer "is it actually usable" are:
 the operator is right.** An instrument trusted beyond what it measures is
 worse than no instrument, because it ends the investigation.
 
+**Described interfaces** (`interfaces`, after `windows`): one entry per pane
+of the focus that holds a `json_snapshot` the daemon keeps, with the
+interface's current `version` and a `renderers` list. Each renderer (a Mac
+window id such as `"0"`, or `device:<device id>/<window>` for a paired phone
+or tablet) reports the version it drew with `ClientMsg::DescribedInterfaceDrawn`:
+
+```json
+"interfaces": [
+  {"pane_id":"notes","version":12,
+   "renderers":[
+     {"renderer":"0","state":"drawn","drawn_version":12,"errors":0,"age_ms":840},
+     {"renderer":"device:4f1c…/main","state":"behind","drawn_version":11,"errors":0,"age_ms":20311},
+     {"renderer":"1","state":"no_report"}]}]
+```
+
+`state` is `drawn` (the current version, no errors), `drawn_with_errors` (the
+current version, `errors` > 0), `behind` (an older version) or `no_report` (a
+renderer known for this focus that has not reported this pane). **A renderer
+not listed, or `no_report`, is unknown: never read it as drawn.** `interfaces`
+is `[]` when the focus holds none. A report is recorded only from the verified
+Mac app (by window id) and from a paired device (under the daemon's own device
+id, at any tier, with no Act grant), for a pane that device may receive; it is
+bounded in size and rate and its rows disappear with the connection and with
+the pane's kept content. Source: `src/ipc/drawn_reports.rs`.
+
 **Errors**: `unidentified_caller` (no `view_id` and no caller `pty_id` to
 target), `not_supported` (non-daemon-hosted MCP server).
 
