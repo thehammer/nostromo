@@ -88,6 +88,8 @@ final class TranscriptModeChipAppearanceTests: XCTestCase {
         let window: StateWindow
         let bar: ReplInputBar
         var chip: TranscriptModeChip { bar.modeChip }
+        /// What the pixels are read from: the bar and the wash behind it (the bar draws no background itself).
+        var surface: NSView { bar.superview ?? bar }
     }
 
     /// A real input bar bound to a focus in `mode`, in a window that reports itself key (or inactive).
@@ -115,7 +117,7 @@ final class TranscriptModeChipAppearanceTests: XCTestCase {
 
     private func measure(_ host: Host) -> RegionLuminance {
         let frame = host.chip.frame
-        return measureRegion(of: host.bar, region: frame, textArea: frame.insetBy(dx: 6, dy: 4))
+        return measureRegion(of: host.surface, region: frame, textArea: frame.insetBy(dx: 6, dy: 4))
     }
 
     /// The best contrast (against `background`, a relative luminance) among the pixels of each side's
@@ -148,7 +150,7 @@ final class TranscriptModeChipAppearanceTests: XCTestCase {
 
     private func barBackgroundLuminance(_ host: Host) -> Double {
         // Three points left of the chip is the bar itself (the gap before the chip's slot).
-        fv4PixelLuminance(of: host.bar, at: NSPoint(x: host.chip.frame.minX - 3, y: host.chip.frame.midY))
+        fv4PixelLuminance(of: host.surface, at: NSPoint(x: host.chip.frame.minX - 3, y: host.chip.frame.midY))
     }
 
     // MARK: Legibility
@@ -214,8 +216,8 @@ final class TranscriptModeChipAppearanceTests: XCTestCase {
             let ringed = makeHost(mode: mode, key: true, focused: true)
             let background = barBackgroundLuminance(plain)
 
-            let without = edgeContrast(host: plain.bar, chip: plain.chip.frame, background: background)
-            let with = edgeContrast(host: ringed.bar, chip: ringed.chip.frame, background: background)
+            let without = edgeContrast(host: plain.surface, chip: plain.chip.frame, background: background)
+            let with = edgeContrast(host: ringed.surface, chip: ringed.chip.frame, background: background)
 
             XCTAssertEqual(Set(with.keys), ["left", "right", "top", "bottom"])
             for (side, ratio) in with {
@@ -230,14 +232,14 @@ final class TranscriptModeChipAppearanceTests: XCTestCase {
     func testTheFocusRingGoesWhenFocusDoes() {
         let host = makeHost(mode: .focus, key: true, focused: true)
         let background = barBackgroundLuminance(host)
-        XCTAssertGreaterThanOrEqual(edgeContrast(host: host.bar, chip: host.chip.frame, background: background)["left"] ?? 0, 3.0,
+        XCTAssertGreaterThanOrEqual(edgeContrast(host: host.surface, chip: host.chip.frame, background: background)["left"] ?? 0, 3.0,
                                     "precondition: ringed")
 
         _ = host.chip.resignFirstResponder()
         host.chip.displayIfNeeded()
 
         XCTAssertFalse(host.chip.hasKeyboardFocus)
-        XCTAssertLessThan(edgeContrast(host: host.bar, chip: host.chip.frame, background: background)["left"] ?? 0, 3.0)
+        XCTAssertLessThan(edgeContrast(host: host.surface, chip: host.chip.frame, background: background)["left"] ?? 0, 3.0)
     }
 
     func testTheTitleStaysLegibleWhileTheChipHasKeyboardFocus() {
