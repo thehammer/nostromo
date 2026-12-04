@@ -4,6 +4,7 @@
 // draws its fallback. Schema validation runs (a row missing `key` is an error).
 
 import XCTest
+import SwiftUI
 @testable import NostromoKit
 
 @MainActor
