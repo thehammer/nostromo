@@ -182,24 +182,30 @@ final class TeriStandupTabTests: XCTestCase {
             || abs(view.scrollView.contentView.bounds.origin.y) < 1
     }
 
-    /// Every item headline's row is drawn tall enough for its whole text.
-    private func assertNoTruncation(_ view: StandupReportView, file: StaticString = #filePath, line: UInt = #line) {
+    /// The item rows whose text does not fit the row it was given (empty: no truncation).
+    private func truncatedRows(_ view: StandupReportView) -> [String] {
         view.layoutSubtreeIfNeeded()
-        var checked = 0
+        var problems: [String] = []
         for row in 0..<view.outline.numberOfRows {
             guard let node = view.nodeAt(row: row), node.isItem, let cell = view.rowCell(atRow: row) else { continue }
             cell.layoutSubtreeIfNeeded()
             let field = cell.field
             let available = field.alignmentRect(forFrame: field.frame)
-            XCTAssertGreaterThan(available.width, 0, "row \(row) has no width", file: file, line: line)
-            XCTAssertEqual(field.attributedStringValue.string, node.plainText, "row \(row) shows the whole text",
-                           file: file, line: line)
-            XCTAssertLessThanOrEqual(field.fittingSize.height, available.height + 0.5,
-                                     "row \(row) (\(node.plainText.prefix(30))…) is cut off",
-                                     file: file, line: line)
-            checked += 1
+            if available.width <= 0 { problems.append("row \(row) has no width") }
+            if field.attributedStringValue.string != node.plainText { problems.append("row \(row) text differs") }
+            if field.fittingSize.height > available.height + 0.5 {
+                problems.append("row \(row) (\(node.plainText.prefix(30))…) needs \(field.fittingSize.height), has \(available.height)")
+            }
         }
-        XCTAssertGreaterThan(checked, 0, "no item rows were measured", file: file, line: line)
+        return problems
+    }
+
+    /// Every item headline's row is drawn tall enough for its whole text. AppKit coalesces the re-measure that
+    /// follows a width change into the next layout pass, so the run loop is given a moment to finish it.
+    private func assertNoTruncation(_ view: StandupReportView, file: StaticString = #filePath, line: UInt = #line) {
+        _ = waitUntil(2) { self.truncatedRows(view).isEmpty }
+        XCTAssertEqual(truncatedRows(view), [], file: file, line: line)
+        XCTAssertGreaterThan(rows(view).filter(\.isItem).count, 0, "no item rows were measured", file: file, line: line)
     }
 
     // MARK: - SM-1 / SM-2: the tab and its label
