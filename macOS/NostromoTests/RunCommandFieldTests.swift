@@ -533,6 +533,55 @@ final class RunCommandFieldTests: RunCommandTestCase {
         XCTAssertTrue(f.rig.sent.refusalReports.isEmpty)
     }
 
+    // MARK: Drawn in the order written, whatever letters the command holds
+
+    private var rightToLeftCommands: [(name: String, command: String)] {
+        [("Hebrew at both ends", "\u{05D0}bc echo \u{05EA}"),
+         ("Arabic at both ends", "\u{0627}abc \u{0645}"),
+         ("Hebrew on a later line", "echo ok\n\u{05D0}bc \u{05EA}")]
+    }
+
+    private func assertFieldIsLeftToRight(_ editor: RunCommandTextView, _ name: String,
+                                          file: StaticString = #filePath, line: UInt = #line) {
+        let override = NSNumber(value: NSWritingDirection.leftToRight.rawValue | (1 << 1))
+        guard let storage = editor.textStorage, storage.length > 0 else {
+            return XCTFail("\(name): the field holds no text", file: file, line: line)
+        }
+        for index in [0, storage.length - 1] {
+            XCTAssertEqual(storage.attribute(.writingDirection, at: index, effectiveRange: nil) as? [NSNumber], [override],
+                           "\(name): override at \(index)", file: file, line: line)
+        }
+        XCTAssertEqual(editor.baseWritingDirection, .leftToRight, "\(name): left-to-right paragraph", file: file, line: line)
+        XCTAssertEqual(editor.typingAttributes[.writingDirection] as? [NSNumber], [override],
+                       "\(name): what is typed next follows", file: file, line: line)
+        XCTAssertTrue(DrawnText.isDrawnLeftToRight(NSAttributedString(attributedString: storage)),
+                      "\(name): drawn in the order written", file: file, line: line)
+    }
+
+    func testTheFieldDrawsReviewedTextLeftToRightWhateverLettersItHolds() {
+        for (name, command) in rightToLeftCommands {
+            let f = openSheet()
+
+            f.editor.setReviewedText(command)
+
+            XCTAssertTrue(RunViews.sameBytes(f.editor.string, command), "\(name): the bytes are untouched")
+            assertFieldIsLeftToRight(f.editor, name)
+        }
+    }
+
+    func testTextAPersonTypesOrPastesIsDrawnLeftToRightToo() {
+        for (name, command) in rightToLeftCommands {
+            let f = openSheet()
+
+            f.editor.typeAsPerson(command)
+            assertFieldIsLeftToRight(f.editor, "\(name), typed")
+
+            f.editor.typeAsPerson(" \u{05D1}\u{05D2}", appending: true)
+            XCTAssertTrue(RunViews.sameBytes(f.editor.string, command + " \u{05D1}\u{05D2}"), name)
+            assertFieldIsLeftToRight(f.editor, "\(name), typed on")
+        }
+    }
+
     func testUndoAfterSetReviewedTextDoesNotBringBackTheTextBefore() {
         let f = openSheet(typed: "first draft")
         f.editor.typeAsPerson(" and more", appending: true)

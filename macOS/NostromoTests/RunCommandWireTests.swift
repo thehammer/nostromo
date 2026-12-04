@@ -121,6 +121,39 @@ final class RunCommandWireTests: XCTestCase {
         }
     }
 
+    // The two start shapes for offered commands are pinned against their golden files in
+    // `CommandOffersWireTests`; what a run-command reader needs to know is that they are still starts.
+
+    func testTheOfferedCommandStartsAreStillRunCommandStartsAndAPlainStartHasNoSource() throws {
+        let offer = RunCommandClientMessage.startOffer(clientRequestId: "r", tag: "t", offerId: "o", sha256: "abc", gesture: .cmdRun)
+        let edited = RunCommandClientMessage.startEdited(clientRequestId: "r", tag: "t", script: "s", cwd: nil,
+                                                         gesture: .shiftReview, editedFromOffer: "o")
+        let plain = RunCommandClientMessage.start(clientRequestId: "r", tag: "t", script: "s", cwd: nil, gesture: .modal)
+
+        for message in [offer, edited, plain] {
+            let sent = try jsonObject(try XCTUnwrap(message.encoded()))
+            XCTAssertEqual(message.wireType, "run_command_start")
+            XCTAssertEqual(sent["type"] as? String, "run_command_start")
+            XCTAssertNotNil(sent["client_request_id"])
+            XCTAssertEqual(sent["tag"] as? String, "t")
+        }
+        XCTAssertNil(try jsonObject(try XCTUnwrap(plain.encoded()))["source"])
+        XCTAssertNil(try jsonObject(try XCTUnwrap(offer.encoded()))["script"], "an offer start has no second text")
+        XCTAssertNotNil(try jsonObject(try XCTUnwrap(edited.encoded()))["script"])
+    }
+
+    func testAStartedFrameFromAnOfferKeepsItsSource() throws {
+        var object = try RunCommandFixtures.object("frame-run-command-started.json")
+        object["source"] = "offer"
+        let raw = try JSONSerialization.data(withJSONObject: object)
+
+        guard case .started(let run) = try XCTUnwrap(RunCommandFrame.decode(type: "run_command_started", raw: raw)) else {
+            return XCTFail("not started")
+        }
+        XCTAssertEqual(run.source, "offer")
+        XCTAssertEqual(run.script, "git log -3\nswift test --filter X")
+    }
+
     // MARK: Server frames
 
     func testTheStartedFrameDecodesEveryField() throws {

@@ -549,4 +549,199 @@ final class ToolFoldAdapterTests: XCTestCase {
         XCTAssertLessThanOrEqual(Double(counts.rows), Double(blocks) * 0.4,
                                  "collapsed, the pane shows \(counts.rows) rows for \(blocks) blocks")
     }
+
+    // MARK: an offered command is a card, never folded away (slice 2b of Run Command)
+
+    private static let offerToolNames = ["mcp__nostromo__nostromo_offer_command", "mcp__nostromo__nostromo.offer_command"]
+
+    func testATopLevelOfferedCommandCallIsABoundaryNeverACallThatCouldFoldIntoAGroup() {
+        for name in Self.offerToolNames {
+            let turn = F.turn([F.call(name, id: "toolu_offer", summary: "git status",
+                                      full: F.jsonInput(["command": "git status"]))])
+            XCTAssertEqual(ToolFoldAdapter.foldBlock(turn.blocks[0], at: 0, in: turn), .boundary(.other), name)
+        }
+    }
+
+    func testASubagentsOfferedCommandCallStaysAnOrdinaryCall() {
+        for name in Self.offerToolNames {
+            let turn = F.turn([F.call(name, id: "toolu_sub_offer", summary: "git status",
+                                      full: F.jsonInput(["command": "git status"]), parent: "toolu_agent")])
+            guard case .toolCall(let call) = ToolFoldAdapter.foldBlock(turn.blocks[0], at: 0, in: turn) else {
+                return XCTFail("\(name): a subagent's offer is a plain tool call, not a boundary")
+            }
+            XCTAssertEqual(call.name, name)
+            XCTAssertEqual(call.parentId, "toolu_agent")
+        }
+    }
+
+    func testABashCallStaysAnOrdinaryCall() {
+        let turn = F.turn([F.call("Bash", id: "toolu_bash", summary: "git status")])
+        guard case .toolCall(let call) = ToolFoldAdapter.foldBlock(turn.blocks[0], at: 0, in: turn) else {
+            return XCTFail("a Bash call is a tool call")
+        }
+        XCTAssertEqual(call.name, "Bash")
+    }
+
+    func testAnOfferedCommandBetweenToolCallsSplitsThemAndIsInNoGroup() {
+        let offer = F.call("mcp__nostromo__nostromo_offer_command", id: "toolu_offer", summary: "git status",
+                           full: F.jsonInput(["command": "git status"]))
+        let turn = F.turn(F.run(3, prefix: "a") + [offer] + F.run(3, prefix: "b"))
+        let offerIndex = 6
+
+        let items = ToolFoldAdapter.plan(turn)
+
+        let groups = items.compactMap { item -> ToolGroup? in
+            if case .group(let g) = item { return g } else { return nil }
+        }
+        XCTAssertEqual(groups.count, 2, "the calls before and after it fold on their own: \(items)")
+        for group in groups {
+            XCTAssertFalse(group.memberIndices.contains(offerIndex), "the offered command is inside a group: \(group.memberIndices)")
+        }
+        XCTAssertTrue(items.contains { if case .block(offerIndex) = $0 { return true } else { return false } },
+                      "the offered command is rendered as itself: \(items)")
+    }
+
+    // The answer of an offered command's call ({ok, offer_id, expires_at}) belongs to the card: it is not drawn.
+
+    private func offerCall(id: String = "toolu_offer", parent: String? = nil,
+                           name: String = "mcp__nostromo__nostromo_offer_command") -> TurnBlock {
+        F.call(name, id: id, summary: "git status", full: F.jsonInput(["command": "git status"]), parent: parent)
+    }
+
+    func testTheOkResultOfATopLevelOfferedCommandCallIsHidden() {
+        for name in Self.offerToolNames {
+            let turn = F.turn([offerCall(name: name), F.result("{\"ok\":true}", id: "toolu_offer")])
+
+            XCTAssertEqual(ToolFoldAdapter.foldBlock(turn.blocks[1], at: 1, in: turn), .hidden, name)
+        }
+    }
+
+    func testTheErrorResultOfAnOfferedCommandCallStaysVisible() {
+        let turn = F.turn([offerCall(), F.result("refused", id: "toolu_offer", isError: true)])
+
+        XCTAssertEqual(ToolFoldAdapter.foldBlock(turn.blocks[1], at: 1, in: turn),
+                       .toolResult(FoldResult(toolUseId: "toolu_offer", isError: true)))
+    }
+
+    func testTheResultOfABashCallStaysAnOrdinaryResult() {
+        let turn = F.turn([F.call("Bash", id: "toolu_bash", summary: "git status"), F.result("clean", id: "toolu_bash")])
+
+        XCTAssertEqual(ToolFoldAdapter.foldBlock(turn.blocks[1], at: 1, in: turn),
+                       .toolResult(FoldResult(toolUseId: "toolu_bash")))
+    }
+
+    func testTheResultOfASubagentsOfferedCommandCallStaysAnOrdinaryResult() {
+        let turn = F.turn([offerCall(id: "toolu_sub_offer", parent: "toolu_agent"),
+                           F.result("{\"ok\":true}", id: "toolu_sub_offer", parent: "toolu_agent")])
+
+        XCTAssertEqual(ToolFoldAdapter.foldBlock(turn.blocks[1], at: 1, in: turn),
+                       .toolResult(FoldResult(toolUseId: "toolu_sub_offer", parentId: "toolu_agent")))
+    }
+
+    func testAResultWhoseOfferedCommandCallIsNotInTheTurnStaysAnOrdinaryResult() {
+        let turn = F.turn([F.result("{\"ok\":true}", id: "toolu_offer")])
+
+        XCTAssertEqual(ToolFoldAdapter.foldBlock(turn.blocks[0], at: 0, in: turn),
+                       .toolResult(FoldResult(toolUseId: "toolu_offer")))
+    }
+
+    func testInATurnWithSeveralOffersOnlyTheOffersOkResultsAreHidden() {
+        let blocks: [TurnBlock] = [
+            offerCall(id: "toolu_offer_a"),
+            offerCall(id: "toolu_offer_b", name: "mcp__nostromo__nostromo.offer_command"),
+            F.call("Bash", id: "toolu_bash", summary: "git status"),
+            offerCall(id: "toolu_offer_c"),
+            F.result("{\"ok\":true}", id: "toolu_offer_a"),
+            F.result("clean", id: "toolu_bash"),
+            F.result("refused", id: "toolu_offer_b", isError: true),
+            F.result("{\"ok\":true}", id: "toolu_offer_c"),
+            F.result("a result nobody asked for", id: "toolu_unknown"),
+            F.result("{\"ok\":true}", id: nil),
+        ]
+        let turn = F.turn(blocks)
+
+        let folded = ToolFoldAdapter.foldBlocks(of: turn)
+
+        XCTAssertEqual(folded.count, blocks.count)
+        XCTAssertEqual(folded[4], .hidden, "offer a's ok result")
+        XCTAssertEqual(folded[7], .hidden, "offer c's ok result")
+        XCTAssertEqual(folded[5], .toolResult(FoldResult(toolUseId: "toolu_bash")), "the Bash result stays")
+        XCTAssertEqual(folded[6], .toolResult(FoldResult(toolUseId: "toolu_offer_b", isError: true)), "an offer's error stays")
+        XCTAssertEqual(folded[8], .toolResult(FoldResult(toolUseId: "toolu_unknown")), "a result of no call in the turn stays")
+        XCTAssertEqual(folded[9], .toolResult(FoldResult(toolUseId: nil)), "a result with no id stays")
+        for (index, block) in blocks.enumerated() {
+            XCTAssertEqual(ToolFoldAdapter.foldBlock(block, at: index, in: turn), folded[index], "block \(index) folds alone as it does with the turn")
+        }
+    }
+
+    func testATurnWithManyOffersHidesEveryOkResultAndNoOther() {
+        var blocks: [TurnBlock] = []
+        for i in 0 ..< 60 { blocks.append(offerCall(id: "toolu_offer_\(i)")) }
+        for i in 0 ..< 60 {
+            blocks.append(i % 10 == 3 ? F.result("refused", id: "toolu_offer_\(i)", isError: true)
+                                      : F.result("{\"ok\":true}", id: "toolu_offer_\(i)"))
+        }
+        let turn = F.turn(blocks)
+
+        let folded = ToolFoldAdapter.foldBlocks(of: turn)
+
+        for i in 0 ..< 60 {
+            let expected: FoldBlock = i % 10 == 3 ? .toolResult(FoldResult(toolUseId: "toolu_offer_\(i)", isError: true)) : .hidden
+            XCTAssertEqual(folded[60 + i], expected, "result of offer \(i)")
+        }
+    }
+
+    func testAnOfferedCommandsOkResultCreatesNoItemAndLeavesTheNeighbouringGroupsAlone() {
+        // Bash a0..a2 (a1 fails), the offer and its ok result, Bash b0..b2.
+        let before: [TurnBlock] = [
+            F.call("Bash", id: "a0", summary: "cmd a0"), F.result("output", id: "a0"),
+            F.call("Bash", id: "a1", summary: "cmd a1"), F.result("boom", id: "a1", isError: true),
+            F.call("Bash", id: "a2", summary: "cmd a2"), F.result("output", id: "a2"),
+        ]
+        let after = F.run(3, prefix: "b")
+        let without = F.turn(before + [offerCall()] + after)
+        let with = F.turn(before + [offerCall(), F.result("{\"ok\":true}", id: "toolu_offer")] + after)
+        let offerResultIndex = before.count + 1
+
+        let itemsWithout = ToolFoldAdapter.plan(without)
+        let itemsWith = ToolFoldAdapter.plan(with)
+
+        XCTAssertEqual(itemsWith.count, itemsWithout.count, "the answer adds no item: \(itemsWith)")
+        XCTAssertFalse(itemsWith.contains { if case .block(offerResultIndex) = $0 { return true } else { return false } },
+                       "the answer is drawn as a block: \(itemsWith)")
+        let groups = itemsWith.compactMap { item -> ToolGroup? in
+            if case .group(let g) = item { return g } else { return nil }
+        }
+        XCTAssertEqual(groups.count, 2)
+        for group in groups {
+            XCTAssertFalse(group.memberIndices.contains(offerResultIndex), "the answer is in a group: \(group.memberIndices)")
+        }
+        let failedWithout = ToolFoldAdapter.plan(without).compactMap { item -> Int? in
+            if case .group(let g) = item { return g.failedCount } else { return nil }
+        }
+        XCTAssertEqual(groups.map(\.failedCount), failedWithout, "the answer changes no group's failed count")
+        XCTAssertEqual(groups.map(\.failedCount), [1, 0])
+    }
+
+    func testAnOfferedCommandsErrorResultIsStillDrawn() {
+        let before = F.run(3, prefix: "a")
+        let withError = F.turn(before + [offerCall(), F.result("refused", id: "toolu_offer", isError: true)] + F.run(3, prefix: "b"))
+        let without = F.turn(before + [offerCall()] + F.run(3, prefix: "b"))
+
+        XCTAssertEqual(ToolFoldAdapter.plan(withError).count, ToolFoldAdapter.plan(without).count + 1,
+                       "an error stays visible as it does for any call")
+    }
+
+    func testABashCallInTheSamePlaceIsFoldedWithItsNeighbours() {
+        // The control for the test above: it is the offer, not the position, that keeps the call out of the groups.
+        let turn = F.turn(F.run(3, prefix: "a") + F.run(1, prefix: "m") + F.run(3, prefix: "b"))
+
+        let groups = ToolFoldAdapter.plan(turn).compactMap { item -> ToolGroup? in
+            if case .group(let g) = item { return g } else { return nil }
+        }
+
+        XCTAssertEqual(groups.count, 1)
+        XCTAssertTrue(groups.first?.memberIndices.contains(6) == true)
+    }
+
 }
