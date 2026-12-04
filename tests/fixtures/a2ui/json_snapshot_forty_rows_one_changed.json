@@ -1,0 +1,263 @@
+{
+  "type": "pane_content",
+  "tag": "notes-1",
+  "pane_id": "notes",
+  "content": {
+    "kind": "json_snapshot",
+    "value": {
+      "k00": "value 00",
+      "k01": "value 01",
+      "k02": "value 02",
+      "k03": "value 03",
+      "k04": "value 04",
+      "k05": "value 05",
+      "k06": "value 06",
+      "k07": "value 07",
+      "k08": "value 08",
+      "k09": "value 09",
+      "k10": "value 10",
+      "k11": "value 11",
+      "k12": "value 12",
+      "k13": "value 13",
+      "k14": "value 14",
+      "k15": "value 15",
+      "k16": "value 16",
+      "k17": "value 17, changed",
+      "k18": "value 18",
+      "k19": "value 19",
+      "k20": "value 20",
+      "k21": "value 21",
+      "k22": "value 22",
+      "k23": "value 23",
+      "k24": "value 24",
+      "k25": "value 25",
+      "k26": "value 26",
+      "k27": "value 27",
+      "k28": "value 28",
+      "k29": "value 29",
+      "k30": "value 30",
+      "k31": "value 31",
+      "k32": "value 32",
+      "k33": "value 33",
+      "k34": "value 34",
+      "k35": "value 35",
+      "k36": "value 36",
+      "k37": "value 37",
+      "k38": "value 38",
+      "k39": "value 39"
+    },
+    "interface": {
+      "version": 2,
+      "messages": [
+        {
+          "createSurface": {
+            "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+            "surfaceId": "pane-cef5b37a07a3a04b07ba9fe4514f3d269fa2cf2dbaba737ef51e52c0ec9b02af"
+          },
+          "version": "1.0"
+        },
+        {
+          "updateComponents": {
+            "components": [
+              {
+                "children": {
+                  "componentId": "row",
+                  "path": "/rows"
+                },
+                "component": "List",
+                "id": "root"
+              },
+              {
+                "@catalogId": "https://github.com/thehammer/hudson/catalogs/instruments/v1/catalog.json",
+                "component": "KeyValueRow",
+                "id": "row",
+                "key": {
+                  "@path": "key"
+                },
+                "value": {
+                  "@path": "value"
+                }
+              }
+            ],
+            "surfaceId": "pane-cef5b37a07a3a04b07ba9fe4514f3d269fa2cf2dbaba737ef51e52c0ec9b02af"
+          },
+          "version": "1.0"
+        },
+        {
+          "updateDataModel": {
+            "surfaceId": "pane-cef5b37a07a3a04b07ba9fe4514f3d269fa2cf2dbaba737ef51e52c0ec9b02af",
+            "value": {
+              "rows": [
+                {
+                  "key": "k00",
+                  "value": "value 00"
+                },
+                {
+                  "key": "k01",
+                  "value": "value 01"
+                },
+                {
+                  "key": "k02",
+                  "value": "value 02"
+                },
+                {
+                  "key": "k03",
+                  "value": "value 03"
+                },
+                {
+                  "key": "k04",
+                  "value": "value 04"
+                },
+                {
+                  "key": "k05",
+                  "value": "value 05"
+                },
+                {
+                  "key": "k06",
+                  "value": "value 06"
+                },
+                {
+                  "key": "k07",
+                  "value": "value 07"
+                },
+                {
+                  "key": "k08",
+                  "value": "value 08"
+                },
+                {
+                  "key": "k09",
+                  "value": "value 09"
+                },
+                {
+                  "key": "k10",
+                  "value": "value 10"
+                },
+                {
+                  "key": "k11",
+                  "value": "value 11"
+                },
+                {
+                  "key": "k12",
+                  "value": "value 12"
+                },
+                {
+                  "key": "k13",
+                  "value": "value 13"
+                },
+                {
+                  "key": "k14",
+                  "value": "value 14"
+                },
+                {
+                  "key": "k15",
+                  "value": "value 15"
+                },
+                {
+                  "key": "k16",
+                  "value": "value 16"
+                },
+                {
+                  "key": "k17",
+                  "value": "value 17, changed"
+                },
+                {
+                  "key": "k18",
+                  "value": "value 18"
+                },
+                {
+                  "key": "k19",
+                  "value": "value 19"
+                },
+                {
+                  "key": "k20",
+                  "value": "value 20"
+                },
+                {
+                  "key": "k21",
+                  "value": "value 21"
+                },
+                {
+                  "key": "k22",
+                  "value": "value 22"
+                },
+                {
+                  "key": "k23",
+                  "value": "value 23"
+                },
+                {
+                  "key": "k24",
+                  "value": "value 24"
+                },
+                {
+                  "key": "k25",
+                  "value": "value 25"
+                },
+                {
+                  "key": "k26",
+                  "value": "value 26"
+                },
+                {
+                  "key": "k27",
+                  "value": "value 27"
+                },
+                {
+                  "key": "k28",
+                  "value": "value 28"
+                },
+                {
+                  "key": "k29",
+                  "value": "value 29"
+                },
+                {
+                  "key": "k30",
+                  "value": "value 30"
+                },
+                {
+                  "key": "k31",
+                  "value": "value 31"
+                },
+                {
+                  "key": "k32",
+                  "value": "value 32"
+                },
+                {
+                  "key": "k33",
+                  "value": "value 33"
+                },
+                {
+                  "key": "k34",
+                  "value": "value 34"
+                },
+                {
+                  "key": "k35",
+                  "value": "value 35"
+                },
+                {
+                  "key": "k36",
+                  "value": "value 36"
+                },
+                {
+                  "key": "k37",
+                  "value": "value 37"
+                },
+                {
+                  "key": "k38",
+                  "value": "value 38"
+                },
+                {
+                  "key": "k39",
+                  "value": "value 39"
+                }
+              ]
+            }
+          },
+          "version": "1.0"
+        }
+      ]
+    }
+  },
+  "author": {
+    "tag": "notes-1",
+    "local_only": false
+  }
+}

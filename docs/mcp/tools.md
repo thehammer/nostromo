@@ -473,9 +473,18 @@ is unbound or broadcast (see "A session changes panes in its own focus only" in
 }
 ```
 
-Content can also be `{ "type": "json_snapshot", "value": { ... } }`.
+Content can also be `{ "type": "json_snapshot", "value": { ... } }`. The
+daemon draws it as a list of keys and values (an object's keys in sorted order,
+an array's items by index, nested values written inline; values are plain text,
+markdown and links are not rendered) and keeps it with the pane: devices that
+connect later and the app after a relaunch or a daemon restart show it, until
+the pane is removed, the focus's panes are reset, or other content is set there.
+At most 1 MB of drawn data; over it the call is refused with `too_large` (its
+`detail` names the size and the limit), nothing changes and the pane keeps what
+it showed. The daemon builds the A2UI described interface itself from `value`;
+an `interface` the agent sends is ignored.
 
-**Output**: `{ "ok": true }` or `{ "error": "not_your_focus | unidentified_caller | unknown_view | unknown_pane | not_supported" }`
+**Output**: `{ "ok": true }` or `{ "error": "not_your_focus | unidentified_caller | unknown_view | unknown_pane | too_large | not_supported" }`
 
 Source: `src/mcp/tools/set_pane.rs`
 

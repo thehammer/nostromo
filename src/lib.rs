@@ -1,6 +1,7 @@
 //! Library crate: the daemon, bridge and hook library behind `nostromd`,
 //! `nostromo-mcp-bridge`, `nostromo-activity-hook` and `nostromo-guard`.
 
+pub mod a2ui;
 pub mod activity;
 pub mod agent_bus;
 pub mod agents;
