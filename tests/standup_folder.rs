@@ -1357,12 +1357,16 @@ async fn install_and_read(env: &mut Env, file: &str, as_name: &str) {
     );
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        let seen = env
-            .handle
-            .state()
+        // The digest too: a rewrite with the same outcome is a new state.
+        let state = env.handle.state();
+        let seen = state
             .days
             .iter()
-            .any(|d| d.date == want.date && d.outcome == want.outcome);
+            .any(|d| d.date == want.date && d.outcome == want.outcome)
+            && state
+                .latest
+                .as_ref()
+                .is_none_or(|l| l.date != want.date || l.digest == want.digest);
         if seen {
             break;
         }
