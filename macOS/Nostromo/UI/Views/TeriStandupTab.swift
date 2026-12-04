@@ -242,6 +242,15 @@ final class StandupOutlineNode: NSObject {
 
     var isExpandable: Bool { !children.isEmpty }
 
+    /// How many rows are above this one in the tree (0 for a top-level section). Known before the outline has
+    /// drawn the row, unlike `NSOutlineView.level(forItem:)`, which answers -1 until then.
+    var depth: Int {
+        var count = 0
+        var ancestor = parent
+        while let current = ancestor { count += 1; ancestor = current.parent }
+        return count
+    }
+
     /// The section or item this row stands for (a ticket or detail row stands for its item).
     var selection: StandupSelection? {
         switch kind {
@@ -1157,7 +1166,7 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
 
     func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
         guard let node = item as? StandupOutlineNode else { return 24 }
-        let level = max(0, outlineView.level(forItem: node))
+        let level = node.depth
         let width = textWidth(forLevel: level)
         let id = ObjectIdentifier(node)
         if let cached = heightCache[id], cached.width == width { return cached.height }
@@ -1198,7 +1207,7 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
         guard let node = item as? StandupOutlineNode else { return nil }
         let cell = outlineView.makeView(withIdentifier: StandupRowCell.identifier, owner: self) as? StandupRowCell
             ?? StandupRowCell()
-        cell.configure(node, level: max(0, outlineView.level(forItem: node)))
+        cell.configure(node, level: node.depth)
         return cell
     }
 
