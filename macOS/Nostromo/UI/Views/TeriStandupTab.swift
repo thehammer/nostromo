@@ -444,8 +444,18 @@ final class StandupOutlineView: NSOutlineView {
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
-        if abs(newSize.width - lastWidth) > 0.5 {
-            lastWidth = newSize.width
+        checkWidth()
+    }
+
+    override func layout() {
+        super.layout()
+        checkWidth()
+    }
+
+    private func checkWidth() {
+        let width = bounds.width
+        if abs(width - lastWidth) > 0.5 {
+            lastWidth = width
             onWidthChange?()
         }
     }
@@ -596,6 +606,14 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
     private var wantsTreeFocus = false
     private var heightCache: [ObjectIdentifier: (width: CGFloat, height: CGFloat)] = [:]
     private var shownSignature: String?
+    private let measurer: NSTextField = {
+        let field = NSTextField(wrappingLabelWithString: "")
+        field.lineBreakMode = .byWordWrapping
+        field.maximumNumberOfLines = 0
+        field.cell?.truncatesLastVisibleLine = false
+        field.cell?.usesSingleLineMode = false
+        return field
+    }()
 
     // MARK: Views
 
@@ -668,6 +686,11 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
         render()
         scrollToTop()
         focusTreeIfPossible()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { widthChanged() }
     }
 
     func tabDidShow() {
@@ -1127,10 +1150,10 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
         let width = textWidth(forLevel: level)
         let id = ObjectIdentifier(node)
         if let cached = heightCache[id], cached.width == width { return cached.height }
-        let bounds = node.attributedText(level: level).boundingRect(
-            with: NSSize(width: width, height: .greatestFiniteMagnitude),
-            options: [.usesLineFragmentOrigin, .usesFontLeading])
-        let height = ceil(bounds.height) + 2 * StandupRowCell.verticalInset + 2
+        // Measured by the same kind of cell that draws the row, so its insets and wrapping are the real ones.
+        measurer.attributedStringValue = node.attributedText(level: level)
+        let fitted = measurer.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 100_000)).height ?? 0
+        let height = ceil(fitted) + 2 * StandupRowCell.verticalInset + 2
         heightCache[id] = (width, height)
         return height
     }
