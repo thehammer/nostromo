@@ -2210,6 +2210,7 @@ class AppStore: ObservableObject {
         switch content {
         case .text:           return "text"
         case .jsonSnapshot:   return "jsonSnapshot"
+        case .describedInterface: return "describedInterface"
         case .prList:         return "prList"
         case .loading:        return "loading"
         case .error:          return "error"
