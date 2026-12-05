@@ -2048,6 +2048,9 @@ struct TicketPayload: Decodable, Equatable {
 enum PaneContentWire {
     case text(String)
     case jsonSnapshot(JSONValue)
+    /// A `json_snapshot` whose frame carries the daemon's A2UI `interface`. `value` is kept for the
+    /// native list drawn when the interface cannot be (render failure).
+    case describedInterface(DescribedInterfacePayload, value: JSONValue)
     /// Typed list of PR queue items; rendered by `PerriPRRow`.
     case prList([PrListItemModel])
     /// Transient loading state — agent signals it is refreshing this pane.
@@ -2173,7 +2176,7 @@ struct TerminalPlaceholder: Decodable, Equatable {
 
 extension PaneContentWire: Decodable {
     private enum CodingKeys: String, CodingKey {
-        case kind, text, value, items, message
+        case kind, text, value, items, message, interface
     }
 
     init(from decoder: Decoder) throws {
@@ -2185,6 +2188,13 @@ extension PaneContentWire: Decodable {
             self = .text(t)
         case "json_snapshot":
             let raw = (try? c.decode(JSONValue.self, forKey: .value)) ?? .object([:])
+            if c.contains(.interface) {
+                if let payload = try? c.decode(DescribedInterfacePayload.self, forKey: .interface) {
+                    self = .describedInterface(payload, value: raw)
+                    break
+                }
+                wireLog.debug("json_snapshot interface did not decode; drawing the native list")
+            }
             self = .jsonSnapshot(raw)
         case "pr_list":
             let items = (try? c.decode([PrListItemModel].self, forKey: .items)) ?? []
@@ -2248,6 +2258,9 @@ extension PaneContentWire: Equatable {
         case (.document(let a), .document(let b)):
             return a == b
         case (.jsonSnapshot(let a), .jsonSnapshot(let b)):
+            return a == b
+        case (.describedInterface(let a, _), .describedInterface(let b, _)):
+            // Version plus messages; the value is derived from the same data the messages carry.
             return a == b
         case (.unknown(let a), .unknown(let b)):
             return a == b

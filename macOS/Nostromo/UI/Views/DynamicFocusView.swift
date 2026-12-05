@@ -480,6 +480,12 @@ final class DynamicFocusView: NSView {
             let wrapper = PaneContentNSView()
             wrapper.paneId = paneId
             wrapper.focusTag = focus.sessionTag
+            wrapper.windowId = windowId
+            wrapper.reportDrawn = { tag, paneId, windowId, version, errors in
+                AppStore.shared.client.reportDescribedInterfaceDrawn(
+                    tag: tag, paneId: paneId, windowId: windowId, version: version, errors: errors)
+            }
+            wrapper.connectionPublisher = AppStore.shared.client.connected.eraseToAnyPublisher()
             // Wire pr_list row actions through AppStore so the existing
             // PerriState load path fires (D2: reuse existing PerriAction path).
             // The click pins the PR for this focus only and opens nothing.
@@ -1011,6 +1017,7 @@ final class DynamicFocusView: NSView {
         switch content {
         case .text:           return "text"
         case .jsonSnapshot:   return "jsonSnapshot"
+        case .describedInterface: return "describedInterface"
         case .prList:         return "prList"
         case .loading:        return "loading"
         case .error:          return "error"
@@ -1304,6 +1311,26 @@ final class PaneContentNSView: NSView {
     /// diagnostics-only identity, never used for rendering decisions. Used
     /// by `currentMeasurements()` and by "Copy pane diagnostics" (D1/D2).
     var paneId: String = ""
+    /// Set by `DynamicFocusView.makeLeafView`: the window id `RenderedShape` carries.
+    var windowId: String = ""
+    /// Sends a described-interface drawn report: `(tag, paneId, windowId, version, errors)`.
+    /// Injected by `makeLeafView` (the daemon client); tests inject a recorder.
+    var reportDrawn: ((String, String, String, UInt64, Int) -> Void)?
+    /// Connection state; a change to connected sends the latest drawn report again, because the
+    /// daemon drops reports with their connection. Injected by `makeLeafView`.
+    var connectionPublisher: AnyPublisher<Bool, Never>? {
+        didSet {
+            connectionCancellable = connectionPublisher?
+                .removeDuplicates()
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] connected in
+                    if connected { self?.resendDrawnReport() }
+                }
+        }
+    }
+    private var connectionCancellable: AnyCancellable?
+    /// The latest `(version, errors)` reported for this pane; nil when none is current.
+    private var lastDrawnReport: (version: UInt64, errors: Int)?
     /// Set by `DynamicFocusView.makeLeafView` right after construction — the
     /// focus tag (e.g. "perri", "mother") this pane belongs to, purely for
     /// the operator-facing diagnostics report.
@@ -1312,6 +1339,21 @@ final class PaneContentNSView: NSView {
     }
 
     private var pinCancellable: AnyCancellable?
+
+    /// The described interface's renderer state for this pane, for tests.
+    var describedInterfaceModel: DescribedInterfaceModel { model.describedInterface }
+
+    /// A version of the described interface is on screen with `errors` counted: report it. Called
+    /// from the view's `onDrawn` (once per applied version), so "drawn" means drawn.
+    func noteDrawn(version: UInt64, errors: Int) {
+        lastDrawnReport = (version, errors)
+        reportDrawn?(focusTag, paneId, windowId, version, errors)
+    }
+
+    private func resendDrawnReport() {
+        guard let report = lastDrawnReport else { return }
+        reportDrawn?(focusTag, paneId, windowId, report.version, report.errors)
+    }
 
     /// Keep `model.selectedPR` equal to the PR this pane's focus is reviewing
     /// (its pin, from `perri_state`), so a `pr_list` here highlights the row
@@ -1410,6 +1452,9 @@ final class PaneContentNSView: NSView {
         hosting.translatesAutoresizingMaskIntoConstraints = false
         hosting.appearance = NSAppearance(named: .darkAqua)
         addSubview(hosting)
+        model.onDescribedInterfaceDrawn = { [weak self] version, errors in
+            self?.noteDrawn(version: version, errors: errors)
+        }
         NSLayoutConstraint.activate([
             hosting.topAnchor.constraint(equalTo: topAnchor),
             hosting.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -1515,6 +1560,13 @@ final class PaneContentNSView: NSView {
         let changed = content != currentContent
         log.debug("PaneContentNSView.update pane content changed=\(changed, privacy: .public)")
         if changed {
+            // Frames are applied in the order the daemon connection delivers them; no reordering here.
+            if case .describedInterface(let payload, _) = content {
+                model.describedInterface.apply(payload)
+            } else if case .describedInterface = currentContent {
+                model.describedInterface.clear()
+                lastDrawnReport = nil
+            }
             model.content = content
             currentContent = content
             // A content change means whatever unhealthy verdict was
