@@ -526,6 +526,19 @@ fn every_card_frame_is_withheld_from_every_network_trust() {
         classify_server_msg(&msg),
         nostromo::ipc::peer::ServerClass::ActCard("t")
     ));
+    // A work host never publishes a card, an approvals gate or the switch.
+    let state_msg = ServerMsg::DeviceApprovalsState {
+        request_id: None,
+        enabled: true,
+        error: None,
+    };
+    for frame in [&msg, &state_msg] {
+        assert!(
+            nostromo::ipc::peer::redact_for_uplink_metadata(frame.clone(), &[7u8; 32], &tags)
+                .is_none(),
+            "{frame:?}"
+        );
+    }
     // The switch's state is local only: never to a network trust either.
     let state = ServerMsg::DeviceApprovalsState {
         request_id: None,

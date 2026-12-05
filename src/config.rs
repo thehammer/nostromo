@@ -2304,3 +2304,84 @@ mod phi_exemption_tests {
         assert!(parse("").phi_exemptions().unwrap().is_empty());
     }
 }
+
+#[cfg(test)]
+mod devices_tests {
+    use super::*;
+
+    fn devices(s: &str) -> DevicesConfig {
+        toml::from_str::<Config>(s).unwrap().devices
+    }
+
+    #[test]
+    fn approvals_from_devices_is_off_unless_it_is_exactly_true() {
+        assert!(!DevicesConfig::default().approvals_from_devices);
+        assert!(!devices("").approvals_from_devices, "an absent key");
+        assert!(!devices("[devices]\n").approvals_from_devices);
+        assert!(devices("[devices]\napprovals_from_devices = true\n").approvals_from_devices);
+        assert!(!devices("[devices]\napprovals_from_devices = false\n").approvals_from_devices);
+        // A bad value warns and stays off; the rest of the file still loads.
+        for bad in ["\"yes\"", "1", "[true]", "{ a = 1 }"] {
+            let cfg =
+                toml::from_str::<Config>(&format!("[devices]\napprovals_from_devices = {bad}\n"));
+            assert!(
+                cfg.is_ok_and(|c| !c.devices.approvals_from_devices),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn writing_the_key_keeps_comments_and_everything_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "# my config\nhost_name = \"kobe\" # the name\n\n[uplink]\nurl = \"ws://p:1\"\n",
+        )
+        .unwrap();
+        write_approvals_from_devices(&path, true).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# my config"), "{text}");
+        assert!(text.contains("# the name"), "{text}");
+        assert!(text.contains("url = \"ws://p:1\""), "{text}");
+        assert!(text.contains("approvals_from_devices = true"), "{text}");
+        assert!(
+            toml::from_str::<Config>(&text)
+                .unwrap()
+                .devices
+                .approvals_from_devices
+        );
+        write_approvals_from_devices(&path, false).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("approvals_from_devices = false") && text.contains("# my config"));
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_is_refused_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let junk = "this is [not toml";
+        std::fs::write(&path, junk).unwrap();
+        assert!(write_approvals_from_devices(&path, true).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), junk);
+    }
+
+    #[test]
+    fn a_missing_file_is_created_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("config.toml");
+        write_approvals_from_devices(&path, true).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(
+            toml::from_str::<Config>(&std::fs::read_to_string(&path).unwrap())
+                .unwrap()
+                .devices
+                .approvals_from_devices
+        );
+    }
+}

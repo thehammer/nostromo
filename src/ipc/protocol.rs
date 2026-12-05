@@ -12184,6 +12184,103 @@ mod act_send_wire_tests {
     }
 
     #[test]
+    fn the_approve_verb_and_the_switch_frames_round_trip_under_their_wire_names() {
+        let approve = round_trip_client(ClientMsg::DeviceActApprove {
+            host: "kobe".into(),
+            tag: "cody-1".into(),
+            card_id: "c".repeat(43),
+            card_digest: "d".repeat(43),
+            nonce: "n".repeat(22),
+            answer: DeviceApproveAnswer::AllowOnce,
+            proof: proof(),
+        });
+        assert_eq!(approve["type"], "device_act_approve");
+        assert_eq!(approve["answer"], "allow_once");
+        // An answer from the future (or one that must not exist) decodes `unknown`.
+        for wire in ["allow_session", "allow_always", "deny_with_note", "x"] {
+            let mut v = approve.clone();
+            v["answer"] = wire.into();
+            let msg: ClientMsg = serde_json::from_value(v).unwrap();
+            assert!(matches!(
+                msg,
+                ClientMsg::DeviceActApprove {
+                    answer: DeviceApproveAnswer::Unknown,
+                    ..
+                }
+            ));
+        }
+        let set = round_trip_client(ClientMsg::DeviceApprovalsSet {
+            request_id: "r".into(),
+            enabled: true,
+            operator_nonce: Some("n".into()),
+        });
+        assert_eq!(set["type"], "device_approvals_set");
+        let get = round_trip_client(ClientMsg::DeviceApprovalsGet {
+            request_id: "r".into(),
+        });
+        assert_eq!(get["type"], "device_approvals_get");
+        let state = round_trip_server(ServerMsg::DeviceApprovalsState {
+            request_id: None,
+            enabled: false,
+            error: Some(DeviceApprovalsError::SaveFailed),
+        });
+        assert_eq!(state["type"], "device_approvals_state");
+        assert_eq!(state["error"], "save_failed");
+        assert!(state.get("request_id").is_none());
+    }
+
+    #[test]
+    fn an_attach_without_the_flag_is_the_attach_it_always_was() {
+        let plain = round_trip_client(ClientMsg::SessionAttach {
+            tag: "t".into(),
+            host: None,
+            approval_cards: false,
+        });
+        assert_eq!(
+            plain,
+            serde_json::json!({"type": "session_attach", "tag": "t"})
+        );
+        let cards = round_trip_client(ClientMsg::SessionAttach {
+            tag: "t".into(),
+            host: None,
+            approval_cards: true,
+        });
+        assert_eq!(cards["approval_cards"], true);
+        // An older app's attach has no field at all: it decodes with cards off.
+        let old: ClientMsg =
+            serde_json::from_value(serde_json::json!({"type": "session_attach", "tag": "t"}))
+                .unwrap();
+        assert!(matches!(
+            old,
+            ClientMsg::SessionAttach {
+                approval_cards: false,
+                ..
+            }
+        ));
+        // And a gate with no `approvals` is exactly today's gate.
+        let gate = round_trip_server(ServerMsg::SessionDeviceGate {
+            tag: "t".into(),
+            host: None,
+            open: true,
+            approvals: None,
+        });
+        assert_eq!(
+            gate,
+            serde_json::json!({"type": "session_device_gate", "tag": "t", "open": true})
+        );
+    }
+
+    #[test]
+    fn a_frame_type_an_older_primary_does_not_know_does_not_decode() {
+        // What an older primary does with a card: the reply fails to decode and
+        // is dropped (`UplinkSession::read` counts it as junk), never a crash.
+        let card = serde_json::json!({
+            "type": "session_approval_card_from_a_later_daemon", "tag": "t", "card": {}
+        });
+        assert!(serde_json::from_value::<ServerMsg>(card).is_err());
+    }
+
+    #[test]
     fn every_state_and_reason_has_its_snake_case_name() {
         for (s, name) in [
             (ActState::Received, "received"),

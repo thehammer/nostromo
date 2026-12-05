@@ -927,3 +927,138 @@ async fn the_question_verb_still_refuses_a_tool_prompt() {
     assert!(w.is_held(&wire.tool_use_id));
     assert!(w.cli_untouched());
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// the switch (the Mac's "Approvals from devices")
+// ═════════════════════════════════════════════════════════════════════════════
+
+impl App {
+    /// `DeviceApprovalsSet`, answered with the state frame for its request id.
+    async fn set_approvals(&mut self, enabled: bool, nonce: Option<String>) -> ServerMsg {
+        let rid = request_id();
+        self.send(&ClientMsg::DeviceApprovalsSet {
+            request_id: rid.clone(),
+            enabled,
+            operator_nonce: nonce,
+        })
+        .await;
+        self.next_matching("the switch's state", move |m| {
+            matches!(m, ServerMsg::DeviceApprovalsState { request_id: Some(r), .. } if *r == rid)
+        })
+        .await
+    }
+}
+
+fn state_of(m: &ServerMsg) -> (bool, Option<nostromo::ipc::protocol::DeviceApprovalsError>) {
+    match m {
+        ServerMsg::DeviceApprovalsState { enabled, error, .. } => (*enabled, *error),
+        other => panic!("not a state: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn only_the_verified_app_with_its_nonce_changes_the_switch_and_it_is_audited() {
+    use nostromo::ipc::protocol::DeviceApprovalsError as E;
+    let mut w = World::new().await;
+    let switch = Arc::clone(w.sat.server.device_approvals());
+    assert!(!switch.enabled(), "off by default");
+
+    // Without the connection's nonce: refused, nothing changes.
+    let reply = w.app.set_approvals(true, None).await;
+    assert_eq!(state_of(&reply), (false, Some(E::NotOperatorApp)));
+    let reply = w
+        .app
+        .set_approvals(true, Some("a-nonce-that-is-not-its-own".into()))
+        .await;
+    assert_eq!(state_of(&reply), (false, Some(E::NotOperatorApp)));
+    assert!(!switch.enabled());
+
+    // A plain local process, even with the right-looking verb: refused.
+    let mut plain = Rig::unix_at(&w.sat.socket, vec![]).await;
+    plain
+        .send(&ClientMsg::DeviceApprovalsSet {
+            request_id: "plain".into(),
+            enabled: true,
+            operator_nonce: Some(w.app.nonce.clone()),
+        })
+        .await;
+    let reply = plain
+        .next_matching("the refusal", |m| {
+            matches!(m, ServerMsg::DeviceApprovalsState { .. })
+        })
+        .await;
+    assert_eq!(state_of(&reply), (false, Some(E::NotOperatorApp)));
+    assert!(!switch.enabled());
+
+    // A TCP peer of the primary: the network policy refuses the verb.
+    let mut tcp = w.primary.tcp_raw().await;
+    tcp.handshake(&[], vec![], false).await;
+    tcp.send(&ClientMsg::DeviceApprovalsSet {
+        request_id: "tcp".into(),
+        enabled: true,
+        operator_nonce: None,
+    })
+    .await;
+    tcp.sync().await;
+    let frames = tcp.take_all();
+    assert!(
+        !frames
+            .iter()
+            .any(|m| matches!(m, ServerMsg::DeviceApprovalsState { .. })),
+        "{frames:?}"
+    );
+    assert!(!w.primary.server.device_approvals().enabled());
+
+    // The app with its nonce: applied, answered, audited.
+    let nonce = w.app.nonce.clone();
+    let reply = w.app.set_approvals(true, Some(nonce.clone())).await;
+    assert_eq!(state_of(&reply), (true, None));
+    assert!(switch.enabled());
+    let audit = w
+        .sat
+        .broker
+        .audit()
+        .read(
+            chrono::Utc::now() - chrono::Duration::days(1)
+                ..chrono::Utc::now() + chrono::Duration::days(1),
+            &nostromo::approvals::audit::AuditFilter::default(),
+        )
+        .unwrap();
+    assert!(audit.iter().any(|e| matches!(
+        &e.event,
+        nostromo::approvals::audit::Event::DeviceApprovalsSwitched { enabled: true, by }
+            if by == "operator_app"
+    )));
+    // It can be read back, and turned off again.
+    let rid = request_id();
+    w.app
+        .send(&ClientMsg::DeviceApprovalsGet {
+            request_id: rid.clone(),
+        })
+        .await;
+    let got = w
+        .app
+        .next_matching("the state", move |m| {
+            matches!(m, ServerMsg::DeviceApprovalsState { request_id: Some(r), .. } if *r == rid)
+        })
+        .await;
+    assert_eq!(state_of(&got), (true, None));
+    let reply = w.app.set_approvals(false, Some(nonce)).await;
+    assert_eq!(state_of(&reply), (false, None));
+    assert!(!switch.enabled());
+}
+
+#[tokio::test]
+async fn a_switch_that_cannot_be_saved_applies_nothing() {
+    use nostromo::ipc::protocol::DeviceApprovalsError as E;
+    let mut w = World::new().await;
+    let switch = Arc::clone(w.sat.server.device_approvals());
+    // A config path that cannot be written: a directory sits where the file goes.
+    let bad = w.sat.tmp.path().join("config-is-a-dir");
+    std::fs::create_dir_all(bad.join("config.toml")).unwrap();
+    switch.configure(false, Some(bad.join("config.toml")));
+    let nonce = w.app.nonce.clone();
+    let reply = w.app.set_approvals(true, Some(nonce)).await;
+    assert_eq!(state_of(&reply), (false, Some(E::SaveFailed)));
+    assert!(!switch.enabled(), "nothing was applied");
+}
