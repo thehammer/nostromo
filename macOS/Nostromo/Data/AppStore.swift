@@ -57,6 +57,9 @@ class AppStore: ObservableObject {
     /// Whether the last `welcome` advertised `authored_prs_merge_v1`. The Merge button appears only then (and
     /// only with Perri's verdicts: without them it could never be enabled).
     @Published private(set) var authoredPrsMergeSupported = false
+    /// Whether the last `welcome` advertised `authored_prs_ack_v1` (with the hand-off verbs). Mark as handled and the
+    /// acknowledged text on rows appear only then.
+    @Published private(set) var authoredPrsAckSupported = false
     /// Whether the last `welcome` advertised `authored_prs_merge_queue_v1` (with the merge verb). Without it a row that
     /// says it merges through a queue gets no enabled Merge button: the confirmation would say "squash and merge"
     /// about something the daemon enqueues.
@@ -76,6 +79,10 @@ class AppStore: ObservableObject {
             self?.authoredPrsMergeSupported == true && self?.authoredPrsConnection == .connected
         },
         sendMerge: { [weak self] in self?.client.sendAuthoredPrMerge($0) },
+        markHandledSupported: { [weak self] in
+            self?.authoredPrsAckSupported == true && self?.authoredPrsConnection == .connected
+        },
+        sendMarkHandled: { [weak self] in self?.client.sendAuthoredPrMarkHandled($0) },
         mergeTimeout: 45)
     /// The Merge button's confirmation, the merge request and what each row's attempt has come to.
     private(set) lazy var authoredPrMerger = AuthoredPrMerger(transport: authoredPrHandoffTransport)
@@ -805,7 +812,8 @@ class AppStore: ObservableObject {
                                                       notify: self.client.daemonAdvertisesAuthoredPrsNotify,
                                                       perri: self.client.daemonAdvertisesAuthoredPrsPerri,
                                                       merge: self.client.daemonAdvertisesAuthoredPrsMerge,
-                                                      mergeQueue: self.client.daemonAdvertisesAuthoredPrsMergeQueue)
+                                                      mergeQueue: self.client.daemonAdvertisesAuthoredPrsMergeQueue,
+                                                      ack: self.client.daemonAdvertisesAuthoredPrsAck)
                 }
                 // Tells every chip whether the daemon is reachable, and on a new connection
                 // asks for the model catalogue and the per-agent defaults.
@@ -1667,20 +1675,22 @@ class AppStore: ObservableObject {
 
     /// Test seam: a connection came up whose `welcome` did or did not advertise `authored_prs_v1`.
     func daemonConnectedForTesting(authoredPrs supported: Bool, notify: Bool = false, perri: Bool = false,
-                                   merge: Bool = false, mergeQueue: Bool = false) {
+                                   merge: Bool = false, mergeQueue: Bool = false, ack: Bool = false) {
         authoredPrsConnectionStarted(supported: supported, notify: notify, perri: perri, merge: merge,
-                                     mergeQueue: mergeQueue)
+                                     mergeQueue: mergeQueue, ack: ack)
     }
 
     /// Ask the daemon for a full reconcile of the author's PRs now (⟳, ⌘R in the Overview).
     func requestAuthoredPrsRefresh() { authoredPrsRefreshSender() }
 
     private func authoredPrsConnectionStarted(supported: Bool, notify: Bool, perri: Bool = false, merge: Bool = false,
-                                              mergeQueue: Bool = false) {
+                                              mergeQueue: Bool = false, ack: Bool = false) {
         if authoredPrsSupported != supported { authoredPrsSupported = supported }
         if authoredPrsNotifySupported != (supported && notify) { authoredPrsNotifySupported = supported && notify }
         if authoredPrsPerriSupported != (supported && perri) { authoredPrsPerriSupported = supported && perri }
         if authoredPrsMergeSupported != (supported && merge) { authoredPrsMergeSupported = supported && merge }
+        // The ack verb rides with the hand-off verbs, as the daemon advertises them together.
+        if authoredPrsAckSupported != (supported && notify && ack) { authoredPrsAckSupported = supported && notify && ack }
         let queue = supported && merge && mergeQueue
         if authoredPrsMergeQueueSupported != queue { authoredPrsMergeQueueSupported = queue }
         // A daemon that no longer lists PRs cannot clear what it raised: the pills go with the list.
@@ -1697,6 +1707,7 @@ class AppStore: ObservableObject {
         authoredPrsPerriSupported = false
         authoredPrsMergeSupported = false
         authoredPrsMergeQueueSupported = false
+        authoredPrsAckSupported = false
         needsYouCoordinator.setProducer(AuthoredPrNeedsYouProducer.name, items: [])
         authoredPrsConnection = .connected
         authoredPrsRefreshSender = {}

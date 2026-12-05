@@ -1312,17 +1312,22 @@ final class TerminalFitnessTests: XCTestCase {
 
     func testAppControlsTreeAndFindTreatTheStagingDrawerAsOneWithheldEntry() throws {
         let server = try Repo.read(Repo.app.appendingPathComponent("AppControl/AppControlServer.swift"))
-        let code = Repo.codeLines(server).joined(separator: "\n")
-        for function in ["private func node(", "private func matches("] {
+        let ax = try Repo.read(Repo.app.appendingPathComponent("AppControl/AppControlAX.swift"))
+        for (source, function) in [(server, "private func node("), (ax, "static func matches(")] {
+            let code = Repo.codeLines(source).joined(separator: "\n")
             let start = try XCTUnwrap(code.range(of: function), "\(function) not found")
             let rest = code[start.upperBound...]
-            let end = rest.range(of: "private func ")?.lowerBound ?? rest.endIndex
+            let end = rest.range(of: "private func ")?.lowerBound ?? rest.range(of: "\n    /// ")?.lowerBound ?? rest.endIndex
             let text = String(rest[..<end])
-            XCTAssertTrue(text.contains("AppControlAX.isWithheldRoot(v)"), "\(function) must stop at a withheld root (staging drawer, review pane):\n\(text)")
-            XCTAssertTrue(text.contains("AppControlAX.isWithheld(v)"), "\(function) must use the one rule:\n\(text)")
+            XCTAssertTrue(text.contains("isWithheldRoot(v)"), "\(function) must stop at a withheld root (staging drawer, review pane):\n\(text)")
+            XCTAssertTrue(text.contains("isWithheld(v"), "\(function) must use the one rule:\n\(text)")
             XCTAssertTrue(text.contains("withheldText(for: v)"), "\(function) must answer with the fixed text:\n\(text)")
         }
-        XCTAssertTrue(code.contains("if AppControlAX.isWithheld(t) { return o }"), "`ax` must not add view properties for a withheld view")
+        let serverCode = Repo.codeLines(server).joined(separator: "\n")
+        XCTAssertTrue(serverCode.contains("AppControlAX.axTarget("), "`ax` must find its view through the one walker that skips withheld subtrees")
+        XCTAssertTrue(serverCode.contains("AppControlAX.matches("), "`find` must search through AppControlAX.matches")
+        XCTAssertFalse(serverCode.contains("subviews.forEach(walk)") && serverCode.contains("lowercased().contains(needle)"),
+                       "the server must not walk subviews to search by class itself")
     }
 
     /// The behaviour is covered in TerminalScreenAccessTests (`AppControlAX.text(of:)`); this pins that the

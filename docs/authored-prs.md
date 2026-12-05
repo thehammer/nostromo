@@ -249,8 +249,21 @@ untouched, so no pill is raised and nobody is auto-told who would not have been 
 never shipped): `hides_comments` is how many comments newer than the last push the acknowledgement is hiding,
 `hides_threads` how many unresolved threads (the raw count, or 0). Present whenever a current acknowledgement hides
 something, and always while the latest one was by a focus and is still in force (no review with comments since, no
-push since); absent otherwise, so an older client ignores it. `name` is the focus's name, as `told` resolves it. The Mac button
-and row text come in slice 2.
+push since); absent otherwise, so an older client ignores it. `name` is the focus's name, as `told` resolves it.
+
+**The Mac button and row text.** With `authored_prs_ack_v1` advertised and hand-off on, an open, non-draft row in
+Needs you whose reasons include new comments, or unresolved threads nobody acknowledged, gets **Mark as handled**
+immediately left of Tell (`AuthoredPrsPresentation.markHandledButton`; code in `AuthoredPrsViews.swift` and
+`AuthoredPrHandoff.markHandled`). It goes through `HumanGesture.permit` like Tell and Merge, sends one
+`authored_pr_mark_handled` carrying the row's net `new_comments` and raw `unresolved_threads`, and has no
+confirmation or undo (any new reply brings the PR back). A row held only by failing checks or Changes requested,
+or whose threads are already acknowledged, shows no button; neither do Ready, Waiting, Draft, merged or closed rows.
+`changed` shows "This PR changed; look again" on the row, other codes a short code-based line (an unknown code a
+generic one); the daemon's text is never shown. The review line then says what an acknowledgement hides and by
+whom: `1 unresolved (seen)`, `3 comments (seen)`, or `1 unresolved (handled by Cody)` (the focus name's first
+word, cleaned of control and bidi characters, cut in the middle if long); a focus acknowledgement that hides
+nothing shows a quiet `handled by Cody`. The tooltip and VoiceOver label carry how long ago. A daemon without
+`authored_prs_ack_v1` shows no button and no extra text; rows decode and render as before.
 
 *Device caveat.* A paired Act device's message to a focus is not a network-steered session, so that focus's agent
 could call the tool (as it can call `claim_pr`); closing that needs turn-origin tracking and is out of scope.

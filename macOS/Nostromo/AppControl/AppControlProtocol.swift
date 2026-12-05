@@ -241,10 +241,15 @@ enum AppControlHitTest {
 
     /// `windowPoint` is in AppKit window coordinates (bottom-left origin); the
     /// reported frames are top-left-origin window-content rects, as in `tree`.
-    static func report(in window: NSWindow, at windowPoint: NSPoint) -> [String: Any] {
+    static func report(in window: NSWindow, at windowPoint: NSPoint,
+                       allowsSynthetic: Bool = SyntheticInputGate.allowsSynthetic) -> [String: Any] {
         var chain: [[String: Any]] = []
+        // The chain starts at the nearest view app-control may name: under an omitted or withheld view it
+        // stops there and reports that view's nearest ordinary ancestor, so nothing below a withheld root
+        // (a card's outcome, a run's result, a staged command) is named.
         if let content = window.contentView,
-           var view = content.hitTest(content.convert(windowPoint, from: nil)) {
+           let hit = content.hitTest(content.convert(windowPoint, from: nil)),
+           var view = AppControlAX.reportable(hit, allowsSynthetic: allowsSynthetic) {
             let contentHeight = Double(content.bounds.height)
             while true {
                 chain.append(describe(view, in: window, contentHeight: contentHeight))
@@ -259,7 +264,8 @@ enum AppControlHitTest {
             "window": [
                 "isKeyWindow": window.isKeyWindow,
                 "appIsActive": NSApp.isActive,
-                "firstResponder": window.firstResponder.map { String(describing: type(of: $0)) } ?? "none",
+                "firstResponder": AppControlAX.reportableClassName(ofResponder: window.firstResponder,
+                                                                   allowsSynthetic: allowsSynthetic),
             ] as [String: Any],
         ]
     }
