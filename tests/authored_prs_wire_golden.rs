@@ -76,6 +76,7 @@ fn base_row(repo: &str, number: u64, title: &str, group: Group) -> AuthoredPr {
         new_comments: 0,
         unresolved_threads: 0,
         threads_truncated: false,
+        acknowledged: None,
         owner: Owner::unknown(),
         told: None,
         pill: false,
@@ -525,6 +526,16 @@ mod verbs {
                 },
             ),
             (
+                "frame-authored-pr-mark-handled.json",
+                ClientMsg::AuthoredPrMarkHandled {
+                    request_id: "r9".into(),
+                    repo: "thehammer/nostromo".into(),
+                    number: 458,
+                    seen_new_comments: 0,
+                    seen_unresolved_threads: 1,
+                },
+            ),
+            (
                 "frame-authored-pr-unlink.json",
                 ClientMsg::AuthoredPrLink {
                     request_id: "r6".into(),
@@ -590,6 +601,20 @@ mod verbs {
                 ServerMsg::AuthoredPrLinkResult {
                     request_id: "r5".into(),
                     result: AuthoredPrResult::Ok(Done {}),
+                },
+            ),
+            (
+                "frame-authored-pr-mark-handled-result.json",
+                ServerMsg::AuthoredPrMarkHandledResult {
+                    request_id: "r9".into(),
+                    result: AuthoredPrResult::Ok(Done {}),
+                },
+            ),
+            (
+                "frame-authored-pr-mark-handled-result-error.json",
+                ServerMsg::AuthoredPrMarkHandledResult {
+                    request_id: "r9".into(),
+                    result: AuthoredPrResult::err("changed"),
                 },
             ),
             (
@@ -918,6 +943,104 @@ mod conflicts {
                     .prs
                     .iter()
                     .all(|p| !p.conflicts && p.conflicts_checked_at.is_none()));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+// ── Acknowledged threads on a row ────────────────────────────────────────────
+
+mod acknowledged {
+    use super::*;
+    use nostromo::data::authored_prs::links::AckBy;
+
+    const FRAME: &str = "frame-authored-prs-acknowledged.json";
+
+    fn frame() -> ServerMsg {
+        let mut snap = snapshot();
+        let mut by_operator = base_row("thehammer/nostromo", 1, "A change", Group::Ready);
+        by_operator.unresolved_threads = 1;
+        by_operator.acknowledged = Some(Acknowledged {
+            by: AckBy::Operator,
+            name: None,
+            at: at(14, 11, 40),
+            hides_comments: 0,
+            hides_threads: 1,
+        });
+        let mut by_focus = base_row("thehammer/nostromo", 2, "A change", Group::Ready);
+        by_focus.unresolved_threads = 2;
+        by_focus.acknowledged = Some(Acknowledged {
+            by: AckBy::Focus,
+            name: Some("Cody in Nostromo".into()),
+            at: at(14, 11, 50),
+            hides_comments: 3,
+            hides_threads: 2,
+        });
+        let open = base_row("thehammer/nostromo", 3, "A change", Group::NeedsYou);
+        snap.prs = vec![open, by_operator, by_focus];
+        snap.total_open = 3;
+        snap.shown = 3;
+        ServerMsg::AuthoredPrs { snapshot: snap }
+    }
+
+    #[test]
+    fn the_frame_with_acknowledged_rows_matches_its_golden_file_and_round_trips() {
+        let mut want = serde_json::to_string_pretty(&frame()).unwrap();
+        want.push('\n');
+        let path = fixture_path(FRAME);
+        if std::env::var("UPDATE_GOLDEN").as_deref() == Ok("1") {
+            std::fs::write(&path, &want).unwrap();
+            return;
+        }
+        let have = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+            panic!("{FRAME} is missing ({e}); UPDATE_GOLDEN=1 cargo test --test authored_prs_wire_golden")
+        });
+        assert_eq!(have, want, "{FRAME} no longer matches what serde produces");
+        let back: ServerMsg = serde_json::from_str(&have).unwrap();
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(frame()).unwrap()
+        );
+        match back {
+            ServerMsg::AuthoredPrs { snapshot } => {
+                let by = |i: usize| snapshot.prs[i].acknowledged.clone();
+                assert_eq!(by(0), None);
+                assert_eq!(by(1).map(|a| (a.by, a.name)), Some((AckBy::Operator, None)));
+                assert_eq!(
+                    by(2).map(|a| (a.by, a.name)),
+                    Some((AckBy::Focus, Some("Cody in Nostromo".into())))
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The raw count stays on the wire; the field is absent when nothing is
+    /// acknowledged and `name` only for a focus.
+    #[test]
+    fn the_field_is_present_only_where_an_acknowledgement_hides_something() {
+        let v: serde_json::Value = serde_json::to_value(frame()).unwrap();
+        let rows = v["snapshot"]["prs"].as_array().unwrap();
+        assert!(rows[0].get("acknowledged").is_none(), "{}", rows[0]);
+        assert_eq!(rows[1]["unresolved_threads"], 1);
+        assert_eq!(rows[1]["acknowledged"]["by"], "operator");
+        assert_eq!(rows[1]["acknowledged"]["hides_threads"], 1);
+        assert_eq!(rows[1]["acknowledged"]["hides_comments"], 0);
+        assert!(rows[1]["acknowledged"].get("name").is_none());
+        assert_eq!(rows[2]["acknowledged"]["by"], "focus");
+        assert_eq!(rows[2]["acknowledged"]["hides_comments"], 3);
+        assert_eq!(rows[2]["acknowledged"]["name"], "Cody in Nostromo");
+    }
+
+    /// An older client that does not know the field decodes the row without it.
+    #[test]
+    fn a_row_without_the_field_decodes_and_the_existing_golden_has_none() {
+        assert!(!golden_text().contains("acknowledged"));
+        let msg: ServerMsg = serde_json::from_str(&golden_text()).unwrap();
+        match msg {
+            ServerMsg::AuthoredPrs { snapshot } => {
+                assert!(snapshot.prs.iter().all(|p| p.acknowledged.is_none()));
             }
             other => panic!("{other:?}"),
         }

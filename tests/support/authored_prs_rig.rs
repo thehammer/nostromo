@@ -119,6 +119,10 @@ pub struct FakePr {
     pub threads_total: Option<u32>,
     /// `(created, login, typename)`.
     pub comments: Vec<(DateTime<Utc>, String, String)>,
+    /// Reviews that carry inline comments, as `reviews(last: 50)` reports them:
+    /// `(submitted, login, typename, comment count)`. On GitHub a reply in a
+    /// review thread and a new thread each arrive as one of these.
+    pub reviews_with_comments: Vec<(DateTime<Utc>, String, String, u32)>,
     pub committed: DateTime<Utc>,
     pub in_search: bool,
     /// `false`: GraphQL answers `pullRequest: null` (no access, or gone).
@@ -184,6 +188,7 @@ impl FakePr {
             threads: Vec::new(),
             threads_total: None,
             comments: Vec::new(),
+            reviews_with_comments: Vec::new(),
             committed: t0() - chrono::Duration::hours(3),
             in_search: true,
             accessible: true,
@@ -338,6 +343,27 @@ impl FakePr {
     pub fn unresolved_threads(mut self, n: usize) -> Self {
         self.threads = vec![false; n];
         self
+    }
+    /// A review by the human `login` at `at` that carries `count` inline comments.
+    pub fn review_comment_by(mut self, login: &str, at: DateTime<Utc>, count: u32) -> Self {
+        self.reviews_with_comments
+            .push((at, login.into(), "User".into(), count));
+        self
+    }
+    /// The same, by a bot account.
+    pub fn review_comment_by_bot(mut self, login: &str, at: DateTime<Utc>, count: u32) -> Self {
+        self.reviews_with_comments
+            .push((at, login.into(), "Bot".into(), count));
+        self
+    }
+    /// Every thread the PR has is resolved (also usable as
+    /// `fake.edit(repo, n, |p| p.resolve_all_threads())`).
+    pub fn resolve_threads(mut self) -> Self {
+        self.resolve_all_threads();
+        self
+    }
+    pub fn resolve_all_threads(&mut self) {
+        self.threads = vec![true; self.threads.len()];
     }
     pub fn updated(mut self, at: DateTime<Utc>) -> Self {
         self.updated_at = at;
@@ -589,7 +615,9 @@ fn pr_graphql(pr: &FakePr, query: &str) -> Value {
         "comments": {"nodes": pr.comments.iter().map(|(at, l, t)| json!({
             "createdAt": iso(*at), "author": actor(l, t), "body": format!("{CANARY_BODY} {INJECTION}")
         })).collect::<Vec<_>>()},
-        "reviews": {"nodes": []},
+        "reviews": {"nodes": pr.reviews_with_comments.iter().map(|(at, l, t, n)| json!({
+            "submittedAt": iso(*at), "author": actor(l, t), "comments": {"totalCount": n}
+        })).collect::<Vec<_>>()},
     });
     if asks_cross_repo {
         out["isCrossRepository"] = json!(pr.cross_repo);

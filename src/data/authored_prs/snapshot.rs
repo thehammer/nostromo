@@ -10,6 +10,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::links::AckBy;
+
 pub use super::verdicts::Verdict;
 
 pub const MAX_PRS: usize = 100;
@@ -266,6 +268,23 @@ pub struct Told {
     pub at: DateTime<Utc>,
 }
 
+/// A current acknowledgement of this PR: who handled it (`operator`, or a
+/// `focus` by name), when, and what it is hiding from Needs you right now
+/// (comments newer than the last push, unresolved threads). Present whenever
+/// an acknowledgement hides something, and always while the latest one was by
+/// a focus and is still in force; absent otherwise. `unresolved_threads` and
+/// `new_comments` stay the raw counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Acknowledged {
+    pub by: AckBy,
+    /// The focus's name, only for `by: focus`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub at: DateTime<Utc>,
+    pub hides_comments: u32,
+    pub hides_threads: u32,
+}
+
 /// Perri's verdict on this PR, as the row shows it: the newest one for the
 /// current head when there is one, else the newest one for an older head (the
 /// app says "approved an older version"). The note and the full SHA stay in
@@ -304,6 +323,11 @@ pub struct AuthoredPr {
     pub unresolved_threads: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub threads_truncated: bool,
+    /// A current acknowledgement of this PR and what it hides (see
+    /// [`Acknowledged`]). Absent when nothing is hidden and no focus's
+    /// acknowledgement is in force.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledged: Option<Acknowledged>,
     pub owner: Owner,
     /// Who was last told (a notify the user sent); absent when nobody was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -525,6 +549,7 @@ mod tests {
             new_comments: 0,
             unresolved_threads: 0,
             threads_truncated: false,
+            acknowledged: None,
             owner: Owner::unknown(),
             told: None,
             pill: false,
@@ -544,6 +569,7 @@ mod tests {
             "base_ref",
             "details_unavailable",
             "threads_truncated",
+            "acknowledged",
             "told",
             "pill",
             "attention_key",

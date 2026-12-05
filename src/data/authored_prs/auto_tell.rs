@@ -138,6 +138,7 @@ pub fn facts_of(row: &AuthoredPr) -> PrFacts {
         changes_requested,
         new_comments: row.new_comments,
         unresolved_threads: row.unresolved_threads,
+        acknowledged_threads: row.acknowledged.as_ref().map_or(0, |a| a.hides_threads),
         conflicts_base: row.conflicts.then(|| row.base_name.clone()),
     }
 }
@@ -592,6 +593,7 @@ mod tests {
             new_comments: 0,
             unresolved_threads: 0,
             threads_truncated: false,
+            acknowledged: None,
             owner: owned_by_job("j1", "focus-a"),
             told: None,
             pill: true,
