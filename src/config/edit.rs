@@ -33,7 +33,7 @@ pub fn set_keep_awake_enabled(config_path: &Path, enabled: bool) -> Result<()> {
         .as_table_mut()
         .entry("keep_awake")
         .or_insert_with(|| Item::Table(Table::new()));
-    let table = item.as_table_mut().context("keep_awake is not a table")?;
+    let table = item.as_table_mut().context("keep_awake in config.toml is not a [keep_awake] table (an inline table `keep_awake = { .. }` is not supported here)")?;
     table["enabled"] = value(enabled);
     write_doc(config_path, &doc)
 }
@@ -88,5 +88,66 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    /// Everything but `[keep_awake].enabled` survives a switch flip, byte for byte.
+    #[test]
+    fn flipping_the_switch_changes_nothing_but_the_enabled_key() {
+        let with_table = "# top comment\nhost_name = \"kobe\" # inline\n\n\
+            [push]\n# why this relay\nrelay_url = \"https://r\"\n\n\
+            [keep_awake]\n# my note about keep-awake\nenabled = true\n# trailing note\n\n\
+            [other]\nkey = [1, 2]\n";
+        let table_without_enabled =
+            "# top\n[keep_awake]\n# only a comment here\n\n[other]\nk = 1\n";
+        let no_table =
+            "# top comment\nhost_name = \"kobe\"\n\n[push]\n# keep me\nrelay_url = \"https://r\"\n";
+        for (label, before_text) in [
+            ("existing keep_awake with enabled", with_table),
+            ("existing keep_awake without enabled", table_without_enabled),
+            ("no keep_awake table", no_table),
+        ] {
+            for enabled in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("config.toml");
+                std::fs::write(&path, before_text).unwrap();
+                let had_table = before_text.contains("[keep_awake]");
+                set_keep_awake_enabled(&path, enabled).unwrap();
+
+                let after_text = std::fs::read_to_string(&path).unwrap();
+                let mut after: DocumentMut = after_text.parse().unwrap();
+                assert_eq!(
+                    after["keep_awake"]["enabled"].as_bool(),
+                    Some(enabled),
+                    "{label}"
+                );
+                let table = after["keep_awake"].as_table_mut().unwrap();
+                table.remove("enabled");
+                if !had_table {
+                    after.as_table_mut().remove("keep_awake");
+                } else if before_text == table_without_enabled {
+                    // The table was there already; it stays.
+                    assert!(after.contains_key("keep_awake"));
+                }
+                let before: DocumentMut = before_text.parse().unwrap();
+                if before_text == with_table {
+                    // `enabled = true` was removed from the after-document; do
+                    // the same to the before-document to compare the rest.
+                    let mut before = before;
+                    before["keep_awake"]
+                        .as_table_mut()
+                        .unwrap()
+                        .remove("enabled");
+                    assert_eq!(after.to_string(), before.to_string(), "{label}");
+                } else {
+                    assert_eq!(after.to_string(), before.to_string(), "{label}");
+                }
+                for comment in before_text
+                    .lines()
+                    .filter(|l| l.trim_start().starts_with('#'))
+                {
+                    assert!(after_text.contains(comment), "{label}: lost {comment:?}");
+                }
+            }
+        }
     }
 }

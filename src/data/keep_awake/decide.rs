@@ -16,6 +16,9 @@ pub enum Lid {
     Closed,
     /// No lid (a desktop): counts as open.
     None,
+    /// The lid state could not be read: counts as closed (fail toward not
+    /// holding) unless an external display is attached.
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,8 +67,14 @@ pub fn decide(i: &Inputs) -> Decision {
         Reason::Unsupported
     } else if !i.paired {
         Reason::NoDevicePaired
-    } else if i.lid == Lid::Closed && matches!(i.external_displays, Some(0) | None) {
-        Reason::LidClosed
+    } else if matches!(i.lid, Lid::Closed | Lid::Unknown)
+        && matches!(i.external_displays, Some(0) | None)
+    {
+        if i.lid == Lid::Closed {
+            Reason::LidClosed
+        } else {
+            Reason::LidUnknown
+        }
     } else if i.power == Power::Unknown
         || (i.power == Power::Battery && i.battery_percent.is_none())
     {
@@ -148,6 +157,13 @@ mod tests {
             ),
             (
                 Inputs {
+                    lid: Lid::Unknown,
+                    ..base()
+                },
+                Reason::LidUnknown,
+            ),
+            (
+                Inputs {
                     power: Power::Unknown,
                     ..base()
                 },
@@ -220,6 +236,19 @@ mod tests {
         assert_eq!(decide(&closed(Some(1))).reason, Reason::Holding);
         assert_eq!(decide(&closed(Some(0))).reason, Reason::LidClosed);
         assert_eq!(decide(&closed(None)).reason, Reason::LidClosed);
+    }
+
+    #[test]
+    fn an_unreadable_lid_counts_as_closed_unless_a_display_is_attached() {
+        let unknown = |ext| Inputs {
+            lid: Lid::Unknown,
+            external_displays: ext,
+            ..base()
+        };
+        assert_eq!(decide(&unknown(Some(1))).reason, Reason::Holding);
+        assert_eq!(decide(&unknown(Some(0))).reason, Reason::LidUnknown);
+        assert_eq!(decide(&unknown(None)).reason, Reason::LidUnknown);
+        assert!(!decide(&unknown(Some(0))).hold);
     }
 
     #[test]

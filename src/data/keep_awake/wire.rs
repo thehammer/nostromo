@@ -24,6 +24,10 @@ pub enum Reason {
     BatteryLow,
     FactsUnavailable,
     AssertionFailed,
+    /// The lid state could not be read (counts as closed).
+    LidUnknown,
+    /// The service stopped (a panic) and is restarting, or gave up.
+    Stopped,
 }
 
 /// Where the Mac gets its power.

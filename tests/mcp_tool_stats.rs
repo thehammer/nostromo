@@ -128,8 +128,17 @@ async fn diagnostics_omits_keep_awake_without_a_service_and_reports_it_with_one(
             paired: Box::new(|| true),
             broadcast_tx: btx,
             epoch_rx: None,
+            timing: Default::default(),
         },
     ));
+    // The first evaluation runs on the platform thread, after `spawn` returns.
+    for _ in 0..200 {
+        let k = state.keep_awake.as_ref().unwrap().state();
+        if k.reason != nostromo::data::keep_awake::wire::Reason::FactsUnavailable {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     let diag = dispatch_json("nostromo.get_daemon_diagnostics", &state).await;
     assert_eq!(
         diag["keep_awake"],

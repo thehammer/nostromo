@@ -88,7 +88,15 @@ async fn env(verifier: FakePeerVerifier, config_path_is_a_directory: bool) -> En
         paired: Box::new(|| true),
         broadcast_tx: server.tx.clone(),
         epoch_rx: None,
+        timing: Default::default(),
     });
+    // The first evaluation runs on the platform thread, after `spawn` returns.
+    for _ in 0..200 {
+        if handle.state().reason != Reason::FactsUnavailable {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     session_mgr
         .lock()
         .unwrap()
@@ -219,6 +227,63 @@ fn the_state_frame_matches_its_golden_and_round_trips() {
     assert_eq!(serde_json::to_value(&msg).unwrap(), golden);
     let back: ServerMsg = serde_json::from_value(golden).unwrap();
     assert!(matches!(back, ServerMsg::KeepAwakeState { .. }));
+}
+
+#[test]
+fn every_reason_has_its_snake_case_wire_name_and_round_trips() {
+    // The match is exhaustive on purpose: a new reason must be given a wire
+    // name here before this compiles.
+    fn wire_name(r: Reason) -> &'static str {
+        match r {
+            Reason::Holding => "holding",
+            Reason::SwitchedOff => "switched_off",
+            Reason::Unsupported => "unsupported",
+            Reason::NoDevicePaired => "no_device_paired",
+            Reason::LidClosed => "lid_closed",
+            Reason::BatteryLow => "battery_low",
+            Reason::FactsUnavailable => "facts_unavailable",
+            Reason::AssertionFailed => "assertion_failed",
+            Reason::LidUnknown => "lid_unknown",
+            Reason::Stopped => "stopped",
+        }
+    }
+    let all = [
+        Reason::Holding,
+        Reason::SwitchedOff,
+        Reason::Unsupported,
+        Reason::NoDevicePaired,
+        Reason::LidClosed,
+        Reason::BatteryLow,
+        Reason::FactsUnavailable,
+        Reason::AssertionFailed,
+        Reason::LidUnknown,
+        Reason::Stopped,
+    ];
+    for reason in all {
+        let v = serde_json::to_value(reason).unwrap();
+        assert_eq!(v, json!(wire_name(reason)));
+        let back: Reason = serde_json::from_value(v).unwrap();
+        assert_eq!(back, reason);
+    }
+    assert_eq!(
+        serde_json::to_value(Reason::LidUnknown).unwrap(),
+        json!("lid_unknown")
+    );
+    assert_eq!(
+        serde_json::to_value(Reason::Stopped).unwrap(),
+        json!("stopped")
+    );
+
+    let frame = KeepAwakeState {
+        enabled: true,
+        status: Status::NotHolding,
+        reason: Reason::Stopped,
+        power: PowerKind::Unknown,
+        battery_percent: None,
+    };
+    let v = serde_json::to_value(&frame).unwrap();
+    assert_eq!(v["reason"], json!("stopped"));
+    assert_eq!(serde_json::from_value::<KeepAwakeState>(v).unwrap(), frame);
 }
 
 #[test]

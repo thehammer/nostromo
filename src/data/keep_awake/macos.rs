@@ -102,10 +102,13 @@ impl PowerPlatform for MacPower {
         }
     }
 
-    fn release(&self, token: AssertionToken) {
+    fn release(&self, token: AssertionToken) -> Result<(), i32> {
         // SAFETY: the id came from a successful `take`.
-        unsafe {
-            IOPMAssertionRelease(token.0);
+        let rc = unsafe { IOPMAssertionRelease(token.0) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(rc)
         }
     }
 }
@@ -228,22 +231,24 @@ fn dict_i64(dict: CFDictionaryRef, key: &CFString) -> Option<i64> {
     unsafe { CFNumber::wrap_under_get_rule(v as _) }.to_i64()
 }
 
-/// `AppleClamshellState` on `IOPMrootDomain`; absent means no lid.
+/// `AppleClamshellState` on `IOPMrootDomain`. A Mac without the property has
+/// no lid (`None`); anything we could not read at all is `Unknown`, which the
+/// decision treats as closed.
 fn read_lid() -> Lid {
     let name = match CString::new("IOPMrootDomain") {
         Ok(n) => n,
-        Err(_) => return Lid::None,
+        Err(_) => return Lid::Unknown,
     };
     // SAFETY: `IOServiceGetMatchingService` consumes the matching dictionary.
     let svc = unsafe {
         let matching = IOServiceMatching(name.as_ptr());
         if matching.is_null() {
-            return Lid::None;
+            return Lid::Unknown;
         }
         IOServiceGetMatchingService(0, matching)
     };
     if svc == 0 {
-        return Lid::None;
+        return Lid::Unknown;
     }
     let key = CFString::from_static_string("AppleClamshellState");
     // SAFETY: Copy rule: owned, released below.
@@ -264,7 +269,7 @@ fn read_lid() -> Lid {
             Lid::Open
         }
     } else {
-        Lid::None
+        Lid::Unknown
     };
     unsafe { CFRelease(value) };
     lid

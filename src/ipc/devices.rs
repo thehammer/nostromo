@@ -501,9 +501,11 @@ impl DeviceRegistry {
     /// Is there at least one record that is not revoked (a phone, an iPad or
     /// a satellite)?
     pub fn has_active_device(&self) -> bool {
+        // Called from the keep-awake service every tick: a lock another task
+        // poisoned must not take the service down. Read the data as it stands.
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .devices
             .iter()
             .any(|d| d.active())

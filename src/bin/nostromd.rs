@@ -844,6 +844,7 @@ async fn main() -> Result<()> {
             paired,
             broadcast_tx: broadcast_tx.clone(),
             epoch_rx: device_registry.as_ref().map(|r| r.subscribe_epoch()),
+            timing: Default::default(),
         });
         session_mgr
             .lock()

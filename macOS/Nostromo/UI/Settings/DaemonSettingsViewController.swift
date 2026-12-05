@@ -8,7 +8,7 @@ struct KeepAwakeState: Equatable {
     enum Status: Equatable { case holding, notHolding }
     enum Reason: Equatable {
         case holding, switchedOff, unsupported, noDevicePaired, lidClosed, batteryLow
-        case factsUnavailable, assertionFailed, unknown
+        case factsUnavailable, assertionFailed, lidUnknown, stopped, unknown
 
         init(wire: String?) {
             switch wire {
@@ -20,6 +20,8 @@ struct KeepAwakeState: Equatable {
             case "battery_low":        self = .batteryLow
             case "facts_unavailable":  self = .factsUnavailable
             case "assertion_failed":   self = .assertionFailed
+            case "lid_unknown":        self = .lidUnknown
+            case "stopped":            self = .stopped
             default:                   self = .unknown
             }
         }
@@ -80,7 +82,13 @@ func keepAwakeLine(_ state: KeepAwakeState) -> String {
     case .factsUnavailable:
         return "Not keeping awake: power state unreadable"
     case .assertionFailed:
+        // A refused release leaves the assertion held: say what is true.
+        if state.status == .holding { return "Still keeping awake: macOS would not release it (trying again)" }
         return "Not keeping awake: macOS refused the request"
+    case .lidUnknown:
+        return "Not keeping awake: the lid state could not be read"
+    case .stopped:
+        return "Not keeping awake: the keep-awake service stopped (it restarts itself; restart Nostromo if this stays)"
     case .unknown:
         return "Not keeping awake"
     }
@@ -98,20 +106,27 @@ struct KeepAwakePresentation: Equatable {
     var switchEnabled: Bool
     var switchOn: Bool
     var line: String
+    /// Shown under the switch after the daemon could not save a change, until the next successful one.
+    var errorLine: String?
 
-    static func make(link: KeepAwakeLink, state: KeepAwakeState?) -> KeepAwakePresentation {
+    static let saveFailedLine = "Could not save this setting: the config file could not be written"
+
+    static func make(link: KeepAwakeLink, state: KeepAwakeState?, saveFailed: Bool = false) -> KeepAwakePresentation {
+        let errorLine = saveFailed ? saveFailedLine : nil
         switch link {
         case .disconnected:
             return KeepAwakePresentation(switchEnabled: false, switchOn: state?.enabled ?? false,
-                                         line: "Daemon not connected")
+                                         line: "Daemon not connected", errorLine: nil)
         case .oldDaemon:
             return KeepAwakePresentation(switchEnabled: false, switchOn: false,
-                                         line: "Needs a newer Nostromo daemon")
+                                         line: "Needs a newer Nostromo daemon", errorLine: nil)
         case .available:
             guard let state else {
-                return KeepAwakePresentation(switchEnabled: false, switchOn: false, line: "Reading the daemon's state")
+                return KeepAwakePresentation(switchEnabled: false, switchOn: false,
+                                             line: "Reading the daemon's state", errorLine: nil)
             }
-            return KeepAwakePresentation(switchEnabled: true, switchOn: state.enabled, line: keepAwakeLine(state))
+            return KeepAwakePresentation(switchEnabled: true, switchOn: state.enabled,
+                                         line: keepAwakeLine(state), errorLine: errorLine)
         }
     }
 }
@@ -122,9 +137,16 @@ struct KeepAwakePresentation: Equatable {
 final class DaemonSettingsViewController: NSViewController {
     let keepAwakeSwitch = NSSwitch()
     let statusLabel = NSTextField(wrappingLabelWithString: "")
+    let errorLabel = NSTextField(wrappingLabelWithString: "")
+    /// Tells VoiceOver about a change; replaceable so a test can see what was said.
+    var announce: (String) -> Void = { text in
+        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                             userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.low.rawValue])
+    }
 
     private let store: AppStore
     private var cancellable: AnyCancellable?
+    private var lastSpoken: (line: String, error: String?)?
 
     init(store: AppStore = .shared) {
         self.store = store
@@ -142,12 +164,17 @@ final class DaemonSettingsViewController: NSViewController {
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.preferredMaxLayoutWidth = 460
         statusLabel.maximumNumberOfLines = 0
+        errorLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        errorLabel.textColor = .systemRed
+        errorLabel.preferredMaxLayoutWidth = 460
+        errorLabel.maximumNumberOfLines = 0
+        errorLabel.isHidden = true
 
         let title = NSTextField(labelWithString: "Keep this Mac awake for paired devices")
         let row = NSStackView(views: [keepAwakeSwitch, title])
         row.orientation = .horizontal
         row.spacing = 10
-        let column = NSStackView(views: [row, statusLabel])
+        let column = NSStackView(views: [row, statusLabel, errorLabel])
         column.orientation = .vertical
         column.alignment = .leading
         column.spacing = 8
@@ -163,23 +190,32 @@ final class DaemonSettingsViewController: NSViewController {
         ])
         view = container
 
-        cancellable = store.$keepAwakeState.combineLatest(store.$keepAwakeLink)
+        cancellable = store.$keepAwakeState.combineLatest(store.$keepAwakeLink, store.$keepAwakeSaveFailed)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] state, link in self?.render(link: link, state: state) }
+            .sink { [weak self] state, link, failed in self?.render(link: link, state: state, saveFailed: failed) }
         container.layoutSubtreeIfNeeded()
         preferredContentSize = container.fittingSize
     }
 
-    func render(link: KeepAwakeLink, state: KeepAwakeState?) {
-        let shown = KeepAwakePresentation.make(link: link, state: state)
+    func render(link: KeepAwakeLink, state: KeepAwakeState?, saveFailed: Bool = false) {
+        let shown = KeepAwakePresentation.make(link: link, state: state, saveFailed: saveFailed)
         keepAwakeSwitch.isEnabled = shown.switchEnabled
         keepAwakeSwitch.state = shown.switchOn ? .on : .off
         statusLabel.stringValue = shown.line
+        errorLabel.stringValue = shown.errorLine ?? ""
+        errorLabel.isHidden = shown.errorLine == nil
+        // The line describes the switch for VoiceOver (its help text), and a change is announced politely.
+        keepAwakeSwitch.setAccessibilityHelp([shown.line, shown.errorLine].compactMap { $0 }.joined(separator: ". "))
+        // The first render only says what is already there.
+        if let last = lastSpoken, last.line != shown.line || last.error != shown.errorLine {
+            announce([shown.line, shown.errorLine].compactMap { $0 }.joined(separator: ". "))
+        }
+        lastSpoken = (shown.line, shown.errorLine)
     }
 
     @objc private func switchClicked(_ sender: NSSwitch) {
         store.setKeepAwake(enabled: sender.state == .on)
         // Not applied until the daemon says so: show what it last said.
-        render(link: store.keepAwakeLink, state: store.keepAwakeState)
+        render(link: store.keepAwakeLink, state: store.keepAwakeState, saveFailed: store.keepAwakeSaveFailed)
     }
 }
