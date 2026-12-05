@@ -21,6 +21,7 @@
 
 pub mod audit;
 pub mod broker;
+pub mod device;
 pub mod display;
 pub mod guard;
 pub mod persisted;

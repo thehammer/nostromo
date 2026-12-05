@@ -30,6 +30,7 @@ pub mod client;
 pub mod codec;
 mod control_scan;
 pub mod decisions;
+pub mod device_approvals;
 pub mod device_hub;
 pub mod devices;
 pub mod drawn_reports;

@@ -736,6 +736,10 @@ pub enum ServerClass<'a> {
     /// it is off), never to a `Paired`, `Tcp` peer. Only ever written
     /// targeted, never broadcast.
     SatelliteControl,
+    /// An approval card of focus `tag`: never delivered to any peer by
+    /// broadcast, subscription, replay or snapshot, whatever its trust (see
+    /// [`may_receive`]). Only the router's targeted reply path sends it.
+    ActCard(&'a str),
 }
 
 // ── What is NOT gated (read this before trusting the exhaustive matches) ─────
@@ -836,6 +840,13 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         | ServerMsg::Notification { tag, .. }
         | ServerMsg::ActivitySnapshot { tag, .. }
         | ServerMsg::PerriState { tag, .. } => ServerClass::Focus(tag),
+        // A held tool-permission prompt in full, for one accepted Act device:
+        // withheld from every trust on every path (`may_receive` answers false
+        // first). It moves only on the routed-attach reply path to the one
+        // device that asked, which makes its own Act checks.
+        ServerMsg::SessionApprovalCard { tag, .. } => ServerClass::ActCard(tag),
+        // The Mac's "Approvals from devices" switch: the operator app's alone.
+        ServerMsg::DeviceApprovalsState { .. } => ServerClass::LocalOnly,
         // How many permission requests a focus has held for a human: the count
         // and nothing else. A network peer gets it for a non-sensitive focus only.
         ServerMsg::ApprovalPending { tag, .. } => ServerClass::Focus(tag),
@@ -1065,7 +1076,8 @@ pub fn is_sensitive_server_msg(msg: &ServerMsg) -> SensitiveClass {
         | ServerClass::Activity(_)
         | ServerClass::LocalOnly
         | ServerClass::Admin
-        | ServerClass::SatelliteControl => SensitiveClass::NotSensitive,
+        | ServerClass::SatelliteControl
+        | ServerClass::ActCard(_) => SensitiveClass::NotSensitive,
     }
 }
 
@@ -1146,6 +1158,11 @@ pub fn is_refusal(msg: &ServerMsg) -> bool {
 /// or work-derived job, whatever topics it subscribed to (an empty list means
 /// "everything", which must not include these). Runs before topic matching.
 pub fn may_receive(trust: PeerTrust, msg: &ServerMsg, tags: &SensitiveTags) -> bool {
+    // A card is withheld from every trust, local included: it has exactly one
+    // way out, the router's targeted reply to the device that asked.
+    if matches!(classify_server_msg(msg), ServerClass::ActCard(_)) {
+        return false;
+    }
     if !trust.is_network() || is_refusal(msg) {
         return true;
     }
@@ -1180,7 +1197,7 @@ pub fn may_receive(trust: PeerTrust, msg: &ServerMsg, tags: &SensitiveTags) -> b
         ServerClass::Activity(None) => false,
         ServerClass::LocalOnly => false,
         // Local peers always pass (above); a satellite was handled above; any other network peer: no.
-        ServerClass::Admin | ServerClass::SatelliteControl => false,
+        ServerClass::Admin | ServerClass::SatelliteControl | ServerClass::ActCard(_) => false,
     }
 }
 
@@ -1464,8 +1481,14 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         // An answer to a question is a signed action like the others; a device
         // has no verb that answers a tool-permission prompt.
         | ClientMsg::DeviceActAnswer { .. }
+        // An Allow once / Deny of a held tool-permission prompt is a signed
+        // action too: checked on the primary, then by the satellite.
+        | ClientMsg::DeviceActApprove { .. }
         // The Mac's per-focus switch: the satellite's operator app's alone.
         | ClientMsg::FocusDeviceSendSet { .. }
+        // The "Approvals from devices" switch: the same.
+        | ClientMsg::DeviceApprovalsSet { .. }
+        | ClientMsg::DeviceApprovalsGet { .. }
         // A satellite's Device activity log: its operator app's alone.
         | ClientMsg::DeviceActivityQuery { .. }
         // The four push verbs are a paired phone's, scoped to its own device
@@ -1553,7 +1576,10 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::DeviceActStop { .. }
         | ClientMsg::DeviceActStatus { .. }
         | ClientMsg::DeviceActAnswer { .. }
+        | ClientMsg::DeviceActApprove { .. }
         | ClientMsg::FocusDeviceSendSet { .. }
+        | ClientMsg::DeviceApprovalsSet { .. }
+        | ClientMsg::DeviceApprovalsGet { .. }
         | ClientMsg::DeviceActivityQuery { .. }
         | ClientMsg::RegisterPush { .. }
         | ClientMsg::SetPushPrefs { .. }
@@ -2676,6 +2702,7 @@ mod tests {
         let attach = |tag: &str| ClientMsg::SessionAttach {
             tag: tag.into(),
             host: None,
+            approval_cards: false,
         };
         assert!(refuse_for_network(&attach("fred"), &tags));
         assert!(refuse_for_network(&attach("cody-core-1"), &tags));
@@ -3005,6 +3032,7 @@ mod tests {
             ClientMsg::SessionAttach {
                 tag: "x1".into(),
                 host: None,
+                approval_cards: false,
             },
             ClientMsg::SessionDetach {
                 tag: "x1".into(),
@@ -3722,6 +3750,9 @@ mod tests {
             ClientMsg::DeviceActivityQuery { .. } => 120,
             ClientMsg::DeviceActAnswer { .. } => 121,
             ClientMsg::FocusDeviceSendSet { .. } => 122,
+            ClientMsg::DeviceActApprove { .. } => 9001,
+            ClientMsg::DeviceApprovalsSet { .. } => 9002,
+            ClientMsg::DeviceApprovalsGet { .. } => 9003,
             ClientMsg::RunCommandStart { .. } => 123,
             ClientMsg::RunCommandStop { .. } => 124,
             ClientMsg::RunCommandRefusalReport { .. } => 125,
@@ -3867,6 +3898,7 @@ mod tests {
     /// device id, written out independently of the hook (slices 2 and 3 extend it).
     const ACT_DEVICE_VERBS: &[&str] = &[
         "DeviceActAnswer",
+        "DeviceActApprove",
         "DeviceActConfirm",
         "DeviceActSend",
         "DeviceActStatus",
@@ -3963,6 +3995,7 @@ mod tests {
             ClientMsg::SessionAttach {
                 tag: "cody-x".into(),
                 host: None,
+                approval_cards: false,
             },
             ClientMsg::SessionDetach {
                 tag: "cody-x".into(),
@@ -3978,7 +4011,8 @@ mod tests {
         assert!(refuse_for_network(
             &ClientMsg::SessionAttach {
                 tag: "cody-x".into(),
-                host: None
+                host: None,
+                approval_cards: false
             },
             &sensitive
         ));
@@ -5287,6 +5321,7 @@ mod tests {
             repo_is_git: false,
             repo_root: None,
             preview: None,
+            device_nonce: String::new(),
         };
         vec![
             (

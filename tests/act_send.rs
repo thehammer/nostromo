@@ -1349,6 +1349,7 @@ impl World {
         c.send(&ClientMsg::SessionAttach {
             tag: tag.into(),
             host: None,
+            approval_cards: false,
         })
         .await;
         c.next_matching("the transcript snapshot", |m| {
@@ -1364,6 +1365,7 @@ impl World {
         c.send(&ClientMsg::SessionAttach {
             tag: tag.into(),
             host: None,
+            approval_cards: false,
         })
         .await;
         match c

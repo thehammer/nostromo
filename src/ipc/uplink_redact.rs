@@ -760,6 +760,9 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::SessionQuestionState { .. }
         | ServerMsg::SessionApprovalStall { .. }
         | ServerMsg::SessionDeviceGate { .. }
+        // A card and the approvals switch never go to the work path.
+        | ServerMsg::SessionApprovalCard { .. }
+        | ServerMsg::DeviceApprovalsState { .. }
         | ServerMsg::FocusDevicePresence { .. }
         | ServerMsg::FocusDeviceGates { .. }
         | ServerMsg::Hosts { .. }

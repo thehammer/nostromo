@@ -1193,6 +1193,12 @@ pub const FEATURE_TERMINAL_STAGING_ONLY: &str = "terminal_staging_only_v1";
 /// frames, for the verified Mac app only.
 pub const FEATURE_RUN_COMMAND: &str = "run_command_v1";
 
+/// The daemon takes `device_approvals_get` / `device_approvals_set` and sends
+/// `device_approvals_state`: the Mac's "Approvals from devices" switch (verified
+/// Mac app only; `docs/device-approvals.md`). The Mac shows its switch only when
+/// this is present; an older daemon would not know the frames.
+pub const FEATURE_DEVICE_APPROVALS: &str = "device_approvals_v1";
+
 /// An agent offers a local command (`nostromo.offer_command`) the operator runs
 /// with one click on this Mac (`docs/terminal.md`, "Offered commands"): the
 /// `command_offers` frame and `command_offers_set_enabled`, for the verified Mac
@@ -1896,6 +1902,39 @@ pub struct RunInfoWire {
     pub output: RunOutputWire,
 }
 
+/// What a device answers a held tool-permission prompt. Two values only:
+/// never "this session", "always", a note or a stop (those decode `unknown`,
+/// which every check refuses as `malformed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceApproveAnswer {
+    AllowOnce,
+    Deny,
+    #[serde(other)]
+    Unknown,
+}
+
+impl DeviceApproveAnswer {
+    /// The wire name, as it is in the signed body.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AllowOnce => "allow_once",
+            Self::Deny => "deny",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Why `device_approvals_state` carries no new state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceApprovalsError {
+    NotOperatorApp,
+    SaveFailed,
+    #[serde(other)]
+    Unknown,
+}
+
 /// Messages sent from a TUI client to the daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -2059,6 +2098,12 @@ pub enum ClientMsg {
         /// The satellite to ask; absent is this daemon.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
+        /// An Act device that can show and answer a held tool-permission
+        /// prompt asks for its cards and the approvals gate. Only an attach
+        /// with this set can receive either; an older app never sets it and
+        /// sees exactly what it saw before.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        approval_cards: bool,
     },
 
     /// Stop receiving deltas for a session without stopping the child.
@@ -3101,6 +3146,35 @@ pub enum ClientMsg {
         option_index: u32,
         option_label: String,
         proof: crate::ipc::act::ActProof,
+    },
+    /// An Act device's Allow once / Deny of a held tool-permission prompt on
+    /// `host` (kind `approve`; body = `"{card_id}\n{card_digest}\n{answer}\n{nonce}"`).
+    /// Signed over the request, the digest of the exact text shown, the answer
+    /// and a nonce. Handled by the act pre-dispatch hook for a `Paired` peer
+    /// only; checked on the primary, then again by the satellite.
+    DeviceActApprove {
+        host: String,
+        tag: String,
+        /// base64url(SHA-256(request id)), 43 characters.
+        card_id: String,
+        /// The card's digest (43 characters), as the device computed it.
+        card_digest: String,
+        /// The card's nonce (22 characters).
+        nonce: String,
+        answer: DeviceApproveAnswer,
+        proof: crate::ipc::act::ActProof,
+    },
+    /// The Mac's "Approvals from devices" switch (operator app only, with the
+    /// connection's nonce). Answered `DeviceApprovalsState`.
+    DeviceApprovalsSet {
+        request_id: String,
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
+    /// Ask for the switch's state (operator app only). Answered `DeviceApprovalsState`.
+    DeviceApprovalsGet {
+        request_id: String,
     },
     /// The Mac switches device messages on or off for focus `tag` (operator
     /// app only, with the connection's nonce). Answered `FocusDeviceGates`.
@@ -4916,6 +4990,31 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
         open: bool,
+        /// Whether this focus's tool-permission prompts are open to the
+        /// device. Only for an attach with `approval_cards: true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approvals: Option<crate::approvals::device::ApprovalsGate>,
+    },
+    /// Routed attach, satellite to the one requesting Act device: a held
+    /// tool-permission prompt, in full, to answer with a signed
+    /// `device_act_approve`. Never broadcast, subscribed to, replayed or
+    /// published: it moves only on the routed-attach path, to the device that
+    /// asked for cards.
+    SessionApprovalCard {
+        tag: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        card: crate::approvals::device::DeviceApprovalCardWire,
+    },
+    /// The Mac's "Approvals from devices" switch, to the operator app: in reply
+    /// to `device_approvals_get` / `_set` (with its `request_id`) and
+    /// broadcast to the operator app's connections on a change. `LocalOnly`.
+    DeviceApprovalsState {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<DeviceApprovalsError>,
     },
     /// A satellite to its local operator app: the devices (by name) that
     /// are attached to focus `tag` and accepted here. `LocalOnly`; display only.
@@ -5203,6 +5302,7 @@ mod tests {
         round_trip_client(ClientMsg::SessionAttach {
             tag: "fred".into(),
             host: None,
+            approval_cards: false,
         });
         round_trip_client(ClientMsg::SessionDetach {
             tag: "fred".into(),
@@ -8948,6 +9048,7 @@ mod work_wire_tests {
             repo_is_git: false,
             repo_root: None,
             preview: None,
+            device_nonce: String::new(),
         }
     }
 
@@ -9032,6 +9133,7 @@ mod work_wire_tests {
             repo_is_git: false,
             repo_root: None,
             preview: None,
+            device_nonce: String::new(),
         }
     }
 

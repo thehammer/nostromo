@@ -1,0 +1,85 @@
+//! The Mac's **"Approvals from devices"** switch: off by default, and changed
+//! live only by the verified operator app (the Mac app's click, with the
+//! connection's nonce). `[devices] approvals_from_devices` in `config.toml` is
+//! where it lives; a hand edit applies on the next start, like every config key.
+//!
+//! [`DeviceApprovalsSwitch::set`] writes the file **first** and applies the
+//! change only if the write worked, so what the Mac shows is what a restart
+//! keeps. The operator-app connections that asked are told the new state.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+use tokio::sync::mpsc::UnboundedSender;
+
+use super::protocol::{DeviceApprovalsError, ServerMsg};
+
+/// Where the switch's state is sent: a local operator-app connection.
+type FollowerTx = UnboundedSender<ServerMsg>;
+
+#[derive(Default)]
+pub struct DeviceApprovalsSwitch {
+    on: AtomicBool,
+    /// The `config.toml` the switch is written to; `None` (tests): applied in
+    /// memory only.
+    config_path: Mutex<Option<PathBuf>>,
+    followers: Mutex<HashMap<String, FollowerTx>>,
+}
+
+impl DeviceApprovalsSwitch {
+    /// Is the switch on?
+    pub fn enabled(&self) -> bool {
+        self.on.load(Ordering::SeqCst)
+    }
+
+    /// Start-up: the value `config.toml` holds, and the file a live change is
+    /// written to.
+    pub fn configure(&self, enabled: bool, config_path: Option<PathBuf>) {
+        self.on.store(enabled, Ordering::SeqCst);
+        *self.config_path.lock().unwrap() = config_path;
+    }
+
+    /// Switch it, from the verified operator app: the file is written, then the
+    /// change is applied. A failed save applies nothing.
+    pub fn set(&self, enabled: bool) -> Result<(), DeviceApprovalsError> {
+        let path = self.config_path.lock().unwrap().clone();
+        if let Some(path) = path {
+            crate::config::write_approvals_from_devices(&path, enabled)
+                .map_err(|_| DeviceApprovalsError::SaveFailed)?;
+        }
+        self.on.store(enabled, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// An operator-app connection follows the switch from now on.
+    pub fn follow(&self, conn_key: &str, tx: &FollowerTx) {
+        self.followers
+            .lock()
+            .unwrap()
+            .insert(conn_key.to_string(), tx.clone());
+    }
+
+    /// The state frame, in reply to `request_id`.
+    pub fn state(
+        &self,
+        request_id: Option<String>,
+        error: Option<DeviceApprovalsError>,
+    ) -> ServerMsg {
+        ServerMsg::DeviceApprovalsState {
+            request_id,
+            enabled: self.enabled(),
+            error,
+        }
+    }
+
+    /// Tell every following operator-app connection the state now.
+    pub fn announce(&self) {
+        let frame = self.state(None, None);
+        self.followers
+            .lock()
+            .unwrap()
+            .retain(|_, tx| tx.send(frame.clone()).is_ok());
+    }
+}

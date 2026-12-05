@@ -71,6 +71,11 @@ pub struct ApprovalRequestWire {
     /// never changes the options offered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<ApprovalPreviewWire>,
+    /// A device's nonce for this held entry (see `approvals::device`): made when
+    /// the request is first held and never sent in any frame (`serde(skip)`);
+    /// it reaches only a card, through the one builder.
+    #[serde(skip)]
+    pub device_nonce: String,
 }
 
 /// How far a consequence preview got.

@@ -350,6 +350,82 @@ pub fn valid_host_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+/// `[devices]` in `config.toml`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DevicesConfig {
+    /// `approvals_from_devices`: an accepted Act device may Allow once / Deny a
+    /// held tool-permission prompt on this Mac. Off unless it is exactly
+    /// `true`; any other value warns and stays off. The Mac app's Settings
+    /// switch is the person-only way to change it while the daemon runs.
+    #[serde(deserialize_with = "lenient_false")]
+    pub approvals_from_devices: bool,
+}
+
+/// A bool that is `false` for anything else (with a warning that names the key
+/// only, never the value).
+fn lenient_false<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    let value = toml::Value::deserialize(d)?;
+    Ok(match value {
+        toml::Value::Boolean(b) => b,
+        _ => {
+            tracing::warn!("[devices] approvals_from_devices must be true or false: staying off");
+            false
+        }
+    })
+}
+
+/// Write `[devices] approvals_from_devices` to the `config.toml` at `path`,
+/// keeping its comments and everything else. A missing file is created (mode
+/// 0600); a file that does not parse is refused and left as it is. The write
+/// is whole-file and atomic (a temporary file, then a rename).
+pub fn write_approvals_from_devices(path: &Path, enabled: bool) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let existing = match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading config {}", path.display())),
+    };
+    let mut doc: toml_edit::DocumentMut = match &existing {
+        Some(text) => text
+            .parse()
+            .with_context(|| format!("config {} does not parse: not touched", path.display()))?,
+        None => toml_edit::DocumentMut::new(),
+    };
+    let devices = doc
+        .entry("devices")
+        .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()))
+        .as_table_mut()
+        .context("[devices] is not a table")?;
+    devices["approvals_from_devices"] = toml_edit::value(enabled);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(format!(".tmp{}", std::process::id()));
+    let tmp = PathBuf::from(tmp_name);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    // A file that existed keeps its mode.
+    if existing.is_some() {
+        if let Ok(meta) = std::fs::metadata(path) {
+            let _ = std::fs::set_permissions(&tmp, meta.permissions());
+        }
+    }
+    file.write_all(doc.to_string().as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    Ok(())
+}
+
 /// Top-level config struct.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -535,6 +611,9 @@ pub struct Config {
     /// from this file only (no environment variable, MCP tool or network peer
     /// can set one).
     pub qa: QaConfig,
+
+    /// `[devices]`: what a paired device may do on this Mac beyond reading.
+    pub devices: DevicesConfig,
 }
 
 /// `[qa]` in `config.toml`: capabilities that exist for QA only (an agent
@@ -616,6 +695,7 @@ impl Default for Config {
             jira_credentials_path: None,
             terminal: TerminalConfig::default(),
             qa: QaConfig::default(),
+            devices: DevicesConfig::default(),
         }
     }
 }

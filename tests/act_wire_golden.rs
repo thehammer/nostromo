@@ -1998,6 +1998,7 @@ mod slice2 {
                     endings: &[],
                     gate_open: true,
                     host_name: HOST,
+                    cards: None,
                 }),
                 &is_stall,
             );
@@ -2012,6 +2013,7 @@ mod slice2 {
                     )],
                     gate_open: true,
                     host_name: HOST,
+                    cards: None,
                 }),
                 &is_stall,
             );
@@ -2023,6 +2025,7 @@ mod slice2 {
                     endings: &[ended("b1c2d3e4-f5a6-4b7c-9d8e-0f1a2b3c4d5e", "denied")],
                     gate_open: true,
                     host_name: HOST,
+                    cards: None,
                 }),
                 &is_stall,
             );
@@ -2042,6 +2045,7 @@ mod slice2 {
                     endings: &[],
                     gate_open: true,
                     host_name: HOST,
+                    cards: None,
                 }),
                 &is_question,
             );
@@ -2064,6 +2068,7 @@ mod slice2 {
                     endings: &[answered_by_phone],
                     gate_open: true,
                     host_name: HOST,
+                    cards: None,
                 }),
                 &is_question,
             );
@@ -2077,6 +2082,7 @@ mod slice2 {
                     endings: &[],
                     gate_open: false,
                     host_name: HOST,
+                    cards: None,
                 }),
                 &is_gate,
             );

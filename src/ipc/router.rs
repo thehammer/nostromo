@@ -109,7 +109,15 @@ fn without_host(msg: ClientMsg) -> ClientMsg {
         ClientMsg::ActivitySnapshotRequest { tag, .. } => {
             ClientMsg::ActivitySnapshotRequest { tag, host: None }
         }
-        ClientMsg::SessionAttach { tag, .. } => ClientMsg::SessionAttach { tag, host: None },
+        ClientMsg::SessionAttach {
+            tag,
+            approval_cards,
+            ..
+        } => ClientMsg::SessionAttach {
+            tag,
+            host: None,
+            approval_cards,
+        },
         ClientMsg::SessionDetach { tag, .. } => ClientMsg::SessionDetach { tag, host: None },
         other => other,
     }
@@ -121,7 +129,7 @@ fn without_host(msg: ClientMsg) -> ClientMsg {
 /// refused, with the same typed refusal as any focus that stays on its host.
 /// The one place this is decided; `route` itself never looks at trust.
 pub fn refusal_for_trust(trust: PeerTrust, msg: &ClientMsg) -> Option<ServerMsg> {
-    let ClientMsg::SessionAttach { tag, host } = msg else {
+    let ClientMsg::SessionAttach { tag, host, .. } = msg else {
         return None;
     };
     (trust == PeerTrust::Tcp).then(|| ServerMsg::SessionAttachRefused {
@@ -160,6 +168,7 @@ pub fn server_msg_host(msg: &ServerMsg) -> Option<Option<&str>> {
         | ServerMsg::SessionQuestionState { host, .. }
         | ServerMsg::SessionApprovalStall { host, .. }
         | ServerMsg::SessionDeviceGate { host, .. }
+        | ServerMsg::SessionApprovalCard { host, .. }
         | ServerMsg::SessionListResp { host, .. }
         | ServerMsg::FocusListResp { host, .. }
         | ServerMsg::FocusRegistryUpdated { host, .. }
@@ -208,6 +217,7 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::SessionQuestionState { tag, .. }
         | ServerMsg::SessionApprovalStall { tag, .. }
         | ServerMsg::SessionDeviceGate { tag, .. }
+        | ServerMsg::SessionApprovalCard { tag, .. }
         | ServerMsg::SessionExited { tag, .. }
         | ServerMsg::SessionDown { tag, .. }
         | ServerMsg::SessionSummaryUpdate { tag, .. }
@@ -332,6 +342,7 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::DeviceActivity { .. }
         | ServerMsg::FocusDevicePresence { .. }
         | ServerMsg::FocusDeviceGates { .. }
+        | ServerMsg::DeviceApprovalsState { .. }
         | ServerMsg::Hosts { .. }
         | ServerMsg::HostUnavailable { .. }
         | ServerMsg::Gap { .. }
@@ -379,6 +390,9 @@ const NEVER_FROM_SATELLITE: &[&str] = &[
     "session_question_state",
     "session_approval_stall",
     "session_device_gate",
+    // A held tool-permission prompt in full: a reply to one routed attach, to
+    // one Act device; never state a satellite publishes.
+    "session_approval_card",
 ];
 
 /// The administrative classes and the named list. Applied to what a satellite
@@ -387,7 +401,10 @@ const NEVER_FROM_SATELLITE: &[&str] = &[
 fn never_from_satellite(msg: &ServerMsg) -> bool {
     if matches!(
         classify_server_msg(msg),
-        ServerClass::LocalOnly | ServerClass::Admin | ServerClass::SatelliteControl
+        ServerClass::LocalOnly
+            | ServerClass::Admin
+            | ServerClass::SatelliteControl
+            | ServerClass::ActCard(_)
     ) {
         return true;
     }
@@ -481,6 +498,7 @@ pub fn reply_allowed(verb: Verb, msg: &ServerMsg) -> bool {
                 | ServerMsg::SessionQuestionState { .. }
                 | ServerMsg::SessionApprovalStall { .. }
                 | ServerMsg::SessionDeviceGate { .. }
+                | ServerMsg::SessionApprovalCard { .. }
         ),
         Verb::SessionDetach => false,
     }
@@ -503,6 +521,11 @@ pub enum ReplyDrop {
     /// A transcript frame the chat-safe trimming would change: unredacted,
     /// over a cap, or too large.
     NotChatSafe,
+    /// An approval card (or an approvals gate) the requester may not be sent:
+    /// the attach did not ask for cards, the device holds no Act now or is not
+    /// accepted by the host, or the card is not `card_safe`. Counted, never
+    /// described.
+    ApprovalCard,
 }
 
 // ── flood control ─────────────────────────────────────────────────────────────
@@ -626,6 +649,10 @@ struct Outstanding {
     tag: Option<String>,
     /// `None` for a `SessionAttach`, which lives until it is detached.
     expires: Option<Instant>,
+    /// The attach asked for approval cards (`approval_cards: true`).
+    approval_cards: bool,
+    /// The paired device behind the attach.
+    device_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -910,6 +937,13 @@ impl Router {
             return Routed::NotRoutable;
         };
         let tag = tag_of(&msg).map(String::from);
+        let wants_cards = matches!(
+            &msg,
+            ClientMsg::SessionAttach {
+                approval_cards: true,
+                ..
+            }
+        );
         let mut inner = self.inner.lock().unwrap();
         // Forget what has waited too long before counting.
         inner
@@ -981,9 +1015,16 @@ impl Router {
             return Routed::Sent;
         }
 
-        // Re-attaching the same tag reuses the id (and its slot).
+        // Re-attaching the same tag reuses the id (and its slot); what the new
+        // attach asked for replaces what the old one did.
         let id = match (verb, find_attach(&inner)) {
-            (Verb::SessionAttach, Some(existing)) => existing,
+            (Verb::SessionAttach, Some(existing)) => {
+                if let Some(o) = inner.out.get_mut(&existing) {
+                    o.approval_cards = wants_cards;
+                    o.device_id = device_id.map(String::from);
+                }
+                existing
+            }
             _ => {
                 let by_requester = inner
                     .out
@@ -1006,6 +1047,8 @@ impl Router {
                         verb,
                         tag,
                         expires: (verb != Verb::SessionAttach).then(|| now + SINGLE_ANSWER_TTL),
+                        approval_cards: wants_cards,
+                        device_id: device_id.map(String::from),
                     },
                 );
                 id
@@ -1062,6 +1105,48 @@ impl Router {
         tags: &SensitiveTags,
         now: Instant,
     ) -> Result<(), ReplyDrop> {
+        // No hub to ask: no device holds Act, so no card is delivered.
+        self.accept_routed_reply_for(record, id, msg, tags, now, &|_| false, &|_, _| false)
+    }
+
+    /// [`Self::accept_routed_reply`] for a primary that knows its devices:
+    /// `holds_act(device_id)` is whether the device holds Act **now**, and
+    /// `host_accepts(host, device_id)` whether the host's last report accepts
+    /// it. An approval card, and a gate that carries `approvals`, are delivered
+    /// only to a live attach that asked for cards, from a device for which both
+    /// hold, from a personal host, and (a card) `card_safe`; otherwise dropped
+    /// and counted ([`ReplyDrop::ApprovalCard`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn accept_routed_reply_for(
+        &self,
+        record: &SatelliteRecord,
+        id: &str,
+        msg: ServerMsg,
+        tags: &SensitiveTags,
+        now: Instant,
+        holds_act: &dyn Fn(&str) -> bool,
+        host_accepts: &dyn Fn(&str, &str) -> bool,
+    ) -> Result<(), ReplyDrop> {
+        let is_card = matches!(msg, ServerMsg::SessionApprovalCard { .. });
+        let carries_approvals = is_card
+            || matches!(
+                msg,
+                ServerMsg::SessionDeviceGate {
+                    approvals: Some(_),
+                    ..
+                }
+            );
+        // Asked of the hub before any router lock is held.
+        let device_ok = carries_approvals.then(|| {
+            let device = self
+                .inner
+                .lock()
+                .unwrap()
+                .out
+                .get(id)
+                .and_then(|o| o.device_id.clone());
+            device.is_some_and(|d| holds_act(&d) && host_accepts(&record.name, &d))
+        });
         // The chat-safe check redacts and measures the whole frame, so it runs
         // before the lock is taken, and only for a frame that could be
         // delivered (a personal host's reply to a live attach).
@@ -1117,7 +1202,21 @@ impl Router {
                     _ => {}
                 }
             }
-            if !unchanged_by_tcp_outbound(&msg, tags) {
+            if carries_approvals {
+                let asked = entry.verb == Verb::SessionAttach && entry.approval_cards;
+                let safe = match &msg {
+                    ServerMsg::SessionApprovalCard { tag, card, .. } => {
+                        !tags.tag_is_sensitive(tag) && crate::approvals::device::card_safe(card)
+                    }
+                    _ => true,
+                };
+                if !(asked && device_ok == Some(true) && safe) {
+                    return Err(ReplyDrop::ApprovalCard);
+                }
+            }
+            // A card is never rewritten in transit and is withheld from every
+            // trust by `may_receive`: its checks are the ones above.
+            if !is_card && !unchanged_by_tcp_outbound(&msg, tags) {
                 return Err(ReplyDrop::Egress);
             }
             let refusal = matches!(
@@ -1198,6 +1297,7 @@ mod tests {
         ClientMsg::SessionAttach {
             tag: tag.into(),
             host: Some(host.into()),
+            approval_cards: false,
         }
     }
 
@@ -2899,6 +2999,7 @@ mod tests {
         let attach = ClientMsg::SessionAttach {
             tag: "cody-1".into(),
             host: Some("sendai".into()),
+            approval_cards: false,
         };
         match refusal_for_trust(PeerTrust::Tcp, &attach) {
             Some(ServerMsg::SessionAttachRefused { tag, host, reason }) => assert_eq!(

@@ -37,6 +37,18 @@ pub struct ViewInput<'a> {
     pub gate_open: bool,
     /// This Mac's own name, for an answer typed on the Mac.
     pub host_name: &'a str,
+    /// Set only for an attach that asked for approval cards (`approval_cards:
+    /// true`) from a device that may be shown them: the device's kind and
+    /// where [`device_approval_gate`](crate::ipc::uplink) put the focus.
+    /// `None`: exactly the frames an older app is sent.
+    pub cards: Option<CardsInput>,
+}
+
+/// What an attach that asked for approval cards adds to the projection.
+#[derive(Debug, Clone, Copy)]
+pub struct CardsInput {
+    pub device_kind: crate::ipc::devices::DeviceKind,
+    pub gate: crate::approvals::device::ApprovalsGate,
 }
 
 /// `base64url(SHA-256(request_id))`, first 16 characters: the stall's id. The
@@ -87,6 +99,24 @@ pub fn project(input: &ViewInput<'_>) -> Vec<(String, ServerMsg)> {
         ));
     }
 
+    // Cards: only for an attach that asked, and only while the gate is open.
+    if let Some(cards) = input
+        .cards
+        .filter(|c| c.gate == crate::approvals::device::ApprovalsGate::Open)
+    {
+        for wire in input.held.iter().filter(|w| !is_answerable_question(w)) {
+            let card = crate::approvals::device::card_for(cards.device_kind, wire);
+            frames.push((
+                format!("c:{}", card.card_id),
+                ServerMsg::SessionApprovalCard {
+                    tag: tag.clone(),
+                    host: None,
+                    card,
+                },
+            ));
+        }
+    }
+
     let first = input.turns.len().saturating_sub(QUESTION_TURNS);
     for (turn_index, turn) in input.turns.iter().enumerate().skip(first) {
         for (block_index, block) in turn.blocks.iter().enumerate() {
@@ -126,6 +156,7 @@ pub fn project(input: &ViewInput<'_>) -> Vec<(String, ServerMsg)> {
             tag,
             host: None,
             open: input.gate_open,
+            approvals: input.cards.map(|c| c.gate),
         },
     ));
     frames
@@ -264,6 +295,7 @@ fn key_for(msg: &ServerMsg) -> Option<String> {
             ..
         } => Some(format!("q:{turn_id}:{block_index}")),
         ServerMsg::SessionDeviceGate { .. } => Some("gate".to_string()),
+        ServerMsg::SessionApprovalCard { card, .. } => Some(format!("c:{}", card.card_id)),
         _ => None,
     }
 }
@@ -293,6 +325,7 @@ mod tests {
                     tag: "t".into(),
                     host: None,
                     open,
+                    approvals: None,
                 },
             )
         };
@@ -441,6 +474,7 @@ mod tests {
             endings,
             gate_open,
             host_name: HOST,
+            cards: None,
         }
     }
 

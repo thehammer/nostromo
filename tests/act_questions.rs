@@ -1448,6 +1448,7 @@ impl World {
             .send(&ClientMsg::SessionAttach {
                 tag: TAG.into(),
                 host: Some(HOST.into()),
+                approval_cards: false,
             })
             .await;
         self.phone
@@ -1486,6 +1487,7 @@ impl World {
         c.send(&ClientMsg::SessionAttach {
             tag: TAG.into(),
             host: None,
+            approval_cards: false,
         })
         .await;
         c.next_matching("the transcript snapshot", |m| {
@@ -1501,6 +1503,7 @@ impl World {
         c.send(&ClientMsg::SessionAttach {
             tag: TAG.into(),
             host: None,
+            approval_cards: false,
         })
         .await;
         match c
@@ -2472,6 +2475,7 @@ async fn attach_conn(phone: &mut Phone) {
     conn.send(&ClientMsg::SessionAttach {
         tag: TAG.into(),
         host: Some(HOST.into()),
+        approval_cards: false,
     })
     .await;
     conn.next_matching("the transcript snapshot", |m| {
@@ -2616,6 +2620,7 @@ async fn the_new_attach_frames_never_publish_and_never_reach_a_work_host() {
         .send(&ClientMsg::SessionAttach {
             tag: TAG.into(),
             host: Some("mini".into()),
+            approval_cards: false,
         })
         .await;
     let unavailable = phone
