@@ -391,13 +391,12 @@ final class StandupDisplayAndPersistenceTests: XCTestCase {
         XCTAssertTrue(view.outline.isItemExpanded(section))
     }
 
-    func testSpaceOnARowWithNothingToFoldIsStillHandled() throws {
+    func testSpaceOnALeafRowIsStillHandled() throws {
         let (view, _) = makeView()
         show(try F.state("state-f1-today"), in: view)
-        view.select(key: "item:p-1")
-        let node = try XCTUnwrap(view.nodeAt(row: try XCTUnwrap(view.row(forKey: "item:p-1"))))
-        XCTAssertFalse(node.isExpandable)
-        XCTAssertTrue(view.outline.handleKey(spaceKey()))
+        let leaf = try XCTUnwrap((0..<view.outline.numberOfRows).first { !(view.nodeAt(row: $0)?.isExpandable ?? true) })
+        view.outline.selectRowIndexes(IndexSet(integer: leaf), byExtendingSelection: false)
+        XCTAssertTrue(view.outline.handleKey(spaceKey()), "Space never falls through to type-select")
     }
 
     // MARK: Display cleaning
@@ -499,14 +498,14 @@ final class StandupLinkAndPathPolicyTests: XCTestCase {
     }
 
     func testTheDefaultFolderIsTheDaemonsReportsFolderUnderHome() {
-        XCTAssertTrue(StandupLinkPolicy.isInsideReportsFolder(NSHomeDirectory() + "/.claude/standup-reports/x.md"))
-        XCTAssertFalse(StandupLinkPolicy.isInsideReportsFolder(NSHomeDirectory() + "/.claude/x.md"))
+        XCTAssertTrue(StandupLinkPolicy.isInsideReportsFolder(NostromoHome.current.path + "/.claude/standup-reports/x.md"))
+        XCTAssertFalse(StandupLinkPolicy.isInsideReportsFolder(NostromoHome.current.path + "/.claude/x.md"))
     }
 
     func testTheMarkdownTargetIsOfferedOnlyForAFileInsideTheReportsFolder() throws {
-        let inside = NSHomeDirectory() + "/.claude/standup-reports/x.md"
+        let inside = NostromoHome.current.path + "/.claude/standup-reports/x.md"
         let outsides = ["/tmp/standup-2026-12-02.md", "/etc/hosts", "standup-reports/x.md",
-                        NSHomeDirectory() + "/.claude/standup-reports/../x.md"]
+                        NostromoHome.current.path + "/.claude/standup-reports/../x.md"]
 
         func targets(_ path: String) throws -> [WorkOpenTarget] {
             let frame = try F.editLatest(try F.json("state-f1-today")) { $0["md_path"] = path; $0["has_md"] = true }

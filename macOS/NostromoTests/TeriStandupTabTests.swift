@@ -448,7 +448,7 @@ final class TeriStandupTabTests: XCTestCase {
         XCTAssertEqual(opened().first?.label, "Open referral-monitor#923")
 
         var frame = try F.editItem(try todayFrame(), id: "nt-1") { $0["prs"] = [Any]() }
-        let mdPath = NSHomeDirectory() + "/.claude/standup-reports/2026-12-02.md"   // the Markdown target is offered only inside the reports folder
+        let mdPath = NostromoHome.current.path + "/.claude/standup-reports/2026-12-02.md"   // the Markdown target is offered only inside the reports folder
         frame = try F.editLatest(frame) { $0["md_path"] = mdPath; $0["has_md"] = true }
         let bare = try F.decodeState(frame)
         let (detail, openedBare) = detailRig(bare, select: .item(try item("nt-1", in: bare)))
