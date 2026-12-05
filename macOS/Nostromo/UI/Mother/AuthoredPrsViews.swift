@@ -293,6 +293,8 @@ final class AuthoredPrRowView: NSView {
     let toldLabel = plainLabel(font: .systemFont(ofSize: 11), color: AuthoredPrsPalette.muted, truncates: false)
     /// Tell <focus>, Choose focus… or Start a session…: only on a fixable row, and only when the daemon can hand off.
     let tellButton = NSButton()
+    /// Mark as handled, immediately left of Tell: only on a Needs-you row with comments or unacknowledged threads.
+    let markHandledButton = NSButton()
     /// `Perri ✓`: Perri's verdict, never truncated, at the end of the review line.
     let perriLabel = plainLabel(font: .systemFont(ofSize: 11, weight: .semibold), color: AuthoredPrsPalette.muted, truncates: false)
     let conflictsLabel = plainLabel(font: .systemFont(ofSize: 11, weight: .semibold), color: AuthoredPrsPalette.warning, truncates: false)
@@ -315,6 +317,9 @@ final class AuthoredPrRowView: NSView {
     /// Where Tell sits: at the row's edge, or (on a conflicting row) just left of the disabled Merge button.
     private var tellAtEdge = NSLayoutConstraint()
     private var tellBesideMerge = NSLayoutConstraint()
+    /// Where Mark as handled sits: just left of Tell, or at the row's edge when Tell is not shown.
+    private var markBesideTell = NSLayoutConstraint()
+    private var markAtEdge = NSLayoutConstraint()
 
     private(set) var model: AuthoredPrRowModel?
     /// Called with the Mother job id when its link is pressed.
@@ -323,6 +328,8 @@ final class AuthoredPrRowView: NSView {
     var onTell: ((AuthoredPrRowModel) -> Void)?
     /// Called when Merge is pressed (or VoiceOver's Merge action runs).
     var onMerge: ((AuthoredPrRowModel) -> Void)?
+    /// Called when Mark as handled is pressed (the current event is the click).
+    var onMarkHandled: ((AuthoredPrRowModel) -> Void)?
     /// Called when the merge notice's dismiss button is pressed.
     var onDismissMergeNotice: ((AuthoredPrRowModel) -> Void)?
 
@@ -357,6 +364,16 @@ final class AuthoredPrRowView: NSView {
         tellButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         tellButton.setContentHuggingPriority(.required, for: .horizontal)
         tellButton.isHidden = true
+        markHandledButton.bezelStyle = .rounded
+        markHandledButton.controlSize = .small
+        markHandledButton.font = .systemFont(ofSize: 11)
+        markHandledButton.lineBreakMode = .byClipping
+        markHandledButton.target = self
+        markHandledButton.action = #selector(markHandledPressed)
+        markHandledButton.translatesAutoresizingMaskIntoConstraints = false
+        markHandledButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        markHandledButton.setContentHuggingPriority(.required, for: .horizontal)
+        markHandledButton.isHidden = true
 
         perriLabel.setContentCompressionResistancePriority(.init(999), for: .horizontal)
         perriLabel.setContentHuggingPriority(.required, for: .horizontal)
@@ -416,6 +433,7 @@ final class AuthoredPrRowView: NSView {
         addSubview(perriLabel)
         addSubview(conflictsLabel)
         addSubview(tellButton)
+        addSubview(markHandledButton)
         addSubview(mergeButton)
 
         let side = Self.sidePadding, indent = side + Self.detailIndent
@@ -423,6 +441,8 @@ final class AuthoredPrRowView: NSView {
         mergeButtonWidthConstraint = mergeWidth
         tellAtEdge = tellButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -side)
         tellBesideMerge = tellButton.trailingAnchor.constraint(equalTo: mergeButton.leadingAnchor, constant: -8)
+        markBesideTell = markHandledButton.trailingAnchor.constraint(equalTo: tellButton.leadingAnchor, constant: -8)
+        markAtEdge = markHandledButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -side)
         NSLayoutConstraint.activate([
             first.topAnchor.constraint(equalTo: topAnchor, constant: Self.topPadding),
             first.leadingAnchor.constraint(equalTo: leadingAnchor, constant: side),
@@ -452,6 +472,8 @@ final class AuthoredPrRowView: NSView {
 
             tellAtEdge,
             tellButton.centerYAnchor.constraint(equalTo: reviewLabel.centerYAnchor),
+            markHandledButton.centerYAnchor.constraint(equalTo: reviewLabel.centerYAnchor),
+            markAtEdge,
             mergeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -side),
             mergeButton.centerYAnchor.constraint(equalTo: reviewLabel.centerYAnchor),
             mergeWidth,
@@ -517,10 +539,21 @@ final class AuthoredPrRowView: NSView {
             tellButton.isHidden = true
         }
 
+        if let mark = model.markHandledButton {
+            markHandledButton.isHidden = false
+            markHandledButton.title = mark.title
+            markHandledButton.toolTip = mark.title
+            markHandledButton.setAccessibilityLabel(mark.accessibilityLabel)
+            markHandledButton.setAccessibilityIdentifier("authored-pr-mark-handled")
+        } else {
+            markHandledButton.isHidden = true
+        }
+        reviewLabel.toolTip = model.acknowledgedTooltip
+
         configurePerri(model.perriBadge)
         configureConflicts(model.conflictsBadge)
         configureMerge(model.mergeButton)
-        configureNotice(model.mergeNotice)
+        configureNotice(model.mergeNotice ?? model.markHandledNotice)
         // Tell is on a row that needs you, Merge on one that is ready. The one exception is a conflicting row: its
         // Merge is disabled ("Has merge conflicts") and Tell, the way to hand the fix to its agent, sits beside it.
         // Any other model that somehow carries both shows the Merge button only: the view does not trust the model
@@ -529,8 +562,14 @@ final class AuthoredPrRowView: NSView {
         if !mergeButton.isHidden && !tellBesideDisabledMerge { tellButton.isHidden = true }
         tellAtEdge.isActive = !tellBesideDisabledMerge
         tellBesideMerge.isActive = tellBesideDisabledMerge
-        let sideButton: NSButton? = tellBesideDisabledMerge ? tellButton
+        // Mark as handled is on a Needs-you row, Merge on a Ready one: never both. Tell may be absent (no tellable
+        // owner), then Mark as handled takes the row's edge.
+        if !mergeButton.isHidden { markHandledButton.isHidden = true }
+        markBesideTell.isActive = !markHandledButton.isHidden && !tellButton.isHidden
+        markAtEdge.isActive = !markBesideTell.isActive
+        var sideButton: NSButton? = tellBesideDisabledMerge ? tellButton
             : (!mergeButton.isHidden ? mergeButton : (!tellButton.isHidden ? tellButton : nil))
+        if !markHandledButton.isHidden { sideButton = markHandledButton }
         updateTrailingEdge(beside: sideButton)
 
         setAccessibilityElement(true)
@@ -538,6 +577,7 @@ final class AuthoredPrRowView: NSView {
         setAccessibilityLabel(model.accessibilityLabel)
         // The row is one element; its buttons are the children that are elements of their own.
         var children: [Any] = []
+        if !markHandledButton.isHidden { children.append(markHandledButton) }
         if !tellButton.isHidden { children.append(tellButton) }
         if !mergeButton.isHidden { children.append(mergeButton) }
         if !noticeDismissButton.isHidden { children.append(noticeDismissButton) }
@@ -549,8 +589,14 @@ final class AuthoredPrRowView: NSView {
                 return true
             })
         }
-        if model.mergeNotice != nil {
-            actions.append(NSAccessibilityCustomAction(name: "Dismiss merge message") { [weak self] in
+        if model.markHandledButton != nil, !markHandledButton.isHidden {
+            actions.append(NSAccessibilityCustomAction(name: model.markHandledButton?.title ?? "Mark as handled") { [weak self] in
+                self?.markHandledPressed()
+                return true
+            })
+        }
+        if model.mergeNotice != nil || model.markHandledNotice != nil {
+            actions.append(NSAccessibilityCustomAction(name: model.mergeNotice != nil ? "Dismiss merge message" : "Dismiss message") { [weak self] in
                 self?.dismissNoticePressed()
                 return true
             })
@@ -657,6 +703,10 @@ final class AuthoredPrRowView: NSView {
 
     @objc private func tellPressed() {
         if let model { onTell?(model) }
+    }
+
+    @objc private func markHandledPressed() {
+        if let model { onMarkHandled?(model) }
     }
 
     @objc private func mergePressed() {

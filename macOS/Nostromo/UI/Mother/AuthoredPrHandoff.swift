@@ -65,6 +65,10 @@ protocol AuthoredPrHandoffTransport: AnyObject {
     func startSession(repo: String, number: Int, folder: String, agent: String, digest: String,
                       done: @escaping (AuthoredPrAnswer<AuthoredPrStarted>) -> Void)
     func link(repo: String, number: Int, tag: String?, done: @escaping (AuthoredPrAnswer<AuthoredPrDone>) -> Void)
+    /// The daemon advertised `authored_prs_ack_v1` and is connected.
+    var isMarkHandledAvailable: Bool { get }
+    func markHandled(repo: String, number: Int, seenNewComments: Int, seenUnresolvedThreads: Int,
+                     done: @escaping (AuthoredPrAnswer<AuthoredPrDone>) -> Void)
 }
 
 /// The live transport: frames out through the daemon client, answers matched back by request id. A request
@@ -78,6 +82,9 @@ final class AuthoredPrHandoffTransportLive: AuthoredPrHandoffTransport, Authored
     /// The daemon advertised `authored_prs_merge_v1` and the link is up.
     var mergeSupported: () -> Bool
     var sendMerge: (ClientAuthoredPrMerge) -> Void
+    /// The daemon advertised `authored_prs_ack_v1` and the link is up.
+    var markHandledSupported: () -> Bool
+    var sendMarkHandled: (ClientAuthoredPrMarkHandled) -> Void
     let timeout: TimeInterval
     /// How long a merge may wait for its answer: longer than the others, since GitHub's merge can be slow, and a
     /// timeout leaves the person not knowing whether it happened. Defaults to `timeout`.
@@ -93,6 +100,8 @@ final class AuthoredPrHandoffTransportLive: AuthoredPrHandoffTransport, Authored
          sendLink: @escaping (ClientAuthoredPrLink) -> Void,
          mergeSupported: @escaping () -> Bool = { false },
          sendMerge: @escaping (ClientAuthoredPrMerge) -> Void = { _ in },
+         markHandledSupported: @escaping () -> Bool = { false },
+         sendMarkHandled: @escaping (ClientAuthoredPrMarkHandled) -> Void = { _ in },
          mergeTimeout: TimeInterval? = nil) {
         self.timeout = timeout
         self.mergeTimeout = mergeTimeout ?? timeout
@@ -103,10 +112,13 @@ final class AuthoredPrHandoffTransportLive: AuthoredPrHandoffTransport, Authored
         self.sendLink = sendLink
         self.mergeSupported = mergeSupported
         self.sendMerge = sendMerge
+        self.markHandledSupported = markHandledSupported
+        self.sendMarkHandled = sendMarkHandled
     }
 
     var isAvailable: Bool { supported() }
     var isMergeAvailable: Bool { mergeSupported() }
+    var isMarkHandledAvailable: Bool { markHandledSupported() }
 
     /// An answer frame from the daemon.
     func deliver(_ frame: AuthoredPrAnswerFrame) {
@@ -163,6 +175,17 @@ final class AuthoredPrHandoffTransportLive: AuthoredPrHandoffTransport, Authored
             if case .link(_, let answer)? = frame { done(answer) } else { done(.unreachable) }
         }
         sendLink(ClientAuthoredPrLink(requestId: id, repo: repo, number: number, tag: tag))
+    }
+
+    func markHandled(repo: String, number: Int, seenNewComments: Int, seenUnresolvedThreads: Int,
+                     done: @escaping (AuthoredPrAnswer<AuthoredPrDone>) -> Void) {
+        let id = UUID().uuidString
+        register(id) { frame in
+            if case .markHandled(_, let answer)? = frame { done(answer) } else { done(.unreachable) }
+        }
+        sendMarkHandled(ClientAuthoredPrMarkHandled(requestId: id, repo: repo, number: number,
+                                                    seenNewComments: seenNewComments,
+                                                    seenUnresolvedThreads: seenUnresolvedThreads))
     }
 
     /// The Merge verb. A merge answers only for the request it sent: any other kind of frame under its id, a
@@ -528,6 +551,23 @@ final class AuthoredPrHandoff {
         case .tell(let tag): openPreview(model, tag: tag, anchor: anchor)
         case .choose: openPicker(model, anchor: anchor)
         case .start: openStart(model, anchor: anchor)
+        }
+    }
+
+    /// Mark as handled: after the human-gesture check, one request carrying the counts the row showed. `done`
+    /// gets nil when it took, or the words for why not. Sends nothing when the gesture is refused or the daemon
+    /// cannot take it (then `done` is not called).
+    func markHandled(_ model: AuthoredPrRowModel, event: NSEvent?, control: NSView,
+                     done: @escaping (String?) -> Void) {
+        guard transport.isMarkHandledAvailable, let button = model.markHandledButton,
+              permit(event, control, "mark-handled") else { return }
+        transport.markHandled(repo: model.repo, number: model.number, seenNewComments: button.seenNewComments,
+                              seenUnresolvedThreads: button.seenUnresolvedThreads) { answer in
+            switch answer {
+            case .ok: done(nil)
+            case .failed(let code): done(AuthoredPrsHandoffWords.markHandledFailure(code: code))
+            case .unreachable: done(AuthoredPrsHandoffWords.unreachable)
+            }
         }
     }
 

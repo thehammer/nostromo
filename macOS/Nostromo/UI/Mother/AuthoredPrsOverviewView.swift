@@ -218,6 +218,10 @@ final class AuthoredPrsOverviewView: NSView, NSOutlineViewDataSource, NSOutlineV
     /// The daemon advertised `authored_prs_merge_queue_v1`: rows that merge through a queue can be offered "Add to
     /// merge queue" (without it they are shown off, "Update Nostromo to merge into a merge queue").
     private(set) var mergeQueueAvailable = false
+    /// The daemon advertised `authored_prs_ack_v1`: needs-you rows with comments or threads get Mark as handled.
+    private(set) var ackAvailable = false
+    /// Why the last Mark as handled on a row did not take, by row id; dropped on dismissal or when the row's counts move.
+    private var markHandledNotices: [String: (text: String, comments: Int, threads: Int)] = [:]
     /// The Repo and Session pop-ups' selection. It only chooses which rows show: the header total, the pinned
     /// row's pill, the sidebar pills and notifications all read the full snapshot.
     private(set) var filter: AuthoredPrsFilterSelection
@@ -346,6 +350,11 @@ final class AuthoredPrsOverviewView: NSView, NSOutlineViewDataSource, NSOutlineV
         setPerriAvailable(store.authoredPrsPerriSupported)
         setMergeAvailable(store.authoredPrsMergeSupported)
         setMergeQueueAvailable(store.authoredPrsMergeQueueSupported)
+        setAckAvailable(store.authoredPrsAckSupported)
+        store.$authoredPrsAckSupported
+            .dropFirst()
+            .sink { [weak self] supported in self?.setAckAvailable(supported) }
+            .store(in: &cancellables)
         store.$authoredPrsNotifySupported
             .dropFirst()
             .sink { [weak self] supported in self?.setHandoffAvailable(supported) }
@@ -389,6 +398,13 @@ final class AuthoredPrsOverviewView: NSView, NSOutlineViewDataSource, NSOutlineV
     func setMergeQueueAvailable(_ available: Bool) {
         guard available != mergeQueueAvailable else { return }
         mergeQueueAvailable = available
+        rebuildRows()
+    }
+
+    /// The daemon can (or can no longer) acknowledge a PR's comments: rows are rebuilt with or without the button.
+    func setAckAvailable(_ available: Bool) {
+        guard available != ackAvailable else { return }
+        ackAvailable = available
         rebuildRows()
     }
 
@@ -558,7 +574,23 @@ final class AuthoredPrsOverviewView: NSView, NSOutlineViewDataSource, NSOutlineV
                                        handoff: handoffAvailable,
                                        tellable: handoff.map { Set($0.openFocuses().map(\.tag)) },
                                        perri: perriAvailable, merge: mergeAvailable && merger != nil,
-                                       mergeQueue: mergeQueueAvailable, mergeAttempts: merger?.attempts ?? [:])
+                                       mergeQueue: mergeQueueAvailable, markHandled: ackAvailable,
+                                       markHandledNotices: currentMarkHandledNotices(),
+                                       mergeAttempts: merger?.attempts ?? [:])
+    }
+
+    /// The notices still true of their rows: a row whose counts moved has changed, and the old notice is dropped.
+    private func currentMarkHandledNotices() -> [String: String] {
+        var out: [String: String] = [:]
+        for (id, notice) in markHandledNotices {
+            guard let pr = displayed.first(where: { $0.id == id }),
+                  pr.newComments == notice.comments, pr.unresolvedThreads == notice.threads else {
+                markHandledNotices[id] = nil
+                continue
+            }
+            out[id] = notice.text
+        }
+        return out
     }
 
     private func rebuildRows() {
@@ -674,7 +706,11 @@ final class AuthoredPrsOverviewView: NSView, NSOutlineViewDataSource, NSOutlineV
             view.onOpenJob = { [weak self] in self?.onOpenJob($0) }
             view.onTell = { [weak self] model in self?.tell(model) }
             view.onMerge = { [weak self] model in self?.merge(model) }
-            view.onDismissMergeNotice = { [weak self] model in self?.merger?.dismissNotice(rowId: model.id) }
+            view.onMarkHandled = { [weak self] model in self?.markHandled(model) }
+            view.onDismissMergeNotice = { [weak self] model in
+                self?.merger?.dismissNotice(rowId: model.id)
+                if self?.markHandledNotices.removeValue(forKey: model.id) != nil { self?.rebuildRows() }
+            }
             view.configure(model)
             return view
         case .more(let group, let title):
@@ -829,6 +865,18 @@ final class AuthoredPrsOverviewView: NSView, NSOutlineViewDataSource, NSOutlineV
     private func tell(_ model: AuthoredPrRowModel) {
         guard let handoff, let rowView = rowView(forRowId: model.id) else { return }
         handoff.activate(model, anchor: rowView, event: NSApp.currentEvent, control: rowView.tellButton)
+    }
+
+    /// Mark as handled was pressed: one request, after the human-gesture check. A failure becomes the row's notice;
+    /// success needs nothing here, the daemon's next snapshot moves the row.
+    private func markHandled(_ model: AuthoredPrRowModel) {
+        guard let handoff, let rowView = rowView(forRowId: model.id), let button = model.markHandledButton else { return }
+        markHandledNotices[model.id] = nil
+        handoff.markHandled(model, event: NSApp.currentEvent, control: rowView.markHandledButton) { [weak self] failure in
+            guard let self, let failure else { return }
+            self.markHandledNotices[model.id] = (failure, button.seenNewComments, button.seenUnresolvedThreads)
+            self.rebuildRows()
+        }
     }
 
     /// Merge was pressed (or VoiceOver's Merge action ran): open the confirmation, after the human-gesture check.

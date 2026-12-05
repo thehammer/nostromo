@@ -75,6 +75,12 @@ public struct AuthoredPrRowModel: Equatable, Sendable, Identifiable {
     public var mergeNotice: String?
     /// Shown on an open row GitHub reports as conflicting with its base (`authored_prs_conflicts_v1`).
     public var conflictsBadge: AuthoredPrConflictsBadge?
+    /// Mark as handled, beside Tell: only on an open, non-draft Needs-you row with comments or unacknowledged threads.
+    public var markHandledButton: AuthoredPrMarkHandledButton?
+    /// Why the last Mark as handled on this row did not take, until dismissed or the row changes.
+    public var markHandledNotice: String?
+    /// When the acknowledgement was made, as a tooltip for the review line (`Marked handled 5m ago`).
+    public var acknowledgedTooltip: String?
 
     public enum StatusKind: Equatable, Sendable { case passing, failing, pending, none, merged, closed }
 
@@ -99,6 +105,14 @@ public struct AuthoredPrTellButton: Equatable, Sendable {
     public var action: Action
     public var title: String
     public var accessibilityLabel: String
+}
+
+/// Mark as handled: what it says, how VoiceOver names it, and the counts the row showed (echoed to the daemon).
+public struct AuthoredPrMarkHandledButton: Equatable, Sendable {
+    public var title: String
+    public var accessibilityLabel: String
+    public var seenNewComments: Int
+    public var seenUnresolvedThreads: Int
 }
 
 public struct AuthoredPrsGroupModel: Equatable, Sendable, Identifiable {
@@ -250,7 +264,8 @@ public enum AuthoredPrsPresentation {
     public static func groups(_ prs: [AuthoredPr], unfiltered: [AuthoredPr]? = nil, showAll: Set<AuthoredPrGroup> = [],
                               now: Date, timeZone: TimeZone, handoff: Bool = false,
                               tellable: Set<String>? = nil, perri: Bool = false, merge: Bool = false,
-                              mergeQueue: Bool = false,
+                              mergeQueue: Bool = false, markHandled: Bool = false,
+                              markHandledNotices: [String: String] = [:],
                               mergeAttempts: [String: AuthoredPrMergeAttempt] = [:]) -> [AuthoredPrsGroupModel] {
         let chips = repoChips(unfiltered ?? prs)
         return AuthoredPrGroup.displayOrder.compactMap { group in
@@ -263,7 +278,8 @@ public enum AuthoredPrsPresentation {
                 unfilteredCount: unfiltered.map { all in all.filter { $0.group == group }.count },
                 rows: shown.map {
                     row($0, chip: chips[$0.repo] ?? $0.repo, now: now, handoff: handoff, tellable: tellable,
-                        perri: perri, merge: merge, mergeQueue: mergeQueue, mergeAttempt: mergeAttempts[$0.id])
+                        perri: perri, merge: merge, mergeQueue: mergeQueue, markHandled: markHandled,
+                        markHandledNotice: markHandledNotices[$0.id], mergeAttempt: mergeAttempts[$0.id])
                 },
                 hiddenCount: members.count - shown.count)
         }
@@ -298,7 +314,8 @@ public enum AuthoredPrsPresentation {
     /// `mergeAttempt` is the person's last attempt on this row, if any.
     public static func row(_ pr: AuthoredPr, chip: String? = nil, now: Date, handoff: Bool = false,
                            tellable: Set<String>? = nil, perri: Bool = false, merge: Bool = false,
-                           mergeQueue: Bool = false,
+                           mergeQueue: Bool = false, markHandled: Bool = false,
+                           markHandledNotice: String? = nil,
                            mergeAttempt: AuthoredPrMergeAttempt? = nil) -> AuthoredPrRowModel {
         let chipText = chip ?? repoChips([pr])[pr.repo] ?? pr.repo
         let (kind, glyph, word) = status(pr)
@@ -322,6 +339,16 @@ public enum AuthoredPrsPresentation {
             model.tellButton = tellButton(pr, tellable: tellable)
             model.toldText = toldText(pr.told, now: now)
             if let told = model.toldText { model.accessibilityLabel += ", \(told)" }
+            if markHandled { model.markHandledButton = markHandledButton(pr) }
+        }
+        if let notice = markHandledNotice {
+            model.markHandledNotice = notice
+            model.accessibilityLabel += ", mark as handled failed: \(notice)"
+        }
+        if let ack = pr.acknowledged, let at = ack.at {
+            let ago = "\(age(from: at, now: now)) ago"
+            model.acknowledgedTooltip = "\(ack.by == .focus ? "Handled" : "Seen") \(ago)"
+            model.accessibilityLabel += ", acknowledged \(ago)"
         }
         model.headShaShort = pr.headShaShort
         if perri, let badge = perriBadge(pr, now: now) {
@@ -420,6 +447,30 @@ public enum AuthoredPrsPresentation {
                         || pr.newComments > 0 || pr.unresolvedThreads > 0)))
     }
 
+    /// Mark as handled is offered on an open, non-draft Needs-you row whose reasons include comments or threads that
+    /// nobody has acknowledged. A row held there only by failing checks or Changes requested has nothing for it to do.
+    public static func markHandledButton(_ pr: AuthoredPr) -> AuthoredPrMarkHandledButton? {
+        guard pr.lifecycle == .open, !pr.draft, pr.group == .needsYou else { return nil }
+        let threadsHeld = pr.unresolvedThreads > 0 && (pr.acknowledged?.hidesThreads ?? 0) == 0
+        guard pr.newComments > 0 || threadsHeld else { return nil }
+        return AuthoredPrMarkHandledButton(
+            title: "Mark as handled", accessibilityLabel: "Mark PR \(pr.number) as handled",
+            seenNewComments: pr.newComments, seenUnresolvedThreads: pr.unresolvedThreads)
+    }
+
+    /// `seen`, or `handled by Cody`. The name is the daemon's text: cleaned, first word only, cut in the middle.
+    static func acknowledgedWho(_ ack: AuthoredPrAcknowledgement) -> String {
+        guard ack.by == .focus else { return "seen" }
+        let word = middleTruncated(firstWord(AuthoredPrsText.clean(ack.name ?? "", max: AuthoredPrsBounds.name)), max: 24)
+        return word.isEmpty ? "handled by a focus" : "handled by \(word)"
+    }
+
+    static func middleTruncated(_ s: String, max: Int) -> String {
+        guard s.count > max, max > 2 else { return s }
+        let head = (max - 1) / 2 + (max - 1) % 2, tail = (max - 1) / 2
+        return String(s.prefix(head)) + "…" + String(s.suffix(tail))
+    }
+
     /// The first word of a focus name: `Cody in Nostromo` is `Cody`.
     public static func firstWord(_ name: String) -> String {
         name.split(whereSeparator: { $0.isWhitespace }).first.map(String.init) ?? name
@@ -505,7 +556,18 @@ public enum AuthoredPrsPresentation {
         case .none, .unknown: text = "No review yet"
         }
         if pr.newComments > 0 { text += " · \(commentCount(pr.newComments)) new comment\(pr.newComments == 1 ? "" : "s")" }
-        if pr.unresolvedThreads > 0 { text += " · \(pr.unresolvedThreads)\(pr.threadsTruncated ? "+" : "") unresolved" }
+        let ack = pr.acknowledged
+        if pr.unresolvedThreads > 0 {
+            text += " · \(pr.unresolvedThreads)\(pr.threadsTruncated ? "+" : "") unresolved"
+            if let ack, ack.hidesThreads > 0 { text += " (\(acknowledgedWho(ack)))" }
+        }
+        if let ack {
+            if ack.hidesComments > 0 {
+                text += " · \(ack.hidesComments) comment\(ack.hidesComments == 1 ? "" : "s") (\(acknowledgedWho(ack)))"
+            } else if ack.by == .focus, ack.hidesThreads == 0 {
+                text += " · \(acknowledgedWho(ack))"
+            }
+        }
         return text
     }
 
@@ -563,7 +625,19 @@ public enum AuthoredPrsPresentation {
         case .none, .unknown: parts.append("no review yet")
         }
         if pr.newComments > 0 { parts.append("\(commentCount(pr.newComments)) new comment\(pr.newComments == 1 ? "" : "s")") }
-        if pr.unresolvedThreads > 0 { parts.append("\(pr.unresolvedThreads) unresolved thread\(pr.unresolvedThreads == 1 ? "" : "s")") }
+        let ack = pr.acknowledged
+        if pr.unresolvedThreads > 0 {
+            var spoken = "\(pr.unresolvedThreads) unresolved thread\(pr.unresolvedThreads == 1 ? "" : "s")"
+            if let ack, ack.hidesThreads > 0 { spoken += ", \(acknowledgedWho(ack))" }
+            parts.append(spoken)
+        }
+        if let ack {
+            if ack.hidesComments > 0 {
+                parts.append("\(ack.hidesComments) comment\(ack.hidesComments == 1 ? "" : "s"), \(acknowledgedWho(ack))")
+            } else if ack.by == .focus, ack.hidesThreads == 0 {
+                parts.append(acknowledgedWho(ack))
+            }
+        }
         if let base = shownBase(pr.baseRef) { parts.append("base \(base)") }
         let name = pr.owner.name ?? ""
         switch pr.owner.kind {

@@ -559,3 +559,62 @@ final class AuthoredPrsConflictsWireTests: XCTestCase {
         XCTAssertNil(try decodeOnePr(["conflicts": false, "conflicts_checked_at": "2026-11-14T11:59:00Z"]).conflictsCheckedAt)
     }
 }
+
+// MARK: - What an acknowledgement hides (`authored_prs_ack_v1`)
+
+final class AuthoredPrsAcknowledgedWireTests: XCTestCase {
+
+    private func goldenRows(_ name: String) throws -> [AuthoredPr] {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let data = try Data(contentsOf: root.appendingPathComponent("tests/fixtures/authored_prs/\(name)"))
+        return try JSONDecoder().decode(AuthoredPrsFrame.self, from: data).snapshot.prs
+    }
+
+    func testTheDaemonsAcknowledgedGoldenCarriesWhoWhenAndWhatItHides() throws {
+        let rows = try goldenRows("frame-authored-prs-acknowledged.json")
+        let operatorRow = try XCTUnwrap(rows.first { $0.number == 1 })
+        let ack = try XCTUnwrap(operatorRow.acknowledged)
+        XCTAssertEqual(ack.by, .operator)
+        XCTAssertNil(ack.name)
+        XCTAssertEqual(ack.at, isoDate("2026-11-14T11:40:00Z"))
+        XCTAssertEqual(ack.hidesComments, 0)
+        XCTAssertEqual(ack.hidesThreads, 1)
+        XCTAssertEqual(operatorRow.unresolvedThreads, 1, "unresolved_threads stays the raw count")
+
+        let focusRow = try XCTUnwrap(rows.first { $0.number == 2 })
+        let focusAck = try XCTUnwrap(focusRow.acknowledged)
+        XCTAssertEqual(focusAck.by, .focus)
+        XCTAssertEqual(focusAck.name, "Cody in Nostromo")
+        XCTAssertEqual(focusAck.hidesComments, 3)
+        XCTAssertEqual(focusAck.hidesThreads, 2)
+
+        XCTAssertNil(try XCTUnwrap(rows.first { $0.number == 3 }).acknowledged, "a row without the field")
+    }
+
+    func testARowWithoutTheFieldHasNoAcknowledgement() throws {
+        XCTAssertNil(try decodeOnePr().acknowledged)
+    }
+
+    func testAnUnknownByDecodesAsUnknownAndTheRowStillDecodes() throws {
+        let rows = try decodePrs([prDict(1, ["acknowledged": ["by": "robot", "at": "2026-11-14T11:40:00Z",
+                                                              "hides_comments": 0, "hides_threads": 1]]),
+                                  prDict(2)])
+        XCTAssertEqual(rows.count, 2)
+        let p = try XCTUnwrap(rows.first { $0.number == 1 })
+        XCTAssertEqual(p.acknowledged?.by, .unknown)
+        XCTAssertEqual(p.acknowledged?.hidesThreads, 1)
+        XCTAssertEqual(p.title, "T1")
+    }
+
+    func testAMalformedAcknowledgedValueIsNilAndTheRowSurvives() throws {
+        for bad: Any in ["yes", 1, true, NSNull(), ["operator"], [1, 2]] {
+            let rows = try decodePrs([prDict(1, ["acknowledged": bad]), prDict(2)])
+            XCTAssertEqual(rows.count, 2, "\(bad): the row survives")
+            let p = try XCTUnwrap(rows.first { $0.number == 1 })
+            XCTAssertNil(p.acknowledged, "\(bad)")
+            XCTAssertEqual(p.title, "T1", "\(bad): the rest of the row is untouched")
+        }
+    }
+}
