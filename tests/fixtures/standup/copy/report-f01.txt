@@ -1,0 +1,58 @@
+Tue 12-1 10:00 am CT → Wed 12-2 10:00 am CT
+Carefeed
+  Referrals (RM)
+    Done
+      Facility A: accepted referrals no longer move to Lost when the hospital drops them; the nightly reconciliation now keeps the accepted state, records the drop as a note on the referral, and surfaces it in the weekly digest instead of silently demoting the referral to Lost. xxxxxxx [Series]
+      RM-1221 · Done
+      Related: RM-1190, CORE-88
+      PRs: referral-monitor#911
+      Synthetic: the referral list keeps its sort order after a status change.
+      RM-1230 · Done
+      PRs: referral-monitor#915
+    In progress
+      Synthetic: retry the partner fetch with backoff and surface the last error. [Changes requested]
+      RM-1244 · In Review
+      PRs: referral-monitor#920
+      - Cause: The reconciliation treated a hospital-side drop as a lost referral.
+        - Evidence: Three referrals in the sample moved to Lost with an accepted history.
+          See the reconciliation log lines for the run.
+          - Fix: Keep the accepted state and add a note.
+            - Next: Backfill the affected referrals once the change ships.
+      - Decision: Ship behind the existing reconciliation flag.
+      - Question: Should the weekly digest list dropped referrals separately?
+      - Note: No schema change.
+      - A plain string detail with no label.
+      Synthetic: split the intake parser so each partner format has its own module. [Your ticket]
+      RM-1250 · In Progress
+    Open questions
+      Synthetic: confirm which statuses count as accepted for the weekly digest.
+      RM-1260 · Open
+      - Question: Does an accepted-then-withdrawn referral count?
+  Other tickets
+    Done
+      Synthetic: pin the shared config loader to the new schema version.
+      CORE-88 · Done
+      Related: RM-1221
+      PRs: portal#4410
+    In progress
+      Synthetic: remove the unused feature gate from the settings page. [Security]
+      CORE-91 · In Progress
+  Work without a ticket
+    Synthetic: tidied the staging seed script; no ticket yet. [Needs a ticket]
+    referral-monitor#923
+  Reviews · Reviewed 14 PRs from 6 people
+    Review of referral-monitor#905 [Changes requested]
+    referral-monitor#905
+    Review of portal#4402 [PHI-sensitive change]
+    portal#4402
+  Ops and incidents
+    Synthetic: restarted a stuck queue worker; no customer impact.
+Personal
+  thehammer/nostromo
+    thehammer/nostromo#620
+    nostromo#620
+    thehammer/nostromo#624
+    nostromo#624
+  thehammer/dotfiles
+    thehammer/dotfiles#12
+    dotfiles#12

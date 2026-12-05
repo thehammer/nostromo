@@ -8,10 +8,15 @@ final class StandupStore: ObservableObject {
     /// The `welcome.features` entry of a daemon that sends stand-up reports.
     static let featureName = "standup_reports_v1"
 
+    /// The `welcome.features` entry of a daemon that can send a stand-up item to an agent.
+    static let sendFeatureName = "standup_send_v1"
+
     /// The latest `standup_state`, nil until the first frame arrives.
     @Published private(set) var state: StandupState?
     /// Whether the connected daemon advertises `standup_reports_v1`.
     @Published var featureAvailable = true
+    /// Whether the connected daemon advertises `standup_send_v1` (read at connect).
+    @Published var sendAvailable = false
     /// Days fetched with `requestDay`, by date.
     @Published private(set) var daysByDate: [String: StandupDay] = [:]
 
@@ -20,6 +25,9 @@ final class StandupStore: ObservableObject {
 
     private var pending: [String: String] = [:]   // request id -> date
     private var failedDates: Set<String> = []
+
+    /// How long a `standup_day` request waits for its reply before it counts as failed.
+    var requestTimeout: TimeInterval = 15
 
     init() {}
 
@@ -42,7 +50,11 @@ final class StandupStore: ObservableObject {
         failedDates.remove(date)
         let id = UUID().uuidString
         pending[id] = date
+        objectWillChange.send()
         sendFrame(StandupDayRequestFrame(requestId: id, date: date))
+        DispatchQueue.main.asyncAfter(deadline: .now() + requestTimeout) { [weak self] in
+            self?.resolve(day: nil, requestId: id)   // ignored when the reply already came
+        }
     }
 
     /// The reply to a `requestDay`. An unknown or stale request id is ignored.
@@ -54,9 +66,13 @@ final class StandupStore: ObservableObject {
 
     func requestFailed(date: String) -> Bool { failedDates.contains(date) }
 
-    /// The connection went away: forget requests in flight (their answers will never come).
+    /// The connection went away: end requests in flight (their answers will never come).
+    /// Each date waited for is marked failed, so the view says so instead of loading for ever.
     func connectionLost() {
+        guard !pending.isEmpty else { return }
+        failedDates.formUnion(pending.values)
         pending.removeAll()
+        objectWillChange.send()
     }
 
     /// The day to show for `date`: the latest when it is that date, else a fetched one.
