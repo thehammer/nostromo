@@ -33,9 +33,7 @@ pub fn set_keep_awake_enabled(config_path: &Path, enabled: bool) -> Result<()> {
         .as_table_mut()
         .entry("keep_awake")
         .or_insert_with(|| Item::Table(Table::new()));
-    let table = item
-        .as_table_mut()
-        .context("keep_awake is not a table")?;
+    let table = item.as_table_mut().context("keep_awake is not a table")?;
     table["enabled"] = value(enabled);
     write_doc(config_path, &doc)
 }
@@ -48,7 +46,11 @@ mod tests {
     fn keeps_other_keys_and_comments() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        std::fs::write(&path, "# mine\nhost_name = \"kobe\"\n\n[push]\nrelay_url = \"https://r\"\n").unwrap();
+        std::fs::write(
+            &path,
+            "# mine\nhost_name = \"kobe\"\n\n[push]\nrelay_url = \"https://r\"\n",
+        )
+        .unwrap();
         set_keep_awake_enabled(&path, false).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("# mine"));
@@ -67,7 +69,10 @@ mod tests {
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "this is = = not toml\n").unwrap();
         assert!(set_keep_awake_enabled(&path, false).is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "this is = = not toml\n");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "this is = = not toml\n"
+        );
     }
 
     #[cfg(unix)]
@@ -79,6 +84,9 @@ mod tests {
         set_keep_awake_enabled(&path, false).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text.trim(), "[keep_awake]\nenabled = false");
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

@@ -501,7 +501,12 @@ impl DeviceRegistry {
     /// Is there at least one record that is not revoked (a phone, an iPad or
     /// a satellite)?
     pub fn has_active_device(&self) -> bool {
-        self.state.lock().unwrap().devices.iter().any(|d| d.active())
+        self.state
+            .lock()
+            .unwrap()
+            .devices
+            .iter()
+            .any(|d| d.active())
     }
 
     /// Resolve a bearer token. Compares against every record's hash.

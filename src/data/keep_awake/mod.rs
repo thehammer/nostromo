@@ -335,7 +335,13 @@ mod tests {
             broadcast_tx: btx,
             epoch_rx: Some(epoch_rx),
         });
-        Rig { fake, handle, paired, rx, epoch_tx }
+        Rig {
+            fake,
+            handle,
+            paired,
+            rx,
+            epoch_tx,
+        }
     }
 
     async fn settle() {
@@ -355,18 +361,31 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let token = dir.path().join("token");
         assert!(!satellite_paired(None));
-        assert!(!satellite_paired(Some(&uplink("ws://p:47101", token.clone()))));
+        assert!(!satellite_paired(Some(&uplink(
+            "ws://p:47101",
+            token.clone()
+        ))));
         std::fs::write(&token, "t").unwrap();
-        assert!(satellite_paired(Some(&uplink("ws://p:47101", token.clone()))));
+        assert!(satellite_paired(Some(&uplink(
+            "ws://p:47101",
+            token.clone()
+        ))));
         assert!(!satellite_paired(Some(&uplink("  ", token))));
     }
 
     #[test]
     fn a_primary_is_paired_with_an_unrevoked_device_and_the_listener_on() {
         let dir = tempfile::tempdir().unwrap();
-        let reg = crate::ipc::devices::DeviceRegistry::load(dir.path().join("devices.json")).unwrap();
+        let reg =
+            crate::ipc::devices::DeviceRegistry::load(dir.path().join("devices.json")).unwrap();
         assert!(!primary_paired(Some(&reg)));
-        reg.redeem("iPhone", crate::ipc::devices::DeviceKind::Iphone, None, None).unwrap();
+        reg.redeem(
+            "iPhone",
+            crate::ipc::devices::DeviceKind::Iphone,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(primary_paired(Some(&reg)));
         assert!(!primary_paired(None), "listener off");
     }
@@ -387,7 +406,10 @@ mod tests {
         settle().await;
         assert_eq!(r.fake.releases(), 1);
         let s = r.handle.state();
-        assert_eq!((s.status, s.reason), (Status::NotHolding, Reason::SwitchedOff));
+        assert_eq!(
+            (s.status, s.reason),
+            (Status::NotHolding, Reason::SwitchedOff)
+        );
         r.handle.set_enabled(true).unwrap();
         settle().await;
         assert_eq!(r.fake.takes().len(), 2);
@@ -396,7 +418,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_fact_flip_releases_at_the_next_tick() {
         let r = rig();
-        r.fake.set_facts(PowerFacts { lid: Lid::Closed, ..facts() });
+        r.fake.set_facts(PowerFacts {
+            lid: Lid::Closed,
+            ..facts()
+        });
         settle().await;
         assert_eq!(r.fake.releases(), 0, "no tick yet");
         tokio::time::sleep(POLL).await;
@@ -428,7 +453,10 @@ mod tests {
             epoch_rx: None,
         });
         let s = handle.state();
-        assert_eq!((s.status, s.reason), (Status::NotHolding, Reason::AssertionFailed));
+        assert_eq!(
+            (s.status, s.reason),
+            (Status::NotHolding, Reason::AssertionFailed)
+        );
         tokio::time::sleep(POLL + Duration::from_millis(1)).await;
         assert_eq!(handle.state().status, Status::Holding);
         assert_eq!(fake.takes().len(), 1);
@@ -467,11 +495,21 @@ mod tests {
         let mut r = rig();
         // The first evaluation ran inside spawn, before `rx` could see it? It
         // subscribed first, so exactly one frame is waiting.
-        assert!(matches!(r.rx.try_recv(), Ok(ServerMsg::KeepAwakeState { .. })));
+        assert!(matches!(
+            r.rx.try_recv(),
+            Ok(ServerMsg::KeepAwakeState { .. })
+        ));
         tokio::time::sleep(POLL * 5).await;
         assert!(r.rx.try_recv().is_err(), "no change, no frame");
-        r.fake.set_facts(PowerFacts { power: Power::Battery, battery_percent: Some(80), ..facts() });
+        r.fake.set_facts(PowerFacts {
+            power: Power::Battery,
+            battery_percent: Some(80),
+            ..facts()
+        });
         tokio::time::sleep(POLL).await;
-        assert!(matches!(r.rx.try_recv(), Ok(ServerMsg::KeepAwakeState { .. })));
+        assert!(matches!(
+            r.rx.try_recv(),
+            Ok(ServerMsg::KeepAwakeState { .. })
+        ));
     }
 }

@@ -21,9 +21,7 @@ use nostromo::ipc::decisions::DecisionRegistry;
 use nostromo::ipc::peer::{
     classify_server_msg, network_policy, NetworkPolicy, SensitiveTags, ServerClass,
 };
-use nostromo::ipc::peer_verify::{
-    testing::FakePeerVerifier, PeerVerifier, MAC_APP_CLIENT_KIND,
-};
+use nostromo::ipc::peer_verify::{testing::FakePeerVerifier, PeerVerifier, MAC_APP_CLIENT_KIND};
 use nostromo::ipc::protocol::{ClientMsg, ServerMsg, FEATURE_KEEP_AWAKE, PROTOCOL_VERSION};
 use nostromo::ipc::server::Server;
 use nostromo::ipc::uplink_redact::redact_for_uplink_metadata;
@@ -91,7 +89,10 @@ async fn env(verifier: FakePeerVerifier, config_path_is_a_directory: bool) -> En
         broadcast_tx: server.tx.clone(),
         epoch_rx: None,
     });
-    session_mgr.lock().unwrap().configure_keep_awake(handle.clone());
+    session_mgr
+        .lock()
+        .unwrap()
+        .configure_keep_awake(handle.clone());
     Env {
         server,
         socket_path,
@@ -104,7 +105,9 @@ async fn env(verifier: FakePeerVerifier, config_path_is_a_directory: bool) -> En
 }
 
 async fn send<S: AsyncWrite + Unpin>(s: &mut S, msg: &ClientMsg) {
-    write_frame(s, &serde_json::to_vec(msg).unwrap()).await.unwrap();
+    write_frame(s, &serde_json::to_vec(msg).unwrap())
+        .await
+        .unwrap();
 }
 
 async fn recv<S: AsyncRead + Unpin>(s: &mut S) -> Value {
@@ -152,8 +155,10 @@ async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> Value {
     assert_eq!(welcome["type"], "welcome", "{welcome}");
     write_frame(
         s,
-        &serde_json::to_vec(&json!({"type": "subscribe", "topics": [], "renders_decisions": false}))
-            .unwrap(),
+        &serde_json::to_vec(
+            &json!({"type": "subscribe", "topics": [], "renders_decisions": false}),
+        )
+        .unwrap(),
     )
     .await
     .unwrap();
@@ -168,7 +173,9 @@ async fn unix(env: &Env) -> (UnixStream, Value) {
 }
 
 async fn tcp(env: &Env) -> (TcpStream, Value) {
-    let mut s = TcpStream::connect(("127.0.0.1", env.tcp_port)).await.unwrap();
+    let mut s = TcpStream::connect(("127.0.0.1", env.tcp_port))
+        .await
+        .unwrap();
     let welcome = handshake(&mut s).await;
     (s, welcome)
 }
@@ -182,7 +189,10 @@ fn errors(frames: &[Value]) -> Vec<String> {
 }
 
 fn states(frames: &[Value]) -> Vec<&Value> {
-    frames.iter().filter(|f| f["type"] == "keep_awake_state").collect()
+    frames
+        .iter()
+        .filter(|f| f["type"] == "keep_awake_state")
+        .collect()
 }
 
 async fn settle() {
@@ -253,7 +263,10 @@ fn the_state_frame_has_no_topic_is_local_only_and_is_dropped_by_uplink_redaction
         network_policy(&ClientMsg::KeepAwakeSet { enabled: false }),
         NetworkPolicy::Refused
     );
-    assert_eq!(network_policy(&ClientMsg::KeepAwakeGet {}), NetworkPolicy::Refused);
+    assert_eq!(
+        network_policy(&ClientMsg::KeepAwakeGet {}),
+        NetworkPolicy::Refused
+    );
 }
 
 // ── who may use the switch ────────────────────────────────────────────────────
@@ -263,7 +276,11 @@ async fn the_operator_app_turns_it_off_the_file_is_written_and_the_assertion_rel
     let env = env(FakePeerVerifier::always_app(), false).await;
     let (mut app, welcome) = unix(&env).await;
     assert!(
-        welcome["features"].as_array().unwrap().iter().any(|f| f == FEATURE_KEEP_AWAKE),
+        welcome["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == FEATURE_KEEP_AWAKE),
         "advertised to a local peer: {welcome}"
     );
 
@@ -273,7 +290,10 @@ async fn the_operator_app_turns_it_off_the_file_is_written_and_the_assertion_rel
     settle().await;
 
     let text = std::fs::read_to_string(&env.config_path).unwrap();
-    assert!(text.contains("[keep_awake]") && text.contains("enabled = false"), "{text}");
+    assert!(
+        text.contains("[keep_awake]") && text.contains("enabled = false"),
+        "{text}"
+    );
     assert_eq!(env.fake.releases(), 1);
     assert_eq!(env.handle.state().reason, Reason::SwitchedOff);
 
@@ -293,19 +313,29 @@ async fn a_failed_save_applies_nothing() {
     let reply = sync(&mut app).await;
     settle().await;
 
-    assert!(errors(&reply).iter().any(|m| m == "keep_awake_save_failed"), "{reply:?}");
+    assert!(
+        errors(&reply).iter().any(|m| m == "keep_awake_save_failed"),
+        "{reply:?}"
+    );
     assert_eq!(env.fake.releases(), 0, "not applied");
     let s = env.handle.state();
     assert!(s.enabled && s.status == Status::Holding);
     // The current state still goes back.
-    assert!(states(&reply).iter().any(|s| s["state"]["enabled"] == true), "{reply:?}");
+    assert!(
+        states(&reply).iter().any(|s| s["state"]["enabled"] == true),
+        "{reply:?}"
+    );
 }
 
 #[tokio::test]
 async fn another_local_process_is_refused_and_nothing_changes() {
     let env = env(FakePeerVerifier::always_script(), false).await;
     let (mut local, welcome) = unix(&env).await;
-    assert!(welcome["features"].as_array().unwrap().iter().any(|f| f == FEATURE_KEEP_AWAKE));
+    assert!(welcome["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f == FEATURE_KEEP_AWAKE));
 
     send(&mut local, &ClientMsg::KeepAwakeSet { enabled: false }).await;
     let set_reply = sync(&mut local).await;
@@ -314,7 +344,12 @@ async fn another_local_process_is_refused_and_nothing_changes() {
     settle().await;
 
     for frames in [&set_reply, &get_reply] {
-        assert!(errors(frames).iter().any(|m| m.starts_with("not_operator_app")), "{frames:?}");
+        assert!(
+            errors(frames)
+                .iter()
+                .any(|m| m.starts_with("not_operator_app")),
+            "{frames:?}"
+        );
         assert!(states(frames).is_empty());
     }
     assert!(!env.config_path.exists());
@@ -327,7 +362,11 @@ async fn a_tcp_peer_is_refused_and_nothing_changes() {
     let env = env(FakePeerVerifier::always_app(), false).await;
     let (mut peer, welcome) = tcp(&env).await;
     assert!(
-        !welcome["features"].as_array().unwrap().iter().any(|f| f == FEATURE_KEEP_AWAKE),
+        !welcome["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == FEATURE_KEEP_AWAKE),
         "not advertised to a network peer: {welcome}"
     );
 
@@ -339,7 +378,9 @@ async fn a_tcp_peer_is_refused_and_nothing_changes() {
 
     for frames in [&set_reply, &get_reply] {
         assert!(
-            errors(frames).iter().any(|m| m.contains("requires_secure_connection")),
+            errors(frames)
+                .iter()
+                .any(|m| m.contains("requires_secure_connection")),
             "{frames:?}"
         );
         assert!(states(frames).is_empty());
@@ -377,12 +418,17 @@ async fn a_tcp_peer_never_receives_the_state_frame_while_a_local_one_does() {
     send(&mut app, &ClientMsg::KeepAwakeSet { enabled: true }).await;
     sync(&mut app).await;
     // ... forced onto the wire, then a fence.
-    env.server.broadcast(ServerMsg::KeepAwakeState { state: env.handle.state() });
+    env.server.broadcast(ServerMsg::KeepAwakeState {
+        state: env.handle.state(),
+    });
     env.server.broadcast(ServerMsg::Pong);
 
     let mut frames = recv_until(&mut peer, |v| v["type"] == "pong").await;
     frames.pop();
-    assert!(states(&frames).is_empty(), "a network peer got the state: {frames:?}");
+    assert!(
+        states(&frames).is_empty(),
+        "a network peer got the state: {frames:?}"
+    );
 
     let mut got = false;
     loop {

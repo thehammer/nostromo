@@ -840,13 +840,15 @@ async fn main() -> Result<()> {
         let handle = nostromo::data::keep_awake::spawn(nostromo::data::keep_awake::Deps {
             platform,
             enabled: config.keep_awake.enabled,
-            config_path: nostromo::config::default_config_path()
-                .context("locating config.toml")?,
+            config_path: nostromo::config::default_config_path().context("locating config.toml")?,
             paired,
             broadcast_tx: broadcast_tx.clone(),
             epoch_rx: device_registry.as_ref().map(|r| r.subscribe_epoch()),
         });
-        session_mgr.lock().unwrap().configure_keep_awake(handle.clone());
+        session_mgr
+            .lock()
+            .unwrap()
+            .configure_keep_awake(handle.clone());
         handle
     };
     // Feed the monitor the series the subscriptions name, only while it runs.

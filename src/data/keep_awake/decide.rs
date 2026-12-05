@@ -118,16 +118,47 @@ mod tests {
     #[test]
     fn each_single_failing_condition_gives_its_reason() {
         let cases: Vec<(Inputs, Reason)> = vec![
-            (Inputs { enabled: false, ..base() }, Reason::SwitchedOff),
-            (Inputs { supported: false, ..base() }, Reason::Unsupported),
-            (Inputs { paired: false, ..base() }, Reason::NoDevicePaired),
-            (Inputs { lid: Lid::Closed, ..base() }, Reason::LidClosed),
             (
-                Inputs { power: Power::Unknown, ..base() },
+                Inputs {
+                    enabled: false,
+                    ..base()
+                },
+                Reason::SwitchedOff,
+            ),
+            (
+                Inputs {
+                    supported: false,
+                    ..base()
+                },
+                Reason::Unsupported,
+            ),
+            (
+                Inputs {
+                    paired: false,
+                    ..base()
+                },
+                Reason::NoDevicePaired,
+            ),
+            (
+                Inputs {
+                    lid: Lid::Closed,
+                    ..base()
+                },
+                Reason::LidClosed,
+            ),
+            (
+                Inputs {
+                    power: Power::Unknown,
+                    ..base()
+                },
                 Reason::FactsUnavailable,
             ),
             (
-                Inputs { power: Power::Battery, battery_percent: None, ..base() },
+                Inputs {
+                    power: Power::Battery,
+                    battery_percent: None,
+                    ..base()
+                },
                 Reason::FactsUnavailable,
             ),
             (battery(40, false), Reason::BatteryLow),
@@ -152,22 +183,40 @@ mod tests {
             latched_low: false,
         };
         assert_eq!(decide(&all_bad).reason, Reason::SwitchedOff);
-        let i = Inputs { enabled: true, ..all_bad };
+        let i = Inputs {
+            enabled: true,
+            ..all_bad
+        };
         assert_eq!(decide(&i).reason, Reason::Unsupported);
-        let i = Inputs { supported: true, ..i };
+        let i = Inputs {
+            supported: true,
+            ..i
+        };
         assert_eq!(decide(&i).reason, Reason::NoDevicePaired);
         let i = Inputs { paired: true, ..i };
         assert_eq!(decide(&i).reason, Reason::LidClosed);
-        let i = Inputs { lid: Lid::Open, ..i };
+        let i = Inputs {
+            lid: Lid::Open,
+            ..i
+        };
         assert_eq!(decide(&i).reason, Reason::FactsUnavailable);
         // Low battery beats nothing above it but loses to unreadable facts.
-        let i = Inputs { power: Power::Battery, battery_percent: Some(10), latched_low: true, ..i };
+        let i = Inputs {
+            power: Power::Battery,
+            battery_percent: Some(10),
+            latched_low: true,
+            ..i
+        };
         assert_eq!(decide(&i).reason, Reason::BatteryLow);
     }
 
     #[test]
     fn lid_closed_depends_on_an_external_display() {
-        let closed = |ext| Inputs { lid: Lid::Closed, external_displays: ext, ..base() };
+        let closed = |ext| Inputs {
+            lid: Lid::Closed,
+            external_displays: ext,
+            ..base()
+        };
         assert_eq!(decide(&closed(Some(1))).reason, Reason::Holding);
         assert_eq!(decide(&closed(Some(0))).reason, Reason::LidClosed);
         assert_eq!(decide(&closed(None)).reason, Reason::LidClosed);
@@ -175,13 +224,21 @@ mod tests {
 
     #[test]
     fn a_desktop_with_no_lid_counts_as_open() {
-        let d = decide(&Inputs { lid: Lid::None, external_displays: Some(0), ..base() });
+        let d = decide(&Inputs {
+            lid: Lid::None,
+            external_displays: Some(0),
+            ..base()
+        });
         assert!(d.hold);
     }
 
     #[test]
     fn ups_style_mains_with_a_battery_percent_ignores_it() {
-        let d = decide(&Inputs { battery_percent: Some(5), latched_low: true, ..base() });
+        let d = decide(&Inputs {
+            battery_percent: Some(5),
+            latched_low: true,
+            ..base()
+        });
         assert!(d.hold);
         assert!(!d.latched_low);
     }
@@ -205,7 +262,10 @@ mod tests {
         for (pct, reason) in steps {
             let i = match pct {
                 Some(p) => battery(p, latch),
-                None => Inputs { latched_low: latch, ..base() },
+                None => Inputs {
+                    latched_low: latch,
+                    ..base()
+                },
             };
             let d = decide(&i);
             assert_eq!(d.reason, reason, "at {pct:?}");
@@ -222,19 +282,34 @@ mod tests {
 
     #[test]
     fn the_latch_updates_while_switched_off() {
-        let off = Inputs { enabled: false, ..battery(40, false) };
+        let off = Inputs {
+            enabled: false,
+            ..battery(40, false)
+        };
         let d = decide(&off);
         assert_eq!(d.reason, Reason::SwitchedOff);
         assert!(d.latched_low);
-        let on = Inputs { enabled: true, ..battery(52, d.latched_low) };
+        let on = Inputs {
+            enabled: true,
+            ..battery(52, d.latched_low)
+        };
         assert_eq!(decide(&on).reason, Reason::BatteryLow);
     }
 
     #[test]
     fn unknown_power_or_missing_percent_leaves_the_latch_alone() {
-        let d = decide(&Inputs { power: Power::Unknown, latched_low: true, ..base() });
+        let d = decide(&Inputs {
+            power: Power::Unknown,
+            latched_low: true,
+            ..base()
+        });
         assert!(d.latched_low);
-        let d = decide(&Inputs { power: Power::Battery, battery_percent: None, latched_low: true, ..base() });
+        let d = decide(&Inputs {
+            power: Power::Battery,
+            battery_percent: None,
+            latched_low: true,
+            ..base()
+        });
         assert!(d.latched_low);
     }
 }

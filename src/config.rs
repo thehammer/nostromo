@@ -570,7 +570,9 @@ impl<'de> Deserialize<'de> for KeepAwakeConfig {
             None => Ok(default),
             Some(toml::Value::Boolean(enabled)) => Ok(Self { enabled: *enabled }),
             Some(_) => {
-                tracing::warn!("[keep_awake] enabled is not true or false; using the default (enabled)");
+                tracing::warn!(
+                    "[keep_awake] enabled is not true or false; using the default (enabled)"
+                );
                 Ok(default)
             }
         }
@@ -2287,7 +2289,11 @@ mod keep_awake_config_tests {
 
     #[test]
     fn a_bad_value_falls_back_to_the_default_without_failing_the_load() {
-        assert!(parse("[keep_awake]\nenabled = \"nope\"\n").keep_awake.enabled);
+        assert!(
+            parse("[keep_awake]\nenabled = \"nope\"\n")
+                .keep_awake
+                .enabled
+        );
         assert!(parse("keep_awake = 3\n").keep_awake.enabled);
     }
 }

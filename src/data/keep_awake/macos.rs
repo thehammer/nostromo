@@ -129,7 +129,12 @@ impl MacPower {
         }
         let n = (n as usize).min(ids.len());
         // SAFETY: plain value call on ids CoreGraphics just returned.
-        Some(ids[..n].iter().filter(|id| unsafe { CGDisplayIsBuiltin(**id) } == 0).count() as u32)
+        Some(
+            ids[..n]
+                .iter()
+                .filter(|id| unsafe { CGDisplayIsBuiltin(**id) } == 0)
+                .count() as u32,
+        )
     }
 }
 
@@ -242,7 +247,9 @@ fn read_lid() -> Lid {
     }
     let key = CFString::from_static_string("AppleClamshellState");
     // SAFETY: Copy rule: owned, released below.
-    let value = unsafe { IORegistryEntryCreateCFProperty(svc, key.as_concrete_TypeRef(), std::ptr::null(), 0) };
+    let value = unsafe {
+        IORegistryEntryCreateCFProperty(svc, key.as_concrete_TypeRef(), std::ptr::null(), 0)
+    };
     // SAFETY: we own `svc`.
     unsafe { IOObjectRelease(svc) };
     if value.is_null() {
