@@ -179,6 +179,10 @@ enum CommandOfferFeedbackText {
 /// card's height does not change), a withheld root and omitted from app-control (`AppControlAX.isOmitted`): it
 /// exists only because a person clicked, so no placeholder of it may be read either. Never a click target.
 final class CommandOfferHintBubbleView: NSView, TerminalPixelSource {
+    /// A fixed size, shown or not: a screenshot's painted block for it is the same before, during and after a
+    /// plain click, so the picture never says that someone clicked.
+    static let width: CGFloat = 220
+    static let height: CGFloat = 18
     var pixelAreaLabel: String { RunOutputView.hiddenText }
     private(set) var text = ""
     private let label = NSTextField(labelWithString: "")
@@ -538,6 +542,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         observeStores()
         render()
         isBuilt = true
+        restoreLostStart()
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -825,6 +830,15 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         runIcon.setRest(.running)
         announce("Running")
         return true
+    }
+
+    /// A card built for an offer whose start was lost (the transcript dropped the old card and made this one)
+    /// is as lost as the old one: no second start, the same words.
+    private func restoreLostStart() {
+        guard let id = data.toolUseId, binding.offers.isStartLost(forTag: binding.tag, toolUseId: id) else { return }
+        startPhase = .lost
+        runIcon.setRest(.lost)
+        show(.refusal(.connectionLost))
     }
 
     private func refuse(_ line: CommandOfferStatusLine) -> Bool {
@@ -1271,7 +1285,12 @@ final class CommandOfferCardView: NSView, WidthPresettable {
             hintBubble.topAnchor.constraint(equalTo: topAnchor, constant: 3),
             hintBubble.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Self.padding),
             hintBubble.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: Self.padding),
+            hintBubble.heightAnchor.constraint(equalToConstant: CommandOfferHintBubbleView.height),
         ])
+        // Fixed width (a very narrow card gives way quietly), so the painted block never depends on the text.
+        let bubbleWidth = hintBubble.widthAnchor.constraint(equalToConstant: CommandOfferHintBubbleView.width)
+        bubbleWidth.priority = .init(999)
+        bubbleWidth.isActive = true
     }
 
     private func observeStores() {
@@ -1298,6 +1317,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
             // re-enables a second start (the Run Command sheet does the same).
             if case .starting = startPhase, !binding.runs.isConnected {
                 startPhase = .lost
+                if let id = data.toolUseId { binding.offers.markStartLost(forTag: binding.tag, toolUseId: id) }
                 lastRequestId = nil
                 runIcon.isEnabled = true
                 runIcon.setRest(.lost)

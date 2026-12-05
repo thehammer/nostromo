@@ -46,12 +46,14 @@ final class CommandOfferFeedbackTests: RunCommandTestCase {
     private func makeFeedbackCard(offers list: [CommandOffer]? = [Fx.offer()], call: ToolCallData = Fx.call(),
                                   tag: String = Fx.tag, voiceOver: Bool = false, advertised: Bool = true,
                                   width: CGFloat = 520, settle: Bool = true, scroll: OfferCardScroll? = nil,
-                                  reduceMotion: Bool = false) -> OfferCardRig {
-        let runs = RunStoreRig()
+                                  reduceMotion: Bool = false, sharing shared: OfferCardRig? = nil) -> OfferCardRig {
+        let runs = shared?.runs ?? RunStoreRig()
         let clock = runs.clock
-        let store = CommandOfferStore(defaults: makeIsolatedDefaults(), now: { clock.date })
-        store.featureAdvertised = { advertised }
-        if let list { store.ingest(CommandOffersFrame(tag: tag, offers: list)) }
+        let store = shared?.offers ?? CommandOfferStore(defaults: makeIsolatedDefaults(), now: { clock.date })
+        if shared == nil {
+            store.featureAdvertised = { advertised }
+            if let list { store.ingest(CommandOffersFrame(tag: tag, offers: list)) }
+        }
 
         let log = OfferCardLog()
         var binding = CommandOfferBinding(
@@ -81,6 +83,11 @@ final class CommandOfferFeedbackTests: RunCommandTestCase {
         rig.relayout()
         if settle { rig.advance(CommandOfferStore.renderGuardInterval) }
         return rig
+    }
+
+    /// A second card for the same offer on the same stores (the transcript dropped the first and built this).
+    private func makeRebuiltCard(of rig: OfferCardRig) -> OfferCardRig {
+        makeFeedbackCard(tag: rig.tag, sharing: rig)
     }
 
     /// A card whose command is more than a gesture may run at once (seven lines).
@@ -985,6 +992,65 @@ final class CommandOfferFeedbackTests: RunCommandTestCase {
     }
 
     // MARK: A connection lost while waiting
+
+    // MARK: - A screenshot's painted areas do not change with a plain click
+
+    // Mutation killed: painting the hint bubble's rectangle only while it is visible, or sizing it by its text.
+
+    private func paintedRects(_ rig: OfferCardRig) throws -> [NSRect] {
+        rig.relayout()
+        return try ScreenshotRedaction.terminalTargets(in: rig.window).map(\.rect)
+    }
+
+    func testThePaintedAreasOfARunnableCardAreTheSameBeforeDuringAndAfterAPlainClickAndWithHover() throws {
+        let rig = makeFeedbackCard()
+        let before = try paintedRects(rig)
+        XCTAssertTrue(rig.card.hintBubble.isHidden, "harness")
+        XCTAssertGreaterThanOrEqual(before.count, 2, "the icon and the bubble are painted")
+
+        try hover(rig)
+        XCTAssertEqual(try paintedRects(rig), before, "hover changes no painted area")
+
+        rig.click()
+        XCTAssertFalse(rig.card.hintBubble.isHidden, "harness: the hint is showing")
+        XCTAssertEqual(try paintedRects(rig), before, "during the hint")
+
+        rig.card.endHint()
+        XCTAssertEqual(try paintedRects(rig), before, "after the hint")
+        try unhover(rig)
+        XCTAssertEqual(try paintedRects(rig), before, "after hover ends")
+    }
+
+    func testTheHintBubbleKeepsOneSizeWhateverItSays() throws {
+        let rig = makeFeedbackCard()
+        let hidden = rig.card.hintBubble.frame.size
+        rig.card.hintBubble.show("x")
+        rig.relayout()
+        XCTAssertEqual(rig.card.hintBubble.frame.size, hidden)
+        rig.card.hintBubble.show(String(repeating: "wide ", count: 40))
+        rig.relayout()
+        XCTAssertEqual(rig.card.hintBubble.frame.size, hidden)
+    }
+
+    func testACardRebuiltForAnOfferWhoseStartWasLostStillRefusesACommandClickWithTheSameWords() {
+        let rig = makeFeedbackCard()
+        startRun(rig)
+        rig.runs.store.connectionChanged(false)
+        XCTAssertTrue(rig.card.isConnectionLost, "harness")
+
+        // The transcript evicted the card and made a new one for the same offer.
+        let rebuilt = makeRebuiltCard(of: rig)
+        XCTAssertTrue(rebuilt.card.isConnectionLost)
+        XCTAssertEqual(rebuilt.icon.display, .lost)
+        XCTAssertEqual(rebuilt.card.statusText, "Connection lost; the command may have started.")
+        rebuilt.advance(5)
+        let starts = rebuilt.sent.cardOfferStarts.count
+        rebuilt.commandClick()
+        XCTAssertEqual(rebuilt.sent.cardOfferStarts.count, starts, "⌘-click sends nothing")
+        XCTAssertEqual(rebuilt.card.statusLine, .refusal(.connectionLost))
+        ctrlReturn(rebuilt)
+        XCTAssertEqual(rebuilt.sent.cardOfferStarts.count, starts, "⌃Return sends nothing")
+    }
 
     func testALostConnectionWhileWaitingShowsLostAndSaysTheCommandMayHaveStarted() throws {
         let rig = makeFeedbackCard()

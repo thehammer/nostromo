@@ -304,7 +304,10 @@ Running and lost states are drawn inside the run icon; "Run <time>" and every re
 area (`CommandOfferOutcomeView`, omitted from reads); the hint a plain click shows is `CommandOfferHintBubbleView`, an
 overlay (no layout, no change to the card's frame) that is a withheld root and omitted like the outcome area (no
 placeholder, since one that appears after a click would itself be the signal). `tree`, `find`, `ax`, `hittest` and
-`click` replies and a screenshot therefore show nothing new for any of them.
+`click` replies show nothing new for any of them. A screenshot shows nothing new either, because the bubble has a fixed size
+(`CommandOfferHintBubbleView.width` x `.height`, hidden or shown), and a screenshot paints over every screenshot-redacted view
+whether or not it is hidden (`ScreenshotRedaction.terminalTargets`): the block at the card's top right is the same before, during
+and after a plain click, and with or without hover.
 
 ## Decisions for the operator
 
