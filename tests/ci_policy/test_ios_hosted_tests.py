@@ -36,8 +36,8 @@ SCHEME = os.path.join(ROOT, "iOS", "Nostromo.xcodeproj", "xcshareddata", "xcsche
 
 JOB = "ios-simulator-build"
 REQUIRED_NAME = "iOS simulator build"
-SWIFT_GATE = "needs.changes.outputs.swift == 'true'"
-SWIFT_RUNS_ON = "${{ needs.changes.outputs.swift == 'true' && 'macos-26' || 'ubuntu-24.04' }}"
+IOS_GATE = "needs.changes.outputs.ios == 'true'"
+IOS_RUNS_ON = "${{ needs.changes.outputs.ios == 'true' && 'macos-26' || 'ubuntu-24.04' }}"
 DISPATCH_NAME_RE = re.compile(
     r"^\s*\$\{\{\s*github\.event_name\s*==\s*'workflow_dispatch'\s*&&\s*'(?P<dispatch>[^']*)'"
     r"\s*\|\|\s*'(?P<plain>[^']*)'\s*\}\}\s*$"
@@ -149,9 +149,9 @@ def check_job_identity(text):
     needs = re.findall(r"[A-Za-z0-9_-]+", _job_level(block, "needs") or "")
     if "swift-tests-kit" not in needs:
         out.append("job no longer `needs` swift-tests-kit (got %r)" % needs)
-    if _job_level(block, "runs-on") != SWIFT_RUNS_ON:
+    if _job_level(block, "runs-on") != IOS_RUNS_ON:
         out.append("runs-on is %r, expected the ubuntu-fallback expression %r"
-                   % (_job_level(block, "runs-on"), SWIFT_RUNS_ON))
+                   % (_job_level(block, "runs-on"), IOS_RUNS_ON))
     return out
 
 
@@ -183,11 +183,11 @@ def check_job_steps(text):
     else:
         if build and tests[0] <= build[0]:
             out.append("`make ios-test` must come after the build step")
-        if steps[tests[0]]["if"] != SWIFT_GATE:
-            out.append("`make ios-test` step `if:` is %r, expected %r" % (steps[tests[0]]["if"], SWIFT_GATE))
+        if steps[tests[0]]["if"] != IOS_GATE:
+            out.append("`make ios-test` step `if:` is %r, expected %r" % (steps[tests[0]]["if"], IOS_GATE))
 
     for s in steps:
-        if XCODE_CMD_RE.search(s["run"]) and SWIFT_GATE not in (s["if"] or ""):
+        if XCODE_CMD_RE.search(s["run"]) and IOS_GATE not in (s["if"] or ""):
             out.append("step %r runs make/Xcode tooling without the Swift gate (`if:` is %r)"
                        % (s["name"], s["if"]))
 
@@ -461,13 +461,13 @@ class JobIdentityBites(unittest.TestCase):
         self.assertTrue(check_job_identity(m))
 
     def test_dropped_kit_dependency(self):
-        m = _mutate(self.ci, "needs: [changes, swift-tests-kit]\n    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || contains(fromJSON('[\"all\",\"swift\",\"ios\"]')",
-                    "needs: [changes]\n    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || contains(fromJSON('[\"all\",\"swift\",\"ios\"]')")
+        m = _mutate(self.ci, "needs: [changes, swift-tests-kit]\n    if: ${{ !cancelled() && needs.swift-tests-kit.result != 'cancelled' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('[\"all\",\"swift\",\"ios\"]')",
+                    "needs: [changes]\n    if: ${{ !cancelled() && needs.swift-tests-kit.result != 'cancelled' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('[\"all\",\"swift\",\"ios\"]')")
         self.assertTrue(check_job_identity(m))
 
     def test_runner_fixed_to_macos(self):
         j = self.ci.index("  ios-simulator-build:")
-        tail = _mutate(self.ci[j:], SWIFT_RUNS_ON, "macos-26")
+        tail = _mutate(self.ci[j:], IOS_RUNS_ON, "macos-26")
         self.assertTrue(check_job_identity(self.ci[:j] + tail))
 
 
@@ -479,7 +479,7 @@ class JobStepsBites(unittest.TestCase):
         self.assertTrue(check_job_steps(""))
 
     def test_make_step_without_the_swift_gate(self):
-        m = _mutate(self.ci, "iOS hosted tests (make ios-test)\n        if: needs.changes.outputs.swift == 'true'\n",
+        m = _mutate(self.ci, "iOS hosted tests (make ios-test)\n        if: needs.changes.outputs.ios == 'true'\n",
                     "iOS hosted tests (make ios-test)\n")
         self.assertTrue(check_job_steps(m))
 
@@ -508,13 +508,13 @@ class JobStepsBites(unittest.TestCase):
         self.assertTrue(check_job_steps(_mutate(self.ci, "CODE_SIGNING_ALLOWED=NO build", "build")))
 
     def test_ungated_toolchain_step(self):
-        m = _mutate(self.ci, "      - name: Log toolchain and OS versions\n        if: needs.changes.outputs.swift == 'true'\n",
+        m = _mutate(self.ci, "      - name: Log toolchain and OS versions\n        if: needs.changes.outputs.ios == 'true'\n",
                     "      - name: Log toolchain and OS versions\n", after="  ios-simulator-build:")
         self.assertTrue(check_job_steps(m))
 
     def test_upload_loses_the_test_log_or_the_failure_gate(self):
         self.assertTrue(check_job_steps(_mutate(self.ci, "iOS/build/ios-test-full.log", "iOS/build/other.log", after="  ios-simulator-build:")))
-        self.assertTrue(check_job_steps(_mutate(self.ci, "swift == 'true' && failure()", "swift == 'true' && always()", after="  ios-simulator-build:")))
+        self.assertTrue(check_job_steps(_mutate(self.ci, "ios == 'true' && failure()", "ios == 'true' && always()", after="  ios-simulator-build:")))
 
 
 class MakefileBites(unittest.TestCase):

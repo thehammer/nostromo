@@ -111,7 +111,7 @@ qa-selftest:
 ##   make ci-remote [BRANCH=<branch, default: current>] [ONLY=all|rust|python|swift|mac|kit|ios]
 ##   make ci-remote RUN=<run id>   # attach to an existing run (e.g. a PR's CI run); no dispatch
 ci-remote:
-	python3 scripts/ci_remote.py $(if $(BRANCH),--branch $(BRANCH)) $(if $(ONLY),--only $(ONLY)) $(if $(RUN),--run-id $(RUN))
+	python3 scripts/ci_remote.py $(if $(BRANCH),--branch $(BRANCH)) $(if $(ONLY),--only $(ONLY)) $(if $(RUN),--run-id $(RUN)) $(if $(DISPATCH),--dispatch)
 
 clean:
 	cargo clean

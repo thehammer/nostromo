@@ -1,19 +1,46 @@
 #!/usr/bin/env python3
-"""Run Nostromo's GitHub CI on a pushed branch and report what failed.
+"""Run Nostromo's GitHub PR checks on a pushed branch and report what failed.
 
     make ci-remote [BRANCH=<branch>] [ONLY=all|rust|python|swift|mac|kit|ios]
     make ci-remote RUN=<run id>       # attach to an existing run, no dispatch
+    make ci-remote DISPATCH=1         # force a fresh workflow_dispatch run
 
-Dispatches `.github/workflows/ci.yml` (`workflow_dispatch`, input `only`) on a
-branch that is already pushed, waits for the run, and prints one
-`FAILED <job>: <test or error>` line per failure, so a background job can
-iterate against CI instead of running xcodebuild locally. See docs/ci.md.
+By default the script does not start a run when one already exists for the
+pushed head. In order:
 
-Exit codes: 0 every job succeeded or was skipped; 1 a job failed, was cancelled
-or timed out; 2 could not start (gh missing or unauthenticated, branch not
-pushed, branch predates the dispatch trigger, bad arguments); 3 gave up waiting
-or could not find the run. A run is never cancelled by this script; on a
-timeout or Ctrl-C it prints how to reattach.
+1. Superseded `workflow_dispatch` runs of the same branch (queued or running,
+   different head) are cancelled. Never `main`, never another branch, never a
+   `pull_request` or `push` run, never a run of the current head.
+2. A `pull_request` run of `.github/workflows/ci.yml` for the pushed head is
+   attached to (newest wins). It is never cancelled or re-run. If it was
+   cancelled and the head is unchanged, exit 3 with a `gh run rerun` hint;
+   if the branch moved on, exit 3 saying so.
+3. With an open PR into `main` and no run yet, wait up to `--pr-run-wait-s`
+   for it to appear (exit 3 if it does not; exit 2 if the PR conflicts with
+   main, because GitHub then runs no pull_request checks). Never dispatch.
+4. With no such PR, attach to an in-flight dispatch run of the same head, or
+   dispatch a new one (`only` input) on the pushed branch.
+
+`DISPATCH=1` (`--dispatch`) skips 2-4 and dispatches. `RUN=<id>` (`--run-id`)
+attaches to that run and makes no run-list, PR or cancel calls.
+
+`ONLY=` filters the verdict of whatever run was waited on: only the jobs of
+that group (plus `Detect changed paths`) are counted, the rest are reported
+on one line. In a pull_request run a selected job that was skipped counts as
+failed. A completed run with none of the selected jobs exits 3.
+
+Prints one `FAILED <job>: <test or error>` line per failure, so a background
+job can iterate against the PR checks instead of running xcodebuild locally.
+See docs/ci.md.
+
+Exit codes: 0 every selected job succeeded or was skipped; 1 a selected job
+failed, was cancelled or timed out; 2 could not start (gh missing or
+unauthenticated, branch not pushed, branch predates the dispatch trigger,
+PR conflicts with main, bad arguments); 3 gave up waiting, could not find
+the run, the PR run was cancelled or is missing, the run did not include the
+selected jobs, or the run was cancelled because the branch moved on
+(superseded; nothing failed). A run of the current head is never cancelled
+by this script; on a timeout or Ctrl-C it prints how to reattach.
 
 Standard library only; Python 3.9+.
 """
@@ -34,6 +61,17 @@ UNPARSED_TAIL_LINES = 30
 GOOD_CONCLUSIONS = ("success", "skipped")
 BAD_RUN_CONCLUSIONS = ("failure", "cancelled", "timed_out", "startup_failure")
 SELECT_SLACK = datetime.timedelta(seconds=10)
+OPEN_STATUSES = ("queued", "in_progress", "waiting", "pending", "requested")
+CHANGES_JOB = "Detect changed paths"
+_DISPATCH_SUFFIX = " (dispatch)"
+_GROUP_JOBS = {
+    "rust": ("Rust format", "Rust clippy", "Rust tests", "Build & Lint"),
+    "python": ("Python tooling tests",),
+    "mac": ("Swift tests (Mac app)",),
+    "kit": ("Swift tests (NostromoKit)",),
+    "ios": ("iOS simulator build",),
+}
+_MAC_SHARD = re.compile(r"^Mac tests shard \d+/\d+$")
 
 # `gh run view --log-failed` renders ESC as the two characters `^[`; real ESC
 # bytes are handled too.
@@ -103,6 +141,75 @@ def summarize(run_json):
         and run_json.get("conclusion") not in BAD_RUN_CONCLUSIONS
     )
     return jobs, 0 if ok else 1
+
+
+def _strip_dispatch(job_name):
+    if job_name.endswith(_DISPATCH_SUFFIX):
+        return job_name[:-len(_DISPATCH_SUFFIX)]
+    return job_name
+
+
+def job_in_group(job_name, only):
+    """Is `job_name` counted by `ONLY=<only>`? `Detect changed paths` is in every group."""
+    name = _strip_dispatch(job_name)
+    if only == "all" or name == CHANGES_JOB:
+        return True
+    groups = ("mac", "kit", "ios") if only == "swift" else (only,)
+    for group in groups:
+        if name in _GROUP_JOBS.get(group, ()):
+            return True
+        if group == "mac" and _MAC_SHARD.match(name):
+            return True
+    return False
+
+
+def select_pr_run(runs, head_sha):
+    """Newest pull_request run of `head_sha` (ties: larger databaseId), or None."""
+    candidates = [
+        run for run in runs
+        if run.get("event") == "pull_request" and run.get("headSha") == head_sha
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda run: (_parse_time(run["createdAt"]), run["databaseId"]))
+
+
+def stale_dispatch_runs(runs, branch, head_sha):
+    """Open dispatch runs of `branch` whose head is no longer `head_sha`."""
+    if branch == "main":
+        return []
+    return [
+        run for run in runs
+        if run.get("event") == "workflow_dispatch"
+        and run.get("headBranch") == branch
+        and run.get("headSha") != head_sha
+        and run.get("status") in OPEN_STATUSES
+    ]
+
+
+def summarize_group(run_json, only, event):
+    """Return (selected {job: state}, other {job: state}, exit code) for `ONLY=<only>`.
+
+    `all` is exactly `summarize`. A narrower group is judged by its own jobs
+    only (the run-level conclusion is ignored); in a pull_request run one of
+    them concluding `skipped` is bad, since a `needs` failed. Exit 3 when a
+    completed run holds none of the group's jobs.
+    """
+    jobs, code = summarize(run_json)
+    if only == "all":
+        return jobs, {}, code
+    selected = {n: s for n, s in jobs.items() if job_in_group(n, only)}
+    other = {n: s for n, s in jobs.items() if n not in selected}
+    if run_json.get("status") == "completed" and all(
+        _strip_dispatch(n) == CHANGES_JOB for n in selected
+    ):
+        return selected, other, 3
+    ok = all(
+        state == "success"
+        or (state == "skipped" and (event != "pull_request" or _strip_dispatch(n) == CHANGES_JOB))
+        for n, state in selected.items()
+    )
+    return selected, other, 0 if ok else 1
 
 
 def _lines_by_job(text):
@@ -268,19 +375,107 @@ def _wait(run_id, args):
 
 
 def _report_failures(run_id, jobs):
+    """FAILED lines for the jobs in `jobs` (the selected set)."""
     proc = _run(["gh", "run", "view", str(run_id), "--log-failed"])
     parsed = parse_failed_log(proc.stdout) if proc.returncode == 0 else {}
     for job, items in parsed.items():
+        if job not in jobs:
+            continue
         for item in items:
             _say("FAILED %s: %s" % (display_job_name(job), item))
     for job, state in jobs.items():
         if state not in GOOD_CONCLUSIONS and job not in parsed:
             _say("FAILED %s: %s (no failed-step log available)" % (display_job_name(job), state))
+        elif state == "skipped" and job not in parsed:
+            _say("FAILED %s: skipped (a job it needs did not succeed)" % display_job_name(job))
 
 
 def _reattach_hint(run_id, url):
     _say("Run %s is still going: %s" % (run_id, url or ""))
     _say("Reattach with: make ci-remote RUN=%s" % run_id)
+
+
+def _remote_head(branch):
+    return _git_out(["ls-remote", "origin", "refs/heads/%s" % branch]).split("\t")[0]
+
+
+def _list_runs(branch, event, limit, fields):
+    return _gh_json([
+        "run", "list", "--workflow", WORKFLOW, "--branch", branch,
+        "--event", event, "--limit", str(limit), "--json", fields,
+    ]) or []
+
+
+def _cancel_stale_dispatch_runs(branch, head_sha):
+    runs = _list_runs(branch, "workflow_dispatch", 50, "databaseId,headSha,headBranch,status,event")
+    for run in stale_dispatch_runs(runs, branch, head_sha):
+        proc = _run(["gh", "run", "cancel", str(run["databaseId"])])
+        if proc.returncode == 0:
+            _say("Cancelled superseded dispatch run %s (%s) on %s"
+                 % (run["databaseId"], run["headSha"][:10], branch))
+        else:
+            _say("Warning: could not cancel superseded dispatch run %s: %s"
+                 % (run["databaseId"], (proc.stderr + proc.stdout).strip()), sys.stderr)
+
+
+def _find_pr_run(branch, head_sha):
+    runs = _list_runs(branch, "pull_request", 20,
+                      "databaseId,headSha,createdAt,url,event,status,conclusion")
+    return select_pr_run(runs, head_sha)
+
+
+def _find_inflight_dispatch(branch, head_sha):
+    runs = _list_runs(branch, "workflow_dispatch", 20,
+                      "databaseId,headSha,createdAt,status,url,event")
+    candidates = [r for r in runs if r.get("headSha") == head_sha and r.get("status") != "completed"]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda r: (_parse_time(r["createdAt"]), r["databaseId"]))
+
+
+def _attach_or_dispatch(branch, head_sha, args):
+    """Default path. Return (run or None, exit code, event of the run)."""
+    short = head_sha[:10]
+    pr_run = _find_pr_run(branch, head_sha)
+    if pr_run is None:
+        prs = _gh_json(["pr", "list", "--head", branch, "--state", "open",
+                        "--json", "number,baseRefName,mergeable"]) or []
+        pr = next((p for p in prs if p.get("baseRefName") == "main"), None)
+        if pr is None:
+            inflight = _find_inflight_dispatch(branch, head_sha)
+            if inflight:
+                _say("Attaching to in-flight dispatch run %s for %s (no new dispatch)"
+                     % (inflight["databaseId"], short))
+                return inflight, 0, "workflow_dispatch"
+            run, code = _dispatch(branch, args.only, head_sha, args)
+            return run, code, "workflow_dispatch"
+        deadline = time.monotonic() + args.pr_run_wait_s
+        while pr_run is None and time.monotonic() < deadline:
+            time.sleep(args.discover_interval_s)
+            pr_run = _find_pr_run(branch, head_sha)
+        if pr_run is None:
+            if pr.get("mergeable") == "CONFLICTING":
+                _say("PR #%s conflicts with main, so GitHub runs no pull_request checks for it: "
+                     "rebase onto main and push." % pr["number"], sys.stderr)
+                return None, 2, None
+            _say("PR #%s has no pull_request run for %s after %s s; not dispatching a duplicate. "
+                 "Find it on the PR's checks page and attach with make ci-remote RUN=<id>, "
+                 "or force a run with make ci-remote DISPATCH=1."
+                 % (pr["number"], short, int(args.pr_run_wait_s)), sys.stderr)
+            return None, 3, None
+    if pr_run.get("status") == "completed" and pr_run.get("conclusion") == "cancelled":
+        current = _remote_head(branch)
+        if current and current != head_sha:
+            _say("%s moved on to %s; nothing to report for %s" % (branch, current[:10], short))
+        else:
+            _say("The pull_request run %s for %s was cancelled. Re-run it with: gh run rerun %s"
+                 "   then: make ci-remote RUN=%s" % (pr_run["databaseId"], short,
+                                                     pr_run["databaseId"], pr_run["databaseId"]))
+            _say("(or force a fresh run: make ci-remote DISPATCH=1)")
+        return None, 3, None
+    _say("Attaching to pull_request run %s for %s (no dispatch); reporting ONLY=%s jobs"
+         % (pr_run["databaseId"], short, args.only))
+    return pr_run, 0, "pull_request"
 
 
 # ---------------------------------------------------------------------------
@@ -289,14 +484,18 @@ def _reattach_hint(run_id, url):
 
 def _parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--branch", help="pushed branch to run CI on (default: current branch)")
-    parser.add_argument("--only", choices=ONLY_CHOICES, default="all", help="which jobs to run")
+    parser.add_argument("--branch", help="pushed branch to run PR checks on (default: current branch)")
+    parser.add_argument("--only", choices=ONLY_CHOICES, default="all", help="which jobs to run and report")
     parser.add_argument("--run-id", help="attach to this run instead of dispatching")
+    parser.add_argument("--dispatch", action="store_true",
+                        help="dispatch a fresh run even if the PR has one")
     parser.add_argument("--timeout-min", type=float, default=50,
                         help="give up waiting after this long (default 50, above the longest job's limit)")
     parser.add_argument("--interval-s", type=float, default=30, help="poll interval")
     parser.add_argument("--discover-interval-s", type=float, default=3)
     parser.add_argument("--discover-timeout-s", type=float, default=60)
+    parser.add_argument("--pr-run-wait-s", type=float, default=180,
+                        help="how long to wait for the PR's own run to appear (default 180)")
     return parser.parse_args(argv)
 
 
@@ -307,15 +506,23 @@ def main(argv=None):
 
     run_id = args.run_id
     url = None
+    branch = None
+    event = None
+    head_sha = None
     if not run_id:
         branch = args.branch or _git_out(["rev-parse", "--abbrev-ref", "HEAD"])
         if not branch or branch == "HEAD":
-            _say("No branch to run CI on (detached HEAD?): pass BRANCH=<branch>.", sys.stderr)
+            _say("No branch to run PR checks on (detached HEAD?): pass BRANCH=<branch>.", sys.stderr)
             return 2
         head_sha = _pushed_head(branch)
         if head_sha is None:
             return 2
-        run, code = _dispatch(branch, args.only, head_sha, args)
+        _cancel_stale_dispatch_runs(branch, head_sha)
+        if args.dispatch:
+            run, code = _dispatch(branch, args.only, head_sha, args)
+            event = "workflow_dispatch"
+        else:
+            run, code, event = _attach_or_dispatch(branch, head_sha, args)
         if run is None:
             return code
         run_id, url = run["databaseId"], run.get("url")
@@ -329,10 +536,27 @@ def main(argv=None):
         _reattach_hint(run_id, url)
         return 3
 
-    jobs, code = summarize(final)
-    _say("CI run %s: %s" % (run_id, final.get("conclusion")))
-    if code != 0:
-        _report_failures(run_id, jobs)
+    _say("PR checks run %s: %s" % (run_id, final.get("conclusion")))
+    if branch and final.get("conclusion") == "cancelled":
+        current = _remote_head(branch)
+        if current and current != head_sha:
+            _say("%s moved on to %s; run %s was cancelled as superseded - nothing failed in %s"
+                 % (branch, current[:10], run_id, head_sha[:10]))
+            return 3
+
+    selected, other, code = summarize_group(final, args.only, event or "workflow_dispatch")
+    if args.only != "all":
+        bad = [n for n, st in other.items() if st not in GOOD_CONCLUSIONS]
+        if bad:
+            _say("Outside ONLY=%s: %d failed (%s) - not counted"
+                 % (args.only, len(bad), ", ".join(display_job_name(n) for n in bad)))
+        elif other:
+            _say("Outside ONLY=%s: %d jobs, none failed - not counted" % (args.only, len(other)))
+    if code == 3:
+        _say("run %s did not include the ONLY=%s jobs; force one with "
+             "make ci-remote DISPATCH=1 ONLY=%s" % (run_id, args.only, args.only), sys.stderr)
+    elif code != 0:
+        _report_failures(run_id, selected)
     return code
 
 

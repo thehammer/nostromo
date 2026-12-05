@@ -3,13 +3,15 @@
 Docs-only PRs #521 and #522 (2026-11-23, GitHub macOS capacity shortage) sat 40-49 min on
 `Mac tests shard N/3` and `Swift tests (NostromoKit)` waiting for a macOS runner to run zero
 steps, then failed. The shard, NostromoKit and iOS jobs therefore pick `runs-on` from
-`needs.changes.outputs.swift`. A job-level `if:` on the classifier is NOT the fix: a skipped job
+its own output of `needs.changes` (`mac` for the shards, `kit`, `ios`). A job-level `if:` on the classifier is NOT the fix: a skipped job
 posts its check under the raw `name:` expression, so a required check stays "Expected" (PR #370).
 
 `Python tooling tests` follows the same pattern on the classifier's `code` output: its `runs-on` is
 `needs.changes.outputs.code == 'true' && 'macos-26' || 'ubuntu-24.04'` (macOS, pinned, whenever its
 steps run; Linux when every step is skipped) and every step but checkout is gated on `code`. The Rust
-parts stay on ubuntu-24.04. Nothing but the Swift jobs may be gated on `swift`.
+parts stay on ubuntu-24.04. Each Swift job is gated only on its own output (shards and the
+`Swift tests (Mac app)` aggregate on `mac`, NostromoKit on `kit`, iOS on `ios`); nothing reads the
+old coarse `swift` output.
 
 Each rule is a check function over the workflow text; the "bites" tests mutate the real file in
 memory and require the check to fail. Stdlib only.
@@ -25,6 +27,8 @@ import test_ci_dispatch as d
 
 CI_YML = Path(d.CI_YML_PATH)
 RUNNER_JOBS = (d.SHARD_JOB, "swift-tests-kit", "ios-simulator-build")
+ALL_OUTPUTS = ("swift", "mac", "kit", "ios", "code")
+CLASSIFIER_OUTPUT = r"outputs\.(?:swift|mac|kit|ios)\b"
 # Check names GitHub branch protection requires on main -> job key whose `name:` yields them
 # (on a non-dispatch event). Gating the Rust parts and Python tooling on `code` must not rename any.
 REQUIRED = {
@@ -45,8 +49,8 @@ def check_runs_on_follows_the_classifier(text):
     out = []
     for key in RUNNER_JOBS:
         got = d._job_level(blocks.get(key, ""), "runs-on")
-        if got != d.SWIFT_RUNS_ON:
-            out.append("job `%s` runs-on is %r, expected %r" % (key, got, d.SWIFT_RUNS_ON))
+        if got != d.RUNS_ON[key]:
+            out.append("job `%s` runs-on is %r, expected %r" % (key, got, d.RUNS_ON[key]))
     return out
 
 
@@ -55,7 +59,7 @@ def check_no_job_level_if_on_the_classifier(text):
     out = []
     for key in RUNNER_JOBS:
         cond = d._job_level(blocks.get(key, ""), "if") or ""
-        if "outputs.swift" in cond:
+        if re.search(CLASSIFIER_OUTPUT, cond):
             out.append("job `%s` has a job-level `if:` on the classifier: %r" % (key, cond))
     return out
 
@@ -135,8 +139,8 @@ def check_python_tooling_runner_follows_the_code_gate(text):
         out.append("python-tooling runs-on is %r, expected %r" % (got, d.CODE_RUNS_ON))
     if "macos-latest" in block:
         out.append("python-tooling must stay pinned to macos-26, not macos-latest")
-    if "outputs.swift" in block:
-        out.append("python-tooling must not be gated on the `swift` output")
+    if re.search(CLASSIFIER_OUTPUT, block):
+        out.append("python-tooling must not be gated on a Swift group output")
     cond = d._job_level(block, "if") or ""
     if "needs.changes" in cond:
         out.append("python-tooling has a job-level `if:` on the classifier: %r" % cond)
@@ -163,15 +167,18 @@ def check_rust_parts_stay_on_ubuntu(text):
 
 
 def check_no_job_is_gated_on_the_wrong_output(text):
-    """Swift jobs read only `swift`; the Rust parts and Python tooling read only `code`."""
+    """Each Swift job reads only its own output (`mac` for the shards and the aggregate, `kit`,
+    `ios`); the Rust parts and Python tooling read only `code`. Nothing reads `swift`."""
     blocks = d._job_blocks(text)
     out = []
-    for key in RUNNER_JOBS:
-        if "outputs.code" in blocks.get(key, ""):
-            out.append("Swift job `%s` reads the `code` output" % key)
+    for key in RUNNER_JOBS + (d.MAC_AGGREGATE,):
+        own = d.OWN_OUTPUT[key]
+        for other in ALL_OUTPUTS:
+            if other != own and re.search(r"outputs\.%s\b" % other, blocks.get(key, "")):
+                out.append("Swift job `%s` reads the `%s` output; it may read only `%s`" % (key, other, own))
     for key in d.CODE_JOBS:
-        if "outputs.swift" in blocks.get(key, ""):
-            out.append("code job `%s` reads the `swift` output" % key)
+        if re.search(CLASSIFIER_OUTPUT, blocks.get(key, "")):
+            out.append("code job `%s` reads a Swift group output" % key)
     return out
 
 
@@ -211,20 +218,20 @@ class BitesTests(unittest.TestCase):
 
     def test_reverting_runs_on_to_macos_fails(self):
         for key in RUNNER_JOBS:
-            mutated = mutate_job(self.text, key, lambda b: b.replace(d.SWIFT_RUNS_ON, "macos-26"))
+            mutated = mutate_job(self.text, key, lambda b: b.replace(d.RUNS_ON[key], "macos-26"))
             with self.subTest(job=key):
                 self.assertTrue(check_runs_on_follows_the_classifier(mutated))
 
     def test_always_linux_fails_the_macos_label_check(self):
         mutated = mutate_job(
-            self.text, d.SHARD_JOB, lambda b: b.replace(d.SWIFT_RUNS_ON, "ubuntu-24.04"))
+            self.text, d.SHARD_JOB, lambda b: b.replace(d.RUNS_ON[d.SHARD_JOB], "ubuntu-24.04"))
         self.assertTrue(check_macos_label_when_swift_true(mutated))
 
     def test_job_level_if_on_the_classifier_fails(self):
         for key in RUNNER_JOBS:
             mutated = mutate_job(
                 self.text, key,
-                lambda b: b.replace("\n    if: ", "\n    if: needs.changes.outputs.swift == 'true' && ", 1))
+                lambda b: b.replace("\n    if: ", "\n    if: needs.changes.outputs.%s == 'true' && " % d.OWN_OUTPUT[key], 1))
             with self.subTest(job=key):
                 self.assertTrue(check_no_job_level_if_on_the_classifier(mutated))
 
@@ -255,7 +262,7 @@ class BitesTests(unittest.TestCase):
     def test_python_tooling_switch_on_the_swift_output_fails(self):
         mutated = mutate_job(
             self.text, "python-tooling",
-            lambda b: b.replace("outputs.code == 'true' && 'macos-26'", "outputs.swift == 'true' && 'macos-26'"))
+            lambda b: b.replace("outputs.code == 'true' && 'macos-26'", "outputs.mac == 'true' && 'macos-26'"))
         self.assertTrue(check_python_tooling_runner_follows_the_code_gate(mutated))
         self.assertTrue(check_no_job_is_gated_on_the_wrong_output(mutated))
 
@@ -274,7 +281,7 @@ class BitesTests(unittest.TestCase):
         mutated = mutate_job(
             self.text, "python-tooling",
             lambda b: b.replace("        if: needs.changes.outputs.code == 'true'\n",
-                                "        if: needs.changes.outputs.swift == 'true'\n"))
+                                "        if: needs.changes.outputs.mac == 'true'\n"))
         self.assertTrue(check_python_tooling_runner_follows_the_code_gate(mutated))
         self.assertTrue(check_no_job_is_gated_on_the_wrong_output(mutated))
 
@@ -313,8 +320,25 @@ class BitesTests(unittest.TestCase):
         for key in RUNNER_JOBS:
             mutated = mutate_job(
                 self.text, key,
-                lambda b: b.replace("outputs.swift == 'true' && 'macos-26'", "outputs.code == 'true' && 'macos-26'", 1))
+                lambda b: b.replace("outputs.%s == 'true' && 'macos-26'" % d.OWN_OUTPUT[key],
+                                    "outputs.code == 'true' && 'macos-26'", 1))
             with self.subTest(job=key):
+                self.assertTrue(check_no_job_is_gated_on_the_wrong_output(mutated))
+
+    def test_a_swift_job_on_another_swift_groups_output_fails(self):
+        # Each job reads only its own output: a shard step on `kit`, an iOS step on `mac`, Kit's
+        # runner on `ios`, the aggregate on `kit` and anything on the old `swift` all trip it.
+        cases = (
+            (d.SHARD_JOB, "        if: needs.changes.outputs.mac == 'true'\n", "kit"),
+            ("ios-simulator-build", "        if: needs.changes.outputs.ios == 'true'\n", "mac"),
+            ("swift-tests-kit", "runs-on: ${{ needs.changes.outputs.kit ", "ios"),
+            (d.MAC_AGGREGATE, "MAC: ${{ needs.changes.outputs.mac }}", "kit"),
+            ("swift-tests-kit", "        if: needs.changes.outputs.kit == 'true'\n", "swift"),
+        )
+        for key, old, other in cases:
+            own = d.OWN_OUTPUT[key]
+            mutated = mutate_job(self.text, key, lambda b: b.replace(old, old.replace("outputs." + own, "outputs." + other), 1))
+            with self.subTest(job=key, other=other):
                 self.assertTrue(check_no_job_is_gated_on_the_wrong_output(mutated))
 
     def test_the_real_python_tooling_runner_is_the_pinned_code_switch(self):

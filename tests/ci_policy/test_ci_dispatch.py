@@ -7,11 +7,12 @@ function returning a list of violations, a "bites" companion test proves the
 check can fail (run on a synthetic workflow string), and real-file tests run the
 checks against the committed `ci.yml`. No YAML parser: stdlib only.
 
-The path classifier (`changes` job) gates two groups of jobs, both per STEP and
+The path classifier (`changes` job) gates four groups of jobs, all per STEP and
 never per job (a job skipped by a job-level `if:` posts its check under the raw
 `name:` expression, so a required check would stay "Expected"):
 
-  * the Swift jobs, on `needs.changes.outputs.swift`
+  * the Swift jobs, each on its own output: the Mac shards and their aggregate on
+    `needs.changes.outputs.mac`, NostromoKit on `kit`, iOS on `ios`
     (`check_swift_jobs_wait_for_the_path_classifier`);
   * `rust-fmt`, `rust-clippy`, `rust-test` and `python-tooling`, on
     `needs.changes.outputs.code`
@@ -74,12 +75,27 @@ NEEDS = {
 }
 WRAPPER_PREFIX = {
     "always": "always()",
-    "not-cancelled": "!cancelled()",
+    # `needs.swift-tests-kit.result != 'cancelled'`: a Kit job cancelled by a newer push must not
+    # start a stale iOS job (see the comment above the job in ci.yml).
+    "not-cancelled": "!cancelled() && needs.swift-tests-kit.result != 'cancelled'",
 }
 # macOS only when Swift steps will run; Linux when the classifier skipped them
 # (tests/ci_policy/test_swift_runner_choice.py owns the rule).
-SWIFT_RUNS_ON = "${{ needs.changes.outputs.swift == 'true' && 'macos-26' || 'ubuntu-24.04' }}"
-SWIFT_GATE = "needs.changes.outputs.swift == 'true'"
+# Each Swift job is gated only on its own output (`mac`, `kit` or `ios`).
+OWN_OUTPUT = {
+    "swift-tests-mac-shard": "mac",
+    "swift-tests-mac": "mac",
+    "swift-tests-kit": "kit",
+    "ios-simulator-build": "ios",
+}
+RUNS_ON = {
+    key: "${{ needs.changes.outputs.%s == 'true' && 'macos-26' || 'ubuntu-24.04' }}" % out
+    for key, out in OWN_OUTPUT.items()
+}
+GATE = {key: "needs.changes.outputs.%s == 'true'" % out for key, out in OWN_OUTPUT.items()}
+# Generic bites tests that do not care which Swift job they mutate use Kit's.
+KIT_GATE = GATE["swift-tests-kit"]
+CHANGES_OUTPUTS = ("mac", "kit", "ios", "code")
 # The Rust parts and Python tooling are gated the same way on the classifier's `code` output.
 CODE_GATE = "needs.changes.outputs.code == 'true'"
 # After a failed `Test` step the step that names the hung tests must still run (when code
@@ -430,13 +446,13 @@ def check_swift_jobs_wait_for_the_path_classifier(text):
                 continue
             m = re.search(r"(?m)^        if:[ \t]*(.*?)[ \t]*$", step)
             cond = m.group(1) if m else ""
-            allowed = [SWIFT_GATE, SWIFT_GATE + " && failure()"]
+            allowed = [GATE[key], GATE[key] + " && failure()"]
             if key == SHARD_JOB:
-                allowed += [SWIFT_GATE + suffix for suffix in SHARD_STEP_SUFFIXES]
+                allowed += [GATE[key] + suffix for suffix in SHARD_STEP_SUFFIXES]
             if cond not in allowed:
                 violations.append(
                     "job `%s` step %r `if:` is %r; it must be exactly `%s` (optionally `&& failure()`)"
-                    % (key, first.strip(), cond, SWIFT_GATE)
+                    % (key, first.strip(), cond, GATE[key])
                 )
     violations.extend(_stray_classifier_readers(blocks))
     return violations
@@ -485,8 +501,8 @@ def check_code_jobs_wait_for_the_path_classifier(text):
             violations.append(
                 "job `%s` runs-on is %r, must stay ubuntu-24.04" % (key, _job_level(block, "runs-on"))
             )
-        if "outputs.swift" in block:
-            violations.append("job `%s` reads the `swift` output; it is gated on `code`" % key)
+        if re.search(r"outputs\.(?:swift|mac|kit|ios)\b", block):
+            violations.append("job `%s` reads a Swift group output; it is gated on `code`" % key)
         gated = 0
         for step in _steps_of(block):
             first = step.splitlines()[0]
@@ -560,8 +576,8 @@ def check_mac_shard_job(text):
         violations.append("job `%s` matrix is not exactly `shard: [1, 2, 3]`" % SHARD_JOB)
     if not re.search(r"(?m)^      fail-fast:\s*false\s*$", block):
         violations.append("job `%s` must set `fail-fast: false` so one run shows every failing shard" % SHARD_JOB)
-    if _job_level(block, "runs-on") != SWIFT_RUNS_ON:
-        violations.append("job `%s` runs-on must be %s" % (SHARD_JOB, SWIFT_RUNS_ON))
+    if _job_level(block, "runs-on") != RUNS_ON[SHARD_JOB]:
+        violations.append("job `%s` runs-on must be %s" % (SHARD_JOB, RUNS_ON[SHARD_JOB]))
     group = re.search(r"(?m)^      group:[ \t]*(.*)$", block)
     if group is None or "matrix.shard" not in group.group(1):
         violations.append("job `%s` concurrency group must include `matrix.shard` (one group per shard)" % SHARD_JOB)
@@ -587,10 +603,10 @@ def check_mac_aggregate_judges_every_shard(text):
         violations.append("job `%s` must run on ubuntu-24.04 (no macOS slot)" % MAC_AGGREGATE)
     if "needs.%s.result" % SHARD_JOB not in block:
         violations.append("job `%s` never reads `needs.%s.result`" % (MAC_AGGREGATE, SHARD_JOB))
-    if "needs.changes.outputs.swift" not in block:
-        violations.append("job `%s` never reads the path classifier output" % MAC_AGGREGATE)
-    if not re.search(r"ci_mac_aggregate\.py --swift \"\$SWIFT\" --shards-result \"\$SHARDS\"", block):
-        violations.append("job `%s` must run scripts/ci_mac_aggregate.py with --swift and --shards-result" % MAC_AGGREGATE)
+    if "needs.changes.outputs.mac" not in block:
+        violations.append("job `%s` never reads the path classifier's `mac` output" % MAC_AGGREGATE)
+    if not re.search(r"ci_mac_aggregate\.py --mac \"\$MAC\" --shards-result \"\$SHARDS\"", block):
+        violations.append("job `%s` must run scripts/ci_mac_aggregate.py with --mac and --shards-result" % MAC_AGGREGATE)
     steps = _steps_of(block)
     if not steps or "ci_mac_aggregate.py" not in steps[-1]:
         violations.append("job `%s`: the last step must be the aggregate verdict" % MAC_AGGREGATE)
@@ -633,6 +649,45 @@ def check_concurrency_is_per_event_and_cancels_only_prs(text):
                 "`cancel-in-progress: %s` must be exactly `%s`" % (c, CANCEL_EXPECTED)
             )
     return violations
+
+
+def check_python_tooling_cancels_only_superseded_prs(text):
+    """`Python tooling tests` holds a macOS slot, so a newer push to a PR cancels it. The group
+    is per event, so only pull_request runs are ever cancelled (never main, never a dispatch)."""
+    block = _job_blocks(text).get("python-tooling")
+    if block is None:
+        return ["job `python-tooling` is missing"]
+    group = re.search(r"(?m)^      group:[ \t]*(.*?)[ \t]*$", block)
+    cancel = re.search(r"(?m)^      cancel-in-progress:[ \t]*(.*?)[ \t]*$", block)
+    violations = []
+    expected = "python-tooling-${{ github.event_name }}-${{ github.ref }}"
+    if group is None or group.group(1) != expected:
+        violations.append("job `python-tooling` concurrency group must be exactly `%s`" % expected)
+    if cancel is None or _unquote(cancel.group(1)) != CANCEL_EXPECTED:
+        violations.append("job `python-tooling` must set `cancel-in-progress: %s`" % CANCEL_EXPECTED)
+    return violations
+
+
+def check_changes_declares_exactly_the_group_outputs(text):
+    block = _job_blocks(text).get("changes")
+    if block is None:
+        return ["job `changes` is missing"]
+    m = re.search(r"(?m)^    outputs:\n((?:      .*\n?)+)", block)
+    if m is None:
+        return ["job `changes` declares no outputs"]
+    declared = [l.split(":")[0].strip() for l in m.group(1).splitlines() if l.strip()]
+    if declared != list(CHANGES_OUTPUTS):
+        return ["job `changes` outputs are %r, expected exactly %r" % (declared, list(CHANGES_OUTPUTS))]
+    return []
+
+
+def check_no_job_reads_the_swift_output(text):
+    """The old coarse `swift` output is gone; a job still reading it would never be true."""
+    return [
+        "job `%s` reads needs.changes.outputs.swift" % key
+        for key, block in _job_blocks(text).items()
+        if re.search(r"outputs\.swift\b", _strip_comments(block))
+    ]
 
 
 def check_permissions_are_read_only(text):
@@ -733,7 +788,12 @@ def good_workflow(
             out.append("    needs: [%s]" % ", ".join(RUST_PARTS))
         if cond is not None:
             out.append("    if: %s" % cond)
-        runs_on = {SHARD_JOB: SWIFT_RUNS_ON, "python-tooling": CODE_RUNS_ON}.get(key, "ubuntu-24.04")
+        runs_on = {
+            SHARD_JOB: RUNS_ON[SHARD_JOB],
+            "swift-tests-kit": RUNS_ON["swift-tests-kit"],
+            "ios-simulator-build": RUNS_ON["ios-simulator-build"],
+            "python-tooling": CODE_RUNS_ON,
+        }.get(key, "ubuntu-24.04")
         out.append("    runs-on: %s" % runs_on)
         if key == SHARD_JOB:
             out += ["    strategy:", "      fail-fast: false", "      matrix:", "        shard: [1, 2, 3]"]
@@ -746,32 +806,32 @@ def good_workflow(
         if key == MAC_AGGREGATE:
             out += [
                 "      - name: Download shard reports",
-                "        if: %s" % SWIFT_GATE,
+                "        if: %s" % GATE[MAC_AGGREGATE],
                 "        run: true",
                 "      - name: Every Mac shard must have run and passed",
                 "        env:",
-                "          SWIFT: ${{ needs.changes.outputs.swift }}",
+                "          MAC: ${{ needs.changes.outputs.mac }}",
                 "          SHARDS: ${{ needs.%s.result }}" % SHARD_JOB,
-                '        run: python3 scripts/ci_mac_aggregate.py --swift "$SWIFT" --shards-result "$SHARDS" --reports shard-reports',
+                '        run: python3 scripts/ci_mac_aggregate.py --mac "$MAC" --shards-result "$SHARDS" --reports shard-reports',
                 "",
             ]
             continue
         if key == SHARD_JOB:
             out += [
                 "      - name: Run the shard",
-                "        if: %s" % SWIFT_GATE,
+                "        if: %s" % GATE[SHARD_JOB],
                 "        run: make mac-test SHARD=${{ matrix.shard }}",
                 "      - name: Compile gate",
-                "        if: %s && matrix.shard == 1" % SWIFT_GATE,
+                "        if: %s && matrix.shard == 1" % GATE[SHARD_JOB],
                 "        run: true",
             ]
         if key in SWIFT_JOBS:
             out += [
                 "      - name: Select Xcode",
-                "        if: %s" % SWIFT_GATE,
+                "        if: %s" % GATE[key],
                 "        run: true",
                 "      - name: Upload log",
-                "        if: %s && failure()" % SWIFT_GATE,
+                "        if: %s && failure()" % GATE[key],
                 "        run: true",
             ]
         if key == "build":
@@ -800,7 +860,7 @@ def good_workflow(
         if key in CODE_JOBS:
             out.append("        if: %s" % CODE_GATE)
         elif key != "build":  # the aggregate's steps must be unconditional
-            out.append("        if: %s" % (SWIFT_GATE + " && failure()" if key in SWIFT_JOBS else "failure()"))
+            out.append("        if: %s" % (GATE[key] + " && failure()" if key in SWIFT_JOBS else "failure()"))
         out += ["        run: true", ""]
     return "\n".join(out)
 
@@ -994,6 +1054,66 @@ class ConcurrencyTests(unittest.TestCase):
         self.assertEqual(check_concurrency_is_per_event_and_cancels_only_prs(_real_ci_yml()), [])
 
 
+class GroupOutputsTests(unittest.TestCase):
+    def good_with_changes_outputs(self, outputs):
+        text = good_workflow()
+        block = _job_blocks(text)["changes"]
+        lines = "".join("      %s: ${{ steps.classify.outputs.%s }}\n" % (o, o) for o in outputs)
+        return text.replace(block, block.replace("    runs-on: ubuntu-24.04\n", "    runs-on: ubuntu-24.04\n    outputs:\n" + lines, 1), 1)
+
+    def test_passes_with_the_four_outputs(self):
+        self.assertEqual(
+            check_changes_declares_exactly_the_group_outputs(self.good_with_changes_outputs(CHANGES_OUTPUTS)), [])
+
+    def test_bites_on_the_old_swift_output(self):
+        for outputs in (("swift", "code"), ("mac", "kit", "ios", "swift", "code"), ("mac", "kit", "code")):
+            with self.subTest(outputs=outputs):
+                self.assertTrue(check_changes_declares_exactly_the_group_outputs(
+                    self.good_with_changes_outputs(outputs)))
+
+    def test_bites_when_a_job_reads_the_swift_output(self):
+        text = _in_job(good_workflow(), "swift-tests-kit", KIT_GATE, "needs.changes.outputs.swift == 'true'")
+        self.assertTrue(check_no_job_reads_the_swift_output(text))
+        self.assertEqual(check_no_job_reads_the_swift_output(good_workflow()), [])
+
+    def test_bites_when_a_swift_job_step_uses_another_jobs_output(self):
+        for key, other in (("swift-tests-kit", "mac"), ("ios-simulator-build", "mac"), (SHARD_JOB, "kit")):
+            with self.subTest(job=key, other=other):
+                step = "        if: %s\n" % GATE[key]
+                text = _in_job(good_workflow(), key, step, step.replace(OWN_OUTPUT[key], other))
+                self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
+
+    def test_bites_when_the_aggregate_reads_another_output(self):
+        text = _in_job(good_workflow(), MAC_AGGREGATE, "needs.changes.outputs.mac", "needs.changes.outputs.kit", 2)
+        self.assertTrue(check_mac_aggregate_judges_every_shard(text))
+
+    def test_bites_when_a_runs_on_uses_another_jobs_output(self):
+        text = _in_job(good_workflow(), SHARD_JOB, RUNS_ON[SHARD_JOB], RUNS_ON["swift-tests-kit"])
+        self.assertTrue(check_mac_shard_job(text))
+
+
+class PythonToolingConcurrencyTests(unittest.TestCase):
+    def test_good_workflow_passes(self):
+        self.assertEqual(check_python_tooling_cancels_only_superseded_prs(good_workflow()), [])
+
+    def test_bites_when_group_lacks_event_name(self):
+        self.assertTrue(check_python_tooling_cancels_only_superseded_prs(
+            good_workflow(group_suffix="${{ github.ref }}")))
+
+    def test_bites_when_cancel_is_unconditional(self):
+        self.assertTrue(check_python_tooling_cancels_only_superseded_prs(good_workflow(cancel="true")))
+
+    def test_bites_when_the_group_is_missing(self):
+        text = good_workflow()
+        block = _job_blocks(text)["python-tooling"]
+        stripped = re.sub(r"    concurrency:\n      group:.*\n      cancel-in-progress:.*\n", "", block)
+        self.assertNotEqual(block, stripped)
+        self.assertTrue(check_python_tooling_cancels_only_superseded_prs(text.replace(block, stripped, 1)))
+
+    def test_real_ci_yml(self):
+        self.assertEqual(check_python_tooling_cancels_only_superseded_prs(_real_ci_yml()), [])
+
+
 # ---------------------------------------------------------------------------
 # 5. permissions
 # ---------------------------------------------------------------------------
@@ -1106,26 +1226,26 @@ class SwiftJobsPathGateTests(unittest.TestCase):
         self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
 
     def test_bites_when_a_step_is_not_gated(self):
-        text = good_workflow().replace("        if: %s\n" % SWIFT_GATE, "", 1)
+        text = good_workflow().replace("        if: %s\n" % KIT_GATE, "", 1)
         self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
 
     def test_bites_when_a_failure_only_step_forgets_the_gate(self):
-        text = good_workflow().replace("if: %s && failure()" % SWIFT_GATE, "if: failure()", 1)
+        text = good_workflow().replace("if: %s && failure()" % KIT_GATE, "if: failure()", 1)
         self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
 
     def test_bites_when_the_gate_is_or_ed_with_true(self):
-        text = good_workflow().replace(SWIFT_GATE, SWIFT_GATE + " || true", 1)
+        text = good_workflow().replace("        if: %s\n" % KIT_GATE, "        if: %s || true\n" % KIT_GATE, 1)
         self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
 
     def test_bites_when_the_gate_is_compared_loosely(self):
         # `!= 'false'` would also be true if the output went missing; the gate must demand 'true'.
-        text = good_workflow().replace(SWIFT_GATE, "needs.changes.outputs.swift != 'false'", 1)
+        text = good_workflow().replace("        if: %s\n" % KIT_GATE, "        if: needs.changes.outputs.kit != 'false'\n", 1)
         self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
 
     def test_bites_when_the_whole_job_is_skipped_by_the_classifier(self):
         # A job-level skip posts the check under the raw name expression.
         text = good_workflow(ifs={"swift-tests-mac": "%s && (github.event_name != 'workflow_dispatch' || "
-                                  "contains(fromJSON('[\"all\",\"swift\",\"mac\"]'), inputs.only))" % SWIFT_GATE})
+                                  "contains(fromJSON('[\"all\",\"swift\",\"mac\"]'), inputs.only))" % GATE[MAC_AGGREGATE]})
         self.assertTrue(
             check_swift_jobs_wait_for_the_path_classifier(text) or check_job_if_selects_by_only_input(text))
 
@@ -1218,7 +1338,7 @@ class CodeJobsPathGateTests(unittest.TestCase):
     def test_bites_when_the_swift_output_is_used_instead_of_code(self):
         for key in CODE_JOBS:
             with self.subTest(job=key):
-                text = _in_job(good_workflow(), key, CODE_GATE, SWIFT_GATE)
+                text = _in_job(good_workflow(), key, CODE_GATE, KIT_GATE)
                 self.assertTrue(self._check(text))
 
     def test_bites_when_needs_changes_is_dropped(self):
@@ -1279,7 +1399,7 @@ class CodeJobsPathGateTests(unittest.TestCase):
 
     def test_bites_when_a_swift_job_is_gated_on_code_instead_of_swift(self):
         # The two groups do not share a gate: a Swift step on `code` would run the Mac build for a docs-free Rust change.
-        text = _in_job(good_workflow(), "swift-tests-kit", SWIFT_GATE, CODE_GATE)
+        text = _in_job(good_workflow(), "swift-tests-kit", "        if: %s\n" % KIT_GATE, "        if: %s\n" % CODE_GATE)
         self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
 
     def test_bites_when_the_always_step_forgets_the_code_gate(self):
@@ -1289,7 +1409,7 @@ class CodeJobsPathGateTests(unittest.TestCase):
 
     def test_bites_when_the_always_step_is_gated_on_swift(self):
         text = _in_job(good_workflow(), "rust-test", CODE_ALWAYS_GATE,
-                       CODE_ALWAYS_GATE.replace("code", "swift"))
+                       CODE_ALWAYS_GATE.replace("code", "kit"))
         self.assertTrue(self._check(text))
 
     def test_bites_when_the_always_step_loses_its_always(self):
@@ -1338,10 +1458,12 @@ class CodeJobsPathGateTests(unittest.TestCase):
             with self.subTest(job=key):
                 self.assertNotIn("outputs.code", blocks[key])
 
-    def test_real_ci_yml_classify_step_exports_both_outputs(self):
+    def test_real_ci_yml_classify_step_exports_the_four_outputs(self):
         changes = _job_blocks(_real_ci_yml())["changes"]
-        self.assertIn("swift: ${{ steps.classify.outputs.swift }}", changes)
-        self.assertIn("code: ${{ steps.classify.outputs.code }}", changes)
+        for name in CHANGES_OUTPUTS:
+            self.assertIn("%s: ${{ steps.classify.outputs.%s }}" % (name, name), changes)
+        self.assertEqual(check_changes_declares_exactly_the_group_outputs(_real_ci_yml()), [])
+        self.assertEqual(check_no_job_reads_the_swift_output(_real_ci_yml()), [])
 
 
 # ---------------------------------------------------------------------------
@@ -1441,11 +1563,11 @@ class MacShardJobTests(unittest.TestCase):
         self.assertTrue(check_job_if_selects_by_only_input(good_workflow(ifs={SHARD_JOB: bad})))
 
     def test_bites_when_a_shard_step_loses_the_swift_gate(self):
-        text = good_workflow().replace("        if: %s\n        run: make mac-test" % SWIFT_GATE, "        run: make mac-test", 1)
+        text = good_workflow().replace("        if: %s\n        run: make mac-test" % GATE[SHARD_JOB], "        run: make mac-test", 1)
         self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
 
     def test_bites_when_a_shard_step_has_an_unknown_extra_condition(self):
-        text = good_workflow().replace("%s && matrix.shard == 1" % SWIFT_GATE, "%s && matrix.shard == 2" % SWIFT_GATE, 1)
+        text = good_workflow().replace("%s && matrix.shard == 1" % GATE[SHARD_JOB], "%s && matrix.shard == 2" % GATE[SHARD_JOB], 1)
         self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
 
     def test_real_ci_yml_shard_job(self):
@@ -1479,7 +1601,7 @@ class MacAggregateTests(unittest.TestCase):
 
     def test_bites_when_the_verdict_is_a_bare_needs_comparison(self):
         text = good_workflow().replace(
-            'run: python3 scripts/ci_mac_aggregate.py --swift "$SWIFT" --shards-result "$SHARDS" --reports shard-reports',
+            'run: python3 scripts/ci_mac_aggregate.py --mac "$MAC" --shards-result "$SHARDS" --reports shard-reports',
             'run: test "$SHARDS" != failure', 1)
         self.assertTrue(self._check(text))
 
@@ -1502,7 +1624,19 @@ class IosAfterKitTests(unittest.TestCase):
     def test_bites_when_ios_loses_its_cancelled_guard(self):
         text = good_workflow()
         block = _job_blocks(text)["ios-simulator-build"]
-        text = text.replace(block, block.replace("!cancelled() && (", "(", 1), 1)
+        text = text.replace(block, block.replace("!cancelled() && needs.swift-tests-kit.result != 'cancelled' && (", "(", 1), 1)
+        self.assertTrue(check_job_if_selects_by_only_input(text))
+
+    def test_bites_when_ios_loses_its_kit_cancelled_guard(self):
+        text = good_workflow()
+        block = _job_blocks(text)["ios-simulator-build"]
+        text = text.replace(block, block.replace("needs.swift-tests-kit.result != 'cancelled' && ", "", 1), 1)
+        self.assertTrue(check_job_if_selects_by_only_input(text))
+
+    def test_bites_when_ios_guard_is_weakened_to_success(self):
+        text = good_workflow()
+        block = _job_blocks(text)["ios-simulator-build"]
+        text = text.replace(block, block.replace("result != 'cancelled'", "result == 'success'", 1), 1)
         self.assertTrue(check_job_if_selects_by_only_input(text))
 
     def test_real_ci_yml_ios_after_kit(self):

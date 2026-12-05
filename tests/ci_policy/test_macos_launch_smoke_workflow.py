@@ -269,6 +269,21 @@ def check_runs_on_pinned_to_macos_26(text):
     return violations
 
 
+def check_cancels_only_superseded_pr_runs(text):
+    """A newer push to a PR cancels the advisory smoke job instead of letting it hold a macOS
+    slot for a stale head. The group is per event and only pull_request runs cancel."""
+    group = re.search(r'(?m)^      group:[ \t]*(.*?)[ \t]*$', text)
+    cancel = re.search(r'(?m)^      cancel-in-progress:[ \t]*(.*?)[ \t]*$', text)
+    violations = []
+    expected = "launch-smoke-${{ github.event_name }}-${{ github.ref }}"
+    if group is None or group.group(1) != expected:
+        violations.append("job concurrency group must be exactly `%s`" % expected)
+    expected_cancel = "${{ github.event_name == 'pull_request' }}"
+    if cancel is None or cancel.group(1).strip('"\'') != expected_cancel:
+        violations.append("job must set `cancel-in-progress: %s`" % expected_cancel)
+    return violations
+
+
 def check_paths_filter_includes_all_required(text):
     """Every launch-behaviour-relevant path prefix from the plan is present
     in the `paths:` filter, so a PR touching any of them actually runs the
@@ -470,6 +485,10 @@ class RealWorkflowPolicyTests(RequiresWorkflowFile, unittest.TestCase):
         violations = check_runs_on_pinned_to_macos_26(self._workflow_text())
         self.assertEqual(violations, [], violations)
 
+    def test_cancels_only_superseded_pr_runs(self):
+        violations = check_cancels_only_superseded_pr_runs(self._workflow_text())
+        self.assertEqual(violations, [], violations)
+
     def test_paths_filter_includes_all_required(self):
         violations = check_paths_filter_includes_all_required(self._workflow_text())
         self.assertEqual(violations, [], violations)
@@ -508,6 +527,28 @@ class CiYmlUntouchedTests(unittest.TestCase):
 # Per-check bites tests — each proves the check can actually fail against a
 # synthetic, adversarial workflow string, then proves it passes clean input.
 # ---------------------------------------------------------------------------
+
+class CancelsOnlySupersededPrRunsTests(unittest.TestCase):
+    GOOD = (
+        "jobs:\n  smoke:\n    concurrency:\n"
+        "      group: launch-smoke-${{ github.event_name }}-${{ github.ref }}\n"
+        "      cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n"
+    )
+
+    def test_passes_on_the_expected_block(self):
+        self.assertEqual(check_cancels_only_superseded_pr_runs(self.GOOD), [])
+
+    def test_bites_without_a_group(self):
+        self.assertTrue(check_cancels_only_superseded_pr_runs("jobs:\n  smoke:\n"))
+
+    def test_bites_when_group_lacks_the_event_name(self):
+        text = self.GOOD.replace("${{ github.event_name }}-", "")
+        self.assertTrue(check_cancels_only_superseded_pr_runs(text))
+
+    def test_bites_when_cancel_is_unconditional(self):
+        text = self.GOOD.replace("${{ github.event_name == 'pull_request' }}", "true")
+        self.assertTrue(check_cancels_only_superseded_pr_runs(text))
+
 
 class RunsOnPinnedTests(unittest.TestCase):
     def test_bites_on_macos_latest(self):
