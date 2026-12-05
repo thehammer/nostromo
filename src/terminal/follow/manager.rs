@@ -35,12 +35,12 @@ use tokio::sync::{mpsc, Notify};
 use tracing::debug;
 
 use super::deliver::deliver_lines;
-use crate::ipc::device_sharing::{MarkCode, MarkReason};
 use super::{
     deliver, deliver_snapshot_in, screen_snapshot, Decision, Delivery, DeliveryKind,
     DeliveryPolicy, LineAssembler, PauseReason,
 };
 use crate::ipc::decisions::DecisionOutcome;
+use crate::ipc::device_sharing::{MarkCode, MarkReason};
 use crate::ipc::peer::{SensitiveHold, SensitiveTags};
 pub use crate::ipc::protocol::FollowAccess;
 use crate::ipc::protocol::{TerminalFollower, TerminalInfo, TerminalKind};

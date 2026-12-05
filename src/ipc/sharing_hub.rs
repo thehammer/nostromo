@@ -13,7 +13,7 @@ use tracing::warn;
 use super::device_sharing::{
     write_private_atomic, AccessWire, ActionWire, AvailableWire, Blocker, BlockerCode,
     DeviceSharingStateWire, HealthWire, MarkWire, SessionSharingWire, SharedKind, SharingAction,
-    SharingAuditEvent, SharingGesture, SharingSetting,
+    SharingAuditEvent,
 };
 use super::devices::Egress;
 use super::peer::{is_builtin_focus, PeerTrust, SensitiveTags, SharingError};
@@ -53,7 +53,10 @@ impl SharingHub {
 
     /// Push `device_sharing_state` to every operator app that asked for it,
     /// when it changed, at most every [`PUSH_MIN_GAP`].
-    pub fn spawn_pusher(self: &Arc<Self>, relay: impl Fn() -> Option<Arc<UplinkRelay>> + Send + 'static) {
+    pub fn spawn_pusher(
+        self: &Arc<Self>,
+        relay: impl Fn() -> Option<Arc<UplinkRelay>> + Send + 'static,
+    ) {
         let hub = Arc::clone(self);
         let mut changes = hub.sensitive.subscribe_changes();
         tokio::spawn(async move {
@@ -118,15 +121,19 @@ impl SharingHub {
             code: code.map(str::to_string),
         };
         let refuse = |code: &str| {
-            self.sensitive.audit_sharing(SharingAuditEvent::ShareRefused {
-                tag: tag.map(|t| self.sensitive.audit_id(t)),
-                code: code.to_string(),
-                gesture,
-            });
+            self.sensitive
+                .audit_sharing(SharingAuditEvent::ShareRefused {
+                    tag: tag.map(|t| self.sensitive.audit_id(t)),
+                    code: code.to_string(),
+                    gesture,
+                });
             Some(result(Some(code)))
         };
         if trust != PeerTrust::OperatorApp || !matches!(answer_check, Some(Ok(()))) {
-            warn!(?trust, "a device sharing verb was refused: not the verified operator app");
+            warn!(
+                ?trust,
+                "a device sharing verb was refused: not the verified operator app"
+            );
             return refuse("not_operator_app");
         }
         match msg {
@@ -160,17 +167,18 @@ impl SharingHub {
                     }
                 }
                 let saved = self.write_config(*share, *also);
-                if loosens && saved.is_err() {
+                if let (true, Err(code)) = (loosens, saved) {
                     // A loosening that cannot be remembered is not made.
-                    return refuse(saved.unwrap_err());
+                    return refuse(code);
                 }
                 self.sensitive.apply_setting(*share, *also);
-                self.sensitive.audit_sharing(SharingAuditEvent::SettingChanged {
-                    share_sessions_with_devices: *share,
-                    also_share_remote_shell_sessions: *also,
-                    gesture,
-                    via: "app",
-                });
+                self.sensitive
+                    .audit_sharing(SharingAuditEvent::SettingChanged {
+                        share_sessions_with_devices: *share,
+                        also_share_remote_shell_sessions: *also,
+                        gesture,
+                        via: "app",
+                    });
                 Some(result(saved.err()))
             }
             ClientMsg::SessionSharingSet { tag, action, .. } => {
@@ -184,9 +192,10 @@ impl SharingHub {
                 match action {
                     SharingAction::Keep => {
                         let saved = self.sensitive.keep_session(tag);
-                        self.sensitive.audit_sharing(SharingAuditEvent::SessionKept {
-                            tag: self.sensitive.audit_id(tag),
-                        });
+                        self.sensitive
+                            .audit_sharing(SharingAuditEvent::SessionKept {
+                                tag: self.sensitive.audit_id(tag),
+                            });
                         Some(result(saved.is_err().then_some("not_saved")))
                     }
                     SharingAction::Share => {
@@ -207,11 +216,12 @@ impl SharingHub {
                         }
                         match self.sensitive.share_session(tag, &meta.agent_name) {
                             Ok(overridden) => {
-                                self.sensitive.audit_sharing(SharingAuditEvent::SessionShared {
-                                    tag: self.sensitive.audit_id(tag),
-                                    overridden,
-                                    gesture,
-                                });
+                                self.sensitive
+                                    .audit_sharing(SharingAuditEvent::SessionShared {
+                                        tag: self.sensitive.audit_id(tag),
+                                        overridden,
+                                        gesture,
+                                    });
                                 Some(result(None))
                             }
                             Err(SharingError::NotOverridable) => refuse("not_overridable"),
@@ -261,7 +271,8 @@ impl SharingHub {
     /// The state frame: every focus the sidebar shows except built-ins.
     pub fn state(&self, relay: Option<&UplinkRelay>) -> DeviceSharingStateWire {
         let focuses = self.session_mgr.lock().unwrap().focus_registry();
-        let (registry_unreadable, choices_unreadable, save_failed) = self.sensitive.sharing_health();
+        let (registry_unreadable, choices_unreadable, save_failed) =
+            self.sensitive.sharing_health();
         let facts = relay.and_then(|r| r.uplink_facts());
         let available = match &facts {
             None => AvailableWire::NoUplink,
@@ -343,12 +354,18 @@ impl SharingHub {
                 None => marks.push(wire),
             }
         }
-        let shared = if open { view.access.shared } else { SharedKind::None };
+        let shared = if open {
+            view.access.shared
+        } else {
+            SharedKind::None
+        };
         SessionSharingWire {
             tag: meta.tag.clone(),
             access,
             shared,
-            shared_at: (shared == SharedKind::ByYou).then_some(view.shared_at).flatten(),
+            shared_at: (shared == SharedKind::ByYou)
+                .then_some(view.shared_at)
+                .flatten(),
             kept_at: view.kept_at,
             action,
             blockers,
@@ -380,9 +397,6 @@ pub fn write_config_keys(path: &Path, share: bool, also: bool) -> std::io::Resul
     table["also_share_remote_shell_sessions"] = value(also);
     write_private_atomic(path, doc.to_string().as_bytes())
 }
-
-#[allow(dead_code)]
-fn _types(_: SharingSetting, _: SharingGesture) {}
 
 #[cfg(test)]
 #[path = "sharing_hub_tests.rs"]

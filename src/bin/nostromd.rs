@@ -379,7 +379,11 @@ async fn main() -> Result<()> {
             also_share_unreasoned_marks = setting.also_share_unreasoned_marks,
             "[device_sharing] in effect"
         );
-        session_mgr.lock().unwrap().sensitive_tags().start_sharing(setting);
+        session_mgr
+            .lock()
+            .unwrap()
+            .sensitive_tags()
+            .start_sharing(setting);
         if let (Some(hub), Ok(path)) = (server.sharing(), nostromo::config::default_config_path()) {
             hub.set_config_path(path);
         }

@@ -2910,7 +2910,9 @@ mod tests {
             host: Some("sendai".into()),
         };
         match refusal_for_trust(PeerTrust::Tcp, &attach) {
-            Some(ServerMsg::SessionAttachRefused { tag, host, reason, .. }) => assert_eq!(
+            Some(ServerMsg::SessionAttachRefused {
+                tag, host, reason, ..
+            }) => assert_eq!(
                 (tag.as_str(), host.as_deref(), reason),
                 ("cody-1", Some("sendai"), AttachRefusal::StaysOnHost)
             ),

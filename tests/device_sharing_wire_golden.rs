@@ -56,7 +56,10 @@ fn check_golden(name: &str, msg: &ServerMsg) {
         "{name} drifted from what serde produces; if the change is intended, regenerate it \
          with UPDATE_FIXTURES=1 and review the diff\n--- file\n{have}\n--- serde\n{want}"
     );
-    assert!(have.ends_with('\n') && !have.ends_with("\n\n"), "{name}: one trailing newline");
+    assert!(
+        have.ends_with('\n') && !have.ends_with("\n\n"),
+        "{name}: one trailing newline"
+    );
     // What the Mac decodes is what the daemon would send back out.
     let decoded: ServerMsg = serde_json::from_str(&have).unwrap_or_else(|e| panic!("{name}: {e}"));
     assert_eq!(

@@ -4,11 +4,11 @@
 //! Nothing here logs a title, label, path, branch or prompt: ids and fixed
 //! words only.
 
-use crate::ipc::device_sharing::{MarkCode, MarkReason};
 use super::{load_id_store, save_id, SessionManager};
 use crate::conversations::list::{self, status_now};
 use crate::conversations::store::{ConversationEntry, MetaUpdate, Snapshot, SpawnNote};
 use crate::conversations::{backfill, now_ms, outside, ConversationHistory, FirstPrompt, Reason};
+use crate::ipc::device_sharing::{MarkCode, MarkReason};
 use crate::ipc::protocol::{
     ConversationEntryWire, ConversationResumeOutcome, ConversationStatus, ServerMsg,
 };

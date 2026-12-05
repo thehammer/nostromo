@@ -22,6 +22,7 @@ use chrono::{TimeZone, Utc};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
+use crate::config::{Config, DeviceSharingConfig};
 use crate::ipc::device_sharing::{
     AccessWire, ActionWire, AvailableWire, BlockerCode, DeviceSharingStateWire, HealthWire,
     MarkCode, MarkReason, SessionSharingWire, SharedKind, SharingAction, SharingGesture,
@@ -34,7 +35,6 @@ use crate::ipc::sharing_hub::{write_config_keys, SharingHub};
 use crate::ipc::uplink::{Forwarder, UplinkFacts, UplinkRelay};
 use crate::ipc::uplink_wire::UplinkFrame;
 use crate::ipc::SessionManager;
-use crate::config::{Config, DeviceSharingConfig};
 use crate::terminal::audit::AuditLog;
 
 // ── fixtures ─────────────────────────────────────────────────────────────────
@@ -82,7 +82,11 @@ impl H {
         )));
         let sensitive = mgr.lock().unwrap().sensitive_tags();
         let audit = AuditLog::open(&dir.path().join("audit").join("sharing.jsonl")).unwrap();
-        sensitive.configure_sharing(setting, dir.path().join("session-sharing.json"), Arc::new(audit));
+        sensitive.configure_sharing(
+            setting,
+            dir.path().join("session-sharing.json"),
+            Arc::new(audit),
+        );
         let hub = SharingHub::new(sensitive.clone(), Arc::clone(&mgr));
         hub.set_config_path(dir.path().join("config.toml"));
         let (tx, rx) = mpsc::unbounded_channel();
@@ -117,7 +121,8 @@ impl H {
         check: Option<Result<(), String>>,
         relay: Option<&Arc<UplinkRelay>>,
     ) -> Option<ServerMsg> {
-        self.hub.reply(&msg, trust, check, relay, "conn-1", &self.tx)
+        self.hub
+            .reply(&msg, trust, check, relay, "conn-1", &self.tx)
     }
 
     fn state(&self, relay: Option<&Arc<UplinkRelay>>) -> DeviceSharingStateWire {
@@ -193,7 +198,11 @@ fn relay_with(
 }
 
 fn personal() -> (Arc<UplinkRelay>, mpsc::Receiver<UplinkFrame>) {
-    relay_with(Egress::Personal, true, &["admin-portal", "referral-monitor"])
+    relay_with(
+        Egress::Personal,
+        true,
+        &["admin-portal", "referral-monitor"],
+    )
 }
 
 /// Give the relay an acceptance store with one accepted Act device.
@@ -227,7 +236,12 @@ fn row<'a>(state: &'a DeviceSharingStateWire, tag: &str) -> &'a SessionSharingWi
         .sessions
         .iter()
         .find(|s| s.tag == tag)
-        .unwrap_or_else(|| panic!("no row for {tag} in {:?}", state.sessions.iter().map(|s| &s.tag).collect::<Vec<_>>()))
+        .unwrap_or_else(|| {
+            panic!(
+                "no row for {tag} in {:?}",
+                state.sessions.iter().map(|s| &s.tag).collect::<Vec<_>>()
+            )
+        })
 }
 
 fn blocker_codes(r: &SessionSharingWire) -> Vec<BlockerCode> {
@@ -252,7 +266,9 @@ fn a_local_process_that_is_not_the_operator_app_is_refused_every_verb_and_change
     h.set_focuses(vec![focus("cody-1", "cody", Some("/code/blog"))]);
     let (relay, _up) = personal();
     for msg in [
-        ClientMsg::DeviceSharingGet { operator_nonce: None },
+        ClientMsg::DeviceSharingGet {
+            operator_nonce: None,
+        },
         set(true, true, CLICK),
         session("cody-1", SharingAction::Keep, None),
         session("cody-1", SharingAction::Share, CLICK),
@@ -263,12 +279,19 @@ fn a_local_process_that_is_not_the_operator_app_is_refused_every_verb_and_change
         refused_with(&answer, "not_operator_app");
         // The app claim without a passing nonce check is no better.
         let answer = h
-            .call_as(msg, PeerTrust::OperatorApp, Some(Err("bad nonce".into())), Some(&relay))
+            .call_as(
+                msg,
+                PeerTrust::OperatorApp,
+                Some(Err("bad nonce".into())),
+                Some(&relay),
+            )
             .expect("answered");
         refused_with(&answer, "not_operator_app");
         let answer = h
             .call_as(
-                ClientMsg::DeviceSharingGet { operator_nonce: None },
+                ClientMsg::DeviceSharingGet {
+                    operator_nonce: None,
+                },
                 PeerTrust::OperatorApp,
                 None,
                 Some(&relay),
@@ -279,7 +302,10 @@ fn a_local_process_that_is_not_the_operator_app_is_refused_every_verb_and_change
     assert_eq!(h.setting(), SharingSetting::default());
     assert!(!h.config().exists(), "no config was written");
     assert!(h.sensitive.sharing_view("cody-1", "cody").kept_at.is_none());
-    assert!(!h.audit("share_refused").is_empty(), "the refusals are audited");
+    assert!(
+        !h.audit("share_refused").is_empty(),
+        "the refusals are audited"
+    );
 }
 
 #[test]
@@ -295,7 +321,9 @@ fn a_network_peer_gets_no_answer_from_the_hub_and_the_verbs_are_refused_for_the_
         },
     ] {
         for msg in [
-            ClientMsg::DeviceSharingGet { operator_nonce: None },
+            ClientMsg::DeviceSharingGet {
+                operator_nonce: None,
+            },
             set(true, true, CLICK),
             session("cody-1", SharingAction::Keep, None),
         ] {
@@ -356,7 +384,8 @@ fn a_loosening_with_a_gesture_is_applied_written_to_the_config_and_audited() {
 
         let now = h.setting();
         assert!(now.share_sessions_with_devices && now.also_share_remote_shell_sessions);
-        let on_disk: Config = toml::from_str(&std::fs::read_to_string(h.config()).unwrap()).unwrap();
+        let on_disk: Config =
+            toml::from_str(&std::fs::read_to_string(h.config()).unwrap()).unwrap();
         assert!(on_disk.device_sharing.share_sessions_with_devices);
         assert!(on_disk.device_sharing.also_share_remote_shell_sessions);
 
@@ -425,12 +454,21 @@ fn a_loosening_whose_config_cannot_be_written_is_refused_and_not_applied() {
 #[test]
 fn a_loosening_with_no_config_path_is_refused_as_unavailable() {
     let dir = tempfile::tempdir().unwrap();
-    let mgr = Arc::new(Mutex::new(SessionManager::with_store_path(dir.path().join("ids.json"))));
+    let mgr = Arc::new(Mutex::new(SessionManager::with_store_path(
+        dir.path().join("ids.json"),
+    )));
     let hub = SharingHub::new(mgr.lock().unwrap().sensitive_tags(), Arc::clone(&mgr));
     let (tx, _rx) = mpsc::unbounded_channel();
     let (relay, _up) = personal();
     let answer = hub
-        .reply(&set(true, false, CLICK), PeerTrust::OperatorApp, Some(Ok(())), Some(&relay), "c", &tx)
+        .reply(
+            &set(true, false, CLICK),
+            PeerTrust::OperatorApp,
+            Some(Ok(())),
+            Some(&relay),
+            "c",
+            &tx,
+        )
         .unwrap();
     refused_with(&answer, "sharing_unavailable");
 }
@@ -483,7 +521,10 @@ fn keep_whose_save_fails_is_applied_and_reports_not_saved() {
         "not_saved",
     );
     assert!(
-        h.sensitive.sharing_view("cody-open", "cody").access.withheld,
+        h.sensitive
+            .sharing_view("cody-open", "cody")
+            .access
+            .withheld,
         "the keep is in force although it was not saved"
     );
 }
@@ -494,11 +535,17 @@ fn an_unknown_tag_is_refused_for_share_and_keep() {
     two_sessions(&h);
     let (relay, _up) = personal();
     refused_with(
-        &h.call(session("no-such-focus", SharingAction::Keep, None), Some(&relay)),
+        &h.call(
+            session("no-such-focus", SharingAction::Keep, None),
+            Some(&relay),
+        ),
         "unknown_focus",
     );
     refused_with(
-        &h.call(session("no-such-focus", SharingAction::Share, CLICK), Some(&relay)),
+        &h.call(
+            session("no-such-focus", SharingAction::Share, CLICK),
+            Some(&relay),
+        ),
         "unknown_focus",
     );
     assert!(h.audit("session_kept").is_empty());
@@ -510,10 +557,18 @@ fn share_without_a_gesture_is_refused() {
     two_sessions(&h);
     let (relay, _up) = personal();
     refused_with(
-        &h.call(session("cody-held", SharingAction::Share, None), Some(&relay)),
+        &h.call(
+            session("cody-held", SharingAction::Share, None),
+            Some(&relay),
+        ),
         "gesture_required",
     );
-    assert!(h.sensitive.sharing_view("cody-held", "cody").access.withheld);
+    assert!(
+        h.sensitive
+            .sharing_view("cody-held", "cody")
+            .access
+            .withheld
+    );
 }
 
 #[test]
@@ -526,10 +581,18 @@ fn share_is_refused_without_an_uplink_and_on_a_work_host() {
     );
     let (work, _up) = relay_with(Egress::Work, true, &[]);
     refused_with(
-        &h.call(session("cody-held", SharingAction::Share, CLICK), Some(&work)),
+        &h.call(
+            session("cody-held", SharingAction::Share, CLICK),
+            Some(&work),
+        ),
         "work_egress",
     );
-    assert!(h.sensitive.sharing_view("cody-held", "cody").access.withheld);
+    assert!(
+        h.sensitive
+            .sharing_view("cody-held", "cody")
+            .access
+            .withheld
+    );
 }
 
 #[test]
@@ -541,20 +604,30 @@ fn share_opens_a_held_session_and_audits_what_it_overrode_under_the_opaque_id() 
     assert_eq!(row(&before, "cody-held").access, AccessWire::MacOnly);
     assert_eq!(row(&before, "cody-held").action, ActionWire::Share);
 
-    accepted(&h.call(session("cody-held", SharingAction::Share, CLICK), Some(&relay)));
+    accepted(&h.call(
+        session("cody-held", SharingAction::Share, CLICK),
+        Some(&relay),
+    ));
 
     let after = h.state(Some(&relay));
     let shared = row(&after, "cody-held");
     assert_ne!(shared.access, AccessWire::MacOnly);
     assert_eq!(shared.shared, SharedKind::ByYou);
     assert!(shared.shared_at.is_some());
-    assert_eq!(shared.action, ActionWire::Keep, "an open session can be kept again");
+    assert_eq!(
+        shared.action,
+        ActionWire::Keep,
+        "an open session can be kept again"
+    );
 
     let events = h.audit("session_shared");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["overridden"], json!(["remote_shell"]));
     assert_eq!(events[0]["gesture"], "click");
-    assert_ne!(events[0]["tag"], "cody-held", "a sensitive session is audited by its opaque id");
+    assert_ne!(
+        events[0]["tag"], "cody-held",
+        "a sensitive session is audited by its opaque id"
+    );
     assert!(events[0]["tag"].as_str().unwrap().starts_with("focus-"));
 }
 
@@ -563,7 +636,10 @@ fn share_on_a_session_that_is_already_open_answers_ok_and_records_nothing() {
     let h = H::new(on());
     two_sessions(&h);
     let (relay, _up) = personal();
-    accepted(&h.call(session("cody-open", SharingAction::Share, CLICK), Some(&relay)));
+    accepted(&h.call(
+        session("cody-open", SharingAction::Share, CLICK),
+        Some(&relay),
+    ));
     assert!(h.audit("session_shared").is_empty());
     assert_eq!(
         h.sensitive.sharing_view("cody-open", "cody").access.shared,
@@ -591,7 +667,10 @@ fn share_is_not_overridable_for_a_protected_repo_a_built_in_or_a_host_that_share
         .mark_tag_for("cody-ok", MarkReason::remote_shell(None, t(0)));
     let (silent, _up2) = relay_with(Egress::Personal, false, &[]);
     refused_with(
-        &h.call(session("cody-ok", SharingAction::Share, CLICK), Some(&silent)),
+        &h.call(
+            session("cody-ok", SharingAction::Share, CLICK),
+            Some(&silent),
+        ),
         "not_overridable",
     );
     for tag in ["cody-phi", "mother", "cody-ok"] {
@@ -603,7 +682,10 @@ fn share_is_not_overridable_for_a_protected_repo_a_built_in_or_a_host_that_share
     }
     assert!(h.audit("session_shared").is_empty());
     let refusals = h.audit("share_refused");
-    assert!(refusals.iter().all(|e| e["code"] == "not_overridable"), "{refusals:?}");
+    assert!(
+        refusals.iter().all(|e| e["code"] == "not_overridable"),
+        "{refusals:?}"
+    );
     assert_eq!(refusals.len(), 3);
 }
 
@@ -611,7 +693,9 @@ fn share_is_not_overridable_for_a_protected_repo_a_built_in_or_a_host_that_share
 fn share_is_not_overridable_while_the_sharing_choices_are_unreadable() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("session-sharing.json"), b"corrupt").unwrap();
-    let mgr = Arc::new(Mutex::new(SessionManager::with_store_path(dir.path().join("ids.json"))));
+    let mgr = Arc::new(Mutex::new(SessionManager::with_store_path(
+        dir.path().join("ids.json"),
+    )));
     let sensitive = mgr.lock().unwrap().sensitive_tags();
     sensitive.configure_sharing(
         on(),
@@ -648,10 +732,18 @@ fn share_whose_save_fails_is_refused_as_not_saved_and_not_applied() {
     let failing = Arc::new(AtomicBool::new(true));
     h.sensitive.set_choices_writer(failing_writer(failing));
     refused_with(
-        &h.call(session("cody-held", SharingAction::Share, CLICK), Some(&relay)),
+        &h.call(
+            session("cody-held", SharingAction::Share, CLICK),
+            Some(&relay),
+        ),
         "not_saved",
     );
-    assert!(h.sensitive.sharing_view("cody-held", "cody").access.withheld);
+    assert!(
+        h.sensitive
+            .sharing_view("cody-held", "cody")
+            .access
+            .withheld
+    );
     assert!(h.audit("session_shared").is_empty());
     assert_eq!(h.state(Some(&relay)).health, HealthWire::NotSaved);
 }
@@ -702,15 +794,20 @@ fn a_held_session_is_mac_only_with_its_reasons_and_can_be_shared() {
     assert_eq!(r.marks[0].code, "remote_shell");
     assert_eq!(r.marks[0].env.as_deref(), Some("production"));
     assert_eq!(r.shared, SharedKind::None);
-    assert!(r.send_blockers.is_empty(), "send blockers describe an open session only");
+    assert!(
+        r.send_blockers.is_empty(),
+        "send blockers describe an open session only"
+    );
 }
 
 #[test]
 fn marks_are_one_per_code_the_latest_of_each() {
     let h = H::new(on());
     every_kind_of_focus(&h);
-    h.sensitive
-        .mark_tag_for("cody-held", MarkReason::remote_shell(Some("staging".into()), t(500)));
+    h.sensitive.mark_tag_for(
+        "cody-held",
+        MarkReason::remote_shell(Some("staging".into()), t(500)),
+    );
     h.sensitive
         .mark_tag_for("cody-held", MarkReason::new(MarkCode::WorkItem, t(600)));
     let state = h.state(None);
@@ -742,7 +839,11 @@ fn a_host_that_shares_no_transcripts_makes_every_session_mac_only_with_no_action
     let state = h.state(Some(&relay));
     for r in &state.sessions {
         assert_eq!(r.access, AccessWire::MacOnly, "{}", r.tag);
-        assert!(blocker_codes(r).contains(&BlockerCode::HostNotSharing), "{}", r.tag);
+        assert!(
+            blocker_codes(r).contains(&BlockerCode::HostNotSharing),
+            "{}",
+            r.tag
+        );
     }
     assert_eq!(row(&state, "cody-open").action, ActionWire::None);
     // Not shareable: Share cannot override the host's own setting.
@@ -758,7 +859,11 @@ fn a_work_host_makes_every_session_mac_only_and_says_so() {
     assert_eq!(state.available, AvailableWire::WorkEgress);
     for r in &state.sessions {
         assert_eq!(r.access, AccessWire::MacOnly, "{}", r.tag);
-        assert!(blocker_codes(r).contains(&BlockerCode::WorkEgress), "{}", r.tag);
+        assert!(
+            blocker_codes(r).contains(&BlockerCode::WorkEgress),
+            "{}",
+            r.tag
+        );
         assert_eq!(r.action, ActionWire::None, "{}", r.tag);
     }
 }
@@ -829,7 +934,10 @@ fn a_kept_session_shows_when_and_can_be_shared_again() {
     let h = H::new(on());
     every_kind_of_focus(&h);
     let (relay, _up) = personal();
-    accepted(&h.call(session("cody-open", SharingAction::Keep, None), Some(&relay)));
+    accepted(&h.call(
+        session("cody-open", SharingAction::Keep, None),
+        Some(&relay),
+    ));
     let state = h.state(Some(&relay));
     let r = row(&state, "cody-open");
     assert_eq!(r.access, AccessWire::MacOnly);
@@ -860,8 +968,14 @@ fn a_share_is_not_reported_for_a_session_withheld_for_another_reason() {
     h.sensitive
         .mark_tag_for("cody-1", MarkReason::new(MarkCode::WorkItem, t(0)));
     let (open_relay, _up) = personal();
-    accepted(&h.call(session("cody-1", SharingAction::Share, CLICK), Some(&open_relay)));
-    assert_eq!(row(&h.state(Some(&open_relay)), "cody-1").shared, SharedKind::ByYou);
+    accepted(&h.call(
+        session("cody-1", SharingAction::Share, CLICK),
+        Some(&open_relay),
+    ));
+    assert_eq!(
+        row(&h.state(Some(&open_relay)), "cody-1").shared,
+        SharedKind::ByYou
+    );
 
     // The host stops sharing transcripts: shared by you, but not open.
     let (silent, _up2) = relay_with(Egress::Personal, false, &[]);
@@ -916,7 +1030,10 @@ fn the_state_frame_carries_no_text_of_a_session() {
         state: h.state(Some(&relay)),
     };
     let text = serde_json::to_string(&frame).unwrap();
-    assert!(text.contains("cody-held"), "the frame did describe the session");
+    assert!(
+        text.contains("cody-held"),
+        "the frame did describe the session"
+    );
     assert!(!text.contains("SD3CANARY"), "{text}");
 }
 
@@ -925,7 +1042,12 @@ fn a_get_is_answered_with_the_state_as_a_targeted_frame() {
     let h = H::new(on());
     every_kind_of_focus(&h);
     let (relay, _up) = personal();
-    match h.call(ClientMsg::DeviceSharingGet { operator_nonce: None }, Some(&relay)) {
+    match h.call(
+        ClientMsg::DeviceSharingGet {
+            operator_nonce: None,
+        },
+        Some(&relay),
+    ) {
         ServerMsg::DeviceSharingState { state } => {
             assert_eq!(state, h.state(Some(&relay)));
         }
@@ -939,8 +1061,14 @@ async fn an_app_that_asked_for_the_state_is_sent_it_again_when_a_session_is_kept
     every_kind_of_focus(&h);
     let (relay, _up) = personal();
     let relay_for_pusher = Arc::clone(&relay);
-    h.hub.spawn_pusher(move || Some(Arc::clone(&relay_for_pusher)));
-    let _ = h.call(ClientMsg::DeviceSharingGet { operator_nonce: None }, Some(&relay));
+    h.hub
+        .spawn_pusher(move || Some(Arc::clone(&relay_for_pusher)));
+    let _ = h.call(
+        ClientMsg::DeviceSharingGet {
+            operator_nonce: None,
+        },
+        Some(&relay),
+    );
 
     h.sensitive.keep_session("cody-open").unwrap();
 
@@ -1024,7 +1152,10 @@ fn the_config_is_written_private_whatever_it_was() {
     std::fs::write(&path, "mode = \"primary\"\n").unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     write_config_keys(&path, true, false).unwrap();
-    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 }
 
 #[test]
@@ -1033,7 +1164,10 @@ fn a_config_that_is_not_valid_toml_is_left_untouched() {
     let path = dir.path().join("config.toml");
     std::fs::write(&path, "this = is = not toml").unwrap();
     assert!(write_config_keys(&path, true, true).is_err());
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "this = is = not toml");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "this = is = not toml"
+    );
 }
 
 #[test]
@@ -1042,7 +1176,10 @@ fn a_device_sharing_key_that_is_not_a_table_is_refused_and_left_untouched() {
     let path = dir.path().join("config.toml");
     std::fs::write(&path, "device_sharing = 3\n").unwrap();
     assert!(write_config_keys(&path, true, true).is_err());
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "device_sharing = 3\n");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "device_sharing = 3\n"
+    );
 }
 
 // ── [device_sharing] ─────────────────────────────────────────────────────────
@@ -1075,7 +1212,8 @@ fn the_three_keys_read_as_written_and_map_onto_the_setting() {
             also_share_unreasoned_marks: true,
         }
     );
-    let one: Config = toml::from_str("[device_sharing]\nalso_share_remote_shell_sessions = true\n").unwrap();
+    let one: Config =
+        toml::from_str("[device_sharing]\nalso_share_remote_shell_sessions = true\n").unwrap();
     assert!(!one.device_sharing.share_sessions_with_devices);
     assert!(one.device_sharing.also_share_remote_shell_sessions);
 }
@@ -1092,7 +1230,10 @@ fn a_key_that_is_not_a_boolean_is_read_as_false_and_the_others_still_read() {
             "{bad} must not open sessions"
         );
         assert!(!parsed.device_sharing.also_share_unreasoned_marks, "{bad}");
-        assert!(parsed.device_sharing.also_share_remote_shell_sessions, "{bad}");
+        assert!(
+            parsed.device_sharing.also_share_remote_shell_sessions,
+            "{bad}"
+        );
     }
 }
 
@@ -1131,7 +1272,10 @@ fn a_setting_changed_in_the_config_file_is_audited_once_as_made_through_the_conf
     assert_eq!(first.len(), 1, "{first:?}");
     assert_eq!(first[0]["via"], "config");
     assert_eq!(first[0]["share_sessions_with_devices"], true);
-    assert!(first[0].get("gesture").is_none(), "a hand edit has no gesture");
+    assert!(
+        first[0].get("gesture").is_none(),
+        "a hand edit has no gesture"
+    );
 
     // The same setting again: no new event.
     drop(start(on()));
@@ -1187,9 +1331,8 @@ fn a_per_focus_switch_that_cannot_be_saved_answers_not_saved_but_stays_in_effect
     assert_eq!(relay.set_focus_gate("cody-1", false), Err("not_saved"));
 
     assert!(!relay.device_gate("cody-1"), "the switch is in effect now");
-    let told = std::iter::from_fn(|| seen.try_recv().ok()).any(|m| {
-        matches!(m, ServerMsg::FocusDeviceGates { closed } if closed == ["cody-1"])
-    });
+    let told = std::iter::from_fn(|| seen.try_recv().ok())
+        .any(|m| matches!(m, ServerMsg::FocusDeviceGates { closed } if closed == ["cody-1"]));
     assert!(told, "the operator app was still told the switch is off");
 }
 
@@ -1199,8 +1342,14 @@ fn a_per_focus_switch_that_is_saved_answers_the_focuses_now_off() {
     let dir = tempfile::tempdir().unwrap();
     let (relay, _up) = personal();
     relay.enable_acceptances(AcceptanceStore::load(dir.path().join("acc.json")).unwrap());
-    assert_eq!(relay.set_focus_gate("cody-1", false), Ok(vec!["cody-1".to_string()]));
-    assert_eq!(relay.set_focus_gate("cody-1", true), Ok(Vec::<String>::new()));
+    assert_eq!(
+        relay.set_focus_gate("cody-1", false),
+        Ok(vec!["cody-1".to_string()])
+    );
+    assert_eq!(
+        relay.set_focus_gate("cody-1", true),
+        Ok(Vec::<String>::new())
+    );
     // Without a store there is nothing to save to.
     let (none, _up2) = personal();
     assert_eq!(none.set_focus_gate("cody-1", false), Err("not_available"));
@@ -1222,9 +1371,8 @@ fn forwarder(tags: &SensitiveTags, share_transcripts: bool) -> Forwarder {
 
 fn listed(msg: Option<ServerMsg>) -> Vec<FocusMeta> {
     match msg.expect("the frame is published") {
-        ServerMsg::FocusListResp { focuses, .. } | ServerMsg::FocusRegistryUpdated { focuses, .. } => {
-            focuses
-        }
+        ServerMsg::FocusListResp { focuses, .. }
+        | ServerMsg::FocusRegistryUpdated { focuses, .. } => focuses,
         other => panic!("{other:?}"),
     }
 }
@@ -1258,7 +1406,10 @@ fn built_in_focuses_are_not_published_in_a_focus_list_or_a_registry_update() {
             host: None,
         },
     ] {
-        let tags: Vec<String> = listed(f.publish(frame)).into_iter().map(|m| m.tag).collect();
+        let tags: Vec<String> = listed(f.publish(frame))
+            .into_iter()
+            .map(|m| m.tag)
+            .collect();
         assert_eq!(tags, ["cody-1"]);
     }
 }
@@ -1270,7 +1421,8 @@ fn a_focus_created_that_is_a_built_in_is_not_published() {
     for meta in the_builtins() {
         let tag = meta.tag.clone();
         assert!(
-            f.publish(ServerMsg::FocusCreated { meta, host: None }).is_none(),
+            f.publish(ServerMsg::FocusCreated { meta, host: None })
+                .is_none(),
             "{tag}"
         );
     }
@@ -1306,8 +1458,10 @@ fn an_open_session_is_published_under_its_real_tag_and_a_held_one_under_an_opaqu
     open.label = Some("A readable label".into());
     let held = focus("cody-held", "cody", Some("/code/blog"));
     let shared = focus("cody-shared", "cody", Some("/code/blog"));
-    h.sensitive.mark_tag_for("cody-held", MarkReason::new(MarkCode::WorkItem, t(0)));
-    h.sensitive.mark_tag_for("cody-shared", MarkReason::new(MarkCode::WorkItem, t(0)));
+    h.sensitive
+        .mark_tag_for("cody-held", MarkReason::new(MarkCode::WorkItem, t(0)));
+    h.sensitive
+        .mark_tag_for("cody-shared", MarkReason::new(MarkCode::WorkItem, t(0)));
     h.sensitive.share_session("cody-shared", "cody").unwrap();
 
     let out = listed(f.publish(ServerMsg::FocusRegistryUpdated {
@@ -1316,7 +1470,10 @@ fn an_open_session_is_published_under_its_real_tag_and_a_held_one_under_an_opaqu
     }));
     let tags: Vec<&str> = out.iter().map(|m| m.tag.as_str()).collect();
     assert!(tags.contains(&"cody-open"), "{tags:?}");
-    assert!(tags.contains(&"cody-shared"), "an operator-shared session shows its real tag: {tags:?}");
+    assert!(
+        tags.contains(&"cody-shared"),
+        "an operator-shared session shows its real tag: {tags:?}"
+    );
     assert!(
         !tags.contains(&"cody-held"),
         "a held session is never published under its tag: {tags:?}"
@@ -1327,7 +1484,10 @@ fn an_open_session_is_published_under_its_real_tag_and_a_held_one_under_an_opaqu
         .expect("the held session is still listed, under an opaque id");
     assert_eq!(opaque.label, None);
     assert_eq!(opaque.session_summary, None);
-    assert_eq!(opaque.display_name, "cody", "its name is the agent's, not the session's");
+    assert_eq!(
+        opaque.display_name, "cody",
+        "its name is the agent's, not the session's"
+    );
     assert_eq!(opaque.project_path, None);
     let open_row = out.iter().find(|m| m.tag == "cody-open").unwrap();
     assert_eq!(open_row.label.as_deref(), Some("A readable label"));
@@ -1364,8 +1524,10 @@ fn a_routed_attach_is_allowed_for_open_and_shared_sessions_and_not_for_held_or_k
         focus("cody-shared", "cody", Some("/code/blog")),
         focus("cody-kept", "cody", Some("/code/blog")),
     ]);
-    h.sensitive.mark_tag_for("cody-held", MarkReason::remote_shell(None, t(0)));
-    h.sensitive.mark_tag_for("cody-shared", MarkReason::remote_shell(None, t(0)));
+    h.sensitive
+        .mark_tag_for("cody-held", MarkReason::remote_shell(None, t(0)));
+    h.sensitive
+        .mark_tag_for("cody-shared", MarkReason::remote_shell(None, t(0)));
     h.sensitive.share_session("cody-shared", "cody").unwrap();
     h.sensitive.keep_session("cody-kept").unwrap();
 
@@ -1402,8 +1564,10 @@ fn a_refusal_says_why_a_session_is_held_when_a_device_may_be_told() {
         focus("cody-phi", "cody", Some("/code/admin-portal-feat-x")),
     ]);
     h.sensitive.keep_session("cody-kept").unwrap();
-    h.sensitive.mark_tag_for("cody-remote", MarkReason::remote_shell(None, t(0)));
-    h.sensitive.mark_tag_for("cody-work", MarkReason::new(MarkCode::WorkItem, t(0)));
+    h.sensitive
+        .mark_tag_for("cody-remote", MarkReason::remote_shell(None, t(0)));
+    h.sensitive
+        .mark_tag_for("cody-work", MarkReason::new(MarkCode::WorkItem, t(0)));
     h.sensitive.keep_session("cody-work").unwrap();
 
     assert_eq!(

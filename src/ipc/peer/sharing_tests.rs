@@ -389,7 +389,10 @@ fn a_share_opens_the_session_to_devices_and_not_to_the_raw_registry() {
     tags.share_session("cody-1", "cody").unwrap();
 
     assert!(!devices.tag_is_sensitive("cody-1"), "the view is live");
-    assert!(tags.tag_is_sensitive("cody-1"), "the raw registry is unchanged");
+    assert!(
+        tags.tag_is_sensitive("cody-1"),
+        "the raw registry is unchanged"
+    );
     assert_eq!(
         tags.device_access("cody-1", "cody").shared,
         SharedKind::ByYou
@@ -427,7 +430,10 @@ fn a_session_following_a_remote_shell_is_withheld_while_it_follows_and_released_
     let fx = Fx::new();
     let tags = fx.open(on());
     let devices = tags.for_devices();
-    assert!(!devices.tag_is_sensitive("cody-1"), "an unmarked session is open");
+    assert!(
+        !devices.tag_is_sensitive("cody-1"),
+        "an unmarked session is open"
+    );
 
     let hold = tags.hold_sensitive("cody-1");
     assert!(devices.tag_is_sensitive("cody-1"));
@@ -458,7 +464,10 @@ fn a_hold_and_its_release_each_signal_a_change() {
     assert!(changes.has_changed().unwrap(), "the hold was not signalled");
     changes.borrow_and_update();
     drop(hold);
-    assert!(changes.has_changed().unwrap(), "the release was not signalled");
+    assert!(
+        changes.has_changed().unwrap(),
+        "the release was not signalled"
+    );
 }
 
 #[test]
@@ -490,7 +499,11 @@ fn a_share_overrides_the_setting_and_survives_a_restart() {
     // A new registry over the same files.
     let tags = fx.open(off());
     let view = tags.sharing_view("cody-1", "cody");
-    assert!(!view.access.withheld, "the share did not survive: {:?}", view.access);
+    assert!(
+        !view.access.withheld,
+        "the share did not survive: {:?}",
+        view.access
+    );
     assert_eq!(view.access.shared, SharedKind::ByYou);
     assert!(view.shared_at.is_some());
 }
@@ -558,7 +571,10 @@ fn the_choices_file_is_private_to_the_owner() {
     let fx = Fx::new();
     let tags = fx.open(on());
     tags.keep_session("cody-1").unwrap();
-    let mode = std::fs::metadata(fx.choices()).unwrap().permissions().mode();
+    let mode = std::fs::metadata(fx.choices())
+        .unwrap()
+        .permissions()
+        .mode();
     assert_eq!(mode & 0o777, 0o600);
 }
 
@@ -575,7 +591,10 @@ fn a_share_whose_save_fails_is_not_applied() {
         tags.share_session("cody-1", "cody"),
         Err(SharingError::NotSaved)
     );
-    assert!(withheld(&tags, "cody-1"), "a share nobody can remember is not made");
+    assert!(
+        withheld(&tags, "cody-1"),
+        "a share nobody can remember is not made"
+    );
     assert!(tags.sharing_health().2, "the failed write is reported");
     assert!(
         !fx.sentinel().exists(),
@@ -622,7 +641,10 @@ fn a_keep_whose_save_fails_is_applied_and_leaves_the_sentinel() {
         withheld(&tags, "cody-1"),
         "a keep is applied even when it cannot be saved"
     );
-    assert!(fx.sentinel().exists(), "the lost keep leaves session-sharing.dirty");
+    assert!(
+        fx.sentinel().exists(),
+        "the lost keep leaves session-sharing.dirty"
+    );
     assert!(tags.sharing_health().2);
 }
 
@@ -636,12 +658,18 @@ fn after_a_lost_keep_the_next_start_withholds_every_session() {
         assert_eq!(tags.keep_session("cody-1"), Err(SharingError::NotSaved));
     }
     let tags = fx.open(on_with_remote());
-    assert!(tags.sharing_health().1, "the sentinel makes the choices unreadable");
+    assert!(
+        tags.sharing_health().1,
+        "the sentinel makes the choices unreadable"
+    );
     // Every session, including one nothing ever marked.
     for tag in ["cody-1", "cody-2", "never-heard-of"] {
         let access = tags.device_access(tag, "cody");
         assert!(access.withheld, "{tag}");
-        assert_eq!(access.blockers[0].code, BlockerCode::SharingChoicesUnreadable);
+        assert_eq!(
+            access.blockers[0].code,
+            BlockerCode::SharingChoicesUnreadable
+        );
     }
     assert_eq!(
         tags.share_session("cody-2", "cody"),
@@ -662,7 +690,10 @@ fn a_later_successful_save_clears_the_sentinel_and_the_failure() {
     tags.apply_setting(true, false);
     assert!(!fx.sentinel().exists());
     assert!(!tags.sharing_health().2);
-    assert!(fx.choices_json()["kept"].get("cody-1").is_some(), "the keep reached the disk");
+    assert!(
+        fx.choices_json()["kept"].get("cody-1").is_some(),
+        "the keep reached the disk"
+    );
 }
 
 #[test]
@@ -710,7 +741,10 @@ fn a_remote_shell_mark_revokes_an_operator_share_in_the_same_step() {
 
     assert!(withheld(&tags, "cody-1"), "the share is gone");
     assert!(fx.choices_json()["shared"].get("cody-1").is_none());
-    assert!(changes.has_changed().unwrap(), "the revoke was not signalled");
+    assert!(
+        changes.has_changed().unwrap(),
+        "the revoke was not signalled"
+    );
 }
 
 #[test]
@@ -869,7 +903,11 @@ fn back_fill_attributes_remote_shell_output_by_opaque_id_and_by_real_tag() {
     assert_eq!(a.len(), 1, "{a:?}");
     assert_eq!(a[0].code, MarkCode::RemoteShell);
     assert_eq!(a[0].env.as_deref(), Some("production"));
-    assert_eq!(a[0].at, at(27, 10, 1), "the earliest evidence, whatever the file's order");
+    assert_eq!(
+        a[0].at,
+        at(27, 10, 1),
+        "the earliest evidence, whatever the file's order"
+    );
 
     let b = tags.sharing_view("cody-b", "cody").reasons;
     assert_eq!(b.len(), 1, "{b:?}");
@@ -927,10 +965,7 @@ fn back_fill_counts_what_it_did_in_the_choices_file_and_the_audit() {
 fn back_fill_reasons_are_on_disk() {
     let (fx, _tags) = backfilled();
     let reopened = fx.open(off());
-    assert_eq!(
-        reason_codes(&reopened, "cody-a"),
-        [MarkCode::RemoteShell]
-    );
+    assert_eq!(reason_codes(&reopened, "cody-a"), [MarkCode::RemoteShell]);
     assert_eq!(
         reason_codes(&reopened, "cody-c"),
         [MarkCode::NoReasonRecorded]
@@ -955,7 +990,11 @@ fn back_fill_runs_once_in_the_same_run_and_after_a_restart() {
     assert_eq!(after["reasons"]["cody-a"], registry["reasons"]["cody-a"]);
     assert_eq!(after["reasons"]["cody-c"], registry["reasons"]["cody-c"]);
     assert_eq!(after["reasons"]["cody-late"].as_array().unwrap().len(), 1);
-    assert_eq!(fx.choices_json()["backfill"], backfill, "done_at is not restamped");
+    assert_eq!(
+        fx.choices_json()["backfill"],
+        backfill,
+        "done_at is not restamped"
+    );
     assert_eq!(fx.audit_events_named("reasons_backfilled").len(), 1);
 }
 
@@ -967,7 +1006,11 @@ fn back_fill_with_no_terminal_audit_marks_everything_no_reason_recorded() {
     tags.backfill_reasons(&fx.terminal_audit()); // the file does not exist
 
     for tag in ["cody-a", "cody-b", "cody-c", "cody-d", "cody-e"] {
-        assert_eq!(reason_codes(&tags, tag), [MarkCode::NoReasonRecorded], "{tag}");
+        assert_eq!(
+            reason_codes(&tags, tag),
+            [MarkCode::NoReasonRecorded],
+            "{tag}"
+        );
     }
     assert_eq!(reason_codes(&tags, "cody-f"), [MarkCode::Seeded]);
     assert_eq!(fx.choices_json()["backfill"]["remote_shell"], 0);
@@ -984,7 +1027,11 @@ fn back_fill_with_an_unreadable_terminal_audit_marks_everything_no_reason_record
     tags.backfill_reasons(&fx.terminal_audit());
 
     for tag in ["cody-a", "cody-b", "cody-c", "cody-d", "cody-e"] {
-        assert_eq!(reason_codes(&tags, tag), [MarkCode::NoReasonRecorded], "{tag}");
+        assert_eq!(
+            reason_codes(&tags, tag),
+            [MarkCode::NoReasonRecorded],
+            "{tag}"
+        );
     }
 }
 

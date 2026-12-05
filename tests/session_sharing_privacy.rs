@@ -50,8 +50,7 @@ use nostromo::ipc::devices::{DeviceKind, Egress, RevokedBy, SatelliteAdmin};
 use nostromo::ipc::peer::{PeerTrust, SensitiveTags};
 use nostromo::ipc::peer_verify::testing::FakePeerVerifier;
 use nostromo::ipc::protocol::{
-    AttachRefusal, ClientMsg, FocusMeta, HostUnavailableReason, ServerMsg, Topic,
-    PROTOCOL_VERSION,
+    AttachRefusal, ClientMsg, FocusMeta, HostUnavailableReason, ServerMsg, Topic, PROTOCOL_VERSION,
 };
 use nostromo::ipc::server::Server;
 use nostromo::ipc::session_manager::CLAUDE_BIN_ENV;
@@ -320,7 +319,11 @@ fn canary_turn(canary: &str) -> Vec<Value> {
             "Bash",
             json!({"command": format!("echo {canary}")}),
         ),
-        result_line(&format!("toolu_{canary}"), &format!("output {canary}"), false),
+        result_line(
+            &format!("toolu_{canary}"),
+            &format!("output {canary}"),
+            false,
+        ),
     ]
 }
 
@@ -751,7 +754,11 @@ async fn a_held_session_leaves_nothing_on_the_primarys_disk() {
     assert!(!files.is_empty(), "the primary's own state files exist");
     for f in files {
         let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap_or_default()).into_owned();
-        assert!(!text.contains(&h.canary), "{} holds the transcript", f.display());
+        assert!(
+            !text.contains(&h.canary),
+            "{} holds the transcript",
+            f.display()
+        );
         for word in own_words() {
             assert!(!text.contains(word), "{} holds {word:?}", f.display());
         }
@@ -904,7 +911,10 @@ async fn uplinked(mark: Option<MarkReason>) -> Uplinked {
     );
     let sessions = SatelliteSessions(Arc::clone(&sat.session_mgr));
     start_fake_session_on(&sat);
-    sat.session_mgr.lock().unwrap().set_focus_registry(vec![cody()]);
+    sat.session_mgr
+        .lock()
+        .unwrap()
+        .set_focus_registry(vec![cody()]);
     if let Some(reason) = mark {
         sat.tags().mark_tag_for("cody-1", reason);
     }
@@ -951,11 +961,12 @@ async fn uplinked(mark: Option<MarkReason>) -> Uplinked {
 }
 
 #[tokio::test]
-async fn a_held_session_sends_nothing_of_itself_up_its_own_uplink_and_the_same_ask_answered_once_open_proves_it()
-{
+async fn a_held_session_sends_nothing_of_itself_up_its_own_uplink_and_the_same_ask_answered_once_open_proves_it(
+) {
     let u = uplinked(Some(work_item_now())).await;
     // The primary asks for the focus list and for a transcript of the real tag.
-    u.fake.request("list-1", ClientMsg::FocusList { host: None });
+    u.fake
+        .request("list-1", ClientMsg::FocusList { host: None });
     u.fake.request(
         "attach-1",
         ClientMsg::SessionAttach {
@@ -1078,8 +1089,8 @@ async fn shared() -> Shared {
 }
 
 #[tokio::test]
-async fn a_shared_session_streams_its_transcript_to_the_paired_device_under_its_real_tag_label_and_name()
-{
+async fn a_shared_session_streams_its_transcript_to_the_paired_device_under_its_real_tag_label_and_name(
+) {
     let s = shared().await;
     let phone = &s.w.phone;
     let snapshot = phone
@@ -1094,10 +1105,20 @@ async fn a_shared_session_streams_its_transcript_to_the_paired_device_under_its_
     assert_eq!(snapshot.0, "cody-1");
     assert_eq!(snapshot.1.as_deref(), Some("sat"));
     let joined = phone.raw.join("\n");
-    assert!(joined.contains(&s.canary), "the snapshot carries the first turn");
-    assert!(joined.contains(&s.later), "the live block carries the second");
+    assert!(
+        joined.contains(&s.canary),
+        "the snapshot carries the first turn"
+    );
+    assert!(
+        joined.contains(&s.later),
+        "the live block carries the second"
+    );
 
-    assert_eq!(focus_tags(&s.listed), ["cody-1"], "listed under its real tag");
+    assert_eq!(
+        focus_tags(&s.listed),
+        ["cody-1"],
+        "listed under its real tag"
+    );
     assert_eq!(s.listed[0].label.as_deref(), Some(LABEL));
     assert_eq!(s.listed[0].session_summary.as_deref(), Some(SUMMARY));
     assert_eq!(s.listed[0].display_name, DISPLAY);
@@ -1334,7 +1355,10 @@ async fn a_remote_shell_mark_re_keeps_an_explicitly_shared_session_and_audits_it
     let marked = Instant::now();
     w.tags().mark_tag_for(
         "cody-1",
-        MarkReason::remote_shell(Some("production".into()), Utc::now() + chrono::Duration::seconds(120)),
+        MarkReason::remote_shell(
+            Some("production".into()),
+            Utc::now() + chrono::Duration::seconds(120),
+        ),
     );
     assert_cut_off_before_the_next_output(&mut w, marked, "remote_shell").await;
 
@@ -1385,8 +1409,8 @@ async fn watcher_waits_for(
 }
 
 #[tokio::test]
-async fn keeping_an_open_session_ends_the_attach_within_2_s_and_the_primary_lists_it_once_under_an_opaque_id()
-{
+async fn keeping_an_open_session_ends_the_attach_within_2_s_and_the_primary_lists_it_once_under_an_opaque_id(
+) {
     let (mut w, _first) = attached_to_an_open_session().await;
     // The primary lists it under its real tag while it is open.
     watcher_waits_for(&mut w, "the open listing", |f| {
@@ -1418,7 +1442,10 @@ async fn keeping_an_open_session_ends_the_attach_within_2_s_and_the_primary_list
     // And it stays that way: nothing later lists the real tag again.
     tokio::time::sleep(Duration::from_millis(500)).await;
     w.watcher.sync().await;
-    for list in watcher_lists(&w).iter().skip_while(|l| l.iter().any(|m| m.tag == "cody-1")) {
+    for list in watcher_lists(&w)
+        .iter()
+        .skip_while(|l| l.iter().any(|m| m.tag == "cody-1"))
+    {
         assert!(!list.iter().any(|m| m.tag == "cody-1"), "{list:?}");
         assert_eq!(list.len(), 1);
     }
@@ -1516,7 +1543,11 @@ async fn a_satellite_that_is_gone_tells_a_device_nothing_of_a_session_the_primar
     w.play("one", &canary).await;
     w.push_focuses(vec![cody()]).await;
     let listed = w.list_focuses().await;
-    assert_eq!(focus_tags(&listed), ["cody-1"], "the primary has learned the real tag");
+    assert_eq!(
+        focus_tags(&listed),
+        ["cody-1"],
+        "the primary has learned the real tag"
+    );
     // Kept, and the satellite goes away before the primary hears of it.
     w.tags().keep_session("cody-1").unwrap();
     // The satellite is revoked: its uplink closes, and it does not come back.
@@ -1558,9 +1589,10 @@ async fn a_satellite_that_is_gone_tells_a_device_nothing_of_a_session_the_primar
             )),
         "nothing about the session, only a refusal or host-unavailable: {seen:?}"
     );
-    assert!(seen
-        .iter()
-        .any(|m| matches!(m, ServerMsg::HostUnavailable { .. } | ServerMsg::SessionAttachRefused { .. })));
+    assert!(seen.iter().any(|m| matches!(
+        m,
+        ServerMsg::HostUnavailable { .. } | ServerMsg::SessionAttachRefused { .. }
+    )));
     assert_clean("the device", &phone.raw, &[&canary]);
     assert_clean("the device", &phone.raw[told_before..], &own_words());
 }
@@ -1843,12 +1875,15 @@ async fn audited() -> Audited {
     std::fs::write(
         &terminal,
         format!(
-            "{}\n{}\n{}\n",
-            r#"{"ts":"2026-12-01T09:00:00Z","event":"opened","terminal_id":"T1","kind":"ecs"}"#,
-            r#"{"ts":"2026-12-01T09:00:01Z","event":"connected","terminal_id":"T1","target":{"environment":"production"}}"#,
-            format!(
-                r#"{{"ts":"2026-12-01T09:01:00Z","event":"delivery","terminal_id":"T1","follower":"cody-1","bytes":9,"text":"{canary}","output":"{canary}"}}"#
+            concat!(
+                r#"{{"ts":"2026-12-01T09:00:00Z","event":"opened","terminal_id":"T1","kind":"ecs"}}"#,
+                "\n",
+                r#"{{"ts":"2026-12-01T09:00:01Z","event":"connected","terminal_id":"T1","target":{{"environment":"production"}}}}"#,
+                "\n",
+                r#"{{"ts":"2026-12-01T09:01:00Z","event":"delivery","terminal_id":"T1","follower":"cody-1","bytes":9,"text":"{canary}","output":"{canary}"}}"#,
+                "\n"
             ),
+            canary = canary
         ),
     )
     .unwrap();
@@ -1863,7 +1898,10 @@ async fn audited() -> Audited {
     // More remote-shell output: re-kept.
     w.tags().mark_tag_for(
         "cody-1",
-        MarkReason::remote_shell(Some("production".into()), Utc::now() + chrono::Duration::seconds(120)),
+        MarkReason::remote_shell(
+            Some("production".into()),
+            Utc::now() + chrono::Duration::seconds(120),
+        ),
     );
     w.phone.next_matching("the refusal", is_refusal).await;
     // The operator app keeps it, and turns sharing off, through the daemon's hub.
@@ -1886,7 +1924,10 @@ async fn audited() -> Audited {
             &tx,
         )
         .expect("an answer");
-    assert!(matches!(answer, ServerMsg::DeviceSharingResult { ok: true, .. }), "{answer:?}");
+    assert!(
+        matches!(answer, ServerMsg::DeviceSharingResult { ok: true, .. }),
+        "{answer:?}"
+    );
     let answer = hub
         .reply(
             &ClientMsg::DeviceSharingSet {
@@ -1903,7 +1944,10 @@ async fn audited() -> Audited {
             &tx,
         )
         .expect("an answer");
-    assert!(matches!(answer, ServerMsg::DeviceSharingResult { ok: true, .. }), "{answer:?}");
+    assert!(
+        matches!(answer, ServerMsg::DeviceSharingResult { ok: true, .. }),
+        "{answer:?}"
+    );
     w.tags().backfill_reasons(&terminal);
     w.settle().await;
     Audited { w, canary, audit }
@@ -1925,13 +1969,21 @@ async fn the_sharing_audit_records_what_happened_and_none_of_the_sessions_text()
         .iter()
         .map(|e| e["event"].as_str().unwrap())
         .collect();
-    for wanted in ["setting_changed", "auto_rekept", "session_kept", "reasons_backfilled"] {
+    for wanted in [
+        "setting_changed",
+        "auto_rekept",
+        "session_kept",
+        "reasons_backfilled",
+    ] {
         assert!(names.contains(&wanted), "no {wanted} in {names:?}");
     }
     let by_config = events
         .iter()
         .find(|e| e["event"] == "setting_changed" && e["via"] == "config");
-    assert!(by_config.is_some(), "the hand edit of the config is audited: {events:?}");
+    assert!(
+        by_config.is_some(),
+        "the hand edit of the config is audited: {events:?}"
+    );
     let by_app = events
         .iter()
         .find(|e| e["event"] == "setting_changed" && e["via"] == "app")
@@ -1939,7 +1991,10 @@ async fn the_sharing_audit_records_what_happened_and_none_of_the_sessions_text()
     assert_eq!(by_app["gesture"], "click");
 
     let text = std::fs::read_to_string(&a.audit).unwrap();
-    assert!(!text.contains(&a.canary), "the sharing audit holds session text");
+    assert!(
+        !text.contains(&a.canary),
+        "the sharing audit holds session text"
+    );
     for word in own_words() {
         assert!(!text.contains(word), "the sharing audit holds {word:?}");
     }
@@ -1964,7 +2019,9 @@ async fn nothing_of_the_session_is_in_the_daemons_log_even_at_trace() {
     // The capture records at TRACE, from std threads too.
     let probe = canary("LOGPROBE");
     let p = probe.clone();
-    std::thread::spawn(move || tracing::trace!("{p}")).join().unwrap();
+    std::thread::spawn(move || tracing::trace!("{p}"))
+        .join()
+        .unwrap();
     let logs = captured_logs();
     assert!(
         logs.contains(&probe),

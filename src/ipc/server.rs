@@ -29,7 +29,6 @@ use tokio::sync::{broadcast, mpsc, watch, Notify};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::ipc::device_sharing::{MarkCode, MarkReason};
 use super::{
     codec::{read_frame, write_frame},
     decisions::{AnswerOutcome, DecisionRegistry},
@@ -72,6 +71,7 @@ use crate::data::authored_prs::wire::AuthoredPrResult;
 use crate::data::work::{
     fred_detail_service, work_service, SendOutcome, SendRequest, SourceState, WorkError, WorkResult,
 };
+use crate::ipc::device_sharing::{MarkCode, MarkReason};
 use crate::terminal::{
     self, access, audit::RefusalChannel as TerminalRefusalChannel, OperatorCap, TerminalManager,
 };
@@ -262,7 +262,8 @@ impl Server {
         let terminals_for_loop = Arc::clone(&terminals);
         let seq_for_loop = Arc::clone(&seq);
         let hub: HubSlot = Arc::new(HubCell::default());
-        let sharing = super::sharing_hub::SharingHub::new(sensitive.clone(), Arc::clone(&session_mgr));
+        let sharing =
+            super::sharing_hub::SharingHub::new(sensitive.clone(), Arc::clone(&session_mgr));
         {
             let hub = Arc::clone(&hub);
             sharing.spawn_pusher(move || hub.relay().cloned());

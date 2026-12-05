@@ -38,8 +38,18 @@ fn codes(a: &DeviceAccess) -> Vec<BlockerCode> {
 /// (name, reasons, held, withheld with setting ON / sub-option OFF)
 fn classes() -> Vec<(&'static str, Vec<MarkReason>, bool, bool)> {
     vec![
-        ("M1-M4 remote_shell", vec![r(MarkCode::RemoteShell)], false, true),
-        ("M5 propagated local", vec![r(MarkCode::Propagated)], false, false),
+        (
+            "M1-M4 remote_shell",
+            vec![r(MarkCode::RemoteShell)],
+            false,
+            true,
+        ),
+        (
+            "M5 propagated local",
+            vec![r(MarkCode::Propagated)],
+            false,
+            false,
+        ),
         (
             "M5 propagated remote",
             vec![r(MarkCode::Propagated).with_from_remote_shell(true)],
@@ -49,17 +59,37 @@ fn classes() -> Vec<(&'static str, Vec<MarkReason>, bool, bool)> {
         ("M6 work_item", vec![r(MarkCode::WorkItem)], false, false),
         ("M7 seeded", vec![r(MarkCode::Seeded)], false, false),
         ("M8 restricted", vec![r(MarkCode::Restricted)], false, true),
-        ("M9 built_in_agent", vec![r(MarkCode::BuiltInAgent)], false, true),
-        ("M10 resumed local", vec![r(MarkCode::ResumedSensitive)], false, false),
+        (
+            "M9 built_in_agent",
+            vec![r(MarkCode::BuiltInAgent)],
+            false,
+            true,
+        ),
+        (
+            "M10 resumed local",
+            vec![r(MarkCode::ResumedSensitive)],
+            false,
+            false,
+        ),
         (
             "M10 resumed remote",
             vec![r(MarkCode::ResumedSensitive).with_from_remote_shell(true)],
             false,
             true,
         ),
-        ("M11 record_recovery", vec![r(MarkCode::RecordRecovery)], false, false),
+        (
+            "M11 record_recovery",
+            vec![r(MarkCode::RecordRecovery)],
+            false,
+            false,
+        ),
         ("held only", vec![], true, true),
-        ("pre-reason", vec![r(MarkCode::NoReasonRecorded)], false, true),
+        (
+            "pre-reason",
+            vec![r(MarkCode::NoReasonRecorded)],
+            false,
+            true,
+        ),
         ("no reasons", vec![], false, true),
         ("unknown code", vec![r(MarkCode::Unknown)], false, true),
     ]
@@ -230,10 +260,22 @@ fn protected_repo_blocker_gets_no_kept() {
 #[test]
 fn reasons_throttle_and_cap() {
     let mut v = Vec::new();
-    assert!(record_reason(&mut v, MarkReason::new(MarkCode::RemoteShell, t(0))));
-    assert!(!record_reason(&mut v, MarkReason::new(MarkCode::RemoteShell, t(30))));
-    assert!(record_reason(&mut v, MarkReason::new(MarkCode::RemoteShell, t(100))));
-    assert!(record_reason(&mut v, MarkReason::new(MarkCode::WorkItem, t(101))));
+    assert!(record_reason(
+        &mut v,
+        MarkReason::new(MarkCode::RemoteShell, t(0))
+    ));
+    assert!(!record_reason(
+        &mut v,
+        MarkReason::new(MarkCode::RemoteShell, t(30))
+    ));
+    assert!(record_reason(
+        &mut v,
+        MarkReason::new(MarkCode::RemoteShell, t(100))
+    ));
+    assert!(record_reason(
+        &mut v,
+        MarkReason::new(MarkCode::WorkItem, t(101))
+    ));
     for n in 0..100 {
         record_reason(
             &mut v,

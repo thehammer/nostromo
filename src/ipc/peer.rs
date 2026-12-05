@@ -524,7 +524,10 @@ impl SensitiveTags {
         }
         let remote = reason.is_remote_shell_class();
         let code_name = super::device_sharing::MarkWire::from_reason(&reason).code;
-        let changed = record_reason(registered.reasons.entry(tag.to_string()).or_default(), reason);
+        let changed = record_reason(
+            registered.reasons.entry(tag.to_string()).or_default(),
+            reason,
+        );
         if new_tag || changed {
             self.persist(&mut registered);
         }
@@ -595,7 +598,10 @@ impl SensitiveTags {
         if new_tag {
             registered.tags.insert(tag.to_string(), new_opaque_tag());
         }
-        let changed = record_reason(registered.reasons.entry(tag.to_string()).or_default(), reason);
+        let changed = record_reason(
+            registered.reasons.entry(tag.to_string()).or_default(),
+            reason,
+        );
         if new_tag || changed {
             self.persist(registered);
         }

@@ -37,12 +37,12 @@ use crate::ipc::act::executor::{
     ActExecutor, ActTarget, CardView, HeldQuestion, LaterTurn, StopResult,
 };
 use crate::ipc::chat_safe::{chat_safe, is_chat_safe};
+use crate::ipc::device_sharing::KeptWire;
 use crate::ipc::devices::{Egress, SatelliteAdmin};
 use crate::ipc::peer::{
     outbound, outbound_for_personal_host, redact_for_uplink_metadata, withheld_msg, PeerTrust,
     SensitiveTags,
 };
-use crate::ipc::device_sharing::KeptWire;
 use crate::ipc::protocol::{
     AttachRefusal, ClientMsg, HelloRole, ServerMsg, Topic, PROTOCOL_VERSION,
 };
@@ -220,9 +220,9 @@ impl PhiScope {
         self.repos
             .iter()
             .find(|r| {
-                names
-                    .iter()
-                    .any(|n| n == *r || n.starts_with(&format!("{r}-")) || n.starts_with(&format!("{r}.")))
+                names.iter().any(|n| {
+                    n == *r || n.starts_with(&format!("{r}-")) || n.starts_with(&format!("{r}."))
+                })
             })
             .cloned()
             .or_else(|| Some("protected".to_string()))
@@ -3975,7 +3975,9 @@ mod tests {
         );
         // The refusal names the host and focus; a work host answers nothing.
         match f.attach_refusal("cody-b", AttachRefusal::StaysOnHost) {
-            Some(ServerMsg::SessionAttachRefused { tag, host, reason, .. }) => assert_eq!(
+            Some(ServerMsg::SessionAttachRefused {
+                tag, host, reason, ..
+            }) => assert_eq!(
                 (tag.as_str(), host.as_deref(), reason),
                 ("cody-b", Some("kobe"), AttachRefusal::StaysOnHost)
             ),

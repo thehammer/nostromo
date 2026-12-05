@@ -373,7 +373,9 @@ fn lenient_false<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Erro
     Ok(match value {
         toml::Value::Boolean(b) => b,
         other => {
-            tracing::warn!("[device_sharing]: expected true or false, got {other}; treating it as false");
+            tracing::warn!(
+                "[device_sharing]: expected true or false, got {other}; treating it as false"
+            );
             false
         }
     })

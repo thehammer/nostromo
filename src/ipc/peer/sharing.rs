@@ -116,11 +116,7 @@ impl SensitiveTags {
     /// `(registry unreadable, choices unreadable, last choices write failed)`.
     pub fn sharing_health(&self) -> (bool, bool, bool) {
         let g = self.inner.read().unwrap();
-        (
-            g.unreadable,
-            g.sharing.unreadable,
-            g.sharing.save_failed,
-        )
+        (g.unreadable, g.sharing.unreadable, g.sharing.save_failed)
     }
 
     pub fn sharing_view(&self, tag: &str, agent: &str) -> SharingView {
@@ -250,9 +246,7 @@ impl SensitiveTags {
         let todo: Vec<String> = g
             .tags
             .keys()
-            .filter(|t| {
-                !is_builtin_focus(t, "") && g.reasons.get(*t).is_none_or(|r| r.is_empty())
-            })
+            .filter(|t| !is_builtin_focus(t, "") && g.reasons.get(*t).is_none_or(|r| r.is_empty()))
             .cloned()
             .collect();
         let evidence = match std::fs::File::open(terminal_audit) {

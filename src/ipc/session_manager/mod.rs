@@ -62,7 +62,6 @@ use super::orphans::{
 use super::pane_registry::{
     PaneContentProvider, PaneRegistry, PerriStateProvider, TrackerFrameProvider,
 };
-use crate::ipc::device_sharing::{MarkCode, MarkReason};
 use super::peer::{
     in_work_send, is_huey_agent, is_teri_or_fred_agent, registry_path_beside, SensitiveTags,
 };
@@ -74,6 +73,7 @@ use super::stream_json::{
     SessionTranscript, TurnDelta, TurnOrigin, NOSTROMO_NOTE_CLOSE, NOSTROMO_NOTE_OPEN,
     PR_NOTICE_KIND, SCROLLBACK_TURNS, SUBSCRIPTION_KIND,
 };
+use crate::ipc::device_sharing::{MarkCode, MarkReason};
 use crate::model::batches;
 use crate::model::hub::ModelHub;
 use crate::model::notes::{self, NoteKind};
