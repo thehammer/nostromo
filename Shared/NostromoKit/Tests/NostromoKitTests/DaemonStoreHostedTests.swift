@@ -632,6 +632,25 @@ final class DaemonStoreHostedTests: XCTestCase {
                        "A work host's tag is not used raw in a row id")
     }
 
+    func testApprovalCountsForThePrimaryAndASatelliteMakeRowsAndClearAtZero() async throws {
+        let (store, transport) = await makeStore(cache: makeCache())
+        await deliver(hostsFrame([(name: "kobe", egress: "personal", lastSeen: nil)]), via: transport)
+        await deliver(approvalFrame(host: nil, tag: "f-1", count: 1), via: transport)
+        await deliver(approvalFrame(host: "kobe", tag: "f-1", count: 1), via: transport)
+
+        let rows = store.mergedQueue(primaryName: primaryName).filter { $0.kind == .approval }
+        XCTAssertEqual(Set(rows.map(\.host)), [nil, "kobe"])
+        XCTAssertEqual(store.approvalCount(host: nil, tag: "f-1"), 1)
+        XCTAssertEqual(store.approvalCount(host: "", tag: "f-1"), 1)
+        XCTAssertEqual(store.approvalCount(host: "kobe", tag: "f-1"), 1)
+
+        await deliver(approvalFrame(host: nil, tag: "f-1", count: 0), via: transport)
+        await deliver(approvalFrame(host: "kobe", tag: "f-1", count: 0), via: transport)
+        XCTAssertTrue(store.mergedQueue(primaryName: primaryName).filter { $0.kind == .approval }.isEmpty)
+        XCTAssertEqual(store.approvalCount(host: nil, tag: "f-1"), 0)
+        XCTAssertEqual(store.approvalCount(host: "kobe", tag: "f-1"), 0)
+    }
+
     func testTheWorkHostsFocusesAndPerriRenderWithoutInventedOrgsOrLinks() async throws {
         let (store, transport) = await makeStore(cache: makeCache())
         try await populateHosts(via: transport)
