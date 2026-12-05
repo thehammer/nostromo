@@ -84,6 +84,23 @@ superview up to the window's content view) and `window`:
   `isEditable` and `isEditing`;
 - `window`: `isKeyWindow`, `appIsActive` and the `firstResponder` class.
 
+**Withheld views are never named.** In the real app (not a QA build) the `chain` stops at the first omitted or
+withheld view under the point and starts at its nearest ordinary ancestor instead: under a click-to-run card's outcome
+area that is the card's own inner view, never `CommandOfferOutcomeView` or `RunResultCardView`, so an agent that
+offered a command cannot learn from `hittest` whether it was run, refused or edited. The same rule (`AppControlAX.reportable`)
+applies to the `hit` of `click` and `drag`, the `target` of `drop` and every `firstResponder` class (`windows`,
+`hittest`, the `type` error), and it is the same predicate `tree`, `find` and `ax` use for withheld roots and omissions.
+It holds for terminals, the Run Command sheet's output, staging drawers and the review pane alike. When the window's own
+content is withheld (a confirm sheet) nothing is named: `hit` is `none` and the chain is empty.
+
+**Known limit (overlap check).** A card refuses ⌘+click and ⌃Return when another view of its own window covers part of the
+command (`hitTest` over the command text). That check cannot see an overlay that passes clicks through, or another window
+on top of the card's window, so neither stops a run.
+
+**Known residual (card height).** A card grows taller once something has happened (a result card, "Edited before running",
+a refusal or the guard's "Just appeared" line), and a screenshot paints that block over, so an agent that reads frames can
+tell *that* something happened, though not what. Not fixed here.
+
 If a paragraph will not select, the first entry of `chain` should be the card's
 text view (`MarkdownCardTextView`, an `NSTextView` subclass, reported by its own class name) with
 `isSelectable: true` and a non-zero frame. Anything else (a
@@ -275,3 +292,10 @@ reports `alpha` and `visible`).
 Drags are delivered to the destination view directly rather than through the
 window server, so cross-app drag mechanics (promised files, drag images) are
 not exercised. Screenshots are the window server's last composited frame (or a `cacheDisplay` render as fallback), with terminal panes painted over from the live view tree; see "Screenshots hide terminals" for the one-frame-lag limit and the 2 px padding.
+
+
+## Decisions for the operator
+
+- **Card height as a side channel.** A click-to-run card's height changes once its offer was acted on, which `tree`
+  frames and a screenshot's painted-over block both show. Accept it (the agent learns that, not what), or reserve the
+  outcome area's height from the start, or redact the whole card region in screenshots.
