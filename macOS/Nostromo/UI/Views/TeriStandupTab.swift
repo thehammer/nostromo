@@ -1004,7 +1004,7 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
         if let date = shownDate, let index = entries.firstIndex(where: { $0.date == date }) {
             datePopUp.selectItem(at: index - entries.startIndex)
         } else {
-            datePopUp.selectItem(nil)
+            datePopUp.select(nil)
         }
         latestButton.isEnabled = shownOlderDate != nil
         copyReportButton.isEnabled = shownDay?.report != nil
