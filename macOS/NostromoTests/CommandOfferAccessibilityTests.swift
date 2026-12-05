@@ -7,10 +7,10 @@ import AppKit
 //   * The card takes the keyboard. Return and Space open the review; ⌃Return runs at once under the same rule as
 //     ⌘+click (visible in full: otherwise nothing is sent and the card says why); ⇧, ⌘ and ⌥ with Return do not
 //     run or review; a held key does nothing; ⌘C copies the command.
-//   * VoiceOver reads "Command offered by <agent>, runs in <directory>: <command>". Its default action is "Review
-//     and run" and only reviews; its one custom action, "Run now", runs under the ⌘+click rule. A card with no run
-//     control has neither.
-//   * Both actions work only with VoiceOver on, and never while app-control runs a request. They are not judged by
+//   * VoiceOver reads "Command offered by <agent>, runs in <directory>: <command>". Its default action ("Review
+//     command before running") only reviews and is the card's only Accessibility action: no custom action, and
+//     nothing on the card runs from Accessibility. A card with no run control has none.
+//   * The action works only with VoiceOver on, and never while app-control runs a request. They are not judged by
 //     the app's current event (which an Accessibility press from another process can arrive under): with
 //     VoiceOver off they are refused and reported, even right after a person's click in the window.
 //   * The run icon is not an accessibility element and app-control cannot find or press it; the card's own text
@@ -201,10 +201,10 @@ final class CommandOfferAccessibilityTests: RunCommandTestCase {
 
     // MARK: VoiceOver: the default action reviews
 
-    func testM2_12_theDefaultActionIsReviewAndRunAndOnlyReviews() {
+    func testM2_12_theDefaultActionNamesReviewingAndOnlyReviews() {
         let rig = makeOfferCard(voiceOver: true)
 
-        XCTAssertEqual(rig.card.accessibilityActionDescription(.press), "Review and run")
+        XCTAssertEqual(rig.card.accessibilityActionDescription(.press), CommandOfferCardView.reviewActionName)
         XCTAssertTrue(rig.card.accessibilityActionNames().contains(.press))
 
         XCTAssertTrue(rig.card.accessibilityPerformPress())
@@ -246,7 +246,7 @@ final class CommandOfferAccessibilityTests: RunCommandTestCase {
         XCTAssertEqual(rig.sent.anyStartCount, 0)
     }
 
-    func testM2_12_aCardWithNoRunControlHasNoDefaultActionAndNoRunNow() {
+    func testM2_12_aCardWithNoRunControlHasNoDefaultActionAndNoCustomAction() {
         for state in [CommandOfferState.expired, .replaced, .notRunnableHere, .expiredSession, .disabled] {
             let rig = makeOfferCard(offers: [Fx.offer(state: state)])
 
@@ -257,85 +257,44 @@ final class CommandOfferAccessibilityTests: RunCommandTestCase {
         }
     }
 
-    // MARK: VoiceOver: Run now
+    // MARK: VoiceOver: one action, which reviews
 
-    func testM2_12_runNowIsTheOnlyCustomAction() {
-        let rig = makeOfferCard()
-
-        XCTAssertEqual(rig.card.accessibilityCustomActions()?.map(\.name), ["Run now"])
-    }
-
-    func testM2_12_runNowWithVoiceOverOnRunsAnEligibleCommandOnce() throws {
+    func testM2_12_theDefaultActionIsTheOnlyActionAndNoCustomActionExists() {
         let rig = makeOfferCard(voiceOver: true)
-        let action = try XCTUnwrap(rig.card.accessibilityCustomActions()?.first { $0.name == "Run now" })
 
-        makeCurrent(rig.mouse(.leftMouseUp))
-        XCTAssertEqual(action.handler?(), true)
-
-        XCTAssertEqual(rig.sent.frames.count, 1, "\(rig.sent.frames)")
-        let start = try XCTUnwrap(rig.sent.cardOfferStarts.first)
-        XCTAssertEqual(start.gesture, .cmdRun)
-        XCTAssertEqual(start.offerId, Fx.offerId)
-        XCTAssertEqual(start.sha256, Fx.sha256(Fx.command))
-        XCTAssertTrue(rig.log.reviews.isEmpty)
+        XCTAssertEqual(rig.card.accessibilityActionNames(), [.press])
+        XCTAssertTrue((rig.card.accessibilityCustomActions() ?? []).isEmpty, "no custom action: nothing on the card runs from Accessibility")
+        XCTAssertEqual(rig.card.accessibilityActionDescription(.press), CommandOfferCardView.reviewActionName)
+        XCTAssertTrue(CommandOfferCardView.reviewActionName.localizedCaseInsensitiveContains("review"))
     }
 
-    func testM2_12_runNowOnACommandNotVisibleInFullSendsNothingAndSaysWhy() throws {
-        let command = Fx.lines(7)
-        let rig = makeOfferCard(offers: [Fx.offer(command: command)], call: Fx.call(command: command), voiceOver: true)
-        let action = try XCTUnwrap(rig.card.accessibilityCustomActions()?.first { $0.name == "Run now" })
+    /// Mutation "restore the run-now action" (a custom action that runs) fails here: every action the card
+    /// offers is invoked with VoiceOver on, with and without a person's event current, and none sends a start.
+    func testM2_12_invokingEveryAccessibilityActionWithVoiceOverOnNeverSendsAStart() {
+        let rig = makeOfferCard(voiceOver: true)
 
-        makeCurrent(rig.mouse(.leftMouseUp))
-        XCTAssertEqual(action.handler?(), false)
+        for withEvent in [false, true] {
+            if withEvent { makeCurrent(rig.mouse(.leftMouseUp)) }
+            _ = rig.card.accessibilityPerformPress()
+            for action in rig.card.accessibilityCustomActions() ?? [] { _ = action.handler?() }
+            rig.advance(1.5)
+        }
 
-        XCTAssertTrue(rig.sent.frames.isEmpty, "\(rig.sent.frames)")
-        XCTAssertTrue(rig.card.statusText.hasPrefix("Review first"), rig.card.statusText)
+        XCTAssertEqual(rig.sent.anyStartCount, 0, "\(rig.sent.frames)")
+        XCTAssertTrue(rig.log.reviews.count >= 1)
+        for review in rig.log.reviews { XCTAssertTrue(RunViews.sameBytes(review.command, Fx.command)) }
     }
 
-    func testM2_12_runNowWithVoiceOverOffAndNoPersonsEventSendsNothingAndIsReported() throws {
+    func testM2_12_withVoiceOverOffEveryAccessibilityActionDoesNothingAndIsReported() {
         let rig = makeOfferCard(voiceOver: false)
-        let action = try XCTUnwrap(rig.card.accessibilityCustomActions()?.first { $0.name == "Run now" })
 
-        // An Accessibility press from another process arrives with no event of a person's: here, only an old one.
-        makeCurrent(rig.mouse(.leftMouseUp, age: 10))
-        XCTAssertEqual(action.handler?(), false)
+        makeCurrent(rig.mouse(.leftMouseUp))
+        _ = rig.card.accessibilityPerformPress()
+        for action in rig.card.accessibilityCustomActions() ?? [] { _ = action.handler?() }
 
         XCTAssertEqual(rig.sent.anyStartCount, 0)
-        XCTAssertEqual(rig.sent.refusalReports.count, 1)
-        XCTAssertTrue(rig.log.reviews.isEmpty)
-    }
-
-    func testM2_12_runNowWithVoiceOverOffSendsNothingAndIsReportedEvenWhenAFreshPersonsClickIsTheCurrentEvent() throws {
-        let rig = makeOfferCard(voiceOver: false)
-        let action = try XCTUnwrap(rig.card.accessibilityCustomActions()?.first { $0.name == "Run now" })
-
-        // Another process's Accessibility press arrives while the last real event of the app is a person's click.
-        makeCurrent(rig.mouse(.leftMouseUp))
-        XCTAssertEqual(action.handler?(), false)
-
-        XCTAssertEqual(rig.sent.anyStartCount, 0, "\(rig.sent.frames)")
         XCTAssertTrue(rig.log.reviews.isEmpty)
         XCTAssertEqual(rig.sent.refusalReports, [.run])
-    }
-
-    func testM2_12_runNowIsRefusedAndReportedWhileAppControlRunsARequestEvenWithVoiceOverOn() throws {
-        let rig = makeOfferCard(voiceOver: true)
-        let action = try XCTUnwrap(rig.card.accessibilityCustomActions()?.first { $0.name == "Run now" })
-
-        rig.asAppControl { XCTAssertEqual(action.handler?(), false) }
-
-        XCTAssertEqual(rig.sent.anyStartCount, 0, "\(rig.sent.frames)")
-        XCTAssertEqual(rig.sent.refusalReports, [.run])
-    }
-
-    func testM2_12_runNowWithVoiceOverOnWorksWithNoEventOfAPersonsAtAll() throws {
-        let rig = makeOfferCard(voiceOver: true)
-        let action = try XCTUnwrap(rig.card.accessibilityCustomActions()?.first { $0.name == "Run now" })
-
-        XCTAssertEqual(action.handler?(), true)
-
-        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1, "\(rig.sent.frames)")
-        XCTAssertTrue(rig.sent.refusalReports.isEmpty)
     }
 
     // MARK: The run icon
@@ -354,57 +313,6 @@ final class CommandOfferAccessibilityTests: RunCommandTestCase {
 
         XCTAssertFalse(AppControlAX.isWithheld(rig.icon, allowsSynthetic: true), "a QA build keeps everything readable")
         XCTAssertFalse(rig.icon.isAccessibilityElement())
-    }
-
-    // MARK: VoiceOver's Run now: not held to the command being in view (it reads the command aloud)
-
-    private func runNowAction(_ rig: OfferCardRig) throws -> NSAccessibilityCustomAction {
-        try XCTUnwrap(rig.card.accessibilityCustomActions()?.first { $0.name == "Run now" })
-    }
-
-    private func scrolledCard(voiceOver: Bool, viewport: (OfferCardRig) -> CGFloat) -> OfferCardRig {
-        let command = Fx.lines(6)
-        let rig = makeOfferCard(offers: [Fx.offer(command: command)], call: Fx.call(command: command),
-                                voiceOver: voiceOver, settle: false,
-                                scroll: OfferCardScroll(viewport: 800, documentHeight: 2000, cardTop: 20))
-        rig.setViewportHeight(viewport(rig))
-        rig.advance(CommandOfferStore.renderGuardInterval)
-        return rig
-    }
-
-    func testM2_12_runNowWithVoiceOverOnStillRunsACommandCutOffByTheScrollView() throws {
-        let rig = scrolledCard(voiceOver: true) { $0.iconFrameInDocument.maxY + 6 }
-        let action = try runNowAction(rig)
-        XCTAssertLessThan(rig.scrollView!.contentView.bounds.height, rig.cardFrameInDocument.maxY, "harness: lines are cut off")
-
-        XCTAssertEqual(action.handler?(), true)
-
-        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1, "\(rig.sent.frames)")
-        XCTAssertEqual(rig.sent.cardOfferStarts.first?.gesture, .cmdRun)
-        XCTAssertEqual(rig.card.statusText, "")
-        XCTAssertTrue(rig.sent.refusalReports.isEmpty)
-    }
-
-    func testM2_12_runNowWithVoiceOverOnStillRunsWhenNoneOfTheCommandIsInView() throws {
-        let rig = scrolledCard(voiceOver: true) { $0.iconFrameInDocument.minY + 6 }
-        let action = try runNowAction(rig)
-
-        XCTAssertEqual(action.handler?(), true)
-
-        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1, "\(rig.sent.frames)")
-    }
-
-    func testM2_12_runNowWithVoiceOverOnIsStillHeldToTheFirstSecondOfACardThatJustCameIntoView() throws {
-        let rig = scrolledCard(voiceOver: true) { $0.iconFrameInDocument.maxY + 6 }
-        let action = try runNowAction(rig)
-        rig.moveCard(by: 20)
-
-        XCTAssertEqual(action.handler?(), false)
-        XCTAssertEqual(rig.sent.anyStartCount, 0)
-
-        rig.advance(CommandOfferStore.renderGuardInterval)
-        XCTAssertEqual(action.handler?(), true)
-        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1)
     }
 
     // MARK: What app-control cannot learn about what became of an offer
