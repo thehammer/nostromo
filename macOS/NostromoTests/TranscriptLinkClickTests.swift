@@ -110,6 +110,20 @@ final class TranscriptLinkClickTests: MouseQueueTestCase {
         XCTAssertEqual(NSApp.currentEvent?.windowNumber, event.windowNumber, file: file, line: line)
     }
 
+    /// A mouse-up in the window of `rig` on the character at `index` of `textView`, as a person's click on a link.
+    private func mouseUp(on textView: NSTextView, at index: Int, in window: NSWindow) -> NSEvent {
+        let layout = textView.layoutManager!, container = textView.textContainer!
+        let glyph = layout.glyphIndexForCharacter(at: index)
+        var box = layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
+        box.origin.x += textView.textContainerOrigin.x
+        box.origin.y += textView.textContainerOrigin.y
+        let point = textView.convert(NSPoint(x: box.midX, y: box.midY), to: nil)
+        return NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [],
+                                  timestamp: ProcessInfo.processInfo.systemUptime,
+                                  windowNumber: window.windowNumber, context: nil,
+                                  eventNumber: 4245, clickCount: 1, pressure: 0)!
+    }
+
     // MARK: Activation
 
     private func linkValue(_ rig: Rig, _ index: Int, file: StaticString = #filePath, line: UInt = #line) -> (value: Any, at: Int)? {
@@ -193,7 +207,7 @@ final class TranscriptLinkClickTests: MouseQueueTestCase {
     func testAppKitsLinkClickDelegateIsHandledHereAndOpensThroughTheHandler() throws {
         let r = rig("See https://example.com/x now")
         let link = try XCTUnwrap(linkValue(r, 0))
-        makeCurrent(human(r))
+        makeCurrent(mouseUp(on: r.card.linkTextView, at: link.at, in: r.window))
         let handled = r.card.textView(r.card.linkTextView, clickedOnLink: link.value, at: link.at)
         XCTAssertTrue(handled, "the click must be reported handled so AppKit never opens the link itself")
         XCTAssertEqual(r.opened, [url("https://example.com/x")])
@@ -236,19 +250,15 @@ final class TranscriptLinkClickTests: MouseQueueTestCase {
         let storage = try XCTUnwrap(editor.textStorage)
         let text = storage.string as NSString
 
-        let event = NSEvent.mouseEvent(with: .leftMouseUp, location: NSPoint(x: 30, y: 30), modifierFlags: [],
-                                       timestamp: ProcessInfo.processInfo.systemUptime,
-                                       windowNumber: window.windowNumber, context: nil,
-                                       eventNumber: 4244, clickCount: 1, pressure: 0)!
-        makeCurrent(event)
-
         let urlAt = text.range(of: "https://example.com/x").location
         let mailAt = text.range(of: "ops@example.com").location
         let urlLink = try XCTUnwrap(storage.attribute(.link, at: urlAt, effectiveRange: nil), "field editor lost the link runs")
+        makeCurrent(mouseUp(on: editor, at: urlAt, in: window))
         editor.clicked(onLink: urlLink, at: urlAt)
         XCTAssertEqual(opened, [url("https://example.com/x")])
 
         let mailLink = try XCTUnwrap(storage.attribute(.link, at: mailAt, effectiveRange: nil))
+        makeCurrent(mouseUp(on: editor, at: mailAt, in: window))
         editor.clicked(onLink: mailLink, at: mailAt)
         XCTAssertEqual(opened, [url("https://example.com/x"), url("mailto:ops@example.com")])
     }
@@ -726,5 +736,43 @@ final class TranscriptLinkClickTests: MouseQueueTestCase {
                        "The link text says https://github.com/x\nbut opens\nhttps://evil.example/x")
         r.sheets.first?.decide(true, returnKey(r), nil)
         XCTAssertEqual(r.opened, [url("https://evil.example/x")])
+    }
+}
+
+// The sheet's Open button is AppKit's, so it cannot tell an Accessibility press from a click: a press is the
+// press of a button only when the event is on it (a mouse event) or the button has the keyboard (a key event).
+final class LinkMismatchPressEventTests: XCTestCase {
+    private func rig() -> (window: NSWindow, button: NSButton) {
+        let window = GestureFixtures.offscreenWindow()
+        addTeardownBlock { window.contentView = nil; window.close() }
+        let button = NSButton(frame: NSRect(x: 20, y: 20, width: 100, height: 30))
+        window.contentView!.addSubview(button)
+        return (window, button)
+    }
+
+    func testAClickOnTheButtonIsItsPressEvent() {
+        let r = rig()
+        let click = GestureFixtures.mouse(.leftMouseUp, in: r.window, at: NSPoint(x: 30, y: 30))
+        XCTAssertTrue(LinkMismatchSheet.pressEvent(click, on: r.button) === click)
+    }
+
+    func testAClickElsewhereInTheSheetIsNotThePressEventSoAnAccessibilityPressGetsNone() {
+        let r = rig()
+        let click = GestureFixtures.mouse(.leftMouseUp, in: r.window, at: NSPoint(x: 300, y: 200))
+        XCTAssertNil(LinkMismatchSheet.pressEvent(click, on: r.button))
+    }
+
+    func testAKeyEventCountsOnlyWhileTheButtonHasTheKeyboard() {
+        let r = rig()
+        let key = GestureFixtures.key(in: r.window, characters: " ", keyCode: 49)
+        XCTAssertNil(LinkMismatchSheet.pressEvent(key, on: r.button))
+        r.window.makeFirstResponder(r.button)
+        XCTAssertTrue(LinkMismatchSheet.pressEvent(key, on: r.button) === key)
+    }
+
+    func testNoEventOrNoButtonIsNoPressEvent() {
+        let r = rig()
+        XCTAssertNil(LinkMismatchSheet.pressEvent(nil, on: r.button))
+        XCTAssertNil(LinkMismatchSheet.pressEvent(GestureFixtures.mouse(.leftMouseUp, in: r.window), on: nil))
     }
 }

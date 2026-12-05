@@ -201,6 +201,8 @@ enum ShortcutCatalog {
         "UI/Terminal/RemoteShellFailureSheet.swift": sheetButtons,
         "UI/Terminal/StagingConfirmSheet.swift": sheetButtons,
         "UI/Views/MotherJobDetail.swift": "Esc presses Done on the Gates and review details sheet, the standard sheet key",
+        "UI/Terminal/RunCommandGate.swift": "Gesture bookkeeping for the Run Command buttons (PersonPressButton): Space and Return press them; binds no key",
+        "UI/Views/TranscriptLinkHandler.swift": "Decides whether a link activation was a person's (Return, Enter or Space on a focused link); binds no key",
         "UI/Terminal/RunCommandField.swift": "Runs the synthetic-input guard before typing; binds no key (Return inserts a newline)",
         "UI/DevicesWindow.swift": "The revoke confirmation's Cancel is the cancel button (Esc), the standard sheet key",
         "UI/PairDeviceWindow.swift": "Done is the default button (Return) and Cancel the cancel button (Esc), the standard sheet keys",

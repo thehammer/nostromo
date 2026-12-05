@@ -50,7 +50,7 @@ final class RunResultCardView: NSView {
     private(set) var isExpanded: Bool
 
     let toggleButton = NSButton(frame: .zero)
-    let stopButton = NSButton(frame: .zero)
+    let stopButton = PersonPressButton(frame: .zero)
     let copyCommandButton = NSButton(frame: .zero)
     let copyOutputButton = NSButton(frame: .zero)
     private let titleField = NSTextField(labelWithString: "")
@@ -122,7 +122,7 @@ final class RunResultCardView: NSView {
     func performCopyOutput() { copy(shownOutput) }
 
     @objc private func togglePressed(_ sender: Any?) { store.setExpanded(runId, !store.isExpanded(runId)) }
-    @objc private func stopPressed(_ sender: Any?) { performStop(event: NSApp.currentEvent) }
+    @objc private func stopPressed(_ sender: Any?) { performStop(event: stopButton.pressEvent) }
     @objc private func copyCommandPressed(_ sender: Any?) { performCopyCommand() }
     @objc private func copyOutputPressed(_ sender: Any?) { performCopyOutput() }
 

@@ -33,6 +33,59 @@ struct RunCommandGate {
     }
 }
 
+/// A button for a person-only control: it knows whether its action was fired by a real mouse or key event on
+/// it, or by something else. `NSApp.currentEvent` cannot tell: it is the last real event the app handled, so an
+/// Accessibility press (`AXPress` from another process) or a programmatic `performClick` arrives under a
+/// person's recent click or keystroke in the same window.
+///
+/// `pressEvent` is the event behind the action being handled and is non-nil only while this button is
+/// handling a real `mouseDown` (the whole click, whose action fires on the mouse-up the tracking loop
+/// reads), `keyDown` or `performKeyEquivalent`. An Accessibility press runs the action with no event, and so
+/// does any other `performClick`; `RunCommandGate` then allows it only while VoiceOver is on.
+final class PersonPressButton: NSButton {
+    private var realEvent: NSEvent?
+
+    /// The event behind the action now running, nil when it is not a real event on this button.
+    var pressEvent: NSEvent? {
+        guard let started = realEvent else { return nil }
+        // A click's action runs on its mouse-up (read inside `mouseDown`'s tracking loop): that is the event
+        // whose age counts, so a slow click is still a click.
+        if started.isMouse, let current = NSApp?.currentEvent, current.type == .leftMouseUp,
+           current.window === started.window {
+            return current
+        }
+        return started
+    }
+
+    override func mouseDown(with event: NSEvent) { whileHandling(event) { super.mouseDown(with: event) } }
+    override func keyDown(with event: NSEvent) { whileHandling(event) { super.keyDown(with: event) } }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        var handled = false
+        whileHandling(event) { handled = super.performKeyEquivalent(with: event) }
+        return handled
+    }
+
+    /// Runs the action with NO event (the gate decides: VoiceOver on only).
+    override func accessibilityPerformPress() -> Bool {
+        guard isEnabled else { return false }
+        let saved = realEvent
+        realEvent = nil
+        defer { realEvent = saved }
+        performClick(nil)
+        return true
+    }
+
+    /// Runs `body` with `event` as the real event behind any action it fires. Internal so tests can stand in
+    /// for AppKit's dispatch (`mouseDown` itself blocks until the mouse-up).
+    func whileHandling(_ event: NSEvent, _ body: () -> Void) {
+        let saved = realEvent
+        realEvent = event
+        defer { realEvent = saved }
+        body()
+    }
+}
+
 /// What the sheet says when the daemon refused a start. The code decides, never free text from a peer,
 /// except the two the daemon words itself: the remote-shell reminder (shown as the daemon wrote it) and the
 /// limit.

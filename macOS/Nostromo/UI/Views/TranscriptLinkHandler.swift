@@ -86,6 +86,27 @@ final class TranscriptLinkHandler {
         return (value, text.substring(with: range), text.substring(with: NSRange(location: start, length: end - start)))
     }
 
+    /// The event behind a link activation AppKit reported at `charIndex` of `textView`. An Accessibility press on
+    /// a link reaches the same delegate call as a click, with `NSApp.currentEvent` being the last real event of
+    /// the app (a person's click elsewhere in the window a moment ago). A mouse event counts only when it is on
+    /// that link; one that is not is nil, which the gate allows only while VoiceOver is on. A key event counts only
+    /// when it is Return, Enter or Space and the text view has the keyboard.
+    static func clickEvent(_ event: NSEvent?, atCharacter charIndex: Int, in textView: NSTextView) -> NSEvent? {
+        guard let event else { return nil }
+        guard event.isMouse else {
+            let activates = event.type == .keyDown && [36, 76, 49].contains(event.keyCode)
+            return activates && textView.window?.firstResponder === textView ? event : nil
+        }
+        guard let storage = textView.textStorage, charIndex >= 0, charIndex < storage.length else { return nil }
+        var range = NSRange(location: 0, length: 0)
+        guard storage.attribute(.link, at: charIndex, longestEffectiveRange: &range,
+                                in: NSRange(location: 0, length: storage.length)) != nil else { return nil }
+        let point = textView.convert(event.locationInWindow, from: nil)
+        // An insertion point on a link's far edge belongs to the link's last character.
+        let index = textView.characterIndexForInsertion(at: point)
+        return index >= range.location && index <= NSMaxRange(range) ? event : nil
+    }
+
     private func isPerson(_ event: NSEvent?, control: NSView, contextMenu: Bool = false) -> Bool {
         if case .human = HumanGesture.permit(event, control: control, menuSelection: contextMenu,
                                              contextMenuPick: contextMenu, voiceOverEnabled: voiceOverEnabled,
