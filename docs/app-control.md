@@ -93,6 +93,10 @@ applies to the `hit` of `click` and `drag`, the `target` of `drop` and every `fi
 It holds for terminals, the Run Command sheet's output, staging drawers and the review pane alike. When the window's own
 content is withheld (a confirm sheet) nothing is named: `hit` is `none` and the chain is empty.
 
+**Known limit (overlap check).** A card refuses ⌘+click and ⌃Return when another view of its own window covers part of the
+command (`hitTest` over the command text). That check cannot see an overlay that passes clicks through, or another window
+on top of the card's window, so neither stops a run.
+
 **Known residual (card height).** A card grows taller once something has happened (a result card, "Edited before running",
 a refusal or the guard's "Just appeared" line), and a screenshot paints that block over, so an agent that reads frames can
 tell *that* something happened, though not what. Not fixed here.

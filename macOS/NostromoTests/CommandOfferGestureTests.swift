@@ -1098,7 +1098,7 @@ final class CommandOfferGestureTests: RunCommandTestCase {
     private func contextMenuEvent(_ rig: OfferCardRig, _ type: NSEvent.EventType, windowNumber: Int? = nil,
                                   age: TimeInterval = 0) -> NSEvent {
         let number = windowNumber ?? rig.window.windowNumber
-        let timestamp = ProcessInfo.processInfo.systemUptime - age
+        let timestamp = rig.clock.uptime - age
         if type == .keyDown {
             return NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: timestamp,
                                     windowNumber: number, context: nil, characters: "\r",
@@ -1447,6 +1447,119 @@ final class CommandOfferGuardFollowupTests: RunCommandTestCase {
 
         XCTAssertFalse(AppControlAX.isWithheld(status, allowsSynthetic: true), "the QA instance reads it")
         XCTAssertEqual(AppControlAX.text(of: status, allowsSynthetic: true), CommandOfferCardView.guardReason)
+    }
+
+    // MARK: The window-move notice (c)
+
+    func testACommandClickRightAfterAWindowMoveNoticeAlone_noLayoutNoScroll_isRefused() {
+        let rig = makeOfferCard()
+
+        moveWindow(rig)
+        NotificationCenter.default.post(name: NSWindow.didMoveNotification, object: rig.window)
+        spin(0.05)   // the notice and nothing else: no layout pass, no scroll
+
+        rig.commandClick()
+        rig.assertNothingHappened("for a \u{2318}+click straight after the window moved")
+        XCTAssertEqual(rig.card.statusText, CommandOfferCardView.guardReason)
+    }
+
+    /// Nobody gestures between the notice and the clock reaching a second after it, so only the notice itself can
+    /// have said when the window moved: without it the card first looks at the next gesture, a second too late.
+    func testTheWindowMoveNoticeItselfStartsTheGuardAtTheMoment() {
+        for name in [NSWindow.didMoveNotification, NSWindow.didChangeScreenNotification, NSWindow.didEndLiveResizeNotification] {
+            let rig = makeOfferCard()
+            let moved = rig.clock.date
+
+            moveWindow(rig)
+            NotificationCenter.default.post(name: name, object: rig.window)
+            spin(0.05)
+            rig.clock.date = moved.addingTimeInterval(0.5)
+            spin(0.02)
+            rig.clock.date = moved.addingTimeInterval(1.0)   // no gesture was made in between
+
+            rig.commandClick()
+
+            XCTAssertEqual(rig.sent.cardOfferStarts.count, 1,
+                           "a second after \(name.rawValue) the guard has passed: the notice, not the click, said when it moved")
+        }
+    }
+
+    // MARK: A synthetic click is judged by the person-only gate before the guard (d)
+
+    func testASyntheticCommandClickInTheFirstSecondIsRefusedAndReportedAndSaysNothingOnTheCard() {
+        let rig = makeOfferCard(settle: false)
+        rig.setClock(secondsAfterAppearance: 0.3)
+        let height = rig.card.frame.height
+
+        rig.asAppControl { rig.commandClick() }
+
+        XCTAssertEqual(rig.sent.anyStartCount, 0, "nothing ran")
+        XCTAssertTrue(rig.log.reviews.isEmpty)
+        XCTAssertTrue(rig.log.menus.isEmpty)
+        XCTAssertEqual(rig.sent.refusalReports, [.run], "the synthetic click is reported as refused")
+        XCTAssertEqual(rig.card.statusText, "", "the guard's reason is not shown for a click that was never a person's")
+        XCTAssertFalse(rig.visibleTexts.contains { $0.contains("Just appeared") }, "\(rig.visibleTexts)")
+        rig.relayout()
+        XCTAssertEqual(rig.card.frame.height, height, accuracy: 0.5, "the card did not grow to make room for a reason")
+    }
+
+    func testASyntheticClickInTheFirstSecondDoesNotStopAPersonsClickFromBeingToldWhy() {
+        let rig = makeOfferCard(settle: false)
+        rig.setClock(secondsAfterAppearance: 0.3)
+        rig.asAppControl { rig.commandClick() }
+
+        rig.commandClick()
+
+        XCTAssertEqual(rig.card.statusText, CommandOfferCardView.guardReason, "a person is still told the card just appeared")
+        XCTAssertEqual(rig.sent.refusalReports, [.run], "and a person's click is not another refusal")
+        XCTAssertEqual(rig.sent.anyStartCount, 0)
+    }
+
+    // MARK: The guard's reason is not re-checked while the card is not seen (d)
+
+    /// Shows the guard's reason for a person's click at 0.3 s, then sends the card out of sight with `away`, lets
+    /// real time and the card's clock run well past a second, and brings it back with `back`.
+    private func assertGuardReasonWaitsOutOfSightAndClearsOnceSeenAgainPastTheGuard(
+        _ rig: OfferCardRig, _ what: String, away: () -> Void, back: () -> Void,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        rig.setClock(secondsAfterAppearance: 0.3)
+        rig.commandClick()
+        XCTAssertEqual(rig.card.statusText, CommandOfferCardView.guardReason, "harness: \(what)", file: file, line: line)
+
+        away()
+        rig.setClock(secondsAfterAppearance: 5)
+        spin(1.3)   // the card's own timer runs on real time
+        XCTAssertEqual(rig.card.statusText, CommandOfferCardView.guardReason,
+                       "\(what): nobody saw the card, so the reason stands however long it was away", file: file, line: line)
+        XCTAssertTrue(rig.sent.refusalReports.isEmpty, file: file, line: line)
+
+        back()
+        XCTAssertEqual(rig.card.statusText, CommandOfferCardView.guardReason,
+                       "\(what): it has just been seen again, so the guard is counting afresh", file: file, line: line)
+        spin(0.2)
+        XCTAssertEqual(rig.card.statusText, CommandOfferCardView.guardReason, "\(what): still counting", file: file, line: line)
+
+        rig.advance(CommandOfferStore.renderGuardInterval)
+        spin(1.3)
+
+        XCTAssertEqual(rig.card.statusText, "", "\(what): seen for a second, the reason clears by itself", file: file, line: line)
+        XCTAssertFalse(rig.visibleTexts.contains(CommandOfferCardView.guardReason), file: file, line: line)
+    }
+
+    func testTheGuardReasonStandsWhileTheCardIsOutOfItsWindowAndClearsAfterASecondBackInIt() throws {
+        let rig = makeOfferCard(settle: false)
+        let host = try XCTUnwrap(rig.card.superview)
+
+        assertGuardReasonWaitsOutOfSightAndClearsOnceSeenAgainPastTheGuard(
+            rig, "out of the window", away: { rig.card.removeFromSuperview() }, back: { rig.putCardBack(into: host) })
+    }
+
+    func testTheGuardReasonStandsWhileTheCardIsScrolledOutOfSightAndClearsAfterASecondBackInView() {
+        let rig = makeOfferCard(settle: false, scroll: OfferCardScroll(viewport: 300, documentHeight: 2000, cardTop: 10))
+
+        assertGuardReasonWaitsOutOfSightAndClearsOnceSeenAgainPastTheGuard(
+            rig, "scrolled away", away: { rig.scroll(to: 1000) }, back: { rig.scroll(to: 0) })
     }
 
     // MARK: Nothing drawn over the command text (d)

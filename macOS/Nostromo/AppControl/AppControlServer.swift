@@ -294,40 +294,13 @@ final class AppControlServer {
         String(describing: type(of: v)).contains("HostingView")
     }
 
-    private func hit(for v: NSView) -> Hit {
-        Hit(cls: String(describing: type(of: v)), text: text(of: v), rectInWindow: v.convert(v.bounds, to: nil))
-    }
-
-    /// Views and accessibility elements whose text, tooltip, label or class name
-    /// contains `needle` (case-insensitive).
-    private func matches(_ needle: String, in w: NSWindow) -> [Hit] {
-        var out: [Hit] = []
-        func walk(_ v: NSView) {
-            if v.isHidden { return }
-            if AppControlAX.isOmitted(v) { return }
-            if AppControlAX.isWithheldRoot(v), AppControlAX.isWithheld(v) {
-                if v.window != nil, AppControlAX.withheldText(for: v).contains(needle) { out.append(Hit(cls: String(describing: type(of: v)), text: AppControlAX.withheldText(for: v), rectInWindow: v.convert(v.bounds, to: nil))) }
-                return
-            }
-            let hay = [text(of: v), v.toolTip, v.accessibilityLabel(), String(describing: type(of: v))]
-                .compactMap { $0?.lowercased() }
-            if v.window != nil, hay.contains(where: { $0.contains(needle) }) { out.append(hit(for: v)) }
-            if isHostingView(v) {
-                out += AppControlAX.hits(under: v, in: w).filter { $0.text?.lowercased().contains(needle) == true }
-            }
-            v.subviews.forEach(walk)
-        }
-        if let cv = w.contentView { walk(cv) }
-        return out
-    }
-
     private func find(_ req: AppControlRequest) throws -> Any {
         let w = try window(req)
         w.contentView?.layoutSubtreeIfNeeded()
         guard let needle = req.string("text")?.lowercased(), !needle.isEmpty else {
             throw AppControlError.badRequest("find needs \"text\"")
         }
-        return matches(needle, in: w).map { h in
+        return AppControlAX.matches(needle, in: w).map { h in
             let r = AppControlGeometry.topLeftRect(viewFrameInWindow: h.rectInWindow, contentHeight: contentHeight(w))
             var d: [String: Any] = ["class": h.cls, "frame": r,
                                     "center": ["x": r["x"]! + r["w"]! / 2, "y": r["y"]! + r["h"]! / 2]]
@@ -370,12 +343,9 @@ final class AppControlServer {
     private func axDump(_ req: AppControlRequest) throws -> Any {
         let w = try window(req)
         let needle = (req.string("class") ?? "HostingView").lowercased()
-        var target: NSView?
-        func walk(_ v: NSView) { if target == nil, String(describing: type(of: v)).lowercased().contains(needle) { target = v }; v.subviews.forEach(walk) }
-        if let cv = w.contentView { walk(cv) }
-        guard let t = target else { throw AppControlError.notFound("no view with class containing \(needle)") }
+        // Omitted and withheld subtrees are skipped: a view inside one is "not found", like a class that does not exist.
+        let t = try AppControlAX.axTarget(classContaining: needle, in: w)
         var o = AppControlAX.dump(t, 0)
-        if AppControlAX.isWithheld(t) { return o }
         o["isAccessibilityElement"] = t.isAccessibilityElement()
         var enhanced: CFTypeRef?
         AXUIElementCopyAttributeValue(AXUIElementCreateApplication(getpid()), "AXEnhancedUserInterface" as CFString, &enhanced)
@@ -439,11 +409,11 @@ final class AppControlServer {
         let w = try window(req)
         let p = try point(req, w)
         let flags = AppControlGeometry.modifiers(req.strings("modifiers") ?? [])
-        let hit = w.contentView?.hitTest(w.contentView!.convert(p, from: nil))
+        let hit = AppControlAX.hitReply(in: w, at: p)
         try AppControlMouse.click(in: w, at: p, flags: flags, count: req.int("count") ?? 1)
         // Let the run loop drain any resulting work.
         RunLoop.current.run(until: Date().addingTimeInterval(0.1))
-        return ["hit": AppControlAX.reportableClassName(hit)]
+        return ["hit": hit]
     }
 
     /// Which view a click at x/y would land on, and the focus state around it.
@@ -743,10 +713,10 @@ final class AppControlServer {
         }
         let to = AppControlGeometry.windowPoint(x: tx, y: ty, contentHeight: contentHeight(w))
         let flags = AppControlGeometry.modifiers(req.strings("modifiers") ?? [])
-        let hit = w.contentView?.hitTest(w.contentView!.convert(from, from: nil))
+        let hit = AppControlAX.hitReply(in: w, at: from)
         try AppControlMouse.drag(in: w, from: from, to: to, steps: req.int("steps") ?? 8, flags: flags)
         RunLoop.current.run(until: Date().addingTimeInterval(0.1))
-        return ["hit": AppControlAX.reportableClassName(hit)]
+        return ["hit": hit]
     }
 
     // MARK: - Keyboard

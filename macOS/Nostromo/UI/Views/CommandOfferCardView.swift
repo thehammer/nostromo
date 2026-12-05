@@ -283,6 +283,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     private var windowMoveObservers: [NSObjectProtocol] = []
     /// Whether the status line is the guard's "just appeared" reason (cleared when the guard passes).
     private var showingGuardReason = false
+    private var guardReasonCheckScheduled = false
     private var noRecordTimer: Timer?
     private var pending: (snapshot: Snapshot, action: Action)?
     private var lastRequestId: String?
@@ -447,6 +448,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
             guardFrame = nil
             return
         }
+        if showingGuardReason { scheduleGuardReasonCheck() }
         guard let window else { return }
         let frame = window.convertToScreen(runIcon.convert(runIcon.bounds, to: nil))
         if appearedAt == nil || guardFrame.map({ !Self.isSame($0, frame) }) ?? true {
@@ -612,9 +614,16 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     }
 
     private func scheduleGuardReasonCheck() {
+        guard !guardReasonCheckScheduled else { return }
+        guardReasonCheckScheduled = true
         DispatchQueue.main.asyncAfter(deadline: .now() + CommandOfferStore.renderGuardInterval + 0.05) { [weak self] in
-            guard let self, self.showingGuardReason else { return }
+            guard let self else { return }
+            self.guardReasonCheckScheduled = false
+            guard self.showingGuardReason else { return }
             self.updateGuardClock()
+            // Off screen or out of a window the card is not being looked at: no re-check until it is seen again
+            // (`updateGuardClock` resumes it).
+            guard self.runIconIsOnScreen else { return }
             if self.binding.offers.renderGuardPassed(appearedAt: self.appearedAt) { self.clearGuardReason() }
             else { self.scheduleGuardReasonCheck() }
         }
@@ -654,12 +663,13 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         default: return  // a plain click shows the tooltip and nothing more
         }
         guard let snapshot = takeSnapshot() else { return }
+        // The press itself must be a person's: a click app-control stamped does not begin a gesture that a
+        // person's release could finish. Asked first, so a synthetic click is refused (and reported) whatever
+        // the guard says, and never makes the card show the guard's reason.
+        guard gate.permit(.run, event: event, control: self) else { return }
         // The guard must have passed already when the press begins: a press begun in the first second and
         // released after it does nothing.
         guard snapshot.guardPassed else { showGuardReason(); return }
-        // The press itself must be a person's too: a click app-control stamped does not begin a gesture that a
-        // person's release could finish.
-        guard gate.permit(.run, event: event, control: self) else { return }
         pending = (snapshot, action)
     }
 

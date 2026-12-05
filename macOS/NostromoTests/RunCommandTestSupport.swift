@@ -49,6 +49,9 @@ final class RunSentFrames {
 
 final class RunTestClock {
     var date = Date(timeIntervalSince1970: 1_796_223_845)
+    /// The uptime a card's gate reads and its events are stamped against (a card rig only): fixed, so how old an
+    /// event is never depends on how long a slow runner took to get to it.
+    var uptime: TimeInterval = 50_000
 }
 
 /// A fresh store whose daemon is `sent`, and builders for the frames the daemon answers with.
@@ -67,8 +70,11 @@ final class RunStoreRig {
 
     /// The person-only gate for this store with VoiceOver and the QA instance answered by the arguments (the
     /// machine's own settings must not matter).
-    func gate(voiceOver: Bool = false, allowsSynthetic: Bool = false) -> RunCommandGate {
-        RunCommandGate(store: store, voiceOverEnabled: { voiceOver }, allowsSynthetic: { allowsSynthetic })
+    func gate(voiceOver: Bool = false, allowsSynthetic: Bool = false,
+              now: (() -> TimeInterval)? = nil) -> RunCommandGate {
+        var gate = RunCommandGate(store: store, voiceOverEnabled: { voiceOver }, allowsSynthetic: { allowsSynthetic })
+        if let now { gate.now = now }
+        return gate
     }
 
     func runWire(_ id: String, tag: String = "focus-1", requestId: String? = nil, script: String = "echo hi",
@@ -498,7 +504,7 @@ final class OfferCardRig {
         let center = icon.convert(NSPoint(x: icon.bounds.midX, y: icon.bounds.midY), to: nil)
         let point = inside ? center : NSPoint(x: center.x + 300, y: center.y + 150)
         return NSEvent.mouseEvent(with: type, location: point, modifierFlags: modifiers,
-                                  timestamp: ProcessInfo.processInfo.systemUptime - age,
+                                  timestamp: clock.uptime - age,
                                   windowNumber: window.windowNumber, context: nil, eventNumber: 4242,
                                   clickCount: clickCount, pressure: 1)!
     }
@@ -507,7 +513,7 @@ final class OfferCardRig {
     func key(_ keyCode: UInt16, _ characters: String = "\r", _ modifiers: NSEvent.ModifierFlags = [],
              isARepeat: Bool = false, appControl: Bool = false, age: TimeInterval = 0) -> NSEvent {
         let raw = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
-                                   timestamp: ProcessInfo.processInfo.systemUptime - age,
+                                   timestamp: clock.uptime - age,
                                    windowNumber: window.windowNumber, context: nil,
                                    characters: characters, charactersIgnoringModifiers: characters,
                                    isARepeat: isARepeat, keyCode: keyCode)!
@@ -745,7 +751,7 @@ extension RunCommandTestCase {
         let log = OfferCardLog()
         let binding = CommandOfferBinding(
             tag: tag, offers: store, runs: runs.store,
-            gate: runs.gate(voiceOver: voiceOver, allowsSynthetic: allowsSynthetic),
+            gate: runs.gate(voiceOver: voiceOver, allowsSynthetic: allowsSynthetic, now: { clock.uptime }),
             now: { clock.date },
             copy: { log.copies.append($0) },
             presentReview: { review, _ in log.reviews.append(review) },

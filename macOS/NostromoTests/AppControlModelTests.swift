@@ -333,6 +333,147 @@ final class AppControlReportableTests: RunCommandTestCase {
         XCTAssertEqual(AppControlAX.reportableClassName(result, allowsSynthetic: true), "RunResultCardView")
     }
 
+    // MARK: Searching views (`ax --class`, `find`) never reaches a withheld or omitted subtree
+
+    /// The window rect of `view`, as `find` reports hits (AppKit window coordinates).
+    private func windowRect(_ view: NSView) -> NSRect { view.convert(view.bounds, to: nil) }
+
+    /// A label of the run's result card that no label elsewhere on the card repeats, lowercased: what `find`
+    /// would match only inside the outcome.
+    private func textOnlyTheResultShows(_ rig: OfferCardRig, result: NSView, outcome: NSView) throws -> String {
+        let outside = RunViews.all(in: rig.card).compactMap { $0 as? NSTextField }
+            .filter { !$0.isDescendant(of: outcome) }.map { $0.stringValue.lowercased() }
+        let candidates = RunViews.visibleTexts(in: result).map { $0.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { candidate in (3...100).contains(candidate.count) && !outside.contains { text in text.contains(candidate) } }
+        return try XCTUnwrap(candidates.first, "harness: the result card shows a text of its own: \(RunViews.visibleTexts(in: result))")
+    }
+
+    /// The reply for a class nobody has, with the needle replaced, so replies for different needles compare.
+    private func notFoundShape(_ error: Error, needle: String) -> (error: AppControlError, message: String)? {
+        guard let error = error as? AppControlError else { return nil }
+        return (error, error.message.replacingOccurrences(of: needle, with: "<needle>"))
+    }
+
+    private func axError(_ needle: String, in window: NSWindow, allowsSynthetic: Bool = false) -> Error? {
+        do { _ = try AppControlAX.axTarget(classContaining: needle, in: window, allowsSynthetic: allowsSynthetic); return nil }
+        catch { return error }
+    }
+
+    func testAnAxOrFindSearchInTheRealAppNeverFindsAViewInsideACardsOutcomeButAQABuildDoes() throws {
+        let rig = makeOfferCard()
+        rig.commandClick()
+        rig.runs.daemonStartsLastOfferRequest(script: Fx.command)
+        rig.relayout()
+        let result = try XCTUnwrap(rig.card.resultCardViews.first, "harness: a result card sits under the card")
+        let root = try outcome(rig)
+        let needle = try textOnlyTheResultShows(rig, result: result, outcome: root)
+
+        // A view that is not withheld is found either way (the search itself works).
+        XCTAssertNoThrow(try AppControlAX.axTarget(classContaining: "commandoffercardview", in: rig.window, allowsSynthetic: false))
+
+        for name in ["runresultcardview", "commandofferoutcomeview"] {
+            XCTAssertNotNil(axError(name, in: rig.window), "real app: ax --class \(name) throws")
+            XCTAssertEqual(axError(name, in: rig.window) as? AppControlError,
+                           AppControlError.notFound("no view with class containing \(name)"), "real app: \(name) is \"not found\"")
+            XCTAssertTrue(AppControlAX.matches(name, in: rig.window, allowsSynthetic: false).isEmpty,
+                          "real app: find \(name) names nothing")
+            XCTAssertNil(axError(name, in: rig.window, allowsSynthetic: true), "QA: ax --class \(name) finds it")
+            XCTAssertFalse(AppControlAX.matches(name, in: rig.window, allowsSynthetic: true).isEmpty, "QA: find \(name) finds it")
+        }
+        XCTAssertTrue(try AppControlAX.axTarget(classContaining: "runresultcardview", in: rig.window, allowsSynthetic: true) === result)
+        XCTAssertTrue(try AppControlAX.axTarget(classContaining: "commandofferoutcomeview", in: rig.window, allowsSynthetic: true) === root)
+
+        // Text only the outcome shows: no hit at or inside the outcome in the real app, one in a QA build.
+        let area = windowRect(root).insetBy(dx: -0.5, dy: -0.5)
+        let real = AppControlAX.matches(needle, in: rig.window, allowsSynthetic: false)
+        XCTAssertFalse(real.contains { area.contains($0.rectInWindow) },
+                       "real app: find \(needle.debugDescription) names something inside the outcome: \(real.map { $0.text ?? $0.cls })")
+        for banned in withheldClasses {
+            XCTAssertFalse(real.contains { $0.cls == banned }, "real app: find names \(banned)")
+        }
+        let qa = AppControlAX.matches(needle, in: rig.window, allowsSynthetic: true)
+        XCTAssertTrue(qa.contains { area.contains($0.rectInWindow) }, "QA: find \(needle.debugDescription) finds the text: \(qa.map { $0.text ?? $0.cls })")
+    }
+
+    func testAnAxSearchForAViewUnderAnyWithheldRootIsTheSameNotFoundAsForAClassThatDoesNotExist() throws {
+        for (name, make) in withheldRoots {
+            let host = hostRoot(make)
+            let rootNeedle = name.lowercased()
+
+            let nothing = try XCTUnwrap(axError("zzznone", in: host.window), "\(name): a class nobody has throws")
+            let nothingShape = try XCTUnwrap(notFoundShape(nothing, needle: "zzznone"))
+            for needle in [rootNeedle, "nsbutton"] {
+                let withheld = try XCTUnwrap(axError(needle, in: host.window), "\(name): real app, ax --class \(needle) throws")
+                let shape = try XCTUnwrap(notFoundShape(withheld, needle: needle))
+                XCTAssertEqual(shape.message, nothingShape.message, "\(name)/\(needle): the same words as for a class that does not exist")
+                XCTAssertEqual(shape.error, AppControlError.notFound("no view with class containing \(needle)"), "\(name)/\(needle)")
+                XCTAssertEqual(nothing as? AppControlError, AppControlError.notFound("no view with class containing zzznone"))
+                XCTAssertNil(axError(needle, in: host.window, allowsSynthetic: true), "\(name)/\(needle): QA finds it")
+            }
+            // What is above the region is still found, and so is what is under it only in QA.
+            let parent = try AppControlAX.axTarget(classContaining: "ordinaryparent", in: host.window, allowsSynthetic: false)
+            XCTAssertTrue(parent === host.parent, "\(name): the ordinary ancestor is found")
+            XCTAssertNoThrow(try AppControlAX.axTarget(classContaining: "nsbutton", in: host.window, allowsSynthetic: true), name)
+            XCTAssertTrue(try AppControlAX.axTarget(classContaining: rootNeedle, in: host.window, allowsSynthetic: true) === host.root, name)
+            XCTAssertTrue(AppControlAX.matches("secret staged command", in: host.window, allowsSynthetic: false).isEmpty,
+                          "\(name): the button's title is not named")
+            XCTAssertTrue(AppControlAX.matches("nsbutton", in: host.window, allowsSynthetic: false).isEmpty,
+                          "\(name): find does not name the view inside the region")
+            XCTAssertFalse(AppControlAX.matches("nsbutton", in: host.window, allowsSynthetic: true).isEmpty, "\(name): QA does")
+        }
+    }
+
+    func testTheFirstReportableViewWalkNeverReturnsAWithheldRootOrAnythingInsideIt() throws {
+        for (name, make) in withheldRoots {
+            let root = make()
+            let inner = NSButton(frame: .zero)
+            root.addSubview(inner)
+
+            XCTAssertNil(AppControlAX.firstReportableView(from: root, allowsSynthetic: false) { _ in true },
+                         "\(name): a root that is itself withheld (or omitted) yields nothing")
+            XCTAssertNil(AppControlAX.firstReportableView(from: root, allowsSynthetic: false) { $0 === inner },
+                         "\(name): nor does a view inside it")
+            XCTAssertTrue(AppControlAX.firstReportableView(from: root, allowsSynthetic: true) { _ in true } === root, name)
+            XCTAssertTrue(AppControlAX.firstReportableView(from: root, allowsSynthetic: true) { $0 === inner } === inner, name)
+        }
+        let host = hostRoot { StagingConfirmContentView(frame: .zero) }
+        XCTAssertTrue(AppControlAX.firstReportableView(from: host.parent, allowsSynthetic: false) { $0 === host.parent } === host.parent)
+        XCTAssertNil(AppControlAX.firstReportableView(from: host.parent, allowsSynthetic: false) { $0 === host.button })
+        XCTAssertNil(AppControlAX.firstReportableView(from: host.parent, allowsSynthetic: false) { $0 === host.root })
+    }
+
+    // MARK: A click's reply
+
+    /// What `click` and `drag` answer for a click at `point` (the server returns `AppControlAX.hitReply`).
+    private func clickReply(_ rig: OfferCardRig, at point: NSPoint, allowsSynthetic: Bool) -> String {
+        AppControlAX.hitReply(in: rig.window, at: point, allowsSynthetic: allowsSynthetic)
+    }
+
+    func testTheReplyToAClickOverACardsOutcomeNamesTheCardsAncestorNotTheOutcomeOrTheResultCard() throws {
+        let rig = makeOfferCard()
+        rig.commandClick()
+        rig.runs.daemonStartsLastOfferRequest(script: Fx.command)
+        rig.relayout()
+        let result = try XCTUnwrap(rig.card.resultCardViews.first, "harness")
+        let root = try outcome(rig)
+        let content = try XCTUnwrap(rig.window.contentView)
+        let allowed = names(from: root.superview, upTo: content)
+
+        for (what, view) in [("the outcome", root), ("the result card", result), ("its Stop button", result.stopButton)] as [(String, NSView)] {
+            let point = windowPoint(of: view)
+            let hit = try XCTUnwrap(content.hitTest(content.convert(point, from: nil)), "harness: \(what) is hit")
+            XCTAssertTrue(hit === root || hit.isDescendant(of: root), "harness: \(what) is over the outcome (\(typeName(hit)))")
+
+            let reply = clickReply(rig, at: point, allowsSynthetic: false)
+
+            XCTAssertTrue(allowed.contains(reply), "\(what): the reply names a view above the outcome, not \(reply)")
+            XCTAssertFalse(withheldClasses.contains(reply), "\(what): \(reply) is withheld")
+            XCTAssertNotEqual(reply, "CommandOfferOutcomeView", what)
+            XCTAssertNotEqual(reply, "RunResultCardView", what)
+            XCTAssertEqual(clickReply(rig, at: point, allowsSynthetic: true), typeName(hit), "\(what): a QA build names the view hit")
+        }
+    }
+
     func testTheCardAsFirstResponderIsNamedInTheReport() throws {
         let rig = makeOfferCard()
         XCTAssertTrue(rig.window.makeFirstResponder(rig.card), "harness")
