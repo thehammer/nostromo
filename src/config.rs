@@ -10,6 +10,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+pub mod edit;
+
 /// Environment variable that overrides the TCP listen address.
 pub const TCP_ADDR_ENV: &str = "NOSTROMD_TCP_ADDR";
 
@@ -535,6 +537,44 @@ pub struct Config {
     /// from this file only (no environment variable, MCP tool or network peer
     /// can set one).
     pub qa: QaConfig,
+
+    /// `[keep_awake]`: keep this Mac awake for paired devices while its
+    /// displays sleep. macOS only; the Mac app's Settings writes this key.
+    /// See `docs/keep-awake.md`.
+    pub keep_awake: KeepAwakeConfig,
+}
+
+/// `[keep_awake]` in `config.toml`. `enabled` defaults to true. A value that
+/// is not a boolean is warned about and replaced by the default, so a bad
+/// value can never fail the load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct KeepAwakeConfig {
+    pub enabled: bool,
+}
+
+impl Default for KeepAwakeConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+impl<'de> Deserialize<'de> for KeepAwakeConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = toml::Value::deserialize(d)?;
+        let default = Self::default();
+        let Some(table) = raw.as_table() else {
+            tracing::warn!("[keep_awake] is not a table; using the default (enabled)");
+            return Ok(default);
+        };
+        match table.get("enabled") {
+            None => Ok(default),
+            Some(toml::Value::Boolean(enabled)) => Ok(Self { enabled: *enabled }),
+            Some(_) => {
+                tracing::warn!("[keep_awake] enabled is not true or false; using the default (enabled)");
+                Ok(default)
+            }
+        }
+    }
 }
 
 /// `[qa]` in `config.toml`: capabilities that exist for QA only (an agent
@@ -616,6 +656,7 @@ impl Default for Config {
             jira_credentials_path: None,
             terminal: TerminalConfig::default(),
             qa: QaConfig::default(),
+            keep_awake: KeepAwakeConfig::default(),
         }
     }
 }
@@ -2222,5 +2263,31 @@ mod phi_exemption_tests {
         assert_eq!(of("uplink").exempted, [AP]);
         assert_eq!(of("push").exempted, [RM]);
         assert!(parse("").phi_exemptions().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod keep_awake_config_tests {
+    use super::*;
+
+    fn parse(toml_text: &str) -> Config {
+        toml::from_str(toml_text).unwrap()
+    }
+
+    #[test]
+    fn defaults_to_enabled() {
+        assert!(parse("").keep_awake.enabled);
+        assert!(parse("[keep_awake]\n").keep_awake.enabled);
+    }
+
+    #[test]
+    fn an_explicit_value_is_honoured() {
+        assert!(!parse("[keep_awake]\nenabled = false\n").keep_awake.enabled);
+    }
+
+    #[test]
+    fn a_bad_value_falls_back_to_the_default_without_failing_the_load() {
+        assert!(parse("[keep_awake]\nenabled = \"nope\"\n").keep_awake.enabled);
+        assert!(parse("keep_awake = 3\n").keep_awake.enabled);
     }
 }
