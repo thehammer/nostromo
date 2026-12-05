@@ -1118,7 +1118,8 @@ final class MarkdownCardView: NSView, NSTextViewDelegate {
     // The one place a link click is claimed. A click on a link is the link's; a future ⌘+click on a
     // run icon (Run Command) is a different view's and must not pass through here.
     func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
-        activateLink(link, at: charIndex, event: NSApp.currentEvent)
+        activateLink(link, at: charIndex,
+                     event: TranscriptLinkHandler.clickEvent(NSApp.currentEvent, atCharacter: charIndex, in: textView))
     }
 
     /// A click (or Return) on the link at `index`: the handler gates it, checks the text against the
