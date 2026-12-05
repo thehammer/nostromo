@@ -82,8 +82,10 @@ enum ShortcutCatalog {
             entry(standup, ret, [], "Expand or collapse the row", "TeriStandupTab.swift"),
             entry(standup, right, cmd, "Expand the selected row", "TeriStandupTab.swift"),
             entry(standup, left, cmd, "Collapse the selected row", "TeriStandupTab.swift"),
-            entry(standup, right, [cmd, option], "Expand all, including every item's details", "TeriStandupTab.swift"),
-            entry(standup, left, [cmd, option], "Collapse all (sections open, items closed)", "TeriStandupTab.swift"),
+            entry(standup, right, [cmd, option], "Expand all, including every item's details", "TeriStandupTab.swift",
+                  shadows: TranscriptViewMenu.allActivityTitle),
+            entry(standup, left, [cmd, option], "Collapse all (sections open, items closed)", "TeriStandupTab.swift",
+                  shadows: TranscriptViewMenu.focusTitle),
 
             entry(prs, "o", cmd, "Open the selected PR on GitHub", "AuthoredPrsOverviewView.swift"),
             entry(prs, "r", cmd, "Refresh now", "AuthoredPrsOverviewView.swift"),
