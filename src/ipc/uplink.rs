@@ -858,7 +858,19 @@ pub struct UplinkRelay {
 pub struct UplinkFacts {
     pub egress: Egress,
     pub share_transcripts: bool,
-    pub phi_repos: Vec<String>,
+    /// The scope the forwarder uses (cloned from it), for the protected-repo
+    /// blocker in the state frame.
+    pub phi: PhiScope,
+}
+
+impl UplinkFacts {
+    pub fn new(egress: Egress, share_transcripts: bool, phi_repos: Vec<String>) -> Self {
+        Self {
+            egress,
+            share_transcripts,
+            phi: PhiScope::new(phi_repos),
+        }
+    }
 }
 
 /// `FocusDevicePresence` for `tag`: the names of the devices present on it.
@@ -1700,11 +1712,11 @@ fn spawn_with_clock(env: Env, clock: Clock) {
             return;
         }
     };
-    env.relay.set_uplink_facts(UplinkFacts {
-        egress: env.setup.uplink.egress,
-        share_transcripts: env.setup.uplink.share_transcripts,
-        phi_repos: env.setup.phi_repos.clone(),
-    });
+    env.relay.set_uplink_facts(UplinkFacts::new(
+        env.setup.uplink.egress,
+        env.setup.uplink.share_transcripts,
+        env.setup.phi_repos.clone(),
+    ));
     // The uplink alone judges sessions by what the owner's devices may see.
     let forwarder = Forwarder::new(
         env.setup.host.clone(),

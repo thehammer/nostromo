@@ -19,7 +19,7 @@ use super::devices::Egress;
 use super::peer::{is_builtin_focus, PeerTrust, SensitiveTags, SharingError};
 use super::protocol::{ClientMsg, FocusMeta, ServerMsg};
 use super::session_manager::SessionManager;
-use super::uplink::{PhiScope, UplinkRelay};
+use super::uplink::UplinkRelay;
 
 type LocalTx = mpsc::UnboundedSender<ServerMsg>;
 
@@ -314,7 +314,7 @@ impl SharingHub {
                 if !f.share_transcripts {
                     blockers.push(Blocker::bare(BlockerCode::HostNotSharing));
                 }
-                let mut phi = PhiScope::new(f.phi_repos.clone());
+                let mut phi = f.phi.clone();
                 phi.refresh(std::slice::from_ref(meta));
                 if let Some(repo) = phi.protected_repo(meta) {
                     blockers.push(Blocker::protected_repo(repo));
@@ -400,4 +400,4 @@ pub fn write_config_keys(path: &Path, share: bool, also: bool) -> std::io::Resul
 
 #[cfg(test)]
 #[path = "sharing_hub_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -54,6 +54,8 @@ pub mod task_output;
 pub mod tasks;
 pub mod uplink;
 pub mod uplink_redact;
+#[cfg(test)]
+mod uplink_sharing_tests;
 pub mod uplink_wire;
 pub mod ws;
 
