@@ -25,6 +25,8 @@
 		AA0000010000000000000024 /* DaemonDiscoveryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000010000000000000025 /* DaemonDiscoveryView.swift */; };
 		AA0000010000000000000027 /* DynamicFocusView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000010000000000000028 /* DynamicFocusView.swift */; };
 		AA0000010000000000000029 /* PaneSurfaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000001000000000000002E /* PaneSurfaceView.swift */; };
+		AA00000100000000000000E2 /* DescribedInterfacePaneView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA00000100000000000000E1 /* DescribedInterfacePaneView.swift */; };
+		B20000000000000000000402 /* DescribedInterfacePaneViewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000401 /* DescribedInterfacePaneViewTests.swift */; };
 		AA000001000000000000003E /* TabStripView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000001000000000000003D /* TabStripView.swift */; };
 		AA000001000000000000003C /* RegionContainerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000001000000000000003B /* RegionContainerView.swift */; };
 		AA0000010000000000000040 /* CodeSurfaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000001000000000000003F /* CodeSurfaceView.swift */; };
@@ -125,6 +127,8 @@
 		AA0000010000000000000025 /* DaemonDiscoveryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DaemonDiscoveryView.swift; sourceTree = "<group>"; };
 		AA0000010000000000000026 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		AA0000010000000000000028 /* DynamicFocusView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DynamicFocusView.swift; sourceTree = "<group>"; };
+		AA00000100000000000000E1 /* DescribedInterfacePaneView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DescribedInterfacePaneView.swift; sourceTree = "<group>"; };
+		B20000000000000000000401 /* DescribedInterfacePaneViewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DescribedInterfacePaneViewTests.swift; sourceTree = "<group>"; };
 		AA000001000000000000002E /* PaneSurfaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaneSurfaceView.swift; sourceTree = "<group>"; };
 		AA000001000000000000003D /* TabStripView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabStripView.swift; sourceTree = "<group>"; };
 		AA000001000000000000003B /* RegionContainerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RegionContainerView.swift; sourceTree = "<group>"; };
@@ -279,6 +283,7 @@
 			isa = PBXGroup;
 			children = (
 				AA000001000000000000002E /* PaneSurfaceView.swift */,
+				AA00000100000000000000E1 /* DescribedInterfacePaneView.swift */,
 				AA000001000000000000003D /* TabStripView.swift */,
 				AA000001000000000000003B /* RegionContainerView.swift */,
 				AA000001000000000000003F /* CodeSurfaceView.swift */,
@@ -320,6 +325,7 @@
 				B20000000000000000000221 /* HostedChatCacheProtectionTests.swift */,
 				B20000000000000000000203 /* PairLinkRoutingTests.swift */,
 				B20000000000000000000301 /* PushSheetEnvironmentTests.swift */,
+				B20000000000000000000401 /* DescribedInterfacePaneViewTests.swift */,
 				B20000000000000000000201 /* KeychainCredentialStoreTests.swift */,
 				AC0000010000000000000003 /* NostromoSmokeTests.swift */,
 				AC0000010000000000000004 /* HostedHarnessTests.swift */,
@@ -509,6 +515,7 @@
 				AA0000010000000000000024 /* DaemonDiscoveryView.swift in Sources */,
 				AA0000010000000000000027 /* DynamicFocusView.swift in Sources */,
 				AA0000010000000000000029 /* PaneSurfaceView.swift in Sources */,
+				AA00000100000000000000E2 /* DescribedInterfacePaneView.swift in Sources */,
 				AA000001000000000000003E /* TabStripView.swift in Sources */,
 				AA000001000000000000003C /* RegionContainerView.swift in Sources */,
 				AA0000010000000000000040 /* CodeSurfaceView.swift in Sources */,
@@ -536,6 +543,7 @@
 				B20000000000000000000222 /* HostedChatCacheProtectionTests.swift in Sources */,
 				B20000000000000000000204 /* PairLinkRoutingTests.swift in Sources */,
 				B20000000000000000000302 /* PushSheetEnvironmentTests.swift in Sources */,
+				B20000000000000000000402 /* DescribedInterfacePaneViewTests.swift in Sources */,
 				B20000000000000000000202 /* KeychainCredentialStoreTests.swift in Sources */,
 				AC0000010000000000000002 /* HostedHarnessTests.swift in Sources */,
 			);

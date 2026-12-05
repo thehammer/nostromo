@@ -60,6 +60,7 @@ public enum OutboundPolicy {
         "push_sent_log",
         "push_waiting",
         "push_detail",
+        "described_interface_drawn",
     ]
 
     /// The Act verbs (phase 2): a paired device's, handled by the daemon's act pre-dispatch hook
