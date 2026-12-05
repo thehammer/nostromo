@@ -1044,6 +1044,7 @@
 		C0FA00000000000000T00013 /* CommandOfferAccessibilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FA00000000000000F00012 /* CommandOfferAccessibilityTests.swift */; };
 		C0FA00000000000000T00011 /* CommandOfferGestureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FA00000000000000F00010 /* CommandOfferGestureTests.swift */; };
 		C0FA00000000000000T0000F /* CommandOfferCardViewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FA00000000000000F0000E /* CommandOfferCardViewTests.swift */; };
+		C0FB00000000000000T0001A /* CommandOfferFeedbackTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FB00000000000000F0001A /* CommandOfferFeedbackTests.swift */; };
 		C0FA00000000000000T0000D /* CommandOfferStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FA00000000000000F0000C /* CommandOfferStoreTests.swift */; };
 		C0FA00000000000000T0000B /* CommandOffersWireTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FA00000000000000F0000A /* CommandOffersWireTests.swift */; };
 		RC00000000000000000A0006 /* RunCommandGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = RC00000000000000000F0006 /* RunCommandGate.swift */; };
@@ -1789,6 +1790,7 @@
 		C0FA00000000000000F00012 /* CommandOfferAccessibilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandOfferAccessibilityTests.swift; sourceTree = "<group>"; };
 		C0FA00000000000000F00010 /* CommandOfferGestureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandOfferGestureTests.swift; sourceTree = "<group>"; };
 		C0FA00000000000000F0000E /* CommandOfferCardViewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandOfferCardViewTests.swift; sourceTree = "<group>"; };
+		C0FB00000000000000F0001A /* CommandOfferFeedbackTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandOfferFeedbackTests.swift; sourceTree = "<group>"; };
 		C0FA00000000000000F0000C /* CommandOfferStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandOfferStoreTests.swift; sourceTree = "<group>"; };
 		C0FA00000000000000F0000A /* CommandOffersWireTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandOffersWireTests.swift; sourceTree = "<group>"; };
 		RC00000000000000000F0006 /* RunCommandGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunCommandGate.swift; sourceTree = "<group>"; };
@@ -2215,6 +2217,7 @@
 				C0FA00000000000000F00012 /* CommandOfferAccessibilityTests.swift */,
 				C0FA00000000000000F00010 /* CommandOfferGestureTests.swift */,
 				C0FA00000000000000F0000E /* CommandOfferCardViewTests.swift */,
+				C0FB00000000000000F0001A /* CommandOfferFeedbackTests.swift */,
 				C0FA00000000000000F0000C /* CommandOfferStoreTests.swift */,
 				C0FA00000000000000F0000A /* CommandOffersWireTests.swift */,
 				RC00000000000000000F0004 /* RunCommandWireTests.swift */,
@@ -3205,6 +3208,7 @@
 				C0FA00000000000000T00013 /* CommandOfferAccessibilityTests.swift in Sources */,
 				C0FA00000000000000T00011 /* CommandOfferGestureTests.swift in Sources */,
 				C0FA00000000000000T0000F /* CommandOfferCardViewTests.swift in Sources */,
+				C0FB00000000000000T0001A /* CommandOfferFeedbackTests.swift in Sources */,
 				C0FA00000000000000T0000D /* CommandOfferStoreTests.swift in Sources */,
 				C0FA00000000000000T0000B /* CommandOffersWireTests.swift in Sources */,
 				RC00000000000000000T0004 /* RunCommandWireTests.swift in Sources */,

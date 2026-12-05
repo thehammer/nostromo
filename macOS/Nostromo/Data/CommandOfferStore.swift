@@ -48,6 +48,9 @@ final class CommandOfferStore {
     private(set) var guardRestartedAt: Date?
 
     private var lists: [String: [CommandOffer]] = [:]
+    /// Offers whose start was lost with the connection (the command may have started), by focus and call. Kept
+    /// here, not in a card view, so a card rebuilt for the same offer still refuses a second start. Memory only.
+    private var lostStarts = Set<String>()
     private let defaults: UserDefaults
     private let now: () -> Date
 
@@ -78,6 +81,11 @@ final class CommandOfferStore {
     func effectiveState(of offer: CommandOffer) -> CommandOfferState {
         isEnabled ? offer.state : .disabled
     }
+
+    /// The start of the offer the call `toolUseId` made in focus `tag` was lost with the connection.
+    func markStartLost(forTag tag: String, toolUseId: String) { lostStarts.insert("\(tag)\u{0}\(toolUseId)") }
+
+    func isStartLost(forTag tag: String, toolUseId: String) -> Bool { lostStarts.contains("\(tag)\u{0}\(toolUseId)") }
 
     /// Whether a card first on screen at `appearedAt` is past its one-second guard.
     func renderGuardPassed(appearedAt: Date?) -> Bool {
