@@ -2068,7 +2068,8 @@ final class CopyMenuFieldEditor: NSTextView {
     override func clicked(onLink link: Any, at charIndex: Int) {
         guard let handler = ((delegate as AnyObject?) as? CopyMenuTextField)?.linkHandler else { return }
         let found = textStorage.flatMap { TranscriptLinkHandler.link(in: $0, at: charIndex) }
-        handler.activate(link: link, visibleText: found?.text, readAs: found?.readAs, in: self, event: NSApp.currentEvent)
+        handler.activate(link: link, visibleText: found?.text, readAs: found?.readAs, in: self,
+                         event: TranscriptLinkHandler.clickEvent(NSApp.currentEvent, atCharacter: charIndex, in: self))
     }
 
     /// A label with links never previews one (force click, Look Up): that would load the target with no gate

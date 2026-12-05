@@ -67,13 +67,18 @@ final class RunCommandSheet: NSWindowController {
     }
 
     let editor = RunCommandTextView(frame: .zero)
-    let runButton = NSButton(frame: .zero)
+    let runButton = PersonPressButton(frame: .zero)
     let cancelButton = NSButton(frame: .zero)
-    let stopButton = NSButton(frame: .zero)
+    let stopButton = PersonPressButton(frame: .zero)
     /// After a connection loss during a start: waits for the next snapshot and shows whether the run exists.
-    let checkButton = NSButton(frame: .zero)
+    let checkButton = PersonPressButton(frame: .zero)
     /// "Run it as shown": shown only when the command has characters a reader cannot see.
-    let acknowledgeButton = NSButton(checkboxWithTitle: "Run it as shown", target: nil, action: nil)
+    let acknowledgeButton: PersonPressButton = {
+        let box = PersonPressButton(frame: .zero)
+        box.setButtonType(.switch)
+        box.title = "Run it as shown"
+        return box
+    }()
     let output = RunOutputView(maxHeight: 240)
     /// What the sheet shows, for tests and accessibility.
     private(set) var phase: Phase = .editing
@@ -246,11 +251,11 @@ final class RunCommandSheet: NSWindowController {
     }
 
     @objc private func acknowledgePressed(_ sender: Any?) {
-        performAcknowledge(acknowledgeButton.state == .on, event: NSApp.currentEvent)
+        performAcknowledge(acknowledgeButton.state == .on, event: acknowledgeButton.pressEvent)
     }
-    @objc private func checkPressed(_ sender: Any?) { performCheck(event: NSApp.currentEvent) }
-    @objc private func runPressed(_ sender: Any?) { performRun(event: NSApp.currentEvent) }
-    @objc private func stopPressed(_ sender: Any?) { performStop(event: NSApp.currentEvent) }
+    @objc private func checkPressed(_ sender: Any?) { performCheck(event: checkButton.pressEvent) }
+    @objc private func runPressed(_ sender: Any?) { performRun(event: runButton.pressEvent) }
+    @objc private func stopPressed(_ sender: Any?) { performStop(event: stopButton.pressEvent) }
     @objc private func cancelTapped(_ sender: Any?) { dismiss() }
 
     // MARK: - Store
