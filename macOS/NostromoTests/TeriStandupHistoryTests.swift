@@ -55,6 +55,13 @@ private final class RecordingPreviewer: SendPreviewing {
 }
 
 final class TeriStandupHistoryTests: XCTestCase {
+
+    /// The pasteboard holds the string and nothing else (macOS adds its legacy alias for a string by itself).
+    private func onlyPlainText(_ board: NSPasteboard) -> Bool {
+        let allowed: Set<String> = ["public.utf8-plain-text", "NSStringPboardType"]
+        let types = Set((board.types ?? []).map(\.rawValue))
+        return types.contains("public.utf8-plain-text") && types.isSubset(of: allowed)
+    }
     private typealias F = StandupFixtures
 
     private var suites: [String] = []
@@ -481,7 +488,7 @@ final class TeriStandupHistoryTests: XCTestCase {
         XCTAssertEqual(board.string(forType: .string), try inProgressSectionText())
         try choose("Copy Report")
         XCTAssertEqual(board.string(forType: .string), try expectedText("report-f01.txt"))
-        XCTAssertEqual(board.types, [.string], "only plain text goes on the pasteboard")
+        XCTAssertTrue(onlyPlainText(board), "only plain text goes on the pasteboard")
     }
 
     /// The "In progress" section of the F1 report, read from the hand-written Carefeed file (indented four
@@ -518,7 +525,7 @@ final class TeriStandupHistoryTests: XCTestCase {
         XCTAssertTrue(view.handleShortcut(keyEvent("c")))
 
         XCTAssertEqual(board.string(forType: .string), try expectedText("section-reviews.txt"))
-        XCTAssertEqual(board.types, [.string])
+        XCTAssertTrue(onlyPlainText(board))
     }
 
     func testCommandCOnAnItemOrOneOfItsDetailRowsCopiesTheItem() throws {
@@ -534,7 +541,7 @@ final class TeriStandupHistoryTests: XCTestCase {
             XCTAssertNotNil(view.currentSelection, "\(key) is selected")
             XCTAssertTrue(view.handleShortcut(keyEvent("c")), key)
             XCTAssertEqual(board.string(forType: .string), expected, key)
-            XCTAssertEqual(board.types, [.string], key)
+            XCTAssertTrue(onlyPlainText(board), key)
         }
     }
 

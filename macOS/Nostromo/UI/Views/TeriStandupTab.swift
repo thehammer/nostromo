@@ -1110,6 +1110,9 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
         datePopUp.target = self
         datePopUp.action = #selector(dateChosen(_:))
         datePopUp.setAccessibilityLabel("Report date")
+        // The list can be narrow (280 pt): the date shortens before anything else does.
+        datePopUp.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        datePopUp.widthAnchor.constraint(greaterThanOrEqualToConstant: 90).isActive = true
         for button in [latestButton, copyReportButton] {
             button.bezelStyle = .recessed
             button.controlSize = .small
