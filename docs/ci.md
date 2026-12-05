@@ -439,10 +439,71 @@ real name, and skips the rest.
 | `code` | `Rust format`, `Rust clippy`, `Rust tests`, `Python tooling tests` | under `docs/` or `.claude/`, except `docs/terminal.md` and `docs/mcp/tools.md` |
 
 The base list, skippable for all three Swift groups: `docs/**`, `.claude/**`, `src/**`, `build.rs`,
-`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, and `tests/**/*.rs` outside `tests/fixtures/`.
-Prefix matching is case-sensitive and needs the slash: `ios/x`, `iOSX/y`, `macOSfoo` and a bare `iOS` are
-unknown paths, so every group runs. `Shared/**`, `tests/fixtures/**`, `tests/**/*.py`, `.github/**`,
-`scripts/**`, `bin/**`, `Makefile`, `README.md` and any unknown path are not skippable for any group.
+`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `tests/**/*.rs` outside `tests/fixtures/`, and the
+Python test suites (the suite rule below). Prefix matching is case-sensitive and needs the slash:
+`ios/x`, `iOSX/y`, `macOSfoo` and a bare `iOS` are unknown paths, so every group runs. `Shared/**`,
+`.github/**`, `scripts/**`, `bin/**`, `Makefile`, `README.md` and any unknown path are not skippable for any
+group. `tests/fixtures/**` is decided per fixture directory (next section).
+
+**Fixtures by reader.** A fixture path is keyed by its first segment under `tests/fixtures/`
+(`tests/fixtures/standup/copy/x.txt` is `standup`; a file directly in `tests/fixtures/` is its own key,
+`work_query_cases.json`). Only Swift files read fixtures that matter to the Swift jobs (Rust and Python
+readers are covered by `code`, which any `tests/` path keeps on), so `scripts/ci_changes.py` has two constants:
+
+- `_FIXTURE_READERS = {key: frozenset of groups}`: the key is skippable for every group not in its set.
+  The groups come from the Swift files that read the key: under `macOS/` is `mac`, under `iOS/` is `ios`,
+  under `Shared/NostromoKit/Tests/` is `kit`, any other `Shared/` file is all three.
+- `_FIXTURES_NOT_READ_BY_SWIFT`: keys no Swift file reads; skippable for all three groups.
+
+A key in neither constant, the bare `tests/fixtures` and malformed paths run all three groups, as before.
+**Adding a new fixture directory needs no change anywhere**: it runs every Swift job. To get the saving, add
+one line to `_FIXTURE_READERS` with the groups that read it, for example
+`"keep_awake": frozenset(("mac",)),`, or add the key to `_FIXTURES_NOT_READ_BY_SWIFT`.
+
+| key | groups | read by (examples) |
+|---|---|---|
+| `a2ui` | mac, kit | `DescribedInterfaceDecodeTests`, `DescribedInterfaceFixtureTests` |
+| `act` | mac | `DeviceActivityViewModelTests`, `DeviceActWireDecodingTests` |
+| `approvals` | kit | `ApprovalQuestionsTests` |
+| `authored_prs` | kit | `AuthoredPrsWireTests`, `AuthoredPrsMerge*Tests` |
+| `background-activity` | kit | `TurnOriginTaskWakeWireTests` |
+| `command_offers` | mac | `CommandOffersWireTests` |
+| `device-admin` | mac | `DeviceAdminClientTests` |
+| `focus_activity` | kit | `FocusActivityWireTests` |
+| `hosts` | mac, kit | `Hosted*Tests` (kit), `DeviceActWireDecodingTests` (mac) |
+| `mother-contract` | mac, kit | `MotherQuotaStripTests`; `MotherCrew*Tests` |
+| `mother-v2` | mac, kit | `MotherBrokerClientTests`; `MotherJob*Tests` |
+| `push-detail`, `push-vocab` | kit | `NotificationContentComposerTests`, `ReasonPhrasesTests` |
+| `run_command`, `session_queue`, `command_offers` | mac | `RunCommandWireTests`, `SessionQueueWireTests` |
+| `standup` | mac | `StandupCopyTextTests`, `TeriStandupHistoryTests` |
+| `terminal_staging` | mac, kit | `StagingInsertControllerTests`; `TerminalDeliveryTextTests` |
+| `tracker` | mac, kit | `TrackerPaneViewTests`; `Tracker*Tests` in the kit |
+| `work_query_cases.json` | mac | `WorkQueryTests` |
+
+No iOS Swift file reads a fixture (the iOS hosted tests run inside the simulator), and no Xcode project or
+`Package.swift` copies fixtures as resources. `make mac-test`, `make kit-test`, `make ios-test`,
+`scripts/mac_shards.py` and `scripts/ci_mac_aggregate.py` read no fixture. `focus_layout_split.json` is also
+read by `bin/nostromo-launch-smoke`, which belongs to the separate `macOS launch smoke` workflow with its own
+`paths:` filter, unchanged.
+
+**Python suites.** Every path with at least three segments under `tests/` whose second segment is not
+`fixtures` (`tests/ios_policy/test_x.py`, `tests/ci_remote/fixtures/run.json`, `tests/launch_smoke/x.sh`) and
+every `tests/<name>.py` is skippable for all three Swift groups: no Swift file and no script a Swift job runs
+reads a `tests/<suite>/` path. Other files directly in `tests/` (`tests/cases.json`, `tests/README.md`) and the
+bare `tests` stay non-skippable. `scripts/**`, `.github/**`, `Makefile` and `bin/**` still run everything.
+
+**Drift guard for both rules** (`tests/ci_policy/test_ci_changes.py`, `FixtureReadMapTests`,
+`FixtureReadScannerBitesTests`): the guard derives `{key: reading groups}` from the Swift sources (read shapes
+`appendingPathComponent(`, `appendPathComponent(`, `URL(fileURLWithPath:`, root-deriving files' literals,
+interpolated tails and `../` prefixes; relative names such as `golden("act/x.json")` in a fixture-reading file
+resolve through the real `tests/fixtures/` listing, bare wire tags such as `"presence"` do not count). It fails
+only when a Swift file reads a key that is classified WITHOUT that file's group (its message names the line to
+change in `_FIXTURE_READERS`), when a Swift file reads a key listed in `_FIXTURES_NOT_READ_BY_SWIFT`, when a file
+reads the `tests/fixtures` root but names no fixture directory (a helper that takes the directory as a parameter
+and is called from another file is the one case it cannot see through), or when Swift reads a `tests/<suite>/`
+path. A Swift read of an unclassified key is not a failure (it keeps every group on) and neither is a map entry
+wider than what Swift reads; both are printed as information. Blind spots that remain: path pieces built from
+non-literals (`"i" + "OS"`) and a literal in a file with no repo-root hint.
 
 Why the app areas can be skipped by the other groups: neither Xcode project references anything outside its
 own directory except `../Shared/NostromoKit`, `Shared/NostromoKit/Package.swift` depends only on `../A2UI`
@@ -483,8 +544,32 @@ what the same change ran before this split.
 | 17 | `Shared/A2UI/Package.swift` | T | T | T | T | 5 | 7 |
 | 18 | `iOS/NostromoNotificationService/X.swift` | F | F | T | T | 1 | 2 (6) |
 
-Row 12 is how most real iOS PRs look: they also touch `Shared/` or `tests/ios_policy/`. Treating
-`tests/**/*.py` as skippable is a separate decision and is not part of this change.
+Row 12 changed with the suite rule: `tests/ios_policy/test_y.py` no longer keeps the Mac shards and Kit on
+(it is `F F T T`, was `T T T T`). Row 11 is unchanged: `tests/fixtures/a.json` is an unknown root file.
+
+Fixture and suite rows (`GroupGateTableTests` rows 19-36 are N1-N18). "Swift" counts shards, Kit and iOS; "All macOS" adds
+`Python tooling tests` and `Launch smoke (advisory)`. Brackets: what the same change ran before.
+
+| # | Changed paths | mac | kit | ios | code | Swift | All macOS |
+|---|---|---|---|---|---|---|---|
+| N1 | PR #662: 13 files under `macOS/`, `tests/fixtures/standup/copy/{report-f01,section-carefeed,section-reviews}.txt` | T | F | F | T | 3 (5) | 5 (7) |
+| N2 | `iOS/Nostromo/Views/X.swift`, `iOS/Nostromo.xcodeproj/project.pbxproj`, `tests/ios_policy/test_x.py` | F | F | T | T | 1 (5) | 2 (6) |
+| N3 | `tests/ci_policy/test_ci_changes.py` only | F | F | F | T | 0 (5) | 1 (6) |
+| N4 | `tests/ci_remote/fixtures/run.json` | F | F | F | T | 0 (5) | 1 (6) |
+| N5 | `tests/fixtures/a2ui/x.json` | T | T | F | T | 4 (5) | 5 (6) |
+| N6 | `tests/fixtures/standup/wire/x.json` | T | F | F | T | 3 (5) | 4 (6) |
+| N7 | `tests/fixtures/approvals/x.json` | F | T | F | T | 1 (5) | 2 (6) |
+| N8 | `tests/fixtures/hosts/chat/x.json` | T | T | F | T | 4 (5) | 5 (6) |
+| N9 | `tests/fixtures/huey/x.json` (no Swift reader) | F | F | F | T | 0 (5) | 1 (6) |
+| N10 | `tests/fixtures/keep_awake/x.json` (new, unclassified key) | T | T | T | T | 5 | 6 |
+| N11 | `tests/fixtures/work_query_cases.json` | T | F | F | T | 3 | 4 |
+| N12 | `tests/fixtures/new_file.json` (unknown root file) | T | T | T | T | 5 | 6 |
+| N13 | `tests/fixtures` (bare), `tests/fixtures/../x` | T | T | T | T | 5 | n/a |
+| N14 | `src/standup/x.rs`, `tests/standup_wire_golden.rs`, `tests/fixtures/standup/wire/frame.json` | T | F | F | T | 3 (5) | 4 (6) |
+| N15 | `tests/fixtures/act/x.json`, `src/x.rs` | T | F | F | T | 3 (5) | 4 (6) |
+| N16 | `tests/cases.json`, `tests/README.md`, `tests` | T | T | T | T | 5 | n/a |
+| N17 | `tests/foo.py` | F | F | F | T | 0 | 1 |
+| N18 | `tests/ios_policy/test_x.py`, `scripts/x.py` | T | T | T | T | 5 | 6 |
 
 `Python tooling tests` and the Python policy suites that scan Swift (`tests/ios_policy`,
 `tests/hit_test_policy`, `tests/state_path_policy`, `tests/mac_shards`, `tests/ci_policy`) are gated by `code`,
@@ -498,9 +583,10 @@ What each PR shape runs:
 | `docs/**`, `.claude/**` (not the two docs below) | skipped | skipped | skipped | seconds |
 | `docs/terminal.md` or `docs/mcp/tools.md` | skipped | runs (Rust tests read them) | runs | Rust |
 | only `macOS/**` (plus docs) | Mac shards only (Kit and iOS on Linux, steps skipped) | runs | runs | Mac shards (~22 min) |
-| only `iOS/**` (plus docs, no `tests/**/*.py`, no `Shared/`) | iOS only (shards and Kit on Linux) | runs | runs | iOS (~9 min) |
+| only `iOS/**` (plus docs, `tests/<suite>/**` Python tests; no `Shared/`) | iOS only (shards and Kit on Linux) | runs | runs | iOS (~9 min) |
 | `src/**`, `tests/*.rs`, `Cargo.*`, `rust-toolchain.toml`, `build.rs` (with or without docs) | skipped | runs | runs | Rust (~17 min) |
-| the same plus `tests/fixtures/**` | runs | runs | runs | Mac shards (~22 min) |
+| the same plus `tests/fixtures/<key>/**` | only the groups that read `<key>` (a new, unclassified key: all three) | runs | runs | Mac shards (~22 min) |
+| only `tests/<suite>/**` Python tests | skipped | runs | runs | Python (~6 min) |
 | anything under `Shared/`, `.github/`, `scripts/`, `bin/`, `Makefile`, `README.md`, an unknown path, or a mix of Rust and any of those | runs | runs | runs | Mac shards (~22 min) |
 | a push to `main`, or a dispatch | runs | runs | runs | n/a |
 
@@ -546,8 +632,8 @@ side it compares with (`ActivityStreamModel.swift`, `FocusSeenStore.swift`, `Seq
 `macOS/Nostromo`) and has "bites" tests that break each invariant in a temp copy of the tree. A Swift-only
 change still runs them, because the Rust jobs run on every PR except a docs-only one. The mutation proof
 for each (same break the Swift test caught, run against the real files in the RWX sandbox) is in the PR
-that moved them. `tests/fixtures/**` stays non-skippable: Swift tests read it, and `tests/mother_origin.rs`
-regenerates a golden that the Kit tests read.
+that moved them. `tests/fixtures/**` is skippable only per key (above): Swift tests read it, and `tests/mother_origin.rs`
+regenerates a golden under `mother-v2` that the Mac and Kit tests read.
 
 The Rust ports read Swift *text*; the Swift tests ran compiled code. They are equivalent only where the
 text is unambiguous, so the two that compare Swift values fail loudly instead of guessing: the activity-cap
@@ -620,7 +706,10 @@ slots. So by default `ci_remote.py`:
 4. with no open PR into `main`, attaches to an in-flight dispatch run of the same head,
    else dispatches as before.
 
-`DISPATCH=1` skips 2-4. `RUN=<id>` makes no run-list, PR or cancel calls.
+`DISPATCH=1` skips 2-4. `RUN=<id>` makes no run-list, PR or cancel calls. It reads the run's `event`
+from the same `run view` call (`status,conclusion,jobs,url,event`), so a selected job that concluded
+`skipped` is a failure on a `pull_request` run and fine on a `workflow_dispatch` run (a payload without an
+event is judged as a dispatch run).
 
 **`ONLY=` filters the verdict.** Whatever run it waited on, only the jobs of the selected
 group count (plus `Detect changed paths`: if that fails every gated job is skipped, and that
@@ -629,7 +718,24 @@ must not read as green). The rest print one line, e.g.
 selected job that concluded `skipped` counts as failed (the Swift and Python jobs are never
 job-level skipped there, so a skip means a `needs` failed). A completed run holding none of
 the selected jobs exits 3. If the run was cancelled because the branch moved on, the exit
-is 3 with `<branch> moved on to <sha>; run <id> was cancelled as superseded - nothing failed`.
+is 3 with `<branch> moved on to <sha>; run <id> was cancelled as superseded - nothing failed`. That
+check fires when the run, or any selected job, concluded `cancelled` and `git ls-remote` shows the branch moved.
+
+**Early stop.** With `ONLY` other than `all` the script does not wait for the whole run: it stops once every
+selected job has finished (`group_settled`), so an unrelated queued job (`Python tooling tests` on macOS,
+`Rust tests`) cannot push a Mother `swift-ci` gate past its timeout. A job counts as expected only once it
+appears in the run (jobs behind `needs` are created late), so a missing aggregate or iOS job keeps the wait
+going; `Detect changed paths` finishing unsuccessfully also settles the group (every gated job then skips).
+The output:
+
+```
+Stopped waiting: every ONLY=swift job has finished; 1 other jobs still queued or running (not counted): Python tooling tests
+PR checks run 777: in progress
+Outside ONLY=swift: 1 failed (Rust tests) - not counted
+```
+
+Unfinished jobs go on the `Stopped waiting` line; the `Outside` line lists only jobs that already finished.
+`ONLY=all` waits for the run to complete.
 
 It waits for the run (default timeout 50 min), prints one line per job
 state change, and on failure prints `FAILED <job>: <test or error>` lines parsed
