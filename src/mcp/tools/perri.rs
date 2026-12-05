@@ -63,6 +63,12 @@ pub fn get_current_pr(state: &McpSharedState, tag: Option<&str>) -> Value {
 /// empty (`null` / `[]`) rather than absent — an absent key reads as "this
 /// daemon doesn't support it", which is a different and wrong answer.
 ///
+/// `review_rules` is the rule path's closed health fact (always present; the
+/// default when the queue has not published): `state` (`not_checked` | `ok` |
+/// `degraded`), `rules_unreadable`, `teams_unreadable`, `last_failure`
+/// (an object: `rules`, `membership`, `reviews`, `search`), `approved_search`,
+/// `truncated`, `deferred`, `budget_paused`. Enums, flags and counts only.
+///
 /// `selected_index` is deliberately not included here: this handler is
 /// synchronous and the selected index lives behind the daemon backend — adding
 /// the key here would make the response shape differ by host, which is worse
@@ -98,12 +104,20 @@ pub fn get_state(state: &McpSharedState, tag: Option<&str>) -> Value {
         .unwrap_or(false);
     let current_pin =
         crate::mcp::tools::apply_layout::pin_for_request(state, tag).map(|p| p.wire());
+    // Enums and counts only; the default when the queue has not published yet.
+    let review_rules = state
+        .perri_queue_rx
+        .borrow()
+        .as_ref()
+        .map(|s| s.review_rules.clone())
+        .unwrap_or_default();
     json!({
         "queue": queue,
         "current_pr": current_pr,
         "other_focuses": other_focuses,
         "stale": stale,
         "current_pin": current_pin,
+        "review_rules": review_rules,
         // selected_index omitted until Phase 3 (view-state plumbing)
     })
 }

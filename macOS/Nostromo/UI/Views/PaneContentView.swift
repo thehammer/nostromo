@@ -170,7 +170,7 @@ struct PaneContentView: View {
 
     var body: some View {
         ZStack {
-            Color(nsColor: .black)
+            Color.clear
             switch content {
             case nil:
                 placeholder
@@ -278,7 +278,6 @@ struct PaneContentView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 3)
-        .background(Color(nsColor: NSColor(white: 0.09, alpha: 1)))
     }
 
     // MARK: - Sub-renderers

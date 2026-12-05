@@ -36,11 +36,12 @@ should fail its pre-write check for the same reason. The rules are in `docs/stan
 | `f05-skipped-*` | 13, 14 (SD-8) |
 | `f06-failed-*` | 13, 14 (SD-8) |
 | `f07-warnings` | 10 (warnings, unknown source shown generically) |
-| `f08-*` | 16, 17, 18 (SD-9); one per malformed code |
-| `f09-version-2`, `f09-v1-unknowns` | 16 (SD-9); newer version; unknowns ignored |
+| `f08-*` | 16, 17, 18 (SD-9); at least one per malformed code the parser can produce (a test enforces it; `unreadable` is a read failure, not a file) |
+| `f09-version-2`, `f09-version-2-valid`, `f09-v1-unknowns` | 16 (SD-9); newer version whatever the shape (`f09-version-2` is invalid under version 1: the version is checked first); unknowns ignored |
 | `f10-*` | 18 (SD-9); item and section bounds; `f10-at-limits` is the frame-size check |
 | `f11-*-dst` | 10, 11, 12 (SD-6); Central time across a DST change |
 | `f12-invalid-structured` | 19 (SD-10); invalid values dropped, no link |
+| `f12b-pr-number-bound` | 19 (SD-10); a PR number above 99,999,999 (or 0) is dropped, the item stays |
 | `f13-plain-text` | 20 (SD-11); markup carried as typed, control and bidi characters removed |
 | `f15-*` | 10 (SD-7); late and exactly-at-end |
 | `f16-empty-sections` | `ok` with no sections |
