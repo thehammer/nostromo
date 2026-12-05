@@ -200,7 +200,7 @@ final class CommandOfferOutcomeView: NSView, TerminalPixelSource {
 /// - a plain click on the run icon: nothing;
 /// - Shift+click, Return, Space, VoiceOver's default action, the menu's "Review and Run…": the Run Command
 ///   sheet, pre-filled with exactly the offered text. Nothing runs until Run is pressed there;
-/// - ⌘+click, ⌃Return, VoiceOver's "Run now": runs at once, only when the command is visible in full
+/// - ⌘+click, ⌃Return: runs at once, only when the command is visible in full
 ///   (`CommandOfferRules`); otherwise it says why and runs nothing;
 /// - Control+click, right-click, two-finger click: a menu of Copy and Review and Run…, never a run;
 /// - a double-click is one gesture; a gesture in the first second the card is on screen does nothing.
@@ -217,8 +217,8 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     static let noRecordTimeout: TimeInterval = 30
     static let notRunnableHint = "Copy it and use Run Command\u{2026}"
     static let reviewMenuTitle = "Review and Run\u{2026}"
-    static let reviewActionName = "Review and run"
-    static let runNowActionName = "Run now"
+    /// The one Accessibility action on the card (the default press). Said plainly: it opens the sheet, it does not run.
+    static let reviewActionName = "Review command before running"
 
     /// What one gesture was judged on, taken at mouse-down (or key-down).
     struct Snapshot: Equatable {
@@ -227,7 +227,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         /// The one-second guard had passed when this was taken: a press begun inside it never runs.
         let guardPassed: Bool
         /// The whole command text was on screen (every line, through every clipping ancestor) when this was
-        /// taken: ⌘+click and ⌃Return run only then (VoiceOver's "Run now" is exempt: it reads the text aloud).
+        /// taken: ⌘+click and ⌃Return run only then.
         let whollyOnScreen: Bool
     }
 
@@ -550,10 +550,10 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         return true
     }
 
-    /// Run `snapshot` now (⌘+click, ⌃Return, VoiceOver's "Run now"), only when the whole command is visible in
-    /// full. Returns whether a start was sent.
+    /// Run `snapshot` now (⌘+click, ⌃Return), only when the whole command is visible in full. Returns whether a
+    /// start was sent. The event is not optional: no Accessibility action, which carries none, can reach this.
     @discardableResult
-    func performRunNow(_ snapshot: Snapshot, event: NSEvent?, requiresOnScreen: Bool = true) -> Bool {
+    func performRunNow(_ snapshot: Snapshot, event: NSEvent) -> Bool {
         guard permitted(event: event, fromMenu: false) else { return false }
         guard guardPassed() else { showGuardReason(); return false }
         guard binding.runs.isConnected else {
@@ -566,7 +566,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         }
         // The command must have been in view, whole, when the gesture began (a card at the edge of the
         // transcript shows its run icon with the later lines still below the fold).
-        if requiresOnScreen, !snapshot.whollyOnScreen {
+        if !snapshot.whollyOnScreen {
             show(status: CommandOfferRules.scrollIntoViewReason)
             return false
         }
@@ -766,7 +766,8 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         hasRunControl ? [.press] : []
     }
 
-    /// The default action reviews. It never runs.
+    /// The default action reviews. It never runs, and the card offers no other Accessibility action: running
+    /// takes a person's click or key on the card, or the sheet's Run.
     override func accessibilityActionDescription(_ action: NSAccessibility.Action) -> String? {
         action == .press ? Self.reviewActionName : nil
     }
@@ -777,14 +778,6 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     override func accessibilityPerformPress() -> Bool {
         guard let snapshot = takeSnapshot() else { return false }
         return performReview(snapshot, event: nil)
-    }
-
-    override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
-        guard hasRunControl else { return nil }
-        return [NSAccessibilityCustomAction(name: Self.runNowActionName) { [weak self] in
-            guard let self, let snapshot = self.takeSnapshot() else { return false }
-            return self.performRunNow(snapshot, event: nil, requiresOnScreen: false)
-        }]
     }
 
     /// What VoiceOver reads.

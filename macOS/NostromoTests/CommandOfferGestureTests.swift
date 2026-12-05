@@ -36,9 +36,9 @@ final class CommandOfferGestureTests: RunCommandTestCase {
 
     private struct Op {
         let name: String
-        /// Runs the command at once (⌘+click, ⌃Return, Run now) rather than opening the review.
+        /// Runs the command at once (⌘+click, ⌃Return) rather than opening the review.
         let runsNow: Bool
-        /// An Accessibility action (VoiceOver's default action or "Run now"): it carries no event of a person's, so
+        /// An Accessibility action (VoiceOver's default action): it carries no event of a person's, so
         /// it works only while VoiceOver is on.
         var viaAccessibility = false
         let act: () -> Void
@@ -56,10 +56,6 @@ final class CommandOfferGestureTests: RunCommandTestCase {
             Op(name: "VoiceOver default action", runsNow: false, viaAccessibility: true) {
                 current()
                 _ = rig.card.accessibilityPerformPress()
-            },
-            Op(name: "VoiceOver Run now", runsNow: true, viaAccessibility: true) {
-                current()
-                _ = rig.card.accessibilityCustomActions()?.first { $0.name == "Run now" }?.handler?()
             },
             Op(name: "menu item Review and Run\u{2026}", runsNow: false) {
                 current()
@@ -452,7 +448,6 @@ final class CommandOfferGestureTests: RunCommandTestCase {
         let snapshot = try XCTUnwrap(rig.card.currentSnapshot())
 
         assertRefused(rig, "review with no event") { XCTAssertFalse(rig.card.performReview(snapshot, event: nil)) }
-        assertRefused(rig, "run now with no event") { XCTAssertFalse(rig.card.performRunNow(snapshot, event: nil)) }
         assertRefused(rig, "menu review with no event") {
             XCTAssertFalse(rig.card.performReview(snapshot, event: nil, fromMenu: true))
         }
@@ -464,8 +459,7 @@ final class CommandOfferGestureTests: RunCommandTestCase {
 
         XCTAssertTrue(rig.card.performReview(snapshot, event: nil))
         XCTAssertEqual(rig.log.reviews.count, 1)
-        XCTAssertTrue(rig.card.performRunNow(snapshot, event: nil))
-        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1)
+        XCTAssertEqual(rig.sent.anyStartCount, 0, "no event: nothing runs (performRunNow takes a non-optional NSEvent: a compile-time guarantee)")
         XCTAssertTrue(rig.sent.refusalReports.isEmpty)
     }
 
@@ -482,7 +476,7 @@ final class CommandOfferGestureTests: RunCommandTestCase {
             // Each operation first makes a fresh click of a person's the app's current event.
             assertRefused(rig, "\(op.name) with VoiceOver off") { op.act() }
         }
-        XCTAssertEqual(rig.sent.refusalReports, [.run, .run])
+        XCTAssertEqual(rig.sent.refusalReports, [.run])
     }
 
     func testM2_7_withVoiceOverOnTheAccessibilityActionsAreRefusedAndReportedWhileAppControlDrivesTheApp() {
@@ -491,7 +485,7 @@ final class CommandOfferGestureTests: RunCommandTestCase {
         for op in operations(rig) where op.viaAccessibility {
             assertRefused(rig, "\(op.name) while app-control runs a request") { rig.asAppControl { op.act() } }
         }
-        XCTAssertEqual(rig.sent.refusalReports, [.run, .run])
+        XCTAssertEqual(rig.sent.refusalReports, [.run])
     }
 
     func testM2_7_theQAInstanceLetsSyntheticInputThrough() {
