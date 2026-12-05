@@ -146,6 +146,8 @@
 		WK0000000000000000000039 /* TeriPicksTab.swift in TestSources */ = {isa = PBXBuildFile; fileRef = WK0000000000000000000037 /* TeriPicksTab.swift */; };
 		WK00000000000000000000C7 /* TeriStandupTab.swift in TestSources */ = {isa = PBXBuildFile; fileRef = WK00000000000000000000C8 /* TeriStandupTab.swift */; };
 		WK00000000000000000000CA /* StandupDetailView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = WK00000000000000000000CB /* StandupDetailView.swift */; };
+		A5C0DE000000000000000011 /* StandupCopyText.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5C0DE000000000000000001 /* StandupCopyText.swift */; };
+		A5C0DE000000000000000021 /* StandupCopyText.swift in TestSources */ = {isa = PBXBuildFile; fileRef = A5C0DE000000000000000001 /* StandupCopyText.swift */; };
 		WK0000000000000000000041 /* FredSurfaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = WK0000000000000000000040 /* FredSurfaceView.swift */; };
 		WK0000000000000000000042 /* FredSurfaceView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = WK0000000000000000000040 /* FredSurfaceView.swift */; };
 		WK0000000000000000000044 /* FredDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = WK0000000000000000000043 /* FredDetailView.swift */; };
@@ -175,6 +177,8 @@
 		WK00000000000000000000CC /* StandupWireDecodingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = WK00000000000000000000CD /* StandupWireDecodingTests.swift */; };
 		WK00000000000000000000F1 /* StandupHardeningTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = WK00000000000000000000F2 /* StandupHardeningTests.swift */; };
 		WK00000000000000000000CE /* TeriStandupTabTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = WK00000000000000000000CF /* TeriStandupTabTests.swift */; };
+		A5C0DE000000000000000012 /* TeriStandupHistoryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5C0DE000000000000000002 /* TeriStandupHistoryTests.swift */; };
+		A5C0DE000000000000000013 /* StandupCopyTextTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5C0DE000000000000000003 /* StandupCopyTextTests.swift */; };
 		WK0000000000000000000070 /* TeriJiraTabTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = WK0000000000000000000069 /* TeriJiraTabTests.swift */; };
 		WK0000000000000000000072 /* TeriSentryTabTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = WK0000000000000000000071 /* TeriSentryTabTests.swift */; };
 		WK0000000000000000000074 /* TeriPicksTabTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = WK0000000000000000000073 /* TeriPicksTabTests.swift */; };
@@ -1047,6 +1051,7 @@
 		C0FA00000000000000T00013 /* CommandOfferAccessibilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FA00000000000000F00012 /* CommandOfferAccessibilityTests.swift */; };
 		C0FA00000000000000T00011 /* CommandOfferGestureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FA00000000000000F00010 /* CommandOfferGestureTests.swift */; };
 		C0FA00000000000000T0000F /* CommandOfferCardViewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FA00000000000000F0000E /* CommandOfferCardViewTests.swift */; };
+		C0FB00000000000000T0001A /* CommandOfferFeedbackTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FB00000000000000F0001A /* CommandOfferFeedbackTests.swift */; };
 		C0FA00000000000000T0000D /* CommandOfferStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FA00000000000000F0000C /* CommandOfferStoreTests.swift */; };
 		C0FA00000000000000T0000B /* CommandOffersWireTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FA00000000000000F0000A /* CommandOffersWireTests.swift */; };
 		RC00000000000000000A0006 /* RunCommandGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = RC00000000000000000F0006 /* RunCommandGate.swift */; };
@@ -1158,6 +1163,9 @@
 		WK0000000000000000000037 /* TeriPicksTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeriPicksTab.swift; sourceTree = "<group>"; };
 		WK00000000000000000000C8 /* TeriStandupTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeriStandupTab.swift; sourceTree = "<group>"; };
 		WK00000000000000000000CB /* StandupDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StandupDetailView.swift; sourceTree = "<group>"; };
+		A5C0DE000000000000000001 /* StandupCopyText.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StandupCopyText.swift; sourceTree = "<group>"; };
+		A5C0DE000000000000000002 /* TeriStandupHistoryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeriStandupHistoryTests.swift; sourceTree = "<group>"; };
+		A5C0DE000000000000000003 /* StandupCopyTextTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StandupCopyTextTests.swift; sourceTree = "<group>"; };
 		WK0000000000000000000040 /* FredSurfaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredSurfaceView.swift; sourceTree = "<group>"; };
 		WK0000000000000000000043 /* FredDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredDetailView.swift; sourceTree = "<group>"; };
 		WK0000000000000000000046 /* SendToAgentSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SendToAgentSheet.swift; sourceTree = "<group>"; };
@@ -1794,6 +1802,7 @@
 		C0FA00000000000000F00012 /* CommandOfferAccessibilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandOfferAccessibilityTests.swift; sourceTree = "<group>"; };
 		C0FA00000000000000F00010 /* CommandOfferGestureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandOfferGestureTests.swift; sourceTree = "<group>"; };
 		C0FA00000000000000F0000E /* CommandOfferCardViewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandOfferCardViewTests.swift; sourceTree = "<group>"; };
+		C0FB00000000000000F0001A /* CommandOfferFeedbackTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandOfferFeedbackTests.swift; sourceTree = "<group>"; };
 		C0FA00000000000000F0000C /* CommandOfferStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandOfferStoreTests.swift; sourceTree = "<group>"; };
 		C0FA00000000000000F0000A /* CommandOffersWireTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandOffersWireTests.swift; sourceTree = "<group>"; };
 		RC00000000000000000F0006 /* RunCommandGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunCommandGate.swift; sourceTree = "<group>"; };
@@ -2143,6 +2152,7 @@
 				WK0000000000000000000037 /* TeriPicksTab.swift */,
 				WK00000000000000000000C8 /* TeriStandupTab.swift */,
 				WK00000000000000000000CB /* StandupDetailView.swift */,
+				A5C0DE000000000000000001 /* StandupCopyText.swift */,
 				WK0000000000000000000040 /* FredSurfaceView.swift */,
 				WK0000000000000000000043 /* FredDetailView.swift */,
 				WK0000000000000000000055 /* TeriBindings.swift */,
@@ -2221,6 +2231,7 @@
 				C0FA00000000000000F00012 /* CommandOfferAccessibilityTests.swift */,
 				C0FA00000000000000F00010 /* CommandOfferGestureTests.swift */,
 				C0FA00000000000000F0000E /* CommandOfferCardViewTests.swift */,
+				C0FB00000000000000F0001A /* CommandOfferFeedbackTests.swift */,
 				C0FA00000000000000F0000C /* CommandOfferStoreTests.swift */,
 				C0FA00000000000000F0000A /* CommandOffersWireTests.swift */,
 				RC00000000000000000F0004 /* RunCommandWireTests.swift */,
@@ -2250,6 +2261,8 @@
 				WK00000000000000000000CD /* StandupWireDecodingTests.swift */,
 				WK00000000000000000000F2 /* StandupHardeningTests.swift */,
 				WK00000000000000000000CF /* TeriStandupTabTests.swift */,
+				A5C0DE000000000000000002 /* TeriStandupHistoryTests.swift */,
+				A5C0DE000000000000000003 /* StandupCopyTextTests.swift */,
 				WK0000000000000000000069 /* TeriJiraTabTests.swift */,
 				WK0000000000000000000071 /* TeriSentryTabTests.swift */,
 				WK0000000000000000000073 /* TeriPicksTabTests.swift */,
@@ -2908,6 +2921,7 @@
 				WK0000000000000000000038 /* TeriPicksTab.swift in Sources */,
 				WK00000000000000000000C6 /* TeriStandupTab.swift in Sources */,
 				WK00000000000000000000C9 /* StandupDetailView.swift in Sources */,
+				A5C0DE000000000000000011 /* StandupCopyText.swift in Sources */,
 				WK0000000000000000000041 /* FredSurfaceView.swift in Sources */,
 				WK0000000000000000000044 /* FredDetailView.swift in Sources */,
 				WK0000000000000000000047 /* SendToAgentSheet.swift in Sources */,
@@ -3213,6 +3227,7 @@
 				C0FA00000000000000T00013 /* CommandOfferAccessibilityTests.swift in Sources */,
 				C0FA00000000000000T00011 /* CommandOfferGestureTests.swift in Sources */,
 				C0FA00000000000000T0000F /* CommandOfferCardViewTests.swift in Sources */,
+				C0FB00000000000000T0001A /* CommandOfferFeedbackTests.swift in Sources */,
 				C0FA00000000000000T0000D /* CommandOfferStoreTests.swift in Sources */,
 				C0FA00000000000000T0000B /* CommandOffersWireTests.swift in Sources */,
 				RC00000000000000000T0004 /* RunCommandWireTests.swift in Sources */,
@@ -3335,6 +3350,7 @@
 				WK0000000000000000000039 /* TeriPicksTab.swift in TestSources */,
 				WK00000000000000000000C7 /* TeriStandupTab.swift in TestSources */,
 				WK00000000000000000000CA /* StandupDetailView.swift in TestSources */,
+				A5C0DE000000000000000021 /* StandupCopyText.swift in TestSources */,
 				WK0000000000000000000042 /* FredSurfaceView.swift in TestSources */,
 				WK0000000000000000000045 /* FredDetailView.swift in TestSources */,
 				WK0000000000000000000048 /* SendToAgentSheet.swift in TestSources */,
@@ -3355,6 +3371,8 @@
 				WK00000000000000000000CC /* StandupWireDecodingTests.swift in Sources */,
 				WK00000000000000000000F1 /* StandupHardeningTests.swift in Sources */,
 				WK00000000000000000000CE /* TeriStandupTabTests.swift in Sources */,
+				A5C0DE000000000000000012 /* TeriStandupHistoryTests.swift in Sources */,
+				A5C0DE000000000000000013 /* StandupCopyTextTests.swift in Sources */,
 				WK0000000000000000000070 /* TeriJiraTabTests.swift in Sources */,
 				WK0000000000000000000072 /* TeriSentryTabTests.swift in Sources */,
 				WK0000000000000000000074 /* TeriPicksTabTests.swift in Sources */,

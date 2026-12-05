@@ -1756,6 +1756,7 @@ class AppStore: ObservableObject {
             // restarted daemon has none, so a stale chip can never outlive the rules it counts.
             approvalEvents.send(.connectionStarted)
             StandupStore.shared.featureAvailable = client.daemonFeatures.contains(StandupStore.featureName)
+            StandupStore.shared.sendAvailable = client.daemonFeatures.contains(StandupStore.sendFeatureName)
             if NostromodClient.supportsKeepAwake(features: client.daemonFeatures) {
                 keepAwakeLink = .available
                 client.sendKeepAwakeGet()

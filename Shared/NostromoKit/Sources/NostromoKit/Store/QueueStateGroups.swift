@@ -139,6 +139,9 @@ public enum QueueStateGroups {
                 return ReasonPhrases.reason(pausedReason: paused, activity: job.crew.activity)
             }
         }
+        if row.kind == .approval, let status = row.statusLine {
+            return [status, row.footnote].compactMap { $0 }.joined(separator: " · ")
+        }
         return row.footnote
     }
 

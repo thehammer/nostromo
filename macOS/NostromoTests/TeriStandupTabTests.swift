@@ -226,7 +226,7 @@ final class TeriStandupTabTests: XCTestCase {
 
     func testTheLabelReadsAsSpecifiedForEveryStateGolden() throws {
         let expected: [(String, String)] = [
-            ("state-f1-today", "Stand-up 14"),
+            ("state-f1-today", "Stand-up 14 •"),   // today's report, not yet shown: the new-report dot
             ("state-today-skipped", "Stand-up ○ Skipped"),
             ("state-today-failed", "Stand-up ⚠ Failed"),
             ("state-today-malformed", "Stand-up ⚠ Failed"),
@@ -261,7 +261,7 @@ final class TeriStandupTabTests: XCTestCase {
 
         rig.standup.apply(state: try today())
 
-        XCTAssertTrue(waitUntil { rig.surface.tabButtonTitle(.standup) == "Stand-up 14" })
+        XCTAssertTrue(waitUntil { rig.surface.tabButtonTitle(.standup) == "Stand-up 14 •" })
         XCTAssertEqual(rig.surface.selectedTab, .todos)
     }
 

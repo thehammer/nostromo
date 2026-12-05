@@ -159,9 +159,27 @@ public final class DaemonStore: ObservableObject {
                          hostedJobs: hostedMotherJobs, hostedSessions: hostedSessions,
                          egress: hostEgress, primaryName: primaryName,
                          hostedDecisions: hostedDecisions,
-                         approvalCounts: approvalCounts.filter { !$0.key.isEmpty },
+                         approvalCounts: approvalCounts,
+                         focusLabels: focusLabels(primaryName: primaryName),
                          scope: displayScope(primaryName: primaryName),
                          hosts: hostEntries(primaryName: primaryName))
+    }
+
+    /// Permission requests a focus holds right now; `host` `nil` or `""` is the primary. The count is
+    /// the authority for "Waiting for approval": it goes to 0 when the Mac reports the request resolved.
+    public func approvalCount(host: String?, tag: String) -> Int {
+        approvalCounts[host ?? ""]?[tag] ?? 0
+    }
+
+    /// Host (`""` for the primary) -> tag -> the label the Sessions tab shows, from the same sections.
+    private func focusLabels(primaryName: String) -> [String: [String: String]] {
+        var result: [String: [String: String]] = [:]
+        for section in focusSections(primaryName: primaryName) {
+            for case .focus(let meta, let label, _, _) in section.rows {
+                result[section.host.isPrimary ? "" : section.host.name, default: [:]][meta.tag] = label
+            }
+        }
+        return result
     }
 
     // MARK: - Hosts and scope (W11 slice 2)
