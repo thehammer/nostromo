@@ -162,8 +162,8 @@ final class TeriViewStateTests: XCTestCase {
     // MARK: Tabs
 
     func testTabsAreInSurfaceOrderWithTheirTitlesAndSources() {
-        XCTAssertEqual(TeriTab.allCases, [.picks, .todos, .jira, .sentry, .repoDocs])
-        XCTAssertEqual(TeriTab.allCases.map(\.title), ["Picks", "Todos", "Jira", "Sentry", "Repo docs"])
+        XCTAssertEqual(TeriTab.allCases, [.picks, .todos, .jira, .sentry, .repoDocs, .standup])
+        XCTAssertEqual(TeriTab.allCases.map(\.title), ["Picks", "Todos", "Jira", "Sentry", "Repo docs", "Stand-up"])
         XCTAssertNil(TeriTab.picks.source)
         XCTAssertEqual(TeriTab.todos.source, .todos)
         XCTAssertEqual(TeriTab.jira.source, .jira)
@@ -172,7 +172,7 @@ final class TeriViewStateTests: XCTestCase {
     }
 
     func testTabIdsAreTheDeepLinkIds() {
-        XCTAssertEqual(TeriTab.allCases.map(\.rawValue), ["picks", "todos", "jira", "sentry", "repo_docs"])
+        XCTAssertEqual(TeriTab.allCases.map(\.rawValue), ["picks", "todos", "jira", "sentry", "repo_docs", "standup"])
     }
 
     // MARK: Round trip
@@ -691,8 +691,8 @@ final class TeriSurfaceViewTests: XCTestCase {
 
         XCTAssertFalse(rig.surface.performKeyEquivalent(with: keyEvent("2", code: 19, window: rig.window, flags: [])),
                        "a bare digit is typing, not a shortcut")
-        XCTAssertFalse(rig.surface.performKeyEquivalent(with: keyEvent("6", code: 22, window: rig.window)),
-                       "there is no sixth tab")
+        XCTAssertFalse(rig.surface.performKeyEquivalent(with: keyEvent("7", code: 26, window: rig.window)),
+                       "there is no seventh tab")
         XCTAssertFalse(rig.surface.performKeyEquivalent(with: keyEvent("2", code: 19, window: rig.window, flags: [.command, .shift])),
                        "cmd-shift-2 belongs to someone else")
         XCTAssertEqual(rig.surface.selectedTab, .sentry)
