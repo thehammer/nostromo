@@ -341,7 +341,7 @@ final class CommandRunIconView: NSView, TerminalPixelSource {
 
     override func mouseEntered(with event: NSEvent) {
         hovering = true
-        if display == .normal { setDisplay(.hover) }
+        if rest == .normal, display == .normal { setDisplay(.hover) }
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -349,8 +349,16 @@ final class CommandRunIconView: NSView, TerminalPixelSource {
         if display == .hover { setDisplay(.normal) }
     }
 
+    /// What the card says the control is (normal, running or lost); a press, a flash or hover shows over `normal` only.
+    private(set) var rest = Display.normal
+
     /// The state the control rests in when nothing is happening to it.
-    var restingDisplay: Display { hovering ? .hover : .normal }
+    var restingDisplay: Display { rest == .normal ? (hovering ? .hover : .normal) : rest }
+
+    func setRest(_ state: Display) {
+        rest = state
+        setDisplay(restingDisplay)
+    }
 
     /// A click on a window that is not key only activates it: a run never starts from the activating click.
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { false }
@@ -731,6 +739,8 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     /// The card's own clock moved (the 30 s wait for a record, the one-second guard): redraw.
     func refresh() {
         render()
+        // The guard's reason goes once the guard has passed.
+        if showingGuardReason { _ = guardPassed() }
     }
 
     private func scheduleNoRecordCheck() {
@@ -812,7 +822,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         startPhase = .starting(requestId: requestId)
         show(.none)
         runIcon.isEnabled = false
-        runIcon.setDisplay(.running)
+        runIcon.setRest(.running)
         announce("Running")
         return true
     }
@@ -935,7 +945,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         // released after it does nothing.
         guard snapshot.guardPassed else { showGuardReason(); return }
         pending = (snapshot, action)
-        runIcon.setDisplay(.pressed)
+        if runIcon.rest == .normal { runIcon.setDisplay(.pressed) }
     }
 
     private func iconMouseUp(_ event: NSEvent, inside: Bool) {
@@ -969,7 +979,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     /// A plain click on the run control or the command: the hint for a few seconds, over the card, and the
     /// control flashes. Only for a person's click (a synthetic one shows nothing). Sends nothing, opens nothing.
     private func acknowledgePlainClick(_ event: NSEvent) {
-        guard hasRunControl, !isStartPending,
+        guard hasRunControl, runIcon.rest == .normal,
               TerminalInputGuard.allowsControl(event: event, control: self, voiceOverEnabled: gate.voiceOverEnabled,
                                                allowsSynthetic: gate.allowsSynthetic, now: gate.now) else { return }
         let hint = currentHint
@@ -1034,7 +1044,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
 
     /// A key that would run or review an offer that cannot run now says why (for a person's key only).
     private func refuseWithoutSnapshot(_ event: NSEvent) {
-        guard offer != nil, !isStartPending, permitted(event: event, fromMenu: false) else { return }
+        guard !isStartPending, permitted(event: event, fromMenu: false) else { return }
         let refusal = unrunnableRefusal(comparedTo: nil)
             ?? (startPhase == .lost ? .connectionLost : .notLive)
         show(.refusal(refusal))
@@ -1290,7 +1300,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
                 startPhase = .lost
                 lastRequestId = nil
                 runIcon.isEnabled = true
-                runIcon.setDisplay(.lost)
+                runIcon.setRest(.lost)
                 show(.refusal(.connectionLost))
                 announce(CommandOfferFeedbackText.text(for: .connectionLost))
             }
@@ -1312,7 +1322,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     private func endStart() {
         startPhase = .idle
         runIcon.isEnabled = true
-        runIcon.setDisplay(runIcon.restingDisplay)
+        runIcon.setRest(.normal)
     }
 
     // MARK: - Drawing the state

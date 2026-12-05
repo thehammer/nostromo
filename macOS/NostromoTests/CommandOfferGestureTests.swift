@@ -502,8 +502,9 @@ final class CommandOfferGestureTests: RunCommandTestCase {
     func testM2_7_theQAInstanceLetsAStampedKeyThrough() {
         let rig = makeOfferCard(allowsSynthetic: true)
 
-        rig.card.keyDown(with: rig.key(36, "\r", [.control], appControl: true))
+        // The review first: a run waits for the daemon's answer, and nothing else begins meanwhile.
         rig.card.keyDown(with: rig.key(36, "\r", appControl: true))
+        rig.card.keyDown(with: rig.key(36, "\r", [.control], appControl: true))
 
         XCTAssertEqual(rig.sent.cardOfferStarts.count, 1)
         XCTAssertEqual(rig.log.reviews.count, 1)
