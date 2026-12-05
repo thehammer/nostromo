@@ -1224,11 +1224,13 @@ where
         features.push(FEATURE_UPLINK.to_string());
         features.push(super::act::FEATURE_ACT.to_string());
     }
-    // This daemon serves the keep-awake verbs to local peers.
-    if let (ServerMsg::Welcome { features, .. }, Some(_)) =
-        (&mut welcome, session_mgr.lock().unwrap().keep_awake())
-    {
-        features.push(crate::ipc::protocol::FEATURE_KEEP_AWAKE.to_string());
+    // This daemon serves the keep-awake verbs to local peers (never a network peer).
+    if !trust.is_network() {
+        if let (ServerMsg::Welcome { features, .. }, Some(_)) =
+            (&mut welcome, session_mgr.lock().unwrap().keep_awake())
+        {
+            features.push(crate::ipc::protocol::FEATURE_KEEP_AWAKE.to_string());
+        }
     }
     // A primary that runs the push engine (W13).
     if let (ServerMsg::Welcome { features, .. }, Some(_)) = (&mut welcome, hub.push()) {
