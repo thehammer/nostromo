@@ -157,6 +157,13 @@
       "notes": "window.start after window.end."
     },
     {
+      "file": "f08-wrong-type.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "malformed",
+      "malformed_code": "wrong_type",
+      "notes": "An item headline that is a number, not a string."
+    },
+    {
       "file": "f09-v1-unknowns.json",
       "install_as": "2026-12-02.json",
       "outcome": "ok",
@@ -167,7 +174,13 @@
       "file": "f09-version-2.json",
       "install_as": "2026-12-02.json",
       "outcome": "newer_version",
-      "notes": "schema_version 2: shown as made by a newer generator; not rendered."
+      "notes": "schema_version 2 on a file that is invalid under version 1 (no report_date, unknown status, sections an object): the version is checked first, so it is still newer_version."
+    },
+    {
+      "file": "f09-version-2-valid.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "newer_version",
+      "notes": "schema_version 2 on a file that would otherwise be valid: not rendered."
     },
     {
       "file": "f10-201-items.json",
@@ -208,6 +221,13 @@
       "outcome": "ok",
       "item_count": 3,
       "notes": "Invalid keys, repos and numbers are dropped; the item stays. Only RM-1221, RM-1190 and Carefeed/referral-monitor#7 survive."
+    },
+    {
+      "file": "f12b-pr-number-bound.json",
+      "install_as": "2026-12-02.json",
+      "outcome": "ok",
+      "item_count": 1,
+      "notes": "PR numbers above 99,999,999 are dropped like number 0; the item stays. Only #99999999 and #1 survive."
     },
     {
       "file": "f13-plain-text.json",

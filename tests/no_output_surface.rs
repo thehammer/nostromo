@@ -153,6 +153,7 @@ const OUTPUT_CLASSIFICATION: &[(&str, OutputReach, &str)] = &[
     ("perri.get_selected_index", Never, "reads a selection"),
     ("perri.record_verdict", Never, "records a verdict; returns an ack"),
     ("nostromo.claim_pr", Never, "records a claim; returns an ack"),
+    ("nostromo.mark_pr_handled", Never, "records an acknowledgement; returns an ack"),
     ("mother.enqueue_job", Never, "queues an unattended job"),
     ("mother.cancel_job", Never, "cancels a job"),
     ("mother.archive_job", Never, "archives a job"),

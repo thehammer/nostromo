@@ -51,6 +51,36 @@ func perriTicketKeys(_ tickets: [String], actions: PerriRowActions) -> [String] 
     actions.jiraSite() == nil ? [] : TicketKeys.sanitize(tickets)
 }
 
+private struct PerriControlsPunchHole: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    /// True inside the hidden copy `hidingBehindControls` lays out: the controls draw nothing, and their
+    /// backing is a hole.
+    fileprivate var perriControlsPunchHole: Bool {
+        get { self[PerriControlsPunchHole.self] }
+        set { self[PerriControlsPunchHole.self] = newValue }
+    }
+}
+
+extension View {
+    /// Cuts a hole out of this view's bottom-trailing corner exactly where `controls` draw their backing (the
+    /// buttons and the 3 pt around them), so the row's second line is not visible around their translucent
+    /// surroundings. The hole comes from a copy of `controls` laid out in the same pass (nothing is measured and
+    /// fed back, so there is no frame in which the text shows). It is the copy's backing, not its whole frame:
+    /// the controls' minimum-width frame is wider than the buttons and must not cut into the row's title.
+    /// An empty builder (`if` false): no hole.
+    func hidingBehindControls<Controls: View>(@ViewBuilder _ controls: () -> Controls) -> some View {
+        // The copy only shapes the hole: it must never take a click or be read by VoiceOver.
+        let copy = controls().environment(\.perriControlsPunchHole, true)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        return mask {
+            Rectangle()
+                .overlay(alignment: .bottomTrailing) { copy }
+                .compositingGroup()
+        }
+    }
+}
+
 /// The Conversation and Diff buttons for one PR. Sibling views above the row's own button: pressing one
 /// opens a tab and never runs the row's `onLoad`.
 struct PerriRowControls: View {
@@ -59,11 +89,15 @@ struct PerriRowControls: View {
     let actions: PerriRowActions
     /// Detected ticket keys; drawn only when a Jira site is configured.
     var tickets: [String] = []
-    /// Row-coloured, opaque: the controls sit over the row's second line without moving anything.
-    var backing: Color = .black
+    /// Clear: the controls sit over the row's second line without moving anything, and the row hides the
+    /// text beneath them (`View.hidingBehindControls`) instead of the controls painting an opaque patch over
+    /// the pane's wash.
+    var backing: Color = .clear
 
     static let conversationLabel = "Conversation"
     static let diffLabel = "Diff"
+
+    @Environment(\.perriControlsPunchHole) private var punchesHole
 
     private var ticketKeys: [String] { perriTicketKeys(tickets, actions: actions) }
 
@@ -71,6 +105,11 @@ struct PerriRowControls: View {
     static func ticketLabel(_ key: String) -> String { "Ticket \(key)" }
     /// The disclosure's label for `count` further tickets.
     static func moreLabel(_ count: Int) -> String { "\(count) more ticket\(count == 1 ? "" : "s")" }
+
+    @ViewBuilder
+    private var behind: some View {
+        if punchesHole { Rectangle().blendMode(.destinationOut) } else { backing }
+    }
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -87,8 +126,9 @@ struct PerriRowControls: View {
             button(Self.diffLabel, symbol: "doc.plaintext", showsText: true) { actions.openDiff(repo, number) }
             ticketControls(showsText: true)
         }
+        .opacity(punchesHole ? 0 : 1)
         .padding(3)
-        .background(backing)
+        .background(behind)
         // Needs room: below ~290 pt of row (more with a ticket) the icon buttons are used instead.
         .frame(minWidth: 290 + (ticketKeys.isEmpty ? 0 : 130) + (ticketKeys.count > 1 ? 36 : 0),
                alignment: .trailing)
@@ -100,8 +140,9 @@ struct PerriRowControls: View {
             button(Self.diffLabel, symbol: "doc.plaintext", showsText: false) { actions.openDiff(repo, number) }
             ticketControls(showsText: false)
         }
+        .opacity(punchesHole ? 0 : 1)
         .padding(3)
-        .background(backing)
+        .background(behind)
     }
 
     /// **Ticket KEY** for the first key, and a `+N` menu for the rest.
@@ -171,13 +212,17 @@ struct PerriQueueRow: View {
     let onLoad: () -> Void
     @State private var hovered = false
 
+    private var showsControls: Bool { model.marked || hovered || actions.hoverOverride == number }
+
+    private var controls: PerriRowControls {
+        PerriRowControls(repo: repo, number: number, actions: actions, tickets: tickets)
+    }
+
     var body: some View {
         NostromoKit.PerriPRRow(model: model, onLoad: onLoad, onClear: {})
+            .hidingBehindControls { if showsControls { controls } }
             .overlay(alignment: .bottomTrailing) {
-                if model.marked || hovered || actions.hoverOverride == number {
-                    PerriRowControls(repo: repo, number: number, actions: actions, tickets: tickets,
-                                     backing: model.marked ? Color(red: 0.07, green: 0.12, blue: 0.2) : .black)
-                }
+                if showsControls { controls }
             }
             .onHover { hovered = $0 }
             .accessibilityElement(children: .contain)
@@ -202,6 +247,10 @@ struct PerriReviewingRow: View {
     /// From the matching queue item when there is one, else none.
     var tickets: [String] = []
 
+    private var controls: PerriRowControls {
+        PerriRowControls(repo: reviewing.repo, number: reviewing.number, actions: actions, tickets: tickets)
+    }
+
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
@@ -213,12 +262,10 @@ struct PerriReviewingRow: View {
             Spacer()
         }
         .padding(.vertical, 4).padding(.leading, 4)
+        .hidingBehindControls { controls }
         .background(Color.accentColor.opacity(0.16))
         .clipShape(RoundedRectangle(cornerRadius: 4))
-        .overlay(alignment: .bottomTrailing) {
-            PerriRowControls(repo: reviewing.repo, number: reviewing.number, actions: actions,
-                             tickets: tickets, backing: Color(red: 0.07, green: 0.12, blue: 0.2))
-        }
+        .overlay(alignment: .bottomTrailing) { controls }
         .accessibilityElement(children: .contain)
         .accessibilityActions {
             ForEach(Array(perriTicketKeys(tickets, actions: actions).enumerated()), id: \.element) { offset, key in

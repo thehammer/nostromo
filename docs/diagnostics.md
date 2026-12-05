@@ -368,6 +368,68 @@ Counts only, never content. Rare by construction — it fires only against a
 daemon shipping a vocabulary this client build predates, which in practice
 means "you forgot to rebuild the app after changing the wire protocol."
 
+## Perri queue review rules
+
+GitHub's `review:required` search drops a PR once the plain approval count is met, and a bot
+approval (`carefeed-ci[bot]`, account type `Bot`) meets it. Carefeed repos' rulesets also carry a
+**required reviewers** entry (a member of one engineering team must approve) that a bot cannot
+satisfy, so such a PR stays blocked yet appears in nobody's queue. The queue's *rule path*
+(`src/data/perri_review_rules.rs`) follows the repo's own rules: for each PR the fourth search
+`review:approved` returns, it reads `GET /repos/{o}/{r}/rules/branches/{base}` and the team's
+members and adds the PR to `needs_review` (`dependabot` for bot authors) when a team rule is unmet,
+the operator is in that team, and his own approval isn't the one already counting. It only adds:
+nothing that the other searches list is removed, drafts and the operator's own PRs never qualify,
+and the failing-check drop still applies. Classic branch protection and `file_patterns` are not
+evaluated (a narrower pattern is treated as applying); `require_last_push_approval` is not honoured.
+
+**The fact.** `perri.get_state.review_rules` and
+`nostromo.get_daemon_diagnostics.perri_queue_review_rules` (enums and counts only, never a repo,
+team or login; not in any device frame):
+
+| Key | Meaning |
+|---|---|
+| `state` | `not_checked` (nothing consulted yet), `ok`, `degraded` (some rules or membership are unreadable) |
+| `rules_unreadable` / `teams_unreadable` | repo/branch pairs / teams currently on the fallback |
+| `last_failure` | an object, one entry per source kind (`rules`, `membership`, `reviews`, `search`), each `forbidden`, `not_found`, `rate_limited`, `server`, `transport`, `unparseable`, `too_large`, or `null` while that source is healthy |
+| `approved_search` | `failed` when the fourth search failed (the other buckets still publish) |
+| `truncated` | `true` when the approved search reported more results than were read (two pages of 100 at most per poll, most recently updated first) |
+| `deferred` | candidates this poll that got no verdict (over a cap, the ceiling, or a failed read); a PR that was already listed stays listed on its previous verdict until a new one replaces it |
+| `budget_paused` | at the hourly ceiling, or inside a rate-limit pause |
+
+**Fallback.** When rules (or the membership or org id a team rule needs) cannot be read (403, 404,
+429, rate limit, 5xx, transport, unparseable, more than 3 member pages), today's behaviour applies
+plus one guard: an approval from a `Bot` account does not count, so a PR approved only by a bot is
+listed. The entry is retried after 5 minutes, doubling to a 60 minute cap, never inside one poll; a
+rate-limit answer pauses the rules/org/members reads until `Retry-After` / `x-ratelimit-reset`
+(capped at an hour).
+
+**A failed refresh does not delist.** An entry that was read successfully and whose refresh then
+fails (any non-2xx other than 304, a timeout, a parse failure) keeps serving its last good content
+and version: it is *stale*, `last_failure` names the failure, and it is retried under the same
+back-off (5 minutes doubling to 60). Stale entries do not make `state` `degraded`. Only an entry
+that was never read is unreadable and uses the fallback. A stale entry older than a hard limit
+(24 hours for rules, 7 days for membership, counted from its last good read) becomes unreadable,
+so a permanent loss of access shows as `degraded`. Independently, a verdict produced by the
+fallback never removes a PR that was listed: it counts in `deferred` and the PR stays listed on its
+previous verdict. That kept verdict is stored against the PR's current `updated_at` and the source
+versions, so the PR is not read again (no `/pulls`, no `/reviews`) until its `updated_at` changes or
+the rules or membership become readable; it counts in `deferred` only for the poll that evaluated
+it. The fallback may still add a PR.
+
+**Caches.** Rules per `(repo, base)`: 1 hour (conditional GET), re-read early on a manual refresh
+(`dirty` / `refresh`) at most once per 5 minutes. Team members per team id: 24 hours, re-read on a
+manual refresh if older than an hour. Org id per owner: the daemon's life. Entries unused for 24
+hours are dropped. A per-PR verdict is cached against `updated_at` and a generation that moves when
+an existing entry changes, so an unchanged PR in unchanged rules costs no request.
+
+**Budget.** One extra search per poll (4 of 30/min; a 304 is free). Core reads per poll, worst
+case: at most 8 candidates evaluated (`/pulls/{n}`, `/reviews`, check-runs and commit status for a
+PR to be listed), 3 rules reads, 1 org-id read, 3 member pages, and never more than 31 rule-path
+core requests in total. At most 300 charged (non-304) rule-path requests in any rolling hour
+(6% of the 5,000/h core limit); at the ceiling no read goes out and `budget_paused` is true. Steady
+state is the one search and no core reads. The targeted (relay) path adds no request: it evaluates
+from the caches only.
+
 ## `NOSTROMO_PANE_DUMP`
 
 ```sh

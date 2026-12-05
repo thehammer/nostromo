@@ -876,6 +876,7 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         | ServerMsg::AuthoredPrNotifyResult { .. }
         | ServerMsg::AuthoredPrStartSessionResult { .. }
         | ServerMsg::AuthoredPrLinkResult { .. }
+        | ServerMsg::AuthoredPrMarkHandledResult { .. }
         | ServerMsg::AuthoredPrMergeResult { .. } => ServerClass::LocalOnly,
         // A session's queued messages (their text), the answer to a take-back
         // and what Stop dropped: the operator's own, never a network peer's.
@@ -1102,6 +1103,10 @@ pub fn is_refusal(msg: &ServerMsg) -> bool {
             ..
         }
         | ServerMsg::AuthoredPrLinkResult {
+            result: AuthoredPrResult::Err(e),
+            ..
+        }
+        | ServerMsg::AuthoredPrMarkHandledResult {
             result: AuthoredPrResult::Err(e),
             ..
         }
@@ -1420,6 +1425,7 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         | ClientMsg::AuthoredPrNotify { .. }
         | ClientMsg::AuthoredPrStartSession { .. }
         | ClientMsg::AuthoredPrLink { .. }
+        | ClientMsg::AuthoredPrMarkHandled { .. }
         // Merging a PR, irreversibly, with the operator's GitHub token: the
         // verified app only.
         | ClientMsg::AuthoredPrMerge { .. }
@@ -1640,6 +1646,7 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::AuthoredPrNotify { .. }
         | ClientMsg::AuthoredPrStartSession { .. }
         | ClientMsg::AuthoredPrLink { .. }
+        | ClientMsg::AuthoredPrMarkHandled { .. }
         | ClientMsg::AuthoredPrMerge { .. } => false,
     }
 }
@@ -3371,6 +3378,13 @@ mod tests {
                 number: 1,
                 tag: Some("x1".into()),
             },
+            ClientMsg::AuthoredPrMarkHandled {
+                request_id: "r".into(),
+                repo: "o/r".into(),
+                number: 1,
+                seen_new_comments: 0,
+                seen_unresolved_threads: 1,
+            },
             ClientMsg::AuthoredPrMerge {
                 request_id: "r".into(),
                 repo: "o/r".into(),
@@ -3580,7 +3594,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 129;
+    const CLIENT_MSG_VARIANTS: usize = 130;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -3714,6 +3728,7 @@ mod tests {
             ClientMsg::CommandOffersSetEnabled { .. } => 126,
             ClientMsg::StandupDayRequest { .. } => 127,
             ClientMsg::DescribedInterfaceDrawn { .. } => 128,
+            ClientMsg::AuthoredPrMarkHandled { .. } => 129,
         }
     }
 
@@ -3769,8 +3784,9 @@ mod tests {
         // 127 with the offers switch;
         // 128 with `StandupDayRequest`;
         // 129 with `DescribedInterfaceDrawn`.
-        assert_eq!(CLIENT_MSG_VARIANTS, 129);
-        assert_eq!(every_client_msg().len(), 129);
+        // 130 with `AuthoredPrMarkHandled`.
+        assert_eq!(CLIENT_MSG_VARIANTS, 130);
+        assert_eq!(every_client_msg().len(), 130);
     }
 
     #[test]

@@ -8,14 +8,39 @@
 //!      reviews where the PR was updated >30 s after our review
 //!      (i.e. the author has responded)
 //!
+//! plus the **rule path**, which can add a PR to `needs_review` (or
+//! `dependabot` for a bot author) that `review:required` dropped — see below.
+//!
 //! PRs are excluded if:
 //!   - They are drafts
 //!   - The author is the authenticated user
-//!   - The author is a bot (dependabot, carefeed-ci)
 //!   - Any GitHub Actions check suite on the HEAD commit has `conclusion = "failure"`
+//!     (rule-path PRs go through this drop too)
 //!
-//! The two search queries for buckets 1 & 2 use ETags so a 304 Not Modified
-//! response reuses the in-memory cache without re-processing.
+//! Bot-authored PRs are not excluded: they are routed to the `dependabot`
+//! bucket (see [`is_bot`]).
+//!
+//! The search queries use ETags so a 304 Not Modified response reuses the
+//! in-memory cache without re-processing.
+//!
+//! # The rule path
+//!
+//! `review:required` drops a PR once the plain approval count is met, and a bot
+//! approval meets it — while the repo ruleset's *required reviewers* entry (a
+//! member of one team must approve) is still unmet and the PR stays blocked.
+//! A fourth search, `review:approved`, lists the candidates; for each one the
+//! rule path reads the repo's branch rules and the team's membership and
+//! queues the PR when a team rule is unmet and the operator could meet it. It
+//! only ever **adds**. Rules and membership are cached (1 h / 24 h, ETag), the
+//! per-PR verdict is cached against `updated_at` and the versions of the rules
+//! and membership entries it came from, and
+//! every read is capped per poll and per hour. When rules or membership are
+//! unreadable the fallback is today's behaviour plus "a `Bot` approval does
+//! not count". Everything lives in [`perri_review_rules`]; the closed
+//! health fact is `PrQueueSnapshot::review_rules`. The approved search is
+//! non-fatal: if it fails the other buckets publish as usual.
+//!
+//! [`perri_review_rules`]: crate::data::perri_review_rules
 //!
 //! # Shape of a fetch
 //!
@@ -66,7 +91,7 @@
 //!
 //! [`perri_queue_targeted`]: crate::data::perri_queue_targeted
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -88,6 +113,11 @@ use crate::{
         perri_queue_targeted::{
             apply_relay_event, diff_snapshots, probe_and_upsert, qualifies, remove_candidate,
             ProbeResult, TargetedState,
+        },
+        perri_review_rules::{
+            current_get, evaluate, failure_for_status, fallback_verdict, CachedVerdict,
+            MembersLookup, ReadFailure, ReviewFact, ReviewRulesCache, RulesLookup, Source,
+            SourceStamp,
         },
         perri_suppress::{unix_now_secs, SuppressStore},
         relay_client::{QueueSignal, RelayEvent},
@@ -123,7 +153,25 @@ pub(crate) fn api_base() -> String {
 #[derive(Deserialize)]
 struct SearchResponse {
     items: Vec<SearchIssueItem>,
+    /// Matches GitHub found in all, not just on this page.
+    total_count: Option<u64>,
 }
+
+/// A non-2xx search answer, kept typed so the rule path can name why the
+/// approved search failed without parsing text.
+#[derive(Debug)]
+struct SearchHttpStatus {
+    status: reqwest::StatusCode,
+    body: String,
+}
+
+impl std::fmt::Display for SearchHttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "github search -> {}: {}", self.status, self.body)
+    }
+}
+
+impl std::error::Error for SearchHttpStatus {}
 
 #[derive(Deserialize, Clone)]
 pub struct SearchIssueItem {
@@ -162,7 +210,18 @@ struct AuthenticatedUser {
 struct ReviewItem {
     state: String,
     submitted_at: Option<String>,
-    user: Option<GhUser>,
+    /// The commit the review was given on (for `dismiss_stale_reviews_on_push`).
+    #[serde(default)]
+    commit_id: Option<String>,
+    user: Option<ReviewUser>,
+}
+
+#[derive(Deserialize)]
+struct ReviewUser {
+    login: String,
+    /// GitHub account type: `User`, `Bot`, ...
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
 }
 
 // ── Check-runs API response shapes ───────────────────────────────────────────
@@ -314,6 +373,14 @@ pub struct QueueCaches {
     /// The Jira site and project list ticket detection runs against. The
     /// default has no site, so no PR carries tickets.
     pub ticket_scope: TicketScope,
+    /// The rule path's caches, budget and health (see [`perri_review_rules`]).
+    ///
+    /// [`perri_review_rules`]: crate::data::perri_review_rules
+    pub review_rules: ReviewRulesCache,
+    /// The rule path's per-PR verdicts, valid while `updated_at` and the source
+    /// versions are unchanged. Pruned to the PRs the latest approved search
+    /// returned.
+    pub rule_verdicts: HashMap<(String, u64), CachedVerdict>,
 }
 
 /// How long a targeted probe's verdict outlives a search that doesn't confirm
@@ -332,12 +399,14 @@ fn collect_search_lag_candidates(
     requested: &[SearchIssueItem],
     needs: &[SearchIssueItem],
     reviewed: &[SearchIssueItem],
+    approved: &[SearchIssueItem],
     now_secs: u64,
 ) -> Vec<(String, u64, u64)> {
     let returned: HashSet<(String, u64)> = requested
         .iter()
         .chain(needs)
         .chain(reviewed)
+        .chain(approved)
         .map(|i| (repo_from_url(&i.repository_url), i.number))
         .collect();
 
@@ -415,6 +484,9 @@ pub struct Candidate {
     pub changed_lines: Option<u64>,
     /// Keys pre-scanned from the PR body. The body itself is never kept.
     pub body_keys: Vec<BodyKey>,
+    /// A reviewer rule the operator can satisfy is unmet; set by the rule path,
+    /// see `perri_review_rules`.
+    pub rule_review: bool,
 }
 
 impl Candidate {
@@ -458,6 +530,7 @@ impl Candidate {
                 head_ref: String::new(),
                 changed_lines: None,
                 body_keys: item.body_keys.clone(),
+                rule_review: false,
             }
         })
     }
@@ -487,11 +560,11 @@ pub fn classify_bucket(c: &Candidate, me: &str) -> Option<(&'static str, bool)> 
         state == "CHANGES_REQUESTED"
             && has_new_activity(submitted_at.as_deref(), c.updated_at.as_deref())
     });
-    if c.is_bot && (c.in_requested || c.in_needs_review || qualifies_b3) {
+    if c.is_bot && (c.in_requested || c.in_needs_review || c.rule_review || qualifies_b3) {
         Some(("dependabot", false))
     } else if c.in_requested {
         Some(("requested", false))
-    } else if c.in_needs_review {
+    } else if c.in_needs_review || c.rule_review {
         Some(("needs_review", false))
     } else if qualifies_b3 {
         Some(("changes_req", true))
@@ -844,6 +917,9 @@ impl PerriQueueNativeSource {
         let mut audit_set = std::mem::take(&mut tstate.touched_since_poll);
 
         debug!(reason, "perri queue full refresh");
+        if matches!(reason, "dirty" | "refresh") {
+            caches.review_rules.note_manual_refresh(unix_now_secs());
+        }
         match self.fetch(client, me_login, caches, suppress).await {
             Ok(snap) => {
                 // PRs the search-index-lag grace carried over differ from the
@@ -912,6 +988,8 @@ impl PerriQueueNativeSource {
                 items: render_with_suppression(caches, me_login, suppress),
                 stale: false,
                 error: None,
+                // A targeted update reads nothing the fact describes; keep it.
+                review_rules: current.review_rules.clone(),
             };
             self.publish_snapshot(
                 tx,
@@ -1037,6 +1115,10 @@ impl PerriQueueNativeSource {
             "is:open is:pr review-requested:@me org:Carefeed archived:false".to_owned();
         let q_needs = "is:open is:pr review:required org:Carefeed archived:false".to_owned();
         let q_reviewed = "is:open is:pr reviewed-by:@me org:Carefeed archived:false".to_owned();
+        let q_approved =
+            "is:open is:pr review:approved draft:false org:Carefeed archived:false".to_owned();
+        let poll_now = unix_now_secs();
+        caches.review_rules.begin_poll(poll_now);
 
         // Searches must run sequentially because they share the mutable ETag
         // and item caches.  This is fine — the poll interval is 60s.
@@ -1056,12 +1138,23 @@ impl PerriQueueNativeSource {
             &mut caches.item_cache,
         )
         .await?;
+        // The rule path's candidates. Non-fatal: a failure here must not take
+        // down the three buckets that already work.
+        let (approved_items, approved_ok) = fetch_approved(
+            client,
+            &q_approved,
+            &mut caches.etags,
+            &mut caches.item_cache,
+            &mut caches.review_rules,
+        )
+        .await;
 
         debug!(
             me,
             requested = requested_items.len(),
             needs = needs_items.len(),
             reviewed = reviewed_items.len(),
+            approved = approved_items.len(),
             "perri queue search results"
         );
 
@@ -1073,6 +1166,7 @@ impl PerriQueueNativeSource {
             &requested_items,
             &needs_items,
             &reviewed_items,
+            &approved_items,
             unix_now_secs(),
         );
 
@@ -1167,6 +1261,21 @@ impl PerriQueueNativeSource {
         }
 
         debug!(b12_items = b12_survivors, "after CI filter");
+
+        // ── The rule path ─────────────────────────────────────────────────────
+        // Approved PRs that buckets 1 & 2 did not already record. Only PRs the
+        // rules say we should review enter the ledger: a ledger entry turns
+        // every `ci.completed` on its head into a paid `CiOnly` read
+        // (`perri_queue_targeted`), and the approved search can return dozens.
+        run_rule_pass(
+            client,
+            me,
+            caches,
+            &approved_items,
+            approved_ok,
+            &mut known_urls,
+        )
+        .await;
 
         // Prune ci_state_cache: remove SHA entries that are no longer referenced
         // by any current PR head.  Runs after every cycle — the set is tiny.
@@ -1341,6 +1450,7 @@ impl PerriQueueNativeSource {
             items,
             stale: false,
             error: None,
+            review_rules: caches.review_rules.fact(unix_now_secs()),
         })
     }
 
@@ -1689,14 +1799,43 @@ async fn search_issues(
     etags: &mut HashMap<String, String>,
     item_cache: &mut HashMap<String, Vec<SearchIssueItem>>,
 ) -> Result<Vec<SearchIssueItem>> {
-    let url = format!(
+    Ok(search_page(client, query, 1, false, etags, item_cache)
+        .await?
+        .0)
+}
+
+/// One page of a search. `sorted` asks for the most recently updated first.
+///
+/// The `Option` is the answer's `total_count` (the page's length when GitHub
+/// sent none); `None` on a 304, which carries no body. Page 1 is cached under
+/// the bare query, later pages under the query plus the page number.
+async fn search_page(
+    client: &GithubClient,
+    query: &str,
+    page: u32,
+    sorted: bool,
+    etags: &mut HashMap<String, String>,
+    item_cache: &mut HashMap<String, Vec<SearchIssueItem>>,
+) -> Result<(Vec<SearchIssueItem>, Option<u64>)> {
+    let mut url = format!(
         "{}/search/issues?q={}&per_page=100",
         api_base(),
         urlencoding::encode(query)
     );
+    if sorted {
+        url.push_str("&sort=updated&order=desc");
+    }
+    if page > 1 {
+        url.push_str(&format!("&page={page}"));
+    }
+    let key = if page > 1 {
+        format!("{query}&page={page}")
+    } else {
+        query.to_owned()
+    };
 
     let mut headers = base_headers(client);
-    if let Some(etag) = etags.get(query) {
+    if let Some(etag) = etags.get(&key) {
         headers.insert(IF_NONE_MATCH, etag.parse().unwrap());
     }
 
@@ -1709,27 +1848,505 @@ async fn search_issues(
         .context("github search request")?;
 
     if let Some(etag) = resp.headers().get("etag").and_then(|v| v.to_str().ok()) {
-        etags.insert(query.to_owned(), etag.to_owned());
+        etags.insert(key.clone(), etag.to_owned());
     }
 
     if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
         debug!("github search 304 for query: {query}");
-        return Ok(item_cache.get(query).cloned().unwrap_or_default());
+        return Ok((item_cache.get(&key).cloned().unwrap_or_default(), None));
     }
 
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!("github search -> {status}: {body}");
+        return Err(SearchHttpStatus { status, body }.into());
     }
 
     let search: SearchResponse = resp
         .json()
         .await
         .context("parsing github search response")?;
+    let total = search.total_count.unwrap_or(search.items.len() as u64);
     let items = search.items;
-    item_cache.insert(query.to_owned(), items.clone());
-    Ok(items)
+    item_cache.insert(key, items.clone());
+    Ok((items, Some(total)))
+}
+
+/// Why a search failed, as the closed reason the fact carries.
+fn search_failure(e: &anyhow::Error) -> ReadFailure {
+    if let Some(status) = e.downcast_ref::<SearchHttpStatus>() {
+        failure_for_status(status.status.as_u16())
+    } else if e.chain().any(|c| c.is::<reqwest::Error>()) {
+        ReadFailure::Transport
+    } else {
+        ReadFailure::Unparseable
+    }
+}
+
+/// The rule path's candidates: the approved search, most recently updated
+/// first, plus one further page when GitHub reports more matches than the
+/// first page held. Non-fatal: on error it logs a closed reason and returns the
+/// last successful pages (empty if there never were any), so verdicts already
+/// derived from them stay in force. The `bool` is whether the search succeeded.
+/// Whether results are still unread is recorded in the fact (`truncated`).
+async fn fetch_approved(
+    client: &GithubClient,
+    query: &str,
+    etags: &mut HashMap<String, String>,
+    item_cache: &mut HashMap<String, Vec<SearchIssueItem>>,
+    rules: &mut ReviewRulesCache,
+) -> (Vec<SearchIssueItem>, bool) {
+    let result: Result<(Vec<SearchIssueItem>, u64)> = async {
+        let (mut items, total) = search_page(client, query, 1, true, etags, item_cache).await?;
+        let total = total.unwrap_or_else(|| rules.approved_total());
+        if total > items.len() as u64 {
+            items.extend(
+                search_page(client, query, 2, true, etags, item_cache)
+                    .await?
+                    .0,
+            );
+        }
+        Ok((items, total))
+    }
+    .await;
+    match result {
+        Ok((items, total)) => {
+            rules.set_approved_search(None);
+            rules.note_approved_truncation(total, items.len());
+            (items, true)
+        }
+        Err(e) => {
+            let failure = search_failure(&e);
+            warn!(
+                ?failure,
+                "perri queue: approved search failed — rule path keeps its cached verdicts"
+            );
+            rules.set_approved_search(Some(failure));
+            let mut cached = item_cache.get(query).cloned().unwrap_or_default();
+            cached.extend(
+                item_cache
+                    .get(&format!("{query}&page=2"))
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+            (cached, false)
+        }
+    }
+}
+
+/// What evaluating one candidate over the network concluded.
+struct RuleEval {
+    rule_review: bool,
+    head_sha: String,
+    /// `(ci_state, actions_failed)`, read only when the PR is to be listed.
+    ci: Option<(CiState, bool)>,
+    /// The rules and membership entries this verdict was judged from.
+    sources: SourceStamp,
+}
+
+/// Why a candidate got no verdict this poll.
+enum Unsettled {
+    /// A per-poll cap, the hourly ceiling, a rate-limit pause or a source not
+    /// yet read: nothing is wrong, the candidate waits for its turn.
+    Deferred,
+    /// One of the candidate's own reads failed: retried after a back-off.
+    ReadFailed,
+    /// A fallback verdict wanted to delist a listed PR and was suppressed. The
+    /// kept verdict is stored against the PR's current `updated_at` and these
+    /// sources, so it is not read again until one of them changes.
+    Held(SourceStamp),
+}
+
+/// Every review on a PR, as the rule evaluator needs it. Shares the
+/// `/reviews` ETag and body cache with `get_our_last_review`, but a failed read
+/// is an error: the cached body of an earlier answer is never judged.
+async fn get_review_facts(
+    client: &GithubClient,
+    repo: &str,
+    number: u64,
+    etags: &Arc<Mutex<HashMap<String, String>>>,
+    body_cache: &Arc<Mutex<HashMap<String, String>>>,
+) -> Result<Vec<ReviewFact>, ReadFailure> {
+    let url = format!(
+        "{}/repos/{repo}/pulls/{number}/reviews?per_page=100",
+        api_base()
+    );
+    let body = current_get(client, &url, "reviews", etags, body_cache).await?;
+    let reviews: Vec<ReviewItem> =
+        serde_json::from_str(&body).map_err(|_| ReadFailure::Unparseable)?;
+    Ok(reviews
+        .into_iter()
+        .filter_map(|r| {
+            let user = r.user?;
+            Some(ReviewFact {
+                is_bot: user.kind.as_deref() == Some("Bot"),
+                login: user.login,
+                state: r.state,
+                commit_sha: r.commit_id.unwrap_or_default(),
+            })
+        })
+        .collect())
+}
+
+/// Evaluate one approved PR against its repo's rules, reading only what the
+/// caches don't hold and the budget allows. `Err` means no verdict this poll;
+/// see [`Unsettled`].
+async fn evaluate_rule_candidate(
+    client: &GithubClient,
+    me: &str,
+    caches: &mut QueueCaches,
+    repo: &str,
+    number: u64,
+    was_listed: bool,
+    now: u64,
+) -> Result<RuleEval, Unsettled> {
+    let etags = Arc::clone(&caches.endpoint_etags);
+    let bodies = Arc::clone(&caches.endpoint_body_cache);
+    let not_listed = |head_sha: String, sources: SourceStamp| {
+        Ok(RuleEval {
+            rule_review: false,
+            head_sha,
+            ci: None,
+            sources,
+        })
+    };
+    let read_failed = |caches: &mut QueueCaches, failure: ReadFailure| {
+        caches
+            .review_rules
+            .note_read(Source::Reviews, Some(failure));
+        Err(Unsettled::ReadFailed)
+    };
+
+    if !caches.review_rules.try_start_eval(now) {
+        return Err(Unsettled::Deferred);
+    }
+    let sha = match get_pr_head_sha_current(client, repo, number, &etags, &bodies).await {
+        Ok(GetPrHeadResult::Open(sha)) => sha,
+        // Closed or merged while the search index still lists it.
+        Ok(GetPrHeadResult::Terminal) => return not_listed(String::new(), SourceStamp::default()),
+        Err(failure) => return read_failed(caches, failure),
+    };
+    let base = cached_base_ref(&bodies, repo, number);
+    if base.is_empty() {
+        return read_failed(caches, ReadFailure::Unparseable);
+    }
+    let owner = repo.split('/').next().unwrap_or_default();
+
+    let mut use_fallback = false;
+    let rule_set = match caches
+        .review_rules
+        .rules_for(client, repo, &base, now)
+        .await
+    {
+        RulesLookup::Known(rules) if rules.team_rules.is_empty() => {
+            let sources = caches.review_rules.stamp(repo, &base, std::iter::empty());
+            return not_listed(sha, sources);
+        }
+        RulesLookup::Known(rules) => Some(rules),
+        RulesLookup::Unreadable => {
+            use_fallback = true;
+            None
+        }
+        RulesLookup::Unknown => return Err(Unsettled::Deferred),
+    };
+
+    let me_lower = me.to_ascii_lowercase();
+    let mut members_by_team = HashMap::new();
+    let team_ids: Vec<u64> = rule_set
+        .as_ref()
+        .map(|r| r.team_rules.iter().map(|t| t.team_id).collect())
+        .unwrap_or_default();
+    if let Some(rules) = &rule_set {
+        for rule in &rules.team_rules {
+            if members_by_team.contains_key(&rule.team_id) {
+                continue;
+            }
+            match caches
+                .review_rules
+                .members_for(client, owner, rule.team_id, now)
+                .await
+            {
+                MembersLookup::Known(members) => {
+                    members_by_team.insert(rule.team_id, members);
+                }
+                MembersLookup::Unreadable => use_fallback = true,
+                MembersLookup::Unknown => return Err(Unsettled::Deferred),
+            }
+        }
+        // He can't satisfy a rule for a team he is not in: no review read.
+        if !use_fallback && !members_by_team.values().any(|m| m.contains(&me_lower)) {
+            let sources = caches
+                .review_rules
+                .stamp(repo, &base, team_ids.iter().copied());
+            return not_listed(sha, sources);
+        }
+    }
+
+    if !caches.review_rules.try_core_reads(now, 1) {
+        return Err(Unsettled::Deferred);
+    }
+    let facts = match get_review_facts(client, repo, number, &etags, &bodies).await {
+        Ok(facts) => facts,
+        Err(failure) => return read_failed(caches, failure),
+    };
+    caches.review_rules.note_read(Source::Reviews, None);
+    let sources = caches
+        .review_rules
+        .stamp(repo, &base, team_ids.iter().copied());
+    let rule_review = match (&rule_set, use_fallback) {
+        (Some(rules), false) => evaluate(rules, &members_by_team, &facts, &sha, me).lists(),
+        _ => fallback_verdict(&facts),
+    };
+    if !rule_review {
+        // A fallback verdict is a guess made without the rules or the team: it
+        // may add a PR but never removes one that was listed. Unsettled, like a
+        // cap: the PR stays listed on its previous verdict.
+        if use_fallback && was_listed {
+            return Err(Unsettled::Held(sources));
+        }
+        return not_listed(sha, sources);
+    }
+
+    // CI for a PR we are about to list: `ci_state_for_sha` reads check-runs and
+    // the legacy commit status — two requests unless a terminal result is cached.
+    let cached = caches
+        .ci_state_cache
+        .lock()
+        .unwrap()
+        .get(&sha)
+        .is_some_and(|(s, _)| *s != CiState::Pending && *s != CiState::Unknown);
+    if !cached && !caches.review_rules.try_core_reads(now, 2) {
+        return Err(Unsettled::Deferred);
+    }
+    let ci = ci_state_for_sha(
+        client,
+        repo,
+        number,
+        &sha,
+        &caches.head_sha_cache,
+        &caches.ci_state_cache,
+        &caches.endpoint_etags,
+        &caches.endpoint_body_cache,
+    )
+    .await;
+    Ok(RuleEval {
+        rule_review: true,
+        head_sha: sha,
+        ci: Some(ci),
+        sources,
+    })
+}
+
+/// Put a rule-path PR in the ledger, with the same CI facts buckets 1 & 2 record.
+fn record_rule_candidate(
+    caches: &mut QueueCaches,
+    item: &SearchIssueItem,
+    repo: &str,
+    head_sha: &str,
+    ci: (CiState, bool),
+    known_urls: &mut HashSet<String>,
+) {
+    let head_ref = cached_head_ref(&caches.endpoint_body_cache, repo, item.number);
+    let changed_lines = cached_changed_lines(&caches.endpoint_body_cache, repo, item.number);
+    let c = Candidate::upsert(
+        &mut caches.candidates,
+        &mut caches.next_seq,
+        repo.to_owned(),
+        item,
+    );
+    c.rule_review = true;
+    c.ci_state = ci.0;
+    c.actions_failed = ci.1;
+    c.head_sha = head_sha.to_owned();
+    c.head_ref = head_ref;
+    c.changed_lines = changed_lines;
+    if !ci.1 {
+        known_urls.insert(c.url.clone());
+    }
+}
+
+/// The rule pass: settle every approved PR the other buckets did not record.
+///
+/// A cached verdict is reused (zero requests) while the PR's `updated_at` is
+/// unchanged and every rules / membership entry it was judged from still has
+/// the version it saw. Those entries are refreshed on their own clock first
+/// (one conditional read each when due; a 304 invalidates nothing). The
+/// rest are evaluated over the network, previously listed PRs first, then
+/// those never evaluated, then the most recently updated, up to the per-poll
+/// caps. A previously listed PR whose re-evaluation can't settle (a cap, the
+/// ceiling, a failed read) stays listed on its stale verdict until a new one
+/// replaces it; whatever is left unsettled is counted as deferred.
+async fn run_rule_pass(
+    client: &GithubClient,
+    me: &str,
+    caches: &mut QueueCaches,
+    approved: &[SearchIssueItem],
+    approved_ok: bool,
+    known_urls: &mut HashSet<String>,
+) {
+    let now = unix_now_secs();
+    if approved_ok {
+        let returned: HashSet<(String, u64)> = approved
+            .iter()
+            .map(|i| (repo_from_url(&i.repository_url), i.number))
+            .collect();
+        caches.rule_verdicts.retain(|k, _| returned.contains(k));
+        caches
+            .review_rules
+            .retain_read_failures(|k| returned.contains(k));
+    }
+
+    let mut live: Vec<(&SearchIssueItem, String)> = Vec::new();
+    for item in approved {
+        if is_filtered(item, me) {
+            continue;
+        }
+        let repo = repo_from_url(&item.repository_url);
+        if caches.candidates.contains_key(&(repo.clone(), item.number)) {
+            continue;
+        }
+        live.push((item, repo));
+    }
+
+    // Refresh the sources live verdicts lean on that are due: a conditional
+    // read each, at most the per-poll caps' worth.
+    let mut due_rules: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut due_teams: BTreeSet<(String, u64)> = BTreeSet::new();
+    for (item, repo) in &live {
+        let Some(v) = caches.rule_verdicts.get(&(repo.clone(), item.number)) else {
+            continue;
+        };
+        if let Some(((r, b), _)) = &v.sources.rules {
+            if caches.review_rules.rules_due(r, b, now) {
+                due_rules.insert((r.clone(), b.clone()));
+            }
+        }
+        let owner = repo.split('/').next().unwrap_or_default();
+        for (team, _) in &v.sources.teams {
+            if caches.review_rules.members_due(*team, now) {
+                due_teams.insert((owner.to_owned(), *team));
+            }
+        }
+    }
+    for (repo, base) in &due_rules {
+        caches.review_rules.rules_for(client, repo, base, now).await;
+    }
+    for (owner, team) in &due_teams {
+        caches
+            .review_rules
+            .members_for(client, owner, *team, now)
+            .await;
+    }
+
+    let mut cached_hits: Vec<(&SearchIssueItem, String, CachedVerdict)> = Vec::new();
+    let mut to_eval: Vec<(&SearchIssueItem, String, Option<CachedVerdict>)> = Vec::new();
+    for (item, repo) in live {
+        match caches.rule_verdicts.get(&(repo.clone(), item.number)) {
+            Some(v)
+                if v.updated_at == item.updated_at
+                    && caches.review_rules.stamp_is_current(&v.sources) =>
+            {
+                cached_hits.push((item, repo, v.clone()))
+            }
+            other => to_eval.push((item, repo, other.cloned())),
+        }
+    }
+
+    for (item, repo, verdict) in cached_hits {
+        if !verdict.rule_review {
+            continue;
+        }
+        let ci = ci_state_for_sha(
+            client,
+            &repo,
+            item.number,
+            &verdict.head_sha,
+            &caches.head_sha_cache,
+            &caches.ci_state_cache,
+            &caches.endpoint_etags,
+            &caches.endpoint_body_cache,
+        )
+        .await;
+        record_rule_candidate(caches, item, &repo, &verdict.head_sha, ci, known_urls);
+    }
+
+    // Previously listed first (they must not drop out behind a backlog), then
+    // never evaluated, then the newest `updated_at`.
+    let was_listed = |v: &Option<CachedVerdict>| v.as_ref().is_some_and(|v| v.rule_review);
+    to_eval.sort_by(|a, b| {
+        was_listed(&b.2)
+            .cmp(&was_listed(&a.2))
+            .then_with(|| a.2.is_some().cmp(&b.2.is_some()))
+            .then_with(|| b.0.updated_at.cmp(&a.0.updated_at))
+    });
+    let mut settled = 0usize;
+    for (item, repo, prev) in &to_eval {
+        let key = (repo.clone(), item.number);
+        let outcome = if caches.review_rules.read_blocked(&key, now) {
+            Err(Unsettled::Deferred)
+        } else {
+            evaluate_rule_candidate(client, me, caches, repo, item.number, was_listed(prev), now)
+                .await
+        };
+        match outcome {
+            Ok(eval) => {
+                settled += 1;
+                caches.review_rules.clear_read_failure(&key);
+                caches.rule_verdicts.insert(
+                    key,
+                    CachedVerdict {
+                        updated_at: item.updated_at.clone(),
+                        sources: eval.sources,
+                        head_sha: eval.head_sha.clone(),
+                        rule_review: eval.rule_review,
+                        stale: false,
+                    },
+                );
+                if let (true, Some(ci)) = (eval.rule_review, eval.ci) {
+                    record_rule_candidate(caches, item, repo, &eval.head_sha, ci, known_urls);
+                }
+            }
+            Err(why) => {
+                if matches!(why, Unsettled::ReadFailed) {
+                    caches.review_rules.note_read_failure(key.clone(), now);
+                }
+                let held = match why {
+                    Unsettled::Held(sources) => Some(sources),
+                    _ => None,
+                };
+                // When unsure, show it: a PR that was listed stays listed on
+                // its previous verdict until a new one replaces it.
+                if let Some(prev) = prev {
+                    let mut kept = prev.clone();
+                    kept.stale = true;
+                    if let Some(sources) = held {
+                        // Not evaluated again until `updated_at` or a source
+                        // version changes. Counted in `deferred` only for this
+                        // poll, the one that evaluated it.
+                        kept.updated_at = item.updated_at.clone();
+                        kept.sources = sources;
+                    }
+                    if kept.rule_review {
+                        let ci = caches
+                            .ci_state_cache
+                            .lock()
+                            .unwrap()
+                            .get(&kept.head_sha)
+                            .copied()
+                            .unwrap_or((CiState::Unknown, false));
+                        record_rule_candidate(caches, item, repo, &kept.head_sha, ci, known_urls);
+                    }
+                    caches.rule_verdicts.insert(key, kept);
+                }
+            }
+        }
+    }
+    let deferred = to_eval.len() - settled;
+    caches.review_rules.note_deferred(deferred as u32);
+    debug!(
+        evaluated = settled,
+        deferred, "perri queue: review rule pass"
+    );
 }
 
 /// Returns the state and submitted_at of our most recent review on a PR.
@@ -2001,6 +2618,31 @@ fn cached_head_ref(
         .unwrap_or_default()
 }
 
+/// The PR's base branch, read from the `/pulls/{n}` body `get_pr_head_sha`
+/// already cached. Issues no request; empty when that read never succeeded.
+fn cached_base_ref(
+    body_cache: &Arc<Mutex<HashMap<String, String>>>,
+    repo: &str,
+    number: u64,
+) -> String {
+    #[derive(Deserialize)]
+    struct Base {
+        #[serde(rename = "ref", default)]
+        base_ref: String,
+    }
+    #[derive(Deserialize)]
+    struct Pr {
+        base: Option<Base>,
+    }
+    let url = format!("{}/repos/{repo}/pulls/{number}", api_base());
+    let key = format!("{GITHUB_JSON_ACCEPT}|{url}");
+    let body = body_cache.lock().unwrap().get(&key).cloned();
+    body.and_then(|b| serde_json::from_str::<Pr>(&b).ok())
+        .and_then(|p| p.base)
+        .map(|b| b.base_ref)
+        .unwrap_or_default()
+}
+
 /// Lines added plus deleted, from the `/pulls/{n}` body `get_pr_head_sha`
 /// already cached. Issues no request (the queue's request counts do not
 /// change); `None` when that read never succeeded or GitHub omitted the counts.
@@ -2030,7 +2672,25 @@ async fn get_pr_head_sha(
 ) -> Option<GetPrHeadResult> {
     let url = format!("{}/repos/{repo}/pulls/{number}", api_base());
     let body = etag_get(client, &url, etags, body_cache).await?;
-    let pr: PrDetail = serde_json::from_str(&body).ok()?;
+    parse_pr_head(&body)
+}
+
+/// [`get_pr_head_sha`] for the rule path: a failed read is an error rather
+/// than the last cached body (see [`current_get`]).
+async fn get_pr_head_sha_current(
+    client: &GithubClient,
+    repo: &str,
+    number: u64,
+    etags: &Arc<Mutex<HashMap<String, String>>>,
+    body_cache: &Arc<Mutex<HashMap<String, String>>>,
+) -> Result<GetPrHeadResult, ReadFailure> {
+    let url = format!("{}/repos/{repo}/pulls/{number}", api_base());
+    let body = current_get(client, &url, "pulls", etags, body_cache).await?;
+    parse_pr_head(&body).ok_or(ReadFailure::Unparseable)
+}
+
+fn parse_pr_head(body: &str) -> Option<GetPrHeadResult> {
+    let pr: PrDetail = serde_json::from_str(body).ok()?;
     // Drop the item if the PR is already closed or merged — independent of
     // the GitHub search index, which can lag by a cycle after a merge.
     let is_terminal = pr.state.as_deref() == Some("closed")

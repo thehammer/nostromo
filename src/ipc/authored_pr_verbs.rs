@@ -1,5 +1,5 @@
 //! The hand-off verbs of the author's PR list: preview a message, send it to a
-//! focus, start a session with it, link a PR to a focus.
+//! focus, start a session with it, link a PR to a focus, mark its comments handled.
 //!
 //! The caller (the server) has already checked that the peer is the verified
 //! operator app. Every message is **recomposed here from current facts**; the
@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use crate::data::authored_prs::actions::AuthoredPrActions;
+use crate::data::authored_prs::actions::{Acker, AuthoredPrActions};
 use crate::data::authored_prs::is_tellable_focus;
 use crate::data::authored_prs::snapshot::{AuthoredPr, MAX_NAME};
 use crate::data::authored_prs::wire::{AuthoredPrResult, Done, PreviewOk, PreviewTarget, StartOk};
@@ -258,4 +258,25 @@ pub fn link(
         return AuthoredPrResult::err("unknown_pr");
     }
     AuthoredPrResult::Ok(Done {})
+}
+
+/// The operator's Mark as handled: the PR's current comments and unresolved
+/// threads stop holding it in Needs you. `seen_*` are the counts the app showed.
+/// Reads nothing from GitHub and tells no focus.
+pub fn mark_handled(
+    actions: &AuthoredPrActions,
+    repo: &str,
+    number: u64,
+    seen_new: u32,
+    seen_threads: u32,
+) -> AuthoredPrResult<Done> {
+    match actions.mark_handled(
+        repo,
+        number,
+        Acker::Operator,
+        Some((seen_new, seen_threads)),
+    ) {
+        Ok(_) => AuthoredPrResult::Ok(Done {}),
+        Err(code) => AuthoredPrResult::err(code),
+    }
 }

@@ -405,6 +405,19 @@ async fn day_f13() {
 }
 
 #[tokio::test]
+async fn day_f12b_pr_number_bound() {
+    let s = Source::with_files(|dir| {
+        put(
+            dir,
+            "2026-12-02.json",
+            &fixture_bytes("f12b-pr-number-bound.json"),
+        )
+    })
+    .await;
+    check_golden("day-f12b.json", &s.day_reply("2026-12-02").await, &s);
+}
+
+#[tokio::test]
 async fn day_f18() {
     let s = Source::with_files(|dir| {
         put(
@@ -446,6 +459,7 @@ fn the_wire_directory_holds_exactly_these_goldens() {
         "state-not-set-up.json",
         "state-loading.json",
         "day-f11-spring.json",
+        "day-f12b.json",
         "day-f13.json",
         "day-f18.json",
         "day-reply-unknown.json",

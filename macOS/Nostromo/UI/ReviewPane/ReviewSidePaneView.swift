@@ -166,7 +166,8 @@ final class ReviewSidePaneView: NSView, TerminalPixelSource {
         self.model = model
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.backgroundColor = NSColor(white: 0.11, alpha: 1).cgColor
+        layer?.backgroundColor = nil   // the side pane's own wash (kind .reviewSide) paints it
+        PaneWashView.install(in: self, kind: .reviewSide)
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
         setAccessibilityLabel("Review side pane")

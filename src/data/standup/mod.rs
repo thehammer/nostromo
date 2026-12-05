@@ -12,9 +12,11 @@
 //!
 //! **Nostromo never writes to the folder.** The Teri skill is the only writer.
 //!
-//! The source is one tokio task. Its file reads are small (at most 512 KiB per
-//! changed file, a stat for the rest) and run inline, so a paused-time test
-//! controls every timer.
+//! The source is one tokio task. Each state build (folder listing, a stat per
+//! file, the reads of changed files, the Jira site lookup) runs on a blocking
+//! thread, never on an async worker; the task awaits it, so a paused-time test
+//! still controls every timer (tokio does not auto-advance time while a
+//! blocking task runs).
 
 pub mod central;
 pub mod contract;
@@ -29,17 +31,17 @@ use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use self::contract::ParseCtx;
 use self::day_facts::{derive_today, DayFacts, DerivedDay, StandupDayFacts};
-use self::folder::{FolderCheck, ParseCache, Reader};
+use self::folder::{FolderCheck, ParseCache, ParsedDay, Reader};
 pub use self::send::item_plain_text;
 use self::wire::{
-    DaySummary, ErrorClass, FolderState, StandupDay, StandupOutcome, StandupState, TodayKind,
-    TodayState, MAX_DAYS,
+    ErrorClass, FolderState, StandupDay, StandupOutcome, StandupState, TodayKind, TodayState,
+    MAX_DAYS,
 };
 use crate::data::authored_prs::Clock;
 use crate::data::work::credentials::JiraSite;
@@ -55,6 +57,8 @@ const SAFETY_RESCAN: Duration = Duration::from_secs(5 * 60);
 /// The clock-driven parts (today, derived day state) are re-evaluated at least
 /// this often, so a Mac that slept through midnight catches up.
 const IDLE_WAKE: Duration = Duration::from_secs(60);
+/// At most this many `standup_day_request`s read files at once; the rest wait.
+const MAX_DAY_REQUESTS: usize = 4;
 
 /// What the source needs.
 pub struct StandupDeps {
@@ -81,6 +85,8 @@ struct Inner {
     state: RwLock<StandupState>,
     jira_site: Mutex<JiraSite>,
     reader: Reader,
+    /// Bounds the blocking threads `standup_day_request`s may hold at once.
+    request_slots: Semaphore,
     refresh_tx: mpsc::UnboundedSender<Msg>,
 }
 
@@ -115,6 +121,12 @@ impl StandupHandle {
         let date = folder::parse_name(&format!("{date}.json"))
             .map(|(d, _)| d)
             .ok_or_else(unknown)?;
+        let _slot = self
+            .inner
+            .request_slots
+            .acquire()
+            .await
+            .map_err(|_| WorkError::new("internal", "The stand-up reader stopped"))?;
         let inner = Arc::clone(&self.inner);
         let found = tokio::task::spawn_blocking(move || inner.read_day(date))
             .await
@@ -172,15 +184,22 @@ pub fn spawn(deps: StandupDeps) -> StandupHandle {
         state: RwLock::new(loading_state(central::central_date(&now))),
         jira_site: Mutex::new(jira_site),
         reader: Reader::default(),
+        request_slots: Semaphore::new(MAX_DAY_REQUESTS),
         refresh_tx: refresh_tx.clone(),
     });
     let source = Source {
         inner: Arc::clone(&inner),
         broadcast_tx: broadcast_tx.clone(),
+        builder: Some(Builder {
+            inner: Arc::clone(&inner),
+            facts: Arc::clone(&facts),
+            clock: Arc::clone(&clock),
+            cache: ParseCache::default(),
+            ignored_future: 0,
+        }),
         facts,
         clock,
         debounce: debounce.unwrap_or(DEBOUNCE),
-        cache: ParseCache::default(),
         watch: WatchTarget::default(),
     };
     let supervisor = Arc::clone(&inner);
@@ -289,8 +308,21 @@ struct Source {
     facts: Arc<dyn StandupDayFacts>,
     clock: Arc<dyn Clock>,
     debounce: Duration,
-    cache: ParseCache,
+    /// `None` only while a build runs on a blocking thread.
+    builder: Option<Builder>,
     watch: WatchTarget,
+}
+
+/// What one state build needs. It runs on a blocking thread (it lists the
+/// folder, stats files, reads changed ones and looks up the Jira site), so it
+/// owns its cache and is moved there and back.
+struct Builder {
+    inner: Arc<Inner>,
+    facts: Arc<dyn StandupDayFacts>,
+    clock: Arc<dyn Clock>,
+    cache: ParseCache,
+    /// How many future-dated files the last build ignored (logged on change).
+    ignored_future: usize,
 }
 
 impl Source {
@@ -305,7 +337,7 @@ impl Source {
         let mut last: Option<StandupState> = None;
         let tx = self.inner.refresh_tx.clone();
 
-        self.publish(&mut last, true);
+        self.publish(&mut last, true).await;
         loop {
             let now = Instant::now();
             let due = pending.map(|(first, last)| (last + self.debounce).min(first + MAX_DEBOUNCE));
@@ -369,7 +401,7 @@ impl Source {
                 self.rescan_watch(&tx);
             }
             if evaluate || rescan || force {
-                self.publish(&mut last, force);
+                self.publish(&mut last, force).await;
             }
         }
     }
@@ -403,12 +435,14 @@ impl Source {
     }
 
     /// Rebuild the state and send it if it changed (or `force`).
-    fn publish(&mut self, last: &mut Option<StandupState>, force: bool) {
+    async fn publish(&mut self, last: &mut Option<StandupState>, force: bool) {
         if last.is_none() {
             let tx = self.inner.refresh_tx.clone();
             self.rescan_watch(&tx);
         }
-        let state = self.build();
+        let Some(state) = self.build().await else {
+            return;
+        };
         if !force && last.as_ref() == Some(&state) {
             return;
         }
@@ -425,6 +459,28 @@ impl Source {
         *last = Some(state);
     }
 
+    /// Build the state on a blocking thread.
+    async fn build(&mut self) -> Option<StandupState> {
+        let mut builder = self.builder.take().expect("the builder is returned below");
+        match tokio::task::spawn_blocking(move || {
+            let state = builder.build();
+            (builder, state)
+        })
+        .await
+        {
+            Ok((builder, state)) => {
+                self.builder = Some(builder);
+                Some(state)
+            }
+            // The source task panics too, and its supervisor reports it.
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            // The runtime is shutting down.
+            Err(_) => None,
+        }
+    }
+}
+
+impl Builder {
     fn build(&mut self) -> StandupState {
         let wall = self.clock.now();
         let today = central::central_date(&wall);
@@ -462,6 +518,12 @@ impl Source {
         today: NaiveDate,
     ) {
         let jira_host = self.inner.jira_host();
+        // A file dated after tomorrow (a wrong clock in the generator) takes
+        // no slot among the newest days and is never listed.
+        let horizon = today.succ_opt().unwrap_or(today);
+        let total = files.len();
+        let files: Vec<_> = files.into_iter().filter(|(d, _)| *d <= horizon).collect();
+        self.note_ignored_future(total - files.len());
         // Only the newest days are read or listed: a folder of thousands of
         // files costs no more than one of a year's.
         let files: Vec<_> = files.into_iter().rev().take(MAX_DAYS).collect();
@@ -471,7 +533,7 @@ impl Source {
             .map(|(d, _)| *d)
             .collect();
         self.cache.retain(|d| kept.contains(d));
-        let mut parsed: Vec<StandupDay> = Vec::new();
+        let mut parsed: Vec<ParsedDay> = Vec::new();
         for (date, f) in files.iter() {
             let ctx = ParseCtx {
                 jira_host: jira_host.clone(),
@@ -480,34 +542,32 @@ impl Source {
                     .md
                     .then(|| self.inner.md_path(*date).display().to_string()),
             };
-            let day = match &f.json {
+            parsed.push(match &f.json {
                 Some(key) => self
                     .cache
                     .day(&self.inner.reader, &self.inner.dir, *date, key, &ctx),
-                None => contract::markdown_only(*date, &ctx),
-            };
-            parsed.push(day);
+                None => ParsedDay::new(contract::markdown_only(*date, &ctx)),
+            });
         }
-        state.days = parsed
-            .iter()
-            .map(|d| DaySummary {
-                date: d.date.clone(),
-                outcome: d.outcome,
-                item_count: contract::item_count(d),
-                has_json: d.outcome != StandupOutcome::MarkdownOnly,
-                has_md: d.has_md,
-            })
-            .collect();
+        state.days = parsed.iter().map(|p| p.summary.clone()).collect();
         let today_name = today.to_string();
-        // A report dated after today (a skewed clock) is listed but never the latest.
+        // A report dated after today (tomorrow, at most) is listed but never the latest.
         let newest_ok = parsed
             .iter()
-            .find(|d| d.outcome == StandupOutcome::Ok && d.date <= today_name);
-        state.last_good = newest_ok.map(|d| d.date.clone());
+            .find(|p| p.summary.outcome == StandupOutcome::Ok && p.summary.date <= today_name);
+        state.last_good = newest_ok.map(|p| p.summary.date.clone());
         let todays = parsed
             .iter()
-            .find(|d| d.date == today_name && d.outcome != StandupOutcome::MarkdownOnly);
-        state.latest = todays.or(newest_ok).cloned();
+            .find(|p| p.summary.date == today_name && p.summary.has_json);
+        state.latest = todays.or(newest_ok).map(|p| (*p.day).clone());
+    }
+
+    /// One closed log fact when the number of ignored future-dated files changes.
+    fn note_ignored_future(&mut self, count: usize) {
+        if count != self.ignored_future {
+            self.ignored_future = count;
+            debug!(count, "standup: future-dated files ignored");
+        }
     }
 
     fn today_state(

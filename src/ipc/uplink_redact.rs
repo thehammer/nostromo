@@ -729,6 +729,7 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::AuthoredPrNotifyResult { .. }
         | ServerMsg::AuthoredPrStartSessionResult { .. }
         | ServerMsg::AuthoredPrLinkResult { .. }
+        | ServerMsg::AuthoredPrMarkHandledResult { .. }
         | ServerMsg::AuthoredPrMergeResult { .. }
         | ServerMsg::AuthoredPrs { .. }
         | ServerMsg::PairOffer { .. }

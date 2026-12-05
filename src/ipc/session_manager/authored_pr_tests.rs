@@ -108,6 +108,7 @@ fn failing_pr() -> AuthoredPr {
         new_comments: 0,
         unresolved_threads: 0,
         threads_truncated: false,
+        acknowledged: None,
         owner: owner(OwnerKind::Linked, "alpha"),
         told: None,
         pill: true,

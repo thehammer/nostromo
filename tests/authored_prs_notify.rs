@@ -150,6 +150,7 @@ fn pr() -> AuthoredPr {
         new_comments: 0,
         unresolved_threads: 0,
         threads_truncated: false,
+        acknowledged: None,
         owner: Owner {
             kind: OwnerKind::Linked,
             tag: Some(TAG.into()),
@@ -502,6 +503,9 @@ fn answer_to(verb: &str, frames: &[ServerMsg]) -> Option<(String, Option<String>
             Some((request_id.clone(), code(&flat(result))))
         }
         ("link", ServerMsg::AuthoredPrLinkResult { request_id, result }) => {
+            Some((request_id.clone(), code(&flat(result))))
+        }
+        ("mark_handled", ServerMsg::AuthoredPrMarkHandledResult { request_id, result }) => {
             Some((request_id.clone(), code(&flat(result))))
         }
         _ => None,
@@ -1031,4 +1035,192 @@ async fn starting_a_session_logs_nothing_about_the_pr() {
             "`{spelled}` (the PR, as the new focus is named) reached the log:\n{text_log}"
         );
     }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Mark as handled (`authored_pr_mark_handled`)
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// The PR as the app shows it when it offers Mark as handled: two new comments
+/// and one unresolved thread, still in Needs you.
+fn commented_pr() -> AuthoredPr {
+    AuthoredPr {
+        new_comments: 2,
+        unresolved_threads: 1,
+        ..pr()
+    }
+}
+
+/// Put [`commented_pr`] in the list the verbs see.
+fn show_comments(env: &Env) {
+    env._feed
+        .send(Some(snapshot(vec![commented_pr()])))
+        .expect("the verbs still listen");
+}
+
+fn mark_handled(request_id: &str, new_comments: u32, threads: u32) -> ClientMsg {
+    ClientMsg::AuthoredPrMarkHandled {
+        request_id: request_id.into(),
+        repo: REPO.into(),
+        number: NUMBER,
+        seen_new_comments: new_comments,
+        seen_unresolved_threads: threads,
+    }
+}
+
+/// The answer frame to a mark-as-handled request, as it goes over the wire.
+fn mark_handled_frame(frames: &[ServerMsg]) -> serde_json::Value {
+    let frame = frames
+        .iter()
+        .find(|m| matches!(m, ServerMsg::AuthoredPrMarkHandledResult { .. }))
+        .expect("an answer");
+    serde_json::to_value(frame).unwrap()
+}
+
+#[tokio::test]
+async fn welcome_lists_authored_prs_ack_v1_with_the_hand_off_verbs() {
+    let wired = env_with(true, true).await;
+    let (_a, features) = connect_unix(&wired, None).await;
+    assert!(
+        features.contains(&"authored_prs_ack_v1".to_string()),
+        "{features:?}"
+    );
+
+    let list_only = env_with(true, false).await;
+    let (_b, features) = connect_unix(&list_only, None).await;
+    assert!(
+        !features.contains(&"authored_prs_ack_v1".to_string()),
+        "the list without its verbs: {features:?}"
+    );
+}
+
+#[tokio::test]
+async fn mark_handled_from_a_plain_local_client_is_answered_not_operator_app_and_changes_nothing() {
+    let (log, _guard) = capture_logs();
+    let env = env().await;
+    show_comments(&env);
+    let (mut plain, _) = connect_unix(&env, None).await;
+    let (mut other, _) = connect_unix(&env, Some("cli")).await;
+
+    for who in [&mut plain, &mut other] {
+        send(who, &mark_handled("req-mark", 2, 1)).await;
+        let (request_id, code, frames) = answer_on(who, "mark_handled").await;
+        assert_eq!(request_id, "req-mark");
+        assert_eq!(code.as_deref(), Some("not_operator_app"));
+        assert!(
+            !frames.iter().any(|m| matches!(m, ServerMsg::Error { .. })),
+            "its own frame type, not a generic error: {frames:?}"
+        );
+    }
+
+    assert_nothing_happened(&env).await;
+    assert_refusal_log(&log.text(), "mark_handled", "not_operator_app");
+}
+
+#[tokio::test]
+async fn mark_handled_from_a_tcp_peer_is_answered_requires_secure_connection_and_changes_nothing() {
+    let (log, _guard) = capture_logs();
+    let env = env().await;
+    show_comments(&env);
+    let mut tcp = connect_tcp(&env).await;
+
+    send(&mut tcp, &mark_handled("req-mark", 2, 1)).await;
+    let (request_id, code, frames) = answer_on(&mut tcp, "mark_handled").await;
+
+    assert_eq!(request_id, "req-mark");
+    assert_eq!(code.as_deref(), Some("requires_secure_connection"));
+    assert!(!frames.iter().any(|m| matches!(m, ServerMsg::Error { .. })));
+    assert_nothing_happened(&env).await;
+    // The line names the verb and the code, never the PR, the focus or the counts.
+    assert_refusal_log(&log.text(), "mark_handled", "requires_secure_connection");
+}
+
+#[tokio::test]
+async fn the_operator_app_marking_with_counts_that_are_stale_is_answered_changed_and_nothing_is_written(
+) {
+    let env = env().await;
+    show_comments(&env);
+    let (mut app, _) = connect_unix(&env, Some("mac_app")).await;
+
+    for (new_comments, threads) in [(0, 1), (2, 0), (3, 1), (0, 0)] {
+        send(&mut app, &mark_handled("req-mark", new_comments, threads)).await;
+        let (request_id, code, frames) = answer_on(&mut app, "mark_handled").await;
+
+        assert_eq!(request_id, "req-mark");
+        assert_eq!(code.as_deref(), Some("changed"), "{new_comments}/{threads}");
+        // A code and nothing else.
+        assert_eq!(
+            mark_handled_frame(&frames),
+            serde_json::json!({
+                "type": "authored_pr_mark_handled_result",
+                "request_id": "req-mark",
+                "result": {"status": "err", "value": {"code": "changed"}}
+            })
+        );
+    }
+
+    assert_nothing_happened(&env).await;
+}
+
+#[tokio::test]
+async fn the_operator_app_marking_with_the_counts_it_showed_acknowledges_the_pr_and_tells_no_one() {
+    let (log, _guard) = capture_logs();
+    let env = env().await;
+    show_comments(&env);
+    let (mut app, _) = connect_unix(&env, Some("mac_app")).await;
+
+    send(&mut app, &mark_handled("req-mark", 2, 1)).await;
+    let (request_id, code, frames) = answer_on(&mut app, "mark_handled").await;
+
+    assert_eq!((request_id.as_str(), code), ("req-mark", None));
+    assert_eq!(
+        mark_handled_frame(&frames),
+        serde_json::json!({
+            "type": "authored_pr_mark_handled_result",
+            "request_id": "req-mark",
+            "result": {"status": "ok", "value": {}}
+        })
+    );
+    let entry = env.store.get(&key()).expect("an acknowledgement");
+    let acked = entry.acked.expect("the PR is acknowledged");
+    assert_eq!(serde_json::to_value(acked.by).unwrap(), "operator");
+    assert!(acked.tag.is_none());
+    assert!(entry.told.is_none(), "no told record was written");
+    assert!(entry.link.is_none());
+    // Nobody was told, no session was started, no focus was made.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        sent_to_cli(&env.work).is_empty(),
+        "something reached the focus"
+    );
+    assert!(sent_to_cli(&env.new_folder).is_empty());
+    assert_eq!(env.mgr.lock().unwrap().focus_registry().len(), 1);
+    // And the log says nothing about the PR.
+    let text = log.text();
+    for never in [REPO, "canary-org", "424242", TAG, FOCUS_NAME] {
+        assert!(!text.contains(never), "`{never}` reached the log:\n{text}");
+    }
+}
+
+#[tokio::test]
+async fn the_operator_app_marking_a_pr_that_is_not_listed_is_answered_unknown_pr() {
+    let env = env().await;
+    show_comments(&env);
+    let (mut app, _) = connect_unix(&env, Some("mac_app")).await;
+
+    send(
+        &mut app,
+        &ClientMsg::AuthoredPrMarkHandled {
+            request_id: "req-mark".into(),
+            repo: REPO.into(),
+            number: NUMBER + 1,
+            seen_new_comments: 0,
+            seen_unresolved_threads: 0,
+        },
+    )
+    .await;
+    let (_, code, _) = answer_on(&mut app, "mark_handled").await;
+
+    assert_eq!(code.as_deref(), Some("unknown_pr"));
+    assert_nothing_happened(&env).await;
 }

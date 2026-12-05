@@ -49,14 +49,15 @@ final class DocumentContentView: NSView, NSTextViewDelegate {
         super.init(frame: frameRect)
 
         wantsLayer = true
-        layer?.backgroundColor = NSColor.black.cgColor
+        layer?.backgroundColor = nil   // the pane's PaneWashView paints the body
         appearance = NSAppearance(named: .darkAqua)
 
         textView.isEditable = false
         textView.isSelectable = true
-        textView.drawsBackground = true
-        textView.backgroundColor = .black
+        textView.drawsBackground = false
+        textView.backgroundColor = .clear
         textView.textColor = Theme.fg
+        textView.selectedTextAttributes = Theme.selectionAttributes
         textView.font = NSFont.systemFont(ofSize: 13)
         textView.isRichText = true
         textView.isVerticallyResizable = true
@@ -71,8 +72,8 @@ final class DocumentContentView: NSView, NSTextViewDelegate {
         scrollView.documentView = textView
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
-        scrollView.drawsBackground = true
-        scrollView.backgroundColor = .black
+        scrollView.drawsBackground = false
+        scrollView.backgroundColor = .clear
         scrollView.appearance = NSAppearance(named: .darkAqua)
         scrollView.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .vertical)
         scrollView.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .vertical)

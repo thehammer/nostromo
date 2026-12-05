@@ -11,7 +11,9 @@ use std::path::PathBuf;
 
 use chrono::NaiveDate;
 use nostromo::data::standup::contract::{item_count, parse, ParseCtx, MAX_FILE_BYTES};
-use nostromo::data::standup::wire::{Item, Node, Report, Section, StandupDay, StandupOutcome};
+use nostromo::data::standup::wire::{
+    Item, MalformedCode, Node, Report, Section, StandupDay, StandupOutcome,
+};
 use serde_json::{json, Value};
 
 const JIRA: &str = "example.atlassian.net";
@@ -888,7 +890,65 @@ fn every_malformed_fixture_carries_its_code_and_renders_nothing() {
         );
         assert_eq!(item_count(&d), None, "{file}");
     }
-    assert!(seen >= 11, "expected one fixture per code, saw {seen}");
+    assert!(seen >= 12, "expected one fixture per code, saw {seen}");
+}
+
+/// Exhaustive on purpose: a new `MalformedCode` fails to compile here until it
+/// is given a fixture. `unreadable` is a read failure, never a file's content.
+fn code_needs_fixture(code: MalformedCode) -> bool {
+    match code {
+        MalformedCode::InvalidJson
+        | MalformedCode::MissingField
+        | MalformedCode::WrongType
+        | MalformedCode::DateMismatch
+        | MalformedCode::DuplicateId
+        | MalformedCode::UnknownStatus
+        | MalformedCode::MixedSection
+        | MalformedCode::TooDeep
+        | MalformedCode::BadWindow
+        | MalformedCode::FieldTooLong => true,
+        MalformedCode::Unreadable => false,
+    }
+}
+
+#[test]
+fn every_malformed_code_has_at_least_one_fixture() {
+    let all = [
+        MalformedCode::InvalidJson,
+        MalformedCode::MissingField,
+        MalformedCode::WrongType,
+        MalformedCode::DateMismatch,
+        MalformedCode::DuplicateId,
+        MalformedCode::UnknownStatus,
+        MalformedCode::MixedSection,
+        MalformedCode::TooDeep,
+        MalformedCode::BadWindow,
+        MalformedCode::FieldTooLong,
+        MalformedCode::Unreadable,
+    ];
+    let covered: BTreeSet<String> = manifest()
+        .iter()
+        .filter(|e| e["outcome"] == "malformed")
+        .filter_map(|e| e["malformed_code"].as_str().map(str::to_string))
+        .collect();
+    for code in all {
+        if !code_needs_fixture(code) {
+            continue;
+        }
+        let name = serde_json::to_value(code).unwrap();
+        let name = name.as_str().unwrap();
+        assert!(
+            covered.contains(name),
+            "no fixture for malformed code {name}"
+        );
+    }
+}
+
+#[test]
+fn a_wrong_typed_field_is_wrong_type() {
+    let d = day("f08-wrong-type.json");
+    assert_eq!(d.outcome, StandupOutcome::Malformed);
+    assert_eq!(code_name(&d).as_deref(), Some("wrong_type"));
 }
 
 #[test]
@@ -897,6 +957,38 @@ fn a_newer_schema_version_is_not_rendered() {
     assert_eq!(d.outcome, StandupOutcome::NewerVersion);
     assert!(d.report.is_none());
     assert!(d.malformed_code.is_none());
+}
+
+#[test]
+fn the_version_is_checked_before_anything_else() {
+    // `f09-version-2` is invalid under version 1 in three ways; it is still
+    // `newer_version`, never `malformed`.
+    let v = json_of("f09-version-2.json");
+    assert!(v.get("report_date").is_none());
+    assert!(v["sections"].is_object());
+    let d = day("f09-version-2.json");
+    assert_eq!(d.outcome, StandupOutcome::NewerVersion);
+    assert!(d.malformed_code.is_none());
+    let d = day("f09-version-2-valid.json");
+    assert_eq!(d.outcome, StandupOutcome::NewerVersion);
+}
+
+#[test]
+fn a_pr_number_above_the_bound_or_zero_is_dropped_and_the_item_stays() {
+    let d = day("f12b-pr-number-bound.json");
+    assert_eq!(d.outcome, StandupOutcome::Ok, "{:?}", d.malformed_code);
+    let numbers: Vec<u64> = item(&d, "pr-1").prs.iter().map(|p| p.number).collect();
+    assert_eq!(numbers, vec![99_999_999, 1]);
+
+    let mut v = json_of("f12b-pr-number-bound.json");
+    v["sections"][0]["sections"][0]["items"][0]["prs"] = json!([
+        {"repo": "a/b", "number": 0},
+        {"repo": "a/b", "number": 100_000_000u64},
+        {"repo": "a/b", "number": 99_999_999u64},
+    ]);
+    let d = parse_value("2026-12-02", &v);
+    let numbers: Vec<u64> = item(&d, "pr-1").prs.iter().map(|p| p.number).collect();
+    assert_eq!(numbers, vec![99_999_999]);
 }
 
 #[test]

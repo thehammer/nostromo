@@ -77,13 +77,14 @@ final class CodeContentView: NSView {
         super.init(frame: frameRect)
 
         wantsLayer = true
-        layer?.backgroundColor = NSColor.black.cgColor
+        layer?.backgroundColor = nil   // the pane's PaneWashView paints the body
 
         textView.isEditable                = false
         textView.isSelectable              = true
-        textView.drawsBackground           = true
-        textView.backgroundColor           = .black
+        textView.drawsBackground           = false
+        textView.backgroundColor           = .clear
         textView.textColor                 = Theme.fg
+        textView.selectedTextAttributes = Theme.selectionAttributes
         textView.font                      = Theme.monoFont
         textView.isRichText                = false
         textView.isVerticallyResizable     = true
@@ -96,8 +97,8 @@ final class CodeContentView: NSView {
         scrollView.documentView            = textView
         scrollView.hasVerticalScroller     = true
         scrollView.hasHorizontalScroller   = false
-        scrollView.drawsBackground         = true
-        scrollView.backgroundColor         = .black
+        scrollView.drawsBackground         = false
+        scrollView.backgroundColor         = .clear
         scrollView.appearance              = NSAppearance(named: .darkAqua)
         scrollView.translatesAutoresizingMaskIntoConstraints = false
 
@@ -553,8 +554,9 @@ final class LineNumberRulerView: NSRulerView {
         // tab strip, no caption, no emphasis band" bug — the labels below
         // survive only because they are drawn *after* the fill.
         let fill = rect.intersection(bounds)
-        NSColor.black.setFill()
-        fill.fill()
+        // Erase this ruler's own bounds (never the raw dirty rect) rather than paint black: the pane's wash shows.
+        NSColor.clear.setFill()
+        fill.fill(using: .copy)
 
         let text       = textView.string as NSString
         let visible    = scrollView.contentView.documentVisibleRect

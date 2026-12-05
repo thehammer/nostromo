@@ -1,0 +1,65 @@
+{
+  "type": "standup_day",
+  "request_id": "req-1",
+  "result": {
+    "status": "ok",
+    "value": {
+      "date": "2026-12-02",
+      "outcome": "ok",
+      "has_md": false,
+      "digest": "114af079c94032f1ee4470d050f3ce66ca78fc8f318f0d5049a8a4e5aa7306b5",
+      "report": {
+        "status": "ok",
+        "generated_line": "generated 9:45 am CT",
+        "late": false,
+        "window_line": "Tue 12-1 10:00 am CT → Wed 12-2 10:00 am CT",
+        "date_line": "Wed 12-2",
+        "warnings": [],
+        "sections": [
+          {
+            "path": "carefeed",
+            "level": 1,
+            "title": "Carefeed",
+            "flags": [],
+            "count": 1,
+            "sections": [
+              {
+                "path": "carefeed/prs",
+                "level": 2,
+                "title": "PR numbers",
+                "flags": [],
+                "count": 1,
+                "sections": [],
+                "items": [
+                  {
+                    "id": "pr-1",
+                    "headline": "Synthetic: PR numbers at and beyond the bound.",
+                    "flags": [],
+                    "ticket_line": "referral-monitor#99999999, referral-monitor#1",
+                    "related": [],
+                    "prs": [
+                      {
+                        "repo": "Carefeed/referral-monitor",
+                        "number": 99999999,
+                        "label": "referral-monitor#99999999",
+                        "url": "https://github.com/Carefeed/referral-monitor/pull/99999999"
+                      },
+                      {
+                        "repo": "Carefeed/referral-monitor",
+                        "number": 1,
+                        "label": "referral-monitor#1",
+                        "url": "https://github.com/Carefeed/referral-monitor/pull/1"
+                      }
+                    ],
+                    "details": []
+                  }
+                ]
+              }
+            ],
+            "items": []
+          }
+        ]
+      }
+    }
+  }
+}

@@ -18,7 +18,7 @@ use std::time::SystemTime;
 use chrono::NaiveDate;
 
 use super::contract::{self, ParseCtx, MAX_FILE_BYTES};
-use super::wire::StandupDay;
+use super::wire::{DaySummary, MalformedCode, StandupDay, StandupOutcome};
 
 /// What the folder itself is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,8 +153,33 @@ fn read_bounded(file: File) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// A parsed day and its list entry, computed once per change of the file.
+#[derive(Debug, Clone)]
+pub struct ParsedDay {
+    pub day: Arc<StandupDay>,
+    pub summary: DaySummary,
+}
+
+impl ParsedDay {
+    pub fn new(day: StandupDay) -> Self {
+        let summary = DaySummary {
+            date: day.date.clone(),
+            outcome: day.outcome,
+            item_count: contract::item_count(&day),
+            has_json: day.outcome != StandupOutcome::MarkdownOnly,
+            has_md: day.has_md,
+        };
+        ParsedDay {
+            day: Arc::new(day),
+            summary,
+        }
+    }
+}
+
 /// Parses are cached per date, keyed by the file's fingerprint and the parts
-/// of the context that change the result.
+/// of the context that change the result. A day that could not be read is
+/// never cached: it is tried again on the next build (a `chmod` changes only
+/// the file's ctime, which the fingerprint does not see).
 #[derive(Default)]
 pub struct ParseCache {
     entries: HashMap<NaiveDate, Cached>,
@@ -164,7 +189,7 @@ struct Cached {
     key: FileKey,
     has_md: bool,
     jira_host: Option<String>,
-    day: StandupDay,
+    parsed: ParsedDay,
 }
 
 impl ParseCache {
@@ -176,23 +201,27 @@ impl ParseCache {
         date: NaiveDate,
         key: &FileKey,
         ctx: &ParseCtx,
-    ) -> StandupDay {
+    ) -> ParsedDay {
         if let Some(c) = self.entries.get(&date) {
             if &c.key == key && c.has_md == ctx.has_md && c.jira_host == ctx.jira_host {
-                return c.day.clone();
+                return c.parsed.clone();
             }
         }
-        let day = read_day(reader, dir, date, ctx);
-        self.entries.insert(
-            date,
-            Cached {
-                key: key.clone(),
-                has_md: ctx.has_md,
-                jira_host: ctx.jira_host.clone(),
-                day: day.clone(),
-            },
-        );
-        day
+        let parsed = ParsedDay::new(read_day(reader, dir, date, ctx));
+        if parsed.day.malformed_code == Some(MalformedCode::Unreadable) {
+            self.entries.remove(&date);
+        } else {
+            self.entries.insert(
+                date,
+                Cached {
+                    key: key.clone(),
+                    has_md: ctx.has_md,
+                    jira_host: ctx.jira_host.clone(),
+                    parsed: parsed.clone(),
+                },
+            );
+        }
+        parsed
     }
 
     /// Forget dates that no longer have a JSON file.

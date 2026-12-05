@@ -1,0 +1,14 @@
+[
+  {
+    "login": "teammate-b",
+    "id": 1003,
+    "type": "User",
+    "site_admin": false
+  },
+  {
+    "login": "teammate-z",
+    "id": 1005,
+    "type": "User",
+    "site_admin": false
+  }
+]

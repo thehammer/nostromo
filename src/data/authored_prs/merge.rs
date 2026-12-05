@@ -251,7 +251,7 @@ fn enum_word(s: &str) -> &'static str {
 /// GitHub has not finished computing whether this open PR can merge.
 fn still_computing(live: &RawPr) -> bool {
     !live.is_draft
-        && classify(live, None).lifecycle == Lifecycle::Open
+        && classify(live).lifecycle == Lifecycle::Open
         && (live.mergeable == "UNKNOWN" || live.merge_state_status == "UNKNOWN")
 }
 
@@ -372,7 +372,7 @@ impl AuthoredPrActions {
             }
         };
         // Already waiting in the queue: nothing to send, and nothing to gate.
-        if live.is_in_merge_queue && classify(&live, None).lifecycle == Lifecycle::Open {
+        if live.is_in_merge_queue && classify(&live).lifecycle == Lifecycle::Open {
             audit.via = "queue";
             return refuse("already_queued");
         }
@@ -393,7 +393,7 @@ impl AuthoredPrActions {
         let via = live.merge_via().ok_or("queue_unknown")?;
         // The queue decision was made for the live base branch: it must be the
         // one the row showed, or the person confirmed something else.
-        if classify(&live, None).base_ref != row.base_ref {
+        if classify(&live).base_ref != row.base_ref {
             audit.via = via_word(via);
             return refuse("via_changed");
         }
@@ -547,7 +547,7 @@ impl AuthoredPrActions {
 
 /// The rules GitHub's own answer must meet, in the order their codes are given.
 fn check_live_state(live: &RawPr) -> Result<(), &'static str> {
-    let c = classify(live, None);
+    let c = classify(live);
     if c.lifecycle != Lifecycle::Open {
         return refuse("not_open");
     }

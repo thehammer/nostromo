@@ -1,0 +1,30 @@
+[
+  {
+    "id": 5001,
+    "user": {
+      "login": "carefeed-ci[bot]",
+      "id": 9001,
+      "type": "Bot",
+      "site_admin": false
+    },
+    "state": "APPROVED",
+    "commit_id": "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+    "body": "",
+    "submitted_at": "2026-06-07T10:01:00Z",
+    "author_association": "MEMBER"
+  },
+  {
+    "id": 5002,
+    "user": {
+      "login": "operator-me",
+      "id": 1001,
+      "type": "User",
+      "site_admin": false
+    },
+    "state": "APPROVED",
+    "commit_id": "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+    "body": "",
+    "submitted_at": "2026-06-07T10:02:00Z",
+    "author_association": "MEMBER"
+  }
+]

@@ -49,6 +49,7 @@ fn seeded_queue_snapshot() -> PrQueueSnapshot {
         }],
         stale: false,
         error: None,
+        review_rules: Default::default(),
     }
 }
 
