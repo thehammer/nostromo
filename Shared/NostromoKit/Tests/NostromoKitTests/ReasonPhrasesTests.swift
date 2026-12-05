@@ -137,4 +137,11 @@ final class ReasonPhrasesTests: XCTestCase {
     func testDetailsStayOnTheHost() {
         XCTAssertEqual(ReasonPhrases.detailsStayOn("kobe"), "Details stay on kobe.")
     }
+
+    func testWaitingForApprovalPhrases() {
+        XCTAssertEqual(ReasonPhrases.waitingForApproval(count: 1), "Waiting for approval")
+        XCTAssertEqual(ReasonPhrases.waitingForApproval(count: 3), "3 approvals waiting")
+        XCTAssertEqual(ReasonPhrases.sessionOnHostWaiting(host: "kobe", count: 1), "A session on kobe is waiting for approval")
+        XCTAssertEqual(ReasonPhrases.sessionOnHostWaiting(host: "kobe", count: 2), "A session on kobe has 2 approvals waiting")
+    }
 }

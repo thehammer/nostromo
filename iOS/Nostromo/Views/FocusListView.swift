@@ -95,7 +95,9 @@ struct FocusListView: View {
                 label: label,
                 secondary: secondary,
                 state: session?.state,
-                alive: session?.alive
+                alive: session?.alive,
+                waitingForApproval: store.approvalCount(host: section.host.isPrimary ? nil : section.host.name,
+                                                        tag: meta.tag)
             )
             .listRowInsets(EdgeInsets(
                 top: 6, leading: indented ? 32 : 16, bottom: 6, trailing: 16
@@ -198,6 +200,8 @@ private struct FocusRow: View {
     let secondary: String?
     let state:     SessionState?
     let alive:     Bool?
+    /// Held permission requests (the Mac's count, not the session state); 0 = none.
+    var waitingForApproval: Int = 0
 
     var body: some View {
         HStack(spacing: 12) {
@@ -206,6 +210,12 @@ private struct FocusRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(label)
                     .font(.headline)
+                if waitingForApproval > 0 {
+                    Text(ReasonPhrases.waitingForApproval(count: waitingForApproval))
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                }
                 if let secondary {
                     Text(secondary)
                         .font(.caption)
@@ -223,6 +233,9 @@ private struct FocusRow: View {
             }
         }
         .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel([label, waitingForApproval > 0 ? ReasonPhrases.waitingForApproval(count: waitingForApproval) : nil,
+                             secondary].compactMap { $0 }.joined(separator: ". "))
     }
 
     @ViewBuilder
