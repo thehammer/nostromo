@@ -545,6 +545,14 @@ final class OfferCardRig {
     func shiftClick() { click([.shift]) }
     func commandClick() { click([.command]) }
 
+    /// The card refuses every further gesture while its start waits for the daemon's answer, and refuses a run of
+    /// an offer this app already ran. A test that needs a second run answers the first with a refusal: that ends the
+    /// wait without making the offer "already run" (the card then shows the daemon's reason until the next gesture).
+    func releasePendingStart() {
+        guard let request = sent.lastOfferRequest else { return XCTFail("harness: no offered start is waiting") }
+        runs.daemonRefuses(requestId: request.clientRequestId, code: "offer_too_new")
+    }
+
     // MARK: Reading
 
     /// Every label a person can see on the card now.

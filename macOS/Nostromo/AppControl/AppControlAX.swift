@@ -35,14 +35,14 @@ enum AppControlAX {
     static func isWithheldRoot(_ view: NSView) -> Bool {
         view is StagingDrawerView || view is StagingConfirmContentView || view is ReviewSidePaneView
             || view is RunOutputView || view is RunCardRedactedView || view is CommandRunIconView
-            || view is CommandOfferOutcomeView
+            || view is CommandOfferOutcomeView || view is CommandOfferHintBubbleView
     }
 
     /// Whether `view` is left out of app-control's reads altogether, with no placeholder: a card's outcome
-    /// container (`CommandOfferOutcomeView`). A fixed entry that appears only once something happened would
+    /// container (`CommandOfferOutcomeView`) and its hint bubble (`CommandOfferHintBubbleView`). A fixed entry that appears only once something happened would
     /// itself tell an agent that its offer was acted on; absent always, it tells nothing. (A QA build reads it.)
     static func isOmitted(_ view: NSView, allowsSynthetic: Bool = SyntheticInputGate.allowsSynthetic) -> Bool {
-        !allowsSynthetic && view is CommandOfferOutcomeView
+        !allowsSynthetic && (view is CommandOfferOutcomeView || view is CommandOfferHintBubbleView)
     }
 
     /// The one fixed entry a withheld region reads as.
@@ -50,7 +50,8 @@ enum AppControlAX {
         var current: NSView? = view
         while let v = current {
             if v is ReviewSidePaneView { return reviewPaneHiddenText }
-            if v is RunOutputView || v is RunCardRedactedView || v is CommandRunIconView || v is CommandOfferOutcomeView {
+            if v is RunOutputView || v is RunCardRedactedView || v is CommandRunIconView || v is CommandOfferOutcomeView
+                || v is CommandOfferHintBubbleView {
                 return runOutputHiddenText
             }
             current = v.superview
