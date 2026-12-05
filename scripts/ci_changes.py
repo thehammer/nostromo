@@ -1,33 +1,56 @@
 #!/usr/bin/env python3
-"""Decide which CI job groups a pull request's changed paths can affect.
+"""Decide which PR-check job groups a pull request's changed paths can affect.
 
     git diff -z --name-only --no-renames HEAD^1 HEAD | python3 scripts/ci_changes.py
-    # prints exactly two lines:  swift=true|false  then  code=true|false
+    # prints exactly four lines, in this order:
+    #   mac=true|false  kit=true|false  ios=true|false  code=true|false
 
-Used by the `changes` job in `.github/workflows/ci.yml`. Two independent gates:
+Used by the `changes` job in `.github/workflows/ci.yml`. Four independent gates:
 
-  * `swift` gates the Swift jobs (Mac app tests + compile gate, NostromoKit tests,
-    iOS simulator build). They are skipped only when this is `false`.
+  * `mac` gates the Mac app shards (and their aggregate `Swift tests (Mac app)`).
+  * `kit` gates `Swift tests (NostromoKit)`.
+  * `ios` gates `iOS simulator build`.
   * `code` gates the Rust jobs (fmt, clippy, tests) and `Python tooling tests`.
-    They are skipped only when this is `false`.
+
+A gated job is skipped only when its output is `false`.
 
 Default-run by construction: a path is skippable only if it matches the short
 allow-lists below, and a gate runs its jobs when ANY changed path is not
 skippable for it. An unknown path, a malformed path or an empty list all mean
-"run". Any internal error prints `swift=true` and `code=true`. Adding a new
-top-level directory therefore never silently skips the Mac compile gate or the
-Rust tests.
+"run". Any internal error prints all four as `true`. Adding a new top-level
+directory therefore never silently skips the Mac compile gate or the Rust tests.
 
-Paths that cannot be read by a Swift build or test (`swift=false` when ALL
+Paths that no Swift group reads (all of mac, kit and ios are `false` when ALL
 changed paths are in this set):
   * `docs/**` and `.claude/**`
   * `src/**`, `build.rs`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`
   * `tests/**/*.rs` outside `tests/fixtures/` (Swift tests read the fixtures)
 
-`src/**` became skippable once the Swift tests that read Rust sources were
-ported into Rust tests (`tests/swift_rust_source_guards.rs`); the drift guard in
-`tests/ci_policy/test_ci_changes.py` fails if a Swift source starts reading
-`src/` again. `tests/fixtures/**` stays non-skippable: Swift tests read it.
+Per-group app-area rules, on top of that list (prefix matching is case-sensitive
+and needs the slash: `ios/x`, `iOSX/y`, `macOSfoo` and a bare `iOS` are unknown):
+  * `mac` skips `iOS/**`, except the files a Mac test reads by path
+    (`_MAC_READS_FROM_IOS`).
+  * `kit` skips `macOS/**` and `iOS/**`, except the files a Kit test reads by path
+    (`_KIT_READS_FROM_APPS`).
+  * `ios` skips `macOS/**` (`_IOS_READS_FROM_MAC` is empty).
+`Shared/**` is never skippable: it is compiled into every target. Neither Xcode
+project references anything outside its own directory except
+`../Shared/NostromoKit`, and the iOS hosted tests read no repo files.
+
+The one cross-area read that cannot be a carve-out is the quota-gate scan over
+`iOS/**/*.swift`; it was ported to `tests/ios_policy/test_ios_no_quota_gate_wire_verb.py`
+(Python, runs for every change), so an iOS-only change does not need the Mac shards.
+
+Truth table (changed paths -> mac kit ios code):
+  macOS/Nostromo/UI/X.swift + docs/a.md          T F F T
+  iOS/Nostromo/Views/ActGrantSheet.swift         F F T T
+  macOS/Nostromo/A.swift + iOS/Nostromo/B.swift  T F T T
+  Shared/NostromoKit/Sources/.../Wire.swift      T T T T
+  src/lib.rs (Rust only)                         F F F T
+  docs/ci.md (docs only)                         F F F F
+  iOS/Nostromo/Views/PerriView.swift             T F T T   (Mac test reads it)
+  macOS/Nostromo/UI/MotherJobGrouping.swift      T T F T   (Kit test reads it)
+  empty list, malformed paths                    T T T T
 
 Paths that cannot be read by a Rust or Python test (`code=false` when ALL
 changed paths are in this set):
@@ -37,8 +60,8 @@ changed paths are in this set):
 Nothing else: not `README.md`, not `scripts/`, not tests, not workflows.
 
 `tests/ci_policy/test_ci_changes.py` scans the Swift sources and the Rust and
-Python tests and fails if one starts reading a path an allow-list skips, so the
-lists cannot drift out from under the tests.
+Python tests and fails if one starts reading a path an allow-list skips for the
+reading file's own group, so the lists cannot drift out from under the tests.
 
 Pass `--no-renames` to git: a rename is then two paths (old and new), so moving a
 file out of `macOS/` into `docs/` still counts the deleted `macOS/` path.
@@ -55,6 +78,13 @@ _SWIFT_SKIPPABLE_FILES = frozenset(
 )
 _FIXTURES_PREFIX = "tests/fixtures/"
 
+# A Swift test in one area that reads a file of another area by path keeps that exact file
+# non-skippable for the reading group. tests/ci_policy/test_ci_changes.py (drift guard) fails if a
+# new cross-area read appears.
+_MAC_READS_FROM_IOS = frozenset(("iOS/Nostromo/Views/PerriView.swift",))  # PaneContentViewForEachIdentityTests
+_KIT_READS_FROM_APPS = frozenset(("macOS/Nostromo/UI/MotherJobGrouping.swift",))  # QueueStateGroupsTests
+_IOS_READS_FROM_MAC = frozenset()
+
 # Not read by any Rust or Python test.
 _CODE_SKIPPABLE_PREFIXES = ("docs/", ".claude/")
 # Docs that Rust tests read (include/read_to_string of these paths): never skippable.
@@ -67,11 +97,24 @@ def parse_nul_separated(data):
     return [p for p in text.split("\0") if p != ""]
 
 
+def mac_jobs_needed(paths):
+    """True unless every path is provably irrelevant to the Mac shards."""
+    return _needed(paths, _mac_skippable)
+
+
+def kit_jobs_needed(paths):
+    """True unless every path is provably irrelevant to the NostromoKit tests."""
+    return _needed(paths, _kit_skippable)
+
+
+def ios_jobs_needed(paths):
+    """True unless every path is provably irrelevant to the iOS simulator build."""
+    return _needed(paths, _ios_skippable)
+
+
 def swift_jobs_needed(paths):
-    """True unless every path is provably irrelevant to the Swift jobs."""
-    if not paths:
-        return True
-    return not all(_swift_skippable(p) for p in paths)
+    """True unless every path is provably irrelevant to every Swift job."""
+    return mac_jobs_needed(paths) or kit_jobs_needed(paths) or ios_jobs_needed(paths)
 
 
 def code_jobs_needed(paths):
@@ -79,6 +122,12 @@ def code_jobs_needed(paths):
     if not paths:
         return True
     return not all(_code_skippable(p) for p in paths)
+
+
+def _needed(paths, skippable):
+    if not paths:
+        return True
+    return not all(skippable(p) for p in paths)
 
 
 def _is_plain_repo_path(path):
@@ -102,6 +151,30 @@ def _swift_skippable(path):
     return False
 
 
+def _mac_skippable(path):
+    if not _is_plain_repo_path(path):
+        return False
+    return _swift_skippable(path) or (
+        path.startswith("iOS/") and path not in _MAC_READS_FROM_IOS
+    )
+
+
+def _kit_skippable(path):
+    if not _is_plain_repo_path(path):
+        return False
+    return _swift_skippable(path) or (
+        path.startswith(("macOS/", "iOS/")) and path not in _KIT_READS_FROM_APPS
+    )
+
+
+def _ios_skippable(path):
+    if not _is_plain_repo_path(path):
+        return False
+    return _swift_skippable(path) or (
+        path.startswith("macOS/") and path not in _IOS_READS_FROM_MAC
+    )
+
+
 def _code_skippable(path):
     if not _is_plain_repo_path(path):
         return False
@@ -113,12 +186,14 @@ def _code_skippable(path):
 def main():
     try:
         paths = parse_nul_separated(sys.stdin.buffer.read())
-        swift = swift_jobs_needed(paths)
+        mac = mac_jobs_needed(paths)
+        kit = kit_jobs_needed(paths)
+        ios = ios_jobs_needed(paths)
         code = code_jobs_needed(paths)
     except Exception:  # fail safe: run everything
-        swift = code = True
-    print("swift=%s" % ("true" if swift else "false"))
-    print("code=%s" % ("true" if code else "false"))
+        mac = kit = ios = code = True
+    for name, value in (("mac", mac), ("kit", kit), ("ios", ios), ("code", code)):
+        print("%s=%s" % (name, "true" if value else "false"))
     return 0
 
 

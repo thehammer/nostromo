@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Decide the verdict of the `Swift tests (Mac app)` aggregate check.
 
-    scripts/ci_mac_aggregate.py --swift <true|false|...> --shards-result <result> \
+    scripts/ci_mac_aggregate.py --mac <true|false|...> --shards-result <result> \
         [--reports DIR] [--config macOS/ci/mac-shards.json]
 
 Fails (exit 1) unless the Mac test shards verifiably ran and passed:
 
-* `--swift false` (the path classifier proved nothing Swift changed): success as long as no
+* `--mac false` (the path classifier proved nothing the Mac shards read changed): success as long as no
   shard job failed or was cancelled, as the single job did before the split.
 * anything else: every shard job must have `success` (failure, cancelled and skipped
   all fail; a skipped required check counts as passing on GitHub, so it must be turned
@@ -27,17 +27,17 @@ DEFAULT_CONFIG = os.path.join(REPO_ROOT, "macOS", "ci", "mac-shards.json")
 SHARD_COUNT = 3
 
 
-def decide(swift, shards_result, reports, expected_min_executed):
+def decide(mac, shards_result, reports, expected_min_executed):
     """(ok, [reasons]). `reports` is {shard number: report dict}."""
-    if swift == "false":
+    if mac == "false":
         # The shards start but skip their steps, so they report success; a shard that failed
         # anyway (checkout, runner setup) must still fail this check, as the single job did.
         if shards_result not in ("success", "skipped"):
-            return False, ["swift=false but the shard jobs result is %r" % shards_result]
-        return True, ["swift=false: no Swift paths changed, nothing to aggregate"]
+            return False, ["mac=false but the shard jobs result is %r" % shards_result]
+        return True, ["mac=false: no Mac-relevant paths changed, nothing to aggregate"]
     problems = []
-    if swift != "true":
-        problems.append("path classifier output is %r, expected 'true' or 'false'" % swift)
+    if mac != "true":
+        problems.append("path classifier output is %r, expected 'true' or 'false'" % mac)
     if shards_result != "success":
         problems.append("shard jobs result is %r, expected 'success'" % shards_result)
     for n in range(1, SHARD_COUNT + 1):
@@ -78,7 +78,7 @@ def load_reports(directory):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--swift", required=True)
+    parser.add_argument("--mac", required=True)
     parser.add_argument("--shards-result", required=True)
     parser.add_argument("--reports", default="shard-reports")
     parser.add_argument("--config", default=DEFAULT_CONFIG)
@@ -90,7 +90,7 @@ def main(argv=None):
     except (OSError, ValueError, KeyError) as err:
         print("Swift tests (Mac app): cannot read inputs: %s" % err, file=sys.stderr)
         return 1
-    ok, reasons = decide(args.swift, args.shards_result, reports, floor)
+    ok, reasons = decide(args.mac, args.shards_result, reports, floor)
     for reason in reasons:
         print(("ok: " if ok else "FAIL: ") + reason)
     return 0 if ok else 1

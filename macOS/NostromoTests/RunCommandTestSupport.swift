@@ -796,3 +796,43 @@ extension RunCommandTestCase {
         XCTAssertEqual(NSApp.currentEvent?.windowNumber, event.windowNumber, file: file, line: line)
     }
 }
+
+// MARK: - Pressing the real person-only buttons
+
+extension RunCommandTestCase {
+    /// Presses `button` the way another process's Accessibility press (`AXPress`) does with VoiceOver off: the
+    /// button's own `accessibilityPerformPress`, with no event of its own, while the last event the app handled
+    /// (`NSApp.currentEvent`) is still a person's.
+    ///
+    /// That is the defect the person-only buttons guard against. `recentEvent` (default: a fresh, unmarked click
+    /// in the button's window) is made genuinely current first: it is posted to the application and dequeued with
+    /// `nextEvent`, which is how AppKit sets `currentEvent` before it calls an accessibility action. A control
+    /// that reads `NSApp.currentEvent` would take it for a person's gesture on the button; when the default event is
+    /// used, and no app-control request is running, the helper checks exactly that, so a test built on it cannot
+    /// pass for the wrong reason (it would fail against code that reads `NSApp.currentEvent`).
+    func pressThroughAccessibility(_ button: PersonPressButton, recentEvent: NSEvent? = nil,
+                                   file: StaticString = #filePath, line: UInt = #line) {
+        guard let window = button.window else { return XCTFail("harness: the button has no window", file: file, line: line) }
+        makeCurrent(recentEvent ?? RunEvents.human(in: window), file: file, line: line)
+        if recentEvent == nil, SyntheticInputGate.depth == 0 {
+            XCTAssertTrue(TerminalInputGuard.allowsControl(event: NSApp.currentEvent, control: button,
+                                                           voiceOverEnabled: { false }, allowsSynthetic: { false }),
+                          "harness: the event left current must look like a person's gesture on the button",
+                          file: file, line: line)
+        }
+        _ = button.accessibilityPerformPress()
+    }
+
+    /// A person clicks `button`: the mouse event the action fires under, as AppKit's `mouseDown` hands it.
+    func personClicks(_ button: PersonPressButton, file: StaticString = #filePath, line: UInt = #line) {
+        guard let window = button.window else { return XCTFail("harness: the button has no window", file: file, line: line) }
+        button.whileHandling(RunEvents.human(in: window)) { button.performClick(nil) }
+    }
+
+    /// Code (not a person) calls `performClick` on `button` while `recent` is what `NSApp.currentEvent` holds.
+    func programmaticClick(_ button: PersonPressButton, whileCurrentIs recent: NSEvent,
+                           file: StaticString = #filePath, line: UInt = #line) {
+        makeCurrent(recent, file: file, line: line)
+        button.performClick(nil)
+    }
+}

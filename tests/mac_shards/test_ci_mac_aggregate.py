@@ -1,7 +1,7 @@
 """Behavioural tests for `scripts/ci_mac_aggregate.py`, the verdict of the
 `Swift tests (Mac app)` aggregate check.
 
-Contract: only `--swift false`, or `--swift true` with every shard job `success`
+Contract: only `--mac false`, or `--mac true` with every shard job `success`
 and good reports from all three shards, passes. A skipped shard job MUST fail
 (GitHub treats a skipped required check as passing).
 
@@ -36,32 +36,32 @@ def good_reports(per_shard=40):
 
 
 class DecideMatrixTests(unittest.TestCase):
-    SWIFT = ("true", "false", "", "other")
+    MAC = ("true", "false", "", "other")
     RESULTS = ("success", "failure", "cancelled", "skipped")
 
-    def test_only_swift_false_or_true_with_success_and_good_reports_passes(self):
-        for swift in self.SWIFT:
+    def test_only_mac_false_or_true_with_success_and_good_reports_passes(self):
+        for mac in self.MAC:
             for result in self.RESULTS:
-                with self.subTest(swift=swift, shards_result=result):
-                    ok, reasons = agg.decide(swift, result, good_reports(), FLOOR)
-                    expected = (swift == "false" and result in ("success", "skipped")) or (
-                        swift == "true" and result == "success")
+                with self.subTest(mac=mac, shards_result=result):
+                    ok, reasons = agg.decide(mac, result, good_reports(), FLOOR)
+                    expected = (mac == "false" and result in ("success", "skipped")) or (
+                        mac == "true" and result == "success")
                     self.assertEqual(ok, expected, reasons)
                     self.assertTrue(reasons)
 
-    def test_swift_false_passes_without_any_reports_when_shards_did_not_fail(self):
+    def test_mac_false_passes_without_any_reports_when_shards_did_not_fail(self):
         for result in ("success", "skipped"):
             with self.subTest(shards_result=result):
                 ok, _ = agg.decide("false", result, {}, FLOOR)
                 self.assertTrue(ok)
 
-    def test_swift_false_still_fails_when_a_shard_failed_or_was_cancelled(self):
+    def test_mac_false_still_fails_when_a_shard_failed_or_was_cancelled(self):
         for result in ("failure", "cancelled"):
             with self.subTest(shards_result=result):
                 ok, _ = agg.decide("false", result, {}, FLOOR)
                 self.assertFalse(ok)
 
-    def test_skipped_shards_with_swift_true_fail_even_with_good_reports(self):
+    def test_skipped_shards_with_mac_true_fail_even_with_good_reports(self):
         ok, reasons = agg.decide("true", "skipped", good_reports(), FLOOR)
         self.assertFalse(ok)
         self.assertTrue(any("skipped" in r for r in reasons), reasons)
@@ -138,9 +138,9 @@ class MainCliTests(unittest.TestCase):
             json.dump({"shard": shard, "executed": executed, "failures": failures,
                        "constraint_cases_passed": 1 if shard == 1 else 0}, f)
 
-    def run_main(self, swift, result, reports=None, config=None):
+    def run_main(self, mac, result, reports=None, config=None):
         argv = [
-            "--swift", swift, "--shards-result", result,
+            "--mac", mac, "--shards-result", result,
             "--reports", reports or self.reports, "--config", config or self.config,
         ]
         out, err = io.StringIO(), io.StringIO()
@@ -158,11 +158,17 @@ class MainCliTests(unittest.TestCase):
             self.write_report(n, nested=True)
         self.assertEqual(self.run_main("true", "success")[0], 0)
 
-    def test_exit_0_for_swift_false_with_no_reports_dir(self):
+    def test_the_old_swift_argument_is_an_argparse_error(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+            agg.main(["--swift", "true", "--shards-result", "success"])
+        self.assertEqual(raised.exception.code, 2)
+
+    def test_exit_0_for_mac_false_with_no_reports_dir(self):
         code, _, _ = self.run_main("false", "skipped", reports=os.path.join(self.tmp, "nope"))
         self.assertEqual(code, 0)
 
-    def test_exit_1_when_shards_skipped_with_swift_true(self):
+    def test_exit_1_when_shards_skipped_with_mac_true(self):
         for n in (1, 2, 3):
             self.write_report(n)
         code, out, _ = self.run_main("true", "skipped")
@@ -174,7 +180,7 @@ class MainCliTests(unittest.TestCase):
         self.write_report(2)
         self.assertEqual(self.run_main("true", "success")[0], 1)
 
-    def test_exit_1_when_reports_dir_is_absent_and_swift_true(self):
+    def test_exit_1_when_reports_dir_is_absent_and_mac_true(self):
         code, _, _ = self.run_main("true", "success", reports=os.path.join(self.tmp, "nope"))
         self.assertEqual(code, 1)
 
@@ -189,7 +195,7 @@ class MainCliTests(unittest.TestCase):
             self.write_report(n, executed=10)
         self.assertEqual(self.run_main("true", "success")[0], 1)
 
-    def test_exit_1_when_config_is_unreadable_even_for_swift_false(self):
+    def test_exit_1_when_config_is_unreadable_even_for_mac_false(self):
         code, _, err = self.run_main("false", "success", config=os.path.join(self.tmp, "missing.json"))
         self.assertEqual(code, 1)
         self.assertTrue(err)
