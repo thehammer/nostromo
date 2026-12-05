@@ -52,11 +52,11 @@ final class MergedQueueScopeTests: XCTestCase {
     private func rows(primaryJobs: [MotherJob] = [], primarySessions: [SessionInfo] = [],
                       hostedJobs: [String: [MotherJob]] = [:], hostedSessions: [String: [SessionInfo]] = [:],
                       egress: [String: HostEgress]? = nil,
-                      decisions: [String: [HostedDecision]] = [:], approvals: [String: [String: Int]] = [:],
+                      decisions: [String: [HostedDecision]] = [:], approvals: [String: [String: Int]] = [:], labels: [String: [String: String]] = [:],
                       scope: HostScope? = nil, hosts: [HostEntry]? = nil) -> [MergedQueueRow] {
         MergedQueue.rows(primaryJobs: primaryJobs, primarySessions: primarySessions, hostedJobs: hostedJobs,
                          hostedSessions: hostedSessions, egress: egress ?? self.egress, primaryName: primary,
-                         hostedDecisions: decisions, approvalCounts: approvals, scope: scope,
+                         hostedDecisions: decisions, approvalCounts: approvals, focusLabels: labels, scope: scope,
                          hosts: hosts ?? self.hosts, now: now)
     }
 
@@ -230,9 +230,9 @@ final class MergedQueueScopeTests: XCTestCase {
         let result = rows(approvals: ["studio": ["t-two": 2, "t-zero": 0, "t-negative": -1, "t-one": 1]])
 
         XCTAssertEqual(result.count, 2)
-        let two = try XCTUnwrap(result.first { $0.text == ReasonPhrases.approvalLine(count: 2) })
-        let one = try XCTUnwrap(result.first { $0.text == ReasonPhrases.approvalLine(count: 1) })
-        XCTAssertNotEqual(two.text, one.text, "The row says how many")
+        let two = try XCTUnwrap(result.first { $0.tag == "t-two" })
+        let one = try XCTUnwrap(result.first { $0.tag == "t-one" })
+        XCTAssertNotEqual(two.statusLine, one.statusLine, "The row says how many")
         for row in [two, one] {
             XCTAssertEqual(row.kind, .approval)
             XCTAssertEqual(row.host, "studio")
@@ -247,10 +247,18 @@ final class MergedQueueScopeTests: XCTestCase {
         XCTAssertTrue(rows(approvals: ["studio": ["a": 0, "b": 0]]).isEmpty)
     }
 
-    func testThePrimarysApprovalCountsAreNotRows() {
-        XCTAssertTrue(rows(approvals: ["": ["cody-1": 3]]).isEmpty, "The empty host name is the primary's own")
-        let mixed = rows(approvals: ["": ["cody-1": 3], "studio": ["cody-1": 1]])
-        XCTAssertEqual(mixed.map(\.host), ["studio"])
+    func testThePrimarysApprovalCountsAreRowsWithNoHost() throws {
+        let mixed = rows(approvals: ["": ["cody-1": 3], "studio": ["cody-1": 1]], labels: ["": ["cody-1": "Cody"]])
+        XCTAssertEqual(Set(mixed.map(\.host)), [nil, "studio"])
+        let own = try XCTUnwrap(mixed.first { $0.host == nil })
+        XCTAssertEqual(own.text, "Cody")
+        XCTAssertEqual(own.statusLine, "3 approvals waiting on Sendai")
+        XCTAssertEqual(own.id, "|approval|cody-1")
+    }
+
+    func testAScopeThatExcludesThePrimaryExcludesItsApprovalRow() {
+        let result = rows(approvals: ["": ["cody-1": 1], "studio": ["cody-1": 1]], scope: .host("studio"))
+        XCTAssertEqual(result.map(\.host), ["studio"])
     }
 
     func testTheSameTagOnTwoHostsGivesTwoApprovalRowsWithDistinctIds() {

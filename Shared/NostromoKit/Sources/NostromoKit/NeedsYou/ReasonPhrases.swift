@@ -85,6 +85,16 @@ public enum ReasonPhrases {
         "\(agentFallback) has \(count) \(count == 1 ? "request" : "requests") waiting"
     }
 
+    /// A focus's words on the Sessions tab and the Queue's approval row: `Waiting for approval`, or a count.
+    public static func waitingForApproval(count: Int) -> String {
+        count == 1 ? "Waiting for approval" : "\(count) approvals waiting"
+    }
+
+    /// A work host's approval row: no focus is named, only the host.
+    public static func sessionOnHostWaiting(host: String, count: Int) -> String {
+        count == 1 ? "A session on \(host) is waiting for approval" : "A session on \(host) has \(count) approvals waiting"
+    }
+
     /// What a row says when only the Mac can answer it. The phone answers nothing (B10).
     public static let answerOnYourMac = "Answer it on your Mac"
 

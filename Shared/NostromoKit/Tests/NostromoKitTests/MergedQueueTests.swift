@@ -212,4 +212,46 @@ final class MergedQueueTests: XCTestCase {
         let result = rows(primaryJobs: [job("x")], primarySessions: [session("x")])
         XCTAssertEqual(Set(result.map(\.id)), ["|job|x", "|session|x"])
     }
+
+    // MARK: - Approval rows name the focus (device approvals slice 0)
+
+    private func approvalRows(_ counts: [String: [String: Int]], labels: [String: [String: String]] = [:],
+                              egress: [String: HostEgress] = ["kobe": .personal]) -> [MergedQueueRow] {
+        MergedQueue.rows(primaryJobs: [], primarySessions: [], hostedJobs: [:], hostedSessions: [:],
+                         egress: egress, primaryName: "Sendai", approvalCounts: counts, focusLabels: labels)
+    }
+
+    func testAPersonalSatellitesApprovalRowIsTheFocusLabelWithAStatusLine() throws {
+        let row = try XCTUnwrap(approvalRows(["kobe": ["f-1": 1]], labels: ["kobe": ["f-1": "Cody · app"]]).first)
+        XCTAssertEqual(row.text, "Cody · app")
+        XCTAssertEqual(row.statusLine, "Waiting for approval on kobe")
+        XCTAssertEqual(row.footnote, "Answer it on your Mac")
+        XCTAssertEqual(row.tag, "f-1")
+    }
+
+    func testTwoApprovalsSayTwo() throws {
+        let row = try XCTUnwrap(approvalRows(["kobe": ["f-1": 2]]).first)
+        XCTAssertEqual(row.statusLine, "2 approvals waiting on kobe")
+    }
+
+    func testAnUnknownLabelFallsBackToTheFixedPhrase() throws {
+        let row = try XCTUnwrap(approvalRows(["kobe": ["f-1": 1]]).first)
+        XCTAssertEqual(row.text, ReasonPhrases.agentFallback)
+    }
+
+    func testAZeroCountMakesNoRow() {
+        XCTAssertTrue(approvalRows(["kobe": ["f-1": 0], "": ["f-2": 0]]).isEmpty)
+    }
+
+    func testAWorkHostsApprovalRowNeverContainsTheLabel() throws {
+        let marker = "SECRET-LABEL-7731"
+        let row = try XCTUnwrap(approvalRows(["kobe": ["f-secret": 1]], labels: ["kobe": ["f-secret": marker]],
+                                             egress: ["kobe": .work]).first)
+        XCTAssertEqual(row.text, "A session on kobe is waiting for approval")
+        XCTAssertNil(row.tag)
+        let fields = [row.id, row.text, row.statusLine, row.footnote, row.hostBadge].compactMap { $0 }
+        XCTAssertFalse(fields.contains { $0.contains(marker) || $0.contains("f-secret") })
+        let two = try XCTUnwrap(approvalRows(["kobe": ["f-secret": 2]], egress: ["kobe": .work]).first)
+        XCTAssertEqual(two.text, "A session on kobe has 2 approvals waiting")
+    }
 }
