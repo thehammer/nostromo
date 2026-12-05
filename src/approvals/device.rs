@@ -564,6 +564,20 @@ mod tests {
     }
 
     #[test]
+    fn a_marker_that_spans_a_line_continuation_is_seen_after_the_join() {
+        // `ecs_connect` is no program name the list knows: only the guard's marker
+        // sees it, and only once the continuation is joined.
+        assert_eq!(
+            only(&bash("ecs_con\\\nnect --cluster c")),
+            Some(DenyOnly::RemoteCommand)
+        );
+        assert_eq!(
+            only(&bash("aws ecs \\\n  execute-command --cluster c")),
+            Some(DenyOnly::RemoteCommand)
+        );
+    }
+
+    #[test]
     fn hidden_characters_are_deny_only() {
         for c in ['\u{202E}', '\u{200B}', '\u{00A0}', '\u{0007}', '\u{3000}'] {
             let req = bash(&format!("echo a{c}b"));
