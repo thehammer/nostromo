@@ -41,7 +41,13 @@ final class PaneContentModel: ObservableObject {
     /// Opens a URL in the default browser. Injected so tests can see the call.
     var openExternalURL: (URL) -> Void = PaneContentView.openInDefaultBrowser
     /// This pane's described-interface renderer state (created on first use).
-    lazy var describedInterface = DescribedInterfaceModel()
+    @MainActor var describedInterface: DescribedInterfaceModel {
+        if let existing = describedInterfaceStorage { return existing }
+        let created = DescribedInterfaceModel()
+        describedInterfaceStorage = created
+        return created
+    }
+    private var describedInterfaceStorage: DescribedInterfaceModel?
     /// Called once per version the described interface drew: `(version, errors)`.
     var onDescribedInterfaceDrawn: ((UInt64, Int) -> Void)?
 }
