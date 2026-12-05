@@ -1164,6 +1164,64 @@ mod tests {
         }
     }
 
+    /// Device approvals (the card, the approvals gate, the switch) never reach the
+    /// push engine: its intake takes five frame types and ignores everything else,
+    /// and no device approval verb is a push verb.
+    #[test]
+    fn no_device_approval_frame_is_ingested_or_dispatched_by_the_push_engine() {
+        use crate::approvals::device::{ApprovalsGate, DeviceApprovalCardWire};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = pc("http://127.0.0.1:9", dir.path());
+        let engine =
+            PushEngine::new(Arc::new(move || cfg.clone()), "local".into(), None).expect("engine");
+        let card: DeviceApprovalCardWire = serde_json::from_value(serde_json::json!({
+            "card_id": "c".repeat(43), "stall_id": "s".repeat(16), "nonce": "n".repeat(22),
+            "card_digest": "d".repeat(43), "agent": {"name": "Cody"}, "tool_name": "Bash",
+            "display_name": "Bash", "tool_kind": "bash", "mcp": null,
+            "display": {"lines": [], "invisible_count": 0, "non_ascii_count": 0, "unparsed": false},
+            "text_omitted": false, "cwd": null, "reason_kind": "other", "description": null,
+            "preview": null, "created_at_ms": 1, "deadline_at_ms": 2, "deny_only": null
+        }))
+        .unwrap();
+        let frames = [
+            ServerMsg::SessionApprovalCard {
+                tag: "t".into(),
+                host: None,
+                card,
+            },
+            ServerMsg::SessionDeviceGate {
+                tag: "t".into(),
+                host: None,
+                open: true,
+                approvals: Some(ApprovalsGate::Open),
+            },
+            ServerMsg::DeviceApprovalsState {
+                request_id: None,
+                enabled: true,
+                error: None,
+            },
+        ];
+        for frame in frames {
+            assert!(!engine.ingest(frame, Utc::now()));
+        }
+        let (tx, _rx) = mpsc::unbounded_channel();
+        for msg in [
+            ClientMsg::DeviceApprovalsGet {
+                request_id: "r".into(),
+            },
+            ClientMsg::DeviceApprovalsSet {
+                request_id: "r".into(),
+                enabled: true,
+                operator_nonce: None,
+            },
+        ] {
+            assert_eq!(
+                engine.dispatch(&msg, PeerTrust::Paired, Some("d1"), &tx),
+                Dispatched::NotHandled
+            );
+        }
+    }
+
     /// The text kept for a decision goes with the decision: not only at the next plan, but at once,
     /// so a flood of requests cannot grow the text map between plans.
     #[test]
