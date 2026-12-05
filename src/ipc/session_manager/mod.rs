@@ -62,6 +62,7 @@ use super::orphans::{
 use super::pane_registry::{
     PaneContentProvider, PaneRegistry, PerriStateProvider, TrackerFrameProvider,
 };
+use crate::ipc::device_sharing::{MarkCode, MarkReason};
 use super::peer::{
     in_work_send, is_huey_agent, is_teri_or_fred_agent, registry_path_beside, SensitiveTags,
 };
@@ -1366,7 +1367,15 @@ impl SessionManager {
             || in_work_send()
             || self.restrictions.contains_key(&tag)
         {
-            self.sensitive.mark_tag(&tag);
+            let code = if is_teri_or_fred_agent(&agent_name) || is_huey_agent(&agent_name) {
+                MarkCode::BuiltInAgent
+            } else if self.restrictions.contains_key(&tag) {
+                MarkCode::Restricted
+            } else {
+                MarkCode::WorkItem
+            };
+            self.sensitive
+                .mark_tag_for(&tag, MarkReason::new(code, chrono::Utc::now()));
         }
 
         if let Some(existing) = self.sessions.get(&tag) {
@@ -1892,7 +1901,8 @@ impl SessionManager {
         // Text sent during a work-item send is that item's content: the
         // session it lands in is sensitive before the text is written.
         if in_work_send() {
-            self.sensitive.mark_tag(tag);
+            self.sensitive
+                .mark_tag_for(tag, MarkReason::new(MarkCode::WorkItem, chrono::Utc::now()));
         }
         let session = self
             .sessions
@@ -3081,7 +3091,10 @@ impl SessionManager {
             .iter()
             .filter(|f| is_teri_or_fred_agent(&f.agent_name) || is_huey_agent(&f.agent_name))
         {
-            self.sensitive.mark_tag(&focus.tag);
+            self.sensitive.mark_tag_for(
+                &focus.tag,
+                MarkReason::new(MarkCode::BuiltInAgent, chrono::Utc::now()),
+            );
         }
     }
 
@@ -3324,7 +3337,10 @@ impl SessionManager {
     pub fn add_or_update_focus(&mut self, meta: FocusMeta) -> Vec<FocusMeta> {
         self.mark_teri_fred_focuses(std::slice::from_ref(&meta));
         if in_work_send() {
-            self.sensitive.mark_tag(&meta.tag);
+            self.sensitive.mark_tag_for(
+                &meta.tag,
+                MarkReason::new(MarkCode::WorkItem, chrono::Utc::now()),
+            );
         }
         // This is the only way a focus enters the registry other than a Mac
         // push, so it is where a daemon-created tag earns its eviction

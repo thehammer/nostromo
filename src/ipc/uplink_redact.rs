@@ -762,6 +762,8 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::SessionDeviceGate { .. }
         | ServerMsg::FocusDevicePresence { .. }
         | ServerMsg::FocusDeviceGates { .. }
+        | ServerMsg::DeviceSharingResult { .. }
+        | ServerMsg::DeviceSharingState { .. }
         | ServerMsg::Hosts { .. }
         | ServerMsg::HostUnavailable { .. }
         | ServerMsg::Gap { .. }

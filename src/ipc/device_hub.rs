@@ -37,9 +37,22 @@ pub struct HubCell {
     relay: OnceLock<Arc<UplinkRelay>>,
     /// The push engine, on a primary that has `[push]` configured (W13).
     push: OnceLock<Arc<crate::push::PushEngine>>,
+    /// The Mac app's device-sharing verbs and state (see `sharing_hub`).
+    sharing: OnceLock<Arc<super::sharing_hub::SharingHub>>,
 }
 
 impl HubCell {
+    pub fn sharing(&self) -> Option<&Arc<super::sharing_hub::SharingHub>> {
+        self.sharing.get()
+    }
+
+    pub fn set_sharing(
+        &self,
+        sharing: Arc<super::sharing_hub::SharingHub>,
+    ) -> Result<(), Arc<super::sharing_hub::SharingHub>> {
+        self.sharing.set(sharing)
+    }
+
     pub fn get(&self) -> Option<&Arc<DeviceHub>> {
         self.hub.get()
     }

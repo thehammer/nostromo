@@ -594,7 +594,13 @@ async fn resolve_org(org: Option<String>, cwd: Option<&Path>) -> Option<String> 
 fn register_sensitivity(mgr: &SessionManager, tag: &str, caller: Option<&str>, has_context: bool) {
     let sensitive = mgr.sensitive_tags();
     if has_context || caller.is_some_and(|c| sensitive.tag_is_sensitive(c)) {
-        sensitive.mark_tag(tag);
+        sensitive.mark_tag_for(
+            tag,
+            crate::ipc::device_sharing::MarkReason::new(
+                crate::ipc::device_sharing::MarkCode::Seeded,
+                chrono::Utc::now(),
+            ),
+        );
     }
     if caller.is_some_and(|c| sensitive.is_network_driven(c)) {
         sensitive.mark_network_driven(tag);

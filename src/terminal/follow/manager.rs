@@ -35,6 +35,7 @@ use tokio::sync::{mpsc, Notify};
 use tracing::debug;
 
 use super::deliver::deliver_lines;
+use crate::ipc::device_sharing::{MarkCode, MarkReason};
 use super::{
     deliver, deliver_snapshot_in, screen_snapshot, Decision, Delivery, DeliveryKind,
     DeliveryPolicy, LineAssembler, PauseReason,
@@ -438,6 +439,8 @@ struct Follow {
     /// The terminal is a remote (ECS) shell: whatever text of it reaches the
     /// follower marks it sensitive for good (see [`FollowManager::inject_notice`]).
     is_remote: bool,
+    /// The remote shell's environment name, from this Mac's targets config.
+    env: Option<String>,
     /// Keeps the follower sensitive while it follows a remote shell, so even
     /// its notices are named as a sensitive focus's; released when the follow
     /// is dropped. Text delivered from the shell outlasts it, which is what
@@ -831,6 +834,7 @@ impl FollowManager {
                 terminal_tag: info.tag.clone(),
                 pane,
                 is_remote,
+                env: info.target.as_ref().map(|t| t.environment.clone()),
                 _hold: hold,
                 mode,
             };
@@ -1078,7 +1082,8 @@ impl FollowManager {
         // A remote (ECS) screen also stays in the reader's transcript after the
         // follow ends, so it marks the reader for good, before the text is returned.
         if follow.is_remote || self.sensitive.tag_is_sensitive(&follow.terminal_tag) {
-            self.sensitive.mark_tag(follower_tag);
+            self.sensitive
+                .mark_tag_for(follower_tag, self.follow_reason(follow, true));
         }
         self.audit(AuditEvent::ScreenRead {
             terminal_id: terminal_id.to_string(),
@@ -1151,7 +1156,16 @@ impl FollowManager {
         // for good, before the text is written (redacted production text must
         // not reach a network peer through the recipient's later turns).
         if info.kind == TerminalKind::Ecs || self.sensitive.tag_is_sensitive(&info.tag) {
-            self.sensitive.mark_tag(target_tag);
+            let reason = if info.kind == TerminalKind::Ecs {
+                MarkReason::remote_shell(
+                    info.target.as_ref().map(|t| t.environment.clone()),
+                    chrono::Utc::now(),
+                )
+            } else {
+                MarkReason::new(MarkCode::Propagated, chrono::Utc::now())
+                    .with_from_remote_shell(self.sensitive.shows_remote_shell(&info.tag))
+            };
+            self.sensitive.mark_tag_for(target_tag, reason);
         }
         self.sink
             .inject(
@@ -1542,7 +1556,8 @@ impl FollowManager {
         let has_output = output.is_some();
         if (follow.is_remote && has_output) || self.sensitive.tag_is_sensitive(&follow.terminal_tag)
         {
-            self.sensitive.mark_tag(&follow.follower);
+            self.sensitive
+                .mark_tag_for(&follow.follower, self.follow_reason(follow, has_output));
         }
         match self.sink.inject(&follow.follower, &text, terminal_id) {
             Ok(()) => true,
@@ -1590,6 +1605,19 @@ impl FollowManager {
             }
         }
         state
+    }
+
+    /// Why a follower is marked by text from `follow`'s terminal: remote-shell
+    /// output (`has_output` on a remote terminal), else text of a sensitive
+    /// focus's terminal, which may itself have shown a remote shell.
+    fn follow_reason(&self, follow: &Follow, has_output: bool) -> MarkReason {
+        let now = chrono::Utc::now();
+        if follow.is_remote && has_output {
+            MarkReason::remote_shell(follow.env.clone(), now)
+        } else {
+            MarkReason::new(MarkCode::Propagated, now)
+                .with_from_remote_shell(self.sensitive.shows_remote_shell(&follow.terminal_tag))
+        }
     }
 
     fn audit_tag(&self, tag: &str) -> String {

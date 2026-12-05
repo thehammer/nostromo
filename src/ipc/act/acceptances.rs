@@ -297,6 +297,15 @@ impl AcceptanceStore {
         self.save()
     }
 
+    /// Is any device accepted here right now (not withdrawn, listed by the
+    /// latest roster under its pinned key)?
+    pub fn any_accepted(&self) -> bool {
+        self.file
+            .accepted
+            .iter()
+            .any(|r| self.live_record(&r.device_id).is_some())
+    }
+
     fn live_record(&self, device_id: &str) -> Option<&Record> {
         let rec = self
             .file

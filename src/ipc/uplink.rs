@@ -42,6 +42,7 @@ use crate::ipc::peer::{
     outbound, outbound_for_personal_host, redact_for_uplink_metadata, withheld_msg, PeerTrust,
     SensitiveTags,
 };
+use crate::ipc::device_sharing::KeptWire;
 use crate::ipc::protocol::{
     AttachRefusal, ClientMsg, HelloRole, ServerMsg, Topic, PROTOCOL_VERSION,
 };
@@ -200,6 +201,31 @@ impl PhiScope {
     /// holds, and which is not PHI-scoped.
     pub fn is_known(&self, tag: &str) -> bool {
         self.known.contains(tag)
+    }
+
+    /// The configured repo a focus is protected by, for the operator's state
+    /// frame; `None` when it is not PHI-scoped. A name, never content.
+    pub fn protected_repo(&self, meta: &crate::ipc::protocol::FocusMeta) -> Option<String> {
+        if !self.meta_is_phi(meta) {
+            return None;
+        }
+        let mut names: Vec<String> = Vec::new();
+        if let Some(p) = &meta.project_path {
+            names.extend(p.split(['/', '\\']).filter(|c| !c.is_empty()).map(norm));
+            if let Some(g) = self.gitdir(p) {
+                names.extend(g.split(['/', '\\']).filter(|c| !c.is_empty()).map(norm));
+            }
+        }
+        names.extend(meta.project_name.iter().map(|n| norm(n)));
+        self.repos
+            .iter()
+            .find(|r| {
+                names
+                    .iter()
+                    .any(|n| n == *r || n.starts_with(&format!("{r}-")) || n.starts_with(&format!("{r}.")))
+            })
+            .cloned()
+            .or_else(|| Some("protected".to_string()))
     }
 
     /// Is this tag's focus PHI-scoped, by what the registry says? Unlike
@@ -496,8 +522,40 @@ impl Forwarder {
         self.shape(msg)
     }
 
+    /// Built-in focuses (Teri, Fred, Huey, Mother, Perri, the picks session)
+    /// are not sessions a device lists: the frames that list focuses or
+    /// sessions lose them, and one that announces a built-in is dropped. Here,
+    /// before the frame is stamped and checked, and **not** in `redact_frame`:
+    /// the primary's ingest check runs that filter too, and would reject the
+    /// whole list of an older satellite that still sends them.
+    fn without_built_ins(msg: ServerMsg) -> Option<ServerMsg> {
+        use crate::ipc::peer::is_builtin_focus as builtin;
+        Some(match msg {
+            ServerMsg::FocusListResp { mut focuses, host } => {
+                focuses.retain(|f| !builtin(&f.tag, &f.agent_name));
+                ServerMsg::FocusListResp { focuses, host }
+            }
+            ServerMsg::FocusRegistryUpdated { mut focuses, host } => {
+                focuses.retain(|f| !builtin(&f.tag, &f.agent_name));
+                ServerMsg::FocusRegistryUpdated { focuses, host }
+            }
+            ServerMsg::FocusCreated { meta, host } => {
+                if builtin(&meta.tag, &meta.agent_name) {
+                    return None;
+                }
+                ServerMsg::FocusCreated { meta, host }
+            }
+            ServerMsg::SessionListResp { mut sessions, host } => {
+                sessions.retain(|s| !builtin(&s.tag, &s.agent_name));
+                ServerMsg::SessionListResp { sessions, host }
+            }
+            other => other,
+        })
+    }
+
     fn shape(&self, msg: ServerMsg) -> Option<ServerMsg> {
         server_msg_host(&msg)?;
+        let msg = Self::without_built_ins(msg)?;
         if let Some(topics) = &self.publish_topics {
             if !message_matches_topics(&msg, topics) {
                 return None;
@@ -524,6 +582,7 @@ impl Forwarder {
         if self.egress != Egress::Personal {
             return None;
         }
+        let msg = Self::without_built_ins(msg)?;
         let msg = self.phi.strip(msg)?;
         // A routed attach is a chat: no pane content.
         if matches!(msg, ServerMsg::PaneContent { .. }) {
@@ -569,11 +628,38 @@ impl Forwarder {
     /// filtering (and could not pass it: the focus it names is the one being
     /// refused). `None` on a host that answers no routed reads.
     pub fn attach_refusal(&self, tag: &str, reason: AttachRefusal) -> Option<ServerMsg> {
+        self.attach_refusal_kept(tag, reason, None)
+    }
+
+    fn attach_refusal_kept(
+        &self,
+        tag: &str,
+        reason: AttachRefusal,
+        kept: Option<KeptWire>,
+    ) -> Option<ServerMsg> {
         (self.egress == Egress::Personal).then(|| ServerMsg::SessionAttachRefused {
             tag: tag.to_string(),
             host: Some(self.host.clone()),
             reason,
+            kept,
         })
+    }
+
+    /// The refusal for a routed attach of `tag` that [`Self::attach_allowed`]
+    /// said no to: `stays_on_host`, with why when a device may be told. A
+    /// protected repo or a built-in gets none.
+    pub fn stays_on_host_refusal(&self, tag: &str) -> Option<ServerMsg> {
+        let kept = if !self.phi.tag_is_shareable(tag) {
+            None
+        } else if !self.share_transcripts {
+            Some(KeptWire {
+                reason: "host_not_sharing".to_string(),
+                shareable: false,
+            })
+        } else {
+            self.tags.device_access(tag, "").kept_wire()
+        };
+        self.attach_refusal_kept(tag, AttachRefusal::StaysOnHost, kept)
     }
 
     /// May a transcript of `tag` be served right now? Not when this host does
@@ -763,6 +849,16 @@ pub struct UplinkRelay {
     acceptances: Mutex<Acceptances>,
     /// Runs the device actions the primary forwards (see `ipc::act::executor`).
     executor: std::sync::OnceLock<Arc<ActExecutor>>,
+    /// What the uplink publishes under, for the operator's sharing state.
+    facts: std::sync::OnceLock<UplinkFacts>,
+}
+
+/// The uplink's fixed settings, read by the sharing state frame.
+#[derive(Debug, Clone)]
+pub struct UplinkFacts {
+    pub egress: Egress,
+    pub share_transcripts: bool,
+    pub phi_repos: Vec<String>,
 }
 
 /// `FocusDevicePresence` for `tag`: the names of the devices present on it.
@@ -791,8 +887,32 @@ struct Acceptances {
 }
 
 impl UplinkRelay {
+    pub fn uplink_facts(&self) -> Option<&UplinkFacts> {
+        self.facts.get()
+    }
+
+    pub fn set_uplink_facts(&self, facts: UplinkFacts) {
+        let _ = self.facts.set(facts);
+    }
+
+    /// Is the uplink connected to the primary now?
+    pub fn is_up(&self) -> bool {
+        self.state.lock().unwrap().up.is_some()
+    }
+
+    /// Is any device accepted on this Mac (see `AcceptanceStore::any_accepted`)?
+    pub fn any_device_accepted(&self) -> bool {
+        self.acceptances
+            .lock()
+            .unwrap()
+            .store
+            .as_ref()
+            .is_some_and(|s| s.any_accepted())
+    }
+
     pub fn new(local: SatelliteAdmin) -> Arc<Self> {
         Arc::new(Self {
+            facts: std::sync::OnceLock::new(),
             local,
             state: Mutex::new(RelayState::default()),
             acceptances: Mutex::new(Acceptances::default()),
@@ -904,8 +1024,10 @@ impl UplinkRelay {
                 closed: closed.clone(),
             });
         }
+        // A switch that could not be saved is in effect now but will not
+        // survive a restart: say so, so the Mac does not show it as kept.
         match saved {
-            Ok(()) | Err(AcceptError::NotSaved) => Ok(closed),
+            Ok(()) => Ok(closed),
             Err(e) => Err(e.reason()),
         }
     }
@@ -1578,11 +1700,17 @@ fn spawn_with_clock(env: Env, clock: Clock) {
             return;
         }
     };
+    env.relay.set_uplink_facts(UplinkFacts {
+        egress: env.setup.uplink.egress,
+        share_transcripts: env.setup.uplink.share_transcripts,
+        phi_repos: env.setup.phi_repos.clone(),
+    });
+    // The uplink alone judges sessions by what the owner's devices may see.
     let forwarder = Forwarder::new(
         env.setup.host.clone(),
         env.setup.uplink.egress,
         host_key,
-        env.sensitive.clone(),
+        env.sensitive.for_devices(),
         env.setup.phi_repos.clone(),
         env.setup.uplink.publish_topics.clone(),
     )
@@ -1623,6 +1751,11 @@ fn spawn_with_clock(env: Env, clock: Clock) {
             filter_task(rx, Arc::clone(&shared), dispatch.clone())
         }
     }));
+    tokio::spawn(sharing_republish_task(
+        Arc::clone(&shared),
+        env.sensitive.subscribe_changes(),
+        env.dispatch.clone(),
+    ));
     let live = Liveness::new(clock, env.timings.watchdog_slack);
     tokio::spawn(watchdog(
         Arc::clone(&live),
@@ -1630,6 +1763,35 @@ fn spawn_with_clock(env: Env, clock: Clock) {
         env.timings.watchdog_slack,
     ));
     tokio::spawn(connection_loop(env, shared, live));
+}
+
+/// When what a device may see changes (the setting, a Share or Keep, a new
+/// mark), the primary's view of this host is made current again: every retained
+/// frame is judged against the registry as it now is and sent. The focus list
+/// among them replaces the primary's, so the focus is listed once, under its
+/// real tag after a Share and under an opaque id after a Keep.
+async fn sharing_republish_task(
+    shared: Arc<Mutex<Shared>>,
+    mut changes: tokio::sync::watch::Receiver<u64>,
+    dispatch: LocalDispatch,
+) {
+    while changes.changed().await.is_ok() {
+        // Coalesce a burst of changes into one republish.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        changes.borrow_and_update();
+        let registry = dispatch.focus_registry();
+        let mut sh = lock_shared(&shared);
+        sh.forwarder.refresh_registry(&registry);
+        let frames = sh.replay();
+        if let Some(p) = &sh.publish {
+            for msg in frames {
+                if p.try_send(UplinkFrame::Publish { msg }).is_err() {
+                    note_dropped("a republished frame (the uplink's queue is full)");
+                    break;
+                }
+            }
+        }
+    }
 }
 
 async fn filter_task(
@@ -2442,7 +2604,7 @@ fn handle_request_from(
             if routed.live.contains_key(&id) {
                 routed.close(&env.dispatch, &id);
             }
-            if let Some(msg) = refuse_attach(shared, tag, AttachRefusal::StaysOnHost) {
+            if let Some(msg) = lock_shared(shared).forwarder.stays_on_host_refusal(tag) {
                 let _ = out.try_send(UplinkFrame::Reply { id, msg });
             }
             return;
@@ -2558,6 +2720,7 @@ async fn serve_routed(read: RoutedRead) {
             })
         });
     let started = tokio::time::Instant::now();
+    let mut changes = lock_shared(&shared).forwarder.tags().subscribe_changes();
     // An attach is checked on a timer too, so a focus that turns sensitive
     // while its session is idle stops being served within a tick.
     let mut recheck =
@@ -2578,6 +2741,9 @@ async fn serve_routed(read: RoutedRead) {
                     None => break,
                 },
                 _ = recheck.tick() => None,
+                // A sharing change (a keep, a new mark, the setting) is looked at
+                // at once, not at the next tick.
+                _ = changes.changed() => None,
             }
         } else {
             let left = ROUTED_TTL.saturating_sub(started.elapsed());
@@ -2595,8 +2761,7 @@ async fn serve_routed(read: RoutedRead) {
             let withdrawn = {
                 let mut sh = lock_shared(&shared);
                 sh.forwarder.refresh_registry(&registry);
-                (!sh.forwarder.attach_allowed(tag))
-                    .then(|| sh.forwarder.attach_refusal(tag, AttachRefusal::StaysOnHost))
+                (!sh.forwarder.attach_allowed(tag)).then(|| sh.forwarder.stays_on_host_refusal(tag))
             };
             if let Some(refusal) = withdrawn {
                 if let Some(msg) = refusal {
@@ -3810,7 +3975,7 @@ mod tests {
         );
         // The refusal names the host and focus; a work host answers nothing.
         match f.attach_refusal("cody-b", AttachRefusal::StaysOnHost) {
-            Some(ServerMsg::SessionAttachRefused { tag, host, reason }) => assert_eq!(
+            Some(ServerMsg::SessionAttachRefused { tag, host, reason, .. }) => assert_eq!(
                 (tag.as_str(), host.as_deref(), reason),
                 ("cody-b", Some("kobe"), AttachRefusal::StaysOnHost)
             ),
@@ -5160,6 +5325,7 @@ mod tests {
                     tag: t,
                     host,
                     reason,
+                    ..
                 } => {
                     assert_eq!(
                         (t.as_str(), host.as_deref(), reason),

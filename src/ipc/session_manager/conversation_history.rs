@@ -4,6 +4,7 @@
 //! Nothing here logs a title, label, path, branch or prompt: ids and fixed
 //! words only.
 
+use crate::ipc::device_sharing::{MarkCode, MarkReason};
 use super::{load_id_store, save_id, SessionManager};
 use crate::conversations::list::{self, status_now};
 use crate::conversations::store::{ConversationEntry, MetaUpdate, Snapshot, SpawnNote};
@@ -807,7 +808,9 @@ impl SessionManager {
         // The live registry is asked too: the entry's flag can lag it, so the
         // entry is marked here as well.
         if entry.sensitive || self.sensitive.focus_is_sensitive(&entry.tag, &entry.agent) {
-            self.sensitive.mark_tag(new_tag);
+            let reason = MarkReason::new(MarkCode::ResumedSensitive, chrono::Utc::now())
+                .with_from_remote_shell(self.sensitive.shows_remote_shell(&entry.tag));
+            self.sensitive.mark_tag_for(new_tag, reason);
             self.conversations.mark_sensitive(sid, now_ms());
         }
         // The tracker board follows the conversation: the old focus's binding

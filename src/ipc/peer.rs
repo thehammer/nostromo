@@ -25,6 +25,10 @@ use std::sync::{Arc, RwLock};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use super::device_sharing::{
+    device_access, record_reason, AccessInput, DeviceAccess, MarkCode, MarkReason,
+    SharingAuditEvent, SharingChoices, SharingSetting,
+};
 use super::protocol::{
     ClientMsg, FocusMeta, PaneContentWire, ServerMsg, TaskOutputOutcome, TaskStopOutcome, Topic,
 };
@@ -115,6 +119,9 @@ impl PeerTrust {
     }
 }
 
+mod sharing;
+pub use sharing::SharingView;
+
 // ── sensitive tags ────────────────────────────────────────────────────────────
 
 /// Is `name` one of the agents whose sessions hold mail/calendar/todo tools?
@@ -144,8 +151,40 @@ pub fn is_perri_agent(name: &str) -> bool {
     bare.eq_ignore_ascii_case("perri")
 }
 
+/// Is the focus `tag` running `agent` one of the built-in focuses: Teri, Fred,
+/// Huey, Mother, Perri, or the picks session? They are never listed to a
+/// paired device as sessions (their own tabs stay).
+///
+/// The rule, which the Swift app copies: the tag is one of `fred`, `teri`,
+/// `huey`, `huey-run`, `teri-picks`, `mother`, `perri` (case-insensitive,
+/// trimmed), **or** the bare agent name (trimmed, case-insensitive, after the
+/// last `:` plugin qualifier) is one of `fred`, `teri`, `huey`, `mother`,
+/// `perri`.
+pub fn is_builtin_focus(tag: &str, agent: &str) -> bool {
+    const TAGS: [&str; 7] = [
+        "fred",
+        "teri",
+        "huey",
+        "huey-run",
+        "teri-picks",
+        "mother",
+        "perri",
+    ];
+    const AGENTS: [&str; 5] = ["fred", "teri", "huey", "mother", "perri"];
+    let tag = tag.trim();
+    let bare = agent.trim().rsplit(':').next().unwrap_or("").trim();
+    TAGS.iter().any(|t| tag.eq_ignore_ascii_case(t))
+        || AGENTS.iter().any(|a| bare.eq_ignore_ascii_case(a))
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Registered {
+    /// Why each registered tag was marked (closed codes and times, never text).
+    /// Older daemons ignore the field.
+    #[serde(default)]
+    reasons: BTreeMap<String, Vec<MarkReason>>,
+    #[serde(skip)]
+    sharing: SharingState,
     /// Each registered tag with the random opaque id shown to network peers in
     /// its place. Random rather than derived from the tag, so the id of a
     /// short slug (a Jira key) cannot be recomputed from a guess.
@@ -204,6 +243,32 @@ pub struct SensitiveTags {
     inner: Arc<RwLock<Registered>>,
     path: Option<Arc<PathBuf>>,
     writer: RegistryWriter,
+    /// Bumped on every change to what a device may see.
+    changes: Arc<tokio::sync::watch::Sender<u64>>,
+    /// A view for the uplink: sensitivity answers "withheld from devices".
+    devices: bool,
+}
+
+/// The sharing setting and the operator's choices. Under the registry's lock,
+/// so a mark and a re-keep are one step.
+#[derive(Default)]
+struct SharingState {
+    setting: SharingSetting,
+    choices: SharingChoices,
+    path: Option<PathBuf>,
+    writer: Option<RegistryWriter>,
+    audit: Option<Arc<crate::terminal::audit::AuditLog>>,
+    /// The choices file could not be read, or a sentinel says a keep was lost.
+    unreadable: bool,
+    /// The last write of the choices failed.
+    save_failed: bool,
+}
+
+/// Why a share or keep did not take effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SharingError {
+    NotOverridable,
+    NotSaved,
 }
 
 /// A tag held sensitive (see [`SensitiveTags::hold_sensitive`]); released on drop.
@@ -221,6 +286,8 @@ impl Drop for SensitiveHold {
                 registered.held.remove(&self.tag);
             }
         }
+        drop(registered);
+        self.tags.bump_changes();
     }
 }
 
@@ -237,6 +304,8 @@ impl SensitiveTags {
             inner: Arc::new(RwLock::new(Registered::default())),
             path: None,
             writer: Arc::new(write_atomic),
+            changes: new_change_signal(),
+            devices: false,
         }
     }
 
@@ -311,6 +380,8 @@ impl SensitiveTags {
             inner: Arc::new(RwLock::new(Registered::default())),
             path: Some(Arc::new(path)),
             writer,
+            changes: new_change_signal(),
+            devices: false,
         };
         if !registered.unreadable {
             // Evaluated in order, the cheap signals first; the probe write
@@ -338,13 +409,66 @@ impl SensitiveTags {
     }
 
     /// Does the focus `tag` carry (or can it act on) Teri/Fred-derived data?
+    ///
+    /// On a [`SensitiveTags::for_devices`] view: is it withheld from the
+    /// owner's paired devices (see [`device_access`])?
     pub fn tag_is_sensitive(&self, tag: &str) -> bool {
         let registered = self.inner.read().unwrap();
+        if self.devices {
+            return self.access_locked(&registered, tag, "").withheld;
+        }
+        self.raw_sensitive_locked(&registered, tag)
+    }
+
+    fn raw_sensitive_locked(&self, registered: &Registered, tag: &str) -> bool {
         is_teri_or_fred_agent(tag)
             || is_huey_tag(tag)
             || registered.unreadable
             || registered.tags.contains_key(tag)
             || registered.held.contains_key(tag)
+    }
+
+    fn access_locked(&self, registered: &Registered, tag: &str, agent: &str) -> DeviceAccess {
+        let sharing = &registered.sharing;
+        let empty: Vec<MarkReason> = Vec::new();
+        device_access(&AccessInput {
+            registry_unreadable: registered.unreadable,
+            choices_unreadable: sharing.unreadable,
+            builtin: is_builtin_focus(tag, agent),
+            kept: sharing.choices.kept.get(tag).copied(),
+            shared: sharing.choices.shared.get(tag).copied(),
+            raw_sensitive: self.raw_sensitive_locked(registered, tag),
+            held: registered.held.contains_key(tag),
+            reasons: registered.reasons.get(tag).unwrap_or(&empty),
+            setting: &sharing.setting,
+        })
+    }
+
+    /// May a paired device see the session `tag` running `agent` on this Mac?
+    /// Whatever the view this is called on.
+    pub fn device_access(&self, tag: &str, agent: &str) -> DeviceAccess {
+        let registered = self.inner.read().unwrap();
+        self.access_locked(&registered, tag, agent)
+    }
+
+    /// A view of this registry for the uplink's reads and publishes: the same
+    /// registry, but `tag_is_sensitive` and `focus_is_sensitive` answer
+    /// "withheld from the owner's devices". Hand it to the uplink only; every
+    /// other holder keeps the raw registry.
+    pub fn for_devices(&self) -> SensitiveTags {
+        SensitiveTags {
+            devices: true,
+            ..self.clone()
+        }
+    }
+
+    /// A receiver that ticks on every change to what a device may see.
+    pub fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    pub fn bump_changes(&self) {
+        self.changes.send_modify(|v| *v = v.wrapping_add(1));
     }
 
     /// Treat `tag` as sensitive until the returned guard is dropped. Unlike
@@ -358,6 +482,7 @@ impl SensitiveTags {
             .held
             .entry(tag.to_string())
             .or_insert(0) += 1;
+        self.bump_changes();
         SensitiveHold {
             tags: self.clone(),
             tag: tag.to_string(),
@@ -367,6 +492,9 @@ impl SensitiveTags {
     /// Is a focus with this `tag` running `agent_name` sensitive? A session of
     /// the Fred/Teri agent is, whatever tag it runs under.
     pub fn focus_is_sensitive(&self, tag: &str, agent_name: &str) -> bool {
+        if self.devices {
+            return self.device_access(tag, agent_name).withheld;
+        }
         self.tag_is_sensitive(tag) || is_teri_or_fred_agent(agent_name) || is_huey_agent(agent_name)
     }
 
@@ -376,22 +504,109 @@ impl SensitiveTags {
         registered.unreadable || registered.jobs.contains(job_id)
     }
 
-    /// Register `tag` as sensitive. Idempotent.
-    pub fn mark_tag(&self, tag: &str) {
+    /// Register `tag` as sensitive and record `reason`. Idempotent for the
+    /// registration; **every** call records its reason, but the registry is
+    /// written only when the tag's code is new or its latest entry is older
+    /// than a minute (M1 fires on every remote delivery).
+    ///
+    /// In the same locked step an explicitly shared tag is re-kept when the
+    /// reason is remote-shell class (unless the sub-option is on) or the
+    /// setting is off. Callers mark **before** they write text into the
+    /// session, so a device is cut off before the text exists.
+    pub fn mark_tag_for(&self, tag: &str, reason: MarkReason) {
         if is_teri_or_fred_agent(tag) {
             return;
         }
         let mut registered = self.inner.write().unwrap();
-        self.register_tag(&mut registered, tag);
+        let new_tag = !registered.tags.contains_key(tag);
+        if new_tag {
+            registered.tags.insert(tag.to_string(), new_opaque_tag());
+        }
+        let remote = reason.is_remote_shell_class();
+        let code_name = super::device_sharing::MarkWire::from_reason(&reason).code;
+        let changed = record_reason(registered.reasons.entry(tag.to_string()).or_default(), reason);
+        if new_tag || changed {
+            self.persist(&mut registered);
+        }
+        let setting = registered.sharing.setting;
+        let revoke = registered.sharing.choices.shared.contains_key(tag)
+            && ((remote && !setting.also_share_remote_shell_sessions)
+                || !setting.share_sessions_with_devices);
+        if revoke {
+            registered.sharing.choices.shared.remove(tag);
+            let saved = self.save_choices_locked(&mut registered, true);
+            let audit_tag = Self::audit_id_locked(&mut registered, tag);
+            Self::audit_locked(
+                &registered,
+                SharingAuditEvent::AutoRekept {
+                    tag: audit_tag,
+                    new: vec![code_name],
+                },
+            );
+            let _ = saved;
+        }
+        if new_tag || changed || revoke {
+            drop(registered);
+            self.bump_changes();
+        }
+    }
+
+    /// `tag`'s id in the sharing audit: the opaque id for a registered tag.
+    fn audit_id_locked(registered: &mut Registered, tag: &str) -> String {
+        match registered.tags.get(tag) {
+            Some(opaque) => opaque.clone(),
+            None => tag.to_string(),
+        }
+    }
+
+    fn audit_locked(registered: &Registered, event: SharingAuditEvent) {
+        if let Some(log) = &registered.sharing.audit {
+            if let Err(e) = log.append(&event) {
+                warn!("sharing audit append failed: {e}");
+            }
+        }
+    }
+
+    /// Append a sharing audit event (closed fields only).
+    pub fn audit_sharing(&self, event: SharingAuditEvent) {
+        let registered = self.inner.read().unwrap();
+        Self::audit_locked(&registered, event);
+    }
+
+    /// The id for `tag` in an audit: its opaque id when registered or
+    /// otherwise sensitive, else the tag.
+    pub fn audit_id(&self, tag: &str) -> String {
+        if self.tag_is_sensitive_raw(tag) {
+            self.opaque_tag(tag)
+        } else {
+            tag.to_string()
+        }
+    }
+
+    fn tag_is_sensitive_raw(&self, tag: &str) -> bool {
+        let registered = self.inner.read().unwrap();
+        self.raw_sensitive_locked(&registered, tag)
     }
 
     /// Register `tag` (with a fresh opaque id) and persist, unless it is
     /// already registered. Caller holds the write lock.
-    fn register_tag(&self, registered: &mut Registered, tag: &str) {
-        if !registered.tags.contains_key(tag) {
+    fn register_tag(&self, registered: &mut Registered, tag: &str, reason: MarkReason) {
+        let new_tag = !registered.tags.contains_key(tag);
+        if new_tag {
             registered.tags.insert(tag.to_string(), new_opaque_tag());
+        }
+        let changed = record_reason(registered.reasons.entry(tag.to_string()).or_default(), reason);
+        if new_tag || changed {
             self.persist(registered);
         }
+    }
+
+    /// Test convenience: mark `tag` for a work item. Nothing in `src` calls it
+    /// (every mark site records its own reason); integration tests, which
+    /// cannot see `cfg(test)` items of this crate, do.
+    #[doc(hidden)]
+    pub fn mark_tag(&self, tag: &str) {
+        self.mark_tag_for(tag, MarkReason::new(MarkCode::WorkItem, chrono::Utc::now()));
     }
 
     /// Register every job in `jobs` that was queued from a work item (by its
@@ -419,7 +634,8 @@ impl SensitiveTags {
     pub fn note_resumed(&self, tag: &str) {
         let mut registered = self.inner.write().unwrap();
         if registered.lost_history && !is_teri_or_fred_agent(tag) {
-            self.register_tag(&mut registered, tag);
+            let reason = MarkReason::new(MarkCode::RecordRecovery, chrono::Utc::now());
+            self.register_tag(&mut registered, tag, reason);
         }
     }
 
@@ -647,6 +863,10 @@ const MAX_EPHEMERAL_OPAQUE_BYTES: usize = 256 * 1024;
 const MAX_EPHEMERAL_KEY_LEN: usize = 256;
 /// Attempts to write the registry before it is declared degraded.
 const PERSIST_ATTEMPTS: u32 = 3;
+
+fn new_change_signal() -> Arc<tokio::sync::watch::Sender<u64>> {
+    Arc::new(tokio::sync::watch::channel(0).0)
+}
 
 fn ephemeral_key(tag: &str) -> std::borrow::Cow<'_, str> {
     use std::hash::{Hash, Hasher};
@@ -1025,7 +1245,10 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         }
         // Who is attached to a focus and which focuses take device messages:
         // the satellite's operator app's alone.
-        ServerMsg::FocusDevicePresence { .. } | ServerMsg::FocusDeviceGates { .. } => {
+        ServerMsg::FocusDevicePresence { .. }
+        | ServerMsg::FocusDeviceGates { .. }
+        | ServerMsg::DeviceSharingResult { .. }
+        | ServerMsg::DeviceSharingState { .. } => {
             ServerClass::LocalOnly
         }
 
@@ -1466,6 +1689,10 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         | ClientMsg::DeviceActAnswer { .. }
         // The Mac's per-focus switch: the satellite's operator app's alone.
         | ClientMsg::FocusDeviceSendSet { .. }
+        // Device sharing: the operator app's alone; no network peer may ask or change it.
+        | ClientMsg::DeviceSharingGet { .. }
+        | ClientMsg::DeviceSharingSet { .. }
+        | ClientMsg::SessionSharingSet { .. }
         // A satellite's Device activity log: its operator app's alone.
         | ClientMsg::DeviceActivityQuery { .. }
         // The four push verbs are a paired phone's, scoped to its own device
@@ -1554,6 +1781,9 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::DeviceActStatus { .. }
         | ClientMsg::DeviceActAnswer { .. }
         | ClientMsg::FocusDeviceSendSet { .. }
+        | ClientMsg::DeviceSharingGet { .. }
+        | ClientMsg::DeviceSharingSet { .. }
+        | ClientMsg::SessionSharingSet { .. }
         | ClientMsg::DeviceActivityQuery { .. }
         | ClientMsg::RegisterPush { .. }
         | ClientMsg::SetPushPrefs { .. }
@@ -3722,6 +3952,9 @@ mod tests {
             ClientMsg::DeviceActivityQuery { .. } => 120,
             ClientMsg::DeviceActAnswer { .. } => 121,
             ClientMsg::FocusDeviceSendSet { .. } => 122,
+            ClientMsg::DeviceSharingGet { .. } => 200,
+            ClientMsg::DeviceSharingSet { .. } => 201,
+            ClientMsg::SessionSharingSet { .. } => 202,
             ClientMsg::RunCommandStart { .. } => 123,
             ClientMsg::RunCommandStop { .. } => 124,
             ClientMsg::RunCommandRefusalReport { .. } => 125,

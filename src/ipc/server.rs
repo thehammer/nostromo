@@ -29,6 +29,7 @@ use tokio::sync::{broadcast, mpsc, watch, Notify};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use crate::ipc::device_sharing::{MarkCode, MarkReason};
 use super::{
     codec::{read_frame, write_frame},
     decisions::{AnswerOutcome, DecisionRegistry},
@@ -261,6 +262,12 @@ impl Server {
         let terminals_for_loop = Arc::clone(&terminals);
         let seq_for_loop = Arc::clone(&seq);
         let hub: HubSlot = Arc::new(HubCell::default());
+        let sharing = super::sharing_hub::SharingHub::new(sensitive.clone(), Arc::clone(&session_mgr));
+        {
+            let hub = Arc::clone(&hub);
+            sharing.spawn_pusher(move || hub.relay().cloned());
+        }
+        let _ = hub.set_sharing(sharing);
         let hub_for_loop = Arc::clone(&hub);
         tokio::spawn(async move {
             if let Err(e) = accept_loop(
@@ -428,6 +435,11 @@ impl Server {
         self.hub.set_push(engine).is_ok()
     }
 
+    /// The device-sharing verbs and state (for the daemon's start-up wiring).
+    pub fn sharing(&self) -> Option<&Arc<super::sharing_hub::SharingHub>> {
+        self.hub.sharing()
+    }
+
     /// Whether this satellite's human has accepted `device_id` and the latest
     /// roster from the primary still lists the pinned key. `None` on a daemon
     /// that is not a personal satellite. (What slice 2 consults before it acts.)
@@ -553,7 +565,14 @@ impl LocalDispatch {
         conn_key: &str,
         tx: &mpsc::UnboundedSender<ServerMsg>,
     ) {
-        let sensitive = self.session_mgr.lock().unwrap().sensitive_tags();
+        // The routed read is a device's: it sees what the owner's devices may
+        // see, so a shared session can be attached. Nothing else gets this view.
+        let sensitive = self
+            .session_mgr
+            .lock()
+            .unwrap()
+            .sensitive_tags()
+            .for_devices();
         handle_client_msg(
             msg,
             PeerTrust::Routed,
@@ -1218,6 +1237,12 @@ where
         features.push(FEATURE_HOSTS.to_string());
         features.push(FEATURE_UPLINK.to_string());
         features.push(super::act::FEATURE_ACT.to_string());
+    }
+    // The verified operator app is told it may manage device sharing.
+    if trust == PeerTrust::OperatorApp {
+        if let ServerMsg::Welcome { features, .. } = &mut welcome {
+            features.push(super::protocol::FEATURE_DEVICE_SHARING.to_string());
+        }
     }
     // A primary that runs the push engine (W13).
     if let (ServerMsg::Welcome { features, .. }, Some(_)) = (&mut welcome, hub.push()) {
@@ -2058,6 +2083,9 @@ where
                             | ClientMsg::DeviceActAccept { operator_nonce: sent, .. }
                             | ClientMsg::DeviceActAcceptancesGet { operator_nonce: sent, .. }
                             | ClientMsg::FocusDeviceSendSet { operator_nonce: sent, .. }
+                            | ClientMsg::DeviceSharingGet { operator_nonce: sent }
+                            | ClientMsg::DeviceSharingSet { operator_nonce: sent, .. }
+                            | ClientMsg::SessionSharingSet { operator_nonce: sent, .. }
                             | ClientMsg::DeviceActivityQuery { operator_nonce: sent, .. }
                                 if trust == PeerTrust::OperatorApp =>
                             {
@@ -2118,6 +2146,19 @@ where
                         // The satellite's own acceptance verbs: its daemon answers them,
                         // for the verified operator app only.
                         if let Some(reply) = activity_query_reply(&msg, trust, answer_check.clone(), &hub) {
+                            let _ = targeted_tx.send(reply);
+                            continue;
+                        }
+                        if let Some(reply) = hub.sharing().and_then(|s| {
+                            s.reply(
+                                &msg,
+                                trust,
+                                answer_check.clone(),
+                                hub.relay(),
+                                &conn_key,
+                                &targeted_tx,
+                            )
+                        }) {
                             let _ = targeted_tx.send(reply);
                             continue;
                         }
@@ -4203,7 +4244,10 @@ fn handle_client_msg(
                 // `teri-send` label (`MotherJob::is_work_send`).
                 if let Ok(outcome) = &result {
                     if let Some(tag) = &outcome.focus_tag {
-                        sensitive.mark_tag(tag);
+                        sensitive.mark_tag_for(
+                            tag,
+                            MarkReason::new(MarkCode::WorkItem, chrono::Utc::now()),
+                        );
                     }
                     if let Some(job_id) = &outcome.job_id {
                         sensitive.mark_job(job_id);
@@ -4779,6 +4823,9 @@ fn handle_client_msg(
         ClientMsg::DeviceActAccept { .. }
         | ClientMsg::DeviceActAcceptancesGet { .. }
         | ClientMsg::FocusDeviceSendSet { .. }
+        | ClientMsg::DeviceSharingGet { .. }
+        | ClientMsg::DeviceSharingSet { .. }
+        | ClientMsg::SessionSharingSet { .. }
         | ClientMsg::DeviceActivityQuery { .. } => {
             debug!(?trust, "act acceptance verb ignored on this connection");
         }

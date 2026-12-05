@@ -1204,6 +1204,12 @@ pub const FEATURE_COMMAND_OFFERS: &str = "command_offers_v1";
 /// sent to a network peer). An older Mac ignores the new frame types.
 pub const FEATURE_STANDUP: &str = "standup_reports_v1";
 
+/// The daemon answers `device_sharing_get`, `device_sharing_set` and
+/// `session_sharing_set` and pushes `device_sharing_state` (which of this
+/// Mac's sessions its owner's paired devices may see). Advertised to the
+/// verified operator app only.
+pub const FEATURE_DEVICE_SHARING: &str = "device_sharing_v1";
+
 /// The daemon takes a `standup:<date>:<item id>` item id in
 /// `work_send_preview_request` and `work_send` (Send to agent for a report
 /// item). Advertised only when the stand-up source and the work send path are
@@ -3111,6 +3117,34 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         operator_nonce: Option<String>,
     },
+    /// The Mac app asks for the sharing state (operator app only, with the
+    /// connection's nonce). Answered with a targeted `device_sharing_state`.
+    DeviceSharingGet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
+    /// The Mac app changes the machine-level sharing setting (operator app only,
+    /// with the nonce). Turning either key on needs a `gesture`.
+    DeviceSharingSet {
+        request_id: String,
+        share_sessions_with_devices: bool,
+        also_share_remote_shell_sessions: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gesture: Option<crate::ipc::device_sharing::SharingGesture>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
+    /// The Mac app shares or keeps one session (operator app only, with the
+    /// nonce). Share needs a `gesture`; Keep does not.
+    SessionSharingSet {
+        request_id: String,
+        tag: String,
+        action: crate::ipc::device_sharing::SharingAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gesture: Option<crate::ipc::device_sharing::SharingGesture>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
     /// An Act device asks where its own actions stand on `host` (at most 20
     /// ids). Not signed and not an action; answered one `DeviceActResult` per id.
     DeviceActStatus {
@@ -3781,6 +3815,10 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
         reason: AttachRefusal,
+        /// Why a session on a personal satellite is held, when a device may be
+        /// told (`kept_by_you`, `remote_shell`, ...). Older phones ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kept: Option<crate::ipc::device_sharing::KeptWire>,
     },
 
     /// Session lifecycle state changed.
@@ -4928,6 +4966,22 @@ pub enum ServerMsg {
     FocusDeviceGates {
         closed: Vec<String>,
     },
+    /// The outcome of a sharing verb, to the connection that asked. `code` is
+    /// one of `not_operator_app`, `gesture_required`, `not_overridable`,
+    /// `unknown_focus`, `not_saved`, `sharing_unavailable`, `work_egress`,
+    /// `no_uplink`. `LocalOnly`.
+    DeviceSharingResult {
+        request_id: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+    },
+    /// Which sessions of this Mac a paired device may see, and why not. Sent
+    /// to a `device_sharing_get`, and pushed to operator apps on change.
+    /// `LocalOnly`; closed facts only.
+    DeviceSharingState {
+        state: crate::ipc::device_sharing::DeviceSharingStateWire,
+    },
     /// Primary to a personal satellite only (an uplink `server` frame): the
     /// primary refused an action addressed to this host, for its Device
     /// activity log. Never text.
@@ -5097,6 +5151,7 @@ mod tests {
             tag: "cody-1".into(),
             host: Some("sendai".into()),
             reason: AttachRefusal::StaysOnHost,
+            kept: None,
         };
         let v = serde_json::to_value(&msg).unwrap();
         assert_eq!(
