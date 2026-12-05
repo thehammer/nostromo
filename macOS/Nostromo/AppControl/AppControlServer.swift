@@ -396,7 +396,7 @@ final class AppControlServer {
             return AppControlGeometry.windowPoint(x: x, y: y, contentHeight: contentHeight(w))
         }
         if let t = req.string("text")?.lowercased() {
-            let hits = matches(t, in: w).filter { $0.rectInWindow.width > 0 && $0.rectInWindow.height > 0 }
+            let hits = AppControlAX.matches(t, in: w).filter { $0.rectInWindow.width > 0 && $0.rectInWindow.height > 0 }
             let i = req.int("index") ?? 0
             guard hits.indices.contains(i) else { throw AppControlError.notFound("no view matching \"\(t)\"") }
             let r = hits[i].rectInWindow
