@@ -9,12 +9,24 @@ final class StandupDetailView: NSView {
     /// Performs an open. Replaceable so tests never launch anything.
     var opener: (WorkOpenTarget) -> Void = WorkDetailView.openWithWorkspace
 
+    /// Called when "Send to agent…" is chosen, with the item's wire id (`standup:<date>:<escaped id>`).
+    var onSendToAgent: ((String) -> Void)?
+    /// The report text size (see `TeriStandupTab.textScaleSteps`).
+    var textScale: Double = 1.0 {
+        didSet { if textScale != oldValue { show(selection, day: shownDay, jiraHost: jiraHost, canSend: canSend) } }
+    }
+
     private(set) var openTargets: [WorkOpenTarget] = []
     private(set) var selection: StandupSelection?
 
     private let textView = NSTextView()
     private let scroll = NSScrollView()
     private let openButton = NSPopUpButton(frame: .zero, pullsDown: true)
+    private let sendButton = NSButton(title: WorkDetailView.sendTitle, target: nil, action: nil)
+    private var shownDay: StandupDay?
+    private var jiraHost: String?
+    private var canSend = false
+    private var isSendPreparing = false
 
     static let openMenuTitle = "Open in…"
 
@@ -31,12 +43,47 @@ final class StandupDetailView: NSView {
     // MARK: Public
 
     /// Show `selection` (nil: the empty pane). `day` supplies the Markdown file; `jiraHost` the link allowlist.
-    func show(_ selection: StandupSelection?, day: StandupDay?, jiraHost: String?) {
+    /// `canSend` is whether the daemon offers Send to agent (`standup_send_v1`).
+    func show(_ selection: StandupSelection?, day: StandupDay?, jiraHost: String?, canSend: Bool = false) {
         self.selection = selection
+        shownDay = day
+        self.jiraHost = jiraHost
+        self.canSend = canSend
         openTargets = Self.targets(for: selection, day: day, jiraHost: jiraHost)
-        textView.textStorage?.setAttributedString(Self.text(for: selection))
+        textView.textStorage?.setAttributedString(Self.text(for: selection, scale: CGFloat(textScale)))
         textView.scrollToBeginningOfDocument(nil)
         rebuildMenu()
+        updateSendButton()
+    }
+
+    /// The id "Send to agent…" would send: an item of an `ok` day, nil otherwise.
+    var sendItemId: String? {
+        guard canSend, case .item(let item)? = selection, let day = shownDay, day.outcome == .ok else { return nil }
+        return StandupItemID.wire(date: day.date, itemId: item.id)
+    }
+
+    var isSendVisible: Bool { !sendButton.isHidden }
+    var isSendEnabled: Bool { sendButton.isEnabled }
+    var sendButtonTitle: String { sendButton.title }
+
+    /// Show (or stop showing) that a send is being prepared.
+    func setSendPreparing(_ preparing: Bool) {
+        isSendPreparing = preparing
+        sendButton.title = preparing ? WorkDetailView.preparingTitle : WorkDetailView.sendTitle
+        updateSendButton()
+    }
+
+    /// Press the button (tests).
+    func pressSend() { sendPressed() }
+
+    private func updateSendButton() {
+        sendButton.isHidden = !canSend
+        sendButton.isEnabled = sendItemId != nil && !isSendPreparing
+    }
+
+    @objc private func sendPressed() {
+        guard let id = sendItemId else { return }
+        onSendToAgent?(id)
     }
 
     var shownText: String { textView.string }
@@ -79,10 +126,11 @@ final class StandupDetailView: NSView {
 
     // MARK: Text
 
-    static func text(for selection: StandupSelection?) -> NSAttributedString {
+    static func text(for selection: StandupSelection?, scale: CGFloat = 1) -> NSAttributedString {
         let out = NSMutableAttributedString()
-        func add(_ text: String, size: CGFloat = 13, weight: NSFont.Weight = .regular, color: NSColor = Theme.fg,
+        func add(_ text: String, size baseSize: CGFloat = 13, weight: NSFont.Weight = .regular, color: NSColor = Theme.fg,
                  newline: Bool = true) {
+            let size = baseSize * scale
             out.append(NSAttributedString(string: text + (newline ? "\n" : ""), attributes: [
                 .font: NSFont.systemFont(ofSize: size, weight: weight), .foregroundColor: color,
             ]))
@@ -115,7 +163,7 @@ final class StandupDetailView: NSView {
                         let tint: NSColor = node.label == .decision ? Theme.amber
                             : (node.label == .question ? Theme.attention : Theme.fg)
                         out.append(NSAttributedString(string: indent + prefix + " ", attributes: [
-                            .font: NSFont.systemFont(ofSize: 12, weight: .bold), .foregroundColor: tint]))
+                            .font: NSFont.systemFont(ofSize: 12 * scale, weight: .bold), .foregroundColor: tint]))
                         add(StandupDisplay.clean(node.text), size: 12)
                     } else {
                         add(indent + StandupDisplay.clean(node.text), size: 12)
@@ -150,7 +198,15 @@ final class StandupDetailView: NSView {
 
         openButton.controlSize = .small
         openButton.setAccessibilityLabel(Self.openMenuTitle)
-        let bar = NSStackView(views: [openButton])
+        sendButton.bezelStyle = .rounded
+        sendButton.controlSize = .small
+        sendButton.target = self
+        sendButton.action = #selector(sendPressed)
+        sendButton.isEnabled = false
+        sendButton.isHidden = true
+        sendButton.setAccessibilityLabel(WorkDetailView.sendTitle)
+        sendButton.setAccessibilityHelp("Command Shift S")
+        let bar = NSStackView(views: [openButton, sendButton])
         bar.orientation = .horizontal
         bar.edgeInsets = NSEdgeInsets(top: 8, left: 10, bottom: 4, right: 10)
 

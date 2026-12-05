@@ -47,6 +47,50 @@ enum TeriStandupTab {
         }
     }
 
+    /// The report text sizes ⌘+ and ⌘− step through; 1.0 is the default.
+    static let textScaleSteps: [Double] = [0.85, 1.0, 1.15, 1.3, 1.5, 1.75, 2.0]
+
+    /// The step nearest `value` (the default for nil), so a stored value from elsewhere is always a real step.
+    static func snappedTextScale(_ value: Double?) -> Double {
+        guard let value, value.isFinite else { return 1.0 }
+        return textScaleSteps.min { abs($0 - value) < abs($1 - value) } ?? 1.0
+    }
+
+    /// The step `delta` places from `current` (clamped at both ends).
+    static func steppedTextScale(from current: Double, by delta: Int) -> Double {
+        let index = textScaleSteps.firstIndex(of: snappedTextScale(current)) ?? 1
+        return textScaleSteps[min(textScaleSteps.count - 1, max(0, index + delta))]
+    }
+
+    /// "Wed 12-02" for `2026-12-02` (the raw text when it is not a date).
+    static func shortDate(_ date: String) -> String {
+        let parts = date.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3, date.count == 10 else { return date }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC") ?? .current
+        guard let day = calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2])) else { return date }
+        let names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+        return String(format: "%@ %02d-%02d", names[calendar.component(.weekday, from: day) - 1], parts[1], parts[2])
+    }
+
+    /// One date menu entry: `Wed 12-02 · 23 items`, `… · Skipped`, `… · Failed`, `… · Markdown only`,
+    /// `… · Could not be read`.
+    static func dateMenuTitle(_ entry: StandupDayEntry) -> String {
+        let marker: String
+        switch entry.outcome {
+        case .ok:
+            if let count = entry.itemCount { marker = "\(count) \(count == 1 ? "item" : "items")" } else { marker = "Report" }
+        case .skipped:      marker = "Skipped"
+        case .failed:       marker = "Failed"
+        case .markdownOnly: marker = "Markdown only"
+        case .malformed, .tooLarge, .newerVersion, .unknown: marker = "Could not be read"
+        }
+        return "\(shortDate(entry.date)) · \(marker)"
+    }
+
+    /// At most this many dates are listed (and requested).
+    static let maxListedDays = 365
+
     static func reasonSentence(failed reason: String?) -> String? {
         switch reason {
         case "calendar_unavailable": return "the calendar could not be read"
@@ -136,20 +180,28 @@ struct StandupPresentation: Equatable {
         }
 
         if let olderDate {
+            let ready = state.latest != nil && state.latest?.digest != latestDigestWhenOpened
+            func banner(_ showing: String) -> Banner {
+                ready ? Banner(message: "Today's report is ready.", action: .showToday, actionTitle: "Show")
+                      : Banner(message: "Showing \(showing).", action: .backToToday, actionTitle: actionTitle(.backToToday))
+            }
             if let day = olderDay, day.outcome == .ok, day.report != nil {
                 p.treeDay = day
                 p.showsTopLine = true
-                let ready = state.latest != nil && state.latest?.digest != latestDigestWhenOpened
-                if ready {
-                    p.banner = Banner(message: "Today's report is ready.", action: .showToday, actionTitle: "Show")
-                } else {
-                    p.banner = Banner(message: "Showing \(day.report?.dateLine ?? olderDate).",
-                                      action: .backToToday, actionTitle: actionTitle(.backToToday))
-                }
+                p.banner = banner(day.report?.dateLine ?? olderDate)
             } else {
-                p.banner = Banner(message: "Showing \(olderDate).", action: .backToToday,
-                                  actionTitle: actionTitle(.backToToday))
-                p.messages = [olderDay == nil ? "Loading \(olderDate)…" : "That report could not be shown."]
+                p.banner = banner(olderDate)
+                switch olderDay?.outcome {
+                case nil:           p.messages = ["Loading \(olderDate)…"]
+                case .skipped?:     p.messages = ["No report that day (skipped)."]
+                case .failed?:      p.messages = ["That day's report failed."]
+                case .markdownOnly?: p.messages = ["Markdown only."]
+                case .ok?, .malformed?, .tooLarge?, .newerVersion?, .unknown?:
+                    p.messages = olderDay?.outcome == .ok ? ["That report could not be shown."] : [unreadableMessage(olderDay)]
+                }
+                if let path = olderDay?.mdPath, olderDay?.outcome != .ok, StandupLinkPolicy.isInsideReportsFolder(path) {
+                    p.actions.append(.openMarkdown(path: path))
+                }
             }
             return p
         }
@@ -347,7 +399,7 @@ final class StandupOutlineNode: NSObject {
     }
 
     /// The row's text with its fonts and colours. `level` is the outline depth (0-based).
-    func attributedText(level: Int) -> NSAttributedString {
+    func attributedText(level: Int, scale: CGFloat = 1) -> NSAttributedString {
         let result = NSMutableAttributedString()
         func add(_ text: String, font: NSFont, color: NSColor) {
             result.append(NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color]))
@@ -355,20 +407,20 @@ final class StandupOutlineNode: NSObject {
         switch kind {
         case .section(let s):
             switch s.level {
-            case 1:  add(plainText, font: .systemFont(ofSize: 15, weight: .bold), color: Theme.fg)
-            case 2:  add(plainText, font: .systemFont(ofSize: 13, weight: .semibold), color: Theme.fg)
-            default: add(plainText, font: .systemFont(ofSize: 12, weight: .medium), color: Theme.fgMuted)
+            case 1:  add(plainText, font: .systemFont(ofSize: 15 * scale, weight: .bold), color: Theme.fg)
+            case 2:  add(plainText, font: .systemFont(ofSize: 13 * scale, weight: .semibold), color: Theme.fg)
+            default: add(plainText, font: .systemFont(ofSize: 12 * scale, weight: .medium), color: Theme.fgMuted)
             }
         case .item:
-            add(plainText, font: .systemFont(ofSize: TeriStandupTab.headlineFontSize), color: Theme.fg)
+            add(plainText, font: .systemFont(ofSize: TeriStandupTab.headlineFontSize * scale), color: Theme.fg)
         case .ticketLine(let line):
-            add(StandupDisplay.clean(line), font: .systemFont(ofSize: 12), color: Theme.fgMuted)
+            add(StandupDisplay.clean(line), font: .systemFont(ofSize: 12 * scale), color: Theme.fgMuted)
         case .detail(let d):
             if let label = d.label, let prefix = label.prefix {
                 let tint: NSColor = label == .decision ? Theme.amber : (label == .question ? Theme.attention : Theme.fg)
-                add(prefix + " ", font: .systemFont(ofSize: 12, weight: .bold), color: tint)
+                add(prefix + " ", font: .systemFont(ofSize: 12 * scale, weight: .bold), color: tint)
             }
-            add(StandupDisplay.clean(d.text), font: .systemFont(ofSize: 12), color: Theme.fg)
+            add(StandupDisplay.clean(d.text), font: .systemFont(ofSize: 12 * scale), color: Theme.fg)
         }
         return result
     }
@@ -424,8 +476,8 @@ final class StandupRowCell: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-    func configure(_ node: StandupOutlineNode, level: Int) {
-        field.attributedStringValue = node.attributedText(level: level)
+    func configure(_ node: StandupOutlineNode, level: Int, scale: CGFloat = 1) {
+        field.attributedStringValue = node.attributedText(level: level, scale: scale)
         needsLayout = true
     }
 
@@ -454,6 +506,10 @@ final class StandupOutlineView: NSOutlineView {
     var onCollapseAll: (() -> Void)?
     /// Called with the new text-measuring width whenever it changes (cached heights are stale).
     var onWidthChange: (() -> Void)?
+    /// Tab-wide shortcuts (⌘[ ⌘] ⌘C ⌘+ ⌘−): asked first; true when it handled the event.
+    var onShortcut: ((NSEvent) -> Bool)?
+    /// The context menu for a row (-1: no row under the click).
+    var menuProvider: ((Int) -> NSMenu?)?
 
     private var lastWidth: CGFloat = 0
 
@@ -481,6 +537,12 @@ final class StandupOutlineView: NSOutlineView {
         row >= 0 ? item(atRow: row) as? StandupOutlineNode : nil
     }
 
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let row = self.row(at: convert(event.locationInWindow, from: nil))
+        if row >= 0, !selectedRowIndexes.contains(row) { selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
+        return menuProvider?(row)
+    }
+
     // MARK: Keyboard
 
     override func keyDown(with event: NSEvent) {
@@ -496,6 +558,7 @@ final class StandupOutlineView: NSOutlineView {
     /// behaviour is the same for every row kind and testable.
     @discardableResult
     func handleKey(_ event: NSEvent) -> Bool {
+        if onShortcut?(event) == true { return true }
         let mods = event.modifierFlags.intersection([.command, .option, .shift, .control])
         guard let key = Self.arrow(for: event) else { return false }
         switch (key, mods) {
@@ -600,6 +663,12 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
     var dayProvider: (String) -> StandupDay? = { _ in nil }
     /// Performs an open. Replaceable so tests never launch anything.
     var opener: (WorkOpenTarget) -> Void = WorkDetailView.openWithWorkspace
+    /// A date was chosen that is not the latest: the store should fetch it (it ignores repeats).
+    var onRequestDay: ((String) -> Void)?
+    /// ⌘+ or ⌘− changed the text size (the surface remembers it).
+    var onTextScaleChange: ((Double) -> Void)?
+    /// Where Copy writes. Replaceable so tests never touch the real pasteboard.
+    var pasteboard: NSPasteboard = .general
 
     // MARK: State
 
@@ -608,6 +677,8 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
     /// The older (last-good) date being shown, nil when the latest report is.
     private(set) var shownOlderDate: String?
     private(set) var presentation = StandupPresentation()
+    /// The report text size, one of `TeriStandupTab.textScaleSteps`.
+    private(set) var textScale: Double = 1.0
     /// The day drawn as a tree, nil when the body is a message.
     private(set) var shownDay: StandupDay?
     private var latestDigestWhenOpened: String?
@@ -643,6 +714,10 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
     private let expandAllButton = NSButton(title: "Expand all", target: nil, action: nil)
     private let collapseAllButton = NSButton(title: "Collapse all", target: nil, action: nil)
     private let topBox = NSStackView()
+    private let dateBox = NSStackView()
+    private let datePopUp = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let latestButton = NSButton(title: "Latest", target: nil, action: nil)
+    private let copyReportButton = NSButton(title: "Copy Report", target: nil, action: nil)
     private let bannerLabel = NSTextField(wrappingLabelWithString: "")
     private let bannerButton = NSButton(title: "", target: nil, action: nil)
     private let bannerBox = NSStackView()
@@ -733,6 +808,209 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
         return window.makeFirstResponder(outline)
     }
 
+    // MARK: Dates
+
+    /// The listed dates, newest first, at most `maxListedDays`.
+    var listedDates: [String] {
+        (state?.days ?? []).prefix(TeriStandupTab.maxListedDays).map(\.date)
+    }
+
+    /// The date being shown: the older pick, else the latest report's.
+    var shownDate: String? { shownOlderDate ?? state?.latest?.date }
+
+    /// Show `date` (a listed date): the latest at once, any other once the store has it.
+    func chooseDate(_ date: String) {
+        guard listedDates.contains(date) else { return }
+        if let latest = state?.latest, latest.date == date {
+            showLatest()
+            return
+        }
+        guard date != shownOlderDate else { return }
+        onRequestDay?(date)
+        showOlder(date: date)
+    }
+
+    /// ⌘[ (older) and ⌘] (newer): one listed date. At either end nothing happens.
+    func stepDate(older: Bool) {
+        let dates = listedDates
+        guard !dates.isEmpty else { return }
+        let index = shownDate.flatMap { dates.firstIndex(of: $0) } ?? 0
+        let next = index + (older ? 1 : -1)
+        guard dates.indices.contains(next) else { return }
+        chooseDate(dates[next])
+    }
+
+    var dateMenuTitles: [String] { datePopUp.itemTitles }
+    var selectedDateMenuTitle: String? { datePopUp.titleOfSelectedItem }
+    var isDateControlVisible: Bool { !dateBox.isHidden }
+    var latestControl: NSButton { latestButton }
+    var copyReportControl: NSButton { copyReportButton }
+
+    /// Choose the pop-up entry at `index` (as if clicked).
+    func chooseDateMenuItem(at index: Int) {
+        guard datePopUp.numberOfItems > index else { return }
+        datePopUp.selectItem(at: index)
+        dateChosen(datePopUp)
+    }
+
+    // MARK: Shortcuts
+
+    /// ⌘[ ⌘] ⌘C ⌘+ ⌘= ⌘−, for the Stand-up tab. True when handled.
+    @discardableResult
+    func handleShortcut(_ event: NSEvent) -> Bool {
+        guard event.type == .keyDown, let key = event.charactersIgnoringModifiers else { return false }
+        let mods = event.modifierFlags.intersection([.command, .option, .shift, .control])
+        guard mods == [.command] || (mods == [.command, .shift] && (key == "+" || key == "=")) else { return false }
+        switch key {
+        case "[": stepDate(older: true)
+        case "]": stepDate(older: false)
+        case "c": return copySelection()
+        case "+", "=": stepTextScale(by: 1)
+        case "-": stepTextScale(by: -1)
+        default: return false
+        }
+        return true
+    }
+
+    // MARK: Text size
+
+    /// Use `scale` (snapped to a step) without telling anyone: restoring what was remembered.
+    func setTextScale(_ scale: Double) {
+        let snapped = TeriStandupTab.snappedTextScale(scale)
+        guard snapped != textScale else { return }
+        textScale = snapped
+        applyTextScaleToChrome()
+        heightCache = [:]
+        heightFloors = [:]
+        if outline.numberOfRows > 0 {
+            let all = IndexSet(integersIn: 0..<outline.numberOfRows)
+            outline.reloadData(forRowIndexes: all, columnIndexes: IndexSet(integer: 0))
+            outline.noteHeightOfRows(withIndexesChanged: all)
+        }
+        render()
+    }
+
+    func stepTextScale(by delta: Int) {
+        let next = TeriStandupTab.steppedTextScale(from: textScale, by: delta)
+        guard next != textScale else { return }
+        setTextScale(next)
+        onTextScaleChange?(next)
+    }
+
+    private func applyTextScaleToChrome() {
+        let k = CGFloat(textScale)
+        topLine.font = .systemFont(ofSize: 12 * k, weight: .medium)
+        warningsLine.font = .systemFont(ofSize: 12 * k)
+        bannerLabel.font = .systemFont(ofSize: 12 * k)
+        for button in [expandAllButton, collapseAllButton, latestButton, copyReportButton, bannerButton] {
+            button.font = .systemFont(ofSize: 11 * k)
+        }
+        needsLayout = true
+    }
+
+    // MARK: Copy
+
+    /// The enclosing item and section of a row.
+    private func enclosing(_ node: StandupOutlineNode?) -> (item: StandupItem?, section: StandupSection?) {
+        var item: StandupItem?
+        var current = node
+        while let n = current {
+            switch n.kind {
+            case .item(let i): if item == nil { item = i }
+            case .section(let s): return (item, s)
+            default: break
+            }
+            current = n.parent
+        }
+        return (item, nil)
+    }
+
+    private func write(_ text: String) {
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
+    /// Copy the item the selected row belongs to. False when the selection is a section or nothing.
+    @discardableResult
+    func copyItem() -> Bool {
+        guard let item = enclosing(node(atRow: outline.selectedRow)).item else { return false }
+        write(StandupCopyText.item(item))
+        return true
+    }
+
+    /// Copy the section the selected row is in (itself, for a section row).
+    @discardableResult
+    func copySection() -> Bool {
+        guard let section = enclosing(node(atRow: outline.selectedRow)).section else { return false }
+        write(StandupCopyText.section(section))
+        return true
+    }
+
+    @discardableResult
+    func copyReport() -> Bool {
+        guard let report = shownDay?.report else { return false }
+        write(StandupCopyText.report(report))
+        return true
+    }
+
+    /// ⌘C: a section row copies the section; an item, ticket or detail row copies its item.
+    @discardableResult
+    func copySelection() -> Bool {
+        guard let node = node(atRow: outline.selectedRow) else { return false }
+        return node.isSection ? copySection() : copyItem()
+    }
+
+    /// The row's context menu: Copy Item, Copy Section, Copy Report. Each entry carries its own text.
+    func contextMenu(forRow row: Int) -> NSMenu? {
+        guard shownDay?.report != nil else { return nil }
+        let (item, section) = enclosing(node(atRow: row))
+        let menu = NSMenu()
+        func add(_ title: String, _ text: String?) {
+            let entry = NSMenuItem(title: title, action: #selector(copyMenuChose(_:)), keyEquivalent: "")
+            entry.target = self
+            entry.representedObject = text
+            entry.isEnabled = text != nil
+            menu.addItem(entry)
+        }
+        add("Copy Item", item.map(StandupCopyText.item))
+        add("Copy Section", section.map(StandupCopyText.section))
+        add("Copy Report", shownDay?.report.map(StandupCopyText.report))
+        return menu
+    }
+
+    @objc private func copyMenuChose(_ sender: NSMenuItem) {
+        if let text = sender.representedObject as? String { write(text) }
+    }
+
+    @objc private func dateChosen(_ sender: NSPopUpButton) {
+        if let date = sender.selectedItem?.representedObject as? String { chooseDate(date) }
+    }
+
+    @objc private func latestPressed() {
+        if let date = state?.latest?.date { chooseDate(date) } else { showLatest() }
+    }
+
+    @objc private func copyReportPressed() { copyReport() }
+
+    private func renderDateControl() {
+        let entries = (state?.days ?? []).prefix(TeriStandupTab.maxListedDays)
+        guard featureAvailable, state?.folder == .ready, !entries.isEmpty else { dateBox.isHidden = true; return }
+        datePopUp.removeAllItems()
+        for entry in entries {
+            let item = NSMenuItem(title: TeriStandupTab.dateMenuTitle(entry), action: nil, keyEquivalent: "")
+            item.representedObject = entry.date
+            datePopUp.menu?.addItem(item)
+        }
+        if let date = shownDate, let index = entries.firstIndex(where: { $0.date == date }) {
+            datePopUp.selectItem(at: index - entries.startIndex)
+        } else {
+            datePopUp.select(nil)
+        }
+        latestButton.isEnabled = shownOlderDate != nil
+        copyReportButton.isEnabled = shownDay?.report != nil
+        dateBox.isHidden = false
+    }
+
     // MARK: Test-visible members
 
     var topLineText: String { topBox.isHidden ? "" : topLine.stringValue }
@@ -804,10 +1082,7 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
             label.isSelectable = false
             wrappingLabels.append(label)
         }
-        topLine.font = .systemFont(ofSize: 12, weight: .medium)
-        warningsLine.font = .systemFont(ofSize: 12)
         warningsLine.textColor = Theme.amber
-        bannerLabel.font = .systemFont(ofSize: 12)
 
         expandAllButton.target = self
         expandAllButton.action = #selector(expandAllPressed)
@@ -830,6 +1105,30 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
         topBox.setViews([topLine, warningsLine, buttons], in: .top)
         topBox.setAccessibilityElement(true)
         topBox.setAccessibilityRole(.group)
+
+        datePopUp.controlSize = .small
+        datePopUp.target = self
+        datePopUp.action = #selector(dateChosen(_:))
+        datePopUp.setAccessibilityLabel("Report date")
+        // The list can be narrow (280 pt): the date shortens before anything else does.
+        datePopUp.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        datePopUp.widthAnchor.constraint(greaterThanOrEqualToConstant: 90).isActive = true
+        for button in [latestButton, copyReportButton] {
+            button.bezelStyle = .recessed
+            button.controlSize = .small
+            button.target = self
+            button.setAccessibilityLabel(button.title)
+        }
+        latestButton.action = #selector(latestPressed)
+        latestButton.setAccessibilityHelp("Command ]")
+        copyReportButton.action = #selector(copyReportPressed)
+        dateBox.orientation = .horizontal
+        dateBox.alignment = .centerY
+        dateBox.spacing = 6
+        dateBox.edgeInsets = NSEdgeInsets(top: 8, left: 10, bottom: 0, right: 10)
+        dateBox.setViews([datePopUp, latestButton, copyReportButton], in: .leading)
+        dateBox.setAccessibilityRole(.group)
+        dateBox.setAccessibilityLabel("Report date")
 
         bannerButton.bezelStyle = .recessed
         bannerButton.controlSize = .small
@@ -884,7 +1183,7 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
         scroll.drawsBackground = false
         scroll.autohidesScrollers = true
 
-        let rows = NSStackView(views: [topBox, bannerBox, stateBox, scroll])
+        let rows = NSStackView(views: [dateBox, topBox, bannerBox, stateBox, scroll])
         rows.orientation = .vertical
         rows.alignment = .leading
         rows.spacing = 0
@@ -896,6 +1195,7 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
             rows.bottomAnchor.constraint(equalTo: bottomAnchor),
             rows.leadingAnchor.constraint(equalTo: leadingAnchor),
             rows.trailingAnchor.constraint(equalTo: trailingAnchor),
+            dateBox.widthAnchor.constraint(equalTo: rows.widthAnchor),
             topBox.widthAnchor.constraint(equalTo: rows.widthAnchor),
             bannerBox.widthAnchor.constraint(equalTo: rows.widthAnchor),
             stateBox.widthAnchor.constraint(equalTo: rows.widthAnchor),
@@ -903,10 +1203,14 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
         ])
         scroll.setContentHuggingPriority(.defaultLow, for: .vertical)
         scroll.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        dateBox.isHidden = true
         topBox.isHidden = true
         bannerBox.isHidden = true
         stateBox.isHidden = true
         scroll.isHidden = true
+        applyTextScaleToChrome()
+        outline.onShortcut = { [weak self] event in self?.handleShortcut(event) ?? false }
+        outline.menuProvider = { [weak self] row in self?.contextMenu(forRow: row) }
     }
 
     override func layout() {
@@ -955,8 +1259,12 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
             let hadTree = shownDay != nil
             shownDay = nil
             shownSignature = nil
-            if hadTree { clearTree() }
+            if hadTree {
+                clearTree()
+                onSelect?(nil)   // the detail pane must not keep offering an item that is no longer on screen
+            }
         }
+        renderDateControl()
         needsLayout = true
         if wantsTreeFocus, isTreeVisible { focusTreeIfPossible() }
     }
@@ -964,7 +1272,7 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
     private func presentNothingToReport() {
         let label = NSTextField(wrappingLabelWithString: "Nothing to report in this window.")
         label.textColor = Theme.fgMuted
-        label.font = .systemFont(ofSize: 12)
+        label.font = .systemFont(ofSize: 12 * CGFloat(textScale))
         label.setAccessibilityElement(true)
         label.setAccessibilityLabel(label.stringValue)
         stateBox.addArrangedSubview(label)
@@ -1000,7 +1308,7 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
         guard !p.messages.isEmpty || !p.actions.isEmpty else { stateBox.isHidden = true; return }
         for message in p.messages {
             let label = NSTextField(wrappingLabelWithString: message)
-            label.font = .systemFont(ofSize: 13)
+            label.font = .systemFont(ofSize: 13 * CGFloat(textScale))
             label.textColor = Theme.fg
             label.isSelectable = false
             label.setAccessibilityElement(true)
@@ -1193,7 +1501,7 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
         let id = ObjectIdentifier(node)
         if let cached = heightCache[id], cached.width == width { return cached.height }
         // Measured by the same kind of cell that draws the row, so its insets and wrapping are the real ones.
-        measurer.attributedStringValue = node.attributedText(level: level)
+        measurer.attributedStringValue = node.attributedText(level: level, scale: CGFloat(textScale))
         let fitted = measurer.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 100_000)).height ?? 0
         let height = max(ceil(fitted) + 2 * StandupRowCell.verticalInset + 2, heightFloors[id] ?? 0)
         heightCache[id] = (width, height)
@@ -1242,7 +1550,7 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
         guard let node = item as? StandupOutlineNode else { return nil }
         let cell = outlineView.makeView(withIdentifier: StandupRowCell.identifier, owner: self) as? StandupRowCell
             ?? StandupRowCell()
-        cell.configure(node, level: node.depth)
+        cell.configure(node, level: node.depth, scale: CGFloat(textScale))
         cell.onNeedsHeight = { [weak self, weak node] height in self?.growRow(for: node, to: height) }
         return cell
     }

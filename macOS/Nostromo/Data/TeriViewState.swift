@@ -92,6 +92,10 @@ struct TeriViewState: Codable, Equatable {
     var selectedTab: TeriTab?
     /// Width of the list pane as a fraction of the split view (nil: the default layout).
     var splitFraction: Double?
+    /// Stand-up: the report text size (one of `StandupTextScale.steps`); nil is the default 1.0.
+    var standupTextScale: Double?
+    /// Stand-up: the date of the last "today" report the tab showed (drives the new-report dot).
+    var standupSeenDate: String?
     private(set) var tabs: [TeriTab: TeriTabViewState] = [:]
 
     init() {}
@@ -108,12 +112,14 @@ struct TeriViewState: Codable, Equatable {
         return state
     }
 
-    enum CodingKeys: String, CodingKey { case selectedTab, tabs, splitFraction }
+    enum CodingKeys: String, CodingKey { case selectedTab, tabs, splitFraction, standupTextScale, standupSeenDate }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         selectedTab = (try c.decodeIfPresent(String.self, forKey: .selectedTab)).flatMap(TeriTab.init(rawValue:))
         splitFraction = try c.decodeIfPresent(Double.self, forKey: .splitFraction)
+        standupTextScale = try? c.decodeIfPresent(Double.self, forKey: .standupTextScale)
+        standupSeenDate = try? c.decodeIfPresent(String.self, forKey: .standupSeenDate)
         let raw = try c.decodeIfPresent([String: TeriTabViewState].self, forKey: .tabs) ?? [:]
         for (name, state) in raw {
             guard let tab = TeriTab(rawValue: name) else { continue }
@@ -130,6 +136,8 @@ struct TeriViewState: Codable, Equatable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encodeIfPresent(selectedTab?.rawValue, forKey: .selectedTab)
         try c.encodeIfPresent(splitFraction, forKey: .splitFraction)
+        try c.encodeIfPresent(standupTextScale, forKey: .standupTextScale)
+        try c.encodeIfPresent(standupSeenDate, forKey: .standupSeenDate)
         try c.encode(Dictionary(uniqueKeysWithValues: tabs.map { ($0.key.rawValue, $0.value) }), forKey: .tabs)
     }
 
@@ -171,6 +179,8 @@ final class TeriViewStateStore {
     private enum Key: Hashable {
         case selectedTab
         case splitFraction
+        case standupTextScale
+        case standupSeenDate
         case tab(TeriTab)
     }
 
@@ -197,6 +207,8 @@ final class TeriViewStateStore {
         guard state != before else { return }
         if state.selectedTab != before.selectedTab { dirty.insert(.selectedTab) }
         if state.splitFraction != before.splitFraction { dirty.insert(.splitFraction) }
+        if state.standupTextScale != before.standupTextScale { dirty.insert(.standupTextScale) }
+        if state.standupSeenDate != before.standupSeenDate { dirty.insert(.standupSeenDate) }
         for tab in TeriTab.allCases where state[tab] != before[tab] { dirty.insert(.tab(tab)) }
         cancelPendingSave?()
         cancelPendingSave = scheduler.schedule(debounce) { [weak self] in self?.flush() }
@@ -212,6 +224,8 @@ final class TeriViewStateStore {
             switch key {
             case .selectedTab:   merged.selectedTab = state.selectedTab
             case .splitFraction: merged.splitFraction = state.splitFraction
+            case .standupTextScale: merged.standupTextScale = state.standupTextScale
+            case .standupSeenDate:  merged.standupSeenDate = state.standupSeenDate
             case .tab(let tab):  merged[tab] = state[tab]
             }
         }
