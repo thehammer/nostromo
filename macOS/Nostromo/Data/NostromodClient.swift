@@ -2082,6 +2082,38 @@ class NostromodClient {
         )
     }
 
+    private struct DescribedInterfaceDrawnMsg: Encodable {
+        let type_ = "described_interface_drawn"
+        let tag: String
+        let paneId: String
+        let windowId: String
+        let version: UInt64
+        let errors: Int
+        enum CodingKeys: String, CodingKey {
+            case type_ = "type", tag
+            case paneId = "pane_id"
+            case windowId = "window_id"
+            case version, errors
+        }
+    }
+
+    /// Report the described-interface `version` this window drew for a pane, with the renderer's
+    /// error count. The daemon never answers, and drops its record with the connection, so the
+    /// caller sends its latest report again after a reconnect.
+    func reportDescribedInterfaceDrawn(tag: String, paneId: String, windowId: String, version: UInt64, errors: Int) {
+        send(
+            DescribedInterfaceDrawnMsg(tag: tag, paneId: paneId, windowId: windowId, version: version, errors: errors),
+            type: "described_interface_drawn",
+            tag: tag
+        )
+    }
+
+    /// The JSON body `reportDescribedInterfaceDrawn` sends, for tests.
+    static func describedInterfaceDrawnBody(tag: String, paneId: String, windowId: String, version: UInt64, errors: Int) -> Data? {
+        try? JSONEncoder().encode(
+            DescribedInterfaceDrawnMsg(tag: tag, paneId: paneId, windowId: windowId, version: version, errors: errors))
+    }
+
     /// Send one of the Teri/Fred work-view frames. The daemon refuses these over
     /// TCP, so this is only meaningful on the Unix-socket connection (the only
     /// one this client opens). Answers arrive as `ServerMsg.work*` keyed by `request_id`.

@@ -40,6 +40,10 @@ final class PaneContentModel: ObservableObject {
     @Published var reviewing: ReviewingPR?
     /// Opens a URL in the default browser. Injected so tests can see the call.
     var openExternalURL: (URL) -> Void = PaneContentView.openInDefaultBrowser
+    /// This pane's described-interface renderer state (created on first use).
+    lazy var describedInterface = DescribedInterfaceModel()
+    /// Called once per version the described interface drew: `(version, errors)`.
+    var onDescribedInterfaceDrawn: ((UInt64, Int) -> Void)?
 }
 
 /// Thin SwiftUI wrapper that renders `PaneContentModel`'s current state
@@ -64,7 +68,11 @@ struct PaneContentHost: View {
             isPerriFocus: model.isPerriFocus,
             openExternalURL: model.openExternalURL,
             rowActions: model.rowActions,
-            reviewing: model.reviewing
+            reviewing: model.reviewing,
+            describedInterface: model.describedInterface,
+            onDescribedInterfaceDrawn: { version, errors in
+                model.onDescribedInterfaceDrawn?(version, errors)
+            }
         )
     }
 }
@@ -102,6 +110,10 @@ struct PaneContentView: View {
     var rowActions: PerriRowActions? = nil
     /// The pinned PR when it is not in the queue.
     var reviewing: ReviewingPR? = nil
+    /// The pane's described-interface state; nil draws every `json_snapshot` as the native list.
+    var describedInterface: DescribedInterfaceModel? = nil
+    /// Called once per version the described interface drew: `(version, errors)`.
+    var onDescribedInterfaceDrawn: ((UInt64, Int) -> Void)? = nil
 
     /// The extra context-menu items for a queue row: in a Perri focus only,
     /// GitHub's Conversation and Files views. Until the in-app side pane lands.
@@ -178,6 +190,16 @@ struct PaneContentView: View {
                 textView(text)
             case .jsonSnapshot(let value):
                 jsonView(value)
+            case .describedInterface(_, let value):
+                if let describedInterface {
+                    DescribedInterfaceView(
+                        model: describedInterface,
+                        metrics: .mac,
+                        onDrawn: onDescribedInterfaceDrawn
+                    ) { jsonView(value) }
+                } else {
+                    jsonView(value)
+                }
             case .prList(let items):
                 prListView(items)
             case .loading:
