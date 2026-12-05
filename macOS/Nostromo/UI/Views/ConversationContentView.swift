@@ -45,13 +45,14 @@ final class ConversationContentView: NSView {
         super.init(frame: frameRect)
 
         wantsLayer = true
-        layer?.backgroundColor = NSColor.black.cgColor
+        layer?.backgroundColor = nil   // the pane's PaneWashView paints the body
 
         textView.isEditable = false
         textView.isSelectable = true
-        textView.drawsBackground = true
-        textView.backgroundColor = .black
+        textView.drawsBackground = false
+        textView.backgroundColor = .clear
         textView.textColor = Theme.fg
+        textView.selectedTextAttributes = Theme.selectionAttributes
         textView.font = NSFont.systemFont(ofSize: 13)
         textView.isRichText = true
         textView.isVerticallyResizable = true
@@ -64,8 +65,8 @@ final class ConversationContentView: NSView {
         scrollView.documentView = textView
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
-        scrollView.drawsBackground = true
-        scrollView.backgroundColor = .black
+        scrollView.drawsBackground = false
+        scrollView.backgroundColor = .clear
         scrollView.appearance = NSAppearance(named: .darkAqua)
         scrollView.translatesAutoresizingMaskIntoConstraints = false
 
