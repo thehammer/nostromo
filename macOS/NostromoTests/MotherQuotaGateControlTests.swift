@@ -1466,10 +1466,10 @@ final class MotherQuotaGateFitnessTests: MouseQueueTestCase {
     }
 
     func testTheWireVerbQuotaGateAppearsOnlyInTheBrokerClient() throws {
-        // The Mac app, the shared Kit and the iOS app: a literal verb anywhere else is a second way to send it.
+        // The Mac app and the shared Kit. The iOS app's half of this check is tests/ios_policy/test_ios_no_quota_gate_wire_verb.py
+        // (Python, runs for every iOS change), so an iOS-only change does not need the Mac shards: scripts/ci_changes.py.
         var all = try Self.sources(under: "macOS/Nostromo", extensions: ["swift"])
         all.merge(try Self.sources(under: "Shared/NostromoKit/Sources", extensions: ["swift"])) { a, _ in a }
-        all.merge(try Self.sources(under: "iOS", extensions: ["swift"])) { a, _ in a }
 
         let verb = #""quota-gate""#
         let found = Set(Self.hits(verb, in: all).keys)
