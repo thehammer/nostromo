@@ -294,6 +294,18 @@ window server, so cross-app drag mechanics (promised files, drag images) are
 not exercised. Screenshots are the window server's last composited frame (or a `cacheDisplay` render as fallback), with terminal panes painted over from the live view tree; see "Screenshots hide terminals" for the one-frame-lag limit and the 2 px padding.
 
 
+## Offered-command card feedback
+
+A click-to-run card gives feedback that must not tell an agent what the person did. The gesture hint (the run icon's
+tooltip and the card's accessibility help) is static text, the same for every card of the same kind, and is readable
+(`tree` `tooltip`/`label`, `ax`): it does not vary with hover, a click, keyboard focus or what became of the offer. Hover
+only recolours the run icon (a withheld root). Everything drawn because something happened is withheld: the pressed,
+Running and lost states are drawn inside the run icon; "Run <time>" and every refusal sentence are inside the outcome
+area (`CommandOfferOutcomeView`, omitted from reads); the hint a plain click shows is `CommandOfferHintBubbleView`, an
+overlay (no layout, no change to the card's frame) that is a withheld root and omitted like the outcome area (no
+placeholder, since one that appears after a click would itself be the signal). `tree`, `find`, `ax`, `hittest` and
+`click` replies and a screenshot therefore show nothing new for any of them.
+
 ## Decisions for the operator
 
 - **Card height as a side channel.** A click-to-run card's height changes once its offer was acted on, which `tree`
