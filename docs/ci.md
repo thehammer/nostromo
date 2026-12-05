@@ -124,6 +124,16 @@ covers every simulator architecture.
 
 ### The Swift jobs
 
+- **Superseded jobs are cancelled, not run.** `Python tooling tests` has a concurrency group
+  (`python-tooling-<event>-<ref>`, `cancel-in-progress` only for `pull_request`), and so does
+  `Launch smoke (advisory)` in `macos-launch-smoke.yml` (`launch-smoke-<event>-<ref>`); before
+  this a superseded push's job still ran to completion. `iOS simulator build` does not start
+  when `Swift tests (NostromoKit)` was *cancelled* (`needs.swift-tests-kit.result != 'cancelled'`),
+  so a newer push does not leave a stale iOS job in the macOS queue. A failed or
+  dispatch-skipped Kit job still lets iOS run. Accepted consequence: if Kit hits its 30-minute
+  timeout and GitHub reports that as `cancelled`, iOS does not run on that head and the
+  required `iOS simulator build` check stays "Expected" until the failed jobs are re-run. That
+  blocks the merge (fails closed); it never passes silently. Runs on `main` are never cancelled.
 - Same pins as the launch smoke: `macos-26` and
   `sudo xcode-select -s /Applications/Xcode_26.4.1.app`. A toolchain bump is a
   diff in `ci.yml`, not an unexplained change.
@@ -225,7 +235,8 @@ The `python-test` gate runs `make python-test` (~20 min serially on a loaded hos
 `timeout_s: 1800` (was 900); it stays `where: any` because the suites need macOS tools
 (`codesign`/`lipo` in `tests/operator_pin`). The `swift-ci` gate runs
 `make ci-remote ONLY=swift` (~24 min) with `timeout_s: 2400` (was 1800). Both previously
-timed out and ended `unavailable`. To reproduce one area by hand use
+timed out and ended `unavailable`. The `swift-ci` gate waits on the PR's own run (it attaches
+instead of dispatching a duplicate), so a gate timeout leaves nothing extra running. To reproduce one area by hand use
 `make ci-remote ONLY=kit|ios|mac`. Mother snapshots `.mother/crew.yml` from a job's base
 ref, so changes apply only to jobs added after they merge.
 
@@ -518,15 +529,47 @@ display state of the machine you are working on).
 make ci-remote                          # current branch, every job
 make ci-remote ONLY=kit                 # only Swift tests (NostromoKit)
 make ci-remote BRANCH=feature/x ONLY=mac
-make ci-remote RUN=<run id>             # attach to an existing run (e.g. a PR's CI run); no dispatch
+make ci-remote RUN=<run id>             # attach to an existing run (e.g. a PR's own run); no dispatch
+make ci-remote DISPATCH=1               # force a fresh dispatch run even if the PR has one
 ```
 
-It dispatches the run, waits (default timeout 50 min), prints one line per job
+**Attach first, dispatch only when there is no PR.** A pushed head that belongs to a PR
+already has a `pull_request` run, and every duplicate dispatch holds up to five macOS
+slots. So by default `ci_remote.py`:
+
+1. cancels *superseded dispatch runs*: queued or in-progress `workflow_dispatch` runs of
+   the same branch whose head is no longer the pushed head. It never touches `main`,
+   another branch, a `pull_request` or `push` run, or a run of the current head, and a
+   failed cancel only warns. (The same rule GitHub applies to PR runs through
+   `cancel-in-progress`: a run for a commit that is no longer the branch head cannot gate a
+   merge.)
+2. attaches to the newest `pull_request` run for the pushed head (no dispatch). It never
+   cancels or re-runs that run. If it was cancelled and the head is unchanged it exits 3
+   with `gh run rerun <id>`; if the branch moved on it says so and exits 3.
+3. with an open PR into `main` but no run yet, waits up to `--pr-run-wait-s` (default 180)
+   for the run to appear. If it does not, exit 3 (never a duplicate dispatch), or exit 2 when
+   the PR is `CONFLICTING` (GitHub runs no `pull_request` checks until it is rebased).
+4. with no open PR into `main`, attaches to an in-flight dispatch run of the same head,
+   else dispatches as before.
+
+`DISPATCH=1` skips 2-4. `RUN=<id>` makes no run-list, PR or cancel calls.
+
+**`ONLY=` filters the verdict.** Whatever run it waited on, only the jobs of the selected
+group count (plus `Detect changed paths`: if that fails every gated job is skipped, and that
+must not read as green). The rest print one line, e.g.
+`Outside ONLY=swift: 1 failed (Rust tests) - not counted`. On a `pull_request` run a
+selected job that concluded `skipped` counts as failed (the Swift and Python jobs are never
+job-level skipped there, so a skip means a `needs` failed). A completed run holding none of
+the selected jobs exits 3. If the run was cancelled because the branch moved on, the exit
+is 3 with `<branch> moved on to <sha>; run <id> was cancelled as superseded - nothing failed`.
+
+It waits for the run (default timeout 50 min), prints one line per job
 state change, and on failure prints `FAILED <job>: <test or error>` lines parsed
 from the failed-step logs (XCTest, Swift Testing, cargo test, rustc/clippy,
 Swift compiler, Python unittest; a failed job with no recognised line gets its
 last 30 log lines tagged `[unparsed]`). Exit codes: 0 green, 1 a job failed,
-2 could not start, 3 timed out or run not found. It never cancels a run; on a
+2 could not start, 3 timed out, run not found, PR run cancelled or missing, selected jobs
+absent, or superseded. It never cancels a run of the current head; on a
 timeout or Ctrl-C it prints `make ci-remote RUN=<id>` to reattach. The Mac tests run
 as three shard jobs; their failures are attributed as
 `FAILED Swift tests (Mac app) / shard 2: <test>` (`... (dispatch) / shard 2` on a dispatch).
@@ -622,6 +665,8 @@ actually running.
 
 ### When it runs
 
+- A newer push to a PR cancels the superseded run's smoke job (concurrency group
+  `launch-smoke-<event>-<ref>`, `cancel-in-progress` only for `pull_request`).
 - On every pull request against `main`, and on every push to `main`, whose
   diff touches a path the app's launch behavior could depend on:
   - `macOS/Nostromo/**`, `macOS/Nostromo.xcodeproj/**` — the app itself

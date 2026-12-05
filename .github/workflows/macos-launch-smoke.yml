@@ -53,6 +53,11 @@ jobs:
     # macOS 26.5.1, so this keeps local and CI on the same major.
     runs-on: macos-26
     timeout-minutes: 25
+    # A newer push to a PR supersedes this advisory job: cancel it instead of letting it hold
+    # a macOS slot for a stale head. Per event, and only pull_request runs are cancelled.
+    concurrency:
+      group: launch-smoke-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

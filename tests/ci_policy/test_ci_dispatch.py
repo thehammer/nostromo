@@ -74,7 +74,9 @@ NEEDS = {
 }
 WRAPPER_PREFIX = {
     "always": "always()",
-    "not-cancelled": "!cancelled()",
+    # `needs.swift-tests-kit.result != 'cancelled'`: a Kit job cancelled by a newer push must not
+    # start a stale iOS job (see the comment above the job in ci.yml).
+    "not-cancelled": "!cancelled() && needs.swift-tests-kit.result != 'cancelled'",
 }
 # macOS only when Swift steps will run; Linux when the classifier skipped them
 # (tests/ci_policy/test_swift_runner_choice.py owns the rule).
@@ -635,6 +637,23 @@ def check_concurrency_is_per_event_and_cancels_only_prs(text):
     return violations
 
 
+def check_python_tooling_cancels_only_superseded_prs(text):
+    """`Python tooling tests` holds a macOS slot, so a newer push to a PR cancels it. The group
+    is per event, so only pull_request runs are ever cancelled (never main, never a dispatch)."""
+    block = _job_blocks(text).get("python-tooling")
+    if block is None:
+        return ["job `python-tooling` is missing"]
+    group = re.search(r"(?m)^      group:[ \t]*(.*?)[ \t]*$", block)
+    cancel = re.search(r"(?m)^      cancel-in-progress:[ \t]*(.*?)[ \t]*$", block)
+    violations = []
+    expected = "python-tooling-${{ github.event_name }}-${{ github.ref }}"
+    if group is None or group.group(1) != expected:
+        violations.append("job `python-tooling` concurrency group must be exactly `%s`" % expected)
+    if cancel is None or _unquote(cancel.group(1)) != CANCEL_EXPECTED:
+        violations.append("job `python-tooling` must set `cancel-in-progress: %s`" % CANCEL_EXPECTED)
+    return violations
+
+
 def check_permissions_are_read_only(text):
     body = _top_level_block(text, "permissions")
     violations = []
@@ -992,6 +1011,28 @@ class ConcurrencyTests(unittest.TestCase):
 
     def test_real_ci_yml_concurrency(self):
         self.assertEqual(check_concurrency_is_per_event_and_cancels_only_prs(_real_ci_yml()), [])
+
+
+class PythonToolingConcurrencyTests(unittest.TestCase):
+    def test_good_workflow_passes(self):
+        self.assertEqual(check_python_tooling_cancels_only_superseded_prs(good_workflow()), [])
+
+    def test_bites_when_group_lacks_event_name(self):
+        self.assertTrue(check_python_tooling_cancels_only_superseded_prs(
+            good_workflow(group_suffix="${{ github.ref }}")))
+
+    def test_bites_when_cancel_is_unconditional(self):
+        self.assertTrue(check_python_tooling_cancels_only_superseded_prs(good_workflow(cancel="true")))
+
+    def test_bites_when_the_group_is_missing(self):
+        text = good_workflow()
+        block = _job_blocks(text)["python-tooling"]
+        stripped = re.sub(r"    concurrency:\n      group:.*\n      cancel-in-progress:.*\n", "", block)
+        self.assertNotEqual(block, stripped)
+        self.assertTrue(check_python_tooling_cancels_only_superseded_prs(text.replace(block, stripped, 1)))
+
+    def test_real_ci_yml(self):
+        self.assertEqual(check_python_tooling_cancels_only_superseded_prs(_real_ci_yml()), [])
 
 
 # ---------------------------------------------------------------------------
@@ -1502,7 +1543,19 @@ class IosAfterKitTests(unittest.TestCase):
     def test_bites_when_ios_loses_its_cancelled_guard(self):
         text = good_workflow()
         block = _job_blocks(text)["ios-simulator-build"]
-        text = text.replace(block, block.replace("!cancelled() && (", "(", 1), 1)
+        text = text.replace(block, block.replace("!cancelled() && needs.swift-tests-kit.result != 'cancelled' && (", "(", 1), 1)
+        self.assertTrue(check_job_if_selects_by_only_input(text))
+
+    def test_bites_when_ios_loses_its_kit_cancelled_guard(self):
+        text = good_workflow()
+        block = _job_blocks(text)["ios-simulator-build"]
+        text = text.replace(block, block.replace("needs.swift-tests-kit.result != 'cancelled' && ", "", 1), 1)
+        self.assertTrue(check_job_if_selects_by_only_input(text))
+
+    def test_bites_when_ios_guard_is_weakened_to_success(self):
+        text = good_workflow()
+        block = _job_blocks(text)["ios-simulator-build"]
+        text = text.replace(block, block.replace("result != 'cancelled'", "result == 'success'", 1), 1)
         self.assertTrue(check_job_if_selects_by_only_input(text))
 
     def test_real_ci_yml_ios_after_kit(self):

@@ -461,8 +461,8 @@ class JobIdentityBites(unittest.TestCase):
         self.assertTrue(check_job_identity(m))
 
     def test_dropped_kit_dependency(self):
-        m = _mutate(self.ci, "needs: [changes, swift-tests-kit]\n    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || contains(fromJSON('[\"all\",\"swift\",\"ios\"]')",
-                    "needs: [changes]\n    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || contains(fromJSON('[\"all\",\"swift\",\"ios\"]')")
+        m = _mutate(self.ci, "needs: [changes, swift-tests-kit]\n    if: ${{ !cancelled() && needs.swift-tests-kit.result != 'cancelled' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('[\"all\",\"swift\",\"ios\"]')",
+                    "needs: [changes]\n    if: ${{ !cancelled() && needs.swift-tests-kit.result != 'cancelled' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('[\"all\",\"swift\",\"ios\"]')")
         self.assertTrue(check_job_identity(m))
 
     def test_runner_fixed_to_macos(self):

@@ -274,6 +274,12 @@ jobs:
     # Pinned to macos-26 like the Swift jobs, not macos-latest: a runner-image rollover
     # shows up as a diff here, not as an unexplained red.
     runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-26' || 'ubuntu-24.04' }}
+    # A newer push to a PR supersedes this job: cancel it instead of letting it hold a macOS
+    # slot for a stale head. Per event, like the Swift jobs, and only pull_request runs are
+    # cancelled: a main push or a dispatch run is never cancelled by another run.
+    concurrency:
+      group: python-tooling-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -593,10 +599,14 @@ jobs:
   # after `swift-tests-kit` (needs) so the two share one macOS slot at a time: GitHub Free
   # allows 5 concurrent macOS jobs across the account (3 Mac shards + this chain + Python
   # tooling = 5). `!cancelled()` because the jobs are independent: a failed or dispatch-skipped
-  # Kit job must not skip this one (a cancelled run should not start it).
+  # Kit job must not skip this one. A Kit job that was *cancelled* (a newer push superseded
+  # it) must not start this one for a stale head, hence `result != 'cancelled'`. Accepted
+  # consequence: if Kit hits its 30-minute timeout and GitHub reports that as cancelled, this
+  # job does not run on that head and the required check stays "Expected" until the failed
+  # jobs are re-run. That blocks the merge (fails closed); it never passes silently.
   ios-simulator-build:
     needs: [changes, swift-tests-kit]
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","swift","ios"]'), inputs.only)) }}
+    if: ${{ !cancelled() && needs.swift-tests-kit.result != 'cancelled' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","swift","ios"]'), inputs.only)) }}
     name: ${{ github.event_name == 'workflow_dispatch' && 'iOS simulator build (dispatch)' || 'iOS simulator build' }}
     # Linux when the classifier skipped the Swift steps: see "Runner choice" above.
     runs-on: ${{ needs.changes.outputs.swift == 'true' && 'macos-26' || 'ubuntu-24.04' }}
