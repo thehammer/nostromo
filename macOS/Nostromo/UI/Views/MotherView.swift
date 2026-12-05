@@ -170,7 +170,7 @@ class MotherView: NSView {
 
     private func setup() {
         wantsLayer = true
-        layer?.backgroundColor = Theme.bg.cgColor
+        layer?.backgroundColor = nil   // the pane's wash (PaneWashView) is the background
 
         // 1px vertical divider between list and detail
         let divider = NSView()
@@ -601,7 +601,7 @@ class MotherCountsStrip: NSView {
         super.init(frame: frame)
 
         wantsLayer = true
-        layer?.backgroundColor = NSColor(white: 0.10, alpha: 1).cgColor  // noticeably lighter than bg
+        layer?.backgroundColor = nil  // a full-width header of the pane: the wash shows
 
         // Visible bottom border
         let border = NSView()
@@ -1074,7 +1074,7 @@ struct MotherJobListSwiftUI: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .background(Color(nsColor: Theme.bg))
+        .background(Color.clear)
         .overlay {
             switch result.emptyState {
             case .none:

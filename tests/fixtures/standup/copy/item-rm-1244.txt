@@ -1,0 +1,12 @@
+Synthetic: retry the partner fetch with backoff and surface the last error. [Changes requested]
+RM-1244 · In Review
+PRs: referral-monitor#920
+- Cause: The reconciliation treated a hospital-side drop as a lost referral.
+  - Evidence: Three referrals in the sample moved to Lost with an accepted history.
+    See the reconciliation log lines for the run.
+    - Fix: Keep the accepted state and add a note.
+      - Next: Backfill the affected referrals once the change ships.
+- Decision: Ship behind the existing reconciliation flag.
+- Question: Should the weekly digest list dropped referrals separately?
+- Note: No schema change.
+- A plain string detail with no label.

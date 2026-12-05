@@ -676,7 +676,7 @@ final class MotherJobDetail: NSView {
 
     private func setup() {
         wantsLayer = true
-        layer?.backgroundColor = Theme.bg.cgColor
+        layer?.backgroundColor = nil   // no fill: the Mother pane's wash shows
         appearance = NSAppearance(named: .darkAqua)
 
         titleLabel.font               = .systemFont(ofSize: 16, weight: .medium)

@@ -142,6 +142,9 @@ final class TrackerAppearanceTests: XCTestCase {
         let tag = Fx.uniqueTag()
         let rig = Fx.makeRig(self, tag: tag, window: window, size: paneSize)
         let pane = rig.pane
+        // The pane draws nothing of its own: the wash `DynamicFocusView` installs at its back is its background
+        // (outside a main window, the opaque `Theme.bg` the pane always painted).
+        PaneWashView.install(in: pane, kind: .list)
 
         do {
             var script = try TrackerBoardScript(tag: tag)

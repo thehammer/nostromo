@@ -1204,6 +1204,13 @@ pub const FEATURE_COMMAND_OFFERS: &str = "command_offers_v1";
 /// sent to a network peer). An older Mac ignores the new frame types.
 pub const FEATURE_STANDUP: &str = "standup_reports_v1";
 
+/// The daemon takes a `standup:<date>:<item id>` item id in
+/// `work_send_preview_request` and `work_send` (Send to agent for a report
+/// item). Advertised only when the stand-up source and the work send path are
+/// both installed; a Mac shows "Send to agent…" on report items only when it
+/// is present (an older daemon would answer `unknown_item`).
+pub const FEATURE_STANDUP_SEND: &str = "standup_send_v1";
+
 /// The optional capability advertised in `Welcome.features`: this daemon fills
 /// `SessionInfo`'s per-session activity counters (`agent_turns`,
 /// `agent_messages`, `agent_problems`, `activity_epoch`, `last_problem`).
@@ -2407,6 +2414,20 @@ pub enum ClientMsg {
         /// reconciled — the basis for the `age_ms` a caller sees back, since
         /// the daemon has no other way to know how stale a report is.
         rendered_at: chrono::DateTime<chrono::Utc>,
+    },
+
+    /// A renderer's report that it drew `version` of the described interface in
+    /// `pane_id` (A2UI PRD, Observe). `errors`: renderer errors for that version
+    /// (0 = drawn cleanly). Fire-and-forget: never answered. Applied from the
+    /// verified Mac app (labelled by `window_id`) and from any paired device
+    /// (recorded under the daemon's own device id, never a client-chosen name);
+    /// see `ipc::drawn_reports`.
+    DescribedInterfaceDrawn {
+        tag: String,
+        pane_id: String,
+        window_id: String,
+        version: u64,
+        errors: u32,
     },
 
     // ── Teri/Fred work views (refused over TCP) ──────────────────────────────
@@ -6672,6 +6693,25 @@ mod tests {
             pane_ids: vec![],
             rendered_at: chrono::Utc::now(),
         });
+    }
+
+    #[test]
+    fn described_interface_drawn_round_trips_and_has_a_snake_case_type() {
+        let msg = ClientMsg::DescribedInterfaceDrawn {
+            tag: "notes-1".into(),
+            pane_id: "notes".into(),
+            window_id: "0".into(),
+            version: 12,
+            errors: 0,
+        };
+        round_trip_client(msg.clone());
+        let json: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&msg).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"type":"described_interface_drawn","tag":"notes-1",
+                "pane_id":"notes","window_id":"0","version":12,"errors":0})
+        );
     }
 
     #[test]

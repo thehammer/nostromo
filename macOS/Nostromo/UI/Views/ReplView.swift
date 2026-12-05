@@ -251,7 +251,8 @@ class ReplView: NSView {
 
     private func setup() {
         wantsLayer = true
-        layer?.backgroundColor = Theme.bg.cgColor
+        // No fill of its own: the pane's wash (PaneWashView, installed by DynamicFocusView) is the background.
+        layer?.backgroundColor = nil
 
         // Top border (visual separator from HUD above)
         let topBorder = NSView()
@@ -269,7 +270,7 @@ class ReplView: NSView {
         // Thin toolbar strip: "new session" button on the right
         let toolbar = NSView()
         toolbar.wantsLayer = true
-        toolbar.layer?.backgroundColor = NSColor(white: 0.07, alpha: 1).cgColor
+        toolbar.layer?.backgroundColor = nil   // a strip of the pane: the wash shows
         toolbar.translatesAutoresizingMaskIntoConstraints = false
         addSubview(toolbar)
 

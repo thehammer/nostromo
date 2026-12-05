@@ -339,7 +339,7 @@ final class MotherQuotaStrip: NSView {
         }
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.backgroundColor = NSColor(white: 0.13, alpha: 1).cgColor
+        layer?.backgroundColor = nil   // a full-width header of the pane: the wash shows
 
         label.font = .systemFont(ofSize: 11)
         label.textColor = Theme.fgMuted
@@ -513,7 +513,7 @@ final class MotherLimiterStrip: NSView {
     init(observeStore: Bool = true) {
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.backgroundColor = NSColor(white: 0.13, alpha: 1).cgColor
+        layer?.backgroundColor = nil   // a full-width header of the pane: the wash shows
         isHidden = true
 
         label.font = .systemFont(ofSize: 11)

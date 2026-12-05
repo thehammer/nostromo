@@ -32,6 +32,7 @@ mod control_scan;
 pub mod decisions;
 pub mod device_hub;
 pub mod devices;
+pub mod drawn_reports;
 pub mod focus_activity;
 pub mod orphans;
 pub mod pairing;

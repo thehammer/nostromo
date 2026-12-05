@@ -111,6 +111,11 @@ pub fn install_work_service(service: Arc<dyn WorkService>) {
     *WORK_SERVICE.write().unwrap() = Some(service);
 }
 
+/// Whether a [`WorkService`] is installed (not the null fallback).
+pub fn work_service_installed() -> bool {
+    WORK_SERVICE.read().unwrap().is_some()
+}
+
 /// The installed [`WorkService`], or a [`NullWorkService`] if none is.
 pub fn work_service() -> Arc<dyn WorkService> {
     WORK_SERVICE
