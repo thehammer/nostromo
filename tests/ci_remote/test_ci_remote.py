@@ -391,7 +391,8 @@ if tool == "git":
     elif args == ["rev-parse", "--abbrev-ref", "HEAD"]:
         out(cfg["branch"] + "\n")
     elif args[:1] == ["ls-remote"]:
-        sha = cfg.get("remote_sha")
+        seq = cfg.get("remote_sha_seq")
+        sha = (seq[min(counter("lsr"), len(seq) - 1)] if seq else cfg.get("remote_sha"))
         if sha:
             out(sha + "\t" + args[-1] + "\n")
     else:
@@ -408,18 +409,34 @@ elif tool == "gh":
             sys.stderr.write(wr.get("stderr", "") + "\n")
             sys.exit(wr["rc"])
     elif args[:2] == ["run", "list"]:
-        now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        runs = [
-            {{"databaseId": 1, "headSha": "0" * 40, "createdAt": "2020-01-01T00:00:00Z",
-             "url": "https://example.invalid/runs/1", "event": "workflow_dispatch"}},
-            {{"databaseId": 2, "headSha": cfg["head"], "createdAt": now,
-             "url": "https://example.invalid/runs/2", "event": "push"}},
-        ]
-        if cfg.get("discoverable", True):
-            runs.insert(0, {{"databaseId": cfg["run_id"], "headSha": cfg["head"],
-                            "createdAt": now, "url": cfg["run_url"],
-                            "event": "workflow_dispatch"}})
-        out(json.dumps(runs))
+        event = args[args.index("--event") + 1] if "--event" in args else None
+        if event == "pull_request":
+            n = counter("pr_list")
+            appear = cfg.get("pr_runs_appear_after", 0)
+            out(json.dumps(cfg.get("pr_runs", []) if n >= appear else []))
+        else:
+            now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            runs = [
+                {{"databaseId": 1, "headSha": "0" * 40, "createdAt": "2020-01-01T00:00:00Z",
+                 "url": "https://example.invalid/runs/1", "event": "workflow_dispatch",
+                 "headBranch": cfg["branch"], "status": "completed"}},
+                {{"databaseId": 2, "headSha": cfg["head"], "createdAt": now,
+                 "url": "https://example.invalid/runs/2", "event": "push",
+                 "headBranch": cfg["branch"], "status": "completed"}},
+            ]
+            runs.extend(cfg.get("dispatch_runs", []))
+            if cfg.get("discoverable", True):
+                runs.insert(0, {{"databaseId": cfg["run_id"], "headSha": cfg["head"],
+                                "createdAt": now, "url": cfg["run_url"],
+                                "event": "workflow_dispatch", "headBranch": cfg["branch"],
+                                "status": "completed"}})
+            out(json.dumps(runs))
+    elif args[:2] == ["pr", "list"]:
+        out(json.dumps(cfg.get("prs", [])))
+    elif args[:2] == ["run", "cancel"]:
+        if cfg.get("cancel_rc", 0):
+            sys.stderr.write("cannot cancel\n")
+            sys.exit(cfg["cancel_rc"])
     elif args[:2] == ["run", "view"] and "--log-failed" in args:
         out(cfg.get("log_failed", ""))
     elif args[:2] == ["run", "view"]:
@@ -528,7 +545,9 @@ class CliPreflightTests(CliHarness):
     def test_branch_defaults_to_the_current_git_branch(self):
         self.config["branch"] = "feature/current"
         self.config["remote_sha"] = HEAD
-        self.config["views"] = [view("completed", "success", [("Job", "completed", "success")])]
+        self.config["views"] = [
+            view("completed", "success", [("Swift tests (NostromoKit) (dispatch)", "completed", "success")])
+        ]
         p = self.run_cli("--only", "kit", *self.FAST)
         self.assertEqual(p.returncode, 0, self.combined)
         self.assertEqual(
@@ -561,9 +580,9 @@ class CliDispatchTests(CliHarness):
             self.calls_matching("gh", "workflow", "run"),
             [["gh", "workflow", "run", "ci.yml", "--ref", "feature/x", "-f", "only=kit"]],
         )
-        first_list = self.calls_matching("gh", "run", "list")[0]
+        discovery = [c for c in self.calls_matching("gh", "run", "list") if "10" in c]
         self.assertEqual(
-            first_list,
+            discovery[0],
             ["gh", "run", "list", "--workflow", "ci.yml", "--branch", "feature/x",
              "--event", "workflow_dispatch", "--limit", "10",
              "--json", "databaseId,headSha,createdAt,url,event"],
@@ -676,6 +695,340 @@ class CliRunIdTests(CliHarness):
                 p.stdout.splitlines(),
             )
         self.assertEqual(self.calls_matching("gh", "run", "cancel"), [])
+
+
+# ---------------------------------------------------------------------------
+# Attach to the PR's own run, ONLY= filtering, stale dispatch cancel, superseded
+# ---------------------------------------------------------------------------
+
+def _iso(minutes_ago):
+    t = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=minutes_ago)
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def pr_run(run_id=777, head=HEAD, minutes_ago=5, status="in_progress", conclusion=None):
+    return {"databaseId": run_id, "headSha": head, "createdAt": _iso(minutes_ago),
+            "url": "https://github.com/example/nostromo/actions/runs/%d" % run_id,
+            "event": "pull_request", "status": status, "conclusion": conclusion}
+
+
+SWIFT_OK = [
+    ("Detect changed paths", "completed", "success"),
+    ("Mac tests shard 1/3", "completed", "success"),
+    ("Mac tests shard 2/3", "completed", "success"),
+    ("Mac tests shard 3/3", "completed", "success"),
+    ("Swift tests (Mac app)", "completed", "success"),
+    ("Swift tests (NostromoKit)", "completed", "success"),
+    ("iOS simulator build", "completed", "success"),
+]
+
+
+class JobInGroupTests(ModuleTestCase):
+    def test_every_group(self):
+        g = self.mod.job_in_group
+        for name in ("Rust format", "Rust clippy", "Rust tests", "Build & Lint"):
+            self.assertTrue(g(name, "rust"), name)
+            self.assertFalse(g(name, "swift"), name)
+        self.assertTrue(g("Python tooling tests", "python"))
+        self.assertFalse(g("Python tooling tests", "swift"))
+        for name in ("Mac tests shard 1/3", "Mac tests shard 3/3", "Swift tests (Mac app)"):
+            self.assertTrue(g(name, "mac"), name)
+            self.assertTrue(g(name, "swift"), name)
+            self.assertFalse(g(name, "kit"), name)
+            self.assertFalse(g(name, "ios"), name)
+        self.assertTrue(g("Swift tests (NostromoKit)", "kit"))
+        self.assertTrue(g("Swift tests (NostromoKit)", "swift"))
+        self.assertFalse(g("Swift tests (NostromoKit)", "mac"))
+        self.assertTrue(g("iOS simulator build", "ios"))
+        self.assertTrue(g("iOS simulator build", "swift"))
+        self.assertFalse(g("iOS simulator build", "kit"))
+        self.assertTrue(g("anything at all", "all"))
+
+    def test_dispatch_suffix_is_ignored(self):
+        g = self.mod.job_in_group
+        self.assertTrue(g("Mac tests shard 2/3 (dispatch)", "mac"))
+        self.assertTrue(g("Swift tests (NostromoKit) (dispatch)", "kit"))
+        self.assertTrue(g("iOS simulator build (dispatch)", "ios"))
+
+    def test_shard_regex_is_strict(self):
+        g = self.mod.job_in_group
+        self.assertFalse(g("Mac tests shard x/3", "mac"))
+        self.assertFalse(g("Mac tests shard 1/3 extra", "mac"))
+
+    def test_detect_changed_paths_is_in_every_group(self):
+        for only in ("rust", "python", "swift", "mac", "kit", "ios", "all"):
+            self.assertTrue(self.mod.job_in_group("Detect changed paths", only), only)
+            self.assertTrue(self.mod.job_in_group("Detect changed paths (dispatch)", only), only)
+
+
+class SelectPrRunTests(ModuleTestCase):
+    def test_keeps_only_pull_request_runs_of_the_head(self):
+        runs = [pr_run(1, head="d" * 40), dict(pr_run(2), event="push"), dict(pr_run(3), event="workflow_dispatch")]
+        self.assertIsNone(self.mod.select_pr_run(runs, HEAD))
+
+    def test_newest_wins_ties_by_larger_id(self):
+        a, b, c = pr_run(10, minutes_ago=30), pr_run(11, minutes_ago=2), pr_run(12, minutes_ago=2)
+        b["createdAt"] = c["createdAt"]
+        self.assertEqual(self.mod.select_pr_run([a, b, c], HEAD)["databaseId"], 12)
+        self.assertEqual(self.mod.select_pr_run([c, a, b], HEAD)["databaseId"], 12)
+
+
+class StaleDispatchRunsTests(ModuleTestCase):
+    def run_(self, **kw):
+        base = {"databaseId": 5, "headSha": "a" * 40, "headBranch": "feature/x",
+                "status": "in_progress", "event": "workflow_dispatch"}
+        base.update(kw)
+        return base
+
+    def stale(self, runs, branch="feature/x", head=HEAD):
+        return [r["databaseId"] for r in self.mod.stale_dispatch_runs(runs, branch, head)]
+
+    def test_returns_open_dispatch_runs_of_another_head_on_the_same_branch(self):
+        for status in ("queued", "in_progress", "waiting", "pending", "requested"):
+            self.assertEqual(self.stale([self.run_(status=status)]), [5], status)
+
+    def test_nothing_for_everything_else(self):
+        self.assertEqual(self.stale([self.run_(status="completed")]), [])
+        self.assertEqual(self.stale([self.run_(headSha=HEAD)]), [])
+        self.assertEqual(self.stale([self.run_(event="pull_request")]), [])
+        self.assertEqual(self.stale([self.run_(event="push")]), [])
+        self.assertEqual(self.stale([self.run_(headBranch="other")]), [])
+        self.assertEqual(self.stale([self.run_(headBranch="main")], branch="main"), [])
+
+
+class SummarizeGroupTests(ModuleTestCase):
+    def run_json(self, jobs, conclusion="failure"):
+        return view("completed", conclusion, jobs)
+
+    def test_all_matches_summarize(self):
+        run = self.run_json([("Rust tests", "completed", "failure")])
+        _, _, code = self.mod.summarize_group(run, "all", "pull_request")
+        self.assertEqual(code, self.mod.summarize(run)[1])
+
+    def test_rust_failure_does_not_fail_swift(self):
+        run = self.run_json(SWIFT_OK + [("Rust tests", "completed", "failure")])
+        sel, other, code = self.mod.summarize_group(run, "swift", "pull_request")
+        self.assertEqual(code, 0)
+        self.assertEqual(other, {"Rust tests": "failure"})
+        self.assertNotIn("Rust tests", sel)
+
+    def test_selected_failure_or_pr_skip_is_bad(self):
+        failed = self.run_json([SWIFT_OK[0], ("Swift tests (NostromoKit)", "completed", "failure")])
+        self.assertEqual(self.mod.summarize_group(failed, "swift", "pull_request")[2], 1)
+        skipped = self.run_json([SWIFT_OK[0], ("iOS simulator build", "completed", "skipped")])
+        self.assertEqual(self.mod.summarize_group(skipped, "swift", "pull_request")[2], 1)
+        self.assertEqual(self.mod.summarize_group(skipped, "swift", "workflow_dispatch")[2], 0)
+
+    def test_changes_job_failure_is_bad_for_every_group(self):
+        run = self.run_json([("Detect changed paths", "completed", "failure")] + SWIFT_OK[1:])
+        self.assertEqual(self.mod.summarize_group(run, "ios", "pull_request")[2], 1)
+
+    def test_run_without_the_group_is_exit_3(self):
+        run = self.run_json([SWIFT_OK[0], ("Rust tests", "completed", "success")], "success")
+        self.assertEqual(self.mod.summarize_group(run, "swift", "workflow_dispatch")[2], 3)
+
+    def test_unfinished_selected_job_is_bad(self):
+        run = view("completed", "success", [SWIFT_OK[0], ("iOS simulator build", "in_progress", None)])
+        self.assertEqual(self.mod.summarize_group(run, "ios", "pull_request")[2], 1)
+
+
+class CliAttachTests(CliHarness):
+    def swift_view(self, jobs=None, conclusion="success"):
+        return view("completed", conclusion, jobs or SWIFT_OK, url="https://x/runs/777")
+
+    def test_attaches_to_the_pr_run_and_never_dispatches(self):
+        self.config["pr_runs"] = [pr_run(776, minutes_ago=20), pr_run(777, minutes_ago=5)]
+        self.config["views"] = [self.swift_view()]
+        p = self.run_cli("--branch", "feature/x", "--only", "swift", *self.FAST)
+        self.assertEqual(p.returncode, 0, self.combined)
+        self.assertEqual(self.calls_matching("gh", "workflow", "run"), [])
+        self.assertTrue(self.calls_matching("gh", "run", "view", "777"))
+        self.assertIn("Attaching to pull_request run 777 for cccccccccc (no dispatch); reporting ONLY=swift jobs",
+                      self.combined)
+        self.assertEqual(self.calls_matching("gh", "run", "cancel"), [])
+
+    def test_only_swift_ignores_a_rust_failure_and_says_so(self):
+        self.config["pr_runs"] = [pr_run(777)]
+        self.config["views"] = [self.swift_view(SWIFT_OK + [("Rust tests", "completed", "failure")], "failure")]
+        p = self.run_cli("--branch", "feature/x", "--only", "swift", *self.FAST)
+        self.assertEqual(p.returncode, 0, self.combined)
+        self.assertIn("Outside ONLY=swift: 1 failed (Rust tests) - not counted", p.stdout)
+        self.assertNotRegex(p.stdout, r"(?m)^FAILED ")
+
+    def test_only_swift_fails_on_a_failed_or_skipped_selected_job(self):
+        self.config["pr_runs"] = [pr_run(777)]
+        jobs = SWIFT_OK[:-1] + [("iOS simulator build", "completed", "skipped")]
+        self.config["views"] = [self.swift_view(jobs, "success")]
+        p = self.run_cli("--branch", "feature/x", "--only", "swift", *self.FAST)
+        self.assertEqual(p.returncode, 1, self.combined)
+        self.assertIn("FAILED iOS simulator build: skipped", p.stdout)
+
+    def test_failed_lines_only_for_selected_jobs(self):
+        self.config["pr_runs"] = [pr_run(777)]
+        jobs = [SWIFT_OK[0], ("Swift tests (NostromoKit)", "completed", "failure"),
+                ("Rust tests", "completed", "failure")]
+        self.config["views"] = [self.swift_view(jobs, "failure")]
+        self.config["log_failed"] = (
+            line("Swift tests (NostromoKit)", "Test Case '-[KitTests.FooTests testBar]' failed (0.1 seconds).") + "\n"
+            + line("Rust tests", "test some::rust_test ... FAILED") + "\n")
+        p = self.run_cli("--branch", "feature/x", "--only", "swift", *self.FAST)
+        self.assertEqual(p.returncode, 1, self.combined)
+        failed = [l for l in p.stdout.splitlines() if l.startswith("FAILED ")]
+        self.assertEqual(failed, ["FAILED Swift tests (NostromoKit): KitTests.FooTests/testBar"])
+
+    def test_waits_for_the_pr_run_to_appear(self):
+        self.config["prs"] = [{"number": 9, "baseRefName": "main", "mergeable": "MERGEABLE"}]
+        self.config["pr_runs"] = [pr_run(777)]
+        self.config["pr_runs_appear_after"] = 3
+        self.config["views"] = [self.swift_view()]
+        p = self.run_cli("--branch", "feature/x", "--only", "swift", *self.FAST, "--pr-run-wait-s", "20")
+        self.assertEqual(p.returncode, 0, self.combined)
+        self.assertEqual(self.calls_matching("gh", "workflow", "run"), [])
+        self.assertTrue(self.calls_matching("gh", "pr", "list"))
+
+    def test_no_pr_run_after_the_wait_exits_3_without_dispatching(self):
+        self.config["prs"] = [{"number": 9, "baseRefName": "main", "mergeable": "MERGEABLE"}]
+        p = self.run_cli("--branch", "feature/x", "--only", "swift", *self.FAST, "--pr-run-wait-s", "0.2")
+        self.assertEqual(p.returncode, 3, self.combined)
+        self.assertIn("not dispatching a duplicate", self.combined)
+        self.assertEqual(self.calls_matching("gh", "workflow", "run"), [])
+
+    def test_conflicting_pr_exits_2_with_rebase_message(self):
+        self.config["prs"] = [{"number": 9, "baseRefName": "main", "mergeable": "CONFLICTING"}]
+        p = self.run_cli("--branch", "feature/x", "--only", "swift", *self.FAST, "--pr-run-wait-s", "0.2")
+        self.assertEqual(p.returncode, 2, self.combined)
+        self.assertIn("PR #9 conflicts with main, so GitHub runs no pull_request checks for it: "
+                      "rebase onto main and push.", self.combined)
+        self.assertEqual(self.calls_matching("gh", "workflow", "run"), [])
+
+    def test_pr_into_another_base_is_not_a_pr_into_main(self):
+        self.config["prs"] = [{"number": 9, "baseRefName": "release", "mergeable": "MERGEABLE"}]
+        self.config["views"] = [view("completed", "success", [("Swift tests (NostromoKit) (dispatch)", "completed", "success")])]
+        p = self.run_cli("--branch", "feature/x", "--only", "kit", *self.FAST)
+        self.assertEqual(p.returncode, 0, self.combined)
+        self.assertEqual(len(self.calls_matching("gh", "workflow", "run")), 1)
+
+    def test_no_pr_dispatches_as_before(self):
+        self.config["views"] = [view("completed", "success", [("Swift tests (NostromoKit) (dispatch)", "completed", "success")])]
+        p = self.run_cli("--branch", "feature/x", "--only", "kit", *self.FAST)
+        self.assertEqual(p.returncode, 0, self.combined)
+        self.assertEqual(
+            self.calls_matching("gh", "workflow", "run"),
+            [["gh", "workflow", "run", "ci.yml", "--ref", "feature/x", "-f", "only=kit"]])
+
+    def test_in_flight_dispatch_of_the_same_head_is_attached_to(self):
+        self.config["dispatch_runs"] = [{
+            "databaseId": 555, "headSha": HEAD, "headBranch": "feature/x", "createdAt": _iso(3),
+            "status": "in_progress", "url": "https://x/runs/555", "event": "workflow_dispatch"}]
+        self.config["views"] = [view("completed", "success", [("Swift tests (NostromoKit) (dispatch)", "completed", "success")])]
+        p = self.run_cli("--branch", "feature/x", "--only", "kit", *self.FAST)
+        self.assertEqual(p.returncode, 0, self.combined)
+        self.assertEqual(self.calls_matching("gh", "workflow", "run"), [])
+        self.assertTrue(self.calls_matching("gh", "run", "view", "555"))
+        self.assertIn("Attaching to in-flight dispatch run 555 for cccccccccc (no new dispatch)", self.combined)
+
+    def test_dispatch_flag_dispatches_even_with_a_pr_run(self):
+        self.config["pr_runs"] = [pr_run(777)]
+        self.config["views"] = [view("completed", "success", [("Swift tests (NostromoKit) (dispatch)", "completed", "success")])]
+        p = self.run_cli("--branch", "feature/x", "--only", "kit", "--dispatch", *self.FAST)
+        self.assertEqual(p.returncode, 0, self.combined)
+        self.assertEqual(len(self.calls_matching("gh", "workflow", "run")), 1)
+
+    def test_run_id_makes_no_list_pr_or_cancel_calls(self):
+        self.config["views"] = [fixture_json("run_view_success.json")]
+        self.run_cli("--run-id", "38900814201", "--only", "all", *self.FAST)
+        self.assertEqual(self.calls_matching("gh", "run", "list"), [])
+        self.assertEqual(self.calls_matching("gh", "pr", "list"), [])
+        self.assertEqual(self.calls_matching("gh", "run", "cancel"), [])
+        self.assertEqual(self.calls_matching("git", "ls-remote"), [])
+
+    def test_cancelled_pr_run_with_unchanged_head_exits_3_with_rerun_hint(self):
+        self.config["pr_runs"] = [pr_run(777, status="completed", conclusion="cancelled")]
+        p = self.run_cli("--branch", "feature/x", "--only", "swift", *self.FAST)
+        self.assertEqual(p.returncode, 3, self.combined)
+        self.assertIn("gh run rerun 777", self.combined)
+        self.assertIn("make ci-remote DISPATCH=1", self.combined)
+        self.assertEqual(self.calls_matching("gh", "workflow", "run"), [])
+        self.assertEqual(self.calls_matching("gh", "run", "view"), [])
+
+    def test_cancelled_pr_run_after_the_branch_moved_says_so(self):
+        self.config["pr_runs"] = [pr_run(777, status="completed", conclusion="cancelled")]
+        self.config["remote_sha_seq"] = [HEAD, "e" * 40]
+        p = self.run_cli("--branch", "feature/x", "--only", "swift", *self.FAST)
+        self.assertEqual(p.returncode, 3, self.combined)
+        self.assertIn("feature/x moved on to eeeeeeeeee; nothing to report for cccccccccc", self.combined)
+        self.assertEqual(self.calls_matching("gh", "workflow", "run"), [])
+
+    def test_run_cancelled_after_the_branch_moved_on_exits_3_not_1(self):
+        self.config["pr_runs"] = [pr_run(777)]
+        self.config["remote_sha_seq"] = [HEAD, "e" * 40]
+        self.config["views"] = [view("completed", "cancelled", [("Swift tests (NostromoKit)", "completed", "cancelled")])]
+        p = self.run_cli("--branch", "feature/x", "--only", "swift", *self.FAST)
+        self.assertEqual(p.returncode, 3, self.combined)
+        self.assertIn("feature/x moved on to eeeeeeeeee; run 777 was cancelled as superseded"
+                      " - nothing failed in cccccccccc", self.combined)
+
+    def test_run_cancelled_with_unchanged_head_still_fails(self):
+        self.config["pr_runs"] = [pr_run(777)]
+        self.config["views"] = [view("completed", "cancelled", [("Swift tests (NostromoKit)", "completed", "cancelled")])]
+        p = self.run_cli("--branch", "feature/x", "--only", "swift", *self.FAST)
+        self.assertEqual(p.returncode, 1, self.combined)
+
+    def test_dispatch_run_without_the_selected_group_exits_3(self):
+        self.config["views"] = [view("completed", "success", [("Rust tests (dispatch)", "completed", "success")])]
+        p = self.run_cli("--branch", "feature/x", "--only", "rust", *self.FAST)
+        self.assertEqual(p.returncode, 0, self.combined)
+        p = self.run_cli("--branch", "feature/x", "--only", "ios", "--dispatch", *self.FAST)
+        self.assertEqual(p.returncode, 3, self.combined)
+        self.assertIn("did not include the ONLY=ios jobs; force one with make ci-remote DISPATCH=1 ONLY=ios",
+                      self.combined)
+
+
+class CliStaleDispatchTests(CliHarness):
+    STALE = {"databaseId": 901, "headSha": "a" * 40, "headBranch": "feature/x", "createdAt": _iso(60),
+             "status": "in_progress", "url": "https://x/runs/901", "event": "workflow_dispatch"}
+
+    def ok_view(self):
+        return view("completed", "success", [("Swift tests (NostromoKit) (dispatch)", "completed", "success")])
+
+    def test_cancels_exactly_the_stale_run(self):
+        other_branch = dict(self.STALE, databaseId=902, headBranch="other")
+        current = dict(self.STALE, databaseId=903, headSha=HEAD)
+        done = dict(self.STALE, databaseId=904, status="completed")
+        self.config["dispatch_runs"] = [self.STALE, other_branch, current, done]
+        self.config["views"] = [self.ok_view()]
+        p = self.run_cli("--branch", "feature/x", "--only", "kit", *self.FAST)
+        self.assertEqual(p.returncode, 0, self.combined)
+        self.assertEqual(self.calls_matching("gh", "run", "cancel"), [["gh", "run", "cancel", "901"]])
+        self.assertIn("Cancelled superseded dispatch run 901 (aaaaaaaaaa) on feature/x", p.stdout)
+
+    def test_a_failed_cancel_warns_and_keeps_the_exit_code(self):
+        self.config["dispatch_runs"] = [self.STALE]
+        self.config["cancel_rc"] = 1
+        self.config["views"] = [self.ok_view()]
+        p = self.run_cli("--branch", "feature/x", "--only", "kit", *self.FAST)
+        self.assertEqual(p.returncode, 0, self.combined)
+        self.assertIn("could not cancel superseded dispatch run 901", p.stderr)
+
+    def test_main_is_never_cancelled(self):
+        self.config["branch"] = "main"
+        self.config["dispatch_runs"] = [dict(self.STALE, headBranch="main")]
+        self.config["views"] = [self.ok_view()]
+        self.run_cli("--branch", "main", "--only", "kit", *self.FAST)
+        self.assertEqual(self.calls_matching("gh", "run", "cancel"), [])
+
+    def test_dispatch_flag_still_cancels_stale_runs(self):
+        self.config["dispatch_runs"] = [self.STALE]
+        self.config["views"] = [self.ok_view()]
+        self.run_cli("--branch", "feature/x", "--only", "kit", "--dispatch", *self.FAST)
+        self.assertEqual(self.calls_matching("gh", "run", "cancel"), [["gh", "run", "cancel", "901"]])
+
+    def test_pull_request_runs_are_never_cancelled(self):
+        self.config["pr_runs"] = [pr_run(777)]
+        self.config["views"] = [view("completed", "success", SWIFT_OK)]
+        self.run_cli("--branch", "feature/x", "--only", "swift", *self.FAST)
+        self.assertEqual(self.calls_matching("gh", "run", "cancel"), [])
+        self.assertEqual(self.calls_matching("gh", "run", "rerun"), [])
 
 
 # ---------------------------------------------------------------------------

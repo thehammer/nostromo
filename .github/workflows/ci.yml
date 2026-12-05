@@ -35,21 +35,27 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  # Decides which job groups below can be skipped, with two outputs:
-  #   swift: the Swift jobs (Mac tests, NostromoKit, iOS build);
-  #   code:  the Rust jobs (fmt, clippy, tests) and `Python tooling tests`.
+  # Decides which job groups below can be skipped, with four outputs:
+  #   mac:  the Mac app shards (and the `Swift tests (Mac app)` aggregate);
+  #   kit:  `Swift tests (NostromoKit)`;
+  #   ios:  `iOS simulator build`;
+  #   code: the Rust jobs (fmt, clippy, tests) and `Python tooling tests`.
   # A group is skipped only on a pull request whose every changed path is
   # provably irrelevant to it (see scripts/ci_changes.py: default-run, short
-  # allow-lists). Push and dispatch events always run everything. The job
-  # always succeeds, so it never blocks a merge by itself; if the classification
-  # fails for any reason both outputs are `true` and everything runs.
+  # allow-lists, per-group app-area rules). Push and dispatch events always run
+  # everything, so the post-merge run on `main` is the safety net for a wrong
+  # skip. The job always succeeds, so it never blocks a merge by itself; if the
+  # classification fails for any reason all four outputs are `true` and
+  # everything runs.
   changes:
     name: ${{ github.event_name == 'workflow_dispatch' && 'Detect changed paths (dispatch)' || 'Detect changed paths' }}
     # Pinned, not ubuntu-latest: a moving image broke the PTY tests on 2026-11-16; bump on purpose, after the tests tolerate it.
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      swift: ${{ steps.classify.outputs.swift }}
+      mac: ${{ steps.classify.outputs.mac }}
+      kit: ${{ steps.classify.outputs.kit }}
+      ios: ${{ steps.classify.outputs.ios }}
       code: ${{ steps.classify.outputs.code }}
 
     steps:
@@ -66,22 +72,31 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           # pipefail: a `git diff` that dies after printing some paths must not hand the classifier
-          # a partial list (it would say `false`); the failed pipeline leaves both outputs `true`.
+          # a partial list (it would say `false`); the failed pipeline leaves every output `true`.
           set -o pipefail
-          swift=true
+          mac=true
+          kit=true
+          ios=true
           code=true
           if [ "$EVENT_NAME" = pull_request ] && git rev-parse --verify --quiet 'HEAD^2' >/dev/null; then
             # --no-renames lists both sides of a rename; -z keeps odd filenames unquoted.
             # Each output is taken only from an exact `<name>=false` line, so any other
             # result (an error, a missing line, unexpected text) leaves it `true`.
             if out=$(git diff -z --no-renames --name-only 'HEAD^1' HEAD | python3 scripts/ci_changes.py); then
-              printf '%s\n' "$out" | grep -qx 'swift=false' && swift=false
+              printf '%s\n' "$out" | grep -qx 'mac=false' && mac=false
+              printf '%s\n' "$out" | grep -qx 'kit=false' && kit=false
+              printf '%s\n' "$out" | grep -qx 'ios=false' && ios=false
               printf '%s\n' "$out" | grep -qx 'code=false' && code=false
             fi
           fi
-          echo "swift=$swift" >> "$GITHUB_OUTPUT"
+          # shellcheck disable=SC2129 # one line per output keeps each name greppable
+          echo "mac=$mac" >> "$GITHUB_OUTPUT"
+          echo "kit=$kit" >> "$GITHUB_OUTPUT"
+          echo "ios=$ios" >> "$GITHUB_OUTPUT"
           echo "code=$code" >> "$GITHUB_OUTPUT"
-          echo "Swift jobs needed: $swift"
+          echo "Mac shards needed: $mac"
+          echo "NostromoKit tests needed: $kit"
+          echo "iOS build needed: $ios"
           echo "Rust and Python jobs needed: $code"
           git diff --no-renames --name-only 'HEAD^1' HEAD 2>/dev/null | head -50 || true
 
@@ -274,6 +289,12 @@ jobs:
     # Pinned to macos-26 like the Swift jobs, not macos-latest: a runner-image rollover
     # shows up as a diff here, not as an unexplained red.
     runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-26' || 'ubuntu-24.04' }}
+    # A newer push to a PR supersedes this job: cancel it instead of letting it hold a macOS
+    # slot for a stale head. Per event, like the Swift jobs, and only pull_request runs are
+    # cancelled: a main push or a dispatch run is never cancelled by another run.
+    concurrency:
+      group: python-tooling-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -324,7 +345,8 @@ jobs:
   #   * No workflow-level `paths:` filter. A workflow whose `paths:` filter does
   #     not match never starts, so a required check from it stays "Expected"
   #     forever. The Swift jobs are gated by the `changes` job instead, and the
-  #     gate is on each STEP (`needs.changes.outputs.swift == 'true'`), not on
+  #     gate is on each STEP (`needs.changes.outputs.<mac|kit|ios> == 'true'`, each
+  #     job its own output), not on
   #     the job. A job skipped by a job-level `if:` posts its check under the
   #     raw, unevaluated `name:` expression (measured: PR #370), so a required
   #     `Swift tests (Mac app)` would stay "Expected" and block the PR. With
@@ -333,8 +355,11 @@ jobs:
   #     request whose EVERY changed path is on the short allow-list in
   #     scripts/ci_changes.py; anything unknown, an empty diff or a classifier
   #     failure runs the jobs. Pushes to `main` and dispatches always run them.
+  #   * Three Swift gates, one per job group (scripts/ci_changes.py): the shards and their
+  #     aggregate use `mac`, NostromoKit uses `kit`, iOS uses `ios`. A Mac-only change runs
+  #     the shards and leaves Kit and iOS on Linux; an iOS-only change runs only iOS.
   #   * Runner choice: `runs-on` of the shard, NostromoKit and iOS jobs is
-  #     `needs.changes.outputs.swift == 'true' && 'macos-26' || 'ubuntu-24.04'`
+  #     `needs.changes.outputs.<own output> == 'true' && 'macos-26' || 'ubuntu-24.04'`
   #     (`needs` is available in a job's `runs-on`). When the gate skips every
   #     step the job runs on Linux, so a docs-only PR does not wait for macOS
   #     runners to run zero steps. Measured 2026-11-23, during a GitHub macOS
@@ -384,7 +409,7 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","swift","mac"]'), inputs.only)
     name: ${{ github.event_name == 'workflow_dispatch' && format('Mac tests shard {0}/3 (dispatch)', matrix.shard) || format('Mac tests shard {0}/3', matrix.shard) }}
     # Linux when the classifier skipped the Swift steps: see "Runner choice" above.
-    runs-on: ${{ needs.changes.outputs.swift == 'true' && 'macos-26' || 'ubuntu-24.04' }}
+    runs-on: ${{ needs.changes.outputs.mac == 'true' && 'macos-26' || 'ubuntu-24.04' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -398,11 +423,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Select Xcode
-        if: needs.changes.outputs.swift == 'true'
+        if: needs.changes.outputs.mac == 'true'
         run: sudo xcode-select -s /Applications/Xcode_26.4.1.app
 
       - name: Log toolchain, OS and display state
-        if: needs.changes.outputs.swift == 'true'
+        if: needs.changes.outputs.mac == 'true'
         run: |
           xcodebuild -version
           sw_vers
@@ -416,7 +441,7 @@ jobs:
       # goldens were recorded with, pinned by version and checksum, so the
       # font can neither drift under the tests nor be swapped by a bad download.
       - name: Install Fira Code Nerd Font (pinned)
-        if: needs.changes.outputs.swift == 'true'
+        if: needs.changes.outputs.mac == 'true'
         env:
           FIRA_VERSION: v3.4.0
           FIRA_SHA256: 7cc4ffd8f7a1fc914cdab7b149808298165ff7a7f40e40d82dea9ebe41e8ca0b
@@ -435,7 +460,7 @@ jobs:
       # Step timeout well under the job limit so a hang fails the step and the next step can
       # name the last running test.
       - name: make mac-test (shard)
-        if: needs.changes.outputs.swift == 'true'
+        if: needs.changes.outputs.mac == 'true'
         timeout-minutes: 35
         run: make mac-test SHARD=${{ matrix.shard }}
 
@@ -444,7 +469,7 @@ jobs:
       # so it fails the job (the tests also fail themselves when CI/GITHUB_ACTIONS is set). The class runs in
       # exactly one shard; the aggregate fails if no shard reports a passing case from it.
       - name: Constraint-conflict tests must not be skipped
-        if: needs.changes.outputs.swift == 'true'
+        if: needs.changes.outputs.mac == 'true'
         run: |
           if grep -E "Test Case .*MotherDetailWidthConstraintTests.* skipped" macOS/build/mac-test-full.log; then
             echo "::error::a MotherDetailWidthConstraintTests case was skipped; its conflict assertions did not run"
@@ -452,17 +477,17 @@ jobs:
           fi
 
       - name: Last tests started (diagnosis)
-        if: needs.changes.outputs.swift == 'true' && failure()
+        if: needs.changes.outputs.mac == 'true' && failure()
         run: grep "Test Case .* started" macOS/build/mac-test-full.log | tail -5 || true
 
       # Fails if the log has no `Executed N tests` total; the aggregate also checks every
       # shard's count and the grand total.
       - name: Write shard report
-        if: needs.changes.outputs.swift == 'true'
+        if: needs.changes.outputs.mac == 'true'
         run: python3 scripts/mac_shards.py report --shard ${{ matrix.shard }} --log macOS/build/mac-test-full.log --out "$RUNNER_TEMP/shard-${{ matrix.shard }}.json"
 
       - name: Upload shard report
-        if: needs.changes.outputs.swift == 'true'
+        if: needs.changes.outputs.mac == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: mac-shard-report-${{ matrix.shard }}
@@ -473,7 +498,7 @@ jobs:
 
       # Per-class durations for `scripts/mac_shards.py regenerate` (main pushes and dispatches).
       - name: Upload full test log
-        if: needs.changes.outputs.swift == 'true' && github.event_name != 'pull_request'
+        if: needs.changes.outputs.mac == 'true' && github.event_name != 'pull_request'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: mac-test-log-shard-${{ matrix.shard }}
@@ -490,7 +515,7 @@ jobs:
       # same sources as Release. This is the real "the app builds" gate;
       # "Launch smoke (advisory)" green does not imply it.
       - name: Build Mac app (compile gate)
-        if: needs.changes.outputs.swift == 'true' && matrix.shard == 1
+        if: needs.changes.outputs.mac == 'true' && matrix.shard == 1
         run: |
           set -o pipefail
           xcodebuild -project macOS/Nostromo.xcodeproj -scheme Nostromo \
@@ -500,7 +525,7 @@ jobs:
           if grep -q "error:" "$RUNNER_TEMP/mac-app-build.log"; then exit 1; fi
 
       - name: Upload app build log
-        if: needs.changes.outputs.swift == 'true' && failure()
+        if: needs.changes.outputs.mac == 'true' && failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: mac-app-build-log-${{ matrix.shard }}
@@ -511,7 +536,7 @@ jobs:
       # The Makefile filters the build output down to a few lines, so the
       # .xcresult bundle is where the per-test failure detail lives.
       - name: Upload test results
-        if: needs.changes.outputs.swift == 'true' && failure()
+        if: needs.changes.outputs.mac == 'true' && failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: swift-tests-mac-xcresult-${{ matrix.shard }}
@@ -536,7 +561,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Download shard reports
-        if: needs.changes.outputs.swift == 'true'
+        if: needs.changes.outputs.mac == 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: mac-shard-report-*
@@ -545,16 +570,16 @@ jobs:
 
       - name: Every Mac shard must have run and passed
         env:
-          SWIFT: ${{ needs.changes.outputs.swift }}
+          MAC: ${{ needs.changes.outputs.mac }}
           SHARDS: ${{ needs.swift-tests-mac-shard.result }}
-        run: python3 scripts/ci_mac_aggregate.py --swift "$SWIFT" --shards-result "$SHARDS" --reports shard-reports
+        run: python3 scripts/ci_mac_aggregate.py --mac "$MAC" --shards-result "$SHARDS" --reports shard-reports
 
   swift-tests-kit:
     needs: changes
     if: github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","swift","kit"]'), inputs.only)
     name: ${{ github.event_name == 'workflow_dispatch' && 'Swift tests (NostromoKit) (dispatch)' || 'Swift tests (NostromoKit)' }}
     # Linux when the classifier skipped the Swift steps: see "Runner choice" above.
-    runs-on: ${{ needs.changes.outputs.swift == 'true' && 'macos-26' || 'ubuntu-24.04' }}
+    runs-on: ${{ needs.changes.outputs.kit == 'true' && 'macos-26' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     concurrency:
       group: swift-tests-kit-${{ github.event_name }}-${{ github.ref }}
@@ -564,24 +589,24 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Select Xcode
-        if: needs.changes.outputs.swift == 'true'
+        if: needs.changes.outputs.kit == 'true'
         run: sudo xcode-select -s /Applications/Xcode_26.4.1.app
 
       - name: Log toolchain and OS versions
-        if: needs.changes.outputs.swift == 'true'
+        if: needs.changes.outputs.kit == 'true'
         run: |
           swift --version
           sw_vers
 
       # The same command a developer runs locally.
       - name: make kit-test
-        if: needs.changes.outputs.swift == 'true'
+        if: needs.changes.outputs.kit == 'true'
         run: |
           set -o pipefail
           make kit-test 2>&1 | tee "$RUNNER_TEMP/kit-test.log"
 
       - name: Upload test log
-        if: needs.changes.outputs.swift == 'true' && failure()
+        if: needs.changes.outputs.kit == 'true' && failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: swift-tests-kit-log
@@ -593,13 +618,17 @@ jobs:
   # after `swift-tests-kit` (needs) so the two share one macOS slot at a time: GitHub Free
   # allows 5 concurrent macOS jobs across the account (3 Mac shards + this chain + Python
   # tooling = 5). `!cancelled()` because the jobs are independent: a failed or dispatch-skipped
-  # Kit job must not skip this one (a cancelled run should not start it).
+  # Kit job must not skip this one. A Kit job that was *cancelled* (a newer push superseded
+  # it) must not start this one for a stale head, hence `result != 'cancelled'`. Accepted
+  # consequence: if Kit hits its 30-minute timeout and GitHub reports that as cancelled, this
+  # job does not run on that head and the required check stays "Expected" until the failed
+  # jobs are re-run. That blocks the merge (fails closed); it never passes silently.
   ios-simulator-build:
     needs: [changes, swift-tests-kit]
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","swift","ios"]'), inputs.only)) }}
+    if: ${{ !cancelled() && needs.swift-tests-kit.result != 'cancelled' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","swift","ios"]'), inputs.only)) }}
     name: ${{ github.event_name == 'workflow_dispatch' && 'iOS simulator build (dispatch)' || 'iOS simulator build' }}
     # Linux when the classifier skipped the Swift steps: see "Runner choice" above.
-    runs-on: ${{ needs.changes.outputs.swift == 'true' && 'macos-26' || 'ubuntu-24.04' }}
+    runs-on: ${{ needs.changes.outputs.ios == 'true' && 'macos-26' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     concurrency:
       group: ios-simulator-build-${{ github.event_name }}-${{ github.ref }}
@@ -609,11 +638,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Select Xcode
-        if: needs.changes.outputs.swift == 'true'
+        if: needs.changes.outputs.ios == 'true'
         run: sudo xcode-select -s /Applications/Xcode_26.4.1.app
 
       - name: Log toolchain and OS versions
-        if: needs.changes.outputs.swift == 'true'
+        if: needs.changes.outputs.ios == 'true'
         run: |
           xcodebuild -version
           sw_vers
@@ -622,7 +651,7 @@ jobs:
       # of `make mac-test`) for every simulator architecture. Kept as its own step: the test step
       # below builds for one named simulator only.
       - name: Build for iOS Simulator
-        if: needs.changes.outputs.swift == 'true'
+        if: needs.changes.outputs.ios == 'true'
         run: |
           set -o pipefail
           cd iOS
@@ -635,11 +664,11 @@ jobs:
       # iOS Simulator. The same command a developer runs locally; the job keeps its name so the
       # required check does not change. Only backplane runtime behaviour belongs in it.
       - name: iOS hosted tests (make ios-test)
-        if: needs.changes.outputs.swift == 'true'
+        if: needs.changes.outputs.ios == 'true'
         run: make ios-test
 
       - name: Upload build and test logs
-        if: needs.changes.outputs.swift == 'true' && failure()
+        if: needs.changes.outputs.ios == 'true' && failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ios-simulator-build-log
