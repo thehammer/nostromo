@@ -32,6 +32,8 @@ use nostromo::data::standup::{
     install_standup_service, loading_state, reset_for_test, spawn, StandupDeps, StandupHandle,
 };
 use nostromo::data::work::credentials::JiraSite;
+use nostromo::data::work::service::{install_work_service, reset_for_test as reset_work};
+use nostromo::data::work::NullWorkService;
 use nostromo::data::work::WorkResult;
 use nostromo::ipc::protocol::{ClientMsg, ServerMsg, Topic};
 use serde_json::{json, Value};
@@ -504,6 +506,10 @@ async fn the_server_sends_exactly_the_serialised_frames_and_advertises_the_featu
     })
     .await;
 
+    // The work service is what Send to agent runs on: with it installed (and
+    // the stand-up source above), the Welcome advertises the send feature.
+    install_work_service(Arc::new(NullWorkService));
+
     // The attach snapshot of the operator's app (retention is asynchronous).
     let mut app = None;
     for _ in 0..200 {
@@ -518,6 +524,11 @@ async fn the_server_sends_exactly_the_serialised_frames_and_advertises_the_featu
     assert!(
         app.features().iter().any(|f| f == "standup_reports_v1"),
         "the Welcome advertises the feature: {:?}",
+        app.features()
+    );
+    assert!(
+        app.features().iter().any(|f| f == "standup_send_v1"),
+        "the Welcome advertises Send to agent for report items: {:?}",
         app.features()
     );
     let raw_state = app
@@ -582,5 +593,58 @@ async fn the_server_sends_exactly_the_serialised_frames_and_advertises_the_featu
         serde_json::from_str::<Value>(&unknown).unwrap(),
         golden_value("day-reply-unknown.json")
     );
+    reset_work();
     reset_for_test();
+}
+
+/// The Welcome's features for a fresh operator-app connection, with the
+/// stand-up source and the work service installed as asked.
+async fn welcome_features(standup: bool, work: bool) -> Vec<String> {
+    let _guard = SERVICE.lock().await;
+    isolate_home();
+    reset_for_test();
+    reset_work();
+    let rig = rig::Rig::new().await;
+    let home = TempDir::new().unwrap();
+    let dir = home.path().join(".claude").join("standup-reports");
+    std::fs::create_dir_all(&dir).unwrap();
+    if standup {
+        let handle = spawn(StandupDeps {
+            dir,
+            broadcast_tx: rig.server.tx.clone(),
+            republish_rx: Some(rig.server.subscribe_republish()),
+            jira_site: JiraSite::new(Some(JIRA.into()), home.path().join("none.env")),
+            facts: Arc::new(UnknownDayFacts),
+            clock: Arc::new(Pinned(utc("2026-12-02T15:50:00Z"))),
+            debounce: None,
+        });
+        install_standup_service(handle);
+    }
+    if work {
+        install_work_service(Arc::new(NullWorkService));
+    }
+    let app = rig.unix(vec![Topic::Work], true).await;
+    let features = app.features();
+    reset_work();
+    reset_for_test();
+    features
+}
+
+#[tokio::test]
+async fn send_to_agent_for_report_items_is_advertised_only_when_both_halves_are_installed() {
+    let both = welcome_features(true, true).await;
+    assert!(both.iter().any(|f| f == "standup_send_v1"), "{both:?}");
+    assert!(both.iter().any(|f| f == "standup_reports_v1"), "{both:?}");
+
+    let no_standup = welcome_features(false, true).await;
+    assert!(
+        !no_standup.iter().any(|f| f == "standup_send_v1"),
+        "no stand-up source, so nothing to send: {no_standup:?}"
+    );
+
+    let no_work = welcome_features(true, false).await;
+    assert!(
+        !no_work.iter().any(|f| f == "standup_send_v1"),
+        "no work service, so Send would fail: {no_work:?}"
+    );
 }
