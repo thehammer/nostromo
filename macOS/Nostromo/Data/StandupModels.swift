@@ -19,7 +19,9 @@ enum StandupLinkPolicy {
     }
 
     /// The folder the daemon reads (`$HOME/.claude/standup-reports/`; no override exists).
-    static var reportsFolder: String { NSHomeDirectory() + "/.claude/standup-reports" }
+    static var reportsFolder: String {
+        NostromoHome.current.appendingPathComponent(".claude/standup-reports", isDirectory: true).path
+    }
 
     /// True when `path` is an absolute path strictly inside `folder`, with no `..` segment.
     static func isInsideReportsFolder(_ path: String, folder: String = reportsFolder) -> Bool {
