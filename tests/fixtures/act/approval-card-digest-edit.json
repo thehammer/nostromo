@@ -1,0 +1,72 @@
+{
+  "bytes_b64": "bm9zdHJvbW8tYXBwcm92YWwtY2FyZC8xCmRTdkZIYzVGS0ljSS1ORVpla1pHSXhHSmlSSjRQaGZ1OGtsdWRRNGlyQ1UKQUFFQ0F3UUZCZ2NJQ1FvTERBME9EdwoxNzMzNDAwMDAwMDAwCkVkaXQKMjM6L1VzZXJzL3JpdmVyYS9Db2RlL2Jsb2cKMAo0CmZpbGVfaGVhZGVyCTAJMjk6L1VzZXJzL3JpdmVyYS9Db2RlL2Jsb2cvYS50eHQKZGlmZl9jdHgJMAkzOm9uZQpkaWZmX2RlbAkwCTM6dHdvCmRpZmZfYWRkCTAJNTp0aHJlZQo",
+  "card": {
+    "agent": {
+      "name": "Cody"
+    },
+    "card_digest": "AXJ5vn6uUDzAYP-ksDjOICdvmT0UJDj6t0yQPs7Kam8",
+    "card_id": "dSvFHc5FKIcI-NEZekZGIxGJiRJ4Phfu8kludQ4irCU",
+    "created_at_ms": 1733400000000,
+    "cwd": "/Users/rivera/Code/blog",
+    "deadline_at_ms": 1733400900000,
+    "deny_only": null,
+    "description": "List the files",
+    "display": {
+      "invisible_count": 0,
+      "lines": [
+        {
+          "kind": "file_header",
+          "number": 1,
+          "segments": [
+            {
+              "kind": "plain",
+              "text": "/Users/rivera/Code/blog/a.txt"
+            }
+          ]
+        },
+        {
+          "kind": "diff_ctx",
+          "number": 2,
+          "segments": [
+            {
+              "kind": "plain",
+              "text": "one"
+            }
+          ]
+        },
+        {
+          "kind": "diff_del",
+          "number": 3,
+          "segments": [
+            {
+              "kind": "plain",
+              "text": "two"
+            }
+          ]
+        },
+        {
+          "kind": "diff_add",
+          "number": 4,
+          "segments": [
+            {
+              "kind": "plain",
+              "text": "three"
+            }
+          ]
+        }
+      ],
+      "non_ascii_count": 0,
+      "unparsed": false
+    },
+    "display_name": "Edit",
+    "mcp": null,
+    "nonce": "AAECAwQFBgcICQoLDA0ODw",
+    "preview": null,
+    "reason_kind": "ask_rule",
+    "stall_id": "dSvFHc5FKIcI-NEZ",
+    "text_omitted": false,
+    "tool_kind": "edit",
+    "tool_name": "Edit"
+  },
+  "digest": "AXJ5vn6uUDzAYP-ksDjOICdvmT0UJDj6t0yQPs7Kam8"
+}

@@ -1,0 +1,23 @@
+[
+  {
+    "enabled": true,
+    "request_id": "req-1",
+    "type": "device_approvals_state"
+  },
+  {
+    "enabled": false,
+    "type": "device_approvals_state"
+  },
+  {
+    "enabled": false,
+    "error": "not_operator_app",
+    "request_id": "req-2",
+    "type": "device_approvals_state"
+  },
+  {
+    "enabled": false,
+    "error": "save_failed",
+    "request_id": "req-3",
+    "type": "device_approvals_state"
+  }
+]

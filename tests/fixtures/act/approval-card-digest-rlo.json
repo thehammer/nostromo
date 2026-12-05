@@ -1,0 +1,52 @@
+{
+  "bytes_b64": "bm9zdHJvbW8tYXBwcm92YWwtY2FyZC8xCnMzQ09oTmJ6R3RTQUJENmRlaTRsdjFLay05c01GMFBKb1RpemhSMkRjcXcKQUFFQ0F3UUZCZ2NJQ1FvTERBME9EdwoxNzMzNDAwMDAwMDAwCkJhc2gKMjM6L1VzZXJzL3JpdmVyYS9Db2RlL2Jsb2cKMAoxCmNvbW1hbmQJMAkxMDplY2hvIGHigK5iCg",
+  "card": {
+    "agent": {
+      "name": "Cody"
+    },
+    "card_digest": "zTWkmxsfxMzIK2s4jv_A4goUsujV7CSzJcyNdATHN70",
+    "card_id": "s3COhNbzGtSABD6dei4lv1Kk-9sMF0PJoTizhR2Dcqw",
+    "created_at_ms": 1733400000000,
+    "cwd": "/Users/rivera/Code/blog",
+    "deadline_at_ms": 1733400900000,
+    "deny_only": "hidden_characters",
+    "description": "List the files",
+    "display": {
+      "command_count": 1,
+      "invisible_count": 1,
+      "lines": [
+        {
+          "kind": "command",
+          "number": 1,
+          "segments": [
+            {
+              "kind": "plain",
+              "text": "echo a"
+            },
+            {
+              "cp": 8238,
+              "kind": "invisible",
+              "text": "⟨U+202E RLO⟩"
+            },
+            {
+              "kind": "plain",
+              "text": "b"
+            }
+          ]
+        }
+      ],
+      "non_ascii_count": 0,
+      "unparsed": false
+    },
+    "display_name": "Bash",
+    "mcp": null,
+    "nonce": "AAECAwQFBgcICQoLDA0ODw",
+    "preview": null,
+    "reason_kind": "ask_rule",
+    "stall_id": "s3COhNbzGtSABD6d",
+    "text_omitted": false,
+    "tool_kind": "bash",
+    "tool_name": "Bash"
+  },
+  "digest": "zTWkmxsfxMzIK2s4jv_A4goUsujV7CSzJcyNdATHN70"
+}

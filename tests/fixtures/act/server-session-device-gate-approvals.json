@@ -1,0 +1,43 @@
+[
+  {
+    "approvals": "open",
+    "host": "kobe",
+    "open": true,
+    "tag": "cody-1",
+    "type": "session_device_gate"
+  },
+  {
+    "approvals": "switched_off",
+    "host": "kobe",
+    "open": true,
+    "tag": "cody-1",
+    "type": "session_device_gate"
+  },
+  {
+    "approvals": "not_accepted",
+    "host": "kobe",
+    "open": true,
+    "tag": "cody-1",
+    "type": "session_device_gate"
+  },
+  {
+    "approvals": "focus_closed",
+    "host": "kobe",
+    "open": false,
+    "tag": "cody-1",
+    "type": "session_device_gate"
+  },
+  {
+    "approvals": "primary_host",
+    "host": "kobe",
+    "open": true,
+    "tag": "cody-1",
+    "type": "session_device_gate"
+  },
+  {
+    "host": "kobe",
+    "open": true,
+    "tag": "cody-1",
+    "type": "session_device_gate"
+  }
+]
