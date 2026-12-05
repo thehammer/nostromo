@@ -43,6 +43,11 @@ class AppStore: ObservableObject {
     /// `mother_notice_state` frame; published only when it changes. The UI reflects this alone: a
     /// switch is never shown as changed before the daemon says so.
     @Published private(set) var motherNoticeState: MotherNoticeStateWire?
+    /// The daemon's keep-awake state; nil until its first `keep_awake_state` frame and after a disconnect.
+    /// The Settings switch reflects this alone.
+    @Published private(set) var keepAwakeState: KeepAwakeState?
+    /// Whether the daemon can take the keep-awake switch (connected, and advertising `keep_awake_v1`).
+    @Published private(set) var keepAwakeLink: KeepAwakeLink = .disconnected
     /// The author's open PRs, as the daemon last sent them. Kept through a disconnect (shown dimmed, marked
     /// reconnecting); nil until the first `authored_prs` frame of this launch.
     @Published private(set) var authoredPrs: AuthoredPrsSnapshot?
@@ -1670,6 +1675,9 @@ class AppStore: ObservableObject {
     /// starts the file watchers under the real home directory).
     func applyForTesting(_ msg: ServerMsg) { handle(msg) }
 
+    /// Turn keep-awake on or off. Nothing is applied here: `keepAwakeState` follows the daemon's frame.
+    func setKeepAwake(enabled: Bool) { client.sendKeepAwakeSet(enabled: enabled) }
+
     /// Test seam: the nostromod connection dropped.
     func daemonDisconnectedForTesting() { daemonDisconnected() }
 
@@ -1722,6 +1730,8 @@ class AppStore: ObservableObject {
         if authoredPrsConnection != .reconnecting { authoredPrsConnection = .reconnecting }
         authoredPrHandoffTransport.connectionLost()
         authoredPrsDemand.connectionLost()
+        if keepAwakeState != nil { keepAwakeState = nil }
+        if keepAwakeLink != .disconnected { keepAwakeLink = .disconnected }
         if motherNoticeState != nil { motherNoticeState = nil }
         if motherNoticeRefusal != nil { motherNoticeRefusal = nil }
     }
@@ -1739,6 +1749,12 @@ class AppStore: ObservableObject {
             // restarted daemon has none, so a stale chip can never outlive the rules it counts.
             approvalEvents.send(.connectionStarted)
             StandupStore.shared.featureAvailable = client.daemonFeatures.contains(StandupStore.featureName)
+            if NostromodClient.supportsKeepAwake(features: client.daemonFeatures) {
+                keepAwakeLink = .available
+                client.sendKeepAwakeGet()
+            } else {
+                keepAwakeLink = .oldDaemon
+            }
 
         case .motherJobs(let jobs):
             // Ignored — jobs now come from the broker
@@ -1747,6 +1763,9 @@ class AppStore: ObservableObject {
 
         case .motherAnnotations(let annotations):
             if annotations != motherAnnotations { motherAnnotations = annotations }
+
+        case .keepAwakeState(let state):
+            if state != keepAwakeState { keepAwakeState = state }
 
         case .motherNoticeState(let state):
             if state != motherNoticeState { motherNoticeState = state }

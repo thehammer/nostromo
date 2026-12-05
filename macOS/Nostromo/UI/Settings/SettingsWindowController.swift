@@ -97,7 +97,10 @@ final class SettingsWindowController {
         let appearance = NSTabViewItem(viewController: AppearanceSettingsViewController())
         appearance.label = "Appearance"
         appearance.image = NSImage(systemSymbolName: "circle.lefthalf.filled", accessibilityDescription: "Appearance")
-        return [keyboard, appearance]
+        let daemon = NSTabViewItem(viewController: DaemonSettingsViewController())
+        daemon.label = "Daemon"
+        daemon.image = NSImage(systemSymbolName: "moon.zzz", accessibilityDescription: "Daemon")
+        return [keyboard, appearance, daemon]
     }
 
     /// Centres the panel on the display the operator is on and brings it forward. No app activation:
@@ -134,7 +137,7 @@ final class SettingsWindowController {
         tabs.tabStyle = .toolbar
         for item in Self.makeSections() { tabs.addTabViewItem(item) }
         // Notes under the Appearance controls change that section's height.
-        let appearance = tabs.tabViewItems.last?.viewController as? AppearanceSettingsViewController
+        let appearance = tabs.tabViewItems.compactMap { $0.viewController as? AppearanceSettingsViewController }.first
         appearance?.onContentSizeChange = { [weak tabs] in
             tabs?.fitWindowToSelection()
         }
