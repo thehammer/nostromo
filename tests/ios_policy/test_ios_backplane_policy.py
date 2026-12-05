@@ -133,6 +133,9 @@ def allow_list_violations(rust_source, swift_source):
 
 
 PUSH_VERBS = {"register_push", "set_push_prefs", "push_sent_log", "push_waiting", "push_detail"}
+# A paired device's report of the described interface it drew (a2ui slice 1): not a network verb either.
+DRAWN_VERB = "described_interface_drawn"
+PAIRED_VERBS = PUSH_VERBS | {DRAWN_VERB}
 SWIFT_PAIRED_RE = re.compile(r"static let pairedDeviceTypes: Set<String> = \[(.*?)\]", re.S)
 
 
@@ -145,18 +148,18 @@ def swift_paired_device_types(source):
 
 
 def paired_device_violations(rust_source, swift_source):
-    """`pairedDeviceTypes` is exactly the five push verbs, outside NETWORK_ALLOWED and `allowedTypes`;
+    """`pairedDeviceTypes` is exactly the five push verbs plus `described_interface_drawn`, outside NETWORK_ALLOWED and `allowedTypes`;
     `operator_presence` (the Mac app's verb) is on neither list."""
     paired = swift_paired_device_types(swift_source)
     allowed = swift_allowed_types(swift_source)
     network = rust_network_allowed(rust_source)
     if not paired:
         return ["OutboundPolicy.pairedDeviceTypes was not found in WebSocketClient.swift"]
-    out = ["pairedDeviceTypes lists %r, which is not a W13 push verb" % t for t in sorted(paired - PUSH_VERBS)]
-    out += ["pairedDeviceTypes does not list the push verb %r" % t for t in sorted(PUSH_VERBS - paired)]
-    out += ["%r is in the daemon's NETWORK_ALLOWED; the push verbs are not network verbs" % t
-            for t in sorted(PUSH_VERBS & network)]
-    out += ["%r is in allowedTypes as well as pairedDeviceTypes" % t for t in sorted(PUSH_VERBS & allowed)]
+    out = ["pairedDeviceTypes lists %r, which is not a paired-device verb" % t for t in sorted(paired - PAIRED_VERBS)]
+    out += ["pairedDeviceTypes does not list the paired-device verb %r" % t for t in sorted(PAIRED_VERBS - paired)]
+    out += ["%r is in the daemon's NETWORK_ALLOWED; the paired-device verbs are not network verbs" % t
+            for t in sorted(PAIRED_VERBS & network)]
+    out += ["%r is in allowedTypes as well as pairedDeviceTypes" % t for t in sorted(PAIRED_VERBS & allowed)]
     for t in ("operator_presence",):
         if t in paired or t in allowed or t in network:
             out.append("%r must be on no list: only the Mac app sends it" % t)
@@ -326,9 +329,9 @@ class OutboundAllowListTests(unittest.TestCase):
     def test_the_phone_allow_list_equals_the_daemons_network_allowed(self):
         self.assertEqual(allow_list_violations(_read(PEER_RS), _read(WS_CLIENT)), [])
 
-    def test_the_paired_device_set_is_exactly_the_four_push_verbs(self):
+    def test_the_paired_device_set_is_exactly_the_push_verbs_and_the_drawn_report(self):
         self.assertEqual(paired_device_violations(_read(PEER_RS), _read(WS_CLIENT)), [])
-        self.assertEqual(swift_paired_device_types(_read(WS_CLIENT)), PUSH_VERBS)
+        self.assertEqual(swift_paired_device_types(_read(WS_CLIENT)), PAIRED_VERBS)
 
     def test_paired_device_bites_on_a_fifth_verb_a_missing_verb_and_presence(self):
         rust = 'const NETWORK_ALLOWED: &[&str] = &["Hello"];'
@@ -336,10 +339,14 @@ class OutboundAllowListTests(unittest.TestCase):
         def swift(paired, allowed='"hello"'):
             return ('static let allowedTypes: Set<String> = [%s]\n'
                     'static let pairedDeviceTypes: Set<String> = [%s]' % (allowed, paired))
-        four = '"register_push", "set_push_prefs", "push_sent_log", "push_waiting", "push_detail"'
+        four = ('"register_push", "set_push_prefs", "push_sent_log", "push_waiting", "push_detail", '
+                '"described_interface_drawn"')
         self.assertEqual(paired_device_violations(rust, swift(four)), [])
+        # the drawn report is required, not optional
+        self.assertEqual(len(paired_device_violations(rust, swift(
+            '"register_push", "set_push_prefs", "push_sent_log", "push_waiting", "push_detail"'))), 1)
         self.assertEqual(len(paired_device_violations(rust, swift(four + ', "mother_action"'))), 1)
-        self.assertEqual(len(paired_device_violations(rust, swift('"register_push", "set_push_prefs", "push_waiting", "push_detail"'))), 1)
+        self.assertEqual(len(paired_device_violations(rust, swift('"register_push", "set_push_prefs", "push_waiting", "push_detail", "described_interface_drawn"'))), 1)
         self.assertEqual(len(paired_device_violations(rust, swift(four + ', "operator_presence"'))), 2)
         self.assertEqual(len(paired_device_violations(rust, swift(four, '"hello", "push_waiting"'))), 1)
         self.assertEqual(len(paired_device_violations(

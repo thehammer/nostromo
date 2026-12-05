@@ -693,6 +693,9 @@ public struct TicketPayload: Decodable, Equatable {
 public enum PaneContentWire {
     case text(String)
     case jsonSnapshot(Any)
+    /// A `json_snapshot` whose frame carried a well-formed `interface`: the daemon's A2UI described
+    /// interface, plus the raw value so the native list can be drawn when the interface cannot be.
+    case describedInterface(DescribedInterfacePayload, value: Any)
     /// Typed list of PR queue items, rendered by `PerriPRRow`.
     case prList([PrListItemModel])
     /// Transient loading indicator — agent signals it is refreshing this pane.
@@ -830,7 +833,7 @@ public struct TerminalPlaceholder: Decodable, Equatable {
 extension PaneContentWire: Decodable {
     // The Rust daemon serializes with #[serde(tag = "kind")], so the
     // discriminator key on the wire is "kind", not "type".
-    private enum K: String, CodingKey { case kind, text, value, items, message }
+    private enum K: String, CodingKey { case kind, text, value, items, message, interface }
 
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: K.self)
@@ -839,7 +842,12 @@ extension PaneContentWire: Decodable {
             self = .text(try c.decode(String.self, forKey: .text))
         case "json_snapshot":
             let raw = try c.decode(AnyDecodable.self, forKey: .value)
-            self = .jsonSnapshot(raw.value)
+            // A malformed `interface` (or none: an older daemon) is the native list, silently.
+            if let payload = try? c.decodeIfPresent(DescribedInterfacePayload.self, forKey: .interface) {
+                self = .describedInterface(payload, value: raw.value)
+            } else {
+                self = .jsonSnapshot(raw.value)
+            }
         case "pr_list":
             let items = try c.decode([PrListItemModel].self, forKey: .items)
             self = .prList(items)
@@ -901,6 +909,9 @@ extension PaneContentWire: Equatable {
             return a == b
         case (.jsonSnapshot(let a), .jsonSnapshot(let b)):
             return jsonPayloadsEqual(a, b)
+        case (.describedInterface(let a, _), .describedInterface(let b, _)):
+            // The payload is the daemon's rendering of the value: equal payloads draw the same pane.
+            return a == b
         case (.unknown(let a), .unknown(let b)):
             return jsonPayloadsEqual(a, b)
         default:

@@ -13,6 +13,8 @@ import SwiftUI
 import NostromoKit
 
 struct PaneSurfaceView: View {
+    /// The focus this pane belongs to (the key of the drawn report for a described interface).
+    let tag:       String
     let paneId:    String
     let content:   PaneContentWire?
     let freshness: PaneFreshness?
@@ -74,6 +76,19 @@ struct PaneSurfaceView: View {
                 ScrollView { textView(text) }.frame(maxWidth: .infinity, maxHeight: .infinity)
             case .jsonSnapshot(let value):
                 ScrollView { jsonView(value) }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .describedInterface(let payload, let value):
+                // The daemon's described interface, drawn by the shared renderer; the native list
+                // is its fallback. The model is keyed by pane id so a pane never inherits another's.
+                // The interface's own list scrolls; only the fallback needs a ScrollView.
+                DescribedInterfacePaneView(
+                    tag: tag, paneId: paneId, payload: payload,
+                    report: { tag, paneId, version, errors in
+                        store.reportDescribedInterfaceDrawn(
+                            tag: tag, paneId: paneId, version: version, errors: errors)
+                    },
+                    fallback: { ScrollView { jsonView(value) }.frame(maxWidth: .infinity, maxHeight: .infinity) }
+                )
+                .id(paneId)
             case .prList(let items):
                 prListView(items)
             case .code(let payload):

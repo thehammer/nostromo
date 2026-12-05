@@ -348,6 +348,9 @@ public final class DaemonStore: ObservableObject {
     /// Set by `wipeAll()`: a frame already in flight must not refill the store or the cache after a
     /// wipe. Cleared by the next live connection.
     private var isWiped = false
+    private struct DrawnKey: Hashable { let tag: String; let paneId: String }
+    /// The latest drawn report per pane, sent again whenever the connection comes back.
+    private var drawnReports: [DrawnKey: ClientDescribedInterfaceDrawn] = [:]
 
     // MARK: - Init
 
@@ -483,6 +486,8 @@ public final class DaemonStore: ObservableObject {
                     self?.client.send(ClientSessionList())
                     // Request the focus registry immediately after connecting.
                     self?.client.send(ClientFocusList())
+                    // The daemon dropped this device's reports with the old connection.
+                    if let self { for report in self.drawnReports.values { self.client.send(report) } }
                 } else {
                     // With a cache, the cached collections are last-known content: keep them on
                     // screen, marked stale, until the next connection replaces them (PRD-AC22).
@@ -606,6 +611,7 @@ public final class DaemonStore: ObservableObject {
     public func wipeAll() {
         client.resetResume()
         isWiped = true
+        drawnReports = [:]
         missedUpdates = []
         cache?.wipe()
         hostedChat?.store.retire()
@@ -1199,6 +1205,20 @@ extension DaemonStore {
     /// this is written rarely and read once.
     public func setScrollKey(tag: String, paneId: String, key: Int) {
         scrollKeys[tag, default: [:]][paneId] = key
+    }
+
+    /// The `window_id` of this app's drawn reports: the phone has one window, so a fixed id.
+    public static let describedInterfaceWindowId = "main"
+
+    /// Tells the daemon which described-interface version a pane drew and with how many errors, and keeps
+    /// the report as that pane's latest so it is sent again after a reconnect (the daemon holds reports
+    /// only for the life of a connection, and the view reports a version number only once). The daemon
+    /// answers nothing, and a daemon that predates the frame ignores it.
+    public func reportDescribedInterfaceDrawn(tag: String, paneId: String, version: UInt64, errors: Int) {
+        let report = ClientDescribedInterfaceDrawn(
+            tag: tag, paneId: paneId, windowId: Self.describedInterfaceWindowId, version: version, errors: errors)
+        drawnReports[DrawnKey(tag: tag, paneId: paneId)] = report
+        client.send(report)
     }
 
     /// What restoring `paneId`'s saved scroll position should do, given what

@@ -204,6 +204,7 @@ struct DynamicFocusView: View {
             transcriptView
         } else {
             PaneSurfaceView(
+                tag:       tag,
                 paneId:    paneId,
                 content:   layout.paneContent[paneId],
                 freshness: layout.paneFreshness[paneId],

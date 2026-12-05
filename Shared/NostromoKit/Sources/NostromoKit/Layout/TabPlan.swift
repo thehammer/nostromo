@@ -41,7 +41,7 @@ public enum TabPlan {
         case .code:             return "File"
         case .prConversation:    return "Conversation"
         case .ticket:              return "Ticket"
-        case .text, .jsonSnapshot, .loading, .error, .terminal, .document, .unknown:
+        case .text, .jsonSnapshot, .describedInterface, .loading, .error, .terminal, .document, .unknown:
             return "View"
         }
     }
