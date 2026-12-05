@@ -29,6 +29,19 @@ that group (plus `Detect changed paths`) are counted, the rest are reported
 on one line. In a pull_request run a selected job that was skipped counts as
 failed. A completed run with none of the selected jobs exits 3.
 
+With `ONLY=` other than `all` the script stops waiting as soon as every
+selected job has finished (`group_settled`), even while unrelated jobs are
+still queued or running, and prints `Stopped waiting: every ONLY=<x> job has
+finished; <n> other jobs still queued or running (not counted): <names>`.
+`ONLY=all` waits for the whole run. A job counts as expected only once it
+appears in the run (jobs behind `needs` are created late), so a missing
+aggregate or iOS job keeps the wait going; `Detect changed paths` finishing
+without success also settles the group, since every gated job then skips.
+
+`RUN=<id>` reads the run's `event` from the same `run view` call and judges a
+skipped selected job as failed on a `pull_request` run and as fine on a
+`workflow_dispatch` run (falling back to `workflow_dispatch` if it is missing).
+
 Prints one `FAILED <job>: <test or error>` line per failure, so a background
 job can iterate against the PR checks instead of running xcodebuild locally.
 See docs/ci.md.
@@ -72,6 +85,8 @@ _GROUP_JOBS = {
     "ios": ("iOS simulator build",),
 }
 _MAC_SHARD = re.compile(r"^Mac tests shard \d+/\d+$")
+# Keep equal to scripts/ci_mac_aggregate.py:SHARD_COUNT (a test asserts it).
+MAC_SHARD_COUNT = 3
 
 # `gh run view --log-failed` renders ESC as the two characters `^[`; real ESC
 # bytes are handled too.
@@ -161,6 +176,34 @@ def job_in_group(job_name, only):
         if group == "mac" and _MAC_SHARD.match(name):
             return True
     return False
+
+
+def expected_group_jobs(only):
+    """Base names of the jobs `ONLY=<only>` waits for (always `Detect changed paths`)."""
+    names = [CHANGES_JOB]
+    groups = ("mac", "kit", "ios") if only == "swift" else (only,)
+    for group in groups:
+        if group == "mac":
+            names += ["Mac tests shard %d/%d" % (i, MAC_SHARD_COUNT) for i in range(1, MAC_SHARD_COUNT + 1)]
+        names += _GROUP_JOBS.get(group, ())
+    return names
+
+
+def group_settled(run_json, only):
+    """Has everything `ONLY=<only>` judges finished? True when the run completed, when every
+    expected job is listed and completed, or when `Detect changed paths` finished unsuccessfully
+    (every gated job then skips; a skipped one keeps the wait going, to fail closed). A job behind `needs` is listed only once created, so presence
+    of every expected name is required."""
+    if run_json.get("status") == "completed":
+        return True
+    jobs = {_strip_dispatch(j["name"]): j for j in run_json.get("jobs", [])}
+    changes = jobs.get(CHANGES_JOB)
+    if changes and changes.get("status") == "completed" and changes.get("conclusion") not in GOOD_CONCLUSIONS:
+        return True
+    return all(
+        name in jobs and jobs[name].get("status") == "completed"
+        for name in expected_group_jobs(only)
+    )
 
 
 def select_pr_run(runs, head_sha):
@@ -353,12 +396,13 @@ def _dispatch(branch, only, head_sha, args):
 
 
 def _wait(run_id, args):
-    """Poll until the run completes; return (final run JSON or None on timeout, run url)."""
+    """Poll until the run completes, or (for `ONLY` other than `all`) until the selected group has
+    settled. Return (final run JSON or None on timeout, run url, stopped early)."""
     deadline = time.monotonic() + args.timeout_min * 60
     url = None
     last_state = {}
     while True:
-        run = _gh_json(["run", "view", str(run_id), "--json", "status,conclusion,jobs,url"])
+        run = _gh_json(["run", "view", str(run_id), "--json", "status,conclusion,jobs,url,event"])
         if run is not None:
             if url is None:
                 url = run.get("url", str(run_id))
@@ -368,9 +412,11 @@ def _wait(run_id, args):
                     last_state[job] = state
                     _say("  %s: %s" % (display_job_name(job), state))
             if run.get("status") == "completed":
-                return run, url
+                return run, url, False
+            if args.only != "all" and group_settled(run, args.only):
+                return run, url, True
         if time.monotonic() >= deadline:
-            return None, url
+            return None, url, False
         time.sleep(args.interval_s)
 
 
@@ -528,7 +574,7 @@ def main(argv=None):
         run_id, url = run["databaseId"], run.get("url")
 
     try:
-        final, url = _wait(run_id, args)
+        final, url, early = _wait(run_id, args)
     except KeyboardInterrupt:
         _reattach_hint(run_id, url)
         return 3
@@ -536,16 +582,25 @@ def main(argv=None):
         _reattach_hint(run_id, url)
         return 3
 
-    _say("PR checks run %s: %s" % (run_id, final.get("conclusion")))
-    if branch and final.get("conclusion") == "cancelled":
+    if event is None:  # RUN=<id>: the run says what it is
+        event = final.get("event") or "workflow_dispatch"
+    _say("PR checks run %s: %s" % (run_id, final.get("conclusion") or ("in progress" if early else None)))
+    selected, other, code = summarize_group(final, args.only, event)
+    superseded = final.get("conclusion") == "cancelled" or "cancelled" in selected.values()
+    if branch and superseded:
         current = _remote_head(branch)
         if current and current != head_sha:
             _say("%s moved on to %s; run %s was cancelled as superseded - nothing failed in %s"
                  % (branch, current[:10], run_id, head_sha[:10]))
             return 3
 
-    selected, other, code = summarize_group(final, args.only, event or "workflow_dispatch")
     if args.only != "all":
+        unfinished = [n for n, st in other.items() if st in OPEN_STATUSES]
+        if early:
+            _say("Stopped waiting: every ONLY=%s job has finished; %d other jobs still queued or running "
+                 "(not counted): %s" % (args.only, len(unfinished),
+                                        ", ".join(display_job_name(n) for n in unfinished) or "none listed yet"))
+        other = {n: st for n, st in other.items() if st not in OPEN_STATUSES}
         bad = [n for n, st in other.items() if st not in GOOD_CONCLUSIONS]
         if bad:
             _say("Outside ONLY=%s: %d failed (%s) - not counted"
