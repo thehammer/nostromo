@@ -1,5 +1,6 @@
-// The pane wrapper for a described interface: it applies a payload once per version and reports each
-// applied version once, with the pane's tag and id; and the iOS row metrics follow the text size.
+// L5: the pane wrapper for a described interface runs in a real UIKit window on the phone: it applies a
+// payload once per version and reports each applied version once, with the pane's tag and id; and the iOS
+// row metrics follow the content size category (UIFontMetrics), which only exists on UIKit.
 
 import XCTest
 import SwiftUI
