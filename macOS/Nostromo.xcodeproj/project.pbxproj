@@ -173,6 +173,7 @@
 		ZZ0000000000000000000A01 /* AppAppearanceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000000A02 /* AppAppearanceTests.swift */; };
 		WK0000000000000000000068 /* TeriRepoDocsTabTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = WK0000000000000000000067 /* TeriRepoDocsTabTests.swift */; };
 		WK00000000000000000000CC /* StandupWireDecodingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = WK00000000000000000000CD /* StandupWireDecodingTests.swift */; };
+		WK00000000000000000000F1 /* StandupHardeningTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = WK00000000000000000000F2 /* StandupHardeningTests.swift */; };
 		WK00000000000000000000CE /* TeriStandupTabTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = WK00000000000000000000CF /* TeriStandupTabTests.swift */; };
 		WK0000000000000000000070 /* TeriJiraTabTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = WK0000000000000000000069 /* TeriJiraTabTests.swift */; };
 		WK0000000000000000000072 /* TeriSentryTabTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = WK0000000000000000000071 /* TeriSentryTabTests.swift */; };
@@ -1169,6 +1170,7 @@
 		ZZ0000000000000000000A02 /* AppAppearanceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppAppearanceTests.swift; sourceTree = "<group>"; };
 		WK0000000000000000000067 /* TeriRepoDocsTabTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeriRepoDocsTabTests.swift; sourceTree = "<group>"; };
 		WK00000000000000000000CD /* StandupWireDecodingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StandupWireDecodingTests.swift; sourceTree = "<group>"; };
+		WK00000000000000000000F2 /* StandupHardeningTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StandupHardeningTests.swift; sourceTree = "<group>"; };
 		WK00000000000000000000CF /* TeriStandupTabTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeriStandupTabTests.swift; sourceTree = "<group>"; };
 		WK0000000000000000000069 /* TeriJiraTabTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeriJiraTabTests.swift; sourceTree = "<group>"; };
 		WK0000000000000000000071 /* TeriSentryTabTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeriSentryTabTests.swift; sourceTree = "<group>"; };
@@ -2230,6 +2232,7 @@
 				WK00000000000000000000A1 /* TeriViewStateStoreTests.swift */,
 				WK0000000000000000000067 /* TeriRepoDocsTabTests.swift */,
 				WK00000000000000000000CD /* StandupWireDecodingTests.swift */,
+				WK00000000000000000000F2 /* StandupHardeningTests.swift */,
 				WK00000000000000000000CF /* TeriStandupTabTests.swift */,
 				WK0000000000000000000069 /* TeriJiraTabTests.swift */,
 				WK0000000000000000000071 /* TeriSentryTabTests.swift */,
@@ -3326,6 +3329,7 @@
 				WK00000000000000000000A3 /* TeriViewStateStoreTests.swift in Sources */,
 				WK0000000000000000000068 /* TeriRepoDocsTabTests.swift in Sources */,
 				WK00000000000000000000CC /* StandupWireDecodingTests.swift in Sources */,
+				WK00000000000000000000F1 /* StandupHardeningTests.swift in Sources */,
 				WK00000000000000000000CE /* TeriStandupTabTests.swift in Sources */,
 				WK0000000000000000000070 /* TeriJiraTabTests.swift in Sources */,
 				WK0000000000000000000072 /* TeriSentryTabTests.swift in Sources */,

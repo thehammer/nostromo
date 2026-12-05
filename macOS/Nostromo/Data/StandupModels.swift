@@ -11,16 +11,52 @@ import Foundation
 enum StandupLinkPolicy {
     /// A link is opened only if it is `https` and its host is `github.com` or exactly the configured Jira host.
     static func isAllowed(_ url: URL, jiraHost: String?) -> Bool {
-        guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased() else { return false }
+        guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased(),
+              url.port == nil, url.user == nil, url.password == nil else { return false }
         if host == "github.com" { return true }
         if let jiraHost, !jiraHost.isEmpty { return host == jiraHost.lowercased() }
         return false
+    }
+
+    /// The folder the daemon reads (`$HOME/.claude/standup-reports/`; no override exists).
+    static var reportsFolder: String { NSHomeDirectory() + "/.claude/standup-reports" }
+
+    /// True when `path` is an absolute path strictly inside `folder`, with no `..` segment.
+    static func isInsideReportsFolder(_ path: String, folder: String = reportsFolder) -> Bool {
+        guard path.hasPrefix("/"), !path.split(separator: "/").contains("..") else { return false }
+        let base = folder.hasSuffix("/") ? String(folder.dropLast()) : folder
+        return path.hasPrefix(base + "/") && path.count > base.count + 1
     }
 
     /// `raw` as a URL when it is `https` at all (the host is checked once the Jira host is known).
     fileprivate static func httpsURL(_ raw: String?) -> URL? {
         guard let raw, let url = URL(string: raw), url.scheme?.lowercased() == "https", url.host != nil else { return nil }
         return url
+    }
+}
+
+// MARK: - Display and persistence of report text
+
+enum StandupDisplay {
+    /// Report text as drawn: invisible, bidi and control characters removed exactly as for other agent text.
+    /// Line breaks are kept. Display only: the model's strings are never changed.
+    static func clean(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        return text.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { AgentDisplayText.plain(String($0), limit: 20_000) ?? "" }
+            .joined(separator: "\n")
+    }
+
+    /// A section or row key as written to UserDefaults: a `t:<title>` segment is replaced by a stable hash,
+    /// so no report text is persisted. Keyed segments and item ids stay as they are.
+    static func storedKey(_ key: String) -> String {
+        guard key.contains("t:") else { return key }
+        return key.split(separator: "/", omittingEmptySubsequences: false).map { segment -> String in
+            guard segment.hasPrefix("t:") else { return String(segment) }
+            var hash: UInt64 = 0xcbf29ce484222325
+            for byte in segment.utf8 { hash = (hash ^ UInt64(byte)) &* 0x100000001b3 }
+            return "t#" + String(hash, radix: 16)
+        }.joined(separator: "/")
     }
 }
 
@@ -40,6 +76,9 @@ private extension KeyedDecodingContainer {
 
     func string(_ key: Key) -> String? { try? decodeIfPresent(String.self, forKey: key) }
 }
+
+/// Accepts any JSON value: used to check that a field is an array without decoding the elements.
+private struct StandupJSONSkip: Decodable { init(from decoder: Decoder) throws {} }
 
 /// An enum decoded from a string; anything unknown becomes `.unknown`.
 private protocol StandupWireEnum: RawRepresentable where RawValue == String {
@@ -186,9 +225,12 @@ struct StandupState: Decodable, Equatable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        // Not recognisably a state (a required field missing or of the wrong type): throw, so the frame is ignored.
+        _ = try c.decode(String.self, forKey: .folder)
+        today = try c.decode(String.self, forKey: .today)
+        if c.contains(.days) { _ = try c.decode([StandupJSONSkip].self, forKey: .days) }
         folder = (try? c.decodeIfPresent(StandupFolder.self, forKey: .folder)) ?? .unknown
         errorClass = c.string(.errorClass)
-        today = c.string(.today) ?? ""
         todayState = (try? c.decodeIfPresent(StandupTodayState.self, forKey: .todayState)) ?? StandupTodayState()
         days = c.lossyList(StandupDayEntry.self, forKey: .days)
         jiraHost = c.string(.jiraHost)
@@ -438,7 +480,12 @@ struct StandupDayReply: Decodable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         requestId = try c.decode(String.self, forKey: .requestId)
-        let r = try c.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
+        // A reply that is not recognisably a day result still ends the request, as a plain failure.
+        guard let r = try? c.nestedContainer(keyedBy: ResultKeys.self, forKey: .result) else {
+            day = nil
+            errorCode = "undecodable"
+            return
+        }
         if (try? r.decode(String.self, forKey: .status)) == "ok" {
             day = try? r.decode(StandupDay.self, forKey: .value)
             errorCode = day == nil ? "undecodable" : nil

@@ -168,7 +168,7 @@ struct StandupPresentation: Equatable {
             } else {
                 p.messages = ["Today's report failed."]
             }
-            if let text = report?.reasonText, !text.isEmpty { p.messages.append(text) }
+            if let text = report?.reasonText, !text.isEmpty { p.messages.append(StandupDisplay.clean(text)) }
             if let line = report?.generatedLine, !line.isEmpty { p.messages.append(line) }
             p.actions = lastGood
         case .unreadable:
@@ -307,16 +307,16 @@ final class StandupOutlineNode: NSObject {
     var plainText: String {
         switch kind {
         case .section(let s):
-            var text = "\(s.title) · \(s.count)"
-            if let summary = s.summary, !summary.isEmpty { text += " · \(summary)" }
+            var text = "\(StandupDisplay.clean(s.title)) · \(s.count)"
+            if let summary = s.summary, !summary.isEmpty { text += " · \(StandupDisplay.clean(summary))" }
             for word in s.flags.compactMap(\.words) { text += " · \(word)" }
             return text
         case .item(let i):
-            return ([i.headline] + i.flagWords).joined(separator: " · ")
+            return ([StandupDisplay.clean(i.headline)] + i.flagWords).joined(separator: " · ")
         case .ticketLine(let line):
-            return line
+            return StandupDisplay.clean(line)
         case .detail(let d):
-            return [d.label?.prefix, d.text].compactMap { $0 }.joined(separator: " ")
+            return [d.label?.prefix, StandupDisplay.clean(d.text)].compactMap { $0 }.joined(separator: " ")
         }
     }
 
@@ -324,25 +324,25 @@ final class StandupOutlineNode: NSObject {
     var accessibilityText: String {
         switch kind {
         case .section(let s):
-            var parts = ["\(s.title), section, \(s.count) \(s.count == 1 ? "item" : "items")"]
-            if let summary = s.summary, !summary.isEmpty { parts.append(summary) }
+            var parts = ["\(StandupDisplay.clean(s.title)), section, \(s.count) \(s.count == 1 ? "item" : "items")"]
+            if let summary = s.summary, !summary.isEmpty { parts.append(StandupDisplay.clean(summary)) }
             parts += s.flags.compactMap(\.words)
             return parts.joined(separator: ", ")
         case .item(let i):
-            var parts = [i.headline] + i.flagWords
+            var parts = [StandupDisplay.clean(i.headline)] + i.flagWords
             if let ticket = i.ticket {
-                parts.append(ticket)
-                if let status = i.status, !status.isEmpty { parts.append(status) }
+                parts.append(StandupDisplay.clean(ticket))
+                if let status = i.status, !status.isEmpty { parts.append(StandupDisplay.clean(status)) }
             } else {
-                parts += i.prs.map(\.label)
-                if let status = i.status, !status.isEmpty { parts.append(status) }
+                parts += i.prs.map { StandupDisplay.clean($0.label) }
+                if let status = i.status, !status.isEmpty { parts.append(StandupDisplay.clean(status)) }
             }
             return parts.joined(separator: ", ")
         case .ticketLine(let line):
-            return line
+            return StandupDisplay.clean(line)
         case .detail(let d):
-            if let prefix = d.label?.prefix { return "\(prefix) \(d.text)" }
-            return d.text
+            if let prefix = d.label?.prefix { return "\(prefix) \(StandupDisplay.clean(d.text))" }
+            return StandupDisplay.clean(d.text)
         }
     }
 
@@ -362,13 +362,13 @@ final class StandupOutlineNode: NSObject {
         case .item:
             add(plainText, font: .systemFont(ofSize: TeriStandupTab.headlineFontSize), color: Theme.fg)
         case .ticketLine(let line):
-            add(line, font: .systemFont(ofSize: 12), color: Theme.fgMuted)
+            add(StandupDisplay.clean(line), font: .systemFont(ofSize: 12), color: Theme.fgMuted)
         case .detail(let d):
             if let label = d.label, let prefix = label.prefix {
                 let tint: NSColor = label == .decision ? Theme.amber : (label == .question ? Theme.attention : Theme.fg)
                 add(prefix + " ", font: .systemFont(ofSize: 12, weight: .bold), color: tint)
             }
-            add(d.text, font: .systemFont(ofSize: 12), color: Theme.fg)
+            add(StandupDisplay.clean(d.text), font: .systemFont(ofSize: 12), color: Theme.fg)
         }
         return result
     }
@@ -492,7 +492,7 @@ final class StandupOutlineView: NSOutlineView {
         return handleKey(event)
     }
 
-    /// ↑ ↓ ← → Return, ⌘← ⌘→ and ⌥⌘← ⌥⌘→. Handled here (not left to the input system) so the
+    /// ↑ ↓ ← → Return, Space, ⌘← ⌘→ and ⌥⌘← ⌥⌘→. Handled here (not left to the input system) so the
     /// behaviour is the same for every row kind and testable.
     @discardableResult
     func handleKey(_ event: NSEvent) -> Bool {
@@ -503,7 +503,7 @@ final class StandupOutlineView: NSOutlineView {
         case (.up, []):    moveSelection(by: -1)
         case (.right, []): moveRight()
         case (.left, []):  moveLeft()
-        case (.enter, []): toggleSelected()
+        case (.enter, []), (.space, []): toggleSelected()
         case (.right, [.command]): expandSelected()
         case (.left, [.command]):  collapseSelected()
         case (.right, [.command, .option]): onExpandAll?()
@@ -513,7 +513,7 @@ final class StandupOutlineView: NSOutlineView {
         return true
     }
 
-    private enum Key { case up, down, left, right, enter }
+    private enum Key { case up, down, left, right, enter, space }
 
     private static func arrow(for event: NSEvent) -> Key? {
         switch event.keyCode {
@@ -522,6 +522,7 @@ final class StandupOutlineView: NSOutlineView {
         case 123: return .left
         case 124: return .right
         case 36, 76: return .enter
+        case 49: return .space
         default: break
         }
         guard let scalar = event.charactersIgnoringModifiers?.unicodeScalars.first else { return nil }
@@ -972,9 +973,9 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
 
     private func renderTopLine(_ report: StandupReport) {
         topLine.stringValue = [report.dateLine, report.windowLine, report.generatedLine]
-            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+            .compactMap { $0 }.map(StandupDisplay.clean).filter { !$0.isEmpty }.joined(separator: " · ")
         topLine.setAccessibilityLabel(topLine.stringValue)
-        let warnings = report.warnings.map { $0.text.isEmpty ? "\($0.source): \($0.code)" : $0.text }
+        let warnings = report.warnings.map { StandupDisplay.clean($0.text.isEmpty ? "\($0.source): \($0.code)" : $0.text) }
         warningsLine.stringValue = warnings.joined(separator: "  ")
         warningsLine.isHidden = warnings.isEmpty
         warningsLine.setAccessibilityLabel(warningsLine.stringValue)
@@ -1060,7 +1061,7 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
         guard signature != shownSignature else { return }
         let sameDay = shownSignature?.hasPrefix(day.date + "|") == true
         let origin = scroll.contentView.bounds.origin
-        let keptKey = outlineSelectionKey ?? selectedKey
+        let keptKey = outlineSelectionKey.map(StandupDisplay.storedKey) ?? selectedKey
         shownSignature = signature
 
         if foldDate != day.date {
@@ -1071,7 +1072,7 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
         isApplying = true
         roots = StandupOutlineNode.build(report.sections)
         nodesByKey = [:]
-        for node in roots + roots.flatMap(\.descendants) { nodesByKey[node.key] = node }
+        for node in roots + roots.flatMap(\.descendants) { nodesByKey[StandupDisplay.storedKey(node.key)] = node }
         heightCache = [:]
         heightFloors = [:]
         outline.reloadData()
@@ -1115,7 +1116,7 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
             for node in nodes where node.isExpandable {
                 let wantOpen: Bool
                 switch node.kind {
-                case .section: wantOpen = !collapsedSections.contains(node.key)
+                case .section: wantOpen = !collapsedSections.contains(StandupDisplay.storedKey(node.key))
                 case .item(let i): wantOpen = expandedItems.contains(i.id)
                 default: wantOpen = true
                 }
@@ -1243,7 +1244,7 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
     func outlineViewSelectionDidChange(_ notification: Notification) {
         guard !isApplying else { return }
         let selection = currentSelection
-        if let key = selection?.key { selectedKey = key }
+        if let key = selection?.key { selectedKey = StandupDisplay.storedKey(key) }
         onSelect?(selection)
     }
 
@@ -1251,7 +1252,7 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
         guard !isApplying, let node = notification.userInfo?["NSObject"] as? StandupOutlineNode else { return }
         switch node.kind {
         case .section:
-            collapsedSections.remove(node.key)
+            collapsedSections.remove(StandupDisplay.storedKey(node.key))
             // Items inside keep the openness they had before the section was closed.
             applyFold()
         case .item(let i):
@@ -1276,7 +1277,7 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
         guard !isApplying, let node = notification.userInfo?["NSObject"] as? StandupOutlineNode,
               ancestorsExpanded(node) else { return }
         switch node.kind {
-        case .section: collapsedSections.insert(node.key)
+        case .section: collapsedSections.insert(StandupDisplay.storedKey(node.key))
         case .item(let i): expandedItems.remove(i.id)
         default: return
         }

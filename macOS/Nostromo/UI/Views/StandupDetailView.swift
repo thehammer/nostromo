@@ -71,7 +71,7 @@ final class StandupDetailView: NSView {
             for related in item.related { link("Open \(related.key) in Jira", related.url) }
             for pr in item.prs { link("Open \(pr.label)", pr.url) }
         }
-        if selection != nil, let path = day?.mdPath, !path.isEmpty {
+        if selection != nil, let path = day?.mdPath, StandupLinkPolicy.isInsideReportsFolder(path) {
             targets.append(.path(label: "Open the Markdown file", path: path))
         }
         return targets
@@ -91,21 +91,21 @@ final class StandupDetailView: NSView {
         case nil:
             add("Select a section or an item.", color: Theme.fgMuted)
         case .section(let s)?:
-            add(s.title, size: 16, weight: .bold)
-            if let summary = s.summary, !summary.isEmpty { add(summary, color: Theme.fgMuted) }
+            add(StandupDisplay.clean(s.title), size: 16, weight: .bold)
+            if let summary = s.summary, !summary.isEmpty { add(StandupDisplay.clean(summary), color: Theme.fgMuted) }
             let flags = s.flags.compactMap(\.words)
             if !flags.isEmpty { add(flags.joined(separator: " · "), size: 12, weight: .medium, color: Theme.amber) }
             add("\(s.count) \(s.count == 1 ? "item" : "items")", size: 12, color: Theme.fgMuted)
         case .item(let item)?:
-            add(item.headline, size: TeriStandupTab.headlineFontSize + 2, weight: .semibold)
+            add(StandupDisplay.clean(item.headline), size: TeriStandupTab.headlineFontSize + 2, weight: .semibold)
             let flags = item.flagWords
             if !flags.isEmpty { add(flags.joined(separator: " · "), size: 12, weight: .medium, color: Theme.amber) }
-            if let line = item.ticketLine, !line.isEmpty { add(line, size: 12, color: Theme.fgMuted) }
+            if let line = item.ticketLine, !line.isEmpty { add(StandupDisplay.clean(line), size: 12, color: Theme.fgMuted) }
             if !item.related.isEmpty {
-                add("Related: " + item.related.map(\.key).joined(separator: ", "), size: 12, color: Theme.fgMuted)
+                add("Related: " + item.related.map { StandupDisplay.clean($0.key) }.joined(separator: ", "), size: 12, color: Theme.fgMuted)
             }
             if !item.prs.isEmpty {
-                add("Pull requests: " + item.prs.map(\.label).joined(separator: ", "), size: 12, color: Theme.fgMuted)
+                add("Pull requests: " + item.prs.map { StandupDisplay.clean($0.label) }.joined(separator: ", "), size: 12, color: Theme.fgMuted)
             }
             if !item.details.isEmpty { add("") }
             func details(_ nodes: [StandupNode], depth: Int) {
@@ -116,9 +116,9 @@ final class StandupDetailView: NSView {
                             : (node.label == .question ? Theme.attention : Theme.fg)
                         out.append(NSAttributedString(string: indent + prefix + " ", attributes: [
                             .font: NSFont.systemFont(ofSize: 12, weight: .bold), .foregroundColor: tint]))
-                        add(node.text, size: 12)
+                        add(StandupDisplay.clean(node.text), size: 12)
                     } else {
-                        add(indent + node.text, size: 12)
+                        add(indent + StandupDisplay.clean(node.text), size: 12)
                     }
                     details(node.children, depth: depth + 1)
                 }

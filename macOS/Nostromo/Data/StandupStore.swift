@@ -38,7 +38,7 @@ final class StandupStore: ObservableObject {
 
     /// Ask for `date`'s day unless it is cached or already requested.
     func requestDay(_ date: String) {
-        guard daysByDate[date] == nil, !pending.values.contains(date), let sendFrame else { return }
+        guard featureAvailable, daysByDate[date] == nil, !pending.values.contains(date), let sendFrame else { return }
         failedDates.remove(date)
         let id = UUID().uuidString
         pending[id] = date

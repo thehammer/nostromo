@@ -39,6 +39,8 @@ final class TeriSurfaceView: NSView {
 
     private let store: WorkStore
     private let standup: StandupStore
+    /// True when the stand-up store changed since the pane last drew it (starts true: the first reload draws).
+    private var standupDirty = true
     private let viewState: TeriViewStateStore
     private let center: NotificationCenter
     private let scheduler: WorkScheduler
@@ -329,7 +331,10 @@ final class TeriSurfaceView: NSView {
             .sink { [weak self] _ in self?.scheduleReload() }
             .store(in: &cancellables)
         standup.objectWillChange
-            .sink { [weak self] _ in self?.scheduleReload() }
+            .sink { [weak self] _ in
+                self?.standupDirty = true
+                self?.scheduleReload()
+            }
             .store(in: &cancellables)
         deepLinkObserver = center.addObserver(forName: .nostromoFocusDeepLink, object: nil, queue: .main) { [weak self] note in
             guard case .teriTab(let id)? = note.object as? FocusDeepLinkTarget, let tab = TeriTab(rawValue: id) else { return }
@@ -477,7 +482,7 @@ final class TeriSurfaceView: NSView {
         splitView.alphaValue = dim
         if store.isConnected { disconnectedBanner.isHidden = true } else { disconnectedBanner.showDisconnected() }
 
-        syncStandup()
+        if standupDirty { syncStandup() }   // a WorkStore change alone leaves the stand-up pane as it is
         guard let source = selectedTab.source, let config = configs[selectedTab], let list = listView(for: selectedTab) else {
             // Picks and Stand-up: their own views read their stores, and their detail follows their selection.
             sourceBanner.clear()
@@ -587,7 +592,7 @@ final class TeriSurfaceView: NSView {
         standupView.dayProvider = { [weak self] date in self?.standup.daysByDate[date] }
         standupView.onSelect = { [weak self] selection in
             guard let self else { return }
-            if let key = selection?.key { self.viewState.update { $0[.standup].selectedPath = key } }
+            if let key = selection?.key { self.viewState.update { $0[.standup].selectedPath = StandupDisplay.storedKey(key) } }
             self.standupDetail.show(selection, day: self.standupView.shownDay, jiraHost: self.standup.state?.jiraHost)
         }
         standupView.onFoldChange = { [weak self] collapsed, expansion in
@@ -605,6 +610,7 @@ final class TeriSurfaceView: NSView {
 
     /// Show the store's current state in the Stand-up pane (kept current whichever tab is showing).
     private func syncStandup() {
+        standupDirty = false
         standupView.apply(state: standup.state, featureAvailable: standup.featureAvailable)
     }
 

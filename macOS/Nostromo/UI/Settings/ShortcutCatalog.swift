@@ -80,6 +80,7 @@ enum ShortcutCatalog {
             entry(standup, right, [], "Expand the row (again: go to its first child)", "TeriStandupTab.swift"),
             entry(standup, left, [], "Collapse the row (again: go to its parent)", "TeriStandupTab.swift"),
             entry(standup, ret, [], "Expand or collapse the row", "TeriStandupTab.swift"),
+            entry(standup, space, [], "Expand or collapse the row (Return does too)", "TeriStandupTab.swift"),
             entry(standup, right, cmd, "Expand the selected row", "TeriStandupTab.swift"),
             entry(standup, left, cmd, "Collapse the selected row", "TeriStandupTab.swift"),
             entry(standup, right, [cmd, option], "Expand all, including every item's details", "TeriStandupTab.swift",
@@ -156,7 +157,7 @@ enum ShortcutCatalog {
             entry("In a list or table", ret, [], "Open or choose the selected row",
                   "WorkListView.swift", "FredSurfaceView.swift", "McpPanel.swift"),
         ]
-        // ⌘1…⌘5 in the Teri focus: one entry per tab, named from the tab itself.
+        // ⌘1…⌘6 in the Teri focus: one entry per tab, named from the tab itself.
         for (i, tab) in TeriTab.allCases.enumerated() {
             list.append(entry(teri, String(i + 1), cmd, "Show the \(tab.title) tab", "TeriSurfaceView.swift"))
         }
