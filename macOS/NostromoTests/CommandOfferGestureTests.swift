@@ -98,6 +98,7 @@ final class CommandOfferGestureTests: RunCommandTestCase {
                 XCTAssertEqual(rig.sent.cardOfferStarts.count, starts + 1, "\(name) sends one start", file: file, line: line)
                 XCTAssertEqual(rig.sent.cardOfferStarts.last?.gesture, .cmdRun, name, file: file, line: line)
                 XCTAssertEqual(rig.log.reviews.count, reviews, "\(name) opens no review", file: file, line: line)
+                rig.releasePendingStart()   // the card refuses everything else while a start waits
             } else {
                 XCTAssertEqual(rig.log.reviews.count, reviews + 1, "\(name) opens the review", file: file, line: line)
                 XCTAssertEqual(rig.sent.cardOfferStarts.count, starts, "\(name) sends nothing", file: file, line: line)
@@ -291,12 +292,16 @@ final class CommandOfferGestureTests: RunCommandTestCase {
         XCTAssertEqual(rig.sent.anyStartCount, 1, "the card did not start anything more")
     }
 
-    func testM2_5_eachCommandClickIsOneRunAndMakesItsOwnResultCard() {
+    /// A second run of an offer this app already ran is the review's Run (a ⌘+click says "already run").
+    func testM2_5_eachRunIsOneRequestAndMakesItsOwnResultCard() throws {
         let rig = makeOfferCard()
 
         rig.commandClick()
         rig.runs.daemonStartsLastOfferRequest(runId: "run-1", script: Fx.command)
-        rig.commandClick()
+        rig.shiftClick()
+        let review = try XCTUnwrap(rig.log.reviews.first)
+        let sheet = reviewSheet(rig, review: review)
+        sheet.sheet.performRun(event: RunEvents.human(in: sheet.window))
         rig.runs.daemonStartsLastOfferRequest(runId: "run-2", script: Fx.command)
 
         XCTAssertEqual(rig.sent.cardOfferStarts.count, 2)
@@ -665,16 +670,19 @@ final class CommandOfferGestureTests: RunCommandTestCase {
         XCTAssertEqual(rig.log.reviews.count, 1)
     }
 
-    func testM2_8_twoSeparateCommandClicksAreTwoRuns() {
+    func testM2_8_twoSeparateCommandClicksAfterTheFirstWasRefusedAreTwoRequests() {
         let rig = makeOfferCard()
 
         rig.commandClick()
+        rig.releasePendingStart()
         rig.commandClick()
 
         XCTAssertEqual(rig.sent.cardOfferStarts.count, 2)
     }
 
-    func testM2_8_aCommandClickActsOnTheTextUnderThePointerAtMouseDownEvenIfTheOfferIsReplacedBeforeMouseUp() {
+    /// What a ⌘+click judged at mouse-down is what runs, so a text that changed before mouse-up runs nothing (the
+    /// card says why: `CommandOfferFeedbackTests` pins the words); the next gesture acts on what is shown now.
+    func testM2_8_aCommandClickWhoseOfferWasReplacedBeforeMouseUpSendsNothingAndTheNextOneActsOnTheNewText() {
         let rig = makeOfferCard()
         let newCommand = "make deploy"
 
@@ -683,9 +691,8 @@ final class CommandOfferGestureTests: RunCommandTestCase {
         XCTAssertEqual(rig.card.commandText, newCommand, "harness: the card now shows the new offer")
         rig.up([.command])
 
-        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1)
-        XCTAssertEqual(rig.sent.cardOfferStarts.first?.offerId, Fx.offerId, "the offer that was under the pointer")
-        XCTAssertEqual(rig.sent.cardOfferStarts.first?.sha256, Fx.sha256(Fx.command), "the hash of the text that was shown then")
+        XCTAssertEqual(rig.sent.anyStartCount, 0, "the text under the pointer is no longer the text shown: nothing runs")
+        XCTAssertEqual(rig.card.statusLine, .refusal(.changedSinceShown))
 
         rig.commandClick()
         XCTAssertEqual(rig.sent.cardOfferStarts.last?.offerId, "offer-new", "the next gesture acts on what is shown now")
@@ -750,18 +757,19 @@ final class CommandOfferGestureTests: RunCommandTestCase {
                                       line: UInt = #line) {
         let starts = rig.sent.cardOfferStarts.count
         let reviews = rig.log.reviews.count
+        rig.shiftClick()   // first: a run makes the card refuse everything else while its start waits
+        XCTAssertEqual(rig.log.reviews.count, reviews + 1, "Shift+click \(when) opens the review", file: file, line: line)
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, starts, "Shift+click \(when) sends nothing", file: file, line: line)
         rig.commandClick()
         XCTAssertEqual(rig.sent.cardOfferStarts.count, starts + 1, "\u{2318}+click \(when) runs", file: file, line: line)
-        XCTAssertEqual(rig.log.reviews.count, reviews, "\u{2318}+click \(when) opens no review", file: file, line: line)
-        rig.shiftClick()
-        XCTAssertEqual(rig.log.reviews.count, reviews + 1, "Shift+click \(when) opens the review", file: file, line: line)
-        XCTAssertEqual(rig.sent.cardOfferStarts.count, starts + 1, "Shift+click \(when) sends nothing", file: file, line: line)
+        XCTAssertEqual(rig.log.reviews.count, reviews + 1, "\u{2318}+click \(when) opens no review", file: file, line: line)
     }
 
     func testM2_8_aCardThatMovesUnderAStationaryPointerHasItsFirstSecondAgain() {
         let rig = makeOfferCard()
         rig.commandClick()
         XCTAssertEqual(rig.sent.cardOfferStarts.count, 1, "harness: a settled card runs at 1.0 s")
+        rig.releasePendingStart()
         rig.sent.frames.removeAll()
 
         let iconBefore = rig.iconFrameInWindow
@@ -829,6 +837,7 @@ final class CommandOfferGestureTests: RunCommandTestCase {
         let rig = makeOfferCard(scroll: OfferCardScroll(viewport: 400, documentHeight: 2000, cardTop: 100))
         rig.commandClick()
         XCTAssertEqual(rig.sent.cardOfferStarts.count, 1, "harness: a settled card in a scroll view runs")
+        rig.releasePendingStart()
         rig.sent.frames.removeAll()
 
         let iconBefore = rig.iconFrameInWindow
@@ -897,6 +906,7 @@ final class CommandOfferGestureTests: RunCommandTestCase {
         let rig = makeOfferCard(scroll: OfferCardScroll(viewport: 300, documentHeight: 3000, cardTop: 200))
         rig.commandClick()
         XCTAssertEqual(rig.sent.cardOfferStarts.count, 1, "harness: the card in view runs")
+        rig.releasePendingStart()
         rig.sent.frames.removeAll()
 
         rig.scroll(to: 1500)
@@ -933,7 +943,9 @@ final class CommandOfferGestureTests: RunCommandTestCase {
 
         rig.commandClick()
 
-        XCTAssertEqual(rig.sent.cardOfferStarts.count, 2, "the run icon did not move, so the next click is not held")
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, 1, "nothing more was sent: this offer already ran")
+        XCTAssertNotEqual(rig.card.statusLine, .refusal(.guardNotPassed),
+                          "the run icon did not move, so the next click is not held by the guard (it says the offer already ran)")
     }
 
     // A press that begins in the guard never runs, whenever it is released.
@@ -1217,12 +1229,12 @@ final class CommandOfferGuardFollowupTests: RunCommandTestCase {
                                       line: UInt = #line) {
         let starts = rig.sent.cardOfferStarts.count
         let reviews = rig.log.reviews.count
+        rig.shiftClick()   // first: a run makes the card refuse everything else while its start waits
+        XCTAssertEqual(rig.log.reviews.count, reviews + 1, "Shift+click \(when) opens the review", file: file, line: line)
+        XCTAssertEqual(rig.sent.cardOfferStarts.count, starts, "Shift+click \(when) sends nothing", file: file, line: line)
         rig.commandClick()
         XCTAssertEqual(rig.sent.cardOfferStarts.count, starts + 1, "\u{2318}+click \(when) runs", file: file, line: line)
-        XCTAssertEqual(rig.log.reviews.count, reviews, "\u{2318}+click \(when) opens no review", file: file, line: line)
-        rig.shiftClick()
-        XCTAssertEqual(rig.log.reviews.count, reviews + 1, "Shift+click \(when) opens the review", file: file, line: line)
-        XCTAssertEqual(rig.sent.cardOfferStarts.count, starts + 1, "Shift+click \(when) sends nothing", file: file, line: line)
+        XCTAssertEqual(rig.log.reviews.count, reviews + 1, "\u{2318}+click \(when) opens no review", file: file, line: line)
     }
 
     private func spin(_ seconds: TimeInterval = 0.02) { RunLoop.current.run(until: Date().addingTimeInterval(seconds)) }
@@ -1362,9 +1374,9 @@ final class CommandOfferGuardFollowupTests: RunCommandTestCase {
             gesture.act(rig)
 
             rig.assertNothingHappened("for \(gesture.name) in the first second")
-            XCTAssertEqual(rig.card.statusText, CommandOfferCardView.guardReason, gesture.name)
-            XCTAssertEqual(CommandOfferCardView.guardReason, "Just appeared: try again in a moment")
-            XCTAssertTrue(rig.visibleTexts.contains(CommandOfferCardView.guardReason), "\(gesture.name): on screen: \(rig.visibleTexts)")
+            XCTAssertEqual(rig.card.statusText, CommandOfferFeedbackText.text(for: .guardNotPassed), gesture.name)
+            XCTAssertEqual(CommandOfferFeedbackText.text(for: .guardNotPassed), "Just appeared: try again in a moment")
+            XCTAssertTrue(rig.visibleTexts.contains(CommandOfferFeedbackText.text(for: .guardNotPassed)), "\(gesture.name): on screen: \(rig.visibleTexts)")
             XCTAssertTrue(rig.sent.refusalReports.isEmpty, "\(gesture.name): waiting out the guard is not reported as a refusal")
         }
     }
@@ -1384,7 +1396,7 @@ final class CommandOfferGuardFollowupTests: RunCommandTestCase {
             let rig = makeOfferCard(settle: false)
             rig.setClock(secondsAfterAppearance: 0.3)
             gesture.act(rig)
-            XCTAssertEqual(rig.card.statusText, CommandOfferCardView.guardReason, "harness: \(gesture.name)")
+            XCTAssertEqual(rig.card.statusText, CommandOfferFeedbackText.text(for: .guardNotPassed), "harness: \(gesture.name)")
             let starts = rig.sent.cardOfferStarts.count
             let reviews = rig.log.reviews.count
 
@@ -1397,7 +1409,7 @@ final class CommandOfferGuardFollowupTests: RunCommandTestCase {
                 XCTAssertEqual(rig.log.reviews.count, reviews + 1, "\(gesture.name) opens the review once the guard has passed")
             }
             XCTAssertEqual(rig.card.statusText, "", "\(gesture.name): the reason is gone")
-            XCTAssertFalse(rig.visibleTexts.contains(CommandOfferCardView.guardReason), "\(gesture.name): and off the screen")
+            XCTAssertFalse(rig.visibleTexts.contains(CommandOfferFeedbackText.text(for: .guardNotPassed)), "\(gesture.name): and off the screen")
         }
     }
 
@@ -1405,16 +1417,16 @@ final class CommandOfferGuardFollowupTests: RunCommandTestCase {
         let rig = makeOfferCard(settle: false)
         rig.setClock(secondsAfterAppearance: 0.3)
         rig.commandClick()
-        XCTAssertEqual(rig.card.statusText, CommandOfferCardView.guardReason, "harness")
+        XCTAssertEqual(rig.card.statusText, CommandOfferFeedbackText.text(for: .guardNotPassed), "harness")
 
         spin(1.3)   // the card's own timer runs on real time; the card's clock has not reached a second
-        XCTAssertEqual(rig.card.statusText, CommandOfferCardView.guardReason, "the guard still holds")
+        XCTAssertEqual(rig.card.statusText, CommandOfferFeedbackText.text(for: .guardNotPassed), "the guard still holds")
 
         rig.setClock(secondsAfterAppearance: 1.0)
         spin(1.3)
 
         XCTAssertEqual(rig.card.statusText, "", "no gesture was made, and the reason went when the guard passed")
-        XCTAssertFalse(rig.visibleTexts.contains(CommandOfferCardView.guardReason))
+        XCTAssertFalse(rig.visibleTexts.contains(CommandOfferFeedbackText.text(for: .guardNotPassed)))
     }
 
     func testTheGuardsReasonIsDrawnInsideThePartOfTheCardAppControlCannotRead() throws {
@@ -1423,7 +1435,7 @@ final class CommandOfferGuardFollowupTests: RunCommandTestCase {
         rig.commandClick()
         rig.relayout()
         let status = try XCTUnwrap(RunViews.label("command-offer-status", in: rig.card))
-        XCTAssertEqual(status.stringValue, CommandOfferCardView.guardReason, "harness: the reason is drawn")
+        XCTAssertEqual(status.stringValue, CommandOfferFeedbackText.text(for: .guardNotPassed), "harness: the reason is drawn")
         XCTAssertTrue(RunViews.isVisible(status), "harness: and shown")
         let outcome = try XCTUnwrap(RunViews.first(CommandOfferOutcomeView.self, in: rig.card))
 
@@ -1440,7 +1452,7 @@ final class CommandOfferGuardFollowupTests: RunCommandTestCase {
         XCTAssertFalse(strings(in: report).contains("CommandOfferOutcomeView"), "or names the outcome container: \(report)")
 
         XCTAssertFalse(AppControlAX.isWithheld(status, allowsSynthetic: true), "the QA instance reads it")
-        XCTAssertEqual(AppControlAX.text(of: status, allowsSynthetic: true), CommandOfferCardView.guardReason)
+        XCTAssertEqual(AppControlAX.text(of: status, allowsSynthetic: true), CommandOfferFeedbackText.text(for: .guardNotPassed))
     }
 
     // MARK: The window-move notice (c)
@@ -1454,7 +1466,7 @@ final class CommandOfferGuardFollowupTests: RunCommandTestCase {
 
         rig.commandClick()
         rig.assertNothingHappened("for a \u{2318}+click straight after the window moved")
-        XCTAssertEqual(rig.card.statusText, CommandOfferCardView.guardReason)
+        XCTAssertEqual(rig.card.statusText, CommandOfferFeedbackText.text(for: .guardNotPassed))
     }
 
     /// Nobody gestures between the notice and the clock reaching a second after it, so only the notice itself can
@@ -1504,7 +1516,7 @@ final class CommandOfferGuardFollowupTests: RunCommandTestCase {
 
         rig.commandClick()
 
-        XCTAssertEqual(rig.card.statusText, CommandOfferCardView.guardReason, "a person is still told the card just appeared")
+        XCTAssertEqual(rig.card.statusText, CommandOfferFeedbackText.text(for: .guardNotPassed), "a person is still told the card just appeared")
         XCTAssertEqual(rig.sent.refusalReports, [.run], "and a person's click is not another refusal")
         XCTAssertEqual(rig.sent.anyStartCount, 0)
     }
@@ -1519,26 +1531,26 @@ final class CommandOfferGuardFollowupTests: RunCommandTestCase {
     ) {
         rig.setClock(secondsAfterAppearance: 0.3)
         rig.commandClick()
-        XCTAssertEqual(rig.card.statusText, CommandOfferCardView.guardReason, "harness: \(what)", file: file, line: line)
+        XCTAssertEqual(rig.card.statusText, CommandOfferFeedbackText.text(for: .guardNotPassed), "harness: \(what)", file: file, line: line)
 
         away()
         rig.setClock(secondsAfterAppearance: 5)
         spin(1.3)   // the card's own timer runs on real time
-        XCTAssertEqual(rig.card.statusText, CommandOfferCardView.guardReason,
+        XCTAssertEqual(rig.card.statusText, CommandOfferFeedbackText.text(for: .guardNotPassed),
                        "\(what): nobody saw the card, so the reason stands however long it was away", file: file, line: line)
         XCTAssertTrue(rig.sent.refusalReports.isEmpty, file: file, line: line)
 
         back()
-        XCTAssertEqual(rig.card.statusText, CommandOfferCardView.guardReason,
+        XCTAssertEqual(rig.card.statusText, CommandOfferFeedbackText.text(for: .guardNotPassed),
                        "\(what): it has just been seen again, so the guard is counting afresh", file: file, line: line)
         spin(0.2)
-        XCTAssertEqual(rig.card.statusText, CommandOfferCardView.guardReason, "\(what): still counting", file: file, line: line)
+        XCTAssertEqual(rig.card.statusText, CommandOfferFeedbackText.text(for: .guardNotPassed), "\(what): still counting", file: file, line: line)
 
         rig.advance(CommandOfferStore.renderGuardInterval)
         spin(1.3)
 
         XCTAssertEqual(rig.card.statusText, "", "\(what): seen for a second, the reason clears by itself", file: file, line: line)
-        XCTAssertFalse(rig.visibleTexts.contains(CommandOfferCardView.guardReason), file: file, line: line)
+        XCTAssertFalse(rig.visibleTexts.contains(CommandOfferFeedbackText.text(for: .guardNotPassed)), file: file, line: line)
     }
 
     func testTheGuardReasonStandsWhileTheCardIsOutOfItsWindowAndClearsAfterASecondBackInIt() throws {
@@ -1569,12 +1581,19 @@ final class CommandOfferGuardFollowupTests: RunCommandTestCase {
         return button
     }
 
-    private func assertCommandClickRefusedAsHidden(_ rig: OfferCardRig, _ what: String, file: StaticString = #filePath,
-                                                   line: UInt = #line) {
+    /// A ⌘+click on a command something is drawn over sends nothing and says so: a view over it is `.covered`
+    /// (distinct from a command cut off by the scroll view, which is `.notWhollyOnScreen`).
+    private func assertCommandClickRefusedAsHidden(_ rig: OfferCardRig, _ what: String,
+                                                   accepting reasons: [CommandOfferRefusal] = [.covered],
+                                                   file: StaticString = #filePath, line: UInt = #line) {
         rig.commandClick()
         XCTAssertEqual(rig.sent.anyStartCount, 0, "\(what): a start was sent", file: file, line: line)
         XCTAssertTrue(rig.sent.frames.isEmpty, "\(what): frames went out: \(rig.sent.frames)", file: file, line: line)
-        XCTAssertEqual(rig.card.statusText, CommandOfferRules.scrollIntoViewReason, what, file: file, line: line)
+        let matched = reasons.first { rig.card.statusLine == .refusal($0) }
+        XCTAssertNotNil(matched, "\(what): the status line is \(rig.card.statusLine), not one of \(reasons)", file: file, line: line)
+        if let matched {
+            XCTAssertEqual(rig.card.statusText, CommandOfferFeedbackText.text(for: matched), what, file: file, line: line)
+        }
     }
 
     func testAViewDrawnOverPartOfTheCommandTextRefusesCommandClickAndRemovingItLetsItRun() throws {
@@ -1660,6 +1679,7 @@ final class CommandOfferGuardFollowupTests: RunCommandTestCase {
         let content = try XCTUnwrap(rig.window.contentView)
         rig.commandClick()
         XCTAssertEqual(rig.sent.cardOfferStarts.count, 1, "harness: the card in its scroll view runs")
+        rig.releasePendingStart()
         rig.sent.frames.removeAll()
         rig.advance(1.5)
         let b = try commandField(rig).bounds
@@ -1683,7 +1703,8 @@ final class CommandOfferGuardFollowupTests: RunCommandTestCase {
         rig.window.beginSheet(sheet, completionHandler: nil)
         XCTAssertNotNil(rig.window.attachedSheet, "harness: the sheet is attached")
 
-        assertCommandClickRefusedAsHidden(rig, "a sheet on the card's window")
+        // A sheet is another window, not a view: either reason is a fair reading of "something is over it".
+        assertCommandClickRefusedAsHidden(rig, "a sheet on the card's window", accepting: [.covered, .notWhollyOnScreen])
 
         rig.window.endSheet(sheet)
         spin(0.6)

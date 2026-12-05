@@ -101,6 +101,8 @@ struct CommandOfferBinding {
     var presentReview: ((CommandOfferReview, NSView) -> Void)? = nil
     /// Shows a context menu for a Control+click (nil: `NSMenu.popUpContextMenu`).
     var popUpMenu: ((NSMenu, NSEvent, NSView) -> Void)? = nil
+    /// Whether the system asks for Reduce Motion: no animation, no spinner (a still glyph instead).
+    var reduceMotion: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 }
 
 /// The names of the offered-command tool as a transcript shows it.
@@ -108,6 +110,115 @@ enum CommandOfferTool {
     static let names: Set<String> = ["mcp__nostromo__nostromo_offer_command", "mcp__nostromo__nostromo.offer_command"]
 
     static func isOffer(_ call: ToolCallData) -> Bool { names.contains(call.toolName) }
+}
+
+// MARK: - Why a click was refused
+
+/// Every reason the card itself refuses a ⌘+click or ⌃Return (or says an earlier one is still being handled).
+/// Each has one sentence in `CommandOfferFeedbackText`; the card keeps the reason as a value, never as text it
+/// compares, so rewording a sentence cannot change what the card does.
+enum CommandOfferRefusal: Equatable, CaseIterable {
+    case guardNotPassed, notWhollyOnScreen, covered, notLive, disabled, changedSinceShown
+    case notConnected, olderDaemon, alreadyRun, connectionLost
+}
+
+/// What the card's status line (in its withheld outcome area) is showing.
+enum CommandOfferStatusLine: Equatable {
+    case none
+    case refusal(CommandOfferRefusal)
+    /// The command cannot run on one gesture: `reason` is the sentence `CommandOfferRules` gives for it.
+    case reviewFirst(reason: String)
+    /// The daemon refused the start with `code`.
+    case daemonRefused(code: String)
+
+    var text: String {
+        switch self {
+        case .none: return ""
+        case .refusal(let reason): return CommandOfferFeedbackText.text(for: reason)
+        case .reviewFirst(let reason): return reason
+        case .daemonRefused(let code): return CommandOfferFeedbackText.text(forDaemonCode: code) ?? RunCommandRefusalText.fallback
+        }
+    }
+}
+
+/// The one table of sentences for a refused click: the card's own reasons and the daemon's `offer_*` codes.
+/// Plain words; none contains the command's text.
+enum CommandOfferFeedbackText {
+    static let daemonCodes = ["offer_not_live", "offer_wrong_gesture", "offer_needs_review", "offer_too_new",
+                              "offer_changed"]
+
+    static func text(for refusal: CommandOfferRefusal) -> String {
+        switch refusal {
+        case .guardNotPassed: return "Just appeared: try again in a moment"
+        case .notWhollyOnScreen: return CommandOfferRules.scrollIntoViewReason
+        case .covered: return "Something is covering the command: move it away to run it, or Shift-click to review."
+        case .notLive: return "This offer can no longer be run."
+        case .disabled: return "Running offered commands is switched off."
+        case .changedSinceShown: return "The command changed since it was shown, so nothing ran. Shift-click to review it."
+        case .notConnected: return "Not connected"
+        case .olderDaemon: return "This daemon is too old for offered commands: update nostromd."
+        case .alreadyRun: return "Already run: Shift-click to review and run it again"
+        case .connectionLost: return "Connection lost; the command may have started."
+        }
+    }
+
+    /// The daemon's refusal of an offered command's start; nil for any other code.
+    static func text(forDaemonCode code: String) -> String? {
+        switch code {
+        case "offer_not_live": return "This offer can no longer be run."
+        case "offer_wrong_gesture": return "An offered command runs from its card: Shift+click it to review and run it."
+        case "offer_needs_review": return "Review first: Shift+click the card to see the whole command."
+        case "offer_too_new": return "The offer appeared a moment ago; try again."
+        case "offer_changed": return "The command is not the one that was shown, so nothing ran. The card shows what it is now."
+        default: return nil
+        }
+    }
+}
+
+/// The hint with the gestures, drawn over the card for a few seconds after a plain click. It is an overlay (the
+/// card's height does not change), a withheld root and omitted from app-control (`AppControlAX.isOmitted`): it
+/// exists only because a person clicked, so no placeholder of it may be read either. Never a click target.
+final class CommandOfferHintBubbleView: NSView, TerminalPixelSource {
+    var pixelAreaLabel: String { RunOutputView.hiddenText }
+    private(set) var text = ""
+    private let label = NSTextField(labelWithString: "")
+
+    override init(frame: NSRect) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.backgroundColor = NSColor(white: 0.16, alpha: 1).cgColor
+        layer?.cornerRadius = 4
+        label.font = .systemFont(ofSize: 11)
+        label.textColor = Theme.fgMuted
+        label.lineBreakMode = .byTruncatingTail
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+        ])
+        isHidden = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func show(_ text: String) {
+        self.text = text
+        label.stringValue = text
+        isHidden = false
+    }
+
+    func hide() {
+        text = ""
+        label.stringValue = ""
+        isHidden = true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func isAccessibilityElement() -> Bool { false }
 }
 
 // MARK: - The run icon
@@ -122,12 +233,38 @@ final class CommandRunIconView: NSView, TerminalPixelSource {
 
     var pixelAreaLabel: String { RunOutputView.hiddenText }
 
+    /// How the control is drawn. Every state is drawing inside this withheld view: none of them changes a frame,
+    /// a text or an accessibility value that app-control can read.
+    enum Display: Equatable {
+        case normal
+        /// The pointer is over it (a colour change only).
+        case hover
+        /// ⌘ or Shift is down on it, from a person.
+        case pressed
+        /// A plain click registered (brief).
+        case acknowledged
+        /// A start was sent and no answer has come: a spinner (a still glyph under Reduce Motion).
+        case running
+        /// The connection dropped while waiting: the command may have started.
+        case lost
+    }
+
     var onMouseDown: ((NSEvent) -> Void)?
     var onMouseUp: ((NSEvent, _ inside: Bool) -> Void)?
     var onMenu: ((NSEvent) -> NSMenu?)?
     var onRightMouseDown: ((NSEvent) -> Void)?
 
+    /// Whether the system asks for Reduce Motion (read when a state is drawn).
+    var reduceMotion: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+
+    private(set) var display = Display.normal
+    /// Disabled while a start is waiting for its answer: it ignores every mouse event.
+    var isEnabled = true
+    var showsSpinner: Bool { !spinner.isHidden }
+
     private let imageView = NSImageView(frame: .zero)
+    private let spinner = NSProgressIndicator(frame: .zero)
+    private var hovering = false
 
     override init(frame: NSRect) {
         super.init(frame: NSRect(x: 0, y: 0, width: Self.side, height: Self.side))
@@ -143,12 +280,77 @@ final class CommandRunIconView: NSView, TerminalPixelSource {
             imageView.centerXAnchor.constraint(equalTo: centerXAnchor),
             imageView.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isIndeterminate = true
+        spinner.isDisplayedWhenStopped = false
+        spinner.isHidden = true
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        spinner.setAccessibilityLabel("Running")
+        addSubview(spinner)
+        NSLayoutConstraint.activate([
+            spinner.centerXAnchor.constraint(equalTo: centerXAnchor),
+            spinner.centerYAnchor.constraint(equalTo: centerYAnchor),
+            spinner.widthAnchor.constraint(equalToConstant: 14),
+            spinner.heightAnchor.constraint(equalToConstant: 14),
+        ])
         wantsLayer = true
         layer?.cornerRadius = 5
-        layer?.backgroundColor = NSColor(white: 1, alpha: 0.08).cgColor
+        draw(.normal)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                       owner: self, userInfo: nil))
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    /// Show `state`. A transient state (hover) never replaces a card state (pressed, running, lost).
+    func setDisplay(_ state: Display) {
+        guard state != display else { return }
+        draw(state)
+    }
+
+    private func draw(_ state: Display) {
+        display = state
+        let alpha: CGFloat
+        var symbol = Self.symbol
+        switch state {
+        case .normal: alpha = 0.08
+        case .hover: alpha = 0.16
+        case .pressed, .acknowledged: alpha = 0.30
+        case .running: alpha = 0.08
+        case .lost: alpha = 0.08; symbol = "exclamationmark.triangle.fill"
+        }
+        let spinning = state == .running && !reduceMotion()
+        if state == .running && !spinning { symbol = "ellipsis" }
+        imageView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold))
+        imageView.isHidden = spinning
+        imageView.alphaValue = (state == .pressed || state == .lost) ? 0.7 : 1
+        if spinning { spinner.isHidden = false; spinner.startAnimation(nil) } else { spinner.stopAnimation(nil); spinner.isHidden = true }
+        let color = NSColor(white: 1, alpha: alpha).cgColor
+        // A flash that fades, unless the system asks for no motion (then it simply is).
+        if state == .acknowledged, !reduceMotion(), let layer {
+            let fade = CABasicAnimation(keyPath: "backgroundColor")
+            fade.fromValue = layer.backgroundColor
+            fade.toValue = color
+            fade.duration = 0.2
+            layer.add(fade, forKey: "acknowledge")
+        }
+        layer?.backgroundColor = color
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hovering = true
+        if display == .normal { setDisplay(.hover) }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hovering = false
+        if display == .hover { setDisplay(.normal) }
+    }
+
+    /// The state the control rests in when nothing is happening to it.
+    var restingDisplay: Display { hovering ? .hover : .normal }
 
     /// A click on a window that is not key only activates it: a run never starts from the activating click.
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { false }
@@ -158,9 +360,13 @@ final class CommandRunIconView: NSView, TerminalPixelSource {
         bounds.contains(convert(point, from: superview)) ? self : nil
     }
 
-    override func mouseDown(with event: NSEvent) { onMouseDown?(event) }
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        onMouseDown?(event)
+    }
 
     override func mouseUp(with event: NSEvent) {
+        guard isEnabled else { return }
         onMouseUp?(event, bounds.contains(convert(event.locationInWindow, from: nil)))
     }
 
@@ -212,7 +418,13 @@ final class CommandOfferOutcomeView: NSView, TerminalPixelSource {
 final class CommandOfferCardView: NSView, WidthPresettable {
 
     static let commandFont = Theme.monoFont
-    static let runTooltip = "Shift+click to review \u{00B7} \u{2318}+click to run now"
+    /// The hint with the gestures: the run control's tooltip, the card's help text and what a plain click shows.
+    static let runTooltip = "\u{2318}-click to run \u{00B7} Shift-click to review"
+    static let reviewOnlyHint = "Shift-click to review"
+    /// The keyboard forms, shown instead when the card has keyboard focus.
+    static let keyboardHint = "\u{2303}Return runs \u{00B7} Return reviews"
+    /// How long a plain click shows the hint.
+    static let hintDuration: TimeInterval = 3
     /// How long a card with no record waits before it says "Not runnable here".
     static let noRecordTimeout: TimeInterval = 30
     static let notRunnableHint = "Copy it and use Run Command\u{2026}"
@@ -229,7 +441,12 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         /// The whole command text was on screen (every line, through every clipping ancestor) when this was
         /// taken: ⌘+click and ⌃Return run only then.
         let whollyOnScreen: Bool
+        /// Another view was drawn over the command text when this was taken.
+        var covered = false
     }
+
+    /// Whether a start is waiting for the daemon's answer, or was lost with the connection.
+    private enum StartPhase: Equatable { case idle, starting(requestId: String), lost }
 
     private enum Action { case review, runNow }
 
@@ -248,8 +465,17 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     /// "Expired: session ended", "Expired", "Replaced", "Not runnable here"; nil when none applies.
     private(set) var stateLabelText: String?
     private(set) var hintText: String?
-    /// A refusal, or why ⌘+click is off: nothing otherwise.
-    private(set) var statusText = ""
+    /// What the status line shows (a refusal): nothing otherwise. Typed, so rewording a sentence changes no logic.
+    private(set) var statusLine = CommandOfferStatusLine.none
+    var statusText: String { statusLine.text }
+    /// "Run 2 minutes ago" once this app ran the offer (from the result it holds); nil before.
+    private(set) var ranText: String?
+    /// The hint a plain click shows, over the card (never in the layout).
+    let hintBubble = CommandOfferHintBubbleView(frame: .zero)
+    /// A start was sent and the daemon has not answered: the run control is disabled.
+    var isStartPending: Bool { if case .starting = startPhase { return true } else { return false } }
+    /// The connection dropped while waiting for the answer: nothing re-enables a ⌘+click.
+    var isConnectionLost: Bool { startPhase == .lost }
     /// "Edited before running" when a run from this card was edited in the review sheet.
     private(set) var editedText: String?
     /// The run icon's tooltip.
@@ -276,13 +502,16 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     private let statusField = NSTextField(wrappingLabelWithString: "")
     private let outcome = CommandOfferOutcomeView(frame: .zero)
     private let editedField = NSTextField(labelWithString: "")
+    private let ranField = NSTextField(labelWithString: "")
     private let results: RunCardsStackView
     private let gate: RunCommandGate
     private var cancellables = Set<AnyCancellable>()
     private var occlusionObserver: NSObjectProtocol?
     private var windowMoveObservers: [NSObjectProtocol] = []
     /// Whether the status line is the guard's "just appeared" reason (cleared when the guard passes).
-    private var showingGuardReason = false
+    private var showingGuardReason: Bool { statusLine == .refusal(.guardNotPassed) }
+    private var startPhase = StartPhase.idle
+    private var hintGeneration = 0
     private var guardReasonCheckScheduled = false
     private var noRecordTimer: Timer?
     private var pending: (snapshot: Snapshot, action: Action)?
@@ -386,14 +615,18 @@ final class CommandOfferCardView: NSView, WidthPresettable {
 
     /// Whether every line of the command is on screen: the command text's visible rect, through every clipping
     /// ancestor, is all of it.
-    private var commandIsWhollyOnScreen: Bool {
-        guard window != nil, !isHiddenOrHasHiddenAncestor else { return false }
+    private var commandIsWhollyOnScreen: Bool { commandVisibility == .whole }
+
+    private enum CommandVisibility { case whole, partial, covered }
+
+    private var commandVisibility: CommandVisibility {
+        guard window != nil, !isHiddenOrHasHiddenAncestor else { return .partial }
         let bounds = commandField.bounds
-        guard bounds.width > 0, bounds.height > 0 else { return false }
+        guard bounds.width > 0, bounds.height > 0 else { return .partial }
         // Clipped by the transcript's scroll view or the window, `visibleRect` is less than all of the text's
         // bounds (it can also reach past them, which is why it is cut to them first).
-        guard Self.isSame(bounds.intersection(commandField.visibleRect), bounds) else { return false }
-        return commandFieldIsUncovered
+        guard Self.isSame(bounds.intersection(commandField.visibleRect), bounds) else { return .partial }
+        return commandFieldIsUncovered ? .whole : .covered
     }
 
     /// Whether nothing else in the window is drawn over the command text (the jump-to-bottom button, a floating
@@ -537,6 +770,8 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     @discardableResult
     func performReview(_ snapshot: Snapshot, event: NSEvent?, fromMenu: Bool = false) -> Bool {
         guard permitted(event: event, fromMenu: fromMenu) else { return false }
+        // A start is waiting for its answer: a second one (a review's Run too) must not begin.
+        guard !isStartPending else { return false }
         guard guardPassed() else { showGuardReason(); return false }
         if let present = binding.presentReview {
             present(snapshot.review, self)
@@ -546,7 +781,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
             NSSound.beep()
             return false
         }
-        show(status: "")
+        show(.none)
         return true
     }
 
@@ -555,26 +790,50 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     @discardableResult
     func performRunNow(_ snapshot: Snapshot, event: NSEvent) -> Bool {
         guard permitted(event: event, fromMenu: false) else { return false }
+        // A second click or key press while the first start waits for its answer does nothing at all.
+        guard !isStartPending else { return false }
         guard guardPassed() else { showGuardReason(); return false }
-        guard binding.runs.isConnected else {
-            show(status: "Not connected")
-            return false
-        }
-        if case .needsReview(let reason) = snapshot.verdict {
-            show(status: reason)
-            return false
-        }
-        // The command must have been in view, whole, when the gesture began (a card at the edge of the
-        // transcript shows its run icon with the later lines still below the fold).
-        if !snapshot.whollyOnScreen {
-            show(status: CommandOfferRules.scrollIntoViewReason)
-            return false
-        }
+        guard !isConnectionLost else { return refuse(.refusal(.connectionLost)) }
+        guard binding.runs.isConnected else { return refuse(.refusal(.notConnected)) }
         let review = snapshot.review
-        lastRequestId = binding.runs.startOffer(tag: review.tag, offerId: review.offerId, sha256: review.sha256,
+        // Once this app has run the offer, running it again takes the review gesture, never a ⌘+click.
+        if hasRun(toolUseId: review.toolUseId) { return refuse(.refusal(.alreadyRun)) }
+        // What the daemon would refuse is refused here first, in plain words (the offer may have changed since the
+        // gesture began).
+        if let refusal = unrunnableRefusal(comparedTo: review.command) { return refuse(.refusal(refusal)) }
+        if case .needsReview(let reason) = snapshot.verdict { return refuse(.reviewFirst(reason: reason)) }
+        // The command must have been in view, whole, when the gesture began (a card at the edge of the
+        // transcript shows its run icon with the later lines still below the fold), and nothing over it.
+        if snapshot.covered { return refuse(.refusal(.covered)) }
+        if !snapshot.whollyOnScreen { return refuse(.refusal(.notWhollyOnScreen)) }
+        let requestId = binding.runs.startOffer(tag: review.tag, offerId: review.offerId, sha256: review.sha256,
                                                 toolUseId: review.toolUseId, agent: review.agent, gesture: .cmdRun)
-        show(status: "")
+        lastRequestId = requestId
+        startPhase = .starting(requestId: requestId)
+        show(.none)
+        runIcon.isEnabled = false
+        runIcon.setDisplay(.running)
+        announce("Running")
         return true
+    }
+
+    private func refuse(_ line: CommandOfferStatusLine) -> Bool {
+        show(line)
+        return false
+    }
+
+    private func hasRun(toolUseId: String) -> Bool {
+        !binding.runs.entries(forOfferToolUseId: toolUseId, tag: binding.tag).isEmpty
+    }
+
+    /// Why the offer cannot run right now (nil when it can). `command`: the text the gesture was judged on.
+    private func unrunnableRefusal(comparedTo command: String?) -> CommandOfferRefusal? {
+        if !binding.offers.isConnected { return .notConnected }
+        if !binding.offers.featureAdvertised() { return .olderDaemon }
+        if !binding.offers.isEnabled { return .disabled }
+        guard let offer, binding.offers.effectiveState(of: offer).isLive else { return .notLive }
+        if offer.command != (command ?? renderedCommand) { return .changedSinceShown }
+        return nil
     }
 
     func performCopy() {
@@ -598,19 +857,17 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         return passed
     }
 
-    static let guardReason = "Just appeared: try again in a moment"
-
     /// The guard refused a gesture: say why, on the card's outcome area (withheld from app-control), until the
     /// guard has passed.
     private func showGuardReason() {
         guard !showingGuardReason else { return }
-        show(status: Self.guardReason)
+        show(.refusal(.guardNotPassed))
         scheduleGuardReasonCheck()
     }
 
     private func clearGuardReason() {
         guard showingGuardReason else { return }
-        show(status: "")
+        show(.none)
     }
 
     private func scheduleGuardReasonCheck() {
@@ -640,8 +897,9 @@ final class CommandOfferCardView: NSView, WidthPresettable {
                                         sha256: CommandOfferRules.sha256Hex(offer.command), cwd: offer.cwd)
         let verdict = CommandOfferRules.runNowVerdict(command: offer.command, font: Self.commandFont,
                                                       width: max(0, commandTextWidth - Self.cellInset))
+        let visibility = forGesture ? commandVisibility : .partial
         return Snapshot(review: review, verdict: verdict, guardPassed: forGesture && guardPassed(),
-                        whollyOnScreen: forGesture && commandIsWhollyOnScreen)
+                        whollyOnScreen: visibility == .whole, covered: visibility == .covered)
     }
 
     // MARK: - Mouse (on the run icon)
@@ -660,27 +918,95 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         switch modifiers {
         case [.shift]: action = .review
         case [.command]: action = .runNow
-        default: return  // a plain click shows the tooltip and nothing more
+        case []:
+            // A plain click shows the hint and that it registered, and does nothing more.
+            acknowledgePlainClick(event)
+            return
+        default: return
         }
         guard let snapshot = takeSnapshot() else { return }
         // The press itself must be a person's: a click app-control stamped does not begin a gesture that a
         // person's release could finish. Asked first, so a synthetic click is refused (and reported) whatever
         // the guard says, and never makes the card show the guard's reason.
         guard gate.permit(.run, event: event, control: self) else { return }
+        // A new gesture clears what the last one said.
+        if !showingGuardReason { show(.none) }
         // The guard must have passed already when the press begins: a press begun in the first second and
         // released after it does nothing.
         guard snapshot.guardPassed else { showGuardReason(); return }
         pending = (snapshot, action)
+        runIcon.setDisplay(.pressed)
     }
 
     private func iconMouseUp(_ event: NSEvent, inside: Bool) {
         let taken = pending
         pending = nil
+        if runIcon.display == .pressed { runIcon.setDisplay(runIcon.restingDisplay) }
         guard let taken, inside else { return }
         switch taken.action {
         case .review: performReview(taken.snapshot, event: event)
         case .runNow: performRunNow(taken.snapshot, event: event)
         }
+    }
+
+    // MARK: - The hint
+
+    /// The hint for a card in its present state: the keyboard forms when the card has keyboard focus.
+    private var currentHint: String {
+        if window?.firstResponder === self { return Self.keyboardHint }
+        return staticHint
+    }
+
+    /// The hint with the gestures for this offer's command: the same for every card of the same kind, whoever is
+    /// pointing at it (the tooltip and the help text).
+    private var staticHint: String {
+        guard let offer else { return Self.reviewOnlyHint }
+        let verdict = CommandOfferRules.runNowVerdict(command: offer.command, font: Self.commandFont,
+                                                      width: max(0, commandTextWidth - Self.cellInset))
+        return verdict.isAllowed ? Self.runTooltip : Self.reviewOnlyHint
+    }
+
+    /// A plain click on the run control or the command: the hint for a few seconds, over the card, and the
+    /// control flashes. Only for a person's click (a synthetic one shows nothing). Sends nothing, opens nothing.
+    private func acknowledgePlainClick(_ event: NSEvent) {
+        guard hasRunControl, !isStartPending,
+              TerminalInputGuard.allowsControl(event: event, control: self, voiceOverEnabled: gate.voiceOverEnabled,
+                                               allowsSynthetic: gate.allowsSynthetic, now: gate.now) else { return }
+        let hint = currentHint
+        hintBubble.show(hint)
+        runIcon.setDisplay(.acknowledged)
+        announce(hint)
+        hintGeneration += 1
+        let generation = hintGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.hintDuration) { [weak self] in
+            guard let self, self.hintGeneration == generation else { return }
+            self.endHint()
+        }
+    }
+
+    /// Hide the hint (the timer calls this).
+    func endHint() {
+        hintGeneration += 1
+        hintBubble.hide()
+        if runIcon.display == .acknowledged { runIcon.setDisplay(runIcon.restingDisplay) }
+    }
+
+    /// Say `text` to VoiceOver, politely. Never the command.
+    private func announce(_ text: String) {
+        NSAccessibility.post(element: self, notification: .announcementRequested, userInfo: [
+            .announcement: text, .priority: NSAccessibilityPriorityLevel.medium.rawValue,
+        ])
+    }
+
+    /// A plain click on the command's text shows the hint too (it does nothing else).
+    override func mouseDown(with event: NSEvent) {
+        let point = commandField.convert(event.locationInWindow, from: nil)
+        if commandField.bounds.contains(point), event.clickCount == 1,
+           event.modifierFlags.intersection([.shift, .command, .option, .control]).isEmpty {
+            acknowledgePlainClick(event)
+            return
+        }
+        super.mouseDown(with: event)
     }
 
     private func popUp(_ menu: NSMenu, _ event: NSEvent) {
@@ -698,12 +1024,20 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         let modifiers = event.modifierFlags.intersection([.shift, .control, .option, .command])
         let isReturn = event.keyCode == 36 || event.keyCode == 76
         if isReturn && modifiers == [.control] {
-            if let snapshot = takeSnapshot() { performRunNow(snapshot, event: event) }
+            if let snapshot = takeSnapshot() { performRunNow(snapshot, event: event) } else { refuseWithoutSnapshot(event) }
         } else if (isReturn || event.keyCode == 49) && modifiers.isEmpty {
-            if let snapshot = takeSnapshot() { performReview(snapshot, event: event) }
+            if let snapshot = takeSnapshot() { performReview(snapshot, event: event) } else { refuseWithoutSnapshot(event) }
         } else {
             super.keyDown(with: event)
         }
+    }
+
+    /// A key that would run or review an offer that cannot run now says why (for a person's key only).
+    private func refuseWithoutSnapshot(_ event: NSEvent) {
+        guard offer != nil, !isStartPending, permitted(event: event, fromMenu: false) else { return }
+        let refusal = unrunnableRefusal(comparedTo: nil)
+            ?? (startPhase == .lost ? .connectionLost : .notLive)
+        show(.refusal(refusal))
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -780,6 +1114,10 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         return performReview(snapshot, event: nil)
     }
 
+    /// The gesture hint, the same text whoever is pointing at the card and whatever became of the offer: nothing
+    /// in it can tell app-control about a click or a run.
+    override func accessibilityHelp() -> String? { offer == nil ? nil : staticHint }
+
     /// What VoiceOver reads.
     var spokenText: String {
         guard let offer else { return "Command offered, copy only: \(commandText)" }
@@ -846,6 +1184,11 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         editedField.setAccessibilityIdentifier("command-offer-edited")
         editedField.isHidden = true
 
+        ranField.font = .systemFont(ofSize: 11)
+        ranField.textColor = Theme.fgMuted
+        ranField.setAccessibilityIdentifier("command-offer-ran")
+        ranField.isHidden = true
+
         copyButton.isBordered = false
         copyButton.imagePosition = .imageOnly
         copyButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: "Copy command")?
@@ -876,7 +1219,7 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         results.translatesAutoresizingMaskIntoConstraints = false
         results.isHidden = true
 
-        let outcomeStack = NSStackView(views: [statusField, editedField, results])
+        let outcomeStack = NSStackView(views: [statusField, ranField, editedField, results])
         outcomeStack.orientation = .vertical
         outcomeStack.alignment = .leading
         outcomeStack.spacing = 4
@@ -910,6 +1253,15 @@ final class CommandOfferCardView: NSView, WidthPresettable {
             hintField.widthAnchor.constraint(equalTo: root.widthAnchor),
             outcome.widthAnchor.constraint(equalTo: root.widthAnchor),
         ])
+
+        // The hint a plain click shows floats over the card's top right: it takes no room in the layout.
+        runIcon.reduceMotion = binding.reduceMotion
+        addSubview(hintBubble)
+        NSLayoutConstraint.activate([
+            hintBubble.topAnchor.constraint(equalTo: topAnchor, constant: 3),
+            hintBubble.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Self.padding),
+            hintBubble.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: Self.padding),
+        ])
     }
 
     private func observeStores() {
@@ -932,16 +1284,35 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         case .card(_, let tag):
             if tag == nil || tag == binding.tag { refreshResults() }
         case .reset:
+            // The connection dropped while a start waited: it may or may not have reached the daemon. Nothing
+            // re-enables a second start (the Run Command sheet does the same).
+            if case .starting = startPhase, !binding.runs.isConnected {
+                startPhase = .lost
+                lastRequestId = nil
+                runIcon.isEnabled = true
+                runIcon.setDisplay(.lost)
+                show(.refusal(.connectionLost))
+                announce(CommandOfferFeedbackText.text(for: .connectionLost))
+            }
             refreshResults()
         case .refused(let refusal):
             guard let id = lastRequestId, refusal.clientRequestId == id else { return }
             lastRequestId = nil
-            show(status: RunCommandRefusalText.sentence(for: refusal))
+            endStart()
+            show(.daemonRefused(code: refusal.code))
         case .started(let requestId, _):
             if requestId == lastRequestId { lastRequestId = nil }
+            if startPhase == .starting(requestId: requestId) { endStart() }
         case .output:
             break
         }
+    }
+
+    /// The start was answered (run started, or refused): the control is normal and enabled again.
+    private func endStart() {
+        startPhase = .idle
+        runIcon.isEnabled = true
+        runIcon.setDisplay(runIcon.restingDisplay)
     }
 
     // MARK: - Drawing the state
@@ -1006,12 +1377,19 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         if let snapshot {
             switch snapshot.verdict {
             case .allowed: runTooltipText = Self.runTooltip
-            case .needsReview(let reason): runTooltipText = "Shift+click to review \u{00B7} \(reason)"
+            case .needsReview(let reason): runTooltipText = "\(Self.reviewOnlyHint) \u{00B7} \(reason)"
             }
         } else {
             runTooltipText = ""
         }
         runIcon.toolTip = snapshot == nil ? nil : runTooltipText
+    }
+
+    /// "Run 2 minutes ago".
+    static func ranText(since date: Date, now: Date) -> String {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .full
+        return "Run " + formatter.localizedString(for: date, relativeTo: now)
     }
 
     private func refreshResults() {
@@ -1023,24 +1401,28 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         editedText = edited ? "Edited before running" : nil
         editedField.stringValue = editedText ?? ""
         editedField.isHidden = editedText == nil
+        let ranAt = entries.compactMap { entry -> Date? in if case .run(let record) = entry { return record.startedAt } else { return nil } }.max()
+        ranText = ranAt.map { Self.ranText(since: $0, now: binding.now()) }
+        ranField.stringValue = ranText ?? ""
+        ranField.isHidden = ranText == nil
         refreshOutcomeVisibility()
         notifyHeight()
     }
 
-    private func show(status: String) {
-        showingGuardReason = status == Self.guardReason
-        guard statusText != status else { return }
-        statusText = status
-        statusField.stringValue = status
-        statusField.isHidden = status.isEmpty
+    private func show(_ line: CommandOfferStatusLine) {
+        guard statusLine != line else { return }
+        statusLine = line
+        let text = line.text
+        statusField.stringValue = text
+        statusField.isHidden = text.isEmpty
         refreshOutcomeVisibility()
-        runIcon.toolTip = runTooltipText.isEmpty ? nil : (status.isEmpty ? runTooltipText : "\(runTooltipText)\n\(status)")
+        if !text.isEmpty { announce(text) }
         notifyHeight()
     }
 
-    /// The outcome container shows while any of its three parts does.
+    /// The outcome container shows while any of its parts does.
     private func refreshOutcomeVisibility() {
-        outcome.isHidden = statusField.isHidden && editedField.isHidden && results.isHidden
+        outcome.isHidden = statusField.isHidden && editedField.isHidden && ranField.isHidden && results.isHidden
     }
 
     private func notifyHeight() {
