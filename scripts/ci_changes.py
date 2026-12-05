@@ -24,7 +24,27 @@ Paths that no Swift group reads (all of mac, kit and ios are `false` when ALL
 changed paths are in this set):
   * `docs/**` and `.claude/**`
   * `src/**`, `build.rs`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`
-  * `tests/**/*.rs` outside `tests/fixtures/` (Swift tests read the fixtures)
+  * `tests/**/*.rs` outside `tests/fixtures/`
+  * Python test suites: every path with at least three segments under `tests/`
+    whose second segment is not `fixtures` (`tests/ios_policy/test_x.py`,
+    `tests/ci_remote/fixtures/run.json`), and `tests/<name>.py` directly in `tests/`.
+    No Swift file and no script a Swift job runs reads a `tests/<suite>/` path. Other
+    files directly in `tests/` (`tests/cases.json`, `tests/README.md`) and the bare
+    `tests` stay non-skippable.
+
+Fixtures (`tests/fixtures/**`) are keyed by their first segment under
+`tests/fixtures/` (`tests/fixtures/standup/copy/x.txt` -> `standup`; a file directly in
+`tests/fixtures/` is its own key, `work_query_cases.json`). Only Swift files read
+fixtures (Rust and Python readers are covered by `code`, which any `tests/` path keeps on):
+  * `_FIXTURE_READERS = {key: groups}`: the key is skippable for every group NOT in its set.
+    The groups are those of the Swift files that read the key: `macOS/` -> mac, `iOS/` -> ios,
+    `Shared/NostromoKit/Tests/` -> kit, any other `Shared/` file -> all three.
+  * `_FIXTURES_NOT_READ_BY_SWIFT`: keys no Swift file reads; skippable for all three.
+  * Any key in neither constant, the bare `tests/fixtures` and malformed paths keep all
+    three groups on. A NEW fixture directory therefore needs no change anywhere (it runs
+    every Swift job). To get the saving, add one line to `_FIXTURE_READERS`, e.g.
+        "keep_awake": frozenset(("mac",)),
+    or add the key to `_FIXTURES_NOT_READ_BY_SWIFT`.
 
 Per-group app-area rules, on top of that list (prefix matching is case-sensitive
 and needs the slash: `ios/x`, `iOSX/y`, `macOSfoo` and a bare `iOS` are unknown):
@@ -51,6 +71,11 @@ Truth table (changed paths -> mac kit ios code):
   iOS/Nostromo/Views/PerriView.swift             T F T T   (Mac test reads it)
   macOS/Nostromo/UI/MotherJobGrouping.swift      T T F T   (Kit test reads it)
   empty list, malformed paths                    T T T T
+  tests/ios_policy/test_x.py (Python suite)      F F F T
+  tests/fixtures/standup/wire/x.json             T F F T   (only Mac tests read standup)
+  tests/fixtures/a2ui/x.json                     T T F T
+  tests/fixtures/keep_awake/x.json (unclassified) T T T T
+  tests/fixtures/huey/x.json (no Swift reader)   F F F T
 
 Paths that cannot be read by a Rust or Python test (`code=false` when ALL
 changed paths are in this set):
@@ -61,7 +86,11 @@ Nothing else: not `README.md`, not `scripts/`, not tests, not workflows.
 
 `tests/ci_policy/test_ci_changes.py` scans the Swift sources and the Rust and
 Python tests and fails if one starts reading a path an allow-list skips for the
-reading file's own group, so the lists cannot drift out from under the tests.
+reading file's own group, so the lists cannot drift out from under the tests. For
+fixtures it derives `{key: reading groups}` from the Swift sources and fails when a
+file reads a key that is classified WITHOUT that file's group (its message says which
+line to change). A Swift read of an unclassified key is not a failure: unclassified
+keys keep every group on. Swift reads of a `tests/<suite>/` path are violations too.
 
 Pass `--no-renames` to git: a rename is then two paths (old and new), so moving a
 file out of `macOS/` into `docs/` still counts the deleted `macOS/` path.
@@ -77,6 +106,57 @@ _SWIFT_SKIPPABLE_FILES = frozenset(
     ("build.rs", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
 )
 _FIXTURES_PREFIX = "tests/fixtures/"
+
+# Fixture key (first segment under tests/fixtures/) -> the Swift job groups whose tests read it.
+# tests/ci_policy/test_ci_changes.py derives this from the Swift sources and fails if a file reads
+# a key listed here without its group. Keys in neither this map nor the set below run every group.
+_FIXTURE_READERS = {
+    "a2ui": frozenset(("mac", "kit")),
+    "act": frozenset(("mac",)),
+    "approvals": frozenset(("kit",)),
+    "authored_prs": frozenset(("kit",)),
+    "background-activity": frozenset(("kit",)),
+    "command_offers": frozenset(("mac",)),
+    "device-admin": frozenset(("mac",)),
+    "focus_activity": frozenset(("kit",)),
+    "hosts": frozenset(("mac", "kit")),
+    "mother-contract": frozenset(("mac", "kit")),
+    "mother-v2": frozenset(("mac", "kit")),
+    "push-detail": frozenset(("kit",)),
+    "push-vocab": frozenset(("kit",)),
+    "run_command": frozenset(("mac",)),
+    "session_queue": frozenset(("mac",)),
+    "standup": frozenset(("mac",)),
+    "terminal_staging": frozenset(("mac", "kit")),
+    "tracker": frozenset(("mac", "kit")),
+    "work_query_cases.json": frozenset(("mac",)),
+}
+
+# Fixture keys no Swift file reads (comments and wire tags are not reads): skippable for all three
+# groups. Enforced by tests/ci_policy/test_ci_changes.py: no Swift file may start reading one.
+_FIXTURES_NOT_READ_BY_SWIFT = frozenset(
+    (
+        "auth_failure",
+        "ecs",
+        "fake-aws",
+        "focus_layout_clamped.json",
+        "focus_layout_split.json",
+        "huey",
+        "instructions_base.txt",
+        "mcp_fred_mailbox.json",
+        "mcp_perri_queue.json",
+        "merged_turns",
+        "model_catalog_initialize.json",
+        "mother_headless_jobs.json",
+        "mother_list.json",
+        "perri_review_rules",
+        "presence",
+        "push-items",
+        "sensitive_text",
+        "terminal_text",
+        "transcript",
+    )
+)
 
 # A Swift test in one area that reads a file of another area by path keeps that exact file
 # non-skippable for the reading group. tests/ci_policy/test_ci_changes.py (drift guard) fails if a
@@ -139,40 +219,59 @@ def _is_plain_repo_path(path):
     return not any(s in ("", ".", "..") for s in segments)
 
 
-def _swift_skippable(path):
+def _fixture_key(path):
+    """The first segment under `tests/fixtures/`, or None if `path` is not under it."""
+    if not _is_plain_repo_path(path) or not path.startswith(_FIXTURES_PREFIX):
+        return None
+    return path[len(_FIXTURES_PREFIX) :].split("/", 1)[0]
+
+
+def _python_suite_path(path):
+    """A path in a `tests/<suite>/` directory (suite is not `fixtures`) or a `tests/<name>.py`."""
+    segments = path.split("/")
+    if segments[0] != "tests":
+        return False
+    if len(segments) >= 3:
+        return segments[1] != "fixtures"
+    return len(segments) == 2 and segments[1].endswith(".py")
+
+
+def _common_skippable(group, path):
+    """Paths no Swift job of `group` reads, before the app-area rules."""
+    if path in _SWIFT_SKIPPABLE_FILES or path.startswith(_SWIFT_SKIPPABLE_PREFIXES):
+        return True
+    if not path.startswith("tests/"):
+        return False
+    key = _fixture_key(path)
+    if key is not None:
+        if key in _FIXTURES_NOT_READ_BY_SWIFT:
+            return True
+        return key in _FIXTURE_READERS and group not in _FIXTURE_READERS[key]
+    return _python_suite_path(path) or path.endswith(".rs")
+
+
+def _skippable_for(group, path):
     if not _is_plain_repo_path(path):
         return False
-    if path in _SWIFT_SKIPPABLE_FILES:
+    if _common_skippable(group, path):
         return True
-    if path.startswith(_SWIFT_SKIPPABLE_PREFIXES):
-        return True
-    if path.startswith("tests/"):
-        return path.endswith(".rs") and not path.startswith(_FIXTURES_PREFIX)
-    return False
+    if group == "mac":
+        return path.startswith("iOS/") and path not in _MAC_READS_FROM_IOS
+    if group == "kit":
+        return path.startswith(("macOS/", "iOS/")) and path not in _KIT_READS_FROM_APPS
+    return path.startswith("macOS/") and path not in _IOS_READS_FROM_MAC
 
 
 def _mac_skippable(path):
-    if not _is_plain_repo_path(path):
-        return False
-    return _swift_skippable(path) or (
-        path.startswith("iOS/") and path not in _MAC_READS_FROM_IOS
-    )
+    return _skippable_for("mac", path)
 
 
 def _kit_skippable(path):
-    if not _is_plain_repo_path(path):
-        return False
-    return _swift_skippable(path) or (
-        path.startswith(("macOS/", "iOS/")) and path not in _KIT_READS_FROM_APPS
-    )
+    return _skippable_for("kit", path)
 
 
 def _ios_skippable(path):
-    if not _is_plain_repo_path(path):
-        return False
-    return _swift_skippable(path) or (
-        path.startswith("macOS/") and path not in _IOS_READS_FROM_MAC
-    )
+    return _skippable_for("ios", path)
 
 
 def _code_skippable(path):
