@@ -414,6 +414,11 @@ final class RunCommandSheetTests: RunCommandTestCase {
 
     // MARK: Run and Stop answer only a person
 
+    // The tests in this section hand the sheet's `perform*` methods an event (or none, for an Accessibility
+    // press) directly: they pin the gate's verdict for each kind of input. That an Accessibility press on the
+    // real buttons arrives with no event at all, whatever `NSApp.currentEvent` holds, is pinned in "The real
+    // buttons" at the end of this file.
+
     func testRunDoesNothingForAnEventAppControlStampedAndReportsItOnce() throws {
         let rig = RunStoreRig()
         let r = makeSheet(rig)
@@ -731,8 +736,9 @@ final class RunCommandSheetTests: RunCommandTestCase {
     // MARK: A lost connection
 
     /// A sheet whose Run was sent and then the connection dropped: the command may or may not have started.
-    private func lostSheet(_ rig: RunStoreRig, text: String = "make deploy") throws -> (r: SheetRig, start: RunSentFrames.Start) {
-        let r = makeSheet(rig, tag: "focus-1")
+    private func lostSheet(_ rig: RunStoreRig, text: String = "make deploy",
+                           gate: RunCommandGate? = nil) throws -> (r: SheetRig, start: RunSentFrames.Start) {
+        let r = makeSheet(rig, tag: "focus-1", gate: gate)
         run(text, in: r)
         let start = try XCTUnwrap(rig.sent.starts.last, "harness: Run sent a start")
         rig.store.connectionChanged(false)
@@ -1254,6 +1260,314 @@ final class RunCommandSheetTests: RunCommandTestCase {
         XCTAssertTrue(rig.sent.frames.isEmpty, "the person ticked other text: \(rig.sent.frames)")
         XCTAssertFalse(r.sheet.isAcknowledged, "the tick is cleared")
         XCTAssertEqual(r.sheet.acknowledgeButton.state, .off)
+    }
+
+    // MARK: The real buttons: only a real mouse or key event on the button is a person's press
+
+    // `NSApp.currentEvent` is the last event the app handled, so an Accessibility press (`AXPress` from another
+    // process, VoiceOver off) arrives while a person's recent click or keystroke in the window is still
+    // "current" and looks like their gesture. These tests drive the REAL buttons (Run, Stop, Check, the "Run it
+    // as shown" tick) the way each caller reaches them:
+    //   * an Accessibility press: `accessibilityPerformPress()` after a fresh person's click was made genuinely
+    //     current (posted to NSApp and dequeued with `nextEvent`; see `pressThroughAccessibility`, which also
+    //     checks the old `NSApp.currentEvent` reading would have accepted it);
+    //   * a person's click: `whileHandling(<mouse event>) { performClick }`, standing in for AppKit's `mouseDown`;
+    //   * code calling `performClick` with a person's event left current.
+
+    private enum PersonControl: String, CaseIterable {
+        case run = "Run", stop = "Stop", check = "Check", tick = "Run it as shown"
+
+        /// The operation a refusal of this control is reported as.
+        var refusedOp: RunRefusedOp { self == .stop ? .stop : .run }
+    }
+
+    private struct Pressable {
+        let control: PersonControl
+        let rig: RunStoreRig
+        let sheet: SheetRig
+        let button: PersonPressButton
+        /// Whether the control did its job (started, stopped, checked, ticked).
+        let didAct: () -> Bool
+    }
+
+    /// A sheet in the state where `control` has something to do: text typed (Run), a run going (Stop), a lost
+    /// start whose run the daemon now lists (Check), a command with a hidden character (the tick).
+    private func makePressable(_ control: PersonControl, voiceOver: Bool = false,
+                               allowsSynthetic: Bool = false) throws -> Pressable {
+        let rig = RunStoreRig()
+        let gate = rig.gate(voiceOver: voiceOver, allowsSynthetic: allowsSynthetic)
+        switch control {
+        case .run:
+            let r = makeSheet(rig, gate: gate)
+            r.sheet.editor.typeAsPerson("echo hi")
+            XCTAssertTrue(r.sheet.runButton.isEnabled, "harness: Run can be pressed")
+            return Pressable(control: control, rig: rig, sheet: r, button: r.sheet.runButton) {
+                rig.sent.starts.count == 1
+            }
+        case .stop:
+            let r = runningSheet(rig, runId: "run-7", gate: gate)
+            XCTAssertTrue(r.sheet.stopButton.isEnabled, "harness: Stop can be pressed")
+            return Pressable(control: control, rig: rig, sheet: r, button: r.sheet.stopButton) {
+                rig.sent.stops == ["run-7"]
+            }
+        case .check:
+            let (r, start) = try lostSheet(rig, gate: gate)
+            reconnect(rig, runs: [wireRun("run-9", script: "make deploy")])
+            XCTAssertEqual(r.sheet.phase, .lost(requestId: start.clientRequestId), "harness")
+            XCTAssertTrue(r.sheet.checkButton.isEnabled, "harness: Check can be pressed")
+            return Pressable(control: control, rig: rig, sheet: r, button: r.sheet.checkButton) {
+                r.sheet.phase == .running(runId: "run-9")
+            }
+        case .tick:
+            let r = makeSheet(rig, gate: gate)
+            r.sheet.editor.typeAsPerson("echo a\u{200B}b")
+            XCTAssertEqual(r.sheet.warningText, "Contains 1 zero-width space", "harness: the warning is up")
+            XCTAssertTrue(RunViews.isVisible(r.sheet.acknowledgeButton), "harness: the tick is offered")
+            XCTAssertFalse(r.sheet.isAcknowledged, "harness: not ticked yet")
+            return Pressable(control: control, rig: rig, sheet: r, button: r.sheet.acknowledgeButton) {
+                r.sheet.isAcknowledged
+            }
+        }
+    }
+
+    /// The control did nothing, and the refusal was reported to the daemon once.
+    private func assertRefused(_ p: Pressable, _ what: String, file: StaticString = #filePath, line: UInt = #line) {
+        let name = "\(p.control.rawValue), \(what)"
+        XCTAssertFalse(p.didAct(), "\(name): the control acted", file: file, line: line)
+        XCTAssertEqual(p.rig.sent.refusalReports, [p.control.refusedOp], "\(name): one refusal report", file: file, line: line)
+        if p.control == .tick {
+            XCTAssertFalse(p.sheet.sheet.isAcknowledged, "\(name): stays unticked", file: file, line: line)
+            XCTAssertEqual(p.sheet.sheet.acknowledgeButton.state, .off, "\(name): the box shows unticked", file: file, line: line)
+            XCTAssertFalse(p.sheet.sheet.runButton.isEnabled, "\(name): Run still waits for the tick", file: file, line: line)
+        }
+        if p.control == .run {
+            XCTAssertTrue(p.rig.sent.starts.isEmpty, "\(name): no start frame", file: file, line: line)
+        }
+    }
+
+    /// The control did its job and nothing was reported.
+    private func assertAccepted(_ p: Pressable, _ what: String, file: StaticString = #filePath, line: UInt = #line) {
+        let name = "\(p.control.rawValue), \(what)"
+        XCTAssertTrue(p.didAct(), "\(name): the control did not act", file: file, line: line)
+        XCTAssertTrue(p.rig.sent.refusalReports.isEmpty, "\(name): nothing to report: \(p.rig.sent.refusalReports)",
+                      file: file, line: line)
+    }
+
+    // An Accessibility press with VoiceOver off, right after a person used the window
+
+    func testAnAccessibilityPressOnRunWithVoiceOverOffDoesNotRunEvenRightAfterAPersonClickedInTheWindow() throws {
+        let p = try makePressable(.run)
+
+        pressThroughAccessibility(p.button)
+
+        assertRefused(p, "an Accessibility press")
+        XCTAssertEqual(p.rig.sent.frames.count, 1, "only the refusal report reached the daemon: \(p.rig.sent.frames)")
+        XCTAssertTrue(p.sheet.sheet.runButton.isEnabled, "the sheet is untouched")
+    }
+
+    func testAnAccessibilityPressOnStopWithVoiceOverOffDoesNotStopEvenRightAfterAPersonClickedInTheWindow() throws {
+        let p = try makePressable(.stop)
+
+        pressThroughAccessibility(p.button)
+
+        assertRefused(p, "an Accessibility press")
+        XCTAssertTrue(p.sheet.sheet.statusText.hasPrefix("Running"), "the run is still shown running")
+        XCTAssertTrue(p.sheet.sheet.stopButton.isEnabled, "Stop is still there")
+    }
+
+    func testAnAccessibilityPressOnCheckWithVoiceOverOffDoesNotCheckEvenRightAfterAPersonClickedInTheWindow() throws {
+        let p = try makePressable(.check)
+
+        pressThroughAccessibility(p.button)
+
+        assertRefused(p, "an Accessibility press")
+        XCTAssertEqual(p.sheet.sheet.statusText, RunCommandSheet.lostText, "no \"Checking\u{2026}\"")
+        XCTAssertTrue(p.sheet.sheet.checkButton.isEnabled)
+    }
+
+    func testAnAccessibilityPressOnTheRunItAsShownTickWithVoiceOverOffDoesNotTickEvenRightAfterAPersonClickedInTheWindow() throws {
+        let p = try makePressable(.tick)
+
+        pressThroughAccessibility(p.button)
+
+        assertRefused(p, "an Accessibility press")
+    }
+
+    func testARefusedAccessibilityPressDoesNotStopAPersonsNextClickFromWorking() throws {
+        for control in PersonControl.allCases {
+            let p = try makePressable(control)
+            pressThroughAccessibility(p.button)
+            XCTAssertFalse(p.didAct(), "harness: \(control.rawValue) refused the press")
+
+            personClicks(p.button)
+
+            XCTAssertTrue(p.didAct(), "\(control.rawValue): a person's click after a refused press works")
+        }
+    }
+
+    // An Accessibility press with VoiceOver on
+
+    func testAnAccessibilityPressOnRunStartsTheCommandWhenVoiceOverIsOn() throws {
+        let p = try makePressable(.run, voiceOver: true)
+        pressThroughAccessibility(p.button)
+        assertAccepted(p, "an Accessibility press with VoiceOver on")
+        XCTAssertEqual(p.rig.sent.starts.first?.script, "echo hi")
+    }
+
+    func testAnAccessibilityPressOnStopStopsTheRunWhenVoiceOverIsOn() throws {
+        let p = try makePressable(.stop, voiceOver: true)
+        pressThroughAccessibility(p.button)
+        assertAccepted(p, "an Accessibility press with VoiceOver on")
+        XCTAssertEqual(p.sheet.sheet.statusText, "Stopping\u{2026}")
+    }
+
+    func testAnAccessibilityPressOnCheckChecksWhenVoiceOverIsOn() throws {
+        let p = try makePressable(.check, voiceOver: true)
+        pressThroughAccessibility(p.button)
+        assertAccepted(p, "an Accessibility press with VoiceOver on")
+    }
+
+    func testAnAccessibilityPressOnTheRunItAsShownTickTicksItWhenVoiceOverIsOn() throws {
+        let p = try makePressable(.tick, voiceOver: true)
+        pressThroughAccessibility(p.button)
+        assertAccepted(p, "an Accessibility press with VoiceOver on")
+        XCTAssertEqual(p.sheet.sheet.acknowledgeButton.state, .on)
+        XCTAssertTrue(p.sheet.sheet.runButton.isEnabled, "Run is offered once ticked")
+    }
+
+    func testAnAccessibilityPressWithVoiceOverOnWorksWhenOnlyAnOldEventIsCurrentToo() throws {
+        // Not only under a recent click: whatever the app last handled, VoiceOver's press is accepted.
+        for control in PersonControl.allCases {
+            let p = try makePressable(control, voiceOver: true)
+            makeCurrent(RunEvents.stale(in: p.sheet.window))
+            _ = p.button.accessibilityPerformPress()
+            assertAccepted(p, "an Accessibility press with VoiceOver on and only an old event current")
+        }
+    }
+
+    // A person's click on the real button
+
+    func testAPersonsClickOnEachButtonStillDoesItsJobWithVoiceOverOff() throws {
+        for control in PersonControl.allCases {
+            let p = try makePressable(control)
+            personClicks(p.button)
+            assertAccepted(p, "a person's click")
+        }
+    }
+
+    func testAPersonsClickOnEachButtonStillDoesItsJobWithVoiceOverOn() throws {
+        for control in PersonControl.allCases {
+            let p = try makePressable(control, voiceOver: true)
+            personClicks(p.button)
+            assertAccepted(p, "a person's click with VoiceOver on")
+        }
+    }
+
+    func testAPersonsSlowClickOnRunStillRunsWhenTheMouseWasHeldDownForOverASecond() throws {
+        // The action fires on the mouse-up. The mouse-down is older than the gate's age limit, the mouse-up
+        // (what the tracking loop last read, so what is current) is fresh: a held click is still a click.
+        let p = try makePressable(.run)
+        let down = GestureFixtures.mouse(.leftMouseDown, in: p.sheet.window,
+                                         timestamp: ProcessInfo.processInfo.systemUptime - 5)
+        makeCurrent(RunEvents.human(in: p.sheet.window))
+
+        p.button.whileHandling(down) { p.button.performClick(nil) }
+
+        assertAccepted(p, "a click held for five seconds")
+    }
+
+    func testAPersonsKeyPressOnTheFocusedButtonStillDoesItsJob() throws {
+        // Space on a focused button reaches the button as a key event: the action fires under it.
+        let p = try makePressable(.run)
+        let key = RunEvents.humanKey(in: p.sheet.window, characters: " ", keyCode: 49)
+
+        p.button.whileHandling(key) { p.button.performClick(nil) }
+
+        assertAccepted(p, "a key press on the button")
+    }
+
+    // Code calling performClick is not a person's click, whatever event is current
+
+    func testProgrammaticClickOnEachButtonDoesNothingEvenWhenAFreshPersonsEventIsCurrent() throws {
+        for control in PersonControl.allCases {
+            let p = try makePressable(control)
+            programmaticClick(p.button, whileCurrentIs: RunEvents.human(in: p.sheet.window))
+            assertRefused(p, "performClick from code under a fresh click")
+        }
+    }
+
+    func testProgrammaticClickOnEachButtonDoesNothingWhenAnOldPersonsEventIsCurrent() throws {
+        for control in PersonControl.allCases {
+            let p = try makePressable(control)
+            programmaticClick(p.button, whileCurrentIs: RunEvents.stale(in: p.sheet.window))
+            assertRefused(p, "performClick from code under an old click")
+        }
+    }
+
+    func testProgrammaticClickOnRunDoesNothingWhenAFreshKeyPressIsCurrent() throws {
+        let p = try makePressable(.run)
+        programmaticClick(p.button, whileCurrentIs: RunEvents.humanKey(in: p.sheet.window))
+        assertRefused(p, "performClick from code under a fresh key press")
+    }
+
+    // What app-control does
+
+    func testAnAppControlClickOnEachButtonDoesNothingEvenWithVoiceOverOn() throws {
+        for control in PersonControl.allCases {
+            let p = try makePressable(control, voiceOver: true)
+            let event = try RunEvents.appControl(in: p.sheet.window)
+
+            p.button.whileHandling(event) { p.button.performClick(nil) }
+
+            assertRefused(p, "an app-control event")
+        }
+    }
+
+    func testAnAppControlKeyPressOnEachButtonDoesNothingEvenWithVoiceOverOn() throws {
+        for control in PersonControl.allCases {
+            let p = try makePressable(control, voiceOver: true)
+            let event = RunEvents.key(in: p.sheet.window, keyCode: 49, characters: " ", appControl: true)
+            XCTAssertTrue(SyntheticInputGate.isSynthetic(event), "harness: app-control stamped it")
+
+            p.button.whileHandling(event) { p.button.performClick(nil) }
+
+            assertRefused(p, "an app-control key press")
+        }
+    }
+
+    func testAnAccessibilityPressWhileAppControlRunsARequestDoesNothingEvenWithVoiceOverOn() throws {
+        for control in PersonControl.allCases {
+            let p = try makePressable(control, voiceOver: true)
+            SyntheticInputGate.begin()
+            defer { SyntheticInputGate.end() }
+
+            pressThroughAccessibility(p.button)
+
+            assertRefused(p, "an Accessibility press during an app-control request, VoiceOver on")
+        }
+    }
+
+    func testAClickThatLooksHumanWhileAppControlRunsARequestDoesNothing() throws {
+        for control in PersonControl.allCases {
+            let p = try makePressable(control)
+            SyntheticInputGate.begin()
+            defer { SyntheticInputGate.end() }
+
+            personClicks(p.button)
+
+            assertRefused(p, "a human-looking click during an app-control request")
+        }
+    }
+
+    func testTheQAInstanceLetsAnAppControlClickOnEachButtonThrough() throws {
+        for control in PersonControl.allCases {
+            let p = try makePressable(control, allowsSynthetic: true)
+            let event = try RunEvents.appControl(in: p.sheet.window)
+
+            p.button.whileHandling(event) { p.button.performClick(nil) }
+
+            assertAccepted(p, "an app-control click on the QA instance")
+        }
     }
 
 }

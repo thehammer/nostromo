@@ -266,6 +266,10 @@ final class RunResultCardViewTests: RunCommandTestCase {
 
     // MARK: Stop answers only a person
 
+    // These hand `performStop` an event (or none, for an Accessibility press) directly: they pin the gate's
+    // verdict per kind of input. Stop on the real button, with a person's event left current, is pinned in
+    // "Stop on the real button" below.
+
     private func runningRecord(_ rig: RunStoreRig, runId: String = "run-1") throws -> RunRecord {
         rig.store.ingest(.started(rig.runWire(runId)))
         return try XCTUnwrap(rig.store.record(runId))
@@ -340,6 +344,128 @@ final class RunResultCardViewTests: RunCommandTestCase {
         card.performStop(event: RunEvents.human(in: window))
 
         XCTAssertTrue(rig.sent.frames.isEmpty)
+    }
+
+    // MARK: Stop on the real button: only a real mouse or key event on the button is a person's press
+
+    // `NSApp.currentEvent` is the last event the app handled, so an Accessibility press (VoiceOver off) arrives
+    // while a person's recent click in the window is still "current". These tests press the card's real Stop
+    // button: an Accessibility press after a fresh person's click was made genuinely current (see
+    // `pressThroughAccessibility`), a person's click (`whileHandling` standing in for AppKit's `mouseDown`),
+    // and code calling `performClick` under a person's event.
+
+    func testAnAccessibilityPressOnACardsStopWithVoiceOverOffDoesNotStopEvenRightAfterAPersonClickedInTheWindow() throws {
+        let rig = RunStoreRig()
+        let (card, _) = makeCard(rig, record: try runningRecord(rig), expanded: false)
+
+        pressThroughAccessibility(card.stopButton)
+
+        XCTAssertTrue(rig.sent.stops.isEmpty, "an Accessibility press must not stop the run")
+        XCTAssertEqual(rig.sent.refusalReports, [.stop])
+        XCTAssertTrue(card.stopButton.isEnabled, "Stop is still there")
+        XCTAssertTrue(texts(card).contains { $0.contains("Running") }, "\(texts(card))")
+    }
+
+    func testAnAccessibilityPressOnACardsStopStopsTheRunWhenVoiceOverIsOn() throws {
+        let rig = RunStoreRig()
+        let (card, _) = makeCard(rig, record: try runningRecord(rig), expanded: false, gate: rig.gate(voiceOver: true))
+
+        pressThroughAccessibility(card.stopButton)
+
+        XCTAssertEqual(rig.sent.stops, ["run-1"])
+        XCTAssertTrue(rig.sent.refusalReports.isEmpty)
+    }
+
+    func testAPersonsClickOnACardsStopStopsTheRunOnce() throws {
+        let rig = RunStoreRig()
+        let (card, _) = makeCard(rig, record: try runningRecord(rig, runId: "run-9"), expanded: false)
+
+        personClicks(card.stopButton)
+
+        XCTAssertEqual(rig.sent.stops, ["run-9"])
+        XCTAssertTrue(rig.sent.refusalReports.isEmpty)
+    }
+
+    func testARefusedAccessibilityPressOnACardsStopDoesNotStopAPersonsNextClickFromWorking() throws {
+        let rig = RunStoreRig()
+        let (card, _) = makeCard(rig, record: try runningRecord(rig), expanded: false)
+        pressThroughAccessibility(card.stopButton)
+        XCTAssertTrue(rig.sent.stops.isEmpty, "harness: the press was refused")
+
+        personClicks(card.stopButton)
+
+        XCTAssertEqual(rig.sent.stops, ["run-1"])
+    }
+
+    func testAProgrammaticClickOnACardsStopDoesNothingWhateverPersonsEventIsCurrent() throws {
+        let rig = RunStoreRig()
+        let (card, window) = makeCard(rig, record: try runningRecord(rig), expanded: false)
+
+        programmaticClick(card.stopButton, whileCurrentIs: RunEvents.human(in: window))
+        XCTAssertTrue(rig.sent.stops.isEmpty, "under a fresh click")
+        XCTAssertEqual(rig.sent.refusalReports, [.stop], "reported once")
+
+        rig.clock.date.addTimeInterval(2)   // past the report rate limit, so a second report would show
+        programmaticClick(card.stopButton, whileCurrentIs: RunEvents.stale(in: window))
+        XCTAssertTrue(rig.sent.stops.isEmpty, "under an old click")
+    }
+
+    func testAnAppControlClickOnACardsStopDoesNothingEvenWithVoiceOverOn() throws {
+        let rig = RunStoreRig()
+        let (card, window) = makeCard(rig, record: try runningRecord(rig), expanded: false, gate: rig.gate(voiceOver: true))
+        let event = try RunEvents.appControl(in: window)
+
+        card.stopButton.whileHandling(event) { card.stopButton.performClick(nil) }
+
+        XCTAssertTrue(rig.sent.stops.isEmpty, "a synthetic Stop must not stop anything")
+        XCTAssertEqual(rig.sent.refusalReports, [.stop])
+    }
+
+    func testAnAppControlKeyPressOnACardsStopDoesNothingEvenWithVoiceOverOn() throws {
+        let rig = RunStoreRig()
+        let (card, window) = makeCard(rig, record: try runningRecord(rig), expanded: false, gate: rig.gate(voiceOver: true))
+        let event = RunEvents.key(in: window, keyCode: 49, characters: " ", appControl: true)
+
+        card.stopButton.whileHandling(event) { card.stopButton.performClick(nil) }
+
+        XCTAssertTrue(rig.sent.stops.isEmpty)
+        XCTAssertEqual(rig.sent.refusalReports, [.stop])
+    }
+
+    func testAnAccessibilityPressOnACardsStopWhileAppControlRunsARequestDoesNothingEvenWithVoiceOverOn() throws {
+        let rig = RunStoreRig()
+        let (card, _) = makeCard(rig, record: try runningRecord(rig), expanded: false, gate: rig.gate(voiceOver: true))
+        SyntheticInputGate.begin()
+        defer { SyntheticInputGate.end() }
+
+        pressThroughAccessibility(card.stopButton)
+
+        XCTAssertTrue(rig.sent.stops.isEmpty)
+        XCTAssertEqual(rig.sent.refusalReports, [.stop])
+    }
+
+    func testAClickThatLooksHumanOnACardsStopWhileAppControlRunsARequestDoesNothing() throws {
+        let rig = RunStoreRig()
+        let (card, _) = makeCard(rig, record: try runningRecord(rig), expanded: false)
+        SyntheticInputGate.begin()
+        defer { SyntheticInputGate.end() }
+
+        personClicks(card.stopButton)
+
+        XCTAssertTrue(rig.sent.stops.isEmpty)
+        XCTAssertEqual(rig.sent.refusalReports, [.stop])
+    }
+
+    func testTheQAInstanceLetsAnAppControlClickOnACardsStopThrough() throws {
+        let rig = RunStoreRig()
+        let (card, window) = makeCard(rig, record: try runningRecord(rig), expanded: false,
+                                      gate: rig.gate(allowsSynthetic: true))
+        let event = try RunEvents.appControl(in: window)
+
+        card.stopButton.whileHandling(event) { card.stopButton.performClick(nil) }
+
+        XCTAssertEqual(rig.sent.stops, ["run-1"])
+        XCTAssertTrue(rig.sent.refusalReports.isEmpty)
     }
 
     // MARK: What app-control reads off the card

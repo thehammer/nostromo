@@ -728,3 +728,41 @@ final class TranscriptLinkClickTests: MouseQueueTestCase {
         XCTAssertEqual(r.opened, [url("https://evil.example/x")])
     }
 }
+
+// The sheet's Open button is AppKit's, so it cannot tell an Accessibility press from a click: a press is the
+// press of a button only when the event is on it (a mouse event) or the button has the keyboard (a key event).
+final class LinkMismatchPressEventTests: XCTestCase {
+    private func rig() -> (window: NSWindow, button: NSButton) {
+        let window = GestureFixtures.offscreenWindow()
+        addTeardownBlock { window.contentView = nil; window.close() }
+        let button = NSButton(frame: NSRect(x: 20, y: 20, width: 100, height: 30))
+        window.contentView!.addSubview(button)
+        return (window, button)
+    }
+
+    func testAClickOnTheButtonIsItsPressEvent() {
+        let r = rig()
+        let click = GestureFixtures.mouse(.leftMouseUp, in: r.window, at: NSPoint(x: 30, y: 30))
+        XCTAssertTrue(LinkMismatchSheet.pressEvent(click, on: r.button) === click)
+    }
+
+    func testAClickElsewhereInTheSheetIsNotThePressEventSoAnAccessibilityPressGetsNone() {
+        let r = rig()
+        let click = GestureFixtures.mouse(.leftMouseUp, in: r.window, at: NSPoint(x: 300, y: 200))
+        XCTAssertNil(LinkMismatchSheet.pressEvent(click, on: r.button))
+    }
+
+    func testAKeyEventCountsOnlyWhileTheButtonHasTheKeyboard() {
+        let r = rig()
+        let key = GestureFixtures.key(in: r.window, characters: " ", keyCode: 49)
+        XCTAssertNil(LinkMismatchSheet.pressEvent(key, on: r.button))
+        r.window.makeFirstResponder(r.button)
+        XCTAssertTrue(LinkMismatchSheet.pressEvent(key, on: r.button) === key)
+    }
+
+    func testNoEventOrNoButtonIsNoPressEvent() {
+        let r = rig()
+        XCTAssertNil(LinkMismatchSheet.pressEvent(nil, on: r.button))
+        XCTAssertNil(LinkMismatchSheet.pressEvent(GestureFixtures.mouse(.leftMouseUp, in: r.window), on: nil))
+    }
+}
