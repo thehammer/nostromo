@@ -79,7 +79,7 @@ enum LinkMismatchSheet {
     /// The event behind a press of `button`, or nil when it is not one. The alert's buttons are AppKit's, so
     /// they cannot tell an Accessibility press from a click: `NSApp.currentEvent` is then the last real event of
     /// the app, which may be a person's click elsewhere in the sheet a moment ago. A mouse event counts only when
-    /// it is on the button; a key event only when the button has the keyboard (Space). Anything else is nil: the
+    /// it is on the button; a key event only when it is Space and the button has the keyboard. Anything else is nil: the
     /// gate allows that only while VoiceOver is on.
     static func pressEvent(_ event: NSEvent?, on button: NSButton?) -> NSEvent? {
         guard let event, let button, button.window != nil else { return nil }
@@ -87,6 +87,7 @@ enum LinkMismatchSheet {
             let point = button.convert(event.locationInWindow, from: nil)
             return button.bounds.contains(point) ? event : nil
         }
-        return button.window?.firstResponder === button ? event : nil
+        let isSpace = event.type == .keyDown && !event.isARepeat && event.keyCode == 49
+        return isSpace && button.window?.firstResponder === button ? event : nil
     }
 }

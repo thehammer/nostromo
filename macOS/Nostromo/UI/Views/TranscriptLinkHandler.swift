@@ -89,10 +89,14 @@ final class TranscriptLinkHandler {
     /// The event behind a link activation AppKit reported at `charIndex` of `textView`. An Accessibility press on
     /// a link reaches the same delegate call as a click, with `NSApp.currentEvent` being the last real event of
     /// the app (a person's click elsewhere in the window a moment ago). A mouse event counts only when it is on
-    /// that link; one that is not is nil, which the gate allows only while VoiceOver is on. A key event is
-    /// passed on as it was.
+    /// that link; one that is not is nil, which the gate allows only while VoiceOver is on. A key event counts only
+    /// when it is Return, Enter or Space and the text view has the keyboard.
     static func clickEvent(_ event: NSEvent?, atCharacter charIndex: Int, in textView: NSTextView) -> NSEvent? {
-        guard let event, event.isMouse else { return event }
+        guard let event else { return nil }
+        guard event.isMouse else {
+            let activates = event.type == .keyDown && [36, 76, 49].contains(event.keyCode)
+            return activates && textView.window?.firstResponder === textView ? event : nil
+        }
         guard let storage = textView.textStorage, charIndex >= 0, charIndex < storage.length else { return nil }
         var range = NSRange(location: 0, length: 0)
         guard storage.attribute(.link, at: charIndex, longestEffectiveRange: &range,
