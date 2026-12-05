@@ -474,7 +474,7 @@ one line to `_FIXTURE_READERS` with the groups that read it, for example
 | `mother-contract` | mac, kit | `MotherQuotaStripTests`; `MotherCrew*Tests` |
 | `mother-v2` | mac, kit | `MotherBrokerClientTests`; `MotherJob*Tests` |
 | `push-detail`, `push-vocab` | kit | `NotificationContentComposerTests`, `ReasonPhrasesTests` |
-| `run_command`, `session_queue`, `command_offers` | mac | `RunCommandWireTests`, `SessionQueueWireTests` |
+| `run_command`, `session_queue` | mac | `RunCommandWireTests`, `SessionQueueWireTests` |
 | `standup` | mac | `StandupCopyTextTests`, `TeriStandupHistoryTests` |
 | `terminal_staging` | mac, kit | `StagingInsertControllerTests`; `TerminalDeliveryTextTests` |
 | `tracker` | mac, kit | `TrackerPaneViewTests`; `Tracker*Tests` in the kit |
