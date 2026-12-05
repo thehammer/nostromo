@@ -2278,7 +2278,13 @@ impl ActTarget for SatelliteTarget {
         self.dispatch.approve_from_device(req)
     }
 
-    fn audit_refusal(&self, tag: &str, card_id: &str, device_id: &str, reason: crate::ipc::act::ActRefusal) {
+    fn audit_refusal(
+        &self,
+        tag: &str,
+        card_id: &str,
+        device_id: &str,
+        reason: crate::ipc::act::ActRefusal,
+    ) {
         self.dispatch
             .record_device_refusal(tag, card_id, device_id, reason.as_str());
     }

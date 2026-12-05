@@ -1924,7 +1924,17 @@ where
                 // Targeted frames (session transcripts, replies, summaries)
                 // go through the same gate as broadcasts; the only
                 // sensitive frames a network peer gets are refusals.
-                let Some(msg) = outbound(trust, msg, &sensitive) else {
+                // An approval card is withheld from every trust by `may_receive`;
+                // this targeted queue is the one place it is written, and only to
+                // a paired device (the router put it here after its own Act
+                // checks: a card reaches no other connection's queue).
+                let is_card_for_device = trust == PeerTrust::Paired
+                    && matches!(msg, ServerMsg::SessionApprovalCard { .. });
+                let Some(msg) = (if is_card_for_device {
+                    Some(msg)
+                } else {
+                    outbound(trust, msg, &sensitive)
+                }) else {
                     continue;
                 };
                 let Some(msg) = without_notes_unless_model(msg, &topics, trust) else {

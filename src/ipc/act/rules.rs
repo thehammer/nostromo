@@ -906,5 +906,25 @@ mod tests {
         assert_eq!(check_fresh(now - 121_000, now), Err(ActRefusal::Expired));
         assert_eq!(check_fresh(now + 10_000, now), Ok(()));
         assert_eq!(check_fresh(now + 11_000, now), Err(ActRefusal::ClockSkew));
+        // An approve is fresh for 60 s, not 120; the other verbs keep 120.
+        for (kind, age, want) in [
+            (ActKind::Approve, 59_000u64, Ok(())),
+            (ActKind::Approve, 60_000, Ok(())),
+            (ActKind::Approve, 60_001, Err(ActRefusal::Expired)),
+            (ActKind::Approve, 61_000, Err(ActRefusal::Expired)),
+            (ActKind::Send, 61_000, Ok(())),
+            (ActKind::Answer, 120_000, Ok(())),
+            (ActKind::Stop, 120_001, Err(ActRefusal::Expired)),
+        ] {
+            assert_eq!(
+                check_fresh_for(kind, now - age, now),
+                want,
+                "{kind:?} {age}"
+            );
+        }
+        assert_eq!(
+            check_fresh_for(ActKind::Approve, now + 11_000, now),
+            Err(ActRefusal::ClockSkew)
+        );
     }
 }
