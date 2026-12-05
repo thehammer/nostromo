@@ -3363,6 +3363,7 @@ fn fetched_frame(host: Option<&str>, items: Vec<PrQueueItem>) -> ServerMsg {
         items,
         stale: false,
         error: None,
+        review_rules: Default::default(),
     };
     frame_of(&snapshot, host)
 }
@@ -3447,6 +3448,7 @@ fn failed_first_fetch_frame(host: Option<&str>) -> ServerMsg {
             items: vec![],
             stale: true,
             error: Some("GitHub auth check failed: connection refused".into()),
+            review_rules: Default::default(),
         },
         host,
     )
@@ -3496,6 +3498,7 @@ async fn a_failure_after_a_good_fetch_keeps_the_old_queue_and_is_not_unfetched()
         items: vec![requested(4821), requested(4822)],
         stale: true,
         error: Some("GitHub auth check failed: timed out".into()),
+        review_rules: Default::default(),
     };
     assert!(!flag(frame_of(&snapshot, None)));
 

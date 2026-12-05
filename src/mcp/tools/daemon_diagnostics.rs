@@ -29,6 +29,9 @@
 //! }
 //! ```
 //!
+//! `perri_queue_review_rules` is the Perri queue's review-rules health fact:
+//! enums and counts only (see `perri.get_state`'s `review_rules`).
+//!
 //! This tool's own row lags by one call: the snapshot is taken before its own
 //! dispatch duration is recorded by the `tools::dispatch` timing wrapper.
 
@@ -67,6 +70,16 @@ pub fn handle(state: &McpSharedState) -> Value {
             json!({ "entries": entries, "removed_pending": removed_pending, "degraded": degraded }),
         );
     }
+
+    // The Perri queue's review-rules health: enums and counts only (no repo,
+    // team or login), the same fact `perri.get_state` carries.
+    let review_rules = state
+        .perri_queue_rx
+        .borrow()
+        .as_ref()
+        .map(|s| s.review_rules.clone())
+        .unwrap_or_default();
+    obj.insert("perri_queue_review_rules".to_string(), json!(review_rules));
 
     snapshot
 }

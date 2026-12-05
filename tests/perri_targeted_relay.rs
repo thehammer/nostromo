@@ -240,6 +240,7 @@ fn candidate(number: u64, head_sha: &str) -> Candidate {
         head_ref: String::new(),
         changed_lines: None,
         body_keys: Vec::new(),
+        rule_review: false,
     }
 }
 
@@ -2022,6 +2023,7 @@ async fn targeted_publish_writes_queue_cache_and_bumps_generated_at() {
         items: h.items(),
         stale: false,
         error: None,
+        review_rules: Default::default(),
     };
     h.source
         .publish_snapshot(&tx, &h.client, snap, PrefetchScope::NewlyTopThree(&[]));
@@ -2082,8 +2084,10 @@ async fn search_index_lag_grace_retains_recently_added_pr() {
     );
     assert_eq!(
         after.search - before.search,
-        3,
-        "and not one extra search beyond the poll's own three"
+        // The poll's own four: three bucket searches plus the `review:approved`
+        // search that feeds the rule path.
+        4,
+        "and not one extra search beyond the poll's own four"
     );
 }
 
@@ -2345,7 +2349,10 @@ async fn search_calls_do_not_scale_with_relay_event_volume() {
     mount_check_runs_any(&control, "success").await;
     hc.fetch().await;
     let control_searches = calls(&control).await.search;
-    assert_eq!(control_searches, 3, "a poll is three searches");
+    // The poll gained the `review:approved` search that feeds the rule path, so
+    // a poll is four searches. The fourth is unmounted here and answers 404 — a
+    // soft failure that still counts as a request.
+    assert_eq!(control_searches, 4, "a poll is four searches");
 
     // Same poll, then 200 events.
     let server = MockServer::start().await;
@@ -2361,7 +2368,9 @@ async fn search_calls_do_not_scale_with_relay_event_volume() {
     mount_pr_detail(&server, 42, "sha-42", false).await;
     h.fetch().await;
     let after_poll = calls(&server).await;
-    assert_eq!(after_poll.search, 3);
+    // Four, not three: the poll gained the `review:approved` search for the
+    // rule path (see the control poll above).
+    assert_eq!(after_poll.search, 4);
 
     replay_org_activity(&mut h, &server, 200).await;
 
@@ -2462,6 +2471,7 @@ async fn divergence_warn_fires_on_disagreement() {
         items: vec![item(42, "needs_review", CiState::Success, "sha-42", false)],
         stale: false,
         error: None,
+        review_rules: Default::default(),
     };
     let poll = PrQueueSnapshot {
         items: vec![item(42, "changes_req", CiState::Success, "sha-42", true)],
@@ -2533,6 +2543,7 @@ async fn divergence_audit_issues_no_github_request() {
         items: vec![item(42, "needs_review", CiState::Success, "sha-42", false)],
         stale: false,
         error: None,
+        review_rules: Default::default(),
     };
     let poll = PrQueueSnapshot {
         items: vec![item(42, "changes_req", CiState::Failure, "other", true)],
@@ -2558,6 +2569,7 @@ async fn divergence_audit_stays_quiet_without_a_trustworthy_baseline() {
         items: vec![item(42, "changes_req", CiState::Success, "sha-42", true)],
         stale: false,
         error: None,
+        review_rules: Default::default(),
     };
     let stale_prev = PrQueueSnapshot {
         items: vec![item(42, "needs_review", CiState::Success, "sha-42", false)],

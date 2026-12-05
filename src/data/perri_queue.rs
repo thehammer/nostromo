@@ -148,6 +148,11 @@ pub struct PrQueueSnapshot {
     pub items: Vec<PrQueueItem>,
     pub stale: bool,
     pub error: Option<String>,
+    /// How the review-rules path is doing: enums and counts only. Local
+    /// surfaces only (`perri.get_state`, daemon diagnostics); never copied into
+    /// a device frame.
+    #[serde(default)]
+    pub review_rules: crate::data::perri_review_rules::ReviewRulesFact,
 }
 
 pub struct PerriQueueSource {

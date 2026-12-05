@@ -195,6 +195,7 @@ mod tests {
             }],
             stale: false,
             error: None,
+            review_rules: Default::default(),
         }
     }
 
@@ -382,6 +383,7 @@ mod tests {
             items: vec![],
             stale: false,
             error: None,
+            review_rules: Default::default(),
         };
         assert!(!flag(build_perri_state("perri", Some(&empty), None, None)));
     }
