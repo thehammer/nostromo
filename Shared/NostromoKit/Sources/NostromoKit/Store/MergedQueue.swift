@@ -45,6 +45,10 @@ public struct MergedQueueRow: Identifiable, Equatable {
     /// A job row's Mother state (`running`, `failed`, ...): a fixed vocabulary, so a work host's
     /// metadata-only row carries it too. `nil` for sessions, decisions and approvals.
     public var jobState: String? = nil
+    /// An approval row's focus tag (`nil` for a work host's row, which keeps only a short hash in its id).
+    public var tag: String? = nil
+    /// An approval row's second line (`Waiting for approval on kobe`), above the footnote.
+    public var statusLine: String? = nil
     /// What the Mac's list orders a job by: `startedAt ?? createdAt` (never `finishedAt`).
     public var listDate: Date? = nil
 
@@ -53,6 +57,7 @@ public struct MergedQueueRow: Identifiable, Equatable {
             && a.isMetadataOnly == b.isMetadataOnly && a.recency == b.recency
             && a.footnote == b.footnote && a.isLastKnown == b.isLastKnown
             && a.lastKnownLabel == b.lastKnownLabel && a.jobState == b.jobState && a.listDate == b.listDate
+            && a.tag == b.tag && a.statusLine == b.statusLine
     }
 }
 
@@ -63,7 +68,9 @@ public enum MergedQueue {
     ///
     /// `scope` is the phone's host filter; `nil` (the original call) shows every Mac with the plain
     /// Q8 badge rule. `hostedDecisions` and `approvalCounts` (host -> tag -> held requests) are the
-    /// satellites' only; the primary's own decisions are not rows here. `hosts` says which Macs are
+    /// satellites' only; the primary's own decisions are not rows here, but its approval counts (key `""`)
+    /// are. `focusLabels` (host, `""` for the primary -> tag -> label) names a personal host's or the
+    /// primary's approval row; a work host's row never uses one. `hosts` says which Macs are
     /// connected, for the last-known marking.
     public static func rows(primaryJobs: [MotherJob],
                             primarySessions: [SessionInfo],
@@ -73,6 +80,7 @@ public enum MergedQueue {
                             primaryName: String,
                             hostedDecisions: [String: [HostedDecision]] = [:],
                             approvalCounts: [String: [String: Int]] = [:],
+                            focusLabels: [String: [String: String]] = [:],
                             scope: HostScope? = nil,
                             hosts: [HostEntry] = [],
                             now: Date = Date()) -> [MergedQueueRow] {
@@ -85,17 +93,18 @@ public enum MergedQueue {
             let metadataOnly = host != nil && hostEgress == .work
             var added = jobs.map { jobRow($0, host: host, metadataOnly: metadataOnly) }
             added += sessions.map { sessionRow($0, host: host, metadataOnly: metadataOnly) }
-            if let host {
-                added += decisions.map { decisionRow($0, host: host) }
-                added += approvals.filter { $0.value > 0 }.sorted { $0.key < $1.key }
-                    .map { approvalRow(tag: $0.key, count: $0.value, host: host, metadataOnly: metadataOnly) }
-            }
+            if let host { added += decisions.map { decisionRow($0, host: host) } }
+            let labels = focusLabels[host ?? ""] ?? [:]
+            added += approvals.filter { $0.value > 0 }.sorted { $0.key < $1.key }
+                .map { approvalRow(tag: $0.key, count: $0.value, host: host, hostName: host ?? primaryName,
+                                   label: labels[$0.key], metadataOnly: metadataOnly) }
             let known = entry(host)
             let lastKnown = known.map { !$0.connected } ?? false
             let label = known.flatMap { HostScopeOptions.lastKnownLabel($0, now: now) }
             rows += added.map { $0.with(lastKnown: lastKnown, label: label) }
         }
-        add(host: nil, jobs: primaryJobs, sessions: primarySessions, decisions: [], approvals: [:])
+        add(host: nil, jobs: primaryJobs, sessions: primarySessions, decisions: [],
+            approvals: approvalCounts[""] ?? [:])
         let satellites = Set(hostedJobs.keys).union(hostedSessions.keys).union(hostedDecisions.keys)
             .union(approvalCounts.keys.filter { !$0.isEmpty })
         for host in satellites.sorted() {
@@ -165,14 +174,20 @@ public enum MergedQueue {
                               isLastKnown: false, lastKnownLabel: nil)
     }
 
-    /// The permission requests a satellite's focus holds: only a count, so only a fixed phrase.
-    private static func approvalRow(tag: String, count: Int, host: String, metadataOnly: Bool) -> MergedQueueRow {
+    /// The permission requests a focus holds: only a count. A personal host's or the primary's row is
+    /// named by the focus label the Sessions tab shows; a work host's is a fixed phrase, no label.
+    private static func approvalRow(tag: String, count: Int, host: String?, hostName: String, label: String?,
+                                    metadataOnly: Bool) -> MergedQueueRow {
         let tagPart = metadataOnly ? shortHash(tag) : tag
-        return MergedQueueRow(id: "\(host)|approval|\(tagPart)", kind: .approval, host: host, hostBadge: nil,
+        let text = metadataOnly ? ReasonPhrases.sessionOnHostWaiting(host: hostName, count: count)
+                                : (label ?? ReasonPhrases.agentFallback)
+        let status = metadataOnly ? nil : "\(ReasonPhrases.waitingForApproval(count: count)) on \(hostName)"
+        return MergedQueueRow(id: "\(host ?? "")|approval|\(tagPart)", kind: .approval, host: host, hostBadge: nil,
                               isMetadataOnly: metadataOnly, needsYou: true,
-                              text: ReasonPhrases.approvalLine(count: count), recency: nil,
+                              text: text, recency: nil,
                               job: nil, session: nil, footnote: ReasonPhrases.answerOnYourMac,
-                              isLastKnown: false, lastKnownLabel: nil)
+                              isLastKnown: false, lastKnownLabel: nil,
+                              tag: metadataOnly ? nil : tag, statusLine: status)
     }
 
     private static func shortHash(_ text: String) -> String {
@@ -194,13 +209,13 @@ extension MergedQueueRow {
         MergedQueueRow(id: id, kind: kind, host: host, hostBadge: hostBadge, isMetadataOnly: isMetadataOnly,
                        needsYou: needsYou, text: text, recency: recency, job: job, session: session,
                        footnote: footnote, isLastKnown: isLastKnown, lastKnownLabel: lastKnownLabel,
-                       jobState: jobState, listDate: listDate)
+                       jobState: jobState, tag: tag, statusLine: statusLine, listDate: listDate)
     }
 
     fileprivate func with(lastKnown: Bool, label: String?) -> MergedQueueRow {
         MergedQueueRow(id: id, kind: kind, host: host, hostBadge: hostBadge, isMetadataOnly: isMetadataOnly,
                        needsYou: needsYou, text: text, recency: recency, job: job, session: session,
                        footnote: footnote, isLastKnown: lastKnown, lastKnownLabel: label,
-                       jobState: jobState, listDate: listDate)
+                       jobState: jobState, tag: tag, statusLine: statusLine, listDate: listDate)
     }
 }

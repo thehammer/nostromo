@@ -26,7 +26,7 @@ final class CommandOfferCardViewTests: RunCommandTestCase {
 
     private typealias Fx = CardOfferFixtures
 
-    private let runTooltip = "Shift+click to review \u{00B7} \u{2318}+click to run now"
+    private let runTooltip = "\u{2318}-click to run \u{00B7} Shift-click to review"
 
     private func card(_ command: String, width: CGFloat = 520, voiceOver: Bool = false,
                       settle: Bool = true) -> OfferCardRig {
@@ -746,6 +746,7 @@ final class CommandOfferCardViewTests: RunCommandTestCase {
         XCTAssertEqual(rig.sent.cardOfferStarts.count, 1, "\u{2318}+click runs once the whole command shows")
         XCTAssertEqual(rig.card.statusText, "", "and the reason is gone")
 
+        rig.releasePendingStart()   // the card refuses a second start while the first waits
         rig.card.keyDown(with: rig.key(36, "\r", [.control]))
         XCTAssertEqual(rig.sent.cardOfferStarts.count, 2, "\u{2303}Return runs too")
         XCTAssertEqual(rig.sent.cardOfferStarts.last?.gesture, .cmdRun)
@@ -756,6 +757,7 @@ final class CommandOfferCardViewTests: RunCommandTestCase {
         let rig = scrolledCard { $0.cardFrameInDocument.maxY + 40 }
 
         rig.commandClick()
+        rig.releasePendingStart()   // the card refuses a second start while the first waits
         rig.card.keyDown(with: rig.key(36, "\r", [.control]))
 
         XCTAssertEqual(rig.sent.cardOfferStarts.count, 2, "\(rig.sent.frames)")
