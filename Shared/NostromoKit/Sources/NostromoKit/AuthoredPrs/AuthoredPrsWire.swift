@@ -254,6 +254,37 @@ extension AuthoredPrTold: Decodable {
     }
 }
 
+/// Who acknowledged a PR's comments and threads (`authored_prs_ack_v1`).
+public enum AuthoredPrAckBy: String, Equatable, Sendable, LenientWireEnum {
+    case `operator`, focus, unknown
+    public static var unknownCase: AuthoredPrAckBy { .unknown }
+}
+
+/// An acknowledgement the daemon applied to a PR: what it hides, and by whom. `unresolvedThreads` stays the raw
+/// count; `newComments` is net of this (`hidesComments` more exist).
+public struct AuthoredPrAcknowledgement: Equatable, Sendable {
+    public var by: AuthoredPrAckBy
+    /// The focus's name; only for `.focus`. Daemon text: cleaned, drawn as plain text.
+    public var name: String?
+    public var at: Date?
+    public var hidesComments: Int
+    public var hidesThreads: Int
+    public init(by: AuthoredPrAckBy, name: String? = nil, at: Date? = nil, hidesComments: Int = 0, hidesThreads: Int = 0) {
+        self.by = by; self.name = name; self.at = at; self.hidesComments = hidesComments; self.hidesThreads = hidesThreads
+    }
+}
+extension AuthoredPrAcknowledgement: Decodable {
+    private enum K: String, CodingKey { case by, name, at, hidesComments = "hides_comments", hidesThreads = "hides_threads" }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: K.self)
+        by = c.lenient(.by, AuthoredPrAckBy.self)
+        name = c.string(.name, max: AuthoredPrsBounds.name).flatMap { $0.isEmpty ? nil : $0 }
+        at = c.date(.at)
+        hidesComments = c.int(.hidesComments)
+        hidesThreads = c.int(.hidesThreads)
+    }
+}
+
 public struct AuthoredPrOwner: Equatable, Sendable {
     public var kind: AuthoredPrOwnerKind
     public var tag: String?
@@ -383,6 +414,8 @@ public struct AuthoredPr: Equatable, Sendable, Identifiable {
     public var conflicts: Bool
     /// When GitHub gave that answer; only ever set together with `conflicts`.
     public var conflictsCheckedAt: Date?
+    /// What an acknowledgement hides on this row (`authored_prs_ack_v1`); nil when absent or malformed.
+    public var acknowledged: AuthoredPrAcknowledgement?
 
     public var id: String { "\(repo)#\(number)" }
 
@@ -395,7 +428,9 @@ public struct AuthoredPr: Equatable, Sendable, Identifiable {
                 owner: AuthoredPrOwner = .unknown, told: AuthoredPrTold? = nil, pill: Bool = false,
                 headShaShort: String? = nil, perri: AuthoredPrPerri? = nil,
                 mergeVia: AuthoredPrMergeVia? = nil, queue: AuthoredPrQueue? = nil,
-                conflicts: Bool = false, conflictsCheckedAt: Date? = nil) {
+                conflicts: Bool = false, conflictsCheckedAt: Date? = nil,
+                acknowledged: AuthoredPrAcknowledgement? = nil) {
+        self.acknowledged = acknowledged
         self.mergeVia = mergeVia; self.queue = queue
         self.conflicts = conflicts; self.conflictsCheckedAt = conflicts ? conflictsCheckedAt : nil
         self.told = told; self.pill = pill; self.headShaShort = headShaShort; self.perri = perri
@@ -412,7 +447,7 @@ extension AuthoredPr: Decodable {
         case baseRef = "base_ref", detailsUnavailable = "details_unavailable", checks, review
         case newComments = "new_comments", unresolvedThreads = "unresolved_threads", threadsTruncated = "threads_truncated", owner
         case told, pill, headShaShort = "head_sha_short", perri, mergeVia = "merge_via", queue
-        case conflicts, conflictsCheckedAt = "conflicts_checked_at"
+        case conflicts, conflictsCheckedAt = "conflicts_checked_at", acknowledged
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: K.self)
@@ -450,6 +485,7 @@ extension AuthoredPr: Decodable {
         queue = (try? c.decodeIfPresent(AuthoredPrQueue.self, forKey: .queue)).flatMap { $0 }
         conflicts = c.flag(.conflicts)
         conflictsCheckedAt = conflicts ? c.date(.conflictsCheckedAt) : nil
+        acknowledged = (try? c.decodeIfPresent(AuthoredPrAcknowledgement.self, forKey: .acknowledged)).flatMap { $0 }
     }
 }
 

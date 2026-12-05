@@ -22,17 +22,34 @@ final class RecordingTransport: AuthoredPrHandoffTransport {
         case notify(repo: String, number: Int, tag: String, digest: String)
         case startSession(repo: String, number: Int, folder: String, agent: String, digest: String)
         case link(repo: String, number: Int, tag: String?)
+        case markHandled(repo: String, number: Int, seenNewComments: Int, seenUnresolvedThreads: Int)
 
         var isPreview: Bool { if case .preview = self { return true } else { return false } }
     }
 
     var isAvailable = true
+    var isMarkHandledAvailable = true
     private(set) var calls: [Call] = []
 
     private var previewWaiters: [(AuthoredPrAnswer<AuthoredPrPreviewPayload>) -> Void] = []
     private var notifyWaiters: [(AuthoredPrAnswer<AuthoredPrDone>) -> Void] = []
     private var startWaiters: [(AuthoredPrAnswer<AuthoredPrStarted>) -> Void] = []
     private var linkWaiters: [(AuthoredPrAnswer<AuthoredPrDone>) -> Void] = []
+    private var markHandledWaiters: [(AuthoredPrAnswer<AuthoredPrDone>) -> Void] = []
+
+    func markHandled(repo: String, number: Int, seenNewComments: Int, seenUnresolvedThreads: Int,
+                     done: @escaping (AuthoredPrAnswer<AuthoredPrDone>) -> Void) {
+        calls.append(.markHandled(repo: repo, number: number, seenNewComments: seenNewComments,
+                                  seenUnresolvedThreads: seenUnresolvedThreads))
+        markHandledWaiters.append(done)
+    }
+
+    var markHandleds: [Call] { calls.filter { if case .markHandled = $0 { return true } else { return false } } }
+
+    func answerMarkHandled(_ answer: AuthoredPrAnswer<AuthoredPrDone>, file: StaticString = #filePath, line: UInt = #line) {
+        guard !markHandledWaiters.isEmpty else { return XCTFail("no mark-handled is waiting", file: file, line: line) }
+        markHandledWaiters.removeFirst()(answer)
+    }
 
     func preview(repo: String, number: Int, target: AuthoredPrPreviewTarget,
                  done: @escaping (AuthoredPrAnswer<AuthoredPrPreviewPayload>) -> Void) {
@@ -61,7 +78,7 @@ final class RecordingTransport: AuthoredPrHandoffTransport {
 
     var previews: [Call] { calls.filter { $0.isPreview } }
     /// Everything that is not a preview request: a notify, a start or a link. Previews change nothing.
-    var handedOff: [Call] { calls.filter { !$0.isPreview } }
+    var handedOff: [Call] { calls.filter { !$0.isPreview } }  // includes mark-handled
     var notifies: [Call] { calls.filter { if case .notify = $0 { return true } else { return false } } }
     var starts: [Call] { calls.filter { if case .startSession = $0 { return true } else { return false } } }
     var links: [Call] { calls.filter { if case .link = $0 { return true } else { return false } } }

@@ -13,6 +13,8 @@ public let authoredPrsMergeFeature = "authored_prs_merge_v1"
 /// The Merge verb goes through the base branch's merge queue where one is required: rows carry `merge_via` and
 /// `queue`, the merge request may carry `expected_via`, the answer may be `queued` or `already_queued`.
 public let authoredPrsMergeQueueFeature = "authored_prs_merge_queue_v1"
+/// The daemon keeps an acknowledgement per PR and takes `authored_pr_mark_handled`.
+public let authoredPrsAckFeature = "authored_prs_ack_v1"
 
 /// Who a preview is for: an open focus, or a session that does not exist yet.
 public enum AuthoredPrPreviewTarget: Equatable, Sendable {
@@ -93,6 +95,26 @@ public struct ClientAuthoredPrLink: Encodable, Equatable {
         try c.encode(repo, forKey: .repo)
         try c.encode(number, forKey: .number)
         try c.encodeIfPresent(tag, forKey: .tag)
+    }
+}
+
+/// Mark the PR's comments and threads as handled. `seenNewComments` is the row's net `new_comments` and
+/// `seenUnresolvedThreads` its `unresolved_threads`, as displayed: the daemon answers `changed` if the row moved on.
+/// Send it only after a human gesture.
+public struct ClientAuthoredPrMarkHandled: Encodable, Equatable {
+    let type_ = "authored_pr_mark_handled"
+    public let requestId: String
+    public let repo: String
+    public let number: Int
+    public let seenNewComments: Int
+    public let seenUnresolvedThreads: Int
+    public init(requestId: String, repo: String, number: Int, seenNewComments: Int, seenUnresolvedThreads: Int) {
+        self.requestId = requestId; self.repo = repo; self.number = number
+        self.seenNewComments = seenNewComments; self.seenUnresolvedThreads = seenUnresolvedThreads
+    }
+    enum CodingKeys: String, CodingKey {
+        case type_ = "type", requestId = "request_id", repo, number
+        case seenNewComments = "seen_new_comments", seenUnresolvedThreads = "seen_unresolved_threads"
     }
 }
 
@@ -218,10 +240,12 @@ public enum AuthoredPrAnswerFrame: Equatable, Sendable {
     case startSession(requestId: String, AuthoredPrAnswer<AuthoredPrStarted>)
     case link(requestId: String, AuthoredPrAnswer<AuthoredPrDone>)
     case merge(requestId: String, AuthoredPrAnswer<AuthoredPrDone>)
+    case markHandled(requestId: String, AuthoredPrAnswer<AuthoredPrDone>)
 
     public var requestId: String {
         switch self {
-        case .preview(let id, _), .notify(let id, _), .startSession(let id, _), .link(let id, _), .merge(let id, _):
+        case .preview(let id, _), .notify(let id, _), .startSession(let id, _), .link(let id, _), .merge(let id, _),
+             .markHandled(let id, _):
             return id
         }
     }
@@ -264,6 +288,12 @@ public enum AuthoredPrAnswerFrame: Equatable, Sendable {
             case .failed(let code): return .link(requestId: head.request_id, .failed(code: code))
             case .ok: return .link(requestId: head.request_id, .ok(AuthoredPrDone()))
             }
+        case "authored_pr_mark_handled_result":
+            guard let raw = parse(DoneValue.self) else { return nil }
+            switch raw {
+            case .failed(let code): return .markHandled(requestId: head.request_id, .failed(code: code))
+            case .ok: return .markHandled(requestId: head.request_id, .ok(AuthoredPrDone()))
+            }
         case "authored_pr_merge_result":
             guard let raw = parse(MergeDoneValue.self) else { return nil }
             switch raw {
@@ -293,6 +323,20 @@ public enum AuthoredPrAnswerFrame: Equatable, Sendable {
 public enum AuthoredPrsHandoffWords {
     public static let unreachable = "Couldn't send: Nostromo isn't reachable"
     public static let changed = "The PR changed; check the message again"
+    /// Mark as handled got no answer (the connection dropped or timed out); it is not resent.
+    public static let markHandledConnectionLost = "Not sent: connection lost"
+
+    /// Why Mark as handled did not take. A code this build does not know is a generic line, never the daemon's text.
+    public static func markHandledFailure(code: String) -> String {
+        switch code {
+        case "changed": return "This PR changed; look again"
+        case "not_saved": return "Not saved: the PR is still marked as it was"
+        case "unknown_pr": return "Couldn't mark as handled: this PR is no longer in the list"
+        case "not_operator_app", "requires_secure_connection": return "Couldn't mark as handled: Nostromo refused the request"
+        case "unavailable": return "Couldn't mark as handled: this Nostromo can't do that"
+        default: return "Couldn't mark as handled"
+        }
+    }
 
     public static func failure(code: String) -> String {
         switch code {

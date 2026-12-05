@@ -1120,6 +1120,11 @@ class NostromodClient {
         features?.contains(authoredPrsMergeQueueFeature) == true
     }
 
+    /// Does a daemon that advertised `features` take Mark as handled (`authored_prs_ack_v1`)?
+    static func supportsAuthoredPrsAck(features: [String]?) -> Bool {
+        features?.contains(authoredPrsAckFeature) == true
+    }
+
     /// The `welcome.features` entry that says the daemon keeps the private conversation history.
     static let conversationHistoryFeature = "conversation_history_v1"
 
@@ -1489,6 +1494,19 @@ class NostromodClient {
     var daemonAdvertisesAuthoredPrsMergeQueue: Bool {
         sendLock.lock(); defer { sendLock.unlock() }
         return NostromodClient.supportsAuthoredPrsMergeQueue(features: advertisedFeatures)
+    }
+
+    /// Whether the connection's last `welcome` advertised `authored_prs_ack_v1`.
+    var daemonAdvertisesAuthoredPrsAck: Bool {
+        sendLock.lock(); defer { sendLock.unlock() }
+        return NostromodClient.supportsAuthoredPrsAck(features: advertisedFeatures)
+    }
+
+    /// Mark as handled. Written only to a daemon that advertised `authored_prs_ack_v1`, and only ever after a
+    /// human gesture.
+    func sendAuthoredPrMarkHandled(_ msg: ClientAuthoredPrMarkHandled) {
+        guard daemonAdvertisesAuthoredPrsAck else { return }
+        send(msg, type: "authored_pr_mark_handled")
     }
 
     /// The Merge verb. Written only to a daemon that advertised `authored_prs_merge_v1`, and only ever after a
@@ -2758,7 +2776,7 @@ class NostromodClient {
             }
 
         case "authored_pr_preview", "authored_pr_notify_result", "authored_pr_start_session_result",
-             "authored_pr_link_result", "authored_pr_merge_result":
+             "authored_pr_link_result", "authored_pr_merge_result", "authored_pr_mark_handled_result":
             if let frame = AuthoredPrAnswerFrame.decode(raw) {
                 return .authoredPrAnswer(frame)
             } else {

@@ -64,8 +64,8 @@ private func pr(_ number: Int = 1, repo: String = "thehammer/nostromo", title: S
                newComments: newComments, unresolvedThreads: unresolved, threadsTruncated: truncated, owner: owner)
 }
 
-private func row(_ pr: AuthoredPr, chip: String? = nil) -> AuthoredPrRowModel {
-    P.row(pr, chip: chip, now: now)
+private func row(_ pr: AuthoredPr, chip: String? = nil, markHandled: Bool = false) -> AuthoredPrRowModel {
+    P.row(pr, chip: chip, now: now, markHandled: markHandled)
 }
 
 private func groups(_ prs: [AuthoredPr], showAll: Set<AuthoredPrGroup> = []) -> [AuthoredPrsGroupModel] {
@@ -737,5 +737,74 @@ final class AuthoredPrsConflictsPresentationTests: XCTestCase {
         XCTAssertTrue(P.isFixable(pr(group: .needsYou, checks: failing(1, names: ["lint"]))))
         XCTAssertFalse(P.isFixable(pr(group: .needsYou)))
         XCTAssertNil(P.tellButton(pr(group: .waiting)))
+    }
+}
+
+
+// MARK: - Acknowledged text on the review line
+
+final class AuthoredPrsAcknowledgedPresentationTests: XCTestCase {
+
+    private func acked(_ ack: AuthoredPrAcknowledgement?, comments: Int = 0, threads: Int = 0) -> AuthoredPrRowModel {
+        var p = pr(1, group: .needsYou, newComments: comments, unresolved: threads)
+        p.acknowledged = ack
+        return row(p, markHandled: true)
+    }
+
+    func testAnOperatorsAcknowledgementMarksTheThreadsSeen() {
+        let m = acked(AuthoredPrAcknowledgement(by: .operator, at: now, hidesThreads: 1), threads: 1)
+        XCTAssertEqual(m.reviewLine, "No review yet · 1 unresolved (seen)")
+        XCTAssertTrue(m.accessibilityLabel.contains("1 unresolved thread, seen"), m.accessibilityLabel)
+    }
+
+    func testAFocusAcknowledgementNamesTheFirstWord() {
+        let m = acked(AuthoredPrAcknowledgement(by: .focus, name: "Cody in Nostromo", at: now, hidesThreads: 1), threads: 1)
+        XCTAssertEqual(m.reviewLine, "No review yet · 1 unresolved (handled by Cody)")
+        XCTAssertTrue(m.accessibilityLabel.contains("1 unresolved thread, handled by Cody"), m.accessibilityLabel)
+    }
+
+    func testARowWithNoAcknowledgementIsUnchanged() {
+        let m = acked(nil, comments: 2, threads: 1)
+        XCTAssertEqual(m.reviewLine, "No review yet · 2 new comments · 1 unresolved")
+        XCTAssertFalse(m.reviewLine.contains("seen"))
+        XCTAssertFalse(m.reviewLine.contains("handled"))
+    }
+
+    func testHiddenCommentsAreCountedAndMarkedSeen() {
+        let m = acked(AuthoredPrAcknowledgement(by: .operator, at: now, hidesComments: 3))
+        XCTAssertTrue(m.reviewLine.contains("3 comments (seen)"), m.reviewLine)
+    }
+
+    func testAFocusAcknowledgementThatHidesNothingIsAQuietHandledBy() {
+        let m = acked(AuthoredPrAcknowledgement(by: .focus, name: "Cody in Nostromo", at: now))
+        XCTAssertEqual(m.reviewLine, "No review yet · handled by Cody")
+    }
+
+    func testControlAndBidiCharactersInAFocusNameAreStripped() {
+        let name = "Co\u{202E}dy\u{0007} in Nostromo"
+        let m = acked(AuthoredPrAcknowledgement(by: .focus, name: name, at: now, hidesThreads: 1), threads: 1)
+        XCTAssertTrue(m.reviewLine.hasSuffix("(handled by Cody)"), m.reviewLine)
+        for scalar in m.reviewLine.unicodeScalars + m.accessibilityLabel.unicodeScalars {
+            XCTAssertNotEqual(scalar.value, 0x202E)
+            XCTAssertNotEqual(scalar.value, 0x07)
+        }
+    }
+
+    func testAVeryLongFirstWordIsCutInTheMiddle() {
+        let long = String(repeating: "a", count: 40) + String(repeating: "z", count: 40)
+        let m = acked(AuthoredPrAcknowledgement(by: .focus, name: long + " rest", at: now, hidesThreads: 1), threads: 1)
+        XCTAssertTrue(m.reviewLine.contains("…"), m.reviewLine)
+        XCTAssertFalse(m.reviewLine.contains(long))
+        XCTAssertFalse(m.reviewLine.contains("rest"))
+        XCTAssertTrue(m.reviewLine.contains("handled by a"), "the start of the word survives")
+        XCTAssertTrue(m.reviewLine.contains("z) ") || m.reviewLine.contains("z)"), "the end of the word survives")
+        XCTAssertLessThan(m.reviewLine.count, 80)
+    }
+
+    func testAFocusWithNoNameIsAFocus() {
+        for name: String? in [nil, "", "   "] {
+            let m = acked(AuthoredPrAcknowledgement(by: .focus, name: name, at: now, hidesThreads: 1), threads: 1)
+            XCTAssertTrue(m.reviewLine.contains("(handled by a focus)"), "\(String(describing: name)): \(m.reviewLine)")
+        }
     }
 }

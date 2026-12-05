@@ -110,6 +110,20 @@ final class AuthoredPrsHandoffAnswerGoldenTests: XCTestCase {
                        .link(requestId: "r5", .ok(AuthoredPrDone())))
     }
 
+    func testMarkHandledAnswersDecodeFromTheGoldens() throws {
+        XCTAssertEqual(AuthoredPrAnswerFrame.decode(try fixture("frame-authored-pr-mark-handled-result.json")),
+                       .markHandled(requestId: "r9", .ok(AuthoredPrDone())))
+        XCTAssertEqual(AuthoredPrAnswerFrame.decode(try fixture("frame-authored-pr-mark-handled-result-error.json")),
+                       .markHandled(requestId: "r9", .failed(code: "changed")))
+    }
+
+    func testAMarkHandledErrorWithNoCodeStillFails() throws {
+        let data = Data(#"{"type":"authored_pr_mark_handled_result","request_id":"r9","result":{"status":"err","value":{}}}"#.utf8)
+        guard case .markHandled("r9", .failed) = try XCTUnwrap(AuthoredPrAnswerFrame.decode(data)) else {
+            return XCTFail("an err status must never decode as ok")
+        }
+    }
+
     func testAFrameThatIsNotAnAnswerOrDoesNotParseIsNil() throws {
         XCTAssertNil(AuthoredPrAnswerFrame.decode(try fixture("frame-authored-prs.json")))
         XCTAssertNil(AuthoredPrAnswerFrame.decode(Data("not json".utf8)))
@@ -167,6 +181,12 @@ final class AuthoredPrsHandoffRequestGoldenTests: XCTestCase {
         try assertEncodes(ClientAuthoredPrLink(requestId: "r5", repo: "thehammer/nostromo", number: 458,
                                                tag: "focus-nostromo"),
                           like: "frame-authored-pr-link.json")
+    }
+
+    func testMarkHandledEncodesLikeTheGolden() throws {
+        try assertEncodes(ClientAuthoredPrMarkHandled(requestId: "r9", repo: "thehammer/nostromo", number: 458,
+                                                      seenNewComments: 0, seenUnresolvedThreads: 1),
+                          like: "frame-authored-pr-mark-handled.json")
     }
 
     func testUnlinkOmitsTheTag() throws {
@@ -541,5 +561,87 @@ final class AuthoredPrsTellableTests: XCTestCase {
     func testTheChooseButtonsAreNotRestrictedByTheOwnerList() {
         XCTAssertEqual(AuthoredPrsPresentation.tellButton(fixablePr(owner: .unknown), tellable: [])?.title,
                        "Choose focus…")
+    }
+}
+
+
+// MARK: - Mark as handled
+
+final class AuthoredPrsMarkHandledTests: XCTestCase {
+
+    private typealias W = AuthoredPrsHandoffWords
+
+    func testEveryMarkHandledFailureCodeHasItsOwnWords() {
+        let codes = ["changed", "not_saved", "unknown_pr", "not_operator_app", "requires_secure_connection", "unavailable"]
+        for code in codes {
+            let words = W.markHandledFailure(code: code)
+            XCTAssertFalse(words.isEmpty, code)
+            XCTAssertNotEqual(words, W.markHandledFailure(code: "something_new"), "\(code) is not the generic line")
+        }
+        XCTAssertEqual(W.markHandledFailure(code: "changed"), "This PR changed; look again")
+    }
+
+    func testAnUnknownMarkHandledCodeIsGenericAndNeverEchoed() {
+        let words = W.markHandledFailure(code: "kaboom_42")
+        XCTAssertEqual(words, "Couldn't mark as handled")
+        XCTAssertFalse(words.contains("kaboom"))
+    }
+
+    private func pr(_ number: Int = 7, group: AuthoredPrGroup = .needsYou, lifecycle: AuthoredPrLifecycle = .open,
+                    draft: Bool = false, comments: Int = 0, threads: Int = 0, failing: Bool = false,
+                    review: AuthoredPrReviewState = .none, hidesThreads: Int = 0) -> AuthoredPr {
+        var p = AuthoredPr(repo: "thehammer/nostromo", number: number, url: "https://github.com/thehammer/nostromo/pull/\(number)",
+                           title: "A title", draft: draft, updatedAt: now, group: group, lifecycle: lifecycle,
+                           checks: failing ? AuthoredPrChecks(state: .failing, passed: 1, failed: 1, pending: 0, failingNames: ["lint"])
+                                           : AuthoredPrChecks(state: .passing, passed: 1),
+                           review: AuthoredPrReview(state: review), newComments: comments, unresolvedThreads: threads)
+        if hidesThreads > 0 { p.acknowledged = AuthoredPrAcknowledgement(by: .operator, at: now, hidesThreads: hidesThreads) }
+        return p
+    }
+
+    private func button(_ pr: AuthoredPr, handoff: Bool = true, markHandled: Bool = true) -> AuthoredPrMarkHandledButton? {
+        AuthoredPrsPresentation.row(pr, now: now, handoff: handoff, markHandled: markHandled).markHandledButton
+    }
+
+    func testNeedsYouWithNewCommentsShowsTheButtonAndEchoesTheCounts() throws {
+        let b = try XCTUnwrap(button(pr(comments: 3, threads: 2)))
+        XCTAssertEqual(b.title, "Mark as handled")
+        XCTAssertEqual(b.accessibilityLabel, "Mark PR 7 as handled")
+        XCTAssertEqual(b.seenNewComments, 3)
+        XCTAssertEqual(b.seenUnresolvedThreads, 2)
+    }
+
+    func testNeedsYouWithOnlyUnacknowledgedThreadsShowsTheButton() throws {
+        let b = try XCTUnwrap(button(pr(threads: 1)))
+        XCTAssertEqual(b.seenNewComments, 0)
+        XCTAssertEqual(b.seenUnresolvedThreads, 1)
+    }
+
+    func testOnlyAcknowledgedThreadsPlusFailingChecksHasNoButton() {
+        XCTAssertNil(button(pr(threads: 1, failing: true, hidesThreads: 1)))
+    }
+
+    func testChangesRequestedAloneHasNoButton() {
+        XCTAssertNil(button(pr(review: .changesRequested)))
+    }
+
+    func testNoButtonOnReadyWaitingDraftMergedOrClosedRows() {
+        XCTAssertNil(button(pr(group: .ready, comments: 2, threads: 1)))
+        XCTAssertNil(button(pr(group: .waiting, comments: 2, threads: 1)))
+        XCTAssertNil(button(pr(draft: true, comments: 2, threads: 1)))
+        XCTAssertNil(button(pr(lifecycle: .merged, comments: 2, threads: 1)))
+        XCTAssertNil(button(pr(lifecycle: .closed, comments: 2, threads: 1)))
+    }
+
+    func testNoButtonWhenTheFeatureIsOffOrTheDaemonCannotHandOff() {
+        XCTAssertNil(button(pr(comments: 2, threads: 1), markHandled: false))
+        XCTAssertNil(button(pr(comments: 2, threads: 1), handoff: false))
+    }
+
+    func testTheNoticeAppearsOnTheRowModel() {
+        let model = AuthoredPrsPresentation.row(pr(comments: 1), now: now, handoff: true, markHandled: true,
+                                                markHandledNotice: "This PR changed; look again")
+        XCTAssertEqual(model.markHandledNotice, "This PR changed; look again")
+        XCTAssertNil(AuthoredPrsPresentation.row(pr(comments: 1), now: now, handoff: true, markHandled: true).markHandledNotice)
     }
 }
