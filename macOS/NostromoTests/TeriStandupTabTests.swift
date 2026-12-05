@@ -621,6 +621,26 @@ final class TeriStandupTabTests: XCTestCase {
         }
     }
 
+    func testNoMarkdownButtonIsOfferedForABadPathWhenTodayIsOkOrUnknownAndTheLatestDayIsNotRenderable() throws {
+        let bad = ["/tmp/standup-2026-12-02.md", NostromoHome.current.path + "/.claude/standup-reports/../x.md", ""]
+        for kind in ["ok", "a_kind_from_a_newer_daemon"] {
+            for outcome in ["malformed", "too_large", "newer_version"] {
+                for path in bad + [Self.insideMd] {
+                    var frame = try F.editLatest(try F.json("state-today-malformed")) {
+                        $0["outcome"] = outcome; $0["malformed_code"] = "duplicate_id"
+                        $0["md_path"] = path; $0["has_md"] = true
+                    }
+                    frame = try F.editState(frame) { $0["today_state"] = ["kind": kind] }
+                    let (view, _) = makeView()
+                    show(try F.decodeState(frame), in: view)
+                    XCTAssertFalse(view.stateTexts.isEmpty, "\(kind) \(outcome) shows its line")
+                    XCTAssertEqual(view.stateButtonTitles.contains("Open the Markdown file"), path == Self.insideMd,
+                                   "\(kind) \(outcome) \(path)")
+                }
+            }
+        }
+    }
+
     func testOpeningAMarkdownPathDirectlyRefusesAnythingOutsideTheFolder() {
         let (view, _) = makeView()
         var opened: [WorkOpenTarget] = []
