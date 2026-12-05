@@ -87,6 +87,18 @@ def code_needed(paths):
     return _mod().code_jobs_needed(list(paths))
 
 
+def mac_needed(paths):
+    return _mod().mac_jobs_needed(list(paths))
+
+
+def kit_needed(paths):
+    return _mod().kit_jobs_needed(list(paths))
+
+
+def ios_needed(paths):
+    return _mod().ios_jobs_needed(list(paths))
+
+
 def run_cli(stdin_bytes):
     return subprocess.run(
         [sys.executable, CI_CHANGES_PATH],
@@ -146,7 +158,7 @@ class DefaultRunTests(unittest.TestCase):
 
     def test_an_ios_only_pull_request_selects_the_ios_build_and_tests(self):
         # The shape of an iOS-only PR (Act tier, slice 6: PR #627): the app, the hosted test target,
-        # the Xcode project and the Python policy tests. The `swift` gate also gates the
+        # the Xcode project and the Python policy tests. The `ios` gate also gates the
         # `iOS simulator build` job's build and `make ios-test` steps (the job's steps all test it),
         # so this must be true for each part alone and for the whole.
         parts = [
@@ -162,7 +174,16 @@ class DefaultRunTests(unittest.TestCase):
         self.assertIs(swift_needed(parts), True)
         result = run_cli(nul(*parts))
         self.assertEqual(result.returncode, 0)
-        self.assertIn(b"swift=true", result.stdout.splitlines())
+        # tests/ios_policy/*.py is not skippable for any group (open question: see docs/ci.md),
+        # so the whole PR runs all three; without that file only `ios` is on.
+        self.assertEqual(
+            result.stdout.splitlines(), [b"mac=true", b"kit=true", b"ios=true", b"code=true"]
+        )
+        without_python = run_cli(nul(*[p for p in parts if not p.endswith(".py")]))
+        self.assertEqual(
+            without_python.stdout.splitlines(),
+            [b"mac=false", b"kit=false", b"ios=true", b"code=true"],
+        )
 
     def test_shared_kit_source_runs_swift(self):
         self.assertIs(
@@ -593,6 +614,103 @@ class GateTableTests(unittest.TestCase):
                 self.assertIs(code_needed(paths), code, "code")
 
 
+class PerGroupClassifierTests(unittest.TestCase):
+    """Each group skips exactly its own carve-outs; everything unknown runs."""
+
+    def test_mac_skips_ios_except_the_file_a_mac_test_reads(self):
+        self.assertIs(mac_needed(["iOS/Nostromo/Views/ActGrantSheet.swift"]), False)
+        self.assertIs(mac_needed(["iOS/Nostromo.xcodeproj/project.pbxproj"]), False)
+        self.assertIs(mac_needed(["iOS/Nostromo/Views/PerriView.swift"]), True)
+        self.assertIs(mac_needed(["macOS/Nostromo/A.swift"]), True)
+
+    def test_kit_skips_both_apps_except_the_file_a_kit_test_reads(self):
+        self.assertIs(kit_needed(["macOS/Nostromo/A.swift"]), False)
+        self.assertIs(kit_needed(["iOS/Nostromo/A.swift"]), False)
+        self.assertIs(kit_needed(["macOS/Nostromo/UI/MotherJobGrouping.swift"]), True)
+        self.assertIs(kit_needed(["Shared/NostromoKit/Sources/NostromoKit/Wire.swift"]), True)
+
+    def test_ios_skips_macos(self):
+        self.assertIs(ios_needed(["macOS/Nostromo/A.swift"]), False)
+        self.assertIs(ios_needed(["macOS/NostromoTests/ATests.swift"]), False)
+        self.assertIs(ios_needed(["iOS/Nostromo/A.swift"]), True)
+
+    def test_shared_and_other_areas_run_every_group(self):
+        for path in ("Shared/A2UI/Package.swift", "Shared/x.swift", "tests/fixtures/a.json", ".github/workflows/ci.yml",
+                     "scripts/x.py", "bin/x", "Makefile", "README.md", "dist/x", "infra/x", "tests/ios_policy/test_y.py",
+                     "brand-new-dir/x"):
+            with self.subTest(path=path):
+                self.assertEqual((mac_needed([path]), kit_needed([path]), ios_needed([path])), (True, True, True))
+
+    def test_prefixes_are_case_sensitive_and_need_the_slash(self):
+        for path in ("ios/x", "iOSX/y", "macOSfoo", "iOS", "macOS", "MacOS/x"):
+            with self.subTest(path=path):
+                self.assertEqual((mac_needed([path]), kit_needed([path]), ios_needed([path])), (True, True, True))
+
+    def test_malformed_paths_are_never_skippable_for_any_group(self):
+        for path in ("macOS/../src/x", "/abs", "./macOS/x", "macOS//x", "iOS\\x", ""):
+            with self.subTest(path=path):
+                self.assertEqual((mac_needed([path]), kit_needed([path]), ios_needed([path])), (True, True, True))
+
+    def test_swift_jobs_needed_is_the_union_of_the_three_groups(self):
+        for paths in (["macOS/A.swift"], ["iOS/A.swift"], ["docs/a.md"], ["src/lib.rs"], [], ["Shared/x"]):
+            with self.subTest(paths=paths):
+                expected = mac_needed(paths) or kit_needed(paths) or ios_needed(paths)
+                self.assertIs(swift_needed(paths), expected)
+
+    def test_the_carve_out_sets_are_exactly_the_known_reads(self):
+        m = _mod()
+        self.assertEqual(m._MAC_READS_FROM_IOS, frozenset(["iOS/Nostromo/Views/PerriView.swift"]))
+        self.assertEqual(m._KIT_READS_FROM_APPS, frozenset(["macOS/Nostromo/UI/MotherJobGrouping.swift"]))
+        self.assertEqual(m._IOS_READS_FROM_MAC, frozenset())
+
+
+class GroupGateTableTests(unittest.TestCase):
+    """The truth table of docs/ci.md: (row, changed paths, mac, kit, ios, code)."""
+
+    T, F = True, False
+    CASES = [
+        (1, ["macOS/Nostromo/UI/X.swift", "docs/a.md"], T, F, F, T),
+        (2, ["macOS/NostromoTests/XTests.swift", "macOS/ci/mac-shards.json"], T, F, F, T),
+        (3, ["iOS/Nostromo/Views/ActGrantSheet.swift", "iOS/Nostromo.xcodeproj/project.pbxproj"], F, F, T, T),
+        (4, ["macOS/Nostromo/A.swift", "iOS/Nostromo/B.swift"], T, F, T, T),
+        (5, ["Shared/NostromoKit/Sources/NostromoKit/Wire.swift"], T, T, T, T),
+        (6, ["src/lib.rs", "tests/foo.rs"], F, F, F, T),
+        (7, ["docs/ci.md"], F, F, F, F),
+        (8, ["macOS/Nostromo/A.swift", "src/lib.rs"], T, F, F, T),
+        (9, ["iOS/Nostromo/Views/PerriView.swift"], T, F, T, T),
+        (10, ["macOS/Nostromo/UI/MotherJobGrouping.swift"], T, T, F, T),
+        (11, ["iOS/Nostromo/X.swift", "tests/fixtures/a.json"], T, T, T, T),
+        (12, ["iOS/Nostromo/X.swift", "tests/ios_policy/test_y.py"], T, T, T, T),
+        (13, ["macOS/X.swift", ".github/workflows/ci.yml"], T, T, T, T),
+        (13, ["macOS/X.swift", "scripts/x.py"], T, T, T, T),
+        (13, ["macOS/X.swift", "Makefile"], T, T, T, T),
+        (13, ["macOS/X.swift", "README.md"], T, T, T, T),
+        (13, ["macOS/X.swift", "bin/x"], T, T, T, T),
+        (14, ["macOS/A.swift", "iOS/A.swift"], T, F, T, T),
+        (15, [], T, T, T, T),
+        (16, ["macOS/../src/x", "/abs", "./macOS/x", "macOS//x", "ios/x", "iOSX/y"], T, T, T, T),
+        (17, ["Shared/A2UI/Package.swift"], T, T, T, T),
+        (18, ["iOS/NostromoNotificationService/X.swift"], F, F, T, T),
+    ]
+
+    def test_every_row_gets_the_expected_verdicts(self):
+        self.assertEqual({c[0] for c in self.CASES}, set(range(1, 19)))
+        for row, paths, mac, kit, ios, code in self.CASES:
+            with self.subTest(row=row, paths=paths):
+                self.assertEqual(
+                    (mac_needed(paths), kit_needed(paths), ios_needed(paths), code_needed(paths)),
+                    (mac, kit, ios, code),
+                )
+
+    def test_the_cli_agrees_with_the_functions_for_every_row(self):
+        for row, paths, mac, kit, ios, code in self.CASES:
+            with self.subTest(row=row):
+                out = run_cli(nul(*paths)).stdout.decode().splitlines()
+                want = ["%s=%s" % (n, "true" if v else "false")
+                        for n, v in zip(("mac", "kit", "ios", "code"), (mac, kit, ios, code))]
+                self.assertEqual(out, want)
+
+
 class RealPullRequestShapeTests(unittest.TestCase):
     """Changed-path lists lifted from this repository's merged history (hardcoded:
     the test never reads git). Each comment names the commit the list came from."""
@@ -821,6 +939,84 @@ class RealPullRequestShapeTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # Prefix lookalikes and case sensitivity: must not be mistaken for skippable.
 # ---------------------------------------------------------------------------
+
+    # Merged PRs by group (file lists from `gh pr view <n> --json files`).
+    # #655 (Mac only; project.pbxproj is the Mac project)
+    PR_655_MAC_ONLY = [
+        "macOS/Nostromo.xcodeproj/project.pbxproj",
+        "macOS/Nostromo/Data/AppStore.swift",
+        "macOS/Nostromo/Data/Models.swift",
+        "macOS/Nostromo/Data/NostromodClient.swift",
+        "macOS/Nostromo/UI/Views/DynamicFocusView.swift",
+        "macOS/Nostromo/UI/Views/PaneContentView.swift",
+        "macOS/NostromoTests/DescribedInterfaceDecodeTests.swift",
+        "macOS/NostromoTests/DescribedInterfaceDrawnReportTests.swift",
+        "macOS/NostromoTests/DescribedInterfaceNoPaneFillSourceTests.swift",
+        "macOS/NostromoTests/DescribedInterfacePaneTests.swift",
+    ]
+    # #649 (Mac only, one file)
+    PR_649_MAC_ONLY = ["macOS/Nostromo/UI/Settings/ShortcutCatalog.swift"]
+    # #654 (Shared + both apps + a Python iOS policy test)
+    PR_654_ALL = [
+        "Shared/NostromoKit/Sources/NostromoKit/Layout/TabPlan.swift",
+        "Shared/NostromoKit/Sources/NostromoKit/Store/DaemonStore.swift",
+        "Shared/NostromoKit/Sources/NostromoKit/Transport/WebSocketClient.swift",
+        "Shared/NostromoKit/Sources/NostromoKit/Wire/DescribedInterfaceDrawn.swift",
+        "Shared/NostromoKit/Sources/NostromoKit/Wire/PaneLayout.swift",
+        "Shared/NostromoKit/Tests/NostromoKitTests/DescribedInterfaceDrawnMessageTests.swift",
+        "Shared/NostromoKit/Tests/NostromoKitTests/DescribedInterfaceWireDecodeTests.swift",
+        "iOS/Nostromo.xcodeproj/project.pbxproj",
+        "iOS/Nostromo/Views/DynamicFocusView.swift",
+        "iOS/Nostromo/Views/Panes/DescribedInterfacePaneView.swift",
+        "iOS/Nostromo/Views/Panes/PaneSurfaceView.swift",
+        "iOS/NostromoTests/DescribedInterfacePaneViewTests.swift",
+        "tests/ios_policy/test_ios_backplane_policy.py",
+    ]
+    # #628 (Mac only except tests/fixtures/ and a Rust test: the fixture runs everything)
+    PR_628_FIXTURES = [
+        "macOS/Nostromo.xcodeproj/project.pbxproj",
+        "macOS/Nostromo/Data/AppStore.swift",
+        "macOS/Nostromo/Data/DeviceWire.swift",
+        "macOS/Nostromo/UI/TabBarView.swift",
+        "macOS/NostromoTests/DeviceAdminModelTests.swift",
+        "tests/act_wire_golden.rs",
+        "tests/fixtures/act/activity-vocabulary.json",
+    ]
+    # #653 (Rust, docs and tests/fixtures/: the fixtures run all three Swift groups)
+    PR_653_RUST_DOCS_FIXTURES = [
+        "docs/standup-reports.md",
+        "src/data/standup/contract.rs",
+        "src/data/standup/folder.rs",
+        "src/data/standup/mod.rs",
+        "tests/fixtures/standup/README.md",
+        "tests/fixtures/standup/expected.json",
+        "tests/fixtures/standup/wire/day-f12b.json",
+        "tests/standup_contract.rs",
+        "tests/standup_folder.rs",
+        "tests/standup_wire_golden.rs",
+    ]
+    # #633 (one Rust test file)
+    PR_633_RUST_TEST_ONLY = ["tests/run_command.rs"]
+
+    def groups(self, paths):
+        return (mac_needed(paths), kit_needed(paths), ios_needed(paths))
+
+    def test_mac_only_prs_run_only_the_mac_shards(self):
+        for paths in (self.PR_655_MAC_ONLY, self.PR_649_MAC_ONLY):
+            self.assertEqual(self.groups(paths), (True, False, False))
+
+    def test_pr_654_runs_all_three(self):
+        self.assertEqual(self.groups(self.PR_654_ALL), (True, True, True))
+
+    def test_pr_628_and_653_run_all_three_because_of_tests_fixtures(self):
+        self.assertEqual(self.groups(self.PR_628_FIXTURES), (True, True, True))
+        self.assertEqual(self.groups(self.PR_653_RUST_DOCS_FIXTURES), (True, True, True))
+
+    def test_pr_633_runs_none_of_the_three(self):
+        self.assertEqual(self.groups(self.PR_633_RUST_TEST_ONLY), (False, False, False))
+        self.assertIs(code_needed(self.PR_633_RUST_TEST_ONLY), True)
+
+
 class PrefixLookalikeTests(unittest.TestCase):
     def test_docs_lookalike_directories_run_swift(self):
         for path in ["docs-old/x", "docsx/a.md", "docs.md"]:
@@ -995,6 +1191,9 @@ class ParseNulSeparatedTests(unittest.TestCase):
 # CLI: stdin NUL-separated paths -> exactly two lines, `swift=...` then
 # `code=...`, exit 0.
 # ---------------------------------------------------------------------------
+ALL_TRUE = "mac=true\nkit=true\nios=true\ncode=true\n"
+
+
 class InternalErrorFailSafeTests(unittest.TestCase):
     """Any exception inside the classifier must print BOTH gates `true` (run everything), never
     `false`. Nothing on the CLI path raises for ordinary bytes, so the failure is injected."""
@@ -1018,65 +1217,75 @@ class InternalErrorFailSafeTests(unittest.TestCase):
                 status = module.main()
         return status, out.getvalue()
 
-    def test_an_error_while_parsing_prints_both_true(self):
-        self.assertEqual(self.run_main_with_failing("parse_nul_separated"), (0, "swift=true\ncode=true\n"))
+    def test_an_error_while_parsing_prints_all_true(self):
+        self.assertEqual(self.run_main_with_failing("parse_nul_separated"), (0, ALL_TRUE))
 
-    def test_an_error_in_the_swift_gate_prints_both_true(self):
-        self.assertEqual(self.run_main_with_failing("swift_jobs_needed"), (0, "swift=true\ncode=true\n"))
+    def test_an_error_in_any_swift_gate_prints_all_true(self):
+        for name in ("mac_jobs_needed", "kit_jobs_needed", "ios_jobs_needed"):
+            with self.subTest(gate=name):
+                self.assertEqual(self.run_main_with_failing(name), (0, ALL_TRUE))
 
-    def test_an_error_in_the_code_gate_prints_both_true_not_a_half_answer(self):
+    def test_an_error_in_the_code_gate_prints_all_true_not_a_half_answer(self):
         # The swift gate already said `false` for a docs-only change: the error must still turn it back.
-        self.assertEqual(self.run_main_with_failing("code_jobs_needed"), (0, "swift=true\ncode=true\n"))
+        self.assertEqual(self.run_main_with_failing("code_jobs_needed"), (0, ALL_TRUE))
 
 
 class CliTests(unittest.TestCase):
     def assert_cli(self, stdin_bytes, swift, code):
+        """`swift` is one value for mac, kit and ios, or a (mac, kit, ios) tuple."""
+        mac, kit, ios = swift if isinstance(swift, tuple) else (swift,) * 3
         result = run_cli(stdin_bytes)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
         self.assertEqual(
             result.stdout,
-            ("swift=%s\ncode=%s\n" % (swift, code)).encode("ascii"),
+            ("mac=%s\nkit=%s\nios=%s\ncode=%s\n" % (mac, kit, ios, code)).encode("ascii"),
         )
 
-    def test_docs_only_input_prints_both_false(self):
+    def test_docs_only_input_prints_all_false(self):
         self.assert_cli(nul("docs/a.md"), "false", "false")
 
-    def test_docs_and_claude_input_prints_both_false(self):
+    def test_docs_and_claude_input_prints_all_false(self):
         self.assert_cli(nul("docs/a.md", ".claude/notes/n.md"), "false", "false")
 
-    def test_skippable_mix_without_trailing_nul_prints_swift_false_code_true(self):
+    def test_skippable_mix_without_trailing_nul_prints_only_code_true(self):
         # tests/foo.rs and Cargo.lock are not Swift inputs, but they are Rust inputs.
         self.assert_cli(b"docs/a.md\0tests/foo.rs\0Cargo.lock", "false", "true")
 
-    def test_rust_only_input_prints_swift_false_code_true(self):
+    def test_rust_only_input_prints_only_code_true(self):
         self.assert_cli(nul("src/lib.rs", "tests/foo.rs", "Cargo.lock"), "false", "true")
 
-    def test_docs_plus_src_input_prints_swift_false_code_true(self):
+    def test_docs_plus_src_input_prints_only_code_true(self):
         self.assert_cli(nul("docs/a.md", "src/lib.rs"), "false", "true")
 
-    def test_carved_out_doc_input_prints_swift_false_code_true(self):
+    def test_carved_out_doc_input_prints_only_code_true(self):
         self.assert_cli(nul("docs/terminal.md"), "false", "true")
         self.assert_cli(nul("docs/mcp/tools.md", "docs/a.md"), "false", "true")
 
-    def test_mac_app_input_prints_both_true(self):
-        self.assert_cli(nul("macOS/Nostromo/Data/AppStore.swift"), "true", "true")
+    def test_mac_app_input_prints_all_true(self):
+        self.assert_cli(nul("macOS/Nostromo/Data/AppStore.swift"), ("true", "false", "false"), "true")
 
-    def test_docs_plus_fixture_input_prints_both_true(self):
+    def test_docs_plus_fixture_input_prints_all_true(self):
         self.assert_cli(nul("docs/a.md", "tests/fixtures/x.json"), "true", "true")
 
-    def test_mixed_rust_and_swift_input_prints_both_true(self):
-        self.assert_cli(nul("src/lib.rs", "macOS/Nostromo/Data/AppStore.swift"), "true", "true")
+    def test_mixed_rust_and_swift_input_prints_all_true(self):
+        self.assert_cli(nul("src/lib.rs", "macOS/Nostromo/Data/AppStore.swift"), ("true", "false", "false"), "true")
 
-    def test_rename_out_of_macos_into_docs_prints_both_true(self):
-        self.assert_cli(nul("macOS/Nostromo/A.swift", "docs/A.swift"), "true", "true")
+    def test_rename_out_of_macos_into_docs_prints_all_true(self):
+        self.assert_cli(nul("macOS/Nostromo/A.swift", "docs/A.swift"), ("true", "false", "false"), "true")
 
-    def test_empty_stdin_prints_both_true(self):
+    def test_group_specific_inputs(self):
+        self.assert_cli(nul("iOS/Nostromo/Views/ActGrantSheet.swift"), ("false", "false", "true"), "true")
+        self.assert_cli(nul("macOS/Nostromo/UI/X.swift", "iOS/Nostromo/B.swift"), ("true", "false", "true"), "true")
+        self.assert_cli(nul("Shared/NostromoKit/Sources/NostromoKit/Wire.swift"), "true", "true")
+        self.assert_cli(nul("macOS/Nostromo/UI/MotherJobGrouping.swift"), ("true", "true", "false"), "true")
+
+    def test_empty_stdin_prints_all_true(self):
         self.assert_cli(b"", "true", "true")
 
     def test_only_nul_bytes_print_both_true(self):
         self.assert_cli(b"\0\0\0", "true", "true")
 
-    def test_malformed_path_prints_both_true(self):
+    def test_malformed_path_prints_all_true(self):
         self.assert_cli(nul("docs/a.md", "docs/../macOS/A.swift"), "true", "true")
         self.assert_cli(nul("/docs/a.md"), "true", "true")
 
@@ -1087,13 +1296,13 @@ class CliTests(unittest.TestCase):
         # Undecodable bytes in a docs path are just a docs path: nothing odd about it.
         self.assert_cli(b"docs/\xff\xfe.md\0", "false", "false")
 
-    def test_output_is_exactly_two_lines_in_a_fixed_order(self):
+    def test_output_is_exactly_four_lines_in_a_fixed_order(self):
         for stdin_bytes in (nul("docs/a.md"), nul("src/lib.rs"), b"", nul("Makefile")):
             with self.subTest(stdin=stdin_bytes):
                 lines = run_cli(stdin_bytes).stdout.decode("ascii").splitlines()
-                self.assertEqual(len(lines), 2, lines)
-                self.assertRegex(lines[0], r"^swift=(true|false)$")
-                self.assertRegex(lines[1], r"^code=(true|false)$")
+                self.assertEqual(len(lines), 4, lines)
+                for line, name in zip(lines, ("mac", "kit", "ios", "code")):
+                    self.assertRegex(line, r"^%s=(true|false)$" % name)
 
     def test_five_thousand_docs_paths_on_stdin(self):
         data = nul(*[f"docs/generated/page-{i}.md" for i in range(5000)])
@@ -1268,6 +1477,16 @@ def _literal_targets_skippable_area(value):
     return any(value.startswith(d + "/") for d in SKIPPABLE_DIR_NAMES)
 
 
+# Another app area, named as a literal: `macOS`, `iOS` or anything under them. A Swift file in one
+# area reading these means the reading file's own job group must run when that path changes.
+APP_AREA_NAMES = ("macOS", "iOS")
+
+
+def _names_an_app_area(value):
+    value = _without_dot_segments(value)
+    return any(value == a or value.startswith(a + "/") for a in APP_AREA_NAMES)
+
+
 def _without_dot_segments(value):
     """`value` without leading `./` and `../` segments (`"../src/mcp"` from a nested directory is
     still `src/mcp`)."""
@@ -1309,6 +1528,9 @@ def _literal_pieces(value):
 
 def _candidates(value):
     """Concrete repo paths to ask the classifier about for one literal."""
+    if value.rstrip("/") in APP_AREA_NAMES:
+        directory = value.rstrip("/")
+        return [directory, directory + "/x", directory + "/x.swift"]
     if value.endswith("/"):
         directory = value.rstrip("/")
         return [directory, directory + "/x", directory + "/x.rs"]
@@ -1330,9 +1552,9 @@ def derives_repo_root_from_file_path(code):
     return FILE_PATH_ROOT_RE.search(code) is not None or REPO_ROOT_HINT_RE.search(code) is not None
 
 
-def find_directory_walk_literals(code):
-    """Bare "docs" / "tests" / ".claude" literals inside an array literal on a
-    `for ... in [` line: the shape of a directory walk such as
+def find_directory_walk_literals(code, names=WALKED_DIR_NAMES):
+    """Bare "docs" / "tests" / ".claude" literals (or, with `names=APP_AREA_NAMES`, bare "macOS" /
+    "iOS") inside an array literal on a `for ... in [` line: the shape of a directory walk such as
     `for dir in ["macOS/Nostromo", "docs"]`."""
     found = []
     for line in code.splitlines():
@@ -1340,7 +1562,7 @@ def find_directory_walk_literals(code):
             continue
         array_part = line[line.index(" in [") + len(" in ["):]
         for match in STRING_LITERAL_RE.finditer(array_part):
-            if match.group(1) in WALKED_DIR_NAMES:
+            if match.group(1) in names:
                 found.append(match.group(1))
     return found
 
@@ -1357,10 +1579,15 @@ def find_repo_relative_reads(swift_text):
             if _literal_targets_skippable_area(value):
                 reads.append(value)
     reads.extend(find_directory_walk_literals(code))
+    reads.extend(find_directory_walk_literals(code, APP_AREA_NAMES))
+    for match in READ_LITERAL_RE.finditer(code):
+        for value in _literal_pieces(match.group(1)):
+            if _names_an_app_area(value):
+                reads.append(_without_dot_segments(value))
     if derives_repo_root_from_file_path(code):
         for raw in literals:
             for value in _literal_pieces(raw):
-                if _names_a_rust_source(value):
+                if _names_a_rust_source(value) or _names_an_app_area(value):
                     reads.append(_without_dot_segments(value))
     return list(dict.fromkeys(reads))
 
@@ -1379,6 +1606,40 @@ def _violations_for_reads(reads, needed, label):
                     f"{label}: reads {value!r} but classifier treats {candidate!r} as skippable"
                 )
                 break
+    return violations
+
+
+def reading_groups(rel_path):
+    """The job groups that must run for a change to a path read by the Swift file `rel_path`."""
+    if rel_path.startswith("macOS/"):
+        return ("mac",)
+    if rel_path.startswith("iOS/"):
+        return ("ios",)
+    if rel_path.startswith("Shared/NostromoKit/Tests/"):
+        return ("kit",)
+    return ("mac", "kit", "ios")  # the rest of Shared/ is compiled into every target
+
+
+def _group_classifiers():
+    module = _mod()
+    return {
+        "mac": module.mac_jobs_needed,
+        "kit": module.kit_jobs_needed,
+        "ios": module.ios_jobs_needed,
+    }
+
+
+def group_violations(reads, rel_path, classifiers=None):
+    """Reads that one of the reading file's own groups would skip (a drift bug)."""
+    classifiers = classifiers or _group_classifiers()
+    violations = []
+    for value in reads:
+        for candidate in _candidates(value):
+            for group in reading_groups(rel_path):
+                if classifiers[group]([candidate]) is not True:
+                    violations.append(
+                        f"{rel_path}: reads {value} but {group} jobs would be skipped for {candidate}"
+                    )
     return violations
 
 
@@ -1463,6 +1724,122 @@ class SwiftSourcesDoNotReadSkippablePathsTests(unittest.TestCase):
             'let text = try source("src/ipc/protocol.rs")\n'
         )
         self.assertEqual(find_repo_relative_reads(snippet), ["src/ipc/protocol.rs"])
+
+
+class SwiftSourcesDoNotReadPathsTheirOwnGroupSkipsTests(unittest.TestCase):
+    PANE_TEST = "macOS/NostromoTests/PaneContentViewForEachIdentityTests.swift"
+    PERRI = "iOS/Nostromo/Views/PerriView.swift"
+    KIT_TEST = "Shared/NostromoKit/Tests/NostromoKitTests/QueueStateGroupsTests.swift"
+    GROUPING = "macOS/Nostromo/UI/MotherJobGrouping.swift"
+
+    def real_violations(self):
+        violations = []
+        for rel, reads in _real_swift_reads_by_file().items():
+            violations.extend(group_violations(reads, rel))
+        return violations
+
+    def test_no_swift_source_reads_a_path_its_own_job_group_would_skip(self):
+        violations = self.real_violations()
+        self.assertEqual(
+            violations,
+            [],
+            "A Swift file reads a path of another area (or a skippable one) that its own job group "
+            "would skip. Carve the exact file out in scripts/ci_changes.py (_MAC_READS_FROM_IOS, "
+            "_KIT_READS_FROM_APPS, _IOS_READS_FROM_MAC) or stop reading it:\n" + "\n".join(violations),
+        )
+
+    def test_scanner_finds_the_known_cross_area_reads(self):
+        reads = _real_swift_reads_by_file()
+        self.assertIn(self.PERRI, reads[self.PANE_TEST])
+        self.assertIn(self.GROUPING, reads[self.KIT_TEST])
+
+    def test_the_carve_outs_are_what_make_the_real_reads_pass(self):
+        module = _mod()
+        for attr, reader in (("_MAC_READS_FROM_IOS", self.PANE_TEST), ("_KIT_READS_FROM_APPS", self.KIT_TEST)):
+            original = getattr(module, attr)
+            setattr(module, attr, frozenset())
+            try:
+                files = {v.split(": reads ")[0] for v in self.real_violations()}
+            finally:
+                setattr(module, attr, original)
+            self.assertEqual(files, {reader}, attr)
+        self.assertEqual(self.real_violations(), [])
+
+    def test_the_verdict_follows_the_classifier(self):
+        snippet = 'let u = root.appendingPathComponent("iOS/Nostromo/App.swift")\n'
+        reads = find_repo_relative_reads(snippet)
+        never = {"mac": lambda p: False, "kit": lambda p: False, "ios": lambda p: False}
+        always = {"mac": lambda p: True, "kit": lambda p: True, "ios": lambda p: True}
+        label = "macOS/NostromoTests/T.swift"
+        self.assertTrue(group_violations(reads, label, never))
+        self.assertEqual(group_violations(reads, label, always), [])
+
+
+class SwiftCrossAreaReadScannerBitesTests(unittest.TestCase):
+    ROOT = "let root = URL(fileURLWithPath: #filePath)\n"
+    MAC = "macOS/NostromoTests/T.swift"
+    KIT = "Shared/NostromoKit/Tests/NostromoKitTests/T.swift"
+    IOS = "iOS/NostromoTests/T.swift"
+    SHARED = "Shared/NostromoKit/Sources/NostromoKit/X.swift"
+
+    def violations(self, snippet, label):
+        return group_violations(find_repo_relative_reads(snippet), label)
+
+    def test_mac_test_reading_an_ios_file_is_reported(self):
+        snippet = 'let u = root.appendingPathComponent("iOS/Nostromo/App.swift")\n'
+        self.assertEqual(len(self.violations(snippet, self.MAC)), 1)
+
+    def test_mac_test_walking_all_ios_sources_is_reported(self):
+        snippet = self.ROOT + 'all.merge(try Self.sources(under: "iOS", extensions: ["swift"])) { a, _ in a }\n'
+        self.assertTrue(self.violations(snippet, self.MAC))
+
+    def test_mac_test_with_ios_in_a_directory_walk_is_reported(self):
+        self.assertTrue(self.violations('for dir in ["macOS/Nostromo", "iOS"] {\n', self.MAC))
+
+    def test_mac_test_with_root_and_dot_dot_ios_path_is_reported(self):
+        self.assertTrue(self.violations(self.ROOT + 'let p = "../iOS/Nostromo/X.swift"\n', self.MAC))
+
+    def test_mac_test_with_interpolated_ios_path_is_reported(self):
+        self.assertTrue(self.violations(self.ROOT + 'let p = "\\(root.path)/iOS/X.swift"\n', self.MAC))
+
+    def test_kit_test_reading_a_mac_or_ios_file_is_reported(self):
+        self.assertTrue(self.violations(self.ROOT + 'let p = "macOS/Nostromo/Data/AppStore.swift"\n', self.KIT))
+        self.assertTrue(self.violations(self.ROOT + 'let p = "iOS/Nostromo/X.swift"\n', self.KIT))
+
+    def test_ios_test_reading_a_mac_file_is_reported(self):
+        self.assertTrue(self.violations(self.ROOT + 'let p = "macOS/Nostromo/X.swift"\n', self.IOS))
+
+    def test_shared_source_reading_a_mac_file_violates_kit_and_ios(self):
+        found = self.violations(self.ROOT + 'let p = "macOS/x.swift"\n', self.SHARED)
+        self.assertEqual(sorted(v.split(" jobs would")[0].split()[-1] for v in found), ["ios", "kit"])
+
+    def test_reads_inside_the_readers_own_area_are_fine(self):
+        self.assertEqual(self.violations(self.ROOT + 'let p = "macOS/Nostromo/UI/X.swift"\n', self.MAC), [])
+        self.assertEqual(self.violations(self.ROOT + 'let p = "iOS/Nostromo/X.swift"\n', self.IOS), [])
+
+    def test_the_carved_out_files_are_fine_for_their_readers(self):
+        self.assertEqual(
+            self.violations(self.ROOT + 'let p = "iOS/Nostromo/Views/PerriView.swift"\n', self.MAC), [])
+        self.assertEqual(
+            self.violations(self.ROOT + 'let p = "macOS/Nostromo/UI/MotherJobGrouping.swift"\n', self.KIT), [])
+
+    def test_fixtures_and_shared_reads_are_fine_for_every_group(self):
+        for label in (self.MAC, self.KIT, self.IOS):
+            self.assertEqual(self.violations(self.ROOT + 'let p = "tests/fixtures/x.json"\n', label), [])
+            self.assertEqual(self.violations(self.ROOT + 'let p = "Shared/NostromoKit/Package.swift"\n', label), [])
+
+    def test_a_bare_ios_literal_with_no_root_and_no_walk_is_not_a_read(self):
+        snippet = 'XCTAssertTrue(["iOS", "iPadOS"].contains(platform))\n'
+        self.assertEqual(self.violations(snippet, self.MAC), [])
+        self.assertEqual(self.violations(snippet, self.KIT), [])
+
+    def test_macos_text_in_comments_and_prose_is_not_a_read(self):
+        snippet = (
+            self.ROOT
+            + '// reads macOS/Nostromo/X.swift and "iOS/y"\n'
+            + 'let m = "could not find macOS/... above \\(#filePath)"\n'
+        )
+        self.assertEqual(self.violations(snippet, self.KIT), [])
 
 
 class SwiftReadScannerBitesTests(unittest.TestCase):

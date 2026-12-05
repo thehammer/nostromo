@@ -16,7 +16,7 @@ instead; see "Skipping jobs by path" below.
 | `Rust format` | ubuntu-24.04 | `cargo fmt --check` | same | ~15 s |
 | `Rust clippy` | ubuntu-24.04 | `cargo clippy --all-targets -- -D warnings`, then `systemd-analyze verify` on the rendered `dist/systemd/nostromd.service` (the Linux primary's unit) | same; the verify step needs a Linux host with systemd | ~2.5 min |
 | `Rust tests` | ubuntu-24.04 | `cargo nextest run --no-fail-fast` (compiles and links the lib, the bins and every test binary; cargo-nextest pinned, no retries), then `cargo test --doc` as its own step because nextest skips doc tests | same (see `docs/rwx-sandbox.md` for the install) | see "Where the time goes" |
-| `Detect changed paths` | ubuntu-24.04 | `scripts/ci_changes.py` over the PR's changed paths | n/a | ~10 s |
+| `Detect changed paths` | ubuntu-24.04 | `scripts/ci_changes.py` over the PR's changed paths; publishes `mac`, `kit`, `ios` and `code` | n/a | ~10 s |
 | `Python tooling tests` | macos-26 (ubuntu-24.04 on a docs-only PR, where every step is skipped) | `make python-test` (fails on any skip) | `make python-test` | ~4 min |
 | `Mac tests shard 1/3`, `2/3`, `3/3` | macos-26 (x3, parallel) | `make mac-test SHARD=<n>`: one third of the `NostromoTests` classes (~10,450 tests in all, serial inside a shard); shard 1 also runs the compile gate | `make mac-test` (all classes) or `make mac-test SHARD=<n>` | see "Where the time goes" |
 | `Swift tests (Mac app)` | ubuntu-24.04 | **the aggregate of the three Mac shards** (`scripts/ci_mac_aggregate.py`): green only if every shard ran, passed and reported tests, and the total reaches the floor in `macOS/ci/mac-shards.json`. Takes no macOS slot. | n/a | seconds after the last shard |
@@ -124,6 +124,19 @@ covers every simulator architecture.
 
 ### The Swift jobs
 
+- **Three gates.** `mac` gates the shards and the `Swift tests (Mac app)` aggregate, `kit` gates NostromoKit,
+  `ios` gates the iOS build (see "Skipping jobs by path"). A Mac-only PR leaves Kit and iOS on Linux runners
+  with their steps skipped; an iOS-only PR leaves the three shards and Kit on Linux.
+- **Superseded jobs are cancelled, not run.** `Python tooling tests` has a concurrency group
+  (`python-tooling-<event>-<ref>`, `cancel-in-progress` only for `pull_request`), and so does
+  `Launch smoke (advisory)` in `macos-launch-smoke.yml` (`launch-smoke-<event>-<ref>`); before
+  this a superseded push's job still ran to completion. `iOS simulator build` does not start
+  when `Swift tests (NostromoKit)` was *cancelled* (`needs.swift-tests-kit.result != 'cancelled'`),
+  so a newer push does not leave a stale iOS job in the macOS queue. A failed or
+  dispatch-skipped Kit job still lets iOS run. Accepted consequence: if Kit hits its 30-minute
+  timeout and GitHub reports that as `cancelled`, iOS does not run on that head and the
+  required `iOS simulator build` check stays "Expected" until the failed jobs are re-run. That
+  blocks the merge (fails closed); it never passes silently. Runs on `main` are never cancelled.
 - Same pins as the launch smoke: `macos-26` and
   `sudo xcode-select -s /Applications/Xcode_26.4.1.app`. A toolchain bump is a
   diff in `ci.yml`, not an unexplained change.
@@ -225,7 +238,8 @@ The `python-test` gate runs `make python-test` (~20 min serially on a loaded hos
 `timeout_s: 1800` (was 900); it stays `where: any` because the suites need macOS tools
 (`codesign`/`lipo` in `tests/operator_pin`). The `swift-ci` gate runs
 `make ci-remote ONLY=swift` (~24 min) with `timeout_s: 2400` (was 1800). Both previously
-timed out and ended `unavailable`. To reproduce one area by hand use
+timed out and ended `unavailable`. The `swift-ci` gate waits on the PR's own run (it attaches
+instead of dispatching a duplicate), so a gate timeout leaves nothing extra running. To reproduce one area by hand use
 `make ci-remote ONLY=kit|ios|mac`. Mother snapshots `.mother/crew.yml` from a job's base
 ref, so changes apply only to jobs added after they merge.
 
@@ -412,14 +426,70 @@ Swift jobs always start and report success under their real names (next section)
 A `changes` job (`Detect changed paths`) runs `scripts/ci_changes.py` on the
 paths a pull request changes (`git diff -z --no-renames --name-only HEAD^1 HEAD`
 on the merge commit; both sides of a rename are listed) and publishes two
-outputs. Every step after checkout of the gated jobs is conditioned on one of
-them, so a PR that cannot affect a job does none of its work: the job starts,
-reports **success** in seconds under its real name, and skips the rest.
+outputs (`mac`, `kit`, `ios`, `code`; there is no `swift` output any more). Every step after
+checkout of the gated jobs is conditioned on one of them, each Swift job on its own, so a PR that
+cannot affect a job does none of its work: the job starts, reports **success** in seconds under its
+real name, and skips the rest.
 
 | Output | Gates | `false` (skip) only when EVERY changed path is |
 |---|---|---|
-| `swift` | `Mac tests shard 1/3`, `2/3`, `3/3`, `Swift tests (NostromoKit)`, `iOS simulator build` | `docs/**`, `.claude/**`, `src/**`, `build.rs`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, or `tests/**/*.rs` outside `tests/fixtures/` |
+| `mac` | `Mac tests shard 1/3`, `2/3`, `3/3` and the `Swift tests (Mac app)` aggregate | in the base list below, or under `iOS/` except `iOS/Nostromo/Views/PerriView.swift` |
+| `kit` | `Swift tests (NostromoKit)` | in the base list below, or under `macOS/` or `iOS/` except `macOS/Nostromo/UI/MotherJobGrouping.swift` |
+| `ios` | `iOS simulator build` | in the base list below, or under `macOS/` |
 | `code` | `Rust format`, `Rust clippy`, `Rust tests`, `Python tooling tests` | under `docs/` or `.claude/`, except `docs/terminal.md` and `docs/mcp/tools.md` |
+
+The base list, skippable for all three Swift groups: `docs/**`, `.claude/**`, `src/**`, `build.rs`,
+`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, and `tests/**/*.rs` outside `tests/fixtures/`.
+Prefix matching is case-sensitive and needs the slash: `ios/x`, `iOSX/y`, `macOSfoo` and a bare `iOS` are
+unknown paths, so every group runs. `Shared/**`, `tests/fixtures/**`, `tests/**/*.py`, `.github/**`,
+`scripts/**`, `bin/**`, `Makefile`, `README.md` and any unknown path are not skippable for any group.
+
+Why the app areas can be skipped by the other groups: neither Xcode project references anything outside its
+own directory except `../Shared/NostromoKit`, `Shared/NostromoKit/Package.swift` depends only on `../A2UI`
+and a remote package, and the iOS hosted tests read no repo files. The exceptions are the cross-area reads
+in Swift today, kept as exact-path carve-outs in `scripts/ci_changes.py` (`_MAC_READS_FROM_IOS`,
+`_KIT_READS_FROM_APPS`, `_IOS_READS_FROM_MAC`):
+
+- `PaneContentViewForEachIdentityTests` (Mac) reads `iOS/Nostromo/Views/PerriView.swift`;
+- `QueueStateGroupsTests` (Kit) reads `macOS/Nostromo/UI/MotherJobGrouping.swift`;
+- `MotherQuotaGateControlTests.testTheWireVerbQuotaGateAppearsOnlyInTheBrokerClient` used to walk every
+  `iOS/**/*.swift` for the literal `"quota-gate"`. A carve-out for that would make every iOS Swift change run
+  the Mac shards, so the iOS half was ported to `tests/ios_policy/test_ios_no_quota_gate_wire_verb.py`
+  (Python, runs for every iOS change).
+
+**Truth table** (`GroupGateTableTests` in `tests/ci_policy/test_ci_changes.py` asserts mac, kit, ios and code).
+"Swift macOS jobs" counts the shards, Kit and iOS; "All macOS jobs" adds `Python tooling tests` (on whenever
+`code` is true) and `Launch smoke (advisory)` (its own `paths:` filter, unchanged); the number in brackets is
+what the same change ran before this split.
+
+| # | Changed paths | mac | kit | ios | code | Swift macOS jobs | All macOS jobs (before) |
+|---|---|---|---|---|---|---|---|
+| 1 | `macOS/Nostromo/UI/X.swift`, `docs/a.md` | T | F | F | T | 3 | 5 (7) |
+| 2 | `macOS/NostromoTests/XTests.swift`, `macOS/ci/mac-shards.json` | T | F | F | T | 3 | 4 (6) |
+| 3 | `iOS/Nostromo/Views/ActGrantSheet.swift`, `iOS/Nostromo.xcodeproj/project.pbxproj` | F | F | T | T | 1 | 2 (6) |
+| 4 | `macOS/Nostromo/A.swift`, `iOS/Nostromo/B.swift` | T | F | T | T | 4 | 6 (7) |
+| 5 | `Shared/NostromoKit/Sources/NostromoKit/Wire.swift` | T | T | T | T | 5 | 7 (7) |
+| 6 | `src/lib.rs`, `tests/foo.rs` (Rust only) | F | F | F | T | 0 | 1 (1) |
+| 7 | `docs/ci.md` (docs only) | F | F | F | F | 0 | 0 (0) |
+| 8 | `macOS/Nostromo/A.swift`, `src/lib.rs` | T | F | F | T | 3 | 5 (7) |
+| 9 | `iOS/Nostromo/Views/PerriView.swift` | T | F | T | T | 4 | 5 (6) |
+| 10 | `macOS/Nostromo/UI/MotherJobGrouping.swift` | T | T | F | T | 4 | 6 (7) |
+| 11 | `iOS/Nostromo/X.swift`, `tests/fixtures/a.json` | T | T | T | T | 5 | 6 (6) |
+| 12 | `iOS/Nostromo/X.swift`, `tests/ios_policy/test_y.py` | T | T | T | T | 5 | 6 (6) |
+| 13 | `macOS/X.swift` plus `.github/**`, `scripts/**`, `Makefile`, `README.md` or `bin/**` | T | T | T | T | 5 | 6-7 |
+| 14 | rename `macOS/A.swift` to `iOS/A.swift` (both sides listed) | T | F | T | T | 4 | n/a |
+| 15 | empty list | T | T | T | T | 5 | n/a |
+| 16 | malformed or look-alike paths (`macOS/../src/x`, `/abs`, `./macOS/x`, `macOS//x`, `ios/x`, `iOSX/y`) | T | T | T | T | 5 | n/a |
+| 17 | `Shared/A2UI/Package.swift` | T | T | T | T | 5 | 7 |
+| 18 | `iOS/NostromoNotificationService/X.swift` | F | F | T | T | 1 | 2 (6) |
+
+Row 12 is how most real iOS PRs look: they also touch `Shared/` or `tests/ios_policy/`. Treating
+`tests/**/*.py` as skippable is a separate decision and is not part of this change.
+
+`Python tooling tests` and the Python policy suites that scan Swift (`tests/ios_policy`,
+`tests/hit_test_policy`, `tests/state_path_policy`, `tests/mac_shards`, `tests/ci_policy`) are gated by `code`,
+not by the Swift gates. They run on macos-26 whenever any non-docs path changes, so this split does not
+affect them.
 
 What each PR shape runs:
 
@@ -427,9 +497,11 @@ What each PR shape runs:
 |---|---|---|---|---|
 | `docs/**`, `.claude/**` (not the two docs below) | skipped | skipped | skipped | seconds |
 | `docs/terminal.md` or `docs/mcp/tools.md` | skipped | runs (Rust tests read them) | runs | Rust |
+| only `macOS/**` (plus docs) | Mac shards only (Kit and iOS on Linux, steps skipped) | runs | runs | Mac shards (~22 min) |
+| only `iOS/**` (plus docs, no `tests/**/*.py`, no `Shared/`) | iOS only (shards and Kit on Linux) | runs | runs | iOS (~9 min) |
 | `src/**`, `tests/*.rs`, `Cargo.*`, `rust-toolchain.toml`, `build.rs` (with or without docs) | skipped | runs | runs | Rust (~17 min) |
 | the same plus `tests/fixtures/**` | runs | runs | runs | Mac shards (~22 min) |
-| anything under `macOS/`, `iOS/`, `Shared/`, `.github/`, `scripts/`, `bin/`, `Makefile`, `README.md`, an unknown path, or a mix of Rust and any of those | runs | runs | runs | Mac shards (~22 min) |
+| anything under `Shared/`, `.github/`, `scripts/`, `bin/`, `Makefile`, `README.md`, an unknown path, or a mix of Rust and any of those | runs | runs | runs | Mac shards (~22 min) |
 | a push to `main`, or a dispatch | runs | runs | runs | n/a |
 
 Not skipped by anything, ever: `Detect changed paths` itself, the `Build & Lint` and
@@ -448,7 +520,7 @@ script or fixture change) the Mac shards stay the long pole; shortening Rust fur
 those until the shards get shorter.
 
 **Runner choice.** `Mac tests shard N/3`, `Swift tests (NostromoKit)` and `iOS simulator build` pick their
-runner from `swift`: `runs-on: ${{ needs.changes.outputs.swift == 'true' && 'macos-26' || 'ubuntu-24.04' }}`.
+runner from their own output (`mac`, `kit`, `ios`): `runs-on: ${{ needs.changes.outputs.<own> == 'true' && 'macos-26' || 'ubuntu-24.04' }}`.
 `Python tooling tests` (macOS: it needs BSD `ps`, `codesign`/`lipo` and the Swift-tree scanning tests) uses
 the same switch on `code`. A skipped job therefore runs on Linux and never waits for a macOS slot to do
 nothing. Measured 2026-11-23, during a GitHub macOS capacity shortage: docs-only PRs #521 and #522 queued 40-49
@@ -459,8 +531,10 @@ The Rust parts were already on `ubuntu-24.04`. There is no job-level `if:` (the 
 It is default-run, not default-skip. A gate skips its jobs **only if every changed path** is on its allow-list.
 Everything else runs them: any unknown or new path, an empty or unreadable diff, a path with `..`, an empty
 segment, a leading `/` or `./`, or a backslash, and any non-PR event (pushes to `main`, dispatches). Any
-classifier error prints `swift=true` and `code=true`, and the workflow step takes a gate as `false` only from an
-exact `swift=false` / `code=false` line, so a missing or garbled line also means "run".
+classifier error prints `mac=true`, `kit=true`, `ios=true` and `code=true` (exactly four lines, in that order), and
+the workflow step takes a gate as `false` only from its own exact `<name>=false` line, so a missing, garbled or
+old-format (`swift=false`) line also means "run". Pushes to `main` and dispatches keep every output `true`, so
+the post-merge run on `main` is the safety net for a wrong skip.
 
 **Why `src/**` is skippable for Swift.** Six Swift tests used to read Rust sources, which is why
 `src/**` was not skippable: `ActivityStreamModelDriftGuardTests` (`src/activity/store.rs`),
@@ -502,7 +576,12 @@ required they stay "Expected" and block the PR, which is the safe direction.
 
 Drift guards, all in `tests/ci_policy/test_ci_changes.py`: the Swift sources are scanned for repo-relative
 reads (`appendingPathComponent("src/...")`, `tests/...`, `docs/...`, a `"src"` in a directory walk, a
-`sources(under: "src/mcp")` helper) and the test fails if one falls under the `swift` skip list; the Rust
+`sources(under: "src/mcp")` helper) and the test fails if one falls under the Swift skip list; each read is
+also judged by the reading file's own group (`macOS/**` is `mac`, `iOS/**` is `ios`,
+`Shared/NostromoKit/Tests/**` is `kit`, other `Shared/**` all three), including reads of another app area
+(`"macOS/..."`, `"iOS/..."`, a bare `"iOS"` in a directory walk, or any such literal in a file whose root comes from
+`#filePath`): such a read fails unless the exact path is a carve-out, and a vacuity test proves the scan sees both
+known cross-area reads and that removing either carve-out makes the real-tree check fail; the Rust
 tests and `src/` are scanned for reads of `docs/` and `.claude/` (`include_str!`, `CARGO_MANIFEST_DIR`
 joins, relative reads) and the test fails if one falls under the `code` skip list. If a test starts
 reading a new file, that test fails until the file is carved out in `scripts/ci_changes.py`.
@@ -518,15 +597,47 @@ display state of the machine you are working on).
 make ci-remote                          # current branch, every job
 make ci-remote ONLY=kit                 # only Swift tests (NostromoKit)
 make ci-remote BRANCH=feature/x ONLY=mac
-make ci-remote RUN=<run id>             # attach to an existing run (e.g. a PR's CI run); no dispatch
+make ci-remote RUN=<run id>             # attach to an existing run (e.g. a PR's own run); no dispatch
+make ci-remote DISPATCH=1               # force a fresh dispatch run even if the PR has one
 ```
 
-It dispatches the run, waits (default timeout 50 min), prints one line per job
+**Attach first, dispatch only when there is no PR.** A pushed head that belongs to a PR
+already has a `pull_request` run, and every duplicate dispatch holds up to five macOS
+slots. So by default `ci_remote.py`:
+
+1. cancels *superseded dispatch runs*: queued or in-progress `workflow_dispatch` runs of
+   the same branch whose head is no longer the pushed head. It never touches `main`,
+   another branch, a `pull_request` or `push` run, or a run of the current head, and a
+   failed cancel only warns. (The same rule GitHub applies to PR runs through
+   `cancel-in-progress`: a run for a commit that is no longer the branch head cannot gate a
+   merge.)
+2. attaches to the newest `pull_request` run for the pushed head (no dispatch). It never
+   cancels or re-runs that run. If it was cancelled and the head is unchanged it exits 3
+   with `gh run rerun <id>`; if the branch moved on it says so and exits 3.
+3. with an open PR into `main` but no run yet, waits up to `--pr-run-wait-s` (default 180)
+   for the run to appear. If it does not, exit 3 (never a duplicate dispatch), or exit 2 when
+   the PR is `CONFLICTING` (GitHub runs no `pull_request` checks until it is rebased).
+4. with no open PR into `main`, attaches to an in-flight dispatch run of the same head,
+   else dispatches as before.
+
+`DISPATCH=1` skips 2-4. `RUN=<id>` makes no run-list, PR or cancel calls.
+
+**`ONLY=` filters the verdict.** Whatever run it waited on, only the jobs of the selected
+group count (plus `Detect changed paths`: if that fails every gated job is skipped, and that
+must not read as green). The rest print one line, e.g.
+`Outside ONLY=swift: 1 failed (Rust tests) - not counted`. On a `pull_request` run a
+selected job that concluded `skipped` counts as failed (the Swift and Python jobs are never
+job-level skipped there, so a skip means a `needs` failed). A completed run holding none of
+the selected jobs exits 3. If the run was cancelled because the branch moved on, the exit
+is 3 with `<branch> moved on to <sha>; run <id> was cancelled as superseded - nothing failed`.
+
+It waits for the run (default timeout 50 min), prints one line per job
 state change, and on failure prints `FAILED <job>: <test or error>` lines parsed
 from the failed-step logs (XCTest, Swift Testing, cargo test, rustc/clippy,
 Swift compiler, Python unittest; a failed job with no recognised line gets its
 last 30 log lines tagged `[unparsed]`). Exit codes: 0 green, 1 a job failed,
-2 could not start, 3 timed out or run not found. It never cancels a run; on a
+2 could not start, 3 timed out, run not found, PR run cancelled or missing, selected jobs
+absent, or superseded. It never cancels a run of the current head; on a
 timeout or Ctrl-C it prints `make ci-remote RUN=<id>` to reattach. The Mac tests run
 as three shard jobs; their failures are attributed as
 `FAILED Swift tests (Mac app) / shard 2: <test>` (`... (dispatch) / shard 2` on a dispatch).
@@ -544,7 +655,7 @@ own `permissions:` stay `contents: read`).
 | `all` (default) | every job |
 | `rust` | `Build & Lint` and its three parts (`Rust format`, `Rust clippy`, `Rust tests`) |
 | `python` | `Python tooling tests` |
-| `swift` | `Swift tests (Mac app)` (and its three shards), `Swift tests (NostromoKit)`, `iOS simulator build` |
+| `swift` | `Swift tests (Mac app)` (and its three shards), `Swift tests (NostromoKit)`, `iOS simulator build` (a dispatch never path-gates them: `ONLY` alone selects) |
 | `mac` | `Swift tests (Mac app)` (and its three shards) |
 | `kit` | `Swift tests (NostromoKit)` |
 | `ios` | `iOS simulator build` (compile and the hosted L5 tests) |
@@ -622,6 +733,8 @@ actually running.
 
 ### When it runs
 
+- A newer push to a PR cancels the superseded run's smoke job (concurrency group
+  `launch-smoke-<event>-<ref>`, `cancel-in-progress` only for `pull_request`).
 - On every pull request against `main`, and on every push to `main`, whose
   diff touches a path the app's launch behavior could depend on:
   - `macOS/Nostromo/**`, `macOS/Nostromo.xcodeproj/**` — the app itself
