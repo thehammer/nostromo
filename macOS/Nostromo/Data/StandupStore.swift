@@ -8,10 +8,15 @@ final class StandupStore: ObservableObject {
     /// The `welcome.features` entry of a daemon that sends stand-up reports.
     static let featureName = "standup_reports_v1"
 
+    /// The `welcome.features` entry of a daemon that can send a stand-up item to an agent.
+    static let sendFeatureName = "standup_send_v1"
+
     /// The latest `standup_state`, nil until the first frame arrives.
     @Published private(set) var state: StandupState?
     /// Whether the connected daemon advertises `standup_reports_v1`.
     @Published var featureAvailable = true
+    /// Whether the connected daemon advertises `standup_send_v1` (read at connect).
+    @Published var sendAvailable = false
     /// Days fetched with `requestDay`, by date.
     @Published private(set) var daysByDate: [String: StandupDay] = [:]
 
