@@ -498,6 +498,17 @@ impl DeviceRegistry {
         self.epoch.subscribe()
     }
 
+    /// Is there at least one record that is not revoked (a phone, an iPad or
+    /// a satellite)?
+    pub fn has_active_device(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .devices
+            .iter()
+            .any(|d| d.active())
+    }
+
     /// Resolve a bearer token. Compares against every record's hash.
     pub fn validate(&self, token: &str) -> TokenCheck {
         let hash = hash_token(token);
@@ -1263,6 +1274,18 @@ mod tests {
             hex,
             "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
         );
+    }
+
+    #[test]
+    fn has_active_device_ignores_revoked_records() {
+        let (_d, reg) = registry();
+        assert!(!reg.has_active_device());
+        let r = reg
+            .redeem("iPhone", DeviceKind::Iphone, None, None)
+            .unwrap();
+        assert!(reg.has_active_device());
+        reg.revoke(&r.device_id, RevokedBy::Operator).unwrap();
+        assert!(!reg.has_active_device());
     }
 
     #[test]

@@ -23,7 +23,7 @@ final class SettingsPanelTests: XCTestCase {
     }
 
     func testTheSectionsAreKeyboardThenAppearance() {
-        XCTAssertEqual(SettingsWindowController.makeSections().map(\.label), ["Keyboard", "Appearance"])
+        XCTAssertEqual(SettingsWindowController.makeSections().map(\.label), ["Keyboard", "Appearance", "Daemon"])
     }
 }
 

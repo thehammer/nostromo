@@ -162,6 +162,12 @@ struct FocusCreatedMeta: Decodable {
     }
 }
 
+struct KeepAwakeGetFrame: Encodable { let type = "keep_awake_get" }
+struct KeepAwakeSetFrame: Encodable {
+    let type = "keep_awake_set"
+    let enabled: Bool
+}
+
 // MARK: - ServerMsg (inbound)
 
 enum ServerMsg {
@@ -173,6 +179,8 @@ enum ServerMsg {
     case motherAnnotations([String: MotherJobAnnotation])
     /// The notice switches and each focus's notice state (`mother_notice_state`).
     case motherNoticeState(MotherNoticeStateWire)
+    /// This Mac's keep-awake state (`keep_awake_state`), local only.
+    case keepAwakeState(KeepAwakeState)
     case motherStatusline(MotherStatus)
     case motherPeek(MotherPeekPayload)
     case pong
@@ -1353,6 +1361,26 @@ class NostromodClient {
              type: "mother_notice_settings_set")
     }
 
+    // MARK: - Keep-awake switch
+
+    /// The `welcome.features` entry that says the daemon serves the keep-awake verbs.
+    static let keepAwakeFeature = "keep_awake_v1"
+
+    /// Does a daemon that advertised `features` serve the keep-awake verbs?
+    static func supportsKeepAwake(features: [String]?) -> Bool {
+        features?.contains(keepAwakeFeature) == true
+    }
+
+    /// Ask for the keep-awake state; answered with `ServerMsg.keepAwakeState`.
+    func sendKeepAwakeGet() {
+        send(KeepAwakeGetFrame(), type: "keep_awake_get")
+    }
+
+    /// Turn keep-awake on or off. The daemon writes `config.toml`, applies it and answers with the state.
+    func sendKeepAwakeSet(enabled: Bool) {
+        send(KeepAwakeSetFrame(enabled: enabled), type: "keep_awake_set")
+    }
+
     // MARK: - Background task commands
 
     /// Stop a background task; answered with `ServerMsg.sessionTaskStopResult`.
@@ -2322,6 +2350,10 @@ class NostromodClient {
             // Jobs are sourced from the broker. This frame is read lightly, for `jobs[].id` and
             // `jobs[].nostromo` only: a full decode trips on the fractional-seconds dates.
             return .motherAnnotations(Self.motherAnnotations(from: json))
+
+        case "keep_awake_state":
+            if let state = KeepAwakeState.decode(frame: json) { return .keepAwakeState(state) }
+            log.error("failed to decode keep_awake_state")
 
         case "mother_notice_state":
             if let state = MotherNoticeStateWire.decode(from: json) { return .motherNoticeState(state) }

@@ -197,6 +197,10 @@ pub struct McpSharedState {
     /// Live Perri PR queue snapshot.
     pub perri_queue_rx: watch::Receiver<Option<PrQueueSnapshot>>,
 
+    /// The keep-awake service (macOS power assertion), when the daemon runs one.
+    /// `nostromo.get_daemon_diagnostics` reports its state.
+    pub keep_awake: Option<crate::data::keep_awake::KeepAwakeHandle>,
+
     /// Live per-focus PR-under-review snapshots (W7 — D6).
     ///
     /// Read it through [`McpSharedState::pr_for`], never by indexing directly:
@@ -313,6 +317,7 @@ impl McpSharedState {
             views_meta: Arc::new(RwLock::new(Vec::new())),
             ptys: Arc::new(RwLock::new(HashMap::new())),
             perri_queue_rx,
+            keep_awake: None,
             perri_pr_rx,
             perri_pr_tx: None,
             fred_mailbox_rx,

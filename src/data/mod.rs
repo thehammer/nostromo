@@ -21,6 +21,7 @@ pub mod google_detail;
 pub mod google_mailbox;
 pub mod graph_client;
 pub mod http_backoff;
+pub mod keep_awake;
 pub mod perri_current_pr;
 pub mod perri_pr;
 pub mod perri_pr_native;
