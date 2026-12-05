@@ -126,6 +126,7 @@ enum StandupAction: Equatable {
     case openMarkdown(path: String)
     case backToToday
     case showToday
+    case tryAgain
 }
 
 /// What the report view shows for one state: pure, so it is easy to test.
@@ -151,11 +152,12 @@ struct StandupPresentation: Equatable {
         case .openMarkdown:  return "Open the Markdown file"
         case .backToToday:   return "Back to today"
         case .showToday:     return "Show"
+        case .tryAgain:      return "Try again"
         }
     }
 
     static func make(state: StandupState?, featureAvailable: Bool, olderDay: StandupDay?, olderDate: String?,
-                     latestDigestWhenOpened: String?) -> StandupPresentation {
+                     latestDigestWhenOpened: String?, olderFailed: Bool = false) -> StandupPresentation {
         var p = StandupPresentation()
         guard featureAvailable else {
             p.messages = ["This Nostromo daemon does not provide stand-up reports yet; update it."]
@@ -192,6 +194,9 @@ struct StandupPresentation: Equatable {
             } else {
                 p.banner = banner(olderDate)
                 switch olderDay?.outcome {
+                case nil where olderFailed:
+                    p.messages = ["That day's report could not be loaded."]
+                    p.actions = [.backToToday, .tryAgain]
                 case nil:           p.messages = ["Loading \(olderDate)…"]
                 case .skipped?:     p.messages = ["No report that day (skipped)."]
                 case .failed?:      p.messages = ["That day's report failed."]
@@ -665,6 +670,8 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
     var opener: (WorkOpenTarget) -> Void = WorkDetailView.openWithWorkspace
     /// A date was chosen that is not the latest: the store should fetch it (it ignores repeats).
     var onRequestDay: ((String) -> Void)?
+    /// Whether the fetch of a date failed (the store's `requestFailed`).
+    var failureProvider: (String) -> Bool = { _ in false }
     /// ⌘+ or ⌘− changed the text size (the surface remembers it).
     var onTextScaleChange: ((Double) -> Void)?
     /// Where Copy writes. Replaceable so tests never touch the real pasteboard.
@@ -1023,6 +1030,13 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
     var stateButtonTitles: [String] {
         stateBox.isHidden ? [] : stateBox.arrangedSubviews.compactMap { ($0 as? NSButton)?.title }
     }
+    /// Press the state area's button titled `title` (tests). False when there is none.
+    @discardableResult
+    func pressStateButton(titled title: String) -> Bool {
+        guard let button = stateActions.keys.first(where: { $0.title == title }) else { return false }
+        perform(stateActions[button])
+        return true
+    }
     var isTreeVisible: Bool { !scroll.isHidden }
     var scrollView: NSScrollView { scroll }
     var expandAllControl: NSButton { expandAllButton }
@@ -1240,7 +1254,8 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
             dayProvider(date) ?? (olderDayOverride?.date == date ? olderDayOverride : nil)
         }
         let p = StandupPresentation.make(state: state, featureAvailable: featureAvailable, olderDay: older,
-                                         olderDate: shownOlderDate, latestDigestWhenOpened: latestDigestWhenOpened)
+                                         olderDate: shownOlderDate, latestDigestWhenOpened: latestDigestWhenOpened,
+                                         olderFailed: shownOlderDate.map(failureProvider) ?? false)
         presentation = p
 
         renderBanner(p.banner)
@@ -1347,6 +1362,9 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
             openMarkdown(path: path)
         case .backToToday, .showToday:
             showLatest()
+        case .tryAgain:
+            if let date = shownOlderDate { onRequestDay?(date) }
+            render()
         case nil:
             break
         }

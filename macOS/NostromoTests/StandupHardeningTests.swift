@@ -530,3 +530,155 @@ final class StandupLinkAndPathPolicyTests: XCTestCase {
         }
     }
 }
+
+// MARK: - A day that could not be fetched
+
+final class StandupDayFailureTests: XCTestCase {
+    private typealias F = StandupFixtures
+    private final class Sent { var frames: [StandupDayRequestFrame] = [] }
+
+    private let failureLine = "That day's report could not be loaded."
+
+    private struct Rig {
+        let surface: TeriSurfaceView
+        let store: StandupStore
+        let sent: Sent
+        var view: StandupReportView { surface.standupView }
+    }
+
+    private var suites: [String] = []
+
+    override func tearDown() {
+        for name in suites { UserDefaults(suiteName: name)?.removePersistentDomain(forName: name) }
+        suites.removeAll()
+        super.tearDown()
+    }
+
+    private func makeRig(timeout: TimeInterval? = nil) throws -> Rig {
+        let store = StandupStore()
+        if let timeout { store.requestTimeout = timeout }
+        let sent = Sent()
+        store.sendFrame = { sent.frames.append($0) }
+        let frame = try F.editState(try F.json("state-f1-today")) {
+            $0["days"] = [["date": "2026-12-02", "outcome": "ok", "has_json": true, "has_md": false, "item_count": 14],
+                          ["date": "2026-12-01", "outcome": "ok", "has_json": true, "has_md": false, "item_count": 9]]
+        }
+        store.apply(state: try F.decodeState(frame))
+        let name = "nostromo.tests.standupFailure.\(UUID().uuidString)"
+        suites.append(name)
+        let window = makeRigWindow(self, size: NSSize(width: 1000, height: 700))
+        let surface = TeriSurfaceView(store: WorkStore(), standup: store, defaults: UserDefaults(suiteName: name)!,
+                                      center: NotificationCenter(), scheduler: .main)
+        surface.frame = window.contentView!.bounds
+        window.contentView!.addSubview(surface)
+        surface.layoutSubtreeIfNeeded()
+        surface.select(.standup)
+        XCTAssertTrue(waitUntil { surface.standupView.isTreeVisible })
+        surface.standupView.chooseDate("2026-12-01")
+        XCTAssertTrue(waitUntil { surface.standupView.stateTexts == ["Loading 2026-12-01…"] })
+        XCTAssertEqual(sent.frames.count, 1)
+        return Rig(surface: surface, store: store, sent: sent)
+    }
+
+    private func assertFailureLine(_ rig: Rig, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(waitUntil { rig.view.stateTexts == [self.failureLine] },
+                      "shows \(rig.view.stateTexts)", file: file, line: line)
+        XCTAssertEqual(rig.view.stateButtonTitles, ["Back to today", "Try again"], file: file, line: line)
+        XCTAssertFalse(rig.view.stateTexts.contains { $0.hasPrefix("Loading") }, file: file, line: line)
+    }
+
+    func testAnErrorReplyEndsInTheFailureLine() throws {
+        let rig = try makeRig()
+        rig.store.resolve(day: nil, requestId: rig.sent.frames[0].requestId)   // unknown_item or an undecodable reply
+        assertFailureLine(rig)
+    }
+
+    func testAConnectionLossWhileWaitingEndsInTheFailureLine() throws {
+        let rig = try makeRig()
+        rig.store.connectionLost()
+        assertFailureLine(rig)
+    }
+
+    func testNoReplyInTimeEndsInTheFailureLine() throws {
+        let rig = try makeRig(timeout: 0.3)
+        assertFailureLine(rig)   // nothing ever answers
+    }
+
+    func testTryAgainSendsExactlyOneRequestAndNothingMoreWhileItIsPending() throws {
+        let rig = try makeRig()
+        rig.store.resolve(day: nil, requestId: rig.sent.frames[0].requestId)
+        assertFailureLine(rig)
+
+        XCTAssertTrue(rig.view.pressStateButton(titled: "Try again"))
+        settle(0.2)
+
+        XCTAssertEqual(rig.sent.frames.map(\.date), ["2026-12-01", "2026-12-01"])
+        XCTAssertEqual(rig.view.stateTexts, ["Loading 2026-12-01…"])
+    }
+
+    func testBackToTodayReturnsToTheLatestReport() throws {
+        let rig = try makeRig()
+        rig.store.resolve(day: nil, requestId: rig.sent.frames[0].requestId)
+        assertFailureLine(rig)
+
+        XCTAssertTrue(rig.view.pressStateButton(titled: "Back to today"))
+
+        XCTAssertTrue(waitUntil { rig.view.isTreeVisible })
+        XCTAssertEqual(rig.view.shownDate, "2026-12-02")
+        XCTAssertEqual(rig.sent.frames.count, 1)
+    }
+
+    func testPresentationShowsLoadingUnlessTheFetchFailed() throws {
+        let state = try F.state("state-f1-today")
+        let loading = StandupPresentation.make(state: state, featureAvailable: true, olderDay: nil,
+                                               olderDate: "2026-12-01", latestDigestWhenOpened: nil)
+        XCTAssertEqual(loading.messages, ["Loading 2026-12-01…"])
+        let failed = StandupPresentation.make(state: state, featureAvailable: true, olderDay: nil,
+                                              olderDate: "2026-12-01", latestDigestWhenOpened: nil, olderFailed: true)
+        XCTAssertEqual(failed.messages, [failureLine])
+        XCTAssertEqual(failed.actions, [.backToToday, .tryAgain])
+    }
+}
+
+// MARK: - Send to agent: a person's press only
+
+final class StandupSendPressTests: RunCommandTestCase {
+    private typealias F = StandupFixtures
+
+    private func makeDetail() throws -> (detail: StandupDetailView, window: NSWindow) {
+        let state = try F.state("state-f1-today")
+        func items(_ sections: [StandupSection]) -> [StandupItem] { sections.flatMap { $0.items + items($0.sections) } }
+        let item = try XCTUnwrap(items(state.latest?.report?.sections ?? []).first)
+        let window = makeHostWindow()
+        let detail = StandupDetailView()
+        detail.frame = NSRect(x: 0, y: 0, width: 400, height: 300)
+        window.contentView!.addSubview(detail)
+        detail.show(.item(item), day: state.latest, jiraHost: nil, canSend: true)
+        detail.layoutSubtreeIfNeeded()
+        return (detail, window)
+    }
+
+    private final class Log { var ids: [String] = [] }
+
+    func testARealClickSends() throws {
+        let rig = try makeDetail()
+        let log = Log()
+        rig.detail.onSendToAgent = { log.ids.append($0) }
+        rig.detail.permit = { HumanGesture.permit($1, control: $0, voiceOverEnabled: { false }, allowsSynthetic: { false }) }
+
+        personClicks(rig.detail.sendControl)
+
+        XCTAssertEqual(log.ids.count, 1)
+    }
+
+    func testAnAccessibilityPressAfterAFreshRealKeyEventSendsNothing() throws {
+        let rig = try makeDetail()
+        let log = Log()
+        rig.detail.onSendToAgent = { log.ids.append($0) }
+        rig.detail.permit = { HumanGesture.permit($1, control: $0, voiceOverEnabled: { false }, allowsSynthetic: { false }) }
+
+        pressThroughAccessibility(rig.detail.sendControl, recentEvent: RunEvents.humanKey(in: rig.window))
+
+        XCTAssertTrue(log.ids.isEmpty)
+    }
+}

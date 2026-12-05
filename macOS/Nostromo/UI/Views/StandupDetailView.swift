@@ -22,7 +22,13 @@ final class StandupDetailView: NSView {
     private let textView = NSTextView()
     private let scroll = NSScrollView()
     private let openButton = NSPopUpButton(frame: .zero, pullsDown: true)
-    private let sendButton = NSButton(title: WorkDetailView.sendTitle, target: nil, action: nil)
+    private let sendButton: PersonPressButton = {
+        let button = PersonPressButton(frame: .zero)
+        button.title = WorkDetailView.sendTitle
+        return button
+    }()
+    /// Whether a press is a person's own (`HumanGesture`): an Accessibility press or a programmatic click is not.
+    var permit: (NSView, NSEvent?) -> HumanGestureVerdict = { HumanGesture.permit($1, control: $0) }
     private var shownDay: StandupDay?
     private var jiraHost: String?
     private var canSend = false
@@ -73,8 +79,11 @@ final class StandupDetailView: NSView {
         updateSendButton()
     }
 
-    /// Press the button (tests).
-    func pressSend() { sendPressed() }
+    /// Press the button's action without the gesture gate (tests).
+    func pressSend() { send() }
+
+    /// The Send button itself (tests).
+    var sendControl: PersonPressButton { sendButton }
 
     private func updateSendButton() {
         sendButton.isHidden = !canSend
@@ -82,6 +91,11 @@ final class StandupDetailView: NSView {
     }
 
     @objc private func sendPressed() {
+        guard case .human = permit(sendButton, sendButton.pressEvent) else { return }
+        send()
+    }
+
+    private func send() {
         guard let id = sendItemId else { return }
         onSendToAgent?(id)
     }

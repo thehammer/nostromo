@@ -43,6 +43,8 @@ enum ShortcutCatalog {
         let card = "On an approval card"
         let teri = "In the Teri focus"
         let standup = "In the Stand-up tab's report"
+        let standupTab = "In the Stand-up tab"
+        let standupScope = "Works while the Stand-up tab is selected and the keyboard is not in a text field."
         let prs = "In My PRs"
         let newFocus = "In the New Focus sheet"
         let staging = "In the staged-commands drawer"
@@ -87,6 +89,14 @@ enum ShortcutCatalog {
                   shadows: TranscriptViewMenu.allActivityTitle),
             entry(standup, left, [cmd, option], "Collapse all (sections open, items closed)", "TeriStandupTab.swift",
                   shadows: TranscriptViewMenu.focusTitle),
+            entry(standupTab, "[", cmd, "Show the previous (older) day's report. \(standupScope)", "TeriStandupTab.swift"),
+            entry(standupTab, "]", cmd, "Show the next (newer) day's report. \(standupScope)", "TeriStandupTab.swift"),
+            entry(standupTab, "+", cmd, "Larger text. \(standupScope)", "TeriStandupTab.swift"),
+            entry(standupTab, "=", cmd, "Larger text (⌘+ does too). \(standupScope)", "TeriStandupTab.swift"),
+            entry(standupTab, "-", cmd, "Smaller text. \(standupScope)", "TeriStandupTab.swift"),
+            entry(standupTab, "c", cmd, "Copy Item / Section: the selected row, in the report's copy format. \(standupScope)",
+                  "TeriStandupTab.swift",
+                  shadows: "Copy"),
 
             entry(prs, "o", cmd, "Open the selected PR on GitHub", "AuthoredPrsOverviewView.swift"),
             entry(prs, "r", cmd, "Refresh now", "AuthoredPrsOverviewView.swift"),

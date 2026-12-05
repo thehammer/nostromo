@@ -609,6 +609,7 @@ final class TeriSurfaceView: NSView {
         standupView.restore(collapsedPaths: remembered.collapsedSectionPaths ?? [],
                             expansion: remembered.expandedItems, selectedPath: remembered.selectedPath)
         standupView.dayProvider = { [weak self] date in self?.standup.daysByDate[date] }
+        standupView.failureProvider = { [weak self] date in self?.standup.requestFailed(date: date) ?? false }
         let scale = TeriStandupTab.snappedTextScale(viewState.state.standupTextScale)
         standupView.setTextScale(scale)
         standupDetail.textScale = scale

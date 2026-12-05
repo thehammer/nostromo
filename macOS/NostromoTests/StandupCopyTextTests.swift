@@ -77,6 +77,15 @@ final class StandupCopyTextTests: XCTestCase {
         }
     }
 
+    func testCopyKeepsTheModelsRawStringsEvenWhenTheyHoldInvisibleCharacters() throws {
+        let headline = "Head\u{202E}line\u{200B}end"
+        let detail = "de\u{202E}tail\u{200B}text"
+        let text = try copy { $0["headline"] = headline; $0["details"] = [["text": detail]] }
+        XCTAssertEqual(Data(text.utf8), Data("\(headline)\n- \(detail)".utf8))
+        XCTAssertTrue(text.unicodeScalars.contains("\u{202E}"))
+        XCTAssertTrue(text.unicodeScalars.contains("\u{200B}"))
+    }
+
     // MARK: Flags
 
     private func copy(ofItem id: String = "ops-1", edit: @escaping (inout F.JSON) -> Void) throws -> String {
