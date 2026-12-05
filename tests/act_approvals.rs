@@ -1062,3 +1062,113 @@ async fn a_switch_that_cannot_be_saved_applies_nothing() {
     assert_eq!(state_of(&reply), (false, Some(E::SaveFailed)));
     assert!(!switch.enabled(), "nothing was applied");
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// a satellite cannot push a card past the primary's checks
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn a_card_a_satellite_sends_anyway_is_dropped_unless_the_requester_may_have_it() {
+    let primary = Rig::new().await;
+    let mut kobe = raw_sat(&primary, "kobe", Egress::Personal).await;
+    // The raw satellite publishes the focus so an attach is routed to it.
+    let meta: nostromo::ipc::protocol::FocusMeta = serde_json::from_value(json!({
+        "tag": TAG, "display_name": "d", "agent_name": "cody", "is_built_in": false,
+    }))
+    .unwrap();
+    kobe.send(&UplinkFrame::Publish {
+        msg: ServerMsg::FocusCreated {
+            meta,
+            host: Some("kobe".into()),
+        },
+    })
+    .await;
+    // A watch-tier phone asks for cards on that focus.
+    let minted = primary.mint_device("Watch phone");
+    let mut phone = primary.device(&minted.token, &[], vec![]).await;
+    Rig::wait_until("the focus to be published", || {
+        primary.hub.router().is_connected("kobe")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    phone
+        .send(&ClientMsg::SessionAttach {
+            tag: TAG.into(),
+            host: Some("kobe".into()),
+            approval_cards: true,
+        })
+        .await;
+    let request = kobe
+        .next("the routed attach", |f| f["uplink"] == "request")
+        .await;
+    let id = request["id"].as_str().unwrap().to_string();
+    // The satellite answers with a card and an approvals gate regardless.
+    let card = nostromo::approvals::device::card_for(
+        DeviceKind::Iphone,
+        &serde_json::from_value::<ApprovalRequestWire>(json!({
+            "request_id": "r1", "tag": TAG, "tool_use_id": "t1", "agent": {"name": "Cody"},
+            "tool_name": "Bash", "display_name": "Bash", "tool_kind": "bash",
+            "input": {"command": "ls"},
+            "display": nostromo::approvals::display::ApprovalDisplay::build(
+                nostromo::approvals::request::ToolKind::Bash, &json!({"command": "ls"})),
+            "reason": {"kind": "other", "text": "r"},
+            "flags": {"default_to_no": false, "suppress_always_allow_rule": false,
+                      "requires_user_interaction": false, "classifier_approvable": false},
+            "options": ["allow_once", "deny"], "created_at_ms": 1, "deadline_at_ms": 2
+        }))
+        .unwrap(),
+    );
+    let before = primary.hub.router().drops.reply.load(Ordering::Relaxed);
+    kobe.send(&UplinkFrame::Reply {
+        id: id.clone(),
+        msg: ServerMsg::SessionApprovalCard {
+            tag: TAG.into(),
+            host: Some("kobe".into()),
+            card,
+        },
+    })
+    .await;
+    kobe.send(&UplinkFrame::Reply {
+        id: id.clone(),
+        msg: ServerMsg::SessionDeviceGate {
+            tag: TAG.into(),
+            host: Some("kobe".into()),
+            open: true,
+            approvals: Some(ApprovalsGate::Open),
+        },
+    })
+    .await;
+    // A plain gate (what an attach without the flag gets) goes through: the path is open.
+    kobe.send(&UplinkFrame::Reply {
+        id,
+        msg: ServerMsg::SessionDeviceGate {
+            tag: TAG.into(),
+            host: Some("kobe".into()),
+            open: true,
+            approvals: None,
+        },
+    })
+    .await;
+    let plain = phone
+        .next_matching("the plain gate", |m| {
+            matches!(m, ServerMsg::SessionDeviceGate { .. })
+        })
+        .await;
+    assert!(matches!(
+        plain,
+        ServerMsg::SessionDeviceGate {
+            approvals: None,
+            ..
+        }
+    ));
+    phone.sync().await;
+    let frames = phone.take_all();
+    assert!(
+        !frames
+            .iter()
+            .any(|m| card_of(m).is_some() || approvals_gate_of(m).is_some()),
+        "{frames:#?}"
+    );
+    let dropped = primary.hub.router().drops.reply.load(Ordering::Relaxed) - before;
+    assert_eq!(dropped, 2, "the card and the approvals gate were counted");
+}
