@@ -3342,6 +3342,27 @@ mod tests {
                     sig: "s".into(),
                 },
             },
+            ClientMsg::DeviceActApprove {
+                host: "h".into(),
+                tag: "t".into(),
+                card_id: "c".repeat(43),
+                card_digest: "d".repeat(43),
+                nonce: "n".repeat(22),
+                answer: crate::ipc::protocol::DeviceApproveAnswer::AllowOnce,
+                proof: crate::ipc::act::ActProof {
+                    action_id: "a".into(),
+                    created_at_ms: 0,
+                    sig: "s".into(),
+                },
+            },
+            ClientMsg::DeviceApprovalsSet {
+                request_id: "r".into(),
+                enabled: true,
+                operator_nonce: None,
+            },
+            ClientMsg::DeviceApprovalsGet {
+                request_id: "r".into(),
+            },
             ClientMsg::FocusDeviceSendSet {
                 request_id: "r".into(),
                 tag: "t".into(),
@@ -3622,7 +3643,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 130;
+    const CLIENT_MSG_VARIANTS: usize = 133;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -3750,9 +3771,6 @@ mod tests {
             ClientMsg::DeviceActivityQuery { .. } => 120,
             ClientMsg::DeviceActAnswer { .. } => 121,
             ClientMsg::FocusDeviceSendSet { .. } => 122,
-            ClientMsg::DeviceActApprove { .. } => 9001,
-            ClientMsg::DeviceApprovalsSet { .. } => 9002,
-            ClientMsg::DeviceApprovalsGet { .. } => 9003,
             ClientMsg::RunCommandStart { .. } => 123,
             ClientMsg::RunCommandStop { .. } => 124,
             ClientMsg::RunCommandRefusalReport { .. } => 125,
@@ -3760,6 +3778,9 @@ mod tests {
             ClientMsg::StandupDayRequest { .. } => 127,
             ClientMsg::DescribedInterfaceDrawn { .. } => 128,
             ClientMsg::AuthoredPrMarkHandled { .. } => 129,
+            ClientMsg::DeviceActApprove { .. } => 130,
+            ClientMsg::DeviceApprovalsSet { .. } => 131,
+            ClientMsg::DeviceApprovalsGet { .. } => 132,
         }
     }
 
@@ -3816,8 +3837,8 @@ mod tests {
         // 128 with `StandupDayRequest`;
         // 129 with `DescribedInterfaceDrawn`.
         // 130 with `AuthoredPrMarkHandled`.
-        assert_eq!(CLIENT_MSG_VARIANTS, 130);
-        assert_eq!(every_client_msg().len(), 130);
+        assert_eq!(CLIENT_MSG_VARIANTS, 133);
+        assert_eq!(every_client_msg().len(), 133);
     }
 
     #[test]
@@ -5321,7 +5342,7 @@ mod tests {
             repo_is_git: false,
             repo_root: None,
             preview: None,
-            device_nonce: String::new(),
+            device_nonce: Default::default(),
         };
         vec![
             (

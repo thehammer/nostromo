@@ -121,7 +121,7 @@ fn approvals_gate_of(m: &ServerMsg) -> Option<ApprovalsGate> {
 /// Mac's own frame carries no nonce, so a made-up one stands in.
 fn fake_card(wire: &ApprovalRequestWire) -> DeviceApprovalCardWire {
     let mut wire = wire.clone();
-    wire.device_nonce = "AAAAAAAAAAAAAAAAAAAAAA".into();
+    wire.device_nonce = nostromo::approvals::wire::DeviceNonce::new("AAAAAAAAAAAAAAAAAAAAAA");
     nostromo::approvals::device::card_for(DeviceKind::Iphone, &wire)
 }
 

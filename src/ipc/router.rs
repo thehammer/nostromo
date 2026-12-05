@@ -1614,6 +1614,7 @@ mod tests {
         let sendai = rec("sendai", Egress::Personal);
         // (asked for cards, device id, holds Act, host accepts, message, delivered)
         let secret = "curl -H 'Authorization: Bearer ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8' x";
+        #[allow(clippy::type_complexity)]
         let cases: Vec<(bool, Option<&str>, bool, bool, ServerMsg, bool)> = vec![
             (true, Some("d1"), true, true, card("ls"), true),
             (true, Some("d1"), true, true, gate.clone(), true),
@@ -1936,6 +1937,20 @@ mod tests {
             (
                 "SessionDeviceGate",
                 serde_json::json!({"type": "session_device_gate", "tag": "t", "open": true}),
+            ),
+            (
+                "SessionApprovalCard",
+                serde_json::json!({"type": "session_approval_card", "tag": "t", "host": "h",
+                    "card": {
+                        "card_id": "c".repeat(43), "stall_id": "s".repeat(16),
+                        "nonce": "n".repeat(22), "card_digest": "d".repeat(43),
+                        "agent": {"name": "Cody"}, "tool_name": "Bash", "display_name": "Bash",
+                        "tool_kind": "bash", "mcp": null,
+                        "display": {"lines": [], "invisible_count": 0, "non_ascii_count": 0,
+                                    "unparsed": false},
+                        "text_omitted": false, "cwd": null, "reason_kind": "other",
+                        "description": null, "preview": null, "created_at_ms": 1,
+                        "deadline_at_ms": 2, "deny_only": null}}),
             ),
         ]
         .into_iter()

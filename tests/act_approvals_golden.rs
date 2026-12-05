@@ -96,7 +96,7 @@ fn wire(request_id: &str, tool: &str, input: Value) -> ApprovalRequestWire {
         "deadline_at_ms": 1_733_400_900_000u64
     }))
     .unwrap();
-    w.device_nonce = NONCE.into();
+    w.device_nonce = nostromo::approvals::wire::DeviceNonce::new(NONCE);
     w
 }
 

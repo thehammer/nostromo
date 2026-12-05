@@ -451,7 +451,7 @@ pub fn card_for(kind: DeviceKind, req: &ApprovalRequestWire) -> DeviceApprovalCa
     let mut card = DeviceApprovalCardWire {
         stall_id: card_id[..16].to_string(),
         card_id,
-        nonce: req.device_nonce.clone(),
+        nonce: req.device_nonce.as_str().to_string(),
         card_digest: String::new(),
         agent: CardAgent {
             name: req.agent.name.clone(),
@@ -494,6 +494,7 @@ pub fn card_safe(card: &DeviceApprovalCardWire) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::approvals::wire::DeviceNonce;
     use serde_json::json;
 
     pub(crate) fn bash(command: &str) -> ApprovalRequestWire {
@@ -666,11 +667,11 @@ mod tests {
     #[test]
     fn the_digest_covers_text_nonce_and_creation_but_not_the_preview() {
         let mut req = bash("ls");
-        req.device_nonce = new_nonce();
+        req.device_nonce = DeviceNonce::new(new_nonce());
         let a = card_for(DeviceKind::Iphone, &req);
         assert_eq!(a.card_digest, card_digest(&a));
         let mut other = req.clone();
-        other.device_nonce = new_nonce();
+        other.device_nonce = DeviceNonce::new(new_nonce());
         assert_ne!(
             card_for(DeviceKind::Iphone, &other).card_digest,
             a.card_digest

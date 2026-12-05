@@ -200,7 +200,7 @@ async fn scenario(switch_on: bool) -> Observed {
     w.sat.server.broadcast(ServerMsg::Pong);
     w.primary.server.broadcast(ServerMsg::Pong);
 
-    let mut eligible = w.phone_record().await;
+    let eligible = w.phone_record().await;
     // The device answers (a Deny), so the answer path's logging is in the capture too.
     if let Some(card) = &card {
         let msg = w.approve_msg(card, "deny");
@@ -212,7 +212,7 @@ async fn scenario(switch_on: bool) -> Observed {
         );
     }
     let eligible: Vec<String> = eligible.lines().map(str::to_owned).collect();
-    let mut collect = |c: &mut Conn| {
+    let collect = |c: &mut Conn| {
         json_of(c.take_all())
             .into_iter()
             .chain(c.raw.clone())
@@ -560,6 +560,68 @@ fn every_card_frame_is_withheld_from_every_network_trust() {
             may_receive(trust, &state, &tags),
             !trust.is_network(),
             "{trust:?}"
+        );
+    }
+}
+
+// ── (11) the push engine ──────────────────────────────────────────────────────
+
+#[test]
+fn no_device_approval_frame_is_ingested_or_dispatched_by_the_push_engine() {
+    use nostromo::push::{Dispatched, PushEngine};
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = nostromo::config::PushConfig {
+        relay_url: Some("http://127.0.0.1:9".into()),
+        relay_token_path: Some(dir.path().join("token")),
+        state_dir: Some(dir.path().join("push")),
+        ..Default::default()
+    };
+    let engine =
+        PushEngine::new(Arc::new(move || cfg.clone()), "local".into(), None).expect("engine");
+    let card: DeviceApprovalCardWire = serde_json::from_value(json!({
+        "card_id": "c".repeat(43), "stall_id": "s".repeat(16), "nonce": "n".repeat(22),
+        "card_digest": "d".repeat(43), "agent": {"name": "Cody"}, "tool_name": "Bash",
+        "display_name": "Bash", "tool_kind": "bash", "mcp": null,
+        "display": {"lines": [], "invisible_count": 0, "non_ascii_count": 0, "unparsed": false},
+        "text_omitted": false, "cwd": null, "reason_kind": "other", "description": null,
+        "preview": null, "created_at_ms": 1, "deadline_at_ms": 2, "deny_only": null
+    }))
+    .unwrap();
+    let frames = [
+        ServerMsg::SessionApprovalCard {
+            tag: "t".into(),
+            host: None,
+            card,
+        },
+        ServerMsg::SessionDeviceGate {
+            tag: "t".into(),
+            host: None,
+            open: true,
+            approvals: Some(ApprovalsGate::Open),
+        },
+        ServerMsg::DeviceApprovalsState {
+            request_id: None,
+            enabled: true,
+            error: None,
+        },
+    ];
+    for frame in frames {
+        assert!(!engine.ingest(frame, chrono::Utc::now()));
+    }
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    for msg in [
+        ClientMsg::DeviceApprovalsGet {
+            request_id: "r".into(),
+        },
+        ClientMsg::DeviceApprovalsSet {
+            request_id: "r".into(),
+            enabled: true,
+            operator_nonce: None,
+        },
+    ] {
+        assert_eq!(
+            engine.dispatch(&msg, PeerTrust::Paired, Some("d1"), &tx),
+            Dispatched::NotHandled
         );
     }
 }

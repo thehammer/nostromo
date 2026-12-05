@@ -9048,7 +9048,7 @@ mod work_wire_tests {
             repo_is_git: false,
             repo_root: None,
             preview: None,
-            device_nonce: String::new(),
+            device_nonce: Default::default(),
         }
     }
 
@@ -9133,7 +9133,7 @@ mod work_wire_tests {
             repo_is_git: false,
             repo_root: None,
             preview: None,
-            device_nonce: String::new(),
+            device_nonce: Default::default(),
         }
     }
 

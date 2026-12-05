@@ -1865,7 +1865,7 @@ impl ApprovalBroker {
                 return Err(DeviceApproveResult::NotPending);
             };
             if wire.device_nonce.is_empty()
-                || wire.device_nonce != req.nonce
+                || wire.device_nonce.as_str() != req.nonce
                 || req.signed_at_ms < wire.created_at_ms
                 || super::device::digest_of_request(req.device_kind, wire) != req.card_digest
             {
@@ -3461,7 +3461,7 @@ impl Inner {
     ) {
         // A new nonce for every held entry, never reused: a request re-issued
         // under the same id cannot be approved with an answer to the old one.
-        wire.device_nonce = super::device::new_nonce();
+        wire.device_nonce = super::wire::DeviceNonce::new(super::device::new_nonce());
         if wire_len(&wire) > MAX_FRAME_LEN - FRAME_MARGIN {
             self.finish(
                 request_id,
@@ -3701,7 +3701,7 @@ fn approval_wire(
         created_at_ms,
         deadline_at_ms: created_at_ms + timeout.as_millis() as u64,
         preview: None,
-        device_nonce: String::new(),
+        device_nonce: Default::default(),
     }
 }
 
