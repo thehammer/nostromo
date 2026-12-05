@@ -173,7 +173,7 @@ struct StandupPresentation: Equatable {
             p.actions = lastGood
         case .unreadable:
             p.messages = [unreadableMessage(latest)]
-            if let path = latest?.mdPath { p.actions.append(.openMarkdown(path: path)) }
+            if let path = latest?.mdPath, StandupLinkPolicy.isInsideReportsFolder(path) { p.actions.append(.openMarkdown(path: path)) }
             p.actions += lastGood
         case .ok, .none, .unknown:
             if let latest, latest.outcome == .ok, latest.report != nil {
@@ -181,7 +181,7 @@ struct StandupPresentation: Equatable {
                 p.showsTopLine = true
             } else if let latest, state.todayState.kind != .none {
                 p.messages = [unreadableMessage(latest)]
-                if let path = latest.mdPath { p.actions.append(.openMarkdown(path: path)) }
+                if let path = latest.mdPath, StandupLinkPolicy.isInsideReportsFolder(path) { p.actions.append(.openMarkdown(path: path)) }
                 p.actions += lastGood
             }
             if state.todayState.kind == .none {
@@ -765,7 +765,7 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
     func nodeAt(row: Int) -> StandupOutlineNode? { node(atRow: row) }
 
     func row(forKey key: String) -> Int? {
-        guard let node = nodesByKey[key] else { return nil }
+        guard let node = nodesByKey[StandupDisplay.storedKey(key)] else { return nil }
         let row = outline.row(forItem: node)
         return row >= 0 ? row : nil
     }
@@ -1025,12 +1025,18 @@ final class StandupReportView: NSView, NSOutlineViewDataSource, NSOutlineViewDel
 
     @objc private func stateActionPressed(_ sender: NSButton) { perform(stateActions[sender]) }
 
+    /// The one place a Markdown path is opened: refuses anything outside the reports folder.
+    func openMarkdown(path: String) {
+        guard StandupLinkPolicy.isInsideReportsFolder(path) else { return }
+        opener(.path(label: "Open the Markdown file", path: path))
+    }
+
     private func perform(_ action: StandupAction?) {
         switch action {
         case .showLastGood:
             onOpenLastGood?()
         case .openMarkdown(let path):
-            opener(.path(label: "Open the Markdown file", path: path))
+            openMarkdown(path: path)
         case .backToToday, .showToday:
             showLatest()
         case nil:

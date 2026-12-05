@@ -587,7 +587,7 @@ final class TeriStandupTabTests: XCTestCase {
                 let frame = try F.editLatest(try F.json("state-today-malformed")) {
                     $0["outcome"] = c.outcome
                     $0["malformed_code"] = "duplicate_id"
-                    if withMd { $0["md_path"] = "/tmp/standup-2026-12-02.md"; $0["has_md"] = true }
+                    if withMd { $0["md_path"] = Self.insideMd; $0["has_md"] = true }
                 }
                 let (view, _) = makeView()
                 show(try F.decodeState(frame), in: view)
@@ -597,9 +597,45 @@ final class TeriStandupTabTests: XCTestCase {
         }
     }
 
+    private static var insideMd: String { NostromoHome.current.path + "/.claude/standup-reports/2026-12-02.md" }
+
+    func testNoMarkdownButtonIsOfferedForAPathOutsideTheFolderWithDotDotOrEmptyInAnyState() throws {
+        let bad = ["/tmp/standup-2026-12-02.md", NostromoHome.current.path + "/.claude/standup-reports/../x.md", ""]
+        for outcome in ["malformed", "too_large", "newer_version"] {
+            for path in bad + [Self.insideMd] {
+                let frame = try F.editLatest(try F.json("state-today-malformed")) {
+                    $0["outcome"] = outcome; $0["malformed_code"] = "duplicate_id"
+                    $0["md_path"] = path; $0["has_md"] = true
+                }
+                let (view, _) = makeView()
+                var opened: [WorkOpenTarget] = []
+                view.opener = { opened.append($0) }
+                show(try F.decodeState(frame), in: view)
+                let offered = view.stateButtonTitles.contains("Open the Markdown file")
+                XCTAssertEqual(offered, path == Self.insideMd, "\(outcome) \(path)")
+                if offered {
+                    allSubviews(of: view).compactMap { $0 as? NSButton }.first { $0.title == "Open the Markdown file" }?.performClick(nil)
+                    XCTAssertEqual(opened, [.path(label: "Open the Markdown file", path: path)], outcome)
+                }
+            }
+        }
+    }
+
+    func testOpeningAMarkdownPathDirectlyRefusesAnythingOutsideTheFolder() {
+        let (view, _) = makeView()
+        var opened: [WorkOpenTarget] = []
+        view.opener = { opened.append($0) }
+        for path in ["/tmp/x.md", "", NostromoHome.current.path + "/.claude/standup-reports/../x.md", "relative.md"] {
+            view.openMarkdown(path: path)
+        }
+        XCTAssertTrue(opened.isEmpty)
+        view.openMarkdown(path: Self.insideMd)
+        XCTAssertEqual(opened.count, 1)
+    }
+
     func testTheMarkdownButtonOpensTheFileThroughTheInjectedOpener() throws {
         let frame = try F.editLatest(try F.json("state-today-malformed")) {
-            $0["md_path"] = "/tmp/standup-2026-12-02.md"; $0["has_md"] = true
+            $0["md_path"] = Self.insideMd; $0["has_md"] = true
         }
         let (view, _) = makeView()
         var opened: [WorkOpenTarget] = []
@@ -608,7 +644,7 @@ final class TeriStandupTabTests: XCTestCase {
         let button = try XCTUnwrap(allSubviews(of: view).compactMap { $0 as? NSButton }
             .first { $0.title == "Open the Markdown file" })
         button.performClick(nil)
-        XCTAssertEqual(opened, [.path(label: "Open the Markdown file", path: "/tmp/standup-2026-12-02.md")])
+        XCTAssertEqual(opened, [.path(label: "Open the Markdown file", path: Self.insideMd)])
     }
 
     func testAnOkReportWithNoSectionsSaysThereIsNothingToReport() throws {

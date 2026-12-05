@@ -294,6 +294,16 @@ final class StandupDisplayAndPersistenceTests: XCTestCase {
         view.layoutSubtreeIfNeeded()
     }
 
+    func testRowForKeyAndSelectKeyAcceptTheRawKeyOfAKeylessSection() throws {
+        let (view, _) = makeView()
+        show(try keylessState(), in: view)
+        let section = try topSection(view)
+        let row = try XCTUnwrap(view.row(forKey: section.key), "raw key resolves")
+        XCTAssertTrue(view.nodeAt(row: row) === section)
+        view.select(key: section.key)
+        XCTAssertEqual(view.outline.selectedRow, row)
+    }
+
     func testFoldingAKeylessSectionReportsNoTitleTextAndTheFoldIsRestoredFromWhatWasReported() throws {
         let state = try keylessState()
         let (view, _) = makeView()
