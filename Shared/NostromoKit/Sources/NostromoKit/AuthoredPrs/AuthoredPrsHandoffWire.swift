@@ -323,6 +323,8 @@ public enum AuthoredPrAnswerFrame: Equatable, Sendable {
 public enum AuthoredPrsHandoffWords {
     public static let unreachable = "Couldn't send: Nostromo isn't reachable"
     public static let changed = "The PR changed; check the message again"
+    /// Mark as handled got no answer (the connection dropped or timed out); it is not resent.
+    public static let markHandledConnectionLost = "Not sent: connection lost"
 
     /// Why Mark as handled did not take. A code this build does not know is a generic line, never the daemon's text.
     public static func markHandledFailure(code: String) -> String {

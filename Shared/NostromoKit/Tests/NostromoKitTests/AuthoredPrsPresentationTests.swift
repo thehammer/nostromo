@@ -64,8 +64,8 @@ private func pr(_ number: Int = 1, repo: String = "thehammer/nostromo", title: S
                newComments: newComments, unresolvedThreads: unresolved, threadsTruncated: truncated, owner: owner)
 }
 
-private func row(_ pr: AuthoredPr, chip: String? = nil) -> AuthoredPrRowModel {
-    P.row(pr, chip: chip, now: now)
+private func row(_ pr: AuthoredPr, chip: String? = nil, markHandled: Bool = false) -> AuthoredPrRowModel {
+    P.row(pr, chip: chip, now: now, markHandled: markHandled)
 }
 
 private func groups(_ prs: [AuthoredPr], showAll: Set<AuthoredPrGroup> = []) -> [AuthoredPrsGroupModel] {
@@ -748,7 +748,7 @@ final class AuthoredPrsAcknowledgedPresentationTests: XCTestCase {
     private func acked(_ ack: AuthoredPrAcknowledgement?, comments: Int = 0, threads: Int = 0) -> AuthoredPrRowModel {
         var p = pr(1, group: .needsYou, newComments: comments, unresolved: threads)
         p.acknowledged = ack
-        return row(p)
+        return row(p, markHandled: true)
     }
 
     func testAnOperatorsAcknowledgementMarksTheThreadsSeen() {

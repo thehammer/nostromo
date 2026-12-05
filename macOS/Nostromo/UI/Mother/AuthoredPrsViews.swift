@@ -330,6 +330,16 @@ final class AuthoredPrRowView: NSView {
     var onMerge: ((AuthoredPrRowModel) -> Void)?
     /// Called when Mark as handled is pressed (the current event is the click).
     var onMarkHandled: ((AuthoredPrRowModel) -> Void)?
+    static let dismissMergeName = "Dismiss merge message"
+    static let dismissHandledName = "Dismiss handled message"
+    /// A Mark as handled for this row is sent and not answered: the button is disabled and says it is working.
+    /// Set before `configure`, or on its own while the row stays.
+    var markHandledPending = false {
+        didSet {
+            guard markHandledPending != oldValue, let model else { return }
+            configure(model)
+        }
+    }
     /// Called when the merge notice's dismiss button is pressed.
     var onDismissMergeNotice: ((AuthoredPrRowModel) -> Void)?
 
@@ -408,7 +418,7 @@ final class AuthoredPrRowView: NSView {
         noticeDismissButton.translatesAutoresizingMaskIntoConstraints = false
         noticeDismissButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         noticeDismissButton.setContentHuggingPriority(.required, for: .horizontal)
-        noticeDismissButton.setAccessibilityLabel("Dismiss merge message")
+        noticeDismissButton.setAccessibilityLabel(Self.dismissMergeName)
         noticeDismissButton.toolTip = "Dismiss"
         noticeDismissButton.isHidden = true
 
@@ -541,8 +551,10 @@ final class AuthoredPrRowView: NSView {
 
         if let mark = model.markHandledButton {
             markHandledButton.isHidden = false
-            markHandledButton.title = mark.title
-            markHandledButton.toolTip = mark.title
+            markHandledButton.title = markHandledPending ? "Working…" : mark.title
+            markHandledButton.toolTip = markHandledPending ? "Working…" : mark.title
+            markHandledButton.isEnabled = !markHandledPending
+            markHandledButton.setAccessibilityValue(markHandledPending ? "Working" : nil)
             markHandledButton.setAccessibilityLabel(mark.accessibilityLabel)
             markHandledButton.setAccessibilityIdentifier("authored-pr-mark-handled")
         } else {
@@ -554,6 +566,7 @@ final class AuthoredPrRowView: NSView {
         configureConflicts(model.conflictsBadge)
         configureMerge(model.mergeButton)
         configureNotice(model.mergeNotice ?? model.markHandledNotice)
+        noticeDismissButton.setAccessibilityLabel(model.mergeNotice != nil ? Self.dismissMergeName : Self.dismissHandledName)
         // Tell is on a row that needs you, Merge on one that is ready. The one exception is a conflicting row: its
         // Merge is disabled ("Has merge conflicts") and Tell, the way to hand the fix to its agent, sits beside it.
         // Any other model that somehow carries both shows the Merge button only: the view does not trust the model
@@ -565,8 +578,10 @@ final class AuthoredPrRowView: NSView {
         // Mark as handled is on a Needs-you row, Merge on a Ready one: never both. Tell may be absent (no tellable
         // owner), then Mark as handled takes the row's edge.
         if !mergeButton.isHidden { markHandledButton.isHidden = true }
-        markBesideTell.isActive = !markHandledButton.isHidden && !tellButton.isHidden
-        markAtEdge.isActive = !markBesideTell.isActive
+        // One goes off before the other comes on: both at once are an unsatisfiable pair.
+        let markBeside = !markHandledButton.isHidden && !tellButton.isHidden
+        NSLayoutConstraint.deactivate(markBeside ? [markAtEdge] : [markBesideTell])
+        NSLayoutConstraint.activate(markBeside ? [markBesideTell] : [markAtEdge])
         var sideButton: NSButton? = tellBesideDisabledMerge ? tellButton
             : (!mergeButton.isHidden ? mergeButton : (!tellButton.isHidden ? tellButton : nil))
         if !markHandledButton.isHidden { sideButton = markHandledButton }
@@ -589,14 +604,14 @@ final class AuthoredPrRowView: NSView {
                 return true
             })
         }
-        if model.markHandledButton != nil, !markHandledButton.isHidden {
+        if model.markHandledButton != nil, !markHandledButton.isHidden, !markHandledPending {
             actions.append(NSAccessibilityCustomAction(name: model.markHandledButton?.title ?? "Mark as handled") { [weak self] in
                 self?.markHandledPressed()
                 return true
             })
         }
         if model.mergeNotice != nil || model.markHandledNotice != nil {
-            actions.append(NSAccessibilityCustomAction(name: model.mergeNotice != nil ? "Dismiss merge message" : "Dismiss message") { [weak self] in
+            actions.append(NSAccessibilityCustomAction(name: model.mergeNotice != nil ? Self.dismissMergeName : Self.dismissHandledName) { [weak self] in
                 self?.dismissNoticePressed()
                 return true
             })
@@ -706,7 +721,7 @@ final class AuthoredPrRowView: NSView {
     }
 
     @objc private func markHandledPressed() {
-        if let model { onMarkHandled?(model) }
+        if let model, !markHandledPending { onMarkHandled?(model) }
     }
 
     @objc private func mergePressed() {

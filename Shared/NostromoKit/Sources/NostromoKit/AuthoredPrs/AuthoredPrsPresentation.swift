@@ -71,13 +71,13 @@ public struct AuthoredPrRowModel: Equatable, Sendable, Identifiable {
     public var perriBadge: AuthoredPrPerriBadge?
     /// The Merge button, only on an open READY row and only when the daemon can both report Perri's verdict and merge.
     public var mergeButton: AuthoredPrMergeButton?
-    /// Why the last attempt to merge this row failed, until dismissed or the row changes.
+    /// Why the last attempt to merge this row failed, until dismissed or the operator acts on the row.
     public var mergeNotice: String?
     /// Shown on an open row GitHub reports as conflicting with its base (`authored_prs_conflicts_v1`).
     public var conflictsBadge: AuthoredPrConflictsBadge?
     /// Mark as handled, beside Tell: only on an open, non-draft Needs-you row with comments or unacknowledged threads.
     public var markHandledButton: AuthoredPrMarkHandledButton?
-    /// Why the last Mark as handled on this row did not take, until dismissed or the row changes.
+    /// Why the last Mark as handled on this row did not take, until dismissed or the operator acts on the row.
     public var markHandledNotice: String?
     /// When the acknowledgement was made, as a tooltip for the review line (`Marked handled 5m ago`).
     public var acknowledgedTooltip: String?
@@ -317,6 +317,9 @@ public enum AuthoredPrsPresentation {
                            mergeQueue: Bool = false, markHandled: Bool = false,
                            markHandledNotice: String? = nil,
                            mergeAttempt: AuthoredPrMergeAttempt? = nil) -> AuthoredPrRowModel {
+        // Without `authored_prs_ack_v1` an acknowledgement is not shown (not as text, tooltip or spoken), whatever the row carries.
+        var pr = pr
+        if !markHandled { pr.acknowledged = nil }
         let chipText = chip ?? repoChips([pr])[pr.repo] ?? pr.repo
         let (kind, glyph, word) = status(pr)
         let checks = checksLine(pr.checks)
@@ -563,7 +566,8 @@ public enum AuthoredPrsPresentation {
         }
         if let ack {
             if ack.hidesComments > 0 {
-                text += " · \(ack.hidesComments) comment\(ack.hidesComments == 1 ? "" : "s") (\(acknowledgedWho(ack)))"
+                let earlier = pr.newComments > 0 ? "earlier " : ""
+                text += " · \(ack.hidesComments) \(earlier)comment\(ack.hidesComments == 1 ? "" : "s") (\(acknowledgedWho(ack)))"
             } else if ack.by == .focus, ack.hidesThreads == 0 {
                 text += " · \(acknowledgedWho(ack))"
             }

@@ -531,7 +531,11 @@ final class AuthoredPrHandoff {
     var present: (AuthoredPrPresented, NSView) -> Void = { AuthoredPrHandoffUI.show($0, from: $1) }
     var dismiss: () -> Void = { AuthoredPrHandoffUI.dismiss() }
 
+    /// Called when a Mark as handled goes out and when it is answered, so the row can show it is working.
+    let markHandledPendingChanges = PassthroughSubject<Void, Never>()
+
     private(set) var presented: AuthoredPrPresented?
+    private var markHandledPending: Set<String> = []
     private var anchor: NSView?
     private var focusWatch: AnyCancellable?
 
@@ -555,21 +559,35 @@ final class AuthoredPrHandoff {
     }
 
     /// Mark as handled: after the human-gesture check, one request carrying the counts the row showed. `done`
-    /// gets nil when it took, or the words for why not. Sends nothing when the gesture is refused or the daemon
-    /// cannot take it (then `done` is not called).
+    /// gets nil when it took, or the words for why not. Sends nothing when the gesture is refused, the daemon
+    /// cannot take it, or a request for the same PR is still pending (then `done` is not called). The pending
+    /// state clears on the answer, on a lost connection (`.unreachable`: nothing is resent) and on the
+    /// transport's timeout.
     func markHandled(_ model: AuthoredPrRowModel, event: NSEvent?, control: NSView,
                      done: @escaping (String?) -> Void) {
+        let key = Self.pendingKey(repo: model.repo, number: model.number)
         guard transport.isMarkHandledAvailable, let button = model.markHandledButton,
-              permit(event, control, "mark-handled") else { return }
+              !markHandledPending.contains(key), permit(event, control, "mark-handled") else { return }
+        markHandledPending.insert(key)
+        markHandledPendingChanges.send()
         transport.markHandled(repo: model.repo, number: model.number, seenNewComments: button.seenNewComments,
-                              seenUnresolvedThreads: button.seenUnresolvedThreads) { answer in
+                              seenUnresolvedThreads: button.seenUnresolvedThreads) { [weak self] answer in
+            self?.markHandledPending.remove(key)
             switch answer {
             case .ok: done(nil)
             case .failed(let code): done(AuthoredPrsHandoffWords.markHandledFailure(code: code))
-            case .unreachable: done(AuthoredPrsHandoffWords.unreachable)
+            case .unreachable: done(AuthoredPrsHandoffWords.markHandledConnectionLost)
             }
+            self?.markHandledPendingChanges.send()
         }
     }
+
+    /// A Mark as handled for this PR has been sent and not yet answered.
+    func isMarkHandledPending(repo: String, number: Int) -> Bool {
+        markHandledPending.contains(Self.pendingKey(repo: repo, number: number))
+    }
+
+    private static func pendingKey(repo: String, number: Int) -> String { "\(repo)#\(number)" }
 
     /// Unlink (context menu): the link is removed; the next snapshot shows it.
     func unlink(_ model: AuthoredPrRowModel, event: NSEvent?, control: NSView) {

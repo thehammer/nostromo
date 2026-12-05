@@ -193,7 +193,13 @@ final class AuthoredPrsOverviewView: NSView, NSOutlineViewDataSource, NSOutlineV
     }
     var demand: AuthoredPrsDemandReporter?
     /// The hand-off behind the row buttons; nil leaves the Overview read-only.
-    var handoff: AuthoredPrHandoff?
+    var handoff: AuthoredPrHandoff? {
+        didSet {
+            pendingWatch = handoff?.markHandledPendingChanges
+                .sink { [weak self] in self?.applyMarkHandledPending() }
+        }
+    }
+    private var pendingWatch: AnyCancellable?
     /// The Merge button's confirmation and the merge itself; nil leaves rows without attempts.
     var merger: AuthoredPrMerger? {
         didSet {
@@ -220,8 +226,8 @@ final class AuthoredPrsOverviewView: NSView, NSOutlineViewDataSource, NSOutlineV
     private(set) var mergeQueueAvailable = false
     /// The daemon advertised `authored_prs_ack_v1`: needs-you rows with comments or threads get Mark as handled.
     private(set) var ackAvailable = false
-    /// Why the last Mark as handled on a row did not take, by row id; dropped on dismissal or when the row's counts move.
-    private var markHandledNotices: [String: (text: String, comments: Int, threads: Int)] = [:]
+    /// Why the last Mark as handled on a row did not take, by row id; dropped on dismissal or when the operator acts on the row.
+    private var markHandledNotices: [String: String] = [:]
     /// The Repo and Session pop-ups' selection. It only chooses which rows show: the header total, the pinned
     /// row's pill, the sidebar pills and notifications all read the full snapshot.
     private(set) var filter: AuthoredPrsFilterSelection
@@ -579,18 +585,23 @@ final class AuthoredPrsOverviewView: NSView, NSOutlineViewDataSource, NSOutlineV
                                        mergeAttempts: merger?.attempts ?? [:])
     }
 
-    /// The notices still true of their rows: a row whose counts moved has changed, and the old notice is dropped.
+    /// The notices whose rows are still here. A notice stays until it is dismissed or the operator acts on its row
+    /// (a refreshed list does not take it away: after `changed` it is what says why the counts moved).
     private func currentMarkHandledNotices() -> [String: String] {
         var out: [String: String] = [:]
-        for (id, notice) in markHandledNotices {
-            guard let pr = displayed.first(where: { $0.id == id }),
-                  pr.newComments == notice.comments, pr.unresolvedThreads == notice.threads else {
-                markHandledNotices[id] = nil
-                continue
-            }
-            out[id] = notice.text
+        for (id, text) in markHandledNotices {
+            guard displayed.contains(where: { $0.id == id }) else { markHandledNotices[id] = nil; continue }
+            out[id] = text
         }
         return out
+    }
+
+    /// A Mark as handled went out or was answered: each shown row's button says whether it is working.
+    private func applyMarkHandledPending() {
+        for (id, node) in rowNodes {
+            guard case .row(let model) = node.kind, let rowView = rowView(forRowId: id) else { continue }
+            rowView.markHandledPending = handoff?.isMarkHandledPending(repo: model.repo, number: model.number) ?? false
+        }
     }
 
     private func rebuildRows() {
@@ -711,6 +722,7 @@ final class AuthoredPrsOverviewView: NSView, NSOutlineViewDataSource, NSOutlineV
                 self?.merger?.dismissNotice(rowId: model.id)
                 if self?.markHandledNotices.removeValue(forKey: model.id) != nil { self?.rebuildRows() }
             }
+            view.markHandledPending = handoff?.isMarkHandledPending(repo: model.repo, number: model.number) ?? false
             view.configure(model)
             return view
         case .more(let group, let title):
@@ -864,25 +876,31 @@ final class AuthoredPrsOverviewView: NSView, NSOutlineViewDataSource, NSOutlineV
     /// The row's button was pressed: open its preview, picker or sheet (after the human-gesture check).
     private func tell(_ model: AuthoredPrRowModel) {
         guard let handoff, let rowView = rowView(forRowId: model.id) else { return }
+        if markHandledNotices.removeValue(forKey: model.id) != nil { rebuildRows() }
         handoff.activate(model, anchor: rowView, event: NSApp.currentEvent, control: rowView.tellButton)
     }
 
     /// Mark as handled was pressed: one request, after the human-gesture check. A failure becomes the row's notice;
     /// success needs nothing here, the daemon's next snapshot moves the row.
     private func markHandled(_ model: AuthoredPrRowModel) {
-        guard let handoff, let rowView = rowView(forRowId: model.id), let button = model.markHandledButton else { return }
-        markHandledNotices[model.id] = nil
+        guard let handoff, let rowView = rowView(forRowId: model.id), model.markHandledButton != nil,
+              !handoff.isMarkHandledPending(repo: model.repo, number: model.number) else { return }
+        let hadNotice = markHandledNotices.removeValue(forKey: model.id) != nil
         handoff.markHandled(model, event: NSApp.currentEvent, control: rowView.markHandledButton) { [weak self] failure in
             guard let self, let failure else { return }
-            self.markHandledNotices[model.id] = (failure, button.seenNewComments, button.seenUnresolvedThreads)
+            self.markHandledNotices[model.id] = failure
             self.rebuildRows()
+            // The PR moved under the operator's eyes: show the words and fetch the list that shows how.
+            if failure == AuthoredPrsHandoffWords.markHandledFailure(code: "changed") { self.refresh() }
         }
+        if hadNotice { rebuildRows() }
     }
 
     /// Merge was pressed (or VoiceOver's Merge action ran): open the confirmation, after the human-gesture check.
     /// It never sends: only the confirmation's Merge does.
     private func merge(_ model: AuthoredPrRowModel) {
         guard let merger, let rowView = rowView(forRowId: model.id) else { return }
+        if markHandledNotices.removeValue(forKey: model.id) != nil { rebuildRows() }
         merger.activate(model, anchor: rowView, event: NSApp.currentEvent, control: rowView.mergeButton, owner: self)
     }
 
