@@ -1,0 +1,10 @@
+{
+  "type": "session_attach_refused",
+  "tag": "cody-4",
+  "host": "sendai",
+  "reason": "stays_on_host",
+  "kept": {
+    "reason": "kept_by_you",
+    "shareable": true
+  }
+}

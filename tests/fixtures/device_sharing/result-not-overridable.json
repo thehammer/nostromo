@@ -1,0 +1,6 @@
+{
+  "type": "device_sharing_result",
+  "request_id": "r-session",
+  "ok": false,
+  "code": "not_overridable"
+}

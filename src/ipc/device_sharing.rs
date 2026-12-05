@@ -446,7 +446,9 @@ pub fn device_access(i: &AccessInput<'_>) -> DeviceAccess {
             at: Some(at),
             ..Blocker::bare(B::KeptByYou)
         }];
-        all.extend(blockers.unwrap_or_default());
+        if i.raw_sensitive {
+            all.extend(blockers.unwrap_or_default());
+        }
         return DeviceAccess::withheld(all);
     }
     // 5

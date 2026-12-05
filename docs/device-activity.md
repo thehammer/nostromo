@@ -1,5 +1,7 @@
 # Device activity log
 
+Which sessions a device may see at all is in [device-sharing.md](device-sharing.md).
+
 A Mac that is the satellite of an Act device (and the primary, for what it refused) keeps
 `~/.nostromo/device-activity.jsonl` (mode 0600; `NOSTROMO_DEVICE_ACTIVITY_PATH` overrides it): one JSON line per
 device action and per refusal, never message text. Lines are kept 35 days (the promise is 30); the file is capped

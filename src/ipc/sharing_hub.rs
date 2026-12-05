@@ -383,3 +383,7 @@ pub fn write_config_keys(path: &Path, share: bool, also: bool) -> std::io::Resul
 
 #[allow(dead_code)]
 fn _types(_: SharingSetting, _: SharingGesture) {}
+
+#[cfg(test)]
+#[path = "sharing_hub_tests.rs"]
+mod tests;

@@ -315,3 +315,7 @@ fn sentinel_beside(choices: &Path) -> PathBuf {
 pub fn choices_path_beside(registry: &Path) -> PathBuf {
     registry.with_file_name("session-sharing.json")
 }
+
+#[cfg(test)]
+#[path = "sharing_tests.rs"]
+mod sharing_tests;
