@@ -1,13 +1,10 @@
 {
   "schema_version": 2,
-  "report_date": "2026-12-02",
-  "status": "ok",
-  "generated_at": "2026-12-02T09:45:00-06:00",
-  "window": {
-    "start": "2026-12-01T10:00:00-06:00",
-    "end": "2026-12-02T10:00:00-06:00"
+  "status": "pending",
+  "generated_at": "not a time",
+  "sections": {
+    "anything": true
   },
-  "sections": [],
   "future": {
     "anything": true
   }

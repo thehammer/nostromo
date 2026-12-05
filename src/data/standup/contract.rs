@@ -29,6 +29,8 @@ const MAX_DETAIL_NODES: usize = 60;
 const MAX_DETAIL_LEVELS: usize = 4;
 const MAX_LIST: usize = 20;
 const MAX_WARNINGS: usize = 20;
+/// The largest PR number kept; an entry with a bigger one (or 0) is dropped.
+pub const MAX_PR_NUMBER: u64 = 99_999_999;
 
 /// Every flag code a report may carry, with the short name shown to the
 /// operator and used in copied text. The one table: the Mac and the copy
@@ -565,7 +567,10 @@ fn pull_requests(obj: &Map<String, Value>) -> Check<Vec<PullRequest>> {
         .iter()
         .filter_map(|v| {
             let repo = v.get("repo")?.as_str()?;
-            let number = v.get("number")?.as_u64().filter(|n| *n > 0)?;
+            let number = v
+                .get("number")?
+                .as_u64()
+                .filter(|n| (1..=MAX_PR_NUMBER).contains(n))?;
             let (owner, name) = repo.split_once('/')?;
             (valid_repo_part(owner) && valid_repo_part(name)).then(|| PullRequest {
                 url: format!("https://github.com/{repo}/pull/{number}"),
