@@ -626,7 +626,8 @@ final class DaemonStoreHostedTests: XCTestCase {
         XCTAssertEqual(Dictionary(uniqueKeysWithValues: decisions.map { ($0.host ?? "", $0.text) }),
                        ["kobe": ReasonPhrases.decisionLine, "studio": "Ship the export behind a flag?"])
         let approvals = rows.filter { $0.kind == .approval }
-        XCTAssertEqual(Set(approvals.compactMap(\.statusLine)).count, 2, "each host's row says its own host")
+        XCTAssertEqual(approvals.first { $0.host == "kobe" }?.text, ReasonPhrases.sessionOnHostWaiting(host: "kobe", count: 2))
+        XCTAssertEqual(approvals.first { $0.host == "studio" }?.statusLine, "2 approvals waiting on studio")
         XCTAssertEqual(Set(approvals.compactMap(\.host)), ["kobe", "studio"])
         XCTAssertFalse(rows.first { $0.kind == .approval && $0.host == "kobe" }!.id.contains("f-48a0007a"),
                        "A work host's tag is not used raw in a row id")
