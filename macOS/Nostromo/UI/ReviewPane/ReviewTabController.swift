@@ -35,11 +35,11 @@ final class ReviewMessageView: NSView {
     private(set) var isLoading = false
 
     /// Called with `true` when a message is shown and `false` when it is dismissed. The tab's full cover uses
-    /// it to hide the web view beneath, so a clear cover never shows a page's white through.
+    /// it to make the web view beneath fully transparent, so a clear cover never shows a page's white through.
     var onShownChange: ((Bool) -> Void)?
 
     /// `opaque` picks the centred full-cover layout (else the top-bar layout). `clearFill` leaves the cover
-    /// unpainted so the side pane's wash shows; the caller must hide whatever lies beneath it.
+    /// unpainted so the side pane's wash shows; the caller must make whatever lies beneath it invisible.
     init(opaque: Bool, clearFill: Bool = false) {
         super.init(frame: .zero)
         wantsLayer = true
@@ -105,7 +105,7 @@ final class ReviewMessageView: NSView {
 final class ReviewTabContentView: NSView {
     let webView: ReviewWebView
     let notice = ReviewMessageView(opaque: false)     // top bar: blocked host, download, upload
-    /// Full cover: loading, error, crash. Clear: the web view is hidden while it shows, and the side pane's
+    /// Full cover: loading, error, crash. Clear: the web view is transparent while it shows, and the side pane's
     /// wash is what the message sits on (a page's own white never shows through a translucent cover).
     let cover = ReviewMessageView(opaque: true, clearFill: true)
 
@@ -116,7 +116,9 @@ final class ReviewTabContentView: NSView {
             sub.translatesAutoresizingMaskIntoConstraints = false
             addSubview(sub)
         }
-        cover.onShownChange = { [weak webView] shown in webView?.isHidden = shown }
+        // Transparent, not hidden: a hidden view cannot keep the keyboard, and the page must still be the
+        // first responder when the cover goes away (as it was under the old opaque cover).
+        cover.onShownChange = { [weak webView] shown in webView?.alphaValue = shown ? 0 : 1 }
         NSLayoutConstraint.activate([
             webView.leadingAnchor.constraint(equalTo: leadingAnchor), webView.trailingAnchor.constraint(equalTo: trailingAnchor),
             webView.topAnchor.constraint(equalTo: topAnchor), webView.bottomAnchor.constraint(equalTo: bottomAnchor),

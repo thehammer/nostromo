@@ -69,7 +69,10 @@ extension View {
     /// the controls' minimum-width frame is wider than the buttons and must not cut into the row's title.
     /// An empty builder (`if` false): no hole.
     func hidingBehindControls<Controls: View>(@ViewBuilder _ controls: () -> Controls) -> some View {
+        // The copy only shapes the hole: it must never take a click or be read by VoiceOver.
         let copy = controls().environment(\.perriControlsPunchHole, true)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         return mask {
             Rectangle()
                 .overlay(alignment: .bottomTrailing) { copy }

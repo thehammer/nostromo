@@ -228,13 +228,24 @@ final class DocumentPaneWashTests: XCTestCase {
         let web = ReviewWebViewFactory.makeWebView(configuration: WKWebViewConfiguration())
         let content = ReviewTabContentView(webView: web)
         XCTAssertTrue(S.isClear(content.cover.layer?.backgroundColor), "the cover paints nothing: the wash shows")
-        XCTAssertFalse(web.isHidden)
+        XCTAssertEqual(web.alphaValue, 1, accuracy: 0.001)
         content.cover.show("Loading…", spinning: true)
-        XCTAssertTrue(web.isHidden, "a page's white never shows through a translucent cover")
+        XCTAssertEqual(web.alphaValue, 0, accuracy: 0.001, "a page's white never shows through a translucent cover")
         content.cover.show("This page stopped.", button: "Reload")
-        XCTAssertTrue(web.isHidden)
+        XCTAssertEqual(web.alphaValue, 0, accuracy: 0.001)
         content.cover.dismiss()
-        XCTAssertFalse(web.isHidden, "the page itself stays as it was")
+        XCTAssertEqual(web.alphaValue, 1, accuracy: 0.001, "the page itself stays as it was")
+    }
+
+    func testTheWebViewIsNeverHiddenByTheCoverSoItCanKeepTheKeyboard() {
+        // A hidden view cannot stay first responder; under the old opaque cover the page kept the keyboard
+        // while it loaded. The clear cover makes the page transparent instead of hiding it.
+        let web = ReviewWebViewFactory.makeWebView(configuration: WKWebViewConfiguration())
+        let content = ReviewTabContentView(webView: web)
+        content.cover.show("Loading…", spinning: true)
+        XCTAssertFalse(web.isHidden)
+        content.cover.dismiss()
+        XCTAssertFalse(web.isHidden)
     }
 
     func testTheTopNoticeBarKeepsItsOpaqueFill() {
@@ -270,9 +281,14 @@ final class DocumentPaneWashTests: XCTestCase {
         let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: rep)
         let scale = CGFloat(rep.pixelsWide) / size.width
-        // Top-left origin. 8 pt in and 7 pt up from the bottom-trailing corner: inside the backing's padding.
+        // Top-left origin. 8 pt in and 7 pt up from the bottom-trailing corner: inside the backing (the
+        // buttons and the 3 pt around them), which ends 4 pt from the trailing edge and 3 pt from the bottom.
         let covered = try XCTUnwrap(rep.colorAt(x: Int((size.width - 8) * scale), y: Int((size.height - 7) * scale)))
         let kept = try XCTUnwrap(rep.colorAt(x: Int(10 * scale), y: Int(10 * scale)))
+        // Same height, but left of the buttons and still inside the controls' 290 pt minimum-width frame:
+        // that frame must not cut the row (it once clipped the title's descenders).
+        let besideTheButtons = try XCTUnwrap(rep.colorAt(x: Int(130 * scale), y: Int((size.height - 7) * scale)))
+        XCTAssertEqual(besideTheButtons.alphaComponent, 1, accuracy: 0.01, "only the buttons' backing is cut, not their frame")
         XCTAssertEqual(covered.alphaComponent, 0, accuracy: 0.01, "nothing of the row is visible under the controls")
         XCTAssertEqual(kept.alphaComponent, 1, accuracy: 0.01, "the rest of the row is unchanged")
     }
