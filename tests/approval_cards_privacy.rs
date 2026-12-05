@@ -201,6 +201,16 @@ async fn scenario(switch_on: bool) -> Observed {
     w.primary.server.broadcast(ServerMsg::Pong);
 
     let mut eligible = w.phone_record().await;
+    // The device answers (a Deny), so the answer path's logging is in the capture too.
+    if let Some(card) = &card {
+        let msg = w.approve_msg(card, "deny");
+        let story = w.run(&msg).await;
+        assert_eq!(
+            story.last().map(|o| o.0),
+            Some(ActState::Answered),
+            "{story:?}"
+        );
+    }
     let eligible: Vec<String> = eligible.lines().map(str::to_owned).collect();
     let mut collect = |c: &mut Conn| {
         json_of(c.take_all())

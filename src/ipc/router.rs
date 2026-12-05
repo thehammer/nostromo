@@ -1579,6 +1579,132 @@ mod tests {
     }
 
     #[test]
+    fn a_card_is_delivered_only_to_an_attach_that_asked_from_a_device_that_holds_act_and_is_accepted(
+    ) {
+        let card = |text: &str| -> ServerMsg {
+            let card: crate::approvals::device::DeviceApprovalCardWire =
+                serde_json::from_value(serde_json::json!({
+                    "card_id": "c".repeat(43), "stall_id": "s".repeat(16), "nonce": "n".repeat(22),
+                    "card_digest": "d".repeat(43), "agent": {"name": "Cody"}, "tool_name": "Bash",
+                    "display_name": "Bash", "tool_kind": "bash", "mcp": null,
+                    "display": {"lines": [{"number": 1, "kind": "command",
+                                "segments": [{"text": text, "kind": "plain"}]}],
+                                "invisible_count": 0, "non_ascii_count": 0, "unparsed": false},
+                    "text_omitted": false, "cwd": null, "reason_kind": "other",
+                    "description": null, "preview": null, "created_at_ms": 1,
+                    "deadline_at_ms": 2, "deny_only": null
+                }))
+                .unwrap();
+            // The digest a real card carries.
+            let mut card = card;
+            card.card_digest = crate::approvals::device::card_digest(&card);
+            ServerMsg::SessionApprovalCard {
+                tag: "t".into(),
+                host: Some("sendai".into()),
+                card,
+            }
+        };
+        let gate = ServerMsg::SessionDeviceGate {
+            tag: "t".into(),
+            host: Some("sendai".into()),
+            open: true,
+            approvals: Some(crate::approvals::device::ApprovalsGate::Open),
+        };
+        let tags = SensitiveTags::default();
+        let sendai = rec("sendai", Egress::Personal);
+        // (asked for cards, device id, holds Act, host accepts, message, delivered)
+        let secret = "curl -H 'Authorization: Bearer ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8' x";
+        let cases: Vec<(bool, Option<&str>, bool, bool, ServerMsg, bool)> = vec![
+            (true, Some("d1"), true, true, card("ls"), true),
+            (true, Some("d1"), true, true, gate.clone(), true),
+            // The attach did not ask for cards.
+            (false, Some("d1"), true, true, card("ls"), false),
+            (false, Some("d1"), true, true, gate.clone(), false),
+            // The device holds no Act now (a watch-tier token, a pending raise).
+            (true, Some("d1"), false, true, card("ls"), false),
+            (true, Some("d1"), false, true, gate.clone(), false),
+            // The host does not accept it.
+            (true, Some("d1"), true, false, card("ls"), false),
+            // No device behind the attach (a local peer).
+            (true, None, true, true, card("ls"), false),
+            // A card the chat redactor would change.
+            (true, Some("d1"), true, true, card(secret), false),
+        ];
+        for (n, (asked, device, holds, accepts, msg, delivered)) in cases.into_iter().enumerate() {
+            let router = Router::new();
+            let (host_tx, _host_rx) = unbounded_channel();
+            router.register("sendai", Egress::Personal, host_tx);
+            publish(&router, "sendai", "t");
+            let (tx, mut rx) = unbounded_channel();
+            let attach = ClientMsg::SessionAttach {
+                tag: "t".into(),
+                host: Some("sendai".into()),
+                approval_cards: asked,
+            };
+            assert_eq!(
+                router.route_for_device("sendai", attach, &tx, "c1", Instant::now(), device),
+                Routed::Sent
+            );
+            let id = router
+                .inner
+                .lock()
+                .unwrap()
+                .out
+                .keys()
+                .next()
+                .unwrap()
+                .clone();
+            let got = router.accept_routed_reply_for(
+                &sendai,
+                &id,
+                msg,
+                &tags,
+                Instant::now(),
+                &|_| holds,
+                &|_, _| accepts,
+            );
+            if delivered {
+                assert_eq!(got, Ok(()), "case {n}");
+                assert!(rx.try_recv().is_ok(), "case {n}: delivered");
+            } else {
+                assert_eq!(got, Err(ReplyDrop::ApprovalCard), "case {n}");
+                assert!(rx.try_recv().is_err(), "case {n}: nothing was delivered");
+            }
+        }
+        // The old entry point has no hub to ask: it never delivers a card.
+        let router = Router::new();
+        let (host_tx, _host_rx) = unbounded_channel();
+        router.register("sendai", Egress::Personal, host_tx);
+        publish(&router, "sendai", "t");
+        let (tx, _rx) = unbounded_channel();
+        router.route_for_device(
+            "sendai",
+            ClientMsg::SessionAttach {
+                tag: "t".into(),
+                host: Some("sendai".into()),
+                approval_cards: true,
+            },
+            &tx,
+            "c1",
+            Instant::now(),
+            Some("d1"),
+        );
+        let id = router
+            .inner
+            .lock()
+            .unwrap()
+            .out
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            router.accept_routed_reply(&sendai, &id, card("ls"), &tags, Instant::now()),
+            Err(ReplyDrop::ApprovalCard)
+        );
+    }
+
+    #[test]
     fn a_reply_is_accepted_only_for_the_issued_id_host_and_variant() {
         let router = Router::new();
         let (host_tx, _host_rx) = unbounded_channel();
