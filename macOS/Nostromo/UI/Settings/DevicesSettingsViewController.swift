@@ -128,8 +128,8 @@ final class DevicesSettingsViewController: NSViewController {
         noticeLabel.stringValue = sharing.settingNotice ?? ""
         noticeLabel.isHidden = sharing.settingNotice == nil
         // A confirmation is for turning ON: gone once it is on, or when the controls stop working.
-        if !shown.mainEnabled || (confirmation == .main && shown.mainOn) { confirmation = nil }
-        if !shown.subEnabled || (confirmation == .sub && shown.subOn) { confirmation = nil }
+        if confirmation == .main, !shown.mainEnabled || shown.mainOn { confirmation = nil }
+        if confirmation == .sub, !shown.subEnabled || shown.subOn { confirmation = nil }
         mainConfirmBox.isHidden = confirmation != .main
         subConfirmBox.isHidden = confirmation != .sub
     }
