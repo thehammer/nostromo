@@ -164,6 +164,10 @@ pub struct BackfillRecord {
     pub done_at: DateTime<Utc>,
     pub remote_shell: usize,
     pub no_reason: usize,
+    /// A terminal-audit file could not be read in full: no evidence was
+    /// applied and every old mark was left `no_reason_recorded`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
 }
 
 /// `~/.nostromo/session-sharing.json`.
@@ -684,6 +688,7 @@ pub enum SharingAuditEvent {
     SettingChanged {
         share_sessions_with_devices: bool,
         also_share_remote_shell_sessions: bool,
+        also_share_unreasoned_marks: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         gesture: Option<SharingGesture>,
         via: &'static str,
@@ -716,6 +721,10 @@ pub enum SharingAuditEvent {
     ReasonsBackfilled {
         remote_shell: usize,
         no_reason: usize,
+        /// Lines of the terminal audit that could not be parsed (counted, not read).
+        skipped_lines: usize,
+        /// A file could not be read in full: every old mark stays `no_reason_recorded`.
+        incomplete: bool,
     },
     SharingChoicesUnreadable {},
 }
@@ -725,81 +734,119 @@ pub enum SharingAuditEvent {
 /// Remote-shell evidence found in the terminal audit, per tag.
 pub type Evidence = BTreeMap<String, (Option<String>, DateTime<Utc>)>;
 
-/// Scan the terminal audit for remote-shell output. A remote terminal is one
+/// Reads terminal-audit files (rotated ones first, the live one last) and
+/// remembers which terminals are remote and who read them. Positive evidence
+/// only: the audit cannot prove a negative.
+#[derive(Default)]
+pub struct EvidenceScanner {
+    remote: BTreeSet<String>,
+    env: BTreeMap<String, String>,
+    // Evidence seen before its terminal's `opened`/`connected` line is rare;
+    // collect every candidate and resolve once every file has been read.
+    candidates: Vec<(String, String, DateTime<Utc>)>,
+    /// Lines that could not be parsed. Counted, never silently dropped.
+    pub skipped_lines: usize,
+}
+
+impl EvidenceScanner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Read every line of `audit`. A line that is not valid UTF-8 is read
+    /// lossily (the bad bytes cannot change a JSON key we look for); one that
+    /// still does not parse is counted and skipped, and reading goes on. An I/O
+    /// error ends this file: the caller must treat the scan as incomplete.
+    pub fn feed<R: BufRead>(&mut self, mut audit: R) -> std::io::Result<()> {
+        #[derive(Deserialize)]
+        struct Target {
+            environment: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Line {
+            ts: Option<DateTime<Utc>>,
+            event: Option<String>,
+            terminal_id: Option<String>,
+            kind: Option<String>,
+            target: Option<Target>,
+            follower: Option<String>,
+            focus: Option<String>,
+        }
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            if audit.read_until(b'\n', &mut buf)? == 0 {
+                return Ok(());
+            }
+            let line = String::from_utf8_lossy(&buf);
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(l) = serde_json::from_str::<Line>(&line) else {
+                self.skipped_lines += 1;
+                continue;
+            };
+            let (Some(event), Some(terminal_id), Some(ts)) = (l.event, l.terminal_id, l.ts) else {
+                continue;
+            };
+            match event.as_str() {
+                "opened" if l.kind.as_deref() == Some("ecs") => {
+                    self.remote.insert(terminal_id);
+                }
+                "connected" => {
+                    if let Some(e) = l.target.and_then(|t| t.environment) {
+                        self.env.insert(terminal_id, e);
+                    }
+                }
+                "delivery" => {
+                    if let Some(f) = l.follower {
+                        self.candidates.push((terminal_id, f, ts));
+                    }
+                }
+                "screen_read" => {
+                    if let Some(f) = l.focus {
+                        self.candidates.push((terminal_id, f, ts));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The earliest evidence time per tag, `to_tag` mapping an audit id (an
+    /// opaque id or a real tag) to a registered tag.
+    pub fn finish(self, to_tag: impl Fn(&str) -> Option<String>) -> Evidence {
+        let mut out = Evidence::new();
+        for (terminal_id, id, ts) in self.candidates {
+            if !self.remote.contains(&terminal_id) {
+                continue;
+            }
+            let Some(tag) = to_tag(&id) else { continue };
+            let e = self.env.get(&terminal_id).cloned();
+            out.entry(tag)
+                .and_modify(|(env, at)| {
+                    if ts < *at {
+                        *at = ts;
+                        *env = e.clone();
+                    }
+                })
+                .or_insert((e, ts));
+        }
+        out
+    }
+}
+
+/// Scan one terminal audit for remote-shell output. A remote terminal is one
 /// with an `opened` event of kind `ecs`; its environment comes from its
 /// `connected` event. A `delivery` (`follower`) or `screen_read` (`focus`) on a
 /// remote terminal is evidence for whichever tag `to_tag` maps the id to.
-/// Positive evidence only: the audit cannot prove a negative. Bad lines are
-/// skipped. Returns the earliest evidence time per tag.
 pub fn scan_audit_evidence<R: BufRead>(
     audit: R,
     to_tag: impl Fn(&str) -> Option<String>,
 ) -> Evidence {
-    #[derive(Deserialize)]
-    struct Target {
-        environment: Option<String>,
-    }
-    #[derive(Deserialize)]
-    struct Line {
-        ts: Option<DateTime<Utc>>,
-        event: Option<String>,
-        terminal_id: Option<String>,
-        kind: Option<String>,
-        target: Option<Target>,
-        follower: Option<String>,
-        focus: Option<String>,
-    }
-    let mut remote: BTreeSet<String> = BTreeSet::new();
-    let mut env: BTreeMap<String, String> = BTreeMap::new();
-    // Evidence seen before its terminal's `opened`/`connected` line is rare;
-    // collect every candidate and resolve after the scan.
-    let mut candidates: Vec<(String, String, DateTime<Utc>)> = Vec::new();
-    for line in audit.lines().map_while(Result::ok) {
-        let Ok(l) = serde_json::from_str::<Line>(&line) else {
-            continue;
-        };
-        let (Some(event), Some(terminal_id), Some(ts)) = (l.event, l.terminal_id, l.ts) else {
-            continue;
-        };
-        match event.as_str() {
-            "opened" if l.kind.as_deref() == Some("ecs") => {
-                remote.insert(terminal_id);
-            }
-            "connected" => {
-                if let Some(e) = l.target.and_then(|t| t.environment) {
-                    env.insert(terminal_id, e);
-                }
-            }
-            "delivery" => {
-                if let Some(f) = l.follower {
-                    candidates.push((terminal_id, f, ts));
-                }
-            }
-            "screen_read" => {
-                if let Some(f) = l.focus {
-                    candidates.push((terminal_id, f, ts));
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut out = Evidence::new();
-    for (terminal_id, id, ts) in candidates {
-        if !remote.contains(&terminal_id) {
-            continue;
-        }
-        let Some(tag) = to_tag(&id) else { continue };
-        let e = env.get(&terminal_id).cloned();
-        out.entry(tag)
-            .and_modify(|(env, at)| {
-                if ts < *at {
-                    *at = ts;
-                    *env = e.clone();
-                }
-            })
-            .or_insert((e, ts));
-    }
-    out
+    let mut scanner = EvidenceScanner::new();
+    let _ = scanner.feed(audit);
+    scanner.finish(to_tag)
 }
 
 #[cfg(test)]

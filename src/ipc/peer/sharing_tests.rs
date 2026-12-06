@@ -1085,6 +1085,160 @@ fn back_fill_with_an_unreadable_terminal_audit_marks_everything_no_reason_record
 }
 
 #[test]
+fn back_fill_reads_past_a_line_that_is_not_valid_utf8() {
+    let fx = Fx::new();
+    write_old_registry(&fx);
+    let mut bytes = Vec::new();
+    for (i, line) in evidence_audit().iter().enumerate() {
+        if i == 3 {
+            // Invalid UTF-8 in the middle of the file, before the evidence.
+            bytes.extend_from_slice(b"{\"ts\":\"2026-10-27T09:30:00Z\",\"note\":\"\xff\xfe\"}\n");
+        }
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\n');
+    }
+    std::fs::create_dir_all(fx.terminal_audit().parent().unwrap()).unwrap();
+    std::fs::write(fx.terminal_audit(), bytes).unwrap();
+    let tags = fx.open(off());
+    tags.backfill_reasons(&fx.terminal_audit());
+    assert_eq!(reason_codes(&tags, "cody-a"), [MarkCode::RemoteShell]);
+    assert_eq!(reason_codes(&tags, "cody-b"), [MarkCode::RemoteShell]);
+    assert_eq!(fx.choices_json()["backfill"]["remote_shell"], 2);
+    // The line that is not JSON is counted, not read, and does not stop the scan.
+    let events = fx.audit_events_named("reasons_backfilled");
+    assert_eq!(events[0]["skipped_lines"], 1, "{events:?}");
+    assert_eq!(events[0]["incomplete"], false);
+}
+
+#[test]
+fn back_fill_reads_the_rotated_files_as_well_as_the_live_one() {
+    let fx = Fx::new();
+    write_old_registry(&fx);
+    let dir = fx.terminal_audit().parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&dir).unwrap();
+    let lines = evidence_audit();
+    // The terminal opened in the oldest file, the first delivery in a later
+    // rotated one, the rest in the live file.
+    std::fs::write(
+        dir.join("terminal-20261027T090000.jsonl"),
+        lines[..3].join("\n") + "\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("terminal-20261027T100000.jsonl"),
+        lines[3..5].join("\n") + "\n",
+    )
+    .unwrap();
+    std::fs::write(fx.terminal_audit(), lines[5..].join("\n") + "\n").unwrap();
+    let tags = fx.open(off());
+    tags.backfill_reasons(&fx.terminal_audit());
+    let a = tags.sharing_view("cody-a", "cody").reasons;
+    assert_eq!(a[0].code, MarkCode::RemoteShell);
+    assert_eq!(a[0].env.as_deref(), Some("production"));
+    assert_eq!(a[0].at, at(27, 10, 1));
+    assert_eq!(reason_codes(&tags, "cody-b"), [MarkCode::RemoteShell]);
+}
+
+#[test]
+fn back_fill_that_cannot_read_a_file_in_full_leaves_every_old_mark_unreasoned_and_says_so() {
+    let fx = Fx::new();
+    write_old_registry(&fx);
+    fx.write_terminal_audit(&evidence_audit());
+    // A rotated "file" that opens and cannot be read.
+    std::fs::create_dir_all(
+        fx.terminal_audit()
+            .with_file_name("terminal-20261001T000000.jsonl"),
+    )
+    .unwrap();
+    let tags = fx.open(on_with_remote());
+    tags.backfill_reasons(&fx.terminal_audit());
+    for tag in ["cody-a", "cody-b", "cody-c", "cody-d", "cody-e"] {
+        assert_eq!(
+            reason_codes(&tags, tag),
+            [MarkCode::NoReasonRecorded],
+            "{tag}: evidence from a scan that was not complete is not applied"
+        );
+    }
+    let record = &fx.choices_json()["backfill"];
+    assert_eq!(record["incomplete"], true, "{record}");
+    assert_eq!(record["remote_shell"], 0);
+    let events = fx.audit_events_named("reasons_backfilled");
+    assert_eq!(events[0]["incomplete"], true, "{events:?}");
+    // And the setting being on opens none of them.
+    assert!(withheld(&tags, "cody-a"));
+    assert!(withheld(&tags, "cody-c"));
+}
+
+#[test]
+fn back_fill_is_not_recorded_as_done_until_the_registry_was_written() {
+    let fx = Fx::new();
+    write_old_registry(&fx);
+    fx.write_terminal_audit(&evidence_audit());
+    let failing = Arc::new(AtomicBool::new(true));
+    let tags = SensitiveTags::persisted_with_writer(fx.registry(), flaky_writer(failing.clone()));
+    fx.configure(&tags, off());
+    tags.backfill_reasons(&fx.terminal_audit());
+    // Held in memory, but not done.
+    assert!(withheld(&tags, "cody-c"));
+    assert!(
+        fx.choices_json().get("backfill").is_none_or(|b| b.is_null()),
+        "done was recorded for a registry that was not written"
+    );
+    assert!(fx.audit_events_named("reasons_backfilled").is_empty());
+
+    // The disk recovers; the next start does it.
+    failing.store(false, Ordering::SeqCst);
+    let _ = std::fs::remove_file(fx.sentinel());
+    let reopened = fx.open(off());
+    reopened.backfill_reasons(&fx.terminal_audit());
+    assert_eq!(reason_codes(&reopened, "cody-a"), [MarkCode::RemoteShell]);
+    assert!(fx.choices_json()["backfill"].is_object());
+}
+
+#[test]
+fn back_fill_scans_without_holding_the_registry_lock() {
+    let fx = Fx::new();
+    write_old_registry(&fx);
+    let live = fx.terminal_audit();
+    std::fs::create_dir_all(live.parent().unwrap()).unwrap();
+    // The live audit is a pipe: the scan blocks reading it until we write.
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&live)
+        .status()
+        .unwrap()
+        .success());
+    let tags = fx.open(off());
+    let scan = {
+        let tags = tags.clone();
+        let live = live.clone();
+        std::thread::spawn(move || tags.backfill_reasons(&live))
+    };
+    // While it is blocked, the registry still takes a write.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    {
+        let tags = tags.clone();
+        std::thread::spawn(move || {
+            tags.mark_tag_for("cody-live", work_item(0));
+            let _ = done_tx.send(());
+        });
+    }
+    let wrote = done_rx.recv_timeout(std::time::Duration::from_secs(3));
+    // Release the scan either way, so a failure is a clean one.
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&live)
+        .unwrap();
+    drop(writer);
+    scan.join().unwrap();
+    assert!(
+        wrote.is_ok(),
+        "the registry was locked for writing while the audit was being read"
+    );
+    assert_eq!(reason_codes(&tags, "cody-live"), [MarkCode::WorkItem]);
+}
+
+#[test]
 fn back_fill_does_nothing_while_the_choices_file_is_unreadable() {
     let fx = Fx::new();
     write_old_registry(&fx);

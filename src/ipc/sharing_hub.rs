@@ -176,6 +176,10 @@ impl SharingHub {
                     .audit_sharing(SharingAuditEvent::SettingChanged {
                         share_sessions_with_devices: *share,
                         also_share_remote_shell_sessions: *also,
+                        also_share_unreasoned_marks: self
+                            .sensitive
+                            .sharing_setting()
+                            .also_share_unreasoned_marks,
                         gesture,
                         via: "app",
                     });

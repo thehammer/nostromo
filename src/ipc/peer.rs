@@ -764,14 +764,14 @@ impl SensitiveTags {
     /// **degraded**: the registration stays in memory, and a sentinel file is
     /// left beside the registry so the next start knows registrations may be
     /// missing from it. A later successful write clears both.
-    fn persist(&self, registered: &mut Registered) {
+    fn persist(&self, registered: &mut Registered) -> bool {
         if self.path.is_none() {
-            return;
+            return true;
         }
         if registered.unreadable {
             // Leave the unreadable file for the operator rather than replace
             // it with a registry that forgot everything before this run.
-            return;
+            return false;
         }
         if self.write_registry(registered) {
             // Still degraded while the file is known to lack past registrations.
@@ -779,6 +779,7 @@ impl SensitiveTags {
             if !registered.lost_history {
                 self.clear_sentinel();
             }
+            true
         } else {
             registered.degraded = true;
             if !self.write_sentinel() {
@@ -787,6 +788,7 @@ impl SensitiveTags {
                 // missing (or finds the `.stale` copy) and starts degraded.
                 self.move_registry_aside();
             }
+            false
         }
     }
 

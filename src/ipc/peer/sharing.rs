@@ -2,6 +2,7 @@
 //! Share and Keep, their file and sentinel, and the one-time back-fill of
 //! reasons. The decisions themselves are `device_sharing::device_access`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,8 +11,8 @@ use tracing::warn;
 
 use super::{is_builtin_focus, Registered, SensitiveTags, SharingError};
 use crate::ipc::device_sharing::{
-    load_choices, scan_audit_evidence, write_private_atomic, BackfillRecord, BlockerCode,
-    DeviceAccess, MarkCode, MarkReason, SharingAuditEvent, SharingSetting,
+    load_choices, write_private_atomic, BackfillRecord, BlockerCode, DeviceAccess, Evidence,
+    EvidenceScanner, MarkCode, MarkReason, SharingAuditEvent, SharingSetting,
 };
 #[cfg(test)]
 use crate::ipc::peer::RegistryWriter;
@@ -63,6 +64,7 @@ impl SensitiveTags {
                 SharingAuditEvent::SettingChanged {
                     share_sessions_with_devices: setting.share_sessions_with_devices,
                     also_share_remote_shell_sessions: setting.also_share_remote_shell_sessions,
+                    also_share_unreasoned_marks: setting.also_share_unreasoned_marks,
                     gesture: None,
                     via: "config",
                 },
@@ -84,11 +86,21 @@ impl SensitiveTags {
     /// all: nothing about a sensitive session leaves a work host, so the
     /// configured keys are ignored (one audit line says so when any is set).
     pub fn start_sharing(&self, setting: SharingSetting, work_egress: bool) {
+        self.start_sharing_in(setting, work_egress, &crate::terminal::audit::default_path());
+    }
+
+    /// [`Self::start_sharing`] with the terminal audit's live path given (the
+    /// sharing audit sits beside it).
+    pub fn start_sharing_in(
+        &self,
+        setting: SharingSetting,
+        work_egress: bool,
+        terminal_audit: &Path,
+    ) {
         let Some(registry) = self.path.clone() else {
             return;
         };
-        let audit_dir = crate::terminal::audit::default_path();
-        let audit_path = audit_dir.with_file_name("sharing.jsonl");
+        let audit_path = terminal_audit.with_file_name("sharing.jsonl");
         let audit = AuditLog::open(&audit_path).unwrap_or_else(|e| {
             warn!("sharing audit unavailable: {e}");
             AuditLog::disabled()
@@ -111,7 +123,7 @@ impl SensitiveTags {
                 },
             );
         }
-        self.backfill_reasons(&audit_dir);
+        self.backfill_reasons(terminal_audit);
     }
 
     /// Tests inject a failing disk for the choices file.
@@ -293,7 +305,56 @@ impl SensitiveTags {
     /// Give every registered tag with no reasons one, once. See
     /// `docs/device-sharing.md`: the audit proves only positive evidence, so a
     /// tag with none gets `no_reason_recorded` and stays held.
+    ///
+    /// Every terminal-audit file is read (the rotated ones as well as the live
+    /// one), with no lock held. If any file cannot be read in full no evidence
+    /// is applied: every old mark is left `no_reason_recorded`, and the record
+    /// and the audit line say so. "Done" is recorded only after the registry
+    /// write succeeded; a failed write is retried at the next start.
     pub fn backfill_reasons(&self, terminal_audit: &Path) {
+        // Read: is there anything to do, and which ids map to which tags?
+        let by_id: BTreeMap<String, String> = {
+            let g = self.inner.read().unwrap();
+            if g.unreadable || g.sharing.unreadable || g.sharing.choices.backfill.is_some() {
+                return;
+            }
+            g.tags
+                .iter()
+                .map(|(t, id)| (id.clone(), t.clone()))
+                .collect()
+        };
+        let registered: BTreeSet<String> = by_id.values().cloned().collect();
+        // Scan, holding nothing.
+        let mut scanner = EvidenceScanner::new();
+        let mut complete = true;
+        match crate::terminal::audit::all_files(terminal_audit) {
+            Ok(files) => {
+                for file in files {
+                    let read = std::fs::File::open(&file)
+                        .and_then(|f| scanner.feed(std::io::BufReader::new(f)));
+                    if let Err(e) = read {
+                        warn!(file = %file.display(), "back-fill: terminal audit not read in full ({e}); every old mark stays unreasoned");
+                        complete = false;
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("back-fill: terminal audit directory not listed ({e}); every old mark stays unreasoned");
+                complete = false;
+            }
+        }
+        let skipped_lines = scanner.skipped_lines;
+        let evidence = if complete {
+            scanner.finish(|id| {
+                by_id
+                    .get(id)
+                    .cloned()
+                    .or_else(|| registered.contains(id).then(|| id.to_string()))
+            })
+        } else {
+            Evidence::new()
+        };
+        // Apply.
         let mut g = self.inner.write().unwrap();
         if g.unreadable || g.sharing.unreadable || g.sharing.choices.backfill.is_some() {
             return;
@@ -304,22 +365,6 @@ impl SensitiveTags {
             .filter(|t| !is_builtin_focus(t, "") && g.reasons.get(*t).is_none_or(|r| r.is_empty()))
             .cloned()
             .collect();
-        let evidence = match std::fs::File::open(terminal_audit) {
-            Ok(f) => {
-                let by_id: std::collections::BTreeMap<&str, &str> = g
-                    .tags
-                    .iter()
-                    .map(|(t, id)| (id.as_str(), t.as_str()))
-                    .collect();
-                scan_audit_evidence(std::io::BufReader::new(f), |id| {
-                    by_id
-                        .get(id)
-                        .map(|t| t.to_string())
-                        .or_else(|| g.tags.contains_key(id).then(|| id.to_string()))
-                })
-            }
-            Err(_) => Default::default(),
-        };
         let now = Utc::now();
         let (mut remote_n, mut none_n) = (0, 0);
         for tag in todo {
@@ -335,13 +380,18 @@ impl SensitiveTags {
             };
             g.reasons.entry(tag).or_default().push(reason);
         }
-        if remote_n + none_n > 0 {
-            self.persist(&mut g);
+        if remote_n + none_n > 0 && !self.persist(&mut g) {
+            // Held in memory; not recorded as done, so the next start tries again.
+            warn!("back-fill: the registry could not be written; it will run again at the next start");
+            drop(g);
+            self.bump_changes();
+            return;
         }
         g.sharing.choices.backfill = Some(BackfillRecord {
             done_at: now,
             remote_shell: remote_n,
             no_reason: none_n,
+            incomplete: !complete,
         });
         self.save_choices_locked(&mut g, false);
         Self::audit_locked(
@@ -349,6 +399,8 @@ impl SensitiveTags {
             SharingAuditEvent::ReasonsBackfilled {
                 remote_shell: remote_n,
                 no_reason: none_n,
+                skipped_lines,
+                incomplete: !complete,
             },
         );
         drop(g);

@@ -1289,6 +1289,76 @@ fn a_setting_changed_in_the_config_file_is_audited_once_as_made_through_the_conf
 }
 
 #[test]
+fn a_change_to_the_unreasoned_marks_key_alone_is_audited_with_its_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let choices = dir.path().join("session-sharing.json");
+    let audit_path = dir.path().join("audit").join("sharing.jsonl");
+    let start = |setting: SharingSetting| {
+        let tags = SensitiveTags::persisted(dir.path().join("sensitive-tags.json"));
+        tags.configure_sharing(
+            setting,
+            choices.clone(),
+            Arc::new(AuditLog::open(&audit_path).unwrap()),
+        );
+        tags
+    };
+    let events = || -> Vec<Value> {
+        std::fs::read_to_string(&audit_path)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|e| e["event"] == "setting_changed")
+            .collect()
+    };
+    drop(start(SharingSetting::default()));
+    drop(start(SharingSetting {
+        also_share_unreasoned_marks: true,
+        ..SharingSetting::default()
+    }));
+    let e = events();
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert_eq!(e[0]["also_share_unreasoned_marks"], true);
+    assert_eq!(e[0]["share_sessions_with_devices"], false);
+}
+
+#[test]
+fn the_setting_keys_are_ignored_on_a_work_egress_host_with_one_audit_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let tags = SensitiveTags::persisted(dir.path().join("sensitive-tags.json"));
+    let audit_dir = dir.path().join("audit");
+    let all_on = SharingSetting {
+        share_sessions_with_devices: true,
+        also_share_remote_shell_sessions: true,
+        also_share_unreasoned_marks: true,
+    };
+    tags.start_sharing_in(all_on, true, &audit_dir.join("terminal.jsonl"));
+    assert_eq!(tags.sharing_setting(), SharingSetting::default());
+    let lines: Vec<Value> = std::fs::read_to_string(audit_dir.join("sharing.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .filter(|e: &Value| e["event"] == "setting_ignored")
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["reason"], "work_egress");
+
+    // Nothing set, nothing said; and a personal host keeps what it was given.
+    let quiet = SensitiveTags::persisted(dir.path().join("other-registry.json"));
+    quiet.start_sharing_in(
+        SharingSetting::default(),
+        true,
+        &dir.path().join("quiet").join("terminal.jsonl"),
+    );
+    assert!(!dir.path().join("quiet").join("sharing.jsonl").exists()
+        || !std::fs::read_to_string(dir.path().join("quiet").join("sharing.jsonl"))
+            .unwrap()
+            .contains("setting_ignored"));
+    let personal = SensitiveTags::persisted(dir.path().join("p-registry.json"));
+    personal.start_sharing_in(all_on, false, &dir.path().join("p").join("terminal.jsonl"));
+    assert_eq!(personal.sharing_setting(), all_on);
+}
+
+#[test]
 fn a_setting_changed_through_the_app_is_not_audited_again_as_a_config_change_after_a_restart() {
     let h = H::new(SharingSetting::default());
     let (relay, _up) = personal();

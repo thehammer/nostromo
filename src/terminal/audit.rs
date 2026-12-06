@@ -675,6 +675,34 @@ fn open_live(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
+/// Every file of the log whose live file is `live`: the rotated ones oldest
+/// first, then the live one. A missing directory has none; an unreadable one
+/// is an error (a reader must not mistake it for an empty log).
+pub fn all_files(live: &Path) -> io::Result<Vec<PathBuf>> {
+    let stem = stem_of(live);
+    let dir = live.parent().unwrap_or_else(|| Path::new("."));
+    let mut rotated: Vec<((String, u32), PathBuf)> = match fs::read_dir(dir) {
+        Ok(entries) => entries
+            .collect::<io::Result<Vec<_>>>()?
+            .into_iter()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                rotated_order(&stem, &name).map(|key| (key, e.path()))
+            })
+            .collect(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    rotated.sort();
+    let mut files: Vec<PathBuf> = rotated.into_iter().map(|(_, p)| p).collect();
+    // The live file, even when it is not a readable file: opening it is how a
+    // reader finds out.
+    if fs::symlink_metadata(live).is_ok() {
+        files.push(live.to_path_buf());
+    }
+    Ok(files)
+}
+
 /// `terminal-<stamp>[-N].jsonl` → `(stamp, N)` (0 without a suffix); `None`
 /// for any other file.
 fn rotated_order(stem: &str, name: &str) -> Option<(String, u32)> {
