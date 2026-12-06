@@ -154,14 +154,16 @@ enum AccessCopy {
         var lines = [headline(session.access)]
         for blocker in session.blockers { lines += blockerLines(blocker, now: now, calendar: calendar) }
         let open = session.access != .macOnly
-        switch session.shared where open {
-        case .byDefault:
-            lines.append("Shared by default.")
-            lines += session.marks.map { markLine($0, now: now, calendar: calendar) }
-        case .byYou:
-            lines.append(sentence("Shared with your devices by you", at: session.sharedAt, now: now, calendar: calendar))
-        default:
-            break
+        if open {
+            switch session.shared {
+            case .byDefault:
+                lines.append("Shared by default.")
+                lines += session.marks.map { markLine($0, now: now, calendar: calendar) }
+            case .byYou:
+                lines.append(sentence("Shared with your devices by you", at: session.sharedAt, now: now, calendar: calendar))
+            case .none:
+                break
+            }
         }
         if open {
             lines += session.sendBlockers.map(sendLine)

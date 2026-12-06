@@ -118,7 +118,6 @@ _FIXTURE_READERS = {
     "background-activity": frozenset(("kit",)),
     "command_offers": frozenset(("mac",)),
     "device-admin": frozenset(("mac",)),
-    "device_sharing": frozenset(("mac",)),
     "focus_activity": frozenset(("kit",)),
     "hosts": frozenset(("mac", "kit")),
     "mother-contract": frozenset(("mac", "kit")),
