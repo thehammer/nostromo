@@ -71,6 +71,7 @@ use crate::data::authored_prs::wire::AuthoredPrResult;
 use crate::data::work::{
     fred_detail_service, work_service, SendOutcome, SendRequest, SourceState, WorkError, WorkResult,
 };
+use crate::ipc::device_sharing::{MarkCode, MarkReason};
 use crate::terminal::{
     self, access, audit::RefusalChannel as TerminalRefusalChannel, OperatorCap, TerminalManager,
 };
@@ -266,6 +267,13 @@ impl Server {
         let terminals_for_loop = Arc::clone(&terminals);
         let seq_for_loop = Arc::clone(&seq);
         let hub: HubSlot = Arc::new(HubCell::default());
+        let sharing =
+            super::sharing_hub::SharingHub::new(sensitive.clone(), Arc::clone(&session_mgr));
+        {
+            let hub = Arc::clone(&hub);
+            sharing.spawn_pusher(move || hub.relay().cloned());
+        }
+        let _ = hub.set_sharing(sharing);
         let hub_for_loop = Arc::clone(&hub);
         tokio::spawn(async move {
             if let Err(e) = accept_loop(
@@ -433,6 +441,11 @@ impl Server {
         self.hub.set_push(engine).is_ok()
     }
 
+    /// The device-sharing verbs and state (for the daemon's start-up wiring).
+    pub fn sharing(&self) -> Option<&Arc<super::sharing_hub::SharingHub>> {
+        self.hub.sharing()
+    }
+
     /// Whether this satellite's human has accepted `device_id` and the latest
     /// roster from the primary still lists the pinned key. `None` on a daemon
     /// that is not a personal satellite. (What slice 2 consults before it acts.)
@@ -558,7 +571,14 @@ impl LocalDispatch {
         conn_key: &str,
         tx: &mpsc::UnboundedSender<ServerMsg>,
     ) {
-        let sensitive = self.session_mgr.lock().unwrap().sensitive_tags();
+        // The routed read is a device's: it sees what the owner's devices may
+        // see, so a shared session can be attached. Nothing else gets this view.
+        let sensitive = self
+            .session_mgr
+            .lock()
+            .unwrap()
+            .sensitive_tags()
+            .for_devices();
         handle_client_msg(
             msg,
             PeerTrust::Routed,
@@ -1223,6 +1243,12 @@ where
         features.push(FEATURE_HOSTS.to_string());
         features.push(FEATURE_UPLINK.to_string());
         features.push(super::act::FEATURE_ACT.to_string());
+    }
+    // The verified operator app is told it may manage device sharing.
+    if trust == PeerTrust::OperatorApp {
+        if let ServerMsg::Welcome { features, .. } = &mut welcome {
+            features.push(super::protocol::FEATURE_DEVICE_SHARING.to_string());
+        }
     }
     // This daemon serves the keep-awake verbs to local peers (never a network peer).
     if !trust.is_network() {
@@ -2071,6 +2097,9 @@ where
                             | ClientMsg::DeviceActAccept { operator_nonce: sent, .. }
                             | ClientMsg::DeviceActAcceptancesGet { operator_nonce: sent, .. }
                             | ClientMsg::FocusDeviceSendSet { operator_nonce: sent, .. }
+                            | ClientMsg::DeviceSharingGet { operator_nonce: sent }
+                            | ClientMsg::DeviceSharingSet { operator_nonce: sent, .. }
+                            | ClientMsg::SessionSharingSet { operator_nonce: sent, .. }
                             | ClientMsg::DeviceActivityQuery { operator_nonce: sent, .. }
                                 if trust == PeerTrust::OperatorApp =>
                             {
@@ -2131,6 +2160,19 @@ where
                         // The satellite's own acceptance verbs: its daemon answers them,
                         // for the verified operator app only.
                         if let Some(reply) = activity_query_reply(&msg, trust, answer_check.clone(), &hub) {
+                            let _ = targeted_tx.send(reply);
+                            continue;
+                        }
+                        if let Some(reply) = hub.sharing().and_then(|s| {
+                            s.reply(
+                                &msg,
+                                trust,
+                                answer_check.clone(),
+                                hub.relay(),
+                                &conn_key,
+                                &targeted_tx,
+                            )
+                        }) {
                             let _ = targeted_tx.send(reply);
                             continue;
                         }
@@ -4216,7 +4258,10 @@ fn handle_client_msg(
                 // `teri-send` label (`MotherJob::is_work_send`).
                 if let Ok(outcome) = &result {
                     if let Some(tag) = &outcome.focus_tag {
-                        sensitive.mark_tag(tag);
+                        sensitive.mark_tag_for(
+                            tag,
+                            MarkReason::new(MarkCode::WorkItem, chrono::Utc::now()),
+                        );
                     }
                     if let Some(job_id) = &outcome.job_id {
                         sensitive.mark_job(job_id);
@@ -4854,6 +4899,9 @@ fn handle_client_msg(
         ClientMsg::DeviceActAccept { .. }
         | ClientMsg::DeviceActAcceptancesGet { .. }
         | ClientMsg::FocusDeviceSendSet { .. }
+        | ClientMsg::DeviceSharingGet { .. }
+        | ClientMsg::DeviceSharingSet { .. }
+        | ClientMsg::SessionSharingSet { .. }
         | ClientMsg::DeviceActivityQuery { .. } => {
             debug!(?trust, "act acceptance verb ignored on this connection");
         }
@@ -6423,6 +6471,31 @@ fn apply_retention(cache: &mut BTreeMap<String, ServerMsg>, msg: ServerMsg) {
         ServerMsg::WorkSourceStatus { status } if status.state == SourceState::NotConfigured => {
             let prefix = format!("work:{}:", status.source.as_str());
             cache.retain(|key, _| !key.starts_with(&prefix));
+        }
+        // A satellite's focus list is also its retraction: a focus it no longer
+        // lists under that tag (kept on its Mac, or re-held, and now published
+        // under an opaque id) takes its retained per-focus frames with it, so
+        // the primary never replays them under the real tag. A built-in's are
+        // never listed and are the dedicated tabs' data: they stay.
+        ServerMsg::FocusRegistryUpdated {
+            focuses,
+            host: Some(host),
+        } => {
+            let listed: std::collections::HashSet<&str> =
+                focuses.iter().map(|f| f.tag.as_str()).collect();
+            let prefix = format!("host:{host}:");
+            cache.retain(|key, _| {
+                let Some(rest) = key.strip_prefix(&prefix) else {
+                    return true;
+                };
+                let mut parts = rest.splitn(2, ':');
+                let (kind, tag) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                let per_focus = matches!(
+                    kind,
+                    "perri" | "session_state" | "session_bridge" | "approvals" | "tracker"
+                );
+                !per_focus || listed.contains(tag) || crate::ipc::peer::is_builtin_focus(tag, "")
+            });
         }
         _ => {}
     }
@@ -8071,6 +8144,65 @@ mod satellite_retention_tests {
 
         purge_host_retained(&retained, "never-connected");
         assert_eq!(retained.lock().unwrap().len(), 2, "nothing else went");
+    }
+
+    fn registry(host: &str, tags: &[&str]) -> ServerMsg {
+        ServerMsg::FocusRegistryUpdated {
+            focuses: tags
+                .iter()
+                .map(|t| {
+                    serde_json::from_value(serde_json::json!({
+                        "tag": t, "display_name": "d", "agent_name": "cody", "is_built_in": false,
+                    }))
+                    .unwrap()
+                })
+                .collect(),
+            host: Some(host.to_string()),
+        }
+    }
+
+    #[test]
+    fn a_registry_that_no_longer_lists_a_tag_drops_its_retained_frames_and_keeps_the_built_ins() {
+        let mut cache = BTreeMap::new();
+        apply_retention(&mut cache, session("kobe", "cody-1", SessionState::Idle));
+        apply_retention(&mut cache, session("kobe", "cody-2", SessionState::Idle));
+        apply_retention(&mut cache, session("other", "cody-1", SessionState::Idle));
+        apply_retention(
+            &mut cache,
+            ServerMsg::PerriState {
+                tag: "perri".into(),
+                queue: vec![],
+                current: None,
+                jira_site: None,
+                host: Some("kobe".into()),
+                queue_unfetched: false,
+            },
+        );
+        apply_retention(&mut cache, jobs("kobe"));
+        // cody-1 is kept on the Mac: published under an opaque id from now on.
+        apply_retention(
+            &mut cache,
+            registry("kobe", &["focus-0123456789abcdef", "cody-2"]),
+        );
+        let tags: Vec<String> = cache
+            .values()
+            .filter_map(|m| match m {
+                ServerMsg::SessionState { tag, host, .. } if host.as_deref() == Some("kobe") => {
+                    Some(tag.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tags, ["cody-2"], "{:?}", cache.keys());
+        assert!(
+            cache.contains_key("host:kobe:perri:perri"),
+            "the Perri tab's state is not a session"
+        );
+        assert!(cache.contains_key("host:kobe:mother_jobs:"));
+        assert!(
+            cache.contains_key("host:other:session_state:cody-1"),
+            "another host's frames are left alone"
+        );
     }
 
     #[test]

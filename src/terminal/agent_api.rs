@@ -577,7 +577,13 @@ impl TerminalAgentApi {
         // marked for good from its first call on, accepted or refused. Only
         // holding the focus sensitive covers it until then.
         if access == FollowAccess::StagingOnly && info.kind != TerminalKind::Local {
-            sensitive.mark_tag(focus_tag);
+            sensitive.mark_tag_for(
+                focus_tag,
+                crate::ipc::device_sharing::MarkReason::remote_shell(
+                    info.target.as_ref().map(|t| t.environment.clone()),
+                    chrono::Utc::now(),
+                ),
+            );
         }
         if info.status != TerminalStatus::Running {
             return Err(StagingRefusal::new("terminal_not_running"));
@@ -605,6 +611,8 @@ impl TerminalAgentApi {
                 .map_err(|wait| StagingRefusal::new("rate_limited").retry_after(wait))?;
         }
         let name = sanitize_agent_name(request.agent_name.as_deref(), focus_tag);
+        #[cfg(test)]
+        crate::ipc::peer::order_log::note(format!("staging:{focus_tag}"));
         match &request.op {
             StagingOp::List => store
                 .list(focus_tag, terminal_id, &name)
