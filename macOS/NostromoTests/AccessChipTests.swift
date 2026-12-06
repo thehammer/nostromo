@@ -1,6 +1,7 @@
 import XCTest
 import AppKit
 import Combine
+import NostromoKit
 
 // The who-can-connect chip (`AccessChip`) in the composer's bar, its popover and the sidebar lock.
 //
