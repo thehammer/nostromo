@@ -363,7 +363,7 @@ mod uplink_half {
     fn what_the_raw_registry_withheld_for_teri_and_fred_is_still_withheld() {
         let h = H::new(on());
         let mut f = forwarder(&h.sensitive, true);
-        for tag in ["fred", "teri", "huey"] {
+        for tag in ["fred", "teri", "huey", "teri-picks"] {
             assert!(f.publish(perri_state(tag)).is_none(), "{tag}");
         }
     }

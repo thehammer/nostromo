@@ -177,6 +177,13 @@ pub fn is_builtin_focus(tag: &str, agent: &str) -> bool {
         || AGENTS.iter().any(|a| bare.eq_ignore_ascii_case(a))
 }
 
+/// A built-in focus whose dedicated tab's data (Perri's PR state, Mother's
+/// queue) reaches a device as it did before sharing: the raw registry decides,
+/// not the sharing rule. The picks session holds Teri's data and is not one.
+fn tab_data_flows(tag: &str, agent: &str) -> bool {
+    is_builtin_focus(tag, agent) && !tag.trim().eq_ignore_ascii_case("teri-picks")
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Registered {
     /// Why each registered tag was marked (closed codes and times, never text).
@@ -414,7 +421,7 @@ impl SensitiveTags {
     /// owner's paired devices (see [`device_access`])?
     pub fn tag_is_sensitive(&self, tag: &str) -> bool {
         let registered = self.inner.read().unwrap();
-        if self.devices && !is_builtin_focus(tag, "") {
+        if self.devices && !tab_data_flows(tag, "") {
             return self.access_locked(&registered, tag, "").withheld;
         }
         // A built-in focus is not a session a device lists or attaches, but the
@@ -495,7 +502,7 @@ impl SensitiveTags {
     /// Is a focus with this `tag` running `agent_name` sensitive? A session of
     /// the Fred/Teri agent is, whatever tag it runs under.
     pub fn focus_is_sensitive(&self, tag: &str, agent_name: &str) -> bool {
-        if self.devices && !is_builtin_focus(tag, agent_name) {
+        if self.devices && !tab_data_flows(tag, agent_name) {
             return self.device_access(tag, agent_name).withheld;
         }
         self.tag_is_sensitive(tag) || is_teri_or_fred_agent(agent_name) || is_huey_agent(agent_name)

@@ -266,7 +266,7 @@ impl SharingHub {
             .unwrap()
             .clone()
             .ok_or("sharing_unavailable")?;
-        write_config_keys(&path, share, also).map_err(|e| {
+        crate::config::edit::set_device_sharing_keys(&path, share, also).map_err(|e| {
             warn!(path = %path.display(), "device sharing: config not written: {e}");
             "not_saved"
         })
@@ -377,29 +377,6 @@ impl SharingHub {
             send_blockers: if open { send_blockers } else { Vec::new() },
         }
     }
-}
-
-/// Set the two verb keys under `[device_sharing]`, keeping the rest of the
-/// file (comments included), as an atomic 0600 write.
-pub fn write_config_keys(path: &Path, share: bool, also: bool) -> std::io::Result<()> {
-    use toml_edit::{value, DocumentMut, Item, Table};
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e),
-    };
-    let mut doc: DocumentMut = text
-        .parse()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let table = doc
-        .as_table_mut()
-        .entry("device_sharing")
-        .or_insert_with(|| Item::Table(Table::new()))
-        .as_table_mut()
-        .ok_or_else(|| std::io::Error::other("device_sharing is not a table"))?;
-    table["share_sessions_with_devices"] = value(share);
-    table["also_share_remote_shell_sessions"] = value(also);
-    write_private_atomic(path, doc.to_string().as_bytes())
 }
 
 #[cfg(test)]

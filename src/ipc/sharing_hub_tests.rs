@@ -31,7 +31,8 @@ use crate::ipc::device_sharing::{
 use crate::ipc::devices::{DeviceKind, Egress, SatelliteAdmin};
 use crate::ipc::peer::{PeerTrust, RegistryWriter, SensitiveTags};
 use crate::ipc::protocol::{ClientMsg, FocusMeta, ServerMsg};
-use crate::ipc::sharing_hub::{write_config_keys, SharingHub};
+use crate::config::edit::set_device_sharing_keys as write_config_keys;
+use crate::ipc::sharing_hub::SharingHub;
 use crate::ipc::uplink::{UplinkFacts, UplinkRelay};
 use crate::ipc::uplink_wire::UplinkFrame;
 use crate::ipc::SessionManager;

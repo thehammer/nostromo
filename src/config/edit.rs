@@ -38,6 +38,23 @@ pub fn set_keep_awake_enabled(config_path: &Path, enabled: bool) -> Result<()> {
     write_doc(config_path, &doc)
 }
 
+/// Set `[device_sharing] share_sessions_with_devices` and
+/// `also_share_remote_shell_sessions`, leaving every other key (and the third
+/// sharing key) as it is. Same rules as [`set_keep_awake_enabled`].
+pub fn set_device_sharing_keys(config_path: &Path, share: bool, also: bool) -> Result<()> {
+    let mut doc = read_doc(config_path)?;
+    let item = doc
+        .as_table_mut()
+        .entry("device_sharing")
+        .or_insert_with(|| Item::Table(Table::new()));
+    let table = item
+        .as_table_mut()
+        .context("device_sharing in config.toml is not a [device_sharing] table")?;
+    table["share_sessions_with_devices"] = value(share);
+    table["also_share_remote_shell_sessions"] = value(also);
+    write_doc(config_path, &doc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
