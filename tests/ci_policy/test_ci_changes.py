@@ -820,7 +820,7 @@ class GroupGateTableTests(unittest.TestCase):
         (31, ["tests/fixtures/../x"], T, T, T, T),
         (32, ["src/standup/x.rs", "tests/standup_wire_golden.rs", "tests/fixtures/standup/wire/frame.json"],
          T, F, F, T),
-        (33, ["tests/fixtures/act/x.json", "src/x.rs"], T, F, F, T),
+        (33, ["tests/fixtures/act/x.json", "src/x.rs"], T, T, F, T),
         (34, ["tests/cases.json"], T, T, T, T),
         (34, ["tests/README.md"], T, T, T, T),
         (34, ["tests"], T, T, T, T),
@@ -1143,8 +1143,9 @@ class RealPullRequestShapeTests(unittest.TestCase):
     def test_pr_654_runs_all_three(self):
         self.assertEqual(self.groups(self.PR_654_ALL), (True, True, True))
 
-    def test_pr_628_and_653_run_only_the_mac_shards_because_only_mac_tests_read_act_and_standup(self):
-        self.assertEqual(self.groups(self.PR_628_FIXTURES), (True, False, False))
+    def test_pr_628_runs_mac_and_kit_because_both_read_act_and_pr_653_only_mac_because_only_mac_reads_standup(self):
+        # Kit tests read tests/fixtures/act/ since device approvals on the phone.
+        self.assertEqual(self.groups(self.PR_628_FIXTURES), (True, True, False))
         self.assertEqual(self.groups(self.PR_653_RUST_DOCS_FIXTURES), (True, False, False))
 
     def test_pr_633_runs_none_of_the_three(self):
