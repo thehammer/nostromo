@@ -469,6 +469,7 @@ fn assert_refusal(m: ServerMsg, tag: &str, reason: AttachRefusal) {
             tag: t,
             host,
             reason: r,
+            ..
         } => assert_eq!(
             (t.as_str(), host.as_deref(), r),
             (tag, Some("sat"), reason),
@@ -1369,6 +1370,7 @@ async fn a_satellite_cannot_publish_a_transcript() {
             tag: "PUBLISHED-MARKER".into(),
             host: Some("kobe".into()),
             reason: AttachRefusal::StaysOnHost,
+            kept: None,
         },
     ];
     for f in &forged {

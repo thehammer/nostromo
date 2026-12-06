@@ -984,8 +984,10 @@ fn every_server_msg_variant_is_named_in_the_uplink_redaction_match() {
         // error), then `command_offers` (LocalOnly, dropped too), then the two
         // stand-up frames (Sensitive work data: stay on the host), then
         // `authored_pr_mark_handled_result` (LocalOnly, dropped too), then
-        // `keep_awake_state` (LocalOnly, dropped too)
-        136,
+        // `keep_awake_state` (LocalOnly, dropped too), then the two
+        // device-sharing frames (the result of a verb and the state:
+        // LocalOnly, dropped too)
+        138,
         "ServerMsg gained or lost a variant: decide whether it may leave a work host, \
          add it to redact_for_uplink_metadata, then update this count"
     );

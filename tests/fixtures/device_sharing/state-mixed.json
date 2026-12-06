@@ -1,0 +1,147 @@
+{
+  "type": "device_sharing_state",
+  "state": {
+    "setting": {
+      "share_sessions_with_devices": true,
+      "also_share_remote_shell_sessions": false,
+      "also_share_unreasoned_marks": false
+    },
+    "available": "yes",
+    "health": "ok",
+    "uplink_connected": true,
+    "sessions": [
+      {
+        "tag": "cody-1",
+        "access": "send",
+        "shared": "none",
+        "action": "keep",
+        "blockers": [],
+        "marks": [],
+        "send_blockers": []
+      },
+      {
+        "tag": "cody-2",
+        "access": "read",
+        "shared": "by_you",
+        "shared_at": "2026-12-04T09:30:00Z",
+        "action": "keep",
+        "blockers": [],
+        "marks": [
+          {
+            "code": "work_item",
+            "at": "2026-12-03T15:00:00Z"
+          }
+        ],
+        "send_blockers": [
+          "no_device_accepted"
+        ]
+      },
+      {
+        "tag": "cody-3",
+        "access": "mac_only",
+        "shared": "none",
+        "action": "share",
+        "blockers": [
+          {
+            "code": "remote_shell",
+            "at": "2026-12-04T08:05:00Z",
+            "env": "production"
+          }
+        ],
+        "marks": [
+          {
+            "code": "remote_shell",
+            "at": "2026-12-04T08:05:00Z",
+            "env": "production"
+          }
+        ],
+        "send_blockers": []
+      },
+      {
+        "tag": "cody-4",
+        "access": "mac_only",
+        "shared": "none",
+        "kept_at": "2026-12-04T10:00:00Z",
+        "action": "share",
+        "blockers": [
+          {
+            "code": "kept_by_you",
+            "at": "2026-12-04T10:00:00Z"
+          }
+        ],
+        "marks": [],
+        "send_blockers": []
+      },
+      {
+        "tag": "cody-5",
+        "access": "mac_only",
+        "shared": "none",
+        "action": "none",
+        "blockers": [
+          {
+            "code": "protected_repo",
+            "repo": "admin-portal"
+          }
+        ],
+        "marks": [],
+        "send_blockers": []
+      },
+      {
+        "tag": "cody-6",
+        "access": "mac_only",
+        "shared": "none",
+        "action": "share",
+        "blockers": [
+          {
+            "code": "propagated",
+            "at": "2026-12-02T12:00:00Z",
+            "from_remote_shell": true
+          }
+        ],
+        "marks": [
+          {
+            "code": "propagated",
+            "at": "2026-12-02T12:00:00Z",
+            "from_remote_shell": true
+          }
+        ],
+        "send_blockers": []
+      },
+      {
+        "tag": "cody-7",
+        "access": "read",
+        "shared": "by_default",
+        "action": "keep",
+        "blockers": [],
+        "marks": [
+          {
+            "code": "seeded",
+            "at": "2026-12-01T07:45:00Z"
+          }
+        ],
+        "send_blockers": [
+          "focus_switch_off"
+        ]
+      },
+      {
+        "tag": "cody-8",
+        "access": "mac_only",
+        "shared": "none",
+        "action": "share",
+        "blockers": [
+          {
+            "code": "no_reason_recorded",
+            "at": "2026-12-01T00:00:00Z"
+          }
+        ],
+        "marks": [
+          {
+            "code": "no_reason_recorded",
+            "at": "2026-12-01T00:00:00Z"
+          }
+        ],
+        "send_blockers": []
+      }
+    ]
+  }
+}

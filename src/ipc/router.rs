@@ -128,6 +128,7 @@ pub fn refusal_for_trust(trust: PeerTrust, msg: &ClientMsg) -> Option<ServerMsg>
         tag: tag.clone(),
         host: host.clone(),
         reason: AttachRefusal::StaysOnHost,
+        kept: None,
     })
 }
 
@@ -332,6 +333,8 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::DeviceActivity { .. }
         | ServerMsg::FocusDevicePresence { .. }
         | ServerMsg::FocusDeviceGates { .. }
+        | ServerMsg::DeviceSharingResult { .. }
+        | ServerMsg::DeviceSharingState { .. }
         | ServerMsg::Hosts { .. }
         | ServerMsg::HostUnavailable { .. }
         | ServerMsg::Gap { .. }
@@ -953,6 +956,7 @@ impl Router {
                     tag: tag.unwrap_or_default(),
                     host: Some(host.to_string()),
                     reason: AttachRefusal::StaysOnHost,
+                    kept: None,
                 });
                 return Routed::Refused;
             }
@@ -2591,6 +2595,7 @@ mod tests {
             tag: tag.into(),
             host: host.map(String::from),
             reason: AttachRefusal::Resync,
+            kept: None,
         };
         // Held to the request's focus and the record's host like any reply.
         assert_eq!(
@@ -2646,7 +2651,9 @@ mod tests {
             Routed::Refused
         );
         match req_rx.try_recv() {
-            Ok(ServerMsg::SessionAttachRefused { tag, host, reason }) => {
+            Ok(ServerMsg::SessionAttachRefused {
+                tag, host, reason, ..
+            }) => {
                 assert_eq!(
                     (tag.as_str(), host.as_deref(), reason),
                     ("cody-1", Some("sendai"), AttachRefusal::StaysOnHost)
@@ -2831,6 +2838,7 @@ mod tests {
                 tag: "cody-1".into(),
                 host: Some("kobe".into()),
                 reason: AttachRefusal::StaysOnHost,
+                kept: None,
             },
         ];
         for egress in [Egress::Work, Egress::Personal] {
@@ -2887,6 +2895,7 @@ mod tests {
                 tag: "cody-1".into(),
                 host: Some("sendai".into()),
                 reason: AttachRefusal::Busy,
+                kept: None,
             },
         ] {
             assert_eq!(server_msg_host(&frame), Some(Some("sendai")));
@@ -2902,7 +2911,9 @@ mod tests {
             host: Some("sendai".into()),
         };
         match refusal_for_trust(PeerTrust::Tcp, &attach) {
-            Some(ServerMsg::SessionAttachRefused { tag, host, reason }) => assert_eq!(
+            Some(ServerMsg::SessionAttachRefused {
+                tag, host, reason, ..
+            }) => assert_eq!(
                 (tag.as_str(), host.as_deref(), reason),
                 ("cody-1", Some("sendai"), AttachRefusal::StaysOnHost)
             ),

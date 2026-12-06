@@ -1714,6 +1714,68 @@ async fn a_resumed_sensitive_conversation_is_sensitive_to_a_network_peer_from_it
     );
 }
 
+// ── a resumed session carries the source's reasons (device sharing) ─────────
+
+fn sharing_on(rig: &Rig) {
+    rig.mgr.sensitive.apply_setting(true, false);
+}
+
+fn resumed_withheld(rig: &mut Rig, sid: &str) -> bool {
+    let reply = rig.mgr.resume_conversation(sid, "cody-bbbb2222");
+    assert_eq!(outcome(&reply).0, ConversationResumeOutcome::Ready);
+    rig.mgr
+        .sensitive
+        .device_access("cody-bbbb2222", "cody")
+        .withheld
+}
+
+#[tokio::test]
+async fn resuming_from_an_unreasoned_source_stays_held() {
+    use crate::ipc::device_sharing::{MarkCode, MarkReason};
+    let mut rig = Rig::new();
+    sharing_on(&rig);
+    let (sid, _) = stopped_conversation(&mut rig, 3600).await;
+    rig.mgr.sensitive.mark_tag_for(
+        "cody-aaaa1111",
+        MarkReason::new(MarkCode::NoReasonRecorded, chrono::Utc::now()),
+    );
+    assert!(resumed_withheld(&mut rig, &sid));
+}
+
+#[tokio::test]
+async fn resuming_from_an_unknown_source_flagged_sensitive_stays_held() {
+    let mut rig = Rig::new();
+    sharing_on(&rig);
+    let (sid, _) = stopped_conversation(&mut rig, 3600).await;
+    // Nothing in the registry; only the conversation says it is sensitive.
+    rig.mgr
+        .conversations()
+        .mark_sensitive(&sid, crate::conversations::now_ms());
+    assert!(resumed_withheld(&mut rig, &sid));
+}
+
+#[tokio::test]
+async fn resuming_from_a_work_item_source_opens() {
+    let mut rig = Rig::new();
+    sharing_on(&rig);
+    let (sid, _) = stopped_conversation(&mut rig, 3600).await;
+    rig.mgr.sensitive.mark_tag("cody-aaaa1111");
+    assert!(!resumed_withheld(&mut rig, &sid));
+}
+
+#[tokio::test]
+async fn resuming_from_a_remote_shell_source_stays_held() {
+    use crate::ipc::device_sharing::MarkReason;
+    let mut rig = Rig::new();
+    sharing_on(&rig);
+    let (sid, _) = stopped_conversation(&mut rig, 3600).await;
+    rig.mgr.sensitive.mark_tag_for(
+        "cody-aaaa1111",
+        MarkReason::remote_shell(Some("production".into()), chrono::Utc::now()),
+    );
+    assert!(resumed_withheld(&mut rig, &sid));
+}
+
 // ── a gone worktree is also checked for "open elsewhere" ─────────────────────
 
 fn set_mtime(path: &Path, when: std::time::SystemTime) {
