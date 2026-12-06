@@ -81,6 +81,7 @@ public enum MergedQueue {
                             hostedDecisions: [String: [HostedDecision]] = [:],
                             approvalCounts: [String: [String: Int]] = [:],
                             focusLabels: [String: [String: String]] = [:],
+                            answerHereFocuses: Set<String> = [],
                             scope: HostScope? = nil,
                             hosts: [HostEntry] = [],
                             now: Date = Date()) -> [MergedQueueRow] {
@@ -97,7 +98,8 @@ public enum MergedQueue {
             let labels = focusLabels[host ?? ""] ?? [:]
             added += approvals.filter { $0.value > 0 }.sorted { $0.key < $1.key }
                 .map { approvalRow(tag: $0.key, count: $0.value, host: host, hostName: host ?? primaryName,
-                                   label: labels[$0.key], metadataOnly: metadataOnly) }
+                                   label: labels[$0.key], metadataOnly: metadataOnly,
+                                   answerHere: host != nil && answerHereFocuses.contains("\(host ?? "")|\($0.key)")) }
             let known = entry(host)
             let lastKnown = known.map { !$0.connected } ?? false
             let label = known.flatMap { HostScopeOptions.lastKnownLabel($0, now: now) }
@@ -177,7 +179,7 @@ public enum MergedQueue {
     /// The permission requests a focus holds: only a count. A personal host's or the primary's row is
     /// named by the focus label the Sessions tab shows; a work host's is a fixed phrase, no label.
     private static func approvalRow(tag: String, count: Int, host: String?, hostName: String, label: String?,
-                                    metadataOnly: Bool) -> MergedQueueRow {
+                                    metadataOnly: Bool, answerHere: Bool) -> MergedQueueRow {
         let tagPart = metadataOnly ? shortHash(tag) : tag
         // A built-in has no Sessions row, so no label and no chat to open: it gets its plain name and
         // no tap target (the footnote still says where to answer).
@@ -188,7 +190,9 @@ public enum MergedQueue {
         return MergedQueueRow(id: "\(host ?? "")|approval|\(tagPart)", kind: .approval, host: host, hostBadge: nil,
                               isMetadataOnly: metadataOnly, needsYou: true,
                               text: text, recency: nil,
-                              job: nil, session: nil, footnote: ReasonPhrases.answerOnYourMac,
+                              job: nil, session: nil,
+                              // Only a personal host, where this phone holds Act and the gate was open.
+                              footnote: answerHere && !metadataOnly ? ActCopy.answerHere : ReasonPhrases.answerOnYourMac,
                               isLastKnown: false, lastKnownLabel: nil,
                               tag: (metadataOnly || builtIn != nil) ? nil : tag, statusLine: status)
     }

@@ -55,6 +55,15 @@ public final class HostedChatStore: ObservableObject {
     @Published public private(set) var stalls: [ApprovalStall] = []
     /// Whether the focus takes device messages right now. Open until the host says otherwise.
     @Published public private(set) var deviceGateOpen = true
+    /// Whether this device may answer a prompt of the focus. Unknown (an older daemon says nothing)
+    /// is closed.
+    @Published public private(set) var approvalsGate: ApprovalsGate = .unknown
+    /// Waiting prompts as cards, oldest first (then by arrival). A re-sent card replaces its old one;
+    /// a card ends with its stall's approval or denial. Empty unless this device asked for cards.
+    @Published public private(set) var approvalCards: [ApprovalCardWire] = []
+
+    /// The card to show now: the oldest one, a single card at a time.
+    public var currentApprovalCard: ApprovalCardWire? { approvalCards.first }
 
     public let host: String
     public let tag: String
@@ -63,6 +72,8 @@ public final class HostedChatStore: ObservableObject {
     private let cache: HostedChatCache?
     private let now: () -> Date
     private let schedule: Scheduler
+    /// Whether this device holds Act now, asked at each attach: only such a device asks for cards.
+    private let wantsApprovalCards: () -> Bool
 
     private var connected: Bool
     private var hostPresent: Bool
@@ -83,7 +94,9 @@ public final class HostedChatStore: ObservableObject {
 
     public init(host: String, tag: String, client: any DaemonTransport, cache: HostedChatCache?,
                 connected: Bool = true, hostPresent: Bool = true,
-                now: @escaping () -> Date = Date.init, schedule: Scheduler? = nil) {
+                now: @escaping () -> Date = Date.init, schedule: Scheduler? = nil,
+                wantsApprovalCards: @escaping () -> Bool = { false }) {
+        self.wantsApprovalCards = wantsApprovalCards
         self.host = host
         self.tag = tag
         self.client = client
@@ -221,8 +234,11 @@ public final class HostedChatStore: ObservableObject {
             questionStates[wire.key] = wire.state
         case .sessionApprovalStall(let wire) where frame.host == host && wire.tag == tag:
             apply(wire)
-        case .sessionDeviceGate(let t, let open) where frame.host == host && t == tag:
+        case .sessionDeviceGate(let t, let open, let approvals) where frame.host == host && t == tag:
             deviceGateOpen = open
+            approvalsGate = approvals
+        case .sessionApprovalCard(let t, let card) where frame.host == host && t == tag:
+            apply(card)
         case .sessionAttachRefused(let t, let reason, let kept) where frame.host == host && t == tag:
             attached = false
             cancelDeadline()
@@ -238,8 +254,22 @@ public final class HostedChatStore: ObservableObject {
 
     /// A stall is told as it happens, each time its state changes; the list keeps the waiting ones
     /// and the newest outcome for `stallOutcomeLifetime`.
+    private func apply(_ card: ApprovalCardWire) {
+        if let i = approvalCards.firstIndex(where: { $0.cardId == card.cardId }) {
+            approvalCards[i] = card
+        } else {
+            approvalCards.append(card)
+            // Oldest first; a stable sort keeps arrival order among equals.
+            approvalCards = approvalCards.enumerated()
+                .sorted { ($0.element.createdAtMs, $0.offset) < ($1.element.createdAtMs, $1.offset) }
+                .map(\.element)
+        }
+    }
+
     private func apply(_ wire: SessionApprovalStallWire) {
         guard wire.state != .unknown else { return }
+        // A prompt that was approved, denied or withdrawn is no longer a card.
+        if wire.state != .waiting { approvalCards.removeAll { $0.stallId == wire.stallId } }
         let stall = ApprovalStall(stallId: wire.stallId, tool: wire.tool, target: wire.target, state: wire.state)
         if let i = stallLog.firstIndex(where: { $0.stall.stallId == stall.stallId }) {
             stallLog[i] = (stall, now())
@@ -275,6 +305,8 @@ public final class HostedChatStore: ObservableObject {
         stallExpiry = nil
         stalls = []
         deviceGateOpen = true
+        approvalsGate = .unknown
+        approvalCards = []
     }
 
     private func hostUnavailable(_ reason: HostUnavailableReason) {
@@ -317,7 +349,7 @@ public final class HostedChatStore: ObservableObject {
     private func sendAttach() {
         haveSnapshot = false
         resetAttachState()
-        client.send(ClientSessionAttach(tag: tag, host: host))
+        client.send(ClientSessionAttach(tag: tag, host: host, approvalCards: wantsApprovalCards() ? true : nil))
         attached = true
         cancelDeadline()
         deadline = schedule(Self.answerDeadline) { [weak self] in

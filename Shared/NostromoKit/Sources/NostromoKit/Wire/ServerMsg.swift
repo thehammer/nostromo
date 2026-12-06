@@ -205,7 +205,10 @@ public enum ServerMsg {
     /// A tool-permission prompt waits on the host, or was answered there. Read-only.
     case sessionApprovalStall(SessionApprovalStallWire)
     /// Whether the attached focus takes device messages right now.
-    case sessionDeviceGate(tag: String, open: Bool)
+    case sessionDeviceGate(tag: String, open: Bool, approvals: ApprovalsGate = .unknown)
+    /// A waiting tool-permission prompt as a device may answer it (sent only to a device that asked
+    /// with `approval_cards`).
+    case sessionApprovalCard(tag: String, card: ApprovalCardWire)
 
     case unknown
 }

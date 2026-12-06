@@ -96,6 +96,12 @@ public enum ActRefusalReason: String, Equatable {
     case sessionEnded = "session_ended"
     case mayHaveReached = "may_have_reached"
     case malformed
+    // Approval answers (`device_act_approve`).
+    case approvalsOff = "approvals_off"
+    case requestChanged = "request_changed"
+    case timedOut = "timed_out"
+    case denyOnly = "deny_only"
+    case notPending = "not_pending"
     case unknown
 
     init(wire: String) { self = ActRefusalReason(rawValue: wire) ?? .unknown }
@@ -177,6 +183,114 @@ public struct SessionApprovalStallWire: Equatable {
     public let tool: String
     public let target: String
     public let state: StallState
+}
+
+/// Whether the attached focus lets this device answer a tool-permission prompt
+/// (`session_device_gate.approvals`). Absent (an older daemon) and unknown are both closed.
+public enum ApprovalsGate: Equatable {
+    case open
+    case switchedOff
+    case notAccepted
+    case focusClosed
+    /// Absent or a value this build does not know: never open.
+    case unknown
+
+    init(wire: String?) {
+        switch wire {
+        case "open":         self = .open
+        case "switched_off": self = .switchedOff
+        case "not_accepted": self = .notAccepted
+        case "focus_closed": self = .focusClosed
+        default:             self = .unknown
+        }
+    }
+}
+
+/// Why a card can only be denied from a device (`deny_only`). A value this build does not know
+/// is `unknown`: Deny only, with neutral words.
+public enum ApprovalDenyOnly: Equatable {
+    case remoteCommand
+    case staysOnHost
+    case settingsWrite
+    case hiddenCharacters
+    case tooLong
+    case secret
+    case unknown
+
+    init(wire: String) {
+        switch wire {
+        case "remote_command":     self = .remoteCommand
+        case "stays_on_host":      self = .staysOnHost
+        case "settings_write":     self = .settingsWrite
+        case "hidden_characters":  self = .hiddenCharacters
+        case "too_long":           self = .tooLong
+        case "secret":             self = .secret
+        default:                   self = .unknown
+        }
+    }
+}
+
+/// One field of a Bash input beyond `command` and `description` (`timeout`, `run_in_background`).
+/// Shown on the card and part of the digest.
+public struct ApprovalCardExtra: Decodable, Equatable {
+    public let name: String
+    public let value: String
+
+    public init(name: String, value: String) {
+        self.name = name
+        self.value = value
+    }
+}
+
+/// `session_approval_card.card`: a waiting prompt as a device may answer it.
+public struct ApprovalCardWire: Equatable {
+    public let cardId: String
+    public let stallId: String
+    public let nonce: String
+    /// The daemon's digest of the card. Only ever compared with the phone's own, never signed.
+    public let cardDigest: String
+    public let agentName: String
+    public let toolName: String
+    public let displayName: String
+    public let toolKind: String
+    public let mcp: ApprovalMcpTool?
+    public let display: ApprovalDisplay
+    public let textOmitted: Bool
+    public let extras: [ApprovalCardExtra]
+    public let cwd: String?
+    public let reasonKind: String
+    public let description: String?
+    public let preview: ApprovalPreview?
+    public let createdAtMs: UInt64
+    public let deadlineAtMs: UInt64
+    public let denyOnly: ApprovalDenyOnly?
+
+    public init(cardId: String, stallId: String, nonce: String, cardDigest: String, agentName: String,
+                toolName: String, displayName: String, toolKind: String, mcp: ApprovalMcpTool? = nil,
+                display: ApprovalDisplay, textOmitted: Bool = false, extras: [ApprovalCardExtra] = [],
+                cwd: String?, reasonKind: String = "ask_rule", description: String? = nil,
+                preview: ApprovalPreview? = nil, createdAtMs: UInt64, deadlineAtMs: UInt64,
+                denyOnly: ApprovalDenyOnly? = nil) {
+        self.cardId = cardId
+        self.stallId = stallId
+        self.nonce = nonce
+        self.cardDigest = cardDigest
+        self.agentName = agentName
+        self.toolName = toolName
+        self.displayName = displayName
+        self.toolKind = toolKind
+        self.mcp = mcp
+        self.display = display
+        self.textOmitted = textOmitted
+        self.extras = extras
+        self.cwd = cwd
+        self.reasonKind = reasonKind
+        self.description = description
+        self.preview = preview
+        self.createdAtMs = createdAtMs
+        self.deadlineAtMs = deadlineAtMs
+        self.denyOnly = denyOnly
+    }
 }
 
 // MARK: - Sent from a device
@@ -292,6 +406,62 @@ extension ServerMsg {
     private struct GateWrapper: Decodable {
         let tag: String
         let open: Bool
+        let approvals: String?
+    }
+    private struct CardFrameWrapper: Decodable {
+        let tag: String
+        let card: CardBody
+    }
+    private struct CardBody: Decodable {
+        let card_id: String
+        let stall_id: String
+        let nonce: String
+        let card_digest: String
+        let agent: ApprovalAgent
+        let tool_name: String
+        let display_name: String
+        let tool_kind: String
+        let mcp: ApprovalMcpTool?
+        let display: ApprovalDisplay
+        let text_omitted: Bool
+        let extras: [ApprovalCardExtra]?
+        let cwd: String?
+        let reason_kind: String?
+        let description: String?
+        let preview: ApprovalPreview?
+        let created_at_ms: UInt64
+        let deadline_at_ms: UInt64
+        let deny_only: String?
+
+        enum CodingKeys: String, CodingKey {
+            case card_id, stall_id, nonce, card_digest, agent, tool_name, display_name, tool_kind, mcp, display
+            case text_omitted, extras, cwd, reason_kind, description, preview, created_at_ms, deadline_at_ms
+            case deny_only
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            card_id = try c.decode(String.self, forKey: .card_id)
+            stall_id = try c.decode(String.self, forKey: .stall_id)
+            nonce = try c.decode(String.self, forKey: .nonce)
+            card_digest = try c.decode(String.self, forKey: .card_digest)
+            agent = try c.decode(ApprovalAgent.self, forKey: .agent)
+            tool_name = try c.decode(String.self, forKey: .tool_name)
+            display_name = try c.decode(String.self, forKey: .display_name)
+            tool_kind = try c.decode(String.self, forKey: .tool_kind)
+            mcp = try? c.decodeIfPresent(ApprovalMcpTool.self, forKey: .mcp)
+            display = try c.decode(ApprovalDisplay.self, forKey: .display)
+            text_omitted = try c.decodeIfPresent(Bool.self, forKey: .text_omitted) ?? false
+            extras = try c.decodeIfPresent([ApprovalCardExtra].self, forKey: .extras)
+            cwd = try c.decodeIfPresent(String.self, forKey: .cwd)
+            reason_kind = try c.decodeIfPresent(String.self, forKey: .reason_kind)
+            description = try c.decodeIfPresent(String.self, forKey: .description)
+            // A preview this build cannot read costs the preview, not the card.
+            preview = try? c.decodeIfPresent(ApprovalPreview.self, forKey: .preview)
+            created_at_ms = try c.decode(UInt64.self, forKey: .created_at_ms)
+            deadline_at_ms = try c.decode(UInt64.self, forKey: .deadline_at_ms)
+            deny_only = try c.decodeIfPresent(String.self, forKey: .deny_only)
+        }
     }
 
     /// The Act frames; `nil` for any other type string. A frame of these types that is malformed
@@ -340,7 +510,17 @@ extension ServerMsg {
                 state: StallState(wire: m.state)))
         case "session_device_gate":
             guard let m = try? dec.decode(GateWrapper.self, from: data) else { return .unknown }
-            return .sessionDeviceGate(tag: m.tag, open: m.open)
+            return .sessionDeviceGate(tag: m.tag, open: m.open, approvals: ApprovalsGate(wire: m.approvals))
+        case "session_approval_card":
+            guard let m = try? dec.decode(CardFrameWrapper.self, from: data) else { return .unknown }
+            let c = m.card
+            return .sessionApprovalCard(tag: m.tag, card: ApprovalCardWire(
+                cardId: c.card_id, stallId: c.stall_id, nonce: c.nonce, cardDigest: c.card_digest,
+                agentName: c.agent.name, toolName: c.tool_name, displayName: c.display_name,
+                toolKind: c.tool_kind, mcp: c.mcp, display: c.display, textOmitted: c.text_omitted,
+                extras: c.extras ?? [], cwd: c.cwd, reasonKind: c.reason_kind ?? "other",
+                description: c.description, preview: c.preview, createdAtMs: c.created_at_ms,
+                deadlineAtMs: c.deadline_at_ms, denyOnly: c.deny_only.map(ApprovalDenyOnly.init(wire:))))
         default:
             return nil
         }

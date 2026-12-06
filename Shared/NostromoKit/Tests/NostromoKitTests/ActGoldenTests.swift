@@ -259,7 +259,7 @@ final class ActGoldenTests: XCTestCase {
 
     func testTheClosedGateFixtureSaysTheFocusTakesNoDeviceMessages() throws {
         let frame = try hosted("session_device_gate.closed.json")
-        guard case let .sessionDeviceGate(tag, open) = frame.msg else { return XCTFail("not a gate") }
+        guard case let .sessionDeviceGate(tag, open, _) = frame.msg else { return XCTFail("not a gate") }
         XCTAssertEqual(frame.host, "studio")
         XCTAssertEqual(tag, "cody-1")
         XCTAssertFalse(open)

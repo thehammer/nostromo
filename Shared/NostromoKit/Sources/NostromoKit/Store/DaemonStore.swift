@@ -134,6 +134,10 @@ public final class DaemonStore: ObservableObject {
     /// egress and a last-seen time.
     @Published public private(set) var hostRoster = HostRoster()
 
+    /// The last approvals gate seen for each focus the phone attached to (`"host|tag"`): whether this
+    /// phone may answer its prompts. Kept after leaving the chat, for the Queue's footnote.
+    @Published public private(set) var approvalGates: [String: ApprovalsGate] = [:]
+
     /// Permission requests held per host and focus tag (`""` is the primary), from `approval_pending`.
     @Published public private(set) var approvalCounts: [String: [String: Int]] = [:]
 
@@ -161,8 +165,16 @@ public final class DaemonStore: ObservableObject {
                          hostedDecisions: hostedDecisions,
                          approvalCounts: approvalCounts,
                          focusLabels: focusLabels(primaryName: primaryName),
+                         answerHereFocuses: answerHereFocuses,
                          scope: displayScope(primaryName: primaryName),
                          hosts: hostEntries(primaryName: primaryName))
+    }
+
+    /// The focuses (`"host|tag"`) whose waiting prompt this phone may answer itself: only while it
+    /// holds Act, and only where the last gate seen was open.
+    private var answerHereFocuses: Set<String> {
+        guard deviceActStore.canAct else { return [] }
+        return Set(approvalGates.filter { $0.value == .open }.keys)
     }
 
     /// Permission requests a focus holds right now; `host` `nil` or `""` is the primary. The count is
@@ -631,6 +643,7 @@ public final class DaemonStore: ObservableObject {
         isWiped = true
         drawnReports = [:]
         missedUpdates = []
+        approvalGates = [:]
         cache?.wipe()
         hostedChat?.store.retire()
         hostedChat?.actions.wipe()
@@ -1175,7 +1188,8 @@ extension DaemonStore {
         }
         hostedChat?.store.retire()
         if let previous = hostedChat?.actions { retain(previous) }
-        let created = HostedChatStore(host: host, tag: tag, client: client, cache: chatCache)
+        let created = HostedChatStore(host: host, tag: tag, client: client, cache: chatCache,
+                                      wantsApprovalCards: { [weak self] in self?.deviceActStore.canAct == true })
         let actions: HostedChatActions
         if let index = retainedActions.firstIndex(where: { $0.host == host && $0.tag == tag }) {
             actions = retainedActions.remove(at: index)
@@ -1192,7 +1206,10 @@ extension DaemonStore {
             .sink { [weak actions] phase, gate in
                 actions?.update(chatCurrent: phase == .live, gateOpen: gate)
             }
-        hostedChat = (created, actions, [link, feed])
+        let gate = created.$approvalsGate
+            .dropFirst()
+            .sink { [weak self] gate in self?.approvalGates["\(host)|\(tag)"] = gate }
+        hostedChat = (created, actions, [link, feed, gate])
         return (created, actions)
     }
 

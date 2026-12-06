@@ -129,7 +129,37 @@ public struct ApprovalDisplayModel: Equatable {
     public var allLines: [ApprovalRenderLine] { lines + extraLines }
 
     public init(request: ApprovalRequestWire) {
+        let rendered = Self.renderLines(request.display)
+        let lines = rendered.lines
+        var invisible = rendered.invisible
+        var nonAscii = rendered.nonAscii
         let display = request.display
+        let extras = Self.extraLines(for: request, startingAt: lines.count + 1)
+        for run in extras.flatMap(\.runs) {
+            if run.kind == .invisible { invisible += 1 } else if run.kind == .nonAscii { nonAscii += 1 }
+        }
+        func hidden(_ text: String, wraps: Bool) -> Int {
+            Self.contextRuns(for: text, keepingLineFeeds: wraps).filter { $0.kind == .invisible }.count
+        }
+        let context = hidden(ApprovalKinds.headline(for: request), wraps: false) + hidden(request.reason.text, wraps: true)
+            + hidden(request.cwd ?? "", wraps: false) + hidden(request.description ?? "", wraps: true)
+        self.lines = lines
+        self.extraLines = extras
+        self.commandCount = display.commandCount
+        self.invisibleCount = invisible + context
+        self.contextInvisibleCount = context
+        self.nonAsciiCount = nonAscii
+        self.unparsed = display.unparsed
+        self.roundTrip = Self.check(lines: lines, toolKind: request.toolKind, input: request.input)
+    }
+
+    // MARK: Lines of a display
+
+    /// The daemon's display as lines of runs, with the number of invisible and non-ASCII runs counted
+    /// from the segments themselves. Nothing is dropped or reordered. The approval card on a phone
+    /// draws (and hashes) exactly these.
+    public static func renderLines(_ display: ApprovalDisplay)
+        -> (lines: [ApprovalRenderLine], invisible: Int, nonAscii: Int) {
         var lines: [ApprovalRenderLine] = []
         lines.reserveCapacity(display.lines.count)
         var invisible = 0
@@ -151,23 +181,44 @@ public struct ApprovalDisplayModel: Equatable {
             }
             lines.append(ApprovalRenderLine(number: line.number, kind: line.kind, cont: line.cont, runs: runs))
         }
-        let extras = Self.extraLines(for: request, startingAt: lines.count + 1)
-        for run in extras.flatMap(\.runs) {
-            if run.kind == .invisible { invisible += 1 } else if run.kind == .nonAscii { nonAscii += 1 }
+        return (lines, invisible, nonAscii)
+    }
+
+    /// The part of the round-trip check that needs no raw input: line numbers run 1, 2, 3 …, every run
+    /// is a faithful picture of what it stands for, and none hides a character. A card has no raw
+    /// input to compare with, so this is all a phone can check on its own.
+    public static func checkRuns(_ lines: [ApprovalRenderLine]) -> ApprovalRoundTrip {
+        // Line numbers run 1, 2, 3 … so a "line 287" means the 287th line.
+        for (i, line) in lines.enumerated() where line.number != i + 1 {
+            return .mismatch("line numbers are out of order at line \(line.number)")
         }
-        func hidden(_ text: String, wraps: Bool) -> Int {
-            Self.contextRuns(for: text, keepingLineFeeds: wraps).filter { $0.kind == .invisible }.count
+        // Each run is a faithful picture of what it stands for, and none hides a character.
+        for line in lines {
+            for run in line.runs {
+                switch run.kind {
+                case .invisible:
+                    guard let cp = run.codePoint, Unicode.Scalar(cp) != nil else {
+                        return .mismatch("an invisible character has no code point (line \(line.number))")
+                    }
+                    guard bytesEqual(run.text, canonicalToken(forCodePoint: cp)) else {
+                        return .mismatch("line \(line.number) shows an invisible character as something else")
+                    }
+                case .nonAscii:
+                    guard let cp = run.codePoint, let scalar = Unicode.Scalar(cp),
+                          bytesEqual(run.text, String(Character(scalar))), !scalar.isASCII, !isHidden(scalar)
+                    else { return .mismatch("line \(line.number) shows a non-ASCII character as something else") }
+                case .plain, .separator:
+                    if run.text.unicodeScalars.contains(where: isHidden) {
+                        return .mismatch("line \(line.number) hides a character that is not marked")
+                    }
+                    // A non-ASCII look-alike must arrive as its own (tinted) run, never inside plain text.
+                    if run.text.unicodeScalars.contains(where: { !$0.isASCII }) {
+                        return .mismatch("line \(line.number) has a non-ASCII character that is not marked")
+                    }
+                }
+            }
         }
-        let context = hidden(ApprovalKinds.headline(for: request), wraps: false) + hidden(request.reason.text, wraps: true)
-            + hidden(request.cwd ?? "", wraps: false) + hidden(request.description ?? "", wraps: true)
-        self.lines = lines
-        self.extraLines = extras
-        self.commandCount = display.commandCount
-        self.invisibleCount = invisible + context
-        self.contextInvisibleCount = context
-        self.nonAsciiCount = nonAscii
-        self.unparsed = display.unparsed
-        self.roundTrip = Self.check(lines: lines, toolKind: request.toolKind, input: request.input)
+        return .verified
     }
 
     // MARK: Text
@@ -323,36 +374,8 @@ public struct ApprovalDisplayModel: Equatable {
 
     private static func check(lines: [ApprovalRenderLine], toolKind: ApprovalToolKind,
                               input: ApprovalJSON) -> ApprovalRoundTrip {
-        // Line numbers run 1, 2, 3 … so a "line 287" means the 287th line.
-        for (i, line) in lines.enumerated() where line.number != i + 1 {
-            return .mismatch("line numbers are out of order at line \(line.number)")
-        }
-        // Each run is a faithful picture of what it stands for, and none hides a character.
-        for line in lines {
-            for run in line.runs {
-                switch run.kind {
-                case .invisible:
-                    guard let cp = run.codePoint, Unicode.Scalar(cp) != nil else {
-                        return .mismatch("an invisible character has no code point (line \(line.number))")
-                    }
-                    guard bytesEqual(run.text, canonicalToken(forCodePoint: cp)) else {
-                        return .mismatch("line \(line.number) shows an invisible character as something else")
-                    }
-                case .nonAscii:
-                    guard let cp = run.codePoint, let scalar = Unicode.Scalar(cp),
-                          bytesEqual(run.text, String(Character(scalar))), !scalar.isASCII, !isHidden(scalar)
-                    else { return .mismatch("line \(line.number) shows a non-ASCII character as something else") }
-                case .plain, .separator:
-                    if run.text.unicodeScalars.contains(where: isHidden) {
-                        return .mismatch("line \(line.number) hides a character that is not marked")
-                    }
-                    // A non-ASCII look-alike must arrive as its own (tinted) run, never inside plain text.
-                    if run.text.unicodeScalars.contains(where: { !$0.isASCII }) {
-                        return .mismatch("line \(line.number) has a non-ASCII character that is not marked")
-                    }
-                }
-            }
-        }
+        let runsVerdict = checkRuns(lines)
+        if runsVerdict != .verified { return runsVerdict }
 
         let fields = input.objectFields
         func string(_ key: String) -> String? {

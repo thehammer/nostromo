@@ -112,7 +112,7 @@ _FIXTURES_PREFIX = "tests/fixtures/"
 # a key listed here without its group. Keys in neither this map nor the set below run every group.
 _FIXTURE_READERS = {
     "a2ui": frozenset(("mac", "kit")),
-    "act": frozenset(("mac",)),
+    "act": frozenset(("mac", "kit")),
     "approvals": frozenset(("kit",)),
     "authored_prs": frozenset(("kit",)),
     "background-activity": frozenset(("kit",)),

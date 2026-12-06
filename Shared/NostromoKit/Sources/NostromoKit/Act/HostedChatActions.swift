@@ -70,6 +70,9 @@ public final class HostedChatActions: ObservableObject {
     @Published public private(set) var stopProgress: ControlProgress?
     /// Where each answer sent from here stands.
     @Published public private(set) var answerProgress: [QuestionKey: ControlProgress] = [:]
+    /// Where the answer to each waiting prompt (by card id) stands. No entry: not answered, the
+    /// card is as the host sent it.
+    @Published public private(set) var approvalProgress: [String: ApprovalAnswerState] = [:]
     /// Whether the focus's device gate is open and what is shown is current: fed by `DaemonStore`.
     /// A send of this box is between the tap and its message being transmitted (or dropped): a
     /// second tap is refused so two taps never mint two action ids.
@@ -107,6 +110,17 @@ public final class HostedChatActions: ObservableObject {
         case stop
         case answer(QuestionKey)
     }
+
+    /// A signed Allow or Deny that is out or waiting for a connection.
+    private struct ApprovalSend {
+        let cardId: String
+        let answer: ApprovalAnswer
+        let envelope: ActEnvelope
+        let signedAt: ContinuousClock.Instant
+        var transmitted: Bool
+        var asked = false
+    }
+    private var approvalSends: [String: ApprovalSend] = [:]
 
     public init(host: String, tag: String, transport: any DaemonTransport, client: DeviceActClient,
                 store: DeviceActStore, session: ActSession, clock: ActClock, drafts: ActDraftStore?) {
@@ -202,7 +216,9 @@ public final class HostedChatActions: ObservableObject {
     public func handle(_ frame: HostedServerMsg) {
         guard !retired, case .deviceActResult(let result) = frame.msg else { return }
         clock.sync(serverTimeMs: result.serverTimeMs)
-        if let target = controls[result.actionId] {
+        if let send = approvalSends[result.actionId] {
+            applyApproval(result, send: send)
+        } else if let target = controls[result.actionId] {
             applyControl(result, target: target)
         } else if let index = messages.firstIndex(where: { $0.id == result.actionId }) {
             applyMessage(result, at: index)
@@ -220,6 +236,7 @@ public final class HostedChatActions: ObservableObject {
             }
             controlsInDoubt.formUnion(controls.keys)
         } else {
+            resendApprovals()
             askAboutDoubtful()
         }
     }
@@ -322,16 +339,169 @@ public final class HostedChatActions: ObservableObject {
         return .started
     }
 
+    // MARK: - Answering a waiting prompt
+
+    /// What `answerApproval` did.
+    public enum ApprovalStart: Equatable {
+        case started
+        /// An answer to this card is already authenticating or waiting for its result.
+        case busy
+        /// This card cannot be answered so (gate closed, Allow on a card that does not allow it).
+        case unavailable
+    }
+
+    /// The operator tapped Allow once or Deny on `card`.
+    ///
+    /// Allow always asks for Face ID (or the passcode) afresh, with a context that is never the Act
+    /// session's, and signs with a key loaded for that one context. Cancelling sends nothing and
+    /// leaves the card as it was. Deny asks nothing inside an open Act session, and opens one (D3)
+    /// when none is. What is signed is `card.localDigest`, the digest of what the phone drew.
+    @discardableResult
+    public func answerApproval(card: ApprovalCardModel, answer: ApprovalAnswer) -> ApprovalStart {
+        let cardId = card.card.cardId
+        guard canSend == .ok, card.gate == .open else { return .unavailable }
+        if answer == .allowOnce, !card.allowAvailable(atMs: clock.createdAtMs()) { return .unavailable }
+        guard approvalProgress[cardId]?.isInFlight != true else { return .busy }
+        approvalProgress[cardId] = .authenticating
+        let drop: @MainActor () -> Void = { [weak self] in self?.clearAuthenticating(cardId) }
+        switch answer {
+        case .allowOnce:
+            Task { @MainActor [weak self] in await self?.allow(card: card) }
+        case .deny:
+            session.perform({ [weak self] signer in
+                guard let self else { return }
+                guard await self.session.waitUntilActive(), !self.retired else { drop(); return }
+                self.signAndSend(card: card, answer: .deny, signer: signer)
+            }, onDrop: drop)
+        }
+        return .started
+    }
+
+    /// What the card's status line says for its answer, nil when it has none.
+    public func approvalStatusText(cardId: String, denyOnly: ApprovalDenyOnly?) -> String? {
+        guard let state = approvalProgress[cardId] else { return nil }
+        let device = actStore.deviceName
+        switch state {
+        case .authenticating:                 return nil
+        case .sent:                           return ActCopy.approvalSent
+        case .answered(let answer):
+            return answer == .allowOnce ? ActCopy.allowedFrom(device: device) : ActCopy.deniedFrom(device: device)
+        case .answeredElsewhere(let by):      return ActCopy.answeredOn(by)
+        case .refused(let reason):
+            return ActCopy.approvalRefusal(reason, host: host, device: device, denyOnly: denyOnly)
+        case .expired:                        return ActCopy.approvalExpired
+        case .notSent(let reason):            return ActCopy.text(for: reason, host: host, device: device)
+        }
+    }
+
+    /// Allow: a fresh authentication, a signer for that context alone, one signature, then both are dropped.
+    private func allow(card: ApprovalCardModel) async {
+        let cardId = card.card.cardId
+        let reason = ActCopy.allowReason(agent: card.card.agentName, tool: card.card.displayName, host: host)
+        guard let context = await session.authenticateForAllow(reason: reason) else {
+            clearAuthenticating(cardId)
+            return
+        }
+        defer { context.invalidate() }
+        guard await session.waitUntilActive(), !retired, canSend == .ok,
+              card.allowAvailable(atMs: clock.createdAtMs()),
+              let signer = session.signer(with: context) else {
+            clearAuthenticating(cardId)
+            return
+        }
+        signAndSend(card: card, answer: .allowOnce, signer: signer)
+    }
+
+    private func clearAuthenticating(_ cardId: String) {
+        if approvalProgress[cardId] == .authenticating { approvalProgress[cardId] = nil }
+    }
+
+    private func signAndSend(card: ApprovalCardModel, answer: ApprovalAnswer, signer: any ActSigner) {
+        let cardId = card.card.cardId
+        guard let envelope = try? actClient.signApprove(host: host, tag: tag, card: card, answer: answer,
+                                                        signer: signer) else {
+            clearAuthenticating(cardId)
+            return
+        }
+        // The 60 s run from the signature, which is made after Face ID.
+        var send = ApprovalSend(cardId: cardId, answer: answer, envelope: envelope, signedAt: clock.now(),
+                                transmitted: false)
+        if let refusal = actClient.transmit(envelope) {
+            _ = refusal
+            approvalProgress[cardId] = .notSent(.noConnection)
+            return
+        }
+        send.transmitted = true
+        approvalSends[envelope.actionId] = send
+        approvalProgress[cardId] = .sent(answer)
+        scheduleOverdueCheck()
+    }
+
+    /// The link is back: an answer still inside its minute goes again, byte for byte; one past it
+    /// is Expired and is never sent.
+    private func resendApprovals() {
+        for (id, send) in approvalSends where approvalProgress[send.cardId]?.isInFlight == true {
+            if clock.isWithinApproveWindow(since: send.signedAt) {
+                _ = actClient.transmit(send.envelope)
+            } else {
+                expire(id)
+            }
+        }
+    }
+
+    /// At a minute from the signature: not sent is Expired; sent with no result is asked about once.
+    private func checkApprovalExpiry() {
+        for (id, send) in approvalSends where !clock.isWithinApproveWindow(since: send.signedAt) {
+            guard approvalProgress[send.cardId]?.isInFlight == true else { continue }
+            if !send.transmitted || !connected {
+                expire(id)
+            } else if !send.asked {
+                approvalSends[id]?.asked = true
+                actClient.requestStatus(host: host, actionIds: [id])
+            }
+        }
+    }
+
+    private func expire(_ actionId: String) {
+        guard let send = approvalSends[actionId] else { return }
+        approvalSends[actionId] = nil
+        approvalProgress[send.cardId] = .expired
+    }
+
+    private func applyApproval(_ result: DeviceActResultWire, send: ApprovalSend) {
+        let state: ApprovalAnswerState
+        switch result.state {
+        case .answered:
+            let chosen = result.choice.flatMap(ApprovalAnswer.init(rawValue:)) ?? send.answer
+            state = .answered(chosen)
+        case .answeredElsewhere:        state = .answeredElsewhere(by: result.by ?? host)
+        case .refused:                  state = .refused(result.reason)
+        case .lost:                     state = .notSent(result.reason == .mayHaveReached ? .mayHaveReached : .couldNotDeliver)
+        case .neverReceived:
+            // Status only: the host never received it. Inside the minute it is simply sent again;
+            // past it, it is Expired and never sent.
+            if clock.isWithinApproveWindow(since: send.signedAt) {
+                _ = actClient.transmit(send.envelope)
+                return
+            }
+            expire(result.actionId)
+            return
+        default:                        return
+        }
+        approvalSends[result.actionId] = nil
+        approvalProgress[send.cardId] = state
+    }
+
     // MARK: - Overdue
 
     /// Whether anything is still waiting for a first answer: a message or a control that was put on
     /// the wire and nothing came back (the transport does not say whether a frame left).
     public var hasUnfinished: Bool {
-        messages.contains { !$0.state.isTerminal } || !controls.isEmpty
+        messages.contains { !$0.state.isTerminal } || !controls.isEmpty || !approvalSends.isEmpty
     }
 
     /// Whether this object holds anything worth keeping when the operator opens another chat.
-    var hasState: Bool { !messages.isEmpty || stopProgress != nil || !answerProgress.isEmpty }
+    var hasState: Bool { !messages.isEmpty || stopProgress != nil || !answerProgress.isEmpty || !approvalProgress.isEmpty }
 
     /// A message (or Stop, or answer) with no answer 110 seconds after the tap is in doubt, whether
     /// or not the link is up: ask the host where it stands. Runs every few seconds by itself while
@@ -351,6 +521,7 @@ public final class HostedChatActions: ObservableObject {
             controlsInDoubt.insert(id)
             asked = true
         }
+        checkApprovalExpiry()
         if asked { askAboutDoubtful() }
     }
 
@@ -384,6 +555,8 @@ public final class HostedChatActions: ObservableObject {
         controlTapped = [:]
         overdueAsked = []
         answersInFlight = []
+        approvalProgress = [:]
+        approvalSends = [:]
         sendInFlight = false
         // A draft set to blank would remove its entry; the file itself is the store's to wipe.
         draft = ""

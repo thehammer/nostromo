@@ -33,6 +33,8 @@ public struct LocalAuthenticationAuthenticator: ActAuthenticator {
 
     public func authenticate(reason: String) async -> LAContext? {
         let context = LAContext()
+        // Never a reused authentication: every prompt is the system's own, fresh.
+        context.touchIDAuthenticationAllowableReuseDuration = 0
         do {
             let passed = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
             if passed { return context }
@@ -130,6 +132,23 @@ public final class ActSession: ObservableObject {
             }
         }
     }
+
+    // MARK: - One Allow
+
+    /// Face ID or the passcode for ONE Allow, always asked, even while the session is open: a fresh
+    /// `LAContext` (no reuse), never the session's own. nil when the operator failed or cancelled.
+    /// The caller loads a signer with `signer(with:)`, signs once, and invalidates the context.
+    public func authenticateForAllow(reason: String) async -> LAContext? {
+        await authenticator.authenticate(reason: reason)
+    }
+
+    /// The key bound to `context` (from `authenticateForAllow`), not kept: the session does not hold it.
+    public func signer(with context: LAContext) -> (any ActSigner)? {
+        (try? keyStore.load(context: context)) ?? nil
+    }
+
+    /// The signer of the open session, nil when none is open (a Deny uses it, a locked one starts it).
+    public var openSigner: (any ActSigner)? { state == .unlocked ? signer : nil }
 
     // MARK: - Inputs that end it
 
