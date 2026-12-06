@@ -359,7 +359,11 @@ class ClassifyStepOnPullRequestsTests(unittest.TestCase):
         self.assert_verdicts(pr([("write", "docs/terminal.md.bak", "x\n")]), "false", "false")
 
     def test_a_fixture_change_runs_swift(self):
-        self.assert_verdicts(pr([("write", "tests/fixtures/mother-v2/jobs.json", "{}\n")]), "true", "true")
+        # mother-v2 is read by Mac and Kit tests; an unclassified fixture directory runs all three.
+        self.assert_verdicts(
+            pr([("write", "tests/fixtures/mother-v2/jobs.json", "{}\n")]), ("true", "true", "false"), "true"
+        )
+        self.assert_verdicts(pr([("write", "tests/fixtures/brand_new/jobs.json", "{}\n")]), "true", "true")
 
     def test_a_workflow_change_runs_both_groups(self):
         self.assert_verdicts(pr([("write", ".github/workflows/ci.yml", "x\n")]), "true", "true")
