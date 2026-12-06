@@ -352,6 +352,9 @@ enum ServerMsg {
     case deviceActivity(DeviceActivityWire)
     case focusDevicePresence(FocusDevicePresenceWire)
     case focusDeviceGates(FocusDeviceGatesWire)
+    // ── device sharing (`device_sharing_v1`; this Mac's own daemon, operator app only) ──
+    case deviceSharingState(DeviceSharingStateWire)
+    case deviceSharingResult(DeviceSharingResultWire)
 
     // ── conversation history (`conversation_history_v1`; operator app only) ──
     case conversationHistory(ConversationHistoryWire)
@@ -1477,11 +1480,48 @@ class NostromodClient {
         }
     }
 
-    private func sendOperatorNonceVerb<T: Encodable>(_ type: String, build: (String) -> T) -> Bool {
+    /// Whether the connection's last `welcome` advertised `device_sharing_v1`.
+    var daemonAdvertisesDeviceSharing: Bool {
+        sendLock.lock(); defer { sendLock.unlock() }
+        return advertisedFeatures.contains(NostromodClient.deviceSharingFeature)
+    }
+
+    static let deviceSharingFeature = "device_sharing_v1"
+
+    /// Ask for the sharing state; answered with `device_sharing_state`. Nothing is sent to a daemon that did
+    /// not advertise `device_sharing_v1`.
+    @discardableResult
+    func deviceSharingGet() -> Bool {
+        sendOperatorNonceVerb("device_sharing_get", requiring: NostromodClient.deviceSharingFeature) {
+            ClientDeviceSharingGet(operatorNonce: $0)
+        }
+    }
+
+    /// Change the machine setting. `gesture` is nil for a tightening.
+    @discardableResult
+    func deviceSharingSet(requestId: String, share: Bool, alsoShareRemoteShell: Bool, gesture: SharingGesture?) -> Bool {
+        sendOperatorNonceVerb("device_sharing_set", requiring: NostromodClient.deviceSharingFeature) {
+            ClientDeviceSharingSet(requestId: requestId, shareSessionsWithDevices: share,
+                                   alsoShareRemoteShellSessions: alsoShareRemoteShell, gesture: gesture,
+                                   operatorNonce: $0)
+        }
+    }
+
+    /// Share or keep one session. `gesture` is nil for Keep.
+    @discardableResult
+    func sessionSharingSet(requestId: String, tag: String, action: SharingActionWire, gesture: SharingGesture?) -> Bool {
+        sendOperatorNonceVerb("session_sharing_set", requiring: NostromodClient.deviceSharingFeature) {
+            ClientSessionSharingSet(requestId: requestId, tag: tag, action: action, gesture: gesture,
+                                    operatorNonce: $0)
+        }
+    }
+
+    private func sendOperatorNonceVerb<T: Encodable>(_ type: String, requiring feature: String = NostromodClient.devicesFeature,
+                                                     build: (String) -> T) -> Bool {
         sendLock.lock(); defer { sendLock.unlock() }
         let curFd = fd
         guard curFd >= 0 else { log.debug("\(type, privacy: .public) dropped — not connected"); return false }
-        guard advertisedFeatures.contains(NostromodClient.devicesFeature) else { return false }
+        guard advertisedFeatures.contains(feature) else { return false }
         guard let nonce = operatorNonce.flatMap({ $0.sock == curFd ? $0.value : nil }) else {
             log.debug("\(type, privacy: .public) dropped — no operator nonce for this connection")
             return false
@@ -2811,6 +2851,14 @@ class NostromodClient {
         case "device_activity":
             if let m = try? decoder.decode(DeviceActivityWire.self, from: raw) { return .deviceActivity(m) }
             log.error("failed to decode device_activity")
+
+        case "device_sharing_state":
+            if let m = try? decoder.decode(DeviceSharingStateFrame.self, from: raw) { return .deviceSharingState(m.state) }
+            log.error("failed to decode device_sharing_state")
+
+        case "device_sharing_result":
+            if let m = try? decoder.decode(DeviceSharingResultWire.self, from: raw) { return .deviceSharingResult(m) }
+            log.error("failed to decode device_sharing_result")
 
         case "focus_device_presence":
             if let m = try? decoder.decode(FocusDevicePresenceWire.self, from: raw) { return .focusDevicePresence(m) }

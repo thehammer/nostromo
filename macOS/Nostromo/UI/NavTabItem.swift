@@ -180,19 +180,48 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
     var environments: [String] = [] {
         didSet {
             guard environments != oldValue else { return }
-            badgeBoxes.forEach { $0.removeFromSuperview() }
-            badgeBoxes = environments.map(Self.makeEnvironmentBadge)
-            var x: CGFloat = 0
-            for box in badgeBoxes {
-                box.frame.origin = NSPoint(x: x, y: 0)
-                badgeClip.addSubview(box)
-                x += box.frame.width + Self.badgeSpacing
-            }
-            badgesWidth = max(0, x - Self.badgeSpacing)
-            badgeClip.isHidden = environments.isEmpty
-            updateBadgeReserve()
-            needsLayout = true
+            rebuildBadges()
         }
+    }
+
+    /// The session is kept on this Mac (its devices cannot reach it): a small lock before the environment
+    /// badges. It is spoken as "Kept on this Mac".
+    var keptOnThisMac: Bool = false {
+        didSet {
+            guard keptOnThisMac != oldValue else { return }
+            rebuildBadges()
+        }
+    }
+    /// Whether the lock is among the row's badges. Exposed for tests.
+    var showsKeptLock: Bool { keptOnThisMac }
+
+    private func rebuildBadges() {
+        badgeBoxes.forEach { $0.removeFromSuperview() }
+        badgeBoxes = (keptOnThisMac ? [Self.makeKeptLockBadge()] : []) + environments.map(Self.makeEnvironmentBadge)
+        var x: CGFloat = 0
+        for box in badgeBoxes {
+            box.frame.origin = NSPoint(x: x, y: 0)
+            badgeClip.addSubview(box)
+            x += box.frame.width + Self.badgeSpacing
+        }
+        badgesWidth = max(0, x - Self.badgeSpacing)
+        badgeClip.isHidden = badgeBoxes.isEmpty
+        updateBadgeReserve()
+        needsLayout = true
+    }
+
+    private static func makeKeptLockBadge() -> NSView {
+        let width: CGFloat = 14
+        let box = NSImageView(frame: NSRect(x: 0, y: 0, width: width, height: badgeHeight))
+        let config = NSImage.SymbolConfiguration(pointSize: 10, weight: .medium)
+        box.image = NSImage(systemSymbolName: AccessCopy.macOnlyGlyph, accessibilityDescription: AccessCopy.sidebarLockDescription)?
+            .withSymbolConfiguration(config)
+        box.contentTintColor = Theme.fgMuted
+        box.imageScaling = .scaleProportionallyDown
+        box.setAccessibilityElement(true)
+        box.setAccessibilityRole(.image)
+        box.setAccessibilityLabel(AccessCopy.sidebarLockDescription)
+        return box
     }
     /// The badge texts shown. Exposed for tests.
     var environmentBadgeTexts: [String] { environments }
@@ -466,7 +495,7 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
         super.layout()
         // The badges start after the label and end before the sweater dot, the pill and the attention
         // dot; what does not fit is cut off (the last badge first).
-        guard !environments.isEmpty else { return }
+        guard !badgeBoxes.isEmpty else { return }
         var limit = dot.frame.minX - 4
         if !pillBox.isHidden { limit = min(limit, pillBox.frame.minX - 4) }
         if !attentionDot.isHidden { limit = min(limit, attentionDot.frame.minX - 4) }

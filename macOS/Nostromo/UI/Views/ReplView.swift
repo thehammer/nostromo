@@ -424,6 +424,7 @@ class ReplView: NSView {
         inputBar.bindMode(tag: session.tag, store: foldSync.store,
                           harnessMode: foldsExpandedByDefault ? .allActivity : nil)
         inputBar.onSetMode = { [weak self] mode in self?.setTranscriptViewMode(mode) }
+        inputBar.bindAccess(tag: session.tag, store: AppStore.shared.deviceSharing, admin: AppStore.shared.deviceAdmin)
         inputBar.bindSlashCommands(tag: session.tag, store: SlashCommandStore.shared)
         inputBar.bindHistory(tag: session.tag, agentName: session.agentName, store: ComposerHistoryStore.shared)
         inputBar.bindQueue(model: session.queue)

@@ -118,6 +118,9 @@ class AppStore: ObservableObject {
         send: { [weak self] level in self?.client.sendAuthoredPrsDemand(level: level) })
     /// Device administration (Pair a Device…, Devices…): state for the two windows.
     lazy var deviceAdmin = DeviceAdminModel(transport: client)
+    /// Who can reach each session from a paired device, and why not (`device_sharing_v1`): the composer chip,
+    /// the sidebar lock and Settings ▸ Devices read it.
+    lazy var deviceSharing = DeviceSharingStore(transport: client)
     /// Tells the daemon whether the operator is at this Mac (locked, asleep or idle for 2 minutes is away).
     /// Sends only to a daemon that advertised `presence`.
     lazy var operatorPresence = OperatorPresenceReporter(
@@ -815,6 +818,8 @@ class AppStore: ObservableObject {
                 if let self {
                     self.deviceAdmin.connectionChanged(connected: connected,
                                                        devicesSupported: connected && self.client.daemonAdvertisesDevices)
+                    self.deviceSharing.connectionChanged(connected: connected,
+                                                         supported: connected && self.client.daemonAdvertisesDeviceSharing)
                     if connected { self.operatorPresence.connectionStarted() } else { self.operatorPresence.connectionLost() }
                 }
                 if connected, let self {
@@ -2103,6 +2108,9 @@ class AppStore: ObservableObject {
         case .devicePairing, .devicePairOutcome, .devices, .deviceRevoked, .deviceAdminError, .deviceAdminLevel,
              .deviceActAcceptances, .deviceActivity, .focusDevicePresence, .focusDeviceGates:
             deviceAdmin.handle(msg)
+
+        case .deviceSharingState, .deviceSharingResult:
+            deviceSharing.handle(msg)
 
         case .authoredPrs(let snapshot):
             if snapshot != authoredPrs { authoredPrs = snapshot }
