@@ -192,6 +192,33 @@ struct RingEntry {
     /// withheld nor gives back the title it had trimmed away. Shares the
     /// original when the trim changed nothing.
     network: Option<Arc<ServerMsg>>,
+    /// What a paired device was sent for this frame when it was published, judged
+    /// by what the owner's devices may see (`SensitiveTags::for_devices`), as
+    /// `network` is by the raw registry. Equal to `network` unless the owner
+    /// shares sessions with devices. Only a primary's paired peer reads it.
+    paired: Option<Arc<ServerMsg>>,
+}
+
+/// Whose copy of a frame a replay is built from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayView {
+    /// A local peer: the frame as published.
+    Full,
+    /// A network peer (TCP, routed): the frame as the raw registry trimmed it.
+    Network,
+    /// A paired device: the frame as the owner's devices may see it.
+    Paired,
+}
+
+impl ReplayView {
+    /// The copy a peer of this trust is replayed.
+    pub fn of(trust: PeerTrust) -> Self {
+        match trust {
+            PeerTrust::Paired => Self::Paired,
+            t if t.is_network() => Self::Network,
+            _ => Self::Full,
+        }
+    }
 }
 
 /// The newest frames of one topic, bounded by count and by serialized size.
@@ -216,26 +243,28 @@ impl ReplayRing {
     /// Keep `msg` (numbered `seq`, `size` bytes serialized), dropping the
     /// oldest frames until both limits hold again. A frame larger than the
     /// byte limit is not kept at all. `network_ok`: a network peer is sent the
-    /// frame as it is (see [`ReplayRing::push_trimmed`] for one that is trimmed).
+    /// frame as it is (see [`ReplayRing::push_views`] for one that is trimmed).
     pub fn push(&mut self, seq: u64, size: usize, msg: Arc<ServerMsg>, network_ok: bool) {
         let network = network_ok.then(|| Arc::clone(&msg));
-        self.push_trimmed(seq, size, msg, network);
+        self.push_views(seq, size, msg, network.clone(), network);
     }
 
     /// [`ReplayRing::push`] with the copy a network peer was sent (`None`:
-    /// withheld from network peers).
-    pub fn push_trimmed(
+    /// withheld from network peers) and the copy a paired device was sent.
+    pub fn push_views(
         &mut self,
         seq: u64,
         size: usize,
         msg: Arc<ServerMsg>,
         network: Option<Arc<ServerMsg>>,
+        paired: Option<Arc<ServerMsg>>,
     ) {
         self.frames.push_back(RingEntry {
             seq,
             size,
             msg,
             network,
+            paired,
         });
         self.bytes += size;
         while self.frames.len() > self.max_msgs || self.bytes > self.max_bytes {
@@ -270,12 +299,23 @@ impl ReplayRing {
     /// to one when they were published.
     #[cfg(test)]
     fn replay(&self, after: u64, latest: u64, network: bool) -> RingReplay {
-        self.replay_within(after, latest, network, usize::MAX)
+        let view = if network {
+            ReplayView::Network
+        } else {
+            ReplayView::Full
+        };
+        self.replay_within(after, latest, view, usize::MAX)
     }
 
     /// [`ReplayRing::replay`] that gives up (as if the ring did not reach back)
     /// when the frames to send come to more than `budget` serialized bytes.
-    fn replay_within(&self, after: u64, latest: u64, network: bool, budget: usize) -> RingReplay {
+    fn replay_within(
+        &self,
+        after: u64,
+        latest: u64,
+        view: ReplayView,
+        budget: usize,
+    ) -> RingReplay {
         // The first number the ring would have to hold.
         let oldest = self.frames.front().map_or(latest + 1, |e| e.seq);
         if after > latest || after + 1 < oldest {
@@ -284,10 +324,10 @@ impl ReplayRing {
         let mut entries = Vec::new();
         let mut bytes = 0usize;
         for e in self.frames.iter().filter(|e| e.seq > after) {
-            let copy = if network {
-                &e.network
-            } else {
-                &Some(Arc::clone(&e.msg))
+            let copy = match view {
+                ReplayView::Full => &Some(Arc::clone(&e.msg)),
+                ReplayView::Network => &e.network,
+                ReplayView::Paired => &e.paired,
             };
             let Some(copy) = copy else { continue };
             bytes = bytes.saturating_add(e.size);
@@ -469,12 +509,22 @@ impl SeqHub {
                     Arc::new(sent)
                 }
             });
+            // The same, for a paired device: judged by what the owner's devices
+            // may see (a session opened by `[device_sharing]` is sent to it).
+            let paired =
+                outbound(PeerTrust::Paired, msg.clone(), &self.tags.for_devices()).map(|sent| {
+                    if serde_json::to_vec(&sent).is_ok_and(|b| b == bytes) {
+                        Arc::clone(&original)
+                    } else {
+                        Arc::new(sent)
+                    }
+                });
             let (max_msgs, max_bytes) = (self.max_msgs, self.max_bytes);
             state
                 .rings
                 .entry(topic)
                 .or_insert_with(|| ReplayRing::with_limits(max_msgs, max_bytes))
-                .push_trimmed(seq, bytes.len(), original, network);
+                .push_views(seq, bytes.len(), original, network, paired);
             seq
         });
         self.send_locked(&mut state, Stamped { seq, msg });
@@ -492,7 +542,12 @@ impl SeqHub {
     /// `network` peer only frames a network peer could have been sent when they
     /// were published; the caller still runs each through the peer's own gate.
     pub fn replay(&self, topic: &Topic, after: u64, network: bool) -> Replay {
-        self.replay_within(topic, after, network, usize::MAX).0
+        let view = if network {
+            ReplayView::Network
+        } else {
+            ReplayView::Full
+        };
+        self.replay_within(topic, after, view, usize::MAX).0
     }
 
     /// [`SeqHub::replay`] that answers `Exceeded` instead when the frames would
@@ -503,14 +558,14 @@ impl SeqHub {
         &self,
         topic: &Topic,
         after: u64,
-        network: bool,
+        view: ReplayView,
         budget: usize,
     ) -> (Replay, usize) {
         let found = {
             let state = self.state.lock().unwrap();
             let latest = state.stamper.last(topic);
             match state.rings.get(topic) {
-                Some(ring) => ring.replay_within(after, latest, network, budget),
+                Some(ring) => ring.replay_within(after, latest, view, budget),
                 None if after == latest => RingReplay::Entries(Vec::new(), 0),
                 None => RingReplay::Exceeded {
                     oldest: latest + 1,
@@ -1111,6 +1166,51 @@ mod tests {
                 "{name}: a paired device is replayed the (trimmed) frame, not nothing"
             );
         }
+    }
+
+    #[test]
+    fn a_paired_replay_is_judged_by_what_the_owners_devices_may_see_and_a_network_replay_is_not() {
+        use crate::ipc::device_sharing::{MarkCode, MarkReason};
+        let tags = SensitiveTags::in_memory();
+        tags.mark_tag_for(
+            SECRET_TAG,
+            MarkReason::new(MarkCode::WorkItem, chrono::Utc::now()),
+        );
+        tags.apply_setting(true, false);
+        let hub = SeqHub::new(tags);
+        let frame = ServerMsg::FocusRegistryUpdated {
+            focuses: vec![secret_meta()],
+            host: None,
+        };
+        let topic = frame.topic().expect("a numbered topic");
+        hub.publish(frame.clone());
+        hub.publish(frame);
+
+        let text = |replay: Replay| match replay {
+            Replay::Messages(frames) => frames
+                .iter()
+                .map(|f| (f.seq, serde_json::to_string(&f.msg).unwrap()))
+                .collect::<Vec<_>>(),
+            Replay::Exceeded { .. } => panic!("the ring covers it"),
+        };
+        let paired = text(
+            hub.replay_within(&topic, 0, ReplayView::Paired, usize::MAX)
+                .0,
+        );
+        let network = text(hub.replay(&topic, 0, true));
+        // Same numbers either way: a frame kept or trimmed keeps its number.
+        assert_eq!(
+            paired.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            network.iter().map(|(n, _)| *n).collect::<Vec<_>>()
+        );
+        assert!(
+            paired.iter().all(|(_, j)| j.contains(SECRET_TITLE)),
+            "the opened session's title is replayed to the paired device"
+        );
+        assert!(
+            network.iter().all(|(_, j)| !j.contains(SECRET_TITLE)),
+            "a TCP peer's replay is still trimmed by the raw registry"
+        );
     }
 
     #[tokio::test]

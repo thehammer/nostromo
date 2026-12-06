@@ -2050,6 +2050,36 @@ mod tests {
     }
 
     #[test]
+    fn ingest_judges_a_session_the_owner_shares_with_devices_by_the_raw_registry() {
+        use crate::ipc::device_sharing::{MarkCode, MarkReason};
+        let tags = SensitiveTags::default();
+        tags.mark_tag_for(
+            "cody-b",
+            MarkReason::new(MarkCode::WorkItem, chrono::Utc::now()),
+        );
+        tags.apply_setting(true, false);
+        let meta = kobe_focus(None, None);
+        for (frame, msg) in focus_frames_from("kobe", &meta) {
+            // The view a paired device is given opens the session ...
+            assert!(
+                ingest_from_satellite(
+                    &rec("kobe", Egress::Personal),
+                    msg.clone(),
+                    &tags.for_devices()
+                )
+                .is_ok(),
+                "{frame}: the device view opens the session (the test is not vacuous)"
+            );
+            // ... the registry the primary's ingest holds a satellite to does not.
+            assert_eq!(
+                ingest_from_satellite(&rec("kobe", Egress::Personal), msg, &tags).unwrap_err(),
+                IngestDrop::Egress,
+                "{frame}"
+            );
+        }
+    }
+
+    #[test]
     fn a_work_satellites_focus_frame_with_a_label_or_summary_is_refused_for_its_shape() {
         let tags = SensitiveTags::default();
         let kobe = rec("kobe", Egress::Work);
