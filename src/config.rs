@@ -10,6 +10,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+pub mod edit;
+
 /// Environment variable that overrides the TCP listen address.
 pub const TCP_ADDR_ENV: &str = "NOSTROMD_TCP_ADDR";
 
@@ -375,57 +377,6 @@ fn lenient_false<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Erro
     })
 }
 
-/// Write `[devices] approvals_from_devices` to the `config.toml` at `path`,
-/// keeping its comments and everything else. A missing file is created (mode
-/// 0600); a file that does not parse is refused and left as it is. The write
-/// is whole-file and atomic (a temporary file, then a rename).
-pub fn write_approvals_from_devices(path: &Path, enabled: bool) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let existing = match std::fs::read_to_string(path) {
-        Ok(text) => Some(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e).with_context(|| format!("reading config {}", path.display())),
-    };
-    let mut doc: toml_edit::DocumentMut = match &existing {
-        Some(text) => text
-            .parse()
-            .with_context(|| format!("config {} does not parse: not touched", path.display()))?,
-        None => toml_edit::DocumentMut::new(),
-    };
-    let devices = doc
-        .entry("devices")
-        .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()))
-        .as_table_mut()
-        .context("[devices] is not a table")?;
-    devices["approvals_from_devices"] = toml_edit::value(enabled);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut tmp_name = path.as_os_str().to_owned();
-    tmp_name.push(format!(".tmp{}", std::process::id()));
-    let tmp = PathBuf::from(tmp_name);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    // A file that existed keeps its mode.
-    if existing.is_some() {
-        if let Ok(meta) = std::fs::metadata(path) {
-            let _ = std::fs::set_permissions(&tmp, meta.permissions());
-        }
-    }
-    file.write_all(doc.to_string().as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })?;
-    Ok(())
-}
-
 /// Top-level config struct.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -614,6 +565,46 @@ pub struct Config {
 
     /// `[devices]`: what a paired device may do on this Mac beyond reading.
     pub devices: DevicesConfig,
+
+    /// `[keep_awake]`: keep this Mac awake for paired devices while its
+    /// displays sleep. macOS only; the Mac app's Settings writes this key.
+    /// See `docs/keep-awake.md`.
+    pub keep_awake: KeepAwakeConfig,
+}
+
+/// `[keep_awake]` in `config.toml`. `enabled` defaults to true. A value that
+/// is not a boolean is warned about and replaced by the default, so a bad
+/// value can never fail the load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct KeepAwakeConfig {
+    pub enabled: bool,
+}
+
+impl Default for KeepAwakeConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+impl<'de> Deserialize<'de> for KeepAwakeConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = toml::Value::deserialize(d)?;
+        let default = Self::default();
+        let Some(table) = raw.as_table() else {
+            tracing::warn!("[keep_awake] is not a table; using the default (enabled)");
+            return Ok(default);
+        };
+        match table.get("enabled") {
+            None => Ok(default),
+            Some(toml::Value::Boolean(enabled)) => Ok(Self { enabled: *enabled }),
+            Some(_) => {
+                tracing::warn!(
+                    "[keep_awake] enabled is not true or false; using the default (enabled)"
+                );
+                Ok(default)
+            }
+        }
+    }
 }
 
 /// `[qa]` in `config.toml`: capabilities that exist for QA only (an agent
@@ -696,6 +687,7 @@ impl Default for Config {
             terminal: TerminalConfig::default(),
             qa: QaConfig::default(),
             devices: DevicesConfig::default(),
+            keep_awake: KeepAwakeConfig::default(),
         }
     }
 }
@@ -2330,58 +2322,34 @@ mod devices_tests {
             );
         }
     }
+}
 
-    #[test]
-    fn writing_the_key_keeps_comments_and_everything_else() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        std::fs::write(
-            &path,
-            "# my config\nhost_name = \"kobe\" # the name\n\n[uplink]\nurl = \"ws://p:1\"\n",
-        )
-        .unwrap();
-        write_approvals_from_devices(&path, true).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("# my config"), "{text}");
-        assert!(text.contains("# the name"), "{text}");
-        assert!(text.contains("url = \"ws://p:1\""), "{text}");
-        assert!(text.contains("approvals_from_devices = true"), "{text}");
-        assert!(
-            toml::from_str::<Config>(&text)
-                .unwrap()
-                .devices
-                .approvals_from_devices
-        );
-        write_approvals_from_devices(&path, false).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("approvals_from_devices = false") && text.contains("# my config"));
+#[cfg(test)]
+mod keep_awake_config_tests {
+    use super::*;
+
+    fn parse(toml_text: &str) -> Config {
+        toml::from_str(toml_text).unwrap()
     }
 
     #[test]
-    fn a_file_that_does_not_parse_is_refused_and_left_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        let junk = "this is [not toml";
-        std::fs::write(&path, junk).unwrap();
-        assert!(write_approvals_from_devices(&path, true).is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), junk);
+    fn defaults_to_enabled() {
+        assert!(parse("").keep_awake.enabled);
+        assert!(parse("[keep_awake]\n").keep_awake.enabled);
     }
 
     #[test]
-    fn a_missing_file_is_created_private() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nested").join("config.toml");
-        write_approvals_from_devices(&path, true).unwrap();
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+    fn an_explicit_value_is_honoured() {
+        assert!(!parse("[keep_awake]\nenabled = false\n").keep_awake.enabled);
+    }
+
+    #[test]
+    fn a_bad_value_falls_back_to_the_default_without_failing_the_load() {
         assert!(
-            toml::from_str::<Config>(&std::fs::read_to_string(&path).unwrap())
-                .unwrap()
-                .devices
-                .approvals_from_devices
+            parse("[keep_awake]\nenabled = \"nope\"\n")
+                .keep_awake
+                .enabled
         );
+        assert!(parse("keep_awake = 3\n").keep_awake.enabled);
     }
 }

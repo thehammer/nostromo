@@ -43,6 +43,16 @@ class AppStore: ObservableObject {
     /// `mother_notice_state` frame; published only when it changes. The UI reflects this alone: a
     /// switch is never shown as changed before the daemon says so.
     @Published private(set) var motherNoticeState: MotherNoticeStateWire?
+    /// The daemon's keep-awake state; nil until its first `keep_awake_state` frame and after a disconnect.
+    /// The Settings switch reflects this alone.
+    @Published private(set) var keepAwakeState: KeepAwakeState?
+    /// Whether the daemon can take the keep-awake switch (connected, and advertising `keep_awake_v1`).
+    @Published private(set) var keepAwakeLink: KeepAwakeLink = .disconnected
+    /// The daemon could not write the config file for the last switch change (`keep_awake_save_failed`).
+    /// Cleared when a change is saved, and on a disconnect.
+    @Published private(set) var keepAwakeSaveFailed = false
+    /// The switch value the failed change was trying to leave; a state frame with another value clears it.
+    private var keepAwakeFailedFrom: Bool?
     /// The author's open PRs, as the daemon last sent them. Kept through a disconnect (shown dimmed, marked
     /// reconnecting); nil until the first `authored_prs` frame of this launch.
     @Published private(set) var authoredPrs: AuthoredPrsSnapshot?
@@ -1670,6 +1680,9 @@ class AppStore: ObservableObject {
     /// starts the file watchers under the real home directory).
     func applyForTesting(_ msg: ServerMsg) { handle(msg) }
 
+    /// Turn keep-awake on or off. Nothing is applied here: `keepAwakeState` follows the daemon's frame.
+    func setKeepAwake(enabled: Bool) { client.sendKeepAwakeSet(enabled: enabled) }
+
     /// Test seam: the nostromod connection dropped.
     func daemonDisconnectedForTesting() { daemonDisconnected() }
 
@@ -1722,6 +1735,10 @@ class AppStore: ObservableObject {
         if authoredPrsConnection != .reconnecting { authoredPrsConnection = .reconnecting }
         authoredPrHandoffTransport.connectionLost()
         authoredPrsDemand.connectionLost()
+        if keepAwakeState != nil { keepAwakeState = nil }
+        if keepAwakeLink != .disconnected { keepAwakeLink = .disconnected }
+        if keepAwakeSaveFailed { keepAwakeSaveFailed = false }
+        keepAwakeFailedFrom = nil
         if motherNoticeState != nil { motherNoticeState = nil }
         if motherNoticeRefusal != nil { motherNoticeRefusal = nil }
     }
@@ -1740,6 +1757,12 @@ class AppStore: ObservableObject {
             approvalEvents.send(.connectionStarted)
             StandupStore.shared.featureAvailable = client.daemonFeatures.contains(StandupStore.featureName)
             StandupStore.shared.sendAvailable = client.daemonFeatures.contains(StandupStore.sendFeatureName)
+            if NostromodClient.supportsKeepAwake(features: client.daemonFeatures) {
+                keepAwakeLink = .available
+                client.sendKeepAwakeGet()
+            } else {
+                keepAwakeLink = .oldDaemon
+            }
 
         case .motherJobs(let jobs):
             // Ignored — jobs now come from the broker
@@ -1748,6 +1771,14 @@ class AppStore: ObservableObject {
 
         case .motherAnnotations(let annotations):
             if annotations != motherAnnotations { motherAnnotations = annotations }
+
+        case .keepAwakeState(let state):
+            if state != keepAwakeState { keepAwakeState = state }
+            // A later frame with the other switch value means a change was saved.
+            if keepAwakeSaveFailed, let from = keepAwakeFailedFrom, state.enabled != from {
+                keepAwakeSaveFailed = false
+                keepAwakeFailedFrom = nil
+            }
 
         case .motherNoticeState(let state):
             if state != motherNoticeState { motherNoticeState = state }
@@ -1802,6 +1833,10 @@ class AppStore: ObservableObject {
 
         case .error(let msg):
             log.error("Daemon error: \(msg, privacy: .public)")
+            if msg == "keep_awake_save_failed" {
+                keepAwakeFailedFrom = keepAwakeState?.enabled
+                keepAwakeSaveFailed = true
+            }
             if let line = MotherNoticeText.refusalLine(forDaemonError: msg) { motherNoticeRefusal = line }
             // The daemon refused a resend/discard: the card's buttons come back with a notice.
             if isClaudeLoginRefusal(msg) { ClaudeLoginStore.shared.actionRefused() }

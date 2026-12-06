@@ -880,6 +880,8 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         // held counts and wake counts. The operator's own; never a network
         // peer's (SR6), which cannot change them either.
         ServerMsg::MotherNoticeState { .. } => ServerClass::LocalOnly,
+        // Whether this Mac is kept awake: local peers only.
+        ServerMsg::KeepAwakeState { .. } => ServerClass::LocalOnly,
         // The author's open PRs: repos, titles, check names and the focuses
         // that own them. Local peers only (SP3), and only on request.
         ServerMsg::AuthoredPrs { .. }
@@ -1433,6 +1435,9 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         // Mother notice switches decide what wakes the user's sessions: the
         // operator app only.
         | ClientMsg::MotherNoticeSettingsSet { .. }
+        // The keep-awake switch: the verified app only; a network peer never.
+        | ClientMsg::KeepAwakeGet { .. }
+        | ClientMsg::KeepAwakeSet { .. }
         // What the operator is looking at, and a reconcile: the verified app only.
         | ClientMsg::AuthoredPrsDemand { .. }
         | ClientMsg::AuthoredPrsRefresh { .. }
@@ -1656,6 +1661,8 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::CommandOffersSetEnabled { .. }
         // Names a focus tag, but is refused for a network peer whatever it names.
         | ClientMsg::MotherNoticeSettingsSet { .. }
+        | ClientMsg::KeepAwakeGet { .. }
+        | ClientMsg::KeepAwakeSet { .. }
         // Name a conversation id, never a session; refused for a network peer anyway.
         | ClientMsg::ConversationHistoryGet { .. }
         | ClientMsg::ConversationResume { .. }
@@ -3434,6 +3441,8 @@ mod tests {
                 seen_new_comments: 0,
                 seen_unresolved_threads: 1,
             },
+            ClientMsg::KeepAwakeGet {},
+            ClientMsg::KeepAwakeSet { enabled: false },
             ClientMsg::AuthoredPrMerge {
                 request_id: "r".into(),
                 repo: "o/r".into(),
@@ -3643,7 +3652,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 133;
+    const CLIENT_MSG_VARIANTS: usize = 135;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -3778,9 +3787,11 @@ mod tests {
             ClientMsg::StandupDayRequest { .. } => 127,
             ClientMsg::DescribedInterfaceDrawn { .. } => 128,
             ClientMsg::AuthoredPrMarkHandled { .. } => 129,
-            ClientMsg::DeviceActApprove { .. } => 130,
-            ClientMsg::DeviceApprovalsSet { .. } => 131,
-            ClientMsg::DeviceApprovalsGet { .. } => 132,
+            ClientMsg::KeepAwakeGet { .. } => 130,
+            ClientMsg::KeepAwakeSet { .. } => 131,
+            ClientMsg::DeviceActApprove { .. } => 132,
+            ClientMsg::DeviceApprovalsSet { .. } => 133,
+            ClientMsg::DeviceApprovalsGet { .. } => 134,
         }
     }
 
@@ -3837,8 +3848,10 @@ mod tests {
         // 128 with `StandupDayRequest`;
         // 129 with `DescribedInterfaceDrawn`.
         // 130 with `AuthoredPrMarkHandled`.
-        assert_eq!(CLIENT_MSG_VARIANTS, 133);
-        assert_eq!(every_client_msg().len(), 133);
+        // 132 with the two keep-awake verbs.
+        // 135 with the device-approvals verbs.
+        assert_eq!(CLIENT_MSG_VARIANTS, 135);
+        assert_eq!(every_client_msg().len(), 135);
     }
 
     #[test]

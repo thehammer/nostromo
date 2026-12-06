@@ -9,8 +9,9 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use toml_edit::{value, DocumentMut, Item, Table};
 
+use crate::config::edit::{read_doc, write_doc};
 use crate::config::{Config, PushConfig};
-use crate::push::devices::{write_private_atomic, DeviceStore};
+use crate::push::devices::DeviceStore;
 use crate::push::sent_log::SentLog;
 use crate::push::wire::HostClass;
 
@@ -132,20 +133,6 @@ fn state_dir(push: &PushConfig) -> PathBuf {
             .join(".nostromo")
             .join("push")
     })
-}
-
-fn read_doc(path: &Path) -> Result<DocumentMut> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
-    text.parse()
-        .with_context(|| format!("parsing {}", path.display()))
-}
-
-fn write_doc(path: &Path, doc: &DocumentMut) -> Result<()> {
-    write_private_atomic(path, doc.to_string().as_bytes())
 }
 
 fn push_table(doc: &mut DocumentMut) -> Result<&mut Table> {

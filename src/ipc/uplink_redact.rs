@@ -768,7 +768,9 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::Hosts { .. }
         | ServerMsg::HostUnavailable { .. }
         | ServerMsg::Gap { .. }
-        | ServerMsg::DeviceAdminLevel { .. } => None,
+        | ServerMsg::DeviceAdminLevel { .. }
+        // This Mac's own power state: never leaves the Mac.
+        | ServerMsg::KeepAwakeState { .. } => None,
     }
 }
 

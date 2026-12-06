@@ -15,6 +15,13 @@
 //!   "total_calls": 137,
 //!   "distinct_tools": 6,
 //!   "sample_window": 256,
+//!   "keep_awake": {
+//!     "enabled": true,
+//!     "status": "holding",
+//!     "reason": "holding",
+//!     "power": "mains",
+//!     "battery_percent": 82
+//!   },
 //!   "tools": [
 //!     {
 //!       "name": "nostromo.apply_layout",
@@ -69,6 +76,14 @@ pub fn handle(state: &McpSharedState) -> Value {
             "conversation_history".to_string(),
             json!({ "entries": entries, "removed_pending": removed_pending, "degraded": degraded }),
         );
+    }
+
+    // Keep-awake (macOS power assertion): closed facts only. Absent when the
+    // daemon runs no service. `battery_percent` is omitted when there is none.
+    if let Some(keep_awake) = &state.keep_awake {
+        if let Ok(value) = serde_json::to_value(keep_awake.state()) {
+            obj.insert("keep_awake".to_string(), value);
+        }
     }
 
     // The Perri queue's review-rules health: enums and counts only (no repo,

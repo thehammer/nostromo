@@ -47,6 +47,7 @@ impl Daemon {
             .env("HOME", home.path())
             .env("PATH", empty_path.path())
             .env("RUST_LOG", "info")
+            .env("NOSTROMO_KEEP_AWAKE", "off")
             .env("NOSTROMD_TCP_ADDR", "127.0.0.1:0")
             // Parallel daemons must not fight over the default WebSocket port.
             .env("NOSTROMD_WS_ADDR", ws_addr)

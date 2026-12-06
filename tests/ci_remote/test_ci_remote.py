@@ -453,14 +453,114 @@ RUN_ID = 424242
 RUN_URL = "https://github.com/example/nostromo/actions/runs/424242"
 
 
-def view(status, conclusion, jobs, url=RUN_URL):
-    """jobs: list of (name, status, conclusion)."""
-    return {
+def view(status, conclusion, jobs, url=RUN_URL, event=None):
+    """jobs: list of (name, status, conclusion). `event` is added only when given."""
+    payload = {
         "status": status,
         "conclusion": conclusion,
         "url": url,
         "jobs": [{"name": n, "status": s, "conclusion": c} for n, s, c in jobs],
     }
+    if event is not None:
+        payload["event"] = event
+    return payload
+
+
+# ---------------------------------------------------------------------------
+# Early stop: expected_group_jobs / group_settled
+# ---------------------------------------------------------------------------
+
+CHANGES = "Detect changed paths"
+MAC_JOBS = ["Mac tests shard 1/3", "Mac tests shard 2/3", "Mac tests shard 3/3", "Swift tests (Mac app)"]
+RUST_JOBS = ["Rust format", "Rust clippy", "Rust tests", "Build & Lint"]
+
+
+def jobs_view(pairs, status="in_progress", conclusion=None):
+    return view(status, conclusion, [(n, st, c) for n, st, c in pairs])
+
+
+def all_done(names, conclusion="success"):
+    return [(n, "completed", conclusion) for n in names]
+
+
+class ExpectedGroupJobsTests(ModuleTestCase):
+    def test_every_group_names_its_jobs_and_the_changes_job(self):
+        expect = {
+            "mac": [CHANGES] + MAC_JOBS,
+            "kit": [CHANGES, "Swift tests (NostromoKit)"],
+            "ios": [CHANGES, "iOS simulator build"],
+            "python": [CHANGES, "Python tooling tests"],
+            "rust": [CHANGES] + RUST_JOBS,
+        }
+        for only, names in expect.items():
+            with self.subTest(only=only):
+                self.assertEqual(sorted(self.mod.expected_group_jobs(only)), sorted(names))
+
+    def test_swift_is_the_union_of_mac_kit_and_ios(self):
+        union = set(self.mod.expected_group_jobs("mac")) | set(self.mod.expected_group_jobs("kit")) | set(
+            self.mod.expected_group_jobs("ios"))
+        self.assertEqual(set(self.mod.expected_group_jobs("swift")), union)
+
+    def test_every_expected_name_is_counted_by_the_group_filter(self):
+        for only in ("rust", "python", "swift", "mac", "kit", "ios"):
+            for name in self.mod.expected_group_jobs(only):
+                with self.subTest(only=only, name=name):
+                    self.assertTrue(self.mod.job_in_group(name, only))
+
+    def test_the_shard_count_matches_the_aggregate_gate(self):
+        if SCRIPTS_DIR not in sys.path:
+            sys.path.insert(0, SCRIPTS_DIR)
+        aggregate = importlib.import_module("ci_mac_aggregate")
+        self.assertEqual(self.mod.MAC_SHARD_COUNT, aggregate.SHARD_COUNT)
+
+
+class GroupSettledTests(ModuleTestCase):
+    SWIFT_DONE = all_done([CHANGES] + MAC_JOBS + ["Swift tests (NostromoKit)", "iOS simulator build"])
+
+    def test_a_completed_run_is_settled(self):
+        self.assertTrue(self.mod.group_settled(view("completed", "success", []), "kit"))
+
+    def test_every_expected_job_completed_while_another_job_is_queued_is_settled(self):
+        run = jobs_view(self.SWIFT_DONE + [("Rust tests", "queued", None), ("Python tooling tests", "queued", None)])
+        self.assertTrue(self.mod.group_settled(run, "swift"))
+
+    def test_an_aggregate_not_yet_listed_is_not_settled(self):
+        jobs = [j for j in self.SWIFT_DONE if j[0] != "Swift tests (Mac app)"]
+        self.assertFalse(self.mod.group_settled(jobs_view(jobs), "swift"))
+
+    def test_a_missing_ios_job_is_not_settled(self):
+        jobs = [j for j in self.SWIFT_DONE if j[0] != "iOS simulator build"]
+        self.assertFalse(self.mod.group_settled(jobs_view(jobs), "swift"))
+        self.assertTrue(self.mod.group_settled(jobs_view(jobs), "mac"))
+
+    def test_a_shard_still_running_is_not_settled(self):
+        jobs = [(n, "in_progress", None) if n == "Mac tests shard 2/3" else (n, st, c) for n, st, c in self.SWIFT_DONE]
+        self.assertFalse(self.mod.group_settled(jobs_view(jobs), "mac"))
+
+    def test_a_failed_changes_job_settles_the_group(self):
+        run = jobs_view([(CHANGES, "completed", "failure")])
+        for only in ("swift", "kit", "rust"):
+            with self.subTest(only=only):
+                self.assertTrue(self.mod.group_settled(run, only))
+
+    def test_a_skipped_changes_job_does_not_settle_the_group(self):
+        self.assertFalse(self.mod.group_settled(jobs_view([(CHANGES, "completed", "skipped")]), "kit"))
+
+    def test_changes_still_running_is_not_settled(self):
+        self.assertFalse(self.mod.group_settled(jobs_view([(CHANGES, "in_progress", None)]), "kit"))
+
+    def test_dispatch_suffixed_names_match(self):
+        jobs = [(n + " (dispatch)", st, c) for n, st, c in all_done([CHANGES, "Swift tests (NostromoKit)"])]
+        self.assertTrue(self.mod.group_settled(jobs_view(jobs), "kit"))
+
+    def test_the_changes_job_is_required_even_when_the_group_job_finished(self):
+        self.assertFalse(self.mod.group_settled(jobs_view(all_done(["Swift tests (NostromoKit)"])), "kit"))
+
+    def test_the_run_json_is_not_modified(self):
+        run = jobs_view(self.SWIFT_DONE)
+        before = copy.deepcopy(run)
+        self.mod.group_settled(run, "swift")
+        self.assertEqual(run, before)
 
 
 class CliHarness(unittest.TestCase):
@@ -590,7 +690,7 @@ class CliDispatchTests(CliHarness):
         views = self.calls_matching("gh", "run", "view", str(RUN_ID))
         self.assertGreaterEqual(len(views), 2)
         self.assertIn(
-            ["gh", "run", "view", str(RUN_ID), "--json", "status,conclusion,jobs,url"], views
+            ["gh", "run", "view", str(RUN_ID), "--json", "status,conclusion,jobs,url,event"], views
         )
         self.assertEqual(self.combined.count(RUN_URL), 1, self.combined)
         self.assertRegex(
@@ -982,6 +1082,132 @@ class CliAttachTests(CliHarness):
         self.assertEqual(p.returncode, 3, self.combined)
         self.assertIn("did not include the ONLY=ios jobs; force one with make ci-remote DISPATCH=1 ONLY=ios",
                       self.combined)
+
+
+class CliEarlyStopTests(CliHarness):
+    SWIFT_DONE = all_done([CHANGES] + MAC_JOBS + ["Swift tests (NostromoKit)", "iOS simulator build"])
+
+    def swift_views(self):
+        running = [(n, "in_progress", None) if n == "Swift tests (NostromoKit)" else (n, st, c)
+                   for n, st, c in self.SWIFT_DONE]
+        settled = self.SWIFT_DONE + [("Python tooling tests", "queued", None), ("Rust tests", "completed", "failure")]
+        return [view("in_progress", None, running, url="https://x/runs/777", event="pull_request"),
+                view("in_progress", None, settled, url="https://x/runs/777", event="pull_request")]
+
+    def plain_views(self, calls):
+        return [c for c in calls if c[:4] == ["gh", "run", "view", "777"] and "--log-failed" not in c]
+
+    def test_only_swift_stops_once_the_swift_jobs_finished_and_names_the_queued_job(self):
+        self.config["pr_runs"] = [pr_run(777)]
+        self.config["views"] = self.swift_views()
+        p = self.run_cli("--branch", "feature/x", "--only", "swift", *self.FAST)
+        self.assertEqual(p.returncode, 0, self.combined)
+        self.assertIn("Stopped waiting: every ONLY=swift job has finished; 1 other jobs still queued or "
+                      "running (not counted): Python tooling tests", p.stdout)
+        self.assertIn("Outside ONLY=swift: 1 failed (Rust tests) - not counted", p.stdout)
+        self.assertIn("PR checks run 777: in progress", p.stdout)
+        self.assertNotRegex(p.stdout, r"(?m)^FAILED ")
+        self.assertEqual(len(self.plain_views(self.calls())), 2, "no run view after settling")
+
+    def test_a_still_running_group_job_keeps_the_wait_going_until_it_settles(self):
+        self.config["pr_runs"] = [pr_run(777)]
+        views = self.swift_views()
+        self.config["views"] = [views[0], views[0], views[1]]
+        p = self.run_cli("--branch", "feature/x", "--only", "swift", *self.FAST)
+        self.assertEqual(p.returncode, 0, self.combined)
+        self.assertEqual(len(self.plain_views(self.calls())), 3)
+
+    def test_only_all_waits_for_the_run_to_complete(self):
+        self.config["pr_runs"] = [pr_run(777)]
+        settled = self.swift_views()[1]
+        done = view("completed", "failure", settled["jobs"], url="https://x/runs/777", event="pull_request")
+        for j in done["jobs"]:
+            if j["name"] == "Python tooling tests":
+                j.update(status="completed", conclusion="success")
+        self.config["views"] = [settled, done]
+        self.config["log_failed"] = ""
+        p = self.run_cli("--branch", "feature/x", "--only", "all", *self.FAST)
+        self.assertEqual(p.returncode, 1, self.combined)
+        self.assertNotIn("Stopped waiting", p.stdout)
+        self.assertEqual(len(self.plain_views(self.calls())), 2)
+
+    def test_a_failed_selected_job_is_reported_on_an_early_stop(self):
+        self.config["pr_runs"] = [pr_run(777)]
+        jobs = [(n, st, "failure" if n == "iOS simulator build" else c) for n, st, c in self.SWIFT_DONE]
+        jobs.append(("Rust tests", "queued", None))
+        self.config["views"] = [view("in_progress", None, jobs, url="https://x/runs/777", event="pull_request")]
+        p = self.run_cli("--branch", "feature/x", "--only", "swift", *self.FAST)
+        self.assertEqual(p.returncode, 1, self.combined)
+        self.assertIn("FAILED iOS simulator build: failure (no failed-step log available)", p.stdout)
+        self.assertIn("Stopped waiting", p.stdout)
+
+    def test_a_skipped_selected_job_on_a_pr_run_fails_an_early_stop(self):
+        self.config["pr_runs"] = [pr_run(777)]
+        jobs = [(n, st, "skipped" if n == "iOS simulator build" else c) for n, st, c in self.SWIFT_DONE]
+        jobs.append(("Rust tests", "queued", None))
+        self.config["views"] = [view("in_progress", None, jobs, url="https://x/runs/777", event="pull_request")]
+        p = self.run_cli("--branch", "feature/x", "--only", "swift", *self.FAST)
+        self.assertEqual(p.returncode, 1, self.combined)
+        self.assertIn("FAILED iOS simulator build: skipped", p.stdout)
+
+    def test_a_failed_changes_job_stops_the_wait_with_a_failure(self):
+        self.config["pr_runs"] = [pr_run(777)]
+        self.config["views"] = [view("in_progress", None, [(CHANGES, "completed", "failure"),
+                                                          ("Rust tests", "queued", None)],
+                                     url="https://x/runs/777", event="pull_request")]
+        p = self.run_cli("--branch", "feature/x", "--only", "kit", *self.FAST)
+        self.assertEqual(p.returncode, 1, self.combined)
+        self.assertIn("FAILED %s: failure" % CHANGES, p.stdout)
+
+    def test_a_selected_job_cancelled_because_the_branch_moved_on_exits_3(self):
+        self.config["pr_runs"] = [pr_run(777)]
+        self.config["remote_sha_seq"] = [HEAD, "e" * 40]
+        jobs = [(n, st, "cancelled" if n == "Swift tests (NostromoKit)" else c) for n, st, c in self.SWIFT_DONE]
+        jobs.append(("Rust tests", "queued", None))
+        self.config["views"] = [view("in_progress", None, jobs, url="https://x/runs/777", event="pull_request")]
+        p = self.run_cli("--branch", "feature/x", "--only", "swift", *self.FAST)
+        self.assertEqual(p.returncode, 3, self.combined)
+        self.assertIn("feature/x moved on to eeeeeeeeee; run 777 was cancelled as superseded", self.combined)
+
+    def test_a_selected_job_cancelled_with_an_unchanged_head_still_fails(self):
+        self.config["pr_runs"] = [pr_run(777)]
+        jobs = [(n, st, "cancelled" if n == "Swift tests (NostromoKit)" else c) for n, st, c in self.SWIFT_DONE]
+        self.config["views"] = [view("in_progress", None, jobs, url="https://x/runs/777", event="pull_request")]
+        p = self.run_cli("--branch", "feature/x", "--only", "swift", *self.FAST)
+        self.assertEqual(p.returncode, 1, self.combined)
+
+
+class CliRunIdEventTests(CliHarness):
+    def skipped_ios(self, event):
+        jobs = [(n, st, "skipped" if n == "iOS simulator build" else c) for n, st, c in SWIFT_OK]
+        return view("completed", "success", jobs, event=event)
+
+    def test_a_skipped_selected_job_on_a_pull_request_run_is_a_failure(self):
+        self.config["views"] = [self.skipped_ios("pull_request")]
+        p = self.run_cli("--run-id", "777", "--only", "swift", *self.FAST)
+        self.assertEqual(p.returncode, 1, self.combined)
+        self.assertRegex(p.stdout, r"(?m)^FAILED iOS simulator build: skipped")
+
+    def test_the_same_payload_from_a_dispatch_run_is_fine(self):
+        self.config["views"] = [self.skipped_ios("workflow_dispatch")]
+        p = self.run_cli("--run-id", "777", "--only", "swift", *self.FAST)
+        self.assertEqual(p.returncode, 0, self.combined)
+        self.assertNotRegex(p.stdout, r"(?m)^FAILED ")
+
+    def test_a_payload_without_an_event_is_judged_as_a_dispatch_run(self):
+        self.config["views"] = [self.skipped_ios(None)]
+        p = self.run_cli("--run-id", "777", "--only", "swift", *self.FAST)
+        self.assertEqual(p.returncode, 0, self.combined)
+
+    def test_run_id_asks_for_the_event_and_makes_no_list_pr_or_cancel_calls(self):
+        self.config["views"] = [self.skipped_ios("pull_request")]
+        self.run_cli("--run-id", "777", "--only", "swift", *self.FAST)
+        self.assertEqual(self.calls_matching("gh", "run", "list"), [])
+        self.assertEqual(self.calls_matching("gh", "pr", "list"), [])
+        self.assertEqual(self.calls_matching("gh", "run", "cancel"), [])
+        self.assertEqual(self.calls_matching("gh", "workflow", "run"), [])
+        self.assertIn(["gh", "run", "view", "777", "--json", "status,conclusion,jobs,url,event"],
+                      self.calls_matching("gh", "run", "view", "777"))
 
 
 class CliStaleDispatchTests(CliHarness):

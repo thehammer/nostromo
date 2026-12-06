@@ -46,7 +46,7 @@ impl DeviceApprovalsSwitch {
     pub fn set(&self, enabled: bool) -> Result<(), DeviceApprovalsError> {
         let path = self.config_path.lock().unwrap().clone();
         if let Some(path) = path {
-            crate::config::write_approvals_from_devices(&path, enabled)
+            crate::config::edit::set_approvals_from_devices(&path, enabled)
                 .map_err(|_| DeviceApprovalsError::SaveFailed)?;
         }
         self.on.store(enabled, Ordering::SeqCst);

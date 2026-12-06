@@ -1,0 +1,10 @@
+{
+  "type": "keep_awake_state",
+  "state": {
+    "enabled": true,
+    "status": "holding",
+    "reason": "holding",
+    "power": "battery",
+    "battery_percent": 72
+  }
+}
