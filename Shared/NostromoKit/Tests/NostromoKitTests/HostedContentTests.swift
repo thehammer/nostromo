@@ -294,9 +294,9 @@ final class HostedContentTests: XCTestCase {
         let rows = try XCTUnwrap(sections.first).rows
         XCTAssertFalse(hasOrgHeader(rows), "A host that told us nothing of orgs gets no org header: \(rows)")
         let lines = focusLines(rows)
-        XCTAssertEqual(lines.map(\.meta.tag), ["f-33acb7de", "f-48a0007a", "f-70e15afe"],
-                       "The built-in first, then the others by agent")
-        XCTAssertEqual(lines.map(\.label), ["Perri", "Cody", "Other"])
+        XCTAssertEqual(lines.map(\.meta.tag), ["f-48a0007a", "f-70e15afe"],
+                       "The host's built-in Perri is not a Sessions row; the others go by agent")
+        XCTAssertEqual(lines.map(\.label), ["Cody", "Other"])
         XCTAssertTrue(lines.allSatisfy { $0.secondary == FocusPRLabel.noPR })
     }
 
@@ -307,8 +307,8 @@ final class HostedContentTests: XCTestCase {
 
         let rows = try XCTUnwrap(sections.first).rows
         XCTAssertEqual(rows.map(\.id),
-                       ["org:CAREFEED", "focus:cody-1a2b3c4d", "org:PERSONAL", "focus:perri", "focus:claudia-9e8d7c6b"])
-        XCTAssertEqual(focusLines(rows).map(\.label), ["Cody in admin-portal", "Perri", "nostromo"])
+                       ["org:CAREFEED", "focus:cody-1a2b3c4d", "org:PERSONAL", "focus:claudia-9e8d7c6b"])
+        XCTAssertEqual(focusLines(rows).map(\.label), ["Cody in admin-portal", "nostromo"])
     }
 
     func testOneFocusWithAnOrgIsEnoughForTheOrgHeadersToStay() {
