@@ -151,12 +151,8 @@ fn normalise(path: &str, cwd: Option<&str>) -> Option<Vec<String>> {
     if home {
         parts.push("~".into());
     } else if !absolute {
-        match cwd {
-            Some(c) => {
-                let base = normalise(c, None)?;
-                parts = base;
-            }
-            None => {}
+        if let Some(c) = cwd {
+            parts = normalise(c, None)?;
         }
     }
     let mut unknown_start = !absolute && cwd.is_none();

@@ -930,6 +930,7 @@ async fn no_golden_file_carries_a_credential_or_private_key() {
 const APPROVAL_FIXTURES: &[&str] = &[
     "approval-card-digest-plain-bash.json",
     "approval-card-digest-heredoc.json",
+    "approval-card-digest-bash-extras.json",
     "approval-card-digest-edit.json",
     "approval-card-digest-rlo.json",
     "approval-card-digest-non-ascii.json",

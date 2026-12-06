@@ -176,6 +176,7 @@ pub fn line_orig(line: &DisplayLine) -> String {
 
 /// The bytes the card digest hashes (see `docs/device-approvals.md`). The
 /// preview is not in them: its counts legitimately change while counting.
+#[allow(clippy::too_many_arguments)]
 pub fn digest_bytes(
     card_id: &str,
     nonce: &str,
