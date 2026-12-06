@@ -341,7 +341,7 @@ final class HostedContentTests: XCTestCase {
 
         let lines = focusLines(try XCTUnwrap(sections.first).rows)
         XCTAssertEqual(lines.first { $0.meta.tag == "cody-1a2b3c4d" }?.secondary, "#4821 · admin-portal")
-        XCTAssertEqual(lines.first { $0.meta.tag == "perri" }?.secondary, FocusPRLabel.noPR)
+        XCTAssertNil(lines.first { $0.meta.tag == "perri" }, "the host's built-in Perri is not a Sessions row")
     }
 
     // MARK: - Last known
@@ -664,13 +664,12 @@ final class HostedContentTests: XCTestCase {
         XCTAssertEqual(Set(tags), ["cody-1", "f-3"])
     }
 
-    func testThePrimaryListAlsoLeavesBuiltInsOut() {
+    func testThePrimarysOwnListIsNotFilteredHere() {
         let sections = HostedFocuses.sections(
-            primaryFocuses: [focus("teri", agent: "teri"), focus("cody-1")], primarySessions: [:],
+            primaryFocuses: [focus("teri", agent: "teri")], primarySessions: [:],
             primaryPR: { _ in (nil, nil) }, hostedFocuses: [:], hostedSessions: [:], hostedPerri: [:],
             hosts: threeHosts, scope: .all, now: now)
-        XCTAssertEqual(sections.count, 1)
-        XCTAssertEqual(sections[0].rows.count, 1)
+        XCTAssertEqual(sections.map(\.host.name), ["Sendai"])
     }
 
     func testAHostWhoseOnlyFocusesAreBuiltInsHasNoSection() {

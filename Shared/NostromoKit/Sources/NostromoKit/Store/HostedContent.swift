@@ -74,8 +74,7 @@ public enum HostedFocuses {
         var built: [(host: HostEntry, rows: [FocusRow], sessions: [String: SessionInfo])] = []
         for host in HostScopeOptions.ordered(hosts) where scope.matches(host: host.name, egress: host.egress) {
             if host.isPrimary {
-                let rows = buildFocusRows(primaryFocuses.filter { !isBuiltInFocus(tag: $0.tag, agentName: $0.agentName) },
-                                          prFor: primaryPR)
+                let rows = buildFocusRows(primaryFocuses, prFor: primaryPR)
                 if !rows.isEmpty { built.append((host, rows, primarySessions)) }
                 continue
             }

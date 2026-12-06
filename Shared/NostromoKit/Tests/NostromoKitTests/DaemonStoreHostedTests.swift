@@ -659,7 +659,7 @@ final class DaemonStoreHostedTests: XCTestCase {
 
         let focus = try XCTUnwrap(store.focusSections(primaryName: primaryName).first)
         XCTAssertFalse(focus.rows.contains { if case .orgHeader = $0 { return true } else { return false } })
-        XCTAssertEqual(focus.rows.count, 3)
+        XCTAssertEqual(focus.rows.count, 2, "the host's built-in Perri is not a Sessions row")
 
         let perri = try XCTUnwrap(store.perriSections(primaryName: primaryName).first)
         XCTAssertEqual(perri.rows.map(\.text),
