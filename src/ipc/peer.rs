@@ -693,6 +693,28 @@ impl SensitiveTags {
         self.inner.read().unwrap().ephemeral_bytes
     }
 
+    /// The tag a stand-in this registry issued stands for: the opaque id of a
+    /// registered tag, or of a held or sensitive-by-name one (while this
+    /// process remembers it). `None` for an id it never issued, however
+    /// opaque-shaped.
+    pub(crate) fn tag_for_opaque(&self, opaque: &str) -> Option<String> {
+        if !is_opaque_shape(opaque) {
+            return None;
+        }
+        let g = self.inner.read().unwrap();
+        g.tags
+            .iter()
+            .find(|(_, id)| id.as_str() == opaque)
+            .map(|(tag, _)| tag.clone())
+            .or_else(|| {
+                // A digest key cannot be reversed: such a tag stays unknown.
+                g.ephemeral
+                    .iter()
+                    .find(|(key, id)| id.as_str() == opaque && !key.starts_with('\0'))
+                    .map(|(key, _)| key.clone())
+            })
+    }
+
     /// The stand-in shown to network peers for a sensitive `tag`: stable for
     /// the life of the registration (or, for a tag that is sensitive without
     /// being registered, of this process) and unrelated to the tag's text.

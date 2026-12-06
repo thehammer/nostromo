@@ -482,6 +482,17 @@ impl Forwarder {
         }
     }
 
+    /// The registry a forwarder on a host of `egress` judges sessions by: what
+    /// the owner's devices may see on a personal host, the raw registry on a
+    /// work host (nothing about a sensitive focus leaves it, whatever the
+    /// sharing setting says).
+    pub fn registry_for(egress: Egress, sensitive: &SensitiveTags) -> SensitiveTags {
+        match egress {
+            Egress::Work => sensitive.clone(),
+            Egress::Personal => sensitive.for_devices(),
+        }
+    }
+
     /// Set `[uplink] share_transcripts` (the default is open).
     pub fn with_share_transcripts(mut self, share: bool) -> Self {
         self.share_transcripts = share;
@@ -648,7 +659,17 @@ impl Forwarder {
     /// The refusal for a routed attach of `tag` that [`Self::attach_allowed`]
     /// said no to: `stays_on_host`, with why when a device may be told. A
     /// protected repo or a built-in gets none.
-    pub fn stays_on_host_refusal(&self, tag: &str) -> Option<ServerMsg> {
+    ///
+    /// A held session is published under an opaque id, and that is the tag a
+    /// device attaches with: an id this host issued is mapped back to its tag
+    /// to decide, and the refusal still names only the id the device sent. An
+    /// id it never issued is an unknown tag, told nothing.
+    pub fn stays_on_host_refusal(&self, requested: &str) -> Option<ServerMsg> {
+        let tag = self
+            .tags
+            .tag_for_opaque(requested)
+            .unwrap_or_else(|| requested.to_string());
+        let tag = tag.as_str();
         let kept = if !self.phi.tag_is_shareable(tag) {
             None
         } else if !self.share_transcripts {
@@ -659,7 +680,7 @@ impl Forwarder {
         } else {
             self.tags.device_access(tag, "").kept_wire()
         };
-        self.attach_refusal_kept(tag, AttachRefusal::StaysOnHost, kept)
+        self.attach_refusal_kept(requested, AttachRefusal::StaysOnHost, kept)
     }
 
     /// May a transcript of `tag` be served right now? Not when this host does
@@ -1717,12 +1738,16 @@ fn spawn_with_clock(env: Env, clock: Clock) {
         env.setup.uplink.share_transcripts,
         env.setup.phi_repos.clone(),
     ));
-    // The uplink alone judges sessions by what the owner's devices may see.
+    // The uplink alone judges sessions by what the owner's devices may see,
+    // except on a work host: nothing about a sensitive focus leaves it, so
+    // its forwarder reads the raw registry and the sharing setting has no
+    // effect there.
+    let tags = Forwarder::registry_for(env.setup.uplink.egress, &env.sensitive);
     let forwarder = Forwarder::new(
         env.setup.host.clone(),
         env.setup.uplink.egress,
         host_key,
-        env.sensitive.for_devices(),
+        tags,
         env.setup.phi_repos.clone(),
         env.setup.uplink.publish_topics.clone(),
     )

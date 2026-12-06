@@ -373,6 +373,15 @@ async fn main() -> Result<()> {
     // at run time only through the verified local operator app.
     {
         let setting: nostromo::ipc::device_sharing::SharingSetting = config.device_sharing.into();
+        // A work satellite publishes nothing about a sensitive session, so the
+        // setting has no effect there.
+        let work_egress = matches!(
+            config.resolved_mode(),
+            nostromo::config::DaemonMode::Satellite
+        ) && config
+            .uplink
+            .as_ref()
+            .is_some_and(|u| u.egress == nostromo::ipc::devices::Egress::Work);
         info!(
             share_sessions_with_devices = setting.share_sessions_with_devices,
             also_share_remote_shell_sessions = setting.also_share_remote_shell_sessions,
@@ -383,7 +392,7 @@ async fn main() -> Result<()> {
             .lock()
             .unwrap()
             .sensitive_tags()
-            .start_sharing(setting);
+            .start_sharing(setting, work_egress);
         if let (Some(hub), Ok(path)) = (server.sharing(), nostromo::config::default_config_path()) {
             hub.set_config_path(path);
         }

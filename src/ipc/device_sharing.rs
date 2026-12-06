@@ -688,6 +688,11 @@ pub enum SharingAuditEvent {
         gesture: Option<SharingGesture>,
         via: &'static str,
     },
+    /// `[device_sharing]` keys were set on a host whose egress is `work`: they
+    /// are ignored there.
+    SettingIgnored {
+        reason: &'static str,
+    },
     SessionShared {
         tag: String,
         overridden: Vec<BlockerCode>,

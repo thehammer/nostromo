@@ -79,7 +79,11 @@ impl SensitiveTags {
     /// Start device sharing: the setting, the choices file and the audit
     /// beside the registry, then the one-time back-fill of reasons. Does
     /// nothing for a registry that is not persisted.
-    pub fn start_sharing(&self, setting: SharingSetting) {
+    ///
+    /// On a host whose uplink egress is `work` the setting has no effect at
+    /// all: nothing about a sensitive session leaves a work host, so the
+    /// configured keys are ignored (one audit line says so when any is set).
+    pub fn start_sharing(&self, setting: SharingSetting, work_egress: bool) {
         let Some(registry) = self.path.clone() else {
             return;
         };
@@ -89,7 +93,24 @@ impl SensitiveTags {
             warn!("sharing audit unavailable: {e}");
             AuditLog::disabled()
         });
-        self.configure_sharing(setting, choices_path_beside(&registry), Arc::new(audit));
+        let effective = if work_egress {
+            SharingSetting::default()
+        } else {
+            setting
+        };
+        self.configure_sharing(
+            effective,
+            choices_path_beside(&registry),
+            Arc::new(audit),
+        );
+        if work_egress && setting != SharingSetting::default() {
+            Self::audit_locked(
+                &self.inner.read().unwrap(),
+                SharingAuditEvent::SettingIgnored {
+                    reason: "work_egress",
+                },
+            );
+        }
         self.backfill_reasons(&audit_dir);
     }
 

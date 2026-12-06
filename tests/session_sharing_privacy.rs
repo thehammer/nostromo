@@ -1237,6 +1237,117 @@ async fn a_work_host_shows_a_paired_device_nothing_whatever_the_setting() {
     drop(sessions);
 }
 
+/// A work-egress satellite dialing a crafted primary, with the sharing setting
+/// ON and `cody-1` marked: the setting must have no effect there at all.
+#[tokio::test]
+async fn a_work_egress_host_publishes_nothing_about_a_sensitive_focus_whatever_the_setting() {
+    let env = Rig::with_sessions().await;
+    let fake = fake_primary().await;
+    let sat = start(
+        format!("ws://127.0.0.1:{}", fake.port),
+        "tok",
+        "mini",
+        Egress::Work,
+        true,
+    );
+    let sessions = SatelliteSessions(Arc::clone(&sat.session_mgr));
+    start_fake_session_on(&sat);
+    let plain: FocusMeta = serde_json::from_value(json!({
+        "tag": "cody-2", "display_name": "plain", "agent_name": "cody", "is_built_in": false,
+        "project_path": "/code/blog",
+    }))
+    .unwrap();
+    sat.session_mgr
+        .lock()
+        .unwrap()
+        .set_focus_registry(vec![cody(), plain.clone()]);
+    // A work item marks it; the setting would open it on a personal host.
+    sat.tags().mark_tag_for("cody-1", work_item_now());
+    sat.tags().apply_setting(true, true);
+    let mut driver = Rig::unix_at(&sat.socket, vec![]).await;
+    fake.wait_for("subscribe", |f| f["msg"]["type"] == "subscribe")
+        .await;
+    driver
+        .send(&ClientMsg::FocusRegistryPush {
+            focuses: vec![cody(), plain],
+        })
+        .await;
+    driver.sync().await;
+    // Something was published (the control), and it names one focus only.
+    fake.wait_for("a focus list", |f| {
+        matches!(
+            f["msg"]["type"].as_str(),
+            Some("focus_registry_updated") | Some("focus_list_resp")
+        )
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let lists: Vec<Value> = fake
+        .frames
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|f| {
+            matches!(
+                f["msg"]["type"].as_str(),
+                Some("focus_registry_updated") | Some("focus_list_resp")
+            )
+        })
+        .cloned()
+        .collect();
+    assert!(!lists.is_empty());
+    for list in &lists {
+        let rows = list["msg"]["focuses"].as_array().unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "a sensitive focus left a work host (not even a pseudonymous row or a count): {list}"
+        );
+    }
+    let texts = fake.texts();
+    assert_clean("the work host's uplink", &texts, &own_words());
+    assert_clean("the work host's uplink", &texts, &["cody-1"]);
+    drop(driver);
+    drop(sessions);
+    drop(env);
+}
+
+/// A device attaches with the opaque id a held session is published under: it
+/// is told why, and nothing more than the closed reason and the flag.
+#[tokio::test]
+async fn a_device_attaching_with_a_held_sessions_opaque_id_is_told_why_and_nothing_more() {
+    let h = held().await;
+    let opaque = &h.listed[0].tag;
+    assert!(opaque.starts_with("focus-"));
+    let refusal = h
+        .refusals
+        .iter()
+        .find(|m| matches!(m, ServerMsg::SessionAttachRefused { tag, .. } if tag == opaque))
+        .expect("the refusal to the opaque id");
+    assert_stays_on_host(refusal, opaque);
+    assert_eq!(
+        kept_of(refusal),
+        Some(("work_item".to_string(), true)),
+        "{refusal:?}"
+    );
+    assert_eq!(
+        serde_json::to_value(refusal).unwrap(),
+        json!({"type": "session_attach_refused", "tag": opaque, "host": "sat",
+               "reason": "stays_on_host",
+               "kept": {"reason": "work_item", "shareable": true}})
+    );
+}
+
+/// An id the satellite never published stays an unknown tag: no `kept`.
+#[tokio::test]
+async fn an_opaque_shaped_id_the_satellite_never_published_is_told_nothing() {
+    let mut h = held().await;
+    h.w.attach("focus-0123456789abcdef").await;
+    let refusal = h.w.phone.next_matching("the refusal", is_refusal).await;
+    assert_stays_on_host(&refusal, "focus-0123456789abcdef");
+    assert_eq!(kept_of(&refusal), None, "{refusal:?}");
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // (c) a remote shell re-holds first
 // ═════════════════════════════════════════════════════════════════════════════
