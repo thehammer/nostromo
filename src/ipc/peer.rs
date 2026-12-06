@@ -3941,8 +3941,9 @@ mod tests {
     /// Act verbs the daemon's hook takes that the phone does not send yet:
     /// `tests/ios_policy` pins `ACT_DEVICE_VERBS` to the phone's `actDeviceTypes`
     /// verb for verb, so a verb ahead of the phone (device approvals, until the
-    /// phone part lands) is listed here instead. The phone's part moves it into
-    /// `ACT_DEVICE_VERBS` together with the Swift list.
+    /// phone part lands) is listed here instead. Slice 1c (the phone) MUST move
+    /// `DeviceActApprove` out of this list and into `ACT_DEVICE_VERBS` together
+    /// with the Swift `actDeviceTypes` list.
     const ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &[&str] = &["DeviceActApprove"];
 
     #[test]

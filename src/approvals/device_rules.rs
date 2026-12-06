@@ -227,6 +227,15 @@ fn command_mentions_protected(command: &str, cwd: Option<&str>) -> bool {
     let parsed = shell::parse(command);
     // Raw text and the words after quote removal (`.cla''ude` is `.claude`).
     let mut texts: Vec<String> = vec![command.to_lowercase()];
+    // The raw text with quotes and escapes dropped: covers a redirection
+    // target (`> .cla''ude/settings.json`), which the words do not hold.
+    texts.push(
+        command
+            .chars()
+            .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+            .collect::<String>()
+            .to_lowercase(),
+    );
     texts.push(
         parsed
             .commands
@@ -280,7 +289,9 @@ fn glob_hits_protected_name(pattern: &str) -> bool {
         let comp = comp.to_lowercase();
         NAMES.iter().any(|name| {
             // Globs skip a leading dot unless written.
-            (comp.starts_with('.') || !name.starts_with('.')) && glob_match(&comp, name)
+            // (not for an expansion: it may be anything, a dot included)
+            (comp.starts_with('.') || !name.starts_with('.') || comp.contains(shell::WILDCARD))
+                && glob_match(&comp, name)
         })
     })
 }

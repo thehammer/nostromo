@@ -510,6 +510,10 @@ fn the_brokers_answers_become_what_the_device_is_told() {
             refused(ActRefusal::RequestChanged),
         ),
         (
+            DeviceApproveResult::ClockSkew,
+            refused(ActRefusal::ClockSkew),
+        ),
+        (
             DeviceApproveResult::DenyOnly(crate::approvals::device::DenyOnly::RemoteCommand),
             refused(ActRefusal::DenyOnly),
         ),

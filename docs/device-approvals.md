@@ -34,20 +34,27 @@ Every new enum has `#[serde(other)] Unknown`. The committed fixtures are `tests/
 
 * **Opt in:** `session_attach` gains `approval_cards: bool` (omitted when false). Only an attach that sets it can be
   sent cards or the approvals gate; an older app sees exactly what it saw.
-* **Gate:** `session_device_gate` gains `approvals`: `open`, `switched_off`, `not_accepted`, `focus_closed` or
-  `primary_host` (a focus the primary hosts; devices never act on it).
+* **Gate:** `session_device_gate` gains `approvals`: `open`, `switched_off`, `not_accepted`, or
+  `focus_closed`. (A focus the primary itself hosts gets no card: devices never act on it. There is no gate value for
+  it.)
 * **Card:** `session_approval_card { tag, host, card }` (satellite, over the routed attach, to that one device). The
-  card holds the exact `display`, never the raw `input`, `options`, session-rule candidates, repository root,
+  card holds the exact `display` and, for Bash, `extras` (`[{name, value}]`, sorted by name: every Bash input field
+  other than `command` and the model's own `description` label, such as `timeout` and `run_in_background`; values
+  as text; empty for every other tool), never the raw `input`, `options`, session-rule candidates, repository root,
   environment values, the reason's rule text or the persisted rules. It is re-sent (same card id, nonce and digest)
   when its preview counts arrive, and it ends with the existing `session_approval_stall` for the same `stall_id`.
 * **Answer:** `device_act_approve { host, tag, card_id, card_digest, nonce, answer, proof }`, signed with kind
   `"approve"` over the usual canonical bytes; the body hash is over `"{card_id}\n{card_digest}\n{answer}\n{nonce}"`.
   The result is the existing `device_act_result`: `answered` (`choice`, `by`), `answered_elsewhere` (`by` is the Mac's
   host name or the other device's name) or `refused` with a closed `reason`.
-* **New refusals:** `approvals_off`, `request_changed`, `timed_out`, `deny_only`, `not_pending`.
+* **New refusals:** `approvals_off`, `request_changed`, `timed_out`, `deny_only`, `not_pending`; a phone clock more than
+  10 s behind the card's creation is the existing `clock_skew`.
+* **`deny_only` kinds on the card:** `too_long`, `hidden_characters`, `secret`, `settings_write` (new in the Perri
+  round), `stays_on_host`, `remote_command`, plus `unknown` for a kind a newer daemon adds.
 * **Switch (operator app only):** `device_approvals_set { request_id, enabled, operator_nonce }`,
   `device_approvals_get { request_id }`, answered and broadcast to the operator app's connections as
-  `device_approvals_state { request_id, enabled, error }` (`not_operator_app`, `save_failed`). Feature flag
+  `device_approvals_state { request_id, enabled?, error }` (`not_operator_app`, `save_failed`); `enabled` is **omitted**
+  on a `not_operator_app` refusal, so a plain local peer is not told whether the switch is on. Feature flag
   `device_approvals_v1`, advertised to local peers only.
 * **Device activity:** `approved_request` and `denied_request`; a refused approve is `refused_action` with its
   reason. The approvals audit adds `device_approval_refused { tag, card_id, device_id, reason }` and
@@ -88,8 +95,9 @@ atomically under the broker's lock, from the held entry itself:
 
 * no held request with that card id: the recent-endings ring says `answered_elsewhere` (with who and what),
   `timed_out`, or `not_pending`;
-* held, but the nonce differs, the digest of the **currently held** request differs, or the signature is older than
-  the request: `request_changed`;
+* held, but the nonce differs or the digest of the **currently held** request differs: `request_changed`;
+* the signature is dated more than 10 s before the request was created (the phone's clock is behind): `clock_skew`
+  (never `request_changed`; the nonce and the digest, which holds `created_at_ms`, are what bind an answer);
 * an Allow for a Deny-only prompt: `deny_only`;
 * otherwise the broker resolves it with its own Allow-once or Deny (a device never supplies a decision kind), writes
   the audit with `by_window = "device:<name>"`, and broadcasts `approval_resolved` with `by_device`.
@@ -105,11 +113,31 @@ why, for (precedence in this order, `src/approvals/device.rs`):
 
 | Reason | When |
 |---|---|
-| `too_long` | over 4,000 Unicode scalars across all lines, or over 80 lines (no text is sent: `text_omitted`) |
-| `hidden_characters` | direction controls, zero-width and other format characters, control characters except `\n` and `\t`, unusual spaces (U+00A0, U+2000-200A, U+3000...) |
-| `secret` | the chat redactor would change the text or the working folder; the card carries the **redacted** text |
-| `stays_on_host` | a safety-check or settings-write prompt, or a tool that needs Claude Code's own interface (`ExitPlanMode`, any `AskUserQuestion` that reaches here) |
-| `remote_command` | a remote or production command: after joining line continuations, the production-shell guard's marker on the whole text or any line, an MCP `remote_shell` tool, a command the tokenizer cannot read whole, or any word, nested commands included, whose basename is one of `ssh scp sftp mosh kubectl aws session-manager-plugin tmux gcloud` |
+| `too_long` | over 4,000 Unicode scalars (newlines not counted) or 80 lines, **measured on the request itself** (for Bash the command; for every other tool all the strings in its input) and on the display; also whenever the display is not the exact rebuild of the request's input, is the placeholder for a command over 32 KiB, or is `unparsed` (a command the tokenizer cannot read whole). No text is sent: `text_omitted` is true |
+| `hidden_characters` | direction controls, zero-width and other format characters, control characters except `\n` and `\t`, unusual spaces (U+00A0, U+2000-200A, U+3000...), in the text or in an extra |
+| `secret` | the chat redactor would change the text, an extra or the working folder; the card carries the **redacted** text |
+| `settings_write` | the **target** is Claude's or Nostromo's own configuration, whatever reason Claude Code gave (also a `settings_write` reason): a Write, Edit, MultiEdit or NotebookEdit whose path (normalised: `~`, `$HOME`, relative to the session's cwd, `.` and `..` resolved lexically, case-insensitive) has a `.claude` or `.nostromo` component, or is `~/.claude.json`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.mcp.json`, or Nostromo's `config.toml`; for Bash, any command that names such a path at all (also in a redirection, `tee`, `cp`, `mv`, `sed -i`, `install`, `ln`, a quote-split name, or a glob that could match one), or that runs from inside such a folder. One Allow here could write an allow-everything rule, so it never leaves the Mac |
+| `stays_on_host` | a safety-check prompt, `dangerouslyDisableSandbox` set on a Bash command, or a tool that needs Claude Code's own interface (`ExitPlanMode`, any `AskUserQuestion` that reaches here) |
+| `remote_command` | a remote or production command (see the table below) |
+
+### The remote-command rule is best effort
+
+`remote_command` reads the command with a tokenizer and a few patterns. It closes the cheap dodges; it cannot close
+every one. **The operator's review of the exact text on the card is the control**, not this list.
+
+| Caught (Deny-only) | Not caught (the operator must read it) |
+|---|---|
+| any word, nested commands included, whose basename is `ssh scp sftp mosh kubectl aws session-manager-plugin tmux gcloud terraform terragrunt tofu opentofu helm az` | a remote tool under another name (a renamed or wrapped binary, an alias, a script that calls one) |
+| the production-shell guard's markers, after joining line continuations; an MCP `remote_shell` tool | a script file or Makefile target that does the remote call |
+| a word in command position that starts with `$` or a backtick (`$PROG host`, `$(which ssh) host`) | a command word built from several pieces the tokenizer reads as plain text |
+| an interpreter with inline code: `python`/`python3.x` `-c`, `perl -e/-E/-pe`, `ruby -e`, `node -e/--eval/-p`, `php -r`, `osascript -e` | an interpreter running a file that does the remote call, `python -m` with a remote module, other interpreters (`lua -e`, `awk` system calls...) |
+| a pipe into a shell (`\| sh`, `\| sudo bash -s`, `\|& zsh`) and `base64 -d ... \|` | other decoders into a shell (`xxd -r`, `openssl enc -d`) |
+| an `AWS_*`, `AZURE_*`, `GOOGLE_*`, `GCLOUD_*`, `CLOUDSDK_*`, `KUBECONFIG`, `KUBE_*`, `TF_*`, `SSH_*` or `DOCKER_HOST` assignment anywhere in the command (so `AWS_PROFILE=prod ls`, `export KUBECONFIG=x`, `env AWS_...=x cmd`) | credentials passed through a file the command only reads |
+| a command the tokenizer cannot read whole (`too_long`, with no text sent) | |
+
+The `settings_write` Bash rule is best effort in the same way: a path assembled in a variable
+(`d=.cla; d=${d}ude; echo x > $d/settings.json`) is not seen. The card shows the exact text, and the Mac's own
+guards still apply.
 
 A watch row will show less than a phone does; slice 1 has no watch cards, and `deny_only_for` for a watch device
 returns `too_long` for everything.
@@ -126,10 +154,13 @@ nostromo-approval-card/1\n
 {line_count}\n
 then for each display line, in order:
 {kind}\t{cont ? 1 : 0}\t{byte_len(orig)}:{orig}\n
+then {extra_count}\n
+then for each extra, in name order:
+{byte_len(name)}:{name}\t{byte_len(value)}:{value}\n
 ```
 
 `orig` is the line's segments with every `invisible` segment put back as its code point (the display's own
-`original_text`), for every line. The preview is **not** in the digest: its counts change while counting. The phone
+`original_text`), for every line. A card with no extras ends with `0\n`. The preview is **not** in the digest: its counts change while counting. The phone
 hashes what it rendered and never echoes the daemon's digest. The vectors are `approval-card-digest-*.json`.
 
 ## Threat notes

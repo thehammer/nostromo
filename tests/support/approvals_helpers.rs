@@ -39,6 +39,18 @@ fn digest_from_render(card: &DeviceApprovalCardWire) -> String {
             orig
         ));
     }
+    // Bash's fields other than `command`: their count, then each as
+    // `{len(name)}:{name}\t{len(value)}:{value}`.
+    bytes.push_str(&format!("{}\n", card.extras.len()));
+    for e in &card.extras {
+        bytes.push_str(&format!(
+            "{}:{}\t{}:{}\n",
+            e.name.len(),
+            e.name,
+            e.value.len(),
+            e.value
+        ));
+    }
     URL_SAFE_NO_PAD.encode(Sha256::digest(bytes.as_bytes()))
 }
 

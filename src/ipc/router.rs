@@ -1207,6 +1207,12 @@ impl Router {
                 let asked = entry.verb == Verb::SessionAttach && entry.approval_cards;
                 let safe = match &msg {
                     ServerMsg::SessionApprovalCard { tag, card, .. } => {
+                        // The primary's own tag view. Once session sharing (PR #663) lands
+                        // this must follow the sharing rule, or a card for a shared sensitive
+                        // session is dropped here (it fails closed).
+                        // The primary's own tag view. Once session sharing (PR #663) lands
+                        // this must follow the sharing rule, or a card for a shared sensitive
+                        // session is dropped here (it fails closed).
                         !tags.tag_is_sensitive(tag) && crate::approvals::device::card_safe(card)
                     }
                     _ => true,

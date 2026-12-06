@@ -254,17 +254,19 @@ async fn a_forged_stale_or_altered_answer_is_refused_and_the_request_stays_held(
         w.run(&msg).await,
         vec![received(), refused(ActRefusal::RequestChanged)]
     );
-    // A signature made before the request existed.
+    // A signature made more than 10 s before the request existed is a clock
+    // that is behind, which is not a request that changed. (Within 10 s it is
+    // taken: the boundary is in tests/approvals_device_answer.rs.)
     let msg = w.signer().approve(
         HOST,
         TAG,
         &card,
         "allow_once",
-        card.created_at_ms.saturating_sub(5_000),
+        card.created_at_ms.saturating_sub(11_000),
     );
     assert_eq!(
         w.run(&msg).await,
-        vec![received(), refused(ActRefusal::RequestChanged)]
+        vec![received(), refused(ActRefusal::ClockSkew)]
     );
 
     // Through all of it nothing reached the CLI and the request is still held.
@@ -1199,4 +1201,315 @@ async fn a_card_a_satellite_sends_anyway_is_dropped_unless_the_requester_may_hav
     );
     let dropped = primary.hub.router().drops.reply.load(Ordering::Relaxed) - before;
     assert_eq!(dropped, 2, "the card and the approvals gate were counted");
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// the satellite's own acceptance step, with a primary that vouches for everyone
+// ═════════════════════════════════════════════════════════════════════════════
+//
+// A real primary only hands a device a card, and only forwards its approve, when
+// the satellite's last report accepted it. The satellite checks again, itself,
+// at the gate and in the executor. These cases take the primary out of the way:
+// a hand-written primary forwards every attach and every approve it is given, so
+// the only thing between the device and the held prompt is the satellite's own
+// "is this device accepted here, now, under its current key".
+
+/// A bare WebSocket server standing in for a primary: it records what the
+/// satellite sends and can send anything down.
+struct VouchingPrimary {
+    port: u16,
+    frames: Arc<Mutex<Vec<Value>>>,
+    to_sat: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+async fn vouching_primary() -> VouchingPrimary {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let (to_sat, mut down) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let seen = Arc::clone(&frames);
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            let welcome = json!({"uplink": "server", "msg": {
+                "type": "welcome", "protocol_version": PROTOCOL_VERSION,
+                "daemon_pid": 1, "features": ["uplink"],
+            }});
+            let mut welcomed = false;
+            loop {
+                tokio::select! {
+                    frame = ws.next() => match frame {
+                        Some(Ok(Message::Text(t))) => {
+                            let v: Value = serde_json::from_str(&t).unwrap();
+                            let is_hello = v["msg"]["type"] == "hello";
+                            seen.lock().unwrap().push(v);
+                            if is_hello && !welcomed {
+                                welcomed = true;
+                                ws.send(Message::Text(welcome.to_string())).await.unwrap();
+                            }
+                        }
+                        Some(Ok(_)) => {}
+                        _ => break,
+                    },
+                    Some(down_frame) = down.recv() => {
+                        ws.send(Message::Text(down_frame)).await.unwrap();
+                    }
+                }
+            }
+        }
+    });
+    VouchingPrimary {
+        port,
+        frames,
+        to_sat,
+    }
+}
+
+impl VouchingPrimary {
+    fn url(&self) -> String {
+        format!("ws://127.0.0.1:{}", self.port)
+    }
+
+    fn frames(&self) -> Vec<Value> {
+        self.frames.lock().unwrap().clone()
+    }
+
+    fn send(&self, frame: &UplinkFrame) {
+        self.to_sat
+            .send(serde_json::to_string(frame).unwrap())
+            .unwrap();
+    }
+
+    /// A roster from one primary boot whose sequence rises on every call.
+    fn send_roster(&self, devices: Vec<ActRosterEntry>) {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.send(&UplinkFrame::Server {
+            msg: ServerMsg::DeviceActRoster {
+                boot: "test-boot".to_string(),
+                seq: SEQ.fetch_add(1, Ordering::Relaxed),
+                devices,
+            },
+        });
+    }
+
+    /// The satellite's replies to routed read `id`, as JSON, in order.
+    fn replies_to(&self, id: &str) -> Vec<Value> {
+        self.frames()
+            .into_iter()
+            .filter(|f| f["uplink"] == "reply" && f["id"] == id)
+            .map(|f| f["msg"].clone())
+            .collect()
+    }
+
+    async fn wait_for_reply(&self, what: &str, id: &str, kind: &str) -> Value {
+        let (id, kind) = (id.to_string(), kind.to_string());
+        let mut found = None;
+        Rig::wait_until(what, || {
+            found = self
+                .replies_to(&id)
+                .into_iter()
+                .find(|m| m["type"] == kind.as_str());
+            found.is_some()
+        })
+        .await;
+        found.unwrap()
+    }
+
+    /// The satellite's answers to the forwarded action `action_id`.
+    fn answers_to(&self, action_id: &str) -> Vec<(ActState, Option<ActRefusal>)> {
+        self.frames()
+            .iter()
+            .filter(|f| {
+                f["uplink"] == "act_reply"
+                    && f["msg"]["type"] == "device_act_result"
+                    && f["msg"]["action_id"] == action_id
+            })
+            .map(|f| {
+                (
+                    serde_json::from_value(f["msg"]["state"].clone()).expect("a state"),
+                    serde_json::from_value(f["msg"]["reason"].clone()).expect("a reason"),
+                )
+            })
+            .collect()
+    }
+}
+
+/// A real personal satellite behind a [`VouchingPrimary`], with a prompt held
+/// under `cody-1` and a device that the primary lists but that nobody accepted.
+struct Vouched {
+    // Declared in the order they must end: the sessions first, with the
+    // environment lock the sessions rig holds still held.
+    _sessions: SatelliteSessions,
+    app: App,
+    key: DeviceKey,
+    device: String,
+    primary: VouchingPrimary,
+    sat: Sat,
+    cli: PathBuf,
+    wire: ApprovalRequestWire,
+    _env: Rig,
+}
+
+impl Vouched {
+    async fn new() -> Vouched {
+        // The environment is this test's own (the fake CLI); the rig's primary is not used.
+        let env = Rig::with_sessions().await;
+        let primary = vouching_primary().await;
+        let sat = start(primary.url(), "tok", HOST, Egress::Personal, true);
+        let sessions = SatelliteSessions(Arc::clone(&sat.session_mgr));
+        Rig::wait_until("the satellite to subscribe", || {
+            primary
+                .frames()
+                .iter()
+                .any(|f| f["msg"]["type"] == "subscribe")
+        })
+        .await;
+        let cli = spawn_fake_session(&sat, TAG);
+        open_registry(&sat, &[(TAG, "/code/blog")]);
+        sat.server.device_approvals().configure(true, None);
+        let mut app = App::connect(&sat.socket).await;
+        let key = DeviceKey::new();
+        let device = "dev_vouched".to_string();
+        primary.send_roster(vec![roster_entry(&device, "Vouched Phone", &key)]);
+        let id = device.clone();
+        app.wait_view("the device pending", |v| v.lists_pending(&id))
+            .await;
+        write_fixture(
+            &cli,
+            "vouched",
+            "Bash",
+            json!({ "command": "ls", "description": "d" }),
+            None,
+        );
+        say(&sat, TAG, "please FIXTURE:vouched");
+        let wire = app.next_request().await;
+        Vouched {
+            _sessions: sessions,
+            app,
+            key,
+            device,
+            primary,
+            sat,
+            cli,
+            wire,
+            _env: env,
+        }
+    }
+
+    /// The primary routes the device's attach, asking for cards, as read `id`.
+    fn attach(&self, id: &str) {
+        self.primary.send(&UplinkFrame::Request {
+            id: id.into(),
+            msg: ClientMsg::SessionAttach {
+                tag: TAG.into(),
+                host: None,
+                approval_cards: true,
+            },
+            device_id: Some(self.device.clone()),
+        });
+    }
+
+    /// The primary forwards the device's signed approve of `card`; the
+    /// satellite's last word on it.
+    async fn forward_approve(
+        &self,
+        card: &DeviceApprovalCardWire,
+        answer: &str,
+    ) -> Vec<(ActState, Option<ActRefusal>)> {
+        let msg =
+            Signer::new(&self.key, &self.device).approve(HOST, TAG, card, answer, real_now_ms());
+        let id = action_id_of(&msg);
+        self.primary.send(&UplinkFrame::Act {
+            id: "forwarded".into(),
+            device_id: self.device.clone(),
+            msg,
+        });
+        Rig::wait_until("the satellite's last word on the approve", || {
+            self.primary.answers_to(&id).iter().any(|o| is_final(o.0))
+        })
+        .await;
+        self.primary.answers_to(&id)
+    }
+
+    fn held(&self) -> bool {
+        self.sat
+            .broker
+            .held_for_tag(TAG)
+            .iter()
+            .any(|w| w.tool_use_id == self.wire.tool_use_id)
+    }
+}
+
+#[tokio::test]
+async fn a_device_this_satellite_has_not_accepted_gets_no_card_and_its_approve_is_refused_though_the_primary_vouches_for_it(
+) {
+    let v = Vouched::new().await;
+    v.attach("attach-1");
+
+    // The satellite says why, and sends no card.
+    let gate = v
+        .primary
+        .wait_for_reply("the approvals gate", "attach-1", "session_device_gate")
+        .await;
+    assert_eq!(gate["approvals"], "not_accepted", "{gate}");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let replies = v.primary.replies_to("attach-1");
+    assert!(
+        replies.iter().all(|m| m["type"] != "session_approval_card"),
+        "a card was sent to a device this Mac has not accepted: {replies:#?}"
+    );
+    assert!(
+        replies
+            .iter()
+            .filter(|m| m["type"] == "session_device_gate")
+            .all(|m| m["approvals"] != "open"),
+        "{replies:#?}"
+    );
+
+    // Its approve, forwarded as if the primary had checked it, is refused here,
+    // and the prompt is left as it was.
+    let card = fake_card(&v.wire);
+    for answer in ["allow_once", "deny"] {
+        assert_eq!(
+            v.forward_approve(&card, answer).await,
+            vec![(ActState::Refused, Some(ActRefusal::NotAccepted))],
+            "{answer}"
+        );
+    }
+    assert!(v.held(), "the prompt is still held for the Mac");
+    assert!(
+        cli_answers(&v.cli).is_empty() && !stdin_allows(&v.cli),
+        "nothing reached the CLI"
+    );
+}
+
+#[tokio::test]
+async fn accepting_the_device_on_the_satellite_is_what_opens_the_gate() {
+    // The same rig, once this Mac's human accepts the device: a card is sent
+    // and an approve is taken. (The test above would pass vacuously if this
+    // rig could never show a card.)
+    let mut v = Vouched::new().await;
+    v.app.accept(&v.device, &v.key.key_id(), true).await;
+    let id = v.device.clone();
+    Rig::wait_until("the satellite to accept the device", || {
+        v.sat.server.device_accepted(&id).is_some()
+    })
+    .await;
+    v.attach("attach-2");
+    let frame = v
+        .primary
+        .wait_for_reply("a card", "attach-2", "session_approval_card")
+        .await;
+    let card: DeviceApprovalCardWire = serde_json::from_value(frame["card"].clone()).unwrap();
+    assert_eq!(card.deny_only, None);
+    let gate = v
+        .primary
+        .wait_for_reply("the approvals gate", "attach-2", "session_device_gate")
+        .await;
+    assert_eq!(gate["approvals"], "open", "{gate}");
+
+    let told = v.forward_approve(&card, "deny").await;
+    assert_eq!(told.last(), Some(&(ActState::Answered, None)), "{told:?}");
+    assert!(!v.held());
 }
