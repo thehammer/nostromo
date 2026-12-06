@@ -1092,6 +1092,8 @@
 		SAC83C6E6ABF56A789D78686 /* SharingGateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SACA062F052857A623FAFA4F /* SharingGateTests.swift */; };
 		SAC06AC1CD50ADD2F7F4E935 /* AccessChipTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SAC5DBD98EC19712B5680D2E /* AccessChipTests.swift */; };
 		SAC47FA387BB666AF94C6B46 /* DevicesSettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SACC514B6470D64A07BCD88E /* DevicesSettingsTests.swift */; };
+		SAC9FC77176B48664940FD4D /* DevicesSettingsViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = SACFEA5DDFF8083EBA18204F /* DevicesSettingsViewController.swift */; };
+		SAC627E94D403BCDC7B4CCF9 /* DevicesSettingsViewController.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SACFEA5DDFF8083EBA18204F /* DevicesSettingsViewController.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -1848,6 +1850,7 @@
 		SACA062F052857A623FAFA4F /* SharingGateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharingGateTests.swift; sourceTree = "<group>"; };
 		SAC5DBD98EC19712B5680D2E /* AccessChipTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessChipTests.swift; sourceTree = "<group>"; };
 		SACC514B6470D64A07BCD88E /* DevicesSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicesSettingsTests.swift; sourceTree = "<group>"; };
+		SACFEA5DDFF8083EBA18204F /* DevicesSettingsViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicesSettingsViewController.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -2028,6 +2031,7 @@
 				SBD03F000000000000000000 /* KeyboardShortcutsSheet.swift */,
 				APA05F000000000000000000 /* AppearanceSettingsViewController.swift */,
 				KAW01F000000000000000000 /* DaemonSettingsViewController.swift */,
+				SACFEA5DDFF8083EBA18204F /* DevicesSettingsViewController.swift */,
 			);
 			path = Settings;
 			sourceTree = "<group>";
@@ -3225,6 +3229,7 @@
 				SAC1659152A02E39CED0A7DC /* SharingGate.swift in Sources */,
 				SAC65D47383FED3656BB22E3 /* AccessChip.swift in Sources */,
 				SAC3BB1BDEE6DA4DF307B58C /* AccessPopover.swift in Sources */,
+				SAC9FC77176B48664940FD4D /* DevicesSettingsViewController.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -3978,6 +3983,7 @@
 				SAC83C6E6ABF56A789D78686 /* SharingGateTests.swift in Sources */,
 				SAC06AC1CD50ADD2F7F4E935 /* AccessChipTests.swift in Sources */,
 				SAC47FA387BB666AF94C6B46 /* DevicesSettingsTests.swift in Sources */,
+				SAC627E94D403BCDC7B4CCF9 /* DevicesSettingsViewController.swift in TestSources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
