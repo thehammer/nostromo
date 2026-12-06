@@ -63,6 +63,8 @@ enum Ev {
 }
 
 /// Stands in for the `SessionManager`: remembers what it was told, in order.
+type InjectHook = Box<dyn Fn(&str) + Send>;
+
 #[derive(Default)]
 struct Rec {
     events: Mutex<Vec<Ev>>,
@@ -74,7 +76,7 @@ struct Rec {
     probe: Mutex<Option<crate::ipc::peer::SensitiveTags>>,
     sensitive_at_inject: Mutex<Vec<bool>>,
     /// Called as the session is handed a message, before it is recorded.
-    at_inject: Mutex<Option<Box<dyn Fn(&str) + Send>>>,
+    at_inject: Mutex<Option<InjectHook>>,
 }
 
 impl Rec {
@@ -2707,9 +2709,15 @@ async fn m4_a_selection_from_a_remote_terminal_with_no_follow_re_holds_a_shared_
         MarkReason::new(MarkCode::WorkItem, chrono::Utc::now()),
     );
     sensitive.share_session("ord-m4", "cody").unwrap();
-    assert!(!sensitive.device_access("ord-m4", "cody").withheld, "an open share");
+    assert!(
+        !sensitive.device_access("ord-m4", "cody").withheld,
+        "an open share"
+    );
     let t = w.ecs("focus-1", "production · admin-portal · scheduler");
-    assert!(w.follower(&t).is_none(), "nothing follows: only ordering protects it");
+    assert!(
+        w.follower(&t).is_none(),
+        "nothing follows: only ordering protects it"
+    );
     w.rec.watch_sensitivity_of(&sensitive);
     let seen_withheld = Arc::new(Mutex::new(Vec::new()));
     {
@@ -2717,7 +2725,9 @@ async fn m4_a_selection_from_a_remote_terminal_with_no_follow_re_holds_a_shared_
         let tags = sensitive.clone();
         let seen = Arc::clone(&seen_withheld);
         *w.rec.at_inject.lock().unwrap() = Some(Box::new(move |tag: &str| {
-            seen.lock().unwrap().push(tags.device_access(tag, "cody").withheld);
+            seen.lock()
+                .unwrap()
+                .push(tags.device_access(tag, "cody").withheld);
         }));
     }
 

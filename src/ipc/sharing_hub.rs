@@ -3,7 +3,7 @@
 //! `device_sharing::device_access`; state lives in `SensitiveTags`.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,9 +11,8 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 use super::device_sharing::{
-    write_private_atomic, AccessWire, ActionWire, AvailableWire, Blocker, BlockerCode,
-    DeviceSharingStateWire, HealthWire, MarkWire, SessionSharingWire, SharedKind, SharingAction,
-    SharingAuditEvent,
+    AccessWire, ActionWire, AvailableWire, Blocker, BlockerCode, DeviceSharingStateWire,
+    HealthWire, MarkWire, SessionSharingWire, SharedKind, SharingAction, SharingAuditEvent,
 };
 use super::devices::Egress;
 use super::peer::{is_builtin_focus, PeerTrust, SensitiveTags, SharingError};

@@ -8180,7 +8180,10 @@ mod satellite_retention_tests {
         );
         apply_retention(&mut cache, jobs("kobe"));
         // cody-1 is kept on the Mac: published under an opaque id from now on.
-        apply_retention(&mut cache, registry("kobe", &["focus-0123456789abcdef", "cody-2"]));
+        apply_retention(
+            &mut cache,
+            registry("kobe", &["focus-0123456789abcdef", "cody-2"]),
+        );
         let tags: Vec<String> = cache
             .values()
             .filter_map(|m| match m {

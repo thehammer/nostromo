@@ -20,16 +20,46 @@ the session may be shared. This page is the rule, the config, the files and the 
 7. Shared by the operator: open (`shared: by_you`).
 8. The setting is off: withheld, with each recorded reason as a blocker.
 9. The setting is on and any reason is remote-shell class: withheld (`remote_shell`), unless
-   `also_share_remote_shell_sessions`.
-10. Only `no_reason_recorded` (or no reasons): withheld, unless `also_share_unreasoned_marks`.
+   `also_share_remote_shell_sessions`. A code this daemon does not know is held whatever that sub-option says.
+10. ANY reason that records no evidence (`no_reason_recorded` or `record_recovery`), or no reasons at all: withheld,
+    unless `also_share_unreasoned_marks`. One such reason holds the tag however many openable marks sit beside it.
 11. Otherwise open (`shared: by_default`).
+
+The principle: **absence of evidence never opens a session.** When in doubt it stays on the Mac.
 
 Protected repos (`phi_repos`), `share_transcripts = false` and `egress = "work"` are applied outside the rule, by
 the `Forwarder`, and cannot be overridden. A share or keep applies to one tag only; a conversation resumed into
 a new tag starts with its own reasons.
 
 *Remote-shell class:* a `remote_shell` reason, a `propagated` or `resumed_sensitive` reason with
-`from_remote_shell`, or a code this daemon does not know (a newer daemon wrote it: fail closed).
+`from_remote_shell`, or a code this daemon does not know (a newer daemon wrote it: fail closed, and not even
+`also_share_remote_shell_sessions` opens it).
+
+*Work-egress hosts:* on a host whose `[uplink] egress` is `work` the setting has no effect at all. Its forwarder
+reads the raw registry, so nothing about a sensitive focus (not a row, not a count) leaves it; the state frame says
+`available: work_egress`, the config keys are ignored, and one `setting_ignored` audit line is written at start when
+any key is set.
+
+*What each reason does* (setting on, sub-options off):
+
+| Reason | Session |
+|---|---|
+| M1-M4 `remote_shell` | stays held |
+| M5 `propagated`, from a source with a positive reason and no remote shell | opens |
+| M5 `propagated`, source remote-shell class | stays held |
+| M6 `work_item` | opens |
+| M7 `seeded` | opens |
+| M8 `restricted`, M9 `built_in_agent` | never shared |
+| M10 `resumed_sensitive`, from a source with a positive reason and no remote shell | opens |
+| M10 `resumed_sensitive`, source remote-shell class | stays held |
+| M11 `record_recovery` | stays held (lost evidence is absence of evidence; the first design opened it) |
+| back-fill `no_reason_recorded` | stays held |
+| a code from a newer daemon | stays held |
+| any of the held reasons beside an openable one | stays held |
+
+*Derived marks* (resume M10, propagation M5): the new tag carries over the source's reasons. `from_remote_shell` is
+true if ANY source reason is remote-shell class. When the source gives no positive reason (none, only
+`no_reason_recorded` or `record_recovery`, or not in the registry) the new tag also gets `no_reason_recorded`.
 
 *Built-in focus:* the tag is one of `fred`, `teri`, `huey`, `huey-run`, `teri-picks`, `mother`, `perri`
 (case-insensitive), or the bare agent name (after the last `:`) is one of `fred`, `teri`, `huey`, `mother`,
@@ -47,6 +77,8 @@ Marks (why a tag was registered, persisted in `sensitive-tags.json` under `reaso
 delivery, M2 a screen read, M3 staging, M4 a selection; with the target's `env`), `propagated` (M5),
 `work_item` (M6), `seeded` (M7), `restricted` (M8), `built_in_agent` (M9), `resumed_sensitive` (M10),
 `record_recovery` (M11), `no_reason_recorded` (back-fill). A reason is a code and a time (and `env`): never text.
+A mark is always made BEFORE the text it is about is written into the session (delivery, screen read, staging, a
+selection, propagation), so an attached device is cut off before the text exists.
 The registry is written when a code is new or its latest entry is over 60 s old; 16 reasons per tag at most.
 
 ## Config
@@ -72,18 +104,37 @@ A hand edit takes effect at restart; a change that arrived through the file is a
   (`not_saved`); a Keep whose write fails is applied and leaves the sentinel. An unreadable file or a present
   sentinel at start withholds every session until the file or sentinel is dealt with (remove the sentinel, or
   fix or remove the file, and restart).
-* `~/.nostromo/audit/sharing.jsonl` (0600): `setting_changed`, `session_shared`, `session_kept`, `auto_rekept`,
+* `~/.nostromo/audit/sharing.jsonl` (0600): `setting_changed` (all three keys), `setting_ignored`, `session_shared`, `session_kept`, `auto_rekept`,
   `share_refused`, `reasons_backfilled`, `sharing_choices_unreadable`. Tags are audit ids (the opaque id for a
   registered tag). No text, label or title.
 
 ## Back-fill and its limits
 
-Registrations from before reasons were recorded are back-filled once from `~/.nostromo/audit/terminal.jsonl`: a
-tag with a `delivery` or `screen_read` on a remote (`ecs`) terminal, mapped through the registry, gets
-`remote_shell`. Every other old tag gets `no_reason_recorded` and stays held. The audit proves only positive
+Registrations from before reasons were recorded are back-filled once from `~/.nostromo/audit/terminal.jsonl` and
+its rotated `terminal-*.jsonl` files: a tag with a `delivery` or `screen_read` on a remote (`ecs`) terminal, mapped
+through the registry, gets `remote_shell`. Every other old tag gets `no_reason_recorded` and stays held. Lines that
+are not valid UTF-8 are read lossily; lines that do not parse are counted (`skipped_lines` in the audit line). The scan
+holds no registry lock, and "done" is recorded only after the registry was written (a failed write runs it again at
+the next start). If any file cannot be read in full, no evidence is applied: every old mark is
+`no_reason_recorded`, and the record and the audit line say `incomplete`. The audit proves only positive
 evidence: it starts 2026-10-27, does not attribute staging (M3) or selection (M4), and has lost at least one
 session's id (an opaque id that changed). On Kobe (2026-12-05): 5,240 events, 89 remote terminals, 16 of 41
 registered tags with evidence. Absence of evidence never opens a session.
+
+## Refusals and retained frames
+
+A held session is published under an opaque id, and a device attaches with that id. The satellite maps an id it
+issued back to the tag to build the refusal: `session_attach_refused { tag: <the id sent>, kept: { reason, shareable } }`,
+the closed reason and the flag only. An id it never issued is an unknown tag and gets no `kept`.
+
+Built-in focuses are not listed or attachable, but the dedicated tabs' data (Perri's state, Teri, Fred, the Mother
+queue) flows exactly as before sharing: for a built-in tag the raw registry decides. The picks session (`teri-picks`)
+holds Teri's data and stays withheld.
+
+On a Keep or a re-hold the satellite republishes its focus list with the tag under an opaque id; the primary treats a
+satellite's focus list as the retraction of the per-focus frames it retained for tags no longer listed
+(`session_state`, `session_bridge`, `approval_pending`, `tracker_summary`, `perri_state`). There is no separate
+retraction frame.
 
 ## What the operator flips
 
