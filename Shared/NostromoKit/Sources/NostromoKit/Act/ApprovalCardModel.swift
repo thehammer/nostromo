@@ -170,18 +170,18 @@ public enum ApprovalCardPages {
         var used = 0
         for line in lines {
             var rest = Substring(line)
-            repeat {
+            while true {
+                if used == rows { pages.append(page); page = []; used = 0 }
                 let room = rows - used
-                if room == 0 { pages.append(page); page = []; used = 0; continue }
                 let needed = max(1, (rest.count + width - 1) / width)
                 if needed <= room {
-                    page.append(String(rest)); used += needed; rest = ""
-                } else {
-                    let cut = rest.index(rest.startIndex, offsetBy: room * width)
-                    page.append(String(rest[..<cut])); rest = rest[cut...]
-                    pages.append(page); page = []; used = 0
+                    page.append(String(rest)); used += needed
+                    break
                 }
-            } while !rest.isEmpty
+                let cut = rest.index(rest.startIndex, offsetBy: room * width)
+                page.append(String(rest[..<cut])); rest = rest[cut...]
+                pages.append(page); page = []; used = 0
+            }
         }
         if !page.isEmpty || pages.isEmpty { pages.append(page) }
         return pages
