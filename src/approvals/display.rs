@@ -186,7 +186,7 @@ impl ApprovalDisplay {
 }
 
 /// One segment as it was in the original text.
-fn original_text(s: &Segment) -> String {
+pub(crate) fn original_text(s: &Segment) -> String {
     match (s.kind, s.cp.and_then(char::from_u32)) {
         (SegmentKind::Invisible, Some(c)) => c.to_string(),
         _ => s.text.clone(),
@@ -247,7 +247,7 @@ impl Builder {
             }
         };
         for c in text.chars() {
-            if is_invisible(c) {
+            if is_invisible(c) || is_unusual_space(c) {
                 flush(&mut plain, out);
                 self.invisible += 1;
                 out.push(Segment {
@@ -412,6 +412,16 @@ impl Builder {
     }
 }
 
+/// A space that looks like nothing or like an ordinary space but is not one:
+/// no-break, en/em and thin spaces, ideographic. Shown as a token like the
+/// other invisible characters, so a person (and a device) sees it for what it is.
+pub fn is_unusual_space(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+    )
+}
+
 /// The token an invisible character is shown as: `⟨tab⟩`, `⟨CR⟩`, `⟨U+202E RLO⟩`.
 pub fn invisible_token(c: char) -> String {
     match c {
@@ -426,6 +436,8 @@ pub fn invisible_token(c: char) -> String {
 
 fn invisible_name(c: char) -> Option<&'static str> {
     Some(match c {
+        '\u{00A0}' => "NBSP",
+        '\u{3000}' => "IDEOGRAPHIC SPACE",
         '\u{202A}' => "LRE",
         '\u{202B}' => "RLE",
         '\u{202C}' => "PDF",

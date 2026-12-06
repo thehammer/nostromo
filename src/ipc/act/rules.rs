@@ -12,8 +12,10 @@ use std::time::Instant;
 
 use super::proof::{self, PublicKey};
 use super::{ActKind, ActProof, ActRefusal};
-use super::{ACT_EXPIRY, ACT_FORWARD_SKEW, ACT_MAX_TEXT_BYTES, ACT_MAX_TEXT_SCALARS};
-use crate::ipc::protocol::ClientMsg;
+use super::{
+    ACT_APPROVAL_EXPIRY, ACT_EXPIRY, ACT_FORWARD_SKEW, ACT_MAX_TEXT_BYTES, ACT_MAX_TEXT_SCALARS,
+};
+use crate::ipc::protocol::{ClientMsg, DeviceApproveAnswer};
 use crate::ipc::router::{Bucket, Verdict};
 
 /// A signed action as both sides read it.
@@ -28,7 +30,18 @@ pub struct Action<'a> {
     pub turn_id: Option<&'a str>,
     /// The question an answer names; `None` for a send or a stop.
     pub answer: Option<AnswerBody<'a>>,
+    /// The held tool-permission prompt an approve names; `None` for any other verb.
+    pub approve: Option<ApproveBody<'a>>,
     pub proof: &'a ActProof,
+}
+
+/// What a `DeviceActApprove` names: the card, its digest, the nonce and the answer.
+#[derive(Debug, Clone, Copy)]
+pub struct ApproveBody<'a> {
+    pub card_id: &'a str,
+    pub card_digest: &'a str,
+    pub nonce: &'a str,
+    pub answer: DeviceApproveAnswer,
 }
 
 /// What a `DeviceActAnswer` names.
@@ -56,6 +69,7 @@ impl<'a> Action<'a> {
                 text: Some(text),
                 turn_id: None,
                 answer: None,
+                approve: None,
                 proof,
             }),
             ClientMsg::DeviceActStop {
@@ -70,6 +84,7 @@ impl<'a> Action<'a> {
                 text: None,
                 turn_id: turn_id.as_deref(),
                 answer: None,
+                approve: None,
                 proof,
             }),
             ClientMsg::DeviceActAnswer {
@@ -93,6 +108,30 @@ impl<'a> Action<'a> {
                     option_index: *option_index,
                     option_label,
                 }),
+                approve: None,
+                proof,
+            }),
+            ClientMsg::DeviceActApprove {
+                host,
+                tag,
+                card_id,
+                card_digest,
+                nonce,
+                answer,
+                proof,
+            } => Some(Self {
+                kind: ActKind::Approve,
+                host,
+                tag,
+                text: None,
+                turn_id: None,
+                answer: None,
+                approve: Some(ApproveBody {
+                    card_id,
+                    card_digest,
+                    nonce,
+                    answer: *answer,
+                }),
                 proof,
             }),
             _ => None,
@@ -102,7 +141,20 @@ impl<'a> Action<'a> {
     /// The bytes the body hash covers: a send's text, a stop's `turn_id` (or
     /// nothing), an answer's `"{tool_use_id or ''}\n{turn_id}\n{block_index}\n{option_index}\n{option_label}"`.
     pub fn body(&self) -> Cow<'a, [u8]> {
+        if let (ActKind::Approve, Some(a)) = (self.kind, &self.approve) {
+            return Cow::Owned(
+                format!(
+                    "{}\n{}\n{}\n{}",
+                    a.card_id,
+                    a.card_digest,
+                    a.answer.as_str(),
+                    a.nonce
+                )
+                .into_bytes(),
+            );
+        }
         match (self.kind, &self.answer) {
+            (ActKind::Approve, _) => Cow::Borrowed(&[]),
             (ActKind::Send, _) => Cow::Borrowed(self.text.unwrap_or_default().as_bytes()),
             (ActKind::Stop, _) => Cow::Borrowed(self.turn_id.unwrap_or_default().as_bytes()),
             (ActKind::Answer, Some(a)) => Cow::Owned(
@@ -146,6 +198,17 @@ impl<'a> Action<'a> {
         {
             return Err(ActRefusal::Malformed);
         }
+        if self.kind == ActKind::Approve {
+            let ok = self.approve.is_some_and(|a| {
+                is_b64url(a.card_id, 43)
+                    && is_b64url(a.card_digest, 43)
+                    && is_b64url(a.nonce, 22)
+                    && a.answer != DeviceApproveAnswer::Unknown
+            });
+            if !ok {
+                return Err(ActRefusal::Malformed);
+            }
+        }
         if let Some(a) = &self.answer {
             // Bounded: the label is one option's own text, never a message.
             if a.tool_use_id
@@ -163,6 +226,8 @@ impl<'a> Action<'a> {
         }
     }
 }
+
+use crate::approvals::device::is_b64url;
 
 /// base64url(SHA-256(body)).
 pub fn body_sha256(body: &[u8]) -> String {
@@ -300,7 +365,24 @@ fn is_address_char(c: char) -> bool {
 /// Is an action made at `created_at_ms` fresh at `now_ms`? Older than 120 s is
 /// `expired`, more than 10 s ahead is `clock_skew`.
 pub fn check_fresh(created_at_ms: u64, now_ms: u64) -> Result<(), ActRefusal> {
-    if now_ms.saturating_sub(created_at_ms) > ACT_EXPIRY.as_millis() as u64 {
+    check_fresh_within(created_at_ms, now_ms, ACT_EXPIRY)
+}
+
+/// [`check_fresh`] with the expiry of `kind`: 60 s for an approve, 120 s for the rest.
+pub fn check_fresh_for(kind: ActKind, created_at_ms: u64, now_ms: u64) -> Result<(), ActRefusal> {
+    let expiry = match kind {
+        ActKind::Approve => ACT_APPROVAL_EXPIRY,
+        _ => ACT_EXPIRY,
+    };
+    check_fresh_within(created_at_ms, now_ms, expiry)
+}
+
+fn check_fresh_within(
+    created_at_ms: u64,
+    now_ms: u64,
+    expiry: std::time::Duration,
+) -> Result<(), ActRefusal> {
+    if now_ms.saturating_sub(created_at_ms) > expiry.as_millis() as u64 {
         return Err(ActRefusal::Expired);
     }
     if created_at_ms.saturating_sub(now_ms) > ACT_FORWARD_SKEW.as_millis() as u64 {
@@ -349,7 +431,9 @@ impl DeviceLimits {
             return false;
         }
         // An answer sent as a message spends the same allowance as a send.
-        if kind != ActKind::Stop && self.messages.take(now) != Verdict::Allow {
+        if !matches!(kind, ActKind::Stop | ActKind::Approve)
+            && self.messages.take(now) != Verdict::Allow
+        {
             return false;
         }
         self.hour.push_back(now);
@@ -822,5 +906,25 @@ mod tests {
         assert_eq!(check_fresh(now - 121_000, now), Err(ActRefusal::Expired));
         assert_eq!(check_fresh(now + 10_000, now), Ok(()));
         assert_eq!(check_fresh(now + 11_000, now), Err(ActRefusal::ClockSkew));
+        // An approve is fresh for 60 s, not 120; the other verbs keep 120.
+        for (kind, age, want) in [
+            (ActKind::Approve, 59_000u64, Ok(())),
+            (ActKind::Approve, 60_000, Ok(())),
+            (ActKind::Approve, 60_001, Err(ActRefusal::Expired)),
+            (ActKind::Approve, 61_000, Err(ActRefusal::Expired)),
+            (ActKind::Send, 61_000, Ok(())),
+            (ActKind::Answer, 120_000, Ok(())),
+            (ActKind::Stop, 120_001, Err(ActRefusal::Expired)),
+        ] {
+            assert_eq!(
+                check_fresh_for(kind, now - age, now),
+                want,
+                "{kind:?} {age}"
+            );
+        }
+        assert_eq!(
+            check_fresh_for(ActKind::Approve, now + 11_000, now),
+            Err(ActRefusal::ClockSkew)
+        );
     }
 }

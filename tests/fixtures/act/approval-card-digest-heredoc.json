@@ -1,0 +1,89 @@
+{
+  "bytes_b64": "bm9zdHJvbW8tYXBwcm92YWwtY2FyZC8xClFYWTlZZFRhLXNaTG9GNWZtYjRkbEFNSlh4Y3VrMDk5aGRqbjNENzdGUXMKQUFFQ0F3UUZCZ2NJQ1FvTERBME9EdwoxNzMzNDAwMDAwMDAwCkJhc2gKMjM6L1VzZXJzL3JpdmVyYS9Db2RlL2Jsb2cKMAo1CmNvbW1hbmQJMAkyMzpjYXQgPDwnRU9GJyA-IG5vdGVzLnR4dApoZXJlZG9jX2JvZHkJMAk1OmhlbGxvCmhlcmVkb2NfZW5kCTAJMzpFT0YKY29tbWFuZAkwCTU6bHMgJiYKY29tbWFuZAkxCTQ6IHB3ZAowCg",
+  "card": {
+    "agent": {
+      "name": "Cody"
+    },
+    "card_digest": "C3l0cyVbMc-crqGlN-Q9v7fguSCT2kGh0BxJAMDImRk",
+    "card_id": "QXY9YdTa-sZLoF5fmb4dlAMJXxcuk099hdjn3D77FQs",
+    "created_at_ms": 1733400000000,
+    "cwd": "/Users/rivera/Code/blog",
+    "deadline_at_ms": 1733400900000,
+    "deny_only": null,
+    "description": "List the files",
+    "display": {
+      "command_count": 3,
+      "invisible_count": 0,
+      "lines": [
+        {
+          "kind": "command",
+          "number": 1,
+          "segments": [
+            {
+              "kind": "plain",
+              "text": "cat <<'EOF' > notes.txt"
+            }
+          ]
+        },
+        {
+          "kind": "heredoc_body",
+          "number": 2,
+          "segments": [
+            {
+              "kind": "plain",
+              "text": "hello"
+            }
+          ]
+        },
+        {
+          "kind": "heredoc_end",
+          "number": 3,
+          "segments": [
+            {
+              "kind": "plain",
+              "text": "EOF"
+            }
+          ]
+        },
+        {
+          "kind": "command",
+          "number": 4,
+          "segments": [
+            {
+              "kind": "plain",
+              "text": "ls "
+            },
+            {
+              "kind": "separator",
+              "text": "&&"
+            }
+          ]
+        },
+        {
+          "cont": true,
+          "kind": "command",
+          "number": 5,
+          "segments": [
+            {
+              "kind": "plain",
+              "text": " pwd"
+            }
+          ]
+        }
+      ],
+      "non_ascii_count": 0,
+      "unparsed": false
+    },
+    "display_name": "Bash",
+    "extras": [],
+    "mcp": null,
+    "nonce": "AAECAwQFBgcICQoLDA0ODw",
+    "preview": null,
+    "reason_kind": "ask_rule",
+    "stall_id": "QXY9YdTa-sZLoF5f",
+    "text_omitted": false,
+    "tool_kind": "bash",
+    "tool_name": "Bash"
+  },
+  "digest": "C3l0cyVbMc-crqGlN-Q9v7fguSCT2kGh0BxJAMDImRk"
+}

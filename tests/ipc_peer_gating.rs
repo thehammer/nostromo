@@ -1777,6 +1777,7 @@ async fn a_tcp_client_cannot_attach_to_the_fred_session_and_never_receives_its_t
         ClientMsg::SessionAttach {
             tag: "fred".into(),
             host: None,
+            approval_cards: false,
         },
     )
     .await;
@@ -1790,6 +1791,7 @@ async fn a_tcp_client_cannot_attach_to_the_fred_session_and_never_receives_its_t
         &ClientMsg::SessionAttach {
             tag: "fred".into(),
             host: None,
+            approval_cards: false,
         },
     )
     .await;
@@ -1815,6 +1817,7 @@ async fn the_fred_and_teri_session_tags_are_protected_whatever_their_case() {
             ClientMsg::SessionAttach {
                 tag: tag.into(),
                 host: None,
+                approval_cards: false,
             },
         )
         .await;
@@ -2097,6 +2100,7 @@ async fn a_tcp_client_can_still_attach_to_a_non_sensitive_session_but_cannot_wri
         ClientMsg::SessionAttach {
             tag: "cody-x".into(),
             host: None,
+            approval_cards: false,
         },
     )
     .await;
@@ -2252,6 +2256,7 @@ async fn a_tcp_client_cannot_attach_to_or_drive_a_focus_that_was_created_by_send
             ClientMsg::SessionAttach {
                 tag: W.into(),
                 host: None,
+                approval_cards: false,
             },
         ),
         (
@@ -2324,6 +2329,7 @@ async fn a_tcp_client_cannot_attach_to_or_drive_a_focus_created_through_create_f
             ClientMsg::SessionAttach {
                 tag: tag.clone(),
                 host: None,
+                approval_cards: false,
             },
         ),
         (
@@ -2381,6 +2387,7 @@ async fn a_focus_created_through_create_focus_without_initial_context_is_an_ordi
         ClientMsg::SessionAttach {
             tag: tag.clone(),
             host: None,
+            approval_cards: false,
         },
     )
     .await;
@@ -3467,6 +3474,7 @@ async fn a_focus_created_by_a_fred_session_is_sensitive_even_without_initial_con
             ClientMsg::SessionAttach {
                 tag: tag.clone(),
                 host: None,
+                approval_cards: false,
             },
         )
         .await,
@@ -3505,6 +3513,7 @@ async fn a_focus_pushed_with_the_fred_agent_under_a_custom_tag_is_sensitive_befo
             ClientMsg::SessionAttach {
                 tag: "my-mail".into(),
                 host: None,
+                approval_cards: false,
             },
         )
         .await,
@@ -4364,6 +4373,7 @@ async fn a_tcp_client_cannot_spawn_a_session_even_for_an_ordinary_agent_and_tag_
         ClientMsg::SessionAttach {
             tag: "x1".into(),
             host: None,
+            approval_cards: false,
         },
     )
     .await;
@@ -4707,6 +4717,7 @@ async fn a_refused_tcp_send_does_not_mark_the_session_and_a_tcp_client_can_still
         ClientMsg::SessionAttach {
             tag: "cody-chat".into(),
             host: None,
+            approval_cards: false,
         },
     )
     .await;
@@ -4787,6 +4798,7 @@ async fn a_tcp_peer_cannot_drive_an_existing_ordinary_session_through_list_send_
         ClientMsg::SessionAttach {
             tag: "cody-live".into(),
             host: None,
+            approval_cards: false,
         },
     )
     .await;
@@ -5365,6 +5377,7 @@ async fn nothing_a_work_send_creates_reaches_a_tcp_client_even_before_the_send_h
                     ClientMsg::SessionAttach {
                         tag: tag.into(),
                         host: None,
+                        approval_cards: false,
                     },
                 )
                 .await,
@@ -5547,6 +5560,7 @@ async fn a_session_resumed_while_the_registry_is_degraded_is_sensitive_and_a_fre
         ClientMsg::SessionAttach {
             tag: "cody-resumed".into(),
             host: None,
+            approval_cards: false,
         },
     )
     .await;
@@ -5573,6 +5587,7 @@ async fn a_session_resumed_while_the_registry_is_degraded_is_sensitive_and_a_fre
         ClientMsg::SessionAttach {
             tag: "cody-fresh".into(),
             host: None,
+            approval_cards: false,
         },
     )
     .await;
@@ -5611,6 +5626,7 @@ async fn a_session_resumed_when_the_registry_is_missing_but_the_store_lists_sess
         ClientMsg::SessionAttach {
             tag: "cody-resumed".into(),
             host: None,
+            approval_cards: false,
         },
     )
     .await;
@@ -5624,6 +5640,7 @@ async fn a_session_resumed_when_the_registry_is_missing_but_the_store_lists_sess
         ClientMsg::SessionAttach {
             tag: "cody-fresh".into(),
             host: None,
+            approval_cards: false,
         },
     )
     .await;
@@ -6042,6 +6059,7 @@ async fn sessions_under_whitespace_case_and_qualified_fred_and_teri_tags_are_unr
                 ClientMsg::SessionAttach {
                     tag: tag.clone(),
                     host: None,
+                    approval_cards: false,
                 },
             ),
             (
@@ -7329,6 +7347,7 @@ async fn a_tcp_client_can_still_use_every_read_only_request() {
         ClientMsg::SessionAttach {
             tag: "cody-ro".into(),
             host: None,
+            approval_cards: false,
         },
     )
     .await;
@@ -7550,6 +7569,7 @@ mod model_switching {
             &ClientMsg::SessionAttach {
                 tag: tag.into(),
                 host: None,
+                approval_cards: false,
             },
         )
         .await;
@@ -8650,6 +8670,7 @@ mod background_tasks {
         tap.send(&ClientMsg::SessionAttach {
             tag: tag.into(),
             host: None,
+            approval_cards: false,
         })
         .await;
         let tag = tag.to_owned();
@@ -8741,6 +8762,7 @@ mod background_tasks {
         tcp.send(&ClientMsg::SessionAttach {
             tag: sens.tag.clone(),
             host: None,
+            approval_cards: false,
         })
         .await;
         tcp.wait_until("the refusal of the sensitive attach", refused)
@@ -9038,6 +9060,7 @@ mod background_tasks {
         tcp.send(&ClientMsg::SessionAttach {
             tag: sens.tag.clone(),
             host: None,
+            approval_cards: false,
         })
         .await;
         tcp.wait_until("the refusal of the sensitive attach", refused)
@@ -11313,6 +11336,7 @@ mod background_tasks {
         tcp.send(&ClientMsg::SessionAttach {
             tag: sens.tag.clone(),
             host: None,
+            approval_cards: false,
         })
         .await;
         tcp.wait_until("the refusal of the sensitive attach", refused)
@@ -14182,6 +14206,7 @@ async fn a_paired_device_cannot_attach_to_the_fred_session_and_never_receives_it
         ClientMsg::SessionAttach {
             tag: "fred".into(),
             host: None,
+            approval_cards: false,
         },
     )
     .await;
@@ -14194,6 +14219,7 @@ async fn a_paired_device_cannot_attach_to_the_fred_session_and_never_receives_it
         &ClientMsg::SessionAttach {
             tag: "fred".into(),
             host: None,
+            approval_cards: false,
         },
     )
     .await;
@@ -14261,6 +14287,7 @@ async fn a_paired_device_can_read_an_ordinary_session_but_not_drive_it() {
         ClientMsg::SessionAttach {
             tag: "cody-live".into(),
             host: None,
+            approval_cards: false,
         },
     )
     .await;

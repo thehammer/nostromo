@@ -33,6 +33,7 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{accept_hdr_async_with_config, WebSocketStream};
 use tracing::{debug, info, warn};
 
+use super::act::primary::ActHub;
 use super::codec::read_frame;
 use super::decisions::DecisionRegistry;
 use super::device_hub::{DeviceHub, HubSlot};
@@ -655,9 +656,15 @@ impl UplinkSession {
                     router.drops.unadmitted.fetch_add(1, Ordering::Relaxed);
                     return Inbound::Done;
                 }
-                if let Err(why) =
-                    router.accept_routed_reply(&self.record, &id, msg, &self.tags, now)
-                {
+                if let Err(why) = router.accept_routed_reply_for(
+                    &self.record,
+                    &id,
+                    msg,
+                    &self.tags,
+                    now,
+                    &|device| ActHub::act_key(hub, device).is_some(),
+                    &|host, device| ActHub::host_accepts(hub, host, device),
+                ) {
                     router.drops.reply.fetch_add(1, Ordering::Relaxed);
                     router.note_drop(&name, "reply", &format!("{why:?}"));
                 }

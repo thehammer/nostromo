@@ -37,11 +37,18 @@ pub struct HubCell {
     relay: OnceLock<Arc<UplinkRelay>>,
     /// The push engine, on a primary that has `[push]` configured (W13).
     push: OnceLock<Arc<crate::push::PushEngine>>,
+    /// The Mac's "Approvals from devices" switch (off until configured on).
+    approvals: Arc<super::device_approvals::DeviceApprovalsSwitch>,
     /// The Mac app's device-sharing verbs and state (see `sharing_hub`).
     sharing: OnceLock<Arc<super::sharing_hub::SharingHub>>,
 }
 
 impl HubCell {
+    /// The "Approvals from devices" switch.
+    pub fn approvals(&self) -> &Arc<super::device_approvals::DeviceApprovalsSwitch> {
+        &self.approvals
+    }
+
     pub fn sharing(&self) -> Option<&Arc<super::sharing_hub::SharingHub>> {
         self.sharing.get()
     }
@@ -876,6 +883,7 @@ impl DeviceHub {
             ClientMsg::DeviceActSend { .. }
                 | ClientMsg::DeviceActStop { .. }
                 | ClientMsg::DeviceActAnswer { .. }
+                | ClientMsg::DeviceActApprove { .. }
                 | ClientMsg::DeviceActStatus { .. }
         ) {
             self.act.handle(self, device_id, msg);

@@ -1,4 +1,13 @@
 {
+  "kinds": [
+    "sent_message",
+    "stopped_turn",
+    "answered_question",
+    "approved_request",
+    "denied_request",
+    "refused_action",
+    "status"
+  ],
   "reasons": [
     "not_act",
     "revoked",
@@ -18,6 +27,11 @@
     "session_ended",
     "may_have_reached",
     "malformed",
+    "approvals_off",
+    "request_changed",
+    "timed_out",
+    "deny_only",
+    "not_pending",
     "unknown"
   ],
   "results": [

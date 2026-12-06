@@ -495,7 +495,9 @@ impl Draft {
         let (kind, body) = match self.kind {
             ActKind::Send => ("send", self.text.clone()),
             ActKind::Stop => ("stop", self.turn_id.clone().unwrap_or_default()),
-            ActKind::Answer => unreachable!("answers are drafted in tests/act_questions.rs"),
+            ActKind::Answer | ActKind::Approve => {
+                unreachable!("answers and approves are drafted in their own tests")
+            }
         };
         let body = self.signed_body.clone().unwrap_or(body);
         let bytes = canonical(
@@ -525,7 +527,9 @@ impl Draft {
                 turn_id: self.turn_id.clone(),
                 proof,
             },
-            ActKind::Answer => unreachable!("answers are drafted in tests/act_questions.rs"),
+            ActKind::Answer | ActKind::Approve => {
+                unreachable!("answers and approves are drafted in their own tests")
+            }
         }
     }
 }

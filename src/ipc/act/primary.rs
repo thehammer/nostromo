@@ -28,7 +28,7 @@ use tracing::{info, warn};
 use super::activity_log::ActivityLog;
 use super::clock::ActClock;
 use super::proof;
-use super::rules::{check_fresh, check_text, Action, DeviceLimits};
+use super::rules::{check_fresh_for, check_text, Action, DeviceLimits};
 use super::{
     ActKind, ActRefusal, ActState, ActivityEntry, ActivityKind, ACT_DEDUPE_TTL, ACT_MAX_RESENDS,
     ACT_MAX_STATUS_IDS, ACT_OUTSTANDING_TTL,
@@ -206,7 +206,11 @@ impl ActRouter {
         if !action.verify(&key, device_id, action.host) {
             return Err(ActRefusal::BadProof);
         }
-        check_fresh(action.proof.created_at_ms, self.clock.wall_ms())?;
+        check_fresh_for(
+            action.kind,
+            action.proof.created_at_ms,
+            self.clock.wall_ms(),
+        )?;
 
         let action_id = action.proof.action_id.as_str();
         let now = self.clock.mono();

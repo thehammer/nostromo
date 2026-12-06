@@ -21,6 +21,10 @@
 
 pub mod audit;
 pub mod broker;
+pub mod device;
+pub mod device_rules;
+#[cfg(test)]
+mod device_rules_tests;
 pub mod display;
 pub mod guard;
 pub mod persisted;

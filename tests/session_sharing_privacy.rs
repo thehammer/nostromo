@@ -379,6 +379,7 @@ async fn world_with(focuses: Vec<FocusMeta>) -> World {
         .send(&ClientMsg::SessionAttach {
             tag: "cody-1".into(),
             host: None,
+            approval_cards: false,
         })
         .await;
     driver.sync().await;
@@ -486,6 +487,7 @@ impl World {
             .send(&ClientMsg::SessionAttach {
                 tag: tag.into(),
                 host: Some("sat".into()),
+                approval_cards: false,
             })
             .await;
     }
@@ -671,6 +673,7 @@ async fn held() -> Held {
             .send(&ClientMsg::SessionAttach {
                 tag: tag.clone(),
                 host: Some("sat".into()),
+                approval_cards: false,
             })
             .await;
         w.tcp.next_matching("the refusal", is_refusal).await;
@@ -923,6 +926,7 @@ async fn uplinked(mark: Option<MarkReason>) -> Uplinked {
         .send(&ClientMsg::SessionAttach {
             tag: "cody-1".into(),
             host: None,
+            approval_cards: false,
         })
         .await;
     driver.sync().await;
@@ -972,6 +976,7 @@ async fn a_held_session_sends_nothing_of_itself_up_its_own_uplink_and_the_same_a
         ClientMsg::SessionAttach {
             tag: "cody-1".into(),
             host: None,
+            approval_cards: false,
         },
     );
     let list = u.fake.reply_to("list-1").await;
@@ -1012,6 +1017,7 @@ async fn a_held_session_sends_nothing_of_itself_up_its_own_uplink_and_the_same_a
         ClientMsg::SessionAttach {
             tag: "cody-1".into(),
             host: None,
+            approval_cards: false,
         },
     );
     let open = u.fake.reply_to("attach-2").await;
@@ -1076,6 +1082,7 @@ async fn shared() -> Shared {
         .send(&ClientMsg::SessionAttach {
             tag: "cody-1".into(),
             host: Some("sat".into()),
+            approval_cards: false,
         })
         .await;
     w.tcp.next_matching("the refusal", is_refusal).await;
@@ -1177,6 +1184,7 @@ async fn a_work_host_shows_a_paired_device_nothing_whatever_the_setting() {
         .send(&ClientMsg::SessionAttach {
             tag: "cody-1".into(),
             host: None,
+            approval_cards: false,
         })
         .await;
     driver.sync().await;
@@ -1208,6 +1216,7 @@ async fn a_work_host_shows_a_paired_device_nothing_whatever_the_setting() {
         .send(&ClientMsg::SessionAttach {
             tag: "cody-1".into(),
             host: Some("mini".into()),
+            approval_cards: false,
         })
         .await;
     let told = phone
@@ -1605,6 +1614,7 @@ async fn a_primary_that_still_lists_a_now_kept_focus_is_answered_stays_on_host_a
         ClientMsg::SessionAttach {
             tag: "cody-1".into(),
             host: None,
+            approval_cards: false,
         },
     );
     let served = u.fake.reply_to("open-1").await;
@@ -1618,6 +1628,7 @@ async fn a_primary_that_still_lists_a_now_kept_focus_is_answered_stays_on_host_a
         ClientMsg::SessionAttach {
             tag: "cody-1".into(),
             host: None,
+            approval_cards: false,
         },
     );
     let refused = u.fake.reply_to("kept-1").await;
@@ -1680,6 +1691,7 @@ async fn a_satellite_that_is_gone_tells_a_device_nothing_of_a_session_the_primar
         .send(&ClientMsg::SessionAttach {
             tag: "cody-1".into(),
             host: Some("sat".into()),
+            approval_cards: false,
         })
         .await;
     phone

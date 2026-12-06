@@ -126,6 +126,7 @@ async fn session_round_trip_drives_real_claude() {
         &ClientMsg::SessionAttach {
             tag: "it".into(),
             host: None,
+            approval_cards: false,
         },
     )
     .await;

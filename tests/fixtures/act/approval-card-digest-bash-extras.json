@@ -1,0 +1,53 @@
+{
+  "bytes_b64": "bm9zdHJvbW8tYXBwcm92YWwtY2FyZC8xCkhWc3M0dS1qY2FJbWUwdTBweHJzT3hQX294YXI1eXg3V3E4cjhUS0w3SjAKQUFFQ0F3UUZCZ2NJQ1FvTERBME9EdwoxNzMzNDAwMDAwMDAwCkJhc2gKMjM6L1VzZXJzL3JpdmVyYS9Db2RlL2Jsb2cKMAoxCmNvbW1hbmQJMAk4Om5wbSB0ZXN0CjIKMTc6cnVuX2luX2JhY2tncm91bmQJNDp0cnVlCjc6dGltZW91dAk2OjEyMDAwMAo",
+  "card": {
+    "agent": {
+      "name": "Cody"
+    },
+    "card_digest": "HCEOiFnCodNaTyqMiTCM-3XHE3_5pe_CN7veneeVd3I",
+    "card_id": "HVss4u-jcaIme0u0pxrsOxP_oxar5yx7Wq8r8TKL7J0",
+    "created_at_ms": 1733400000000,
+    "cwd": "/Users/rivera/Code/blog",
+    "deadline_at_ms": 1733400900000,
+    "deny_only": null,
+    "description": "List the files",
+    "display": {
+      "command_count": 1,
+      "invisible_count": 0,
+      "lines": [
+        {
+          "kind": "command",
+          "number": 1,
+          "segments": [
+            {
+              "kind": "plain",
+              "text": "npm test"
+            }
+          ]
+        }
+      ],
+      "non_ascii_count": 0,
+      "unparsed": false
+    },
+    "display_name": "Bash",
+    "extras": [
+      {
+        "name": "run_in_background",
+        "value": "true"
+      },
+      {
+        "name": "timeout",
+        "value": "120000"
+      }
+    ],
+    "mcp": null,
+    "nonce": "AAECAwQFBgcICQoLDA0ODw",
+    "preview": null,
+    "reason_kind": "ask_rule",
+    "stall_id": "HVss4u-jcaIme0u0",
+    "text_omitted": false,
+    "tool_kind": "bash",
+    "tool_name": "Bash"
+  },
+  "digest": "HCEOiFnCodNaTyqMiTCM-3XHE3_5pe_CN7veneeVd3I"
+}

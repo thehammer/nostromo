@@ -71,6 +71,43 @@ pub struct ApprovalRequestWire {
     /// never changes the options offered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<ApprovalPreviewWire>,
+    /// A device's nonce for this held entry (see `approvals::device`): made when
+    /// the request is first held and never sent in any frame (`serde(skip)`);
+    /// it reaches only a card, through the one builder.
+    #[serde(skip)]
+    pub device_nonce: DeviceNonce,
+}
+
+/// The nonce of one held entry. It is not on any wire, so it is not part of a
+/// request's equality (a request decoded from a frame has none), and it never
+/// shows in `Debug` output, so a log line or a failed assertion cannot quote it.
+#[derive(Clone, Default)]
+pub struct DeviceNonce(String);
+
+impl DeviceNonce {
+    pub fn new(nonce: impl Into<String>) -> Self {
+        Self(nonce.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl PartialEq for DeviceNonce {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for DeviceNonce {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeviceNonce(..)")
+    }
 }
 
 /// How far a consequence preview got.
