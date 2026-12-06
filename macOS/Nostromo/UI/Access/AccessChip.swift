@@ -114,6 +114,13 @@ final class AccessChip: NSButton {
         NSSize(width: NSView.noIntrinsicMetric, height: Self.height)
     }
 
+    /// The VoiceOver press: opens the popover like a click (opening is not a loosening, so it needs no gate).
+    override func accessibilityPerformPress() -> Bool {
+        guard isEnabled else { return false }
+        performClick(nil)
+        return true
+    }
+
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
         if accepted { hasKeyboardFocus = true; needsDisplay = true }

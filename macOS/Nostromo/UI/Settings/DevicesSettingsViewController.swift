@@ -138,7 +138,9 @@ final class DevicesSettingsViewController: NSViewController {
 
     /// The checkbox was clicked: ON asks for a confirmation (after the gate); OFF sends at once.
     @objc func mainClicked(_ sender: PersonPressButton) {
-        let wantsOn = sender.state == .on
+        // A click asks for the opposite of what the daemon last said: the box never decides for itself (an
+        // Accessibility press leaves its state untouched, a real click flips it first).
+        let wantsOn = !currentMainOn
         defer { render() }   // the box shows the daemon's answer, not this click
         if wantsOn {
             guard gate.permit(button: sender) != nil else { return }
@@ -150,7 +152,7 @@ final class DevicesSettingsViewController: NSViewController {
     }
 
     @objc func subClicked(_ sender: PersonPressButton) {
-        let wantsOn = sender.state == .on
+        let wantsOn = !currentSubOn
         defer { render() }
         if wantsOn {
             guard gate.permit(button: sender) != nil else { return }

@@ -152,7 +152,6 @@ final class AccessPopoverController: NSViewController {
         }
         let cancel = NSButton(title: AccessCopy.cancel, target: self, action: #selector(cancelPressed))
         cancel.bezelStyle = .rounded
-        cancel.keyEquivalent = "\u{1b}"
         let share = PersonPressButton(frame: .zero)
         share.title = AccessCopy.share
         share.bezelStyle = .rounded

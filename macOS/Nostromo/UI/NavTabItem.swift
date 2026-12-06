@@ -478,7 +478,7 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
     /// dot, the pill and the attention dot (each while it shows), a gap, the badges, a gap. Only the
     /// label's soft constraint reads it; where the badges really go is decided in `layout()`.
     private func updateBadgeReserve() {
-        let showing = !environments.isEmpty
+        let showing = !badgeBoxes.isEmpty
         labelYieldsToBadges?.isActive = showing
         labelKeepsItsName?.isActive = showing
         guard showing else { return }

@@ -66,7 +66,7 @@ final class DeviceSharingStore: ObservableObject {
         self.connected = connected
         // Whether the daemon has the feature is known only from a connection: a dropped one keeps the last
         // answer, so Settings says "Daemon not connected" rather than "Needs a newer Nostromo daemon".
-        if connected { featurePresent = supported }
+        if connected || supported { featurePresent = supported }
         pending = [:]
         if !connected || !supported {
             state = nil
