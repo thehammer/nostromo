@@ -144,3 +144,23 @@ retraction frame.
 3. Old marks with no evidence: `also_share_unreasoned_marks = true`, or Share one at a time from the Mac.
 4. Protected repos: `phi_repos_exempt = ["admin-portal", "referral-monitor"]` under `[uplink]` on each Mac, then
    restart.
+
+## On Tokyo
+
+Tokyo (the Linux primary) has no Mac app, and its own sessions are served to paired devices by its own server rather
+than through an uplink. It reads the same `[device_sharing]` table, with a hand edit of `config.toml` and a restart.
+
+- **The key.** `share_sessions_with_devices = true` opens Tokyo-hosted sessions marked for an opened class (a work
+  item, a propagated mark) to the owner's **paired** devices. The setting is logged at start.
+- **Reading only.** A paired device can attach to such a session and read it (and the other read verbs a never-marked
+  Tokyo session allows). Sending to a Tokyo-hosted session is not offered to a device at all, marked or not: the
+  primary refuses `session_send` to every network peer, and this key does not change that.
+- **No per-session keep.** There is no Keep or Share on Tokyo; the setting is all or nothing per class. The
+  `device_sharing_*` verbs answer `no_uplink` there.
+- **Remote-shell sessions** (and a session held while a remote follow runs) stay refused unless
+  `also_share_remote_shell_sessions = true`. A follow started on an open session cuts a device off at the next frame.
+- **Built-ins never.** Teri, Fred and Huey sessions are refused whatever the key says; the tags with dedicated tabs
+  (Mother, Perri) are judged by the raw registry exactly as before.
+- **Everyone else is unchanged.** An unauthenticated TCP peer, a routed read, a satellite uplink and the primary's
+  own ingest of a satellite's frames keep the raw registry: they are refused what the key opens for a paired device.
+  A paired device's replay after a reconnect is trimmed with the same view as its live frames.
