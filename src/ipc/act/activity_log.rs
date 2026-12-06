@@ -41,9 +41,11 @@ pub fn is_action_line(e: &ActivityEntry) -> bool {
     match e.kind {
         ActivityKind::Status => false,
         ActivityKind::RefusedAction => e.reason.is_some_and(is_outcome_reason),
-        ActivityKind::SentMessage | ActivityKind::StoppedTurn | ActivityKind::AnsweredQuestion => {
-            true
-        }
+        ActivityKind::SentMessage
+        | ActivityKind::StoppedTurn
+        | ActivityKind::AnsweredQuestion
+        | ActivityKind::ApprovedRequest
+        | ActivityKind::DeniedRequest => true,
     }
 }
 
@@ -52,7 +54,14 @@ pub fn is_action_line(e: &ActivityEntry) -> bool {
 pub fn is_outcome_reason(reason: ActRefusal) -> bool {
     matches!(
         reason,
-        ActRefusal::StoppedOnHost | ActRefusal::SessionEnded | ActRefusal::MayHaveReached
+        ActRefusal::StoppedOnHost
+            | ActRefusal::SessionEnded
+            | ActRefusal::MayHaveReached
+            // An approve the broker refused after it was recorded as received.
+            | ActRefusal::TimedOut
+            | ActRefusal::NotPending
+            | ActRefusal::RequestChanged
+            | ActRefusal::DenyOnly
     )
 }
 

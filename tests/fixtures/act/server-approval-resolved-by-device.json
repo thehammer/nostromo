@@ -1,0 +1,20 @@
+[
+  {
+    "at_ms": 1733400002000,
+    "by_device": "Rivera iPhone",
+    "outcome": "allowed_once",
+    "request_id": "req-golden-plain",
+    "tag": "cody-1",
+    "tool_use_id": "toolu_golden",
+    "type": "approval_resolved"
+  },
+  {
+    "at_ms": 1733400002000,
+    "by_device": "Rivera iPhone",
+    "outcome": "denied",
+    "request_id": "req-golden-plain",
+    "tag": "cody-1",
+    "tool_use_id": "toolu_golden",
+    "type": "approval_resolved"
+  }
+]

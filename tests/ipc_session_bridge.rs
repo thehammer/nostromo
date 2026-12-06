@@ -829,6 +829,7 @@ async fn attaching_replays_the_current_bridge_state_only_when_it_is_known() {
         &ClientMsg::SessionAttach {
             tag: "cody-known".into(),
             host: None,
+            approval_cards: false,
         },
     )
     .await;
@@ -842,6 +843,7 @@ async fn attaching_replays_the_current_bridge_state_only_when_it_is_known() {
         &ClientMsg::SessionAttach {
             tag: "cody-unknown".into(),
             host: None,
+            approval_cards: false,
         },
     )
     .await;

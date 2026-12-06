@@ -194,6 +194,12 @@ pub fn redacted_name(text: String, limit: usize, host: &str) -> String {
     name(text, limit, host)
 }
 
+/// `text` after the Mac's secret redactor, to a fixed point (a second call
+/// changes nothing). The card builder and the card check use it.
+pub fn redact_text(text: &str) -> String {
+    redact(text)
+}
+
 /// Would [`chat_safe`] leave `msg` as it is?
 pub fn is_chat_safe(msg: &ServerMsg, host: &str) -> bool {
     match (
@@ -1746,6 +1752,7 @@ mod tests {
             tag: "cody-1".into(),
             host: None,
             open: false,
+            approvals: None,
         };
 
         assert_eq!(json(&chat_safe(msg.clone(), HOST)), json(&msg));

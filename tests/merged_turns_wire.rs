@@ -330,6 +330,7 @@ fn typed_messages_queued_behind_a_turn_reach_the_cli_as_one_frame_and_show_as_tw
         conn.send(&ClientMsg::SessionAttach {
             tag: "cody-1".into(),
             host: None,
+            approval_cards: false,
         })
         .await;
         conn.sync().await;
@@ -376,6 +377,7 @@ fn typed_messages_queued_behind_a_turn_reach_the_cli_as_one_frame_and_show_as_tw
         late.send(&ClientMsg::SessionAttach {
             tag: "cody-1".into(),
             host: None,
+            approval_cards: false,
         })
         .await;
         let snapshot = late
@@ -409,6 +411,7 @@ fn a_connection_without_the_capability_closes_the_gate_until_its_socket_drops() 
             .send(&ClientMsg::SessionAttach {
                 tag: "cody-1".into(),
                 host: None,
+                approval_cards: false,
             })
             .await;
         legacy.sync().await;

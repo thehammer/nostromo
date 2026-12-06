@@ -207,6 +207,14 @@ final class DeviceActivityDaemonEnumTests: XCTestCase {
         }
     }
 
+    func testEveryKindTheDaemonCanWriteHasWordsHere() throws {
+        let url = repoRoot().appendingPathComponent("tests/fixtures/act/activity-vocabulary.json")
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: [String]])
+        for kind in try XCTUnwrap(json["kinds"]) {
+            XCTAssertNotEqual(DeviceAdminCopy.activityKind(kind), kind, "no words for the daemon's kind `\(kind)`")
+        }
+    }
+
     func testEveryResultTheDaemonCanWriteHasWordsHere() throws {
         for state in try daemonStates() {
             XCTAssertNotNil(DeviceAdminCopy.resultWords[state], "no words for the daemon's result `\(state)`")

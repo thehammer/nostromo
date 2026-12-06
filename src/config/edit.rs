@@ -24,18 +24,63 @@ pub(crate) fn write_doc(path: &Path, doc: &DocumentMut) -> Result<()> {
     write_private_atomic(path, doc.to_string().as_bytes())
 }
 
+/// Read-modify-write the file under an exclusive lock on a sibling `.lock`
+/// file, so two writers (this switch, keep-awake, `nostromo push`) cannot lose
+/// each other's update. The lock is released when the call returns.
+pub(crate) fn edit_locked<T>(
+    path: &Path,
+    f: impl FnOnce(&mut DocumentMut) -> Result<T>,
+) -> Result<T> {
+    use std::os::unix::io::AsRawFd;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut lock_name = path.as_os_str().to_owned();
+    lock_name.push(".lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_name)
+        .with_context(|| format!("opening {}", Path::new(&lock_name).display()))?;
+    // Blocks until the other writer is done; closing the file drops the lock.
+    let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error()).context("locking config.toml");
+    }
+    let mut doc = read_doc(path)?;
+    let out = f(&mut doc)?;
+    write_doc(path, &doc)?;
+    Ok(out)
+}
+
 /// Set `[keep_awake] enabled`. A file that does not parse is an error and
 /// nothing is written; a missing file is created (mode 0600) with just that
 /// table.
 pub fn set_keep_awake_enabled(config_path: &Path, enabled: bool) -> Result<()> {
-    let mut doc = read_doc(config_path)?;
-    let item = doc
-        .as_table_mut()
-        .entry("keep_awake")
-        .or_insert_with(|| Item::Table(Table::new()));
-    let table = item.as_table_mut().context("keep_awake in config.toml is not a [keep_awake] table (an inline table `keep_awake = { .. }` is not supported here)")?;
-    table["enabled"] = value(enabled);
-    write_doc(config_path, &doc)
+    edit_locked(config_path, |doc| {
+        let item = doc
+            .as_table_mut()
+            .entry("keep_awake")
+            .or_insert_with(|| Item::Table(Table::new()));
+        let table = item.as_table_mut().context("keep_awake in config.toml is not a [keep_awake] table (an inline table `keep_awake = { .. }` is not supported here)")?;
+        table["enabled"] = value(enabled);
+        Ok(())
+    })
+}
+
+/// Set `[devices] approvals_from_devices`, keeping comments and everything
+/// else. A file that does not parse is refused and left as it is.
+pub fn set_approvals_from_devices(config_path: &Path, enabled: bool) -> Result<()> {
+    edit_locked(config_path, |doc| {
+        let item = doc
+            .as_table_mut()
+            .entry("devices")
+            .or_insert_with(|| Item::Table(Table::new()));
+        let table = item.as_table_mut().context("[devices] is not a table")?;
+        table["approvals_from_devices"] = value(enabled);
+        Ok(())
+    })
 }
 
 /// Set `[device_sharing] share_sessions_with_devices` and
@@ -165,6 +210,92 @@ mod tests {
                     assert!(after_text.contains(comment), "{label}: lost {comment:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn approvals_switch_keeps_comments_and_everything_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "# my config\nhost_name = \"kobe\" # the name\n\n[uplink]\nurl = \"ws://p:1\"\n",
+        )
+        .unwrap();
+        set_approvals_from_devices(&path, true).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("# my config") && text.contains("# the name"),
+            "{text}"
+        );
+        assert!(text.contains("url = \"ws://p:1\""), "{text}");
+        assert!(
+            crate::config::Config::load(Some(&path))
+                .unwrap()
+                .devices
+                .approvals_from_devices
+        );
+        set_approvals_from_devices(&path, false).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("approvals_from_devices = false") && text.contains("# my config"));
+    }
+
+    #[test]
+    fn approvals_switch_refuses_a_file_that_does_not_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "this is [not toml").unwrap();
+        assert!(set_approvals_from_devices(&path, true).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "this is [not toml");
+    }
+
+    #[test]
+    fn approvals_switch_creates_a_missing_file_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("config.toml");
+        set_approvals_from_devices(&path, true).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(
+            crate::config::Config::load(Some(&path))
+                .unwrap()
+                .devices
+                .approvals_from_devices
+        );
+    }
+
+    /// The two switches write the same file from different threads, many times;
+    /// each one's last value must survive (no lost update).
+    #[test]
+    fn concurrent_toggles_of_both_switches_both_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for round in 0..20 {
+            let a_on = round % 2 == 0;
+            let p1 = path.clone();
+            let p2 = path.clone();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let (b1, b2) = (barrier.clone(), barrier);
+            let t1 = std::thread::spawn(move || {
+                b1.wait();
+                for _ in 0..10 {
+                    set_approvals_from_devices(&p1, a_on).unwrap();
+                }
+            });
+            let t2 = std::thread::spawn(move || {
+                b2.wait();
+                for _ in 0..10 {
+                    set_keep_awake_enabled(&p2, !a_on).unwrap();
+                }
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+            let cfg = crate::config::Config::load(Some(&path)).unwrap();
+            assert_eq!(cfg.devices.approvals_from_devices, a_on, "round {round}");
+            assert_eq!(cfg.keep_awake.enabled, !a_on, "round {round}");
         }
     }
 }

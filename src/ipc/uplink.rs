@@ -29,6 +29,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, error, info, warn};
 
+use crate::approvals::device::ApprovalsGate;
 use crate::config::SatelliteSetup;
 use crate::ipc::act::acceptances::{self, AcceptError, AcceptanceStore};
 use crate::ipc::act::activity_log::ActivityLog;
@@ -656,6 +657,38 @@ impl Forwarder {
         })
     }
 
+    /// Is this a `personal` host (the only kind that answers a routed read or
+    /// sees a device's approve)?
+    pub fn is_personal(&self) -> bool {
+        self.egress == Egress::Personal
+    }
+
+    /// Is `tag`'s session steered by an unauthenticated network peer?
+    pub fn is_network_driven(&self, tag: &str) -> bool {
+        self.tags.is_network_driven(tag)
+    }
+
+    /// The one frame a card travels in: stamped with this host and held to
+    /// `card_safe` (nothing the chat redactor would change; the card is never
+    /// rewritten in transit, which would break its digest). The generic
+    /// [`Self::reply`] never carries a card: `may_receive` withholds it.
+    pub fn card_reply(&self, msg: ServerMsg) -> Option<ServerMsg> {
+        let ServerMsg::SessionApprovalCard { tag, card, .. } = msg else {
+            return None;
+        };
+        if !self.is_personal()
+            || !self.attach_allowed(&tag)
+            || !crate::approvals::device::card_safe(&card)
+        {
+            return None;
+        }
+        Some(ServerMsg::SessionApprovalCard {
+            tag,
+            host: Some(self.host.clone()),
+            card,
+        })
+    }
+
     /// The refusal for a routed attach of `tag` that [`Self::attach_allowed`]
     /// said no to: `stays_on_host`, with why when a device may be told. A
     /// protected repo or a built-in gets none.
@@ -873,6 +906,8 @@ pub struct UplinkRelay {
     acceptances: Mutex<Acceptances>,
     /// Runs the device actions the primary forwards (see `ipc::act::executor`).
     executor: std::sync::OnceLock<Arc<ActExecutor>>,
+    /// The "Approvals from devices" switch (off until the daemon configures it).
+    approvals: Mutex<Arc<super::device_approvals::DeviceApprovalsSwitch>>,
     /// What the uplink publishes under, for the operator's sharing state.
     facts: std::sync::OnceLock<UplinkFacts>,
 }
@@ -953,7 +988,21 @@ impl UplinkRelay {
             state: Mutex::new(RelayState::default()),
             acceptances: Mutex::new(Acceptances::default()),
             executor: std::sync::OnceLock::new(),
+            approvals: Mutex::new(Arc::default()),
         })
+    }
+
+    /// Use the daemon's own "Approvals from devices" switch.
+    pub fn use_approvals_switch(
+        &self,
+        switch: Arc<super::device_approvals::DeviceApprovalsSwitch>,
+    ) {
+        *self.approvals.lock().unwrap() = switch;
+    }
+
+    /// Is the "Approvals from devices" switch on?
+    pub fn approvals_enabled(&self) -> bool {
+        self.approvals.lock().unwrap().enabled()
     }
 
     /// Give a `personal` satellite its acceptance store. A `work` satellite
@@ -2414,6 +2463,34 @@ impl ActTarget for SatelliteTarget {
         self.relay.upgrade().is_some_and(|r| r.device_gate(tag))
     }
 
+    fn approval_gate(&self, tag: &str, device_id: &str) -> ApprovalsGate {
+        let Some(relay) = self.relay.upgrade() else {
+            return ApprovalsGate::FocusClosed;
+        };
+        let registry = self.dispatch.focus_registry();
+        let mut sh = self.shared.lock().unwrap();
+        sh.forwarder.refresh_registry(&registry);
+        device_approval_gate(&relay, &sh.forwarder, tag, device_id)
+    }
+
+    fn approve(
+        &self,
+        req: &crate::approvals::broker::DeviceApprove<'_>,
+    ) -> crate::approvals::broker::DeviceApproveResult {
+        self.dispatch.approve_from_device(req)
+    }
+
+    fn audit_refusal(
+        &self,
+        tag: &str,
+        card_id: &str,
+        device_id: &str,
+        reason: crate::ipc::act::ActRefusal,
+    ) {
+        self.dispatch
+            .record_device_refusal(tag, card_id, device_id, reason.as_str());
+    }
+
     fn held_question(&self, tag: &str, tool_use_id: &str) -> Option<HeldQuestion> {
         let held = self
             .dispatch
@@ -2602,6 +2679,7 @@ fn handle_request_from(
         note_dropped("a routed request with an unusable id");
         return;
     }
+    let msg_for_flags = msg.clone();
     // The tag of an attach: its refusals are typed and name the tag.
     let attach_tag = match &msg {
         ClientMsg::SessionAttach { tag, .. } => Some(tag.clone()),
@@ -2665,11 +2743,19 @@ fn handle_request_from(
     }
     // A paired device's attach also gets the Act tier's read-only frames; an
     // accepted Act device is shown as present on the focus while it is attached.
+    let cards = matches!(
+        &msg_for_flags,
+        ClientMsg::SessionAttach {
+            approval_cards: true,
+            ..
+        }
+    );
     let view = (!refused && attach_tag.is_some())
         .then(|| {
             device_id.map(|device_id| ActAttach {
                 relay: Arc::clone(&env.relay),
                 device_id,
+                cards,
             })
         })
         .flatten();
@@ -2711,6 +2797,8 @@ struct RoutedRead {
 struct ActAttach {
     relay: Arc<UplinkRelay>,
     device_id: String,
+    /// The attach asked for approval cards (`approval_cards: true`).
+    cards: bool,
 }
 
 /// An accepted Act device is present on a focus for as long as this lives.
@@ -2723,6 +2811,55 @@ impl Drop for PresenceGuard {
     fn drop(&mut self) {
         self.relay.device_gone(&self.id);
     }
+}
+
+/// Where `tag`'s tool-permission prompts stand for device `device_id` on this
+/// Mac, in order. The **one** function both card emission and the executor's
+/// approve use, so a card is shown exactly when an answer would be taken:
+/// 1. this satellite is personal;
+/// 2. the "Approvals from devices" switch is on (else `switched_off`);
+/// 3. the device is accepted here now under its current key (else `not_accepted`);
+/// 4. [`Forwarder::attach_allowed`], the attach path's rule: shares transcripts,
+///    not protected after `phi_repos_exempt`, not a built-in, and not held from
+///    devices by session sharing;
+/// 5. the per-focus device switch is open;
+/// 6. the focus is not steered over the network.
+///
+/// Steps 4 to 6 failing is `focus_closed`.
+pub(crate) fn device_approval_gate(
+    relay: &UplinkRelay,
+    forwarder: &Forwarder,
+    tag: &str,
+    device_id: &str,
+) -> ApprovalsGate {
+    if !forwarder.is_personal() {
+        return ApprovalsGate::FocusClosed;
+    }
+    if !relay.approvals_enabled() {
+        return ApprovalsGate::SwitchedOff;
+    }
+    if !matches!(
+        relay.standing(device_id),
+        acceptances::Standing::Accepted { .. }
+    ) {
+        return ApprovalsGate::NotAccepted;
+    }
+    // The attach path's own rule, so a card is shown exactly where an attach is
+    // served. On a personal host the forwarder judges by the devices view of the
+    // sensitive-tag registry (`Forwarder::registry_for`), which is the session
+    // sharing rule: a held session (kept, remote-shell evidence, an unexplained
+    // mark, a built-in, an unreadable list) is closed, and one sharing has
+    // opened to devices is not.
+    if !forwarder.attach_allowed(tag) {
+        return ApprovalsGate::FocusClosed;
+    }
+    if !relay.device_gate(tag) {
+        return ApprovalsGate::FocusClosed;
+    }
+    if forwarder.is_network_driven(tag) {
+        return ApprovalsGate::FocusClosed;
+    }
+    ApprovalsGate::Open
 }
 
 /// Carry one routed read's frames up the uplink, each through the forwarder,
@@ -2836,15 +2973,7 @@ async fn serve_routed(read: RoutedRead) {
             // A tick: the questions, stalls and gate may have changed with no frame.
             if let (Some(v), Some(tag)) = (&view, attach_tag.as_deref()) {
                 act_looked = Some(tokio::time::Instant::now());
-                send_act_frames(
-                    &mut act_view,
-                    &v.relay,
-                    &dispatch,
-                    &shared,
-                    &out,
-                    &reply_id,
-                    tag,
-                );
+                send_act_frames(&mut act_view, v, &dispatch, &shared, &out, &reply_id, tag);
             }
             continue;
         };
@@ -2885,15 +3014,7 @@ async fn serve_routed(read: RoutedRead) {
                 continue;
             }
             act_looked = Some(tokio::time::Instant::now());
-            send_act_frames(
-                &mut act_view,
-                &v.relay,
-                &dispatch,
-                &shared,
-                &out,
-                &reply_id,
-                tag,
-            );
+            send_act_frames(&mut act_view, v, &dispatch, &shared, &out, &reply_id, tag);
         }
     }
     dispatch.close_routed(&key);
@@ -2907,7 +3028,7 @@ const ACT_FRAMES_MIN_GAP: Duration = Duration::from_millis(500);
 /// goes through the forwarder like any reply (redacted, capped, stamped).
 fn send_act_frames(
     view: &mut AttachView,
-    relay: &UplinkRelay,
+    attach: &ActAttach,
     dispatch: &LocalDispatch,
     shared: &Arc<Mutex<Shared>>,
     out: &mpsc::Sender<UplinkFrame>,
@@ -2918,6 +3039,21 @@ fn send_act_frames(
     let held = dispatch.held_approvals(tag);
     let endings = dispatch.recent_endings(tag);
     let host_name = lock_shared(shared).forwarder.host().to_string();
+    let relay = &attach.relay;
+    // The registry is read before the lock, as everywhere else.
+    let registry = dispatch.focus_registry();
+    // Cards and the approvals gate only for an attach that asked for them, from
+    // a device that holds an accepted key here (its kind is from that record).
+    let cards = attach.cards.then(|| {
+        let mut sh = lock_shared(shared);
+        sh.forwarder.refresh_registry(&registry);
+        let gate = device_approval_gate(relay, &sh.forwarder, tag, &attach.device_id);
+        let device_kind = match relay.standing(&attach.device_id) {
+            acceptances::Standing::Accepted { kind, .. } => kind,
+            _ => crate::ipc::devices::DeviceKind::Iphone,
+        };
+        attach_view::CardsInput { device_kind, gate }
+    });
     let frames = attach_view::project(&ViewInput {
         tag,
         turns: &turns,
@@ -2925,9 +3061,15 @@ fn send_act_frames(
         endings: &endings,
         gate_open: relay.device_gate(tag),
         host_name: &host_name,
+        cards,
     });
     for msg in view.changed(frames) {
-        let sent = lock_shared(shared).forwarder.reply(msg.clone());
+        let sent = match msg {
+            ServerMsg::SessionApprovalCard { .. } => {
+                lock_shared(shared).forwarder.card_reply(msg.clone())
+            }
+            _ => lock_shared(shared).forwarder.reply(msg.clone()),
+        };
         let queued = match sent {
             Some(m) => out
                 .try_send(UplinkFrame::Reply {
@@ -3809,6 +3951,7 @@ mod tests {
         let attach = |tag: &str| ClientMsg::SessionAttach {
             tag: tag.into(),
             host: None,
+            approval_cards: false,
         };
         assert!(f.request_allowed(&attach("cody-ap")));
         assert!(!f.request_allowed(&attach("cody-rm")));
@@ -3887,16 +4030,19 @@ mod tests {
         ]);
         assert!(!personal.request_allowed(&ClientMsg::SessionAttach {
             tag: "cody-a".into(),
-            host: None
+            host: None,
+            approval_cards: false
         }));
         assert!(personal.request_allowed(&ClientMsg::SessionAttach {
             tag: "cody-b".into(),
-            host: None
+            host: None,
+            approval_cards: false
         }));
         assert!(
             !personal.request_allowed(&ClientMsg::SessionAttach {
                 tag: "cody-unknown".into(),
-                host: None
+                host: None,
+                approval_cards: false
             }),
             "an unknown tag is refused"
         );
@@ -4939,6 +5085,7 @@ mod tests {
             ClientMsg::SessionAttach {
                 tag: "cody-b".into(),
                 host: None,
+                approval_cards: false,
             },
         );
         assert!(rig.opened("read-1"), "set-up: the read is open");
@@ -5354,6 +5501,7 @@ mod tests {
                 ClientMsg::SessionAttach {
                     tag: tag.to_string(),
                     host: None,
+                    approval_cards: false,
                 },
             );
         }
@@ -5540,6 +5688,7 @@ mod tests {
                 ClientMsg::SessionAttach {
                     tag: "cody-b".into(),
                     host: None,
+                    approval_cards: false,
                 },
             ),
         ] {

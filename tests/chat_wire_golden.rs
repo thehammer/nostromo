@@ -549,6 +549,7 @@ fn through_the_primary(msg: &ServerMsg) -> Result<Value, String> {
         ClientMsg::SessionAttach {
             tag: TAG.into(),
             host: Some(HOST.into()),
+            approval_cards: false,
         },
         &tx,
         "phone-1",

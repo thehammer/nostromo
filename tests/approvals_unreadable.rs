@@ -1139,7 +1139,7 @@ fn code_lines(src: &str) -> impl Iterator<Item = (usize, &str)> {
 }
 
 #[test]
-fn no_allow_answer_exists_anywhere_in_the_broker_or_the_reader_path() {
+fn no_allow_answer_exists_beyond_the_broker_s_two_allow_paths_and_the_reader_path() {
     // The deny-only guarantee, as a grep, narrowed in AP0b to the one allow there
     // is: nothing in the reader / answer path or the line parser can spell an allow
     // answer, and the broker spells exactly one (`Ending::response`), built only
@@ -1172,13 +1172,34 @@ fn no_allow_answer_exists_anywhere_in_the_broker_or_the_reader_path() {
         "exactly one allow answer in the broker: {spells:?}"
     );
     assert!(spells[0].1.contains("\"updatedInput\""), "{spells:?}");
+    // Device approvals (docs/device-approvals.md) reversed the old rule that a
+    // device can never answer a tool prompt: the allow ending is now built in
+    // exactly two places, `ApprovalBroker::answer` (the verified app's
+    // `allow_once`) and `ApprovalBroker::answer_from_device` (a signed Allow once,
+    // from a two-value answer, after every check, under the broker's lock).
     let constructors: Vec<_> = code_lines(broker)
         .filter(|(_, l)| l.contains("Ending::allow_once(") && !l.contains("fn "))
         .collect();
     assert_eq!(
         constructors.len(),
-        1,
-        "one place builds the allow ending: {constructors:?}"
+        2,
+        "two places build the allow ending: {constructors:?}"
+    );
+    let line_of = |needle: &str| {
+        code_lines(broker)
+            .find(|(_, l)| l.contains(needle))
+            .map(|(n, _)| n)
+            .unwrap_or_else(|| panic!("{needle} is in the broker"))
+    };
+    let (answer, device, next) = (
+        line_of("pub fn answer("),
+        line_of("pub fn answer_from_device("),
+        line_of("pub fn answer_questions_from_device("),
+    );
+    assert!(
+        constructors.iter().any(|(n, _)| *n > answer && *n < next)
+            && constructors.iter().any(|(n, _)| *n > device),
+        "the two are in `answer` and `answer_from_device`: {constructors:?}"
     );
 }
 

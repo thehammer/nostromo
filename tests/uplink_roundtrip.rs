@@ -1355,6 +1355,7 @@ async fn a_routed_attach_is_a_network_peer_so_it_can_never_close_a_merge_gate() 
         .send(&ClientMsg::SessionAttach {
             tag: "cody-x".into(),
             host: Some("sat".into()),
+            approval_cards: false,
         })
         .await;
     let start = Instant::now();
@@ -1477,6 +1478,7 @@ async fn frames_after_two_queued_messages(routed_attach: bool) -> Vec<Value> {
         .send(&ClientMsg::SessionAttach {
             tag: "cody-1".into(),
             host: None,
+            approval_cards: false,
         })
         .await;
     local.sync().await;
@@ -1499,6 +1501,7 @@ async fn frames_after_two_queued_messages(routed_attach: bool) -> Vec<Value> {
             .send(&ClientMsg::SessionAttach {
                 tag: "cody-1".into(),
                 host: Some("sat".into()),
+                approval_cards: false,
             })
             .await;
         // The satellite answers an attach with the session's snapshot, after the

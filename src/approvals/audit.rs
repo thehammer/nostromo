@@ -199,6 +199,18 @@ pub enum Event {
     Preview {
         preview: Value,
     },
+    /// An approve from a device the satellite refused. Closed facts only: the
+    /// request's tag is the entry's own, and no text is ever recorded here.
+    DeviceApprovalRefused {
+        card_id: String,
+        device_id: String,
+        reason: String,
+    },
+    /// The "Approvals from devices" switch changed (`by`: `operator_app` or `config`).
+    DeviceApprovalsSwitched {
+        enabled: bool,
+        by: String,
+    },
 }
 
 impl Event {
@@ -218,6 +230,8 @@ impl Event {
             Event::RulesDiscarded { .. } => "rules_discarded",
             Event::RulesLoaded { .. } => "rules_loaded",
             Event::Preview { .. } => "preview",
+            Event::DeviceApprovalRefused { .. } => "device_approval_refused",
+            Event::DeviceApprovalsSwitched { .. } => "device_approvals_switched",
         }
     }
 }

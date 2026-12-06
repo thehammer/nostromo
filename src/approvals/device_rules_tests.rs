@@ -1,0 +1,975 @@
+//! The governing rule of device approvals, from outside `deny_only_for` and
+//! `card_for`: a phone may Allow only what it was shown in full, and nothing
+//! that changes what future prompts are needed.
+//!
+//! * the size limits are measured on the request, never on its display;
+//! * a request whose display is not the exact rebuild of its input is never
+//!   Allow-able;
+//! * a write to Claude's or Nostromo's own settings is `settings_write` by its
+//!   target, whatever reason the CLI gave;
+//! * a Bash field other than `command` is on the card and in the digest, or
+//!   makes the card Deny-only;
+//! * the cheap ways to hide a remote command are `remote_command`;
+//! * the order in which the Deny-only kinds win.
+
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use super::device::{
+    card_digest, card_for, card_safe, deny_only_for, DenyOnly, PHONE_MAX_LINES, PHONE_MAX_SCALARS,
+};
+use super::device_rules::{protected_path, request_size, MAX_EXTRA_CHARS};
+use super::display::{ApprovalDisplay, COMMAND_TOO_LARGE_LINE};
+use super::request::{McpTool, ToolKind};
+use super::wire::{ApprovalRequestWire, DeviceNonce};
+use crate::ipc::devices::DeviceKind;
+
+const CWD: &str = "/Users/x/repo";
+const TOKEN: &str = "ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
+
+// ── builders ──────────────────────────────────────────────────────────────────
+
+/// A held request as the broker would hold it: the display is the real build
+/// of the input, the reason is `ask_rule`.
+fn request(tool: &str, input: Value) -> ApprovalRequestWire {
+    request_in(tool, input, Some(CWD), "ask_rule")
+}
+
+fn request_in(tool: &str, input: Value, cwd: Option<&str>, reason: &str) -> ApprovalRequestWire {
+    let kind = ToolKind::of(tool);
+    let mut req: ApprovalRequestWire = serde_json::from_value(json!({
+        "request_id": "req-rules",
+        "tag": "t",
+        "tool_use_id": "tu-1",
+        "agent": { "name": "Cody" },
+        "tool_name": tool,
+        "display_name": tool,
+        "tool_kind": kind,
+        "input": input,
+        "display": ApprovalDisplay::build(kind, &input),
+        "cwd": cwd,
+        "reason": { "kind": reason, "text": "r" },
+        "flags": {
+            "default_to_no": false,
+            "suppress_always_allow_rule": false,
+            "requires_user_interaction": false,
+            "classifier_approvable": false
+        },
+        "options": ["allow_once", "deny", "deny_and_stop", "deny_with_note"],
+        "created_at_ms": 1_733_400_000_000u64,
+        "deadline_at_ms": 1_733_400_900_000u64
+    }))
+    .unwrap();
+    req.device_nonce = DeviceNonce::new("AAAAAAAAAAAAAAAAAAAAAA");
+    req
+}
+
+fn bash(command: &str) -> ApprovalRequestWire {
+    request("Bash", json!({ "command": command }))
+}
+
+fn bash_with(command: &str, extras: Value) -> ApprovalRequestWire {
+    let mut input = json!({ "command": command });
+    for (k, v) in extras.as_object().unwrap() {
+        input[k] = v.clone();
+    }
+    request("Bash", input)
+}
+
+fn bash_because(command: &str, reason: &str) -> ApprovalRequestWire {
+    request_in("Bash", json!({ "command": command }), Some(CWD), reason)
+}
+
+fn only(req: &ApprovalRequestWire) -> Option<DenyOnly> {
+    deny_only_for(DeviceKind::Iphone, req)
+}
+
+fn extras_of(req: &ApprovalRequestWire) -> Vec<(String, String)> {
+    card_for(DeviceKind::Iphone, req)
+        .extras
+        .into_iter()
+        .map(|e| (e.name, e.value))
+        .collect()
+}
+
+/// `command` that is exactly `n` Unicode scalars (no newline in it).
+fn echo_of(n: usize) -> String {
+    format!("echo {}", "a".repeat(n - "echo ".len()))
+}
+
+/// A file tool's request for `path`, from `cwd`, for a prompt the CLI gave `reason` for.
+fn file_tool(tool: &str, path: &str, cwd: &str, reason: &str) -> ApprovalRequestWire {
+    let input = match tool {
+        "Write" => json!({ "file_path": path, "content": "x" }),
+        "Edit" => json!({ "file_path": path, "old_string": "a", "new_string": "b" }),
+        "MultiEdit" => json!({
+            "file_path": path,
+            "edits": [{ "old_string": "a", "new_string": "b" }]
+        }),
+        "NotebookEdit" => json!({ "notebook_path": path, "new_source": "x" }),
+        other => panic!("not a file tool: {other}"),
+    };
+    request_in(tool, input, Some(cwd), reason)
+}
+
+const FILE_TOOLS: [&str; 4] = ["Write", "Edit", "MultiEdit", "NotebookEdit"];
+const REASONS: [&str; 4] = ["ask_rule", "other", "safety_check", "settings_write"];
+
+// ═════════════════════════════════════════════════════════════════════════════
+// too_long is measured on the request
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn a_command_far_over_the_limit_is_too_long_and_none_of_its_text_is_sent() {
+    for (name, command) in [
+        ("40,000 chars", echo_of(40_000)),
+        ("exactly 32 KiB", echo_of(32 * 1024)),
+        ("32 KiB + 1 byte", echo_of(32 * 1024 + 1)),
+        // Too long wins over the remote-command rule: it is not "ssh", it is not shown.
+        (
+            "an ssh command of 40,000 chars",
+            format!("ssh h {}", "a".repeat(40_000)),
+        ),
+    ] {
+        let req = bash(&command);
+        assert_eq!(only(&req), Some(DenyOnly::TooLong), "{name}");
+        let card = card_for(DeviceKind::Iphone, &req);
+        assert!(card.text_omitted, "{name}");
+        assert!(card.display.lines.is_empty(), "{name}: no text is sent");
+        assert_eq!(card.deny_only, Some(DenyOnly::TooLong), "{name}");
+        assert!(card_safe(&card), "{name}");
+    }
+}
+
+#[test]
+fn a_command_over_32_kib_is_shown_as_a_placeholder_and_is_never_allowable() {
+    let command = echo_of(32 * 1024 + 1);
+    assert_eq!(command.len(), 32 * 1024 + 1);
+    let req = bash(&command);
+    assert_eq!(
+        req.display.lines[0].segments[0].text, COMMAND_TOO_LARGE_LINE,
+        "the display of such a command is the placeholder"
+    );
+    assert_eq!(only(&req), Some(DenyOnly::TooLong));
+    // The placeholder is not the command, wherever it came from: a small
+    // command with that display is refused too.
+    let mut small = bash("ls");
+    small.display = req.display.clone();
+    assert_eq!(only(&small), Some(DenyOnly::TooLong));
+}
+
+#[test]
+fn the_limits_are_4000_scalars_and_80_lines_and_a_newline_is_not_a_scalar() {
+    assert_eq!(only(&bash(&echo_of(PHONE_MAX_SCALARS))), None);
+    assert_eq!(
+        only(&bash(&echo_of(PHONE_MAX_SCALARS + 1))),
+        Some(DenyOnly::TooLong)
+    );
+    // Two lines of 2,000 scalars: 4,000 scalars, one newline between them.
+    let two = |a: usize, b: usize| format!("{}\n{}", "a".repeat(a), "b".repeat(b));
+    assert_eq!(only(&bash(&two(2_000, 2_000))), None);
+    assert_eq!(only(&bash(&two(2_001, 2_000))), Some(DenyOnly::TooLong));
+
+    let lines = |n: usize| vec!["echo a"; n].join("\n");
+    assert_eq!(only(&bash(&lines(PHONE_MAX_LINES))), None);
+    assert_eq!(
+        only(&bash(&lines(PHONE_MAX_LINES + 1))),
+        Some(DenyOnly::TooLong)
+    );
+}
+
+#[test]
+fn the_size_of_a_request_is_its_scalars_without_newlines_and_its_lines() {
+    assert_eq!(request_size(&bash(&echo_of(4_000))), (4_000, 1));
+    assert_eq!(request_size(&bash("echo a\necho b\n")), (12, 3));
+}
+
+#[test]
+fn the_limits_count_scalars_not_bytes() {
+    let wide = |n: usize| format!("echo {}", "\u{1F600}".repeat(n - 5));
+    let at = bash(&wide(PHONE_MAX_SCALARS));
+    assert!(at.input["command"].as_str().unwrap().len() > PHONE_MAX_SCALARS * 3);
+    assert_eq!(only(&at), None, "4,000 scalars of 4 bytes each are allowed");
+    assert_eq!(
+        only(&bash(&wide(PHONE_MAX_SCALARS + 1))),
+        Some(DenyOnly::TooLong)
+    );
+}
+
+#[test]
+fn a_file_tool_is_measured_on_everything_it_acts_on() {
+    let path = "/Users/x/repo/src/a.txt";
+    let write = |lines: usize| {
+        request(
+            "Write",
+            json!({ "file_path": path, "content": vec!["x"; lines].join("\n") }),
+        )
+    };
+    // The path is one line and the content the rest.
+    assert_eq!(only(&write(PHONE_MAX_LINES - 1)), None);
+    assert_eq!(only(&write(PHONE_MAX_LINES)), Some(DenyOnly::TooLong));
+}
+
+#[test]
+fn an_edit_is_too_long_by_its_old_and_new_text_though_its_diff_is_short() {
+    // 20 lines of 110 scalars, the same but for the last line: the display
+    // shows the unchanged lines once, the request holds them twice.
+    let line = |c: char| c.to_string().repeat(110);
+    let old: Vec<String> = (0..20).map(|_| line('a')).collect();
+    let mut new = old.clone();
+    new[19] = line('b');
+    let req = request(
+        "Edit",
+        json!({
+            "file_path": "/Users/x/repo/src/a.txt",
+            "old_string": old.join("\n"),
+            "new_string": new.join("\n"),
+        }),
+    );
+    let (scalars, _) = request_size(&req);
+    assert!(scalars > PHONE_MAX_SCALARS, "{scalars}");
+    assert_eq!(only(&req), Some(DenyOnly::TooLong));
+    let card = card_for(DeviceKind::Iphone, &req);
+    assert!(card.text_omitted && card.display.lines.is_empty());
+
+    let small = request(
+        "Edit",
+        json!({
+            "file_path": "/Users/x/repo/src/a.txt",
+            "old_string": "let a = 1;",
+            "new_string": "let a = 2;",
+        }),
+    );
+    assert_eq!(only(&small), None);
+}
+
+#[test]
+fn a_display_that_is_not_the_exact_rebuild_of_the_input_is_too_long_never_allowable() {
+    let shows = |tool: &str, input: Value| ApprovalDisplay::build(ToolKind::of(tool), &input);
+
+    let mut swapped = bash("rm -rf x");
+    swapped.display = shows("Bash", json!({ "command": "ls" }));
+
+    let mut other_file = request(
+        "Write",
+        json!({ "file_path": "/Users/x/repo/a.txt", "content": "hello" }),
+    );
+    other_file.display = shows(
+        "Write",
+        json!({ "file_path": "/Users/x/repo/b.txt", "content": "hello" }),
+    );
+
+    let mut extra_line = bash("ls");
+    let first = extra_line.display.lines[0].clone();
+    extra_line.display.lines.push(first);
+
+    let mut unparsed = bash("ls");
+    unparsed.display.unparsed = true;
+
+    let mut no_lines = bash("rm -rf x");
+    no_lines.display.lines.clear();
+
+    for (name, req) in [
+        ("display shows another command", swapped),
+        ("display shows another file", other_file),
+        ("display has a line the input does not", extra_line),
+        ("display marked unparsed by hand", unparsed),
+        ("display with no lines", no_lines),
+    ] {
+        assert_eq!(only(&req), Some(DenyOnly::TooLong), "{name}");
+        let card = card_for(DeviceKind::Iphone, &req);
+        assert!(card.text_omitted, "{name}");
+        assert!(card.display.lines.is_empty(), "{name}");
+        assert!(card_safe(&card), "{name}");
+    }
+}
+
+#[test]
+fn a_command_the_tokenizer_cannot_read_whole_is_too_long_not_remote() {
+    let req = bash("ssh host 'never closed");
+    assert!(req.display.unparsed, "the tokenizer cannot read this");
+    assert_eq!(only(&req), Some(DenyOnly::TooLong));
+    assert!(card_for(DeviceKind::Iphone, &req).text_omitted);
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// the one invariant, over a corpus
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn corpus() -> Vec<(&'static str, ApprovalRequestWire)> {
+    let mut with_description = bash("ls -la");
+    with_description.description = Some(format!("list files, token {TOKEN}"));
+    let mut secret_cwd = bash("ls");
+    secret_cwd.cwd = Some(format!("/Users/x/{TOKEN}"));
+    let mut mcp = request(
+        "mcp__slack__send_message",
+        json!({ "channel": "#a", "text": "hi" }),
+    );
+    mcp.mcp = Some(McpTool {
+        server: "slack".into(),
+        tool: "send_message".into(),
+    });
+    let mut remote_mcp = request("mcp__prod__remote_shell", json!({ "cmd": "ls" }));
+    remote_mcp.mcp = Some(McpTool {
+        server: "prod".into(),
+        tool: "remote_shell".into(),
+    });
+    let big_edit = request(
+        "Edit",
+        json!({ "file_path": "/Users/x/repo/a.rs", "old_string": "a".repeat(2_500), "new_string": "b".repeat(2_500) }),
+    );
+    vec![
+        ("plain", bash("ls -la")),
+        ("cargo", bash("cargo test --lib")),
+        ("chained", bash("git status && ls -la | sort")),
+        ("heredoc", bash("cat <<'EOF'\nhello\nEOF")),
+        ("variable", bash("echo $HOME")),
+        ("non-ascii", bash("echo café 日本語")),
+        (
+            "with timeout",
+            bash_with("sleep 1", json!({ "timeout": 120000 })),
+        ),
+        (
+            "in background",
+            bash_with(
+                "sleep 1",
+                json!({ "run_in_background": true, "description": "nap" }),
+            ),
+        ),
+        (
+            "sandbox off",
+            bash_with("ls", json!({ "dangerouslyDisableSandbox": true })),
+        ),
+        ("secret extra", bash_with("ls", json!({ "env": TOKEN }))),
+        (
+            "long extra",
+            bash_with("ls", json!({ "timeout": "w".repeat(250) })),
+        ),
+        ("big", bash(&echo_of(40_000))),
+        ("lines", bash(&vec!["echo a"; 90].join("\n"))),
+        ("hidden zwsp", bash("echo a\u{200B}b")),
+        (
+            "hidden rlo in a file",
+            request(
+                "Write",
+                json!({ "file_path": "/Users/x/repo/a", "content": "a\u{202E}b" }),
+            ),
+        ),
+        (
+            "secret",
+            bash(&format!("curl -H 'Authorization: Bearer {TOKEN}' x")),
+        ),
+        ("ssh", bash("ssh host ls")),
+        ("python -c", bash("python3 -c 'print(1)'")),
+        ("unparsed", bash("echo 'open")),
+        (
+            "edit",
+            request(
+                "Edit",
+                json!({ "file_path": "/Users/x/repo/a.rs", "old_string": "a\nb", "new_string": "a\nc" }),
+            ),
+        ),
+        ("big edit", big_edit),
+        (
+            "write",
+            request(
+                "Write",
+                json!({ "file_path": "/Users/x/repo/a.rs", "content": "fn main() {}\n" }),
+            ),
+        ),
+        (
+            "write big",
+            request(
+                "Write",
+                json!({ "file_path": "/Users/x/repo/a.rs", "content": "x".repeat(5_000) }),
+            ),
+        ),
+        (
+            "write settings",
+            request(
+                "Write",
+                json!({ "file_path": "~/.claude/settings.json", "content": "{}" }),
+            ),
+        ),
+        (
+            "notebook",
+            request(
+                "NotebookEdit",
+                json!({ "notebook_path": "/Users/x/repo/n.ipynb", "new_source": "x = 1", "cell_id": "c1" }),
+            ),
+        ),
+        (
+            "multiedit",
+            request(
+                "MultiEdit",
+                json!({ "file_path": "/Users/x/repo/a.rs", "edits": [{ "old_string": "a", "new_string": "b" }] }),
+            ),
+        ),
+        ("mcp", mcp),
+        ("remote mcp", remote_mcp),
+        (
+            "unknown tool",
+            request("FancyTool", json!({ "a": 1, "b": ["x"] })),
+        ),
+        ("plan", request("ExitPlanMode", json!({ "plan": "do it" }))),
+        (
+            "question",
+            request("AskUserQuestion", json!({ "questions": [] })),
+        ),
+        (
+            "command that is not text",
+            request("Bash", json!({ "command": 5 })),
+        ),
+        ("bash without a command", request("Bash", json!({}))),
+        ("secret in the description", with_description),
+        ("secret in the cwd", secret_cwd),
+    ]
+}
+
+#[test]
+fn an_allowable_card_shows_the_exact_request_in_full_and_every_card_is_safe_to_send() {
+    let mut allowable = 0;
+    for (name, req) in corpus() {
+        let deny_only = only(&req);
+        let card = card_for(DeviceKind::Iphone, &req);
+        assert_eq!(card.deny_only, deny_only, "{name}");
+        assert_eq!(
+            card.text_omitted,
+            deny_only == Some(DenyOnly::TooLong),
+            "{name}: text is omitted exactly when the card is too_long"
+        );
+        assert!(card_safe(&card), "{name}: a card is never sent unredacted");
+        assert_eq!(card.card_digest, card_digest(&card), "{name}");
+        if deny_only.is_some() {
+            continue;
+        }
+        allowable += 1;
+        assert_eq!(
+            ApprovalDisplay::build(ToolKind::of(&req.tool_name), &req.input),
+            req.display,
+            "{name}: the display is the exact rebuild of the input"
+        );
+        let (scalars, lines) = request_size(&req);
+        assert!(scalars <= PHONE_MAX_SCALARS, "{name}: {scalars} scalars");
+        assert!(lines <= PHONE_MAX_LINES, "{name}: {lines} lines");
+        assert!(!card.text_omitted, "{name}");
+        assert!(!card.display.lines.is_empty(), "{name}");
+    }
+    assert!(allowable >= 10, "the corpus holds allowable requests too");
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// settings_write: by target, whatever the reason
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn a_file_tool_on_a_protected_path_is_settings_write_whatever_reason_the_cli_gave() {
+    let home_config = "/Users/x/Library/Application Support/nostromo/config.toml";
+    let this_machine = crate::config::default_config_path()
+        .expect("a config path")
+        .to_string_lossy()
+        .into_owned();
+    let protected: Vec<(&str, &str)> = vec![
+        ("~/.claude/settings.json", CWD),
+        ("~/.claude/settings.local.json", CWD),
+        ("/repo/.claude/hooks/x.sh", CWD),
+        (".claude/agents/a.md", "/Users/x/repo"),
+        ("./.claude/commands/c.md", "/Users/x/repo"),
+        ("/Users/x/repo/sub/../.claude/settings.json", CWD),
+        ("/Users/x/repo/.claude/../.claude/settings.json", CWD),
+        ("../.claude/settings.json", "/Users/x/repo/sub"),
+        ("~/.claude.json", CWD),
+        ("/repo/CLAUDE.md", CWD),
+        ("/repo/claude.md", CWD),
+        ("/repo/CLAUDE.local.md", CWD),
+        ("/repo/deep/dir/AGENTS.md", CWD),
+        ("/repo/.mcp.json", CWD),
+        ("~/.nostromo/anything", CWD),
+        (home_config, CWD),
+        ("~/.config/nostromo/config.toml", CWD),
+        (".CLAUDE/settings.json", "/Users/x/repo"),
+        ("$HOME/.claude/settings.json", CWD),
+        ("${HOME}/.claude/x", CWD),
+        (this_machine.as_str(), CWD),
+    ];
+    for tool in FILE_TOOLS {
+        for (path, cwd) in &protected {
+            for reason in REASONS {
+                let req = file_tool(tool, path, cwd, reason);
+                assert_eq!(
+                    only(&req),
+                    Some(DenyOnly::SettingsWrite),
+                    "{tool} {path} (cwd {cwd}, reason {reason})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_file_tool_on_an_ordinary_path_is_allowable() {
+    let ordinary = [
+        "/Users/x/repo/src/main.rs",
+        "/Users/x/repo/claude_notes.txt",
+        "/Users/x/repo/docs/claude-md-notes.md",
+        "/Users/x/repo/.claudeignore",
+        "/Users/x/repo/config.toml",
+        "~/Documents/notes.md",
+        "src/lib.rs",
+    ];
+    for tool in FILE_TOOLS {
+        for path in ordinary {
+            let req = file_tool(tool, path, CWD, "ask_rule");
+            assert_eq!(only(&req), None, "{tool} {path}");
+        }
+    }
+}
+
+#[test]
+fn any_other_tool_carrying_a_protected_path_is_settings_write() {
+    let req = request(
+        "mcp__fs__write_file",
+        json!({ "path": "~/.claude/settings.json", "content": "{}" }),
+    );
+    assert_eq!(only(&req), Some(DenyOnly::SettingsWrite));
+    let req = request(
+        "mcp__fs__write_file",
+        json!({ "path": "/Users/x/repo/notes.txt", "content": "{}" }),
+    );
+    assert_eq!(only(&req), None);
+}
+
+#[test]
+fn a_bash_command_that_names_a_protected_target_is_settings_write() {
+    for command in [
+        "echo '{}' > ~/.claude/settings.json",
+        "echo '{}' >> .claude/settings.local.json",
+        "tee .claude/settings.local.json",
+        "cp x ~/.claude/settings.json",
+        "mv a /repo/.claude/hooks/h",
+        "sed -i 's/a/b/' .claude/settings.json",
+        "install -m 600 x ~/.claude/y",
+        "ln -s a ~/.claude/b",
+        "cat ~/.claude.json",
+        "echo hi > CLAUDE.md",
+        "echo hi > ./AGENTS.md",
+        "cat .mcp.json",
+        "rm -rf ~/.nostromo",
+        // Quotes and escapes do not hide a name.
+        "cp x .cla''ude/settings.json",
+        "echo '{}' > .cla\"\"ude/settings.json",
+        "cp x .cl\\aude/settings.json",
+        // Neither do globs.
+        "cp x .cl*/settings.json",
+        "cp x .c[l]aude/settings.json",
+        "cp x .c?aude/settings.json",
+        "cat CLA*.md",
+        // Upper case.
+        "cp x ~/.CLAUDE/settings.json",
+    ] {
+        assert_eq!(
+            only(&bash(command)),
+            Some(DenyOnly::SettingsWrite),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn a_bash_command_is_only_a_mention_so_a_substring_of_a_name_is_settings_write_too() {
+    // For a command the check is "does it name it at all": `.claudeignore`
+    // contains `.claude`, so a command that names it is held back. (A file
+    // tool compares whole components, and allows it.)
+    assert_eq!(
+        only(&bash("cat .claudeignore")),
+        Some(DenyOnly::SettingsWrite)
+    );
+    assert_eq!(
+        only(&file_tool(
+            "Write",
+            "/Users/x/repo/.claudeignore",
+            CWD,
+            "ask_rule"
+        )),
+        None
+    );
+}
+
+#[test]
+fn a_bash_command_run_from_inside_a_protected_folder_is_settings_write() {
+    for cwd in [
+        "/repo/.claude",
+        "/Users/x/repo/.claude/hooks",
+        "/Users/x/.nostromo",
+    ] {
+        let req = request_in("Bash", json!({ "command": "ls" }), Some(cwd), "ask_rule");
+        assert_eq!(only(&req), Some(DenyOnly::SettingsWrite), "{cwd}");
+    }
+}
+
+#[test]
+fn an_ordinary_bash_command_is_not_settings_write() {
+    for command in [
+        "cargo test",
+        "git status",
+        "ls *",
+        "ls *.rs",
+        "ls src/*/mod.rs",
+        "cat [a-z]*.txt",
+        "echo claude",
+        "echo 'the claude md file'",
+    ] {
+        assert_eq!(only(&bash(command)), None, "{command}");
+    }
+}
+
+#[test]
+fn the_reason_settings_write_is_settings_write_whatever_the_target() {
+    assert_eq!(
+        only(&bash_because("ls", "settings_write")),
+        Some(DenyOnly::SettingsWrite)
+    );
+    let req = file_tool("Write", "/Users/x/repo/src/a.rs", CWD, "settings_write");
+    assert_eq!(only(&req), Some(DenyOnly::SettingsWrite));
+}
+
+// ── the path normaliser and the glob matcher, as far as they can be seen ─────
+
+#[test]
+fn a_path_is_judged_as_the_tool_will_see_it() {
+    let cwd = Some("/Users/x/repo");
+    for (path, cwd, protected) in [
+        ("~/.claude/settings.json", None, true),
+        ("$HOME/.claude/x", None, true),
+        ("${HOME}/.claude/x", None, true),
+        ("~/notes.txt", None, false),
+        (".claude/x", cwd, true),
+        ("./sub/../.claude/x", cwd, true),
+        ("src/../.claude/x", cwd, true),
+        ("../.claude/x", Some("/Users/x/repo/sub"), true),
+        ("src/../lib.rs", cwd, false),
+        // `..` is resolved before the names are compared.
+        ("/Users/x/repo/.claude/../src/a.rs", cwd, false),
+        ("/Users/x/repo/src/../../.claude/x", cwd, true),
+        ("/Users/x/.claude/x", cwd, true),
+        // A relative path that leaves what is known is not judged safe.
+        ("../x", None, true),
+        ("a/../../x", None, true),
+    ] {
+        assert_eq!(protected_path(path, cwd), protected, "{path} from {cwd:?}");
+    }
+}
+
+#[test]
+fn bracket_and_brace_patterns_are_read_generously() {
+    for command in [
+        "cat .cl[a]ude/x",
+        "cat CLAUDE.m[d]",
+        "cat .c[l]aude/x",
+        "cat .[[:alpha:]]laude/x",
+        "cat [[:upper:]]LAUDE.md",
+        "cat .[!x]laude/x",
+        "cat .cl[]aude/x",
+        // Unclosed: the shell takes it literally, but it may match anything.
+        "cat .cl[aude/x",
+        "cat .cl{aude/x",
+        "cat {.claude,x}/settings.json",
+        "cat .cl{a,b}ude/x",
+        "cat {a,{.claude,b}}/x",
+    ] {
+        assert_eq!(
+            only(&bash(command)),
+            Some(DenyOnly::SettingsWrite),
+            "{command}"
+        );
+    }
+    for command in ["cat [[:alpha:]]x", "cat .[a-b]x", "cat src/[a-c]*.rs"] {
+        assert_eq!(only(&bash(command)), None, "{command}");
+    }
+}
+
+#[test]
+fn a_pattern_of_many_wildcards_is_decided_at_once() {
+    let patterns = [
+        // One component with 400 stars.
+        format!("ls {}b", "*a".repeat(400)),
+        // 200 components with stars.
+        format!("ls {}x", "a*b*c/".repeat(200)),
+        // Brackets and braces, many.
+        format!("ls {}", "[ab]*{c,d}*".repeat(100)),
+        // And a name that almost matches at every step.
+        format!("ls .{}", "*c*l*a*u*d*".repeat(60)),
+    ];
+    for pattern in patterns {
+        let started = Instant::now();
+        let _ = only(&bash(&pattern));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "took {:?} for a pattern of {} bytes",
+            started.elapsed(),
+            pattern.len()
+        );
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Bash fields other than `command`
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn a_command_that_disables_the_sandbox_stays_on_the_host() {
+    for flag in [json!(true), json!("true")] {
+        let req = bash_with("ls", json!({ "dangerouslyDisableSandbox": flag.clone() }));
+        assert_eq!(only(&req), Some(DenyOnly::StaysOnHost), "{flag}");
+    }
+    let req = bash_with("ls", json!({ "dangerouslyDisableSandbox": false }));
+    assert_eq!(only(&req), None);
+    assert_eq!(
+        extras_of(&req),
+        vec![("dangerouslyDisableSandbox".to_string(), "false".to_string())],
+        "even a false flag is shown, and digested"
+    );
+}
+
+#[test]
+fn bash_fields_other_than_the_command_are_on_the_card_sorted_by_name() {
+    let req = bash_with(
+        "sleep 1",
+        json!({ "timeout": 120000, "run_in_background": true, "description": "nap" }),
+    );
+    assert_eq!(only(&req), None, "an extra does not make a card Deny-only");
+    assert_eq!(
+        extras_of(&req),
+        vec![
+            ("run_in_background".to_string(), "true".to_string()),
+            ("timeout".to_string(), "120000".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn the_description_is_a_label_and_not_an_extra() {
+    let req = bash_with("ls", json!({ "description": "list files" }));
+    assert!(extras_of(&req).is_empty());
+    assert_eq!(only(&req), None);
+}
+
+#[test]
+fn a_tool_that_is_not_bash_has_no_extras_because_its_whole_input_is_displayed() {
+    for (req, field) in [
+        (
+            request(
+                "Write",
+                json!({ "file_path": "/Users/x/repo/a.txt", "content": "x", "mode": "0600" }),
+            ),
+            "0600",
+        ),
+        (
+            request(
+                "Edit",
+                json!({ "file_path": "/Users/x/repo/a.txt", "old_string": "a", "new_string": "b", "replace_all": true }),
+            ),
+            "replace_all",
+        ),
+        (request("FancyTool", json!({ "timeout": 5 })), "timeout"),
+    ] {
+        assert!(extras_of(&req).is_empty(), "{}", req.tool_name);
+        let shown = req.display.shown_text();
+        assert!(shown.contains(field), "{field} is in the display: {shown}");
+    }
+}
+
+#[test]
+fn the_digest_covers_every_extra() {
+    let digest = |r: &ApprovalRequestWire| card_for(DeviceKind::Iphone, r).card_digest;
+    let plain = digest(&bash("sleep 1"));
+    let slow = digest(&bash_with("sleep 1", json!({ "timeout": 120000 })));
+    let slower = digest(&bash_with("sleep 1", json!({ "timeout": 600000 })));
+    let background = digest(&bash_with("sleep 1", json!({ "run_in_background": true })));
+    let foreground = digest(&bash_with("sleep 1", json!({ "run_in_background": false })));
+    let all = [plain, slow, slower, background, foreground];
+    for (i, a) in all.iter().enumerate() {
+        for b in &all[i + 1..] {
+            assert_ne!(a, b, "two different requests, one digest");
+        }
+    }
+    // A card whose extras were changed after it was made no longer matches.
+    let card = card_for(
+        DeviceKind::Iphone,
+        &bash_with("sleep 1", json!({ "timeout": 120000 })),
+    );
+    let mut altered = card.clone();
+    altered.extras[0].value = "999999".into();
+    assert_ne!(card_digest(&altered), card.card_digest);
+    let mut dropped = card.clone();
+    dropped.extras.clear();
+    assert_ne!(card_digest(&dropped), card.card_digest);
+}
+
+#[test]
+fn an_extra_of_more_than_200_characters_is_too_long() {
+    let value = |n: usize| "word ".repeat(40) + &"x".repeat(n);
+    assert_eq!(MAX_EXTRA_CHARS, 200);
+    assert_eq!(
+        only(&bash_with("ls", json!({ "timeout": value(0) }))),
+        None,
+        "exactly 200"
+    );
+    let req = bash_with("ls", json!({ "timeout": value(1) }));
+    assert_eq!(only(&req), Some(DenyOnly::TooLong), "201");
+    assert!(card_for(DeviceKind::Iphone, &req).text_omitted);
+}
+
+#[test]
+fn a_hidden_character_in_an_extra_is_deny_only() {
+    let req = bash_with("ls", json!({ "timeout": "12\u{200B}0" }));
+    assert_eq!(only(&req), Some(DenyOnly::HiddenCharacters));
+}
+
+#[test]
+fn a_secret_in_an_extra_is_redacted_on_the_card_and_deny_only() {
+    let req = bash_with("ls", json!({ "env": TOKEN }));
+    assert_eq!(only(&req), Some(DenyOnly::Secret));
+    let card = card_for(DeviceKind::Iphone, &req);
+    assert!(!serde_json::to_string(&card).unwrap().contains("ghp_a1B2"));
+    assert!(card.extras.iter().all(|e| !e.value.contains("ghp_a1B2")));
+    assert!(card_safe(&card));
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// remote commands and their cheap dodges
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn the_cheap_dodges_of_the_remote_command_rule_are_remote_commands() {
+    for command in [
+        // What the first version caught.
+        "ssh host ls",
+        "scp a b:c",
+        "aws s3 ls",
+        "tmux ls",
+        "echo $(ssh h id)",
+        "aws ecs \\\nexecute-command --cluster c",
+        // The command word cannot be read.
+        "$PROG host",
+        "$(which ssh) host",
+        "`echo ssh` host",
+        "FOO=1 $CMD",
+        // Inline code.
+        "python3 -c 'import os'",
+        "python -c 'import os'",
+        "python3.11 -c 'import os'",
+        "perl -e 'x'",
+        "perl -pe 's/a/b/'",
+        "ruby -e 'x'",
+        "node -e 'x'",
+        "node --eval x",
+        "php -r 'x'",
+        "osascript -e 'x'",
+        // Output piped into a shell, or decoded into one.
+        "curl x | sh",
+        "curl x | bash -s",
+        "cat f |& zsh",
+        "echo aGk= | base64 -d | sh",
+        "base64 --decode f | bash",
+        // A cloud environment.
+        "AWS_PROFILE=prod ls",
+        "KUBECONFIG=/x ls",
+        "export AWS_REGION=eu; ls",
+        "env AWS_PROFILE=p ls",
+        // The infrastructure tools.
+        "terraform plan",
+        "tofu apply",
+        "kubectl get pods",
+        "helm ls",
+        "gcloud x",
+        "az login",
+    ] {
+        assert_eq!(
+            only(&bash(command)),
+            Some(DenyOnly::RemoteCommand),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn a_cloud_credential_assignment_is_never_allowable() {
+    // The chat redactor reads `AWS_ACCESS_KEY_ID=x` as a secret, which wins
+    // over `remote_command`; either way Allow is not offered.
+    assert!(only(&bash("AWS_ACCESS_KEY_ID=x echo hi")).is_some());
+}
+
+#[test]
+fn an_mcp_remote_shell_tool_is_a_remote_command() {
+    let mut req = request("mcp__prod__remote_shell", json!({ "cmd": "ls" }));
+    req.mcp = Some(McpTool {
+        server: "prod".into(),
+        tool: "remote_shell".into(),
+    });
+    assert_eq!(only(&req), Some(DenyOnly::RemoteCommand));
+}
+
+#[test]
+fn ordinary_commands_that_look_a_little_like_them_are_allowable() {
+    for command in [
+        "cargo test --lib",
+        "git status && ls -la",
+        "python3 script.py",
+        "python3 -m pytest",
+        "node build.js",
+        "echo hello | grep h",
+        "ls | sort",
+        "perl script.pl",
+        "base64 file",
+        "FOO=bar make test",
+    ] {
+        assert_eq!(only(&bash(command)), None, "{command}");
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// precedence: too_long > hidden_characters > secret > settings_write >
+// stays_on_host > remote_command
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn too_long_wins_over_hidden_characters() {
+    let req = bash(&format!("{}\u{200B}", echo_of(5_000)));
+    assert_eq!(only(&req), Some(DenyOnly::TooLong));
+}
+
+#[test]
+fn hidden_characters_win_over_a_secret() {
+    let req = bash(&format!("echo \u{200B} {TOKEN}"));
+    assert_eq!(only(&req), Some(DenyOnly::HiddenCharacters));
+}
+
+#[test]
+fn a_secret_wins_over_settings_write() {
+    let req = bash(&format!("echo {TOKEN} > ~/.claude/settings.json"));
+    assert_eq!(only(&req), Some(DenyOnly::Secret));
+}
+
+#[test]
+fn settings_write_wins_over_stays_on_host() {
+    let req = bash_because("echo x > ~/.claude/settings.json", "safety_check");
+    assert_eq!(only(&req), Some(DenyOnly::SettingsWrite));
+    let req = bash_with(
+        "echo x > ~/.claude/settings.json",
+        json!({ "dangerouslyDisableSandbox": true }),
+    );
+    assert_eq!(only(&req), Some(DenyOnly::SettingsWrite));
+}
+
+#[test]
+fn stays_on_host_wins_over_remote_command() {
+    assert_eq!(
+        only(&bash_because("ssh host", "safety_check")),
+        Some(DenyOnly::StaysOnHost)
+    );
+    let req = bash_with("ssh host", json!({ "dangerouslyDisableSandbox": true }));
+    assert_eq!(only(&req), Some(DenyOnly::StaysOnHost));
+    assert_eq!(only(&bash("ssh host")), Some(DenyOnly::RemoteCommand));
+}

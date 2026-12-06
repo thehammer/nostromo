@@ -1,0 +1,15 @@
+{
+  "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+  "answer": "allow_once",
+  "body": "G5X3W8X4UJph3MYy9hcCffQ4X15WKTlA7eq5Llb_vkc\n6NXjSPaS0aE4SuoZtZCJ0gQ6hCM6xiV_emjjUgPnRVE\nallow_once\nAAECAwQFBgcICQoLDA0ODw",
+  "body_sha256": "19M7nCy4y9TnCFeiWvRUq-GuXtKnIlIT5RktgbNqUYE",
+  "bytes_b64": "bm9zdHJvbW8tYWN0LzEKYXBwcm92ZQpkZXYtZ29sZGVuCmtvYmUKY29keS0xCjZmMWMyYTNlLThiNGQtNGU1Zi05YTZiLTdjOGQ5ZTBmMWEyYgoxNzMzNDAwMDAxMDAwCjE5TTduQ3k0eTlUbkNGZWlXdlJVcS1HdVh0S25JbElUNVJrdGdiTnFVWUU",
+  "card_digest": "6NXjSPaS0aE4SuoZtZCJ0gQ6hCM6xiV_emjjUgPnRVE",
+  "card_id": "G5X3W8X4UJph3MYy9hcCffQ4X15WKTlA7eq5Llb_vkc",
+  "created_at_ms": 1733400001000,
+  "device_id": "dev-golden",
+  "host": "kobe",
+  "kind": "approve",
+  "nonce": "AAECAwQFBgcICQoLDA0ODw",
+  "tag": "cody-1"
+}

@@ -179,6 +179,7 @@ impl Tokyo {
                 .send(&ClientMsg::SessionAttach {
                     tag: (*tag).into(),
                     host: None,
+                    approval_cards: false,
                 })
                 .await;
         }
@@ -224,6 +225,7 @@ impl Tokyo {
         conn.send(&ClientMsg::SessionAttach {
             tag: tag.into(),
             host: None,
+            approval_cards: false,
         })
         .await;
     }

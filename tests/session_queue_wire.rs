@@ -596,6 +596,7 @@ impl Conn {
         self.send(&ClientMsg::SessionAttach {
             tag: tag.into(),
             host: None,
+            approval_cards: false,
         })
         .await;
         self.sync().await;

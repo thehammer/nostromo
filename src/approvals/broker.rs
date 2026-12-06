@@ -58,6 +58,7 @@
 //!   [`WATCHDOG_GRACE`] after its deadline), logging `watchdog: true`.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::convert::Infallible;
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::panic::AssertUnwindSafe;
@@ -790,6 +791,71 @@ pub enum DeviceAnswerResult {
     /// The request ended some other way (denied, timed out, session gone).
     Ended { outcome: String },
 }
+
+/// What a device may answer a held tool-permission prompt: two values, and the
+/// broker maps each to its own decision (a device never supplies a
+/// [`DecisionKind`], a rule or a note).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceDecision {
+    AllowOnce,
+    Deny,
+}
+
+impl DeviceDecision {
+    /// The wire name (`DeviceActResult.choice`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AllowOnce => "allow_once",
+            Self::Deny => "deny",
+        }
+    }
+}
+
+/// What a device's signed approve names, as the satellite hands it to the broker.
+#[derive(Debug, Clone)]
+pub struct DeviceApprove<'a> {
+    pub tag: &'a str,
+    pub card_id: &'a str,
+    pub nonce: &'a str,
+    pub card_digest: &'a str,
+    /// When the device signed it.
+    pub signed_at_ms: u64,
+    pub decision: DeviceDecision,
+    pub device_name: &'a str,
+    pub device_kind: crate::ipc::devices::DeviceKind,
+}
+
+/// What [`ApprovalBroker::answer_from_device`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceApproveResult {
+    /// The device's answer ended the request (`outcome`: `allowed_once` or `denied`).
+    Applied { outcome: String },
+    /// Someone else answered first: who (a device's name; `None`: the Mac) and what.
+    AnsweredElsewhere {
+        by: Option<String>,
+        choice: Option<DeviceDecision>,
+    },
+    /// The request ended by the 15-minute timeout.
+    TimedOut,
+    /// Nothing held, and nothing recently ended, has this card id.
+    NotPending,
+    /// The held request is another than the one signed: its nonce, digest or
+    /// creation differ, or it was re-issued.
+    RequestChanged,
+    /// The device signed before the prompt was created, by more than the
+    /// 10-second skew the Act tier allows: its clock is behind. Never a
+    /// "request changed": the nonce and the digest (which holds the creation
+    /// time) are what bind an answer to its request.
+    ClockSkew,
+    /// An Allow for a Deny-only prompt.
+    DenyOnly(super::device::DenyOnly),
+    /// The held request belongs to another focus.
+    WrongTag,
+}
+
+/// The skew tolerated between a device's clock and this Mac's (the Act tier's
+/// `ACT_FORWARD_SKEW`: 10 seconds).
+const DEVICE_SIGN_SKEW_MS: u64 = 10_000;
 
 /// The first word of a shell command that is not a leading `NAME=value`
 /// assignment (quotes are honoured, so a quoted value with spaces is skipped whole).
@@ -1775,6 +1841,98 @@ impl ApprovalBroker {
         }
     }
 
+    /// An accepted Act device's signed Allow once / Deny of the held
+    /// tool-permission prompt with card id `req.card_id` on `req.tag`. The
+    /// second path from a device to an allow (after the questions-only one),
+    /// and it builds the decision itself: the device names one of two values.
+    ///
+    /// Everything is decided **under the broker's lock**, from the held entry
+    /// itself, in one step with its end: the entry is the one the device saw
+    /// (nonce, the digest of the request as held now, created before the
+    /// signature), an Allow is not for a Deny-only prompt, and no one answered
+    /// first. The first answer wins; a later one is told who answered.
+    pub fn answer_from_device(&self, req: &DeviceApprove<'_>) -> DeviceApproveResult {
+        let found = {
+            let st = lock(&self.inner.state);
+            st.pending
+                .iter()
+                .find(|(id, p)| p.held && super::device::card_id(id) == req.card_id)
+                .map(|(id, _)| id.clone())
+        };
+        let Some(request_id) = found else {
+            return self.inner.device_ending_of(req.tag, req.card_id);
+        };
+        let name = sanitize_string(req.device_name);
+        let decided = self.inner.finish_with(&request_id, |p| {
+            if !p.held {
+                return Err(DeviceApproveResult::NotPending);
+            }
+            if p.ident.tag != req.tag {
+                return Err(DeviceApproveResult::WrongTag);
+            }
+            let (Some(wire), Some(input)) = (p.wire.as_ref(), p.input.as_ref()) else {
+                return Err(DeviceApproveResult::NotPending);
+            };
+            if wire.device_nonce.is_empty()
+                || wire.device_nonce.as_str() != req.nonce
+                || super::device::digest_of_request(req.device_kind, wire) != req.card_digest
+            {
+                return Err(DeviceApproveResult::RequestChanged);
+            }
+            // After the request is known to be the one signed: a phone whose
+            // clock is behind is told so, not that the request changed.
+            if req.signed_at_ms.saturating_add(DEVICE_SIGN_SKEW_MS) < wire.created_at_ms {
+                return Err(DeviceApproveResult::ClockSkew);
+            }
+            if req.decision == DeviceDecision::AllowOnce {
+                if let Some(why) = super::device::deny_only_for(req.device_kind, wire) {
+                    return Err(DeviceApproveResult::DenyOnly(why));
+                }
+            }
+            let by_window = format!("device:{name}");
+            let mut ending = match req.decision {
+                DeviceDecision::AllowOnce => Ending::allow_once(input.clone(), &by_window),
+                DeviceDecision::Deny => Ending::denied(None, false, &by_window),
+            };
+            ending.by_device = Some(name.clone());
+            ending.choice = Some(req.decision.as_str().to_owned());
+            Ok(ending)
+        });
+        match decided {
+            Err(refusal) => refusal,
+            Ok(Some(done)) => DeviceApproveResult::Applied {
+                outcome: done.outcome.as_str().to_owned(),
+            },
+            // Another answer got there between the lookup and the removal.
+            Ok(None) => self.inner.device_ending_of(req.tag, req.card_id),
+        }
+    }
+
+    /// Record an approve from a device a satellite refused (no text, ever).
+    pub fn record_device_refusal(&self, tag: &str, card_id: &str, device_id: &str, reason: &str) {
+        let mut e = Entry::new(
+            Event::DeviceApprovalRefused {
+                card_id: card_id.to_owned(),
+                device_id: device_id.to_owned(),
+                reason: reason.to_owned(),
+            },
+            Utc::now(),
+        );
+        e.tag = Some(tag.to_owned());
+        self.inner.append(e);
+    }
+
+    /// Record a change of the "Approvals from devices" switch.
+    pub fn record_device_approvals_switched(&self, enabled: bool, by: &str) {
+        self.inner.append(Entry::new(
+            Event::DeviceApprovalsSwitched {
+                enabled,
+                by: by.to_owned(),
+            },
+            Utc::now(),
+        ));
+    }
+
     /// The last endings of held requests on `tag` (at most 32 from the last 10
     /// minutes, oldest first), kept in memory only.
     pub fn recent_endings(&self, tag: &str) -> Vec<EndingSummary> {
@@ -2288,19 +2446,68 @@ impl Inner {
         }
     }
 
+    /// How the request with `card_id` on `tag` ended, as a device that came
+    /// too late is told: who answered, or that it timed out, or nothing.
+    fn device_ending_of(&self, tag: &str, card_id: &str) -> DeviceApproveResult {
+        let st = lock(&self.state);
+        let ended = st.recent.get(tag).and_then(|ring| {
+            ring.iter()
+                .rev()
+                .find(|r| super::device::card_id(&r.summary.request_id) == card_id)
+        });
+        let Some(done) = ended.map(|r| &r.summary) else {
+            return DeviceApproveResult::NotPending;
+        };
+        let choice = match done.outcome.as_str() {
+            "allowed_once" | "allowed_for_session" | "allowed_always" | "answered" => {
+                Some(DeviceDecision::AllowOnce)
+            }
+            "denied" | "denied_and_stopped" => Some(DeviceDecision::Deny),
+            _ => None,
+        };
+        if done.outcome == Outcome::TimedOut.as_str() {
+            DeviceApproveResult::TimedOut
+        } else if choice.is_some() {
+            DeviceApproveResult::AnsweredElsewhere {
+                by: done.by.clone(),
+                choice,
+            }
+        } else {
+            DeviceApproveResult::NotPending
+        }
+    }
+
     /// End a request: answer it (if the ending says to, and the session can still
     /// hear), then log the outcome. `None` if it had already ended.
     fn finish(&self, request_id: &str, ending: Ending) -> Option<Finished> {
-        let (pending, sink, held_after) = {
+        self.finish_with(request_id, |_| Ok::<Ending, Infallible>(ending))
+            .unwrap_or_else(|never| match never {})
+    }
+
+    /// [`Self::finish`], with the ending decided **under the broker's lock**,
+    /// from the pending entry that is about to be removed: `decide` may refuse
+    /// (`Err`), and then nothing ends. So a check on the request and its end
+    /// are one step: no other answer, timeout or re-issue can come between.
+    fn finish_with<E>(
+        &self,
+        request_id: &str,
+        decide: impl FnOnce(&Pending) -> Result<Ending, E>,
+    ) -> Result<Option<Finished>, E> {
+        let (pending, sink, held_after, ending) = {
             let mut st = lock(&self.state);
-            let pending = st.pending.remove(request_id)?;
+            let ending = match st.pending.get(request_id) {
+                None => return Ok(None),
+                Some(p) => decide(p)?,
+            };
+            let Some(pending) = st.pending.remove(request_id) else {
+                return Ok(None);
+            };
             // In the same critical section as the removal, so a second answer
             // that arrives while this one is being written is told what won.
             if pending.held {
                 st.remember_ended(request_id, ending.outcome.as_str());
                 // The ring too, in the same step: a racing answer must find who won.
                 let (tool, target) = pending.wire.as_ref().map(stall_subject).unwrap_or_default();
-                let answered = ending.outcome == Outcome::Answered;
                 let summary = EndingSummary {
                     request_id: request_id.to_owned(),
                     tool_use_id: pending.ident.tool_use_id.clone(),
@@ -2313,8 +2520,8 @@ impl Inner {
                     tool,
                     target,
                     outcome: ending.outcome.as_str().to_owned(),
-                    by: ending.by_device.clone().filter(|_| answered),
-                    choice: ending.choice.clone().filter(|_| answered),
+                    by: ending.by_device.clone(),
+                    choice: ending.choice.clone(),
                 };
                 st.remember_recent(&pending.ident.tag, summary);
             }
@@ -2322,7 +2529,7 @@ impl Inner {
             let sink = st
                 .session(&pending.ident.tag, pending.generation)
                 .map(|r| Arc::clone(&r.sink));
-            (pending, sink, held_after)
+            (pending, sink, held_after, ending)
         };
         let recorded = ending.outcome;
         let mut ending = ending;
@@ -2398,13 +2605,13 @@ impl Inner {
                 host: None,
             });
         }
-        Some(Finished {
+        Ok(Some(Finished {
             tag: pending.ident.tag.clone(),
             tool_use_id: pending.ident.tool_use_id.clone(),
             wrote,
             outcome,
             entry_id,
-        })
+        }))
     }
 
     /// Broadcast an approval frame, if the daemon's channel is known (nobody
@@ -3260,11 +3467,14 @@ impl Inner {
     fn hold(
         &self,
         request_id: &str,
-        wire: ApprovalRequestWire,
+        mut wire: ApprovalRequestWire,
         candidates: Vec<Candidate>,
         input: Value,
         epoch_at_check: u64,
     ) {
+        // A new nonce for every held entry, never reused: a request re-issued
+        // under the same id cannot be approved with an answer to the old one.
+        wire.device_nonce = super::wire::DeviceNonce::new(super::device::new_nonce());
         if wire_len(&wire) > MAX_FRAME_LEN - FRAME_MARGIN {
             self.finish(
                 request_id,
@@ -3504,6 +3714,7 @@ fn approval_wire(
         created_at_ms,
         deadline_at_ms: created_at_ms + timeout.as_millis() as u64,
         preview: None,
+        device_nonce: Default::default(),
     }
 }
 

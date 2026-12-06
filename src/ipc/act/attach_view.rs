@@ -37,6 +37,18 @@ pub struct ViewInput<'a> {
     pub gate_open: bool,
     /// This Mac's own name, for an answer typed on the Mac.
     pub host_name: &'a str,
+    /// Set only for an attach that asked for approval cards (`approval_cards:
+    /// true`) from a device that may be shown them: the device's kind and
+    /// where [`device_approval_gate`](crate::ipc::uplink) put the focus.
+    /// `None`: exactly the frames an older app is sent.
+    pub cards: Option<CardsInput>,
+}
+
+/// What an attach that asked for approval cards adds to the projection.
+#[derive(Debug, Clone, Copy)]
+pub struct CardsInput {
+    pub device_kind: crate::ipc::devices::DeviceKind,
+    pub gate: crate::approvals::device::ApprovalsGate,
 }
 
 /// `base64url(SHA-256(request_id))`, first 16 characters: the stall's id. The
@@ -87,6 +99,24 @@ pub fn project(input: &ViewInput<'_>) -> Vec<(String, ServerMsg)> {
         ));
     }
 
+    // Cards: only for an attach that asked, and only while the gate is open.
+    if let Some(cards) = input
+        .cards
+        .filter(|c| c.gate == crate::approvals::device::ApprovalsGate::Open)
+    {
+        for wire in input.held.iter().filter(|w| !is_answerable_question(w)) {
+            let card = crate::approvals::device::card_for(cards.device_kind, wire);
+            frames.push((
+                format!("c:{}", card.card_id),
+                ServerMsg::SessionApprovalCard {
+                    tag: tag.clone(),
+                    host: None,
+                    card,
+                },
+            ));
+        }
+    }
+
     let first = input.turns.len().saturating_sub(QUESTION_TURNS);
     for (turn_index, turn) in input.turns.iter().enumerate().skip(first) {
         for (block_index, block) in turn.blocks.iter().enumerate() {
@@ -126,6 +156,7 @@ pub fn project(input: &ViewInput<'_>) -> Vec<(String, ServerMsg)> {
             tag,
             host: None,
             open: input.gate_open,
+            approvals: input.cards.map(|c| c.gate),
         },
     ));
     frames
@@ -264,6 +295,7 @@ fn key_for(msg: &ServerMsg) -> Option<String> {
             ..
         } => Some(format!("q:{turn_id}:{block_index}")),
         ServerMsg::SessionDeviceGate { .. } => Some("gate".to_string()),
+        ServerMsg::SessionApprovalCard { card, .. } => Some(format!("c:{}", card.card_id)),
         _ => None,
     }
 }
@@ -293,6 +325,7 @@ mod tests {
                     tag: "t".into(),
                     host: None,
                     open,
+                    approvals: None,
                 },
             )
         };
@@ -300,6 +333,82 @@ mod tests {
         assert_eq!(view.changed(vec![gate(true)]).len(), 1);
         assert!(view.changed(vec![gate(true)]).is_empty());
         assert_eq!(view.changed(vec![gate(false)]).len(), 1);
+    }
+
+    #[test]
+    fn an_attach_that_did_not_ask_for_cards_is_projected_exactly_as_before() {
+        // No cards input: no card, and the gate carries no `approvals`.
+        let frames = project(&ViewInput {
+            tag: "t",
+            turns: &[],
+            held: &[held_bash(
+                "a0b1c2d3-e4f5-4a6b-8c7d-9e0f1a2b3c4d",
+                "git push",
+            )],
+            endings: &[],
+            gate_open: true,
+            host_name: "mac-a",
+            cards: None,
+        });
+        let keys: Vec<&str> = frames.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(keys.iter().all(|k| !k.starts_with("c:")), "{keys:?}");
+        let gate = frames.iter().find(|(k, _)| k == "gate").unwrap();
+        let json = serde_json::to_value(&gate.1).unwrap();
+        assert!(json.get("approvals").is_none(), "{json}");
+        assert!(
+            !serde_json::to_string(&frames.iter().map(|(_, m)| m).collect::<Vec<_>>())
+                .unwrap()
+                .contains("session_approval_card")
+        );
+    }
+
+    #[test]
+    fn a_card_is_projected_only_while_the_gate_is_open_keyed_by_its_card_id() {
+        use crate::approvals::device::ApprovalsGate;
+        let held = [held_bash(
+            "a0b1c2d3-e4f5-4a6b-8c7d-9e0f1a2b3c4d",
+            "git status",
+        )];
+        let project_with = |gate| {
+            project(&ViewInput {
+                tag: "t",
+                turns: &[],
+                held: &held,
+                endings: &[],
+                gate_open: true,
+                host_name: "mac-a",
+                cards: Some(CardsInput {
+                    device_kind: DeviceKind::Iphone,
+                    gate,
+                }),
+            })
+        };
+        let open = project_with(ApprovalsGate::Open);
+        let card_keys: Vec<_> = open.iter().filter(|(k, _)| k.starts_with("c:")).collect();
+        assert_eq!(card_keys.len(), 1);
+        assert_eq!(
+            card_keys[0].0,
+            format!(
+                "c:{}",
+                crate::approvals::device::card_id("a0b1c2d3-e4f5-4a6b-8c7d-9e0f1a2b3c4d")
+            )
+        );
+        for gate in [
+            ApprovalsGate::SwitchedOff,
+            ApprovalsGate::NotAccepted,
+            ApprovalsGate::FocusClosed,
+        ] {
+            let frames = project_with(gate);
+            assert!(frames.iter().all(|(k, _)| !k.starts_with("c:")), "{gate:?}");
+            // The gate itself is still told.
+            let json =
+                serde_json::to_value(&frames.iter().find(|(k, _)| k == "gate").unwrap().1).unwrap();
+            assert_eq!(json["approvals"], serde_json::to_value(gate).unwrap());
+        }
+        // A changed card replaces the old one under the same key.
+        let mut view = AttachView::default();
+        assert_eq!(view.changed(open.clone()).len(), open.len());
+        assert!(view.changed(open).is_empty());
     }
 
     // ── the projection: stalls, questions and the gate ───────────────────────
@@ -441,6 +550,7 @@ mod tests {
             endings,
             gate_open,
             host_name: HOST,
+            cards: None,
         }
     }
 

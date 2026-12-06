@@ -352,6 +352,7 @@ impl Draft {
             ActKind::Send => "send",
             ActKind::Stop => "stop",
             ActKind::Answer => "answer",
+            ActKind::Approve => unreachable!("approves are drafted in tests/act_approvals.rs"),
         };
         let bytes = canonical(
             kind,
@@ -393,6 +394,7 @@ impl Draft {
                     proof,
                 }
             }
+            ActKind::Approve => unreachable!("approves are drafted in tests/act_approvals.rs"),
         }
     }
 }

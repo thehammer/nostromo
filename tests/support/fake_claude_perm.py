@@ -636,6 +636,11 @@ class FakeClaude:
 
     def load_fixture(self, name):
         path = os.path.join(FIXTURE_DIR, name + ".json")
+        # A test may write fixtures of its own (FAKE_CLAUDE_FIXTURE_DIR); they
+        # are looked for first, then the committed ones.
+        own = os.environ.get("FAKE_CLAUDE_FIXTURE_DIR")
+        if own and os.path.exists(os.path.join(own, name + ".json")):
+            path = os.path.join(own, name + ".json")
         try:
             with open(path, "r", encoding="utf-8") as f:
                 fixture = json.load(f)
