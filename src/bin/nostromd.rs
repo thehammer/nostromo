@@ -379,6 +379,7 @@ async fn main() -> Result<()> {
                 .context("satellite mode is misconfigured")?,
         ),
     };
+    let is_satellite = satellite.is_some();
 
     // ── PHI repository exemption audit ────────────────────────────────────────
     // The built-in PHI list can only be loosened by an explicit, named
@@ -478,6 +479,8 @@ async fn main() -> Result<()> {
     if let Some(warning) = config.ws_addr_warning() {
         warn!("{warning}");
     }
+    // The device registry, when this primary serves one (keep-awake reads it).
+    let mut device_registry: Option<Arc<nostromo::ipc::devices::DeviceRegistry>> = None;
     match config.ws_listen_addr() {
         // A satellite has no registry to serve: its uplink goes out, and its
         // local clients' device verbs are relayed to the primary.
@@ -497,6 +500,7 @@ async fn main() -> Result<()> {
             {
                 Ok(setup) => {
                     info!(addr = %setup.bound, pair_host = %setup.pair_host, "IPC WebSocket listener bound");
+                    device_registry = Some(Arc::clone(setup.hub.registry()));
                     if let Some(warning) = config.plaintext_transport_warning(setup.bound) {
                         warn!("{warning}");
                     }
@@ -808,6 +812,46 @@ async fn main() -> Result<()> {
             watched_series_rx,
         ),
     };
+    // ── Keep-awake (macOS): hold a no-idle-system-sleep assertion while a paired
+    // device could need this Mac. `NoPower` (never asserts) off macOS, in the QA
+    // daemon, and with NOSTROMO_KEEP_AWAKE=off; no value can force it on.
+    let keep_awake = {
+        let force_off = std::env::var("NOSTROMO_KEEP_AWAKE").is_ok_and(|v| v == "off");
+        if force_off {
+            info!("NOSTROMO_KEEP_AWAKE=off: keep-awake never asserts");
+        }
+        #[cfg(target_os = "macos")]
+        let platform: Box<dyn nostromo::data::keep_awake::platform::PowerPlatform> =
+            if qa_mode || force_off {
+                Box::new(nostromo::data::keep_awake::platform::NoPower)
+            } else {
+                Box::new(nostromo::data::keep_awake::macos::MacPower::new())
+            };
+        #[cfg(not(target_os = "macos"))]
+        let platform: Box<dyn nostromo::data::keep_awake::platform::PowerPlatform> =
+            Box::new(nostromo::data::keep_awake::platform::NoPower);
+        let paired: Box<dyn Fn() -> bool + Send + Sync> = if is_satellite {
+            let uplink = config.uplink.clone();
+            Box::new(move || nostromo::data::keep_awake::satellite_paired(uplink.as_ref()))
+        } else {
+            let registry = device_registry.clone();
+            Box::new(move || nostromo::data::keep_awake::primary_paired(registry.as_deref()))
+        };
+        let handle = nostromo::data::keep_awake::spawn(nostromo::data::keep_awake::Deps {
+            platform,
+            enabled: config.keep_awake.enabled,
+            config_path: nostromo::config::default_config_path().context("locating config.toml")?,
+            paired,
+            broadcast_tx: broadcast_tx.clone(),
+            epoch_rx: device_registry.as_ref().map(|r| r.subscribe_epoch()),
+            timing: Default::default(),
+        });
+        session_mgr
+            .lock()
+            .unwrap()
+            .configure_keep_awake(handle.clone());
+        handle
+    };
     // Feed the monitor the series the subscriptions name, only while it runs.
     // Another daemon component (the Stand-up tab's reader) takes a clone of
     // `subscriptions_rx` and calls `calendar_series_for(focus_tag)`: there is
@@ -939,7 +983,7 @@ async fn main() -> Result<()> {
                 terminals: nostromo::terminal::TerminalAgentApi::new(Arc::clone(&terminals)),
                 pane_policy: pane_policy.clone(),
             };
-            let state = McpSharedState::for_daemon_with_sources(
+            let mut state = McpSharedState::for_daemon_with_sources(
                 backend,
                 nostromo::mcp::DaemonSources {
                     perri_queue_rx: perri_queue_rx_for_mcp,
@@ -954,6 +998,8 @@ async fn main() -> Result<()> {
                     enabled_agents,
                 },
             );
+
+            state.keep_awake = Some(keep_awake.clone());
 
             // The session manager reads the same bridge registry the MCP server
             // writes, so session lists and attaches can report "tools offline".
@@ -1133,6 +1179,9 @@ async fn main() -> Result<()> {
     }
 
     info!("nostromd shutting down; killing all sessions");
+
+    // Release the power assertion first (the OS drops it at process exit anyway).
+    keep_awake.release_now().await;
 
     // Kill all child processes cleanly before exiting.
     {
