@@ -558,6 +558,20 @@ async fn main() -> Result<()> {
         }
     };
 
+    // ── Approvals from devices ────────────────────────────────────────────────
+    // Off unless `[devices] approvals_from_devices = true`; only the Mac app's
+    // switch (with the operator nonce) changes it while the daemon runs.
+    server.device_approvals().configure(
+        config.devices.approvals_from_devices,
+        nostromo::config::default_config_path().ok(),
+    );
+    if config.devices.approvals_from_devices {
+        info!("approvals from devices are ON (config.toml)");
+        if let Some(broker) = session_mgr.lock().unwrap().approvals() {
+            broker.record_device_approvals_switched(true, "config");
+        }
+    }
+
     // ── Satellite uplink ──────────────────────────────────────────────────────
     if let Some(setup) = satellite {
         info!(host = %setup.host, egress = ?setup.uplink.egress, "satellite mode: dialing the primary");

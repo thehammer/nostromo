@@ -352,6 +352,31 @@ pub fn valid_host_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+/// `[devices]` in `config.toml`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DevicesConfig {
+    /// `approvals_from_devices`: an accepted Act device may Allow once / Deny a
+    /// held tool-permission prompt on this Mac. Off unless it is exactly
+    /// `true`; any other value warns and stays off. The Mac app's Settings
+    /// switch is the person-only way to change it while the daemon runs.
+    #[serde(deserialize_with = "lenient_false")]
+    pub approvals_from_devices: bool,
+}
+
+/// A bool that is `false` for anything else (with a warning that names the key
+/// only, never the value).
+fn lenient_false<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    let value = toml::Value::deserialize(d)?;
+    Ok(match value {
+        toml::Value::Boolean(b) => b,
+        _ => {
+            tracing::warn!("[devices] approvals_from_devices must be true or false: staying off");
+            false
+        }
+    })
+}
+
 /// Top-level config struct.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -538,6 +563,9 @@ pub struct Config {
     /// can set one).
     pub qa: QaConfig,
 
+    /// `[devices]`: what a paired device may do on this Mac beyond reading.
+    pub devices: DevicesConfig,
+
     /// `[keep_awake]`: keep this Mac awake for paired devices while its
     /// displays sleep. macOS only; the Mac app's Settings writes this key.
     /// See `docs/keep-awake.md`.
@@ -658,6 +686,7 @@ impl Default for Config {
             jira_credentials_path: None,
             terminal: TerminalConfig::default(),
             qa: QaConfig::default(),
+            devices: DevicesConfig::default(),
             keep_awake: KeepAwakeConfig::default(),
         }
     }
@@ -2265,6 +2294,33 @@ mod phi_exemption_tests {
         assert_eq!(of("uplink").exempted, [AP]);
         assert_eq!(of("push").exempted, [RM]);
         assert!(parse("").phi_exemptions().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod devices_tests {
+    use super::*;
+
+    fn devices(s: &str) -> DevicesConfig {
+        toml::from_str::<Config>(s).unwrap().devices
+    }
+
+    #[test]
+    fn approvals_from_devices_is_off_unless_it_is_exactly_true() {
+        assert!(!DevicesConfig::default().approvals_from_devices);
+        assert!(!devices("").approvals_from_devices, "an absent key");
+        assert!(!devices("[devices]\n").approvals_from_devices);
+        assert!(devices("[devices]\napprovals_from_devices = true\n").approvals_from_devices);
+        assert!(!devices("[devices]\napprovals_from_devices = false\n").approvals_from_devices);
+        // A bad value warns and stays off; the rest of the file still loads.
+        for bad in ["\"yes\"", "1", "[true]", "{ a = 1 }"] {
+            let cfg =
+                toml::from_str::<Config>(&format!("[devices]\napprovals_from_devices = {bad}\n"));
+            assert!(
+                cfg.is_ok_and(|c| !c.devices.approvals_from_devices),
+                "{bad}"
+            );
+        }
     }
 }
 

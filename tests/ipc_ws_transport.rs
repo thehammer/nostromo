@@ -952,6 +952,7 @@ async fn queued_messages_merge_with_a_device_attached(device_caps: &[&str]) {
         .send(&ClientMsg::SessionAttach {
             tag: "cody-1".into(),
             host: None,
+            approval_cards: false,
         })
         .await;
     local.sync().await;
@@ -962,6 +963,7 @@ async fn queued_messages_merge_with_a_device_attached(device_caps: &[&str]) {
         .send(&ClientMsg::SessionAttach {
             tag: "cody-1".into(),
             host: None,
+            approval_cards: false,
         })
         .await;
     device.sync().await;

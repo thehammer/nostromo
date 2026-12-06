@@ -182,6 +182,11 @@ satellite pins the key it accepted and records who accepted it (`user@host`).
 `nostromo device list` shows a TIER column (`watch`, `pending`,
 `act 4F2A 91C3 7B10 E5D2`: the key's fingerprint, never the key).
 
+**Approving tool prompts from a phone** is a separate, per-Mac switch ("Approvals
+from devices", off by default): an accepted Act phone sees a held tool-permission
+prompt in full and answers it with a signed **Allow once** or **Deny**. See
+[docs/device-approvals.md](docs/device-approvals.md).
+
 **Compare the fingerprint.** On the satellite's accept screen the human compares
 the fingerprint with the one the phone shows (16 hex digits, 64 bits of the key's
 SHA-256). It is the only defence against a hostile network, a compromised

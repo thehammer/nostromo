@@ -1,0 +1,80 @@
+{
+  "answered": {
+    "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+    "at_ms": 1733400002000,
+    "by": "Rivera iPhone",
+    "choice": "allow_once",
+    "host": "kobe",
+    "reason": null,
+    "server_time_ms": 1733400002050,
+    "state": "answered",
+    "type": "device_act_result"
+  },
+  "answered_elsewhere_by_a_device": {
+    "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+    "at_ms": 1733400002000,
+    "by": "Second iPad",
+    "choice": "allow_once",
+    "host": "kobe",
+    "reason": null,
+    "server_time_ms": 1733400002050,
+    "state": "answered_elsewhere",
+    "type": "device_act_result"
+  },
+  "answered_elsewhere_by_the_mac": {
+    "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+    "at_ms": 1733400002000,
+    "by": "kobe",
+    "choice": "deny",
+    "host": "kobe",
+    "reason": null,
+    "server_time_ms": 1733400002050,
+    "state": "answered_elsewhere",
+    "type": "device_act_result"
+  },
+  "approvals_off": {
+    "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+    "at_ms": 1733400002000,
+    "host": "kobe",
+    "reason": "approvals_off",
+    "server_time_ms": 1733400002050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "deny_only": {
+    "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+    "at_ms": 1733400002000,
+    "host": "kobe",
+    "reason": "deny_only",
+    "server_time_ms": 1733400002050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "not_pending": {
+    "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+    "at_ms": 1733400002000,
+    "host": "kobe",
+    "reason": "not_pending",
+    "server_time_ms": 1733400002050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "request_changed": {
+    "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+    "at_ms": 1733400002000,
+    "host": "kobe",
+    "reason": "request_changed",
+    "server_time_ms": 1733400002050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "timed_out": {
+    "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+    "at_ms": 1733400002000,
+    "host": "kobe",
+    "reason": "timed_out",
+    "server_time_ms": 1733400002050,
+    "state": "refused",
+    "type": "device_act_result"
+  }
+}

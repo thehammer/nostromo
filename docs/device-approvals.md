@@ -1,0 +1,184 @@
+# Approvals from devices
+
+An accepted **Act** phone or iPad can see a tool-permission prompt a session on a personal Mac is holding, in full,
+and answer it with a signed **Allow once** or **Deny**. An Allow from a phone is code execution on that Mac, so this
+page is the contract: the rule, the wire, the gate order, the Deny-only table, the digest and the threats.
+(The operator reversed the old rule D2 on 2026-12-05. Until then no device could answer a tool prompt.)
+
+Daemon only (slice 1a). The Mac app's switch and "Allowed from <device>" text are slice 1b; the phone's card and
+signing are slice 1c. The operator-facing parts of Act (grant, accept, activity) are in the
+[README](../README.md#act-tier-letting-a-phone-send-to-sessions-grant-only) and [device-activity.md](device-activity.md).
+
+## The rule
+
+* **Which prompts.** Only in a focus the device can already send to: Act tier, accepted on that Mac under its
+  current key, personal egress, transcripts shared, not sensitive, not protected, the per-focus device switch on,
+  not network-steered. On top of that the Mac's **"Approvals from devices"** switch must be on: `[devices]
+  approvals_from_devices = true` in `config.toml`, **off by default**. Only a human at that Mac turns it on: the
+  Mac app's click (the operator nonce) or a hand edit (which applies on the next start, like every config key).
+* **Answers.** `allow_once` and `deny`, nothing else. Never "this session", "always allow", Deny with a note, Deny and
+  stop or a batch answer. The verb has no field that could carry one, and an answer that is not one of the two
+  decodes `unknown` and is refused `malformed` before the signature is looked at.
+* **Protected repositories are never answerable.** Protected means protected **on that Mac after
+  `phi_repos_exempt`** (`PhiScope::tag_is_shareable`): the built-in names plus `phi_repos`, minus the exemptions.
+* **Binding.** The signature covers the request (card id), a digest of the exact text shown, the answer and a nonce.
+  A changed, replaced or re-issued prompt cannot be approved. An answer not delivered within **60 s** of signing
+  expires. First answer wins between the Mac and a device (and between devices); the loser is told who answered.
+* **Audit with closed facts.** No command text in Device activity or in any log line. The approvals audit (local, it
+  already holds tool inputs) names the device as `by_window = "device:<name>"`.
+
+## The wire
+
+Every new enum has `#[serde(other)] Unknown`. The committed fixtures are `tests/fixtures/act/` (built by
+`tests/act_approvals_golden.rs`); parts 1b and 1c decode them.
+
+* **Opt in:** `session_attach` gains `approval_cards: bool` (omitted when false). Only an attach that sets it can be
+  sent cards or the approvals gate; an older app sees exactly what it saw.
+* **Gate:** `session_device_gate` gains `approvals`: `open`, `switched_off`, `not_accepted`, or
+  `focus_closed`. (A focus the primary itself hosts gets no card: devices never act on it. There is no gate value for
+  it.)
+* **Card:** `session_approval_card { tag, host, card }` (satellite, over the routed attach, to that one device). The
+  card holds the exact `display` and, for Bash, `extras` (`[{name, value}]`, sorted by name: every Bash input field
+  other than `command` and the model's own `description` label, such as `timeout` and `run_in_background`; values
+  as text; empty for every other tool), never the raw `input`, `options`, session-rule candidates, repository root,
+  environment values, the reason's rule text or the persisted rules. It is re-sent (same card id, nonce and digest)
+  when its preview counts arrive, and it ends with the existing `session_approval_stall` for the same `stall_id`.
+* **Answer:** `device_act_approve { host, tag, card_id, card_digest, nonce, answer, proof }`, signed with kind
+  `"approve"` over the usual canonical bytes; the body hash is over `"{card_id}\n{card_digest}\n{answer}\n{nonce}"`.
+  The result is the existing `device_act_result`: `answered` (`choice`, `by`), `answered_elsewhere` (`by` is the Mac's
+  host name or the other device's name) or `refused` with a closed `reason`.
+* **New refusals:** `approvals_off`, `request_changed`, `timed_out`, `deny_only`, `not_pending`; a phone clock more than
+  10 s behind the card's creation is the existing `clock_skew`.
+* **`deny_only` kinds on the card:** `too_long`, `hidden_characters`, `secret`, `settings_write` (new in the Perri
+  round), `stays_on_host`, `remote_command`, plus `unknown` for a kind a newer daemon adds.
+* **Switch (operator app only):** `device_approvals_set { request_id, enabled, operator_nonce }`,
+  `device_approvals_get { request_id }`, answered and broadcast to the operator app's connections as
+  `device_approvals_state { request_id, enabled?, error }` (`not_operator_app`, `save_failed`); `enabled` is **omitted**
+  on a `not_operator_app` refusal, so a plain local peer is not told whether the switch is on. Feature flag
+  `device_approvals_v1`, advertised to local peers only.
+* **Device activity:** `approved_request` and `denied_request`; a refused approve is `refused_action` with its
+  reason. The approvals audit adds `device_approval_refused { tag, card_id, device_id, reason }` and
+  `device_approvals_switched { enabled, by: operator_app | config }`.
+
+## Who is sent a card, and who may answer
+
+`device_approval_gate(relay, forwarder, tag, device_id)` in `src/ipc/uplink.rs` is the one function both card
+emission and the executor use, so a card is shown exactly when an answer would be taken. In order:
+
+1. this satellite is personal;
+2. the switch is on, else `switched_off`;
+3. the device is accepted here now under its current key, else `not_accepted`;
+4. `Forwarder::attach_allowed(tag)` (shares transcripts, not protected after `phi_repos_exempt`, not sensitive).
+   **This is the one line that changes when session sharing lands** (if sharing adds its own predicate instead, call
+   that here);
+5. the per-focus device switch is open;
+6. the focus is not network-steered.
+
+Steps 4 to 6 failing is `focus_closed`. The primary delivers a card (and a gate that carries `approvals`) only to a
+live attach that asked for cards, from a paired device that holds Act now and that the host's last report accepts,
+from a personal host, and only if the card passes `card_safe`; otherwise the frame is dropped and counted
+(`ReplyDrop::ApprovalCard`). `session_approval_card` is its own `ServerClass::ActCard`: `may_receive` answers false for
+every `PeerTrust`, so no broadcast, subscription, replay or snapshot path carries it. It is never published on an
+uplink.
+
+## Checks on an answer, in order
+
+Primary (`act/primary.rs`): `not_act`, `host_unreachable`, `egress_metadata`, `not_accepted`, shape (`card_id` 43,
+`card_digest` 43, `nonce` 22 base64url characters, a known `answer`, an action id: else `malformed`), `bad_proof`,
+freshness (60 s, 10 s ahead), rate limits (an approve spends the hourly allowance, not the 2 s message bucket).
+
+Satellite (`act/executor.rs`), again, on its own clock and record: personal; shape; accepted (`not_accepted`,
+`revoked`); the signature over **this satellite's own host name** against the pinned key; an action id already seen
+answers its recorded state; freshness at 60 s; rate limits; the approvals gate (`approvals_off`, `not_accepted`,
+`focus_closed`); a durable `received` record; then `ApprovalBroker::answer_from_device`, which decides the rest
+atomically under the broker's lock, from the held entry itself:
+
+* no held request with that card id: the recent-endings ring says `answered_elsewhere` (with who and what),
+  `timed_out`, or `not_pending`;
+* held, but the nonce differs or the digest of the **currently held** request differs: `request_changed`;
+* the signature is dated more than 10 s before the request was created (the phone's clock is behind): `clock_skew`
+  (never `request_changed`; the nonce and the digest, which holds `created_at_ms`, are what bind an answer);
+* an Allow for a Deny-only prompt: `deny_only`;
+* otherwise the broker resolves it with its own Allow-once or Deny (a device never supplies a decision kind), writes
+  the audit with `by_window = "device:<name>"`, and broadcasts `approval_resolved` with `by_device`.
+
+The nonce is 16 random bytes made when a request is first held and never reused; a re-issued request is a new held
+entry with a new nonce. The Mac's own answer to a request a device already answered gets the existing
+`AlreadyResolved`.
+
+## Deny-only
+
+Deny is always allowed (it fails safe and unblocks the session). An Allow is refused `deny_only`, and the card says
+why, for (precedence in this order, `src/approvals/device.rs`):
+
+| Reason | When |
+|---|---|
+| `too_long` | over 4,000 Unicode scalars (newlines not counted) or 80 lines, **measured on the request itself** (for Bash the command; for every other tool all the strings in its input) and on the display; also whenever the display is not the exact rebuild of the request's input, is the placeholder for a command over 32 KiB, or is `unparsed` (a command the tokenizer cannot read whole). No text is sent: `text_omitted` is true |
+| `hidden_characters` | direction controls, zero-width and other format characters, control characters except `\n` and `\t`, unusual spaces (U+00A0, U+2000-200A, U+3000...), in the text or in an extra |
+| `secret` | the chat redactor would change the text, an extra or the working folder; the card carries the **redacted** text |
+| `settings_write` | the **target** is Claude's or Nostromo's own configuration, whatever reason Claude Code gave (also a `settings_write` reason): a Write, Edit, MultiEdit or NotebookEdit whose path (normalised: `~`, `$HOME`, relative to the session's cwd, `.` and `..` resolved lexically, case-insensitive) has a `.claude` or `.nostromo` component, or is `~/.claude.json`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.mcp.json`, or Nostromo's `config.toml`; for Bash, any command that names such a path at all (also in a redirection, `tee`, `cp`, `mv`, `sed -i`, `install`, `ln`, a quote-split name, or a glob that could match one), or that runs from inside such a folder. One Allow here could write an allow-everything rule, so it never leaves the Mac |
+| `stays_on_host` | a safety-check prompt, `dangerouslyDisableSandbox` set on a Bash command, or a tool that needs Claude Code's own interface (`ExitPlanMode`, any `AskUserQuestion` that reaches here) |
+| `remote_command` | a remote or production command (see the table below) |
+
+### The remote-command rule is best effort
+
+`remote_command` reads the command with a tokenizer and a few patterns. It closes the cheap dodges; it cannot close
+every one. **The operator's review of the exact text on the card is the control**, not this list.
+
+| Caught (Deny-only) | Not caught (the operator must read it) |
+|---|---|
+| any word, nested commands included, whose basename is `ssh scp sftp mosh kubectl aws session-manager-plugin tmux gcloud terraform terragrunt tofu opentofu helm az` | a remote tool under another name (a renamed or wrapped binary, an alias, a script that calls one) |
+| the production-shell guard's markers, after joining line continuations; an MCP `remote_shell` tool | a script file or Makefile target that does the remote call |
+| a word in command position that starts with `$` or a backtick (`$PROG host`, `$(which ssh) host`) | a command word built from several pieces the tokenizer reads as plain text |
+| an interpreter with inline code: `python`/`python3.x` `-c`, `perl -e/-E/-pe`, `ruby -e`, `node -e/--eval/-p`, `php -r`, `osascript -e` | an interpreter running a file that does the remote call, `python -m` with a remote module, other interpreters (`lua -e`, `awk` system calls...) |
+| a pipe into a shell (`\| sh`, `\| sudo bash -s`, `\|& zsh`) and `base64 -d ... \|` | other decoders into a shell (`xxd -r`, `openssl enc -d`) |
+| an `AWS_*`, `AZURE_*`, `GOOGLE_*`, `GCLOUD_*`, `CLOUDSDK_*`, `KUBECONFIG`, `KUBE_*`, `TF_*`, `SSH_*` or `DOCKER_HOST` assignment anywhere in the command (so `AWS_PROFILE=prod ls`, `export KUBECONFIG=x`, `env AWS_...=x cmd`) | credentials passed through a file the command only reads |
+| a command the tokenizer cannot read whole (`too_long`, with no text sent) | |
+
+The `settings_write` Bash rule is best effort in the same way: a path assembled in a variable
+(`d=.cla; d=${d}ude; echo x > $d/settings.json`) is not seen. The card shows the exact text, and the Mac's own
+guards still apply.
+
+A watch row will show less than a phone does; slice 1 has no watch cards, and `deny_only_for` for a watch device
+returns `too_long` for everything.
+
+## The card digest
+
+`card_digest` = base64url (no padding) of SHA-256 of these UTF-8 bytes:
+
+```
+nostromo-approval-card/1\n
+{card_id}\n{nonce}\n{created_at_ms}\n{tool_name}\n
+{byte_len(cwd)}:{cwd}\n                      (cwd "" and length 0 when absent)
+{text_omitted ? 1 : 0}\n
+{line_count}\n
+then for each display line, in order:
+{kind}\t{cont ? 1 : 0}\t{byte_len(orig)}:{orig}\n
+then {extra_count}\n
+then for each extra, in name order:
+{byte_len(name)}:{name}\t{byte_len(value)}:{value}\n
+```
+
+`orig` is the line's segments with every `invisible` segment put back as its code point (the display's own
+`original_text`), for every line. A card with no extras ends with `0\n`. The preview is **not** in the digest: its counts change while counting. The phone
+hashes what it rendered and never echoes the daemon's digest. The vectors are `approval-card-digest-*.json`.
+
+## Threat notes
+
+* The phone to primary hop is plain `ws://` with a bearer token (D8). A party that can read LAN traffic can read a
+  card, as it can read transcripts today. It **cannot** forge an Allow: the satellite checks the Secure Enclave
+  signature against the key it pinned when its human accepted the device. Per-Allow Face ID is enforced by the phone
+  app; the Mac cannot verify it beyond the key's own `.userPresence` policy.
+* The satellite trusts the primary's `device_id` on a routed attach only to decide whether to **show** a card (a
+  read). An answer is always verified by signature on the satellite.
+* The switch lives in `config.toml`, which a local agent with file access could edit. That takes effect only after a
+  daemon restart, like every config key. The Mac app's switch is the person-only way to change it live (it writes the
+  file first and applies the change only if the write worked).
+* A routed attach has always been sent a focus's tool calls in its transcript (the chat-redacted `session_turn*`
+  frames). A card adds the full approval view, not the first sight of the command.
+
+## Install order
+
+Install the daemon on the primary (Tokyo) and on the satellites (Kobe, Sendai). With the switch **off** nothing
+changes. An older app never sets `approval_cards` and sees what it saw; an older primary does not pass the flag on,
+so a newer satellite sends it no card; an older satellite refuses the new verb.

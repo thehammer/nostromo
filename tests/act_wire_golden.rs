@@ -926,6 +926,25 @@ async fn no_golden_file_carries_a_credential_or_private_key() {
     }
 }
 
+/// The device-approvals fixtures `tests/act_approvals_golden.rs` commits here.
+const APPROVAL_FIXTURES: &[&str] = &[
+    "approval-card-digest-plain-bash.json",
+    "approval-card-digest-heredoc.json",
+    "approval-card-digest-bash-extras.json",
+    "approval-card-digest-edit.json",
+    "approval-card-digest-rlo.json",
+    "approval-card-digest-non-ascii.json",
+    "approval-card-digest-text-omitted.json",
+    "client-device-act-approve.json",
+    "approve-signed-bytes.json",
+    "server-session-approval-card.json",
+    "server-session-device-gate-approvals.json",
+    "server-device-approvals-state.json",
+    "client-device-approvals-set.json",
+    "server-device-act-result-approve.json",
+    "server-approval-resolved-by-device.json",
+];
+
 #[tokio::test]
 async fn the_fixture_directory_holds_exactly_the_files_built_here() {
     let f = fixtures().await;
@@ -937,6 +956,8 @@ async fn the_fixture_directory_holds_exactly_the_files_built_here() {
         .chain(f.future.iter().map(|(n, _)| n.to_string()))
         // Built by `the_device_activity_vocabulary_matches_the_committed_file`.
         .chain(["activity-vocabulary.json".to_string()])
+        // Built by `tests/act_approvals_golden.rs`.
+        .chain(APPROVAL_FIXTURES.iter().map(|s| s.to_string()))
         .collect();
     want.sort();
     let mut have: Vec<String> = std::fs::read_dir(dir())
@@ -1998,6 +2019,7 @@ mod slice2 {
                     endings: &[],
                     gate_open: true,
                     host_name: HOST,
+                    cards: None,
                 }),
                 &is_stall,
             );
@@ -2012,6 +2034,7 @@ mod slice2 {
                     )],
                     gate_open: true,
                     host_name: HOST,
+                    cards: None,
                 }),
                 &is_stall,
             );
@@ -2023,6 +2046,7 @@ mod slice2 {
                     endings: &[ended("b1c2d3e4-f5a6-4b7c-9d8e-0f1a2b3c4d5e", "denied")],
                     gate_open: true,
                     host_name: HOST,
+                    cards: None,
                 }),
                 &is_stall,
             );
@@ -2042,6 +2066,7 @@ mod slice2 {
                     endings: &[],
                     gate_open: true,
                     host_name: HOST,
+                    cards: None,
                 }),
                 &is_question,
             );
@@ -2064,6 +2089,7 @@ mod slice2 {
                     endings: &[answered_by_phone],
                     gate_open: true,
                     host_name: HOST,
+                    cards: None,
                 }),
                 &is_question,
             );
@@ -2077,6 +2103,7 @@ mod slice2 {
                     endings: &[],
                     gate_open: false,
                     host_name: HOST,
+                    cards: None,
                 }),
                 &is_gate,
             );
@@ -2437,6 +2464,11 @@ fn the_device_activity_vocabulary_matches_the_committed_file() {
         ActRefusal::SessionEnded,
         ActRefusal::MayHaveReached,
         ActRefusal::Malformed,
+        ActRefusal::ApprovalsOff,
+        ActRefusal::RequestChanged,
+        ActRefusal::TimedOut,
+        ActRefusal::DenyOnly,
+        ActRefusal::NotPending,
         ActRefusal::Unknown,
     ];
     // The names the daemon writes are serde's, not the ones above: check they agree.
@@ -2446,11 +2478,24 @@ fn the_device_activity_vocabulary_matches_the_committed_file() {
     for r in refusals {
         assert_eq!(serde_json::to_value(r).unwrap(), json!(r.as_str()));
     }
+    let kinds: Vec<serde_json::Value> = [
+        nostromo::ipc::act::ActivityKind::SentMessage,
+        nostromo::ipc::act::ActivityKind::StoppedTurn,
+        nostromo::ipc::act::ActivityKind::AnsweredQuestion,
+        nostromo::ipc::act::ActivityKind::ApprovedRequest,
+        nostromo::ipc::act::ActivityKind::DeniedRequest,
+        nostromo::ipc::act::ActivityKind::RefusedAction,
+        nostromo::ipc::act::ActivityKind::Status,
+    ]
+    .iter()
+    .map(|k| serde_json::to_value(k).unwrap())
+    .collect();
     check(
         "activity-vocabulary.json",
         &json!({
             "results": states.iter().map(|s| state_name(*s)).collect::<Vec<_>>(),
             "reasons": refusals.iter().map(|r| r.as_str()).collect::<Vec<_>>(),
+            "kinds": kinds,
         }),
     );
 }

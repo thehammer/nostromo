@@ -30,6 +30,7 @@ pub mod client;
 pub mod codec;
 mod control_scan;
 pub mod decisions;
+pub mod device_approvals;
 pub mod device_hub;
 pub mod devices;
 pub mod drawn_reports;
@@ -51,6 +52,8 @@ pub mod stream_json;
 pub mod task_output;
 pub mod tasks;
 pub mod uplink;
+#[cfg(test)]
+mod uplink_gate_tests;
 pub mod uplink_redact;
 pub mod uplink_wire;
 pub mod ws;

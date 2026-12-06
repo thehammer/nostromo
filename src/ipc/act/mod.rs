@@ -15,6 +15,8 @@ pub mod executor;
 #[cfg(test)]
 mod executor_answer_tests;
 #[cfg(test)]
+mod executor_approve_tests;
+#[cfg(test)]
 mod executor_tests;
 pub mod primary;
 #[cfg(test)]
@@ -34,6 +36,9 @@ pub const FEATURE_ACT: &str = "act";
 pub const ACT_RAISE_TTL: Duration = Duration::from_secs(10 * 60);
 /// How old a signed action may be when a satellite checks it (slice 2).
 pub const ACT_EXPIRY: Duration = Duration::from_secs(120);
+/// How old a signed **approve** may be: an answer not delivered within a
+/// minute of signing expires (the other verbs keep [`ACT_EXPIRY`]).
+pub const ACT_APPROVAL_EXPIRY: Duration = Duration::from_secs(60);
 /// How far in the future a signed action's timestamp may be (slice 2).
 pub const ACT_FORWARD_SKEW: Duration = Duration::from_secs(10);
 /// The longest text a device may send, in Unicode scalar values (slice 2).
@@ -257,6 +262,16 @@ pub enum ActRefusal {
     /// says "It may have reached <host>. Check there before sending again."
     MayHaveReached,
     Malformed,
+    /// The Mac's "Approvals from devices" switch is off.
+    ApprovalsOff,
+    /// The card id is held but its nonce or digest differ, or it was re-issued.
+    RequestChanged,
+    /// The request ended by the Mac's 15-minute timeout.
+    TimedOut,
+    /// An Allow for a Deny-only card.
+    DenyOnly,
+    /// No such request is held or recently ended on this Mac.
+    NotPending,
     #[serde(other)]
     Unknown,
 }
@@ -282,6 +297,11 @@ impl ActRefusal {
             ActRefusal::SessionEnded => "session_ended",
             ActRefusal::MayHaveReached => "may_have_reached",
             ActRefusal::Malformed => "malformed",
+            ActRefusal::ApprovalsOff => "approvals_off",
+            ActRefusal::RequestChanged => "request_changed",
+            ActRefusal::TimedOut => "timed_out",
+            ActRefusal::DenyOnly => "deny_only",
+            ActRefusal::NotPending => "not_pending",
             ActRefusal::Unknown => "unknown",
         }
     }
@@ -294,6 +314,7 @@ pub enum ActKind {
     Send,
     Stop,
     Answer,
+    Approve,
 }
 
 impl ActKind {
@@ -302,6 +323,7 @@ impl ActKind {
             ActKind::Send => "send",
             ActKind::Stop => "stop",
             ActKind::Answer => "answer",
+            ActKind::Approve => "approve",
         }
     }
 }
@@ -313,6 +335,10 @@ pub enum ActivityKind {
     SentMessage,
     StoppedTurn,
     AnsweredQuestion,
+    /// A held tool-permission prompt a device allowed once.
+    ApprovedRequest,
+    /// A held tool-permission prompt a device denied.
+    DeniedRequest,
     RefusedAction,
     Status,
 }

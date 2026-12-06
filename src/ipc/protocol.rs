@@ -1193,6 +1193,12 @@ pub const FEATURE_TERMINAL_STAGING_ONLY: &str = "terminal_staging_only_v1";
 /// frames, for the verified Mac app only.
 pub const FEATURE_RUN_COMMAND: &str = "run_command_v1";
 
+/// The daemon takes `device_approvals_get` / `device_approvals_set` and sends
+/// `device_approvals_state`: the Mac's "Approvals from devices" switch (verified
+/// Mac app only; `docs/device-approvals.md`). The Mac shows its switch only when
+/// this is present; an older daemon would not know the frames.
+pub const FEATURE_DEVICE_APPROVALS: &str = "device_approvals_v1";
+
 /// An agent offers a local command (`nostromo.offer_command`) the operator runs
 /// with one click on this Mac (`docs/terminal.md`, "Offered commands"): the
 /// `command_offers` frame and `command_offers_set_enabled`, for the verified Mac
@@ -1901,6 +1907,39 @@ pub struct RunInfoWire {
     pub output: RunOutputWire,
 }
 
+/// What a device answers a held tool-permission prompt. Two values only:
+/// never "this session", "always", a note or a stop (those decode `unknown`,
+/// which every check refuses as `malformed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceApproveAnswer {
+    AllowOnce,
+    Deny,
+    #[serde(other)]
+    Unknown,
+}
+
+impl DeviceApproveAnswer {
+    /// The wire name, as it is in the signed body.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AllowOnce => "allow_once",
+            Self::Deny => "deny",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Why `device_approvals_state` carries no new state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceApprovalsError {
+    NotOperatorApp,
+    SaveFailed,
+    #[serde(other)]
+    Unknown,
+}
+
 /// Messages sent from a TUI client to the daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -2064,6 +2103,12 @@ pub enum ClientMsg {
         /// The satellite to ask; absent is this daemon.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
+        /// An Act device that can show and answer a held tool-permission
+        /// prompt asks for its cards and the approvals gate. Only an attach
+        /// with this set can receive either; an older app never sets it and
+        /// sees exactly what it saw before.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        approval_cards: bool,
     },
 
     /// Stop receiving deltas for a session without stopping the child.
@@ -3115,6 +3160,35 @@ pub enum ClientMsg {
         option_index: u32,
         option_label: String,
         proof: crate::ipc::act::ActProof,
+    },
+    /// An Act device's Allow once / Deny of a held tool-permission prompt on
+    /// `host` (kind `approve`; body = `"{card_id}\n{card_digest}\n{answer}\n{nonce}"`).
+    /// Signed over the request, the digest of the exact text shown, the answer
+    /// and a nonce. Handled by the act pre-dispatch hook for a `Paired` peer
+    /// only; checked on the primary, then again by the satellite.
+    DeviceActApprove {
+        host: String,
+        tag: String,
+        /// base64url(SHA-256(request id)), 43 characters.
+        card_id: String,
+        /// The card's digest (43 characters), as the device computed it.
+        card_digest: String,
+        /// The card's nonce (22 characters).
+        nonce: String,
+        answer: DeviceApproveAnswer,
+        proof: crate::ipc::act::ActProof,
+    },
+    /// The Mac's "Approvals from devices" switch (operator app only, with the
+    /// connection's nonce). Answered `DeviceApprovalsState`.
+    DeviceApprovalsSet {
+        request_id: String,
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
+    /// Ask for the switch's state (operator app only). Answered `DeviceApprovalsState`.
+    DeviceApprovalsGet {
+        request_id: String,
     },
     /// The Mac switches device messages on or off for focus `tag` (operator
     /// app only, with the connection's nonce). Answered `FocusDeviceGates`.
@@ -4930,6 +5004,34 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
         open: bool,
+        /// Whether this focus's tool-permission prompts are open to the
+        /// device. Only for an attach with `approval_cards: true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approvals: Option<crate::approvals::device::ApprovalsGate>,
+    },
+    /// Routed attach, satellite to the one requesting Act device: a held
+    /// tool-permission prompt, in full, to answer with a signed
+    /// `device_act_approve`. Never broadcast, subscribed to, replayed or
+    /// published: it moves only on the routed-attach path, to the device that
+    /// asked for cards.
+    SessionApprovalCard {
+        tag: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        card: crate::approvals::device::DeviceApprovalCardWire,
+    },
+    /// The Mac's "Approvals from devices" switch, to the operator app: in reply
+    /// to `device_approvals_get` / `_set` (with its `request_id`) and
+    /// broadcast to the operator app's connections on a change. `LocalOnly`.
+    DeviceApprovalsState {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        /// The switch. Omitted on a refusal (`not_operator_app`): a plain
+        /// local peer is not told whether the switch is on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<DeviceApprovalsError>,
     },
     /// A satellite to its local operator app: the devices (by name) that
     /// are attached to focus `tag` and accepted here. `LocalOnly`; display only.
@@ -5223,6 +5325,7 @@ mod tests {
         round_trip_client(ClientMsg::SessionAttach {
             tag: "fred".into(),
             host: None,
+            approval_cards: false,
         });
         round_trip_client(ClientMsg::SessionDetach {
             tag: "fred".into(),
@@ -8968,6 +9071,7 @@ mod work_wire_tests {
             repo_is_git: false,
             repo_root: None,
             preview: None,
+            device_nonce: Default::default(),
         }
     }
 
@@ -9052,6 +9156,7 @@ mod work_wire_tests {
             repo_is_git: false,
             repo_root: None,
             preview: None,
+            device_nonce: Default::default(),
         }
     }
 
@@ -12099,6 +12204,103 @@ mod act_send_wire_tests {
             request_id: "r".into(),
             entries: vec![],
         });
+    }
+
+    #[test]
+    fn the_approve_verb_and_the_switch_frames_round_trip_under_their_wire_names() {
+        let approve = round_trip_client(ClientMsg::DeviceActApprove {
+            host: "kobe".into(),
+            tag: "cody-1".into(),
+            card_id: "c".repeat(43),
+            card_digest: "d".repeat(43),
+            nonce: "n".repeat(22),
+            answer: DeviceApproveAnswer::AllowOnce,
+            proof: proof(),
+        });
+        assert_eq!(approve["type"], "device_act_approve");
+        assert_eq!(approve["answer"], "allow_once");
+        // An answer from the future (or one that must not exist) decodes `unknown`.
+        for wire in ["allow_session", "allow_always", "deny_with_note", "x"] {
+            let mut v = approve.clone();
+            v["answer"] = wire.into();
+            let msg: ClientMsg = serde_json::from_value(v).unwrap();
+            assert!(matches!(
+                msg,
+                ClientMsg::DeviceActApprove {
+                    answer: DeviceApproveAnswer::Unknown,
+                    ..
+                }
+            ));
+        }
+        let set = round_trip_client(ClientMsg::DeviceApprovalsSet {
+            request_id: "r".into(),
+            enabled: true,
+            operator_nonce: Some("n".into()),
+        });
+        assert_eq!(set["type"], "device_approvals_set");
+        let get = round_trip_client(ClientMsg::DeviceApprovalsGet {
+            request_id: "r".into(),
+        });
+        assert_eq!(get["type"], "device_approvals_get");
+        let state = round_trip_server(ServerMsg::DeviceApprovalsState {
+            request_id: None,
+            enabled: Some(false),
+            error: Some(DeviceApprovalsError::SaveFailed),
+        });
+        assert_eq!(state["type"], "device_approvals_state");
+        assert_eq!(state["error"], "save_failed");
+        assert!(state.get("request_id").is_none());
+    }
+
+    #[test]
+    fn an_attach_without_the_flag_is_the_attach_it_always_was() {
+        let plain = round_trip_client(ClientMsg::SessionAttach {
+            tag: "t".into(),
+            host: None,
+            approval_cards: false,
+        });
+        assert_eq!(
+            plain,
+            serde_json::json!({"type": "session_attach", "tag": "t"})
+        );
+        let cards = round_trip_client(ClientMsg::SessionAttach {
+            tag: "t".into(),
+            host: None,
+            approval_cards: true,
+        });
+        assert_eq!(cards["approval_cards"], true);
+        // An older app's attach has no field at all: it decodes with cards off.
+        let old: ClientMsg =
+            serde_json::from_value(serde_json::json!({"type": "session_attach", "tag": "t"}))
+                .unwrap();
+        assert!(matches!(
+            old,
+            ClientMsg::SessionAttach {
+                approval_cards: false,
+                ..
+            }
+        ));
+        // And a gate with no `approvals` is exactly today's gate.
+        let gate = round_trip_server(ServerMsg::SessionDeviceGate {
+            tag: "t".into(),
+            host: None,
+            open: true,
+            approvals: None,
+        });
+        assert_eq!(
+            gate,
+            serde_json::json!({"type": "session_device_gate", "tag": "t", "open": true})
+        );
+    }
+
+    #[test]
+    fn a_frame_type_an_older_primary_does_not_know_does_not_decode() {
+        // What an older primary does with a card: the reply fails to decode and
+        // is dropped (`UplinkSession::read` counts it as junk), never a crash.
+        let card = serde_json::json!({
+            "type": "session_approval_card_from_a_later_daemon", "tag": "t", "card": {}
+        });
+        assert!(serde_json::from_value::<ServerMsg>(card).is_err());
     }
 
     #[test]

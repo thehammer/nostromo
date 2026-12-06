@@ -736,6 +736,10 @@ pub enum ServerClass<'a> {
     /// it is off), never to a `Paired`, `Tcp` peer. Only ever written
     /// targeted, never broadcast.
     SatelliteControl,
+    /// An approval card of focus `tag`: never delivered to any peer by
+    /// broadcast, subscription, replay or snapshot, whatever its trust (see
+    /// [`may_receive`]). Only the router's targeted reply path sends it.
+    ActCard(&'a str),
 }
 
 // ── What is NOT gated (read this before trusting the exhaustive matches) ─────
@@ -836,6 +840,13 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         | ServerMsg::Notification { tag, .. }
         | ServerMsg::ActivitySnapshot { tag, .. }
         | ServerMsg::PerriState { tag, .. } => ServerClass::Focus(tag),
+        // A held tool-permission prompt in full, for one accepted Act device:
+        // withheld from every trust on every path (`may_receive` answers false
+        // first). It moves only on the routed-attach reply path to the one
+        // device that asked, which makes its own Act checks.
+        ServerMsg::SessionApprovalCard { tag, .. } => ServerClass::ActCard(tag),
+        // The Mac's "Approvals from devices" switch: the operator app's alone.
+        ServerMsg::DeviceApprovalsState { .. } => ServerClass::LocalOnly,
         // How many permission requests a focus has held for a human: the count
         // and nothing else. A network peer gets it for a non-sensitive focus only.
         ServerMsg::ApprovalPending { tag, .. } => ServerClass::Focus(tag),
@@ -1067,7 +1078,8 @@ pub fn is_sensitive_server_msg(msg: &ServerMsg) -> SensitiveClass {
         | ServerClass::Activity(_)
         | ServerClass::LocalOnly
         | ServerClass::Admin
-        | ServerClass::SatelliteControl => SensitiveClass::NotSensitive,
+        | ServerClass::SatelliteControl
+        | ServerClass::ActCard(_) => SensitiveClass::NotSensitive,
     }
 }
 
@@ -1148,6 +1160,11 @@ pub fn is_refusal(msg: &ServerMsg) -> bool {
 /// or work-derived job, whatever topics it subscribed to (an empty list means
 /// "everything", which must not include these). Runs before topic matching.
 pub fn may_receive(trust: PeerTrust, msg: &ServerMsg, tags: &SensitiveTags) -> bool {
+    // A card is withheld from every trust, local included: it has exactly one
+    // way out, the router's targeted reply to the device that asked.
+    if matches!(classify_server_msg(msg), ServerClass::ActCard(_)) {
+        return false;
+    }
     if !trust.is_network() || is_refusal(msg) {
         return true;
     }
@@ -1182,7 +1199,7 @@ pub fn may_receive(trust: PeerTrust, msg: &ServerMsg, tags: &SensitiveTags) -> b
         ServerClass::Activity(None) => false,
         ServerClass::LocalOnly => false,
         // Local peers always pass (above); a satellite was handled above; any other network peer: no.
-        ServerClass::Admin | ServerClass::SatelliteControl => false,
+        ServerClass::Admin | ServerClass::SatelliteControl | ServerClass::ActCard(_) => false,
     }
 }
 
@@ -1469,8 +1486,14 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         // An answer to a question is a signed action like the others; a device
         // has no verb that answers a tool-permission prompt.
         | ClientMsg::DeviceActAnswer { .. }
+        // An Allow once / Deny of a held tool-permission prompt is a signed
+        // action too: checked on the primary, then by the satellite.
+        | ClientMsg::DeviceActApprove { .. }
         // The Mac's per-focus switch: the satellite's operator app's alone.
         | ClientMsg::FocusDeviceSendSet { .. }
+        // The "Approvals from devices" switch: the same.
+        | ClientMsg::DeviceApprovalsSet { .. }
+        | ClientMsg::DeviceApprovalsGet { .. }
         // A satellite's Device activity log: its operator app's alone.
         | ClientMsg::DeviceActivityQuery { .. }
         // The four push verbs are a paired phone's, scoped to its own device
@@ -1558,7 +1581,10 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::DeviceActStop { .. }
         | ClientMsg::DeviceActStatus { .. }
         | ClientMsg::DeviceActAnswer { .. }
+        | ClientMsg::DeviceActApprove { .. }
         | ClientMsg::FocusDeviceSendSet { .. }
+        | ClientMsg::DeviceApprovalsSet { .. }
+        | ClientMsg::DeviceApprovalsGet { .. }
         | ClientMsg::DeviceActivityQuery { .. }
         | ClientMsg::RegisterPush { .. }
         | ClientMsg::SetPushPrefs { .. }
@@ -2683,6 +2709,7 @@ mod tests {
         let attach = |tag: &str| ClientMsg::SessionAttach {
             tag: tag.into(),
             host: None,
+            approval_cards: false,
         };
         assert!(refuse_for_network(&attach("fred"), &tags));
         assert!(refuse_for_network(&attach("cody-core-1"), &tags));
@@ -3012,6 +3039,7 @@ mod tests {
             ClientMsg::SessionAttach {
                 tag: "x1".into(),
                 host: None,
+                approval_cards: false,
             },
             ClientMsg::SessionDetach {
                 tag: "x1".into(),
@@ -3321,6 +3349,27 @@ mod tests {
                     sig: "s".into(),
                 },
             },
+            ClientMsg::DeviceActApprove {
+                host: "h".into(),
+                tag: "t".into(),
+                card_id: "c".repeat(43),
+                card_digest: "d".repeat(43),
+                nonce: "n".repeat(22),
+                answer: crate::ipc::protocol::DeviceApproveAnswer::AllowOnce,
+                proof: crate::ipc::act::ActProof {
+                    action_id: "a".into(),
+                    created_at_ms: 0,
+                    sig: "s".into(),
+                },
+            },
+            ClientMsg::DeviceApprovalsSet {
+                request_id: "r".into(),
+                enabled: true,
+                operator_nonce: None,
+            },
+            ClientMsg::DeviceApprovalsGet {
+                request_id: "r".into(),
+            },
             ClientMsg::FocusDeviceSendSet {
                 request_id: "r".into(),
                 tag: "t".into(),
@@ -3603,7 +3652,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 132;
+    const CLIENT_MSG_VARIANTS: usize = 135;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -3740,6 +3789,9 @@ mod tests {
             ClientMsg::AuthoredPrMarkHandled { .. } => 129,
             ClientMsg::KeepAwakeGet { .. } => 130,
             ClientMsg::KeepAwakeSet { .. } => 131,
+            ClientMsg::DeviceActApprove { .. } => 132,
+            ClientMsg::DeviceApprovalsSet { .. } => 133,
+            ClientMsg::DeviceApprovalsGet { .. } => 134,
         }
     }
 
@@ -3797,8 +3849,9 @@ mod tests {
         // 129 with `DescribedInterfaceDrawn`.
         // 130 with `AuthoredPrMarkHandled`.
         // 132 with the two keep-awake verbs.
-        assert_eq!(CLIENT_MSG_VARIANTS, 132);
-        assert_eq!(every_client_msg().len(), 132);
+        // 135 with the device-approvals verbs.
+        assert_eq!(CLIENT_MSG_VARIANTS, 135);
+        assert_eq!(every_client_msg().len(), 135);
     }
 
     #[test]
@@ -3885,6 +3938,14 @@ mod tests {
         "DeviceActStop",
     ];
 
+    /// Act verbs the daemon's hook takes that the phone does not send yet:
+    /// `tests/ios_policy` pins `ACT_DEVICE_VERBS` to the phone's `actDeviceTypes`
+    /// verb for verb, so a verb ahead of the phone (device approvals, until the
+    /// phone part lands) is listed here instead. Slice 1c (the phone) MUST move
+    /// `DeviceActApprove` out of this list and into `ACT_DEVICE_VERBS` together
+    /// with the Swift `actDeviceTypes` list.
+    const ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &[&str] = &["DeviceActApprove"];
+
     #[test]
     fn the_act_hook_takes_exactly_the_device_act_verbs_for_a_paired_device_only() {
         use crate::ipc::device_hub::{DeviceHub, Dispatched};
@@ -3904,7 +3965,8 @@ mod tests {
         };
         for msg in every_client_msg() {
             let name = variant_name(&msg);
-            let expected = ACT_DEVICE_VERBS.contains(&name.as_str());
+            let expected = ACT_DEVICE_VERBS.contains(&name.as_str())
+                || ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE.contains(&name.as_str());
             assert_eq!(
                 handled(&msg, PeerTrust::Paired, Some("dev_x")),
                 expected,
@@ -3926,7 +3988,10 @@ mod tests {
                 assert!(!handled(&msg, trust, Some("dev_x")), "{name} for {trust:?}");
             }
         }
-        for name in ACT_DEVICE_VERBS {
+        for name in ACT_DEVICE_VERBS
+            .iter()
+            .chain(ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE)
+        {
             assert!(
                 every_client_msg().iter().any(|m| variant_name(m) == *name),
                 "no fixture for {name}"
@@ -3975,6 +4040,7 @@ mod tests {
             ClientMsg::SessionAttach {
                 tag: "cody-x".into(),
                 host: None,
+                approval_cards: false,
             },
             ClientMsg::SessionDetach {
                 tag: "cody-x".into(),
@@ -3990,7 +4056,8 @@ mod tests {
         assert!(refuse_for_network(
             &ClientMsg::SessionAttach {
                 tag: "cody-x".into(),
-                host: None
+                host: None,
+                approval_cards: false
             },
             &sensitive
         ));
@@ -5299,6 +5366,7 @@ mod tests {
             repo_is_git: false,
             repo_root: None,
             preview: None,
+            device_nonce: Default::default(),
         };
         vec![
             (

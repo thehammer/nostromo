@@ -31,13 +31,16 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use nostromo::approvals::audit::{AuditFilter, AuditLog, Entry, Event};
 use nostromo::approvals::broker::{
     stall_subject, AnswerResult, ApprovalBroker, ApprovalPresenters, BrokerParts,
-    DeviceAnswerResult, Incoming, SessionInfo, SessionSink, APPROVAL_TIMEOUT,
+    DeviceAnswerResult, DeviceApprove, DeviceApproveResult, DeviceDecision, Incoming, SessionInfo,
+    SessionSink, APPROVAL_TIMEOUT,
 };
+use nostromo::approvals::device::{card_for, DeviceApprovalCardWire};
 use nostromo::approvals::guard::{PaneInfo, PaneProbe, ProbeError, TmuxSocket};
 use nostromo::approvals::request::{AskRule, SettingsSource};
 use nostromo::approvals::wire::{
     ApprovalDecision, ApprovalRequestWire, DecisionKind, QuestionAnswer,
 };
+use nostromo::ipc::devices::DeviceKind;
 use nostromo::ipc::protocol::ServerMsg;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
@@ -1273,4 +1276,123 @@ fn the_act_executor_names_no_decision_kind_and_never_calls_the_brokers_answer() 
             "the executor must not use {forbidden}"
         );
     }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// A device's signed Allow once / Deny of a tool-permission prompt: the clock
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// The card a device is shown for the request now held as `tool_use_id`.
+fn card_of_held(rig: &Rig, tool_use_id: &str) -> DeviceApprovalCardWire {
+    let wire = rig
+        .broker
+        .held_for_tag(T)
+        .into_iter()
+        .find(|w| w.tool_use_id == tool_use_id)
+        .expect("the request is held");
+    card_for(DeviceKind::Iphone, &wire)
+}
+
+impl Rig {
+    /// The device's signed Allow once of `card`, with the signature made at
+    /// `signed_at_ms`; `nonce` and `digest` stand in for what the card says.
+    fn allow_once_from_device(
+        &self,
+        card: &DeviceApprovalCardWire,
+        signed_at_ms: u64,
+        nonce: &str,
+        digest: &str,
+    ) -> DeviceApproveResult {
+        self.broker.answer_from_device(&DeviceApprove {
+            tag: T,
+            card_id: &card.card_id,
+            nonce,
+            card_digest: digest,
+            signed_at_ms,
+            decision: DeviceDecision::AllowOnce,
+            device_name: DEVICE,
+            device_kind: DeviceKind::Iphone,
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_phone_whose_clock_is_up_to_ten_seconds_behind_the_prompt_is_answered() {
+    for behind_ms in [0u64, 9_999, 10_000] {
+        let rig = Rig::new();
+        rig.broker.presenter_connected("app");
+        rig.hold_command("toolu_clock", "ls").await;
+        let card = card_of_held(&rig, "toolu_clock");
+        let signed = card.created_at_ms - behind_ms;
+        assert_eq!(
+            rig.allow_once_from_device(&card, signed, &card.nonce, &card.card_digest),
+            DeviceApproveResult::Applied {
+                outcome: "allowed_once".into()
+            },
+            "{behind_ms} ms behind"
+        );
+        assert_eq!(
+            outcome_name(&rig.wait_outcome("toolu_clock").await),
+            "allowed_once"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_phone_signing_before_the_prompt_existed_by_more_than_ten_seconds_is_told_clock_skew() {
+    let rig = Rig::new();
+    rig.broker.presenter_connected("app");
+    rig.hold_command("toolu_skew", "ls").await;
+    let card = card_of_held(&rig, "toolu_skew");
+    for behind_ms in [10_001u64, 11_000, 60_000] {
+        assert_eq!(
+            rig.allow_once_from_device(
+                &card,
+                card.created_at_ms - behind_ms,
+                &card.nonce,
+                &card.card_digest
+            ),
+            DeviceApproveResult::ClockSkew,
+            "{behind_ms} ms behind"
+        );
+    }
+    // Refused, and left for the Mac.
+    assert!(rig.is_held("toolu_skew"));
+    rig.barrier().await;
+    assert!(rig.writes().is_empty(), "nothing reached the CLI");
+    assert!(rig.outcomes("toolu_skew").is_empty());
+    // The same card, signed by a clock that is right, is answered.
+    assert!(matches!(
+        rig.allow_once_from_device(&card, card.created_at_ms, &card.nonce, &card.card_digest),
+        DeviceApproveResult::Applied { .. }
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wrong_nonce_or_digest_is_request_changed_even_when_the_clock_is_behind_too() {
+    let rig = Rig::new();
+    rig.broker.presenter_connected("app");
+    rig.hold_command("toolu_wrong", "ls").await;
+    let card = card_of_held(&rig, "toolu_wrong");
+    let behind = card.created_at_ms - 60_000;
+    let other_nonce = "AAAAAAAAAAAAAAAAAAAAAA";
+    let other_digest = "A".repeat(43);
+    assert_ne!(card.nonce, other_nonce);
+    for (what, nonce, digest) in [
+        ("nonce", other_nonce, card.card_digest.as_str()),
+        ("digest", card.nonce.as_str(), other_digest.as_str()),
+        ("both", other_nonce, other_digest.as_str()),
+        ("an empty nonce", "", card.card_digest.as_str()),
+    ] {
+        for signed in [behind, card.created_at_ms] {
+            assert_eq!(
+                rig.allow_once_from_device(&card, signed, nonce, digest),
+                DeviceApproveResult::RequestChanged,
+                "a wrong {what}, signed at {signed}"
+            );
+        }
+    }
+    assert!(rig.is_held("toolu_wrong"));
+    rig.barrier().await;
+    assert!(rig.writes().is_empty());
 }

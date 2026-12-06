@@ -365,6 +365,7 @@ async fn world_with_phi(
         .send(&ClientMsg::SessionAttach {
             tag: "cody-1".into(),
             host: None,
+            approval_cards: false,
         })
         .await;
     driver.sync().await;
@@ -454,6 +455,7 @@ impl World {
             .send(&ClientMsg::SessionAttach {
                 tag: tag.into(),
                 host: Some("sat".into()),
+                approval_cards: false,
             })
             .await;
     }
@@ -729,6 +731,7 @@ async fn a_work_satellite_is_never_asked_for_a_transcript() {
             .send(&ClientMsg::SessionAttach {
                 tag: "cody-1".into(),
                 host: Some(host.into()),
+                approval_cards: false,
             })
             .await;
         let told = phone
@@ -843,6 +846,7 @@ async fn an_unauthenticated_tcp_peer_is_refused_a_routed_attach_but_paired_and_l
     tcp.send(&ClientMsg::SessionAttach {
         tag: "cody-1".into(),
         host: Some("sat".into()),
+        approval_cards: false,
     })
     .await;
     let refused = tcp.next_matching("the refusal", is_refusal).await;
@@ -885,6 +889,7 @@ async fn an_unauthenticated_tcp_peer_is_refused_a_routed_attach_but_paired_and_l
         .send(&ClientMsg::SessionAttach {
             tag: "cody-1".into(),
             host: Some("sat".into()),
+            approval_cards: false,
         })
         .await;
     local
@@ -959,6 +964,7 @@ async fn a_phi_repo_focus_is_refused_by_the_satellite_and_by_the_primary() {
         ClientMsg::SessionAttach {
             tag: "cody-phi".into(),
             host: None,
+            approval_cards: false,
         },
         &tx,
         "primary-only",
@@ -1001,6 +1007,7 @@ async fn a_satellite_refuses_a_phi_repo_attach_by_itself_when_a_primary_sends_on
         msg: ClientMsg::SessionAttach {
             tag: "cody-phi".into(),
             host: None,
+            approval_cards: false,
         },
     });
     let reply = fake
@@ -1023,6 +1030,7 @@ async fn a_satellite_refuses_a_phi_repo_attach_by_itself_when_a_primary_sends_on
         msg: ClientMsg::SessionAttach {
             tag: "cody-ok".into(),
             host: None,
+            approval_cards: false,
         },
     });
     let served = fake

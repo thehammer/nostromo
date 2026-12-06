@@ -48,11 +48,12 @@ use super::{
         SessionAction, Topic, TrackerEditError, FEATURE_AUTHORED_PRS, FEATURE_AUTHORED_PRS_ACK,
         FEATURE_AUTHORED_PRS_CONFLICTS, FEATURE_AUTHORED_PRS_MERGE,
         FEATURE_AUTHORED_PRS_MERGE_QUEUE, FEATURE_AUTHORED_PRS_NOTIFY, FEATURE_AUTHORED_PRS_PERRI,
-        FEATURE_COMMAND_OFFERS, FEATURE_CONVERSATION_HISTORY, FEATURE_FOCUS_ACTIVITY,
-        FEATURE_LOGIN, FEATURE_MERGED_TURNS, FEATURE_RUN_COMMAND, FEATURE_SESSION_MCP,
-        FEATURE_SESSION_QUEUE, FEATURE_SLASH_COMMANDS, FEATURE_STANDUP, FEATURE_STANDUP_SEND,
-        FEATURE_TERMINAL_STAGING_ONLY, FEATURE_TRACKER_ACK_DROPPED, FEATURE_TRACKER_CONFLICT_IDS,
-        FEATURE_TRACKER_EDIT, MAX_FRAME_LEN, MIN_CLIENT_VERSION, PROTOCOL_VERSION,
+        FEATURE_COMMAND_OFFERS, FEATURE_CONVERSATION_HISTORY, FEATURE_DEVICE_APPROVALS,
+        FEATURE_FOCUS_ACTIVITY, FEATURE_LOGIN, FEATURE_MERGED_TURNS, FEATURE_RUN_COMMAND,
+        FEATURE_SESSION_MCP, FEATURE_SESSION_QUEUE, FEATURE_SLASH_COMMANDS, FEATURE_STANDUP,
+        FEATURE_STANDUP_SEND, FEATURE_TERMINAL_STAGING_ONLY, FEATURE_TRACKER_ACK_DROPPED,
+        FEATURE_TRACKER_CONFLICT_IDS, FEATURE_TRACKER_EDIT, MAX_FRAME_LEN, MIN_CLIENT_VERSION,
+        PROTOCOL_VERSION,
     },
     router::{client_host, Routed},
     seq::{
@@ -433,6 +434,11 @@ impl Server {
         self.hub.set_push(engine).is_ok()
     }
 
+    /// The Mac's "Approvals from devices" switch (off until configured).
+    pub fn device_approvals(&self) -> &Arc<super::device_approvals::DeviceApprovalsSwitch> {
+        self.hub.approvals()
+    }
+
     /// Whether this satellite's human has accepted `device_id` and the latest
     /// roster from the primary still lists the pinned key. `None` on a daemon
     /// that is not a personal satellite. (What slice 2 consults before it acts.)
@@ -498,6 +504,7 @@ impl Server {
             broadcast_tx: self.tx.clone(),
         };
         let relay = super::uplink::UplinkRelay::new(setup.uplink.device_admin);
+        relay.use_approvals_switch(Arc::clone(self.hub.approvals()));
         // Only a personal satellite takes acceptances (a work one ignores the roster).
         if setup.uplink.egress == super::devices::Egress::Personal {
             let path = super::act::acceptances::acceptances_path_beside(&tag_key_path);
@@ -656,6 +663,31 @@ impl LocalDispatch {
         match self.broker() {
             Some(b) => b.answer_questions_from_device(tag, tool_use_id, answers, device_name),
             None => DeviceAnswerResult::NotFound,
+        }
+    }
+
+    /// A device's signed Allow once / Deny (`ApprovalBroker::answer_from_device`).
+    pub(super) fn approve_from_device(
+        &self,
+        req: &crate::approvals::broker::DeviceApprove<'_>,
+    ) -> crate::approvals::broker::DeviceApproveResult {
+        use crate::approvals::broker::DeviceApproveResult;
+        match self.broker() {
+            Some(b) => b.answer_from_device(req),
+            None => DeviceApproveResult::NotPending,
+        }
+    }
+
+    /// Record a refused approve in the approvals audit (closed facts only).
+    pub(super) fn record_device_refusal(
+        &self,
+        tag: &str,
+        card_id: &str,
+        device_id: &str,
+        reason: &str,
+    ) {
+        if let Some(b) = self.broker() {
+            b.record_device_refusal(tag, card_id, device_id, reason);
         }
     }
 
@@ -1223,6 +1255,13 @@ where
         features.push(FEATURE_HOSTS.to_string());
         features.push(FEATURE_UPLINK.to_string());
         features.push(super::act::FEATURE_ACT.to_string());
+    }
+    // The Mac's "Approvals from devices" switch is for local peers: only the
+    // verified Mac app can use it, and it shows the switch only with this.
+    if let ServerMsg::Welcome { features, .. } = &mut welcome {
+        if !trust.is_network() {
+            features.push(FEATURE_DEVICE_APPROVALS.to_string());
+        }
     }
     // This daemon serves the keep-awake verbs to local peers (never a network peer).
     if !trust.is_network() {
@@ -1898,7 +1937,17 @@ where
                 // Targeted frames (session transcripts, replies, summaries)
                 // go through the same gate as broadcasts; the only
                 // sensitive frames a network peer gets are refusals.
-                let Some(msg) = outbound(trust, msg, &sensitive) else {
+                // An approval card is withheld from every trust by `may_receive`;
+                // this targeted queue is the one place it is written, and only to
+                // a paired device (the router put it here after its own Act
+                // checks: a card reaches no other connection's queue).
+                let is_card_for_device = trust == PeerTrust::Paired
+                    && matches!(msg, ServerMsg::SessionApprovalCard { .. });
+                let Some(msg) = (if is_card_for_device {
+                    Some(msg)
+                } else {
+                    outbound(trust, msg, &sensitive)
+                }) else {
                     continue;
                 };
                 let Some(msg) = without_notes_unless_model(msg, &topics, trust) else {
@@ -2071,6 +2120,7 @@ where
                             | ClientMsg::DeviceActAccept { operator_nonce: sent, .. }
                             | ClientMsg::DeviceActAcceptancesGet { operator_nonce: sent, .. }
                             | ClientMsg::FocusDeviceSendSet { operator_nonce: sent, .. }
+                            | ClientMsg::DeviceApprovalsSet { operator_nonce: sent, .. }
                             | ClientMsg::DeviceActivityQuery { operator_nonce: sent, .. }
                                 if trust == PeerTrust::OperatorApp =>
                             {
@@ -2131,6 +2181,18 @@ where
                         // The satellite's own acceptance verbs: its daemon answers them,
                         // for the verified operator app only.
                         if let Some(reply) = activity_query_reply(&msg, trust, answer_check.clone(), &hub) {
+                            let _ = targeted_tx.send(reply);
+                            continue;
+                        }
+                        if let Some(reply) = approvals_switch_reply(
+                            &msg,
+                            trust,
+                            answer_check.clone(),
+                            &hub,
+                            &session_mgr,
+                            &conn_key,
+                            &targeted_tx,
+                        ) {
                             let _ = targeted_tx.send(reply);
                             continue;
                         }
@@ -4854,6 +4916,8 @@ fn handle_client_msg(
         ClientMsg::DeviceActAccept { .. }
         | ClientMsg::DeviceActAcceptancesGet { .. }
         | ClientMsg::FocusDeviceSendSet { .. }
+        | ClientMsg::DeviceApprovalsSet { .. }
+        | ClientMsg::DeviceApprovalsGet { .. }
         | ClientMsg::DeviceActivityQuery { .. } => {
             debug!(?trust, "act acceptance verb ignored on this connection");
         }
@@ -4866,6 +4930,7 @@ fn handle_client_msg(
         ClientMsg::DeviceActSend { .. }
         | ClientMsg::DeviceActStop { .. }
         | ClientMsg::DeviceActAnswer { .. }
+        | ClientMsg::DeviceActApprove { .. }
         | ClientMsg::DeviceActStatus { .. } => {
             warn!(?trust, "a device action from a local or routed peer was refused");
             let _ = targeted_tx.send(ServerMsg::Error {
@@ -5598,6 +5663,72 @@ fn act_local_reply(
             relay.acceptances_view(Some(request_id.clone()))
         }
     })
+}
+
+/// The answer to `DeviceApprovalsGet` / `DeviceApprovalsSet`, or `None` for any
+/// other message (and for a network peer, which the normal refusal path
+/// handles). Only the verified operator app may read or change the switch, and
+/// a change needs the connection's nonce. The file is written first and the
+/// change applied only if that worked (`save_failed` applies nothing); a change
+/// is audited (`device_approvals_switched`) and announced to the operator-app
+/// connections that follow the switch.
+fn approvals_switch_reply(
+    msg: &ClientMsg,
+    trust: PeerTrust,
+    answer_check: Option<Result<(), String>>,
+    hub: &HubSlot,
+    session_mgr: &Arc<Mutex<SessionManager>>,
+    conn_key: &str,
+    tx: &mpsc::UnboundedSender<ServerMsg>,
+) -> Option<ServerMsg> {
+    use super::protocol::DeviceApprovalsError;
+    let (request_id, set) = match msg {
+        ClientMsg::DeviceApprovalsGet { request_id } => (request_id, None),
+        ClientMsg::DeviceApprovalsSet {
+            request_id,
+            enabled,
+            ..
+        } => (request_id, Some(*enabled)),
+        _ => return None,
+    };
+    if trust.is_network() {
+        return None;
+    }
+    let switch = hub.approvals();
+    let verified =
+        trust == PeerTrust::OperatorApp && (set.is_none() || matches!(answer_check, Some(Ok(()))));
+    if !verified {
+        warn!(
+            ?trust,
+            "an approvals switch verb was refused: not the verified operator app"
+        );
+        return Some(switch.state(
+            Some(request_id.clone()),
+            Some(DeviceApprovalsError::NotOperatorApp),
+        ));
+    }
+    let Some(enabled) = set else {
+        switch.follow(conn_key, tx);
+        return Some(switch.state(Some(request_id.clone()), None));
+    };
+    let was = switch.enabled();
+    if let Err(e) = switch.set(enabled) {
+        warn!("the approvals switch could not be saved: nothing applied");
+        switch.follow(conn_key, tx);
+        return Some(switch.state(Some(request_id.clone()), Some(e)));
+    }
+    if was != enabled {
+        info!(
+            enabled,
+            "approvals from devices switched by the operator app"
+        );
+        if let Some(broker) = session_mgr.lock().unwrap().approvals() {
+            broker.record_device_approvals_switched(enabled, "operator_app");
+        }
+        switch.announce();
+    }
+    switch.follow(conn_key, tx);
+    Some(switch.state(Some(request_id.clone()), None))
 }
 
 /// The answer to `DeviceActivityQuery`, or `None` for any other message (and
@@ -6649,6 +6780,7 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         | ServerMsg::DeviceActResult { .. }
         | ServerMsg::DeviceActAudit { .. }
         | ServerMsg::DeviceActivity { .. }
+        | ServerMsg::DeviceApprovalsState { .. }
         | ServerMsg::PairOffer { .. }
         | ServerMsg::Paired { .. }
         | ServerMsg::PairRefused { .. }

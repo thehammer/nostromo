@@ -1,0 +1,14 @@
+{
+  "type": "device_act_approve",
+  "host": "kobe",
+  "tag": "cody-1",
+  "card_id": "G5X3W8X4UJph3MYy9hcCffQ4X15WKTlA7eq5Llb_vkc",
+  "card_digest": "6NXjSPaS0aE4SuoZtZCJ0gQ6hCM6xiV_emjjUgPnRVE",
+  "nonce": "AAECAwQFBgcICQoLDA0ODw",
+  "answer": "allow_once",
+  "proof": {
+    "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+    "created_at_ms": 1733400001000,
+    "sig": "MEUCIQDplaceholdersignaturefordecodingtestsonlyAiBwcGxhY2Vob2xkZXI"
+  }
+}

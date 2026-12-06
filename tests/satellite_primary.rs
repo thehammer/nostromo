@@ -1208,10 +1208,12 @@ async fn a_satellite_asking_to_read_is_refused_and_nothing_reaches_the_host_it_n
         ClientMsg::SessionAttach {
             tag: "cody-1".into(),
             host: host(),
+            approval_cards: false,
         },
         ClientMsg::SessionAttach {
             tag: "cody-1".into(),
             host: None,
+            approval_cards: false,
         },
         ClientMsg::SessionList { host: host() },
         ClientMsg::SessionList { host: None },
@@ -3151,6 +3153,7 @@ async fn a_network_peer_naming_a_sensitive_session_on_a_satellite_is_refused_bef
         conn.send(&ClientMsg::SessionAttach {
             tag: "fred".into(),
             host: Some("sendai".into()),
+            approval_cards: false,
         })
         .await;
         conn.next_matching("the refusal", is_network_refusal).await;
@@ -3178,6 +3181,7 @@ async fn a_routed_attach_delivers_the_snapshot_and_live_deltas_to_the_requester_
     a.send(&ClientMsg::SessionAttach {
         tag: "cody-1".into(),
         host: Some("sendai".into()),
+        approval_cards: false,
     })
     .await;
     let (id, msg) = sendai.next_request("the attach").await;
@@ -3227,6 +3231,7 @@ async fn a_refusal_for_a_routed_attach_reaches_the_requester_alone_and_ends_the_
     a.send(&ClientMsg::SessionAttach {
         tag: "cody-1".into(),
         host: Some("sendai".into()),
+        approval_cards: false,
     })
     .await;
     let (id, _) = sendai.next_request("the attach").await;
@@ -3270,6 +3275,7 @@ async fn a_requester_that_disconnects_has_its_attach_detached_on_the_satellite_w
     a.send(&ClientMsg::SessionAttach {
         tag: "cody-1".into(),
         host: Some("sendai".into()),
+        approval_cards: false,
     })
     .await;
     let (id, _) = sendai.next_request("the attach").await;
@@ -3288,6 +3294,7 @@ async fn an_explicit_detach_naming_the_host_detaches_the_attach_with_the_same_id
     a.send(&ClientMsg::SessionAttach {
         tag: "cody-1".into(),
         host: Some("sendai".into()),
+        approval_cards: false,
     })
     .await;
     let (id, _) = sendai.next_request("the attach").await;
@@ -3435,6 +3442,7 @@ async fn an_attach_id_cannot_carry_anything_but_the_attach_family_back_to_its_re
     a.send(&ClientMsg::SessionAttach {
         tag: "cody-1".into(),
         host: Some("sendai".into()),
+        approval_cards: false,
     })
     .await;
     let (id, _) = sendai.next_request("the attach").await;
@@ -3548,6 +3556,7 @@ async fn a_satellite_flooding_deltas_on_one_attach_id_reaches_the_requester_only
     a.send(&ClientMsg::SessionAttach {
         tag: "cody-1".into(),
         host: Some("sendai".into()),
+        approval_cards: false,
     })
     .await;
     let (id, _) = sendai.next_request("the attach").await;
