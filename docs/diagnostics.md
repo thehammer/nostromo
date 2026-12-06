@@ -4,6 +4,8 @@ Reference for the macOS app's Debug menu items and the environment-variable
 flags that gate optional diagnostic capture. All of it is off by default
 except the Debug-menu "copy" actions, which only run on demand.
 
+Keep-awake (the macOS power assertion) reports through `nostromo.get_daemon_diagnostics`; see [keep-awake.md](keep-awake.md#diagnostics).
+
 ## Debug menu
 
 macOS ▸ Debug menu (⌘⇧-prefixed shortcuts throughout — the app reserves ⌘D and

@@ -57,6 +57,7 @@ async fn nostromd(socket: &Path, args: &[&str]) -> Ran {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", home.path())
+            .env("NOSTROMO_KEEP_AWAKE", "off")
             .env("NOSTROMOD_SOCKET", socket)
             .kill_on_drop(true)
             .output(),

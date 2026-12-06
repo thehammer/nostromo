@@ -88,6 +88,11 @@ const NOT_OPERATOR_APP_CONVERSATIONS: &str =
     "conversation history is available to the Nostromo app only";
 
 /// What a local peer that is not the operator app is told when it tries to
+/// use the keep-awake switch.
+const NOT_OPERATOR_APP_KEEP_AWAKE: &str =
+    "not_operator_app: only the verified Nostromo app may change keep-awake";
+
+/// What a local peer that is not the operator app is told when it tries to
 /// change a Mother notice switch.
 const NOT_OPERATOR_APP_NOTICES: &str =
     "not_operator_app: only the verified Nostromo app may change Mother notice settings";
@@ -1243,6 +1248,14 @@ where
     if trust == PeerTrust::OperatorApp {
         if let ServerMsg::Welcome { features, .. } = &mut welcome {
             features.push(super::protocol::FEATURE_DEVICE_SHARING.to_string());
+        }
+    }
+    // This daemon serves the keep-awake verbs to local peers (never a network peer).
+    if !trust.is_network() {
+        if let (ServerMsg::Welcome { features, .. }, Some(_)) =
+            (&mut welcome, session_mgr.lock().unwrap().keep_awake())
+        {
+            features.push(crate::ipc::protocol::FEATURE_KEEP_AWAKE.to_string());
         }
     }
     // A primary that runs the push engine (W13).
@@ -4326,6 +4339,68 @@ fn handle_client_msg(
             });
         }
 
+        // ── Keep-awake switch (the verified app only; network refused above) ──
+        ClientMsg::KeepAwakeGet { .. } | ClientMsg::KeepAwakeSet { .. }
+            if trust != PeerTrust::OperatorApp =>
+        {
+            warn!(
+                conn_key,
+                ?trust,
+                "keep-awake verb refused: not the verified Nostromo app"
+            );
+            let _ = targeted_tx.send(ServerMsg::Error {
+                message: NOT_OPERATOR_APP_KEEP_AWAKE.to_string(),
+            });
+        }
+
+        ClientMsg::KeepAwakeGet {} => {
+            let handle = session_mgr.lock().unwrap().keep_awake();
+            match handle {
+                Some(h) => {
+                    let _ = targeted_tx.send(ServerMsg::KeepAwakeState { state: h.state() });
+                }
+                None => {
+                    let _ = targeted_tx.send(ServerMsg::Error {
+                        message: "keep_awake_unavailable".to_string(),
+                    });
+                }
+            }
+        }
+
+        ClientMsg::KeepAwakeSet { enabled } => {
+            let handle = session_mgr.lock().unwrap().keep_awake();
+            match handle {
+                None => {
+                    let _ = targeted_tx.send(ServerMsg::Error {
+                        message: "keep_awake_unavailable".to_string(),
+                    });
+                }
+                Some(h) => {
+                    // The file first: it is the one source of truth. Nothing is
+                    // applied when it cannot be written.
+                    let saved =
+                        crate::config::edit::set_keep_awake_enabled(h.config_path(), enabled);
+                    match saved {
+                        Ok(()) => {
+                            if let Err(code) = h.set_enabled(enabled) {
+                                let _ = targeted_tx.send(ServerMsg::Error {
+                                    message: code.to_string(),
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            warn!("keep-awake switch not saved: {e:#}");
+                            let _ = targeted_tx.send(ServerMsg::Error {
+                                message: "keep_awake_save_failed".to_string(),
+                            });
+                        }
+                    }
+                    // The state as it is now (the broadcast follows on a change).
+                    let _ = targeted_tx.send(ServerMsg::KeepAwakeState { state: h.state() });
+                }
+            }
+        }
+
         ClientMsg::MotherNoticeSettingsSet {
             scope,
             tag,
@@ -6592,6 +6667,8 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         // Which sessions wait for a Claude sign-in: every local subscriber, whatever
         // its topics (like `Error`). A network peer never gets it (`LocalOnly`).
         ServerMsg::ClaudeLoginState { .. } => true,
+        // The keep-awake state: every local subscriber (a network peer never gets it).
+        ServerMsg::KeepAwakeState { .. } => true,
         ServerMsg::Activity(_)
         | ServerMsg::ActivitySnapshot { .. }
         | ServerMsg::ActivityHealth { .. } => subscribed(topics, Topic::Activity),

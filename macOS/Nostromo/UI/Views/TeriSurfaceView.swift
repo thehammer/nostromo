@@ -133,6 +133,7 @@ final class TeriSurfaceView: NSView {
         viewState.update { $0.selectedTab = tab }
         tabBecameVisible(tab)
         showSelectedTab()
+        markStandupSeenIfShown()
     }
 
     /// Select an item in the current tab (as if the user had clicked it).
@@ -145,11 +146,19 @@ final class TeriSurfaceView: NSView {
     /// The tab strip text: "Todos 2", or a marker such as "Jira ○ Coming soon".
     func tabButtonTitle(_ tab: TeriTab) -> String {
         if tab == .standup {
-            return "\(tab.title) \(TeriStandupTab.tabLabel(state: standup.state, featureAvailable: standup.featureAvailable))"
+            let label = TeriStandupTab.tabLabel(state: standup.state, featureAvailable: standup.featureAvailable)
+            return "\(tab.title) \(label)\(hasNewStandupReport ? " •" : "")"
         }
         return Self.tabTitle(tab, status: tab.source.flatMap { store.status(for: $0) },
                       itemCount: tab.source.map { store.items(for: $0).count } ?? (store.picks?.items.count ?? 0),
                       hasPicks: store.picks != nil)
+    }
+
+    /// Today's report is in and the Stand-up tab has not shown it yet (the dot after the count).
+    var hasNewStandupReport: Bool {
+        guard standup.featureAvailable, let state = standup.state, state.folder == .ready,
+              state.todayState.kind == .ok else { return false }
+        return viewState.state.standupSeenDate != state.today
     }
 
     /// The banner of the selected tab's source, nil when hidden.
@@ -188,6 +197,11 @@ final class TeriSurfaceView: NSView {
     /// ⌘⇧S: send the selected row (or pick) to an agent. False when nothing is selected.
     @discardableResult
     func sendSelectedToAgent() -> Bool {
+        if selectedTab == .standup {
+            guard let id = standupDetail.sendItemId, let onSendToAgent else { return false }
+            onSendToAgent(id)
+            return true
+        }
         let id = selectedTab == .picks ? picksView?.selectedPickId : lists[selectedTab]?.selectedItem?.id
         guard let id, let onSendToAgent else { return false }
         onSendToAgent(id)
@@ -197,6 +211,7 @@ final class TeriSurfaceView: NSView {
     /// Show (or stop showing) that a send is being prepared: the detail pane's button and spinner.
     func setSendPreparing(_ preparing: Bool) {
         detailView.setSendPreparing(preparing)
+        standupDetail.setSendPreparing(preparing)
     }
 
     /// Click the "sent to …" marker on `itemId`'s row in the current tab (tests).
@@ -209,6 +224,10 @@ final class TeriSurfaceView: NSView {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if event.type == .keyDown, isInKeyWindowResponderChain, flags == [.command, .shift],
            event.charactersIgnoringModifiers?.lowercased() == "s", sendSelectedToAgent() {
+            return true
+        }
+        if event.type == .keyDown, selectedTab == .standup, isInKeyWindowResponderChain,
+           !(window?.firstResponder is NSText), standupView.handleShortcut(event) {
             return true
         }
         guard event.type == .keyDown, isInKeyWindowResponderChain,
@@ -522,7 +541,7 @@ final class TeriSurfaceView: NSView {
                 .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize, weight: selected ? .semibold : .regular),
             ])
             button.state = selected ? .on : .off
-            button.setAccessibilityLabel(title)
+            button.setAccessibilityLabel(title.hasSuffix(" •") ? String(title.dropLast(2)) + ", new" : title)
         }
     }
 
@@ -590,10 +609,21 @@ final class TeriSurfaceView: NSView {
         standupView.restore(collapsedPaths: remembered.collapsedSectionPaths ?? [],
                             expansion: remembered.expandedItems, selectedPath: remembered.selectedPath)
         standupView.dayProvider = { [weak self] date in self?.standup.daysByDate[date] }
+        standupView.failureProvider = { [weak self] date in self?.standup.requestFailed(date: date) ?? false }
+        let scale = TeriStandupTab.snappedTextScale(viewState.state.standupTextScale)
+        standupView.setTextScale(scale)
+        standupDetail.textScale = scale
+        standupView.onTextScaleChange = { [weak self] scale in
+            guard let self else { return }
+            self.viewState.update { $0.standupTextScale = scale }
+            self.standupDetail.textScale = scale
+        }
+        standupView.onRequestDay = { [weak self] date in self?.standup.requestDay(date) }
+        standupDetail.onSendToAgent = { [weak self] id in self?.onSendToAgent?(id) }
         standupView.onSelect = { [weak self] selection in
             guard let self else { return }
             if let key = selection?.key { self.viewState.update { $0[.standup].selectedPath = StandupDisplay.storedKey(key) } }
-            self.standupDetail.show(selection, day: self.standupView.shownDay, jiraHost: self.standup.state?.jiraHost)
+            self.showStandupDetail(selection)
         }
         standupView.onFoldChange = { [weak self] collapsed, expansion in
             self?.viewState.update {
@@ -608,10 +638,26 @@ final class TeriSurfaceView: NSView {
         }
     }
 
+    private func showStandupDetail(_ selection: StandupSelection?) {
+        standupDetail.show(selection, day: standupView.shownDay, jiraHost: standup.state?.jiraHost,
+                           canSend: standup.sendAvailable)
+    }
+
     /// Show the store's current state in the Stand-up pane (kept current whichever tab is showing).
     private func syncStandup() {
         standupDirty = false
         standupView.apply(state: standup.state, featureAvailable: standup.featureAvailable)
+        if standupDetail.isSendVisible != standup.sendAvailable { showStandupDetail(standupView.currentSelection) }
+        markStandupSeenIfShown()
+    }
+
+    /// Today's report has now been shown in the visible tab: the dot goes, for good (until the next day's report).
+    private func markStandupSeenIfShown() {
+        guard selectedTab == .standup, let state = standup.state, state.todayState.kind == .ok,
+              standupView.isTreeVisible, standupView.shownDay?.date == state.today,
+              viewState.state.standupSeenDate != state.today else { return }
+        viewState.update { $0.standupSeenDate = state.today }
+        updateTabButtons()
     }
 
     /// ⌘6: Stand-up, on the latest report, from the top, with the keyboard in the tree.
@@ -619,6 +665,7 @@ final class TeriSurfaceView: NSView {
         if selectedTab != .standup { select(.standup) }
         syncStandup()
         standupView.landOnLatest()
+        markStandupSeenIfShown()
         if standupView.isTreeVisible == false { focusActiveList() }
     }
 

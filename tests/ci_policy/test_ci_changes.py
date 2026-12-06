@@ -170,14 +170,14 @@ class DefaultRunTests(unittest.TestCase):
             "tests/ios_policy/test_ios_hosted_chat_policy.py",
         ]
         for path in parts:
-            self.assertIs(swift_needed([path]), True, path)
+            self.assertIs(swift_needed([path]), not path.endswith(".py"), path)
         self.assertIs(swift_needed(parts), True)
         result = run_cli(nul(*parts))
         self.assertEqual(result.returncode, 0)
-        # tests/ios_policy/*.py is not skippable for any group (open question: see docs/ci.md),
-        # so the whole PR runs all three; without that file only `ios` is on.
+        # tests/ios_policy/*.py is a Python suite path: no Swift group reads it, so only `ios` is on,
+        # with or without that file.
         self.assertEqual(
-            result.stdout.splitlines(), [b"mac=true", b"kit=true", b"ios=true", b"code=true"]
+            result.stdout.splitlines(), [b"mac=false", b"kit=false", b"ios=true", b"code=true"]
         )
         without_python = run_cli(nul(*[p for p in parts if not p.endswith(".py")]))
         self.assertEqual(
@@ -249,8 +249,8 @@ class DefaultRunTests(unittest.TestCase):
     def test_rust_file_inside_fixtures_runs_swift(self):
         self.assertIs(swift_needed(["tests/fixtures/sample.rs"]), True)
 
-    def test_python_and_json_under_tests_run_swift(self):
-        self.assertIs(swift_needed(["tests/ci_policy/test_ci_dispatch.py"]), True)
+    def test_python_suites_under_tests_skip_swift_but_root_level_data_runs_it(self):
+        self.assertIs(swift_needed(["tests/ci_policy/test_ci_dispatch.py"]), False)
         self.assertIs(swift_needed(["tests/cases.json"]), True)
 
     def test_rs_suffix_lookalikes_under_tests_run_swift(self):
@@ -636,8 +636,9 @@ class PerGroupClassifierTests(unittest.TestCase):
 
     def test_shared_and_other_areas_run_every_group(self):
         for path in ("Shared/A2UI/Package.swift", "Shared/x.swift", "tests/fixtures/a.json", ".github/workflows/ci.yml",
-                     "scripts/x.py", "bin/x", "Makefile", "README.md", "dist/x", "infra/x", "tests/ios_policy/test_y.py",
-                     "brand-new-dir/x"):
+                     "scripts/x.py", "bin/x", "Makefile", "README.md", "dist/x", "infra/x",
+                     "tests/fixtures/keep_awake/x.json", "tests/cases.json", "tests/README.md", "tests",
+                     "tests/fixtures", "brand-new-dir/x"):
             with self.subTest(path=path):
                 self.assertEqual((mac_needed([path]), kit_needed([path]), ios_needed([path])), (True, True, True))
 
@@ -664,8 +665,118 @@ class PerGroupClassifierTests(unittest.TestCase):
         self.assertEqual(m._IOS_READS_FROM_MAC, frozenset())
 
 
+PR_662_PATHS = [
+    "macOS/Nostromo.xcodeproj/project.pbxproj",
+    "macOS/Nostromo/Data/AppStore.swift",
+    "macOS/Nostromo/Data/StandupStore.swift",
+    "macOS/Nostromo/Data/TeriViewState.swift",
+    "macOS/Nostromo/UI/Settings/ShortcutCatalog.swift",
+    "macOS/Nostromo/UI/Views/StandupCopyText.swift",
+    "macOS/Nostromo/UI/Views/StandupDetailView.swift",
+    "macOS/Nostromo/UI/Views/TeriStandupTab.swift",
+    "macOS/Nostromo/UI/Views/TeriSurfaceView.swift",
+    "macOS/NostromoTests/StandupCopyTextTests.swift",
+    "macOS/NostromoTests/StandupHardeningTests.swift",
+    "macOS/NostromoTests/TeriStandupHistoryTests.swift",
+    "macOS/NostromoTests/TeriStandupTabTests.swift",
+    "tests/fixtures/standup/copy/report-f01.txt",
+    "tests/fixtures/standup/copy/section-carefeed.txt",
+    "tests/fixtures/standup/copy/section-reviews.txt",
+]
+
+
+class FixtureAndSuiteClassifierTests(unittest.TestCase):
+    """Rules F1-F4 and P1: fixtures by reader, Python suites skippable."""
+
+    def verdicts(self, path):
+        return (mac_needed([path]), kit_needed([path]), ios_needed([path]))
+
+    def test_a_mapped_fixture_key_is_needed_exactly_by_the_groups_that_read_it(self):
+        module = _mod()
+        for key, groups in module._FIXTURE_READERS.items():
+            with self.subTest(key=key):
+                want = tuple(g in groups for g in ("mac", "kit", "ios"))
+                self.assertEqual(self.verdicts("tests/fixtures/%s/deep/x.json" % key), want)
+
+    def test_the_key_is_the_first_segment_whatever_the_depth(self):
+        self.assertEqual(self.verdicts("tests/fixtures/standup/copy/x.txt"), (True, False, False))
+        self.assertEqual(self.verdicts("tests/fixtures/standup/x.txt"), (True, False, False))
+
+    def test_a_root_fixture_file_is_its_own_key(self):
+        self.assertEqual(self.verdicts("tests/fixtures/work_query_cases.json"), (True, False, False))
+        self.assertEqual(self.verdicts("tests/fixtures/focus_layout_split.json"), (False, False, False))
+        self.assertEqual(self.verdicts("tests/fixtures/new_file.json"), (True, True, True))
+
+    def test_keys_no_swift_file_reads_skip_every_group(self):
+        for key in _mod()._FIXTURES_NOT_READ_BY_SWIFT:
+            with self.subTest(key=key):
+                self.assertEqual(self.verdicts("tests/fixtures/%s/x.json" % key), (False, False, False))
+
+    def test_an_unclassified_key_runs_every_group(self):
+        for path in ("tests/fixtures/keep_awake/x.json", "tests/fixtures/device_sharing/a/b.json"):
+            with self.subTest(path=path):
+                self.assertEqual(self.verdicts(path), (True, True, True))
+
+    def test_the_bare_fixtures_directory_and_lookalikes_run_every_group(self):
+        for path in ("tests/fixtures", "tests/fixtures/", "tests/fixtures/../x", "tests/fixtures//x",
+                     "tests/fixtures/./standup/x", "tests/fixtures/standup/../x/../.."):
+            with self.subTest(path=path):
+                self.assertEqual(self.verdicts(path), (True, True, True))
+
+    def test_the_two_constants_do_not_overlap(self):
+        module = _mod()
+        self.assertEqual(set(module._FIXTURE_READERS) & set(module._FIXTURES_NOT_READ_BY_SWIFT), set())
+
+    def test_every_mapped_group_is_a_real_group(self):
+        for key, groups in _mod()._FIXTURE_READERS.items():
+            with self.subTest(key=key):
+                self.assertTrue(groups)
+                self.assertLessEqual(set(groups), {"mac", "kit", "ios"})
+
+    def test_a_fixture_change_always_runs_the_code_jobs(self):
+        for path in ("tests/fixtures/huey/x.json", "tests/fixtures/standup/x.json", "tests/fixtures/new/x"):
+            with self.subTest(path=path):
+                self.assertIs(code_needed([path]), True)
+
+    def test_a_rust_file_inside_an_unclassified_fixture_directory_still_runs_every_group(self):
+        self.assertEqual(self.verdicts("tests/fixtures/sample.rs"), (True, True, True))
+        self.assertEqual(self.verdicts("tests/fixtures/keep_awake/x.rs"), (True, True, True))
+
+    def test_python_suite_paths_skip_every_group(self):
+        for path in ("tests/ios_policy/test_x.py", "tests/ci_remote/fixtures/run.json",
+                     "tests/launch_smoke/x.sh", "tests/a/b/c/d.txt", "tests/foo.py"):
+            with self.subTest(path=path):
+                self.assertEqual(self.verdicts(path), (False, False, False))
+                self.assertIs(code_needed([path]), True)
+
+    def test_other_root_level_tests_files_and_the_bare_directory_run_every_group(self):
+        for path in ("tests/cases.json", "tests/foo.rsx", "tests/README.md", "tests/foo.py.json", "tests"):
+            with self.subTest(path=path):
+                self.assertEqual(self.verdicts(path), (True, True, True))
+
+    def test_a_suite_lookalike_directory_runs_every_group(self):
+        for path in ("tests-old/x/y.py", "Tests/ios_policy/test_x.py", "testsx/a/b.py"):
+            with self.subTest(path=path):
+                self.assertEqual(self.verdicts(path), (True, True, True))
+
+    def test_scripts_workflows_makefile_and_bin_still_run_every_group(self):
+        for path in ("scripts/x.py", ".github/workflows/ci.yml", "Makefile", "bin/x", "scripts/ci_changes.py"):
+            with self.subTest(path=path):
+                self.assertEqual(self.verdicts(path), (True, True, True))
+
+    def test_the_cli_prints_four_lines_for_pr_662_and_a_typical_ios_pr(self):
+        out = run_cli(nul(*PR_662_PATHS)).stdout.decode().splitlines()
+        self.assertEqual(out, ["mac=true", "kit=false", "ios=false", "code=true"])
+        ios = ["iOS/Nostromo/Views/X.swift", "iOS/Nostromo.xcodeproj/project.pbxproj", "tests/ios_policy/test_x.py"]
+        out = run_cli(nul(*ios)).stdout.decode().splitlines()
+        self.assertEqual(out, ["mac=false", "kit=false", "ios=true", "code=true"])
+
+
 class GroupGateTableTests(unittest.TestCase):
-    """The truth table of docs/ci.md: (row, changed paths, mac, kit, ios, code)."""
+    """The truth table of docs/ci.md: (row, changed paths, mac, kit, ios, code).
+
+    Rows 1-18 are the first table (#659); rows 19-36 are rows N1-N18 of the fixture / Python-suite
+    table (row 19 + k - 1 is N<k>)."""
 
     T, F = True, False
     CASES = [
@@ -680,7 +791,7 @@ class GroupGateTableTests(unittest.TestCase):
         (9, ["iOS/Nostromo/Views/PerriView.swift"], T, F, T, T),
         (10, ["macOS/Nostromo/UI/MotherJobGrouping.swift"], T, T, F, T),
         (11, ["iOS/Nostromo/X.swift", "tests/fixtures/a.json"], T, T, T, T),
-        (12, ["iOS/Nostromo/X.swift", "tests/ios_policy/test_y.py"], T, T, T, T),
+        (12, ["iOS/Nostromo/X.swift", "tests/ios_policy/test_y.py"], F, F, T, T),
         (13, ["macOS/X.swift", ".github/workflows/ci.yml"], T, T, T, T),
         (13, ["macOS/X.swift", "scripts/x.py"], T, T, T, T),
         (13, ["macOS/X.swift", "Makefile"], T, T, T, T),
@@ -691,10 +802,34 @@ class GroupGateTableTests(unittest.TestCase):
         (16, ["macOS/../src/x", "/abs", "./macOS/x", "macOS//x", "ios/x", "iOSX/y"], T, T, T, T),
         (17, ["Shared/A2UI/Package.swift"], T, T, T, T),
         (18, ["iOS/NostromoNotificationService/X.swift"], F, F, T, T),
+        # Rows N1-N18 of the fixture / Python-suite table (docs/ci.md). Numbers continue from 19.
+        (19, PR_662_PATHS, T, F, F, T),
+        (20, ["iOS/Nostromo/Views/X.swift", "iOS/Nostromo.xcodeproj/project.pbxproj", "tests/ios_policy/test_x.py"],
+         F, F, T, T),
+        (21, ["tests/ci_policy/test_ci_changes.py"], F, F, F, T),
+        (22, ["tests/ci_remote/fixtures/run.json"], F, F, F, T),
+        (23, ["tests/fixtures/a2ui/x.json"], T, T, F, T),
+        (24, ["tests/fixtures/standup/wire/x.json"], T, F, F, T),
+        (25, ["tests/fixtures/approvals/x.json"], F, T, F, T),
+        (26, ["tests/fixtures/hosts/chat/x.json"], T, T, F, T),
+        (27, ["tests/fixtures/huey/x.json"], F, F, F, T),
+        (28, ["tests/fixtures/keep_awake/x.json"], T, T, T, T),
+        (29, ["tests/fixtures/work_query_cases.json"], T, F, F, T),
+        (30, ["tests/fixtures/new_file.json"], T, T, T, T),
+        (31, ["tests/fixtures"], T, T, T, T),
+        (31, ["tests/fixtures/../x"], T, T, T, T),
+        (32, ["src/standup/x.rs", "tests/standup_wire_golden.rs", "tests/fixtures/standup/wire/frame.json"],
+         T, F, F, T),
+        (33, ["tests/fixtures/act/x.json", "src/x.rs"], T, F, F, T),
+        (34, ["tests/cases.json"], T, T, T, T),
+        (34, ["tests/README.md"], T, T, T, T),
+        (34, ["tests"], T, T, T, T),
+        (35, ["tests/foo.py"], F, F, F, T),
+        (36, ["tests/ios_policy/test_x.py", "scripts/x.py"], T, T, T, T),
     ]
 
     def test_every_row_gets_the_expected_verdicts(self):
-        self.assertEqual({c[0] for c in self.CASES}, set(range(1, 19)))
+        self.assertEqual({c[0] for c in self.CASES}, set(range(1, 37)))
         for row, paths, mac, kit, ios, code in self.CASES:
             with self.subTest(row=row, paths=paths):
                 self.assertEqual(
@@ -982,7 +1117,7 @@ class RealPullRequestShapeTests(unittest.TestCase):
         "tests/act_wire_golden.rs",
         "tests/fixtures/act/activity-vocabulary.json",
     ]
-    # #653 (Rust, docs and tests/fixtures/: the fixtures run all three Swift groups)
+    # #653 (Rust, docs and tests/fixtures/standup/: only Mac tests read standup)
     PR_653_RUST_DOCS_FIXTURES = [
         "docs/standup-reports.md",
         "src/data/standup/contract.rs",
@@ -1008,9 +1143,9 @@ class RealPullRequestShapeTests(unittest.TestCase):
     def test_pr_654_runs_all_three(self):
         self.assertEqual(self.groups(self.PR_654_ALL), (True, True, True))
 
-    def test_pr_628_and_653_run_all_three_because_of_tests_fixtures(self):
-        self.assertEqual(self.groups(self.PR_628_FIXTURES), (True, True, True))
-        self.assertEqual(self.groups(self.PR_653_RUST_DOCS_FIXTURES), (True, True, True))
+    def test_pr_628_and_653_run_only_the_mac_shards_because_only_mac_tests_read_act_and_standup(self):
+        self.assertEqual(self.groups(self.PR_628_FIXTURES), (True, False, False))
+        self.assertEqual(self.groups(self.PR_653_RUST_DOCS_FIXTURES), (True, False, False))
 
     def test_pr_633_runs_none_of_the_three(self):
         self.assertEqual(self.groups(self.PR_633_RUST_TEST_ONLY), (False, False, False))
@@ -1333,7 +1468,13 @@ class CliTests(unittest.TestCase):
 #      `sources(under: "src/mcp", ...)`, `("src/ipc", ["rs"])`,
 #      `try source("src/ipc/protocol.rs")` and `for dir in [..., "src"]`.
 #      The same literal in a file with no such derivation (`path: "src/main.rs"`
-#      wire test data) is not a read of the repo.
+#      wire test data) is not a read of the repo. In such a file a literal that starts
+#      with `tests/` (a fixture or a Python suite path) is a read too.
+#   4. fixtures: see `fixture_keys_read` below (same-file relative names resolve helper
+#      shapes such as `golden("act/x.json")`).
+# Known blind spots (Perri), not widened by the fixture rule: pieces built from
+# non-literals (`"i" + "OS"`), and a literal in a file with no root hint
+# (`base + "/iOS/x.swift"`).
 # ---------------------------------------------------------------------------
 SWIFT_ROOTS = ["macOS", "iOS", "Shared"]
 SKIP_DIR_NAMES = {"build", ".build"}
@@ -1341,7 +1482,7 @@ SKIP_DIR_NAMES = {"build", ".build"}
 # A string literal passed to appendingPathComponent( or URL(fileURLWithPath:.
 # Whitespace (including newlines) is allowed between the paren and the literal.
 READ_LITERAL_RE = re.compile(
-    r'(?:appendingPathComponent\(|URL\(fileURLWithPath:)\s*"((?:[^"\\]|\\.)*)"',
+    r'(?:appendingPathComponent\(|appendPathComponent\(|URL\(fileURLWithPath:)\s*"((?:[^"\\]|\\.)*)"',
     re.DOTALL,
 )
 
@@ -1495,6 +1636,12 @@ def _without_dot_segments(value):
     return value
 
 
+def _names_a_tests_path(value):
+    """`tests/...` (a fixture or a Python suite path) when the root comes from `#filePath`."""
+    value = _without_dot_segments(value)
+    return value == "tests" or value.startswith("tests/")
+
+
 def _names_a_rust_source(value):
     """The literals that read the Rust side when the root comes from `#filePath`."""
     value = _without_dot_segments(value)
@@ -1587,9 +1734,81 @@ def find_repo_relative_reads(swift_text):
     if derives_repo_root_from_file_path(code):
         for raw in literals:
             for value in _literal_pieces(raw):
-                if _names_a_rust_source(value) or _names_an_app_area(value):
+                if _names_a_rust_source(value) or _names_an_app_area(value) or _names_a_tests_path(value):
                     reads.append(_without_dot_segments(value))
     return list(dict.fromkeys(reads))
+
+
+FIXTURES_DIR = "tests/fixtures"
+REAL_FIXTURE_ENTRIES = frozenset(os.listdir(os.path.join(REPO_ROOT, FIXTURES_DIR)))
+REAL_FIXTURE_FILES = frozenset(
+    e for e in REAL_FIXTURE_ENTRIES if os.path.isfile(os.path.join(REPO_ROOT, FIXTURES_DIR, e))
+)
+
+
+def _fixture_read_values(swift_text):
+    """The `tests/fixtures...` literal pieces this file reads (dot segments removed)."""
+    code, literals = scan_swift(swift_text)
+    values = []
+    for match in READ_LITERAL_RE.finditer(code):
+        values.extend(_literal_pieces(match.group(1)))
+    if derives_repo_root_from_file_path(code):
+        for raw in literals:
+            values.extend(_literal_pieces(raw))
+    values = (_without_dot_segments(v) for v in values)
+    return [v for v in values if v == FIXTURES_DIR or v.startswith(FIXTURES_DIR + "/")]
+
+
+def _relative_fixture_keys(swift_text):
+    """G3: in a file that reads fixtures, a literal naming `<existing dir>/...` or an existing
+    root-level fixture file also names a key. Bare directory names are wire tags, not reads."""
+    _, literals = scan_swift(swift_text)
+    keys = set()
+    for raw in literals:
+        for piece in _literal_pieces(raw):
+            first = piece.split("/", 1)[0]
+            if "/" in piece and first in REAL_FIXTURE_ENTRIES:
+                keys.add(first)
+            elif piece in REAL_FIXTURE_FILES:
+                keys.add(piece)
+    return keys
+
+
+def _direct_fixture_keys(values):
+    keys = set()
+    for value in values:
+        rest = value[len(FIXTURES_DIR) :].strip("/")
+        if rest:
+            keys.add(rest.split("/", 1)[0])
+    return keys
+
+
+def fixture_keys_read(swift_text):
+    """The fixture keys (first segment under tests/fixtures/) the Swift file reads."""
+    values = _fixture_read_values(swift_text)
+    if not values:
+        return set()
+    return _direct_fixture_keys(values) | _relative_fixture_keys(swift_text)
+
+
+def reads_unresolvable_fixture_root(swift_text):
+    """A read of the bare `tests/fixtures` root in a file that names no fixture directory."""
+    values = _fixture_read_values(swift_text)
+    has_root_read = any(v.rstrip("/") == FIXTURES_DIR for v in values)
+    return has_root_read and not fixture_keys_read(swift_text)
+
+
+def fixture_violations(swift_text, rel_path, classifiers=None):
+    """Fixture reads whose key is classified without one of the reading file's groups, and root
+    reads the guard cannot resolve to a key."""
+    violations = []
+    if reads_unresolvable_fixture_root(swift_text):
+        violations.append(
+            f"{rel_path}: reads the tests/fixtures root but names no fixture directory; "
+            "read tests/fixtures/<dir> or name the files relative to it in this file"
+        )
+    reads = ["%s/%s/x" % (FIXTURES_DIR, key) for key in sorted(fixture_keys_read(swift_text))]
+    return violations + group_violations(reads, rel_path, classifiers)
 
 
 def find_violations(swift_text, needed, label="<snippet>"):
@@ -2069,6 +2288,209 @@ class SwiftReadScannerBitesTests(unittest.TestCase):
         )
         self.assertEqual(find_violations(snippet, old_classifier), [])
         self.assertEqual(len(find_violations(snippet, _mod().swift_jobs_needed)), 3)
+
+
+_FIXTURE_FIX_HINT = (
+    "Fix: a Swift file reads a fixture directory that scripts/ci_changes.py classifies WITHOUT the "
+    "file's job group. Add the group to that key's line in _FIXTURE_READERS (for example "
+    '"standup": frozenset(("mac", "kit")),) or stop reading the directory from that file. '
+    "A directory in neither constant needs nothing: it runs every Swift job."
+)
+
+_DERIVED_FIXTURE_READERS = None
+
+
+def derived_fixture_readers():
+    """`{key: {group: [reading files]}}` over the real Swift tree (scanned once)."""
+    global _DERIVED_FIXTURE_READERS
+    if _DERIVED_FIXTURE_READERS is None:
+        derived = {}
+        for path in iter_swift_files():
+            rel = os.path.relpath(path, REPO_ROOT)
+            for key in fixture_keys_read(_read(path)):
+                for group in reading_groups(rel):
+                    derived.setdefault(key, {}).setdefault(group, []).append(rel)
+        _DERIVED_FIXTURE_READERS = derived
+    return _DERIVED_FIXTURE_READERS
+
+
+def fixture_map_gaps(derived, readers):
+    """Messages for every mapped key that Swift reads from a group the map lacks."""
+    gaps = []
+    for key, groups in sorted(derived.items()):
+        if key not in readers:
+            continue
+        for group, files in sorted(groups.items()):
+            if group not in readers[key]:
+                gaps.append("%s: read by %s (%s) but not mapped" % (key, group, ", ".join(sorted(files))))
+    return gaps
+
+
+class FixtureReadMapTests(unittest.TestCase):
+    def test_the_fixture_map_covers_what_swift_reads(self):
+        gaps = fixture_map_gaps(derived_fixture_readers(), _mod()._FIXTURE_READERS)
+        self.assertEqual(gaps, [], _FIXTURE_FIX_HINT + "\n" + "\n".join(gaps))
+
+    def test_the_gap_check_bites_when_a_group_is_removed_from_the_map(self):
+        readers = {k: set(v) for k, v in _mod()._FIXTURE_READERS.items()}
+        readers["a2ui"].discard("kit")
+        self.assertTrue(any(g.startswith("a2ui: read by kit") for g in fixture_map_gaps(derived_fixture_readers(), readers)))
+        readers = {k: set(v) for k, v in _mod()._FIXTURE_READERS.items()}
+        readers["standup"].discard("mac")
+        self.assertTrue(any(g.startswith("standup: read by mac") for g in fixture_map_gaps(derived_fixture_readers(), readers)))
+
+    def test_the_gap_check_ignores_unclassified_keys_and_wider_mappings(self):
+        derived = {"brand_new": {"mac": ["macOS/NostromoTests/T.swift"]}, "standup": {"mac": ["macOS/x.swift"]}}
+        readers = {"standup": {"mac", "kit", "ios"}}
+        self.assertEqual(fixture_map_gaps(derived, readers), [])
+
+    def test_no_swift_file_reads_a_key_listed_as_unread(self):
+        clash = set(derived_fixture_readers()) & set(_mod()._FIXTURES_NOT_READ_BY_SWIFT)
+        self.assertEqual(clash, set(), "Swift reads keys listed in _FIXTURES_NOT_READ_BY_SWIFT: %s" % sorted(clash))
+
+    def test_every_existing_fixture_key_is_in_at_most_one_constant(self):
+        module = _mod()
+        for entry in sorted(REAL_FIXTURE_ENTRIES):
+            with self.subTest(entry=entry):
+                self.assertFalse(entry in module._FIXTURE_READERS and entry in module._FIXTURES_NOT_READ_BY_SWIFT)
+        unclassified = sorted(
+            REAL_FIXTURE_ENTRIES - set(module._FIXTURE_READERS) - set(module._FIXTURES_NOT_READ_BY_SWIFT)
+        )
+        print("unclassified fixture keys present on disk (conservative): %s" % ", ".join(unclassified))
+
+    def test_the_constants_name_no_key_that_is_gone_from_the_tree(self):
+        # A typo in a key would silently leave the real directory conservative.
+        module = _mod()
+        missing = (set(module._FIXTURE_READERS) | set(module._FIXTURES_NOT_READ_BY_SWIFT)) - REAL_FIXTURE_ENTRIES
+        self.assertEqual(missing, set(), sorted(missing))
+
+    def test_information_lines(self):
+        module = _mod()
+        derived = derived_fixture_readers()
+        unclassified = sorted(set(derived) - set(module._FIXTURE_READERS) - set(module._FIXTURES_NOT_READ_BY_SWIFT))
+        print("unclassified fixture keys read by Swift (conservative): %s" % ", ".join(unclassified))
+        wider = sorted(
+            "%s(%s)" % (k, ",".join(sorted(set(g) - set(derived.get(k, {})))))
+            for k, g in module._FIXTURE_READERS.items()
+            if set(g) - set(derived.get(k, {}))
+        )
+        print("fixture keys mapped wider than read: %s" % ", ".join(wider))
+
+    def test_vacuity_the_derivation_finds_the_known_readers(self):
+        derived = derived_fixture_readers()
+        groups = lambda key: set(derived.get(key, {}))
+        self.assertEqual(groups("a2ui"), {"mac", "kit"})
+        self.assertEqual(groups("standup"), {"mac"})
+        self.assertEqual(groups("mother-contract"), {"mac", "kit"})
+        self.assertLessEqual({"kit"}, groups("hosts"))
+        self.assertLessEqual({"mac"}, groups("act"))  # resolved through the golden(_:) helper (G3)
+        with_reads = [p for p in iter_swift_files() if fixture_keys_read(_read(p))]
+        self.assertGreaterEqual(len(with_reads), 40)
+
+    def test_no_real_swift_file_reads_a_fixture_key_its_groups_would_skip(self):
+        violations = []
+        for path in iter_swift_files():
+            violations.extend(fixture_violations(_read(path), os.path.relpath(path, REPO_ROOT)))
+        self.assertEqual(violations, [], _FIXTURE_FIX_HINT + "\n" + "\n".join(violations))
+
+
+class FixtureReadScannerBitesTests(unittest.TestCase):
+    ROOT = "let root = URL(fileURLWithPath: #filePath)\n"
+    MAC = "macOS/NostromoTests/T.swift"
+    KIT = "Shared/NostromoKit/Tests/NostromoKitTests/T.swift"
+    IOS = "iOS/NostromoTests/T.swift"
+
+    def violations(self, snippet, label):
+        return fixture_violations(snippet, label)
+
+    def test_a_kit_file_reading_a_mac_only_key_is_reported(self):
+        snippet = 'let u = url.appendPathComponent("tests/fixtures/standup/x.json")\n'
+        self.assertEqual(len(self.violations(snippet, self.KIT)), 1)
+
+    def test_a_mac_file_reading_a_kit_only_key_is_reported(self):
+        snippet = 'let u = root.appendingPathComponent("tests/fixtures/approvals/q.json")\n'
+        self.assertEqual(len(self.violations(snippet, self.MAC)), 1)
+
+    def test_a_root_deriving_file_with_a_fixture_literal_is_reported(self):
+        snippet = self.ROOT + 'let p = "tests/fixtures/push-vocab/reason_phrases.json"\n'
+        self.assertEqual(len(self.violations(snippet, self.MAC)), 1)
+
+    def test_an_interpolated_path_to_an_unread_key_is_reported(self):
+        snippet = self.ROOT + 'let p = "\\(root.path)/tests/fixtures/huey/x.json"\n'
+        self.assertEqual(len(self.violations(snippet, self.MAC)), 1)
+
+    def test_a_root_read_plus_a_relative_name_resolves_to_its_key(self):
+        snippet = 'let r = root.appendingPathComponent("tests/fixtures")\nlet d = golden("approvals/q.json")\n'
+        self.assertEqual(fixture_keys_read(snippet), {"approvals"})
+        self.assertEqual(len(self.violations(snippet, self.MAC)), 1)
+
+    def test_a_root_read_with_only_bare_wire_tags_is_the_unresolvable_violation(self):
+        snippet = 'let r = root.appendingPathComponent("tests/fixtures")\nlet tag = "approvals"\n'
+        found = self.violations(snippet, self.MAC)
+        self.assertEqual(len(found), 1)
+        self.assertIn("reads the tests/fixtures root but names no fixture directory", found[0])
+
+    def test_an_ios_file_reading_a2ui_is_reported(self):
+        snippet = 'let u = root.appendingPathComponent("tests/fixtures/a2ui/x.json")\n'
+        self.assertEqual(len(self.violations(snippet, self.IOS)), 1)
+
+    def test_a_dot_dot_prefix_does_not_hide_the_read(self):
+        snippet = 'let u = base.appendingPathComponent("../../tests/fixtures/standup/x")\n'
+        self.assertEqual(len(self.violations(snippet, self.KIT)), 1)
+
+    def test_a_relative_root_file_name_is_a_key(self):
+        snippet = 'let r = root.appendingPathComponent("tests/fixtures")\nlet f = path("work_query_cases.json")\n'
+        self.assertEqual(fixture_keys_read(snippet), {"work_query_cases.json"})
+
+    def test_reads_of_the_readers_own_keys_are_not_reported(self):
+        for snippet, label in (
+            ('let u = root.appendingPathComponent("tests/fixtures/standup/copy/x.txt")\n', self.MAC),
+            ('let u = url.appendPathComponent("tests/fixtures/hosts/\\(name).json")\n', self.KIT),
+        ):
+            with self.subTest(snippet=snippet):
+                self.assertEqual(self.violations(snippet, label), [])
+
+    def test_bare_wire_tags_without_a_fixture_read_are_not_reads(self):
+        snippet = 'let kinds = ["presence", "huey", "approvals", "act"]\nlet s = "presence"\n'
+        self.assertEqual(fixture_keys_read(snippet), set())
+        self.assertEqual(self.violations(snippet, self.MAC), [])
+
+    def test_comments_and_multiline_strings_are_not_reads(self):
+        snippet = (
+            '// reads tests/fixtures/huey/x.json\n'
+            '/* appendingPathComponent("tests/fixtures/huey/x.json") */\n'
+            'let doc = """\n    root.appendingPathComponent("tests/fixtures/huey/x.json")\n    """\n'
+        )
+        self.assertEqual(fixture_keys_read(snippet), set())
+        self.assertEqual(self.violations(snippet, self.MAC), [])
+
+    def test_an_unclassified_key_is_conservative_and_not_a_violation(self):
+        snippet = 'let u = root.appendingPathComponent("tests/fixtures/brand_new/x.json")\n'
+        module = _mod()
+        self.assertNotIn("brand_new", module._FIXTURE_READERS)
+        self.assertNotIn("brand_new", module._FIXTURES_NOT_READ_BY_SWIFT)
+        self.assertEqual(fixture_keys_read(snippet), {"brand_new"})
+        self.assertEqual(self.violations(snippet, self.MAC), [])
+        self.assertEqual(fixture_map_gaps({"brand_new": {"mac": [self.MAC]}}, module._FIXTURE_READERS), [])
+
+    def test_the_verdict_follows_the_map(self):
+        snippet = 'let u = url.appendPathComponent("tests/fixtures/standup/x.json")\n'
+        self.assertEqual(len(self.violations(snippet, self.KIT)), 1)
+        module = _mod()
+        original = module._FIXTURE_READERS
+        module._FIXTURE_READERS = dict(original, standup=frozenset(("mac", "kit")))
+        try:
+            self.assertEqual(self.violations(snippet, self.KIT), [])
+        finally:
+            module._FIXTURE_READERS = original
+
+    def test_a_mac_file_reading_a_python_suite_path_is_reported(self):
+        snippet = 'let u = root.appendingPathComponent("tests/ios_policy/data.json")\n'
+        self.assertEqual(len(group_violations(find_repo_relative_reads(snippet), self.MAC)), 1)
+
+    def test_a_root_deriving_file_with_a_suite_literal_is_reported(self):
+        snippet = self.ROOT + 'let p = "tests/ci_policy/x.py"\n'
+        self.assertEqual(len(group_violations(find_repo_relative_reads(snippet), self.KIT)), 1)
 
 
 class SwiftScannerLexingTests(unittest.TestCase):

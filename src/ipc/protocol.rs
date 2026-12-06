@@ -1456,6 +1456,11 @@ pub const FEATURE_AUTHORED_PRS_MERGE: &str = "authored_prs_merge_v1";
 /// `queued` (`{"status":"ok","value":{"code":"queued"}}`) or `already_queued`.
 pub const FEATURE_AUTHORED_PRS_MERGE_QUEUE: &str = "authored_prs_merge_queue_v1";
 
+/// The optional capability advertised in `Welcome.features` to local peers:
+/// this daemon serves `keep_awake_get` and `keep_awake_set` and sends
+/// `keep_awake_state`. Never advertised to a network peer.
+pub const FEATURE_KEEP_AWAKE: &str = "keep_awake_v1";
+
 /// The optional capability advertised in `Welcome.features`: this daemon takes
 /// `tracker_edit` (the pane edits the board as the user) and answers with
 /// `tracker_edit_result`. The Mac shows its edit controls only when present.
@@ -2826,6 +2831,15 @@ pub enum ClientMsg {
         mode: Option<crate::mother::origin::NotifyLevel>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         enabled: Option<bool>,
+    },
+    /// Ask for the keep-awake state. Answered with `ServerMsg::KeepAwakeState`.
+    /// Operator app only.
+    KeepAwakeGet {},
+    /// Turn "keep this Mac awake for paired devices" on or off. The daemon
+    /// writes `[keep_awake] enabled` to `config.toml`, then applies it. Operator
+    /// app only; refused for any other local peer and for a network peer.
+    KeepAwakeSet {
+        enabled: bool,
     },
     // ── conversation history (operator app only; refused for every other peer) ──
     /// List the history. Answered with `ServerMsg::ConversationHistory`.
@@ -5030,6 +5044,12 @@ pub enum ServerMsg {
     DeviceAdminLevel {
         level: crate::ipc::devices::SatelliteAdmin,
         pair_from: Vec<String>,
+    },
+    /// Whether this Mac is being kept awake for paired devices, and why not.
+    /// Closed vocabulary only. Local peers only: never a network peer, never
+    /// the uplink; no topic, no `seq`. Sent on change and when asked.
+    KeepAwakeState {
+        state: crate::data::keep_awake::KeepAwakeState,
     },
 }
 

@@ -824,6 +824,7 @@ pub struct SessionManager {
     /// Mother job notices, when the daemon wires them in: told about focus
     /// registry pushes and reachable by the IPC server.
     notice_engine: Option<Arc<crate::mother::notices::NoticeEngine>>,
+    keep_awake: Option<crate::data::keep_awake::KeepAwakeHandle>,
     /// Who is looking at the author's PR list; `None` when the feature is off.
     authored_prs: Option<Arc<crate::data::authored_prs::DemandBoard>>,
     /// The hand-off verbs of that list (tell, start, link); `None` until wired.
@@ -940,6 +941,7 @@ impl SessionManager {
             turn_hook: Arc::new(std::sync::RwLock::new(None)),
             turn_note: Arc::new(std::sync::RwLock::new(None)),
             notice_engine: None,
+            keep_awake: None,
             authored_prs: None,
             authored_pr_actions: None,
             activity: ActivityBook::default(),
@@ -3154,6 +3156,16 @@ impl SessionManager {
     /// The authored-PR demand board, when the feature is enabled.
     pub fn authored_prs(&self) -> Option<Arc<crate::data::authored_prs::DemandBoard>> {
         self.authored_prs.clone()
+    }
+
+    /// Wire the keep-awake service in (its verbs are answered through it).
+    pub fn configure_keep_awake(&mut self, handle: crate::data::keep_awake::KeepAwakeHandle) {
+        self.keep_awake = Some(handle);
+    }
+
+    /// The keep-awake service, when the daemon wired one in.
+    pub fn keep_awake(&self) -> Option<crate::data::keep_awake::KeepAwakeHandle> {
+        self.keep_awake.clone()
     }
 
     /// The Mother notice engine, when the daemon wired one in.
