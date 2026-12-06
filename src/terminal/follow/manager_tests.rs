@@ -2749,9 +2749,12 @@ async fn m4_a_selection_from_a_remote_terminal_with_no_follow_re_holds_a_shared_
 async fn m5_propagation_from_a_sensitive_terminal_marks_the_follower_before_it_is_injected() {
     let mut w = World::new();
     let sensitive = w.terminals.lock().unwrap().sensitive_tags();
-    sensitive.mark_tag("ord-src");
     let t = w.local("ord-src", "");
+    // The started notice marks a follower of a sensitive focus's terminal; so
+    // the source becomes sensitive only after the invite, and it is the
+    // delivery that has to mark.
     w.invite(&t, "ord-m5", false);
+    sensitive.mark_tag("ord-src");
     w.run_and_settle(&t, "printf 'SENSITIVETEXT\\n'").await;
     assert!(w
         .rec

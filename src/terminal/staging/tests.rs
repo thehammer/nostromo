@@ -489,10 +489,7 @@ impl World {
         let (tx, broadcast) = broadcast::channel(4096);
         terminals.lock().unwrap().configure_broadcast(tx);
         let rec = Arc::new(Rec::default());
-        *rec.running.lock().unwrap() = [A, B, "ord-m3"]
-            .iter()
-            .map(|t| t.to_string())
-            .collect();
+        *rec.running.lock().unwrap() = [A, B, "ord-m3"].iter().map(|t| t.to_string()).collect();
         let follow = FollowManager::install(&terminals, rec.clone() as Arc<dyn FollowSink>);
         let clock = Arc::new(Mutex::new(Instant::now()));
         let api = {
