@@ -151,7 +151,7 @@ final class ActViewModelsTests: XCTestCase {
     }
 
     func testNoNoticeForOkOrWatchInAnyPhase() {
-        let phases: [HostedChatStore.Phase] = [.loading, .live, .staysOnHost, .notCurrent(.noConnection)]
+        let phases: [HostedChatStore.Phase] = [.loading, .live, .staysOnHost(nil), .notCurrent(.noConnection)]
         for phase in phases {
             XCTAssertNil(notice(.ok, phase: phase), "\(phase)")
             XCTAssertNil(notice(.watch, phase: phase), "\(phase)")
@@ -221,7 +221,7 @@ final class ActViewModelsTests: XCTestCase {
     }
 
     func testNoActNeverSaysNoConnection() {
-        let phases: [HostedChatStore.Phase] = [.loading, .live, .staysOnHost, .notCurrent(.noConnection)]
+        let phases: [HostedChatStore.Phase] = [.loading, .live, .staysOnHost(nil), .notCurrent(.noConnection)]
         for phase in phases {
             for serves in [true, false] {
                 XCTAssertNotEqual(notice(.noAct, phase: phase, primaryServesAct: serves), ActCopy.noConnection,
@@ -244,8 +244,8 @@ final class ActViewModelsTests: XCTestCase {
     }
 
     func testNoticeForAFocusThatStaysOnTheHostSaysToAnswerThere() {
-        XCTAssertEqual(notice(.notCurrent, phase: .staysOnHost), HostedChatCopy.answerOnHost("Studio"))
-        XCTAssertEqual(notice(.notCurrent, phase: .staysOnHost), "Answer it on Studio")
+        XCTAssertEqual(notice(.notCurrent, phase: .staysOnHost(nil)), HostedChatCopy.answerOnHost("Studio"))
+        XCTAssertEqual(notice(.notCurrent, phase: .staysOnHost(nil)), "Answer it on Studio")
     }
 
     func testNoticeForNoConnectionSaysNoConnection() {

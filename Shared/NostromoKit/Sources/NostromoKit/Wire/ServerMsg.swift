@@ -37,7 +37,7 @@ public enum ServerMsg {
     /// A turn's origin changed in place (a background wake merged another event).
     case sessionTurnOrigin(tag: String, turnId: String, origin: TurnOriginWire)
     /// A routed `session_attach` the primary will not serve (slice 1 of the read-only hosted chat).
-    case sessionAttachRefused(tag: String, reason: AttachRefusalReason)
+    case sessionAttachRefused(tag: String, reason: AttachRefusalReason, kept: AttachKept?)
     /// A permission request surfaced on the stream.
     case sessionPermissionRequest(tag: String, requestId: String, tool: String)
     /// The session's child process exited.
@@ -388,6 +388,47 @@ public enum AttachRefusalReason: String, Decodable, Equatable {
     public init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
         self = AttachRefusalReason(rawValue: raw) ?? .unknown
+    }
+}
+
+/// Why the Mac keeps a focus (`kept` on a `stays_on_host` refusal), and whether the operator can
+/// share it from that Mac. Absent from older hosts.
+public struct AttachKept: Decodable, Equatable {
+    public let reason: KeptReason
+    public let shareable: Bool
+
+    public init(reason: KeptReason, shareable: Bool) {
+        self.reason = reason
+        self.shareable = shareable
+    }
+
+    private enum CodingKeys: String, CodingKey { case reason, shareable }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        reason = try c.decode(KeptReason.self, forKey: .reason)
+        shareable = try c.decodeIfPresent(Bool.self, forKey: .shareable) ?? false
+    }
+}
+
+/// The closed set of reasons a Mac keeps a focus. Any code this client does not know is `.unknown`.
+public enum KeptReason: String, Decodable, Equatable {
+    case remoteShell = "remote_shell"
+    case propagated
+    case workItem = "work_item"
+    case seeded
+    case resumedSensitive = "resumed_sensitive"
+    case recordRecovery = "record_recovery"
+    case noReasonRecorded = "no_reason_recorded"
+    case keptByYou = "kept_by_you"
+    case hostNotSharing = "host_not_sharing"
+    case sensitiveListUnreadable = "sensitive_list_unreadable"
+    case sharingChoicesUnreadable = "sharing_choices_unreadable"
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = KeptReason(rawValue: raw) ?? .unknown
     }
 }
 
@@ -1079,7 +1120,17 @@ extension ServerMsg {
         let tag: String; let turnId: String; let origin: TurnOriginWire
         enum CodingKeys: String, CodingKey { case tag, turnId = "turn_id", origin }
     }
-    private struct SessionAttachRefusedWrapper: Decodable { let tag: String; let reason: AttachRefusalReason }
+    private struct SessionAttachRefusedWrapper: Decodable {
+        let tag: String; let reason: AttachRefusalReason; let kept: AttachKept?
+        private enum CodingKeys: String, CodingKey { case tag, reason, kept }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            tag = try c.decode(String.self, forKey: .tag)
+            reason = try c.decode(AttachRefusalReason.self, forKey: .reason)
+            // A malformed `kept` costs only the extra sentence, never the refusal itself.
+            kept = try? c.decodeIfPresent(AttachKept.self, forKey: .kept)
+        }
+    }
     private struct SessionPermWrapper:       Decodable { let tag: String; let request_id: String; let tool: String }
     private struct SessionExitedWrapper:     Decodable { let tag: String; let exit_code: Int? }
     private struct FocusListWrapper:         Decodable { let focuses: [FocusMeta] }
@@ -1189,7 +1240,7 @@ extension ServerMsg {
 
         case "session_attach_refused":
             if let m = try? dec.decode(SessionAttachRefusedWrapper.self, from: data) {
-                return .sessionAttachRefused(tag: m.tag, reason: m.reason)
+                return .sessionAttachRefused(tag: m.tag, reason: m.reason, kept: m.kept)
             }
 
         case "session_turn_origin":

@@ -445,7 +445,7 @@ final class HostedChatStoreTests: XCTestCase {
     // MARK: - Refusals: stays on the host
 
     private func assertStaysOnHost(_ rig: Rig, file: StaticString = #filePath, line: UInt = #line) {
-        XCTAssertEqual(rig.store.phase, .staysOnHost, file: file, line: line)
+        XCTAssertEqual(rig.store.phase, .staysOnHost(nil), file: file, line: line)
         XCTAssertTrue(rig.store.turns.isEmpty, file: file, line: line)
         XCTAssertNil(rig.store.lastUpdated, file: file, line: line)
     }
@@ -462,7 +462,7 @@ final class HostedChatStoreTests: XCTestCase {
         rig.store.retry()
         await pump()
         XCTAssertEqual(attaches(rig).count, attachesBefore, "no further session_attach", file: file, line: line)
-        XCTAssertEqual(rig.store.phase, .staysOnHost, file: file, line: line)
+        XCTAssertEqual(rig.store.phase, .staysOnHost(nil), file: file, line: line)
         XCTAssertTrue(rig.scheduler.pendingDelays.isEmpty, "no deadline is armed", file: file, line: line)
     }
 
@@ -483,6 +483,25 @@ final class HostedChatStoreTests: XCTestCase {
         await assertNeverAsksAgain(rig, attachesBefore: before)
         await deliver(ChatFrames.snapshot(turns: [ChatFrames.turn("t9")]), rig)
         XCTAssertTrue(rig.store.turns.isEmpty, "a late snapshot is not shown either")
+    }
+
+    func testAStaysOnHostRefusalCarriesWhyTheMacKeepsIt() async {
+        let rig = makeRig()
+        rig.store.open()
+
+        let json = #"{"type":"session_attach_refused","tag":"cody-1","host":"studio","reason":"stays_on_host","kept":{"reason":"kept_by_you","shareable":true}}"#
+        await deliver(json, rig)
+
+        XCTAssertEqual(rig.store.phase, .staysOnHost(AttachKept(reason: .keptByYou, shareable: true)))
+    }
+
+    func testAStaysOnHostRefusalFromAnOlderHostCarriesNoKept() async {
+        let rig = makeRig()
+        rig.store.open()
+
+        await deliver(ChatFrames.refused(reason: "stays_on_host"), rig)
+
+        XCTAssertEqual(rig.store.phase, .staysOnHost(nil))
     }
 
     func testAStaysOnHostRefusalWhileStillLoadingEndsTheWaitAtOnce() async {
@@ -1411,7 +1430,7 @@ final class HostedChatStoreTests: XCTestCase {
 
         await deliver(ServerMsg.decodeHosted(from: Data(ChatFrames.refused(reason: "stays_on_host").utf8)), rig)
 
-        XCTAssertEqual(rig.store.phase, .staysOnHost)
+        XCTAssertEqual(rig.store.phase, .staysOnHost(nil))
         assertActStateReset(rig)
     }
 

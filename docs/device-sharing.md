@@ -190,3 +190,19 @@ The Mac app shows the daemon's `device_sharing_state` and changes it with a pers
   `also_share_unreasoned_marks` stays config-only and is shown read-only.
 - **Sidebar.** Rows whose session is `mac_only` show a small `lock.laptopcomputer` ("Kept on this Mac" for
   VoiceOver). Built-ins have no entry, so no chip and no lock.
+
+## On the phone
+
+When a phone opens a focus a Mac keeps, the held view says why, from the `kept` object on `session_attach_refused`:
+
+- Each of the eleven reasons has one sentence after "Kept on <host>: " (remote shell, propagated text, Teri work
+  item, seeded context, resumed from a kept conversation, record recovery, no reason recorded, kept by you, host not
+  sharing, sensitive list unreadable, sharing choices unreadable). When `shareable` is true a second line says "You can
+  share it from this session on <host>."; the phone never offers a share or change action.
+- **Older daemon, or an unknown code:** no `kept` (or an unrecognised reason) gives the plain "This focus stays on
+  <host>." with no share line.
+- **Built-ins are not listed as sessions on any host.** Teri, Fred, Huey, Mother, Perri and their run/picks tags are
+  filtered from every Sessions list (the primary's and each satellite's), by the daemon's `is_builtin_focus` rule.
+  Their dedicated tabs (Perri, Mother queue) keep their data, and `DaemonStore.focuses` still has them for name lookups.
+- A built-in's pending approval still appears in Queue under its plain name ("Teri", "Perri", ...) on the primary or a
+  personal host, with no tap target; its footnote says where to answer. A work host's row stays metadata-only.

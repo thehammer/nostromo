@@ -23,7 +23,7 @@ public final class HostedChatStore: ObservableObject {
         case loading
         case live
         case notCurrent(NotCurrentReason)
-        case staysOnHost
+        case staysOnHost(AttachKept?)
     }
 
     public enum NotCurrentReason: Equatable {
@@ -223,11 +223,11 @@ public final class HostedChatStore: ObservableObject {
             apply(wire)
         case .sessionDeviceGate(let t, let open) where frame.host == host && t == tag:
             deviceGateOpen = open
-        case .sessionAttachRefused(let t, let reason) where frame.host == host && t == tag:
+        case .sessionAttachRefused(let t, let reason, let kept) where frame.host == host && t == tag:
             attached = false
             cancelDeadline()
             switch reason {
-            case .staysOnHost, .unknown: staysOnHost()
+            case .staysOnHost, .unknown: staysOnHost(kept)
             case .busy:                  phase = .notCurrent(.busy)
             case .resync:                resync()
             }
@@ -283,19 +283,19 @@ public final class HostedChatStore: ObservableObject {
         switch reason {
         case .notConnected:   phase = .notCurrent(.hostUnreachable)
         case .busy:           phase = .notCurrent(.busy)
-        case .egressMetadata: staysOnHost()
+        case .egressMetadata: staysOnHost(nil)
         case .unavailable:    phase = .notCurrent(.hostUnreachable)
         }
     }
 
     /// Nothing of this focus stays on the phone: view state and cache entry go, and nothing re-attaches.
-    private func staysOnHost() {
+    private func staysOnHost(_ kept: AttachKept?) {
         refused = true
         turns = []
         lastUpdated = nil
         sessionState = nil
         resetAttachState()
-        phase = .staysOnHost
+        phase = .staysOnHost(kept)
         cache?.remove(host: host, tag: tag)
     }
 

@@ -221,6 +221,26 @@ final class MergedQueueTests: XCTestCase {
                          egress: egress, primaryName: "Sendai", approvalCounts: counts, focusLabels: labels)
     }
 
+    func testABuiltInsApprovalRowUsesItsPlainNameAndHasNoTapTarget() throws {
+        for (tag, name) in [("teri", "Teri"), ("fred", "Fred"), ("mother", "Mother"), ("perri", "Perri"),
+                            ("huey", "Huey")] {
+            let primary = try XCTUnwrap(approvalRows(["": [tag: 1]]).first)
+            XCTAssertEqual(primary.text, name)
+            XCTAssertNil(primary.tag, "no chat to open")
+            XCTAssertEqual(primary.footnote, ReasonPhrases.answerOnYourMac)
+            let satellite = try XCTUnwrap(approvalRows(["kobe": [tag: 1]]).first)
+            XCTAssertEqual(satellite.text, name)
+            XCTAssertNil(satellite.tag)
+        }
+        XCTAssertEqual(try XCTUnwrap(approvalRows(["": ["f-1": 1]]).first).tag, "f-1")
+    }
+
+    func testAWorkHostsBuiltInApprovalRowStaysMetadataOnly() throws {
+        let row = try XCTUnwrap(approvalRows(["kobe": ["perri": 1]], egress: ["kobe": .work]).first)
+        XCTAssertFalse(row.text.contains("Perri"))
+        XCTAssertNil(row.tag)
+    }
+
     func testAPersonalSatellitesApprovalRowIsTheFocusLabelWithAStatusLine() throws {
         let row = try XCTUnwrap(approvalRows(["kobe": ["f-1": 1]], labels: ["kobe": ["f-1": "Cody · app"]]).first)
         XCTAssertEqual(row.text, "Cody · app")

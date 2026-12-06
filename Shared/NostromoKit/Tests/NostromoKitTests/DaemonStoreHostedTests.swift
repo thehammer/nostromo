@@ -581,7 +581,7 @@ final class DaemonStoreHostedTests: XCTestCase {
 
     func testTheScopeDrivesFocusesPerriAndTheMergedQueueEndToEnd() async throws {
         let (store, transport) = await makeStore(cache: makeCache())
-        await deliver(#"{"type":"focus_list_resp","focuses":[{"tag":"perri","display_name":"Perri","agent_name":"perri","is_built_in":true}]}"#,
+        await deliver(#"{"type":"focus_list_resp","focuses":[{"tag":"perri","display_name":"Perri","agent_name":"perri","is_built_in":true},{"tag":"f-1","display_name":"Primary A","agent_name":"claudia","is_built_in":false}]}"#,
                       via: transport)
         await deliver(perriFrame(host: nil, tag: "perri", queue: [queueItem("acme/web", 42)]), via: transport)
         await deliver(primaryJobs, via: transport)
@@ -659,7 +659,7 @@ final class DaemonStoreHostedTests: XCTestCase {
 
         let focus = try XCTUnwrap(store.focusSections(primaryName: primaryName).first)
         XCTAssertFalse(focus.rows.contains { if case .orgHeader = $0 { return true } else { return false } })
-        XCTAssertEqual(focus.rows.count, 3)
+        XCTAssertEqual(focus.rows.count, 2, "the host's built-in Perri is not a Sessions row")
 
         let perri = try XCTUnwrap(store.perriSections(primaryName: primaryName).first)
         XCTAssertEqual(perri.rows.map(\.text),

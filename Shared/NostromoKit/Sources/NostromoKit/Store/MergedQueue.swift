@@ -179,15 +179,18 @@ public enum MergedQueue {
     private static func approvalRow(tag: String, count: Int, host: String?, hostName: String, label: String?,
                                     metadataOnly: Bool) -> MergedQueueRow {
         let tagPart = metadataOnly ? shortHash(tag) : tag
+        // A built-in has no Sessions row, so no label and no chat to open: it gets its plain name and
+        // no tap target (the footnote still says where to answer).
+        let builtIn = metadataOnly ? nil : builtInFocusName(tag: tag)
         let text = metadataOnly ? ReasonPhrases.sessionOnHostWaiting(host: hostName, count: count)
-                                : (label ?? ReasonPhrases.agentFallback)
+                                : (label ?? builtIn ?? ReasonPhrases.agentFallback)
         let status = metadataOnly ? nil : "\(ReasonPhrases.waitingForApproval(count: count)) on \(hostName)"
         return MergedQueueRow(id: "\(host ?? "")|approval|\(tagPart)", kind: .approval, host: host, hostBadge: nil,
                               isMetadataOnly: metadataOnly, needsYou: true,
                               text: text, recency: nil,
                               job: nil, session: nil, footnote: ReasonPhrases.answerOnYourMac,
                               isLastKnown: false, lastKnownLabel: nil,
-                              tag: metadataOnly ? nil : tag, statusLine: status)
+                              tag: (metadataOnly || builtIn != nil) ? nil : tag, statusLine: status)
     }
 
     private static func shortHash(_ text: String) -> String {

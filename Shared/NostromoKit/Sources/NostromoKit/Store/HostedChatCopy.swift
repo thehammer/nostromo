@@ -9,6 +9,38 @@ public enum HostedChatCopy {
 
     public static func staysOnHost(_ host: String) -> String { "This focus stays on \(host)." }
 
+    /// Why this Mac keeps the focus; when the operator can share it from there, a second sentence says so.
+    public static func kept(_ host: String, _ kept: AttachKept) -> String {
+        let first: String
+        switch kept.reason {
+        case .remoteShell:        first = "Kept on \(host): it followed a remote shell."
+        case .propagated:         first = "Kept on \(host): it got text from a session kept on \(host)."
+        case .workItem:           first = "Kept on \(host): it started from a Teri work item."
+        case .seeded:             first = "Kept on \(host): it started with context from another session."
+        case .resumedSensitive:   first = "Kept on \(host): it was resumed from a conversation kept on \(host)."
+        case .recordRecovery:     first = "Kept on \(host): it was marked while Nostromo recovered lost records."
+        case .noReasonRecorded:   first = "Kept on \(host): it was marked before Nostromo recorded reasons."
+        case .keptByYou:          first = "Kept on \(host): you chose to keep it there."
+        case .hostNotSharing:     first = "Kept on \(host): \(host) doesn't share transcripts."
+        case .sensitiveListUnreadable:
+            first = "Kept on \(host): \(host) can't read its list of sensitive sessions."
+        case .sharingChoicesUnreadable:
+            first = "Kept on \(host): \(host) can't read its list of sharing choices."
+        case .unknown:            first = staysOnHost(host)
+        }
+        return kept.shareable ? first + " " + shareFromHost(host) : first
+    }
+
+    /// The second sentence of the held view; also what the view puts on its own line.
+    public static func shareFromHost(_ host: String) -> String { "You can share it from this session on \(host)." }
+
+    /// The held view's two lines: the reason (or the plain sentence) and, when shareable, the share hint.
+    public static func heldLines(_ host: String, _ kept: AttachKept?) -> (first: String, second: String?) {
+        guard let kept else { return (staysOnHost(host), nil) }
+        let first = Self.kept(host, AttachKept(reason: kept.reason, shareable: false))
+        return (first, kept.shareable ? shareFromHost(host) : nil)
+    }
+
     /// `time` reads like "2:41 pm".
     public static func notCurrent(lastUpdated: Date) -> String {
         "Not current: last updated \(timeText(lastUpdated))"
