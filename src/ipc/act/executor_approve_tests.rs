@@ -395,7 +395,6 @@ fn each_gate_answer_is_its_own_refusal_and_nothing_is_recorded_or_asked() {
         (ApprovalsGate::SwitchedOff, ActRefusal::ApprovalsOff),
         (ApprovalsGate::NotAccepted, ActRefusal::NotAccepted),
         (ApprovalsGate::FocusClosed, ActRefusal::FocusClosed),
-        (ApprovalsGate::PrimaryHost, ActRefusal::FocusClosed),
         (ApprovalsGate::Unknown, ActRefusal::FocusClosed),
     ] {
         let r = rig(Egress::Personal);

@@ -397,7 +397,6 @@ mod tests {
             ApprovalsGate::SwitchedOff,
             ApprovalsGate::NotAccepted,
             ApprovalsGate::FocusClosed,
-            ApprovalsGate::PrimaryHost,
         ] {
             let frames = project_with(gate);
             assert!(frames.iter().all(|(k, _)| !k.starts_with("c:")), "{gate:?}");

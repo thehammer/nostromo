@@ -28,13 +28,6 @@
     "type": "session_device_gate"
   },
   {
-    "approvals": "primary_host",
-    "host": "kobe",
-    "open": true,
-    "tag": "cody-1",
-    "type": "session_device_gate"
-  },
-  {
     "host": "kobe",
     "open": true,
     "tag": "cody-1",

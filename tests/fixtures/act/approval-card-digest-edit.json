@@ -1,10 +1,10 @@
 {
-  "bytes_b64": "bm9zdHJvbW8tYXBwcm92YWwtY2FyZC8xCmRTdkZIYzVGS0ljSS1ORVpla1pHSXhHSmlSSjRQaGZ1OGtsdWRRNGlyQ1UKQUFFQ0F3UUZCZ2NJQ1FvTERBME9EdwoxNzMzNDAwMDAwMDAwCkVkaXQKMjM6L1VzZXJzL3JpdmVyYS9Db2RlL2Jsb2cKMAo0CmZpbGVfaGVhZGVyCTAJMjk6L1VzZXJzL3JpdmVyYS9Db2RlL2Jsb2cvYS50eHQKZGlmZl9jdHgJMAkzOm9uZQpkaWZmX2RlbAkwCTM6dHdvCmRpZmZfYWRkCTAJNTp0aHJlZQo",
+  "bytes_b64": "bm9zdHJvbW8tYXBwcm92YWwtY2FyZC8xCmRTdkZIYzVGS0ljSS1ORVpla1pHSXhHSmlSSjRQaGZ1OGtsdWRRNGlyQ1UKQUFFQ0F3UUZCZ2NJQ1FvTERBME9EdwoxNzMzNDAwMDAwMDAwCkVkaXQKMjM6L1VzZXJzL3JpdmVyYS9Db2RlL2Jsb2cKMAo0CmZpbGVfaGVhZGVyCTAJMjk6L1VzZXJzL3JpdmVyYS9Db2RlL2Jsb2cvYS50eHQKZGlmZl9jdHgJMAkzOm9uZQpkaWZmX2RlbAkwCTM6dHdvCmRpZmZfYWRkCTAJNTp0aHJlZQowCg",
   "card": {
     "agent": {
       "name": "Cody"
     },
-    "card_digest": "AXJ5vn6uUDzAYP-ksDjOICdvmT0UJDj6t0yQPs7Kam8",
+    "card_digest": "qA5Mhqk5G_HdRofIklSqppm4a78B0p-IQOoIGgzwloQ",
     "card_id": "dSvFHc5FKIcI-NEZekZGIxGJiRJ4Phfu8kludQ4irCU",
     "created_at_ms": 1733400000000,
     "cwd": "/Users/rivera/Code/blog",
@@ -59,6 +59,7 @@
       "unparsed": false
     },
     "display_name": "Edit",
+    "extras": [],
     "mcp": null,
     "nonce": "AAECAwQFBgcICQoLDA0ODw",
     "preview": null,
@@ -68,5 +69,5 @@
     "tool_kind": "edit",
     "tool_name": "Edit"
   },
-  "digest": "AXJ5vn6uUDzAYP-ksDjOICdvmT0UJDj6t0yQPs7Kam8"
+  "digest": "qA5Mhqk5G_HdRofIklSqppm4a78B0p-IQOoIGgzwloQ"
 }

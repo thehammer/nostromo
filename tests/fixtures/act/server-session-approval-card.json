@@ -6,7 +6,7 @@
     "card_id": "G5X3W8X4UJph3MYy9hcCffQ4X15WKTlA7eq5Llb_vkc",
     "stall_id": "G5X3W8X4UJph3MYy",
     "nonce": "AAECAwQFBgcICQoLDA0ODw",
-    "card_digest": "ThjzBpiZHBFN2s2luvM4AnCgGv_03fwJWMFiDjaOplw",
+    "card_digest": "6NXjSPaS0aE4SuoZtZCJ0gQ6hCM6xiV_emjjUgPnRVE",
     "agent": {
       "name": "Cody"
     },
@@ -33,6 +33,7 @@
       "unparsed": false
     },
     "text_omitted": false,
+    "extras": [],
     "cwd": "/Users/rivera/Code/blog",
     "reason_kind": "ask_rule",
     "description": "List the files",

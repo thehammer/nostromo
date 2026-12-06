@@ -842,11 +842,20 @@ pub enum DeviceApproveResult {
     /// The held request is another than the one signed: its nonce, digest or
     /// creation differ, or it was re-issued.
     RequestChanged,
+    /// The device signed before the prompt was created, by more than the
+    /// 10-second skew the Act tier allows: its clock is behind. Never a
+    /// "request changed": the nonce and the digest (which holds the creation
+    /// time) are what bind an answer to its request.
+    ClockSkew,
     /// An Allow for a Deny-only prompt.
     DenyOnly(super::device::DenyOnly),
     /// The held request belongs to another focus.
     WrongTag,
 }
+
+/// The skew tolerated between a device's clock and this Mac's (the Act tier's
+/// `ACT_FORWARD_SKEW`: 10 seconds).
+const DEVICE_SIGN_SKEW_MS: u64 = 10_000;
 
 /// The first word of a shell command that is not a leading `NAME=value`
 /// assignment (quotes are honoured, so a quoted value with spaces is skipped whole).
@@ -1866,10 +1875,14 @@ impl ApprovalBroker {
             };
             if wire.device_nonce.is_empty()
                 || wire.device_nonce.as_str() != req.nonce
-                || req.signed_at_ms < wire.created_at_ms
                 || super::device::digest_of_request(req.device_kind, wire) != req.card_digest
             {
                 return Err(DeviceApproveResult::RequestChanged);
+            }
+            // After the request is known to be the one signed: a phone whose
+            // clock is behind is told so, not that the request changed.
+            if req.signed_at_ms.saturating_add(DEVICE_SIGN_SKEW_MS) < wire.created_at_ms {
+                return Err(DeviceApproveResult::ClockSkew);
             }
             if req.decision == DeviceDecision::AllowOnce {
                 if let Some(why) = super::device::deny_only_for(req.device_kind, wire) {

@@ -1,10 +1,10 @@
 {
-  "bytes_b64": "bm9zdHJvbW8tYXBwcm92YWwtY2FyZC8xClFYWTlZZFRhLXNaTG9GNWZtYjRkbEFNSlh4Y3VrMDk5aGRqbjNENzdGUXMKQUFFQ0F3UUZCZ2NJQ1FvTERBME9EdwoxNzMzNDAwMDAwMDAwCkJhc2gKMjM6L1VzZXJzL3JpdmVyYS9Db2RlL2Jsb2cKMAo1CmNvbW1hbmQJMAkyMzpjYXQgPDwnRU9GJyA-IG5vdGVzLnR4dApoZXJlZG9jX2JvZHkJMAk1OmhlbGxvCmhlcmVkb2NfZW5kCTAJMzpFT0YKY29tbWFuZAkwCTU6bHMgJiYKY29tbWFuZAkxCTQ6IHB3ZAo",
+  "bytes_b64": "bm9zdHJvbW8tYXBwcm92YWwtY2FyZC8xClFYWTlZZFRhLXNaTG9GNWZtYjRkbEFNSlh4Y3VrMDk5aGRqbjNENzdGUXMKQUFFQ0F3UUZCZ2NJQ1FvTERBME9EdwoxNzMzNDAwMDAwMDAwCkJhc2gKMjM6L1VzZXJzL3JpdmVyYS9Db2RlL2Jsb2cKMAo1CmNvbW1hbmQJMAkyMzpjYXQgPDwnRU9GJyA-IG5vdGVzLnR4dApoZXJlZG9jX2JvZHkJMAk1OmhlbGxvCmhlcmVkb2NfZW5kCTAJMzpFT0YKY29tbWFuZAkwCTU6bHMgJiYKY29tbWFuZAkxCTQ6IHB3ZAowCg",
   "card": {
     "agent": {
       "name": "Cody"
     },
-    "card_digest": "2Etc4w2FlE2fnb4LAD9I35XgfPKgJsmIr73sRvc682c",
+    "card_digest": "C3l0cyVbMc-crqGlN-Q9v7fguSCT2kGh0BxJAMDImRk",
     "card_id": "QXY9YdTa-sZLoF5fmb4dlAMJXxcuk099hdjn3D77FQs",
     "created_at_ms": 1733400000000,
     "cwd": "/Users/rivera/Code/blog",
@@ -75,6 +75,7 @@
       "unparsed": false
     },
     "display_name": "Bash",
+    "extras": [],
     "mcp": null,
     "nonce": "AAECAwQFBgcICQoLDA0ODw",
     "preview": null,
@@ -84,5 +85,5 @@
     "tool_kind": "bash",
     "tool_name": "Bash"
   },
-  "digest": "2Etc4w2FlE2fnb4LAD9I35XgfPKgJsmIr73sRvc682c"
+  "digest": "C3l0cyVbMc-crqGlN-Q9v7fguSCT2kGh0BxJAMDImRk"
 }

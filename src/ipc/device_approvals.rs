@@ -69,7 +69,8 @@ impl DeviceApprovalsSwitch {
     ) -> ServerMsg {
         ServerMsg::DeviceApprovalsState {
             request_id,
-            enabled: self.enabled(),
+            // A refused peer is never told the value.
+            enabled: (error != Some(DeviceApprovalsError::NotOperatorApp)).then(|| self.enabled()),
             error,
         }
     }

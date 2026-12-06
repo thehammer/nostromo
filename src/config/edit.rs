@@ -207,9 +207,17 @@ mod tests {
         .unwrap();
         set_approvals_from_devices(&path, true).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("# my config") && text.contains("# the name"), "{text}");
+        assert!(
+            text.contains("# my config") && text.contains("# the name"),
+            "{text}"
+        );
         assert!(text.contains("url = \"ws://p:1\""), "{text}");
-        assert!(crate::config::Config::load(Some(&path)).unwrap().devices.approvals_from_devices);
+        assert!(
+            crate::config::Config::load(Some(&path))
+                .unwrap()
+                .devices
+                .approvals_from_devices
+        );
         set_approvals_from_devices(&path, false).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("approvals_from_devices = false") && text.contains("# my config"));
@@ -234,7 +242,12 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert!(crate::config::Config::load(Some(&path)).unwrap().devices.approvals_from_devices);
+        assert!(
+            crate::config::Config::load(Some(&path))
+                .unwrap()
+                .devices
+                .approvals_from_devices
+        );
     }
 
     /// The two switches write the same file from different threads, many times;

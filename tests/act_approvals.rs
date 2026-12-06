@@ -619,7 +619,7 @@ async fn the_switch_gates_cards_and_answers_live() {
     assert!(matches!(
         state,
         ServerMsg::DeviceApprovalsState {
-            enabled: true,
+            enabled: Some(true),
             error: None,
             ..
         }
@@ -949,7 +949,12 @@ impl App {
     }
 }
 
-fn state_of(m: &ServerMsg) -> (bool, Option<nostromo::ipc::protocol::DeviceApprovalsError>) {
+fn state_of(
+    m: &ServerMsg,
+) -> (
+    Option<bool>,
+    Option<nostromo::ipc::protocol::DeviceApprovalsError>,
+) {
     match m {
         ServerMsg::DeviceApprovalsState { enabled, error, .. } => (*enabled, *error),
         other => panic!("not a state: {other:?}"),
@@ -965,12 +970,12 @@ async fn only_the_verified_app_with_its_nonce_changes_the_switch_and_it_is_audit
 
     // Without the connection's nonce: refused, nothing changes.
     let reply = w.app.set_approvals(true, None).await;
-    assert_eq!(state_of(&reply), (false, Some(E::NotOperatorApp)));
+    assert_eq!(state_of(&reply), (None, Some(E::NotOperatorApp)));
     let reply = w
         .app
         .set_approvals(true, Some("a-nonce-that-is-not-its-own".into()))
         .await;
-    assert_eq!(state_of(&reply), (false, Some(E::NotOperatorApp)));
+    assert_eq!(state_of(&reply), (None, Some(E::NotOperatorApp)));
     assert!(!switch.enabled());
 
     // A plain local process, even with the right-looking verb: refused.
@@ -987,7 +992,7 @@ async fn only_the_verified_app_with_its_nonce_changes_the_switch_and_it_is_audit
             matches!(m, ServerMsg::DeviceApprovalsState { .. })
         })
         .await;
-    assert_eq!(state_of(&reply), (false, Some(E::NotOperatorApp)));
+    assert_eq!(state_of(&reply), (None, Some(E::NotOperatorApp)));
     assert!(!switch.enabled());
 
     // A TCP peer of the primary: the network policy refuses the verb.
@@ -1012,7 +1017,7 @@ async fn only_the_verified_app_with_its_nonce_changes_the_switch_and_it_is_audit
     // The app with its nonce: applied, answered, audited.
     let nonce = w.app.nonce.clone();
     let reply = w.app.set_approvals(true, Some(nonce.clone())).await;
-    assert_eq!(state_of(&reply), (true, None));
+    assert_eq!(state_of(&reply), (Some(true), None));
     assert!(switch.enabled());
     let audit = w
         .sat
@@ -1042,9 +1047,9 @@ async fn only_the_verified_app_with_its_nonce_changes_the_switch_and_it_is_audit
             matches!(m, ServerMsg::DeviceApprovalsState { request_id: Some(r), .. } if *r == rid)
         })
         .await;
-    assert_eq!(state_of(&got), (true, None));
+    assert_eq!(state_of(&got), (Some(true), None));
     let reply = w.app.set_approvals(false, Some(nonce)).await;
-    assert_eq!(state_of(&reply), (false, None));
+    assert_eq!(state_of(&reply), (Some(false), None));
     assert!(!switch.enabled());
 }
 
@@ -1059,8 +1064,31 @@ async fn a_switch_that_cannot_be_saved_applies_nothing() {
     switch.configure(false, Some(bad.join("config.toml")));
     let nonce = w.app.nonce.clone();
     let reply = w.app.set_approvals(true, Some(nonce)).await;
-    assert_eq!(state_of(&reply), (false, Some(E::SaveFailed)));
+    assert_eq!(state_of(&reply), (Some(false), Some(E::SaveFailed)));
     assert!(!switch.enabled(), "nothing was applied");
+}
+
+#[tokio::test]
+async fn a_refused_switch_read_does_not_reveal_the_switch() {
+    use nostromo::ipc::protocol::DeviceApprovalsError as E;
+    let w = World::new().await;
+    let switch = Arc::clone(w.sat.server.device_approvals());
+    switch.configure(true, None);
+    assert!(switch.enabled());
+    let mut plain = Rig::unix_at(&w.sat.socket, vec![]).await;
+    plain
+        .send(&ClientMsg::DeviceApprovalsGet {
+            request_id: "plain-get".into(),
+        })
+        .await;
+    let reply = plain
+        .next_matching("the refusal", |m| {
+            matches!(m, ServerMsg::DeviceApprovalsState { .. })
+        })
+        .await;
+    assert_eq!(state_of(&reply), (None, Some(E::NotOperatorApp)));
+    let wire = serde_json::to_value(&reply).unwrap();
+    assert!(wire.get("enabled").is_none(), "{wire}");
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

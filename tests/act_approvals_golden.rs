@@ -110,6 +110,7 @@ fn vector(name: &str, w: &ApprovalRequestWire) {
         card.cwd.as_deref(),
         card.text_omitted,
         &card.display,
+        &card.extras,
     );
     // The digest, recomputed here from the contract's own words.
     assert_eq!(
@@ -145,6 +146,14 @@ fn the_card_digest_vectors_match_the_contract() {
             "req-golden-heredoc",
             "Bash",
             json!({ "command": "cat <<'EOF' > notes.txt\nhello\nEOF\nls && pwd" }),
+        ),
+    );
+    vector(
+        "approval-card-digest-bash-extras.json",
+        &wire(
+            "req-golden-extras",
+            "Bash",
+            json!({ "command": "npm test", "timeout": 120000, "run_in_background": true }),
         ),
     );
     vector(
@@ -209,6 +218,7 @@ fn the_digest_vectors_cover_a_cont_line_an_invisible_character_and_an_omitted_te
         rlo.cwd.as_deref(),
         rlo.text_omitted,
         &rlo.display,
+        &rlo.extras,
     ))
     .unwrap();
     // The invisible character is back as its code point, byte length counted.
@@ -316,12 +326,6 @@ fn the_card_the_gate_the_switch_and_the_results_are_committed() {
                 open: false,
                 approvals: Some(ApprovalsGate::FocusClosed),
             },
-            ServerMsg::SessionDeviceGate {
-                tag: "cody-1".into(),
-                host: Some("kobe".into()),
-                open: true,
-                approvals: Some(ApprovalsGate::PrimaryHost),
-            },
             // An attach that did not ask for cards: no `approvals` at all.
             ServerMsg::SessionDeviceGate {
                 tag: "cody-1".into(),
@@ -336,22 +340,22 @@ fn the_card_the_gate_the_switch_and_the_results_are_committed() {
         &json!([
             ServerMsg::DeviceApprovalsState {
                 request_id: Some("req-1".into()),
-                enabled: true,
+                enabled: Some(true),
                 error: None,
             },
             ServerMsg::DeviceApprovalsState {
                 request_id: None,
-                enabled: false,
+                enabled: Some(false),
                 error: None,
             },
             ServerMsg::DeviceApprovalsState {
                 request_id: Some("req-2".into()),
-                enabled: false,
+                enabled: None,
                 error: Some(DeviceApprovalsError::NotOperatorApp),
             },
             ServerMsg::DeviceApprovalsState {
                 request_id: Some("req-3".into()),
-                enabled: false,
+                enabled: Some(false),
                 error: Some(DeviceApprovalsError::SaveFailed),
             },
         ]),

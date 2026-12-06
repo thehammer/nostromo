@@ -539,7 +539,7 @@ fn every_card_frame_is_withheld_from_every_network_trust() {
     // A work host never publishes a card, an approvals gate or the switch.
     let state_msg = ServerMsg::DeviceApprovalsState {
         request_id: None,
-        enabled: true,
+        enabled: Some(true),
         error: None,
     };
     for frame in [&msg, &state_msg] {
@@ -552,7 +552,7 @@ fn every_card_frame_is_withheld_from_every_network_trust() {
     // The switch's state is local only: never to a network trust either.
     let state = ServerMsg::DeviceApprovalsState {
         request_id: None,
-        enabled: true,
+        enabled: Some(true),
         error: None,
     };
     for trust in trusts {
@@ -601,7 +601,7 @@ fn no_device_approval_frame_is_ingested_or_dispatched_by_the_push_engine() {
         },
         ServerMsg::DeviceApprovalsState {
             request_id: None,
-            enabled: true,
+            enabled: Some(true),
             error: None,
         },
     ];

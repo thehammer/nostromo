@@ -9,7 +9,6 @@
     "type": "device_approvals_state"
   },
   {
-    "enabled": false,
     "error": "not_operator_app",
     "request_id": "req-2",
     "type": "device_approvals_state"

@@ -1,10 +1,10 @@
 {
-  "bytes_b64": "bm9zdHJvbW8tYXBwcm92YWwtY2FyZC8xClB5b1QwMGhYUlF1dWcxQnBpMi1DNmNtaEVEWkw2SC1YdWZfU2h0VDluWFUKQUFFQ0F3UUZCZ2NJQ1FvTERBME9EdwoxNzMzNDAwMDAwMDAwCkJhc2gKMjM6L1VzZXJzL3JpdmVyYS9Db2RlL2Jsb2cKMAoxCmNvbW1hbmQJMAkyMzplY2hvIGjDqWxsbyB3w7ZybGQg8J-Zggo",
+  "bytes_b64": "bm9zdHJvbW8tYXBwcm92YWwtY2FyZC8xClB5b1QwMGhYUlF1dWcxQnBpMi1DNmNtaEVEWkw2SC1YdWZfU2h0VDluWFUKQUFFQ0F3UUZCZ2NJQ1FvTERBME9EdwoxNzMzNDAwMDAwMDAwCkJhc2gKMjM6L1VzZXJzL3JpdmVyYS9Db2RlL2Jsb2cKMAoxCmNvbW1hbmQJMAkyMzplY2hvIGjDqWxsbyB3w7ZybGQg8J-ZggowCg",
   "card": {
     "agent": {
       "name": "Cody"
     },
-    "card_digest": "5zEDWU6EmHsw6rdkjumv9XK5TksbHxmw71aMEgFd5IM",
+    "card_digest": "fBdvP94RD4cHZ-a7F0M1bkJaRqYNwHmrQfjn0AEHIr0",
     "card_id": "PyoT00hXRQuug1Bpi2-C6cmhEDZL6H-Xuf_ShtT9nXU",
     "created_at_ms": 1733400000000,
     "cwd": "/Users/rivera/Code/blog",
@@ -53,6 +53,7 @@
       "unparsed": false
     },
     "display_name": "Bash",
+    "extras": [],
     "mcp": null,
     "nonce": "AAECAwQFBgcICQoLDA0ODw",
     "preview": null,
@@ -62,5 +63,5 @@
     "tool_kind": "bash",
     "tool_name": "Bash"
   },
-  "digest": "5zEDWU6EmHsw6rdkjumv9XK5TksbHxmw71aMEgFd5IM"
+  "digest": "fBdvP94RD4cHZ-a7F0M1bkJaRqYNwHmrQfjn0AEHIr0"
 }

@@ -15,15 +15,14 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use super::device_rules::{self as rules, CardExtra, MAX_EXTRA_CHARS};
 use super::display::{
     invisible_token, is_unusual_space, original_text, ApprovalDisplay, DisplayLine, LineKind,
     Segment, SegmentKind,
 };
 use super::request::{McpTool, ReasonKind, ToolKind};
-use super::shell;
 use super::wire::{ApprovalPreviewWire, ApprovalRequestWire};
 use crate::data::work::is_invisible;
 use crate::ipc::chat_safe;
@@ -36,34 +35,25 @@ pub const PHONE_MAX_SCALARS: usize = 4_000;
 /// ...and at most this many display lines.
 pub const PHONE_MAX_LINES: usize = 80;
 
-/// Programs whose use from a device is always Deny-only (any word of the
-/// command, nested ones included, by basename). A reviewed constant:
-/// `rules::NEVER_COMMANDS` also holds wrappers (`sudo`, `env`...), which is a
-/// different meaning, so it is not reused.
-pub const REMOTE_PROGRAMS: &[&str] = &[
-    "ssh",
-    "scp",
-    "sftp",
-    "mosh",
-    "kubectl",
-    "aws",
-    "session-manager-plugin",
-    "tmux",
-    "gcloud",
-];
-
 /// Why a card offers Deny only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DenyOnly {
-    /// A remote or production command.
+    /// A remote or production command, or one that hides what it runs.
     RemoteCommand,
-    /// A guard prompt, a settings write, or a prompt that needs Claude Code's
+    /// A guard prompt, a sandbox escape, or a prompt that needs Claude Code's
     /// own interface.
     StaysOnHost,
+    /// A write to Claude's own settings, hooks, agents, commands, skills,
+    /// memory files or MCP config, or to Nostromo's own config and state:
+    /// classified by the target, whatever reason Claude Code gave. Such a
+    /// write can change what future prompts are needed, which never leaves
+    /// the Mac.
+    SettingsWrite,
     /// The text holds hidden characters.
     HiddenCharacters,
-    /// Too long to show whole.
+    /// Too long to show whole, or not shown whole for any reason (a command
+    /// the tokenizer cannot read, a display that is not the request).
     TooLong,
     /// The text looks like it holds a secret; the card carries it redacted.
     Secret,
@@ -83,8 +73,6 @@ pub enum ApprovalsGate {
     /// The focus is closed to devices (sharing, sensitive, protected, the
     /// per-focus switch, or steered over the network).
     FocusClosed,
-    /// A focus the primary itself hosts: devices never act on it.
-    PrimaryHost,
     #[serde(other)]
     Unknown,
 }
@@ -133,6 +121,10 @@ pub struct DeviceApprovalCardWire {
     pub mcp: Option<McpTool>,
     pub display: ApprovalDisplay,
     pub text_omitted: bool,
+    /// Bash's fields other than `command` (`timeout`, `run_in_background`...),
+    /// by name; in the digest. Empty for every other tool.
+    #[serde(default)]
+    pub extras: Vec<CardExtra>,
     pub cwd: Option<String>,
     pub reason_kind: CardReasonKind,
     pub description: Option<String>,
@@ -192,6 +184,7 @@ pub fn digest_bytes(
     cwd: Option<&str>,
     text_omitted: bool,
     display: &ApprovalDisplay,
+    extras: &[CardExtra],
 ) -> Vec<u8> {
     let cwd = cwd.unwrap_or_default();
     let mut out = String::new();
@@ -210,6 +203,16 @@ pub fn digest_bytes(
             line_kind_name(line.kind),
             u8::from(line.cont),
             orig.len()
+        ));
+    }
+    out.push_str(&format!("{}\n", extras.len()));
+    for e in extras {
+        out.push_str(&format!(
+            "{}:{}\t{}:{}\n",
+            e.name.len(),
+            e.name,
+            e.value.len(),
+            e.value
         ));
     }
     out.into_bytes()
@@ -231,6 +234,7 @@ pub fn card_digest(card: &DeviceApprovalCardWire) -> String {
         card.cwd.as_deref(),
         card.text_omitted,
         &card.display,
+        &card.extras,
     ))
 }
 
@@ -286,78 +290,64 @@ fn redactor_changes(req: &ApprovalRequestWire) -> bool {
             .is_some_and(|c| chat_safe::redact_text(c) != c)
 }
 
-/// The program names of every word of every simple command in `text`
-/// (nested ones included), as basenames in lower case.
-fn command_basenames(text: &str) -> (Vec<String>, bool) {
-    let parsed = shell::parse(text);
-    let names = parsed
-        .commands
+/// Would the chat redactor change any extra?
+fn extras_redacted(extras: &[CardExtra]) -> Vec<CardExtra> {
+    extras
         .iter()
-        .flat_map(|c| c.words.iter())
-        .map(|w| w.text.rsplit('/').next().unwrap_or_default().to_lowercase())
-        .collect();
-    (names, parsed.unparsed)
-}
-
-fn is_remote_command(req: &ApprovalRequestWire) -> bool {
-    let remote_mcp = req.tool_name.to_lowercase().contains("remote_shell")
-        || req
-            .mcp
-            .as_ref()
-            .is_some_and(|m| m.tool.to_lowercase().contains("remote_shell"));
-    if remote_mcp {
-        return true;
-    }
-    if req.tool_name != "Bash" {
-        return false;
-    }
-    let Some(command) = req.input.get("command").and_then(Value::as_str) else {
-        return false;
-    };
-    // A continuation is no break to the shell: `aws ecs \` + newline +
-    // `execute-command` is one command.
-    let joined = command.replace("\\\n", "");
-    let marker = |t: &str| crate::approvals::guard::remote_shell_marker(t).is_some();
-    if marker(&joined)
-        || marker(command)
-        || command.lines().any(marker)
-        || joined.lines().any(marker)
-    {
-        return true;
-    }
-    for text in [joined.as_str(), command] {
-        let (names, unparsed) = command_basenames(text);
-        // A command the tokenizer cannot read whole may hide anything.
-        if unparsed || names.iter().any(|n| REMOTE_PROGRAMS.contains(&n.as_str())) {
-            return true;
-        }
-    }
-    false
+        .map(|e| CardExtra {
+            name: e.name.clone(),
+            value: chat_safe::redact_text(&e.value),
+        })
+        .collect()
 }
 
 /// Why `req` is Deny-only from a device of `kind` (`None`: Allow once is
 /// offered too). Precedence: `too_long`, `hidden_characters`, `secret`,
-/// `stays_on_host`, `remote_command`.
+/// `settings_write`, `stays_on_host`, `remote_command`.
+///
+/// **The one invariant.** `None` only when the digest covers the exact bytes
+/// the tool will act on and every one of those bytes is sent for display:
+/// the display is the exact rebuild of the request's input (and not the
+/// placeholder for a command too big to show), what the request acts on is
+/// within the limits (measured on the request, not on the display), and every
+/// field outside the display is on the card as an extra or makes the card
+/// Deny-only. Every other path that offers an Allow goes through here.
 pub fn deny_only_for(kind: DeviceKind, req: &ApprovalRequestWire) -> Option<DenyOnly> {
     // No watch cards in slice 1: a watch row shows nothing whole.
     let _ = kind;
-    if scalar_count(&req.display) > PHONE_MAX_SCALARS || req.display.lines.len() > PHONE_MAX_LINES {
+    let (scalars, lines) = rules::request_size(req);
+    let extras = rules::bash_extras(req);
+    if scalar_count(&req.display) > PHONE_MAX_SCALARS
+        || req.display.lines.len() > PHONE_MAX_LINES
+        || scalars > PHONE_MAX_SCALARS
+        || lines > PHONE_MAX_LINES
+        || rules::display_is_not_the_request(req)
+        || extras
+            .iter()
+            .any(|e| e.value.chars().count() > MAX_EXTRA_CHARS)
+    {
         return Some(DenyOnly::TooLong);
     }
-    if has_hidden(req) {
+    if has_hidden(req)
+        || extras
+            .iter()
+            .any(|e| e.name.chars().chain(e.value.chars()).any(is_hidden_char))
+    {
         return Some(DenyOnly::HiddenCharacters);
     }
-    if redactor_changes(req) {
+    if redactor_changes(req) || extras_redacted(&extras) != extras {
         return Some(DenyOnly::Secret);
     }
-    if matches!(
-        req.reason.kind,
-        ReasonKind::SafetyCheck | ReasonKind::SettingsWrite
-    ) || matches!(req.tool_name.as_str(), "ExitPlanMode" | "AskUserQuestion")
+    if req.reason.kind == ReasonKind::SettingsWrite || rules::touches_protected_target(req) {
+        return Some(DenyOnly::SettingsWrite);
+    }
+    if req.reason.kind == ReasonKind::SafetyCheck
+        || matches!(req.tool_name.as_str(), "ExitPlanMode" | "AskUserQuestion")
+        || rules::sandbox_disabled(req)
     {
         return Some(DenyOnly::StaysOnHost);
     }
-    if is_remote_command(req) {
+    if rules::is_remote_command(req) {
         return Some(DenyOnly::RemoteCommand);
     }
     None
@@ -442,10 +432,13 @@ fn empty_display() -> ApprovalDisplay {
 pub fn card_for(kind: DeviceKind, req: &ApprovalRequestWire) -> DeviceApprovalCardWire {
     let deny_only = deny_only_for(kind, req);
     let text_omitted = deny_only == Some(DenyOnly::TooLong);
-    let display = if text_omitted {
-        empty_display()
+    let (display, extras) = if text_omitted {
+        (empty_display(), Vec::new())
     } else {
-        redacted_display(&req.display)
+        (
+            redacted_display(&req.display),
+            extras_redacted(&rules::bash_extras(req)),
+        )
     };
     let card_id = card_id(&req.request_id);
     let mut card = DeviceApprovalCardWire {
@@ -462,6 +455,7 @@ pub fn card_for(kind: DeviceKind, req: &ApprovalRequestWire) -> DeviceApprovalCa
         mcp: req.mcp.clone(),
         display,
         text_omitted,
+        extras,
         cwd: req.cwd.as_deref().map(chat_safe::redact_text),
         reason_kind: req.reason.kind.into(),
         description: req.description.as_deref().map(chat_safe::redact_text),
@@ -482,6 +476,10 @@ pub fn card_for(kind: DeviceKind, req: &ApprovalRequestWire) -> DeviceApprovalCa
 pub fn card_safe(card: &DeviceApprovalCardWire) -> bool {
     let clean = |s: &str| chat_safe::redact_text(s) == s;
     clean(&joined_orig(&card.display))
+        && card
+            .extras
+            .iter()
+            .all(|e| clean(&e.name) && clean(&e.value))
         && card.cwd.as_deref().is_none_or(clean)
         && card.description.as_deref().is_none_or(clean)
         && clean(&card.agent.name)
@@ -495,7 +493,7 @@ pub fn card_safe(card: &DeviceApprovalCardWire) -> bool {
 mod tests {
     use super::*;
     use crate::approvals::wire::DeviceNonce;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     pub(crate) fn bash(command: &str) -> ApprovalRequestWire {
         request("Bash", json!({ "command": command }))
@@ -611,7 +609,7 @@ mod tests {
         req.reason.kind = ReasonKind::SafetyCheck;
         assert_eq!(only(&req), Some(DenyOnly::StaysOnHost));
         req.reason.kind = ReasonKind::SettingsWrite;
-        assert_eq!(only(&req), Some(DenyOnly::StaysOnHost));
+        assert_eq!(only(&req), Some(DenyOnly::SettingsWrite));
         assert_eq!(
             only(&request("ExitPlanMode", json!({ "plan": "x" }))),
             Some(DenyOnly::StaysOnHost)

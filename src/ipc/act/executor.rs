@@ -616,6 +616,7 @@ impl ActExecutor {
             DeviceApproveResult::TimedOut => refused(ActRefusal::TimedOut),
             DeviceApproveResult::NotPending => refused(ActRefusal::NotPending),
             DeviceApproveResult::RequestChanged => refused(ActRefusal::RequestChanged),
+            DeviceApproveResult::ClockSkew => refused(ActRefusal::ClockSkew),
             DeviceApproveResult::DenyOnly(_) => refused(ActRefusal::DenyOnly),
             DeviceApproveResult::WrongTag => refused(ActRefusal::FocusClosed),
         }

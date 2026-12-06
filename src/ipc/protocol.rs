@@ -5026,7 +5026,10 @@ pub enum ServerMsg {
     DeviceApprovalsState {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
-        enabled: bool,
+        /// The switch. Omitted on a refusal (`not_operator_app`): a plain
+        /// local peer is not told whether the switch is on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<DeviceApprovalsError>,
     },
@@ -12241,7 +12244,7 @@ mod act_send_wire_tests {
         assert_eq!(get["type"], "device_approvals_get");
         let state = round_trip_server(ServerMsg::DeviceApprovalsState {
             request_id: None,
-            enabled: false,
+            enabled: Some(false),
             error: Some(DeviceApprovalsError::SaveFailed),
         });
         assert_eq!(state["type"], "device_approvals_state");
