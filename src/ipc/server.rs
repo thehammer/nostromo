@@ -57,8 +57,9 @@ use super::{
     },
     router::{client_host, Routed},
     seq::{
-        self, encode_with_seq, DropLog, HubSubscription, Replay, SeqHub, Stamped, CLIENT_QUEUE_CAP,
-        CLIENT_QUEUE_RESUME_BELOW, FEATURE_SEQ, RESUME_BUDGET_LOCAL, RESUME_BUDGET_NETWORK,
+        self, encode_with_seq, DropLog, HubSubscription, Replay, ReplayView, SeqHub, Stamped,
+        CLIENT_QUEUE_CAP, CLIENT_QUEUE_RESUME_BELOW, FEATURE_SEQ, RESUME_BUDGET_LOCAL,
+        RESUME_BUDGET_NETWORK,
     },
     session_manager::{
         AppLabel, ModelRequestOutcome, QueueVerb, ResendTrigger, SessionManager, SwitchRequest,
@@ -1446,6 +1447,14 @@ where
     // Which tags/jobs carry Teri/Fred-derived content. Held as a handle so the
     // write path never takes the session manager's lock.
     let sensitive = session_mgr.lock().unwrap().sensitive_tags();
+    // A paired device (only a primary has them) is judged by what the owner's
+    // devices may see, so a session opened by `[device_sharing]` can be attached.
+    // TCP, routed, satellite and local peers keep the raw registry.
+    let sensitive = if trust == PeerTrust::Paired {
+        sensitive.for_devices()
+    } else {
+        sensitive
+    };
 
     let (targeted_tx, mut targeted_rx) = mpsc::unbounded_channel::<ServerMsg>();
     {
@@ -1578,7 +1587,7 @@ where
         covered: resume_covered,
         high_water: resume_high_water,
         gaps: resume_gaps,
-    } = plan_resume(&seq, &resume, &topics, trust.is_network());
+    } = plan_resume(&seq, &resume, &topics, ReplayView::of(trust));
     for stamped in resume_frames {
         if let Some(bytes) = broadcast_bytes(
             stamped,
@@ -2538,17 +2547,17 @@ fn plan_resume(
     seq: &SeqHub,
     request: &ResumeRequest,
     topics: &[Topic],
-    network: bool,
+    view: ReplayView,
 ) -> ResumePlan {
     let mut plan = ResumePlan::default();
     // Numbers given under another run of the daemon mean nothing here, whatever
     // they are: not covered, so each topic gets its snapshot and a `Gap`.
     let foreign_run = request.epoch.is_some_and(|epoch| epoch != seq.epoch());
     // What one resume may have replayed: past it a topic is a snapshot and a `Gap`.
-    let mut budget = if network {
-        RESUME_BUDGET_NETWORK
-    } else {
+    let mut budget = if view == ReplayView::Full {
         RESUME_BUDGET_LOCAL
+    } else {
+        RESUME_BUDGET_NETWORK
     };
     for (topic, &after) in &request.after {
         if !topic.is_sequenced() || !topic_wanted(topics, topic) {
@@ -2569,7 +2578,7 @@ fn plan_resume(
                 .push(gap(0, seq.latest(topic), GapReason::DaemonRestarted));
             continue;
         }
-        match seq.replay_within(topic, after, network, budget) {
+        match seq.replay_within(topic, after, view, budget) {
             (Replay::Messages(frames), used) => {
                 budget = budget.saturating_sub(used);
                 let last = frames.last().and_then(|f| f.seq).unwrap_or(after);
