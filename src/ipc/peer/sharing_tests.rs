@@ -466,8 +466,17 @@ fn the_built_in_focuses_are_withheld_from_devices_whatever_is_shared() {
         ("some-tag", "teri:teri"),
     ] {
         assert!(
-            devices.focus_is_sensitive(tag, agent),
+            devices.device_access(tag, agent).withheld,
             "{tag}/{agent} is a built-in"
+        );
+        // Perri's and Mother's dedicated tabs keep their data (the raw
+        // registry decides); everything that holds Teri, Fred or Huey data,
+        // and the picks session, stays withheld in the devices view too.
+        let tab_data_flows = matches!(tag, "mother" | "perri");
+        assert_eq!(
+            devices.focus_is_sensitive(tag, agent),
+            !tab_data_flows,
+            "{tag}/{agent}"
         );
         assert_eq!(
             tags.share_session(tag, agent),

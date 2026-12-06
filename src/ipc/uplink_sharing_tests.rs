@@ -348,13 +348,14 @@ mod uplink_half {
         for setting in [SharingSetting::default(), on()] {
             let h = H::new(setting);
             let mut f = forwarder(&h.sensitive, true);
+            // The Perri focus is in the registry the Mac pushes, as ever.
+            f.refresh_registry(&[focus("perri", "perri", None)]);
             let out = f.publish(perri_state("perri"));
             assert!(
                 matches!(out, Some(ServerMsg::PerriState { ref tag, .. }) if tag == "perri"),
                 "{out:?}"
             );
             // Not a session a device may attach, though.
-            f.refresh_registry(&[focus("perri", "perri", None)]);
             assert!(!f.attach_allowed("perri"));
         }
     }

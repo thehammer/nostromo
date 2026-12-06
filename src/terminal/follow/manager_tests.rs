@@ -293,7 +293,9 @@ impl World {
         });
         let (tx, rx) = broadcast::channel(4096);
         terminals.lock().unwrap().configure_broadcast(tx);
-        let rec = Rec::with_running(&[A, B]);
+        let rec = Rec::with_running(&[
+            A, B, "ord-m1", "ord-m1s", "ord-m2", "ord-m4", "ord-m5", "ord-m5s",
+        ]);
         let follow = FollowManager::install(&terminals, rec.clone() as Arc<dyn FollowSink>);
         Self {
             terminals,
