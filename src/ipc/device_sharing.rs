@@ -52,6 +52,15 @@ pub enum MarkCode {
     Unknown,
 }
 
+impl MarkCode {
+    /// Does this code record no evidence of what the session holds? Back-filled
+    /// marks, and marks recreated after the registry lost its history. Both
+    /// are absence of evidence, so both hold.
+    pub fn is_evidence_free(self) -> bool {
+        matches!(self, MarkCode::NoReasonRecorded | MarkCode::RecordRecovery)
+    }
+}
+
 /// One recorded reason. A closed fact: a code, a time, and facts about the
 /// remote-shell target. Never any text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,7 +105,7 @@ impl MarkReason {
         }
     }
 
-    fn never_shared(&self) -> bool {
+    pub(crate) fn never_shared(&self) -> bool {
         matches!(self.code, MarkCode::Restricted | MarkCode::BuiltInAgent)
     }
 }
@@ -498,7 +507,9 @@ fn reason_blockers(i: &AccessInput<'_>) -> Option<Vec<Blocker>> {
     if !s.share_sessions_with_devices {
         return Some(all());
     }
-    // 9
+    // 9 An unknown future code is never opened by the remote-shell
+    // sub-option: only a code this daemon understands can be waved through.
+    let unknown = i.reasons.iter().any(|r| r.code == MarkCode::Unknown);
     let remote: Vec<Blocker> = i
         .reasons
         .iter()
@@ -512,19 +523,27 @@ fn reason_blockers(i: &AccessInput<'_>) -> Option<Vec<Blocker>> {
             }
             acc
         });
-    if !remote.is_empty() && !s.also_share_remote_shell_sessions {
+    if !remote.is_empty() && (!s.also_share_remote_shell_sessions || unknown) {
         return Some(remote);
     }
-    // 10
+    // 10 Absence of evidence never opens a session: ANY reason that records
+    // no evidence (back-filled, or lost with the registry's history) holds the
+    // tag, however many openable marks sit beside it.
     // A tag that is only held (a remote shell followed, nothing marked yet)
     // has no unexplained mark: with the sub-option on it is open.
     let held_only = i.held && i.reasons.is_empty();
-    let unreasoned = !held_only
-        && i.reasons
+    if !s.also_share_unreasoned_marks && !held_only {
+        let unreasoned: Vec<Blocker> = latest
             .iter()
-            .all(|r| r.code == MarkCode::NoReasonRecorded);
-    if unreasoned && !s.also_share_unreasoned_marks {
-        return Some(vec![Blocker::bare(BlockerCode::NoReasonRecorded)]);
+            .filter(|r| r.code.is_evidence_free())
+            .map(|r| Blocker::from_reason(r))
+            .collect();
+        if i.reasons.is_empty() {
+            return Some(vec![Blocker::bare(BlockerCode::NoReasonRecorded)]);
+        }
+        if !unreasoned.is_empty() {
+            return Some(unreasoned);
+        }
     }
     // 11
     None

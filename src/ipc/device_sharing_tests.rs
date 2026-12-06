@@ -81,7 +81,7 @@ fn classes() -> Vec<(&'static str, Vec<MarkReason>, bool, bool)> {
             "M11 record_recovery",
             vec![r(MarkCode::RecordRecovery)],
             false,
-            false,
+            true,
         ),
         ("held only", vec![], true, true),
         (
@@ -125,9 +125,14 @@ fn sub_option_on_opens_remote_classes_but_not_never_shared() {
         let mut i = base(&reasons, &s);
         i.held = held;
         let never = reasons.iter().any(|r| r.never_shared());
-        let unreasoned = reasons.iter().all(|r| r.code == MarkCode::NoReasonRecorded) && !held;
-        let _ = held;
-        assert_eq!(device_access(&i).withheld, never || unreasoned, "{name}");
+        let unreasoned = !held
+            && (reasons.is_empty() || reasons.iter().any(|r| r.code.is_evidence_free()));
+        let unknown = reasons.iter().any(|r| r.code == MarkCode::Unknown);
+        assert_eq!(
+            device_access(&i).withheld,
+            never || unreasoned || unknown,
+            "{name}"
+        );
     }
 }
 
@@ -325,4 +330,35 @@ not json
     assert_eq!(ev["tag-a"].0.as_deref(), Some("production"));
     assert!(!ev.contains_key("tag-b"));
     assert_eq!(ev["real-tag"].1.to_rfc3339(), "2026-10-27T11:00:00+00:00");
+}
+
+#[test]
+fn any_unreasoned_mark_holds_beside_openable_ones() {
+    let mixed = [r(MarkCode::NoReasonRecorded), r(MarkCode::WorkItem)];
+    let s = setting(true, false, false);
+    let a = device_access(&base(&mixed, &s));
+    assert!(a.withheld);
+    assert_eq!(codes(&a), vec![BlockerCode::NoReasonRecorded]);
+    let recovered = [r(MarkCode::WorkItem), r(MarkCode::RecordRecovery)];
+    let a = device_access(&base(&recovered, &s));
+    assert_eq!(codes(&a), vec![BlockerCode::RecordRecovery]);
+    // With the sub-option on, the mixed tag opens.
+    let on = setting(true, false, true);
+    assert!(!device_access(&base(&mixed, &on)).withheld);
+    assert!(!device_access(&base(&recovered, &on)).withheld);
+    // ... but not over a remote-shell mark.
+    let with_remote = [r(MarkCode::NoReasonRecorded), r(MarkCode::RemoteShell)];
+    assert!(device_access(&base(&with_remote, &on)).withheld);
+}
+
+#[test]
+fn unknown_future_code_is_held_even_with_the_remote_shell_sub_option() {
+    let reasons = [r(MarkCode::Unknown)];
+    for unreasoned in [false, true] {
+        let s = setting(true, true, unreasoned);
+        assert!(device_access(&base(&reasons, &s)).withheld);
+    }
+    // A known remote-shell mark does open with the sub-option.
+    let s = setting(true, true, false);
+    assert!(!device_access(&base(&[r(MarkCode::RemoteShell)], &s)).withheld);
 }

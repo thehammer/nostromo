@@ -1083,7 +1083,7 @@ impl FollowManager {
         // follow ends, so it marks the reader for good, before the text is returned.
         if follow.is_remote || self.sensitive.tag_is_sensitive(&follow.terminal_tag) {
             self.sensitive
-                .mark_tag_for(follower_tag, self.follow_reason(follow, true));
+                .mark_tag_with(follower_tag, self.follow_reasons(follow, true));
         }
         self.audit(AuditEvent::ScreenRead {
             terminal_id: terminal_id.to_string(),
@@ -1156,16 +1156,16 @@ impl FollowManager {
         // for good, before the text is written (redacted production text must
         // not reach a network peer through the recipient's later turns).
         if info.kind == TerminalKind::Ecs || self.sensitive.tag_is_sensitive(&info.tag) {
-            let reason = if info.kind == TerminalKind::Ecs {
-                MarkReason::remote_shell(
+            let reasons = if info.kind == TerminalKind::Ecs {
+                vec![MarkReason::remote_shell(
                     info.target.as_ref().map(|t| t.environment.clone()),
                     chrono::Utc::now(),
-                )
+                )]
             } else {
-                MarkReason::new(MarkCode::Propagated, chrono::Utc::now())
-                    .with_from_remote_shell(self.sensitive.shows_remote_shell(&info.tag))
+                self.sensitive
+                    .derived_reasons(&info.tag, MarkCode::Propagated)
             };
-            self.sensitive.mark_tag_for(target_tag, reason);
+            self.sensitive.mark_tag_with(target_tag, reasons);
         }
         self.sink
             .inject(
@@ -1557,7 +1557,7 @@ impl FollowManager {
         if (follow.is_remote && has_output) || self.sensitive.tag_is_sensitive(&follow.terminal_tag)
         {
             self.sensitive
-                .mark_tag_for(&follow.follower, self.follow_reason(follow, has_output));
+                .mark_tag_with(&follow.follower, self.follow_reasons(follow, has_output));
         }
         match self.sink.inject(&follow.follower, &text, terminal_id) {
             Ok(()) => true,
@@ -1610,13 +1610,15 @@ impl FollowManager {
     /// Why a follower is marked by text from `follow`'s terminal: remote-shell
     /// output (`has_output` on a remote terminal), else text of a sensitive
     /// focus's terminal, which may itself have shown a remote shell.
-    fn follow_reason(&self, follow: &Follow, has_output: bool) -> MarkReason {
-        let now = chrono::Utc::now();
+    fn follow_reasons(&self, follow: &Follow, has_output: bool) -> Vec<MarkReason> {
         if follow.is_remote && has_output {
-            MarkReason::remote_shell(follow.env.clone(), now)
+            vec![MarkReason::remote_shell(
+                follow.env.clone(),
+                chrono::Utc::now(),
+            )]
         } else {
-            MarkReason::new(MarkCode::Propagated, now)
-                .with_from_remote_shell(self.sensitive.shows_remote_shell(&follow.terminal_tag))
+            self.sensitive
+                .derived_reasons(&follow.terminal_tag, MarkCode::Propagated)
         }
     }
 

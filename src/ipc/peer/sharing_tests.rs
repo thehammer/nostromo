@@ -350,6 +350,55 @@ fn shows_remote_shell_is_true_for_a_remote_reason_or_a_held_remote_shell_only() 
     assert!(!tags.shows_remote_shell("following"));
 }
 
+// ── derived marks carry the source's reasons ─────────────────────────────────
+
+fn derive(tags: &SensitiveTags, source: &str, into: &str) {
+    tags.mark_tag_with(into, tags.derived_reasons(source, MarkCode::Propagated));
+}
+
+#[test]
+fn a_derived_mark_from_a_work_item_source_opens() {
+    let fx = Fx::new();
+    let tags = fx.open(on());
+    tags.mark_tag_for("src", work_item(0));
+    derive(&tags, "src", "dst");
+    assert!(!withheld(&tags, "dst"));
+    assert!(reason_codes(&tags, "dst").contains(&MarkCode::WorkItem));
+}
+
+#[test]
+fn a_derived_mark_from_a_source_with_no_positive_reason_is_held() {
+    let fx = Fx::new();
+    let tags = fx.open(on());
+    tags.mark_tag_for("unreasoned", MarkReason::new(MarkCode::NoReasonRecorded, t(0)));
+    tags.mark_tag_for("recovered", MarkReason::new(MarkCode::RecordRecovery, t(0)));
+    for src in ["unreasoned", "recovered", "unknown"] {
+        let dst = format!("dst-{src}");
+        derive(&tags, src, &dst);
+        assert!(withheld(&tags, &dst), "{src}");
+        assert!(reason_codes(&tags, &dst).contains(&MarkCode::NoReasonRecorded));
+    }
+}
+
+#[test]
+fn a_derived_mark_is_remote_shell_class_when_any_source_reason_is() {
+    let fx = Fx::new();
+    let tags = fx.open(on_with_remote());
+    tags.mark_tag_for("src", work_item(0));
+    tags.mark_tag_for("src", remote_shell(1));
+    derive(&tags, "src", "dst");
+    let view = tags.sharing_view("dst", "cody");
+    assert!(view.reasons.iter().any(|r| r.is_remote_shell_class()));
+    // A remote shell followed right now counts too.
+    let _hold = tags.hold_sensitive("following");
+    derive(&tags, "following", "dst2");
+    assert!(tags
+        .sharing_view("dst2", "cody")
+        .reasons
+        .iter()
+        .any(|r| r.is_remote_shell_class()));
+}
+
 // ── the devices' view versus the raw registry ────────────────────────────────
 
 #[test]

@@ -109,6 +109,40 @@ impl SensitiveTags {
                 .is_some_and(|r| r.iter().any(MarkReason::is_remote_shell_class))
     }
 
+    /// The reasons a session derived from `source` (resumed from it, or sent
+    /// text by it) carries: the derived `code` (remote-shell class when ANY
+    /// reason of the source is), the source's own reasons carried over, and
+    /// `no_reason_recorded` when the source gives no positive reason (none,
+    /// only evidence-free ones, or not in the registry). Absence of evidence
+    /// never opens a session, and a derived session is no exception.
+    pub fn derived_reasons(&self, source: &str, code: MarkCode) -> Vec<MarkReason> {
+        let g = self.inner.read().unwrap();
+        let now = Utc::now();
+        let from_remote = g.held.contains_key(source)
+            || g.reasons
+                .get(source)
+                .is_some_and(|r| r.iter().any(MarkReason::is_remote_shell_class));
+        let carried: Vec<MarkReason> = g
+            .reasons
+            .get(source)
+            .map(|r| r.iter().filter(|r| !r.never_shared()).cloned().collect())
+            .unwrap_or_default();
+        let positive = from_remote || carried.iter().any(|r| !r.code.is_evidence_free());
+        let mut out = vec![MarkReason::new(code, now).with_from_remote_shell(from_remote)];
+        out.extend(carried);
+        if !positive {
+            out.push(MarkReason::new(MarkCode::NoReasonRecorded, now));
+        }
+        out
+    }
+
+    /// Mark `tag` with every reason in `reasons`.
+    pub fn mark_tag_with(&self, tag: &str, reasons: Vec<MarkReason>) {
+        for reason in reasons {
+            self.mark_tag_for(tag, reason);
+        }
+    }
+
     pub fn sharing_setting(&self) -> SharingSetting {
         self.inner.read().unwrap().sharing.setting
     }

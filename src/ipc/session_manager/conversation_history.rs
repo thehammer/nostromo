@@ -808,9 +808,10 @@ impl SessionManager {
         // The live registry is asked too: the entry's flag can lag it, so the
         // entry is marked here as well.
         if entry.sensitive || self.sensitive.focus_is_sensitive(&entry.tag, &entry.agent) {
-            let reason = MarkReason::new(MarkCode::ResumedSensitive, chrono::Utc::now())
-                .with_from_remote_shell(self.sensitive.shows_remote_shell(&entry.tag));
-            self.sensitive.mark_tag_for(new_tag, reason);
+            let reasons = self
+                .sensitive
+                .derived_reasons(&entry.tag, MarkCode::ResumedSensitive);
+            self.sensitive.mark_tag_with(new_tag, reasons);
             self.conversations.mark_sensitive(sid, now_ms());
         }
         // The tracker board follows the conversation: the old focus's binding
