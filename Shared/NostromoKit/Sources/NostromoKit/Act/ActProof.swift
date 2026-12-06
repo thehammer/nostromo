@@ -60,7 +60,7 @@ public enum ActProof {
 
     /// `approve`: `"{card_id}\n{card_digest}\n{answer}\n{nonce}"`. `cardDigest` is the one the phone
     /// computed from what it drew, never the frame's.
-    public static func approveBody(cardId: String, cardDigest: String, answer: ApprovalAnswer,
+    public static func approveBody(cardId: String, cardDigest: String, answer: ApprovalChoice,
                                    nonce: String) -> Data {
         Data("\(cardId)\n\(cardDigest)\n\(answer.rawValue)\n\(nonce)".utf8)
     }

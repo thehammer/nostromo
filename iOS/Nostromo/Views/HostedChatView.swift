@@ -244,6 +244,14 @@ private struct HostedChatContent: View {
                               answer: { actions.answer(question: $0, option: $1) })
     }
 
+    /// The card of a waiting prompt, shown in place of the stall when this device may answer it: the
+    /// gate is open and it is the oldest card (several are shown one at a time, oldest first).
+    private func answerableCard(for stall: ApprovalStall) -> ApprovalCardModel? {
+        guard stall.state == .waiting, chat.approvalsGate == .open,
+              let card = chat.currentApprovalCard, card.stallId == stall.stallId else { return nil }
+        return ApprovalCardModel(card: card, gate: chat.approvalsGate, host: host)
+    }
+
     private var isNotCurrent: Bool {
         if case .notCurrent = chat.phase { return true }
         return false
@@ -266,7 +274,12 @@ private struct HostedChatContent: View {
                         OutgoingMessageRow(message: message, actions: actions)
                     }
                     ForEach(chat.stalls) { stall in
-                        ApprovalStallCard(stall: stall, host: host)
+                        if let card = answerableCard(for: stall) {
+                            ApprovalCardView(model: card, actions: actions)
+                                .id(card.card.cardId)
+                        } else {
+                            ApprovalStallCard(stall: stall, host: host, gate: chat.approvalsGate)
+                        }
                     }
                     Color.clear.frame(height: 1)
                         .id(Self.bottomID)

@@ -531,7 +531,7 @@ struct ClientDeviceActAnswer: Codable, Equatable {
 }
 
 /// The only answers a device can give a tool-permission prompt.
-public enum ApprovalAnswer: String, Equatable {
+public enum ApprovalChoice: String, Equatable {
     case allowOnce = "allow_once"
     case deny
 }

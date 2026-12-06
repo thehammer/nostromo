@@ -72,7 +72,7 @@ public final class HostedChatActions: ObservableObject {
     @Published public private(set) var answerProgress: [QuestionKey: ControlProgress] = [:]
     /// Where the answer to each waiting prompt (by card id) stands. No entry: not answered, the
     /// card is as the host sent it.
-    @Published public private(set) var approvalProgress: [String: ApprovalAnswerState] = [:]
+    @Published public private(set) var approvalProgress: [String: ApprovalChoiceState] = [:]
     /// Whether the focus's device gate is open and what is shown is current: fed by `DaemonStore`.
     /// A send of this box is between the tap and its message being transmitted (or dropped): a
     /// second tap is refused so two taps never mint two action ids.
@@ -114,7 +114,7 @@ public final class HostedChatActions: ObservableObject {
     /// A signed Allow or Deny that is out or waiting for a connection.
     private struct ApprovalSend {
         let cardId: String
-        let answer: ApprovalAnswer
+        let answer: ApprovalChoice
         let envelope: ActEnvelope
         let signedAt: ContinuousClock.Instant
         var transmitted: Bool
@@ -163,6 +163,9 @@ public final class HostedChatActions: ObservableObject {
         if !chatCurrent { return .notCurrent }
         return .ok
     }
+
+    /// The primary's clock now, in ms (what a card's deadline is measured on).
+    public var primaryNowMs: UInt64 { clock.createdAtMs() }
 
     /// Whether the Face ID / passcode prompt for an action is up.
     public var isUnlocking: Bool { session.state == .unlocking }
@@ -357,7 +360,7 @@ public final class HostedChatActions: ObservableObject {
     /// leaves the card as it was. Deny asks nothing inside an open Act session, and opens one (D3)
     /// when none is. What is signed is `card.localDigest`, the digest of what the phone drew.
     @discardableResult
-    public func answerApproval(card: ApprovalCardModel, answer: ApprovalAnswer) -> ApprovalStart {
+    public func answerApproval(card: ApprovalCardModel, answer: ApprovalChoice) -> ApprovalStart {
         let cardId = card.card.cardId
         guard canSend == .ok, card.gate == .open else { return .unavailable }
         if answer == .allowOnce, !card.allowAvailable(atMs: clock.createdAtMs()) { return .unavailable }
@@ -416,7 +419,7 @@ public final class HostedChatActions: ObservableObject {
         if approvalProgress[cardId] == .authenticating { approvalProgress[cardId] = nil }
     }
 
-    private func signAndSend(card: ApprovalCardModel, answer: ApprovalAnswer, signer: any ActSigner) {
+    private func signAndSend(card: ApprovalCardModel, answer: ApprovalChoice, signer: any ActSigner) {
         let cardId = card.card.cardId
         guard let envelope = try? actClient.signApprove(host: host, tag: tag, card: card, answer: answer,
                                                         signer: signer) else {
@@ -469,10 +472,10 @@ public final class HostedChatActions: ObservableObject {
     }
 
     private func applyApproval(_ result: DeviceActResultWire, send: ApprovalSend) {
-        let state: ApprovalAnswerState
+        let state: ApprovalChoiceState
         switch result.state {
         case .answered:
-            let chosen = result.choice.flatMap(ApprovalAnswer.init(rawValue:)) ?? send.answer
+            let chosen = result.choice.flatMap(ApprovalChoice.init(rawValue:)) ?? send.answer
             state = .answered(chosen)
         case .answeredElsewhere:        state = .answeredElsewhere(by: result.by ?? host)
         case .refused:                  state = .refused(result.reason)

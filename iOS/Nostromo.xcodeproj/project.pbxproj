@@ -57,6 +57,8 @@
 		B1000000000000000000D011 /* HostedChatComposer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000D010 /* HostedChatComposer.swift */; };
 		B1000000000000000000D013 /* OutgoingMessageRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000D012 /* OutgoingMessageRow.swift */; };
 		B1000000000000000000D015 /* ApprovalStallCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000D014 /* ApprovalStallCard.swift */; };
+		B1000000000000000000F903 /* ApprovalReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000F904 /* ApprovalReaderView.swift */; };
+		B1000000000000000000F901 /* ApprovalCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000F902 /* ApprovalCardView.swift */; };
 		B1000000000000000000D017 /* SendingUnlockedBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000D016 /* SendingUnlockedBar.swift */; };
 		B1000000000000000000D019 /* ActGrantSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000D018 /* ActGrantSheet.swift */; };
 		B10000000000000000000115 /* DeviceSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000114 /* DeviceSettingsView.swift */; };
@@ -161,6 +163,8 @@
 		B1000000000000000000D010 /* HostedChatComposer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostedChatComposer.swift; sourceTree = "<group>"; };
 		B1000000000000000000D012 /* OutgoingMessageRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutgoingMessageRow.swift; sourceTree = "<group>"; };
 		B1000000000000000000D014 /* ApprovalStallCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalStallCard.swift; sourceTree = "<group>"; };
+		B1000000000000000000F904 /* ApprovalReaderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalReaderView.swift; sourceTree = "<group>"; };
+		B1000000000000000000F902 /* ApprovalCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalCardView.swift; sourceTree = "<group>"; };
 		B1000000000000000000D016 /* SendingUnlockedBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SendingUnlockedBar.swift; sourceTree = "<group>"; };
 		B1000000000000000000D018 /* ActGrantSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActGrantSheet.swift; sourceTree = "<group>"; };
 		B10000000000000000000114 /* DeviceSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceSettingsView.swift; sourceTree = "<group>"; };
@@ -256,6 +260,8 @@
 				B1000000000000000000D010 /* HostedChatComposer.swift */,
 				B1000000000000000000D012 /* OutgoingMessageRow.swift */,
 				B1000000000000000000D014 /* ApprovalStallCard.swift */,
+				B1000000000000000000F904 /* ApprovalReaderView.swift */,
+				B1000000000000000000F902 /* ApprovalCardView.swift */,
 				B1000000000000000000D016 /* SendingUnlockedBar.swift */,
 				B1000000000000000000D018 /* ActGrantSheet.swift */,
 				B10000000000000000000110 /* NoLongerPairedView.swift */,
@@ -492,6 +498,8 @@
 				B1000000000000000000D011 /* HostedChatComposer.swift in Sources */,
 				B1000000000000000000D013 /* OutgoingMessageRow.swift in Sources */,
 				B1000000000000000000D015 /* ApprovalStallCard.swift in Sources */,
+				B1000000000000000000F903 /* ApprovalReaderView.swift in Sources */,
+				B1000000000000000000F901 /* ApprovalCardView.swift in Sources */,
 				B1000000000000000000D017 /* SendingUnlockedBar.swift in Sources */,
 				B1000000000000000000D019 /* ActGrantSheet.swift in Sources */,
 				B10000000000000000000111 /* NoLongerPairedView.swift in Sources */,

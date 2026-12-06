@@ -114,13 +114,13 @@ public struct ControlProgress: Equatable {
 }
 
 /// Where the operator's answer to one waiting prompt (a card) stands. Keyed by card id.
-public enum ApprovalAnswerState: Equatable {
+public enum ApprovalChoiceState: Equatable {
     /// The Face ID / passcode prompt (or the Act session's) is up.
     case authenticating
     /// Signed and sent: waiting for the host.
-    case sent(ApprovalAnswer)
+    case sent(ApprovalChoice)
     /// The host applied it.
-    case answered(ApprovalAnswer)
+    case answered(ApprovalChoice)
     /// Someone else answered first (`by`: a device's name or the Mac's).
     case answeredElsewhere(by: String)
     /// The host (or this phone) refused it, with the daemon's word.

@@ -132,7 +132,7 @@ extension ActCopy {
     public static func deniedFrom(device: String) -> String { "Denied from \(device)" }
     public static func answeredOn(_ by: String) -> String { "Answered on \(by)" }
     public static func approvalsOff(host: String) -> String { "Approvals from devices are off on \(host)" }
-    public static func approveOnHost(_ host: String) -> String { "Approve it on \(host): this session is kept on \(host)" }
+    public static func keptOnHost(_ host: String) -> String { "Approve it on \(host): this session is kept on \(host)" }
     public static func timedOut(host: String) -> String { "Timed out on \(host)" }
     public static func cantCheckHere(host: String) -> String {
         "This request can't be checked here: Allow it on \(host)"
@@ -167,7 +167,7 @@ extension ActCopy {
         case .notPending:     return approvalNotPending
         case .notAccepted, .badProof: return notAccepted(host: host, device: device)
         case .revoked, .notAct:       return revokedOnThisDevice
-        case .focusClosed:    return approveOnHost(host)
+        case .focusClosed:    return keptOnHost(host)
         default:              return text(for: NotSentReason(refusal: reason), host: host, device: device)
         }
     }

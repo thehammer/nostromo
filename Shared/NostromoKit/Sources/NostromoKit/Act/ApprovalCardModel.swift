@@ -125,3 +125,65 @@ public struct ApprovalCardModel: Equatable {
     /// The text to read: every line as shown, one string, for the paged reader.
     public var shownLines: [String] { lines.map(\.text) }
 }
+
+// MARK: - What the buttons do
+
+/// What the card's two buttons show and whether each is enabled, from the card, the read gate, the
+/// state of the answer and the clock. The view only draws this.
+public struct ApprovalCardControls: Equatable {
+    /// A Deny-only card has no Allow at all.
+    public let showsAllow: Bool
+    public let allowTitle: String
+    public let allowEnabled: Bool
+    /// Tapping Allow opens the paged reader (the end cannot be observed and has not been read).
+    public let allowOpensReader: Bool
+    public let denyEnabled: Bool
+
+    public init(model: ApprovalCardModel, readGate: ReadToEndGate, state: ApprovalChoiceState?,
+                mode: ReadToEndGate.Mode, nowMs: UInt64) {
+        let inFlight = state?.isInFlight == true
+        let finished: Bool
+        switch state {
+        case .answered?, .answeredElsewhere?: finished = true
+        default: finished = false
+        }
+        let read = readGate.isRead(digest: model.localDigest)
+        showsAllow = !model.isDenyOnly
+        allowOpensReader = mode == .paged && !read
+        allowTitle = allowOpensReader ? ActCopy.reviewToAllow : ActCopy.allowOnce
+        let open = !inFlight && !finished && model.allowAvailable(atMs: nowMs)
+        allowEnabled = open && (read || allowOpensReader)
+        denyEnabled = !inFlight && !finished && model.gate == .open
+    }
+}
+
+/// The text cut into pages for the paged reader, which is the fallback when the end of the text
+/// cannot be observed in the scroll view.
+public enum ApprovalCardPages {
+    /// Lines split into pages of at most `rowsPerPage` rows; a line takes `ceil(count / columns)` rows
+    /// and one longer than a page continues on the next. Nothing is cut or dropped.
+    public static func pages(of lines: [String], rowsPerPage: Int = 14, columns: Int = 36) -> [[String]] {
+        let rows = max(1, rowsPerPage)
+        let width = max(1, columns)
+        var pages: [[String]] = []
+        var page: [String] = []
+        var used = 0
+        for line in lines {
+            var rest = Substring(line)
+            repeat {
+                let room = rows - used
+                if room == 0 { pages.append(page); page = []; used = 0; continue }
+                let needed = max(1, (rest.count + width - 1) / width)
+                if needed <= room {
+                    page.append(String(rest)); used += needed; rest = ""
+                } else {
+                    let cut = rest.index(rest.startIndex, offsetBy: room * width)
+                    page.append(String(rest[..<cut])); rest = rest[cut...]
+                    pages.append(page); page = []; used = 0
+                }
+            } while !rest.isEmpty
+        }
+        if !page.isEmpty || pages.isEmpty { pages.append(page) }
+        return pages
+    }
+}

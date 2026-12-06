@@ -120,8 +120,8 @@ public final class DeviceActClient {
 
     /// An Allow once or a Deny of `card`. The body carries the digest the PHONE computed from what
     /// it drew (`card.localDigest`), never the frame's `card_digest`. The only answers that exist
-    /// are `ApprovalAnswer`'s two. The caller refuses to ask for Allow on a card that does not allow it.
-    func signApprove(host: String, tag: String, card: ApprovalCardModel, answer: ApprovalAnswer,
+    /// are `ApprovalChoice`'s two. The caller refuses to ask for Allow on a card that does not allow it.
+    func signApprove(host: String, tag: String, card: ApprovalCardModel, answer: ApprovalChoice,
                      signer: any ActSigner) throws -> ActEnvelope {
         let body = ActProof.approveBody(cardId: card.card.cardId, cardDigest: card.localDigest,
                                         answer: answer, nonce: card.card.nonce)

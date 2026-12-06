@@ -10,6 +10,8 @@ import NostromoKit
 struct ApprovalStallCard: View {
     let stall: ApprovalStall
     let host: String
+    /// Whether this device may answer it: only said when the host says so, to explain why not.
+    var gate: ApprovalsGate = .unknown
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -33,7 +35,12 @@ struct ApprovalStallCard: View {
         case .approved: return HostedChatCopy.approvedOnHost(host)
         case .denied:   return HostedChatCopy.deniedOnHost(host)
         case .waiting, .unknown:
-            return HostedChatCopy.stallBody(tool: stall.tool, target: stall.target, host: host)
+            switch gate {
+            case .switchedOff: return ActCopy.approvalsOff(host: host)
+            case .focusClosed: return ActCopy.keptOnHost(host)
+            case .open, .notAccepted, .unknown:
+                return HostedChatCopy.stallBody(tool: stall.tool, target: stall.target, host: host)
+            }
         }
     }
 
