@@ -46,6 +46,7 @@ use rig::*;
 include!("support/act_world.rs");
 include!("support/approvals_helpers.rs");
 
+use nostromo::ipc::device_sharing::{MarkCode, MarkReason, SharingSetting};
 use nostromo::ipc::peer::{classify_server_msg, may_receive, outbound, PeerTrust, SensitiveTags};
 use tokio::sync::broadcast::error::TryRecvError;
 
@@ -624,4 +625,173 @@ fn no_device_approval_frame_is_ingested_or_dispatched_by_the_push_engine() {
             Dispatched::NotHandled
         );
     }
+}
+
+// ── held sessions: session sharing decides who may be sent a card ────────────
+//
+// A session this Mac holds from devices (kept, remote-shell evidence, a mark
+// with no reason, a protected repo) never yields a card, whatever the sharing
+// setting says; one sharing has opened to devices does. The same canary rule as
+// above: outside the eligible device's card it may not appear at all.
+
+fn sharing(on: bool) -> SharingSetting {
+    SharingSetting {
+        share_sessions_with_devices: on,
+        ..SharingSetting::default()
+    }
+}
+
+fn work_item_mark() -> MarkReason {
+    MarkReason::new(MarkCode::WorkItem, chrono::Utc::now())
+}
+
+fn remote_shell_mark() -> MarkReason {
+    MarkReason::remote_shell(Some("production".into()), chrono::Utc::now())
+}
+
+fn sat_tags(sat: &Sat) -> SensitiveTags {
+    sat.session_mgr.lock().unwrap().sensitive_tags()
+}
+
+async fn held_world(on: bool, mark: Option<MarkReason>, phi: Option<Vec<String>>) -> World {
+    let w = World::new_with(Opts {
+        phi_repos: phi,
+        ..Opts::default()
+    })
+    .await;
+    w.enable_approvals();
+    let audit = w.sat.tmp.path().join("audit").join("sharing.jsonl");
+    sat_tags(&w.sat).configure_sharing(
+        sharing(on),
+        w.sat.tmp.path().join("session-sharing.json"),
+        Arc::new(nostromo::terminal::audit::AuditLog::open(&audit).unwrap()),
+    );
+    if let Some(mark) = mark {
+        sat_tags(&w.sat).mark_tag_for(TAG, mark);
+    }
+    w
+}
+
+/// Everything the phone was sent so far, as JSON.
+async fn phone_frames(w: &mut World) -> Vec<String> {
+    w.phone.conn.sync().await;
+    let c = &mut w.phone.conn;
+    json_of(c.take_all())
+        .into_iter()
+        .chain(c.raw.clone())
+        .collect()
+}
+
+/// Attach the phone with cards, hold a prompt carrying a canary, and expect no
+/// card, no canary and a closed refusal to an answer.
+async fn expect_no_card(mut w: World) {
+    let canary = make_canary();
+    attach(&mut w.phone.conn, true).await;
+    w.phone.conn.sync().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let wire = w.hold_bash("held", &format!("echo {canary}")).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let frames = phone_frames(&mut w).await;
+    assert!(!has_card(&frames), "a card for a held session: {frames:#?}");
+    assert!(
+        leaks(&frames, &canary).is_empty(),
+        "{:#?}",
+        leaks(&frames, &canary)
+    );
+    let msg = w.approve_msg(&fake_card(&wire), "allow_once");
+    assert_eq!(w.run(&msg).await, vec![refused(ActRefusal::FocusClosed)]);
+    assert!(w.cli_untouched());
+}
+
+#[tokio::test]
+async fn sharing_off_and_a_sensitive_marked_session_is_sent_no_card() {
+    expect_no_card(held_world(false, Some(work_item_mark()), None).await).await;
+}
+
+#[tokio::test]
+async fn sharing_on_and_remote_shell_evidence_is_sent_no_card() {
+    expect_no_card(held_world(true, Some(remote_shell_mark()), None).await).await;
+}
+
+#[tokio::test]
+async fn a_protected_repository_is_sent_no_card_with_sharing_off_or_on() {
+    for on in [false, true] {
+        expect_no_card(held_world(on, None, Some(vec!["blog".into()])).await).await;
+    }
+}
+
+#[tokio::test]
+async fn a_session_kept_before_the_prompt_is_sent_no_card() {
+    let w = held_world(true, None, None).await;
+    sat_tags(&w.sat).keep_session(TAG).unwrap();
+    expect_no_card(w).await;
+}
+
+#[tokio::test]
+async fn sharing_on_and_a_work_item_mark_sends_the_card_to_the_eligible_device_only() {
+    let mut w = held_world(true, Some(work_item_mark()), None).await;
+    let canary = make_canary();
+    w.attach_cards().await;
+    let mut other = w.phone.second_connection(&w.primary).await;
+    attach(&mut other.conn, false).await;
+    other.conn.sync().await;
+    let mut tcp = w.primary.tcp_raw().await;
+    tcp.handshake(&[], vec![], false).await;
+    attach(&mut tcp, true).await;
+    tcp.sync().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let _wire = w.hold_bash("shared", &format!("echo {canary}")).await;
+    let card = w.next_card().await;
+    assert!(!card.card_id.is_empty());
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    for (who, frames) in [
+        ("the same device without the flag", {
+            other.conn.sync().await;
+            let c = &mut other.conn;
+            json_of(c.take_all())
+                .into_iter()
+                .chain(c.raw.clone())
+                .collect::<Vec<_>>()
+        }),
+        ("a tcp peer", {
+            tcp.sync().await;
+            json_of(tcp.take_all())
+                .into_iter()
+                .chain(tcp.raw.clone())
+                .collect::<Vec<_>>()
+        }),
+    ] {
+        assert!(!has_card(&frames), "{who}: {frames:#?}");
+        assert!(leaks(&frames, &canary).is_empty(), "{who}");
+    }
+}
+
+#[tokio::test]
+async fn a_keep_while_a_card_is_outstanding_withdraws_it_and_closes_the_answer() {
+    let mut w = held_world(true, Some(work_item_mark()), None).await;
+    w.attach_cards().await;
+    let canary = make_canary();
+    let wire = w.hold_bash("rekept", &format!("echo {canary}")).await;
+    let card = w.next_card().await;
+    sat_tags(&w.sat).keep_session(TAG).unwrap();
+    // The attach ends: the device is told the session stays on the host.
+    w.phone
+        .conn
+        .next_matching("the withdrawal", |m| {
+            matches!(m, ServerMsg::SessionAttachRefused { .. })
+        })
+        .await;
+    // What came before the withdrawal (the card itself) is not what is measured.
+    let _ = phone_frames(&mut w).await;
+    w.phone.conn.raw.clear();
+    // A late answer is refused, closed, and the CLI is untouched.
+    let msg = w.approve_msg(&card, "allow_once");
+    assert_eq!(w.run(&msg).await, vec![refused(ActRefusal::FocusClosed)]);
+    assert!(w.cli_untouched());
+    assert!(w.is_held(&wire.tool_use_id));
+    // Nothing after the withdrawal carries a card or the canary again.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let frames = phone_frames(&mut w).await;
+    assert!(!has_card(&frames), "{frames:#?}");
+    assert!(leaks(&frames, &canary).is_empty());
 }

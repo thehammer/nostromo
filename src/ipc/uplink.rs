@@ -2819,8 +2819,9 @@ impl Drop for PresenceGuard {
 /// 1. this satellite is personal;
 /// 2. the "Approvals from devices" switch is on (else `switched_off`);
 /// 3. the device is accepted here now under its current key (else `not_accepted`);
-/// 4. [`Forwarder::attach_allowed`]: shares transcripts, not protected after
-///    `phi_repos_exempt`, not sensitive;
+/// 4. [`Forwarder::attach_allowed`], the attach path's rule: shares transcripts,
+///    not protected after `phi_repos_exempt`, not a built-in, and not held from
+///    devices by session sharing;
 /// 5. the per-focus device switch is open;
 /// 6. the focus is not steered over the network.
 ///
@@ -2843,8 +2844,12 @@ pub(crate) fn device_approval_gate(
     ) {
         return ApprovalsGate::NotAccepted;
     }
-    // ↓ THE ONE LINE that changes when session sharing lands: if sharing adds
-    // its own predicate instead of changing `attach_allowed`, call that here.
+    // The attach path's own rule, so a card is shown exactly where an attach is
+    // served. On a personal host the forwarder judges by the devices view of the
+    // sensitive-tag registry (`Forwarder::registry_for`), which is the session
+    // sharing rule: a held session (kept, remote-shell evidence, an unexplained
+    // mark, a built-in, an unreadable list) is closed, and one sharing has
+    // opened to devices is not.
     if !forwarder.attach_allowed(tag) {
         return ApprovalsGate::FocusClosed;
     }

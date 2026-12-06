@@ -953,7 +953,7 @@ fn ephemeral_key(tag: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// `focus-` and sixteen hex digits: what [`new_opaque_tag`] makes.
-fn is_opaque_shape(tag: &str) -> bool {
+pub(crate) fn is_opaque_shape(tag: &str) -> bool {
     tag.strip_prefix("focus-")
         .is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }

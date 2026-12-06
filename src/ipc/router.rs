@@ -1211,13 +1211,23 @@ impl Router {
                 let asked = entry.verb == Verb::SessionAttach && entry.approval_cards;
                 let safe = match &msg {
                     ServerMsg::SessionApprovalCard { tag, card, .. } => {
-                        // The primary's own tag view. Once session sharing (PR #663) lands
-                        // this must follow the sharing rule, or a card for a shared sensitive
-                        // session is dropped here (it fails closed).
-                        // The primary's own tag view. Once session sharing (PR #663) lands
-                        // this must follow the sharing rule, or a card for a shared sensitive
-                        // session is dropped here (it fails closed).
-                        !tags.tag_is_sensitive(tag) && crate::approvals::device::card_safe(card)
+                        // The primary cannot read the satellite's sharing
+                        // decision (it holds no view of that Mac's registry), so
+                        // it relies on what the satellite published: a session
+                        // that Mac holds from devices, for any reason, is
+                        // listed under an opaque `focus-<hex>` id and its real
+                        // tag is absent. A card is delivered only when its tag
+                        // is, right now, a real (non-opaque) tag this host
+                        // publishes. No list yet, a withdrawn tag, an opaque id
+                        // or a tag never published all drop it. The primary's
+                        // own sensitive-tag registry is about this Mac's
+                        // sessions, not the satellite's, and is not asked.
+                        inner
+                            .published
+                            .get(&record.name)
+                            .is_some_and(|tags| tags.contains(tag.as_str()))
+                            && !super::peer::is_opaque_shape(tag)
+                            && crate::approvals::device::card_safe(card)
                     }
                     _ => true,
                 };
@@ -1714,6 +1724,168 @@ mod tests {
             router.accept_routed_reply(&sendai, &id, card("ls"), &tags, Instant::now()),
             Err(ReplyDrop::ApprovalCard)
         );
+    }
+
+    /// A card for `tag`, as the satellite sends it.
+    fn card_for(tag: &str) -> ServerMsg {
+        let mut card: crate::approvals::device::DeviceApprovalCardWire =
+            serde_json::from_value(serde_json::json!({
+                "card_id": "c".repeat(43), "stall_id": "s".repeat(16), "nonce": "n".repeat(22),
+                "card_digest": "d".repeat(43), "agent": {"name": "Cody"}, "tool_name": "Bash",
+                "display_name": "Bash", "tool_kind": "bash", "mcp": null,
+                "display": {"lines": [{"number": 1, "kind": "command",
+                            "segments": [{"text": "ls", "kind": "plain"}]}],
+                            "invisible_count": 0, "non_ascii_count": 0, "unparsed": false},
+                "text_omitted": false, "cwd": null, "reason_kind": "other",
+                "description": null, "preview": null, "created_at_ms": 1,
+                "deadline_at_ms": 2, "deny_only": null
+            }))
+            .unwrap();
+        card.card_digest = crate::approvals::device::card_digest(&card);
+        ServerMsg::SessionApprovalCard {
+            tag: tag.into(),
+            host: Some("sendai".into()),
+            card,
+        }
+    }
+
+    fn registry_of(host: &str, tags: &[&str]) -> ServerMsg {
+        ServerMsg::FocusRegistryUpdated {
+            focuses: tags
+                .iter()
+                .map(|t| {
+                    serde_json::from_value(serde_json::json!({
+                        "tag": t, "display_name": "d", "agent_name": "cody", "is_built_in": false,
+                    }))
+                    .unwrap()
+                })
+                .collect(),
+            host: Some(host.into()),
+        }
+    }
+
+    /// How the primary decides a card may go on: the card's tag is a real tag
+    /// the host publishes right now. The satellite lists a session it holds from
+    /// devices (kept, remote-shell evidence, a protected repo, anything) under an
+    /// opaque id, so a held session can never satisfy it; and the primary's own
+    /// sensitive-tag registry is not consulted (it knows nothing of that Mac).
+    #[test]
+    fn a_card_is_delivered_only_for_a_real_tag_the_host_publishes_now() {
+        let sendai = rec("sendai", Egress::Personal);
+        let deliver = |setup: &dyn Fn(&Router), primary_tags: &SensitiveTags| -> bool {
+            let router = Router::new();
+            let (host_tx, _host_rx) = unbounded_channel();
+            router.register("sendai", Egress::Personal, host_tx);
+            publish(&router, "sendai", "t");
+            let (tx, mut rx) = unbounded_channel();
+            let attach = ClientMsg::SessionAttach {
+                tag: "t".into(),
+                host: Some("sendai".into()),
+                approval_cards: true,
+            };
+            assert_eq!(
+                router.route_for_device("sendai", attach, &tx, "c1", Instant::now(), Some("d1")),
+                Routed::Sent
+            );
+            let id = router
+                .inner
+                .lock()
+                .unwrap()
+                .out
+                .keys()
+                .next()
+                .unwrap()
+                .clone();
+            setup(&router);
+            let got = router.accept_routed_reply_for(
+                &sendai,
+                &id,
+                card_for("t"),
+                primary_tags,
+                Instant::now(),
+                &|_| true,
+                &|_, _| true,
+            );
+            match got {
+                Ok(()) => rx.try_recv().is_ok(),
+                Err(why) => {
+                    assert_eq!(why, ReplyDrop::ApprovalCard);
+                    assert!(rx.try_recv().is_err(), "nothing was delivered");
+                    false
+                }
+            }
+        };
+        let nothing = SensitiveTags::default();
+        assert!(deliver(&|_| {}, &nothing), "a published real tag");
+        // The primary's own registry has nothing to say about the satellite's tag.
+        let primary_marked = SensitiveTags::default();
+        primary_marked.mark_tag("t");
+        assert!(deliver(&|_| {}, &primary_marked), "the primary's own marks");
+        // The satellite re-held the session: it republished it under an opaque
+        // id, and the real tag is gone from the list.
+        assert!(
+            !deliver(
+                &|r| r.observe_published(
+                    "sendai",
+                    &registry_of("sendai", &["focus-0123456789abcdef"])
+                ),
+                &nothing
+            ),
+            "re-held while the card was outstanding"
+        );
+        // The list was replaced by one that does not name it.
+        assert!(!deliver(
+            &|r| r.observe_published("sendai", &registry_of("sendai", &[])),
+            &nothing
+        ));
+        // A host that has no list (it was dropped, or never sent one).
+        assert!(!deliver(
+            &|r| {
+                r.inner.lock().unwrap().published.remove("sendai");
+            },
+            &nothing
+        ));
+    }
+
+    #[test]
+    fn a_card_for_an_opaque_id_the_host_published_is_never_delivered() {
+        let router = Router::new();
+        let sendai = rec("sendai", Egress::Personal);
+        let (host_tx, _host_rx) = unbounded_channel();
+        router.register("sendai", Egress::Personal, host_tx);
+        // A held session is published as `focus-<16 hex>`; the primary routes an
+        // attach for any published tag, so the card check is the one that holds.
+        let opaque = "focus-0123456789abcdef";
+        publish(&router, "sendai", opaque);
+        let (tx, mut rx) = unbounded_channel();
+        let attach = ClientMsg::SessionAttach {
+            tag: opaque.into(),
+            host: Some("sendai".into()),
+            approval_cards: true,
+        };
+        router.route_for_device("sendai", attach, &tx, "c1", Instant::now(), Some("d1"));
+        let id = router
+            .inner
+            .lock()
+            .unwrap()
+            .out
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            router.accept_routed_reply_for(
+                &sendai,
+                &id,
+                card_for(opaque),
+                &SensitiveTags::default(),
+                Instant::now(),
+                &|_| true,
+                &|_, _| true,
+            ),
+            Err(ReplyDrop::ApprovalCard)
+        );
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

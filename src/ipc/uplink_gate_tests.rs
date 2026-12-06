@@ -5,7 +5,8 @@
 //! 1. this satellite is personal;
 //! 2. the "Approvals from devices" switch is on;
 //! 3. the device is accepted on this Mac now, under its current key;
-//! 4. the focus may be attached (shares transcripts, not protected, not sensitive);
+//! 4. the focus may be attached (shares transcripts, not protected, not held
+//!    from devices by session sharing: the attach path's own rule);
 //! 5. the per-focus device switch is open;
 //! 6. the focus is not steered over the network.
 //!
@@ -61,8 +62,12 @@ struct Gate {
 
 impl Gate {
     fn open() -> Self {
+        Self::open_on(SensitiveTags::in_memory())
+    }
+
+    /// The same, over `tags` (a registry with session sharing configured).
+    fn open_on(tags: SensitiveTags) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let tags = SensitiveTags::in_memory();
         let switch = Arc::new(DeviceApprovalsSwitch::default());
         switch.configure(true, None);
         let relay = UplinkRelay::new(SatelliteAdmin::Full);
@@ -90,7 +95,7 @@ impl Gate {
             "kobe".into(),
             egress,
             [7u8; 32],
-            tags.clone(),
+            Forwarder::registry_for(egress, tags),
             phi.iter().map(|p| (*p).to_string()).collect(),
             None,
         )
@@ -291,4 +296,101 @@ fn the_steps_are_taken_in_order() {
     g.switch.configure(false, None);
     g.roster(vec![]);
     assert_eq!(g.gate(), ApprovalsGate::FocusClosed);
+}
+
+// ── 4b. the focus is held from devices, or opened to them, by session sharing ─
+
+mod sharing {
+    use super::*;
+    use crate::ipc::device_sharing::{MarkCode, MarkReason, SharingSetting};
+    use crate::ipc::sharing_hub::tests::{t, H};
+
+    fn setting(share: bool) -> SharingSetting {
+        SharingSetting {
+            share_sessions_with_devices: share,
+            ..SharingSetting::default()
+        }
+    }
+
+    /// An open gate over a registry whose sharing setting is `setting`.
+    fn gate_over(h: &H) -> Gate {
+        Gate::open_on(h.sensitive.clone())
+    }
+
+    fn work_item() -> MarkReason {
+        MarkReason::new(MarkCode::WorkItem, t(0))
+    }
+
+    fn remote_shell() -> MarkReason {
+        MarkReason::remote_shell(Some("production".into()), t(0))
+    }
+
+    #[test]
+    fn sharing_off_and_a_marked_session_has_no_card() {
+        let h = H::new(setting(false));
+        h.sensitive.mark_tag_for(TAG, work_item());
+        let g = gate_over(&h);
+        assert_eq!(g.gate(), ApprovalsGate::FocusClosed);
+        assert_eq!(g.at(OTHER_TAG), ApprovalsGate::Open, "only that session");
+    }
+
+    #[test]
+    fn sharing_on_opens_a_session_marked_for_a_work_item() {
+        let h = H::new(setting(true));
+        h.sensitive.mark_tag_for(TAG, work_item());
+        let g = gate_over(&h);
+        assert_eq!(g.gate(), ApprovalsGate::Open);
+        // Every other step still applies to it.
+        g.switch.configure(false, None);
+        assert_eq!(g.gate(), ApprovalsGate::SwitchedOff);
+        g.switch.configure(true, None);
+        assert_eq!(
+            device_approval_gate(&g.relay, &g.forwarder, TAG, "dev-stranger"),
+            ApprovalsGate::NotAccepted
+        );
+    }
+
+    #[test]
+    fn sharing_on_does_not_open_a_session_with_remote_shell_evidence() {
+        let h = H::new(setting(true));
+        h.sensitive.mark_tag_for(TAG, remote_shell());
+        assert_eq!(gate_over(&h).gate(), ApprovalsGate::FocusClosed);
+    }
+
+    #[test]
+    fn sharing_on_does_not_open_an_unexplained_mark() {
+        let h = H::new(setting(true));
+        h.sensitive
+            .mark_tag_for(TAG, MarkReason::new(MarkCode::NoReasonRecorded, t(0)));
+        assert_eq!(gate_over(&h).gate(), ApprovalsGate::FocusClosed);
+    }
+
+    #[test]
+    fn a_session_kept_by_you_has_no_card_and_a_keep_closes_an_open_one() {
+        let h = H::new(setting(true));
+        let g = gate_over(&h);
+        assert_eq!(g.gate(), ApprovalsGate::Open);
+        h.sensitive.keep_session(TAG).unwrap();
+        // The same gate answers a card and an answer, so a late answer is
+        // refused with the card.
+        assert_eq!(g.gate(), ApprovalsGate::FocusClosed);
+        assert_eq!(g.at(OTHER_TAG), ApprovalsGate::Open);
+    }
+
+    #[test]
+    fn a_protected_repository_has_no_card_with_sharing_on_or_off() {
+        for share in [false, true] {
+            let h = H::new(setting(share));
+            let g = gate_over(&h).with(Egress::Personal, true, &["blog"]);
+            assert_eq!(g.gate(), ApprovalsGate::FocusClosed, "sharing {share}");
+        }
+    }
+
+    #[test]
+    fn a_work_host_has_no_card_whatever_sharing_says() {
+        let h = H::new(setting(true));
+        h.sensitive.mark_tag_for(TAG, work_item());
+        let g = gate_over(&h).with(Egress::Work, true, &["admin-portal"]);
+        assert_eq!(g.gate(), ApprovalsGate::FocusClosed);
+    }
 }
