@@ -59,7 +59,7 @@ final class HostedChatGoldenTests: XCTestCase {
 
     private func refusal(_ file: String) throws -> (host: String?, tag: String, reason: AttachRefusalReason) {
         let frame = try hosted(file)
-        guard case let .sessionAttachRefused(tag, reason) = frame.msg else {
+        guard case let .sessionAttachRefused(tag, reason, _) = frame.msg else {
             XCTFail("\(file) decoded as \(frame.msg)")
             throw FixtureProblem.wrongShape
         }
@@ -134,11 +134,58 @@ final class HostedChatGoldenTests: XCTestCase {
         let frame = ServerMsg.decodeHosted(from: Data(json.utf8))
 
         XCTAssertEqual(frame.host, "studio")
-        guard case let .sessionAttachRefused(tag, reason) = frame.msg else {
+        guard case let .sessionAttachRefused(tag, reason, _) = frame.msg else {
             return XCTFail("an unknown reason must still be a refusal, got \(frame.msg)")
         }
         XCTAssertEqual(tag, "cody-1")
         XCTAssertEqual(reason, .unknown)
+    }
+
+    // MARK: - kept (device sharing)
+
+    private func sharingFixture(_ file: String) throws -> Data {
+        var url = URL(fileURLWithPath: "\(#filePath)")
+        for _ in 0..<5 { url.deleteLastPathComponent() }
+        url.appendPathComponent("tests/fixtures/device_sharing/\(file)")
+        return try Data(contentsOf: url)
+    }
+
+    private func keptRefusal(_ json: Data) throws -> (reason: AttachRefusalReason, kept: AttachKept?) {
+        guard case let .sessionAttachRefused(_, reason, kept) = ServerMsg.decodeHosted(from: json).msg else {
+            XCTFail("did not decode as a refusal")
+            throw FixtureProblem.wrongShape
+        }
+        return (reason, kept)
+    }
+
+    func testTheDaemonsKeptByYouRefusalDecodesItsKept() throws {
+        let r = try keptRefusal(try sharingFixture("attach-refused-kept-kept-by-you.json"))
+        XCTAssertEqual(r.reason, .staysOnHost)
+        XCTAssertEqual(r.kept, AttachKept(reason: .keptByYou, shareable: true))
+    }
+
+    func testTheDaemonsRemoteShellRefusalDecodesItsKept() throws {
+        let r = try keptRefusal(try sharingFixture("attach-refused-kept-remote-shell.json"))
+        XCTAssertEqual(r.kept, AttachKept(reason: .remoteShell, shareable: true))
+    }
+
+    func testARefusalWithoutKeptStillDecodesWithNoKept() throws {
+        let r = try keptRefusal(try fixtureData("session_attach_refused.stays_on_host.json"))
+        XCTAssertEqual(r.reason, .staysOnHost)
+        XCTAssertNil(r.kept)
+    }
+
+    func testAnUnknownKeptReasonIsUnknownAndAMissingShareableIsFalse() throws {
+        let json = #"{"type":"session_attach_refused","tag":"c","host":"h","reason":"stays_on_host","kept":{"reason":"future_code"}}"#
+        let r = try keptRefusal(Data(json.utf8))
+        XCTAssertEqual(r.kept, AttachKept(reason: .unknown, shareable: false))
+    }
+
+    func testAMalformedKeptDoesNotFailTheRefusal() throws {
+        let json = #"{"type":"session_attach_refused","tag":"c","host":"h","reason":"stays_on_host","kept":"nope"}"#
+        let r = try keptRefusal(Data(json.utf8))
+        XCTAssertEqual(r.reason, .staysOnHost)
+        XCTAssertNil(r.kept)
     }
 
     func testTheEgressMetadataHostUnavailableIsAboutKobe() throws {

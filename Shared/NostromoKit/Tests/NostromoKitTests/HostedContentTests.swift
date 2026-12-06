@@ -644,4 +644,49 @@ final class HostedContentTests: XCTestCase {
         XCTAssertFalse(studio.isLastKnown)
         XCTAssertNil(studio.lastKnownLabel)
     }
+
+    // MARK: - Built-in focuses are not Sessions
+
+    func testBuiltInsByTagAndByBareAgentAreOmittedAndOthersRemain() {
+        let focuses = [
+            focus("teri", agent: "teri"), focus("huey-run", agent: "cody"), focus("teri-picks", agent: "cody"),
+            focus("f-1", agent: "x:Perri"), focus("f-2", agent: " Mother "), focus("fred", agent: "cody"),
+            focus("cody-1", agent: "cody"), focus("f-3", agent: "perri-lens"),
+        ]
+        let sections = HostedFocuses.sections(
+            primaryFocuses: [], primarySessions: [:], primaryPR: { _ in (nil, nil) },
+            hostedFocuses: ["kobe": focuses], hostedSessions: [:], hostedPerri: [:],
+            hosts: threeHosts, scope: .all, now: now)
+
+        let tags = sections.flatMap { $0.rows }.compactMap { row -> String? in
+            if case let .focus(meta, _, _, _) = row { return meta.tag } else { return nil }
+        }
+        XCTAssertEqual(Set(tags), ["cody-1", "f-3"])
+    }
+
+    func testThePrimaryListAlsoLeavesBuiltInsOut() {
+        let sections = HostedFocuses.sections(
+            primaryFocuses: [focus("teri", agent: "teri"), focus("cody-1")], primarySessions: [:],
+            primaryPR: { _ in (nil, nil) }, hostedFocuses: [:], hostedSessions: [:], hostedPerri: [:],
+            hosts: threeHosts, scope: .all, now: now)
+        XCTAssertEqual(sections.count, 1)
+        XCTAssertEqual(sections[0].rows.count, 1)
+    }
+
+    func testAHostWhoseOnlyFocusesAreBuiltInsHasNoSection() {
+        let sections = HostedFocuses.sections(
+            primaryFocuses: [], primarySessions: [:], primaryPR: { _ in (nil, nil) },
+            hostedFocuses: ["kobe": [focus("teri", agent: "teri"), focus("mother", agent: "mother")]],
+            hostedSessions: [:], hostedPerri: [:], hosts: threeHosts, scope: .all, now: now)
+        XCTAssertTrue(sections.isEmpty)
+    }
+
+    func testIsBuiltInFocusMatchesTheDaemonsRule() {
+        XCTAssertTrue(isBuiltInFocus(tag: " TERI ", agentName: "cody"))
+        XCTAssertTrue(isBuiltInFocus(tag: "x", agentName: "plugin:Perri"))
+        XCTAssertTrue(isBuiltInFocus(tag: "x", agentName: "a:b: huey "))
+        XCTAssertFalse(isBuiltInFocus(tag: "huey-2", agentName: "cody"))
+        XCTAssertFalse(isBuiltInFocus(tag: "x", agentName: "perri:cody"))
+        XCTAssertFalse(isBuiltInFocus(tag: "x", agentName: ""))
+    }
 }

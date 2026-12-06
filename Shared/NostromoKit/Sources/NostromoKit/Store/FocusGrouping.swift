@@ -210,3 +210,15 @@ public enum FocusLabel {
         return line.isEmpty ? nil : line
     }
 }
+
+
+/// The built-in focuses (Teri, Fred, Huey, Mother, Perri and their run/picks tags) that no Sessions list
+/// shows. Matches the daemon's `is_builtin_focus` (`src/ipc/peer.rs`): the tag is a built-in tag, or the
+/// bare agent name (text after the last `:`, trimmed) is a built-in agent, both case-insensitive.
+public func isBuiltInFocus(tag: String, agentName: String) -> Bool {
+    let tags: Set<String> = ["fred", "teri", "huey", "huey-run", "teri-picks", "mother", "perri"]
+    let agents: Set<String> = ["fred", "teri", "huey", "mother", "perri"]
+    let bare = agentName.split(separator: ":", omittingEmptySubsequences: false).last
+        .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
+    return tags.contains(tag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) || agents.contains(bare)
+}

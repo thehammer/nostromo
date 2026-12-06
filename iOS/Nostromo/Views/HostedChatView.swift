@@ -75,8 +75,8 @@ private struct HostedChatContent: View {
 
     var body: some View {
         Group {
-            if chat.phase == .staysOnHost {
-                staysCard
+            if case .staysOnHost(let kept) = chat.phase {
+                staysCard(kept)
             } else if chat.phase == .loading && chat.turns.isEmpty {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -130,7 +130,7 @@ private struct HostedChatContent: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 2)
                     .background(Capsule().fill(Color.secondary.opacity(0.18)))
-                if chat.phase != .staysOnHost, !isNotCurrent,
+                if !isStaysOnHost, !isNotCurrent,
                    let status = HostedChatStatus.statusText(state: chat.sessionState, turns: chat.turns,
                                                             hasPendingDecision: hasPendingDecision,
                                                             waitingStallHost: waitingStall ? host : nil,
@@ -189,14 +189,25 @@ private struct HostedChatContent: View {
 
     // MARK: - Body states
 
-    private var staysCard: some View {
-        Text(HostedChatCopy.staysOnHost(host))
-            .font(.headline)
-            .multilineTextAlignment(.center)
-            .padding(24)
-            .background(RoundedRectangle(cornerRadius: 12).fill(Color.secondary.opacity(0.1)))
-            .padding()
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    private var isStaysOnHost: Bool {
+        if case .staysOnHost = chat.phase { return true }
+        return false
+    }
+
+    private func staysCard(_ kept: AttachKept?) -> some View {
+        let lines = HostedChatCopy.heldLines(host, kept)
+        return VStack(spacing: 8) {
+            Text(lines.first).font(.headline)
+            if let second = lines.second {
+                Text(second).font(.subheadline).foregroundStyle(.secondary)
+            }
+        }
+        .multilineTextAlignment(.center)
+        .accessibilityElement(children: .combine)
+        .padding(24)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.secondary.opacity(0.1)))
+        .padding()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: - Act state

@@ -416,7 +416,7 @@ final class HostedChatCacheTests: XCTestCase {
         await pump()
 
         XCTAssertFalse(fileHolds(marker))
-        XCTAssertEqual(store.phase, .staysOnHost)
+        XCTAssertEqual(store.phase, .staysOnHost(nil))
         for message in transport.sent {
             XCTAssertTrue(["session_attach", "session_detach"].contains(message["type"] as? String ?? ""))
             XCTAssertEqual(message["host"] as? String, "studio")
