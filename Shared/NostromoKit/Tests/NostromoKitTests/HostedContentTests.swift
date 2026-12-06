@@ -139,12 +139,13 @@ final class HostedContentTests: XCTestCase {
 
     func testFocusSectionsListThePrimaryFirstThenHostsByName() {
         let sections = focusSections(
-            primaryFocuses: [focus("perri", agent: "perri", builtIn: true)],
+            primaryFocuses: [focus("p1")],
             hostedFocuses: ["studio": [focus("s1")], "kobe": [focus("k1")]],
             hosts: [entry("studio", .personal), entry("kobe", .work), entry("Sendai", .personal, primary: true)])
 
         XCTAssertEqual(sections.map(\.host.name), ["Sendai", "kobe", "studio"])
         XCTAssertTrue(sections[0].host.isPrimary)
+        XCTAssertEqual(focusLines(sections[0].rows).map(\.meta.tag), ["p1"])
         XCTAssertEqual(focusLines(sections[1].rows).map(\.meta.tag), ["k1"])
         XCTAssertEqual(focusLines(sections[2].rows).map(\.meta.tag), ["s1"])
     }
@@ -326,8 +327,17 @@ final class HostedContentTests: XCTestCase {
     func testThePrimarysOwnListKeepsItsOrgHeadersEvenWhenNoneHasAnOrg() {
         // The "no invented header" rule is for a satellite that sent no org information; the primary's
         // list is drawn as it always has been.
-        let rows = focusSections(primaryFocuses: [focus("p1", agent: "perri", builtIn: true)])[0].rows
+        let rows = focusSections(primaryFocuses: [focus("p1")])[0].rows
         XCTAssertTrue(hasOrgHeader(rows))
+    }
+
+    func testThePrimarysBuiltInFocusesAreNotListedButAnOrdinaryOneIs() {
+        let builtIns = [focus("fred", agent: "fred", builtIn: true), focus("teri", agent: "teri", builtIn: true),
+                        focus("mother", agent: "mother", builtIn: true), focus("perri", agent: "perri", builtIn: true),
+                        focus("huey", agent: "huey", builtIn: true), focus("teri-picks", agent: "teri", builtIn: true)]
+        let sections = focusSections(primaryFocuses: builtIns + [focus("f-1")])
+        XCTAssertEqual(focusLines(sections[0].rows).map(\.meta.tag), ["f-1"])
+        XCTAssertTrue(focusSections(primaryFocuses: builtIns).isEmpty, "only built-ins: no section at all")
     }
 
     func testAFocusReviewingAPRShowsItFromTheHostsPerriState() throws {
@@ -664,12 +674,12 @@ final class HostedContentTests: XCTestCase {
         XCTAssertEqual(Set(tags), ["cody-1", "f-3"])
     }
 
-    func testThePrimarysOwnListIsNotFilteredHere() {
+    func testAPrimaryWhoseOnlyFocusIsABuiltInHasNoSection() {
         let sections = HostedFocuses.sections(
             primaryFocuses: [focus("teri", agent: "teri")], primarySessions: [:],
             primaryPR: { _ in (nil, nil) }, hostedFocuses: [:], hostedSessions: [:], hostedPerri: [:],
             hosts: threeHosts, scope: .all, now: now)
-        XCTAssertEqual(sections.map(\.host.name), ["Sendai"])
+        XCTAssertTrue(sections.isEmpty)
     }
 
     func testAHostWhoseOnlyFocusesAreBuiltInsHasNoSection() {

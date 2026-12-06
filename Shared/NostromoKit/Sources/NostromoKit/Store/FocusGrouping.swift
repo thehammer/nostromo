@@ -222,3 +222,11 @@ public func isBuiltInFocus(tag: String, agentName: String) -> Bool {
         .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
     return tags.contains(tag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) || agents.contains(bare)
 }
+
+/// The plain name of a built-in focus, for a Queue approval row once the Sessions list no longer
+/// carries a label for it. Keyed by the built-in tags of `isBuiltInFocus`; `nil` for anything else.
+public func builtInFocusName(tag: String) -> String? {
+    let names = ["fred": "Fred", "teri": "Teri", "teri-picks": "Teri", "huey": "Huey", "huey-run": "Huey",
+                 "mother": "Mother", "perri": "Perri"]
+    return names[tag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
+}

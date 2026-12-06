@@ -581,7 +581,7 @@ final class DaemonStoreHostedTests: XCTestCase {
 
     func testTheScopeDrivesFocusesPerriAndTheMergedQueueEndToEnd() async throws {
         let (store, transport) = await makeStore(cache: makeCache())
-        await deliver(#"{"type":"focus_list_resp","focuses":[{"tag":"perri","display_name":"Perri","agent_name":"perri","is_built_in":true}]}"#,
+        await deliver(#"{"type":"focus_list_resp","focuses":[{"tag":"perri","display_name":"Perri","agent_name":"perri","is_built_in":true},{"tag":"f-1","display_name":"Primary A","agent_name":"claudia","is_built_in":false}]}"#,
                       via: transport)
         await deliver(perriFrame(host: nil, tag: "perri", queue: [queueItem("acme/web", 42)]), via: transport)
         await deliver(primaryJobs, via: transport)
