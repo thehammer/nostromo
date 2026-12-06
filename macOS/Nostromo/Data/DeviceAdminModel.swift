@@ -16,6 +16,9 @@ protocol DeviceAdminTransport: AnyObject {
     @discardableResult func deviceActAcceptancesGet(requestId: String) -> Bool
     @discardableResult func deviceActivityQuery(requestId: String) -> Bool
     @discardableResult func focusDeviceSendSet(requestId: String, tag: String, open: Bool) -> Bool
+    /// "Approvals from devices" (`device_approvals_v1`): same rule, and false for a daemon without the feature.
+    @discardableResult func deviceApprovalsSet(requestId: String, enabled: Bool) -> Bool
+    @discardableResult func deviceApprovalsGet(requestId: String) -> Bool
 }
 
 /// Defaults so a transport that predates the Act verbs (a test double) still conforms: it sends nothing.
@@ -25,6 +28,8 @@ extension DeviceAdminTransport {
     func deviceActAcceptancesGet(requestId: String) -> Bool { false }
     func deviceActivityQuery(requestId: String) -> Bool { false }
     func focusDeviceSendSet(requestId: String, tag: String, open: Bool) -> Bool { false }
+    func deviceApprovalsSet(requestId: String, enabled: Bool) -> Bool { false }
+    func deviceApprovalsGet(requestId: String) -> Bool { false }
 }
 
 extension NostromodClient: DeviceAdminTransport {}
@@ -41,6 +46,9 @@ enum DeviceAdminCopy {
     static let lockedOut = "Too many wrong attempts. This code is no longer valid"
     static let saveFailed = "The device paired but couldn't be saved. Make a new code and try again."
     static let issueFailed = "Couldn't make a pairing code. Try again."
+    static let approvalsNeedsDaemon = "Needs an updated Nostromo daemon"
+    static let approvalsNeedsClick = "Turn this on with a click on this Mac"
+    static let approvalsCantSend = "Not saved: the daemon could not be reached"
     static let readOnly = "Changes are turned off on this Mac."
     static let off = "Device management is turned off on this Mac."
     static let wasConnected = "Disconnected just now"
@@ -334,6 +342,13 @@ final class DeviceAdminModel: ObservableObject {
     @Published private(set) var level: DeviceAdminLevelWire?
     @Published private(set) var connected = false
     @Published private(set) var devicesSupported = false
+    /// Whether the daemon advertised `device_approvals_v1`.
+    @Published private(set) var approvalsSupported = false
+    /// Whether this Mac lets an accepted device answer a held request, as the daemon last said. Nil: unknown.
+    /// It changes only on a `device_approvals_state` frame; a click never flips it.
+    @Published private(set) var approvalsFromDevices: Bool?
+    /// The line under the switch after a refusal or a failed save.
+    @Published private(set) var approvalsNotice: String?
     @Published private(set) var lastError: String?
     /// Why the last Pair or Revoke press sent nothing (it was not a person's own input); nil otherwise.
     @Published private(set) var gestureNotice: String?
@@ -466,9 +481,12 @@ final class DeviceAdminModel: ObservableObject {
 
     // MARK: Connection
 
-    func connectionChanged(connected: Bool, devicesSupported: Bool) {
+    func connectionChanged(connected: Bool, devicesSupported: Bool, approvalsSupported: Bool = false) {
         self.connected = connected
         self.devicesSupported = connected && devicesSupported
+        self.approvalsSupported = connected && approvalsSupported
+        approvalsFromDevices = nil
+        approvalsNotice = nil
         lastError = nil
         pendingRevokes.removeAll()
         if !connected {
@@ -480,6 +498,7 @@ final class DeviceAdminModel: ObservableObject {
             pendingPairRequest = nil
             forgetThisConnection()
         } else if self.devicesSupported {
+            if self.approvalsSupported { transport?.deviceApprovalsGet(requestId: makeId()) }
             // The daemon sends the per-focus gates and who can send here only to a connection that asked.
             // (A connection is up only after its `welcome` set the operator nonce.)
             requestAcceptances()
@@ -777,6 +796,38 @@ final class DeviceAdminModel: ObservableObject {
     /// Whether the per-focus switch is offered: only once this connection's daemon has sent its gates.
     var canSwitchFocusSend: Bool { connected && gatesReceived }
 
+    // MARK: Approvals from devices
+
+    var canSwitchApprovals: Bool { connected && approvalsSupported }
+
+    /// Why the switch is disabled, nil when it is not.
+    var approvalsSwitchNote: String? { connected && !approvalsSupported ? DeviceAdminCopy.approvalsNeedsDaemon : nil }
+
+    /// Let accepted devices answer held requests, or stop. Turning it **on** is the permissive direction and
+    /// needs a person's gesture; turning it off never does. The switch follows the daemon's next state frame.
+    func setApprovalsFromDevices(_ on: Bool, gesture: HumanGestureVerdict) {
+        if on, case .refused = gesture {
+            approvalsNotice = DeviceAdminCopy.approvalsNeedsClick
+            return
+        }
+        guard canSwitchApprovals else { return }
+        approvalsNotice = nil
+        if transport?.deviceApprovalsSet(requestId: makeId(), enabled: on) != true {
+            approvalsNotice = DeviceAdminCopy.approvalsCantSend
+        }
+    }
+
+    private func handleApprovalsState(_ w: DeviceApprovalsStateWire) {
+        // Absent `enabled` (a refusal) says nothing about the switch: keep what is known.
+        if let enabled = w.enabled { approvalsFromDevices = enabled }
+        switch w.error {
+        case nil: approvalsNotice = nil
+        case "save_failed"?: approvalsNotice = "Not saved: the config file could not be written"
+        case "not_operator_app"?: approvalsNotice = "Not saved: Nostromo isn't verified as the operator"
+        case .some: approvalsNotice = "Not saved"
+        }
+    }
+
     // MARK: Frames
 
     func handle(_ msg: ServerMsg) {
@@ -810,6 +861,7 @@ final class DeviceAdminModel: ObservableObject {
         case .focusDeviceGates(let w):
             closedFocuses = Set(w.closed)
             gatesReceived = true
+        case .deviceApprovalsState(let w): handleApprovalsState(w)
         case .deviceAdminLevel(let w):
             level = w
             if lastError == "not_permitted_on_this_mac" || lastError == "server_unreachable" { lastError = nil }

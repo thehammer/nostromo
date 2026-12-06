@@ -172,4 +172,87 @@ final class ApprovalRowStatusTextTests: XCTestCase {
             XCTAssertFalse((text ?? "").isEmpty, "\(status)")
         }
     }
+
+    // MARK: - Answered from a device
+
+    /// A narrow no-break space before am/pm reads as a plain space.
+    private func plain(_ text: String?) -> String? {
+        text?.replacingOccurrences(of: "\u{202F}", with: " ").replacingOccurrences(of: "\u{00A0}", with: " ")
+    }
+
+    /// 2024-12-05 14:47:00 UTC.
+    private let afternoon: UInt64 = 1_733_410_020_000
+
+    func testAnAllowOnceFromADeviceReadsAsApprovedFromThatDevice() {
+        XCTAssertEqual(ApprovalRowStatus.forOutcome("allowed_once", atMs: afternoon, device: "Ada's iPhone"),
+                       .approvedFromDevice(device: "Ada's iPhone", atMs: afternoon))
+    }
+
+    func testADenyFromADeviceReadsAsDeniedFromThatDevice() {
+        XCTAssertEqual(ApprovalRowStatus.forOutcome("denied", atMs: afternoon, device: "Ada's iPhone"),
+                       .deniedFromDevice(device: "Ada's iPhone", atMs: afternoon))
+    }
+
+    func testAnyOtherOutcomeDropsTheDevicesName() {
+        let outcomes = ["allowed_for_session", "allowed_always", "answered", "denied_and_stopped", "timed_out",
+                        "allowed_by_session_rule", "allowed_by_your_rule", "withdrawn", "something_new"]
+        for outcome in outcomes {
+            XCTAssertEqual(ApprovalRowStatus.forOutcome(outcome, atMs: 7, device: "Ada's iPhone"),
+                           ApprovalRowStatus.forOutcome(outcome, atMs: 7), outcome)
+        }
+        XCTAssertEqual(ApprovalRowStatus.forOutcome("allowed_for_session", atMs: 7, device: "Ada's iPhone"), .approved(atMs: 7))
+    }
+
+    func testWithNoDeviceAnAllowOnceAndADenyReadAsBefore() {
+        XCTAssertEqual(ApprovalRowStatus.forOutcome("allowed_once", atMs: 9, device: nil), .approved(atMs: 9))
+        XCTAssertEqual(ApprovalRowStatus.forOutcome("denied", atMs: 9, device: nil), .deniedByYou)
+        XCTAssertEqual(ApprovalRowStatus.forOutcome("allowed_once", atMs: 9), .approved(atMs: 9))
+    }
+
+    func testTheRowSaysWhichDeviceAllowedItAndWhenOnATwelveHourClock() {
+        XCTAssertEqual(plain(ApprovalRowStatus.approvedFromDevice(device: "Ada's iPhone", atMs: afternoon).text(timeZone: utc)),
+                       "Allowed from Ada's iPhone \u{00B7} 2:47 pm")
+    }
+
+    func testTheRowSaysWhichDeviceDeniedItAndWhen() {
+        XCTAssertEqual(plain(ApprovalRowStatus.deniedFromDevice(device: "Ada's iPhone", atMs: afternoon).text(timeZone: utc)),
+                       "Denied from Ada's iPhone \u{00B7} 2:47 pm")
+    }
+
+    func testTheDeviceClockUsesLowercaseAmPmAndNoLeadingZeroOnTheHour() {
+        let cases: [(ms: UInt64, text: String)] = [
+            (1_733_389_500_000, "9:05 am"),    // 09:05 UTC
+            (1_733_400_000_000, "12:00 pm"),   // noon
+            (1_733_356_800_000, "12:00 am"),   // midnight
+            (1_733_358_600_000, "12:30 am"),   // half past midnight
+            (1_733_443_140_000, "11:59 pm"),   // 23:59 UTC
+        ]
+        for (ms, time) in cases {
+            XCTAssertEqual(plain(ApprovalRowStatus.approvedFromDevice(device: "Ada's iPhone", atMs: ms).text(timeZone: utc)),
+                           "Allowed from Ada's iPhone \u{00B7} \(time)", time)
+        }
+    }
+
+    func testTheDeviceClockFollowsTheZoneItIsGiven() {
+        let chicago = TimeZone(identifier: "America/Chicago")!   // CST in December: 8:47 am
+        XCTAssertEqual(plain(ApprovalRowStatus.approvedFromDevice(device: "Ada's iPhone", atMs: afternoon).text(timeZone: chicago)),
+                       "Allowed from Ada's iPhone \u{00B7} 8:47 am")
+    }
+
+    func testADeviceAnswerNeverReadsAsApprovedOrDeniedByYou() {
+        let allowed = ApprovalRowStatus.approvedFromDevice(device: "Ada's iPhone", atMs: afternoon).text(timeZone: utc) ?? ""
+        let denied = ApprovalRowStatus.deniedFromDevice(device: "Ada's iPhone", atMs: afternoon).text(timeZone: utc) ?? ""
+        XCTAssertFalse(allowed.contains("by you"), allowed)
+        XCTAssertFalse(denied.contains("by you"), denied)
+    }
+
+    func testOnlyADeviceDenyIsARefusal() {
+        XCTAssertTrue(ApprovalRowStatus.deniedFromDevice(device: "Ada's iPhone", atMs: 1).isRefusal)
+        XCTAssertFalse(ApprovalRowStatus.approvedFromDevice(device: "Ada's iPhone", atMs: 1).isRefusal)
+    }
+
+    func testADeviceAnswerIsNotAwaiting() {
+        XCTAssertFalse(ApprovalRowStatus.approvedFromDevice(device: "Ada's iPhone", atMs: 1).isAwaiting)
+        XCTAssertFalse(ApprovalRowStatus.deniedFromDevice(device: "Ada's iPhone", atMs: 1).isAwaiting)
+    }
 }

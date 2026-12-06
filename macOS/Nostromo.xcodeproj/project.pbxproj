@@ -656,8 +656,10 @@
 		APA04T000000000000000000 /* AppearanceBackdropView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = APA04F000000000000000000 /* AppearanceBackdropView.swift */; };
 		APA05B000000000000000000 /* AppearanceSettingsViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = APA05F000000000000000000 /* AppearanceSettingsViewController.swift */; };
 		KAW01B000000000000000000 /* DaemonSettingsViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = KAW01F000000000000000000 /* DaemonSettingsViewController.swift */; };
+		DAP01B000000000000000000 /* DevicesSettingsViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAP01F000000000000000000 /* DevicesSettingsViewController.swift */; };
 		APA05T000000000000000000 /* AppearanceSettingsViewController.swift in TestSources */ = {isa = PBXBuildFile; fileRef = APA05F000000000000000000 /* AppearanceSettingsViewController.swift */; };
 		KAW01T000000000000000000 /* DaemonSettingsViewController.swift in TestSources */ = {isa = PBXBuildFile; fileRef = KAW01F000000000000000000 /* DaemonSettingsViewController.swift */; };
+		DAP01T000000000000000000 /* DevicesSettingsViewController.swift in TestSources */ = {isa = PBXBuildFile; fileRef = DAP01F000000000000000000 /* DevicesSettingsViewController.swift */; };
 		FIX01B000000000000000000 /* TerminalOpacityGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = FIX01F000000000000000000 /* TerminalOpacityGate.swift */; };
 		FIX01T000000000000000000 /* TerminalOpacityGate.swift in TestSources */ = {isa = PBXBuildFile; fileRef = FIX01F000000000000000000 /* TerminalOpacityGate.swift */; };
 		FIX02B000000000000000000 /* TerminalOpacityGateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FIX02F000000000000000000 /* TerminalOpacityGateTests.swift */; };
@@ -672,6 +674,7 @@
 		APA11B000000000000000000 /* TerminalWashTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = APA11F000000000000000000 /* TerminalWashTests.swift */; };
 		APA12B000000000000000000 /* AppearanceSettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = APA12F000000000000000000 /* AppearanceSettingsTests.swift */; };
 		KAW02B000000000000000000 /* KeepAwakeSettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = KAW02F000000000000000000 /* KeepAwakeSettingsTests.swift */; };
+		DAP02B000000000000000000 /* DeviceApprovalsSwitchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAP02F000000000000000000 /* DeviceApprovalsSwitchTests.swift */; };
 		SBC04T000000000000000000 /* KeyboardSettingsViewController.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBC04F000000000000000000 /* KeyboardSettingsViewController.swift */; };
 		SBC05B000000000000000000 /* ShortcutRecorderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBC05F000000000000000000 /* ShortcutRecorderView.swift */; };
 		SBC05T000000000000000000 /* ShortcutRecorderView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBC05F000000000000000000 /* ShortcutRecorderView.swift */; };
@@ -1524,6 +1527,7 @@
 		APA04F000000000000000000 /* AppearanceBackdropView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceBackdropView.swift; sourceTree = "<group>"; };
 		APA05F000000000000000000 /* AppearanceSettingsViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceSettingsViewController.swift; sourceTree = "<group>"; };
 		KAW01F000000000000000000 /* DaemonSettingsViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DaemonSettingsViewController.swift; sourceTree = "<group>"; };
+		DAP01F000000000000000000 /* DevicesSettingsViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicesSettingsViewController.swift; sourceTree = "<group>"; };
 		FIX01F000000000000000000 /* TerminalOpacityGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalOpacityGate.swift; sourceTree = "<group>"; };
 		FIX02F000000000000000000 /* TerminalOpacityGateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalOpacityGateTests.swift; sourceTree = "<group>"; };
 		FIX03F000000000000000000 /* ColourPanelLifetimeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ColourPanelLifetimeTests.swift; sourceTree = "<group>"; };
@@ -1537,6 +1541,7 @@
 		APA11F000000000000000000 /* TerminalWashTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalWashTests.swift; sourceTree = "<group>"; };
 		APA12F000000000000000000 /* AppearanceSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceSettingsTests.swift; sourceTree = "<group>"; };
 		KAW02F000000000000000000 /* KeepAwakeSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeepAwakeSettingsTests.swift; sourceTree = "<group>"; };
+		DAP02F000000000000000000 /* DeviceApprovalsSwitchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceApprovalsSwitchTests.swift; sourceTree = "<group>"; };
 		SBC05F000000000000000000 /* ShortcutRecorderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutRecorderView.swift; sourceTree = "<group>"; };
 		SBC20F000000000000000000 /* KeyShortcutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyShortcutTests.swift; sourceTree = "<group>"; };
 		SBC21F000000000000000000 /* ShortcutRulesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutRulesTests.swift; sourceTree = "<group>"; };
@@ -1996,6 +2001,7 @@
 				SBD03F000000000000000000 /* KeyboardShortcutsSheet.swift */,
 				APA05F000000000000000000 /* AppearanceSettingsViewController.swift */,
 				KAW01F000000000000000000 /* DaemonSettingsViewController.swift */,
+				DAP01F000000000000000000 /* DevicesSettingsViewController.swift */,
 			);
 			path = Settings;
 			sourceTree = "<group>";
@@ -2402,6 +2408,7 @@
 				APA11F000000000000000000 /* TerminalWashTests.swift */,
 				APA12F000000000000000000 /* AppearanceSettingsTests.swift */,
 				KAW02F000000000000000000 /* KeepAwakeSettingsTests.swift */,
+				DAP02F000000000000000000 /* DeviceApprovalsSwitchTests.swift */,
 				FIX02F000000000000000000 /* TerminalOpacityGateTests.swift */,
 				FIX03F000000000000000000 /* ColourPanelLifetimeTests.swift */,
 				SBA000000000000000000F13 /* SidebarGlassContrastTests.swift */,
@@ -2986,6 +2993,7 @@
 				APA04B000000000000000000 /* AppearanceBackdropView.swift in Sources */,
 				APA05B000000000000000000 /* AppearanceSettingsViewController.swift in Sources */,
 				KAW01B000000000000000000 /* DaemonSettingsViewController.swift in Sources */,
+				DAP01B000000000000000000 /* DevicesSettingsViewController.swift in Sources */,
 				SBC05B000000000000000000 /* ShortcutRecorderView.swift in Sources */,
 				SBD01B000000000000000000 /* ShortcutCatalog.swift in Sources */,
 				SBD02B000000000000000000 /* ShortcutList.swift in Sources */,
@@ -3296,6 +3304,7 @@
 				APA04T000000000000000000 /* AppearanceBackdropView.swift in TestSources */,
 				APA05T000000000000000000 /* AppearanceSettingsViewController.swift in TestSources */,
 				KAW01T000000000000000000 /* DaemonSettingsViewController.swift in TestSources */,
+				DAP01T000000000000000000 /* DevicesSettingsViewController.swift in TestSources */,
 				FIX01T000000000000000000 /* TerminalOpacityGate.swift in TestSources */,
 				SBC05T000000000000000000 /* ShortcutRecorderView.swift in TestSources */,
 				SBD01T000000000000000000 /* ShortcutCatalog.swift in TestSources */,
@@ -3630,6 +3639,7 @@
 				APA11B000000000000000000 /* TerminalWashTests.swift in Sources */,
 				APA12B000000000000000000 /* AppearanceSettingsTests.swift in Sources */,
 				KAW02B000000000000000000 /* KeepAwakeSettingsTests.swift in Sources */,
+				DAP02B000000000000000000 /* DeviceApprovalsSwitchTests.swift in Sources */,
 				FIX02B000000000000000000 /* TerminalOpacityGateTests.swift in Sources */,
 				FIX03B000000000000000000 /* ColourPanelLifetimeTests.swift in Sources */,
 				SBA000000000000000000B13 /* SidebarGlassContrastTests.swift in Sources */,

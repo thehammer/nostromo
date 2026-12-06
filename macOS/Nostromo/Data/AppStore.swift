@@ -814,7 +814,8 @@ class AppStore: ObservableObject {
                 if !connected { self?.daemonDisconnected() }
                 if let self {
                     self.deviceAdmin.connectionChanged(connected: connected,
-                                                       devicesSupported: connected && self.client.daemonAdvertisesDevices)
+                                                       devicesSupported: connected && self.client.daemonAdvertisesDevices,
+                                                       approvalsSupported: connected && self.client.supportsDeviceApprovals)
                     if connected { self.operatorPresence.connectionStarted() } else { self.operatorPresence.connectionLost() }
                 }
                 if connected, let self {
@@ -2101,7 +2102,8 @@ class AppStore: ObservableObject {
 
         // The author's open PRs: the Mother pane's Overview reads them from here.
         case .devicePairing, .devicePairOutcome, .devices, .deviceRevoked, .deviceAdminError, .deviceAdminLevel,
-             .deviceActAcceptances, .deviceActivity, .focusDevicePresence, .focusDeviceGates:
+             .deviceActAcceptances, .deviceActivity, .focusDevicePresence, .focusDeviceGates,
+             .deviceApprovalsState:
             deviceAdmin.handle(msg)
 
         case .authoredPrs(let snapshot):

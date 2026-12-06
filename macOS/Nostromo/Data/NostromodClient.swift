@@ -352,6 +352,7 @@ enum ServerMsg {
     case deviceActivity(DeviceActivityWire)
     case focusDevicePresence(FocusDevicePresenceWire)
     case focusDeviceGates(FocusDeviceGatesWire)
+    case deviceApprovalsState(DeviceApprovalsStateWire)
 
     // ── conversation history (`conversation_history_v1`; operator app only) ──
     case conversationHistory(ConversationHistoryWire)
@@ -1475,6 +1476,30 @@ class NostromodClient {
         sendOperatorNonceVerb("focus_device_send_set") {
             ClientFocusDeviceSendSet(requestId: requestId, tag: tag, open: open, operatorNonce: $0)
         }
+    }
+
+    /// "Approvals from devices" (`device_approvals_v1`): the verbs go only to a daemon that advertised it.
+    @discardableResult
+    func deviceApprovalsSet(requestId: String, enabled: Bool) -> Bool {
+        guard supportsDeviceApprovals else { return false }
+        return sendOperatorNonceVerb("device_approvals_set") {
+            ClientDeviceApprovalsSet(requestId: requestId, enabled: enabled, operatorNonce: $0)
+        }
+    }
+
+    @discardableResult
+    func deviceApprovalsGet(requestId: String) -> Bool {
+        guard supportsDeviceApprovals else { return false }
+        return sendOperatorNonceVerb("device_approvals_get") { _ in ClientDeviceApprovalsGet(requestId: requestId) }
+    }
+
+    /// The `welcome.features` entry that says the daemon lets an accepted device answer a held request.
+    static let deviceApprovalsFeature = "device_approvals_v1"
+
+    /// Whether the current connection's daemon advertised `device_approvals_v1`.
+    var supportsDeviceApprovals: Bool {
+        sendLock.lock(); defer { sendLock.unlock() }
+        return advertisedFeatures.contains(NostromodClient.deviceApprovalsFeature)
     }
 
     private func sendOperatorNonceVerb<T: Encodable>(_ type: String, build: (String) -> T) -> Bool {
@@ -2819,6 +2844,10 @@ class NostromodClient {
         case "focus_device_gates":
             if let m = try? decoder.decode(FocusDeviceGatesWire.self, from: raw) { return .focusDeviceGates(m) }
             log.error("failed to decode focus_device_gates")
+
+        case "device_approvals_state":
+            if let m = try? decoder.decode(DeviceApprovalsStateWire.self, from: raw) { return .deviceApprovalsState(m) }
+            log.error("failed to decode device_approvals_state")
 
         case "authored_prs":
             if let m = try? decoder.decode(AuthoredPrsFrame.self, from: raw) {

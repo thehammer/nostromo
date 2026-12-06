@@ -100,7 +100,10 @@ final class SettingsWindowController {
         let daemon = NSTabViewItem(viewController: DaemonSettingsViewController())
         daemon.label = "Daemon"
         daemon.image = NSImage(systemSymbolName: "moon.zzz", accessibilityDescription: "Daemon")
-        return [keyboard, appearance, daemon]
+        let devices = NSTabViewItem(viewController: DevicesSettingsViewController())
+        devices.label = "Devices"
+        devices.image = NSImage(systemSymbolName: "iphone", accessibilityDescription: "Devices")
+        return [keyboard, appearance, daemon, devices]
     }
 
     /// Centres the panel on the display the operator is on and brings it forward. No app activation:
