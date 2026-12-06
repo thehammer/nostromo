@@ -370,7 +370,10 @@ fn a_derived_mark_from_a_work_item_source_opens() {
 fn a_derived_mark_from_a_source_with_no_positive_reason_is_held() {
     let fx = Fx::new();
     let tags = fx.open(on());
-    tags.mark_tag_for("unreasoned", MarkReason::new(MarkCode::NoReasonRecorded, t(0)));
+    tags.mark_tag_for(
+        "unreasoned",
+        MarkReason::new(MarkCode::NoReasonRecorded, t(0)),
+    );
     tags.mark_tag_for("recovered", MarkReason::new(MarkCode::RecordRecovery, t(0)));
     for src in ["unreasoned", "recovered", "unknown"] {
         let dst = format!("dst-{src}");
@@ -1181,7 +1184,9 @@ fn back_fill_is_not_recorded_as_done_until_the_registry_was_written() {
     // Held in memory, but not done.
     assert!(withheld(&tags, "cody-c"));
     assert!(
-        fx.choices_json().get("backfill").is_none_or(|b| b.is_null()),
+        fx.choices_json()
+            .get("backfill")
+            .is_none_or(|b| b.is_null()),
         "done was recorded for a registry that was not written"
     );
     assert!(fx.audit_events_named("reasons_backfilled").is_empty());
@@ -1225,10 +1230,7 @@ fn back_fill_scans_without_holding_the_registry_lock() {
     }
     let wrote = done_rx.recv_timeout(std::time::Duration::from_secs(3));
     // Release the scan either way, so a failure is a clean one.
-    let writer = std::fs::OpenOptions::new()
-        .write(true)
-        .open(&live)
-        .unwrap();
+    let writer = std::fs::OpenOptions::new().write(true).open(&live).unwrap();
     drop(writer);
     scan.join().unwrap();
     assert!(

@@ -329,7 +329,42 @@ mod uplink_half {
         // The devices' view calls it open; the raw registry still says sensitive.
         assert!(!h.sensitive.for_devices().tag_is_sensitive("cody-1"));
         assert!(Forwarder::registry_for(Egress::Work, &h.sensitive).tag_is_sensitive("cody-1"));
-        assert!(!Forwarder::registry_for(Egress::Personal, &h.sensitive)
-            .tag_is_sensitive("cody-1"));
+        assert!(!Forwarder::registry_for(Egress::Personal, &h.sensitive).tag_is_sensitive("cody-1"));
+    }
+
+    fn perri_state(tag: &str) -> ServerMsg {
+        ServerMsg::PerriState {
+            tag: tag.into(),
+            queue: vec![],
+            current: None,
+            jira_site: None,
+            host: None,
+            queue_unfetched: false,
+        }
+    }
+
+    #[test]
+    fn the_perri_tabs_state_flows_with_perri_unregistered_and_the_setting_on_or_off() {
+        for setting in [SharingSetting::default(), on()] {
+            let h = H::new(setting);
+            let mut f = forwarder(&h.sensitive, true);
+            let out = f.publish(perri_state("perri"));
+            assert!(
+                matches!(out, Some(ServerMsg::PerriState { ref tag, .. }) if tag == "perri"),
+                "{out:?}"
+            );
+            // Not a session a device may attach, though.
+            f.refresh_registry(&[focus("perri", "perri", None)]);
+            assert!(!f.attach_allowed("perri"));
+        }
+    }
+
+    #[test]
+    fn what_the_raw_registry_withheld_for_teri_and_fred_is_still_withheld() {
+        let h = H::new(on());
+        let mut f = forwarder(&h.sensitive, true);
+        for tag in ["fred", "teri", "huey"] {
+            assert!(f.publish(perri_state(tag)).is_none(), "{tag}");
+        }
     }
 }

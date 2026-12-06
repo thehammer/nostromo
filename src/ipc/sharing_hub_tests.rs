@@ -1349,10 +1349,12 @@ fn the_setting_keys_are_ignored_on_a_work_egress_host_with_one_audit_line() {
         true,
         &dir.path().join("quiet").join("terminal.jsonl"),
     );
-    assert!(!dir.path().join("quiet").join("sharing.jsonl").exists()
-        || !std::fs::read_to_string(dir.path().join("quiet").join("sharing.jsonl"))
-            .unwrap()
-            .contains("setting_ignored"));
+    assert!(
+        !dir.path().join("quiet").join("sharing.jsonl").exists()
+            || !std::fs::read_to_string(dir.path().join("quiet").join("sharing.jsonl"))
+                .unwrap()
+                .contains("setting_ignored")
+    );
     let personal = SensitiveTags::persisted(dir.path().join("p-registry.json"));
     personal.start_sharing_in(all_on, false, &dir.path().join("p").join("terminal.jsonl"));
     assert_eq!(personal.sharing_setting(), all_on);

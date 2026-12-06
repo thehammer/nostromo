@@ -86,7 +86,11 @@ impl SensitiveTags {
     /// all: nothing about a sensitive session leaves a work host, so the
     /// configured keys are ignored (one audit line says so when any is set).
     pub fn start_sharing(&self, setting: SharingSetting, work_egress: bool) {
-        self.start_sharing_in(setting, work_egress, &crate::terminal::audit::default_path());
+        self.start_sharing_in(
+            setting,
+            work_egress,
+            &crate::terminal::audit::default_path(),
+        );
     }
 
     /// [`Self::start_sharing`] with the terminal audit's live path given (the
@@ -110,11 +114,7 @@ impl SensitiveTags {
         } else {
             setting
         };
-        self.configure_sharing(
-            effective,
-            choices_path_beside(&registry),
-            Arc::new(audit),
-        );
+        self.configure_sharing(effective, choices_path_beside(&registry), Arc::new(audit));
         if work_egress && setting != SharingSetting::default() {
             Self::audit_locked(
                 &self.inner.read().unwrap(),
@@ -382,7 +382,9 @@ impl SensitiveTags {
         }
         if remote_n + none_n > 0 && !self.persist(&mut g) {
             // Held in memory; not recorded as done, so the next start tries again.
-            warn!("back-fill: the registry could not be written; it will run again at the next start");
+            warn!(
+                "back-fill: the registry could not be written; it will run again at the next start"
+            );
             drop(g);
             self.bump_changes();
             return;

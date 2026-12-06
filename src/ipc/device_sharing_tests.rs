@@ -125,8 +125,8 @@ fn sub_option_on_opens_remote_classes_but_not_never_shared() {
         let mut i = base(&reasons, &s);
         i.held = held;
         let never = reasons.iter().any(|r| r.never_shared());
-        let unreasoned = !held
-            && (reasons.is_empty() || reasons.iter().any(|r| r.code.is_evidence_free()));
+        let unreasoned =
+            !held && (reasons.is_empty() || reasons.iter().any(|r| r.code.is_evidence_free()));
         let unknown = reasons.iter().any(|r| r.code == MarkCode::Unknown);
         assert_eq!(
             device_access(&i).withheld,

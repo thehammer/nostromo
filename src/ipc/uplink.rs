@@ -687,7 +687,10 @@ impl Forwarder {
     /// not share transcripts, and not for an unknown or PHI-scoped focus or a
     /// sensitive one.
     pub fn attach_allowed(&self, tag: &str) -> bool {
-        self.share_transcripts && self.phi.tag_is_shareable(tag) && !self.tags.tag_is_sensitive(tag)
+        self.share_transcripts
+            && self.phi.tag_is_shareable(tag)
+            && !crate::ipc::peer::is_builtin_focus(tag, "")
+            && !self.tags.tag_is_sensitive(tag)
     }
 
     /// Re-read the daemon's focus registry (the authority on which tag is

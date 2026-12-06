@@ -6472,6 +6472,31 @@ fn apply_retention(cache: &mut BTreeMap<String, ServerMsg>, msg: ServerMsg) {
             let prefix = format!("work:{}:", status.source.as_str());
             cache.retain(|key, _| !key.starts_with(&prefix));
         }
+        // A satellite's focus list is also its retraction: a focus it no longer
+        // lists under that tag (kept on its Mac, or re-held, and now published
+        // under an opaque id) takes its retained per-focus frames with it, so
+        // the primary never replays them under the real tag. A built-in's are
+        // never listed and are the dedicated tabs' data: they stay.
+        ServerMsg::FocusRegistryUpdated {
+            focuses,
+            host: Some(host),
+        } => {
+            let listed: std::collections::HashSet<&str> =
+                focuses.iter().map(|f| f.tag.as_str()).collect();
+            let prefix = format!("host:{host}:");
+            cache.retain(|key, _| {
+                let Some(rest) = key.strip_prefix(&prefix) else {
+                    return true;
+                };
+                let mut parts = rest.splitn(2, ':');
+                let (kind, tag) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                let per_focus = matches!(
+                    kind,
+                    "perri" | "session_state" | "session_bridge" | "approvals" | "tracker"
+                );
+                !per_focus || listed.contains(tag) || crate::ipc::peer::is_builtin_focus(tag, "")
+            });
+        }
         _ => {}
     }
     if let Some(key) = retain_key(&msg) {
@@ -8119,6 +8144,62 @@ mod satellite_retention_tests {
 
         purge_host_retained(&retained, "never-connected");
         assert_eq!(retained.lock().unwrap().len(), 2, "nothing else went");
+    }
+
+    fn registry(host: &str, tags: &[&str]) -> ServerMsg {
+        ServerMsg::FocusRegistryUpdated {
+            focuses: tags
+                .iter()
+                .map(|t| {
+                    serde_json::from_value(serde_json::json!({
+                        "tag": t, "display_name": "d", "agent_name": "cody", "is_built_in": false,
+                    }))
+                    .unwrap()
+                })
+                .collect(),
+            host: Some(host.to_string()),
+        }
+    }
+
+    #[test]
+    fn a_registry_that_no_longer_lists_a_tag_drops_its_retained_frames_and_keeps_the_built_ins() {
+        let mut cache = BTreeMap::new();
+        apply_retention(&mut cache, session("kobe", "cody-1", SessionState::Idle));
+        apply_retention(&mut cache, session("kobe", "cody-2", SessionState::Idle));
+        apply_retention(&mut cache, session("other", "cody-1", SessionState::Idle));
+        apply_retention(
+            &mut cache,
+            ServerMsg::PerriState {
+                tag: "perri".into(),
+                queue: vec![],
+                current: None,
+                jira_site: None,
+                host: Some("kobe".into()),
+                queue_unfetched: false,
+            },
+        );
+        apply_retention(&mut cache, jobs("kobe"));
+        // cody-1 is kept on the Mac: published under an opaque id from now on.
+        apply_retention(&mut cache, registry("kobe", &["focus-0123456789abcdef", "cody-2"]));
+        let tags: Vec<String> = cache
+            .values()
+            .filter_map(|m| match m {
+                ServerMsg::SessionState { tag, host, .. } if host.as_deref() == Some("kobe") => {
+                    Some(tag.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tags, ["cody-2"], "{:?}", cache.keys());
+        assert!(
+            cache.contains_key("host:kobe:perri:perri"),
+            "the Perri tab's state is not a session"
+        );
+        assert!(cache.contains_key("host:kobe:mother_jobs:"));
+        assert!(
+            cache.contains_key("host:other:session_state:cody-1"),
+            "another host's frames are left alone"
+        );
     }
 
     #[test]

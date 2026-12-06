@@ -414,9 +414,12 @@ impl SensitiveTags {
     /// owner's paired devices (see [`device_access`])?
     pub fn tag_is_sensitive(&self, tag: &str) -> bool {
         let registered = self.inner.read().unwrap();
-        if self.devices {
+        if self.devices && !is_builtin_focus(tag, "") {
             return self.access_locked(&registered, tag, "").withheld;
         }
+        // A built-in focus is not a session a device lists or attaches, but the
+        // dedicated tabs' data (Perri's PR state, Teri, Fred, Mother) flows to a
+        // device exactly as it did before sharing: the raw registry decides.
         self.raw_sensitive_locked(&registered, tag)
     }
 
@@ -492,7 +495,7 @@ impl SensitiveTags {
     /// Is a focus with this `tag` running `agent_name` sensitive? A session of
     /// the Fred/Teri agent is, whatever tag it runs under.
     pub fn focus_is_sensitive(&self, tag: &str, agent_name: &str) -> bool {
-        if self.devices {
+        if self.devices && !is_builtin_focus(tag, agent_name) {
             return self.device_access(tag, agent_name).withheld;
         }
         self.tag_is_sensitive(tag) || is_teri_or_fred_agent(agent_name) || is_huey_agent(agent_name)
