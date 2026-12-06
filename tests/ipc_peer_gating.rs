@@ -4527,6 +4527,69 @@ async fn a_tcp_client_cannot_feed_attach_or_kill_a_pty_and_is_refused_not_tombst
     }
 }
 
+fn device_sharing_verbs() -> Vec<(&'static str, ClientMsg)> {
+    use nostromo::ipc::device_sharing::{SharingAction, SharingGesture};
+    vec![
+        (
+            "device_sharing_get",
+            ClientMsg::DeviceSharingGet {
+                operator_nonce: None,
+            },
+        ),
+        (
+            "device_sharing_set",
+            ClientMsg::DeviceSharingSet {
+                request_id: "s".into(),
+                share_sessions_with_devices: true,
+                also_share_remote_shell_sessions: true,
+                gesture: Some(SharingGesture::Click),
+                operator_nonce: None,
+            },
+        ),
+        (
+            "session_sharing_set",
+            ClientMsg::SessionSharingSet {
+                request_id: "k".into(),
+                tag: "cody-a".into(),
+                action: SharingAction::Share,
+                gesture: Some(SharingGesture::Click),
+                operator_nonce: None,
+            },
+        ),
+    ]
+}
+
+#[test]
+fn the_three_device_sharing_verbs_are_not_network_verbs_by_policy() {
+    for (what, msg) in device_sharing_verbs() {
+        assert_eq!(
+            nostromo::ipc::peer::network_policy(&msg),
+            nostromo::ipc::peer::NetworkPolicy::Refused,
+            "{what}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_tcp_client_cannot_ask_for_or_change_device_sharing_and_nothing_changes() {
+    let h = spawn_server().await;
+    let (mut tcp, _) = h.tcp(vec![]).await;
+    let tags = h.session_mgr.lock().unwrap().sensitive_tags();
+    let before = tags.sharing_setting();
+    for (what, msg) in device_sharing_verbs() {
+        let frames = attack(&mut tcp, msg).await;
+        assert_refused(&frames, what);
+        assert!(
+            !frames.iter().any(|m| matches!(
+                m,
+                ServerMsg::DeviceSharingState { .. } | ServerMsg::DeviceSharingResult { .. }
+            )),
+            "{what}: a sharing frame reached the network peer: {frames:?}"
+        );
+    }
+    assert_eq!(tags.sharing_setting(), before, "the setting changed");
+}
+
 const SENSITIVE_TOOLS: [&str; 7] = [
     "fred.list_unread_emails",
     "teri.list_todos",

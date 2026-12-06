@@ -32,6 +32,7 @@ mod control_scan;
 pub mod decisions;
 pub mod device_approvals;
 pub mod device_hub;
+pub mod device_sharing;
 pub mod devices;
 pub mod drawn_reports;
 pub mod focus_activity;
@@ -48,6 +49,7 @@ pub mod scrollback;
 pub mod seq;
 pub mod server;
 pub mod session_manager;
+pub mod sharing_hub;
 pub mod stream_json;
 pub mod task_output;
 pub mod tasks;
@@ -55,6 +57,8 @@ pub mod uplink;
 #[cfg(test)]
 mod uplink_gate_tests;
 pub mod uplink_redact;
+#[cfg(test)]
+mod uplink_sharing_tests;
 pub mod uplink_wire;
 pub mod ws;
 

@@ -39,12 +39,25 @@ pub struct HubCell {
     push: OnceLock<Arc<crate::push::PushEngine>>,
     /// The Mac's "Approvals from devices" switch (off until configured on).
     approvals: Arc<super::device_approvals::DeviceApprovalsSwitch>,
+    /// The Mac app's device-sharing verbs and state (see `sharing_hub`).
+    sharing: OnceLock<Arc<super::sharing_hub::SharingHub>>,
 }
 
 impl HubCell {
     /// The "Approvals from devices" switch.
     pub fn approvals(&self) -> &Arc<super::device_approvals::DeviceApprovalsSwitch> {
         &self.approvals
+    }
+
+    pub fn sharing(&self) -> Option<&Arc<super::sharing_hub::SharingHub>> {
+        self.sharing.get()
+    }
+
+    pub fn set_sharing(
+        &self,
+        sharing: Arc<super::sharing_hub::SharingHub>,
+    ) -> Result<(), Arc<super::sharing_hub::SharingHub>> {
+        self.sharing.set(sharing)
     }
 
     pub fn get(&self) -> Option<&Arc<DeviceHub>> {

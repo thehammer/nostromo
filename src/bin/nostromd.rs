@@ -368,6 +368,36 @@ async fn main() -> Result<()> {
     )
     .with_context(|| format!("binding IPC socket at {}", socket_path.display()))?;
 
+    // ── Device sharing ────────────────────────────────────────────────────────
+    // Read once from this file. The setting ships off; the app can change it
+    // at run time only through the verified local operator app.
+    {
+        let setting: nostromo::ipc::device_sharing::SharingSetting = config.device_sharing.into();
+        // A work satellite publishes nothing about a sensitive session, so the
+        // setting has no effect there.
+        let work_egress = matches!(
+            config.resolved_mode(),
+            nostromo::config::DaemonMode::Satellite
+        ) && config
+            .uplink
+            .as_ref()
+            .is_some_and(|u| u.egress == nostromo::ipc::devices::Egress::Work);
+        info!(
+            share_sessions_with_devices = setting.share_sessions_with_devices,
+            also_share_remote_shell_sessions = setting.also_share_remote_shell_sessions,
+            also_share_unreasoned_marks = setting.also_share_unreasoned_marks,
+            "[device_sharing] in effect"
+        );
+        session_mgr
+            .lock()
+            .unwrap()
+            .sensitive_tags()
+            .start_sharing(setting, work_egress);
+        if let (Some(hub), Ok(path)) = (server.sharing(), nostromo::config::default_config_path()) {
+            hub.set_config_path(path);
+        }
+    }
+
     // ── Mode ──────────────────────────────────────────────────────────────────
     // A satellite dials out and binds nothing off-loopback: it is not
     // discoverable, and it has no device registry of its own.

@@ -8,6 +8,7 @@ use super::{load_id_store, save_id, SessionManager};
 use crate::conversations::list::{self, status_now};
 use crate::conversations::store::{ConversationEntry, MetaUpdate, Snapshot, SpawnNote};
 use crate::conversations::{backfill, now_ms, outside, ConversationHistory, FirstPrompt, Reason};
+use crate::ipc::device_sharing::MarkCode;
 use crate::ipc::protocol::{
     ConversationEntryWire, ConversationResumeOutcome, ConversationStatus, ServerMsg,
 };
@@ -807,7 +808,10 @@ impl SessionManager {
         // The live registry is asked too: the entry's flag can lag it, so the
         // entry is marked here as well.
         if entry.sensitive || self.sensitive.focus_is_sensitive(&entry.tag, &entry.agent) {
-            self.sensitive.mark_tag(new_tag);
+            let reasons = self
+                .sensitive
+                .derived_reasons(&entry.tag, MarkCode::ResumedSensitive);
+            self.sensitive.mark_tag_with(new_tag, reasons);
             self.conversations.mark_sensitive(sid, now_ms());
         }
         // The tracker board follows the conversation: the old focus's binding

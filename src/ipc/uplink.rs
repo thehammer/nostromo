@@ -38,6 +38,7 @@ use crate::ipc::act::executor::{
     ActExecutor, ActTarget, CardView, HeldQuestion, LaterTurn, StopResult,
 };
 use crate::ipc::chat_safe::{chat_safe, is_chat_safe};
+use crate::ipc::device_sharing::KeptWire;
 use crate::ipc::devices::{Egress, SatelliteAdmin};
 use crate::ipc::peer::{
     outbound, outbound_for_personal_host, redact_for_uplink_metadata, withheld_msg, PeerTrust,
@@ -201,6 +202,31 @@ impl PhiScope {
     /// holds, and which is not PHI-scoped.
     pub fn is_known(&self, tag: &str) -> bool {
         self.known.contains(tag)
+    }
+
+    /// The configured repo a focus is protected by, for the operator's state
+    /// frame; `None` when it is not PHI-scoped. A name, never content.
+    pub fn protected_repo(&self, meta: &crate::ipc::protocol::FocusMeta) -> Option<String> {
+        if !self.meta_is_phi(meta) {
+            return None;
+        }
+        let mut names: Vec<String> = Vec::new();
+        if let Some(p) = &meta.project_path {
+            names.extend(p.split(['/', '\\']).filter(|c| !c.is_empty()).map(norm));
+            if let Some(g) = self.gitdir(p) {
+                names.extend(g.split(['/', '\\']).filter(|c| !c.is_empty()).map(norm));
+            }
+        }
+        names.extend(meta.project_name.iter().map(|n| norm(n)));
+        self.repos
+            .iter()
+            .find(|r| {
+                names.iter().any(|n| {
+                    n == *r || n.starts_with(&format!("{r}-")) || n.starts_with(&format!("{r}."))
+                })
+            })
+            .cloned()
+            .or_else(|| Some("protected".to_string()))
     }
 
     /// Is this tag's focus PHI-scoped, by what the registry says? Unlike
@@ -457,6 +483,17 @@ impl Forwarder {
         }
     }
 
+    /// The registry a forwarder on a host of `egress` judges sessions by: what
+    /// the owner's devices may see on a personal host, the raw registry on a
+    /// work host (nothing about a sensitive focus leaves it, whatever the
+    /// sharing setting says).
+    pub fn registry_for(egress: Egress, sensitive: &SensitiveTags) -> SensitiveTags {
+        match egress {
+            Egress::Work => sensitive.clone(),
+            Egress::Personal => sensitive.for_devices(),
+        }
+    }
+
     /// Set `[uplink] share_transcripts` (the default is open).
     pub fn with_share_transcripts(mut self, share: bool) -> Self {
         self.share_transcripts = share;
@@ -497,8 +534,40 @@ impl Forwarder {
         self.shape(msg)
     }
 
+    /// Built-in focuses (Teri, Fred, Huey, Mother, Perri, the picks session)
+    /// are not sessions a device lists: the frames that list focuses or
+    /// sessions lose them, and one that announces a built-in is dropped. Here,
+    /// before the frame is stamped and checked, and **not** in `redact_frame`:
+    /// the primary's ingest check runs that filter too, and would reject the
+    /// whole list of an older satellite that still sends them.
+    fn without_built_ins(msg: ServerMsg) -> Option<ServerMsg> {
+        use crate::ipc::peer::is_builtin_focus as builtin;
+        Some(match msg {
+            ServerMsg::FocusListResp { mut focuses, host } => {
+                focuses.retain(|f| !builtin(&f.tag, &f.agent_name));
+                ServerMsg::FocusListResp { focuses, host }
+            }
+            ServerMsg::FocusRegistryUpdated { mut focuses, host } => {
+                focuses.retain(|f| !builtin(&f.tag, &f.agent_name));
+                ServerMsg::FocusRegistryUpdated { focuses, host }
+            }
+            ServerMsg::FocusCreated { meta, host } => {
+                if builtin(&meta.tag, &meta.agent_name) {
+                    return None;
+                }
+                ServerMsg::FocusCreated { meta, host }
+            }
+            ServerMsg::SessionListResp { mut sessions, host } => {
+                sessions.retain(|s| !builtin(&s.tag, &s.agent_name));
+                ServerMsg::SessionListResp { sessions, host }
+            }
+            other => other,
+        })
+    }
+
     fn shape(&self, msg: ServerMsg) -> Option<ServerMsg> {
         server_msg_host(&msg)?;
+        let msg = Self::without_built_ins(msg)?;
         if let Some(topics) = &self.publish_topics {
             if !message_matches_topics(&msg, topics) {
                 return None;
@@ -525,6 +594,7 @@ impl Forwarder {
         if self.egress != Egress::Personal {
             return None;
         }
+        let msg = Self::without_built_ins(msg)?;
         let msg = self.phi.strip(msg)?;
         // A routed attach is a chat: no pane content.
         if matches!(msg, ServerMsg::PaneContent { .. }) {
@@ -570,10 +640,20 @@ impl Forwarder {
     /// filtering (and could not pass it: the focus it names is the one being
     /// refused). `None` on a host that answers no routed reads.
     pub fn attach_refusal(&self, tag: &str, reason: AttachRefusal) -> Option<ServerMsg> {
+        self.attach_refusal_kept(tag, reason, None)
+    }
+
+    fn attach_refusal_kept(
+        &self,
+        tag: &str,
+        reason: AttachRefusal,
+        kept: Option<KeptWire>,
+    ) -> Option<ServerMsg> {
         (self.egress == Egress::Personal).then(|| ServerMsg::SessionAttachRefused {
             tag: tag.to_string(),
             host: Some(self.host.clone()),
             reason,
+            kept,
         })
     }
 
@@ -609,11 +689,41 @@ impl Forwarder {
         })
     }
 
+    /// The refusal for a routed attach of `tag` that [`Self::attach_allowed`]
+    /// said no to: `stays_on_host`, with why when a device may be told. A
+    /// protected repo or a built-in gets none.
+    ///
+    /// A held session is published under an opaque id, and that is the tag a
+    /// device attaches with: an id this host issued is mapped back to its tag
+    /// to decide, and the refusal still names only the id the device sent. An
+    /// id it never issued is an unknown tag, told nothing.
+    pub fn stays_on_host_refusal(&self, requested: &str) -> Option<ServerMsg> {
+        let tag = self
+            .tags
+            .tag_for_opaque(requested)
+            .unwrap_or_else(|| requested.to_string());
+        let tag = tag.as_str();
+        let kept = if !self.phi.tag_is_shareable(tag) {
+            None
+        } else if !self.share_transcripts {
+            Some(KeptWire {
+                reason: "host_not_sharing".to_string(),
+                shareable: false,
+            })
+        } else {
+            self.tags.device_access(tag, "").kept_wire()
+        };
+        self.attach_refusal_kept(requested, AttachRefusal::StaysOnHost, kept)
+    }
+
     /// May a transcript of `tag` be served right now? Not when this host does
     /// not share transcripts, and not for an unknown or PHI-scoped focus or a
     /// sensitive one.
     pub fn attach_allowed(&self, tag: &str) -> bool {
-        self.share_transcripts && self.phi.tag_is_shareable(tag) && !self.tags.tag_is_sensitive(tag)
+        self.share_transcripts
+            && self.phi.tag_is_shareable(tag)
+            && !crate::ipc::peer::is_builtin_focus(tag, "")
+            && !self.tags.tag_is_sensitive(tag)
     }
 
     /// Re-read the daemon's focus registry (the authority on which tag is
@@ -798,6 +908,28 @@ pub struct UplinkRelay {
     executor: std::sync::OnceLock<Arc<ActExecutor>>,
     /// The "Approvals from devices" switch (off until the daemon configures it).
     approvals: Mutex<Arc<super::device_approvals::DeviceApprovalsSwitch>>,
+    /// What the uplink publishes under, for the operator's sharing state.
+    facts: std::sync::OnceLock<UplinkFacts>,
+}
+
+/// The uplink's fixed settings, read by the sharing state frame.
+#[derive(Debug, Clone)]
+pub struct UplinkFacts {
+    pub egress: Egress,
+    pub share_transcripts: bool,
+    /// The scope the forwarder uses (cloned from it), for the protected-repo
+    /// blocker in the state frame.
+    pub phi: PhiScope,
+}
+
+impl UplinkFacts {
+    pub fn new(egress: Egress, share_transcripts: bool, phi_repos: Vec<String>) -> Self {
+        Self {
+            egress,
+            share_transcripts,
+            phi: PhiScope::new(phi_repos),
+        }
+    }
 }
 
 /// `FocusDevicePresence` for `tag`: the names of the devices present on it.
@@ -826,8 +958,32 @@ struct Acceptances {
 }
 
 impl UplinkRelay {
+    pub fn uplink_facts(&self) -> Option<&UplinkFacts> {
+        self.facts.get()
+    }
+
+    pub fn set_uplink_facts(&self, facts: UplinkFacts) {
+        let _ = self.facts.set(facts);
+    }
+
+    /// Is the uplink connected to the primary now?
+    pub fn is_up(&self) -> bool {
+        self.state.lock().unwrap().up.is_some()
+    }
+
+    /// Is any device accepted on this Mac (see `AcceptanceStore::any_accepted`)?
+    pub fn any_device_accepted(&self) -> bool {
+        self.acceptances
+            .lock()
+            .unwrap()
+            .store
+            .as_ref()
+            .is_some_and(|s| s.any_accepted())
+    }
+
     pub fn new(local: SatelliteAdmin) -> Arc<Self> {
         Arc::new(Self {
+            facts: std::sync::OnceLock::new(),
             local,
             state: Mutex::new(RelayState::default()),
             acceptances: Mutex::new(Acceptances::default()),
@@ -953,8 +1109,10 @@ impl UplinkRelay {
                 closed: closed.clone(),
             });
         }
+        // A switch that could not be saved is in effect now but will not
+        // survive a restart: say so, so the Mac does not show it as kept.
         match saved {
-            Ok(()) | Err(AcceptError::NotSaved) => Ok(closed),
+            Ok(()) => Ok(closed),
             Err(e) => Err(e.reason()),
         }
     }
@@ -1627,11 +1785,21 @@ fn spawn_with_clock(env: Env, clock: Clock) {
             return;
         }
     };
+    env.relay.set_uplink_facts(UplinkFacts::new(
+        env.setup.uplink.egress,
+        env.setup.uplink.share_transcripts,
+        env.setup.phi_repos.clone(),
+    ));
+    // The uplink alone judges sessions by what the owner's devices may see,
+    // except on a work host: nothing about a sensitive focus leaves it, so
+    // its forwarder reads the raw registry and the sharing setting has no
+    // effect there.
+    let tags = Forwarder::registry_for(env.setup.uplink.egress, &env.sensitive);
     let forwarder = Forwarder::new(
         env.setup.host.clone(),
         env.setup.uplink.egress,
         host_key,
-        env.sensitive.clone(),
+        tags,
         env.setup.phi_repos.clone(),
         env.setup.uplink.publish_topics.clone(),
     )
@@ -1672,6 +1840,11 @@ fn spawn_with_clock(env: Env, clock: Clock) {
             filter_task(rx, Arc::clone(&shared), dispatch.clone())
         }
     }));
+    tokio::spawn(sharing_republish_task(
+        Arc::clone(&shared),
+        env.sensitive.subscribe_changes(),
+        env.dispatch.clone(),
+    ));
     let live = Liveness::new(clock, env.timings.watchdog_slack);
     tokio::spawn(watchdog(
         Arc::clone(&live),
@@ -1679,6 +1852,35 @@ fn spawn_with_clock(env: Env, clock: Clock) {
         env.timings.watchdog_slack,
     ));
     tokio::spawn(connection_loop(env, shared, live));
+}
+
+/// When what a device may see changes (the setting, a Share or Keep, a new
+/// mark), the primary's view of this host is made current again: every retained
+/// frame is judged against the registry as it now is and sent. The focus list
+/// among them replaces the primary's, so the focus is listed once, under its
+/// real tag after a Share and under an opaque id after a Keep.
+async fn sharing_republish_task(
+    shared: Arc<Mutex<Shared>>,
+    mut changes: tokio::sync::watch::Receiver<u64>,
+    dispatch: LocalDispatch,
+) {
+    while changes.changed().await.is_ok() {
+        // Coalesce a burst of changes into one republish.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        changes.borrow_and_update();
+        let registry = dispatch.focus_registry();
+        let mut sh = lock_shared(&shared);
+        sh.forwarder.refresh_registry(&registry);
+        let frames = sh.replay();
+        if let Some(p) = &sh.publish {
+            for msg in frames {
+                if p.try_send(UplinkFrame::Publish { msg }).is_err() {
+                    note_dropped("a republished frame (the uplink's queue is full)");
+                    break;
+                }
+            }
+        }
+    }
 }
 
 async fn filter_task(
@@ -2520,7 +2722,7 @@ fn handle_request_from(
             if routed.live.contains_key(&id) {
                 routed.close(&env.dispatch, &id);
             }
-            if let Some(msg) = refuse_attach(shared, tag, AttachRefusal::StaysOnHost) {
+            if let Some(msg) = lock_shared(shared).forwarder.stays_on_host_refusal(tag) {
                 let _ = out.try_send(UplinkFrame::Reply { id, msg });
             }
             return;
@@ -2690,6 +2892,7 @@ async fn serve_routed(read: RoutedRead) {
             })
         });
     let started = tokio::time::Instant::now();
+    let mut changes = lock_shared(&shared).forwarder.tags().subscribe_changes();
     // An attach is checked on a timer too, so a focus that turns sensitive
     // while its session is idle stops being served within a tick.
     let mut recheck =
@@ -2710,6 +2913,9 @@ async fn serve_routed(read: RoutedRead) {
                     None => break,
                 },
                 _ = recheck.tick() => None,
+                // A sharing change (a keep, a new mark, the setting) is looked at
+                // at once, not at the next tick.
+                _ = changes.changed() => None,
             }
         } else {
             let left = ROUTED_TTL.saturating_sub(started.elapsed());
@@ -2727,8 +2933,7 @@ async fn serve_routed(read: RoutedRead) {
             let withdrawn = {
                 let mut sh = lock_shared(&shared);
                 sh.forwarder.refresh_registry(&registry);
-                (!sh.forwarder.attach_allowed(tag))
-                    .then(|| sh.forwarder.attach_refusal(tag, AttachRefusal::StaysOnHost))
+                (!sh.forwarder.attach_allowed(tag)).then(|| sh.forwarder.stays_on_host_refusal(tag))
             };
             if let Some(refusal) = withdrawn {
                 if let Some(msg) = refusal {
@@ -3951,7 +4156,9 @@ mod tests {
         );
         // The refusal names the host and focus; a work host answers nothing.
         match f.attach_refusal("cody-b", AttachRefusal::StaysOnHost) {
-            Some(ServerMsg::SessionAttachRefused { tag, host, reason }) => assert_eq!(
+            Some(ServerMsg::SessionAttachRefused {
+                tag, host, reason, ..
+            }) => assert_eq!(
                 (tag.as_str(), host.as_deref(), reason),
                 ("cody-b", Some("kobe"), AttachRefusal::StaysOnHost)
             ),
@@ -5303,6 +5510,7 @@ mod tests {
                     tag: t,
                     host,
                     reason,
+                    ..
                 } => {
                     assert_eq!(
                         (t.as_str(), host.as_deref(), reason),

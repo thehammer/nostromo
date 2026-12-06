@@ -364,17 +364,47 @@ pub struct DevicesConfig {
     pub approvals_from_devices: bool,
 }
 
-/// A bool that is `false` for anything else (with a warning that names the key
-/// only, never the value).
+/// `[device_sharing]`. Each key is `false` unless it is the boolean `true`; any
+/// other value is warned about and read as `false` (a hand-edit never opens
+/// sessions by accident).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceSharingConfig {
+    /// "Share sessions with my devices".
+    #[serde(deserialize_with = "lenient_false")]
+    pub share_sessions_with_devices: bool,
+    /// "Also share sessions that have shown remote-shell output".
+    #[serde(deserialize_with = "lenient_false")]
+    pub also_share_remote_shell_sessions: bool,
+    /// Old marks with no audit evidence stay held until this is `true`
+    /// (config only: no verb sets it).
+    #[serde(deserialize_with = "lenient_false")]
+    pub also_share_unreasoned_marks: bool,
+}
+
+/// A bool that is `false` for anything else (with a warning; used by every
+/// `[devices]` / `[device_sharing]` switch).
 fn lenient_false<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     let value = toml::Value::deserialize(d)?;
     Ok(match value {
         toml::Value::Boolean(b) => b,
         _ => {
-            tracing::warn!("[devices] approvals_from_devices must be true or false: staying off");
+            tracing::warn!(
+                "[devices] / [device_sharing]: expected true or false; treating it as false"
+            );
             false
         }
     })
+}
+
+impl From<DeviceSharingConfig> for crate::ipc::device_sharing::SharingSetting {
+    fn from(c: DeviceSharingConfig) -> Self {
+        Self {
+            share_sessions_with_devices: c.share_sessions_with_devices,
+            also_share_remote_shell_sessions: c.also_share_remote_shell_sessions,
+            also_share_unreasoned_marks: c.also_share_unreasoned_marks,
+        }
+    }
 }
 
 /// Top-level config struct.
@@ -410,6 +440,11 @@ pub struct Config {
 
     /// The `[uplink]` table: where a satellite dials and what it may publish.
     pub uplink: Option<UplinkConfig>,
+
+    /// The `[device_sharing]` table, read in every mode: whether this Mac's
+    /// sessions are shared with its owner's paired devices (see
+    /// `docs/device-sharing.md`). Every key ships `false`.
+    pub device_sharing: DeviceSharingConfig,
 
     /// The `[push]` table (W13), read on the primary only: the push relay, and
     /// how each host is classified. Absent: no push engine.
@@ -654,6 +689,7 @@ impl Default for Config {
             mode: DaemonMode::Primary,
             host_name: None,
             uplink: None,
+            device_sharing: DeviceSharingConfig::default(),
             push: None,
             code_root: None,
             agents: None,

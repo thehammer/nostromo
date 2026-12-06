@@ -518,6 +518,20 @@ fn its_first_staging_call_on_a_remote_shell_marks_a_staging_only_follower_for_go
 }
 
 #[test]
+fn m3_a_staging_only_calls_mark_comes_before_the_op_acts_on_the_remote_terminal() {
+    use crate::ipc::peer::order_log;
+    let mut w = World::new();
+    let t = w.ecs(OWNER);
+    w.follow_as(&t, "ord-m3", FollowAccess::StagingOnly);
+    w.stage("ord-m3", &t, "ls").unwrap();
+    assert!(
+        order_log::marked_before("ord-m3", "staging:"),
+        "{:?}",
+        order_log::for_tag("ord-m3")
+    );
+}
+
+#[test]
 fn a_local_staging_only_follower_is_never_marked() {
     let mut w = World::new();
     let sensitive = w.sensitive();
