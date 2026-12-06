@@ -4523,7 +4523,7 @@ fn device_sharing_verbs() -> Vec<(&'static str, ClientMsg)> {
         (
             "device_sharing_get",
             ClientMsg::DeviceSharingGet {
-                request_id: "g".into(),
+                operator_nonce: None,
             },
         ),
         (

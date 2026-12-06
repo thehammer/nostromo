@@ -73,6 +73,8 @@ struct Rec {
     /// When set, whether the follower was sensitive at each injection.
     probe: Mutex<Option<crate::ipc::peer::SensitiveTags>>,
     sensitive_at_inject: Mutex<Vec<bool>>,
+    /// Called as the session is handed a message, before it is recorded.
+    at_inject: Mutex<Option<Box<dyn Fn(&str) + Send>>>,
 }
 
 impl Rec {
@@ -134,6 +136,12 @@ impl FollowSink for Rec {
     fn inject(&self, tag: &str, text: &str, key: &str) -> Result<(), String> {
         if *self.fail_injects.lock().unwrap() {
             return Err("the session is down".into());
+        }
+        if text.contains("<nostromo-terminal-output ") {
+            crate::ipc::peer::order_log::note(format!("inject:{tag}"));
+            if let Some(hook) = &*self.at_inject.lock().unwrap() {
+                hook(tag);
+            }
         }
         if let Some(tags) = &*self.probe.lock().unwrap() {
             self.sensitive_at_inject
@@ -2636,3 +2644,119 @@ fn no_staging_notice_says_a_command_ran() {
 
 #[path = "manager_tests_s3.rs"]
 mod s3;
+
+// ── the mark comes before the text, on every marking path ─────────────────────
+//
+// A device attached to a session must be cut off (or the session re-held)
+// BEFORE terminal text exists in it, not after. These read the order the
+// registry saw: every `mark:<tag>` and the first `inject:<tag>` (a message that
+// carries output), `screen_read:<tag>` or `staging:<tag>` that follows it.
+// `World`'s followers are shared names; these use their own.
+
+use crate::ipc::device_sharing::{MarkCode, MarkReason};
+use crate::ipc::peer::order_log;
+
+fn marked_before_output(tag: &str, then: &str) {
+    assert!(
+        order_log::marked_before(tag, then),
+        "{tag} was not marked before {then}: {:?}",
+        order_log::for_tag(tag)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn m1_a_followed_remote_terminals_delivery_marks_the_follower_before_it_is_injected() {
+    let mut w = World::new();
+    let t = w.ecs("focus-1", "production · admin-portal · scheduler");
+    w.invite(&t, "ord-m1", false);
+    w.run_and_settle(&t, "printf 'PRODTEXT\\n'").await;
+    assert!(w
+        .rec
+        .deliveries_for("ord-m1", 0)
+        .iter()
+        .any(|d| d.contains("PRODTEXT")));
+    marked_before_output("ord-m1", "inject:");
+}
+
+#[tokio::test(start_paused = true)]
+async fn m1_a_remote_screen_in_the_started_message_marks_the_follower_before_it_is_injected() {
+    let mut w = World::new();
+    let t = w.ecs("focus-1", "production · admin-portal · scheduler");
+    w.run(&t, "printf 'PRODSCREEN\\n'");
+    w.invite(&t, "ord-m1s", true);
+    marked_before_output("ord-m1s", "inject:");
+}
+
+#[tokio::test(start_paused = true)]
+async fn m2_a_remote_screen_read_marks_the_reader_before_the_read_is_audited_and_returned() {
+    let mut w = World::new();
+    let t = w.ecs("focus-1", "production · admin-portal · scheduler");
+    w.invite(&t, "ord-m2", false);
+    w.follow.read_screen_as("ord-m2", &t.id).expect("ecs read");
+    marked_before_output("ord-m2", "screen_read:");
+}
+
+#[tokio::test(start_paused = true)]
+async fn m4_a_selection_from_a_remote_terminal_with_no_follow_re_holds_a_shared_recipient_before_the_text(
+) {
+    let mut w = World::new();
+    let sensitive = w.terminals.lock().unwrap().sensitive_tags();
+    sensitive.apply_setting(true, false);
+    sensitive.mark_tag_for(
+        "ord-m4",
+        MarkReason::new(MarkCode::WorkItem, chrono::Utc::now()),
+    );
+    sensitive.share_session("ord-m4", "cody").unwrap();
+    assert!(!sensitive.device_access("ord-m4", "cody").withheld, "an open share");
+    let t = w.ecs("focus-1", "production · admin-portal · scheduler");
+    assert!(w.follower(&t).is_none(), "nothing follows: only ordering protects it");
+    w.rec.watch_sensitivity_of(&sensitive);
+    let seen_withheld = Arc::new(Mutex::new(Vec::new()));
+    {
+        // What the device would be told at the moment the text is handed over.
+        let tags = sensitive.clone();
+        let seen = Arc::clone(&seen_withheld);
+        *w.rec.at_inject.lock().unwrap() = Some(Box::new(move |tag: &str| {
+            seen.lock().unwrap().push(tags.device_access(tag, "cody").withheld);
+        }));
+    }
+
+    w.follow
+        .send_selection(&cap(), &t.id, "ord-m4", "SELECTED-FROM-PRODUCTION")
+        .expect("the selection is sent");
+
+    marked_before_output("ord-m4", "inject:");
+    assert_eq!(
+        *seen_withheld.lock().unwrap(),
+        vec![true],
+        "the device was already cut off when the text was handed to the session"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn m5_propagation_from_a_sensitive_terminal_marks_the_follower_before_it_is_injected() {
+    let mut w = World::new();
+    let sensitive = w.terminals.lock().unwrap().sensitive_tags();
+    sensitive.mark_tag("ord-src");
+    let t = w.local("ord-src", "");
+    w.invite(&t, "ord-m5", false);
+    w.run_and_settle(&t, "printf 'SENSITIVETEXT\\n'").await;
+    assert!(w
+        .rec
+        .deliveries_for("ord-m5", 0)
+        .iter()
+        .any(|d| d.contains("SENSITIVETEXT")));
+    marked_before_output("ord-m5", "inject:");
+}
+
+#[tokio::test(start_paused = true)]
+async fn m5_a_selection_from_a_sensitive_focus_marks_its_recipient_before_the_text() {
+    let mut w = World::new();
+    let sensitive = w.terminals.lock().unwrap().sensitive_tags();
+    sensitive.mark_tag("ord-src2");
+    let t = w.local("ord-src2", "");
+    w.follow
+        .send_selection(&cap(), &t.id, "ord-m5s", "SELECTED-FROM-A-SENSITIVE-FOCUS")
+        .expect("the selection is sent");
+    marked_before_output("ord-m5s", "inject:");
+}

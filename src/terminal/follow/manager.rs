@@ -1085,6 +1085,8 @@ impl FollowManager {
             self.sensitive
                 .mark_tag_with(follower_tag, self.follow_reasons(follow, true));
         }
+        #[cfg(test)]
+        crate::ipc::peer::order_log::note(format!("screen_read:{follower_tag}"));
         self.audit(AuditEvent::ScreenRead {
             terminal_id: terminal_id.to_string(),
             focus: self.audit_tag(follower_tag),

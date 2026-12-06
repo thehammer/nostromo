@@ -177,6 +177,38 @@ pub fn is_builtin_focus(tag: &str, agent: &str) -> bool {
         || AGENTS.iter().any(|a| bare.eq_ignore_ascii_case(a))
 }
 
+/// What tests of "the mark comes before the text" read: every mark, and
+/// whatever the code under test then does with text (an injection, an audited
+/// screen read, a staging op), in the order they happened. Test-only.
+#[cfg(test)]
+pub(crate) mod order_log {
+    use std::sync::Mutex;
+
+    static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    pub(crate) fn note(what: String) {
+        LOG.lock().unwrap_or_else(|p| p.into_inner()).push(what);
+    }
+
+    /// The events naming `tag` (`mark:<tag>`, `inject:<tag>`, ...), in order.
+    pub(crate) fn for_tag(tag: &str) -> Vec<String> {
+        LOG.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|e| e.rsplit(':').next() == Some(tag))
+            .cloned()
+            .collect()
+    }
+
+    /// Did the first `mark:` of `tag` come before the first of `then`?
+    pub(crate) fn marked_before(tag: &str, then: &str) -> bool {
+        let log = for_tag(tag);
+        let mark = log.iter().position(|e| e.starts_with("mark:"));
+        let other = log.iter().position(|e| e.starts_with(then));
+        matches!((mark, other), (Some(m), Some(o)) if m < o)
+    }
+}
+
 /// A built-in focus whose dedicated tab's data (Perri's PR state, Mother's
 /// queue) reaches a device as it did before sharing: the raw registry decides,
 /// not the sharing rule. The picks session holds Teri's data and is not one.
@@ -558,6 +590,8 @@ impl SensitiveTags {
             );
             let _ = saved;
         }
+        #[cfg(test)]
+        order_log::note(format!("mark:{tag}"));
         if new_tag || changed || revoke {
             drop(registered);
             self.bump_changes();

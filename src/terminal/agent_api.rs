@@ -611,6 +611,8 @@ impl TerminalAgentApi {
                 .map_err(|wait| StagingRefusal::new("rate_limited").retry_after(wait))?;
         }
         let name = sanitize_agent_name(request.agent_name.as_deref(), focus_tag);
+        #[cfg(test)]
+        crate::ipc::peer::order_log::note(format!("staging:{focus_tag}"));
         match &request.op {
             StagingOp::List => store
                 .list(focus_tag, terminal_id, &name)
