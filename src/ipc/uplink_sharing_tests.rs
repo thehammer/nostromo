@@ -294,4 +294,42 @@ mod uplink_half {
             })
         );
     }
+
+    #[test]
+    fn a_refusal_for_an_opaque_id_this_host_issued_says_why_and_names_only_that_id() {
+        let h = H::new(SharingSetting::default());
+        let mut f = forwarder(&h.sensitive, true);
+        f.refresh_registry(&[focus("cody-held", "cody", Some("/code/blog"))]);
+        h.sensitive
+            .mark_tag_for("cody-held", MarkReason::new(MarkCode::WorkItem, t(0)));
+        let out = listed(f.publish(ServerMsg::FocusRegistryUpdated {
+            focuses: vec![focus("cody-held", "cody", Some("/code/blog"))],
+            host: None,
+        }));
+        let opaque = out[0].tag.clone();
+        assert!(opaque.starts_with("focus-"));
+        assert_eq!(
+            kept_of(f.stays_on_host_refusal(&opaque)),
+            Some(("work_item".to_string(), true))
+        );
+        let frame = serde_json::to_string(&f.stays_on_host_refusal(&opaque)).unwrap();
+        assert!(!frame.contains("cody-held"), "{frame}");
+        // An id it never issued is an unknown tag.
+        assert_eq!(
+            kept_of(f.stays_on_host_refusal("focus-0123456789abcdef")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_work_hosts_forwarder_reads_the_raw_registry_whatever_the_setting() {
+        let h = H::new(on());
+        h.sensitive
+            .mark_tag_for("cody-1", MarkReason::new(MarkCode::WorkItem, t(0)));
+        // The devices' view calls it open; the raw registry still says sensitive.
+        assert!(!h.sensitive.for_devices().tag_is_sensitive("cody-1"));
+        assert!(Forwarder::registry_for(Egress::Work, &h.sensitive).tag_is_sensitive("cody-1"));
+        assert!(!Forwarder::registry_for(Egress::Personal, &h.sensitive)
+            .tag_is_sensitive("cody-1"));
+    }
 }
