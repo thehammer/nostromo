@@ -137,10 +137,7 @@ pub enum MotherAuditEvent {
         window_s: u64,
     },
     /// A focus left a suspected loop (`user_turn` or `quiet`).
-    PeerLoopCleared {
-        focus: String,
-        reason: &'static str,
-    },
+    PeerLoopCleared { focus: String, reason: &'static str },
     /// A peer that is not the operator app tried to change a notice switch
     /// (`local_other`, `network`).
     MotherNoticeSettingsRefused { peer: &'static str },

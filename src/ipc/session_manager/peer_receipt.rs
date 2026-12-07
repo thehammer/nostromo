@@ -89,7 +89,9 @@ pub(super) fn receipt_of(line: &str, began_turn: bool, book: &PeerBook) -> Optio
     if origin.get("kind").and_then(Value::as_str) != Some("peer") {
         return None;
     }
-    if origin.get("handback").is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
+    if origin
+        .get("handback")
+        .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
         || origin.get("senderTaskId").is_some_and(|v| !v.is_null())
     {
         return None;
@@ -402,7 +404,8 @@ mod tests {
 
     #[test]
     fn bytes_counts_the_wrapper_as_well_as_the_body() {
-        let text = "<cross-session-message from=\"x\" from-name=\"a\">\nbody\n</cross-session-message>";
+        let text =
+            "<cross-session-message from=\"x\" from-name=\"a\">\nbody\n</cross-session-message>";
         let got = receipt_of(&line_with(peer_origin(json!(A_PID)), text), true, &book())
             .expect("a receipt");
         assert_eq!(got.bytes, text.len() as u64);

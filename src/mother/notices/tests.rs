@@ -352,7 +352,14 @@ impl Rig {
         calendar_lead: Option<u32>,
         subscriptions: bool,
     ) -> Rig {
-        Self::build_full(persist, pr_routing, review, calendar_lead, subscriptions, false)
+        Self::build_full(
+            persist,
+            pr_routing,
+            review,
+            calendar_lead,
+            subscriptions,
+            false,
+        )
     }
 
     fn build_full(

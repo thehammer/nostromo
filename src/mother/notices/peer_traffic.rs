@@ -76,12 +76,7 @@ pub fn valid_msg_id(id: &str) -> bool {
 /// The event announcing `receipt` for the session `to`; `None` when a tag
 /// cannot be part of a subject. `sender_turn` is left out when the sender is
 /// outside.
-pub fn event_of(
-    to: &str,
-    receipt: &PeerReceipt,
-    sender_turn: TurnKind,
-    now: i64,
-) -> Option<Event> {
+pub fn event_of(to: &str, receipt: &PeerReceipt, sender_turn: TurnKind, now: i64) -> Option<Event> {
     if !valid_tag(to) || receipt.from.as_deref().is_some_and(|f| !valid_tag(f)) {
         return None;
     }
@@ -185,7 +180,10 @@ impl PeerLedger {
         if receipt.began_turn {
             self.armed.insert(to.to_owned());
         }
-        let sender_turn = receipt.from.as_deref().map(|f| self.sender_turn(f).as_str());
+        let sender_turn = receipt
+            .from
+            .as_deref()
+            .map(|f| self.sender_turn(f).as_str());
         let mut audits = vec![MotherAuditEvent::PeerMessageObserved {
             focus: to.to_owned(),
             from_focus: receipt.from.clone(),
@@ -260,9 +258,7 @@ impl PeerLedger {
         if r.at < now - LOOP_WINDOW_MS {
             return false;
         }
-        self.last_user
-            .get(tag)
-            .is_none_or(|&(_, seq)| r.seq > seq)
+        self.last_user.get(tag).is_none_or(|&(_, seq)| r.seq > seq)
     }
 
     /// Both ends' spans hold `r`.

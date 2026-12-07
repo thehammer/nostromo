@@ -32,7 +32,10 @@ const ID1: &str = "11111111-1111-4111-8111-111111111111";
 const ID2: &str = "22222222-2222-4222-8222-222222222222";
 
 fn tmp_store() -> PathBuf {
-    std::env::temp_dir().join(format!("nostromo-peer-observe-test-{}.json", Uuid::new_v4()))
+    std::env::temp_dir().join(format!(
+        "nostromo-peer-observe-test-{}.json",
+        Uuid::new_v4()
+    ))
 }
 
 async fn eventually<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
@@ -259,7 +262,9 @@ async fn an_idle_peer_message_from_a_hosted_focus_is_heard_with_that_focus_as_se
         }
     );
     assert!(
-        heard_by(&heard, "a").iter().all(|e| !matches!(e, TurnEvent::Peer(_))),
+        heard_by(&heard, "a")
+            .iter()
+            .all(|e| !matches!(e, TurnEvent::Peer(_))),
         "the sender hears nothing about what it sent"
     );
     stop_all(&mut mgr);
@@ -323,7 +328,10 @@ async fn two_peer_messages_back_to_back_are_heard_once_each_and_start_one_turn()
     let peers = peers_of(&events);
     assert_eq!(peers.len(), 2, "{events:?}");
     assert_eq!(
-        peers.iter().map(|p| p.msg_id.as_deref()).collect::<Vec<_>>(),
+        peers
+            .iter()
+            .map(|p| p.msg_id.as_deref())
+            .collect::<Vec<_>>(),
         vec![Some(ID1), Some(ID2)]
     );
     assert!(peers.iter().all(|p| p.from.as_deref() == Some("a")));
@@ -484,7 +492,10 @@ async fn a_resumed_session_whose_stored_transcript_holds_peer_messages_hears_not
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let sid = format!("resume-{}", Uuid::new_v4());
-    let project = home.join(".claude").join("projects").join("-tmp-peer-resume");
+    let project = home
+        .join(".claude")
+        .join("projects")
+        .join("-tmp-peer-resume");
     std::fs::create_dir_all(&project).unwrap();
     let stored = |id: &str, body: &str| {
         json!({

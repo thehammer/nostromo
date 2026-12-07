@@ -28,7 +28,10 @@ static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
 /// A fresh uuid.
 fn fresh_id() -> String {
-    format!("{:08x}-0000-4000-8000-000000000000", NEXT_ID.fetch_add(1, Ordering::Relaxed))
+    format!(
+        "{:08x}-0000-4000-8000-000000000000",
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 fn receipt(from: Option<&str>, id: Option<&str>, began_turn: bool) -> PeerReceipt {
@@ -194,7 +197,15 @@ fn a_message_from_a_focus_is_published_on_its_peer_subject_with_facts_only() {
     );
     assert_eq!(
         keys(&facts(e)),
-        strs(&["began_turn", "bytes", "from", "hops", "outside", "sender_turn", "to"])
+        strs(&[
+            "began_turn",
+            "bytes",
+            "from",
+            "hops",
+            "outside",
+            "sender_turn",
+            "to"
+        ])
     );
     // Nobody claims `peer://`: no focus is told anything.
     assert!(r.deliveries().is_empty());
@@ -266,18 +277,7 @@ fn a_tag_that_cannot_be_a_subject_is_counted_not_published() {
     let r = Rig::with_peer_messages();
     let mut rx = r.engine.peer_events();
     let bad = [
-        "",
-        "a b",
-        ".a",
-        "-a",
-        "_a",
-        "a/b",
-        "a:b",
-        "a?b",
-        "a#b",
-        "~outside",
-        "é",
-        "a\nb",
+        "", "a b", ".a", "-a", "_a", "a/b", "a:b", "a?b", "a#b", "~outside", "é", "a\nb",
     ];
 
     for tag in bad {
@@ -509,7 +509,10 @@ fn a_loop_that_goes_quiet_clears_after_the_window() {
     let mut focuses: Vec<&str> = cleared.iter().filter_map(|l| l["focus"].as_str()).collect();
     focuses.sort();
     assert_eq!(focuses, vec!["a", "b"], "{cleared:?}");
-    assert!(cleared.iter().all(|l| l["reason"] == "quiet"), "{cleared:?}");
+    assert!(
+        cleared.iter().all(|l| l["reason"] == "quiet"),
+        "{cleared:?}"
+    );
 
     // Cleared once, not on every tick.
     r.after(MIN);
@@ -547,7 +550,11 @@ fn one_way_traffic_and_short_exchanges_never_trip() {
     }
     r.tick();
     assert!(r.suspected().is_empty(), "{:?}", r.suspected());
-    assert_eq!(r.observed().len(), 20 + EACH_WAY - 1, "all of it was observed");
+    assert_eq!(
+        r.observed().len(),
+        20 + EACH_WAY - 1,
+        "all of it was observed"
+    );
 
     // Five each way.
     let r = Rig::with_peer_messages();
@@ -633,7 +640,11 @@ fn a_suspected_loop_tells_no_session_and_stores_nothing() {
     ] {
         assert!(list.lock().unwrap().is_empty());
     }
-    assert_eq!(r.store_bytes().expect("still there"), before, "the store is untouched");
+    assert_eq!(
+        r.store_bytes().expect("still there"),
+        before,
+        "the store is untouched"
+    );
     let store: Value = serde_json::from_slice(&before).unwrap();
     assert!(
         store
@@ -682,11 +693,18 @@ fn peer_counts_do_not_survive_a_restart() {
     let r = Rig::with_peer_messages();
     r.ping_pong("a", "b", EACH_WAY - 1);
     let r = r.restart();
-    assert!(r.engine.observes_peer_messages(), "the flag is config, kept");
+    assert!(
+        r.engine.observes_peer_messages(),
+        "the flag is config, kept"
+    );
     r.ping_pong("a", "b", 1);
     r.tick();
     assert!(r.suspected().is_empty(), "{:?}", r.suspected());
-    assert_eq!(r.observed().len(), 2 * (EACH_WAY - 1) + 2, "the audit file is the log");
+    assert_eq!(
+        r.observed().len(),
+        2 * (EACH_WAY - 1) + 2,
+        "the audit file is the log"
+    );
 
     // The same message ids are new to the daemon after a restart.
     let mut rx = r.engine.peer_events();

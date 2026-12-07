@@ -1304,7 +1304,9 @@ impl State {
         let Some(event) = peer_traffic::event_of(tag, receipt, sender_turn, now) else {
             self.peer_unpublishable += 1;
             if self.peer_unpublishable == 1 {
-                tracing::warn!("peer messages: a focus tag cannot be a subject; counted, not published");
+                tracing::warn!(
+                    "peer messages: a focus tag cannot be a subject; counted, not published"
+                );
             }
             return Vec::new();
         };
@@ -1330,7 +1332,10 @@ impl State {
                 _ if began_by(event).is_some() => TurnKind::Event,
                 _ => TurnKind::Other,
             };
-            keep_peer_audits(&mut self.extra_audits, ledger.on_turn(tag, event, hint, now));
+            keep_peer_audits(
+                &mut self.extra_audits,
+                ledger.on_turn(tag, event, hint, now),
+            );
         }
         if self.pr_routing {
             let mark = self.turns.entry(tag.to_owned()).or_default();
