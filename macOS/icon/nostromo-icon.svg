@@ -5,7 +5,13 @@
   Original art (no Alien-franchise imagery). The four brackets are ONE path
   rotated 0/90/180/270° about the exact canvas center (512,512), so the frame
   is mathematically symmetric — perfectly squared, not eyeballed.
-  Master is 1024×1024; macOS rounds it to the system squircle via the iconset.
+  Master is 1024×1024. It is the ONE source: icon_tools.py derives every variant
+  (iOS light/dark/tinted, Mac grid, small sizes, glyph) by id, so keep the ids.
+  Parameters a variant changes, all in one place each:
+    #bg-rect      background x/y/width/height/rx (corner radius, inset)
+    #bracket      stroke-width (bracket weight) and stroke (colour)
+    #frame        filter (bracket glow)
+    #node-halo, #dot, #dot-ring   the focal node's parts
 -->
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
@@ -31,19 +37,21 @@
           stroke-linecap="round" stroke-linejoin="round"/>
   </defs>
 
-  <!-- background squircle (macOS corner-radius ratio ≈ 0.2237 × 1024 ≈ 229) -->
-  <rect x="0" y="0" width="1024" height="1024" rx="229" ry="229" fill="url(#bg)"/>
+  <g id="art">
+    <!-- background squircle (macOS corner-radius ratio ≈ 0.2237 × 1024 ≈ 229) -->
+    <rect id="bg-rect" x="0" y="0" width="1024" height="1024" rx="229" ry="229" fill="url(#bg)"/>
 
-  <!-- HUD frame: identical bracket rotated about the exact center → perfect symmetry -->
-  <g filter="url(#glow)">
-    <use href="#bracket"/>
-    <use href="#bracket" transform="rotate(90 512 512)"/>
-    <use href="#bracket" transform="rotate(180 512 512)"/>
-    <use href="#bracket" transform="rotate(270 512 512)"/>
+    <!-- HUD frame: identical bracket rotated about the exact center → perfect symmetry -->
+    <g id="frame" filter="url(#glow)">
+      <use href="#bracket"/>
+      <use href="#bracket" transform="rotate(90 512 512)"/>
+      <use href="#bracket" transform="rotate(180 512 512)"/>
+      <use href="#bracket" transform="rotate(270 512 512)"/>
+    </g>
+
+    <!-- focal node (the focused agent) -->
+    <circle id="node-halo" cx="512" cy="512" r="172" fill="url(#halo)"/>
+    <circle id="dot" cx="512" cy="512" r="80" fill="#F5B23E" filter="url(#glow)"/>
+    <circle id="dot-ring" cx="512" cy="512" r="80" fill="none" stroke="#FFE6B0" stroke-width="6" opacity="0.7"/>
   </g>
-
-  <!-- focal node (the focused agent) -->
-  <circle cx="512" cy="512" r="172" fill="url(#halo)"/>
-  <circle cx="512" cy="512" r="80" fill="#F5B23E" filter="url(#glow)"/>
-  <circle cx="512" cy="512" r="80" fill="none" stroke="#FFE6B0" stroke-width="6" opacity="0.7"/>
 </svg>
