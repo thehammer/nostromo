@@ -200,8 +200,16 @@ final class ApprovalRecheckAfterFaceIDTests: XCTestCase {
         XCTAssertEqual(setup.actions.approvalStatusText(cardId: cardId, denyOnly: .secret), ActCopy.approvalChanged)
     }
 
-    func testAnApprovalsGateThatClosedDuringFaceIDIsNotSignedAndSaysApprovalsAreOff() async throws {
-        for gate: ApprovalsGate in [.switchedOff, .notAccepted, .focusClosed, .unknown] {
+    func testAnApprovalsGateThatClosedDuringFaceIDIsNotSignedAndSaysWhyInItsOwnWords() async throws {
+        var wordings: [String: String] = [:]
+        let cases: [(ApprovalsGate, ActRefusalReason, (Setup) -> String)] = [
+            (.switchedOff, .approvalsOff, { _ in ActCopy.approvalsOff(host: self.host) }),
+            (.unknown, .approvalsOff, { _ in ActCopy.approvalsOff(host: self.host) }),
+            (.focusClosed, .focusClosed, { _ in ActCopy.keptOnHost(self.host) }),
+            // The rig's phone is named "Ada's iPhone" (ActRig's default device name).
+            (.notAccepted, .notAccepted, { _ in ActCopy.notAccepted(host: self.host, device: "Ada's iPhone") }),
+        ]
+        for (gate, reason, words) in cases {
             let setup = try await makeSetup()
             await tapAllowWithFaceIDUp(setup)
 
@@ -209,11 +217,16 @@ final class ApprovalRecheckAfterFaceIDTests: XCTestCase {
             await passFaceID(setup)
 
             assertNothingTransmitted(setup, "(gate \(gate))")
-            XCTAssertEqual(setup.actions.approvalProgress[cardId], .refused(.approvalsOff), "\(gate)")
-            XCTAssertEqual(setup.actions.approvalStatusText(cardId: cardId, denyOnly: nil),
-                           ActCopy.approvalsOff(host: host), "\(gate)")
-            XCTAssertEqual(ActCopy.approvalsOff(host: host), "Approvals from devices are off on kobe")
+            XCTAssertEqual(setup.actions.approvalProgress[cardId], .refused(reason), "\(gate)")
+            let text = try XCTUnwrap(setup.actions.approvalStatusText(cardId: cardId, denyOnly: nil), "\(gate)")
+            XCTAssertEqual(text, words(setup), "\(gate)")
+            wordings["\(gate)"] = text
         }
+
+        XCTAssertEqual(ActCopy.approvalsOff(host: host), "Approvals from devices are off on kobe")
+        XCTAssertEqual(wordings["switchedOff"], wordings["unknown"], "off and unknown say the same")
+        let distinct = Set([wordings["switchedOff"], wordings["focusClosed"], wordings["notAccepted"]].compactMap { $0 })
+        XCTAssertEqual(distinct.count, 3, "approvals off, focus closed and not accepted each have their own wording: \(wordings)")
     }
 
     func testTheFocusGateClosingDuringFaceIDIsNotSignedAndSaysApprovalsAreOff() async throws {

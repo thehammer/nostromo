@@ -149,6 +149,68 @@ final class ReadToEndGateTests: XCTestCase {
         XCTAssertFalse(gate.isRead(digest: "d1", at: after(20)), "a card that comes back is read afresh")
     }
 
+    // MARK: - Visibility interrupted (the app left the foreground, the card's view went away)
+
+    func testAnInterruptionBeforeTheSecondIsUpMeansAFullFreshSecondAfterTheEndIsVisibleAgain() {
+        var gate = appeared("d1")
+        gate.endBecameVisible(digest: "d1", at: t0)
+
+        gate.visibilityInterrupted(at: after(0.6))
+
+        XCTAssertFalse(gate.isRead(digest: "d1", at: after(5)), "nothing is on screen, nothing counts")
+
+        gate.endBecameVisible(digest: "d1", at: after(10))   // the person comes back
+        XCTAssertFalse(gate.isRead(digest: "d1", at: after(10.4)), "0.6 s before plus 0.4 s now is not a second")
+        XCTAssertFalse(gate.isRead(digest: "d1", at: after(10.999)))
+        XCTAssertTrue(gate.isRead(digest: "d1", at: after(11.0)), "a full second from the new visibility")
+    }
+
+    func testAnInterruptionAfterTheSecondIsUpLeavesTheCardRead() {
+        var gate = appeared("d1")
+        gate.endBecameVisible(digest: "d1", at: t0)
+
+        gate.visibilityInterrupted(at: after(1.0))
+
+        XCTAssertTrue(gate.isRead(digest: "d1", at: after(1.0)))
+        XCTAssertTrue(gate.isRead(digest: "d1", at: after(60)), "the end was read; leaving does not un-read it")
+    }
+
+    func testAnInterruptionWithNoCardIsANoOp() {
+        var gate = ReadToEndGate()
+
+        gate.visibilityInterrupted(at: t0)
+
+        XCTAssertEqual(gate, ReadToEndGate(), "nothing changed")
+        XCTAssertFalse(gate.isRead(digest: "d1", at: after(10)))
+        gate.cardAppeared(digest: "d1", at: after(11))
+        gate.endBecameVisible(digest: "d1", at: after(11))
+        XCTAssertTrue(gate.isRead(digest: "d1", at: after(12)), "the gate still works for the card that came after")
+    }
+
+    func testAnInterruptionWithTheEndNotYetVisibleChangesNothing() {
+        var gate = appeared("d1")
+
+        gate.visibilityInterrupted(at: after(0.5))
+        gate.endBecameVisible(digest: "d1", at: after(1))
+
+        XCTAssertTrue(gate.isRead(digest: "d1", at: after(2)))
+    }
+
+    func testANewDigestStillResetsAfterAnInterruption() {
+        var gate = appeared("d1")
+        gate.endBecameVisible(digest: "d1", at: t0)
+        gate.visibilityInterrupted(at: after(2))
+        XCTAssertTrue(gate.isRead(digest: "d1", at: after(2)))
+
+        gate.cardAppeared(digest: "d2", at: after(3))
+
+        XCTAssertFalse(gate.isRead(digest: "d2", at: after(10)))
+        XCTAssertFalse(gate.isRead(digest: "d1", at: after(10)))
+        gate.endBecameVisible(digest: "d2", at: after(11))
+        gate.visibilityInterrupted(at: after(11.5))
+        XCTAssertFalse(gate.isRead(digest: "d2", at: after(20)), "the interruption applies to the new card too")
+    }
+
     func testTheSameDigestAppearingAgainNeverUnreadsIt() {
         var gate = appeared("d1")
         gate.endBecameVisible(digest: "d1", at: t0)

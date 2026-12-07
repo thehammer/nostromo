@@ -67,6 +67,17 @@ public final class HostedChatStore: ObservableObject {
         approvalCards.first { !endedStalls.contains($0.stallId) }
     }
 
+    /// How the stall behind the card ended, nil while it waits (or when there is no such card).
+    public func stallEnd(forCard cardId: String) -> StallState? {
+        guard let card = approvalCards.first(where: { $0.cardId == cardId }) else { return nil }
+        return stallEnds[card.stallId]
+    }
+
+    /// The cards whose stall is still waiting: the only ones that are current.
+    public var waitingApprovalCards: [ApprovalCardWire] {
+        approvalCards.filter { !endedStalls.contains($0.stallId) }
+    }
+
     /// The card kept for a stall that is no longer waiting (this phone's answer is out or accepted).
     public func keptApprovalCard(forStall stallId: String) -> ApprovalCardWire? {
         guard endedStalls.contains(stallId) else { return nil }
@@ -78,6 +89,8 @@ public final class HostedChatStore: ObservableObject {
     public var keepsCard: (@MainActor (String) -> Bool)?
     /// Stalls that are no longer waiting, whose cards go as soon as this phone's answer is not held.
     private var endedStalls: Set<String> = []
+    /// How each ended stall ended (`approved` or `denied`; the host tells nothing finer).
+    private var stallEnds: [String: StallState] = [:]
 
     public let host: String
     public let tag: String
@@ -285,9 +298,11 @@ public final class HostedChatStore: ObservableObject {
         // A prompt that was approved, denied or withdrawn is no longer a card.
         if wire.state != .waiting {
             endedStalls.insert(wire.stallId)
+            stallEnds[wire.stallId] = wire.state
             pruneEndedCards()
         } else {
             endedStalls.remove(wire.stallId)
+            stallEnds[wire.stallId] = nil
         }
         let stall = ApprovalStall(stallId: wire.stallId, tool: wire.tool, target: wire.target, state: wire.state)
         if let i = stallLog.firstIndex(where: { $0.stall.stallId == stall.stallId }) {
@@ -339,6 +354,7 @@ public final class HostedChatStore: ObservableObject {
         approvalsGate = .unknown
         approvalCards = []
         endedStalls = []
+        stallEnds = [:]
     }
 
     private func hostUnavailable(_ reason: HostUnavailableReason) {
