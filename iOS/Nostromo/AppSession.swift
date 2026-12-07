@@ -33,7 +33,8 @@ final class AppSession: ObservableObject, PairingSideEffects {
     @Published var linkError: String?
     /// "Paired as <name>" is up until the first Mother frame arrives, or 1.5 s, whichever is later.
     @Published private(set) var successName: String?
-    /// Shown in Settings after an un-pair that could not reach the server.
+    /// Shown on the pairing start screen until the next pairing (PRD AC31), after an un-pair that could
+    /// not reach the server.
     @Published private(set) var forgottenNotice: String?
 
     let credentials: DeviceCredentialStore

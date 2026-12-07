@@ -1,9 +1,9 @@
 // Nostromo iOS — MissedUpdatesBanner.swift
 //
-// "Updates may have been missed — pull to refresh" over a list whose topic the daemon reported a
+// "Updates may have been missed. Tap Refresh." over a list whose topic the daemon reported a
 // `gap` for (W12): frames were dropped for this connection (it read too slowly, or the daemon's
 // replay window no longer reached back to where it left off). Tapping Refresh starts the
-// subscription over; so does pulling the list.
+// subscription over; the lists themselves cannot be pulled.
 
 import SwiftUI
 import NostromoKit
