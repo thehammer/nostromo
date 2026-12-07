@@ -100,7 +100,7 @@ struct ApprovalCardView: View {
                     .font(.headline)
                 if let position {
                     Spacer(minLength: 8)
-                    Text(position)
+                    Text(ApprovalBidi.forced(position))
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                 }

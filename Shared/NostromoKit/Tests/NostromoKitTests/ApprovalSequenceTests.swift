@@ -220,7 +220,7 @@ final class ApprovalSequenceTests: XCTestCase {
         XCTAssertEqual(result["stall-a"], .current(position: 1, of: 2), "a Deny-only card is current when it is the oldest")
         XCTAssertEqual(result["stall-b"], .next(position: 2, of: 2))
 
-        let reversed = places([stall("b"), stall("a")], [try card("a", ageRank: 2), try card("b", ageRank: 1, denyOnly: "secret")])
+        let reversed = places([stall("b"), stall("a")], [try card("b", ageRank: 1, denyOnly: "secret"), try card("a", ageRank: 2)])
         XCTAssertEqual(reversed["stall-b"], .current(position: 1, of: 2))
         XCTAssertEqual(reversed["stall-a"], .next(position: 2, of: 2), "and it is not skipped over when it is the older one")
     }
