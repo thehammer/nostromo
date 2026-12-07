@@ -72,7 +72,15 @@ public final class HostedChatActions: ObservableObject {
     @Published public private(set) var answerProgress: [QuestionKey: ControlProgress] = [:]
     /// Where the answer to each waiting prompt (by card id) stands. No entry: not answered, the
     /// card is as the host sent it.
-    @Published public private(set) var approvalProgress: [String: ApprovalChoiceState] = [:]
+    @Published public private(set) var approvalProgress: [String: ApprovalChoiceState] = [:] {
+        didSet { onApprovalProgress?() }
+    }
+
+    /// The store's current cards and gate, asked again after Face ID returns and before anything is
+    /// signed. Wired by whoever owns both. With none the answer cannot be re-checked, and Allow signs nothing.
+    public var approvalSource: (@MainActor () -> (cards: [ApprovalCardWire], gate: ApprovalsGate))?
+    /// Told whenever an answer's progress changes (the store keeps a card this phone is answering).
+    public var onApprovalProgress: (@MainActor () -> Void)?
     /// Whether the focus's device gate is open and what is shown is current: fed by `DaemonStore`.
     /// A send of this box is between the tap and its message being transmitted (or dropped): a
     /// second tap is refused so two taps never mint two action ids.
@@ -380,6 +388,15 @@ public final class HostedChatActions: ObservableObject {
         return .started
     }
 
+    /// Whether this phone has an answer to the card in flight or accepted: the card stays on screen
+    /// (read-only, with its outcome) even once its stall is no longer waiting.
+    public func keepsCard(cardId: String) -> Bool {
+        switch approvalProgress[cardId] {
+        case .authenticating?, .sent?, .answered?: return true
+        default: return false
+        }
+    }
+
     /// What the card's status line says for its answer, nil when it has none.
     public func approvalStatusText(cardId: String, denyOnly: ApprovalDenyOnly?) -> String? {
         guard let state = approvalProgress[cardId] else { return nil }
@@ -400,19 +417,47 @@ public final class HostedChatActions: ObservableObject {
     /// Allow: a fresh authentication, a signer for that context alone, one signature, then both are dropped.
     private func allow(card: ApprovalCardModel) async {
         let cardId = card.card.cardId
-        let reason = ActCopy.allowReason(agent: card.card.agentName, tool: card.card.displayName, host: host)
+        let reason = ActCopy.allowReason(agent: card.card.agentName, tool: card.card.toolName, host: host)
         guard let context = await session.authenticateForAllow(reason: reason) else {
             clearAuthenticating(cardId)
             return
         }
         defer { context.invalidate() }
-        guard await session.waitUntilActive(), !retired, canSend == .ok,
-              card.allowAvailable(atMs: clock.createdAtMs()),
-              let signer = session.signer(with: context) else {
+        guard await session.waitUntilActive(), !retired else {
+            clearAuthenticating(cardId)
+            return
+        }
+        // Face ID takes seconds: what was tapped may be gone, replaced, closed or out of time by now.
+        // Sign nothing unless the store's CURRENT card is this very card and the gate is open, and say
+        // plainly what happened.
+        if let reason = recheckAfterFaceID(card) {
+            approvalProgress[cardId] = .refused(reason)
+            return
+        }
+        guard canSend == .ok, card.allowAvailable(atMs: clock.createdAtMs()) else {
+            clearAuthenticating(cardId)
+            return
+        }
+        guard let signer = session.signer(with: context) else {
             clearAuthenticating(cardId)
             return
         }
         signAndSend(card: card, answer: .allowOnce, signer: signer)
+    }
+
+    /// Why the card captured at the tap may no longer be signed, nil when it still may: it is gone
+    /// (withdrawn), it is another card (a different digest or nonce, or one that is now Deny-only),
+    /// the gate is closed, or its time ran out on the synced clock.
+    func recheckAfterFaceID(_ tapped: ApprovalCardModel) -> ActRefusalReason? {
+        guard let source = approvalSource?() else { return .notPending }
+        guard let current = source.cards.first(where: { $0.cardId == tapped.card.cardId }) else { return .notPending }
+        guard current.cardDigest == tapped.card.cardDigest, current.nonce == tapped.card.nonce,
+              current.denyOnly == nil,
+              ApprovalCardModel(card: current, gate: source.gate, host: host).localDigest == tapped.localDigest
+        else { return .requestChanged }
+        guard source.gate == .open, gateOpen else { return .approvalsOff }
+        if clock.createdAtMs() >= current.deadlineAtMs { return .timedOut }
+        return nil
     }
 
     private func clearAuthenticating(_ cardId: String) {

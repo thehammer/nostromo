@@ -10,23 +10,43 @@
 // the end sentinel below the last line, seen inside the text's scroll view, or VoiceOver focus on the
 // last line. When the end cannot be observed (no geometry event within a second) Allow becomes
 // "Review to allow" and opens a full-screen paged reader whose last page enables it.
+//
+// "On screen" is the device's screen: the end marker must be inside the card's text box AND the
+// visible area of the chat (`approvalVisibleArea`: the chat's own frame, which excludes the header,
+// the composer and the keyboard), and must have stayed there for a second (`ReadToEndGate`).
+//
+// Every piece of request text goes through `ApprovalBidi` (forced left to right) and the card is
+// laid out left to right, so Hebrew or Arabic letters cannot reorder what will run.
 
 import SwiftUI
 import NostromoKit
 
+/// The visible area of the chat in the window's coordinates, set by the chat screen.
+private struct ApprovalVisibleAreaKey: EnvironmentKey {
+    static let defaultValue = CGRect.null
+}
+
+extension EnvironmentValues {
+    var approvalVisibleArea: CGRect {
+        get { self[ApprovalVisibleAreaKey.self] }
+        set { self[ApprovalVisibleAreaKey.self] = newValue }
+    }
+}
+
 struct ApprovalCardView: View {
     let model: ApprovalCardModel
     @ObservedObject var actions: HostedChatActions
+    /// The stall is no longer waiting: the card only shows what this phone's answer came to.
+    var readOnly = false
 
+    @Environment(\.approvalVisibleArea) private var visibleArea
     @State private var readGate = ReadToEndGate()
-    @State private var viewportHeight: CGFloat = 0
-    @State private var sentinelMinY: CGFloat = .infinity
+    @State private var markerFrame = CGRect.null
+    @State private var boxFrame = CGRect.null
     @State private var showsReader = false
     /// Bumped once a second after the card appears so the read mode is re-evaluated.
     @State private var tick = 0
     @AccessibilityFocusState private var focusedLine: Int?
-
-    private static let space = "approvalText"
 
     init(model: ApprovalCardModel, actions: HostedChatActions) {
         self.model = model
@@ -38,28 +58,35 @@ struct ApprovalCardView: View {
     }
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { _ in
+        TimelineView(.periodic(from: .now, by: 0.25)) { _ in
             content(nowMs: actions.primaryNowMs)
         }
+        .environment(\.layoutDirection, .leftToRight)
+        .onChange(of: visibleArea) { _, _ in endMoved() }
         .task(id: model.localDigest) {
             readGate.cardAppeared(digest: model.localDigest, at: .now)
             try? await Task.sleep(for: ReadToEndGate.fallbackAfter + .milliseconds(50))
             tick += 1
         }
         .fullScreenCover(isPresented: $showsReader) {
-            ApprovalReaderView(model: model, onLastPage: { readGate.lastPageShown(digest: model.localDigest) })
+            ApprovalReaderView(
+                model: model,
+                onLastPage: { readGate.lastPageShown(digest: model.localDigest, at: .now) },
+                onLeftLastPage: { readGate.endLeftScreen(digest: model.localDigest, at: .now) })
         }
     }
 
     private func content(nowMs: UInt64) -> some View {
         let state = actions.approvalProgress[model.card.cardId]
         let mode = model.readMode(gate: readGate, at: .now)
-        let controls = ApprovalCardControls(model: model, readGate: readGate, state: state, mode: mode, nowMs: nowMs)
+        let controls = ApprovalCardControls(model: model, readGate: readGate, state: state, mode: mode,
+                                            nowMs: nowMs, now: .now, canAnswer: actions.canSend == .ok,
+                                            readOnly: readOnly)
         _ = tick
         return VStack(alignment: .leading, spacing: 10) {
-            Text(model.header)
+            Text(model.shownHeader)
                 .font(.headline)
-            if let cwd = model.workingDirectory {
+            if let cwd = model.shownWorkingDirectory {
                 Text(cwd)
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(.secondary)
@@ -71,17 +98,22 @@ struct ApprovalCardView: View {
             } else {
                 textBox
             }
-            ForEach(Array(model.extraLines.enumerated()), id: \.offset) { _, line in
+            ForEach(Array(model.shownExtraLines.enumerated()), id: \.offset) { _, line in
                 Text(line)
                     .font(.system(.caption, design: .monospaced))
             }
+            if !model.previewLines.isEmpty {
+                Text(model.previewCaption)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
             ForEach(Array(model.previewLines.enumerated()), id: \.offset) { _, line in
-                Text(line.text)
+                Text(ApprovalBidi.forced(line.text))
                     .font(.caption)
                     .foregroundStyle(line.hasWarning ? Color.orange : Color.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let claim = model.agentClaim {
+            if let claim = model.shownAgentClaim {
                 Text(claim)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -90,7 +122,9 @@ struct ApprovalCardView: View {
             Text(model.timeLeft(atMs: nowMs))
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            if let why = model.denyOnlyText {
+            if readOnly {
+                EmptyView()
+            } else if let why = model.denyOnlyText {
                 Text(why)
                     .font(.subheadline)
                     .fixedSize(horizontal: false, vertical: true)
@@ -104,7 +138,7 @@ struct ApprovalCardView: View {
                     .font(.subheadline.weight(.semibold))
                     .fixedSize(horizontal: false, vertical: true)
             }
-            buttons(controls)
+            if !controls.readOnly { buttons(controls) }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -114,53 +148,67 @@ struct ApprovalCardView: View {
 
     // MARK: Text
 
-    /// The whole text in a vertical scroll view, with a zero-height sentinel after the last line.
+    /// The whole text in a vertical scroll view, with a zero-height marker after the last line.
     private var textBox: some View {
         ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 2) {
                 ForEach(Array(model.lines.enumerated()), id: \.offset) { index, line in
-                    Text(Self.attributed(line))
-                        .font(.system(.footnote, design: .monospaced))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityLabel(line.spokenText)
-                        .accessibilityFocused($focusedLine, equals: index)
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        // The gutter tells a real new line from a wrapped one: only a line has a number.
+                        Text(ApprovalCardModel.gutter(for: line))
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 28, alignment: .trailing)
+                            .accessibilityHidden(true)
+                        Text(Self.attributed(line))
+                            .font(.system(.footnote, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityLabel(line.spokenText)
+                            .accessibilityFocused($focusedLine, equals: index)
+                    }
                 }
                 Color.clear
                     .frame(height: 0)
-                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.space)).minY } action: { minY in
-                        sentinelMinY = minY
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                        markerFrame = frame
                         endMoved()
                     }
             }
             .padding(8)
         }
-        .coordinateSpace(name: Self.space)
         .frame(maxHeight: 260)
         .fixedSize(horizontal: false, vertical: true)
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-            viewportHeight = height
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+            boxFrame = frame
             endMoved()
         }
         .background(Color(.secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .onChange(of: focusedLine) { _, line in
-            if line == model.lines.count - 1 { readGate.endBecameVisible(digest: model.localDigest) }
+            if line == model.lines.count - 1 {
+                readGate.endBecameVisible(digest: model.localDigest, at: .now)
+            } else if line != nil {
+                endMoved()
+            }
         }
     }
 
-    /// A geometry event arrived: the end can be observed. When the sentinel is inside the visible
-    /// bounds the end has been on screen. (A text that fits is read as soon as it is laid out.)
+    /// A geometry event arrived: the end can be observed. It is on screen only when the marker is inside
+    /// the text box AND the visible area of the chat; a second there continuously enables Allow.
     private func endMoved() {
         readGate.geometryReported(digest: model.localDigest)
-        if viewportHeight > 0, sentinelMinY <= viewportHeight + 1 {
-            readGate.endBecameVisible(digest: model.localDigest)
+        let area = visibleArea.isNull ? boxFrame : visibleArea
+        if ApprovalEndVisibility.endIsVisible(marker: markerFrame, textBox: boxFrame, visibleArea: area) {
+            readGate.endBecameVisible(digest: model.localDigest, at: .now)
+        } else {
+            readGate.endLeftScreen(digest: model.localDigest, at: .now)
         }
     }
 
     private static func attributed(_ line: ApprovalRenderLine) -> AttributedString {
         var out = AttributedString()
-        for run in line.runs {
+        for run in ApprovalBidi.forcedRuns(of: line) {
             var piece = AttributedString(run.text)
             switch run.kind {
             case .invisible:

@@ -370,6 +370,7 @@ public struct ApprovalDisplayModel: Equatable {
         0x2066: "LRI", 0x2067: "RLI", 0x2068: "FSI", 0x2069: "PDI",
         0x200B: "ZWSP", 0x200C: "ZWNJ", 0x200D: "ZWJ", 0x2060: "WJ", 0xFEFF: "BOM",
         0x00AD: "SHY", 0x061C: "ALM", 0x200E: "LRM", 0x200F: "RLM",
+        0x00A0: "NBSP", 0x3000: "IDEOGRAPHIC SPACE",
     ]
 
     private static func check(lines: [ApprovalRenderLine], toolKind: ApprovalToolKind,

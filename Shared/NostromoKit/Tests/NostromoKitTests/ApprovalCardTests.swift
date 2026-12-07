@@ -442,18 +442,21 @@ final class ApprovalCardTests: XCTestCase {
         }
     }
 
-    func testAllowIsEnabledOnlyOnceTheEndOfTheTextWasSeen() throws {
+    func testAllowIsEnabledOnlyOnceTheEndOfTheTextHasBeenOnScreenForASecond() throws {
         let model = try ApprovalCardFixtures.model(named: "plain-bash")
+        let t0 = ContinuousClock.now
         var gate = ReadToEndGate()
-        gate.cardAppeared(digest: model.localDigest, at: ContinuousClock.now)
+        gate.cardAppeared(digest: model.localDigest, at: t0)
 
         XCTAssertTrue(model.allowAvailable(atMs: insideLifetimeMs))
-        XCTAssertFalse(model.allowEnabled(atMs: insideLifetimeMs, gate: gate))
+        XCTAssertFalse(model.allowEnabled(atMs: insideLifetimeMs, gate: gate, at: t0 + .seconds(5)), "end never seen")
 
-        gate.endBecameVisible(digest: model.localDigest)
+        gate.endBecameVisible(digest: model.localDigest, at: t0 + .seconds(5))
 
-        XCTAssertTrue(model.allowEnabled(atMs: insideLifetimeMs, gate: gate))
-        XCTAssertFalse(model.allowEnabled(atMs: model.card.deadlineAtMs, gate: gate), "read, but past its deadline")
+        XCTAssertFalse(model.allowEnabled(atMs: insideLifetimeMs, gate: gate, at: t0 + .milliseconds(5500)), "seen, not for a second yet")
+        XCTAssertTrue(model.allowEnabled(atMs: insideLifetimeMs, gate: gate, at: t0 + .milliseconds(6100)))
+        XCTAssertFalse(model.allowEnabled(atMs: model.card.deadlineAtMs, gate: gate, at: t0 + .milliseconds(6100)),
+                       "read, but past its deadline")
     }
 
     // MARK: - Words

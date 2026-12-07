@@ -6,6 +6,10 @@
 // changes (Dynamic Type, rotation) never un-read a card: nothing here ever goes from read back to
 // unread except a new digest.
 //
+// Allow also waits for a PAUSE: the end of the text must have been visible for `readFor`
+// continuously (the Mac card's guard), so a tap that lands the moment a card appears goes nowhere.
+// The clock is passed in. If the end leaves the screen before the second is up the second starts again.
+//
 // Two ways to learn the end was reached:
 //   * the end sentinel in the card's scroll view became visible (or VoiceOver focused the last line);
 //   * the fallback: when no geometry event arrived within `fallbackAfter` of the card appearing,
@@ -26,8 +30,12 @@ public struct ReadToEndGate: Equatable {
         case paged
     }
 
+    /// How long the end of the text must stay visible before Allow is enabled.
+    public static let readFor: Duration = .seconds(1)
+
     private var digest: String?
     private var read = false
+    private var endVisibleSince: ContinuousClock.Instant?
     private var geometrySeen = false
     private var appearedAt: ContinuousClock.Instant?
 
@@ -39,6 +47,7 @@ public struct ReadToEndGate: Equatable {
         guard digest != self.digest else { return }
         self.digest = digest
         read = false
+        endVisibleSince = nil
         geometrySeen = false
         appearedAt = now
     }
@@ -49,27 +58,40 @@ public struct ReadToEndGate: Equatable {
         geometrySeen = true
     }
 
-    /// The end of the text was on screen. An event for any digest but the current one is ignored.
-    public mutating func endBecameVisible(digest: String) {
+    /// The end of the text is on screen (at `now`). An event for any digest but the current one is
+    /// ignored. Repeating it keeps the first moment.
+    public mutating func endBecameVisible(digest: String, at now: ContinuousClock.Instant) {
         guard digest == self.digest else { return }
         geometrySeen = true
-        read = true
+        if endVisibleSince == nil { endVisibleSince = now }
     }
 
-    /// The last page of the paged reader was shown.
-    public mutating func lastPageShown(digest: String) {
-        endBecameVisible(digest: digest)
+    /// The end of the text is not on screen any more (at `now`). A second that was already up still
+    /// counts (the card stays read); one that was not up starts again.
+    public mutating func endLeftScreen(digest: String, at now: ContinuousClock.Instant) {
+        guard digest == self.digest else { return }
+        if let since = endVisibleSince, now - since >= Self.readFor { read = true }
+        endVisibleSince = nil
     }
 
-    /// Whether the end of the card with `digest` has been on screen. What enables Allow.
-    public func isRead(digest: String) -> Bool {
-        digest == self.digest && read
+    /// The last page of the paged reader was shown (at `now`).
+    public mutating func lastPageShown(digest: String, at now: ContinuousClock.Instant) {
+        endBecameVisible(digest: digest, at: now)
+    }
+
+    /// Whether the end of the card with `digest` has been on screen for `readFor`. What enables
+    /// Allow. Once true it stays true until a new digest.
+    public func isRead(digest: String, at now: ContinuousClock.Instant) -> Bool {
+        guard digest == self.digest else { return false }
+        if read { return true }
+        guard let since = endVisibleSince else { return false }
+        return now - since >= Self.readFor
     }
 
     /// Which way the end is shown at `now`: the paged reader once a card has waited `fallbackAfter`
     /// with no geometry event, the scroll view otherwise.
     public func mode(digest: String, at now: ContinuousClock.Instant) -> Mode {
-        guard digest == self.digest, !read, !geometrySeen, let appearedAt else { return .scroll }
+        guard digest == self.digest, !read, endVisibleSince == nil, !geometrySeen, let appearedAt else { return .scroll }
         return now - appearedAt >= Self.fallbackAfter ? .paged : .scroll
     }
 }

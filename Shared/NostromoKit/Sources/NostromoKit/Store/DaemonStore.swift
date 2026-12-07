@@ -1198,6 +1198,13 @@ extension DaemonStore {
                                         store: deviceActStore, session: actSession,
                                         clock: deviceActStore.clock, drafts: actDrafts)
         }
+        // The answer's progress and the store's cards know each other: a card this phone is answering
+        // is kept when its stall ends, and Allow re-checks the store's current card after Face ID.
+        created.keepsCard = { [weak actions] cardId in actions?.keepsCard(cardId: cardId) == true }
+        actions.onApprovalProgress = { [weak created] in created?.pruneEndedCards() }
+        actions.approvalSource = { [weak created] in
+            (created?.approvalCards ?? [], created?.approvalsGate ?? .unknown)
+        }
         let link = Publishers.CombineLatest($connected, $hostRoster)
             .sink { [weak created] connected, roster in
                 created?.update(connected: connected, hostPresent: roster.records[host]?.connected == true)

@@ -71,6 +71,9 @@ private struct HostedChatContent: View {
     let hasPendingDecision: Bool
 
     @State private var atBottom = true
+    /// The chat's own visible frame (the header, the composer and the keyboard are outside it): what
+    /// an approval card's end of text must be inside to count as on screen.
+    @State private var visibleArea = CGRect.null
     private static let bottomID = "hosted-chat-bottom"
 
     var body: some View {
@@ -252,6 +255,12 @@ private struct HostedChatContent: View {
         return ApprovalCardModel(card: card, gate: chat.approvalsGate, host: host)
     }
 
+    private func keptCard(for stall: ApprovalStall) -> ApprovalCardModel? {
+        guard stall.state != .waiting, let card = chat.keptApprovalCard(forStall: stall.stallId),
+              actions.keepsCard(cardId: card.cardId) else { return nil }
+        return ApprovalCardModel(card: card, gate: chat.approvalsGate, host: host)
+    }
+
     private var isNotCurrent: Bool {
         if case .notCurrent = chat.phase { return true }
         return false
@@ -277,6 +286,10 @@ private struct HostedChatContent: View {
                         if let card = answerableCard(for: stall) {
                             ApprovalCardView(model: card, actions: actions)
                                 .id(card.card.cardId)
+                        } else if let card = keptCard(for: stall) {
+                            // This phone's answer is out or accepted: the card stays, without buttons.
+                            ApprovalCardView(model: card, actions: actions, readOnly: true)
+                                .id(card.card.cardId)
                         } else {
                             ApprovalStallCard(stall: stall, host: host, gate: chat.approvalsGate)
                         }
@@ -291,6 +304,8 @@ private struct HostedChatContent: View {
                 .frame(maxWidth: .infinity)
             }
             .defaultScrollAnchor(.bottom)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { visibleArea = $0 }
+            .environment(\.approvalVisibleArea, visibleArea)
             .opacity(isNotCurrent ? 0.55 : 1)
             .onChange(of: chat.lastUpdated) { _, _ in
                 if atBottom { proxy.scrollTo(Self.bottomID, anchor: .bottom) }

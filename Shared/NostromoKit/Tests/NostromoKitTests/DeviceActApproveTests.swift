@@ -12,6 +12,10 @@
 //     bytes, one after it says Expired and sends nothing;
 //   * every result and refusal the host can send has its words; Allow cannot be asked for on a card
 //     that does not allow it; there are exactly two answers.
+//
+// Allow re-checks the store's CURRENT card after Face ID (`approvalSource`): here that source is a box
+// every `liveCard` is put into, so the card tapped is the card still waiting, unless a test changes it
+// (the withdrawn / replaced / closed cases live in `ApprovalRecheckAfterFaceIDTests`).
 
 import XCTest
 import CryptoKit
@@ -26,11 +30,15 @@ final class DeviceActApproveTests: XCTestCase {
         let actions: HostedChatActions
     }
 
+    /// What the store currently holds: every `liveCard` is shown here.
+    private let source = ApprovalSourceBox()
+
     private func makeSetup() async -> Setup {
         let rig = ActRig()
         rig.putAtAct(hostsAccepted: ["kobe"])
         let actions = await rig.makeActions(host: "kobe", tag: "cody-1")
         actions.update(chatCurrent: true, gateOpen: true)
+        source.install(on: actions)
         return Setup(rig: rig, actions: actions)
     }
 
@@ -62,7 +70,9 @@ final class DeviceActApproveTests: XCTestCase {
         } else {
             card["card_digest"] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
         }
-        return try ApprovalCardFixtures.model(card, gate: gate)
+        let model = try ApprovalCardFixtures.model(card, gate: gate)
+        source.show(model)
+        return model
     }
 
     private func approveFrames(_ setup: Setup) -> [[String: Any]] {

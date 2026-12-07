@@ -126,8 +126,8 @@ extension ActCopy {
     public static func approvalHeader(agent: String, host: String, tool: String) -> String {
         "\(agent) on \(host) wants to run \(tool)"
     }
-    public static func agentSays(_ claim: String) -> String { "Cody says: \(claim)" }
     public static func agentSays(agent: String, claim: String) -> String { "\(agent) says: \(claim)" }
+    public static func previewCaption(host: String) -> String { "Summary from \(host), not part of what you sign" }
     public static func allowedFrom(device: String) -> String { "Allowed from \(device)" }
     public static func deniedFrom(device: String) -> String { "Denied from \(device)" }
     public static func answeredOn(_ by: String) -> String { "Answered on \(by)" }
@@ -151,6 +151,7 @@ extension ActCopy {
         case .tooLong:           return "Too long to check here: Allow it on \(host)"
         case .secret:            return "Contains something that looks like a secret: Allow it on \(host)"
         case .unknown:           return "This kind of request stays on \(host)"
+        case .cantCheck:         return cantCheckHere(host: host)
         }
     }
 

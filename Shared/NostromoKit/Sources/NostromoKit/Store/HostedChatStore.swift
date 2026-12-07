@@ -63,7 +63,21 @@ public final class HostedChatStore: ObservableObject {
     @Published public private(set) var approvalCards: [ApprovalCardWire] = []
 
     /// The card to show now: the oldest one, a single card at a time.
-    public var currentApprovalCard: ApprovalCardWire? { approvalCards.first }
+    public var currentApprovalCard: ApprovalCardWire? {
+        approvalCards.first { !endedStalls.contains($0.stallId) }
+    }
+
+    /// The card kept for a stall that is no longer waiting (this phone's answer is out or accepted).
+    public func keptApprovalCard(forStall stallId: String) -> ApprovalCardWire? {
+        guard endedStalls.contains(stallId) else { return nil }
+        return approvalCards.first { $0.stallId == stallId }
+    }
+
+    /// Says whether this phone has an answer to a card (by card id) in flight or accepted. A card
+    /// whose stall has ended is kept, read-only with its outcome, while it does; removed otherwise.
+    public var keepsCard: (@MainActor (String) -> Bool)?
+    /// Stalls that are no longer waiting, whose cards go as soon as this phone's answer is not held.
+    private var endedStalls: Set<String> = []
 
     public let host: String
     public let tag: String
@@ -269,7 +283,12 @@ public final class HostedChatStore: ObservableObject {
     private func apply(_ wire: SessionApprovalStallWire) {
         guard wire.state != .unknown else { return }
         // A prompt that was approved, denied or withdrawn is no longer a card.
-        if wire.state != .waiting { approvalCards.removeAll { $0.stallId == wire.stallId } }
+        if wire.state != .waiting {
+            endedStalls.insert(wire.stallId)
+            pruneEndedCards()
+        } else {
+            endedStalls.remove(wire.stallId)
+        }
         let stall = ApprovalStall(stallId: wire.stallId, tool: wire.tool, target: wire.target, state: wire.state)
         if let i = stallLog.firstIndex(where: { $0.stall.stallId == stall.stallId }) {
             stallLog[i] = (stall, now())
@@ -277,6 +296,15 @@ public final class HostedChatStore: ObservableObject {
             stallLog.append((stall, now()))
         }
         refreshStalls()
+    }
+
+    /// Removes the cards of ended stalls that this phone is not answering. Called again whenever this
+    /// phone's answer changes, so a card kept for "Allowed from this phone" goes once that is settled
+    /// some other way (someone else answered first).
+    public func pruneEndedCards() {
+        approvalCards.removeAll { card in
+            endedStalls.contains(card.stallId) && keepsCard?(card.cardId) != true
+        }
     }
 
     private func refreshStalls() {
@@ -292,6 +320,9 @@ public final class HostedChatStore: ObservableObject {
         stalls = stallLog.enumerated()
             .sorted { ($0.element.since, $0.offset) > ($1.element.since, $1.offset) }
             .map { $0.element.stall }
+        // A kept card goes with its stall's outcome row.
+        let shown = Set(stalls.map(\.stallId))
+        approvalCards.removeAll { endedStalls.contains($0.stallId) && !shown.contains($0.stallId) }
         if let newestOutcome {
             let remaining = Self.stallOutcomeLifetime - now().timeIntervalSince(newestOutcome.since)
             stallExpiry = schedule(max(remaining, 0)) { [weak self] in self?.refreshStalls() }
@@ -307,6 +338,7 @@ public final class HostedChatStore: ObservableObject {
         deviceGateOpen = true
         approvalsGate = .unknown
         approvalCards = []
+        endedStalls = []
     }
 
     private func hostUnavailable(_ reason: HostUnavailableReason) {

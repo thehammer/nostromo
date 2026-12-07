@@ -313,7 +313,7 @@ ACTIONS_MEMBER = re.compile(r"\bactions\.(\w+)")
 # to `answer` / `answerInFlight` and Stop to `stop`.
 ACTIONS_ALLOWED = {
     "HostedChatView.swift": {"stop", "answer", "answerInFlight", "canSend", "stopProgress", "answerProgress",
-                             "messages", "isUnlocking", "primaryServesAct"},
+                             "messages", "isUnlocking", "primaryServesAct", "keepsCard"},
     "HostedChatComposer.swift": {"send", "draft", "sendInFlight", "isUnlocking"},
     "OutgoingMessageRow.swift": {"retry", "discard", "statusText", "canRetry", "host"},
     "TranscriptBlocks.swift": set(),
@@ -321,7 +321,8 @@ ACTIONS_ALLOWED = {
     "ApprovalStallCard.swift": set(),
     # The card answers through the one `answerApproval` (Allow once or Deny, nothing else) and reads
     # where the answer stands; the paged reader has no answer at all.
-    "ApprovalCardView.swift": {"answerApproval", "approvalProgress", "approvalStatusText", "primaryNowMs"},
+    "ApprovalCardView.swift": {"answerApproval", "approvalProgress", "approvalStatusText", "primaryNowMs",
+                               "canSend"},
     "ApprovalReaderView.swift": set(),
     "SendingUnlockedBar.swift": set(),
     "ActGrantSheet.swift": set(),

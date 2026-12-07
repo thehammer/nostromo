@@ -216,6 +216,9 @@ public enum ApprovalDenyOnly: Equatable {
     case tooLong
     case secret
     case unknown
+    /// This build cannot tell what the host meant (a `deny_only` key that is missing, a tool or
+    /// reason kind it does not know): Deny only, in the words of "can't be checked here".
+    case cantCheck
 
     init(wire: String) {
         switch wire {
@@ -432,6 +435,8 @@ extension ServerMsg {
         let created_at_ms: UInt64
         let deadline_at_ms: UInt64
         let deny_only: String?
+        /// The key was in the frame at all (the daemon always sends it, null when Allow is possible).
+        let has_deny_only: Bool
 
         enum CodingKeys: String, CodingKey {
             case card_id, stall_id, nonce, card_digest, agent, tool_name, display_name, tool_kind, mcp, display
@@ -461,7 +466,21 @@ extension ServerMsg {
             created_at_ms = try c.decode(UInt64.self, forKey: .created_at_ms)
             deadline_at_ms = try c.decode(UInt64.self, forKey: .deadline_at_ms)
             deny_only = try c.decodeIfPresent(String.self, forKey: .deny_only)
+            has_deny_only = c.contains(.deny_only)
         }
+
+        /// Fails closed: a missing `deny_only` key (as against an explicit null), or a `tool_kind` or
+        /// `reason_kind` this build does not know, is Deny only.
+        var denyOnly: ApprovalDenyOnly? {
+            if let why = deny_only { return ApprovalDenyOnly(wire: why) }
+            if !has_deny_only { return .cantCheck }
+            if !Self.knownToolKinds.contains(tool_kind) { return .cantCheck }
+            if let reason = reason_kind, !Self.knownReasonKinds.contains(reason) { return .cantCheck }
+            return nil
+        }
+
+        static let knownToolKinds: Set<String> = ["bash", "edit", "write", "notebook_edit", "mcp", "other"]
+        static let knownReasonKinds: Set<String> = ["ask_rule", "safety_check", "settings_write", "other"]
     }
 
     /// The Act frames; `nil` for any other type string. A frame of these types that is malformed
@@ -520,7 +539,7 @@ extension ServerMsg {
                 toolKind: c.tool_kind, mcp: c.mcp, display: c.display, textOmitted: c.text_omitted,
                 extras: c.extras ?? [], cwd: c.cwd, reasonKind: c.reason_kind ?? "other",
                 description: c.description, preview: c.preview, createdAtMs: c.created_at_ms,
-                deadlineAtMs: c.deadline_at_ms, denyOnly: c.deny_only.map(ApprovalDenyOnly.init(wire:))))
+                deadlineAtMs: c.deadline_at_ms, denyOnly: c.denyOnly))
         default:
             return nil
         }
