@@ -28,7 +28,7 @@ struct ApprovalReaderView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         ForEach(Array(pages[page].enumerated()), id: \.offset) { _, row in
                             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                Text(row.startsLine ? String(row.line + 1) : "")
+                                Text(row.startsLine ? ApprovalCardModel.gutter(for: model.lines[row.line]) : "")
                                     .font(.system(.caption2, design: .monospaced))
                                     .foregroundStyle(.secondary)
                                     .frame(width: 28, alignment: .trailing)
