@@ -592,6 +592,20 @@ fn a_prompt_with_the_device_source_line_in_front_opens_an_ordinary_turn_showing_
 }
 
 #[test]
+fn a_merged_frame_with_a_note_in_front_opens_a_turn_that_starts_at_the_batch_header() {
+    // Device messages are never merged, so a merged frame has no source line;
+    // the tracker's note can still ride in front, and must not be shown.
+    let envelope = crate::ipc::session_manager::merge::build_envelope("b0und", &["one", "two"]);
+    let text = format!("<nostromo-note>tracker note</nostromo-note>\n\n{envelope}");
+    let mut transcript = SessionTranscript::new();
+
+    let turn = started_turn(transcript.ingest_line(&user_line(&text)));
+
+    assert_eq!(turn.user_input, envelope);
+    assert!(!turn.user_input.contains("nostromo-note"));
+}
+
+#[test]
 fn a_user_prompt_that_quotes_a_delivery_after_other_text_opens_a_turn_with_no_origin() {
     let text = format!(
         "what does this mean?\n{}",
