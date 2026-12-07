@@ -508,7 +508,14 @@ class ClassifyStepRunsEverythingByDefaultTests(unittest.TestCase):
 
 
 # Classifier stand-ins. Each is installed as scripts/ci_changes.py in place of the real one.
-FOUR_FALSE = "print('mac=false')\nprint('kit=false')\nprint('ios=false')\nprint('code=false')\n"
+#
+# A stand-in that is expected to SKIP a group must read its stdin first, as the real classifier does. The step
+# runs `git diff ... | python3 scripts/ci_changes.py` under `set -o pipefail`: a stand-in that exits without
+# reading can close the pipe before `git diff` has written its paths, git then dies of SIGPIPE, the pipeline
+# fails and the step (correctly) falls back to `true` for everything. That made the `false`-expecting tests
+# below fail now and then (seen on PR #671's first run), in the safe direction but for no reason of theirs.
+READS_STDIN = "import sys\nsys.stdin.buffer.read()\n"
+FOUR_FALSE = READS_STDIN + "print('mac=false')\nprint('kit=false')\nprint('ios=false')\nprint('code=false')\n"
 FIVE_FALSE = FOUR_FALSE + "print('pymac=false')\n"
 EXITS_NON_ZERO = "import sys\n" + FIVE_FALSE + "sys.exit(1)\n"
 CRASHES_AFTER_PRINTING = FIVE_FALSE + "raise RuntimeError('boom')\n"
@@ -516,15 +523,15 @@ CRASHES_BEFORE_PRINTING = "raise RuntimeError('boom')\n"
 PRINTS_GARBAGE = "print('hello world')\nprint('\\x00\\xff???')\n"
 PRINTS_NOTHING = "pass\n"
 # The old two-line format: `swift=false` is not a line any group reads.
-PRINTS_OLD_FORMAT = "print('swift=false')\nprint('code=false')\n"
+PRINTS_OLD_FORMAT = READS_STDIN + "print('swift=false')\nprint('code=false')\n"
 # The four-line format of the classifier before `pymac` existed: it names no `pymac=` line.
 PRINTS_OLD_FOUR_LINE_FORMAT = FOUR_FALSE
-PRINTS_ONLY_MAC = "print('mac=false')\n"
-PRINTS_ONLY_CODE = "print('code=false')\n"
-PRINTS_ONLY_PYMAC = "print('pymac=false')\n"
+PRINTS_ONLY_MAC = READS_STDIN + "print('mac=false')\n"
+PRINTS_ONLY_CODE = READS_STDIN + "print('code=false')\n"
+PRINTS_ONLY_PYMAC = READS_STDIN + "print('pymac=false')\n"
 PRINTS_ALL_FALSE = FIVE_FALSE
 PRINTS_ALL_FALSE_NO_TRAILING_NEWLINE = (
-    "import sys\nsys.stdout.write('mac=false\\nkit=false\\nios=false\\ncode=false\\npymac=false')\n")
+    READS_STDIN + "sys.stdout.write('mac=false\\nkit=false\\nios=false\\ncode=false\\npymac=false')\n")
 PRINTS_SYNTAX_ERROR = "def broken(:\n"
 # Records what it was fed (stderr), prints `false` for a non-empty all-docs list.
 ECHOES_ITS_INPUT = (
@@ -604,7 +611,7 @@ class ClassifyStepFailSafeTests(unittest.TestCase):
 
     def test_every_output_is_taken_from_its_own_line_alone(self):
         for name in OUTPUT_NAMES:
-            printed = "print('%s=false')\n" % name
+            printed = READS_STDIN + "print('%s=false')\n" % name
             with self.subTest(only=name):
                 run = self.run_with(printed)
                 self.assertEqual(run.returncode, 0, run.stderr)
