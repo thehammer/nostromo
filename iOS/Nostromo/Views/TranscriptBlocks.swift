@@ -245,6 +245,7 @@ struct BlockView: View {
             Text(s)
                 .font(.body)
                 .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
 
         case .toolCall(let toolName, let inputSummary, _, _):
             HStack(spacing: 6) {
