@@ -36,14 +36,31 @@ struct ConnectionBanner: View {
     }
 
     private func banner(_ text: String, age: String?, settings: Bool) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "wifi.slash")
-            VStack(alignment: .leading, spacing: 2) {
-                Text(text).font(.footnote)
-                if let age { Text(age).font(.footnote).foregroundStyle(.secondary) }
+        // At accessibility text sizes the button drops under the text instead of squeezing it.
+        ViewThatFits(in: .horizontal) {
+            bannerRow(text, age: age, settings: settings, vertical: false)
+            bannerRow(text, age: age, settings: settings, vertical: true)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.2))
+    }
+
+    private func bannerRow(_ text: String, age: String?, settings: Bool, vertical: Bool) -> some View {
+        let layout = vertical ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+                              : AnyLayout(HStackLayout(spacing: 8))
+        return layout {
+            HStack(spacing: 8) {
+                // Decorative: the text says it; the icon is not a separate VoiceOver stop.
+                Image(systemName: "wifi.slash").accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(text).font(.footnote)
+                    if let age { Text(age).font(.footnote).foregroundStyle(.secondary) }
+                }
+                .accessibilityElement(children: .combine)
             }
-            .accessibilityElement(children: .combine)
-            Spacer(minLength: 4)
+            if !vertical { Spacer(minLength: 4) }
             if settings {
                 Button("Settings") {
                     if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
@@ -54,9 +71,5 @@ struct ConnectionBanner: View {
                     .font(.footnote.weight(.semibold))
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.orange.opacity(0.2))
     }
 }

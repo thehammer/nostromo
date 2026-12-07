@@ -128,6 +128,7 @@ struct ContentView: View {
     /// identity at presentation time makes that race structurally
     /// impossible.
     @State private var presentedDecisionRequestId: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(spacing: 0) {
@@ -138,6 +139,10 @@ struct ContentView: View {
             SendingUnlockedBar(session: store.actSession)
             tabs
         }
+        // The connection line / banner comes and goes: ease the height change instead of shoving the
+        // tabs down in one frame (none at all under Reduce Motion).
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: store.connectionState)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: store.isReconnectingQuietly)
         // Grant step 2: an open offer asks the operator (Face ID) to allow this device to send.
         .modifier(ActGrantPresenter(actStore: store.deviceActStore, kindName: session.kindName))
     }
