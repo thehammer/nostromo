@@ -74,6 +74,7 @@ private struct HostedChatContent: View {
     /// The chat's own visible frame (the header, the composer and the keyboard are outside it): what
     /// an approval card's end of text must be inside to count as on screen.
     @State private var visibleArea = CGRect.null
+    @State private var marker = ConversationScroll.LatestMarker()
     private static let bottomID = "hosted-chat-bottom"
 
     var body: some View {
@@ -266,6 +267,25 @@ private struct HostedChatContent: View {
         return false
     }
 
+    private func latestButton(_ proxy: ScrollViewProxy) -> some View {
+        Button {
+            withAnimation { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
+        } label: {
+            Image(systemName: "arrow.down")
+                .font(.body.weight(.semibold))
+                .frame(width: 44, height: 44)
+                .background(.regularMaterial, in: Circle())
+                .overlay(alignment: .topTrailing) {
+                    if marker.showsDot {
+                        Circle().fill(Color.accentColor).frame(width: 10, height: 10)
+                    }
+                }
+        }
+        .accessibilityLabel(marker.showsDot ? "Latest, new below" : "Latest")
+        .padding(.trailing, 12)
+        .padding(.bottom, 12)
+    }
+
     private var conversation: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -296,7 +316,7 @@ private struct HostedChatContent: View {
                     }
                     Color.clear.frame(height: 1)
                         .id(Self.bottomID)
-                        .onAppear { atBottom = true }
+                        .onAppear { atBottom = true; marker.reachedBottom() }
                         .onDisappear { atBottom = false }
                 }
                 .padding()
@@ -304,13 +324,28 @@ private struct HostedChatContent: View {
                 .frame(maxWidth: .infinity)
             }
             .defaultScrollAnchor(.bottom)
+            .scrollDismissesKeyboard(.interactively)
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { visibleArea = $0 }
-            .environment(\.approvalVisibleArea, visibleArea)
+            .environment(\.approvalVisibleArea,
+                         ConversationScroll.cardVisibleArea(chat: visibleArea, latestButtonShown: !atBottom))
+            .overlay(alignment: .bottomTrailing) {
+                if !atBottom { latestButton(proxy) }
+            }
+            .sensoryFeedback(trigger: ChatFeedback.Snapshot(messages: actions.messages, stop: actions.stopProgress,
+                                                            answers: actions.answerProgress)) { old, new in
+                switch ChatFeedback.event(from: old, to: new) {
+                case .success: return .success
+                case .error: return .error
+                case nil: return nil
+                }
+            }
             .opacity(isNotCurrent ? 0.55 : 1)
             .onChange(of: chat.lastUpdated) { _, _ in
+                marker.contentArrived(atBottom: atBottom)
                 if atBottom { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
             }
             .onChange(of: actions.messages.count) { _, _ in
+                marker.contentArrived(atBottom: atBottom)
                 if atBottom { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
             }
         }
