@@ -41,6 +41,7 @@ fn receipt(from: Option<&str>, id: Option<&str>, began_turn: bool) -> PeerReceip
         bytes: 321,
         hops: 3,
         began_turn,
+        unverified: false,
     }
 }
 
@@ -170,6 +171,7 @@ fn a_message_from_a_focus_is_published_on_its_peer_subject_with_facts_only() {
             bytes: 321,
             hops: 3,
             began_turn: false,
+            unverified: false,
         },
     );
 
@@ -179,7 +181,7 @@ fn a_message_from_a_focus_is_published_on_its_peer_subject_with_facts_only() {
     assert_eq!(e.source, "peer");
     assert_eq!(e.kind, "peer.received");
     assert_eq!(e.subject, "peer://b/a");
-    assert_eq!(e.id.as_deref(), Some(ID1));
+    assert_eq!(e.id, None, "the hub's repeat memory is not spent");
     assert_eq!(e.content, None);
     assert!(!e.waking);
     assert_eq!(e.time_ms, r.now());
@@ -223,7 +225,7 @@ fn a_message_from_outside_is_published_without_a_sender() {
     let e = &got[0];
     assert_eq!(e.subject, "peer://b/~outside");
     assert_eq!(e.kind, "peer.received");
-    assert_eq!(e.id.as_deref(), Some(ID1));
+    assert_eq!(e.id, None, "the hub's repeat memory is not spent");
     assert_eq!(
         facts(e),
         json!({
@@ -273,11 +275,20 @@ fn the_same_message_id_is_observed_once_and_no_id_is_never_a_repeat() {
 }
 
 #[test]
-fn a_tag_that_cannot_be_a_subject_is_counted_not_published() {
+fn a_tag_that_fails_the_tag_rule_is_audited_without_it_and_not_published() {
     let r = Rig::with_peer_messages();
     let mut rx = r.engine.peer_events();
+    let long = "a".repeat(200);
     let bad = [
-        "", "a b", ".a", "-a", "_a", "a/b", "a:b", "a?b", "a#b", "~outside", "é", "a\nb",
+        "",
+        "a b",
+        "a/b",
+        "a?b",
+        "a#b",
+        "~outside",
+        "é",
+        "a\nb",
+        long.as_str(),
     ];
 
     for tag in bad {
@@ -285,17 +296,202 @@ fn a_tag_that_cannot_be_a_subject_is_counted_not_published() {
         r.receives(tag, receipt(Some("a"), Some(&fresh_id()), true));
     }
     assert!(drain(&mut rx).is_empty(), "nothing published for a bad tag");
-    assert!(r.observed().is_empty(), "nothing audited for a bad tag");
+    let lines = r.observed();
+    assert_eq!(lines.len(), 2 * bad.len(), "every message is audited");
+    for line in &lines {
+        assert_eq!(line["unpublishable"], true, "{line}");
+    }
+    // The tag itself is in no audit line.
+    let raw = std::fs::read_to_string(r.audit_path()).unwrap();
+    for tag in bad.iter().filter(|t| t.len() > 1) {
+        assert!(!raw.contains(tag), "{tag:?} in the audit: {raw}");
+    }
+    // Sent to `b` by a bad tag: no sender tag, still a focus sender.
+    assert!(lines[0].get("from_focus").is_none(), "{}", lines[0]);
+    assert_eq!(lines[0]["focus"], "b");
+    assert_eq!(lines[0]["sender"], "focus");
+    // Received by a bad tag from `a`: no focus tag.
+    assert!(lines[1].get("focus").is_none(), "{}", lines[1]);
+    assert_eq!(lines[1]["from_focus"], "a");
 
-    // Tags that are fine, in all their shapes, are.
-    for (to, from) in [("A9", "a.b_c-1"), ("9lives", "Z"), ("x", "x.y")] {
+    // Tags that are fine, in all their shapes, are published.
+    for (to, from) in [
+        ("A9", "a.b_c-1"),
+        ("9lives", "Z"),
+        ("x", "x.y"),
+        (".a", "-b"),
+    ] {
         r.receives(to, receipt(Some(from), Some(&fresh_id()), true));
     }
     let got = drain(&mut rx);
     assert_eq!(
         got.iter().map(|e| e.subject.as_str()).collect::<Vec<_>>(),
-        vec!["peer://A9/a.b_c-1", "peer://9lives/Z", "peer://x/x.y"]
+        vec![
+            "peer://A9/a.b_c-1",
+            "peer://9lives/Z",
+            "peer://x/x.y",
+            "peer://.a/-b"
+        ]
     );
+}
+
+#[test]
+fn a_tag_with_a_colon_is_published_audited_and_counted_by_the_loop_rule() {
+    let r = Rig::with_peer_messages();
+    let mut rx = r.engine.peer_events();
+
+    r.receives(
+        "teri:fred",
+        receipt(Some("claudia-12345678"), Some(&fresh_id()), true),
+    );
+    let got = drain(&mut rx);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].subject, "peer://teri:fred/claudia-12345678");
+    let lines = r.observed();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["focus"], "teri:fred");
+    assert_eq!(lines[0]["from_focus"], "claudia-12345678");
+    assert!(lines[0].get("unpublishable").is_none(), "{}", lines[0]);
+
+    r.ping_pong("teri:fred", "claudia-12345678", EACH_WAY);
+    assert_eq!(r.suspected().len(), 1, "{:?}", r.suspected());
+}
+
+#[test]
+fn a_repeat_of_a_message_whose_event_cannot_be_built_is_counted_once() {
+    // A bad-tag message is audited, and a repeat of it is dropped.
+    let r = Rig::with_peer_messages();
+    let id = fresh_id();
+    r.receives("b", receipt(Some("a b"), Some(&id), true));
+    r.receives("b", receipt(Some("a b"), Some(&id), true));
+    assert_eq!(r.observed().len(), 1);
+}
+
+// ── who sent it ───────────────────────────────────────────────────────────────
+
+#[test]
+fn the_audit_line_says_whether_the_sender_was_a_focus_outside_or_unverified() {
+    let r = Rig::with_peer_messages();
+    r.receives("b", receipt(Some("a"), Some(&fresh_id()), true));
+    r.receives("b", receipt(None, Some(&fresh_id()), true));
+    let mut unverified = receipt(None, Some(&fresh_id()), true);
+    unverified.unverified = true;
+    r.receives("b", unverified);
+
+    let words: Vec<_> = r.observed().iter().map(|l| l["sender"].clone()).collect();
+    assert_eq!(
+        words,
+        vec![json!("focus"), json!("outside"), json!("unverified")]
+    );
+}
+
+#[test]
+fn the_first_unverified_message_of_a_run_logs_one_fixed_sentence_and_outside_logs_nothing() {
+    let (logged, _guard) = crate::test_log::capture_logs();
+    let r = Rig::with_peer_messages();
+
+    // A genuine outside sender (a pid that is no hosted session): normal.
+    for _ in 0..3 {
+        r.receives("b", receipt(None, Some(&fresh_id()), true));
+    }
+    assert!(
+        !logged.text().contains("verified sender pid"),
+        "{}",
+        logged.text()
+    );
+
+    for _ in 0..4 {
+        let mut u = receipt(None, Some(&fresh_id()), true);
+        u.unverified = true;
+        r.receives("b", u);
+    }
+    let text = logged.text();
+    assert_eq!(
+        text.matches(
+            "peer message without a verified sender pid: senders will be counted as outside"
+        )
+        .count(),
+        1,
+        "{text}"
+    );
+}
+
+// ── repeats ───────────────────────────────────────────────────────────────────
+
+#[test]
+fn the_same_message_id_to_two_focuses_is_two_messages() {
+    let r = Rig::with_peer_messages();
+    let mut rx = r.engine.peer_events();
+    r.receives("b", receipt(Some("a"), Some(ID1), true));
+    r.receives("c", receipt(Some("a"), Some(ID1), true));
+    r.receives("b", receipt(Some("a"), Some(ID1), true));
+    assert_eq!(drain(&mut rx).len(), 2);
+    assert_eq!(r.observed().len(), 2);
+}
+
+#[test]
+fn the_seen_set_is_bounded_so_an_old_id_is_forgotten() {
+    let r = Rig::with_peer_messages();
+    r.receives("b", receipt(Some("a"), Some(ID1), true));
+    for _ in 0..1030 {
+        r.receives("b", receipt(Some("a"), Some(&fresh_id()), false));
+    }
+    r.receives("b", receipt(Some("a"), Some(ID1), true));
+    assert_eq!(r.observed().len(), 1032, "the oldest id was forgotten");
+}
+
+#[test]
+fn peer_messages_leave_the_hubs_repeat_memory_alone() {
+    use crate::data::relay_client::RelayEvent;
+    let r = Rig::with_peer_messages();
+    let mut rx = r.engine.github_events();
+    let relay = RelayEvent {
+        event_type: "pr.review_submitted".to_owned(),
+        event_id: Some("delivery-1".to_owned()),
+        repo: Some("Carefeed/app".to_owned()),
+        number: Some(7),
+        review_state: Some("approved".to_owned()),
+        reviewer: Some("rev".to_owned()),
+        ..Default::default()
+    };
+    let shown = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<_>| {
+        let mut n = 0;
+        while rx.try_recv().is_ok() {
+            n += 1;
+        }
+        n
+    };
+    r.engine.ingest_relay(&relay);
+    assert!(shown(&mut rx) >= 1, "first delivery is shown");
+
+    for _ in 0..5000 {
+        r.receives("b", receipt(Some("a"), Some(&fresh_id()), false));
+    }
+
+    r.engine.ingest_relay(&relay);
+    assert_eq!(
+        shown(&mut rx),
+        0,
+        "still a repeat after 5,000 peer messages"
+    );
+}
+
+// ── idle state ────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_focus_with_no_traffic_inside_the_window_leaves_no_ledger_state() {
+    let r = Rig::with_peer_messages();
+    r.receives("b", receipt(Some("a"), Some(&fresh_id()), true));
+    r.receives("c", receipt(None, Some(&fresh_id()), true));
+    r.user_turn_starts("b");
+    r.turn_ends("b");
+    assert!(r.engine.peer_holds("a") && r.engine.peer_holds("b") && r.engine.peer_holds("c"));
+
+    r.advance(WINDOW + SEC);
+    r.tick();
+    for tag in ["a", "b", "c"] {
+        assert!(!r.engine.peer_holds(tag), "{tag} still held");
+    }
 }
 
 // ── the audit file ────────────────────────────────────────────────────────────
@@ -312,6 +508,7 @@ fn every_message_is_audited_with_tags_and_counts_only() {
             bytes: 321,
             hops: 3,
             began_turn: true,
+            unverified: false,
         },
     );
     r.receives(
@@ -322,6 +519,7 @@ fn every_message_is_audited_with_tags_and_counts_only() {
             bytes: 7,
             hops: 0,
             began_turn: false,
+            unverified: false,
         },
     );
 
@@ -343,6 +541,7 @@ fn every_message_is_audited_with_tags_and_counts_only() {
             "focus",
             "from_focus",
             "hops",
+            "sender",
             "sender_turn",
             "ts"
         ])
@@ -354,8 +553,16 @@ fn every_message_is_audited_with_tags_and_counts_only() {
     assert_eq!(outside["hops"], 0);
     assert_eq!(
         keys(outside),
-        strs(&["began_turn", "bytes", "event", "focus", "hops", "ts"]),
-        "no sender when it is outside"
+        strs(&[
+            "began_turn",
+            "bytes",
+            "event",
+            "focus",
+            "hops",
+            "sender",
+            "ts"
+        ]),
+        "no sender tag when it is outside"
     );
     // Never the message id.
     let raw = std::fs::read_to_string(r.audit_path()).unwrap();
@@ -763,6 +970,8 @@ fn nothing_of_a_peer_messages_text_reaches_the_store_the_audit_or_the_event() {
         "event",
         "focus",
         "from_focus",
+        "sender",
+        "unpublishable",
         "began_turn",
         "sender_turn",
         "bytes",

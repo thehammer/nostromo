@@ -231,6 +231,90 @@ fn stop_all(mgr: &mut SessionManager) {
     }
 }
 
+// ── the production wiring: engine attached to a real manager ─────────────────
+
+/// A manager with the real notice engine attached the way the daemon does
+/// (`notices::attach`), peers observed iff `observe`; a session `a` runs,
+/// then `b` prints one peer message from `a`. Returns the audit file's lines
+/// once `b` has had time to take the message.
+async fn audit_after_one_peer_message(observe: bool) -> Vec<Value> {
+    use crate::mother::audit::MotherAudit;
+    use crate::mother::notices::{self, NoticeConfig, NoticeEngine, SystemClock};
+
+    let dir = tempfile::tempdir().unwrap();
+    let audit_path = dir.path().join("audit.jsonl");
+    let mut mgr = SessionManager::with_store_path(tmp_store());
+    spawn_stub(&mut mgr, "a", "sleep 30");
+    let a_pid = mgr.sessions["a"].child.id();
+    let sessions = Arc::new(Mutex::new(mgr));
+    let engine = NoticeEngine::new(NoticeConfig {
+        store_path: None,
+        audit: MotherAudit::open(&audit_path).unwrap(),
+        clock: Arc::new(SystemClock),
+        pr_routing: false,
+        review_wake: false,
+        calendar_lead_minutes: None,
+        subscriptions: false,
+        peer_messages: observe,
+    });
+    notices::attach(&engine, &sessions);
+
+    let lines = write_lines(
+        dir.path(),
+        "peer.jsonl",
+        &[peer_line(Some(a_pid), ID1, "hello", json!({}))],
+    );
+    spawn_stub(
+        &mut sessions.lock().unwrap(),
+        "b",
+        &printing_stub(&lines, None),
+    );
+    let read = || -> Vec<Value> {
+        std::fs::read_to_string(&audit_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    };
+    let got = if observe {
+        eventually("the peer audit line", || {
+            let lines = read();
+            (!lines.is_empty()).then_some(lines)
+        })
+        .await
+    } else {
+        // Nothing to wait for: give the stub the time the other case needed.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        read()
+    };
+    stop_all(&mut sessions.lock().unwrap());
+    got
+}
+
+#[tokio::test]
+async fn with_the_flag_on_the_attached_engine_audits_a_peer_message() {
+    let lines = audit_after_one_peer_message(true).await;
+    let observed: Vec<_> = lines
+        .iter()
+        .filter(|l| l["event"] == "peer_message_observed")
+        .collect();
+    assert_eq!(observed.len(), 1, "{lines:?}");
+    assert_eq!(observed[0]["focus"], "b");
+    assert_eq!(observed[0]["from_focus"], "a");
+    assert_eq!(observed[0]["sender"], "focus");
+}
+
+#[tokio::test]
+async fn with_the_flag_off_the_attached_engine_audits_nothing() {
+    let lines = audit_after_one_peer_message(false).await;
+    assert!(
+        lines
+            .iter()
+            .all(|l| !l["event"].as_str().unwrap_or_default().starts_with("peer_")),
+        "{lines:?}"
+    );
+}
+
 // ── tests ─────────────────────────────────────────────────────────────────────
 
 #[tokio::test]

@@ -504,6 +504,12 @@ impl NoticeEngine {
         rx
     }
 
+    /// Whether the peer ledger holds any state for `tag` (tests only).
+    #[cfg(test)]
+    pub(super) fn peer_holds(&self, tag: &str) -> bool {
+        self.lock().peer_holds(tag)
+    }
+
     /// Whether peer messages are observed (`NoticeConfig::peer_messages`).
     pub fn observes_peer_messages(&self) -> bool {
         self.lock().observes_peer_messages()

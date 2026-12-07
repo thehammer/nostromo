@@ -8,7 +8,9 @@
 //! small ledger behind the loop rule: two or more focuses that have each sent
 //! and received at least [`LOOP_MIN_EACH_WAY`] messages among themselves within
 //! [`LOOP_WINDOW_MS`], with no user turn, are a suspected loop. A suspected
-//! loop is audited and logged; no session is told anything.
+//! loop is audited and logged; no session is told anything. A user turn in one
+//! focus clears that focus only: a partner it was exchanging with stays
+//! flagged until its own window passes.
 //!
 //! No I/O and no clock but the `now` passed in.
 
@@ -18,6 +20,7 @@ use jonesy_core::{Event, Facts};
 
 use crate::ipc::session_manager::{PeerReceipt, TurnAuthor, TurnEvent};
 use crate::mother::audit::MotherAuditEvent;
+use crate::mother::origin::is_tag_like;
 
 pub const SUBJECT_PREFIX: &str = "peer://";
 pub const SOURCE: &str = "peer";
@@ -30,6 +33,8 @@ pub const LOOP_WINDOW_MS: i64 = 15 * 60_000;
 pub const LOOP_MIN_EACH_WAY: usize = 6;
 /// Receipts kept (the oldest are dropped).
 pub const MAX_RECEIPTS: usize = 1024;
+/// Message ids remembered for repeat detection (the oldest are dropped).
+pub const MAX_SEEN: usize = MAX_RECEIPTS;
 
 /// An audit line the ledger asks for.
 pub type PeerAudit = MotherAuditEvent;
@@ -57,25 +62,19 @@ impl TurnKind {
     }
 }
 
-/// A focus tag that can be part of a subject: `[A-Za-z0-9][A-Za-z0-9._-]*`.
+/// A focus tag that can be part of a subject: the codebase's own tag rule
+/// ([`is_tag_like`]: non-empty, bounded, alphanumerics and `: . _ -`). Every
+/// character it allows is safe in `peer://<to>/<from>`: the subject's
+/// separator is `/`, which the rule rejects, and [`OUTSIDE`] starts with `~`,
+/// which it rejects too, so a tag can never collide with it.
 pub fn valid_tag(tag: &str) -> bool {
-    let mut chars = tag.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-}
-
-/// A uuid in its `8-4-4-4-12` hex form.
-pub fn valid_msg_id(id: &str) -> bool {
-    id.len() == 36
-        && id.char_indices().all(|(i, c)| match i {
-            8 | 13 | 18 | 23 => c == '-',
-            _ => c.is_ascii_hexdigit(),
-        })
+    is_tag_like(tag)
 }
 
 /// The event announcing `receipt` for the session `to`; `None` when a tag
 /// cannot be part of a subject. `sender_turn` is left out when the sender is
-/// outside.
+/// outside. The event carries no id: repeats are the ledger's to drop, and an
+/// id would spend the hub's shared repeat memory.
 pub fn event_of(to: &str, receipt: &PeerReceipt, sender_turn: TurnKind, now: i64) -> Option<Event> {
     if !valid_tag(to) || receipt.from.as_deref().is_some_and(|f| !valid_tag(f)) {
         return None;
@@ -95,7 +94,7 @@ pub fn event_of(to: &str, receipt: &PeerReceipt, sender_turn: TurnKind, now: i64
     }
     Some(Event {
         source: SOURCE.to_owned(),
-        id: receipt.msg_id.clone().filter(|id| valid_msg_id(id)),
+        id: None,
         kind: KIND.to_owned(),
         subject: format!("{SUBJECT_PREFIX}{to}/{from_part}"),
         time_ms: now,
@@ -131,6 +130,11 @@ pub struct PeerLedger {
     armed: BTreeSet<String>,
     outside: BTreeMap<String, u64>,
     flagged: BTreeSet<String>,
+    /// When each focus last sent, received or had a user turn: what lets a
+    /// quiet focus's state be dropped (it is recreated on its next message).
+    touched: BTreeMap<String, i64>,
+    /// `(to, msg_id)` already observed, oldest first. A repeat is not counted.
+    seen: VecDeque<(String, String)>,
 }
 
 impl PeerLedger {
@@ -157,6 +161,7 @@ impl PeerLedger {
                 };
                 self.kind.insert(tag.to_owned(), kind);
                 if kind == TurnKind::User {
+                    self.touched.insert(tag.to_owned(), now);
                     self.last_user.insert(tag.to_owned(), (now, self.seq));
                     return self.evaluate(now, Some(tag));
                 }
@@ -174,9 +179,33 @@ impl PeerLedger {
         Vec::new()
     }
 
-    /// A peer message reached `to`. Returns the audit lines it causes.
+    /// Whether this is the first time the message `msg_id` to `to` is seen.
+    /// A message with no id is never a repeat. Remembered in memory only,
+    /// the oldest forgotten past [`MAX_SEEN`].
+    pub fn first_seen(&mut self, to: &str, msg_id: Option<&str>) -> bool {
+        let Some(id) = msg_id else {
+            return true;
+        };
+        if self.seen.iter().any(|(t, i)| t == to && i == id) {
+            return false;
+        }
+        self.seen.push_back((to.to_owned(), id.to_owned()));
+        while self.seen.len() > MAX_SEEN {
+            self.seen.pop_front();
+        }
+        true
+    }
+
+    /// A peer message reached `to`. Returns the audit lines it causes. Every
+    /// message is counted and audited; a tag that cannot be part of a subject
+    /// is kept out of the audit line (and out of the loop rule, whose audit
+    /// lines name tags).
     pub fn on_receipt(&mut self, to: &str, receipt: &PeerReceipt, now: i64) -> Vec<PeerAudit> {
         self.seq += 1;
+        self.touched.insert(to.to_owned(), now);
+        if let Some(from) = &receipt.from {
+            self.touched.insert(from.clone(), now);
+        }
         if receipt.began_turn {
             self.armed.insert(to.to_owned());
         }
@@ -184,16 +213,25 @@ impl PeerLedger {
             .from
             .as_deref()
             .map(|f| self.sender_turn(f).as_str());
+        let from_ok = receipt.from.as_deref().is_none_or(valid_tag);
+        let to_ok = valid_tag(to);
+        let sender = match (&receipt.from, receipt.unverified) {
+            (Some(_), _) => "focus",
+            (None, true) => "unverified",
+            (None, false) => "outside",
+        };
         let mut audits = vec![MotherAuditEvent::PeerMessageObserved {
-            focus: to.to_owned(),
-            from_focus: receipt.from.clone(),
+            focus: to_ok.then(|| to.to_owned()),
+            from_focus: receipt.from.clone().filter(|f| valid_tag(f)),
+            sender,
+            unpublishable: !(to_ok && from_ok),
             began_turn: receipt.began_turn,
             sender_turn,
             bytes: receipt.bytes,
             hops: receipt.hops,
         }];
         match receipt.from.as_deref() {
-            Some(from) if from != to => {
+            Some(from) if from != to && from_ok && to_ok => {
                 self.receipts.push_back(Rec {
                     at: now,
                     seq: self.seq,
@@ -223,6 +261,18 @@ impl PeerLedger {
         self.armed.remove(tag);
         self.outside.remove(tag);
         self.flagged.remove(tag);
+        self.touched.remove(tag);
+    }
+
+    /// Whether the ledger holds any state for `tag`.
+    pub fn holds(&self, tag: &str) -> bool {
+        self.touched.contains_key(tag)
+            || self.last_user.contains_key(tag)
+            || self.armed.contains(tag)
+            || self.outside.contains_key(tag)
+            || self.flagged.contains(tag)
+            || self.kind.contains_key(tag)
+            || self.receipts.iter().any(|r| r.from == tag || r.to == tag)
     }
 
     /// The kind of turn `tag` was last heard in.
@@ -250,6 +300,23 @@ impl PeerLedger {
         }
         while self.receipts.len() > MAX_RECEIPTS {
             self.receipts.pop_front();
+        }
+        // A focus with nothing inside the window keeps no state (a flagged
+        // one is cleared by `evaluate`, which also needs `flagged`).
+        let idle: Vec<String> = self
+            .touched
+            .iter()
+            .filter(|&(_, &at)| at < now - LOOP_WINDOW_MS)
+            .map(|(tag, _)| tag.clone())
+            .collect();
+        for tag in idle {
+            self.touched.remove(&tag);
+            self.last_user.remove(&tag);
+            self.armed.remove(&tag);
+            self.outside.remove(&tag);
+            if self.kind.get(&tag) == Some(&TurnKind::None) {
+                self.kind.remove(&tag);
+            }
         }
     }
 

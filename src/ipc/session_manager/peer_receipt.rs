@@ -32,6 +32,10 @@ pub struct PeerReceipt {
     pub hops: u8,
     /// The session was not mid-turn when the message arrived.
     pub began_turn: bool,
+    /// The line carried no usable verified sender pid at all (absent, or not
+    /// an integer in `1..=i32::MAX`). A pid that is present but names no
+    /// hosted session is a genuine outside sender, not this. Carries no pid.
+    pub unverified: bool,
 }
 
 #[derive(Default)]
@@ -96,11 +100,11 @@ pub(super) fn receipt_of(line: &str, began_turn: bool, book: &PeerBook) -> Optio
     {
         return None;
     }
-    let from = origin
+    let pid = origin
         .get("verifiedPeerPid")
         .and_then(Value::as_i64)
-        .filter(|pid| (1..=i64::from(i32::MAX)).contains(pid))
-        .and_then(|pid| book.tag_of(pid as u32));
+        .filter(|pid| (1..=i64::from(i32::MAX)).contains(pid));
+    let from = pid.and_then(|pid| book.tag_of(pid as u32));
     let msg_id = origin
         .get("msg_id")
         .and_then(Value::as_str)
@@ -116,6 +120,7 @@ pub(super) fn receipt_of(line: &str, began_turn: bool, book: &PeerBook) -> Optio
         bytes: message_len(&value) as u64,
         hops,
         began_turn,
+        unverified: pid.is_none(),
     })
 }
 
@@ -258,6 +263,20 @@ mod tests {
         assert_eq!(got.from, None);
         let got = receipt(json!({"kind": "peer", "verifiedPeerPid": null})).expect("a receipt");
         assert_eq!(got.from, None);
+    }
+
+    #[test]
+    fn only_a_missing_or_unusable_pid_is_unverified() {
+        let flag = |pid: Value| receipt(peer_origin(pid)).unwrap().unverified;
+        assert!(!flag(json!(A_PID)), "a hosted focus");
+        assert!(!flag(json!(A_PID + 1)), "a pid that is no hosted session");
+        assert!(flag(Value::Null));
+        assert!(flag(json!("12")));
+        assert!(flag(json!(0)));
+        assert!(flag(json!(-4)));
+        assert!(flag(json!(i64::from(i32::MAX) + 1)));
+        let got = receipt(json!({"kind": "peer", "msg_id": UUID})).unwrap();
+        assert!(got.unverified, "no pid field at all");
     }
 
     #[test]

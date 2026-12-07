@@ -155,8 +155,12 @@ fn turn_of(event: &TurnEvent) -> Turn {
         TurnEvent::Completed => Turn::Completed,
         TurnEvent::Exited => Turn::Exited,
         TurnEvent::Discarded => Turn::Discarded,
-        // Handled before the delivery engine (`State::on_turn`): not a turn.
-        TurnEvent::Peer(_) => unreachable!("a peer receipt is not a turn"),
+        // Handled before the delivery engine (`State::on_turn`), which never
+        // sees it; were it ever reordered, a receipt is a harmless "other"
+        // start rather than a panic on the notices worker.
+        TurnEvent::Peer(_) => Turn::Started {
+            author: Author::Other,
+        },
     }
 }
 
@@ -521,9 +525,11 @@ pub(super) struct State {
     /// The peer-message ledger; `None` while `NoticeConfig::peer_messages` is
     /// off. In memory only.
     peers: Option<PeerLedger>,
-    /// A peer message whose tag could not be part of a subject was counted
-    /// this run (warned once).
-    peer_unpublishable: u64,
+    /// Warned this run that a peer message's tag could not be part of a
+    /// subject (counted and audited, not published).
+    peer_unpublishable_warned: bool,
+    /// Logged this run that a peer message came with no verified sender pid.
+    peer_unverified_logged: bool,
     /// Store snapshots taken, so a write can tell it is stale.
     pub(super) saves: u64,
 }
@@ -756,7 +762,8 @@ impl State {
             unconfirmed,
             extra_audits,
             peers: peer_messages.then(PeerLedger::new),
-            peer_unpublishable: 0,
+            peer_unpublishable_warned: false,
+            peer_unverified_logged: false,
             saves: 0,
         }
     }
@@ -1277,6 +1284,11 @@ impl State {
         );
     }
 
+    #[cfg(test)]
+    pub(super) fn peer_holds(&self, tag: &str) -> bool {
+        self.peers.as_ref().is_some_and(|l| l.holds(tag))
+    }
+
     pub(super) fn observes_peer_messages(&self) -> bool {
         self.peers.is_some()
     }
@@ -1286,9 +1298,11 @@ impl State {
         self.hub.observe(peer_traffic::SUBJECT_PREFIX)
     }
 
-    /// A peer message reached `tag`'s session: published to observers (once
-    /// per message id) and counted by the loop rule. A no-op while peer
-    /// observation is off.
+    /// A peer message reached `tag`'s session: counted by the loop rule and
+    /// audited, and published to observers when its tags can be a subject. A
+    /// repeat (same message id to the same focus) is dropped by the ledger's
+    /// own memory; the hub's shared repeat memory is never touched (the event
+    /// carries no id). A no-op while peer observation is off.
     pub(super) fn on_peer(
         &mut self,
         tag: &str,
@@ -1298,27 +1312,30 @@ impl State {
         let Some(ledger) = self.peers.as_mut() else {
             return Vec::new();
         };
+        if !ledger.first_seen(tag, receipt.msg_id.as_deref()) {
+            return Vec::new();
+        }
+        if receipt.unverified && !self.peer_unverified_logged {
+            self.peer_unverified_logged = true;
+            tracing::info!(
+                "peer message without a verified sender pid: senders will be counted as outside"
+            );
+        }
         let sender_turn = receipt
             .from
             .as_deref()
             .map_or(TurnKind::None, |from| ledger.sender_turn(from));
+        keep_peer_audits(&mut self.extra_audits, ledger.on_receipt(tag, receipt, now));
         let Some(event) = peer_traffic::event_of(tag, receipt, sender_turn, now) else {
-            self.peer_unpublishable += 1;
-            if self.peer_unpublishable == 1 {
+            if !self.peer_unpublishable_warned {
+                self.peer_unpublishable_warned = true;
                 tracing::warn!(
-                    "peer messages: a focus tag cannot be a subject; counted, not published"
+                    "peer messages: a focus tag cannot be a subject; counted and audited, not published"
                 );
             }
             return Vec::new();
         };
-        if !self.hub.first_report(&event) {
-            return Vec::new();
-        }
-        let shown = self.hub.observed(&event);
-        if let Some(ledger) = self.peers.as_mut() {
-            keep_peer_audits(&mut self.extra_audits, ledger.on_receipt(tag, receipt, now));
-        }
-        shown
+        self.hub.observed(&event)
     }
 
     pub(super) fn on_turn(&mut self, tag: &str, event: &TurnEvent, now: i64) -> Vec<LaneEffect> {
@@ -2622,5 +2639,28 @@ impl State {
                 .or_default()
                 .record(&entry);
         }
+    }
+}
+
+#[cfg(test)]
+mod turn_of_tests {
+    use super::*;
+
+    #[test]
+    fn a_peer_receipt_maps_to_an_other_start_and_never_panics() {
+        let receipt = PeerReceipt {
+            from: None,
+            msg_id: None,
+            bytes: 0,
+            hops: 0,
+            began_turn: false,
+            unverified: false,
+        };
+        assert_eq!(
+            turn_of(&TurnEvent::Peer(receipt)),
+            Turn::Started {
+                author: Author::Other
+            }
+        );
     }
 }
