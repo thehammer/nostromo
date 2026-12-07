@@ -121,6 +121,15 @@ final class AccessChip: NSButton {
         return true
     }
 
+    /// Space presses it (the button's own behaviour); Return does too.
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 36 || event.keyCode == 76 {
+            if !event.isARepeat { performClick(nil) }
+        } else {
+            super.keyDown(with: event)
+        }
+    }
+
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
         if accepted { hasKeyboardFocus = true; needsDisplay = true }

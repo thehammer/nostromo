@@ -12,6 +12,9 @@ import AppKit
 struct SharingGate {
     var voiceOverEnabled: () -> Bool = { NSWorkspace.shared.isVoiceOverEnabled }
     var allowsSynthetic: () -> Bool = { SyntheticInputGate.allowsSynthetic }
+    /// How long a confirmation must have been on screen before its button acts.
+    static let armDelay: TimeInterval = 0.6
+
     var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
 
     /// The gesture to send for `event` on `control`, or nil when a person did not do it.
@@ -27,5 +30,15 @@ struct SharingGate {
     /// press (which is allowed only with VoiceOver on).
     func permit(button: PersonPressButton) -> SharingGesture? {
         permit(event: button.pressEvent, control: button)
+    }
+
+    /// The gesture for a press on a confirmation's `button`, which went on screen at `shownAt` (this gate's
+    /// clock). Nil as well when the press is part of a multi-click, or came before `armDelay` had passed: the
+    /// second click of a double-click on the button that opened the confirmation must not confirm it.
+    func permitConfirmation(button: PersonPressButton, shownAt: TimeInterval?) -> SharingGesture? {
+        guard let shownAt, now() - shownAt >= Self.armDelay else { return nil }
+        if let event = button.pressEvent, event.type == .leftMouseUp || event.type == .leftMouseDown,
+           event.clickCount > 1 { return nil }
+        return permit(button: button)
     }
 }

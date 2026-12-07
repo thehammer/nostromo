@@ -83,11 +83,12 @@ enum GestureFixtures {
     /// the default is now, so the event is fresh.
     static func mouse(_ type: NSEvent.EventType, in window: NSWindow,
                       at point: NSPoint = NSPoint(x: 30, y: 30),
-                      timestamp: TimeInterval = ProcessInfo.processInfo.systemUptime) -> NSEvent {
+                      timestamp: TimeInterval = ProcessInfo.processInfo.systemUptime,
+                      clickCount: Int = 1) -> NSEvent {
         NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
                            timestamp: timestamp,
                            windowNumber: window.windowNumber, context: nil,
-                           eventNumber: 4242, clickCount: 1, pressure: 1)!
+                           eventNumber: 4242, clickCount: clickCount, pressure: 1)!
     }
 
     /// Esc by default.

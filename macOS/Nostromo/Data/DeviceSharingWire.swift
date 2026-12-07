@@ -51,7 +51,7 @@ enum SharingBlockerCode: String, Equatable {
     case unknown
 }
 
-enum SharingMarkCode: String, Equatable {
+enum SharingMarkCode: String, Equatable, CaseIterable {
     case remoteShell = "remote_shell", propagated, workItem = "work_item", seeded, restricted
     case builtInAgent = "built_in_agent", resumedSensitive = "resumed_sensitive"
     case recordRecovery = "record_recovery", noReasonRecorded = "no_reason_recorded"
@@ -200,15 +200,18 @@ struct DeviceSharingStateWire: Decodable, Equatable {
     let health: SharingHealth
     let uplinkConnected: Bool
     let sessions: [SessionSharingWire]
+    /// How many entries of `sessions` could not be read and were left out (one bad entry never blanks the rest).
+    let droppedSessions: Int
 
     enum CodingKeys: String, CodingKey {
         case setting, available, health, uplinkConnected = "uplink_connected", sessions
     }
 
     init(setting: SharingSettingWire = SharingSettingWire(), available: SharingAvailable = .yes,
-         health: SharingHealth = .ok, uplinkConnected: Bool = true, sessions: [SessionSharingWire] = []) {
+         health: SharingHealth = .ok, uplinkConnected: Bool = true, sessions: [SessionSharingWire] = [],
+         droppedSessions: Int = 0) {
         self.setting = setting; self.available = available; self.health = health
-        self.uplinkConnected = uplinkConnected; self.sessions = sessions
+        self.uplinkConnected = uplinkConnected; self.sessions = sessions; self.droppedSessions = droppedSessions
     }
 
     init(from decoder: Decoder) throws {
@@ -217,8 +220,16 @@ struct DeviceSharingStateWire: Decodable, Equatable {
         available = decodeWord(c, CodingKeys.available, fallback: .unknown)
         health = decodeWord(c, CodingKeys.health, fallback: .unknown)
         uplinkConnected = ((try? c.decodeIfPresent(Bool.self, forKey: .uplinkConnected)) ?? nil) ?? false
-        sessions = (try? c.decodeIfPresent([SessionSharingWire].self, forKey: .sessions)) ?? []
+        let entries = (try? c.decodeIfPresent([LossySession].self, forKey: .sessions)) ?? []
+        sessions = entries.compactMap(\.value)
+        droppedSessions = entries.count - sessions.count
     }
+}
+
+/// One element of `sessions`: a bad entry reads as nil instead of failing the whole array.
+private struct LossySession: Decodable {
+    let value: SessionSharingWire?
+    init(from decoder: Decoder) throws { value = try? SessionSharingWire(from: decoder) }
 }
 
 /// A whole `device_sharing_state` frame.

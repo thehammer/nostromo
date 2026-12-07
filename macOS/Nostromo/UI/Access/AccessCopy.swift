@@ -145,12 +145,13 @@ enum AccessCopy {
         }
     }
 
+    static let notSavedLine = "The last change was not saved. What is shown is what Nostromo is doing now."
     static let uplinkLine = "Devices can't reach this Mac right now: not connected to Tokyo."
 
     /// The popover's lines, in order: headline, a line per blocker, what is shared and marked, the send
     /// lines, who is here, the uplink. (The action button and any result line follow, drawn by the popover.)
     static func popoverLines(_ session: SessionSharingWire, presence names: [String], uplinkConnected: Bool,
-                             now: Date, calendar: Calendar = .current) -> [String] {
+                             health: SharingHealth = .ok, now: Date, calendar: Calendar = .current) -> [String] {
         var lines = [headline(session.access)]
         for blocker in session.blockers { lines += blockerLines(blocker, now: now, calendar: calendar) }
         let open = session.access != .macOnly
@@ -170,6 +171,7 @@ enum AccessCopy {
             if let present = presenceLine(names) { lines.append(present) }
         }
         if !uplinkConnected { lines.append(uplinkLine) }
+        if health == .notSaved { lines.append(notSavedLine) }
         return lines
     }
 
@@ -223,10 +225,32 @@ enum AccessCopy {
     static let subSettingTitle = "Also share sessions that have shown remote-shell output"
     static let unreasonedLine = "Older marks with no recorded reason are also shared (set in this Mac's config)."
     static let confirmSettingTitle = "Share sessions with your devices?"
-    static let confirmSettingBody = "This opens every session on this Mac that is marked sensitive for one of these reasons: started from a Teri work item, seeded with context, recovered records, or text from another kept session. It does not open sessions that showed remote-shell output, Fred, Teri, Huey, Mother, Perri, protected repositories, or sessions you keep on this Mac."
+    /// What turning the setting on does to a session marked for one reason (`docs/device-sharing.md`, "What
+    /// each reason does"). Exhaustive on purpose: a new mark code does not compile until someone decides, and
+    /// `AccessCopyTests` checks the confirmation's words against this table.
+    enum SettingEffect: Equatable {
+        /// The setting opens it (unless a held reason sits beside it).
+        case opens
+        /// It stays on this Mac.
+        case held
+    }
+
+    static func settingEffect(_ code: SharingMarkCode) -> SettingEffect {
+        switch code {
+        case .workItem, .seeded, .propagated, .resumedSensitive: return .opens
+        case .remoteShell, .recordRecovery, .noReasonRecorded, .restricted, .builtInAgent, .unknown: return .held
+        }
+    }
+
+    static let confirmSettingBody = "This opens sessions that are marked only for a Teri work item, for seeded context, or because they were resumed from or got text from a session with such a reason. It does not open sessions that showed remote-shell output, sessions with no recorded reason (including after a lost record), sessions in protected repositories, the built-in focuses, or sessions you chose to keep on this Mac."
+    /// Shown instead when the daemon says the remote-shell option is on while the setting is off (an old
+    /// config, a hand edit). Turn On switches that option off; it is turned on again only by its own checkbox.
+    static let confirmSettingBodyWithShell = confirmSettingBody.replacingOccurrences(
+        of: "It does not open sessions that showed remote-shell output, ",
+        with: "Sessions that showed output from a production shell are set to be shared too (an old setting): Turn On switches that off, and the checkbox below turns it back on. It does not open ")
     static let turnOn = "Turn On"
     static let confirmSubTitle = "Also share sessions with production shell output?"
-    static let confirmSubBody = "Their recent history can include output from production shells. Secrets, SSNs and dates of birth are masked; names and record numbers are not."
+    static let confirmSubBody = "Production shell output may be in those sessions, including their recent history (up to the last 20 turns). Secrets, SSNs and dates of birth are masked; names and record numbers are not."
     static let shareThem = "Share Them"
 
     static let needsNewerDaemon = "Needs a newer Nostromo daemon"

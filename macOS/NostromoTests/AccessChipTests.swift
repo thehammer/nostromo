@@ -17,6 +17,14 @@ import NostromoKit
 //   * pressing the chip opens the popover, which redraws from the store while open; its lines are accessibility
 //     elements in order, buttons after them; the confirmation carries the production-shell sentence exactly when
 //     the session touched a remote shell (in a blocker or a mark, including `from_remote_shell` alone);
+//   * the confirmation's Share is a decision, not a reflex: it sends nothing for a press that is part of a
+//     double-click, nor before the confirmation has been on screen for `SharingGate.armDelay`; after that one
+//     deliberate single click, key press or VoiceOver press sends it once. It sits on the opposite side from the
+//     button that opened the confirmation, inside the popover's width;
+//   * Keep on This Mac (a tightening) is there and sends at once whatever the daemon's health or availability;
+//     a `not_saved` health adds one line saying the last change was not saved, and no other health does;
+//   * the chip answers Return and keypad Enter as well as Space;
+//   * the popover's times follow the calendar it is given (tests pass a fixed one, never the Mac's zone);
 //   * a sidebar row kept on this Mac shows a lock spoken as "Kept on this Mac".
 //
 // Mutations (to be run by hand), and the tests that fail for each:
@@ -30,6 +38,13 @@ import NostromoKit
 //   K8 popover not redrawn from the store                                   -> testTheOpenPopoverFollowsTheStoreWithoutReopening
 //   K9 contrast below 4.5:1                                                 -> testEveryStatesColourIsLegibleOnTheChipFillOverTheBar
 //   K10 VoiceOver label/value/hint wrong                                    -> testVoiceOverGetsTheLabelTheStateAndAHintPerAction
+//   K11 the confirmation's Share is armed at once (no arm delay)            -> testAPressBeforeTheArmDelaySendsNothing, testADoubleClickOnTheConfirmationsShareSendsNothing
+//   K12 a double-click confirms (clickCount not checked)                    -> testADoubleClickOnTheConfirmationsShareSendsNothing
+//   K13 the confirmation's Share sits where the opening button was          -> testTheConfirmationsShareDoesNotSitWhereTheOpeningButtonWas
+//   K14 not_saved health adds no line / every health adds it                -> testTheNotSavedLineShowsExactlyWhenTheDaemonSaysNotSaved
+//   K15 Keep hidden or blocked by a health or availability                  -> testKeepIsThereAndWorksWhateverTheHealthAndAvailability
+//   K16 Return (36) or keypad Enter (76) not handled by the chip            -> testTheChipPressesOnReturnAndKeypadEnter
+//   K17 popover times read the Mac's zone (calendar ignored)                -> testThePopoverLinesAreAccessibilityElementsInOrderWithTheButtonAfter
 final class AccessChipTests: XCTestCase {
 
     private var keepAlive: [AnyObject] = []
@@ -427,16 +442,24 @@ final class AccessChipTests: XCTestCase {
 
     // MARK: Popover contents and order
 
-    private func hosted(_ session: SessionSharingWire, presence: [String] = [], uplink: Bool = true)
-        -> (controller: AccessPopoverController, window: NSWindow, transport: DSSTransport, store: DeviceSharingStore) {
+    private typealias Hosted = (controller: AccessPopoverController, window: NSWindow, transport: DSSTransport,
+                                store: DeviceSharingStore, clock: DSSClock)
+
+    /// The popover for `session`, in a window, on a store holding it. The gate reads `clock` (turn it by hand
+    /// for the confirmation's arm delay) and the popover's times use the fixed calendar, never the Mac's zone.
+    private func hosted(_ session: SessionSharingWire, presence: [String] = [], uplink: Bool = true,
+                        health: SharingHealth = .ok, available: SharingAvailable = .yes, voiceOver: Bool = false) -> Hosted {
         let window = GestureFixtures.offscreenWindow(size: NSSize(width: 480, height: 600))
         windows.append(window)
         let transport = DSSTransport()
-        let store = DSS.connectedStore(transport, state: DSS.state([session], uplink: uplink))
+        let store = DSS.connectedStore(transport, state: DSS.state([session], available: available, health: health, uplink: uplink))
+        let clock = DSSClock()
         let controller = AccessPopoverController(tag: session.tag, store: store, presence: { presence },
-                                                 gate: DSS.gate(), now: { DSS.now })
+                                                 gate: DSS.gate(voiceOver: voiceOver, clock: clock), now: { DSS.now },
+                                                 calendar: DSS.calendar)
         DSS.host(controller.view, in: window)
-        return (controller, window, transport, store)
+        keepAlive += [transport, store, controller]
+        return (controller, window, transport, store, clock)
     }
 
     func testThePopoverLinesAreAccessibilityElementsInOrderWithTheButtonAfter() throws {
@@ -484,8 +507,9 @@ final class AccessChipTests: XCTestCase {
 
     func testARefusedShareShowsItsReasonUnderTheButton() throws {
         let h = hosted(DSS.session("gate", access: .macOnly, action: .share, blockers: [.init(code: .keptByYou)]))
-        DSS.humanClick(try XCTUnwrap(h.controller.actionButton as? PersonPressButton), in: h.window)
-        DSS.humanClick(try XCTUnwrap(h.controller.confirmShareButton), in: h.window)
+        DSS.humanClick(try XCTUnwrap(h.controller.actionButton as? PersonPressButton), in: h.window, clock: h.clock)
+        h.clock.passArmDelay()
+        DSS.humanClick(try XCTUnwrap(h.controller.confirmShareButton), in: h.window, clock: h.clock)
         h.store.handle(DSS.result(try XCTUnwrap(h.transport.lastRequestId), ok: false, code: "not_overridable"))
 
         DSS.waitUntil { h.controller.noticeText != nil }
@@ -498,7 +522,7 @@ final class AccessChipTests: XCTestCase {
 
     private func confirmationTexts(_ session: SessionSharingWire) throws -> [String] {
         let h = hosted(session)
-        DSS.humanClick(try XCTUnwrap(h.controller.actionButton as? PersonPressButton), in: h.window)
+        DSS.humanClick(try XCTUnwrap(h.controller.actionButton as? PersonPressButton), in: h.window, clock: h.clock)
         XCTAssertTrue(h.controller.isConfirming, "precondition")
         return h.controller.orderedViews.flatMap { view -> [String] in
             if let field = view as? NSTextField { return [field.stringValue] }
@@ -542,6 +566,170 @@ final class AccessChipTests: XCTestCase {
         let body = try XCTUnwrap(texts.firstIndex { $0.hasPrefix("Your iPhone and iPad") })
         XCTAssertEqual(texts[body + 1], "It contains output from a production shell.")
         XCTAssertEqual(texts[body + 2], "Secrets, SSNs and dates of birth are masked; names and record numbers are not.")
+    }
+
+    // MARK: The confirmation's Share is armed
+
+    private let shareable = DSS.session("gate", access: .macOnly, action: .share, blockers: [.init(code: .keptByYou)])
+
+    /// A popover on a shareable session with its confirmation open (the opening click was a person's single click).
+    private func confirming(voiceOver: Bool = false) throws -> Hosted {
+        let h = hosted(shareable, voiceOver: voiceOver)
+        let open = try XCTUnwrap(h.controller.actionButton as? PersonPressButton)
+        DSS.humanClick(open, in: h.window, clock: h.clock)
+        XCTAssertTrue(h.controller.isConfirming, "precondition: the first press opens the confirmation")
+        XCTAssertTrue(h.transport.sentNothingButGets, "precondition: opening sends nothing")
+        return h
+    }
+
+    func testADoubleClickOnTheConfirmationsShareSendsNothingAndLeavesTheConfirmationOpen() throws {
+        let h = try confirming()
+
+        // The second click of a double-click on "Share with My Devices…": at once, and (a slow second click) later.
+        DSS.humanClick(try XCTUnwrap(h.controller.confirmShareButton), in: h.window, clickCount: 2, clock: h.clock)
+        XCTAssertTrue(h.transport.sentNothingButGets, "a second click straight after the first sends nothing")
+        XCTAssertTrue(h.controller.isConfirming)
+
+        h.clock.passArmDelay()
+        DSS.humanClick(try XCTUnwrap(h.controller.confirmShareButton), in: h.window, clickCount: 2, clock: h.clock)
+        XCTAssertTrue(h.transport.sentNothingButGets, "a multi-click never confirms, however late")
+        XCTAssertTrue(h.controller.isConfirming, "the confirmation is still there for a deliberate click")
+
+        DSS.humanClick(try XCTUnwrap(h.controller.confirmShareButton), in: h.window, clock: h.clock)
+        XCTAssertEqual(h.transport.sessions, [.init(tag: "gate", action: .share, gesture: .click)])
+    }
+
+    func testAPressBeforeTheArmDelaySendsNothing() throws {
+        let h = try confirming()
+
+        DSS.humanClick(try XCTUnwrap(h.controller.confirmShareButton), in: h.window, clock: h.clock)
+        h.clock.advance(SharingGate.armDelay - 0.1)
+        DSS.humanClick(try XCTUnwrap(h.controller.confirmShareButton), in: h.window, clock: h.clock)
+        DSS.humanSpace(try XCTUnwrap(h.controller.confirmShareButton), in: h.window, clock: h.clock)
+
+        XCTAssertTrue(h.transport.sentNothingButGets, "a click or key before the delay is not a decision")
+        XCTAssertTrue(h.controller.isConfirming)
+    }
+
+    func testAfterTheArmDelayOneSingleClickSharesOnceWithAClickGesture() throws {
+        let h = try confirming()
+        h.clock.passArmDelay()
+
+        DSS.humanClick(try XCTUnwrap(h.controller.confirmShareButton), in: h.window, clock: h.clock)
+
+        XCTAssertEqual(h.transport.sessions, [.init(tag: "gate", action: .share, gesture: .click)], "exactly once")
+        XCTAssertFalse(h.controller.isConfirming)
+    }
+
+    func testAfterTheArmDelayASpacePressSharesWithAKeyGesture() throws {
+        let h = try confirming()
+        h.clock.passArmDelay()
+
+        DSS.humanSpace(try XCTUnwrap(h.controller.confirmShareButton), in: h.window, clock: h.clock)
+
+        XCTAssertEqual(h.transport.sessions, [.init(tag: "gate", action: .share, gesture: .key)])
+    }
+
+    func testAfterTheArmDelayAVoiceOverPressSharesWithAVoiceoverGestureAndWithVoiceOverOffSendsNothing() throws {
+        let on = try confirming(voiceOver: true)
+        on.clock.passArmDelay()
+        XCTAssertTrue(try XCTUnwrap(on.controller.confirmShareButton).accessibilityPerformPress())
+        XCTAssertEqual(on.transport.sessions, [.init(tag: "gate", action: .share, gesture: .voiceover)])
+
+        let off = try confirming(voiceOver: false)
+        off.clock.passArmDelay()
+        XCTAssertTrue(try XCTUnwrap(off.controller.confirmShareButton).accessibilityPerformPress())
+        XCTAssertTrue(off.transport.sentNothingButGets, "an Accessibility press with VoiceOver off sends nothing, armed or not")
+        XCTAssertTrue(off.controller.isConfirming)
+    }
+
+    func testTheConfirmationsShareDoesNotSitWhereTheOpeningButtonWas() throws {
+        let h = hosted(shareable)
+        let root = h.controller.view
+        root.layoutSubtreeIfNeeded()
+        let opener = try XCTUnwrap(h.controller.actionButton)
+        let openerFrame = root.convert(opener.bounds, from: opener)
+        XCTAssertFalse(openerFrame.isEmpty, "precondition: the opening button has been laid out")
+
+        DSS.humanClick(try XCTUnwrap(opener as? PersonPressButton), in: h.window, clock: h.clock)
+        root.layoutSubtreeIfNeeded()
+        let share = try XCTUnwrap(h.controller.confirmShareButton)
+        let cancel = try XCTUnwrap(h.controller.cancelButton)
+        let shareFrame = root.convert(share.bounds, from: share)
+        let cancelFrame = root.convert(cancel.bounds, from: cancel)
+
+        XCTAssertFalse(shareFrame.intersects(openerFrame), "the second click of a double-click must not land on Share")
+        XCTAssertFalse(shareFrame.isEmpty)
+        XCTAssertEqual(root.bounds.width, AccessPopoverController.width, accuracy: 0.5)
+        XCTAssertEqual(root.bounds.width, 320, accuracy: 0.5)
+        for (name, frame) in [("Share", shareFrame), ("Cancel", cancelFrame)] {
+            XCTAssertTrue(root.bounds.contains(frame), "\(name) is inside the popover's width: \(frame) in \(root.bounds)")
+        }
+        XCTAssertFalse(shareFrame.intersects(cancelFrame), "and Share does not sit on Cancel")
+    }
+
+    // MARK: Health and Keep
+
+    func testTheNotSavedLineShowsExactlyWhenTheDaemonSaysNotSaved() {
+        let session = DSS.session("gate", access: .read, action: .keep)
+        for health in [SharingHealth.ok, .sensitiveListUnreadable, .sharingChoicesUnreadable, .notSaved, .unknown] {
+            let h = hosted(session, health: health)
+            let count = h.controller.lineTexts.filter { $0 == AccessCopy.notSavedLine }.count
+            XCTAssertEqual(count, health == .notSaved ? 1 : 0, "health \(health): the not-saved line")
+        }
+    }
+
+    func testTheNotSavedLineAppearsWhenAnOpenPopoverLearnsTheChoiceWasNotSaved() {
+        let session = DSS.session("gate", access: .read, action: .keep)
+        let h = hosted(session)
+        XCTAssertFalse(h.controller.lineTexts.contains(AccessCopy.notSavedLine), "precondition")
+
+        DSS.push(DSS.state([session], health: .notSaved), to: h.store)
+
+        DSS.waitUntil { h.controller.lineTexts.contains(AccessCopy.notSavedLine) }
+    }
+
+    func testKeepIsThereAndWorksWhateverTheHealthAndAvailability() throws {
+        let session = DSS.session("gate", access: .read, shared: .byYou, action: .keep)
+        for health in [SharingHealth.ok, .sensitiveListUnreadable, .sharingChoicesUnreadable, .notSaved, .unknown] {
+            for available in [SharingAvailable.yes, .workEgress, .noUplink, .unknown] {
+                let h = hosted(session, health: health, available: available)
+                let keep = try XCTUnwrap(h.controller.actionButton, "Keep is offered (health \(health), available \(available))")
+                XCTAssertEqual(keep.title, AccessCopy.keepButton)
+                XCTAssertTrue(keep.isEnabled, "health \(health), available \(available)")
+
+                keep.performClick(nil)
+
+                XCTAssertEqual(h.transport.sessions, [.init(tag: "gate", action: .keep, gesture: nil)],
+                               "Keep sends at once, with no gesture (health \(health), available \(available))")
+            }
+        }
+    }
+
+    // MARK: The chip's keys
+
+    private final class ActionCounter: NSObject {
+        var count = 0
+        @objc func fire() { count += 1 }
+    }
+
+    func testTheChipPressesOnReturnAndKeypadEnter() {
+        let window = GestureFixtures.offscreenWindow(size: NSSize(width: 300, height: 100))
+        windows.append(window)
+        let chip = AccessChip()
+        chip.frame = NSRect(x: 10, y: 10, width: 140, height: AccessChip.height)
+        window.contentView!.addSubview(chip)
+        chip.apply(DSS.session("gate", access: .read, action: .keep))
+        chip.setFit(.full)
+        let counter = ActionCounter()
+        keepAlive.append(counter)
+        chip.target = counter
+        chip.action = #selector(ActionCounter.fire)
+
+        chip.keyDown(with: GestureFixtures.key(in: window, characters: "\r", keyCode: 36))
+        XCTAssertEqual(counter.count, 1, "Return presses the chip")
+        chip.keyDown(with: GestureFixtures.key(in: window, characters: "\u{3}", keyCode: 76))
+        XCTAssertEqual(counter.count, 2, "keypad Enter presses the chip")
     }
 
     // MARK: The sidebar lock

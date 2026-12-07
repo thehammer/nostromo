@@ -10,6 +10,8 @@ import Combine
 // Mutations (to be run by hand), and the tests that fail for each:
 //   W1 an unknown blocker/mark/send code fails the frame (strict enum decode)  -> testUnknownCodesAndWordsDecodeWithoutFailingTheFrame
 //   W2 an unknown access word opens (anything but mac_only)                    -> testUnknownCodesAndWordsDecodeWithoutFailingTheFrame
+//   W5 one malformed session entry blanks the list or fails the frame            -> testASessionEntryWithoutAReadableTagIsDroppedAndTheOthersStay, testAnEntryThatIsNotAnObjectIsDroppedAndTheOthersStay, testEverySessionEntryBeingUnreadableLeavesTheRestOfTheStateIntact
+//   W6 a dropped entry is not counted (or a good one is)                          -> testASessionEntryWithoutAReadableTagIsDroppedAndTheOthersStay, testTheMixedStateGoldenDecodesEverySession
 //   W3 gesture encoded as null/"" when nil                                      -> testTheSetEncodersWriteExactlyTheDocumentedKeys
 //   W4 misspell a verb's type string                                            -> testTheSetEncodersWriteExactlyTheDocumentedKeys, testTheVerbsAreWrittenOnlyToADaemonThatAdvertisedDeviceSharing
 //   S1 Keep sends a gesture                                                     -> testKeepSendsNoGesture
@@ -88,6 +90,7 @@ final class DeviceSharingStoreTests: XCTestCase {
 
         XCTAssertEqual(s(8).blockers.map(\.code), [.noReasonRecorded])
         XCTAssertEqual(s(8).marks.map(\.code), [.noReasonRecorded])
+        XCTAssertEqual(state.droppedSessions, 0, "every entry of the golden is readable")
     }
 
     func testTheNotOverridableResultGoldenDecodes() throws {
@@ -127,6 +130,61 @@ final class DeviceSharingStoreTests: XCTestCase {
         XCTAssertEqual(a.sendBlockers, [.unknown, .focusSwitchOff])
         XCTAssertEqual(state.sessions[1].blockers, [], "missing lists decode as empty")
         XCTAssertEqual(state.sessions[1].access, .read)
+    }
+
+    // One entry the app cannot read is left out and counted; the other sessions, and everything else in the
+    // frame, are still there.
+
+    func testASessionEntryWithoutAReadableTagIsDroppedAndTheOthersStay() throws {
+        let json = """
+        {"type":"device_sharing_state","state":{
+          "setting":{"share_sessions_with_devices":true,"also_share_remote_shell_sessions":true},
+          "available":"yes","health":"not_saved","uplink_connected":true,
+          "sessions":[{"tag":"a","access":"read","action":"keep"},
+            {"access":"send","action":"keep"},
+            {"tag":5,"access":"read"},
+            {"tag":"c","access":"send","shared":"by_you"}]}}
+        """
+        let state = try decodeFrame(json).state
+
+        XCTAssertEqual(state.sessions.map(\.tag), ["a", "c"], "the two unreadable entries are dropped, the rest kept in order")
+        XCTAssertEqual(state.droppedSessions, 2)
+        XCTAssertEqual(state.sessions[1].shared, .byYou, "a kept entry is intact")
+        XCTAssertEqual(state.setting, SharingSettingWire(share: true, remoteShell: true, unreasoned: false))
+        XCTAssertEqual(state.available, .yes)
+        XCTAssertEqual(state.health, .notSaved)
+        XCTAssertTrue(state.uplinkConnected)
+    }
+
+    func testAnEntryThatIsNotAnObjectIsDroppedAndTheOthersStay() throws {
+        let json = #"{"state":{"setting":{"share_sessions_with_devices":true},"health":"ok","sessions":["oops",{"tag":"a","access":"read"},42,{"tag":"b","access":"mac_only"}]}}"#
+        let state = try decodeFrame(json).state
+
+        XCTAssertEqual(state.sessions.map(\.tag), ["a", "b"])
+        XCTAssertEqual(state.droppedSessions, 2)
+        XCTAssertTrue(state.setting.shareSessionsWithDevices)
+        XCTAssertEqual(state.health, .ok)
+    }
+
+    func testEverySessionEntryBeingUnreadableLeavesTheRestOfTheStateIntact() throws {
+        let json = #"{"state":{"setting":{"share_sessions_with_devices":true},"available":"yes","health":"ok","uplink_connected":true,"sessions":[{"access":"read"},"x"]}}"#
+        let state = try decodeFrame(json).state
+
+        XCTAssertEqual(state.sessions, [])
+        XCTAssertEqual(state.droppedSessions, 2)
+        XCTAssertTrue(state.setting.shareSessionsWithDevices, "the frame did not fail: the setting is still read")
+        XCTAssertEqual(state.available, .yes)
+        XCTAssertTrue(state.uplinkConnected)
+    }
+
+    func testAStoreKeepsTheReadableSessionsOfAFrameWithAnUnreadableOne() throws {
+        let frame = try decodeFrame(#"{"state":{"setting":{},"sessions":[7,{"tag":"a","access":"read","action":"keep"}]}}"#)
+        let transport = DSSTransport()
+        let store = DSS.connectedStore(transport)
+
+        store.handle(.deviceSharingState(frame.state))
+
+        XCTAssertEqual(store.entry(for: "a")?.access, .read, "the readable session still has its chip")
     }
 
     func testUnknownBlockerCodesStillCarryTheirOtherFields() throws {

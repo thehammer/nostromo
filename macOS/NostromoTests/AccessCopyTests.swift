@@ -15,6 +15,9 @@ import XCTest
 //   A8 sharing_unavailable ignores the health                   -> testSharingUnavailableSpeaksTheHealth
 //   A9 an unknown code throws or goes blank                     -> testUnknownCodesSayTheyCannotBeShown, testUnknownResultCodeIsNamedInTheLine
 //   A10 a chip/VoiceOver/confirmation word changes               -> testTheChipAndVoiceOverWords, testTheConfirmationAndSettingsCopyIsExact
+//   A11 a mark code's effect changes, or the confirmation text disagrees with it -> testTheSettingsConfirmationAgreesWithWhatEachMarkCodeDoes
+//   A12 the confirmation says "recovered records" again          -> testTheSettingsConfirmationDoesNotSayRecoveredRecords
+//   A13 the not-saved line shown for another health, or not at all -> testThePopoverSaysTheLastChangeWasNotSavedOnlyForNotSaved
 final class AccessCopyTests: XCTestCase {
 
     private let now = DSS.now
@@ -297,16 +300,111 @@ final class AccessCopyTests: XCTestCase {
         XCTAssertEqual(AccessCopy.unreasonedLine, "Older marks with no recorded reason are also shared (set in this Mac's config).")
         XCTAssertEqual(AccessCopy.confirmSettingTitle, "Share sessions with your devices?")
         XCTAssertEqual(AccessCopy.confirmSettingBody,
-                       "This opens every session on this Mac that is marked sensitive for one of these reasons: started from a Teri work item, seeded with context, recovered records, or text from another kept session. It does not open sessions that showed remote-shell output, Fred, Teri, Huey, Mother, Perri, protected repositories, or sessions you keep on this Mac.")
+                       "This opens sessions that are marked only for a Teri work item, for seeded context, or because they were resumed from or got text from a session with such a reason. It does not open sessions that showed remote-shell output, sessions with no recorded reason (including after a lost record), sessions in protected repositories, the built-in focuses, or sessions you chose to keep on this Mac.")
         XCTAssertEqual(AccessCopy.turnOn, "Turn On")
         XCTAssertEqual(AccessCopy.confirmSubTitle, "Also share sessions with production shell output?")
         XCTAssertEqual(AccessCopy.confirmSubBody,
-                       "Their recent history can include output from production shells. Secrets, SSNs and dates of birth are masked; names and record numbers are not.")
+                       "Production shell output may be in those sessions, including their recent history (up to the last 20 turns). Secrets, SSNs and dates of birth are masked; names and record numbers are not.")
+        XCTAssertEqual(AccessCopy.notSavedLine, "The last change was not saved. What is shown is what Nostromo is doing now.")
         XCTAssertEqual(AccessCopy.shareThem, "Share Them")
         XCTAssertEqual(AccessCopy.needsNewerDaemon, "Needs a newer Nostromo daemon")
         XCTAssertEqual(AccessCopy.daemonNotConnected, "Daemon not connected")
         XCTAssertEqual(AccessCopy.workEgressLine, "This Mac sends only metadata to Tokyo, so devices can't open its sessions.")
         XCTAssertEqual(AccessCopy.noPrimaryLine, "This Mac isn't connected to a primary.")
+    }
+
+    // MARK: What turning the setting on does, per mark code
+
+    /// What the setting does to a session marked for `code`, and the words the confirmation uses for it. An
+    /// exhaustive switch with no default: a new code does not compile here until someone decides.
+    private func expectedEffect(_ code: SharingMarkCode) -> (effect: AccessCopy.SettingEffect, words: String?) {
+        switch code {
+        case .workItem:         return (.opens, "Teri work item")
+        case .seeded:           return (.opens, "seeded context")
+        case .propagated:       return (.opens, "got text")
+        case .resumedSensitive: return (.opens, "resumed")
+        case .remoteShell:      return (.held, "remote-shell output")
+        case .noReasonRecorded: return (.held, "no recorded reason")
+        case .recordRecovery:   return (.held, "lost record")
+        case .restricted:       return (.held, "protected repositories")
+        case .builtInAgent:     return (.held, "built-in focuses")
+        case .unknown:          return (.held, nil)   // a reason this app does not know stays on this Mac
+        }
+    }
+
+    /// The confirmation's two halves: what it opens, and what it does not.
+    private func settingBodyParts(_ body: String) -> (opens: String, held: String)? {
+        let parts = body.components(separatedBy: "It does not open ")
+        guard parts.count == 2 else { return nil }
+        return (parts[0], parts[1])
+    }
+
+    func testTheSettingsConfirmationAgreesWithWhatEachMarkCodeDoes() throws {
+        let parts = try XCTUnwrap(settingBodyParts(AccessCopy.confirmSettingBody),
+                                  "the text has an opens part and an \"It does not open\" part")
+        for code in SharingMarkCode.allCases {
+            let expected = expectedEffect(code)
+            XCTAssertEqual(AccessCopy.settingEffect(code), expected.effect, "\(code): what the setting does")
+            guard let words = expected.words else { continue }
+            switch expected.effect {
+            case .opens:
+                XCTAssertTrue(parts.opens.contains(words), "\(code) is opened, so the opening part says \"\(words)\"")
+                XCTAssertFalse(parts.held.contains(words), "\(code) is opened, so the held part does not say \"\(words)\"")
+            case .held:
+                XCTAssertTrue(parts.held.contains(words), "\(code) stays on this Mac, so the held part says \"\(words)\"")
+                XCTAssertFalse(parts.opens.contains(words), "\(code) stays on this Mac, so the opening part does not say \"\(words)\"")
+            }
+        }
+        XCTAssertTrue(parts.held.contains("keep on this Mac"), "sessions the person keeps on this Mac stay there")
+    }
+
+    func testTheSettingsConfirmationClassifiesExactlyTheseCodes() {
+        // The table, exactly: a new code is a decision, taken here and in the confirmation's words.
+        let opened = SharingMarkCode.allCases.filter { AccessCopy.settingEffect($0) == .opens }
+        XCTAssertEqual(Set(opened.map(\.rawValue)), ["work_item", "seeded", "propagated", "resumed_sensitive"])
+        let held = SharingMarkCode.allCases.filter { AccessCopy.settingEffect($0) == .held }
+        XCTAssertEqual(Set(held.map(\.rawValue)),
+                       ["remote_shell", "no_reason_recorded", "record_recovery", "restricted", "built_in_agent", "unknown"])
+        XCTAssertEqual(opened.count + held.count, SharingMarkCode.allCases.count)
+    }
+
+    func testTheSettingsConfirmationDoesNotSayRecoveredRecords() {
+        XCTAssertFalse(AccessCopy.confirmSettingBody.localizedCaseInsensitiveContains("recovered records"))
+        XCTAssertFalse(AccessCopy.confirmSettingBodyWithShell.localizedCaseInsensitiveContains("recovered records"))
+    }
+
+    func testTheTextWhenTheRemoteShellOptionIsOnNamesProductionShellsAndKeepsTheRestOfTheClosedList() throws {
+        let text = AccessCopy.confirmSettingBodyWithShell
+        XCTAssertTrue(text.contains("production shell"))
+        XCTAssertFalse(text.contains("It does not open sessions that showed remote-shell output"))
+        let parts = try XCTUnwrap(settingBodyParts(text), "it still has an \"It does not open\" part")
+        XCTAssertTrue(parts.held.contains("no recorded reason"))
+        XCTAssertTrue(parts.held.contains("protected repositories"))
+        XCTAssertTrue(parts.held.contains("built-in focuses"))
+        XCTAssertTrue(parts.held.contains("keep on this Mac"))
+    }
+
+    // MARK: The not-saved line
+
+    func testThePopoverSaysTheLastChangeWasNotSavedOnlyForNotSaved() {
+        let session = DSS.session("gate", access: .read, shared: .byDefault, action: .keep)
+        let ok = AccessCopy.popoverLines(session, presence: ["iPhone"], uplinkConnected: false, health: .ok, now: now, calendar: cal)
+        XCTAssertFalse(ok.contains(AccessCopy.notSavedLine))
+        for health in [SharingHealth.sensitiveListUnreadable, .sharingChoicesUnreadable, .unknown] {
+            XCTAssertEqual(AccessCopy.popoverLines(session, presence: ["iPhone"], uplinkConnected: false, health: health, now: now, calendar: cal),
+                           ok, "health \(health) adds no line to the popover")
+        }
+        let notSaved = AccessCopy.popoverLines(session, presence: ["iPhone"], uplinkConnected: false, health: .notSaved, now: now, calendar: cal)
+        XCTAssertEqual(notSaved, ok + [AccessCopy.notSavedLine], "one line, after the others")
+        XCTAssertEqual(notSaved.filter { $0 == AccessCopy.notSavedLine }.count, 1)
+    }
+
+    func testTheNotSavedLineShowsForAKeptSessionToo() {
+        let kept = DSS.session("gate", access: .macOnly, action: .share, blockers: [.init(code: .keptByYou)])
+        XCTAssertTrue(AccessCopy.popoverLines(kept, presence: [], uplinkConnected: true, health: .notSaved, now: now, calendar: cal)
+            .contains(AccessCopy.notSavedLine))
+        XCTAssertFalse(AccessCopy.popoverLines(kept, presence: [], uplinkConnected: true, now: now, calendar: cal)
+            .contains(AccessCopy.notSavedLine), "health defaults to ok")
     }
 
     // MARK: Settings disabled reasons

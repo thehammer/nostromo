@@ -186,7 +186,11 @@ The Mac app shows the daemon's `device_sharing_state` and changes it with a pers
     `remote_shell_following`, or `from_remote_shell`).
 - **Settings ▸ Devices.** "Share sessions with my devices" and the indented "Also share sessions that have shown
   remote-shell output". Turning either on goes through the gate and an inline confirmation (the checkbox stays off
-  until the daemon's state says on); turning one off sends at once. The checkboxes always show the daemon's state.
+  until the daemon's state says on); turning one off sends at once, in every state except "no feature" and "not
+  connected". Each confirmation's button acts only for a single click after the confirmation has been on screen for
+  0.6 s (a double-click on the checkbox cannot confirm it). Turn On always sends the remote-shell option off, and
+  turning the main setting off sends it off too; the option is turned on only by its own checkbox and confirmation.
+  The checkboxes always show the daemon's state.
   `also_share_unreasoned_marks` stays config-only and is shown read-only.
 - **Sidebar.** Rows whose session is `mac_only` show a small `lock.laptopcomputer` ("Kept on this Mac" for
   VoiceOver). Built-ins have no entry, so no chip and no lock.

@@ -16,6 +16,9 @@ final class AccessPopoverController: NSViewController {
     private let presence: () -> [String]
     private let gate: SharingGate
     private let now: () -> Date
+    private let calendar: Calendar
+    /// When the confirmation went on screen (the gate's clock): its Share is armed only after a short delay.
+    private var confirmShownAt: TimeInterval?
     private let stack = NSStackView()
     private var subscriptions: Set<AnyCancellable> = []
 
@@ -38,7 +41,8 @@ final class AccessPopoverController: NSViewController {
 
     init(tag: String, store: DeviceSharingStore, presence: @escaping () -> [String],
          presenceChanges: AnyPublisher<Void, Never> = Empty().eraseToAnyPublisher(), gate: SharingGate = SharingGate(),
-         now: @escaping () -> Date = Date.init) {
+         now: @escaping () -> Date = Date.init, calendar: Calendar = .current) {
+        self.calendar = calendar
         self.presenceChanges = presenceChanges
         self.tag = tag
         self.store = store
@@ -97,7 +101,7 @@ final class AccessPopoverController: NSViewController {
             buildConfirmation(session)
         } else {
             lineTexts = AccessCopy.popoverLines(session, presence: presence(), uplinkConnected: store.state?.uplinkConnected ?? true,
-                                                now: now())
+                                                health: store.state?.health ?? .ok, now: now(), calendar: calendar)
             for (index, text) in lineTexts.enumerated() { add(line: text, headline: index == 0) }
             buildAction(session)
         }
@@ -157,12 +161,18 @@ final class AccessPopoverController: NSViewController {
         share.bezelStyle = .rounded
         share.target = self
         share.action = #selector(confirmSharePressed(_:))
-        let row = NSStackView(views: [cancel, share])
+        // Cancel on the leading side, Share on the trailing side: Share never sits where the button that
+        // opened this confirmation was, so the second click of a double-click cannot land on it.
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        let row = NSStackView(views: [cancel, spacer, share])
         row.orientation = .horizontal
         row.spacing = 8
+        row.translatesAutoresizingMaskIntoConstraints = false
         cancelButton = cancel
         confirmShareButton = share
         stack.addArrangedSubview(row)
+        row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         if let notice = store.sessionNotices[tag] {
             noticeText = notice
             add(line: notice)
@@ -179,6 +189,7 @@ final class AccessPopoverController: NSViewController {
     @objc func sharePressed(_ sender: PersonPressButton) {
         guard gate.permit(button: sender) != nil else { return }
         isConfirming = true
+        confirmShownAt = gate.now()
         rebuild()
     }
 
@@ -188,9 +199,10 @@ final class AccessPopoverController: NSViewController {
     }
 
     /// The confirmation's Share: sends `session_sharing_set share` with the person's gesture. A refusal
-    /// sends nothing.
+    /// sends nothing: a press by anything but a person, part of a multi-click, or before the confirmation
+    /// has been on screen for `SharingGate.armDelay`.
     @objc func confirmSharePressed(_ sender: PersonPressButton) {
-        guard let gesture = gate.permit(button: sender) else { return }
+        guard let gesture = gate.permitConfirmation(button: sender, shownAt: confirmShownAt) else { return }
         store.share(tag: tag, gesture: gesture)
         isConfirming = false
         rebuild()

@@ -47,6 +47,18 @@ final class DSSTransport: DeviceSharingTransport {
     }
 }
 
+/// A clock turned by hand, on `NSEvent.timestamp`'s scale (seconds since boot). It is both what the gate reads
+/// (freshness of an event, how long a confirmation has been on screen) and the stamp of the events a test
+/// builds with it, so "a fresh click, 0.7 s later" is `clock.advance(0.7)` and then a new event from the clock.
+final class DSSClock {
+    private(set) var now: TimeInterval = ProcessInfo.processInfo.systemUptime
+
+    func advance(_ seconds: TimeInterval) { now += seconds }
+
+    /// Far enough on for a confirmation's button to be armed.
+    func passArmDelay() { advance(SharingGate.armDelay + 0.1) }
+}
+
 enum DSS {
 
     // MARK: Time (a fixed calendar and clock)
@@ -104,24 +116,39 @@ enum DSS {
 
     // MARK: Gate seams and events
 
-    static func gate(voiceOver: Bool = false, allowsSynthetic: Bool = false, now: (() -> TimeInterval)? = nil) -> SharingGate {
+    static func gate(voiceOver: Bool = false, allowsSynthetic: Bool = false, now: (() -> TimeInterval)? = nil,
+                     clock: DSSClock? = nil) -> SharingGate {
         var gate = SharingGate(voiceOverEnabled: { voiceOver }, allowsSynthetic: { allowsSynthetic })
         if let now { gate.now = now }
+        if let clock { gate.now = { clock.now } }
         return gate
     }
 
-    /// A fresh left-mouse-up in `window`, the event behind a person's click.
-    static func click(in window: NSWindow) -> NSEvent { GestureFixtures.mouse(.leftMouseUp, in: window) }
+    /// A left-mouse-up in `window`, the event behind a person's click: fresh on the real clock, or stamped
+    /// with `clock` (use the same clock the gate reads). `clickCount` 2 is the second click of a double-click.
+    static func click(in window: NSWindow, clickCount: Int = 1, clock: DSSClock? = nil) -> NSEvent {
+        GestureFixtures.mouse(.leftMouseUp, in: window,
+                              timestamp: clock?.now ?? ProcessInfo.processInfo.systemUptime, clickCount: clickCount)
+    }
 
     /// Space, pressed in `window`.
-    static func space(in window: NSWindow) -> NSEvent {
-        GestureFixtures.key(in: window, characters: " ", keyCode: 49)
+    static func space(in window: NSWindow, clock: DSSClock? = nil) -> NSEvent {
+        GestureFixtures.key(in: window, characters: " ", keyCode: 49,
+                            timestamp: clock?.now ?? ProcessInfo.processInfo.systemUptime)
     }
 
     /// Press `button` the way a person's mouse does: its action runs with a real event behind it.
-    static func humanClick(_ button: PersonPressButton, in window: NSWindow) {
-        button.whileHandling(click(in: window)) { button.performClick(nil) }
+    static func humanClick(_ button: PersonPressButton, in window: NSWindow, clickCount: Int = 1, clock: DSSClock? = nil) {
+        button.whileHandling(click(in: window, clickCount: clickCount, clock: clock)) { button.performClick(nil) }
     }
+
+    /// Press `button` with Space.
+    static func humanSpace(_ button: PersonPressButton, in window: NSWindow, clock: DSSClock? = nil) {
+        button.whileHandling(space(in: window, clock: clock)) { button.performClick(nil) }
+    }
+
+    /// `view`'s frame in its window's coordinates.
+    static func windowFrame(_ view: NSView) -> NSRect { view.convert(view.bounds, to: nil) }
 
     // MARK: Hosting and waiting
 

@@ -20,6 +20,8 @@ import AppKit
 //   G7 gesture mapping wrong (key sent as click, AX as click)                -> testARealKeyIsAKeyGesture, testAnAccessibilityPressWithVoiceOverOnIsAVoiceoverGesture
 //   G8 stale event accepted                                                  -> testAStaleEventIsRefused
 //   G9 confirmation sends the wrong gesture                                  -> testAPersonsClickOnTheConfirmationsShareSendsShareWithClick
+//   G10 a confirmation's button acts before SharingGate.armDelay has passed  -> testAConfirmationsButtonActsOnlyAfterTheArmDelay, testAPressBeforeTheArmDelaySendsNothing (AccessChipTests)
+//   G11 a multi-click confirms                                               -> testAMultiClickNeverConfirms, testADoubleClickOnTheConfirmationsShareSendsNothing (AccessChipTests)
 final class SharingGateTests: MouseQueueTestCase {
 
     private var windows: [NSWindow] = []
@@ -95,6 +97,65 @@ final class SharingGateTests: MouseQueueTestCase {
         XCTAssertNil(permit(moved, window: window))
     }
 
+    // MARK: A confirmation's arming
+
+    /// What `permitConfirmation` says for `event` on a button whose confirmation went on screen at `shownAt`,
+    /// with the gate's clock at `now`.
+    private func confirmation(_ event: (NSWindow) -> NSEvent?, shownAt: TimeInterval?, now: TimeInterval,
+                              voiceOver: Bool = false) -> SharingGesture? {
+        let window = makeWindow()
+        let button = PersonPressButton(frame: NSRect(x: 10, y: 10, width: 120, height: 30))
+        window.contentView!.addSubview(button)
+        var gesture: SharingGesture?
+        let target = ActionRecorder {
+            gesture = DSS.gate(voiceOver: voiceOver, now: { now }).permitConfirmation(button: button, shownAt: shownAt)
+        }
+        button.target = target
+        button.action = #selector(ActionRecorder.fire)
+        withExtendedLifetime(target) {
+            if let press = event(window) {
+                button.whileHandling(press) { button.performClick(nil) }
+            } else {
+                _ = button.accessibilityPerformPress()
+            }
+        }
+        return gesture
+    }
+
+    func testAConfirmationsButtonActsOnlyAfterTheArmDelay() {
+        let shown: TimeInterval = 1000
+        func clickAt(_ now: TimeInterval) -> SharingGesture? {
+            confirmation({ GestureFixtures.mouse(.leftMouseUp, in: $0, timestamp: now) }, shownAt: shown, now: now)
+        }
+        XCTAssertNil(clickAt(shown), "a press the moment the confirmation appears is not a decision")
+        XCTAssertNil(clickAt(shown + SharingGate.armDelay - 0.05), "nor one just before it is armed")
+        XCTAssertEqual(clickAt(shown + SharingGate.armDelay + 0.05), .click, "after the delay a single click confirms")
+        XCTAssertEqual(SharingGate.armDelay, 0.6, accuracy: 0.0001)
+    }
+
+    func testAMultiClickNeverConfirms() {
+        let shown: TimeInterval = 1000
+        let late = shown + 5
+        XCTAssertNil(confirmation({ GestureFixtures.mouse(.leftMouseUp, in: $0, timestamp: late, clickCount: 2) },
+                                  shownAt: shown, now: late), "the second click of a double-click, long after the delay")
+        XCTAssertNil(confirmation({ GestureFixtures.mouse(.leftMouseDown, in: $0, timestamp: late, clickCount: 3) },
+                                  shownAt: shown, now: late), "a triple-click")
+    }
+
+    func testAKeyAndAVoiceOverPressConfirmAfterTheDelay() {
+        let shown: TimeInterval = 1000
+        let late = shown + 1
+        XCTAssertEqual(confirmation({ GestureFixtures.key(in: $0, characters: " ", keyCode: 49, timestamp: late) },
+                                    shownAt: shown, now: late), .key)
+        XCTAssertEqual(confirmation({ _ in nil }, shownAt: shown, now: late, voiceOver: true), .voiceover)
+        XCTAssertNil(confirmation({ _ in nil }, shownAt: shown, now: shown, voiceOver: true), "VoiceOver waits for the delay too")
+    }
+
+    func testAConfirmationThatWasNeverShownNeverActs() {
+        let now: TimeInterval = 1000
+        XCTAssertNil(confirmation({ GestureFixtures.mouse(.leftMouseUp, in: $0, timestamp: now) }, shownAt: nil, now: now))
+    }
+
     // MARK: PersonPressButton through the gate
 
     func testAPersonPressButtonHandsTheGateItsRealEventAndNothingForAnAccessibilityPress() {
@@ -119,16 +180,24 @@ final class SharingGateTests: MouseQueueTestCase {
         let transport: DSSTransport
         let store: DeviceSharingStore
         let window: NSWindow
+        let clock: DSSClock
+
+        /// A person's click on `button` now.
+        func click(_ button: PersonPressButton) { DSS.humanClick(button, in: window, clock: clock) }
+        /// The confirmation's button has been on screen long enough to act.
+        func armConfirmation() { clock.passArmDelay() }
     }
 
     private func makeRig(_ session: SessionSharingWire, voiceOver: Bool = false) -> Rig {
         let window = makeWindow()
         let transport = DSSTransport()
         let store = DSS.connectedStore(transport, state: DSS.state([session]))
+        let clock = DSSClock()
         let controller = AccessPopoverController(tag: session.tag, store: store, presence: { [] },
-                                                 gate: DSS.gate(voiceOver: voiceOver), now: { DSS.now })
+                                                 gate: DSS.gate(voiceOver: voiceOver, clock: clock), now: { DSS.now },
+                                                 calendar: DSS.calendar)
         DSS.host(controller.view, in: window)
-        return Rig(controller: controller, transport: transport, store: store, window: window)
+        return Rig(controller: controller, transport: transport, store: store, window: window, clock: clock)
     }
 
     private let shareable = DSS.session("gate", access: .macOnly, action: .share, blockers: [.init(code: .keptByYou)])
@@ -137,7 +206,7 @@ final class SharingGateTests: MouseQueueTestCase {
         let rig = makeRig(shareable)
         XCTAssertTrue(rig.controller.actionButton is PersonPressButton, "Share with My Devices... must see the real event")
         let share = try XCTUnwrap(rig.controller.actionButton as? PersonPressButton)
-        DSS.humanClick(share, in: rig.window)
+        rig.click(share)
         XCTAssertTrue(rig.controller.confirmShareButton is PersonPressButton, "the confirmation's Share must see the real event")
     }
 
@@ -146,7 +215,7 @@ final class SharingGateTests: MouseQueueTestCase {
         let share = try XCTUnwrap(rig.controller.actionButton as? PersonPressButton)
         XCTAssertEqual(share.title, "Share with My Devices\u{2026}")
 
-        DSS.humanClick(share, in: rig.window)
+        rig.click(share)
 
         XCTAssertTrue(rig.controller.isConfirming)
         XCTAssertTrue(rig.transport.sentNothingButGets, "opening the confirmation sends nothing")
@@ -157,7 +226,7 @@ final class SharingGateTests: MouseQueueTestCase {
     func testASyntheticClickOnShareDoesNothing() throws {
         let rig = makeRig(shareable)
         let share = try XCTUnwrap(rig.controller.actionButton as? PersonPressButton)
-        let synthetic = try GestureFixtures.marked(DSS.click(in: rig.window))
+        let synthetic = try GestureFixtures.marked(DSS.click(in: rig.window, clock: rig.clock))
 
         share.whileHandling(synthetic) { share.performClick(nil) }
 
@@ -187,11 +256,12 @@ final class SharingGateTests: MouseQueueTestCase {
 
     func testAPersonsClickOnTheConfirmationsShareSendsShareWithClick() throws {
         let rig = makeRig(shareable)
-        DSS.humanClick(try XCTUnwrap(rig.controller.actionButton as? PersonPressButton), in: rig.window)
+        rig.click(try XCTUnwrap(rig.controller.actionButton as? PersonPressButton))
         let confirm = try XCTUnwrap(rig.controller.confirmShareButton)
         XCTAssertEqual(confirm.title, "Share")
 
-        DSS.humanClick(confirm, in: rig.window)
+        rig.armConfirmation()
+        rig.click(confirm)
 
         XCTAssertEqual(rig.transport.sessions, [.init(tag: "gate", action: .share, gesture: .click)])
         XCTAssertFalse(rig.controller.isConfirming)
@@ -199,18 +269,20 @@ final class SharingGateTests: MouseQueueTestCase {
 
     func testAKeyPressOnTheConfirmationsShareSendsShareWithKey() throws {
         let rig = makeRig(shareable)
-        DSS.humanClick(try XCTUnwrap(rig.controller.actionButton as? PersonPressButton), in: rig.window)
+        rig.click(try XCTUnwrap(rig.controller.actionButton as? PersonPressButton))
         let confirm = try XCTUnwrap(rig.controller.confirmShareButton)
 
-        confirm.whileHandling(DSS.space(in: rig.window)) { confirm.performClick(nil) }
+        rig.armConfirmation()
+        confirm.whileHandling(DSS.space(in: rig.window, clock: rig.clock)) { confirm.performClick(nil) }
 
         XCTAssertEqual(rig.transport.sessions, [.init(tag: "gate", action: .share, gesture: .key)])
     }
 
     func testAnAccessibilityPressOnTheConfirmationsShareWithVoiceOverOffSendsNothing() throws {
         let rig = makeRig(shareable, voiceOver: false)
-        DSS.humanClick(try XCTUnwrap(rig.controller.actionButton as? PersonPressButton), in: rig.window)
+        rig.click(try XCTUnwrap(rig.controller.actionButton as? PersonPressButton))
         let confirm = try XCTUnwrap(rig.controller.confirmShareButton)
+        rig.armConfirmation()
 
         XCTAssertTrue(confirm.accessibilityPerformPress())
 
@@ -222,6 +294,7 @@ final class SharingGateTests: MouseQueueTestCase {
         let rig = makeRig(shareable, voiceOver: true)
         _ = try XCTUnwrap(rig.controller.actionButton as? PersonPressButton).accessibilityPerformPress()
         let confirm = try XCTUnwrap(rig.controller.confirmShareButton)
+        rig.armConfirmation()
 
         XCTAssertTrue(confirm.accessibilityPerformPress())
 
@@ -230,9 +303,10 @@ final class SharingGateTests: MouseQueueTestCase {
 
     func testASyntheticClickOnTheConfirmationsShareSendsNothing() throws {
         let rig = makeRig(shareable)
-        DSS.humanClick(try XCTUnwrap(rig.controller.actionButton as? PersonPressButton), in: rig.window)
+        rig.click(try XCTUnwrap(rig.controller.actionButton as? PersonPressButton))
         let confirm = try XCTUnwrap(rig.controller.confirmShareButton)
-        let synthetic = try GestureFixtures.marked(DSS.click(in: rig.window))
+        rig.armConfirmation()
+        let synthetic = try GestureFixtures.marked(DSS.click(in: rig.window, clock: rig.clock))
 
         confirm.whileHandling(synthetic) { confirm.performClick(nil) }
 
@@ -241,7 +315,7 @@ final class SharingGateTests: MouseQueueTestCase {
 
     func testCancelLeavesTheConfirmationAndSendsNothing() throws {
         let rig = makeRig(shareable)
-        DSS.humanClick(try XCTUnwrap(rig.controller.actionButton as? PersonPressButton), in: rig.window)
+        rig.click(try XCTUnwrap(rig.controller.actionButton as? PersonPressButton))
         let cancel = try XCTUnwrap(rig.controller.cancelButton)
 
         cancel.performClick(nil)
@@ -266,7 +340,7 @@ final class SharingGateTests: MouseQueueTestCase {
     func testTheConfirmationClosesWhenTheDaemonStopsOfferingShare() throws {
         // The daemon takes the Share offer away while the confirmation is open: it closes by itself.
         let rig = makeRig(shareable)
-        DSS.humanClick(try XCTUnwrap(rig.controller.actionButton as? PersonPressButton), in: rig.window)
+        rig.click(try XCTUnwrap(rig.controller.actionButton as? PersonPressButton))
         XCTAssertTrue(rig.controller.isConfirming, "precondition")
 
         DSS.push(DSS.state([DSS.session("gate", access: .macOnly, action: .none)]), to: rig.store)
