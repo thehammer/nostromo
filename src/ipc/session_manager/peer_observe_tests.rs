@@ -484,6 +484,7 @@ impl Drop for HomeGuard {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn a_resumed_session_whose_stored_transcript_holds_peer_messages_hears_nothing() {
     let _env = super::tests::CLAUDE_BIN_ENV_LOCK
         .lock()

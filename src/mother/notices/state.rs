@@ -556,6 +556,7 @@ struct Unconfirmed {
 
 impl State {
     /// State over a loaded `store`; `existed` is whether its file did.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         store: Store,
         existed: bool,

@@ -58,7 +58,7 @@ impl Rig {
     }
 
     /// `to` received a message (a fresh id) from no focus.
-    fn from_outside(&self, to: &str) {
+    fn send_from_outside(&self, to: &str) {
         self.receives(to, receipt(None, Some(&fresh_id()), true));
         self.advance(SEC);
     }
@@ -589,10 +589,10 @@ fn outside_messages_never_trip() {
     let r = Rig::with_peer_messages();
 
     for _ in 0..40 {
-        r.from_outside("b");
+        r.send_from_outside("b");
     }
     for _ in 0..40 {
-        r.from_outside("a");
+        r.send_from_outside("a");
     }
     // b answers a a few times, well short of a loop, and a never answers.
     for _ in 0..(EACH_WAY + 2) {
@@ -610,9 +610,9 @@ fn outside_messages_do_not_count_toward_a_real_exchange() {
     let r = Rig::with_peer_messages();
     for _ in 0..(EACH_WAY - 1) {
         r.sends("a", "b");
-        r.from_outside("b");
+        r.send_from_outside("b");
         r.sends("b", "a");
-        r.from_outside("a");
+        r.send_from_outside("a");
     }
     r.tick();
     assert!(r.suspected().is_empty(), "{:?}", r.suspected());
@@ -732,7 +732,7 @@ fn nothing_of_a_peer_messages_text_reaches_the_store_the_audit_or_the_event() {
     r.receives("b", receipt(Some(canary), Some(id), true));
     r.receives(canary, receipt(Some("a"), Some(id), true));
     r.receives("b", receipt(Some("a"), Some(id), true));
-    r.from_outside("b");
+    r.send_from_outside("b");
     r.ping_pong("a", "b", EACH_WAY);
     r.force_store_write();
 
