@@ -348,8 +348,10 @@ fn stdin_frames(fake_dir: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// Everything the fake CLI read on stdin as user messages' text, in order.
-fn user_texts(fake_dir: &Path) -> Vec<String> {
+/// Everything the fake CLI read on stdin as user messages' text, in order,
+/// exactly as written: a device's message has the daemon's `<nostromo-note>`
+/// (the "Sent from" line) in front of it.
+fn raw_user_texts(fake_dir: &Path) -> Vec<String> {
     stdin_frames(fake_dir)
         .into_iter()
         .filter(|f| f["type"] == "user")
@@ -359,6 +361,14 @@ fn user_texts(fake_dir: &Path) -> Vec<String> {
                 .unwrap_or_else(|| panic!("a user frame that is not plain text: {f}"))
                 .to_string()
         })
+        .collect()
+}
+
+/// [`raw_user_texts`] with the daemon's note removed: what the sender typed.
+fn user_texts(fake_dir: &Path) -> Vec<String> {
+    raw_user_texts(fake_dir)
+        .iter()
+        .map(|t| nostromo::ipc::stream_json::strip_nostromo_note(t).to_string())
         .collect()
 }
 
@@ -1765,6 +1775,12 @@ async fn a_card_question_is_answered_as_a_labelled_device_message() {
         user_texts(&w.fake).iter().any(|t| t == "SQLite")
     })
     .await;
+    // The agent was told which device answered, in the note in front of it.
+    assert!(
+        raw_user_texts(&w.fake).contains(&format!("<nostromo-note>Sent from iPhone \"Rivera iPhone\" (a paired device). This is the operator; a device has a small screen and cannot run Mac-only actions.</nostromo-note>\n\nSQLite")),
+        "{:?}",
+        raw_user_texts(&w.fake)
+    );
     // The turn it started is labelled with the phone.
     let turns = w.snapshot().await;
     let labelled = turns

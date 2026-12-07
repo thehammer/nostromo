@@ -31,8 +31,8 @@ use std::collections::VecDeque;
 use super::merge;
 use super::queue::EntryKind;
 use super::turn_note_tests::{
-    contents, device_message, eventually, frames_read, note_block, recording_stub, session,
-    spawn_stub, turn_runs, wait_for_contents, Offer, Reap,
+    contents, eventually, frames_read, note_block, recording_stub, session, spawn_stub, turn_runs,
+    wait_for_contents, Offer, Reap,
 };
 use super::*;
 use crate::ipc::auth_failure::{AuthSignal, TurnAuthOutcome};

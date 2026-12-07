@@ -418,11 +418,9 @@ mod tests {
     fn a_device_prompts_source_line_is_never_the_conversations_title() {
         // What the CLI stored for a message a paired device sent: the daemon's
         // note (the source line first), then the device's own text.
-        let device = format!(
-            "<nostromo-note>Sent from iPhone \"Hammer's iPhone\" (a paired device). \
+        let device = "<nostromo-note>Sent from iPhone \"Hammer's iPhone\" (a paired device). \
              This is the operator; a device has a small screen and cannot run Mac-only \
-             actions.</nostromo-note>\n\nAdd the picker"
-        );
+             actions.</nostromo-note>\n\nAdd the picker";
         let s = line(serde_json::json!({"type":"user","message":{"content":device}}))
             + &line(serde_json::json!({"type":"user","message":{"content":"and the tests"}}));
 

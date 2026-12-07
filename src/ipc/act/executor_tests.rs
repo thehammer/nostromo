@@ -1216,11 +1216,12 @@ async fn a_message_reaches_the_session_with_a_line_saying_which_device_sent_it()
     .await;
     assert_eq!(
         written_frames(&r.session_stdin),
-        [format!(
+        [
             "<nostromo-note>Sent from iPhone \"Hammer's iPhone\" (a paired device). \
              This is the operator; a device has a small screen and cannot run Mac-only \
              actions.</nostromo-note>\n\nhello from the phone"
-        )],
+                .to_string()
+        ],
         "the name and kind are the Mac's record of the device, not the frame's"
     );
 }
