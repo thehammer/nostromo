@@ -190,9 +190,11 @@ final class ApprovalStore {
         case .snapshot(let requests):
             replaceAll(with: requests)
         case .resolved(let frame):
+            // The name is taken once, as the request ends (an unknown request's note is dropped with it).
+            let device = ApprovalDeviceAnswers.shared.take(frame.requestId)
             // The first ending stands: a second frame for a request that already ended says nothing new.
             if let entry = entries[frame.requestId] {
-                endWait(of: entry.request, outcome: frame.outcome, atMs: frame.atMs)
+                endWait(of: entry.request, outcome: frame.outcome, atMs: frame.atMs, device: device)
             } else if frame.outcome == "allowed_by_session_rule", let toolUseId = frame.toolUseId {
                 // A call a session rule allowed was never shown, so no request is known for it: its row still says so.
                 // Only these outcomes: any other ending of an unknown request changes nothing.
@@ -200,12 +202,11 @@ final class ApprovalStore {
             } else if frame.outcome == "allowed_by_your_rule", let toolUseId = frame.toolUseId {
                 setStatus(.allowedByYourRule, toolUseId: toolUseId, tag: frame.tag)
             }
-            // A device can only ever answer a QUESTION (D2: no approval verb exists), and the daemon sets `by_device`
-            // on that path alone. Defence in depth: for any other request the name is dropped, so a tool-permission
-            // request never reads "Answered from <device>".
+            // A device can answer a question, Allow once a tool request, or Deny it, and the daemon sets
+            // `by_device` on those paths alone. Defence in depth: any other outcome drops the name, so a
+            // session or persisted rule never reads as a device's doing.
             let isQuestion = entries[frame.requestId]?.request.toolName == ApprovalKinds.askUserQuestionTool
-            let device = ApprovalDeviceAnswers.shared.take(frame.requestId)
-            end(frame.requestId, text: (isQuestion ? device.map(ApprovalDeviceText.answeredFrom) : nil)
+            end(frame.requestId, text: Self.deviceOutcomeText(frame, device: device, isQuestion: isQuestion)
                 ?? Self.outcomeText(frame.outcome))
         case .preview(let frame):
             setPreview(frame)
@@ -522,8 +523,23 @@ final class ApprovalStore {
         }
     }
 
-    /// What the card says when an answer arrives after the request ended.
-    static func alreadyResolvedText(outcome: String?) -> String {
+    /// What the card says when a device answered: "Allowed from <device> · <time>", "Denied from …", or for a
+    /// question "Answered from <device>". Nil when there is no device name or the outcome is not one a device
+    /// can produce.
+    static func deviceOutcomeText(_ frame: ApprovalResolvedFrame, device: String?, isQuestion: Bool) -> String? {
+        guard let device, !device.isEmpty else { return nil }
+        if isQuestion { return ApprovalDeviceText.answeredFrom(device) }
+        switch frame.outcome {
+        case "allowed_once": return ApprovalDeviceText.allowedFrom(device: device, atMs: frame.atMs)
+        case "denied": return ApprovalDeviceText.deniedFrom(device: device, atMs: frame.atMs)
+        default: return nil
+        }
+    }
+
+    /// What the card says when an answer arrives after the request ended. `device`: who answered, when a
+    /// device did ("the other side says who answered").
+    static func alreadyResolvedText(outcome: String?, device: String? = nil) -> String {
+        if let device, let text = ApprovalDeviceText.alreadyFrom(outcome: outcome, device: device) { return text }
         switch outcome {
         case "timed_out": return "Already denied (timed out)"
         case "denied", "denied_and_stopped": return "Already denied"
@@ -555,10 +571,11 @@ final class ApprovalStore {
 
     /// The request ended with `outcome`: its call says so, if the call is still awaiting this request.
     /// An outcome this build has no words for (or none) says nothing, never "awaiting" for ever.
-    private func endWait(of request: ApprovalRequestWire, outcome: String?, atMs: UInt64) {
+    private func endWait(of request: ApprovalRequestWire, outcome: String?, atMs: UInt64, device: String? = nil) {
         guard waitOwner[request.toolUseId] == request.id,
               statusBook.status(toolUseId: request.toolUseId) == .awaiting else { return }
-        setStatus(outcome.map { ApprovalRowStatus.forOutcome($0, atMs: atMs) } ?? .withdrawn, for: request)
+        setStatus(outcome.map { ApprovalRowStatus.forOutcome($0, atMs: atMs, device: device) } ?? .withdrawn,
+                  for: request)
     }
 
     /// The guard blocked a call: no request, no card. The call's row says so, and the bar shows for a minute.
@@ -630,8 +647,12 @@ final class ApprovalStore {
         case .alreadyResolved:
             // The resolved frame may have been lost: the refusal says how it ended. The first ending
             // stands, so a resolved frame that did arrive first is never overwritten.
-            endWait(of: entry.request, outcome: frame.outcome, atMs: UInt64(Date().timeIntervalSince1970 * 1000))
-            end(frame.requestId, text: Self.alreadyResolvedText(outcome: frame.outcome))
+            // A device's name was noted as its `approval_resolved` was decoded, which can be before this refusal
+            // is handled: peek, so the resolved frame still takes it.
+            let device = ApprovalDeviceAnswers.shared.peek(frame.requestId)
+            endWait(of: entry.request, outcome: frame.outcome, atMs: UInt64(Date().timeIntervalSince1970 * 1000),
+                    device: device)
+            end(frame.requestId, text: Self.alreadyResolvedText(outcome: frame.outcome, device: device))
         case .unknownRequest:
             forgetAwaiting(entry.request)
             forgetChoice(for: entry.request)   // it ended unanswered as far as we know: no "Answered"
@@ -689,6 +710,12 @@ final class ApprovalDeviceAnswers {
         while order.count > Self.limit { names[order.removeFirst()] = nil }
     }
 
+    /// The name noted for `requestId`, left in place for `take`.
+    func peek(_ requestId: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return names[requestId]
+    }
+
     func take(_ requestId: String) -> String? {
         lock.lock(); defer { lock.unlock() }
         order.removeAll { $0 == requestId }
@@ -700,6 +727,32 @@ final class ApprovalDeviceAnswers {
 enum ApprovalDeviceText {
     static func answeredFrom(_ device: String) -> String { "Answered from \(device)" }
 
+    /// "Allowed from Ada's iPhone · 2:47 pm".
+    static func allowedFrom(device: String, atMs: UInt64, timeZone: TimeZone = .current,
+                            locale: Locale = .current) -> String {
+        "Allowed from \(device) · \(clock(atMs: atMs, timeZone: timeZone, locale: locale))"
+    }
+
+    static func deniedFrom(device: String, atMs: UInt64, timeZone: TimeZone = .current,
+                           locale: Locale = .current) -> String {
+        "Denied from \(device) · \(clock(atMs: atMs, timeZone: timeZone, locale: locale))"
+    }
+
+    /// A Mac answer that lost the race: "Already allowed from <device>". Nil for an outcome a device cannot
+    /// produce (the plain "Already …" text then stands).
+    static func alreadyFrom(outcome: String?, device: String) -> String? {
+        switch outcome {
+        case "allowed_once": return "Already allowed from \(device)"
+        case "denied": return "Already denied from \(device)"
+        default: return nil
+        }
+    }
+
+    /// `at_ms` in the short time style of `locale` ("2:47 pm"); the same text the tool row shows.
+    static func clock(atMs: UInt64, timeZone: TimeZone = .current, locale: Locale = .current) -> String {
+        ApprovalDeviceClock.string(atMs: atMs, timeZone: timeZone, locale: locale)
+    }
+
     /// The audit log marks a device's answer as `by_window == "device:<name>"`.
     static func device(inLogRow row: ApprovalsLogRow) -> String? {
         guard let by = row.byWindow, by.hasPrefix("device:") else { return nil }
@@ -709,7 +762,14 @@ enum ApprovalDeviceText {
 
     /// The log's Outcome column.
     static func outcomePhrase(_ row: ApprovalsLogRow, withholding: Bool = false) -> String {
-        if let device = device(inLogRow: row) { return answeredFrom(device) }
+        if let device = device(inLogRow: row) {
+            switch row.outcome {
+            case "allowed_once": return "Allowed from \(device)"
+            case "denied": return "Denied from \(device)"
+            case "answered": return answeredFrom(device)
+            default: break   // a device never produces any other outcome: the name is not shown
+            }
+        }
         return ApprovalsLogText.outcomePhrase(row, withholding: withholding)
     }
 

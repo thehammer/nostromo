@@ -271,6 +271,16 @@ struct FocusDeviceGatesWire: Decodable, Equatable {
     let closed: [String]
 }
 
+/// `device_approvals_state`: whether this Mac lets an accepted device answer a held request. `enabled` is
+/// omitted when the daemon refused the verb (`not_operator_app`): absent is unknown, not off. `error` is
+/// `not_operator_app`, `save_failed`, or a value this build does not know.
+struct DeviceApprovalsStateWire: Decodable, Equatable {
+    let requestId: String?
+    let enabled: Bool?
+    let error: String?
+    enum CodingKeys: String, CodingKey { case requestId = "request_id", enabled, error }
+}
+
 // MARK: - Client verbs
 
 struct ClientDevicePairStart: Encodable {
@@ -354,4 +364,20 @@ struct ClientFocusDeviceSendSet: Encodable {
     enum CodingKeys: String, CodingKey {
         case type_ = "type", requestId = "request_id", tag, open, operatorNonce = "operator_nonce"
     }
+}
+
+struct ClientDeviceApprovalsSet: Encodable {
+    let type_ = "device_approvals_set"
+    let requestId: String
+    let enabled: Bool
+    let operatorNonce: String
+    enum CodingKeys: String, CodingKey {
+        case type_ = "type", requestId = "request_id", enabled, operatorNonce = "operator_nonce"
+    }
+}
+
+struct ClientDeviceApprovalsGet: Encodable {
+    let type_ = "device_approvals_get"
+    let requestId: String
+    enum CodingKeys: String, CodingKey { case type_ = "type", requestId = "request_id" }
 }

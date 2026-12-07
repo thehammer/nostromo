@@ -11,7 +11,7 @@ import AppKit
 //   * the checkboxes show only what the daemon last said, never their own click;
 //   * turning either ON is a loosening: a real click (or key, or VoiceOver press) shows a confirmation and sends
 //     NOTHING; the confirmation's Turn On / Share Them sends the setting with the person's gesture, and only
-//     (a) after the confirmation has been on screen for `SharingGate.armDelay` and (b) for a single click: a
+//     (a) after the confirmation has been on screen for `PersonGate.armDelay` and (b) for a single click: a
 //     double-click on the checkbox, or a press straight after it opens, sends nothing. Turn On / Share Them do
 //     not sit where the checkbox that opened them is. A synthetic click or an Accessibility press with
 //     VoiceOver off does nothing at either step;
@@ -426,7 +426,7 @@ final class DevicesSettingsTests: MouseQueueTestCase {
         XCTAssertEqual(rig.vc.confirmation, .main, "precondition")
 
         click(rig.vc.turnOnButton, rig)
-        rig.clock.advance(SharingGate.armDelay - 0.1)
+        rig.clock.advance(PersonGate.armDelay - 0.1)
         click(rig.vc.turnOnButton, rig)
         XCTAssertTrue(rig.transport.sentNothingButGets, "a press before the arm delay sends nothing")
         XCTAssertEqual(rig.vc.confirmation, .main)
@@ -447,7 +447,7 @@ final class DevicesSettingsTests: MouseQueueTestCase {
         XCTAssertEqual(rig.vc.confirmation, .sub, "precondition")
 
         click(rig.vc.shareThemButton, rig)
-        rig.clock.advance(SharingGate.armDelay - 0.1)
+        rig.clock.advance(PersonGate.armDelay - 0.1)
         click(rig.vc.shareThemButton, rig)
         XCTAssertTrue(rig.transport.sentNothingButGets, "a press before the arm delay sends nothing")
         XCTAssertEqual(rig.vc.confirmation, .sub)

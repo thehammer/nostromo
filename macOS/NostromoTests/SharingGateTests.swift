@@ -1,7 +1,7 @@
 import XCTest
 import AppKit
 
-// The person-only gate for every control that loosens who can reach a session (`SharingGate`), and the two
+// The person-only gate for every control that loosens who can reach a session (`PersonGate`), and the two
 // places it guards on the session surface: the popover's Share with My Devices... and its confirmation's Share.
 // (Settings > Devices' controls are guarded the same way: see DevicesSettingsTests.)
 //
@@ -20,7 +20,7 @@ import AppKit
 //   G7 gesture mapping wrong (key sent as click, AX as click)                -> testARealKeyIsAKeyGesture, testAnAccessibilityPressWithVoiceOverOnIsAVoiceoverGesture
 //   G8 stale event accepted                                                  -> testAStaleEventIsRefused
 //   G9 confirmation sends the wrong gesture                                  -> testAPersonsClickOnTheConfirmationsShareSendsShareWithClick
-//   G10 a confirmation's button acts before SharingGate.armDelay has passed  -> testAConfirmationsButtonActsOnlyAfterTheArmDelay, testAPressBeforeTheArmDelaySendsNothing (AccessChipTests)
+//   G10 a confirmation's button acts before PersonGate.armDelay has passed  -> testAConfirmationsButtonActsOnlyAfterTheArmDelay, testAPressBeforeTheArmDelaySendsNothing (AccessChipTests)
 //   G11 a multi-click confirms                                               -> testAMultiClickNeverConfirms, testADoubleClickOnTheConfirmationsShareSendsNothing (AccessChipTests)
 final class SharingGateTests: MouseQueueTestCase {
 
@@ -38,7 +38,7 @@ final class SharingGateTests: MouseQueueTestCase {
         return window
     }
 
-    // MARK: SharingGate.permit
+    // MARK: PersonGate.permit
 
     private func permit(_ event: NSEvent?, voiceOver: Bool = false, allowsSynthetic: Bool = false,
                         now: TimeInterval = 1000, window: NSWindow) -> SharingGesture? {
@@ -128,9 +128,9 @@ final class SharingGateTests: MouseQueueTestCase {
             confirmation({ GestureFixtures.mouse(.leftMouseUp, in: $0, timestamp: now) }, shownAt: shown, now: now)
         }
         XCTAssertNil(clickAt(shown), "a press the moment the confirmation appears is not a decision")
-        XCTAssertNil(clickAt(shown + SharingGate.armDelay - 0.05), "nor one just before it is armed")
-        XCTAssertEqual(clickAt(shown + SharingGate.armDelay + 0.05), .click, "after the delay a single click confirms")
-        XCTAssertEqual(SharingGate.armDelay, 0.6, accuracy: 0.0001)
+        XCTAssertNil(clickAt(shown + PersonGate.armDelay - 0.05), "nor one just before it is armed")
+        XCTAssertEqual(clickAt(shown + PersonGate.armDelay + 0.05), .click, "after the delay a single click confirms")
+        XCTAssertEqual(PersonGate.armDelay, 0.6, accuracy: 0.0001)
     }
 
     func testAMultiClickNeverConfirms() {

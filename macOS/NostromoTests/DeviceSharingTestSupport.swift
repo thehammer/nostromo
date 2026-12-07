@@ -56,7 +56,7 @@ final class DSSClock {
     func advance(_ seconds: TimeInterval) { now += seconds }
 
     /// Far enough on for a confirmation's button to be armed.
-    func passArmDelay() { advance(SharingGate.armDelay + 0.1) }
+    func passArmDelay() { advance(PersonGate.armDelay + 0.1) }
 }
 
 enum DSS {
@@ -117,8 +117,8 @@ enum DSS {
     // MARK: Gate seams and events
 
     static func gate(voiceOver: Bool = false, allowsSynthetic: Bool = false, now: (() -> TimeInterval)? = nil,
-                     clock: DSSClock? = nil) -> SharingGate {
-        var gate = SharingGate(voiceOverEnabled: { voiceOver }, allowsSynthetic: { allowsSynthetic })
+                     clock: DSSClock? = nil) -> PersonGate {
+        var gate = PersonGate(voiceOverEnabled: { voiceOver }, allowsSynthetic: { allowsSynthetic })
         if let now { gate.now = now }
         if let clock { gate.now = { clock.now } }
         return gate

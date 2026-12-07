@@ -11,9 +11,13 @@ public enum ApprovalRowStatus: Equatable, Sendable {
     case awaiting
     /// A person allowed it, at this time (ms since the epoch).
     case approved(atMs: UInt64)
+    /// An accepted device allowed it once (the device's name, and when).
+    case approvedFromDevice(device: String, atMs: UInt64)
     case allowedBySessionRule
     case allowedByYourRule
     case deniedByYou
+    /// An accepted device denied it.
+    case deniedFromDevice(device: String, atMs: UInt64)
     case deniedNoAnswer
     case deniedAppClosed
     case deniedRestarted
@@ -26,7 +30,14 @@ public enum ApprovalRowStatus: Equatable, Sendable {
 
     /// The status for an `approval_resolved.outcome` (the audit log's name for it). An outcome this
     /// build doesn't know says nothing rather than guessing.
-    public static func forOutcome(_ outcome: String, atMs: UInt64) -> ApprovalRowStatus {
+    ///
+    /// `device`: who answered, from the daemon's `by_device`. Only the two outcomes a device can produce
+    /// (Allow once, Deny) carry it; any other outcome drops the name.
+    public static func forOutcome(_ outcome: String, atMs: UInt64, device: String? = nil) -> ApprovalRowStatus {
+        if let device, !device.isEmpty {
+            if outcome == "allowed_once" { return .approvedFromDevice(device: device, atMs: atMs) }
+            if outcome == "denied" { return .deniedFromDevice(device: device, atMs: atMs) }
+        }
         switch outcome {
         case "allowed_once", "allowed_for_session", "allowed_always", "answered": return .approved(atMs: atMs)
         case "allowed_by_session_rule": return .allowedBySessionRule
@@ -47,17 +58,29 @@ public enum ApprovalRowStatus: Equatable, Sendable {
     /// The call was refused: denied for any reason, or blocked by the guard.
     public var isRefusal: Bool {
         switch self {
-        case .deniedByYou, .deniedNoAnswer, .deniedAppClosed, .deniedRestarted, .deniedUnavailable,
+        case .deniedByYou, .deniedFromDevice, .deniedNoAnswer, .deniedAppClosed, .deniedRestarted, .deniedUnavailable,
              .deniedUnreadable, .blockedByGuard: return true
-        case .awaiting, .approved, .allowedBySessionRule, .allowedByYourRule, .withdrawn: return false
+        case .awaiting, .approved, .approvedFromDevice, .allowedBySessionRule, .allowedByYourRule, .withdrawn: return false
         }
     }
 
-    /// What the row says, or nil for nothing. `approved by you · 14:02` uses the local time of `timeZone`.
-    public func text(timeZone: TimeZone = .current) -> String? {
+    /// Whether a device answered: the row's text then ends in a time and holds a device name, which can be long.
+    public var isFromDevice: Bool {
+        switch self {
+        case .approvedFromDevice, .deniedFromDevice: return true
+        default: return false
+        }
+    }
+
+    /// What the row says, or nil for nothing. `approved by you · 14:02` uses the local time of `timeZone`. A device's answer uses the short time of `locale`.
+    public func text(timeZone: TimeZone = .current, locale: Locale = .current) -> String? {
         switch self {
         case .awaiting: return "awaiting your approval"
         case .approved(let atMs): return "approved by you · \(Self.clock(atMs, in: timeZone))"
+        case .approvedFromDevice(let device, let atMs):
+            return "Allowed from \(device) · \(ApprovalDeviceClock.string(atMs: atMs, timeZone: timeZone, locale: locale))"
+        case .deniedFromDevice(let device, let atMs):
+            return "Denied from \(device) · \(ApprovalDeviceClock.string(atMs: atMs, timeZone: timeZone, locale: locale))"
         case .allowedBySessionRule: return "allowed by session rule"
         case .allowedByYourRule: return "allowed by your rule"
         case .deniedByYou: return "denied by you"

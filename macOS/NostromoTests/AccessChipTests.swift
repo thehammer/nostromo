@@ -18,7 +18,7 @@ import NostromoKit
 //     elements in order, buttons after them; the confirmation carries the production-shell sentence exactly when
 //     the session touched a remote shell (in a blocker or a mark, including `from_remote_shell` alone);
 //   * the confirmation's Share is a decision, not a reflex: it sends nothing for a press that is part of a
-//     double-click, nor before the confirmation has been on screen for `SharingGate.armDelay`; after that one
+//     double-click, nor before the confirmation has been on screen for `PersonGate.armDelay`; after that one
 //     deliberate single click, key press or VoiceOver press sends it once. It sits on the opposite side from the
 //     button that opened the confirmation, inside the popover's width;
 //   * Keep on This Mac (a tightening) is there and sends at once whatever the daemon's health or availability;
@@ -603,7 +603,7 @@ final class AccessChipTests: XCTestCase {
         let h = try confirming()
 
         DSS.humanClick(try XCTUnwrap(h.controller.confirmShareButton), in: h.window, clock: h.clock)
-        h.clock.advance(SharingGate.armDelay - 0.1)
+        h.clock.advance(PersonGate.armDelay - 0.1)
         DSS.humanClick(try XCTUnwrap(h.controller.confirmShareButton), in: h.window, clock: h.clock)
         DSS.humanSpace(try XCTUnwrap(h.controller.confirmShareButton), in: h.window, clock: h.clock)
 
