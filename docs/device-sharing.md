@@ -165,6 +165,36 @@ than through an uplink. It reads the same `[device_sharing]` table, with a hand 
   own ingest of a satellite's frames keep the raw registry: they are refused what the key opens for a paired device.
   A paired device's replay after a reconnect is trimmed with the same view as its live frames.
 
+## On the Mac
+
+The Mac app shows the daemon's `device_sharing_state` and changes it with a person's click. Without the
+`device_sharing_v1` feature (an older daemon) it shows nothing and nothing errors.
+
+- **Chip.** Each session pane with a state entry shows a chip left of the model chip: `Mac only` (lock, secondary
+  colour), `Devices: read` or `Devices: send` (accent tint). Its slot is as wide as the widest text, so a state
+  change never moves the composer. In a narrow bar it gives way after the mode chip: the text goes first (priority
+  660, the glyph stays), then the chip (690), both before the model chip (700). VoiceOver reads "Device access"
+  with the state as its value.
+- **Popover.** The chip opens a popover: why the session is held (every blocker, with the local time), what is
+  shared and the marks, why devices cannot send, which device is open here, and whether the Mac is connected to
+  Tokyo. It follows pushed state while open.
+  - **Keep on This Mac** is a tightening: a plain button, no gesture, no confirmation.
+  - **Share with My Devices…** is a loosening. The button and the confirmation's **Share** are `PersonPressButton`s
+    through `PersonGate` (`HumanGesture.permit`): synthetic input, app-control-marked events and an Accessibility
+    press with VoiceOver off send nothing. The gesture sent is `click`, `key` or `voiceover`. The confirmation
+    adds a production-shell warning when a blocker or mark is remote-shell class (`remote_shell`,
+    `remote_shell_following`, or `from_remote_shell`).
+- **Settings ▸ Devices.** "Share sessions with my devices" and the indented "Also share sessions that have shown
+  remote-shell output". Turning either on goes through the gate and an inline confirmation (the checkbox stays off
+  until the daemon's state says on); turning one off sends at once, in every state except "no feature" and "not
+  connected". Each confirmation's button acts only for a single click after the confirmation has been on screen for
+  0.6 s (a double-click on the checkbox cannot confirm it). Turn On always sends the remote-shell option off, and
+  turning the main setting off sends it off too; the option is turned on only by its own checkbox and confirmation.
+  The checkboxes always show the daemon's state.
+  `also_share_unreasoned_marks` stays config-only and is shown read-only.
+- **Sidebar.** Rows whose session is `mac_only` show a small `lock.laptopcomputer` ("Kept on this Mac" for
+  VoiceOver). Built-ins have no entry, so no chip and no lock.
+
 ## On the phone
 
 When a phone opens a focus a Mac keeps, the held view says why, from the `kept` object on `session_attach_refused`:

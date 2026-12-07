@@ -656,10 +656,8 @@
 		APA04T000000000000000000 /* AppearanceBackdropView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = APA04F000000000000000000 /* AppearanceBackdropView.swift */; };
 		APA05B000000000000000000 /* AppearanceSettingsViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = APA05F000000000000000000 /* AppearanceSettingsViewController.swift */; };
 		KAW01B000000000000000000 /* DaemonSettingsViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = KAW01F000000000000000000 /* DaemonSettingsViewController.swift */; };
-		DAP01B000000000000000000 /* DevicesSettingsViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAP01F000000000000000000 /* DevicesSettingsViewController.swift */; };
 		APA05T000000000000000000 /* AppearanceSettingsViewController.swift in TestSources */ = {isa = PBXBuildFile; fileRef = APA05F000000000000000000 /* AppearanceSettingsViewController.swift */; };
 		KAW01T000000000000000000 /* DaemonSettingsViewController.swift in TestSources */ = {isa = PBXBuildFile; fileRef = KAW01F000000000000000000 /* DaemonSettingsViewController.swift */; };
-		DAP01T000000000000000000 /* DevicesSettingsViewController.swift in TestSources */ = {isa = PBXBuildFile; fileRef = DAP01F000000000000000000 /* DevicesSettingsViewController.swift */; };
 		FIX01B000000000000000000 /* TerminalOpacityGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = FIX01F000000000000000000 /* TerminalOpacityGate.swift */; };
 		FIX01T000000000000000000 /* TerminalOpacityGate.swift in TestSources */ = {isa = PBXBuildFile; fileRef = FIX01F000000000000000000 /* TerminalOpacityGate.swift */; };
 		FIX02B000000000000000000 /* TerminalOpacityGateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FIX02F000000000000000000 /* TerminalOpacityGateTests.swift */; };
@@ -674,6 +672,8 @@
 		APA11B000000000000000000 /* TerminalWashTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = APA11F000000000000000000 /* TerminalWashTests.swift */; };
 		APA12B000000000000000000 /* AppearanceSettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = APA12F000000000000000000 /* AppearanceSettingsTests.swift */; };
 		KAW02B000000000000000000 /* KeepAwakeSettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = KAW02F000000000000000000 /* KeepAwakeSettingsTests.swift */; };
+		DAP03B000000000000000000 /* DeviceApprovalsSettingsSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAP03F000000000000000000 /* DeviceApprovalsSettingsSection.swift */; };
+		DAP03T000000000000000000 /* DeviceApprovalsSettingsSection.swift in TestSources */ = {isa = PBXBuildFile; fileRef = DAP03F000000000000000000 /* DeviceApprovalsSettingsSection.swift */; };
 		DAP02B000000000000000000 /* DeviceApprovalsSwitchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAP02F000000000000000000 /* DeviceApprovalsSwitchTests.swift */; };
 		SBC04T000000000000000000 /* KeyboardSettingsViewController.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBC04F000000000000000000 /* KeyboardSettingsViewController.swift */; };
 		SBC05B000000000000000000 /* ShortcutRecorderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBC05F000000000000000000 /* ShortcutRecorderView.swift */; };
@@ -1077,6 +1077,26 @@
 		RC00000000000000000T0030 /* RunCommandFieldTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = RC00000000000000000F0030 /* RunCommandFieldTests.swift */; };
 		RC00000000000000000T0012 /* RunResultCardViewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = RC00000000000000000F0012 /* RunResultCardViewTests.swift */; };
 		RC00000000000000000T0013 /* RunCommandMenuTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = RC00000000000000000F0013 /* RunCommandMenuTests.swift */; };
+		SAC3A410DE6AA1FBF30CCB92 /* DeviceSharingStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = SACF24D95405EA60EFA6A164 /* DeviceSharingStore.swift */; };
+		SAC0785B7DD301DAFE0F2F77 /* DeviceSharingStore.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SACF24D95405EA60EFA6A164 /* DeviceSharingStore.swift */; };
+		SAC8EF6945E44A6A3AD74DD6 /* DeviceSharingWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = SAC950350B667A6853E1F227 /* DeviceSharingWire.swift */; };
+		SACA1241578ED132153EDD62 /* DeviceSharingWire.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SAC950350B667A6853E1F227 /* DeviceSharingWire.swift */; };
+		SAC452616C4B507B33E1910D /* AccessCopy.swift in Sources */ = {isa = PBXBuildFile; fileRef = SAC70E977D551CF9C2AB39CC /* AccessCopy.swift */; };
+		SACD7F0EFD51E895775773B2 /* AccessCopy.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SAC70E977D551CF9C2AB39CC /* AccessCopy.swift */; };
+		SAC1659152A02E39CED0A7DC /* PersonGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = SACFE1292513F0A5922C53B0 /* PersonGate.swift */; };
+		SAC8B47A1A0F70705F5C8A96 /* PersonGate.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SACFE1292513F0A5922C53B0 /* PersonGate.swift */; };
+		SAC65D47383FED3656BB22E3 /* AccessChip.swift in Sources */ = {isa = PBXBuildFile; fileRef = SACFCE2C2460E43E686E4812 /* AccessChip.swift */; };
+		SACE7128FE887964ED4E95E1 /* AccessChip.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SACFCE2C2460E43E686E4812 /* AccessChip.swift */; };
+		SAC3BB1BDEE6DA4DF307B58C /* AccessPopover.swift in Sources */ = {isa = PBXBuildFile; fileRef = SACE66C4CA846D68ABFAF8EB /* AccessPopover.swift */; };
+		SAC41D0EFD2684E0C5C2C8BE /* AccessPopover.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SACE66C4CA846D68ABFAF8EB /* AccessPopover.swift */; };
+		SACAC6A6562261A09A3C2797 /* DeviceSharingTestSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = SAC5641D94CF90858DE014DB /* DeviceSharingTestSupport.swift */; };
+		SACABC9A889E177FFC62D216 /* AccessCopyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SAC88F64ED9C16F7CF722337 /* AccessCopyTests.swift */; };
+		SAC6E26BB0F217FFE02A556B /* DeviceSharingStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SAC4857A14170730AA5A2217 /* DeviceSharingStoreTests.swift */; };
+		SAC83C6E6ABF56A789D78686 /* SharingGateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SACA062F052857A623FAFA4F /* SharingGateTests.swift */; };
+		SAC06AC1CD50ADD2F7F4E935 /* AccessChipTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SAC5DBD98EC19712B5680D2E /* AccessChipTests.swift */; };
+		SAC47FA387BB666AF94C6B46 /* DevicesSettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SACC514B6470D64A07BCD88E /* DevicesSettingsTests.swift */; };
+		SAC9FC77176B48664940FD4D /* DevicesSettingsViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = SACFEA5DDFF8083EBA18204F /* DevicesSettingsViewController.swift */; };
+		SAC627E94D403BCDC7B4CCF9 /* DevicesSettingsViewController.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SACFEA5DDFF8083EBA18204F /* DevicesSettingsViewController.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -1527,7 +1547,6 @@
 		APA04F000000000000000000 /* AppearanceBackdropView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceBackdropView.swift; sourceTree = "<group>"; };
 		APA05F000000000000000000 /* AppearanceSettingsViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceSettingsViewController.swift; sourceTree = "<group>"; };
 		KAW01F000000000000000000 /* DaemonSettingsViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DaemonSettingsViewController.swift; sourceTree = "<group>"; };
-		DAP01F000000000000000000 /* DevicesSettingsViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicesSettingsViewController.swift; sourceTree = "<group>"; };
 		FIX01F000000000000000000 /* TerminalOpacityGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalOpacityGate.swift; sourceTree = "<group>"; };
 		FIX02F000000000000000000 /* TerminalOpacityGateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalOpacityGateTests.swift; sourceTree = "<group>"; };
 		FIX03F000000000000000000 /* ColourPanelLifetimeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ColourPanelLifetimeTests.swift; sourceTree = "<group>"; };
@@ -1541,6 +1560,7 @@
 		APA11F000000000000000000 /* TerminalWashTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalWashTests.swift; sourceTree = "<group>"; };
 		APA12F000000000000000000 /* AppearanceSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceSettingsTests.swift; sourceTree = "<group>"; };
 		KAW02F000000000000000000 /* KeepAwakeSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeepAwakeSettingsTests.swift; sourceTree = "<group>"; };
+		DAP03F000000000000000000 /* DeviceApprovalsSettingsSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceApprovalsSettingsSection.swift; sourceTree = "<group>"; };
 		DAP02F000000000000000000 /* DeviceApprovalsSwitchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceApprovalsSwitchTests.swift; sourceTree = "<group>"; };
 		SBC05F000000000000000000 /* ShortcutRecorderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutRecorderView.swift; sourceTree = "<group>"; };
 		SBC20F000000000000000000 /* KeyShortcutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyShortcutTests.swift; sourceTree = "<group>"; };
@@ -1823,6 +1843,19 @@
 		RC00000000000000000F0030 /* RunCommandFieldTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunCommandFieldTests.swift; sourceTree = "<group>"; };
 		RC00000000000000000F0012 /* RunResultCardViewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunResultCardViewTests.swift; sourceTree = "<group>"; };
 		RC00000000000000000F0013 /* RunCommandMenuTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunCommandMenuTests.swift; sourceTree = "<group>"; };
+		SACF24D95405EA60EFA6A164 /* DeviceSharingStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceSharingStore.swift; sourceTree = "<group>"; };
+		SAC950350B667A6853E1F227 /* DeviceSharingWire.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceSharingWire.swift; sourceTree = "<group>"; };
+		SAC70E977D551CF9C2AB39CC /* AccessCopy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessCopy.swift; sourceTree = "<group>"; };
+		SACFE1292513F0A5922C53B0 /* PersonGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersonGate.swift; sourceTree = "<group>"; };
+		SACFCE2C2460E43E686E4812 /* AccessChip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessChip.swift; sourceTree = "<group>"; };
+		SACE66C4CA846D68ABFAF8EB /* AccessPopover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessPopover.swift; sourceTree = "<group>"; };
+		SAC5641D94CF90858DE014DB /* DeviceSharingTestSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceSharingTestSupport.swift; sourceTree = "<group>"; };
+		SAC88F64ED9C16F7CF722337 /* AccessCopyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessCopyTests.swift; sourceTree = "<group>"; };
+		SAC4857A14170730AA5A2217 /* DeviceSharingStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceSharingStoreTests.swift; sourceTree = "<group>"; };
+		SACA062F052857A623FAFA4F /* SharingGateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharingGateTests.swift; sourceTree = "<group>"; };
+		SAC5DBD98EC19712B5680D2E /* AccessChipTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessChipTests.swift; sourceTree = "<group>"; };
+		SACC514B6470D64A07BCD88E /* DevicesSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicesSettingsTests.swift; sourceTree = "<group>"; };
+		SACFEA5DDFF8083EBA18204F /* DevicesSettingsViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicesSettingsViewController.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -1961,6 +1994,8 @@
 				ZZ0000000000000000CH0200 /* ConversationHistoryModel.swift */,
 				ZZ0000000000000000CH0100 /* ConversationHistoryWire.swift */,
 				ZZ0000000000000000TK0100 /* TrackerStore.swift */,
+				SACF24D95405EA60EFA6A164 /* DeviceSharingStore.swift */,
+				SAC950350B667A6853E1F227 /* DeviceSharingWire.swift */,
 			);
 			path = Data;
 			sourceTree = "<group>";
@@ -1970,6 +2005,7 @@
 			children = (
 				AP0000000000000000001010 /* SyntheticInputGate.swift */,
 				AP0000000000000000001020 /* HumanGesture.swift */,
+				SACFE1292513F0A5922C53B0 /* PersonGate.swift */,
 			);
 			path = Security;
 			sourceTree = "<group>";
@@ -2001,7 +2037,8 @@
 				SBD03F000000000000000000 /* KeyboardShortcutsSheet.swift */,
 				APA05F000000000000000000 /* AppearanceSettingsViewController.swift */,
 				KAW01F000000000000000000 /* DaemonSettingsViewController.swift */,
-				DAP01F000000000000000000 /* DevicesSettingsViewController.swift */,
+				SACFEA5DDFF8083EBA18204F /* DevicesSettingsViewController.swift */,
+				DAP03F000000000000000000 /* DeviceApprovalsSettingsSection.swift */,
 			);
 			path = Settings;
 			sourceTree = "<group>";
@@ -2125,6 +2162,7 @@
 				RP0000000000000000009999 /* ReviewPane */,
 				ZZ0000000000000000TK9000 /* Tracker */,
 				CL0000000000000000000030 /* Login */,
+				SACBBB24FCEE9077F9DDF864 /* Access */,
 			);
 			path = UI;
 			sourceTree = "<group>";
@@ -2628,6 +2666,12 @@
 				ZZ0000000000000000TK2600 /* TrackerRowHoldTests.swift */,
 				ZZ0000000000000000TK2700 /* TrackerRowHoldReleaseTests.swift */,
 				ZZ0000000000000000TK2800 /* TrackerRowHoldMouseDownTests.swift */,
+				SAC5641D94CF90858DE014DB /* DeviceSharingTestSupport.swift */,
+				SAC88F64ED9C16F7CF722337 /* AccessCopyTests.swift */,
+				SAC4857A14170730AA5A2217 /* DeviceSharingStoreTests.swift */,
+				SACA062F052857A623FAFA4F /* SharingGateTests.swift */,
+				SAC5DBD98EC19712B5680D2E /* AccessChipTests.swift */,
+				SACC514B6470D64A07BCD88E /* DevicesSettingsTests.swift */,
 			);
 			path = NostromoTests;
 			sourceTree = "<group>";
@@ -2760,6 +2804,16 @@
 				RP0000000000000000000028 /* PerriRowControls.swift */,
 			);
 			path = ReviewPane;
+			sourceTree = "<group>";
+		};
+		SACBBB24FCEE9077F9DDF864 /* Access */ = {
+			isa = PBXGroup;
+			children = (
+				SAC70E977D551CF9C2AB39CC /* AccessCopy.swift */,
+				SACFCE2C2460E43E686E4812 /* AccessChip.swift */,
+				SACE66C4CA846D68ABFAF8EB /* AccessPopover.swift */,
+			);
+			path = Access;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -2993,7 +3047,6 @@
 				APA04B000000000000000000 /* AppearanceBackdropView.swift in Sources */,
 				APA05B000000000000000000 /* AppearanceSettingsViewController.swift in Sources */,
 				KAW01B000000000000000000 /* DaemonSettingsViewController.swift in Sources */,
-				DAP01B000000000000000000 /* DevicesSettingsViewController.swift in Sources */,
 				SBC05B000000000000000000 /* ShortcutRecorderView.swift in Sources */,
 				SBD01B000000000000000000 /* ShortcutCatalog.swift in Sources */,
 				SBD02B000000000000000000 /* ShortcutList.swift in Sources */,
@@ -3177,6 +3230,14 @@
 				ZZ0000000000000000TK1201 /* TrackerLinkChip.swift in Sources */,
 				ZZ0000000000000000TK1301 /* AppControlTracker.swift in Sources */,
 				ZZ0000000000000000TK1401 /* TrackerAnchorProbe.swift in Sources */,
+				SAC3A410DE6AA1FBF30CCB92 /* DeviceSharingStore.swift in Sources */,
+				SAC8EF6945E44A6A3AD74DD6 /* DeviceSharingWire.swift in Sources */,
+				SAC452616C4B507B33E1910D /* AccessCopy.swift in Sources */,
+				SAC1659152A02E39CED0A7DC /* PersonGate.swift in Sources */,
+				SAC65D47383FED3656BB22E3 /* AccessChip.swift in Sources */,
+				SAC3BB1BDEE6DA4DF307B58C /* AccessPopover.swift in Sources */,
+				SAC9FC77176B48664940FD4D /* DevicesSettingsViewController.swift in Sources */,
+				DAP03B000000000000000000 /* DeviceApprovalsSettingsSection.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -3304,7 +3365,6 @@
 				APA04T000000000000000000 /* AppearanceBackdropView.swift in TestSources */,
 				APA05T000000000000000000 /* AppearanceSettingsViewController.swift in TestSources */,
 				KAW01T000000000000000000 /* DaemonSettingsViewController.swift in TestSources */,
-				DAP01T000000000000000000 /* DevicesSettingsViewController.swift in TestSources */,
 				FIX01T000000000000000000 /* TerminalOpacityGate.swift in TestSources */,
 				SBC05T000000000000000000 /* ShortcutRecorderView.swift in TestSources */,
 				SBD01T000000000000000000 /* ShortcutCatalog.swift in TestSources */,
@@ -3920,6 +3980,20 @@
 				ZZ0000000000000000TK2601 /* TrackerRowHoldTests.swift in Sources */,
 				ZZ0000000000000000TK2701 /* TrackerRowHoldReleaseTests.swift in Sources */,
 				ZZ0000000000000000TK2801 /* TrackerRowHoldMouseDownTests.swift in Sources */,
+				SAC0785B7DD301DAFE0F2F77 /* DeviceSharingStore.swift in TestSources */,
+				SACA1241578ED132153EDD62 /* DeviceSharingWire.swift in TestSources */,
+				SACD7F0EFD51E895775773B2 /* AccessCopy.swift in TestSources */,
+				SAC8B47A1A0F70705F5C8A96 /* PersonGate.swift in TestSources */,
+				SACE7128FE887964ED4E95E1 /* AccessChip.swift in TestSources */,
+				SAC41D0EFD2684E0C5C2C8BE /* AccessPopover.swift in TestSources */,
+				SACAC6A6562261A09A3C2797 /* DeviceSharingTestSupport.swift in Sources */,
+				SACABC9A889E177FFC62D216 /* AccessCopyTests.swift in Sources */,
+				SAC6E26BB0F217FFE02A556B /* DeviceSharingStoreTests.swift in Sources */,
+				SAC83C6E6ABF56A789D78686 /* SharingGateTests.swift in Sources */,
+				SAC06AC1CD50ADD2F7F4E935 /* AccessChipTests.swift in Sources */,
+				SAC47FA387BB666AF94C6B46 /* DevicesSettingsTests.swift in Sources */,
+				SAC627E94D403BCDC7B4CCF9 /* DevicesSettingsViewController.swift in TestSources */,
+				DAP03T000000000000000000 /* DeviceApprovalsSettingsSection.swift in TestSources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

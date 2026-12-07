@@ -436,3 +436,194 @@ extension ApprovalByDeviceTests {
         }
     }
 }
+
+// MARK: - One time format on the card and the row
+//
+// The card ("Allowed from <device> · <time>") and the tool row say the same time the same way: the short time
+// style of the locale, in the given zone. Locale and zone are injected, never the machine's.
+
+final class ApprovalByDeviceTimeFormatTests: XCTestCase {
+
+    private let utc = TimeZone(identifier: "UTC")!
+    private let tokyo = TimeZone(identifier: "Asia/Tokyo")!
+    private let device = "Ada's iPhone"
+
+    /// 2024-12-05 14:47:00 UTC.
+    private let atMs: UInt64 = 1_733_410_020_000
+
+    private func plain(_ text: String) -> String {
+        text.replacingOccurrences(of: "\u{202F}", with: " ").replacingOccurrences(of: "\u{00A0}", with: " ")
+    }
+
+    private func card(_ allowed: Bool, _ zone: TimeZone, _ locale: Locale) -> String {
+        plain(allowed ? ApprovalDeviceText.allowedFrom(device: device, atMs: atMs, timeZone: zone, locale: locale)
+                      : ApprovalDeviceText.deniedFrom(device: device, atMs: atMs, timeZone: zone, locale: locale))
+    }
+
+    private func row(_ allowed: Bool, _ zone: TimeZone, _ locale: Locale) -> String {
+        let status: ApprovalRowStatus = allowed ? .approvedFromDevice(device: device, atMs: atMs)
+                                                : .deniedFromDevice(device: device, atMs: atMs)
+        return plain(status.text(timeZone: zone, locale: locale) ?? "")
+    }
+
+    func testA24HourLocaleShowsTheSameTwentyFourHourTimeOnTheCardAndTheRow() {
+        for id in ["de_DE", "en_GB"] {
+            let locale = Locale(identifier: id)
+            for allowed in [true, false] {
+                let verb = allowed ? "Allowed" : "Denied"
+                XCTAssertTrue(card(allowed, utc, locale).hasSuffix("\u{00B7} 14:47"), "\(id) card \(verb): \(card(allowed, utc, locale))")
+                XCTAssertTrue(row(allowed, utc, locale).hasSuffix("\u{00B7} 14:47"), "\(id) row \(verb): \(row(allowed, utc, locale))")
+                XCTAssertEqual(card(allowed, utc, locale), row(allowed, utc, locale), "\(id) \(verb): one string for both")
+            }
+        }
+    }
+
+    func testATwelveHourLocaleShowsTheSameLowercaseTimeOnTheCardAndTheRow() {
+        let locale = Locale(identifier: "en_US")
+        for allowed in [true, false] {
+            XCTAssertTrue(card(allowed, utc, locale).hasSuffix("\u{00B7} 2:47 pm"), card(allowed, utc, locale))
+            XCTAssertTrue(row(allowed, utc, locale).hasSuffix("\u{00B7} 2:47 pm"), row(allowed, utc, locale))
+            XCTAssertEqual(card(allowed, utc, locale), row(allowed, utc, locale))
+        }
+    }
+
+    func testTheCardAndTheRowFollowTheSameGivenZone() {
+        // 14:47 UTC is 23:47 in Tokyo (UTC+9).
+        let locale = Locale(identifier: "de_DE")
+        XCTAssertTrue(card(true, tokyo, locale).hasSuffix("\u{00B7} 23:47"), card(true, tokyo, locale))
+        XCTAssertEqual(card(true, tokyo, locale), row(true, tokyo, locale))
+        XCTAssertEqual(card(false, tokyo, locale), row(false, tokyo, locale))
+    }
+}
+
+// MARK: - The device's name is plain text
+//
+// A device names itself, so its name is untrusted text. On the card, the tool row and the log it is drawn
+// literally: no markdown, no link, no styled run.
+
+class ApprovalByDeviceDrawingTestCase: ApprovalRowTestCase {
+
+    /// Markdown punctuation, a backtick and a right-to-left override.
+    let hostileName = "Ada *bold* [x](y) `tick` \u{202E}gnp"
+    /// The same without the override (the log shows an override as a visible token, so its text differs there).
+    let markdownOnlyName = "Ada *bold* [x](y) `tick` _it_ ~~gone~~ <b>b</b> https://example.com"
+
+    func cardLabel(_ testCase: XCTestCase, name: String, outcome: String) throws -> NSTextField {
+        let id = "dev-" + UUID().uuidString
+        let h = ApprovalCardHarness(testCase, request: try ApprovalTestRequests.simpleRm(id: id))
+        ApprovalDeviceAnswers.shared.record(id, device: name)
+        h.store.handle(.resolved(try ApprovalAP2bFixtures.resolved(id: id, outcome: outcome)))
+        h.sync()
+        let verb = outcome == "allowed_once" ? "Allowed from" : "Denied from"
+        return try XCTUnwrap(ApprovalTestViews.label(startingWith: verb, in: h.card), "the card says who answered")
+    }
+
+    func rowField(name: String, outcome: String) throws -> NSTextField {
+        let (store, _) = makeStore()
+        try request(store, "a")
+        ApprovalDeviceAnswers.shared.record("a", device: name)
+        let (window, row) = makeRow(settledGroup(["toolu_a"]), store: store)
+        try resolve(store, "a", outcome)
+        withExtendedLifetime(window) {}
+        return row.approvalField
+    }
+
+    func logLabel(name: String, outcome: String) throws -> NSTextField {
+        let log = ApprovalsLogRow(rowId: "t1", kind: .request, ts: "2026-11-07T14:02:03Z", tag: "cody-1", requestId: "t1",
+                                  entryIds: ["t1"], agent: "cody", toolName: "Bash", summary: "rm -rf build/",
+                                  outcome: outcome, byWindow: "device:" + name, latencyMs: 1500)
+        let view = ApprovalsLogRowView(row: log, timeZone: TimeZone(identifier: "UTC")!)
+        let verb = outcome == "allowed_once" ? "Allowed from" : "Denied from"
+        return try XCTUnwrap(ApprovalTestViews.labels(in: view).first { $0.stringValue.hasPrefix(verb) },
+                             "the log row says who answered")
+    }
+
+    /// The label shows one plain run: no link, and one font and one colour from end to end (a markdown
+    /// bold, italic or code span would be a differently styled run inside it).
+    func assertDrawnLiterally(_ label: NSTextField, _ what: String, file: StaticString = #filePath, line: UInt = #line) {
+        let text = label.attributedStringValue
+        guard text.length > 0 else { return XCTFail("\(what): nothing is drawn", file: file, line: line) }
+        var fonts = Set<String>()
+        text.enumerateAttributes(in: NSRange(location: 0, length: text.length)) { attributes, _, _ in
+            XCTAssertNil(attributes[.link], "\(what): a link", file: file, line: line)
+            if let font = attributes[.font] as? NSFont { fonts.insert("\(font.fontName) \(font.pointSize)") }
+        }
+        XCTAssertLessThanOrEqual(fonts.count, 1, "\(what): a styled run inside the text: \(fonts)", file: file, line: line)
+    }
+}
+
+final class ApprovalByDevicePlainTextTests: ApprovalByDeviceDrawingTestCase {
+
+    // MARK: The words themselves
+
+    func testTheCardTheRowAndTheLogWordsContainTheNameVerbatim() {
+        let zone = TimeZone(identifier: "UTC")!, posix = Locale(identifier: "en_US_POSIX")
+        let log = ApprovalsLogRow(rowId: "t1", kind: .request, ts: "2026-11-07T14:02:03Z", tag: "cody-1", requestId: "t1",
+                                  entryIds: ["t1"], agent: "cody", toolName: "Bash", summary: "rm -rf build/",
+                                  outcome: "allowed_once", byWindow: "device:" + hostileName, latencyMs: 1500)
+        XCTAssertTrue(ApprovalDeviceText.allowedFrom(device: hostileName, atMs: 1, timeZone: zone, locale: posix)
+            .contains("Allowed from \(hostileName) \u{00B7} "))
+        XCTAssertTrue(ApprovalDeviceText.deniedFrom(device: hostileName, atMs: 1, timeZone: zone, locale: posix)
+            .contains("Denied from \(hostileName) \u{00B7} "))
+        XCTAssertTrue(ApprovalRowStatus.approvedFromDevice(device: hostileName, atMs: 1).text(timeZone: zone, locale: posix)?
+            .contains("Allowed from \(hostileName) \u{00B7} ") ?? false)
+        XCTAssertTrue(ApprovalRowStatus.deniedFromDevice(device: hostileName, atMs: 1).text(timeZone: zone, locale: posix)?
+            .contains("Denied from \(hostileName) \u{00B7} ") ?? false)
+        XCTAssertEqual(ApprovalDeviceText.outcomePhrase(log), "Allowed from \(hostileName)")
+    }
+
+    // MARK: What the views show
+
+    func testTheCardShowsTheNameAsPlainText() throws {
+        for outcome in ["allowed_once", "denied"] {
+            let label = try cardLabel(self, name: hostileName, outcome: outcome)
+            XCTAssertTrue(label.stringValue.contains(hostileName), "\(outcome): \(label.stringValue)")
+            assertDrawnLiterally(label, "card \(outcome)")
+        }
+    }
+
+    func testTheToolRowShowsTheNameAsPlainText() throws {
+        for outcome in ["allowed_once", "denied"] {
+            let field = try rowField(name: hostileName, outcome: outcome)
+            XCTAssertFalse(field.isHidden)
+            XCTAssertTrue(field.stringValue.contains(hostileName), "\(outcome): \(field.stringValue)")
+            assertDrawnLiterally(field, "row \(outcome)")
+        }
+    }
+
+    func testTheLogShowsTheNameAsPlainText() throws {
+        for outcome in ["allowed_once", "denied"] {
+            let label = try logLabel(name: markdownOnlyName, outcome: outcome)
+            XCTAssertTrue(label.stringValue.contains(markdownOnlyName), "\(outcome): \(label.stringValue)")
+            assertDrawnLiterally(label, "log \(outcome)")
+        }
+    }
+}
+
+// MARK: - A very long device name
+
+/// The name sits between the words ("Allowed from") and the time, so a label that gives way in the middle keeps
+/// both ends readable. A label that cut its tail would cut the time first.
+final class ApprovalByDeviceTruncationTests: ApprovalByDeviceDrawingTestCase {
+
+    private let longName = String(repeating: "Ada's very long iPhone ", count: 12) + "Pro"
+
+    func testTheCardCutsAVeryLongNameInTheMiddle() throws {
+        for outcome in ["allowed_once", "denied"] {
+            let label = try cardLabel(self, name: longName, outcome: outcome)
+            XCTAssertTrue(label.stringValue.contains(longName), "the whole text is there, only its drawing gives way")
+            XCTAssertEqual(label.lineBreakMode, .byTruncatingMiddle, "\(outcome): the time must not be what is cut off")
+        }
+    }
+
+    func testTheToolRowCutsAVeryLongNameInTheMiddle() throws {
+        for outcome in ["allowed_once", "denied"] {
+            let field = try rowField(name: longName, outcome: outcome)
+            XCTAssertTrue(field.stringValue.contains(longName))
+            XCTAssertEqual(field.lineBreakMode, .byTruncatingMiddle, "\(outcome): the time must not be what is cut off")
+            let text = field.attributedStringValue
+            let style = text.length > 0 ? text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle : nil
+            XCTAssertEqual(style?.lineBreakMode, .byTruncatingMiddle, "\(outcome): the drawn text breaks the same way")
+        }
+    }
+}

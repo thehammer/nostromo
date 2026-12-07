@@ -102,7 +102,7 @@ final class SettingsWindowController {
         daemon.image = NSImage(systemSymbolName: "moon.zzz", accessibilityDescription: "Daemon")
         let devices = NSTabViewItem(viewController: DevicesSettingsViewController())
         devices.label = "Devices"
-        devices.image = NSImage(systemSymbolName: "iphone", accessibilityDescription: "Devices")
+        devices.image = NSImage(systemSymbolName: "ipad.and.iphone", accessibilityDescription: "Devices")
         return [keyboard, appearance, daemon, devices]
     }
 

@@ -49,6 +49,13 @@ enum DeviceAdminCopy {
     static let approvalsNeedsDaemon = "Needs an updated Nostromo daemon"
     static let approvalsNeedsClick = "Turn this on with a click on this Mac"
     static let approvalsCantSend = "Not saved: the daemon could not be reached"
+    static let approvalsNotConnected = "Not connected to the daemon"
+    /// A refused read: nothing was being saved, so this never says "Not saved".
+    static let approvalsCantRead = "Couldn't check this setting. Try again in a moment."
+    static let approvalsExplanation = "Applies to this Mac only. A device can Allow once or Deny a request waiting in a "
+        + "session it can send to; Allow asks for Face ID each time. A device can only Deny remote and production "
+        + "commands, changes to Claude or Nostromo settings, text with hidden characters, text too long to show in "
+        + "full, and secrets. Off by default."
     static let readOnly = "Changes are turned off on this Mac."
     static let off = "Device management is turned off on this Mac."
     static let wasConnected = "Disconnected just now"
@@ -349,6 +356,8 @@ final class DeviceAdminModel: ObservableObject {
     @Published private(set) var approvalsFromDevices: Bool?
     /// The line under the switch after a refusal or a failed save.
     @Published private(set) var approvalsNotice: String?
+    /// The request id of this connection's `device_approvals_get`: a refusal of that one is a refused read.
+    private var approvalsReadId: String?
     @Published private(set) var lastError: String?
     /// Why the last Pair or Revoke press sent nothing (it was not a person's own input); nil otherwise.
     @Published private(set) var gestureNotice: String?
@@ -487,6 +496,7 @@ final class DeviceAdminModel: ObservableObject {
         self.approvalsSupported = connected && approvalsSupported
         approvalsFromDevices = nil
         approvalsNotice = nil
+        approvalsReadId = nil
         lastError = nil
         pendingRevokes.removeAll()
         if !connected {
@@ -498,7 +508,11 @@ final class DeviceAdminModel: ObservableObject {
             pendingPairRequest = nil
             forgetThisConnection()
         } else if self.devicesSupported {
-            if self.approvalsSupported { transport?.deviceApprovalsGet(requestId: makeId()) }
+            if self.approvalsSupported {
+                let readId = makeId()
+                approvalsReadId = readId
+                transport?.deviceApprovalsGet(requestId: readId)
+            }
             // The daemon sends the per-focus gates and who can send here only to a connection that asked.
             // (A connection is up only after its `welcome` set the operator nonce.)
             requestAcceptances()
@@ -801,7 +815,10 @@ final class DeviceAdminModel: ObservableObject {
     var canSwitchApprovals: Bool { connected && approvalsSupported }
 
     /// Why the switch is disabled, nil when it is not.
-    var approvalsSwitchNote: String? { connected && !approvalsSupported ? DeviceAdminCopy.approvalsNeedsDaemon : nil }
+    var approvalsSwitchNote: String? {
+        if !connected { return DeviceAdminCopy.approvalsNotConnected }
+        return approvalsSupported ? nil : DeviceAdminCopy.approvalsNeedsDaemon
+    }
 
     /// Let accepted devices answer held requests, or stop. Turning it **on** is the permissive direction and
     /// needs a person's gesture; turning it off never does. The switch follows the daemon's next state frame.
@@ -820,6 +837,10 @@ final class DeviceAdminModel: ObservableObject {
     private func handleApprovalsState(_ w: DeviceApprovalsStateWire) {
         // Absent `enabled` (a refusal) says nothing about the switch: keep what is known.
         if let enabled = w.enabled { approvalsFromDevices = enabled }
+        if w.enabled == nil, w.error != nil, let id = w.requestId, id == approvalsReadId {
+            approvalsNotice = DeviceAdminCopy.approvalsCantRead
+            return
+        }
         switch w.error {
         case nil: approvalsNotice = nil
         case "save_failed"?: approvalsNotice = "Not saved: the config file could not be written"

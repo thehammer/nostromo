@@ -9,6 +9,7 @@ import XCTest
 final class ApprovalRowStatusTextTests: XCTestCase {
 
     private let utc = TimeZone(identifier: "UTC")!
+    private let enUS = Locale(identifier: "en_US")
 
     // MARK: - outcome -> status
 
@@ -210,12 +211,12 @@ final class ApprovalRowStatusTextTests: XCTestCase {
     }
 
     func testTheRowSaysWhichDeviceAllowedItAndWhenOnATwelveHourClock() {
-        XCTAssertEqual(plain(ApprovalRowStatus.approvedFromDevice(device: "Ada's iPhone", atMs: afternoon).text(timeZone: utc)),
+        XCTAssertEqual(plain(ApprovalRowStatus.approvedFromDevice(device: "Ada's iPhone", atMs: afternoon).text(timeZone: utc, locale: enUS)),
                        "Allowed from Ada's iPhone \u{00B7} 2:47 pm")
     }
 
     func testTheRowSaysWhichDeviceDeniedItAndWhen() {
-        XCTAssertEqual(plain(ApprovalRowStatus.deniedFromDevice(device: "Ada's iPhone", atMs: afternoon).text(timeZone: utc)),
+        XCTAssertEqual(plain(ApprovalRowStatus.deniedFromDevice(device: "Ada's iPhone", atMs: afternoon).text(timeZone: utc, locale: enUS)),
                        "Denied from Ada's iPhone \u{00B7} 2:47 pm")
     }
 
@@ -228,14 +229,14 @@ final class ApprovalRowStatusTextTests: XCTestCase {
             (1_733_443_140_000, "11:59 pm"),   // 23:59 UTC
         ]
         for (ms, time) in cases {
-            XCTAssertEqual(plain(ApprovalRowStatus.approvedFromDevice(device: "Ada's iPhone", atMs: ms).text(timeZone: utc)),
+            XCTAssertEqual(plain(ApprovalRowStatus.approvedFromDevice(device: "Ada's iPhone", atMs: ms).text(timeZone: utc, locale: enUS)),
                            "Allowed from Ada's iPhone \u{00B7} \(time)", time)
         }
     }
 
     func testTheDeviceClockFollowsTheZoneItIsGiven() {
         let chicago = TimeZone(identifier: "America/Chicago")!   // CST in December: 8:47 am
-        XCTAssertEqual(plain(ApprovalRowStatus.approvedFromDevice(device: "Ada's iPhone", atMs: afternoon).text(timeZone: chicago)),
+        XCTAssertEqual(plain(ApprovalRowStatus.approvedFromDevice(device: "Ada's iPhone", atMs: afternoon).text(timeZone: chicago, locale: enUS)),
                        "Allowed from Ada's iPhone \u{00B7} 8:47 am")
     }
 
@@ -254,5 +255,63 @@ final class ApprovalRowStatusTextTests: XCTestCase {
     func testADeviceAnswerIsNotAwaiting() {
         XCTAssertFalse(ApprovalRowStatus.approvedFromDevice(device: "Ada's iPhone", atMs: 1).isAwaiting)
         XCTAssertFalse(ApprovalRowStatus.deniedFromDevice(device: "Ada's iPhone", atMs: 1).isAwaiting)
+    }
+}
+
+// MARK: - One time format with the card
+
+/// The Mac's approval card and the tool row say the same time for a device's answer, through one formatter
+/// (`ApprovalDeviceClock`), in the locale and zone they are given.
+final class ApprovalDeviceTimeFormatTests: XCTestCase {
+
+    private let utc = TimeZone(identifier: "UTC")!
+    /// 2024-12-05 14:47:00 UTC.
+    private let atMs: UInt64 = 1_733_410_020_000
+
+    private func plain(_ text: String?) -> String {
+        (text ?? "").replacingOccurrences(of: "\u{202F}", with: " ").replacingOccurrences(of: "\u{00A0}", with: " ")
+    }
+
+    func testA24HourLocaleReadsTheRowTimeWithoutAmPm() {
+        for id in ["de_DE", "en_GB"] {
+            let locale = Locale(identifier: id)
+            let allowed = plain(ApprovalRowStatus.approvedFromDevice(device: "Ada's iPhone", atMs: atMs).text(timeZone: utc, locale: locale))
+            let denied = plain(ApprovalRowStatus.deniedFromDevice(device: "Ada's iPhone", atMs: atMs).text(timeZone: utc, locale: locale))
+            XCTAssertEqual(allowed, "Allowed from Ada's iPhone \u{00B7} 14:47", id)
+            XCTAssertEqual(denied, "Denied from Ada's iPhone \u{00B7} 14:47", id)
+        }
+    }
+
+    func testATwelveHourLocaleReadsTheRowTimeWithLowercaseAmPm() {
+        let locale = Locale(identifier: "en_US")
+        XCTAssertEqual(plain(ApprovalRowStatus.approvedFromDevice(device: "Ada's iPhone", atMs: atMs).text(timeZone: utc, locale: locale)),
+                       "Allowed from Ada's iPhone \u{00B7} 2:47 pm")
+        XCTAssertEqual(plain(ApprovalRowStatus.deniedFromDevice(device: "Ada's iPhone", atMs: atMs).text(timeZone: utc, locale: locale)),
+                       "Denied from Ada's iPhone \u{00B7} 2:47 pm")
+    }
+
+    func testTheRowTimeIsTheSharedDeviceClockInAnyLocaleAndZone() {
+        let tokyo = TimeZone(identifier: "Asia/Tokyo")!
+        for id in ["en_US", "en_GB", "de_DE", "fr_FR", "en_US_POSIX"] {
+            for zone in [utc, tokyo] {
+                let locale = Locale(identifier: id)
+                let clock = plain(ApprovalDeviceClock.string(atMs: atMs, timeZone: zone, locale: locale))
+                XCTAssertEqual(plain(ApprovalRowStatus.approvedFromDevice(device: "D", atMs: atMs).text(timeZone: zone, locale: locale)),
+                               "Allowed from D \u{00B7} \(clock)", "\(id) \(zone.identifier)")
+            }
+        }
+    }
+
+    func testTheSharedDeviceClockIgnoresTheMachineZoneAndLocale() {
+        // 14:47 UTC is 23:47 in Tokyo; asked in de_DE it reads the same wherever the tests run.
+        XCTAssertEqual(plain(ApprovalDeviceClock.string(atMs: atMs, timeZone: TimeZone(identifier: "Asia/Tokyo")!,
+                                                        locale: Locale(identifier: "de_DE"))), "23:47")
+        XCTAssertEqual(plain(ApprovalDeviceClock.string(atMs: atMs, timeZone: utc, locale: Locale(identifier: "en_US"))), "2:47 pm")
+    }
+
+    func testTheRowOfAnAnswerYouGaveStaysOnTheTwentyFourHourClockInAnyLocale() {
+        // Only a device's answer follows the locale; "approved by you" keeps its HH:mm.
+        XCTAssertEqual(ApprovalRowStatus.approved(atMs: atMs).text(timeZone: utc, locale: Locale(identifier: "en_US")),
+                       "approved by you \u{00B7} 14:47")
     }
 }

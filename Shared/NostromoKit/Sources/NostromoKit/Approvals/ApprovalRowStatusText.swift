@@ -64,15 +64,23 @@ public enum ApprovalRowStatus: Equatable, Sendable {
         }
     }
 
-    /// What the row says, or nil for nothing. `approved by you · 14:02` uses the local time of `timeZone`.
-    public func text(timeZone: TimeZone = .current) -> String? {
+    /// Whether a device answered: the row's text then ends in a time and holds a device name, which can be long.
+    public var isFromDevice: Bool {
+        switch self {
+        case .approvedFromDevice, .deniedFromDevice: return true
+        default: return false
+        }
+    }
+
+    /// What the row says, or nil for nothing. `approved by you · 14:02` uses the local time of `timeZone`. A device's answer uses the short time of `locale`.
+    public func text(timeZone: TimeZone = .current, locale: Locale = .current) -> String? {
         switch self {
         case .awaiting: return "awaiting your approval"
         case .approved(let atMs): return "approved by you · \(Self.clock(atMs, in: timeZone))"
         case .approvedFromDevice(let device, let atMs):
-            return "Allowed from \(device) · \(Self.deviceClock(atMs, in: timeZone))"
+            return "Allowed from \(device) · \(ApprovalDeviceClock.string(atMs: atMs, timeZone: timeZone, locale: locale))"
         case .deniedFromDevice(let device, let atMs):
-            return "Denied from \(device) · \(Self.deviceClock(atMs, in: timeZone))"
+            return "Denied from \(device) · \(ApprovalDeviceClock.string(atMs: atMs, timeZone: timeZone, locale: locale))"
         case .allowedBySessionRule: return "allowed by session rule"
         case .allowedByYourRule: return "allowed by your rule"
         case .deniedByYou: return "denied by you"
@@ -84,15 +92,6 @@ public enum ApprovalRowStatus: Equatable, Sendable {
         case .blockedByGuard: return "blocked: production-shell guard"
         case .withdrawn: return nil
         }
-    }
-
-    /// `2:47 pm`: 12-hour, lowercase am/pm, in `timeZone`.
-    private static func deviceClock(_ ms: UInt64, in timeZone: TimeZone) -> String {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = timeZone
-        let parts = calendar.dateComponents([.hour, .minute], from: Date(timeIntervalSince1970: TimeInterval(ms) / 1000))
-        let hour = parts.hour ?? 0
-        return String(format: "%d:%02d %@", hour % 12 == 0 ? 12 : hour % 12, parts.minute ?? 0, hour < 12 ? "am" : "pm")
     }
 
     /// `HH:mm`, 24-hour, in `timeZone`.

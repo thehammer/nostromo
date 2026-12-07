@@ -748,18 +748,9 @@ enum ApprovalDeviceText {
         }
     }
 
-    /// `at_ms` in the short time style of `locale` ("2:47 pm").
+    /// `at_ms` in the short time style of `locale` ("2:47 pm"); the same text the tool row shows.
     static func clock(atMs: UInt64, timeZone: TimeZone = .current, locale: Locale = .current) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = locale
-        formatter.timeZone = timeZone
-        formatter.timeStyle = .short
-        formatter.dateStyle = .none
-        formatter.amSymbol = "am"
-        formatter.pmSymbol = "pm"
-        // A narrow no-break space before the marker (newer macOS) reads as a plain space.
-        return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(atMs) / 1000))
-            .replacingOccurrences(of: "\u{202F}", with: " ")
+        ApprovalDeviceClock.string(atMs: atMs, timeZone: timeZone, locale: locale)
     }
 
     /// The audit log marks a device's answer as `by_window == "device:<name>"`.

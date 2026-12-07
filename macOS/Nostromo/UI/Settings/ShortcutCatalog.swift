@@ -195,6 +195,7 @@ enum ShortcutCatalog {
         "UI/Settings/ShortcutList.swift": "Reads menu key equivalents to list them and parses search text as keys; binds no key",
         "UI/Settings/KeyboardShortcutsSheet.swift": "This sheet: Esc and ⌘H close it, ↑/↓ move; listed under Help",
         "UI/Approvals/SessionRulesChip.swift": "Gesture bookkeeping for the chip's buttons: " + "Space and Return press them",
+        "UI/Access/AccessChip.swift": activation,
         "UI/Background/TaskStopButton.swift": "Gesture bookkeeping for the stop button; ⌘. is catalogued with the popover",
         "UI/ReviewPane/ReviewWebViewFactory.swift": "Records the last key gesture for the web view; binds no key",
         "UI/ToolsOfflineBadge.swift": activation,

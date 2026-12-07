@@ -77,6 +77,20 @@ class ReplInputBar: NSView, NSTextViewDelegate, NSMenuItemValidation, ModelShort
     private var modeChipWidth: NSLayoutConstraint!
     private var modeChipGap: NSLayoutConstraint!
 
+    /// The who-can-connect chip, between the transcript-mode chip and the model chip. It is its own slot:
+    /// zero-wide until the bar is bound to a session whose state has an entry (no feature, no connection or
+    /// no entry: nothing), then `AccessChip.fullWidth` whatever the three states say, so a state change never
+    /// changes the composer's width. Its text gives way at `accessTextPriority`, the chip at `accessGlyphPriority`.
+    let accessChip           = AccessChip()
+    private(set) var accessPopover: AccessPopover?
+    private var accessStore: DeviceSharingStore?
+    private var accessTag: String?
+    private var accessAdmin: DeviceAdminModel?
+    private var accessBinding: AnyCancellable?
+    private var accessChipWidth: NSLayoutConstraint!
+    private var accessGlyphMinimum: NSLayoutConstraint!
+    private var accessGap: NSLayoutConstraint!
+
     /// The session-rules chip (AP4: `2 session rules`), right-aligned in `sessionRulesSlot`, between the
     /// composer and the background slot. Its slot is `SessionRulesChip.slotWidth` wide once the bar is bound
     /// to a session, whatever the chip shows, so the chip appearing, changing or going moves nothing.
@@ -92,14 +106,17 @@ class ReplInputBar: NSView, NSTextViewDelegate, NSMenuItemValidation, ModelShort
     /// The composer never gets narrower than this, or than `composerMinimumFraction` of the bar,
     /// whichever is more, while the bar is wide enough for it at all. What gives way for it, in
     /// this order: the background slot first (its chip shows the icon alone, then nothing), then
-    /// the transcript view chip (its label truncates, then it is gone), then the model chip, then the
-    /// session-rules slot (`N session rules`, then `N`, then nothing).
+    /// the transcript view chip (its label truncates, then it is gone), then the access chip's text (it
+    /// keeps its glyph), then the access chip itself, then the model chip, then the session-rules slot
+    /// (`N session rules`, then `N`, then nothing).
     static let composerMinimumWidth: CGFloat = 120
     static let composerMinimumFraction: CGFloat = 0.35
     /// Priorities of what gives way, weakest first. All stay under `NSLayoutConstraint.Priority.windowSizeStayPut`
     /// (750): a bar too narrow for its parts must squeeze them, never widen its window.
     private static let slotPriority = NSLayoutConstraint.Priority(600)
     private static let modeChipPriority = NSLayoutConstraint.Priority(650)
+    private static let accessTextPriority = NSLayoutConstraint.Priority(660)
+    private static let accessGlyphPriority = NSLayoutConstraint.Priority(690)
     private static let modelChipPriority = NSLayoutConstraint.Priority(700)
     private static let sessionRulesPriority = NSLayoutConstraint.Priority(720)
     private static let composerPriority = NSLayoutConstraint.Priority(740)
@@ -290,7 +307,16 @@ class ReplInputBar: NSView, NSTextViewDelegate, NSMenuItemValidation, ModelShort
         // The gap between the slot and the mode chip, and between the mode chip and the model chip
         // (or Send/Stop while the model chip is hidden: it is zero-wide then and sits flush against them).
         backgroundSlotGap = backgroundSlot.trailingAnchor.constraint(equalTo: modeChip.leadingAnchor, constant: 0)
-        modeChipGap = modeChip.trailingAnchor.constraint(equalTo: modelChip.leadingAnchor, constant: 0)
+        modeChipGap = modeChip.trailingAnchor.constraint(equalTo: accessChip.leadingAnchor, constant: 0)
+        // The access chip sits between the mode chip and the model chip: zero-wide until it has something to say.
+        accessChip.target = self
+        accessChip.action = #selector(accessChipClicked(_:))
+        addSubview(accessChip)
+        accessChipWidth = accessChip.widthAnchor.constraint(equalToConstant: 0)
+        accessChipWidth.priority = Self.accessTextPriority
+        accessGlyphMinimum = accessChip.widthAnchor.constraint(greaterThanOrEqualToConstant: 0)
+        accessGlyphMinimum.priority = Self.accessGlyphPriority
+        accessGap = accessChip.trailingAnchor.constraint(equalTo: modelChip.leadingAnchor, constant: 0)
 
         textTopConstraint = textScroll.topAnchor.constraint(equalTo: border.bottomAnchor, constant: 9)
 
@@ -323,6 +349,12 @@ class ReplInputBar: NSView, NSTextViewDelegate, NSMenuItemValidation, ModelShort
             sessionRulesChip.bottomAnchor.constraint(equalTo: sessionRulesSlot.bottomAnchor),
             backgroundSlotGap,
             modeChipGap,
+            accessGap,
+            accessChipWidth,
+            accessGlyphMinimum,
+            accessChip.widthAnchor.constraint(greaterThanOrEqualToConstant: 0),
+            accessChip.heightAnchor.constraint(equalToConstant: AccessChip.height),
+            accessChip.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
             modeChipWidth,
             modeChip.widthAnchor.constraint(greaterThanOrEqualToConstant: 0),
             modeChip.heightAnchor.constraint(equalToConstant: TranscriptModeChip.height),
@@ -497,6 +529,64 @@ class ReplInputBar: NSView, NSTextViewDelegate, NSMenuItemValidation, ModelShort
         super.layout()
         fitBackgroundChipToSlot()
         fitSessionRulesChipToSlot()
+        fitAccessChip()
+    }
+
+    // MARK: Access chip
+
+    /// Show `tag`'s device access in the chip, live from `store`. `admin` supplies who is open here.
+    func bindAccess(tag: String, store: DeviceSharingStore, admin: DeviceAdminModel? = nil) {
+        accessTag = tag
+        accessStore = store
+        accessAdmin = admin
+        accessBinding = store.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.refreshAccessChip() }
+        refreshAccessChip()
+    }
+
+    /// Read the store and show the chip. Only the chip's state and the slot's presence change: the slot is
+    /// `AccessChip.fullWidth` for every state.
+    func refreshAccessChip() {
+        guard let store = accessStore, let tag = accessTag else { return }
+        let entry = store.entry(for: tag)
+        accessChip.apply(entry)
+        let present = entry != nil
+        accessChipWidth.constant = present ? AccessChip.fullWidth : 0
+        accessGlyphMinimum.constant = present ? AccessChip.glyphWidth : 0
+        accessGap.constant = present ? -6 : 0
+        if !present { accessPopover?.close() }
+        needsLayout = true
+    }
+
+    /// The chip shows what its width has room for: glyph and text, the glyph alone, or nothing.
+    private func fitAccessChip() {
+        guard accessTag != nil else { return }
+        let room = accessChip.frame.width + 0.5
+        accessChip.setFit(room >= AccessChip.fullWidth ? .full : room >= AccessChip.glyphWidth ? .glyphOnly : .hidden)
+    }
+
+    @objc func accessChipClicked(_ sender: Any?) {
+        toggleAccessPopover()
+    }
+
+    func toggleAccessPopover() {
+        if let open = accessPopover, open.isShown {
+            open.close()
+            return
+        }
+        guard let store = accessStore, let tag = accessTag, store.entry(for: tag) != nil else { return }
+        let admin = accessAdmin
+        let controller = AccessPopoverController(
+            tag: tag, store: store,
+            presence: { admin?.presence[tag] ?? [] },
+            presenceChanges: admin.map { $0.$presence.map { _ in () }.eraseToAnyPublisher() } ?? Empty().eraseToAnyPublisher())
+        let popover = AccessPopover(controller: controller)
+        popover.onDidClose = { [weak self, weak popover] in
+            if self?.accessPopover === popover { self?.accessPopover = nil }
+        }
+        accessPopover = popover
+        popover.show(relativeTo: accessChip.bounds, of: accessChip, preferredEdge: .maxY)
     }
 
     // MARK: Session rules chip (AP4)

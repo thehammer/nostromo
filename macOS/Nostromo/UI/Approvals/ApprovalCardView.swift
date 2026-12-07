@@ -1155,7 +1155,8 @@ final class ApprovalCardView: NSView {
         }
 
         statusLabel.font = .systemFont(ofSize: 11, weight: .medium)
-        statusLabel.lineBreakMode = .byTruncatingTail
+        // In the middle: a long device name gives way, not "Allowed from" or the time.
+        statusLabel.lineBreakMode = .byTruncatingMiddle
 
         // Note row (Deny with a note…)
         noteField.placeholderString = "Tell the agent why (one line)"

@@ -678,7 +678,10 @@ class FoldRowView: NSView {
         approvalStatus = status
         let text = status?.text()
         approval.isHidden = text == nil
-        setText(text.map { "· \($0)" } ?? "", on: approval, color: Theme.fgMuted)
+        // A device's answer breaks in the middle: its long name gives way, "Allowed from" and the time stay.
+        let lineBreak: NSLineBreakMode = status?.isFromDevice == true ? .byTruncatingMiddle : .byTruncatingTail
+        approval.lineBreakMode = lineBreak
+        setText(text.map { "· \($0)" } ?? "", on: approval, color: Theme.fgMuted, lineBreak: lineBreak)
         approval.setAccessibilityLabel(text)
         approval.toolTip = text == nil ? nil : "Show in the Approvals log"
         applyActivity()
@@ -831,6 +834,7 @@ class FoldRowView: NSView {
 
         // The status can be ~190 pt wide, and the row doesn't clip: in a narrow pane it gives way too,
         // truncating at the tail, but only after the summary has (a higher resistance than the summary's).
+        // (A device's answer breaks in the middle instead: see `refreshApproval`.)
         approval.lineBreakMode = .byTruncatingTail
         approval.maximumNumberOfLines = 1
         approval.usesSingleLineMode = true
@@ -863,12 +867,13 @@ class FoldRowView: NSView {
         ])
     }
 
-    func setText(_ text: String, on field: NSTextField, color: NSColor) {
+    func setText(_ text: String, on field: NSTextField, color: NSColor,
+                 lineBreak: NSLineBreakMode = .byTruncatingTail) {
         guard field.stringValue != text else { return }
         // Font and colour go in the string *and* on the cell: the field editor that takes
         // over on selection reads the cell (see `ToolCallView`).
         let style = NSMutableParagraphStyle()
-        style.lineBreakMode = .byTruncatingTail
+        style.lineBreakMode = lineBreak
         field.attributedStringValue = NSAttributedString(string: text, attributes: [
             .font: Self.font, .foregroundColor: color, .paragraphStyle: style,
         ])

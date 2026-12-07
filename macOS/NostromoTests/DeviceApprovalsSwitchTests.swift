@@ -201,9 +201,11 @@ final class DeviceApprovalsModelTests: XCTestCase {
         XCTAssertTrue(model.approvalsSupported)
     }
 
-    func testWithNoConnectionTheSwitchIsOffAndNeverBlamesTheDaemon() {
+    func testWithNoConnectionTheSwitchIsUnknownAndSaysNotConnectedNeverBlamingTheDaemon() {
         XCTAssertFalse(model.canSwitchApprovals)
-        XCTAssertNil(model.approvalsSwitchNote, "nobody is connected, so there is no daemon to call out of date")
+        XCTAssertEqual(model.approvalsSwitchNote, "Not connected to the daemon")
+        XCTAssertNotEqual(model.approvalsSwitchNote, "Needs an updated Nostromo daemon",
+                          "nobody is connected, so there is no daemon to call out of date")
         XCTAssertNil(model.approvalsFromDevices)
     }
 
@@ -385,7 +387,7 @@ final class DeviceApprovalsModelTests: XCTestCase {
 
 // MARK: - The gate
 
-final class DeviceApprovalsGateTests: MouseQueueTestCase {
+final class PersonGateTests: MouseQueueTestCase {
 
     private var window: NSWindow!
     private var control: NSButton!
@@ -404,8 +406,8 @@ final class DeviceApprovalsGateTests: MouseQueueTestCase {
     }
 
     private func gate(voiceOver: Bool = false, allowsSynthetic: Bool = false,
-                      now: (() -> TimeInterval)? = nil) -> DeviceApprovalsGate {
-        var g = DeviceApprovalsGate(voiceOverEnabled: { voiceOver }, allowsSynthetic: { allowsSynthetic })
+                      now: (() -> TimeInterval)? = nil) -> PersonGate {
+        var g = PersonGate(voiceOverEnabled: { voiceOver }, allowsSynthetic: { allowsSynthetic })
         if let now { g.now = now }
         return g
     }
@@ -513,7 +515,7 @@ final class DevicesSettingsSwitchTests: MouseQueueTestCase {
     }
 
     private struct Rig {
-        let vc: DevicesSettingsViewController
+        let vc: DeviceApprovalsSettingsSection
         let window: NSWindow
         var button: PersonPressButton { vc.approvalsSwitch }
     }
@@ -523,17 +525,20 @@ final class DevicesSettingsSwitchTests: MouseQueueTestCase {
         transport.calls.removeAll()
     }
 
-    /// The Settings page hosted in an offscreen window, with VoiceOver and the QA instance answered by the
-    /// arguments (the machine's own settings must not matter).
-    private func makeRig(voiceOver: Bool = false, allowsSynthetic: Bool = false) -> Rig {
+    /// The approvals section hosted in an offscreen window, with VoiceOver and the QA instance answered by the
+    /// arguments (the machine's own settings must not matter). `says` is what the daemon has said so far:
+    /// off by default (so a click asks to turn it on); nil is the unknown state before its first reply.
+    private func makeRig(voiceOver: Bool = false, allowsSynthetic: Bool = false, says: Bool? = false) -> Rig {
         let window = GestureFixtures.offscreenWindow()
         windows.append(window)
-        let gate = DeviceApprovalsGate(voiceOverEnabled: { voiceOver }, allowsSynthetic: { allowsSynthetic })
-        let vc = DevicesSettingsViewController(model: model, gate: gate)
-        window.contentViewController = vc
-        vc.view.layoutSubtreeIfNeeded()
-        vc.render()
-        return Rig(vc: vc, window: window)
+        let gate = PersonGate(voiceOverEnabled: { voiceOver }, allowsSynthetic: { allowsSynthetic })
+        let vc = DeviceApprovalsSettingsSection(model: model, gate: gate)
+        DSS.host(vc, in: window)
+        vc.layoutSubtreeIfNeeded()
+        let rig = Rig(vc: vc, window: window)
+        if let says { daemonSays(rig, stateFrame(says)) } else { vc.render() }
+        transport.calls.removeAll()
+        return rig
     }
 
     private func daemonSays(_ rig: Rig, _ message: ServerMsg) {
@@ -579,10 +584,73 @@ final class DevicesSettingsSwitchTests: MouseQueueTestCase {
         XCTAssertTrue(rig.button.isEnabled)
     }
 
-    func testItReadsOffUntilTheDaemonHasSaid() {
+    func testItIsDrawnMixedUntilTheDaemonHasSaid() {
+        connect()
+        let rig = makeRig(says: nil)
+        XCTAssertTrue(rig.button.allowsMixedState)
+        XCTAssertEqual(rig.button.state, .mixed, "unknown is shown as unknown, not as off")
+        XCTAssertTrue(rig.button.isEnabled, "and it can be turned off")
+    }
+
+    func testAClickFromMixedSendsOffWithNoGestureNeededAndNeverOn() {
+        connect()
+        let rig = makeRig(voiceOver: false, says: nil)
+        pressThroughAccessibility(rig)   // not a person: an off needs none
+        XCTAssertEqual(transport.sets.map(\.enabled), [false])
+        personClicks(rig)
+        XCTAssertEqual(transport.sets.map(\.enabled), [false, false], "a person's click from mixed is still OFF")
+        rig.button.performClick(nil)
+        XCTAssertFalse(transport.sets.contains { $0.enabled }, "nothing ever asks for ON from unknown")
+        XCTAssertEqual(rig.button.state, .mixed, "the button keeps showing what the daemon said")
+    }
+
+    func testAMixedSwitchIsOffTheMomentTheDaemonAnswersOff() {
+        connect()
+        let rig = makeRig(says: nil)
+        daemonSays(rig, stateFrame(false))
+        XCTAssertEqual(rig.button.state, .off)
+        personClicks(rig)
+        XCTAssertEqual(transport.sets.map(\.enabled), [true], "from a known off a person's click turns it on")
+    }
+
+    func testARefusedReadHasItsOwnPlainLineAndNeverSaysNotSaved() {
+        model.connectionChanged(connected: true, devicesSupported: true, approvalsSupported: true)
+        let readId = transport.gets.first ?? "none"
+        XCTAssertEqual(transport.gets.count, 1, "harness: the connection asked once")
+        let rig = makeRig(says: nil)
+        daemonSays(rig, stateFrame(nil, error: "not_operator_app", request: readId))
+        XCTAssertEqual(rig.vc.statusLabel.stringValue, DeviceAdminCopy.approvalsCantRead)
+        XCTAssertFalse(rig.vc.statusLabel.stringValue.contains("Not saved"))
+        XCTAssertFalse(rig.vc.statusLabel.isHidden)
+        XCTAssertEqual(rig.button.state, .mixed, "still unknown")
+    }
+
+    func testARefusedWriteStillSaysNotSaved() {
         connect()
         let rig = makeRig()
-        XCTAssertEqual(rig.button.state, .off)
+        personClicks(rig)
+        daemonSays(rig, stateFrame(nil, error: "not_operator_app", request: transport.sets[0].request))
+        XCTAssertTrue(rig.vc.statusLabel.stringValue.hasPrefix("Not saved"), rig.vc.statusLabel.stringValue)
+    }
+
+    func testTheExplanationSaysThisMacOnlyAndNamesWhatOnlyADeviceCanDeny() {
+        connect()
+        let rig = makeRig()
+        let text = rig.vc.explainLabel.stringValue
+        XCTAssertTrue(text.contains("this Mac only"), text)
+        for named in ["remote and production commands", "changes to Claude or Nostromo settings",
+                      "text with hidden characters", "text too long to show in full", "secrets"] {
+            XCTAssertTrue(text.contains(named), "\(named): \(text)")
+        }
+    }
+
+    func testTheSettingsTabShowsTheApprovalsSectionRightBelowSharing() {
+        let vc = DevicesSettingsViewController(sharing: DeviceSharingStore(transport: DSSTransport()),
+                                               approvals: model, gate: PersonGate())
+        _ = vc.view
+        XCTAssertEqual(vc.sections.count, 2)
+        XCTAssertTrue(vc.sections[0] === vc.sharingSection)
+        XCTAssertTrue(vc.sections[1] === vc.approvalsSection)
     }
 
     func testItShowsWhateverTheDaemonLastSaid() {
@@ -620,11 +688,12 @@ final class DevicesSettingsSwitchTests: MouseQueueTestCase {
         XCTAssertEqual(rig.button.state, .off)
     }
 
-    func testWhileNotConnectedItIsDisabledAndOff() {
-        let rig = makeRig()
+    func testWhileNotConnectedItIsDisabledMixedAndSaysWhy() {
+        let rig = makeRig(says: nil)
         XCTAssertFalse(rig.button.isEnabled)
-        XCTAssertEqual(rig.button.state, .off)
-        XCTAssertNotEqual(rig.vc.statusLabel.stringValue, "Needs an updated Nostromo daemon")
+        XCTAssertEqual(rig.button.state, .mixed)
+        XCTAssertEqual(rig.vc.statusLabel.stringValue, "Not connected to the daemon")
+        XCTAssertFalse(rig.vc.statusLabel.isHidden)
     }
 
     func testLosingTheConnectionTurnsItOffAndDisablesIt() {
@@ -634,7 +703,8 @@ final class DevicesSettingsSwitchTests: MouseQueueTestCase {
         model.connectionChanged(connected: false, devicesSupported: false)
         rig.vc.render()
         XCTAssertFalse(rig.button.isEnabled)
-        XCTAssertEqual(rig.button.state, .off, "unknown is shown as off, never as on")
+        XCTAssertEqual(rig.button.state, .mixed, "unknown is shown as unknown, never as on")
+        XCTAssertEqual(rig.vc.statusLabel.stringValue, "Not connected to the daemon")
     }
 
     func testASaveThatFailedIsShownBesideTheSwitchWhichStaysWhereTheDaemonSaysItIs() {
