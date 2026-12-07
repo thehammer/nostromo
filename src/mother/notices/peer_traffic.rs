@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use jonesy_core::{Event, Facts};
 
-use crate::ipc::session_manager::{PeerReceipt, TurnEvent};
+use crate::ipc::session_manager::{PeerReceipt, TurnAuthor, TurnEvent};
 use crate::mother::audit::MotherAuditEvent;
 
 pub const SUBJECT_PREFIX: &str = "peer://";
@@ -82,16 +82,60 @@ pub fn event_of(
     sender_turn: TurnKind,
     now: i64,
 ) -> Option<Event> {
-    let _ = (to, receipt, sender_turn, now);
-    todo!()
+    if !valid_tag(to) || receipt.from.as_deref().is_some_and(|f| !valid_tag(f)) {
+        return None;
+    }
+    let from_part = receipt.from.as_deref().unwrap_or(OUTSIDE);
+    let mut facts = Facts::new();
+    facts.insert("to".to_owned(), to.into());
+    if let Some(from) = &receipt.from {
+        facts.insert("from".to_owned(), from.as_str().into());
+    }
+    facts.insert("outside".to_owned(), receipt.from.is_none().into());
+    facts.insert("bytes".to_owned(), receipt.bytes.into());
+    facts.insert("hops".to_owned(), receipt.hops.into());
+    facts.insert("began_turn".to_owned(), receipt.began_turn.into());
+    if receipt.from.is_some() {
+        facts.insert("sender_turn".to_owned(), sender_turn.as_str().into());
+    }
+    Some(Event {
+        source: SOURCE.to_owned(),
+        id: receipt.msg_id.clone().filter(|id| valid_msg_id(id)),
+        kind: KIND.to_owned(),
+        subject: format!("{SUBJECT_PREFIX}{to}/{from_part}"),
+        time_ms: now,
+        facts,
+        content: None,
+        waking: false,
+        stage: None,
+        append: false,
+    })
+}
+
+/// One hosted message: `from` sent it to `to`.
+#[derive(Debug)]
+struct Rec {
+    at: i64,
+    seq: u64,
+    from: String,
+    to: String,
 }
 
 /// What the loop rule remembers. In memory only.
 #[derive(Debug, Default)]
 pub struct PeerLedger {
-    _todo: BTreeMap<String, ()>,
-    _ring: VecDeque<()>,
-    _flagged: BTreeSet<String>,
+    /// Hosted messages (sender a focus, not the receiver), oldest first.
+    receipts: VecDeque<Rec>,
+    /// Receipts seen, hosted or not: orders a message against a user turn
+    /// even when they share a millisecond.
+    seq: u64,
+    /// Where each focus's last user turn fell: (time, receipts seen by then).
+    last_user: BTreeMap<String, (i64, u64)>,
+    kind: BTreeMap<String, TurnKind>,
+    /// A peer message that began a turn is waiting for that turn's `Started`.
+    armed: BTreeSet<String>,
+    outside: BTreeMap<String, u64>,
+    flagged: BTreeSet<String>,
 }
 
 impl PeerLedger {
@@ -108,46 +152,212 @@ impl PeerLedger {
         hint: TurnKind,
         now: i64,
     ) -> Vec<PeerAudit> {
-        let _ = (tag, event, hint, now);
-        todo!()
+        match event {
+            TurnEvent::Started { author } => {
+                let armed = self.armed.remove(tag);
+                let kind = if armed && matches!(author, TurnAuthor::Cli) {
+                    TurnKind::Peer
+                } else {
+                    hint
+                };
+                self.kind.insert(tag.to_owned(), kind);
+                if kind == TurnKind::User {
+                    self.last_user.insert(tag.to_owned(), (now, self.seq));
+                    return self.evaluate(now, Some(tag));
+                }
+            }
+            TurnEvent::Completed | TurnEvent::Discarded => {
+                self.armed.remove(tag);
+                self.kind.insert(tag.to_owned(), TurnKind::None);
+            }
+            TurnEvent::Exited => {
+                self.armed.remove(tag);
+                self.kind.remove(tag);
+            }
+            TurnEvent::Peer(_) => {}
+        }
+        Vec::new()
     }
 
     /// A peer message reached `to`. Returns the audit lines it causes.
     pub fn on_receipt(&mut self, to: &str, receipt: &PeerReceipt, now: i64) -> Vec<PeerAudit> {
-        let _ = (to, receipt, now);
-        todo!()
+        self.seq += 1;
+        if receipt.began_turn {
+            self.armed.insert(to.to_owned());
+        }
+        let sender_turn = receipt.from.as_deref().map(|f| self.sender_turn(f).as_str());
+        let mut audits = vec![MotherAuditEvent::PeerMessageObserved {
+            focus: to.to_owned(),
+            from_focus: receipt.from.clone(),
+            began_turn: receipt.began_turn,
+            sender_turn,
+            bytes: receipt.bytes,
+            hops: receipt.hops,
+        }];
+        match receipt.from.as_deref() {
+            Some(from) if from != to => {
+                self.receipts.push_back(Rec {
+                    at: now,
+                    seq: self.seq,
+                    from: from.to_owned(),
+                    to: to.to_owned(),
+                });
+                self.prune(now);
+            }
+            Some(_) => {}
+            None => *self.outside.entry(to.to_owned()).or_default() += 1,
+        }
+        audits.extend(self.evaluate(now, None));
+        audits
     }
 
     /// Prune, and clear what went quiet.
     pub fn tick(&mut self, now: i64) -> Vec<PeerAudit> {
-        let _ = now;
-        todo!()
+        self.prune(now);
+        self.evaluate(now, None)
     }
 
     /// `tag` is gone for good.
     pub fn forget(&mut self, tag: &str) {
-        let _ = tag;
-        todo!()
+        self.receipts.retain(|r| r.from != tag && r.to != tag);
+        self.last_user.remove(tag);
+        self.kind.remove(tag);
+        self.armed.remove(tag);
+        self.outside.remove(tag);
+        self.flagged.remove(tag);
     }
 
     /// The kind of turn `tag` was last heard in.
     pub fn sender_turn(&self, tag: &str) -> TurnKind {
-        let _ = tag;
-        todo!()
+        self.kind.get(tag).copied().unwrap_or_default()
     }
 
     /// How many messages from outside `tag` has received.
     pub fn outside_count(&self, tag: &str) -> u64 {
-        let _ = tag;
-        todo!()
+        self.outside.get(tag).copied().unwrap_or(0)
     }
 
     /// Whether `tag` is flagged as in a suspected loop.
     pub fn is_flagged(&self, tag: &str) -> bool {
-        let _ = tag;
-        todo!()
+        self.flagged.contains(tag)
+    }
+
+    fn prune(&mut self, now: i64) {
+        while self
+            .receipts
+            .front()
+            .is_some_and(|r| r.at < now - LOOP_WINDOW_MS)
+        {
+            self.receipts.pop_front();
+        }
+        while self.receipts.len() > MAX_RECEIPTS {
+            self.receipts.pop_front();
+        }
+    }
+
+    /// Whether `r` lies inside `tag`'s unattended span.
+    fn in_span(&self, tag: &str, r: &Rec, now: i64) -> bool {
+        if r.at < now - LOOP_WINDOW_MS {
+            return false;
+        }
+        self.last_user
+            .get(tag)
+            .is_none_or(|&(_, seq)| r.seq > seq)
+    }
+
+    /// Both ends' spans hold `r`.
+    fn in_both_spans(&self, r: &Rec, now: i64) -> bool {
+        self.in_span(&r.from, r, now) && self.in_span(&r.to, r, now)
+    }
+
+    /// Trip new loops and clear flagged focuses that are no longer engaged.
+    /// `user_turn_in` names the focus a user turn just began in.
+    fn evaluate(&mut self, now: i64, user_turn_in: Option<&str>) -> Vec<PeerAudit> {
+        let mut received: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut sent: BTreeMap<&str, usize> = BTreeMap::new();
+        for r in &self.receipts {
+            if self.in_span(&r.to, r, now) {
+                *received.entry(r.to.as_str()).or_default() += 1;
+            }
+            if self.in_span(&r.from, r, now) {
+                *sent.entry(r.from.as_str()).or_default() += 1;
+            }
+        }
+        let engaged: BTreeSet<String> = received
+            .iter()
+            .filter(|&(tag, &n)| {
+                n >= LOOP_MIN_EACH_WAY && sent.get(tag).is_some_and(|&m| m >= LOOP_MIN_EACH_WAY)
+            })
+            .map(|(tag, _)| (*tag).to_owned())
+            .collect();
+
+        // Connected groups of engaged focuses linked by a hosted message.
+        let mut group_of: BTreeMap<&str, &str> =
+            engaged.iter().map(|t| (t.as_str(), t.as_str())).collect();
+        fn root<'a>(map: &BTreeMap<&'a str, &'a str>, mut t: &'a str) -> &'a str {
+            while map[t] != t {
+                t = map[t];
+            }
+            t
+        }
+        let mut linked: BTreeSet<&str> = BTreeSet::new();
+        for r in &self.receipts {
+            if engaged.contains(&r.from) && engaged.contains(&r.to) && self.in_both_spans(r, now) {
+                let (a, b) = (root(&group_of, &r.from), root(&group_of, &r.to));
+                if a != b {
+                    group_of.insert(a, b);
+                }
+                linked.insert(r.from.as_str());
+                linked.insert(r.to.as_str());
+            }
+        }
+        let mut groups: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        for tag in &linked {
+            groups
+                .entry(root(&group_of, tag))
+                .or_default()
+                .insert((*tag).to_owned());
+        }
+
+        let mut audits = Vec::new();
+        let mut trips = Vec::new();
+        for members in groups.into_values().filter(|m| m.len() >= 2) {
+            if members.iter().any(|m| !self.flagged.contains(m)) {
+                let messages = self
+                    .receipts
+                    .iter()
+                    .filter(|r| {
+                        members.contains(&r.from)
+                            && members.contains(&r.to)
+                            && self.in_both_spans(r, now)
+                    })
+                    .count();
+                trips.push((members, messages));
+            }
+        }
+        for (members, messages) in trips {
+            self.flagged.extend(members.iter().cloned());
+            audits.push(MotherAuditEvent::PeerLoopSuspected {
+                focuses: members.into_iter().collect(),
+                messages,
+                window_s: (LOOP_WINDOW_MS / 1000) as u64,
+            });
+        }
+        let cleared: Vec<String> = self
+            .flagged
+            .iter()
+            .filter(|t| !engaged.contains(*t))
+            .cloned()
+            .collect();
+        for tag in cleared {
+            self.flagged.remove(&tag);
+            let reason = if user_turn_in == Some(tag.as_str()) {
+                "user_turn"
+            } else {
+                "quiet"
+            };
+            audits.push(MotherAuditEvent::PeerLoopCleared { focus: tag, reason });
+        }
+        audits
     }
 }
-
-#[allow(dead_code)]
-fn _facts(_: Facts) {}

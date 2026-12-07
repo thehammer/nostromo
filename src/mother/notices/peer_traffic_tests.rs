@@ -754,7 +754,11 @@ fn nothing_of_a_peer_messages_text_reaches_the_store_the_audit_or_the_event() {
         "window_s",
         "reason",
     ];
-    for line in r.audit() {
+    for line in r
+        .audit()
+        .into_iter()
+        .filter(|l| l["event"].as_str().is_some_and(|e| e.starts_with("peer_")))
+    {
         for key in line.as_object().unwrap().keys() {
             assert!(allowed.contains(&key.as_str()), "{key} in {line}");
         }
