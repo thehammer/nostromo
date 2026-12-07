@@ -311,6 +311,7 @@ final class ApprovalViewsDrawRequestTextForcedTests: XCTestCase {
     /// forced, or an `ApprovalBidi` call.
     private let allowedPrefixes = [
         "ApprovalBidi.", "model.shown", "Self.attributed(", "ActCopy.", "ApprovalCardModel.gutter(",
+        "row.startsLine ? ApprovalCardModel.gutter(",
         "ApprovalCardPages.continuationMark", "model.timeLeft(", "model.previewCaption",
     ]
 
