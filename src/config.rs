@@ -541,6 +541,13 @@ pub struct Config {
     /// Read at daemon start; the subscriptions themselves are re-read while
     /// the daemon runs. See `docs/mother-focus.md`, "Subscriptions".
     pub focus_subscriptions: bool,
+    /// Observe the messages Claude sessions on this host send each other
+    /// (default `false`). `observe_peer_messages = true` in `config.toml` makes
+    /// the daemon hear each peer message a session it hosts receives: facts
+    /// only (never the text), audited, and a suspected loop between focuses is
+    /// audited and logged. Nothing is told to any session. Read at daemon
+    /// start. See `docs/mother-focus.md`, "Peer messages (observed)".
+    pub observe_peer_messages: bool,
     /// The `[[subscriptions]]` tables, raw so a malformed entry never fails
     /// the whole file; see [`Config::resolve_subscriptions`].
     pub subscriptions: Option<toml::Value>,
@@ -714,6 +721,7 @@ impl Default for Config {
             authored_prs_auto_tell: false,
             perri_review_wake: false,
             focus_subscriptions: false,
+            observe_peer_messages: false,
             subscriptions: None,
             authored_prs_exclude_orgs: None,
             vip_senders: Vec::new(),
@@ -1840,6 +1848,17 @@ mod focus_subscriptions_tests {
         assert!(absent.subscriptions.is_none());
         assert!(!Config::default().focus_subscriptions);
         assert!(Config::default().subscriptions.is_none());
+    }
+
+    #[test]
+    fn observe_peer_messages_is_off_unless_set() {
+        let absent: Config = toml::from_str("").unwrap();
+        assert!(!absent.observe_peer_messages);
+        assert!(!Config::default().observe_peer_messages);
+        let on: Config = toml::from_str("observe_peer_messages = true\n").unwrap();
+        assert!(on.observe_peer_messages);
+        let off: Config = toml::from_str("observe_peer_messages = false\n").unwrap();
+        assert!(!off.observe_peer_messages);
     }
 
     #[test]

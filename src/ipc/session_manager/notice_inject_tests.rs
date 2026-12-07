@@ -1471,6 +1471,7 @@ fn with_plane(mgr: SessionManager) -> (Arc<Mutex<SessionManager>>, Arc<NoticeEng
         review_wake: false,
         calendar_lead_minutes: None,
         subscriptions: false,
+        peer_messages: false,
     });
     notices::attach(&engine, &sessions);
     let sink = PlaneSink::new(&sessions);

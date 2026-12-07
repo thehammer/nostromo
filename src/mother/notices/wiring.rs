@@ -102,6 +102,9 @@ pub fn attach(engine: &Arc<NoticeEngine>, sessions: &Arc<Mutex<SessionManager>>)
     {
         let mut mgr = sessions.lock().unwrap_or_else(|e| e.into_inner());
         mgr.configure_notice_engine(Arc::clone(engine));
+        if engine.observes_peer_messages() {
+            mgr.observe_peers();
+        }
         mgr.set_turn_hook(Arc::new(move |tag: &str, event: &TurnEvent| {
             let _ = tx.send((tag.to_owned(), event.clone()));
         }));

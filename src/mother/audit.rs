@@ -117,6 +117,34 @@ pub enum MotherAuditEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         enabled: Option<bool>,
     },
+    /// A message from another Claude session reached a session this daemon
+    /// hosts. Tags, booleans, fixed words and counts only. A tag that cannot
+    /// be part of a subject is left out and `unpublishable` says so.
+    PeerMessageObserved {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        focus: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        from_focus: Option<String>,
+        /// `focus`, `outside` (a verified pid that is no hosted session) or
+        /// `unverified` (the line had no usable verified pid).
+        sender: &'static str,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        unpublishable: bool,
+        began_turn: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sender_turn: Option<&'static str>,
+        bytes: u64,
+        hops: u8,
+    },
+    /// Focuses messaging each other back and forth with no user turn: a
+    /// suspected loop. Audited and logged only; no session is told.
+    PeerLoopSuspected {
+        focuses: Vec<String>,
+        messages: usize,
+        window_s: u64,
+    },
+    /// A focus left a suspected loop (`user_turn` or `quiet`).
+    PeerLoopCleared { focus: String, reason: &'static str },
     /// A peer that is not the operator app tried to change a notice switch
     /// (`local_other`, `network`).
     MotherNoticeSettingsRefused { peer: &'static str },

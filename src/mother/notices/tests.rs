@@ -14,6 +14,8 @@
 //!   (MF2a-7, MF2a-12).
 //! - `audit_tests.rs`: the audit vocabulary and the TRACE canary (MF2a-12, SR8).
 //! - `concurrency_tests.rs`: the lock-order test (MF2a-13).
+//! - `peer_traffic_tests.rs`: messages one hosted session sent another,
+//!   observed as facts on the plane, and the loop rule.
 //! - `pr_notice_tests.rs`: PRs a focus opened itself, told in a lane of their
 //!   own.
 //! - `pr_routing_tests.rs`: relay events (reviews, checks, pushes) routed to
@@ -56,6 +58,8 @@ mod element_tests;
 mod engine_tests;
 #[path = "limits_tests.rs"]
 mod limits_tests;
+#[path = "peer_traffic_tests.rs"]
+mod peer_traffic_tests;
 #[path = "pr_notice_tests.rs"]
 mod pr_notice_tests;
 #[path = "pr_routing_tests.rs"]
@@ -212,6 +216,8 @@ struct Rig {
     /// told to the engine (`set_subscriptions`) each time it is built; `None`:
     /// the engine is never told.
     subscription_toml: Option<String>,
+    /// `NoticeConfig::peer_messages`, kept across a [`Rig::restart`].
+    peer_messages: bool,
 }
 
 /// The user's GitHub login in the review-request rigs.
@@ -271,6 +277,16 @@ impl Rig {
     /// [`Rig::with_calendar`] with a store file.
     fn with_calendar_and_store(lead: u32) -> Rig {
         Self::build_with_calendar(true, Some(lead))
+    }
+
+    /// [`Rig::new`] with peer messages observed (`observe_peer_messages`).
+    fn with_peer_messages() -> Rig {
+        Self::build_full(false, false, None, None, false, true)
+    }
+
+    /// [`Rig::with_peer_messages`] with a store file.
+    fn with_peer_messages_and_store() -> Rig {
+        Self::build_full(true, false, None, None, false, true)
     }
 
     /// `review`: `None` keeps the review lane off; `Some(login)` turns it on
@@ -336,6 +352,24 @@ impl Rig {
         calendar_lead: Option<u32>,
         subscriptions: bool,
     ) -> Rig {
+        Self::build_full(
+            persist,
+            pr_routing,
+            review,
+            calendar_lead,
+            subscriptions,
+            false,
+        )
+    }
+
+    fn build_full(
+        persist: bool,
+        pr_routing: bool,
+        review: Option<Option<&'static str>>,
+        calendar_lead: Option<u32>,
+        subscriptions: bool,
+        peer_messages: bool,
+    ) -> Rig {
         let dir = tempfile::tempdir().expect("tempdir");
         let clock = ManualClock::new(T0);
         let store_path = persist.then(|| dir.path().join("mother-notices.json"));
@@ -350,6 +384,7 @@ impl Rig {
             review_login,
             calendar_lead,
             subscriptions,
+            peer_messages,
         );
         Rig {
             dir,
@@ -363,6 +398,7 @@ impl Rig {
             calendar_lead,
             subscriptions,
             subscription_toml: None,
+            peer_messages,
         }
     }
 
@@ -376,6 +412,7 @@ impl Rig {
         review_login: Option<&'static str>,
         calendar_lead: Option<u32>,
         subscriptions: bool,
+        peer_messages: bool,
     ) -> (Arc<NoticeEngine>, Arc<FakePort>) {
         let audit = MotherAudit::open(&dir.path().join("audit").join("mother.jsonl"))
             .expect("open the mother audit");
@@ -387,6 +424,7 @@ impl Rig {
             review_wake,
             calendar_lead_minutes: calendar_lead,
             subscriptions,
+            peer_messages,
         });
         if let Some(login) = review_login {
             engine.set_review_login(login);
@@ -411,6 +449,7 @@ impl Rig {
             calendar_lead,
             subscriptions,
             subscription_toml,
+            peer_messages,
         } = self;
         drop(engine);
         let (engine, port) = Self::engine(
@@ -422,6 +461,7 @@ impl Rig {
             review_login,
             calendar_lead,
             subscriptions,
+            peer_messages,
         );
         let rig = Rig {
             dir,
@@ -435,6 +475,7 @@ impl Rig {
             calendar_lead,
             subscriptions,
             subscription_toml,
+            peer_messages,
         };
         rig.apply_subscriptions();
         rig

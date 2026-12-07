@@ -100,6 +100,10 @@ pub enum TurnEvent {
     /// replayed, dropped as the real prompt arrives). No `Completed` follows
     /// it; the real prompt's `Started` comes next, with the author.
     Discarded,
+    /// A message from another Claude session reached this session (it began a
+    /// turn or joined the one running): facts only, never its text. Heard only
+    /// while peer observation is on.
+    Peer(super::peer_receipt::PeerReceipt),
 }
 
 /// Who wrote the message a turn answers: taken from the message the session

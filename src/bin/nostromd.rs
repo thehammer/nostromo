@@ -731,6 +731,9 @@ async fn main() -> Result<()> {
             // A focus subscribes to events in `config.toml`, with a standing
             // instruction; off by default.
             subscriptions: config.focus_subscriptions,
+            // Peer messages hosted sessions receive are observed (facts only,
+            // audited); off by default.
+            peer_messages: config.observe_peer_messages,
         });
     nostromo::mother::notices::attach(&notice_engine, &session_mgr);
     // The subscriptions the user configured: applied now, then followed while
