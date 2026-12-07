@@ -14,9 +14,9 @@ YAML, with no compiler and no other test catching it; every check here has a
 companion "bites" test proving it can actually fail, in the same spirit as
 `tests/ios_policy` and `tests/transcript_load`'s vacuity-test pattern, and
 this suite never skips (see `SuiteNeverSkipsTests` in
-`test_macos_launch_smoke_workflow.py`) since the CI job that runs it
-(`.github/workflows/ci.yml`, `python-tooling`) fails the build on any
-reported skip. Run with:
+`test_macos_launch_smoke_workflow.py`) since the PR-check job that runs it
+(`.github/workflows/ci.yml`, `python-tooling-linux`) fails on any
+reported skip (`scripts/ci_python_skips.py`). Run with:
 
 ```
 python3 -m unittest discover -s tests/ci_policy -v

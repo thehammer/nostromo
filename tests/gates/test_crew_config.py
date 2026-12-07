@@ -9,6 +9,7 @@ run against a committed copy of the file in a throwaway git repo; otherwise that
 test returns early with a printed note (never reported as skipped).
 """
 import json
+import os
 import platform
 import re
 import subprocess
@@ -62,8 +63,8 @@ class CrewConfigTests(unittest.TestCase):
         cls.doc = load_crew()
         if cls.doc is None:
             msg = "neither %s nor PyYAML available to parse .mother/crew.yml" % RUBY
-            if platform.system() == "Darwin":
-                raise AssertionError(msg)  # CI runs on macOS: never skip silently
+            if platform.system() == "Darwin" or os.environ.get("CI"):
+                raise AssertionError(msg)  # PR checks: never skip silently
             raise unittest.SkipTest(msg)
         cls.checks = cls.doc["gates"]["checks"]
 

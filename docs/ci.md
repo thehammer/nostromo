@@ -16,8 +16,10 @@ instead; see "Skipping jobs by path" below.
 | `Rust format` | ubuntu-24.04 | `cargo fmt --check` | same | ~15 s |
 | `Rust clippy` | ubuntu-24.04 | `cargo clippy --all-targets -- -D warnings`, then `systemd-analyze verify` on the rendered `dist/systemd/nostromd.service` (the Linux primary's unit) | same; the verify step needs a Linux host with systemd | ~2.5 min |
 | `Rust tests` | ubuntu-24.04 | `cargo nextest run --no-fail-fast` (compiles and links the lib, the bins and every test binary; cargo-nextest pinned, no retries), then `cargo test --doc` as its own step because nextest skips doc tests | same (see `docs/rwx-sandbox.md` for the install) | see "Where the time goes" |
-| `Detect changed paths` | ubuntu-24.04 | `scripts/ci_changes.py` over the PR's changed paths; publishes `mac`, `kit`, `ios` and `code` | n/a | ~10 s |
-| `Python tooling tests` | macos-26 (ubuntu-24.04 on a docs-only PR, where every step is skipped) | `make python-test` (fails on any skip) | `make python-test` | ~4 min |
+| `Detect changed paths` | ubuntu-24.04 | `scripts/ci_changes.py` over the PR's changed paths; publishes `mac`, `kit`, `ios`, `code` and `pymac` | n/a | ~10 s |
+| `Python tooling tests` | ubuntu-24.04 | **the aggregate of the two Python parts below**: succeeds only if both did. This is the required check name, unchanged. | n/a | seconds after the slower part |
+| `Python tooling tests (Linux)` | ubuntu-24.04 | `make python-test-linux`: every Python suite minus the registered macOS-only tests, then `scripts/ci_python_skips.py` (fails on any unallowed skip). Pinned shellcheck 0.11.0 (sha256-checked). | `make python-test-linux` | ~3-4 min |
+| `Python tooling tests (macOS-only set)` | macos-26 (ubuntu-24.04 when `pymac` is `false`, where every step is skipped) | `make python-test-macos-only`: only the tests registered in `tests/python_platforms.py` (about 64 of about 3,000), then the same skip check | `make python-test-macos-only` | ~1 min of tests |
 | `Mac tests shard 1/3`, `2/3`, `3/3` | macos-26 (x3, parallel) | `make mac-test SHARD=<n>`: one third of the `NostromoTests` classes (~10,450 tests in all, serial inside a shard); shard 1 also runs the compile gate | `make mac-test` (all classes) or `make mac-test SHARD=<n>` | see "Where the time goes" |
 | `Swift tests (Mac app)` | ubuntu-24.04 | **the aggregate of the three Mac shards** (`scripts/ci_mac_aggregate.py`): green only if every shard ran, passed and reported tests, and the total reaches the floor in `macOS/ci/mac-shards.json`. Takes no macOS slot. | n/a | seconds after the last shard |
 | `Swift tests (NostromoKit)` | macos-26 | `make kit-test` — `swift test` over `Shared/NostromoKit`, ~570 tests | `make kit-test` | ~2.5 min |
@@ -127,8 +129,9 @@ covers every simulator architecture.
 - **Three gates.** `mac` gates the shards and the `Swift tests (Mac app)` aggregate, `kit` gates NostromoKit,
   `ios` gates the iOS build (see "Skipping jobs by path"). A Mac-only PR leaves Kit and iOS on Linux runners
   with their steps skipped; an iOS-only PR leaves the three shards and Kit on Linux.
-- **Superseded jobs are cancelled, not run.** `Python tooling tests` has a concurrency group
-  (`python-tooling-<event>-<ref>`, `cancel-in-progress` only for `pull_request`), and so does
+- **Superseded jobs are cancelled, not run.** `Python tooling tests (Linux)` and `(macOS-only set)` have
+  concurrency groups (`python-tooling-linux-<event>-<ref>`, `python-tooling-macos-<event>-<ref>`,
+  `cancel-in-progress` only for `pull_request`), and so does
   `Launch smoke (advisory)` in `macos-launch-smoke.yml` (`launch-smoke-<event>-<ref>`); before
   this a superseded push's job still ran to completion. `iOS simulator build` does not start
   when `Swift tests (NostromoKit)` was *cancelled* (`needs.swift-tests-kit.result != 'cancelled'`),
@@ -231,6 +234,94 @@ name different suites. The slow suites are dominated by process spawns (a fake a
 call in `scripts/qa/tests`, `codesign` in `tests/operator_pin`), so on a host with a load
 average far above its core count they can hit the QA harness's 120 s per-script timeout;
 raise it with `QA_HARNESS_TIMEOUT=<seconds>`.
+
+### Python tooling on Linux and the macOS-only set
+
+`Python tooling tests` used to be one job on `macos-26` for every PR that was not docs-only, which
+held a scarce macOS runner for Rust-only PRs. It is now two parts and an aggregate:
+
+- `Python tooling tests (Linux)` (`python-tooling-linux`, ubuntu-24.04, gated by `code`) runs
+  `make python-test-linux`: every suite in `PY_FAST_SUITES` and `PY_SLOW_SUITES`, minus the tests
+  registered as macOS-only.
+- `Python tooling tests (macOS-only set)` (`python-tooling-macos`, macos-26, gated by `pymac`) runs
+  `make python-test-macos-only`: only those tests.
+- `Python tooling tests` (`python-tooling`, ubuntu-24.04) is the aggregate and the required check.
+  Like `Build & Lint` it runs under `always()` and passes only when both parts report `success`, so
+  a skipped or cancelled part fails it. **Branch protection needs no change.**
+
+**The registry.** `tests/python_platforms.py` holds `MACOS_ONLY`: `"<suite dir>::<unittest id prefix>"`
+(or `"<suite dir>::*"` for a whole suite) to a required reason. About 64 tests, in three suites:
+all of `tests/operator_pin` (Mach-O, `codesign`, `lipo`, `csrutil`, the mac install recipes), four
+tests of the darwin `install-daemon` / `uninstall-daemon` recipes in `tests/restart_guard`, and `ShellScriptCpuGuardDeadPidTests` and
+`PsTimeSecondsAwkTests` in `tests/transcript_load` (BSD `ps` and macOS awk). A registered test is
+**excluded** from the Linux run, never run-and-skipped: a skipped test is a vacuously passing test.
+
+**The runner.** `scripts/python_test_select.py run --platform linux|macos --suite <dir>` discovers the
+suite exactly as `python3 -m unittest discover -s <dir>` does, filters it by the registry, prints
+`selection: suite=... platform=... selected=N excluded=M` and runs it with the usual verbose output.
+Import failures are always kept, so a broken import is loud on both platforms. A registry key that
+matches no test fails the run on both platforms (a stale entry), and so does a `macos` run of a suite
+with keys that selects nothing.
+
+**A suite that discovers no tests fails, on both platforms.** The decision is made on what was
+*discovered* in the suite, before the platform filter (`python3 -m unittest discover` exits 5, "NO
+TESTS RAN", on Python 3.12+; a broken `-p` pattern, a renamed directory or an import-layout change
+must not turn a whole suite into a green nothing). The runner prints `<suite>: no tests discovered`
+and exits 1. When tests were discovered but none is selected the run still passes, because the
+filter explains it: on Linux when every discovered test is registered macOS-only (`tests/operator_pin`),
+on macOS when the suite has no registered test. A second line,
+`selection: suite=... discovered=N selected=M left-to-the-other-platform=K`, shows it in the log.
+An import error counts as a discovered test (the `_FailedTest` entry runs and fails). One process per suite. `python3 scripts/python_test_select.py list
+--platform macos` prints the selected ids.
+
+**The skip check.** `scripts/ci_python_skips.py --log <file>` replaces the inline step: it matches how
+unittest reports a skip (`... skipped` per test, `(skipped=N)` in the summary), not the bare word, and
+allows exactly the three Mother-checkout skips. Both parts run it on their own log. The allowlist is
+strict on both runners; nothing is widened to make Linux pass.
+
+**Why nothing is skipped.** `tests/ci_policy/test_python_platforms.py` fails when (a) a registry key
+matches no test, (b) a test class names a macOS tool (`codesign`, `lipo`, `plutil`, ...), a BSD flag or
+a platform check and is neither registered nor listed in `NAMES_A_MACOS_TOOL_BUT_PORTABLE` with the
+reason the real tool never runs, (c) a registered test reads a path the `pymac` gate skips, or (d) a test runs `make` on a target whose
+recipe differs by platform (an `ifeq ($(shell uname -s),...)` block: today `install-daemon` and
+`uninstall-daemon`, which the Makefile aliases to the `-linux` recipes on Linux) and is neither
+registered macOS-only nor listed in `ASSERTS_THE_LINUX_RECIPE` with a reason: on the Linux job it would
+assert only the Linux recipe and the darwin one would be asserted nowhere. Separately,
+`tests/gates/test_python_test_split.py` fails when a directory under `tests/` or `scripts/` (the
+top-level directories of the suite lists) holds `test*.py` files and is in neither `PY_FAST_SUITES`
+nor `PY_SLOW_SUITES` (or `NOT_A_SUITE`, empty today, with a reason): a suite nobody lists runs on no runner.
+
+**Add a macOS-only test.** Add a key and a reason to `MACOS_ONLY`. If it is the first key in its suite,
+add the suite to `_PYMAC_SUITES` in `scripts/ci_changes.py` too (a policy test checks they agree).
+
+**`pymac` truth table** (changed paths to `pymac`; `pymac` implies `code` on every row):
+
+| Changed paths | `pymac` |
+|---|---|
+| `docs/ci.md`; `src/lib.rs`, `tests/foo.rs`; `tests/fixtures/**` | false |
+| `macOS/Nostromo/**`, `macOS/NostromoTests/**`, the Xcode project; `iOS/**`; `Shared/**` | false |
+| `tests/ios_policy/**`, `tests/ci_policy/**`, any Python suite with no macOS-only test | false |
+| `tests/operator_pin/**`, `tests/restart_guard/**`, `tests/transcript_load/**`, `tests/python_platforms.py` | true |
+| `scripts/**`, `bin/**`, `Makefile`, `.github/**`, `macOS/scripts/**`, `macOS/ci/**`, `README.md`, any unknown path, an empty list | true |
+
+Pushes to `main` and dispatches set every output `true`: the macOS-only set runs on every `main` push
+and the bulk runs on Linux. The macOS job does not re-run the bulk.
+
+Macs per PR shape (macOS jobs today to after; "Swift" is the Mac shards, Kit and iOS):
+
+| PR shape | Swift | Python today to after | Total today to after |
+|---|---|---|---|
+| Rust-only (`src/`, `tests/*.rs`) | 0 | 1 to 0 | 1 to 0 |
+| Daemon PR with fixtures | 3 | 1 to 0 | 4 to 3 |
+| Mac app, Mac tests only | 3 | 1 to 0 | 4 to 3 (launch smoke unchanged) |
+| iOS-only (+ `tests/ios_policy`) | 1 | 1 to 0 | 2 to 1 |
+| `Shared/` | 5 | 1 to 0 | 6 to 5 (launch smoke unchanged) |
+| Python policy suite only | 0 | 1 to 0 | 1 to 0 |
+| `scripts/**`, `bin/**`, `Makefile`, `.github/**` | 5 | 1 to 1 (about 1 min of tests instead of 2.5-7) | unchanged count |
+| docs-only | 0 | 0 | 0 |
+| push to `main` | 5 | 1 to 1 (macOS-only set only) | unchanged count, shorter job |
+
+The Linux part adds one `ubuntu-24.04` job per non-docs PR. Linux runners are not the bottleneck.
 
 ### Mother gate timeouts (`.mother/crew.yml`)
 
@@ -426,7 +517,7 @@ Swift jobs always start and report success under their real names (next section)
 A `changes` job (`Detect changed paths`) runs `scripts/ci_changes.py` on the
 paths a pull request changes (`git diff -z --no-renames --name-only HEAD^1 HEAD`
 on the merge commit; both sides of a rename are listed) and publishes two
-outputs (`mac`, `kit`, `ios`, `code`; there is no `swift` output any more). Every step after
+outputs (`mac`, `kit`, `ios`, `code`, `pymac`; there is no `swift` output any more). Every step after
 checkout of the gated jobs is conditioned on one of them, each Swift job on its own, so a PR that
 cannot affect a job does none of its work: the job starts, reports **success** in seconds under its
 real name, and skips the rest.
@@ -436,7 +527,8 @@ real name, and skips the rest.
 | `mac` | `Mac tests shard 1/3`, `2/3`, `3/3` and the `Swift tests (Mac app)` aggregate | in the base list below, or under `iOS/` except `iOS/Nostromo/Views/PerriView.swift` |
 | `kit` | `Swift tests (NostromoKit)` | in the base list below, or under `macOS/` or `iOS/` except `macOS/Nostromo/UI/MotherJobGrouping.swift` |
 | `ios` | `iOS simulator build` | in the base list below, or under `macOS/` |
-| `code` | `Rust format`, `Rust clippy`, `Rust tests`, `Python tooling tests` | under `docs/` or `.claude/`, except `docs/terminal.md` and `docs/mcp/tools.md` |
+| `code` | `Rust format`, `Rust clippy`, `Rust tests`, `Python tooling tests (Linux)` | under `docs/` or `.claude/`, except `docs/terminal.md` and `docs/mcp/tools.md` |
+| `pymac` | `Python tooling tests (macOS-only set)` | in the `pymac` list below (docs, Rust, the Swift app and test sources, fixtures, Python suites without a macOS-only test) |
 
 The base list, skippable for all three Swift groups: `docs/**`, `.claude/**`, `src/**`, `build.rs`,
 `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `tests/**/*.rs` outside `tests/fixtures/`, and the
@@ -760,7 +852,7 @@ own `permissions:` stay `contents: read`).
 |---|---|
 | `all` (default) | every job |
 | `rust` | `Build & Lint` and its three parts (`Rust format`, `Rust clippy`, `Rust tests`) |
-| `python` | `Python tooling tests` |
+| `python` | `Python tooling tests`, `Python tooling tests (Linux)`, `Python tooling tests (macOS-only set)` |
 | `swift` | `Swift tests (Mac app)` (and its three shards), `Swift tests (NostromoKit)`, `iOS simulator build` (a dispatch never path-gates them: `ONLY` alone selects) |
 | `mac` | `Swift tests (Mac app)` (and its three shards) |
 | `kit` | `Swift tests (NostromoKit)` |

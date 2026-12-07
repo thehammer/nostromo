@@ -2,22 +2,24 @@
 """Decide which PR-check job groups a pull request's changed paths can affect.
 
     git diff -z --name-only --no-renames HEAD^1 HEAD | python3 scripts/ci_changes.py
-    # prints exactly four lines, in this order:
-    #   mac=true|false  kit=true|false  ios=true|false  code=true|false
+    # prints exactly five lines, in this order:
+    #   mac=true|false  kit=true|false  ios=true|false  code=true|false  pymac=true|false
 
-Used by the `changes` job in `.github/workflows/ci.yml`. Four independent gates:
+Used by the `changes` job in `.github/workflows/ci.yml`. Five independent gates:
 
   * `mac` gates the Mac app shards (and their aggregate `Swift tests (Mac app)`).
   * `kit` gates `Swift tests (NostromoKit)`.
   * `ios` gates `iOS simulator build`.
-  * `code` gates the Rust jobs (fmt, clippy, tests) and `Python tooling tests`.
+  * `code` gates the Rust jobs (fmt, clippy, tests) and `Python tooling tests (Linux)`.
+  * `pymac` gates `Python tooling tests (macOS-only set)`, the only Python job that needs a macOS
+    runner (see "The `pymac` gate" below).
 
 A gated job is skipped only when its output is `false`.
 
 Default-run by construction: a path is skippable only if it matches the short
 allow-lists below, and a gate runs its jobs when ANY changed path is not
 skippable for it. An unknown path, a malformed path or an empty list all mean
-"run". Any internal error prints all four as `true`. Adding a new top-level
+"run". Any internal error prints all five as `true`. Adding a new top-level
 directory therefore never silently skips the Mac compile gate or the Rust tests.
 
 Paths that no Swift group reads (all of mac, kit and ios are `false` when ALL
@@ -91,6 +93,24 @@ fixtures it derives `{key: reading groups}` from the Swift sources and fails whe
 file reads a key that is classified WITHOUT that file's group (its message says which
 line to change). A Swift read of an unclassified key is not a failure: unclassified
 keys keep every group on. Swift reads of a `tests/<suite>/` path are violations too.
+
+The `pymac` gate. `Python tooling tests (macOS-only set)` runs only the tests registered in
+`tests/python_platforms.py` (`MACOS_ONLY`), which need macOS. `pymac` is `false` only when EVERY
+changed path is in this short skippable set:
+  * everything the Swift gates skip for all groups (`docs/**`, `.claude/**`, `src/**`, Cargo and
+    toolchain files, `tests/**/*.rs` outside fixtures);
+  * `macOS/Nostromo/**`, `macOS/NostromoTests/**`, `macOS/Nostromo.xcodeproj/**`, `iOS/**`, `Shared/**`;
+  * `tests/fixtures/**`;
+  * `tests/<suite>/**` and `scripts/<x>/tests/**` of every Python suite with NO `MACOS_ONLY` key
+    (`_PYMAC_SUITES` lists the suites WITH keys; tests/ci_policy/test_python_platforms.py asserts
+    it equals the registry's suites).
+Everything else keeps it on: `scripts/**`, `bin/**`, `Makefile`, `.github/**`, `macOS/scripts/**`
+(the awk and shell script under test), `macOS/ci/**`, `macOS/signing/**`, `macOS/icon/**`,
+`tests/<registered suite>/**`, `tests/python_platforms.py`, other root files, `dist/`, `infra/`.
+`pymac` implies `code`: a path that keeps `pymac` on is never `docs/**` or `.claude/**` content that `code`
+skips (the truth-table tests check it on every row), so the macOS job never runs without the Linux one.
+The classifier stays standalone and never imports `tests/`. A policy test fails if a registered
+test starts reading a path this gate skips.
 
 Pass `--no-renames` to git: a rename is then two paths (old and new), so moving a
 file out of `macOS/` into `docs/` still counts the deleted `macOS/` path.
@@ -180,6 +200,20 @@ _CODE_SKIPPABLE_PREFIXES = ("docs/", ".claude/")
 _CODE_READ_DOCS = frozenset(("docs/terminal.md", "docs/mcp/tools.md", "docs/mcp/panes.md"))
 
 
+# Python suites that hold a MACOS_ONLY key in tests/python_platforms.py. Kept here (the classifier
+# never imports tests/); tests/ci_policy/test_python_platforms.py asserts it equals the registry's suites.
+_PYMAC_SUITES = ("tests/operator_pin", "tests/restart_guard", "tests/transcript_load")
+# Prefixes of the Swift sources and project the macOS-only Python tests never read.
+_PYMAC_SKIPPABLE_PREFIXES = (
+    "macOS/Nostromo/",
+    "macOS/NostromoTests/",
+    "macOS/Nostromo.xcodeproj/",
+    "iOS/",
+    "Shared/",
+    "tests/fixtures/",
+)
+
+
 def parse_nul_separated(data):
     """Split `git diff -z --name-only` output into paths."""
     text = data.decode("utf-8", errors="surrogateescape")
@@ -211,6 +245,11 @@ def code_jobs_needed(paths):
     if not paths:
         return True
     return not all(_code_skippable(p) for p in paths)
+
+
+def pymac_jobs_needed(paths):
+    """True unless every path is provably irrelevant to the macOS-only Python tests."""
+    return _needed(paths, _pymac_skippable)
 
 
 def _needed(paths, skippable):
@@ -293,6 +332,25 @@ def _code_skippable(path):
     return path.startswith(_CODE_SKIPPABLE_PREFIXES)
 
 
+def _pymac_skippable(path):
+    if not _is_plain_repo_path(path):
+        return False
+    if path in _SWIFT_SKIPPABLE_FILES or path.startswith(_SWIFT_SKIPPABLE_PREFIXES):
+        return True
+    if path.startswith(_PYMAC_SKIPPABLE_PREFIXES):
+        return True
+    if path.startswith("tests/") and path.endswith(".rs") and not path.startswith(_FIXTURES_PREFIX):
+        return True
+    if any(path.startswith(suite + "/") for suite in _PYMAC_SUITES):
+        return False
+    segments = path.split("/")
+    if segments[0] == "tests":
+        return len(segments) >= 3  # another suite's directory (fixtures were handled above)
+    return len(segments) >= 4 and segments[0] == "scripts" and segments[2] == "tests" and (
+        "/".join(segments[:3]) not in _PYMAC_SUITES
+    )
+
+
 def main():
     try:
         paths = parse_nul_separated(sys.stdin.buffer.read())
@@ -300,9 +358,10 @@ def main():
         kit = kit_jobs_needed(paths)
         ios = ios_jobs_needed(paths)
         code = code_jobs_needed(paths)
+        pymac = pymac_jobs_needed(paths)
     except Exception:  # fail safe: run everything
-        mac = kit = ios = code = True
-    for name, value in (("mac", mac), ("kit", kit), ("ios", ios), ("code", code)):
+        mac = kit = ios = code = pymac = True
+    for name, value in (("mac", mac), ("kit", kit), ("ios", ios), ("code", code), ("pymac", pymac)):
         print("%s=%s" % (name, "true" if value else "false"))
     return 0
 

@@ -473,6 +473,7 @@ def view(status, conclusion, jobs, url=RUN_URL, event=None):
 CHANGES = "Detect changed paths"
 MAC_JOBS = ["Mac tests shard 1/3", "Mac tests shard 2/3", "Mac tests shard 3/3", "Swift tests (Mac app)"]
 RUST_JOBS = ["Rust format", "Rust clippy", "Rust tests", "Build & Lint"]
+PYTHON_JOBS = ["Python tooling tests", "Python tooling tests (Linux)", "Python tooling tests (macOS-only set)"]
 
 
 def jobs_view(pairs, status="in_progress", conclusion=None):
@@ -489,12 +490,18 @@ class ExpectedGroupJobsTests(ModuleTestCase):
             "mac": [CHANGES] + MAC_JOBS,
             "kit": [CHANGES, "Swift tests (NostromoKit)"],
             "ios": [CHANGES, "iOS simulator build"],
-            "python": [CHANGES, "Python tooling tests"],
+            "python": [CHANGES] + PYTHON_JOBS,
             "rust": [CHANGES] + RUST_JOBS,
         }
         for only, names in expect.items():
             with self.subTest(only=only):
                 self.assertEqual(sorted(self.mod.expected_group_jobs(only)), sorted(names))
+
+    def test_the_python_group_waits_for_the_aggregate_and_both_parts(self):
+        names = self.mod.expected_group_jobs("python")
+        for name in PYTHON_JOBS:
+            with self.subTest(name=name):
+                self.assertIn(name, names)
 
     def test_swift_is_the_union_of_mac_kit_and_ios(self):
         union = set(self.mod.expected_group_jobs("mac")) | set(self.mod.expected_group_jobs("kit")) | set(
@@ -542,6 +549,21 @@ class GroupSettledTests(ModuleTestCase):
         for only in ("swift", "kit", "rust"):
             with self.subTest(only=only):
                 self.assertTrue(self.mod.group_settled(run, only))
+
+    def test_the_python_group_is_not_settled_until_both_parts_and_the_aggregate_finished(self):
+        done = all_done([CHANGES] + PYTHON_JOBS)
+        self.assertTrue(self.mod.group_settled(jobs_view(done), "python"))
+        for missing in PYTHON_JOBS:
+            with self.subTest(missing=missing):
+                listed = [j for j in done if j[0] != missing]
+                self.assertFalse(self.mod.group_settled(jobs_view(listed), "python"))
+                running = [(n, "in_progress", None) if n == missing else (n, st, c) for n, st, c in done]
+                self.assertFalse(self.mod.group_settled(jobs_view(running), "python"))
+
+    def test_the_python_group_matches_dispatch_suffixed_part_names(self):
+        done = [(n + " (dispatch)", st, c)
+                for n, st, c in all_done([CHANGES] + PYTHON_JOBS)]
+        self.assertTrue(self.mod.group_settled(jobs_view(done), "python"))
 
     def test_a_skipped_changes_job_does_not_settle_the_group(self):
         self.assertFalse(self.mod.group_settled(jobs_view([(CHANGES, "completed", "skipped")]), "kit"))
@@ -829,8 +851,10 @@ class JobInGroupTests(ModuleTestCase):
         for name in ("Rust format", "Rust clippy", "Rust tests", "Build & Lint"):
             self.assertTrue(g(name, "rust"), name)
             self.assertFalse(g(name, "swift"), name)
-        self.assertTrue(g("Python tooling tests", "python"))
-        self.assertFalse(g("Python tooling tests", "swift"))
+        for name in PYTHON_JOBS:
+            self.assertTrue(g(name, "python"), name)
+            self.assertFalse(g(name, "swift"), name)
+            self.assertFalse(g(name, "rust"), name)
         for name in ("Mac tests shard 1/3", "Mac tests shard 3/3", "Swift tests (Mac app)"):
             self.assertTrue(g(name, "mac"), name)
             self.assertTrue(g(name, "swift"), name)
@@ -849,6 +873,8 @@ class JobInGroupTests(ModuleTestCase):
         self.assertTrue(g("Mac tests shard 2/3 (dispatch)", "mac"))
         self.assertTrue(g("Swift tests (NostromoKit) (dispatch)", "kit"))
         self.assertTrue(g("iOS simulator build (dispatch)", "ios"))
+        for name in PYTHON_JOBS:
+            self.assertTrue(g(name + " (dispatch)", "python"), name)
 
     def test_shard_regex_is_strict(self):
         g = self.mod.job_in_group
