@@ -163,6 +163,21 @@ then for each extra, in name order:
 `original_text`), for every line. A card with no extras ends with `0\n`. The preview is **not** in the digest: its counts change while counting. The phone
 hashes what it rendered and never echoes the daemon's digest. The vectors are `approval-card-digest-*.json`.
 
+## The Mac
+
+Settings ▸ Devices has the "Approvals from devices" switch (`PersonPressButton`, gated by
+`HumanGesture.permit` through `TerminalInputGuard.allowsControl`). Turning it **on** needs a person's click on
+that Mac: an Accessibility press with VoiceOver off, a synthetic or app-control event, a stale event and a
+missing event send nothing, and the line under the switch says "Turn this on with a click on this Mac". Turning
+it off never asks. The switch only ever shows the daemon's last `device_approvals_state`; a click sends
+`device_approvals_set` and waits for the state frame. Without `device_approvals_v1` it is disabled with "Needs
+an updated Nostromo daemon".
+
+When a device answers, the Mac card resolves in place to "Allowed from <device> · <time>" or "Denied from
+<device> · <time>" (a question reads "Answered from <device>"), the conversation's tool row reads the same, and
+the Approvals log's Outcome column names the device. Any other outcome with a device name drops the name. A Mac
+click that loses the race reads "Already allowed from <device>" / "Already denied from <device>".
+
 ## Threat notes
 
 * The phone to primary hop is plain `ws://` with a bearer token (D8). A party that can read LAN traffic can read a

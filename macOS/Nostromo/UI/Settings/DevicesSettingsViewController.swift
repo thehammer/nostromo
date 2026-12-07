@@ -44,11 +44,15 @@ protocol DevicesSettingsSection: NSView {
 final class DevicesSettingsViewController: NSViewController {
     /// "Share sessions with my devices" and its sub-option.
     let sharingSection: SessionSharingSettingsSection
+    /// "Approvals from devices", below the sharing switch.
+    let approvalsSection: DeviceApprovalsSettingsSection
     private(set) var sections: [DevicesSettingsSection] = []
     private let column = NSStackView()
 
-    init(sharing: DeviceSharingStore = AppStore.shared.deviceSharing, gate: SharingGate = SharingGate()) {
+    init(sharing: DeviceSharingStore = AppStore.shared.deviceSharing,
+         approvals: DeviceAdminModel = AppStore.shared.deviceAdmin, gate: PersonGate = PersonGate()) {
         sharingSection = SessionSharingSettingsSection(sharing: sharing, gate: gate)
+        approvalsSection = DeviceApprovalsSettingsSection(model: approvals, gate: gate)
         super.init(nibName: nil, bundle: nil)
         title = "Devices"
     }
@@ -71,6 +75,7 @@ final class DevicesSettingsViewController: NSViewController {
         ])
         view = container
         addSection(sharingSection)
+        addSection(approvalsSection)
     }
 
     /// Add `section` under the ones already here.
@@ -110,9 +115,9 @@ final class DevicesSettingsViewController: NSViewController {
 }
 
 /// "Share sessions with my devices" and, under it, "Also share sessions that have shown remote-shell output".
-/// Turning either ON is a loosening: it goes through `SharingGate` (the checkboxes are `PersonPressButton`s, so
+/// Turning either ON is a loosening: it goes through `PersonGate` (the checkboxes are `PersonPressButton`s, so
 /// the gate sees the real event) and then an inline confirmation whose button is gated the same way, and armed
-/// only after the confirmation has been on screen for `SharingGate.armDelay` (a double-click on the checkbox
+/// only after the confirmation has been on screen for `PersonGate.armDelay` (a double-click on the checkbox
 /// cannot confirm it); the checkbox stays off until the daemon's state says on. Turning one OFF is a tightening:
 /// it sends at once, in every state but "no feature" and "not connected".
 ///
@@ -141,13 +146,13 @@ final class SessionSharingSettingsSection: NSStackView, DevicesSettingsSection {
     var onSizeChange: (() -> Void)?
 
     private let sharing: DeviceSharingStore
-    private let gate: SharingGate
+    private let gate: PersonGate
     private var subscription: AnyCancellable?
     private var mainBody = NSTextField(wrappingLabelWithString: "")
     /// When the open confirmation went on screen (the gate's clock).
     private var confirmShownAt: TimeInterval?
 
-    init(sharing: DeviceSharingStore, gate: SharingGate) {
+    init(sharing: DeviceSharingStore, gate: PersonGate) {
         self.sharing = sharing
         self.gate = gate
         super.init(frame: .zero)

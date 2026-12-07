@@ -3,7 +3,7 @@ import Combine
 
 /// The popover the access chip opens: why a session is, or is not, open to the operator's devices, and the
 /// one action the daemon offers (`action`): Keep on This Mac (a tightening: a plain button, no gate, no
-/// confirmation) or Share with My Devices… (a loosening: a `PersonPressButton` through `SharingGate`, which
+/// confirmation) or Share with My Devices… (a loosening: a `PersonPressButton` through `PersonGate`, which
 /// swaps the bottom of the popover for a confirmation whose Share is gated the same way).
 ///
 /// Lines in order, each its own accessibility element, buttons after them in key-view order: the headline,
@@ -14,7 +14,7 @@ final class AccessPopoverController: NSViewController {
     private let tag: String
     private let store: DeviceSharingStore
     private let presence: () -> [String]
-    private let gate: SharingGate
+    private let gate: PersonGate
     private let now: () -> Date
     private let calendar: Calendar
     /// When the confirmation went on screen (the gate's clock): its Share is armed only after a short delay.
@@ -40,7 +40,7 @@ final class AccessPopoverController: NSViewController {
     private let presenceChanges: AnyPublisher<Void, Never>
 
     init(tag: String, store: DeviceSharingStore, presence: @escaping () -> [String],
-         presenceChanges: AnyPublisher<Void, Never> = Empty().eraseToAnyPublisher(), gate: SharingGate = SharingGate(),
+         presenceChanges: AnyPublisher<Void, Never> = Empty().eraseToAnyPublisher(), gate: PersonGate = PersonGate(),
          now: @escaping () -> Date = Date.init, calendar: Calendar = .current) {
         self.calendar = calendar
         self.presenceChanges = presenceChanges
@@ -200,7 +200,7 @@ final class AccessPopoverController: NSViewController {
 
     /// The confirmation's Share: sends `session_sharing_set share` with the person's gesture. A refusal
     /// sends nothing: a press by anything but a person, part of a multi-click, or before the confirmation
-    /// has been on screen for `SharingGate.armDelay`.
+    /// has been on screen for `PersonGate.armDelay`.
     @objc func confirmSharePressed(_ sender: PersonPressButton) {
         guard let gesture = gate.permitConfirmation(button: sender, shownAt: confirmShownAt) else { return }
         store.share(tag: tag, gesture: gesture)

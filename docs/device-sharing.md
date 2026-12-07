@@ -180,7 +180,7 @@ The Mac app shows the daemon's `device_sharing_state` and changes it with a pers
   Tokyo. It follows pushed state while open.
   - **Keep on This Mac** is a tightening: a plain button, no gesture, no confirmation.
   - **Share with My Devices…** is a loosening. The button and the confirmation's **Share** are `PersonPressButton`s
-    through `SharingGate` (`HumanGesture.permit`): synthetic input, app-control-marked events and an Accessibility
+    through `PersonGate` (`HumanGesture.permit`): synthetic input, app-control-marked events and an Accessibility
     press with VoiceOver off send nothing. The gesture sent is `click`, `key` or `voiceover`. The confirmation
     adds a production-shell warning when a blocker or mark is remote-shell class (`remote_shell`,
     `remote_shell_following`, or `from_remote_shell`).

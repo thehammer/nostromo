@@ -99,7 +99,7 @@ final class DeviceSharingStore: ObservableObject {
         }
     }
 
-    /// Share `tag` with devices. `gesture` is the person's, from `SharingGate`; the caller sends nothing
+    /// Share `tag` with devices. `gesture` is the person's, from `PersonGate`; the caller sends nothing
     /// without one.
     func share(tag: String, gesture: SharingGesture) {
         sessionNotices[tag] = nil
