@@ -12,6 +12,8 @@ struct ApprovalStallCard: View {
     let host: String
     /// Whether this device may answer it: only said when the host says so, to explain why not.
     var gate: ApprovalsGate = .unknown
+    /// Where it stands among the prompts this phone may answer: a later one says so, and nothing else.
+    var place: ApprovalSequence.Place = .elsewhere
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -35,6 +37,9 @@ struct ApprovalStallCard: View {
         case .approved: return HostedChatCopy.approvedOnHost(host)
         case .denied:   return HostedChatCopy.deniedOnHost(host)
         case .waiting, .unknown:
+            if case .next(let position, let count) = place, gate == .open {
+                return ApprovalSequence.nextText(position: position, of: count)
+            }
             switch gate {
             case .switchedOff: return ActCopy.approvalsOff(host: host)
             case .focusClosed: return ActCopy.keptOnHost(host)

@@ -38,6 +38,8 @@ struct ApprovalCardView: View {
     @ObservedObject var actions: HostedChatActions
     /// The stall is no longer waiting: the card only shows what this phone's answer came to.
     let readOnly: Bool
+    /// "1 of 3" when more than one prompt is answerable; nil for a single card.
+    let position: String?
 
     @Environment(\.approvalVisibleArea) private var visibleArea
     @Environment(\.scenePhase) private var scenePhase
@@ -49,10 +51,11 @@ struct ApprovalCardView: View {
     @State private var tick = 0
     @AccessibilityFocusState private var focusedLine: Int?
 
-    init(model: ApprovalCardModel, actions: HostedChatActions, readOnly: Bool = false) {
+    init(model: ApprovalCardModel, actions: HostedChatActions, readOnly: Bool = false, position: String? = nil) {
         self.model = model
         self.actions = actions
         self.readOnly = readOnly
+        self.position = position
         // Known before the first layout, so the first geometry event is never for an unknown card.
         var gate = ReadToEndGate()
         gate.cardAppeared(digest: model.localDigest, at: .now)
@@ -89,11 +92,19 @@ struct ApprovalCardView: View {
         let mode = model.readMode(gate: readGate, at: .now)
         let controls = ApprovalCardControls(model: model, readGate: readGate, state: state, mode: mode,
                                             nowMs: nowMs, now: .now, canAnswer: actions.canSend == .ok,
-                                            readOnly: readOnly)
+                                            readOnly: readOnly, appearanceGuard: true)
         _ = tick
         return VStack(alignment: .leading, spacing: 10) {
-            Text(model.shownHeader)
-                .font(.headline)
+            HStack(alignment: .firstTextBaseline) {
+                Text(model.shownHeader)
+                    .font(.headline)
+                if let position {
+                    Spacer(minLength: 8)
+                    Text(position)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
             if let cwd = model.shownWorkingDirectory {
                 Text(cwd)
                     .font(.system(.caption, design: .monospaced))

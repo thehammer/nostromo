@@ -13,9 +13,11 @@ files say:
     read gate while counting it as seen); the chat view neither names nor drives the read gate, and
     does not read approval progress; the keyboard dismisses interactively; `ConversationScroll`
     stays a pure helper that does not name the gate, the card model or the chat's actions;
-  * haptic_violations            -- the one haptic in the conversation is
+  * haptic_violations            -- the haptics in the conversation are
     `.sensoryFeedback(trigger: ChatFeedback.Snapshot(` in `HostedChatView.swift` (the Kit decides
-    which event, if any, buzzes: only the operator's own sent messages, Stop and answers).
+    which event, if any, buzzes: only the operator's own sent messages, Stop and answers) and, apart
+    from it, `.sensoryFeedback(trigger: actions.approvalFeedbackSnapshot(` (the approval card's own:
+    a card becoming current, and this phone's own answer's outcome).
 
 Not scanned for haptics: `ApprovalCardView.swift` and `ApprovalReaderView.swift`. The approval card
 has its own, older feedback story (it is pinned with the approval work and by the Kit's tests), and
@@ -33,7 +35,8 @@ The shape the views must take, spelled out so the rules are not a guessing game:
   * `scrollTo(` is always `proxy.scrollTo(Self.bottomID, ...)`;
   * `.environment(\\.approvalVisibleArea, ConversationScroll.cardVisibleArea(...))`;
   * `.scrollDismissesKeyboard(.interactively)`;
-  * `.sensoryFeedback(trigger: ChatFeedback.Snapshot(...)) { ... }`, written exactly once.
+  * `.sensoryFeedback(trigger: ChatFeedback.Snapshot(...)) { ... }`, written exactly once, and
+    `.sensoryFeedback(trigger: actions.approvalFeedbackSnapshot(...)) { ... }`, written exactly once.
 
 This suite must never report a skip (CI greps for skips); SuiteNeverSkipsTests guards it.
 
@@ -66,6 +69,9 @@ HAPTIC_FILES = [CHAT_VIEW, BLOCKS, STALL, ROW, COMPOSER, FOCUS_LIST]
 HAPTIC_API = re.compile(r"\bsensoryFeedback\b|\bUIImpactFeedbackGenerator\b|\bUINotificationFeedbackGenerator\b"
                         r"|\bUISelectionFeedbackGenerator\b|\bUIFeedbackGenerator\b")
 ALLOWED_HAPTIC = re.compile(r"\.sensoryFeedback\(\s*trigger:\s*ChatFeedback\.Snapshot\(")
+# The approval card's own haptic (a separate Kit type: ChatFeedback has no card state). The Kit method
+# builds its snapshot, so the chat view never reads approval progress itself.
+ALLOWED_APPROVAL_HAPTIC = re.compile(r"\.sensoryFeedback\(\s*trigger:\s*actions\.approvalFeedbackSnapshot\(")
 SCROLL_WRITE = re.compile(r"(?<![\w])scrollTo\s*\(|(?<![\w])scrollPosition\s*\(")
 # What names an approval card as a scroll target: its id, its model, or the view itself.
 CARD_TARGET = re.compile(r"cardId|ApprovalCard|\.card\b|\bcard\b|\bstall\b|\bStall\b")
@@ -296,12 +302,18 @@ def haptic_violations(files):
     out = []
     for name, source in sorted(files.items()):
         code = code_of(source)
-        allowed = [m.start() + 1 for m in ALLOWED_HAPTIC.finditer(code)] if name == "HostedChatView.swift" else []
+        chat = [m.start() + 1 for m in ALLOWED_HAPTIC.finditer(code)] if name == "HostedChatView.swift" else []
+        card = [m.start() + 1 for m in ALLOWED_APPROVAL_HAPTIC.finditer(code)] if name == "HostedChatView.swift" else []
+        allowed = chat + card
         for m in HAPTIC_API.finditer(code):
             if m.start() not in allowed:
-                out.append("%s: haptic API %r outside `.sensoryFeedback(trigger: ChatFeedback.Snapshot(`" % (name, m.group(0)))
-        if name == "HostedChatView.swift" and len(allowed) != 1:
-            out.append("HostedChatView.swift: expected one ChatFeedback haptic, found %d" % len(allowed))
+                out.append("%s: haptic API %r outside `.sensoryFeedback(trigger: ChatFeedback.Snapshot(` or the "
+                           "approval card's `.sensoryFeedback(trigger: actions.approvalFeedbackSnapshot(`"
+                           % (name, m.group(0)))
+        if name == "HostedChatView.swift" and len(chat) != 1:
+            out.append("HostedChatView.swift: expected one ChatFeedback haptic, found %d" % len(chat))
+        if name == "HostedChatView.swift" and len(card) != 1:
+            out.append("HostedChatView.swift: expected one approval card haptic, found %d" % len(card))
     return out
 
 
@@ -383,6 +395,13 @@ struct HostedChatView: View {
                 switch ChatFeedback.event(from: old, to: new) {
                 case .success: .success
                 case .error: .error
+                case nil: nil
+                }
+            }
+            .sensoryFeedback(trigger: actions.approvalFeedbackSnapshot(
+                currentCardId: currentCardId, seenCardIds: seenCardIds, appActive: true)) { old, new in
+                switch ApprovalFeedback.event(from: old, to: new) {
+                case .arrival: .selection
                 case nil: nil
                 }
             }

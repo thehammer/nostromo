@@ -96,7 +96,7 @@ struct DecisionSheetView: View {
             }
 
             if readOnly && !isResolved {
-                Text("Answer it on your Mac")
+                Text(ReasonPhrases.answerOn(host: nil))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Button("Close", role: .cancel) { onClose(.operatorDismissed) }

@@ -313,7 +313,7 @@ ACTIONS_MEMBER = re.compile(r"\bactions\.(\w+)")
 # to `answer` / `answerInFlight` and Stop to `stop`.
 ACTIONS_ALLOWED = {
     "HostedChatView.swift": {"stop", "answer", "answerInFlight", "canSend", "stopProgress", "answerProgress",
-                             "messages", "isUnlocking", "primaryServesAct", "keepsCard"},
+                             "messages", "isUnlocking", "primaryServesAct", "keepsCard", "approvalFeedbackSnapshot"},
     "HostedChatComposer.swift": {"send", "draft", "sendInFlight", "isUnlocking"},
     "OutgoingMessageRow.swift": {"retry", "discard", "statusText", "canRetry", "host"},
     "TranscriptBlocks.swift": set(),

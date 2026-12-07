@@ -55,7 +55,6 @@ public enum HostedChatCopy {
     public static func fullOutputOnHost(_ host: String) -> String { "Full output on \(host)" }
     public static let showMore = "Show more"
     public static let showLess = "Show less"
-    public static func answerOnHost(_ host: String) -> String { "Answer it on \(host)" }
 
     // MARK: Status
 
