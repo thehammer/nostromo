@@ -75,7 +75,7 @@ final class AppearanceSettingsTests: XCTestCase {
 
     func testTheSectionsAreBackedByTheKeyboardAndAppearanceControllers() {
         let sections = SettingsWindowController.makeSections()
-        XCTAssertEqual(sections.map(\.label), ["Keyboard", "Appearance", "Daemon"])
+        XCTAssertEqual(sections.map(\.label), ["Keyboard", "Appearance", "Daemon", "Devices"])
         XCTAssertTrue(sections[0].viewController is KeyboardSettingsViewController)
         XCTAssertTrue(sections[1].viewController is AppearanceSettingsViewController)
     }
@@ -94,7 +94,7 @@ final class AppearanceSettingsTests: XCTestCase {
             panel.alphaValue = wasAlpha
             if !wasVisible { panel.orderOut(nil) }
         }
-        XCTAssertEqual(tabs.tabViewItems.map(\.label), ["Keyboard", "Appearance", "Daemon"])
+        XCTAssertEqual(tabs.tabViewItems.map(\.label), ["Keyboard", "Appearance", "Daemon", "Devices"])
         XCTAssertEqual(tabs.selectedTabViewItemIndex, 0, "Keyboard is the first section")
 
         panel.alphaValue = 0          // never visible: off-screen in effect

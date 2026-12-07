@@ -187,6 +187,11 @@ class TabBarView: NSView {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.updateBadges() }
             .store(in: &cancellables)
+        // A lock on a row whose session is kept on this Mac (`device_sharing_v1`).
+        AppStore.shared.deviceSharing.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.updateBadges() }
+            .store(in: &cancellables)
 
         // The daemon refused the per-focus switch, or could not save it: the menu cannot say so afterwards.
         AppStore.shared.deviceAdmin.$focusNotices
@@ -602,6 +607,7 @@ class TabBarView: NSView {
         for row in currentRows {
             guard case .focus(let focus, _, _, _) = row else { continue }
             items[focus.id]?.setBadge(badges.badge(for: focus.sessionTag))
+            items[focus.id]?.keptOnThisMac = !focus.isBuiltIn && store.deviceSharing.isKeptOnThisMac(focus.sessionTag)
         }
         updateAttention()
     }
