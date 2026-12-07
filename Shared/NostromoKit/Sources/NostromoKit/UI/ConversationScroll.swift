@@ -22,6 +22,37 @@ public enum ConversationScroll {
         return chat.divided(atDistance: reserve, from: .maxYEdge).remainder
     }
 
+    /// What the transcript ends with, enough to tell "content was appended" from "something else changed".
+    public struct Tail: Equatable {
+        public var turnCount: Int
+        public var lastTurnId: String?
+        public var lastTurnBlockCount: Int
+        public var stallCount: Int
+        public var messageCount: Int
+
+        public init(turnCount: Int, lastTurnId: String?, lastTurnBlockCount: Int, stallCount: Int, messageCount: Int) {
+            self.turnCount = turnCount
+            self.lastTurnId = lastTurnId
+            self.lastTurnBlockCount = lastTurnBlockCount
+            self.stallCount = stallCount
+            self.messageCount = messageCount
+        }
+    }
+
+    /// True when `new` has content `old` did not: a new turn, a new block in the same last turn, a new
+    /// approval card, or a new message. A status-only change (same tail) is not content.
+    public static func appended(from old: Tail, to new: Tail) -> Bool {
+        if new.turnCount > old.turnCount { return true }
+        if new.turnCount == old.turnCount, new.lastTurnId == old.lastTurnId,
+           new.lastTurnBlockCount > old.lastTurnBlockCount { return true }
+        return new.stallCount > old.stallCount || new.messageCount > old.messageCount
+    }
+
+    /// Whether the "new below" dot should be raised for a tail change. Never at the bottom.
+    public static func showsDot(from old: Tail, to new: Tail, atBottom: Bool) -> Bool {
+        !atBottom && appended(from: old, to: new)
+    }
+
     public struct LatestMarker: Equatable {
         private var arrivedBelow = false
 

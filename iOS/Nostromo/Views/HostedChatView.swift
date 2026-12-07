@@ -74,6 +74,7 @@ private struct HostedChatContent: View {
     /// The chat's own visible frame (the header, the composer and the keyboard are outside it): what
     /// an approval card's end of text must be inside to count as on screen.
     @State private var visibleArea = CGRect.null
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var marker = ConversationScroll.LatestMarker()
     private static let bottomID = "hosted-chat-bottom"
 
@@ -262,6 +263,12 @@ private struct HostedChatContent: View {
         return ApprovalCardModel(card: card, gate: chat.approvalsGate, host: host)
     }
 
+    private var transcriptTail: ConversationScroll.Tail {
+        ConversationScroll.Tail(turnCount: chat.turns.count, lastTurnId: chat.turns.last?.id,
+                                lastTurnBlockCount: chat.turns.last?.blocks.count ?? 0,
+                                stallCount: chat.stalls.count, messageCount: actions.messages.count)
+    }
+
     private var isNotCurrent: Bool {
         if case .notCurrent = chat.phase { return true }
         return false
@@ -269,7 +276,11 @@ private struct HostedChatContent: View {
 
     private func latestButton(_ proxy: ScrollViewProxy) -> some View {
         Button {
-            withAnimation { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
+            if reduceMotion {
+                proxy.scrollTo(Self.bottomID, anchor: .bottom)
+            } else {
+                withAnimation { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
+            }
         } label: {
             Image(systemName: "arrow.down")
                 .font(.body.weight(.semibold))
@@ -341,11 +352,12 @@ private struct HostedChatContent: View {
             }
             .opacity(isNotCurrent ? 0.55 : 1)
             .onChange(of: chat.lastUpdated) { _, _ in
-                marker.contentArrived(atBottom: atBottom)
                 if atBottom { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
             }
-            .onChange(of: actions.messages.count) { _, _ in
-                marker.contentArrived(atBottom: atBottom)
+            .onChange(of: transcriptTail) { old, new in
+                if ConversationScroll.showsDot(from: old, to: new, atBottom: atBottom) {
+                    marker.contentArrived(atBottom: false)
+                }
                 if atBottom { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
             }
         }

@@ -228,4 +228,34 @@ final class ConversationScrollTests: XCTestCase {
         let endInsideTheBox = marker(y: 440)                             // the box was scrolled to its end
         XCTAssertTrue(ApprovalEndVisibility.endIsVisible(marker: endInsideTheBox, textBox: textBox, visibleArea: wholeChatVisible))
     }
+
+    // MARK: - The dot means appended content
+
+    private func tail(turns: Int = 1, last: String? = "t1", blocks: Int = 1, stalls: Int = 0, messages: Int = 0)
+        -> ConversationScroll.Tail {
+        .init(turnCount: turns, lastTurnId: last, lastTurnBlockCount: blocks, stallCount: stalls, messageCount: messages)
+    }
+
+    func testANewTurnRaisesTheDotWhenNotAtBottom() {
+        XCTAssertTrue(ConversationScroll.showsDot(from: tail(), to: tail(turns: 2, last: "t2"), atBottom: false))
+    }
+
+    func testANewBlockInTheLastTurnRaisesTheDot() {
+        XCTAssertTrue(ConversationScroll.showsDot(from: tail(), to: tail(blocks: 2), atBottom: false))
+    }
+
+    func testANewApprovalCardOrMessageRaisesTheDot() {
+        XCTAssertTrue(ConversationScroll.showsDot(from: tail(), to: tail(stalls: 1), atBottom: false))
+        XCTAssertTrue(ConversationScroll.showsDot(from: tail(), to: tail(messages: 1), atBottom: false))
+    }
+
+    func testAStatusOnlyChangeRaisesNoDot() {
+        XCTAssertFalse(ConversationScroll.showsDot(from: tail(), to: tail(), atBottom: false))
+        XCTAssertFalse(ConversationScroll.showsDot(from: tail(turns: 2, last: "t2"), to: tail(turns: 1), atBottom: false))
+        XCTAssertFalse(ConversationScroll.showsDot(from: tail(messages: 1), to: tail(messages: 0), atBottom: false))
+    }
+
+    func testAtTheBottomThereIsNeverADot() {
+        XCTAssertFalse(ConversationScroll.showsDot(from: tail(), to: tail(turns: 2, last: "t2", stalls: 1, messages: 1), atBottom: true))
+    }
 }
