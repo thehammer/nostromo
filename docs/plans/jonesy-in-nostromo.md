@@ -31,7 +31,7 @@ notifications.
 | Presence | The session manager's state: idle, mid-turn, stopped, no session |
 | Subject | `mother://job/<id>`, `github://owner/repo/pull/N`, `calendar://<account>/<series>/<instance>`, later a terminal, a ticket, a thread |
 | Claim | "This focus queued this job" (the verified origin), and its PR about the job; a subscription the user configured (`[[subscriptions]]` in `config.toml`) |
-| Source | The job feed (`src/mother/notices/source.rs`); the github-relay (`src/data/relay_source.rs`); the `gh` poll, through Jonesy's GitHub source; Fred's calendar monitor (`src/mother/notices/calendar_source.rs`) |
+| Source | The job feed (`src/mother/notices/source.rs`); the github-relay (`src/data/relay_source.rs`); the `gh` poll, through Jonesy's GitHub source; Fred's calendar monitor (`src/mother/notices/calendar_source.rs`); peer messages a hosted session receives (`src/mother/notices/peer_traffic.rs`, observed only) |
 | Observer | A view that wants every event under a prefix, with no batching or caps: Perri's PR queue, the authored-PR list |
 | Sink | `SessionManager::inject_notice`: written now to an idle session, queued behind a turn otherwise |
 | Level | `NotifyLevel`: wake, quiet, off, per focus and per job |
@@ -60,7 +60,7 @@ Nostromo keeps its own vocabulary on the wire and in the audit log. The mapping 
 | The `gh` poller deciding what to probe | Driven by claims on PR subjects | Later |
 | The tracker's CI poller, authored-PR list | GitHub source events (checks, reviews) | Later |
 | Terminal follow | On a hub lane of its own (`terminal`). Follow still decides what is sent and when (its line handling, redaction, caps and flood pause are the terminal's digester); the lane writes it into the session. Behaviour unchanged (see "Followed surfaces") | Done |
-| Peer messages between sessions | Claude Code's own transport stays; Jonesy observes them so caps and loop guards cover agent-to-agent traffic | Later |
+| Peer messages between sessions | Claude Code's own transport stays; the daemon observes what its sessions receive (`peer.received` on `peer://<to>/<from>`), audits it and flags suspected loops, behind `observe_peer_messages` (off by default); nothing is told | Done (received messages; hosted senders by verified pid) |
 | Mother's `awaiting` pushes, approvals, decisions | The operator as an actor with a push sink | Later |
 
 ## Where it runs
@@ -211,8 +211,8 @@ unremarkable burst can be quiet and ride along with the next thing that wakes th
 
 Each step adds one new kind of difficulty. The existing agents are where an unclaimed event goes.
 
-1. **Mother jobs** (done) and **terminal follow** (done, on its own lane). Peer messages observed
-   are still to come.
+1. **Mother jobs** (done) and **terminal follow** (done, on its own lane). Peer messages are observed (done: received
+   messages, audit and loop detection only; see "Next" for what follows).
 2. **The PR loop:** checks, reviews, mergeability. Claimed by the focus that opened the PR; review
    requests go to Perri. Review comments are the first untrusted text. Partly done: a focus is told
    when a PR it owns needs attention (see "Next" below for what is missing).
@@ -409,8 +409,18 @@ they happen. What is left:
     joins `SUBSCRIBABLE_PREFIXES` with its own fact allowlist, and a focus subscribes to it with this same
     `[[subscriptions]]` table and action template, delivered in the same lane.
 
-After that, in the order above: peer messages observed, significance and expectations for the
-terminal, the browser.
+Peer messages (observed, first slice done). Owner decisions: **O1** what happens on a suspected loop beyond the
+audit (a Mac marker, then a quiet facts-only note to the sessions in the loop); **O2** whether a peer send
+during a notice turn counts as caused work (decide after a week of `sender_turn: "event"` counts). Follow-ups:
+
+- **P1 The operator's view** (O1a): an optional `peer` block on the LocalOnly `MotherNoticeState` frame, and the Mac marker.
+- **P2 Telling the sessions in a loop** (O1b): a quiet, facts-only, daemon-drawn note, never a wake.
+- **P3 Send-side observation**: `SendMessage` calls to unhosted peers and `[Cross-session delivery notice]` outcomes.
+- **P4 Peer traffic in Jonesy's chain** (O2): `Caused` for a send from a notice turn; a peer-begun turn counting toward the chain needs a Jonesy `Author` kind first (a separate Jonesy plan).
+- **P5 Delivery by the plane**: a Nostromo-owned message tool routed through a lane (a product decision).
+- **P6 Persisted counters**, if a restart forgetting a loop in progress matters.
+
+After that, in the order above: significance and expectations for the terminal, the browser.
 
 ## Known gaps
 
@@ -514,11 +524,22 @@ As of 2026-11-30.
   a subscribed series (its text, ids and times are always rebuilt from the calendar and the current
   config; only timing is affected).
 
+Peer messages (as of 2026-12-07): only messages received by sessions this daemon hosts are seen; sends
+are not observed, so traffic from a hosted session to an unhosted one (terminal `claude`, Mother job workers,
+Desktop, cloud) is invisible and a loop through such a session is never suspected (the CLI's own guards still
+apply). A sender is a focus only by exact verified pid; a relay, a subprocess of a hosted session or a session
+that exited reads as outside, and pids can be reused (provenance, not authentication). `hops` and `msg_id` are
+sender-reported; a sender that reuses a `msg_id` hides its own repeat from the audit (the subject holds the
+sender, so it cannot hide another focus's message). Counters and loop flags are in memory: a restart forgets
+them, and the hub's repeat memory holds 4096 ids. The CLI's refusals and holds (`[Cross-session delivery
+notice]`) are not observed. A suspected loop is audited and logged only: nothing is shown in the app and no
+session is told (O1). A peer message sent from a notice turn is not counted toward Jonesy's loop guard (O2).
+
 Tried on a host (Kobe): job notices through Jonesy, the relay as a source, the authored-PR list as
 an observer, and auto-tell for a job's PR. Not yet tried on a host: Perri's queue refreshing from
 the plane, PR notices for a PR a focus opened itself, per-event routing of relay reviews, pushes and
 checks to a claimed PR (claims, the ledger, self-echo), terminal follow on its lane, and the review
-lane (a review request waking Perri).
+lane (a review request waking Perri), and peer-message observation.
 
 ## Host checks
 
@@ -591,3 +612,20 @@ the instance id {instance_id}`). Evidence: the Teri transcript, `~/.nostromo/aud
   told.
 - **S-H6** `focus_subscriptions = false` (restart): nothing is told, no `subscription_focuses` key in the
   store.
+
+### Peer messages
+
+Not yet run. On a host after merge and install. Preconditions: `observe_peer_messages = true` in `config.toml`,
+daemon restarted, two focuses A and B open with idle sessions. Evidence: `~/.nostromo/audit/mother.jsonl`,
+`~/.nostromo/mother-notices.json`, the daemon log.
+
+- **P-H1 identity.** In A: "send B the message ping 1". One `peer_message_observed` with `focus` B,
+  `from_focus` A, `began_turn: true`, `sender_turn: "user"`. If `from_focus` is missing, the live line lacks
+  `verifiedPeerPid`: record it on the PR and stop (the rule cannot trip without it).
+- **P-H2 mid-turn.** Give B a long task, then send from A: `began_turn: false`.
+- **P-H3 outside.** From a terminal `claude` session (not hosted) send to B: a line with no `from_focus`.
+- **P-H4 loop.** Ask A and B to count to 20 by messaging each other with no user input. After 6 each way one
+  `peer_loop_suspected` `["A","B"]` and one log line; no daemon-written turn appears in either transcript.
+  Type anything in A: `peer_loop_cleared` `user_turn` for A. Stop both sessions afterwards (cost).
+- **P-H5 privacy.** `grep` the audit file, the store and the daemon log for the ping text: nothing.
+- **P-H6 flag off.** Restart with the flag off and repeat P-H1: no `peer_*` audit line; store bytes unchanged.
