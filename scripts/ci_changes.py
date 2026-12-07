@@ -112,7 +112,7 @@ _FIXTURES_PREFIX = "tests/fixtures/"
 # a key listed here without its group. Keys in neither this map nor the set below run every group.
 _FIXTURE_READERS = {
     "a2ui": frozenset(("mac", "kit")),
-    "act": frozenset(("mac",)),
+    "act": frozenset(("mac", "kit")),
     "approvals": frozenset(("kit",)),
     "authored_prs": frozenset(("kit",)),
     "background-activity": frozenset(("kit",)),
@@ -162,7 +162,16 @@ _FIXTURES_NOT_READ_BY_SWIFT = frozenset(
 # non-skippable for the reading group. tests/ci_policy/test_ci_changes.py (drift guard) fails if a
 # new cross-area read appears.
 _MAC_READS_FROM_IOS = frozenset(("iOS/Nostromo/Views/PerriView.swift",))  # PaneContentViewForEachIdentityTests
-_KIT_READS_FROM_APPS = frozenset(("macOS/Nostromo/UI/MotherJobGrouping.swift",))  # QueueStateGroupsTests
+_KIT_READS_FROM_APPS = frozenset(
+    (
+        "macOS/Nostromo/UI/MotherJobGrouping.swift",  # QueueStateGroupsTests
+        "iOS/Nostromo/Views/ApprovalCardView.swift",  # ApprovalBidiTests: no request text drawn unforced
+        "iOS/Nostromo/Views/ApprovalReaderView.swift",  # ApprovalBidiTests
+    )
+)
+# Rust files a Kit test reads by path, to pin the phone's rules against the daemon's
+# (ApprovalTabAndSignedToolTests): a change to either must run the Kit tests.
+_KIT_READS_FROM_SRC = frozenset(("src/approvals/device.rs", "src/approvals/display.rs"))
 _IOS_READS_FROM_MAC = frozenset()
 
 # Not read by any Rust or Python test.
@@ -238,6 +247,8 @@ def _python_suite_path(path):
 
 def _common_skippable(group, path):
     """Paths no Swift job of `group` reads, before the app-area rules."""
+    if path in _KIT_READS_FROM_SRC:
+        return group != "kit"
     if path in _SWIFT_SKIPPABLE_FILES or path.startswith(_SWIFT_SKIPPABLE_PREFIXES):
         return True
     if not path.startswith("tests/"):

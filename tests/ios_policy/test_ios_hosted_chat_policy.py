@@ -275,6 +275,8 @@ FOCUS_LIST = os.path.join(VIEWS_DIR, "FocusListView.swift")
 COMPOSER_VIEW = os.path.join(VIEWS_DIR, "HostedChatComposer.swift")
 OUTGOING_ROW = os.path.join(VIEWS_DIR, "OutgoingMessageRow.swift")
 STALL_CARD = os.path.join(VIEWS_DIR, "ApprovalStallCard.swift")
+APPROVAL_CARD = os.path.join(VIEWS_DIR, "ApprovalCardView.swift")
+APPROVAL_READER = os.path.join(VIEWS_DIR, "ApprovalReaderView.swift")
 UNLOCKED_BAR = os.path.join(VIEWS_DIR, "SendingUnlockedBar.swift")
 GRANT_SHEET = os.path.join(VIEWS_DIR, "ActGrantSheet.swift")
 ASK_QUESTION = os.path.join(VIEWS_DIR, "AskQuestionPrompt.swift")
@@ -311,12 +313,17 @@ ACTIONS_MEMBER = re.compile(r"\bactions\.(\w+)")
 # to `answer` / `answerInFlight` and Stop to `stop`.
 ACTIONS_ALLOWED = {
     "HostedChatView.swift": {"stop", "answer", "answerInFlight", "canSend", "stopProgress", "answerProgress",
-                             "messages", "isUnlocking", "primaryServesAct"},
+                             "messages", "isUnlocking", "primaryServesAct", "keepsCard"},
     "HostedChatComposer.swift": {"send", "draft", "sendInFlight", "isUnlocking"},
     "OutgoingMessageRow.swift": {"retry", "discard", "statusText", "canRetry", "host"},
     "TranscriptBlocks.swift": set(),
     "AskQuestionPrompt.swift": set(),
     "ApprovalStallCard.swift": set(),
+    # The card answers through the one `answerApproval` (Allow once or Deny, nothing else) and reads
+    # where the answer stands; the paged reader has no answer at all.
+    "ApprovalCardView.swift": {"answerApproval", "approvalProgress", "approvalStatusText", "primaryNowMs",
+                               "canSend"},
+    "ApprovalReaderView.swift": set(),
     "SendingUnlockedBar.swift": set(),
     "ActGrantSheet.swift": set(),
 }
@@ -325,6 +332,7 @@ ACT_VIEW_FILES = {
     "HostedChatView.swift": CHAT_VIEW, "TranscriptBlocks.swift": TRANSCRIPT_BLOCKS,
     "AskQuestionPrompt.swift": ASK_QUESTION, "HostedChatComposer.swift": COMPOSER_VIEW,
     "OutgoingMessageRow.swift": OUTGOING_ROW, "ApprovalStallCard.swift": STALL_CARD,
+    "ApprovalCardView.swift": APPROVAL_CARD, "ApprovalReaderView.swift": APPROVAL_READER,
     "SendingUnlockedBar.swift": UNLOCKED_BAR, "ActGrantSheet.swift": GRANT_SHEET,
 }
 

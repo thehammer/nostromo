@@ -387,9 +387,9 @@ class OutboundAllowListTests(unittest.TestCase):
 
 class ActDeviceVerbPolicyTests(unittest.TestCase):
     RUST = ('const NETWORK_ALLOWED: &[&str] = &["Hello", "SessionList"];\n'
-            'const ACT_DEVICE_VERBS: &[&str] = &[\n"DeviceActAnswer",\n"DeviceActConfirm",\n"DeviceActSend",\n'
+            'const ACT_DEVICE_VERBS: &[&str] = &[\n"DeviceActAnswer",\n"DeviceActApprove",\n"DeviceActConfirm",\n"DeviceActSend",\n'
             '"DeviceActStatus",\n"DeviceActStop",\n];')
-    FIVE = ('"device_act_confirm", "device_act_send", "device_act_answer", '
+    FIVE = ('"device_act_confirm", "device_act_send", "device_act_answer", "device_act_approve", '
             '"device_act_stop", "device_act_status"')
     ALLOWS = ("static func allows(type: String) -> Bool {\n"
               "    allowedTypes.contains(type) || pairedDeviceTypes.contains(type) || actDeviceTypes.contains(type)\n}")
@@ -404,11 +404,11 @@ class ActDeviceVerbPolicyTests(unittest.TestCase):
         self.assertEqual(act_list_violations(_read(PEER_RS), _read(WS_CLIENT)), [])
         self.assertEqual(swift_act_device_types(_read(WS_CLIENT)),
                          {"device_act_confirm", "device_act_send", "device_act_answer",
-                          "device_act_stop", "device_act_status"})
+                          "device_act_approve", "device_act_stop", "device_act_status"})
 
     def test_the_rust_act_list_is_found_and_converted_to_wire_names(self):
         rust = rust_act_device_verbs(_read(PEER_RS))
-        self.assertEqual(len(rust), 5, "the five verbs must have been found")
+        self.assertEqual(len(rust), 6, "the six verbs must have been found")
         self.assertIn("device_act_send", rust)
         self.assertIn("device_act_status", rust)
 
@@ -418,7 +418,8 @@ class ActDeviceVerbPolicyTests(unittest.TestCase):
     def test_act_list_bites_on_an_extra_verb_a_missing_verb_and_a_renamed_verb(self):
         self.assertEqual(len(act_list_violations(self.RUST, self.swift(act=self.FIVE + ', "device_act_resume"'))), 1)
         self.assertEqual(len(act_list_violations(self.RUST, self.swift(
-            act='"device_act_confirm", "device_act_send", "device_act_answer", "device_act_stop"'))), 1)
+            act='"device_act_confirm", "device_act_send", "device_act_answer", "device_act_approve", '
+                '"device_act_stop"'))), 1)
         self.assertEqual(len(act_list_violations(self.RUST, self.swift(
             act=self.FIVE.replace("device_act_stop", "device_act_cancel")))), 2)
 

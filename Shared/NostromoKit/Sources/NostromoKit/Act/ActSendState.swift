@@ -39,7 +39,8 @@ public enum NotSentReason: Equatable {
         case .fileMention:                 self = .fileMention
         case .stoppedOnHost:               self = .stoppedOnHost
         case .mayHaveReached:              self = .mayHaveReached
-        case .sessionEnded, .notAnswerable, .malformed, .unknown, nil:
+        case .sessionEnded, .notAnswerable, .malformed, .unknown, nil,
+             .approvalsOff, .requestChanged, .timedOut, .denyOnly, .notPending:
             self = .couldNotDeliver
         }
     }
@@ -110,4 +111,30 @@ public enum ControlState: Equatable {
 public struct ControlProgress: Equatable {
     public let actionId: String
     public internal(set) var state: ControlState
+}
+
+/// Where the operator's answer to one waiting prompt (a card) stands. Keyed by card id.
+public enum ApprovalChoiceState: Equatable {
+    /// The Face ID / passcode prompt (or the Act session's) is up.
+    case authenticating
+    /// Signed and sent: waiting for the host.
+    case sent(ApprovalChoice)
+    /// The host applied it.
+    case answered(ApprovalChoice)
+    /// Someone else answered first (`by`: a device's name or the Mac's).
+    case answeredElsewhere(by: String)
+    /// The host (or this phone) refused it, with the daemon's word.
+    case refused(ActRefusalReason?)
+    /// Not sent within a minute of the signature.
+    case expired
+    /// It could not go out (no link), so nothing was sent.
+    case notSent(NotSentReason)
+
+    /// An answer is under way: Allow and Deny are both off.
+    public var isInFlight: Bool {
+        switch self {
+        case .authenticating, .sent: return true
+        default: return false
+        }
+    }
 }

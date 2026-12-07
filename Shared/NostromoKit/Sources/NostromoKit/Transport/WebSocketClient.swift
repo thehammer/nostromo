@@ -66,13 +66,14 @@ public enum OutboundPolicy {
     /// The Act verbs (phase 2): a paired device's, handled by the daemon's act pre-dispatch hook
     /// for a paired device only (like `pairedDeviceTypes`), never for a network peer in general. They
     /// are not network verbs, so they stay out of `allowedTypes` (which must equal `NETWORK_ALLOWED`).
-    /// Four are signed with the device's Secure Enclave key and refused by the daemon unless the
-    /// Mac's human granted Act; `device_act_status` is a read. Exactly these five;
+    /// Five are signed with the device's Secure Enclave key and refused by the daemon unless the
+    /// Mac's human granted Act; `device_act_status` is a read. Exactly these six;
     /// `tests/ios_policy` pins the set against the daemon's `ACT_DEVICE_VERBS`.
     public static let actDeviceTypes: Set<String> = [
         "device_act_confirm",
         "device_act_send",
         "device_act_answer",
+        "device_act_approve",
         "device_act_stop",
         "device_act_status",
     ]

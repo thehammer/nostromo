@@ -4239,19 +4239,12 @@ mod tests {
     /// device id, written out independently of the hook (slices 2 and 3 extend it).
     const ACT_DEVICE_VERBS: &[&str] = &[
         "DeviceActAnswer",
+        "DeviceActApprove",
         "DeviceActConfirm",
         "DeviceActSend",
         "DeviceActStatus",
         "DeviceActStop",
     ];
-
-    /// Act verbs the daemon's hook takes that the phone does not send yet:
-    /// `tests/ios_policy` pins `ACT_DEVICE_VERBS` to the phone's `actDeviceTypes`
-    /// verb for verb, so a verb ahead of the phone (device approvals, until the
-    /// phone part lands) is listed here instead. Slice 1c (the phone) MUST move
-    /// `DeviceActApprove` out of this list and into `ACT_DEVICE_VERBS` together
-    /// with the Swift `actDeviceTypes` list.
-    const ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &[&str] = &["DeviceActApprove"];
 
     #[test]
     fn the_act_hook_takes_exactly_the_device_act_verbs_for_a_paired_device_only() {
@@ -4272,8 +4265,7 @@ mod tests {
         };
         for msg in every_client_msg() {
             let name = variant_name(&msg);
-            let expected = ACT_DEVICE_VERBS.contains(&name.as_str())
-                || ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE.contains(&name.as_str());
+            let expected = ACT_DEVICE_VERBS.contains(&name.as_str());
             assert_eq!(
                 handled(&msg, PeerTrust::Paired, Some("dev_x")),
                 expected,
@@ -4295,10 +4287,7 @@ mod tests {
                 assert!(!handled(&msg, trust, Some("dev_x")), "{name} for {trust:?}");
             }
         }
-        for name in ACT_DEVICE_VERBS
-            .iter()
-            .chain(ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE)
-        {
+        for name in ACT_DEVICE_VERBS {
             assert!(
                 every_client_msg().iter().any(|m| variant_name(m) == *name),
                 "no fixture for {name}"

@@ -661,8 +661,28 @@ class PerGroupClassifierTests(unittest.TestCase):
     def test_the_carve_out_sets_are_exactly_the_known_reads(self):
         m = _mod()
         self.assertEqual(m._MAC_READS_FROM_IOS, frozenset(["iOS/Nostromo/Views/PerriView.swift"]))
-        self.assertEqual(m._KIT_READS_FROM_APPS, frozenset(["macOS/Nostromo/UI/MotherJobGrouping.swift"]))
+        self.assertEqual(
+            m._KIT_READS_FROM_APPS,
+            frozenset(
+                [
+                    "macOS/Nostromo/UI/MotherJobGrouping.swift",
+                    "iOS/Nostromo/Views/ApprovalCardView.swift",
+                    "iOS/Nostromo/Views/ApprovalReaderView.swift",
+                ]
+            ),
+        )
         self.assertEqual(m._IOS_READS_FROM_MAC, frozenset())
+        self.assertEqual(
+            m._KIT_READS_FROM_SRC, frozenset(["src/approvals/device.rs", "src/approvals/display.rs"])
+        )
+
+    def test_rust_files_a_kit_test_reads_run_kit_but_not_the_other_groups(self):
+        for path in ("src/approvals/device.rs", "src/approvals/display.rs"):
+            with self.subTest(path=path):
+                self.assertTrue(kit_needed([path]))
+                self.assertFalse(mac_needed([path]))
+                self.assertFalse(ios_needed([path]))
+        self.assertFalse(kit_needed(["src/approvals/other.rs"]))
 
 
 PR_662_PATHS = [
@@ -820,7 +840,7 @@ class GroupGateTableTests(unittest.TestCase):
         (31, ["tests/fixtures/../x"], T, T, T, T),
         (32, ["src/standup/x.rs", "tests/standup_wire_golden.rs", "tests/fixtures/standup/wire/frame.json"],
          T, F, F, T),
-        (33, ["tests/fixtures/act/x.json", "src/x.rs"], T, F, F, T),
+        (33, ["tests/fixtures/act/x.json", "src/x.rs"], T, T, F, T),
         (34, ["tests/cases.json"], T, T, T, T),
         (34, ["tests/README.md"], T, T, T, T),
         (34, ["tests"], T, T, T, T),
@@ -1143,8 +1163,9 @@ class RealPullRequestShapeTests(unittest.TestCase):
     def test_pr_654_runs_all_three(self):
         self.assertEqual(self.groups(self.PR_654_ALL), (True, True, True))
 
-    def test_pr_628_and_653_run_only_the_mac_shards_because_only_mac_tests_read_act_and_standup(self):
-        self.assertEqual(self.groups(self.PR_628_FIXTURES), (True, False, False))
+    def test_pr_628_runs_mac_and_kit_because_both_read_act_and_pr_653_only_mac_because_only_mac_reads_standup(self):
+        # Kit tests read tests/fixtures/act/ since device approvals on the phone.
+        self.assertEqual(self.groups(self.PR_628_FIXTURES), (True, True, False))
         self.assertEqual(self.groups(self.PR_653_RUST_DOCS_FIXTURES), (True, False, False))
 
     def test_pr_633_runs_none_of_the_three(self):
@@ -1974,14 +1995,18 @@ class SwiftSourcesDoNotReadPathsTheirOwnGroupSkipsTests(unittest.TestCase):
 
     def test_the_carve_outs_are_what_make_the_real_reads_pass(self):
         module = _mod()
-        for attr, reader in (("_MAC_READS_FROM_IOS", self.PANE_TEST), ("_KIT_READS_FROM_APPS", self.KIT_TEST)):
+        bidi_test = "Shared/NostromoKit/Tests/NostromoKitTests/ApprovalBidiTests.swift"
+        for attr, readers in (
+            ("_MAC_READS_FROM_IOS", {self.PANE_TEST}),
+            ("_KIT_READS_FROM_APPS", {self.KIT_TEST, bidi_test}),
+        ):
             original = getattr(module, attr)
             setattr(module, attr, frozenset())
             try:
                 files = {v.split(": reads ")[0] for v in self.real_violations()}
             finally:
                 setattr(module, attr, original)
-            self.assertEqual(files, {reader}, attr)
+            self.assertEqual(files, readers, attr)
         self.assertEqual(self.real_violations(), [])
 
     def test_the_verdict_follows_the_classifier(self):

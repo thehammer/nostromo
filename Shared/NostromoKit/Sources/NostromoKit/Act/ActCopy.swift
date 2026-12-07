@@ -99,3 +99,77 @@ public enum ActCopy {
     public static let grantContested = "Two devices answered the same request, so Act was switched off. Ask again on your Mac."
     public static let grantLapsed = "The request to allow sending was not confirmed in time."
 }
+
+// MARK: - Answering a tool-permission prompt
+
+extension ActCopy {
+
+    /// The Queue / Sessions footnote where this phone may answer the prompt itself.
+    public static let answerHere = "Answer it here"
+
+    public static let allowOnce = "Allow once"
+    public static let denyAnswer = "Deny"
+    /// Replaces Allow while the end of the text cannot be observed: opens the paged reader.
+    public static let reviewToAllow = "Review to allow"
+    public static let nextPage = "Next"
+    public static let approvalSent = "Sent"
+    public static let approvalExpired = "Expired: not sent within 1 minute"
+    public static let approvalNotPending = "This request is no longer waiting"
+    public static let approvalChanged = "This request changed: look again"
+    public static let textNotSent = "The text of this request was not sent to this device"
+    public static let readToAllow = "Scroll to the end of the text to allow it"
+
+    /// The system prompt of the sheet that confirms one Allow.
+    public static func allowReason(agent: String, tool: String, host: String) -> String {
+        "Allow \(agent) to run \(tool) on \(host)"
+    }
+    public static func approvalHeader(agent: String, host: String, tool: String) -> String {
+        "\(agent) on \(host) wants to run \(tool)"
+    }
+    public static func agentSays(agent: String, claim: String) -> String { "\(agent) says: \(claim)" }
+    public static func previewCaption(host: String) -> String { "Summary from \(host), not part of what you sign" }
+    public static func allowedFrom(device: String) -> String { "Allowed from \(device)" }
+    public static func deniedFrom(device: String) -> String { "Denied from \(device)" }
+    public static func answeredOn(_ by: String) -> String { "Answered on \(by)" }
+    public static func approvalsOff(host: String) -> String { "Approvals from devices are off on \(host)" }
+    public static func keptOnHost(_ host: String) -> String { "Approve it on \(host): this session is kept on \(host)" }
+    public static func timedOut(host: String) -> String { "Timed out on \(host)" }
+    public static func cantCheckHere(host: String) -> String {
+        "This request can't be checked here: Allow it on \(host)"
+    }
+    public static func clockOff(host: String) -> String {
+        "This device's clock is out of step with \(host). Check the date and time."
+    }
+
+    /// Why a card can only be denied from a device.
+    public static func denyOnly(_ why: ApprovalDenyOnly, host: String) -> String {
+        switch why {
+        case .remoteCommand:     return "Remote and production commands stay on \(host)"
+        case .staysOnHost:       return "This kind of request stays on \(host)"
+        case .settingsWrite:     return "Changes to Claude's or Nostromo's own settings stay on \(host)"
+        case .hiddenCharacters:  return "Contains hidden characters: Allow it on \(host)"
+        case .tooLong:           return "Too long to check here: Allow it on \(host)"
+        case .secret:            return "Contains something that looks like a secret: Allow it on \(host)"
+        case .unknown:           return "This kind of request stays on \(host)"
+        case .cantCheck:         return cantCheckHere(host: host)
+        }
+    }
+
+    /// The words of a refused answer. `denyOnly` is the card's own reason when the host says `deny_only`.
+    public static func approvalRefusal(_ reason: ActRefusalReason?, host: String, device: String,
+                                       denyOnly why: ApprovalDenyOnly?) -> String {
+        switch reason {
+        case .approvalsOff:   return approvalsOff(host: host)
+        case .requestChanged: return approvalChanged
+        case .timedOut:       return timedOut(host: host)
+        case .expired:        return approvalExpired
+        case .clockSkew:      return clockOff(host: host)
+        case .denyOnly:       return denyOnly(why ?? .unknown, host: host)
+        case .notPending:     return approvalNotPending
+        case .notAccepted, .badProof: return notAccepted(host: host, device: device)
+        case .revoked, .notAct:       return revokedOnThisDevice
+        case .focusClosed:    return keptOnHost(host)
+        default:              return text(for: NotSentReason(refusal: reason), host: host, device: device)
+        }
+    }
+}

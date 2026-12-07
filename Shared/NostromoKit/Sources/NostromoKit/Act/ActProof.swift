@@ -23,6 +23,8 @@ public enum ActKind: String, Equatable {
     case send
     case stop
     case answer
+    /// Allow once or Deny of a waiting tool-permission prompt.
+    case approve
 }
 
 public enum ActProof {
@@ -54,6 +56,13 @@ public enum ActProof {
     public static func answerBody(toolUseId: String?, turnId: String, blockIndex: Int, optionIndex: Int,
                                   optionLabel: String) -> Data {
         Data("\(toolUseId ?? "")\n\(turnId)\n\(blockIndex)\n\(optionIndex)\n\(optionLabel)".utf8)
+    }
+
+    /// `approve`: `"{card_id}\n{card_digest}\n{answer}\n{nonce}"`. `cardDigest` is the one the phone
+    /// computed from what it drew, never the frame's.
+    public static func approveBody(cardId: String, cardDigest: String, answer: ApprovalChoice,
+                                   nonce: String) -> Data {
+        Data("\(cardId)\n\(cardDigest)\n\(answer.rawValue)\n\(nonce)".utf8)
     }
 
     static func base64url(_ data: Data) -> String {
@@ -104,6 +113,9 @@ public final class ActClock {
     /// The longest an action may wait, from the tap, before the phone refuses to transmit it. The
     /// daemon's own expiry is two minutes on its clock.
     public static let transmitWindow: Duration = .seconds(110)
+    /// The longest an Allow or Deny may wait, from the signature, before the phone stops sending it
+    /// (the daemon's expiry for this kind is 60 s).
+    public static let approveWindow: Duration = .seconds(60)
 
     private let wallMs: () -> UInt64
     private let monotonic: () -> ContinuousClock.Instant
@@ -136,5 +148,10 @@ public final class ActClock {
     /// Whether `tappedAt` is still within the transmit window.
     public func isWithinWindow(since tappedAt: ContinuousClock.Instant) -> Bool {
         monotonic() - tappedAt < Self.transmitWindow
+    }
+
+    /// Whether `signedAt` is still within the 60 s an approval may be sent.
+    public func isWithinApproveWindow(since signedAt: ContinuousClock.Instant) -> Bool {
+        monotonic() - signedAt < Self.approveWindow
     }
 }

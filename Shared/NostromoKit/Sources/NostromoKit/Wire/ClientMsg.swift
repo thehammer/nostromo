@@ -148,7 +148,9 @@ struct ClientSessionAttach: Encodable {
     let tag:   String
     /// W10: the satellite host that owns `tag`. `nil` omits the field.
     var host:  String? = nil
-    enum CodingKeys: String, CodingKey { case type_ = "type", tag, host }
+    /// Ask to be sent the full prompt as a card. Only a device that holds Act asks; `nil` omits it.
+    var approvalCards: Bool? = nil
+    enum CodingKeys: String, CodingKey { case type_ = "type", tag, host, approvalCards = "approval_cards" }
 }
 
 struct ClientSessionDetach: Encodable {
@@ -525,6 +527,26 @@ struct ClientDeviceActAnswer: Codable, Equatable {
     enum CodingKeys: String, CodingKey {
         case type_ = "type", host, tag, toolUseId = "tool_use_id", turnId = "turn_id"
         case blockIndex = "block_index", optionIndex = "option_index", optionLabel = "option_label", proof
+    }
+}
+
+/// The only answers a device can give a tool-permission prompt.
+public enum ApprovalChoice: String, Equatable {
+    case allowOnce = "allow_once"
+    case deny
+}
+
+struct ClientDeviceActApprove: Codable, Equatable {
+    var type_ = "device_act_approve"
+    let host: String
+    let tag: String
+    let cardId: String
+    let cardDigest: String
+    let nonce: String
+    let answer: String
+    let proof: ActProofWire
+    enum CodingKeys: String, CodingKey {
+        case type_ = "type", host, tag, cardId = "card_id", cardDigest = "card_digest", nonce, answer, proof
     }
 }
 

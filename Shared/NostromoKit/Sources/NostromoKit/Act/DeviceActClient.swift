@@ -31,6 +31,7 @@ public struct ActEnvelope: Equatable {
         case send(ClientDeviceActSend)
         case stop(ClientDeviceActStop)
         case answer(ClientDeviceActAnswer)
+        case approve(ClientDeviceActApprove)
     }
 }
 
@@ -117,16 +118,35 @@ public final class DeviceActClient {
                            message: .answer(message))
     }
 
+    /// An Allow once or a Deny of `card`. The body carries the digest the PHONE computed from what
+    /// it drew (`card.localDigest`), never the frame's `card_digest`. The only answers that exist
+    /// are `ApprovalChoice`'s two. The caller refuses to ask for Allow on a card that does not allow it.
+    func signApprove(host: String, tag: String, card: ApprovalCardModel, answer: ApprovalChoice,
+                     signer: any ActSigner) throws -> ActEnvelope {
+        let body = ActProof.approveBody(cardId: card.card.cardId, cardDigest: card.localDigest,
+                                        answer: answer, nonce: card.card.nonce)
+        let (id, at, sig) = try sign(.approve, host: host, tag: tag, body: body, signer: signer)
+        let proof = ActProofWire(actionId: id, createdAtMs: at, sig: sig)
+        let message = ClientDeviceActApprove(
+            host: host, tag: tag, cardId: card.card.cardId, cardDigest: card.localDigest,
+            nonce: card.card.nonce, answer: answer.rawValue, proof: proof)
+        return ActEnvelope(kind: .approve, host: host, tag: tag, actionId: id, createdAtMs: at,
+                           message: .approve(message))
+    }
+
     // MARK: - Sending
 
     /// Sends the signed action. Nothing goes, and the reason says why, unless every guard holds.
     @discardableResult
     func transmit(_ envelope: ActEnvelope) -> ActTransmitRefusal? {
-        if let refusal { return refusal }
+        // An Allow is proven by its own fresh Face ID, not by the Act session, so it needs only the
+        // guards of a read; every other verb needs the session unlocked.
+        if let refusal = envelope.kind == .approve ? readRefusal : refusal { return refusal }
         switch envelope.message {
         case .send(let message):     transport.send(message)
         case .stop(let message):     transport.send(message)
         case .answer(let message):   transport.send(message)
+        case .approve(let message):  transport.send(message)
         }
         return nil
     }
