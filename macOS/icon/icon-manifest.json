@@ -1,0 +1,21 @@
+{
+  "outputs": {
+    "iOS/Nostromo/Assets.xcassets/AppIcon.appiconset/Contents.json": "b7c4a429e02e1f38c7645c4029355a1825a2f5ecce31dd522a0d4b6ed708a18a",
+    "iOS/Nostromo/Assets.xcassets/AppIcon.appiconset/icon_1024.png": "afc0ec5414eeaf9d1a787772df436945fd20683c9c4e513ac5ffaadeee92e945",
+    "iOS/Nostromo/Assets.xcassets/AppIcon.appiconset/icon_1024_dark.png": "21c43d8aaeb768a720ddb0b5c95b78e89d7d513cc5d7e4c9346b6a5a95b8ecb7",
+    "iOS/Nostromo/Assets.xcassets/AppIcon.appiconset/icon_1024_tinted.png": "18eadedb44bccdcb9da64017c1ef3fc08273d90d847a5be3a2b25e8356b0b7a7",
+    "macOS/Nostromo/Assets.xcassets/AppIcon.appiconset/Contents.json": "6ffec4a02dfe5bc22d55e41d0a1a018385252f6f207d08df4662a8e04e2bcbda",
+    "macOS/Nostromo/Assets.xcassets/AppIcon.appiconset/icon_1024.png": "9a4cad5f8f722a563f1029de03a1fcbf83e1a16ab021e90ab9c6a611df438e9d",
+    "macOS/Nostromo/Assets.xcassets/AppIcon.appiconset/icon_128.png": "3f0a5031dc4328dcf288309a986476124e7595319c9da8c9ed973e9bfa4f585e",
+    "macOS/Nostromo/Assets.xcassets/AppIcon.appiconset/icon_16.png": "324d8b98ee7a0051ceee0f6b65e224875d34af995a80b9ee417750b0bc6f76bb",
+    "macOS/Nostromo/Assets.xcassets/AppIcon.appiconset/icon_256.png": "2b412817d520690a78b299a36aa4d99c4d47bc89c4db28a57639d928d7732f9f",
+    "macOS/Nostromo/Assets.xcassets/AppIcon.appiconset/icon_32.png": "f0f5d46e4b313495a27980c86a9389ced5a57dc1e0e193c66c49ff29c3dde3b1",
+    "macOS/Nostromo/Assets.xcassets/AppIcon.appiconset/icon_512.png": "39ea54f59413b5127e8a65edba5e5772809cc97ab56724d1045a210146deb90c",
+    "macOS/Nostromo/Assets.xcassets/AppIcon.appiconset/icon_64.png": "3fcdacbe9517a4b582b4f383ddaf7e50098d86c0c75599d10f626b5cccc21861",
+    "macOS/icon/nostromo-glyph.svg": "8056e3b4cba7ca96a26dd6d85219e5b4e79a86df85eac9a9c3a82e89d127dc92",
+    "macOS/icon/preview/small-sizes-8x.png": "e2c0b05cd4500688828fc2dd2daba868d13a5b4d53a25749a970aad57fea510f"
+  },
+  "rsvg_convert": "rsvg-convert version 2.62.1\n\nlibraries used:\n  cairo 1.18.4\n  pango 1.57.1\n  harfbuzz 14.4.0\n  fontconfig 2.18.3",
+  "source": "macOS/icon/nostromo-icon.svg",
+  "source_sha256": "bf6f4a92b9661f881423e1674ac1ade7f0396caa763a28cc57d505480652ba6a"
+}

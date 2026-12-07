@@ -401,16 +401,10 @@ mac-run: mac mac-kill
 	open -n "$(APP_BUNDLE)"
 	@echo "Nostromo launched."
 
-## Regenerate the app icon from macOS/icon/nostromo-icon.svg
+## Regenerate every icon file (macOS and iOS catalogs, glyph, preview, manifest) from macOS/icon/nostromo-icon.svg
+## The script writes both asset catalogs in place; there is no copy step.
 mac-icon:
 	macOS/icon/build-icon.sh
-	@if [ -d macOS/Nostromo/Assets.xcassets ]; then \
-	  rm -rf macOS/Nostromo/Assets.xcassets/AppIcon.appiconset; \
-	  cp -R macOS/icon/AppIcon.appiconset macOS/Nostromo/Assets.xcassets/AppIcon.appiconset; \
-	  echo "synced AppIcon.appiconset → Assets.xcassets"; \
-	else \
-	  echo "NOTE: Assets.xcassets not wired into the project yet — icon built, run again after wiring."; \
-	fi
 
 ## Release build of the GUI (ad-hoc signed, predictable output path).
 ## The previous product is removed first and the build's own status decides
