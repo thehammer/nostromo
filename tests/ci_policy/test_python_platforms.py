@@ -764,5 +764,194 @@ class PymacDriftBitesTests(unittest.TestCase):
         self.assertEqual(suites_mismatch(("tests/a",), registry), ([], ["tests/b"]))
 
 
+# ---------------------------------------------------------------------------
+# Targets whose recipe differs by platform
+# ---------------------------------------------------------------------------
+#
+# `ifeq ($(shell uname -s),Linux)` in the Makefile makes `install-daemon` and `uninstall-daemon` mean the
+# -linux recipe on Linux and the darwin recipe on a Mac. A test that runs `make -n <such a target>` asserts a
+# different recipe on each runner: left on the Linux job it checks only the Linux recipe, and the darwin recipe
+# is then asserted nowhere. Such a test must be registered in MACOS_ONLY (it asserts the darwin recipe) or listed
+# in ASSERTS_THE_LINUX_RECIPE with a reason.
+
+MAKE_WORD = "ma" + "ke"  # not a literal: this module's own scan must not take itself for a make caller
+TARGET_LINE_RE = re.compile(r"^([A-Za-z0-9_.][A-Za-z0-9_.-]*(?:[ \t]+[A-Za-z0-9_.][A-Za-z0-9_.-]*)*)[ \t]*:(?![=:])")
+CONDITIONAL_RE = re.compile(r"^(ifeq|ifneq|ifdef|ifndef)\b")
+
+
+def platform_dependent_targets(makefile_text):
+    """Names of the targets defined or aliased inside an `if...` block whose condition reads `uname`
+    (either branch, nested blocks included)."""
+    targets = set()
+    stack = []  # one bool per open conditional: does its condition read uname?
+    for line in makefile_text.splitlines():
+        if CONDITIONAL_RE.match(line):
+            stack.append("uname" in line)
+        elif re.match(r"^endif\b", line):
+            if stack:
+                stack.pop()
+        elif any(stack):
+            m = TARGET_LINE_RE.match(line)
+            if m and not line.startswith("."):
+                targets.update(m.group(1).split())
+    return targets
+
+
+def tests_naming_a_target(source, targets):
+    """`{Class.method: sorted targets}` for the test methods of `source` that run `make` on one of `targets`: a
+    string constant equal to a target in a module that also has the `make` constant (an argv), or a constant
+    that is itself a `make ... <target>` command line."""
+    tree = ast.parse(source)
+    module_has_make = any(isinstance(n, ast.Constant) and n.value == MAKE_WORD for n in ast.walk(tree))
+    found = {}
+    for cls in tree.body:
+        if not isinstance(cls, ast.ClassDef):
+            continue
+        for item in cls.body:
+            if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            hit = set()
+            for n in ast.walk(item):
+                if isinstance(n, ast.Constant) and isinstance(n.value, str):
+                    words = n.value.split()
+                    if module_has_make and n.value in targets:
+                        hit.add(n.value)
+                    elif words[:1] == [MAKE_WORD]:
+                        hit.update(w for w in words[1:] if w in targets)
+            if hit:
+                found["%s.%s" % (cls.name, item.name)] = sorted(hit)
+    return found
+
+
+def unregistered_platform_target_tests(suite, module, named, macos_keys, linux_keys):
+    """The `suite::module.Class.method` entries of `named` that are neither registered macOS-only (at any
+    granularity) nor listed as asserting the Linux recipe."""
+    prefixes = [k.partition("::")[2] for k in macos_keys if k.partition("::")[0] == suite]
+    out = []
+    for name in sorted(named):
+        test_id = "%s.%s" % (module, name)
+        registered = any(p == "*" or test_id == p or test_id.startswith(p + ".") for p in prefixes)
+        if not registered and "%s::%s" % (suite, test_id) not in linux_keys:
+            out.append("%s::%s" % (suite, test_id))
+    return out
+
+
+def real_platform_target_tests():
+    """`[(suite, module, {Class.method: targets})]` over every test module of every suite the Makefile runs."""
+    with open(MAKEFILE_PATH, encoding="utf-8") as f:
+        targets = platform_dependent_targets(f.read())
+    out = []
+    for suite in makefile_suites():
+        for module, path in iter_test_modules(os.path.join(REPO, suite)):
+            with open(path, encoding="utf-8") as f:
+                named = tests_naming_a_target(f.read(), targets)
+            if named:
+                out.append((suite, module, named))
+    return out
+
+
+class PlatformDependentTargetTests(unittest.TestCase):
+    def test_the_makefile_has_the_platform_dependent_targets_this_guard_is_about(self):
+        # Vacuity guard: if the parser stopped seeing them, the test below would pass on nothing.
+        with open(MAKEFILE_PATH, encoding="utf-8") as f:
+            targets = platform_dependent_targets(f.read())
+        self.assertLessEqual({"install-daemon", "uninstall-daemon"}, targets)
+
+    def test_every_test_that_runs_such_a_target_is_registered_macos_only_or_listed_as_linux(self):
+        unregistered = []
+        for suite, module, named in real_platform_target_tests():
+            unregistered += unregistered_platform_target_tests(
+                suite, module, named, PLATFORMS.MACOS_ONLY, PLATFORMS.ASSERTS_THE_LINUX_RECIPE)
+        self.assertEqual(
+            unregistered, [],
+            "these tests run a make target whose recipe differs by platform, so on the Linux job they assert only the "
+            "Linux recipe and the darwin recipe is asserted nowhere: register them in MACOS_ONLY (they assert the "
+            "darwin recipe) or list them in ASSERTS_THE_LINUX_RECIPE with a reason (tests/python_platforms.py)")
+
+    def test_the_guard_sees_the_registered_darwin_recipe_tests(self):
+        seen = {"%s::%s.%s" % (suite, module, name)
+                for suite, module, named in real_platform_target_tests() for name in named}
+        self.assertIn("tests/restart_guard::test_restart_guard.MakefileWiringTests.test_install_daemon_runs_the_guard_after_the_build", seen)
+        self.assertIn("tests/restart_guard::test_restart_guard.MakefileWiringTests.test_uninstall_daemon_runs_the_guard_before_anything_else", seen)
+
+    def test_every_linux_recipe_entry_names_a_real_test_that_runs_such_a_target_and_gives_a_reason(self):
+        seen = {"%s::%s.%s" % (suite, module, name)
+                for suite, module, named in real_platform_target_tests() for name in named}
+        for key, reason in PLATFORMS.ASSERTS_THE_LINUX_RECIPE.items():
+            with self.subTest(key=key):
+                self.assertIn(key, seen)
+                self.assertGreater(len(reason.strip()), 10, "give a real reason")
+                self.assertNotIn(key, PLATFORMS.MACOS_ONLY)
+
+
+MAKEFILE_WITH_ALIASES = """\
+all: build
+
+ifeq ($(shell uname -s),Linux)
+install-daemon: install-daemon-linux
+uninstall-daemon: uninstall-daemon-linux
+else
+install-daemon: daemon
+\t@echo darwin
+endif
+
+ifeq ($(origin X),undefined)
+x-only: y
+endif
+
+plain:
+\ttrue
+"""
+RUNS_MAKE_N = build_snippet(
+    "import subprocess, unittest",
+    "",
+    "class WiringTests(unittest.TestCase):",
+    "    def dry_run(self, target):",
+    "        return subprocess.run([%r, '-n', target], capture_output=True, text=True).stdout" % MAKE_WORD,
+    "",
+    "    def test_aliased(self):",
+    "        self.dry_run('install-daemon')",
+    "",
+    "    def test_same_everywhere(self):",
+    "        self.dry_run('plain')",
+    "",
+    "    def test_shell_line(self):",
+    "        run('%s -n uninstall-daemon')" % MAKE_WORD,
+    "",
+)
+
+
+class PlatformDependentTargetBitesTests(unittest.TestCase):
+    TARGETS = {"install-daemon", "uninstall-daemon"}
+
+    def test_the_parser_finds_targets_in_either_branch_of_a_uname_block_only(self):
+        self.assertEqual(platform_dependent_targets(MAKEFILE_WITH_ALIASES), self.TARGETS)
+
+    def test_a_makefile_with_no_uname_block_has_none(self):
+        self.assertEqual(platform_dependent_targets("a: b\n\ttrue\n"), set())
+
+    def test_a_test_that_runs_make_on_an_aliased_target_is_found(self):
+        named = tests_naming_a_target(RUNS_MAKE_N, self.TARGETS)
+        self.assertEqual(named, {"WiringTests.test_aliased": ["install-daemon"],
+                                 "WiringTests.test_shell_line": ["uninstall-daemon"]})
+
+    def test_a_module_without_make_is_not_taken_for_a_make_caller(self):
+        source = build_snippet("class T:", "    def test_x(self):", "        return 'install-daemon'")
+        self.assertEqual(tests_naming_a_target(source, self.TARGETS), {})
+
+    def test_an_unregistered_test_fails_and_either_registration_clears_it(self):
+        named = tests_naming_a_target(RUNS_MAKE_N, self.TARGETS)
+        def gaps(macos=(), linux=()):
+            return unregistered_platform_target_tests(
+                "tests/x", "test_mod", named, dict.fromkeys(macos, "r"), dict.fromkeys(linux, "r"))
+        both = ["tests/x::test_mod.WiringTests.test_aliased", "tests/x::test_mod.WiringTests.test_shell_line"]
+        self.assertEqual(gaps(), both)
+        self.assertEqual(gaps(macos=["tests/x::test_mod.WiringTests"]), [])
+        self.assertEqual(gaps(macos=["tests/x::*"]), [])
+        self.assertEqual(gaps(macos=["tests/x::test_mod.WiringTests.test_aliased"]), both[1:])
+        self.assertEqual(gaps(linux=both), [])
+        self.assertEqual(gaps(macos=["tests/y::*"]), both, "another suite's key does not cover it")
+
+
 if __name__ == "__main__":
     unittest.main()

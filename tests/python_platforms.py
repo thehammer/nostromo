@@ -13,6 +13,8 @@ MACOS_ONLY = {
     "tests/operator_pin::*": "builds Mach-O apps and runs codesign, lipo and csrutil; checks the mac install recipes",
     "tests/restart_guard::test_restart_guard.MakefileWiringTests.test_install_daemon_stages_signs_and_moves_the_bridge_after_the_other_checks": "macOS install-daemon recipe (codesign); skipUnless(darwin)",
     "tests/restart_guard::test_restart_guard.MakefileWiringTests.test_install_daemon_never_copies_the_bridge_over_its_destination_in_place": "macOS install-daemon recipe (codesign); skipUnless(darwin)",
+    "tests/restart_guard::test_restart_guard.MakefileWiringTests.test_install_daemon_runs_the_guard_after_the_build": "asserts the darwin `install-daemon` / `uninstall-daemon` recipe; on Linux the Makefile aliases these names to the `-linux` recipes",
+    "tests/restart_guard::test_restart_guard.MakefileWiringTests.test_uninstall_daemon_runs_the_guard_before_anything_else": "asserts the darwin `install-daemon` / `uninstall-daemon` recipe; on Linux the Makefile aliases these names to the `-linux` recipes",
     "tests/transcript_load::test_transcript_load_tooling.ShellScriptCpuGuardDeadPidTests": "cpu_seconds() against BSD ps; procps would pass it vacuously",
     "tests/transcript_load::test_transcript_load_tooling.PsTimeSecondsAwkTests": "ps-time-seconds.awk runs under macOS awk in production; Ubuntu's awk is mawk",
 }
@@ -28,7 +30,13 @@ NAMES_A_MACOS_TOOL_BUT_PORTABLE = {
     "tests/gates::test_crew_config.CrewConfigTests": "setUpClass raises (never skips) on Darwin or when CI is set and .mother/crew.yml cannot be parsed; no Apple tool runs",
     "tests/mother_contract::test_contract_fixtures.MothersOwnCheckerTests": "skipTest when there is no Mother checkout or no jq; the runner has no Mother checkout, so the skip is by design and is on the scripts/ci_python_skips.py allowlist",
     "tests/qa_instance::test_qa_instance.SnapshotTests": "'defaults export' is the text of a problem the guard reports over canned snapshots; the macOS defaults command never runs",
-    "tests/restart_guard::test_restart_guard.MakefileWiringTests": "its two macOS install-daemon tests are registered in MACOS_ONLY on their own; the rest read `make -n` output and assert that the Linux recipes contain no codesign or launchctl",
+    "tests/restart_guard::test_restart_guard.MakefileWiringTests": "its four tests of the darwin install-daemon / uninstall-daemon recipes are registered in MACOS_ONLY on their own; the rest read `make -n` output of targets that are the same on both platforms or of the -linux recipes, and assert that the Linux recipes contain no codesign or launchctl",
     "tests/transcript_load::test_transcript_load_tooling.EvaluateSampleFileMustContainCallGraphTests": "'sample file has no call graph' is a message asserted over canned input; the macOS sample tool never runs",
     "tests/transcript_load::test_transcript_load_tooling.ShellScriptSyntaxTests": "the shellcheck test is skipUnless(which('shellcheck')); the tool is installed on both runners (pinned release on Linux, brew on macOS) and a skip fails the PR checks via scripts/ci_python_skips.py",
 }
+
+# Tests that name a target whose Makefile recipe differs by platform (an `ifeq ($(shell uname -s),...)`
+# block) and are deliberately left on the Linux job, because they assert the LINUX recipe. Key:
+# "<suite dir>::<module>.<Class>.<method>"; value: why. Read by tests/ci_policy/test_python_platforms.py.
+# A test that names such a target and is in neither this table nor MACOS_ONLY fails that policy test.
+ASSERTS_THE_LINUX_RECIPE = {}

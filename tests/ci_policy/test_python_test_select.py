@@ -216,6 +216,55 @@ class MacosKeepsOnlyRegisteredTests(SelectTestCase):
         self.assertNotRegex(result.stderr, r"Ran \d+ tests?")
 
 
+class DiscoveredNothingTests(SelectTestCase):
+    """A suite that discovers zero tests fails on both platforms; decided before the platform filter."""
+
+    def test_an_empty_suite_directory_fails_on_both_platforms(self):
+        empty = self.ws.suite("suite_empty", {})
+        self.ws.register(empty)
+        for platform in ("linux", "macos"):
+            with self.subTest(platform=platform):
+                result = self.ws.run(platform, empty)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("suite_empty: no tests discovered", result.stderr)
+
+    def test_a_module_that_defines_no_test_fails_on_both_platforms(self):
+        bare = self.ws.suite("suite_bare", {"test_x.py": "import unittest\n\nVALUE = 1\n"})
+        self.ws.register(bare)
+        for platform in ("linux", "macos"):
+            with self.subTest(platform=platform):
+                result = self.ws.run(platform, bare)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("no tests discovered", result.stderr)
+
+    def test_a_suite_whose_only_tests_are_registered_passes_on_both_platforms(self):
+        only = self.ws.suite("suite_only", {"test_b.py": TEST_B})
+        self.ws.register(only, "test_b")
+        linux, macos = self.ws.run("linux", only), self.ws.run("macos", only)
+        self.assertEqual(linux.returncode, 0, linux.stdout + linux.stderr)
+        self.assertEqual(macos.returncode, 0, macos.stdout + macos.stderr)
+        self.assertEqual(selection(linux), ("linux", 0, 1))
+        self.assertEqual(selection(macos), ("macos", 1, 0))
+        self.assertIn("discovered=1 selected=0 left-to-the-other-platform=1", linux.stdout)
+        self.assertIn("discovered=1 selected=1 left-to-the-other-platform=0", macos.stdout)
+
+    def test_an_import_error_in_the_only_module_still_fails_the_linux_run(self):
+        broken = self.ws.suite("suite_broken", {"test_x.py": BROKEN_IMPORT})
+        self.ws.register(broken)
+        result = self.ws.run("linux", broken)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertNotIn("no tests discovered", result.stderr)
+        self.assertIn("discovered=1 selected=1", result.stdout)
+
+    def test_an_import_error_counts_as_discovered_on_macos_when_the_suite_has_keys(self):
+        # (a macOS run of a suite with no key never runs anything: `nothing macOS-only here`)
+        broken = self.ws.suite("suite_broken", {"test_x.py": BROKEN_IMPORT, "test_b.py": TEST_B})
+        self.ws.register(broken, "test_b")
+        result = self.ws.run("macos", broken)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("discovered=2 selected=2", result.stdout)
+
+
 class StaleKeysTests(SelectTestCase):
     def test_a_key_matching_no_test_fails_the_run_on_both_platforms(self):
         for key in ("test_a.Gone", "test_a.Alpha.test_missing", "test_nowhere", "test_a.Alph"):

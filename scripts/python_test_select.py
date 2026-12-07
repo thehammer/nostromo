@@ -15,9 +15,13 @@ both platforms. It prints `selection: suite=<dir> platform=<p> selected=<n> excl
 runs the selection with TextTestRunner(verbosity=2) on stderr, so the output has the same
 `... ok` / `... skipped '...'` / `Ran N tests` / `(skipped=N)` lines scripts/ci_python_skips.py reads.
 
-Exit code 1 when: the run failed; a registry key for the suite matches no discovered test (a stale
+Exit code 1 when: the suite discovers no test at all (decided on what was discovered, before the
+platform filter, as `unittest discover` does on 3.12+; a broken pattern or a moved directory must not
+turn a whole suite into a green nothing); the run failed; a registry key for the suite matches no discovered test (a stale
 entry, checked on both platforms); or, on macos, the suite has keys but none was selected. A suite
-with no keys on macos prints `nothing macOS-only here` and exits 0. One process per suite: module
+with no keys on macos prints `nothing macOS-only here` and exits 0; a suite whose every discovered test
+is registered runs nothing on linux and exits 0 (a second `selection:` line shows discovered, selected
+and left-to-the-other-platform). One process per suite: module
 names such as `test_ci_dispatch` are imported by sibling suites, so suites are never mixed.
 
 Standard library only; Python 3.9+.
@@ -89,6 +93,11 @@ def cmd_run(args, registry):
     selected, excluded, stale = select(tests, prefixes, args.platform)
     print("selection: suite=%s platform=%s selected=%d excluded=%d"
           % (args.suite, args.platform, len(selected), len(excluded)), flush=True)
+    print("selection: suite=%s discovered=%d selected=%d left-to-the-other-platform=%d"
+          % (args.suite, len(tests), len(selected), len(excluded)), flush=True)
+    if not tests:
+        print("::error::%s: no tests discovered" % args.suite, file=sys.stderr)
+        return 1
     if stale:
         print("::error::python_platforms.MACOS_ONLY has keys for %s that match no test: %s"
               % (args.suite, ", ".join(stale)), file=sys.stderr)

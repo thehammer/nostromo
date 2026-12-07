@@ -19,7 +19,7 @@ instead; see "Skipping jobs by path" below.
 | `Detect changed paths` | ubuntu-24.04 | `scripts/ci_changes.py` over the PR's changed paths; publishes `mac`, `kit`, `ios`, `code` and `pymac` | n/a | ~10 s |
 | `Python tooling tests` | ubuntu-24.04 | **the aggregate of the two Python parts below**: succeeds only if both did. This is the required check name, unchanged. | n/a | seconds after the slower part |
 | `Python tooling tests (Linux)` | ubuntu-24.04 | `make python-test-linux`: every Python suite minus the registered macOS-only tests, then `scripts/ci_python_skips.py` (fails on any unallowed skip). Pinned shellcheck 0.11.0 (sha256-checked). | `make python-test-linux` | ~3-4 min |
-| `Python tooling tests (macOS-only set)` | macos-26 (ubuntu-24.04 when `pymac` is `false`, where every step is skipped) | `make python-test-macos-only`: only the tests registered in `tests/python_platforms.py` (about 62 of about 3,000), then the same skip check | `make python-test-macos-only` | ~1 min of tests |
+| `Python tooling tests (macOS-only set)` | macos-26 (ubuntu-24.04 when `pymac` is `false`, where every step is skipped) | `make python-test-macos-only`: only the tests registered in `tests/python_platforms.py` (about 64 of about 3,000), then the same skip check | `make python-test-macos-only` | ~1 min of tests |
 | `Mac tests shard 1/3`, `2/3`, `3/3` | macos-26 (x3, parallel) | `make mac-test SHARD=<n>`: one third of the `NostromoTests` classes (~10,450 tests in all, serial inside a shard); shard 1 also runs the compile gate | `make mac-test` (all classes) or `make mac-test SHARD=<n>` | see "Where the time goes" |
 | `Swift tests (Mac app)` | ubuntu-24.04 | **the aggregate of the three Mac shards** (`scripts/ci_mac_aggregate.py`): green only if every shard ran, passed and reported tests, and the total reaches the floor in `macOS/ci/mac-shards.json`. Takes no macOS slot. | n/a | seconds after the last shard |
 | `Swift tests (NostromoKit)` | macos-26 | `make kit-test` — `swift test` over `Shared/NostromoKit`, ~570 tests | `make kit-test` | ~2.5 min |
@@ -250,9 +250,9 @@ held a scarce macOS runner for Rust-only PRs. It is now two parts and an aggrega
   a skipped or cancelled part fails it. **Branch protection needs no change.**
 
 **The registry.** `tests/python_platforms.py` holds `MACOS_ONLY`: `"<suite dir>::<unittest id prefix>"`
-(or `"<suite dir>::*"` for a whole suite) to a required reason. About 62 tests, in three suites:
-all of `tests/operator_pin` (Mach-O, `codesign`, `lipo`, `csrutil`, the mac install recipes), two
-`install-daemon` codesign tests in `tests/restart_guard`, and `ShellScriptCpuGuardDeadPidTests` and
+(or `"<suite dir>::*"` for a whole suite) to a required reason. About 64 tests, in three suites:
+all of `tests/operator_pin` (Mach-O, `codesign`, `lipo`, `csrutil`, the mac install recipes), four
+tests of the darwin `install-daemon` / `uninstall-daemon` recipes in `tests/restart_guard`, and `ShellScriptCpuGuardDeadPidTests` and
 `PsTimeSecondsAwkTests` in `tests/transcript_load` (BSD `ps` and macOS awk). A registered test is
 **excluded** from the Linux run, never run-and-skipped: a skipped test is a vacuously passing test.
 
@@ -261,7 +261,17 @@ suite exactly as `python3 -m unittest discover -s <dir>` does, filters it by the
 `selection: suite=... platform=... selected=N excluded=M` and runs it with the usual verbose output.
 Import failures are always kept, so a broken import is loud on both platforms. A registry key that
 matches no test fails the run on both platforms (a stale entry), and so does a `macos` run of a suite
-with keys that selects nothing. One process per suite. `python3 scripts/python_test_select.py list
+with keys that selects nothing.
+
+**A suite that discovers no tests fails, on both platforms.** The decision is made on what was
+*discovered* in the suite, before the platform filter (`python3 -m unittest discover` exits 5, "NO
+TESTS RAN", on Python 3.12+; a broken `-p` pattern, a renamed directory or an import-layout change
+must not turn a whole suite into a green nothing). The runner prints `<suite>: no tests discovered`
+and exits 1. When tests were discovered but none is selected the run still passes, because the
+filter explains it: on Linux when every discovered test is registered macOS-only (`tests/operator_pin`),
+on macOS when the suite has no registered test. A second line,
+`selection: suite=... discovered=N selected=M left-to-the-other-platform=K`, shows it in the log.
+An import error counts as a discovered test (the `_FailedTest` entry runs and fails). One process per suite. `python3 scripts/python_test_select.py list
 --platform macos` prints the selected ids.
 
 **The skip check.** `scripts/ci_python_skips.py --log <file>` replaces the inline step: it matches how
@@ -272,7 +282,14 @@ strict on both runners; nothing is widened to make Linux pass.
 **Why nothing is skipped.** `tests/ci_policy/test_python_platforms.py` fails when (a) a registry key
 matches no test, (b) a test class names a macOS tool (`codesign`, `lipo`, `plutil`, ...), a BSD flag or
 a platform check and is neither registered nor listed in `NAMES_A_MACOS_TOOL_BUT_PORTABLE` with the
-reason the real tool never runs, or (c) a registered test reads a path the `pymac` gate skips.
+reason the real tool never runs, (c) a registered test reads a path the `pymac` gate skips, or (d) a test runs `make` on a target whose
+recipe differs by platform (an `ifeq ($(shell uname -s),...)` block: today `install-daemon` and
+`uninstall-daemon`, which the Makefile aliases to the `-linux` recipes on Linux) and is neither
+registered macOS-only nor listed in `ASSERTS_THE_LINUX_RECIPE` with a reason: on the Linux job it would
+assert only the Linux recipe and the darwin one would be asserted nowhere. Separately,
+`tests/gates/test_python_test_split.py` fails when a directory under `tests/` or `scripts/` (the
+top-level directories of the suite lists) holds `test*.py` files and is in neither `PY_FAST_SUITES`
+nor `PY_SLOW_SUITES` (or `NOT_A_SUITE`, empty today, with a reason): a suite nobody lists runs on no runner.
 
 **Add a macOS-only test.** Add a key and a reason to `MACOS_ONLY`. If it is the first key in its suite,
 add the suite to `_PYMAC_SUITES` in `scripts/ci_changes.py` too (a policy test checks they agree).

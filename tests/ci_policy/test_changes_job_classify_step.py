@@ -519,9 +519,13 @@ FOUR_FALSE = READS_STDIN + "print('mac=false')\nprint('kit=false')\nprint('ios=f
 FIVE_FALSE = FOUR_FALSE + "print('pymac=false')\n"
 EXITS_NON_ZERO = "import sys\n" + FIVE_FALSE + "sys.exit(1)\n"
 CRASHES_AFTER_PRINTING = FIVE_FALSE + "raise RuntimeError('boom')\n"
+# A crash before reading models a classifier that dies before it reads anything, so these two do not read stdin
+# (CRASHES_BEFORE_PRINTING here, PRINTS_SYNTAX_ERROR below). The stand-ins that are expected to yield `true`
+# because of what they PRINT do read it first: if the pipe closed early the step would fall back to `true`
+# through SIGPIPE and the test would pass without exercising the `grep -x` exact-line check it is about.
 CRASHES_BEFORE_PRINTING = "raise RuntimeError('boom')\n"
-PRINTS_GARBAGE = "print('hello world')\nprint('\\x00\\xff???')\n"
-PRINTS_NOTHING = "pass\n"
+PRINTS_GARBAGE = READS_STDIN + "print('hello world')\nprint('\\x00\\xff???')\n"
+PRINTS_NOTHING = READS_STDIN + "pass\n"
 # The old two-line format: `swift=false` is not a line any group reads.
 PRINTS_OLD_FORMAT = READS_STDIN + "print('swift=false')\nprint('code=false')\n"
 # The four-line format of the classifier before `pymac` existed: it names no `pymac=` line.
@@ -643,7 +647,7 @@ class ClassifyStepFailSafeTests(unittest.TestCase):
         ]:
             printed = "\n".join(template.format(n=n, N=n.upper()) for n in OUTPUT_NAMES)
             with self.subTest(printed=printed):
-                source = "import sys\nsys.stdout.write(%r + '\\n')\n" % printed
+                source = READS_STDIN + "sys.stdout.write(%r + '\\n')\n" % printed
                 self.assert_verdicts(self.run_with(source), "true", "true")
 
     def test_a_false_line_amid_other_output_still_counts(self):

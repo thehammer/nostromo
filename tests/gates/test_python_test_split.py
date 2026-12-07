@@ -1,6 +1,7 @@
 """`make python-test` is split into fast and slow suite lists. Nothing may drop out of the split."""
 import os
 import re
+import tempfile
 import unittest
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -117,6 +118,116 @@ class PythonTestSplitTests(unittest.TestCase):
     def test_every_listed_suite_exists(self):
         for d in _list("PY_FAST_SUITES") + _list("PY_SLOW_SUITES"):
             self.assertTrue(os.path.isdir(os.path.join(REPO, d)), d)
+
+
+# Directories that hold a `test*.py` file but are deliberately not Python suites: "<repo-relative dir>": why.
+# Empty today: a scan of tests/ and scripts/ found only the suites listed in the Makefile (the Rust
+# integration tests are tests/*.rs files, not directories with test*.py). Add an entry, with a reason, rather
+# than leaving a real suite unlisted.
+NOT_A_SUITE = {}
+
+SKIPPED_DIRS = {"__pycache__", ".git", "node_modules", "target"}
+
+
+def suite_roots(suites):
+    """The top-level directories the suite lists live in (today `tests` and `scripts`). Roots are derived from
+    the lists, not hard-coded, so a suite in a new top-level directory is scanned too; scanning a whole root
+    (not just the directories of today's suites) is what finds a sibling suite added tomorrow."""
+    return sorted({s.split("/", 1)[0] for s in suites})
+
+
+def dirs_with_tests(repo, roots):
+    """Repo-relative directories under `roots` that contain a `test*.py` file."""
+    found = []
+    for root in roots:
+        for path, dirs, files in os.walk(os.path.join(repo, root)):
+            dirs[:] = sorted(d for d in dirs if d not in SKIPPED_DIRS)
+            if any(re.fullmatch(r"test.*\.py", f) for f in files):
+                found.append(os.path.relpath(path, repo))
+    return sorted(found)
+
+
+def is_run(repo, directory, suites):
+    """Is `directory` a listed suite, or inside one through packages (`__init__.py` at every level), which is
+    all `unittest discover -s <suite>` descends into?"""
+    path = directory
+    while True:
+        if path in suites:
+            return True
+        parent = os.path.dirname(path)
+        if not parent or not os.path.isfile(os.path.join(repo, path, "__init__.py")):
+            return False
+        path = parent
+
+
+def unlisted_suite_dirs(repo, suites, exclusions=NOT_A_SUITE):
+    return [d for d in dirs_with_tests(repo, suite_roots(suites))
+            if not is_run(repo, d, suites) and d not in exclusions]
+
+
+class EverySuiteDirectoryIsRunTests(unittest.TestCase):
+    """A directory of `test*.py` files that is in neither PY_FAST_SUITES nor PY_SLOW_SUITES runs on no runner."""
+
+    def suites(self):
+        return _list("PY_FAST_SUITES") + _list("PY_SLOW_SUITES")
+
+    def test_every_directory_holding_test_files_is_listed_or_excluded_with_a_reason(self):
+        self.assertEqual(
+            unlisted_suite_dirs(REPO, self.suites()), [],
+            "add the directory to PY_FAST_SUITES or PY_SLOW_SUITES in the Makefile (and to python-test), or to "
+            "NOT_A_SUITE with a reason")
+
+    def test_the_scan_sees_the_suites_so_it_is_not_vacuous(self):
+        seen = dirs_with_tests(REPO, suite_roots(self.suites()))
+        self.assertLessEqual(set(self.suites()), set(seen))
+        self.assertEqual(suite_roots(self.suites()), ["scripts", "tests"])
+
+    def test_every_exclusion_is_real_unlisted_and_has_a_reason(self):
+        seen = dirs_with_tests(REPO, suite_roots(self.suites()))
+        for directory, reason in NOT_A_SUITE.items():
+            with self.subTest(directory=directory):
+                self.assertIn(directory, seen)
+                self.assertNotIn(directory, self.suites())
+                self.assertGreater(len(reason.strip()), 10, "give a real reason")
+
+
+class UnlistedSuiteBitesTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.repo = self._tmp.name
+
+    def touch(self, *parts):
+        path = os.path.join(self.repo, *parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "w").close()
+
+    def test_a_directory_of_tests_that_is_not_listed_is_reported(self):
+        self.touch("tests", "listed", "test_a.py")
+        self.touch("tests", "forgotten", "test_b.py")
+        self.touch("scripts", "x", "tests", "test_c.py")
+        self.assertEqual(unlisted_suite_dirs(self.repo, ["tests/listed", "scripts/y"]),
+                         ["scripts/x/tests", "tests/forgotten"])
+
+    def test_listing_or_excluding_it_clears_the_report(self):
+        self.touch("tests", "listed", "test_a.py")
+        self.touch("tests", "forgotten", "test_b.py")
+        self.assertEqual(unlisted_suite_dirs(self.repo, ["tests/listed", "tests/forgotten"]), [])
+        self.assertEqual(unlisted_suite_dirs(self.repo, ["tests/listed"], {"tests/forgotten": "a helper"}), [])
+
+    def test_a_package_below_a_listed_suite_is_run_but_a_plain_subdirectory_is_not(self):
+        self.touch("tests", "suite", "test_a.py")
+        self.touch("tests", "suite", "pkg", "__init__.py")
+        self.touch("tests", "suite", "pkg", "test_b.py")
+        self.touch("tests", "suite", "loose", "test_c.py")
+        self.assertEqual(unlisted_suite_dirs(self.repo, ["tests/suite"]), ["tests/suite/loose"])
+
+    def test_directories_without_test_files_and_build_output_are_ignored(self):
+        self.touch("tests", "helpers", "util.py")
+        self.touch("tests", "listed", "test_a.py")
+        self.touch("tests", "listed", "__pycache__", "test_a.py")
+        self.touch("tests", "target", "test_x.py")
+        self.assertEqual(unlisted_suite_dirs(self.repo, ["tests/listed"]), [])
 
 
 if __name__ == "__main__":

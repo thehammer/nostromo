@@ -307,13 +307,18 @@ class MakefileWiringTests(unittest.TestCase):
                 self.assertNotIn("nostromo-restart-guard", self.dry_run(target))
                 self.assertNotIn("daemon-restart-guard", prerequisites(target))
 
-    def test_install_targets_run_the_guard_after_the_build(self):
-        for target, build in (("install", "cargo build --release"),
-                              ("install-daemon", "cargo build --release --bin nostromd")):
-            with self.subTest(target=target):
-                out = self.dry_run(target)
-                self.assertIn("nostromo-restart-guard", out)
-                self.assertLess(out.index(build), out.index("nostromo-restart-guard"))
+    def test_install_runs_the_guard_after_the_build(self):
+        out = self.dry_run("install")
+        self.assertIn("nostromo-restart-guard", out)
+        self.assertLess(out.index("cargo build --release"), out.index("nostromo-restart-guard"))
+
+    # On Linux the Makefile aliases install-daemon and uninstall-daemon to the -linux recipes, which
+    # test_install_daemon_linux_* and test_uninstall_daemon_linux_* below assert. These two assert the
+    # darwin recipes, so they are registered in tests/python_platforms.py and run on the macOS job.
+    def test_install_daemon_runs_the_guard_after_the_build(self):
+        out = self.dry_run("install-daemon")
+        self.assertIn("nostromo-restart-guard", out)
+        self.assertLess(out.index("cargo build --release --bin nostromd"), out.index("nostromo-restart-guard"))
 
     def test_uninstall_daemon_runs_the_guard_before_anything_else(self):
         out = self.dry_run("uninstall-daemon")
