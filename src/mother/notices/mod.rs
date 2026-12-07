@@ -73,6 +73,7 @@ pub mod calendar_source;
 pub mod detect;
 pub mod element;
 pub mod limits;
+pub mod peer_traffic;
 pub mod pr_claims;
 pub mod pr_notice;
 pub mod pr_state;
@@ -332,6 +333,12 @@ pub struct NoticeConfig {
     /// (`focus_subscriptions`). Off: no subscription lane, no claims, nothing
     /// stored under `subscription_focuses`.
     pub subscriptions: bool,
+    /// Observe the peer messages hosted sessions receive
+    /// (`observe_peer_messages`): a facts-only `peer.received` event for
+    /// observers, an audit line each, and a suspected loop between focuses
+    /// audited and logged. Nothing is told to any session. Off: no peer state,
+    /// no event, no audit line.
+    pub peer_messages: bool,
 }
 
 /// Where an observer of the plane is shown what it watches.
@@ -340,6 +347,8 @@ enum ObserverTx {
     Github(mpsc::UnboundedSender<QueueSignal>),
     /// Calendar announcements, as they are.
     Calendar(mpsc::UnboundedSender<jonesy_core::Event>),
+    /// Peer-message observations, as they are.
+    Peer(mpsc::UnboundedSender<jonesy_core::Event>),
 }
 
 /// The notice engine. See the module docs.
@@ -378,6 +387,7 @@ impl NoticeEngine {
                 config.review_wake,
                 config.calendar_lead_minutes,
                 config.subscriptions,
+                config.peer_messages,
             )),
             clock: config.clock,
             audit: config.audit,
@@ -482,6 +492,23 @@ impl NoticeEngine {
         rx
     }
 
+    /// Every peer-message observation (`peer.received`), as it is.
+    /// Production does not call this; tests do.
+    pub fn peer_events(&self) -> mpsc::UnboundedReceiver<jonesy_core::Event> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let id = self.lock().observe_peers();
+        self.observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, ObserverTx::Peer(tx));
+        rx
+    }
+
+    /// Whether peer messages are observed (`NoticeConfig::peer_messages`).
+    pub fn observes_peer_messages(&self) -> bool {
+        self.lock().observes_peer_messages()
+    }
+
     /// A fresh read of an account's calendar (Fred's calendar monitor).
     /// Announces what it makes due to observers and the subscriptions that
     /// match; returns what it takes back: the subjects of announced instances
@@ -539,7 +566,7 @@ impl NoticeEngine {
                     };
                     tx.send(signal).is_err()
                 }
-                Some(ObserverTx::Calendar(tx)) => match seen {
+                Some(ObserverTx::Calendar(tx) | ObserverTx::Peer(tx)) => match seen {
                     Observed::Event(event) => tx.send(event).is_err(),
                     Observed::Gap { .. } => false,
                 },
@@ -653,6 +680,12 @@ impl NoticeEngine {
     pub fn on_turn(&self, tag: &str, event: &TurnEvent) {
         let now = self.now();
         let mut st = self.lock();
+        if let TurnEvent::Peer(receipt) = event {
+            let shown = st.on_peer(tag, receipt, now);
+            self.finish(st, Vec::new());
+            self.show(shown);
+            return;
+        }
         let effects = st.on_turn(tag, event, now);
         self.finish(st, effects);
     }

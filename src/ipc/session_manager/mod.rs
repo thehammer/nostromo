@@ -109,6 +109,9 @@ mod merge_delivery_tests;
 mod model_switch;
 #[cfg(test)]
 mod notice_inject_tests;
+#[cfg(test)]
+mod peer_observe_tests;
+mod peer_receipt;
 mod queue;
 #[cfg(test)]
 mod queue_tests;
@@ -130,6 +133,7 @@ pub use inject::{
     SELECTION_KEY_PREFIX, SUBSCRIPTION_KEY_PREFIX, TERMINAL_FOLLOW_KEY_PREFIX,
 };
 pub use login::{ResendOutcome, ResendTrigger};
+pub use peer_receipt::PeerReceipt;
 use model_switch::{
     emit_note, model_args, on_model_report, publish_model_state, spawn_apply, ModelRuntime,
     SessionCtx,
@@ -366,6 +370,9 @@ struct Shared {
     /// one set later reaches sessions already running. A leaf lock: the hook is
     /// cloned out and called with nothing held.
     turn_hook: TurnHookCell,
+    /// The pids of the CLIs this daemon runs, and whether peer messages are
+    /// observed.
+    peers: peer_receipt::PeerBook,
     /// The manager's tracker-note provider (see [`TurnNoteProvider`]); shared
     /// like `turn_hook`. A leaf lock: cloned out and called with nothing held.
     turn_note: TurnNoteCell,
@@ -517,6 +524,8 @@ struct ManagedSession {
     own_process_group: bool,
     /// The daemon's record of its CLIs; this child is forgotten once killed.
     ledger: Arc<ChildLedger>,
+    /// The pid book (see `Shared::peers`); this child is forgotten with its ledger entry.
+    peers: peer_receipt::PeerBook,
     /// The approval broker's generation number for this process, when the
     /// session is approval-capable and a broker is configured.
     approval_generation: Option<u64>,
@@ -564,6 +573,7 @@ impl ManagedSession {
     fn kill(&mut self) {
         self.signal_kill();
         self.ledger.forget(self.child.id());
+        self.peers.forget(self.child.id(), &self.tag);
     }
 
     /// SIGKILL the child and its group, leaving the ledger as it is.
@@ -819,6 +829,8 @@ pub struct SessionManager {
     session_end_hook: Option<SessionEndHook>,
     /// Told when a turn starts (and who wrote its message) or ends.
     turn_hook: TurnHookCell,
+    /// The pids of the CLIs this daemon runs (see [`peer_receipt::PeerBook`]).
+    peer_book: peer_receipt::PeerBook,
     /// Provides the tracker note a written message carries.
     turn_note: TurnNoteCell,
     /// Mother job notices, when the daemon wires them in: told about focus
@@ -939,6 +951,7 @@ impl SessionManager {
             mcp_panel: mcp_panel::McpPanelState::default(),
             session_end_hook: None,
             turn_hook: Arc::new(std::sync::RwLock::new(None)),
+            peer_book: peer_receipt::PeerBook::default(),
             turn_note: Arc::new(std::sync::RwLock::new(None)),
             notice_engine: None,
             keep_awake: None,
@@ -1644,6 +1657,7 @@ impl SessionManager {
             .spawn()
             .map_err(|e| anyhow!("failed to spawn {}: {e}", program.display()))?;
         self.ledger.record(child.id(), own_process_group, &program);
+        self.peer_book.record(child.id(), &tag);
 
         let stdin = child.stdin.take();
         let stdout = child
@@ -1684,6 +1698,7 @@ impl SessionManager {
             tasks,
             login: login::LoginLink::new(self.login.clone()),
             turn_hook: Arc::clone(&self.turn_hook),
+            peers: self.peer_book.clone(),
             turn_note: Arc::clone(&self.turn_note),
             conversations: self.conversations.clone(),
             sensitive: self.sensitive.clone(),
@@ -1798,6 +1813,7 @@ impl SessionManager {
             summary_sent: Arc::new(AtomicBool::new(false)),
             own_process_group,
             ledger: Arc::clone(&self.ledger),
+            peers: self.peer_book.clone(),
             approval_generation,
             crash_counted: false,
         })
@@ -2627,6 +2643,7 @@ impl SessionManager {
                 // it behind.
                 if s.reaped {
                     s.ledger.forget(s.child.id());
+                    s.peers.forget(s.child.id(), &s.tag);
                 }
 
                 // Re-broadcast Exited with the real exit code so clients see it.
@@ -3133,6 +3150,12 @@ impl SessionManager {
     /// Tell `engine` about focus registry pushes from now on.
     pub fn configure_notice_engine(&mut self, engine: Arc<crate::mother::notices::NoticeEngine>) {
         self.notice_engine = Some(engine);
+    }
+
+    /// Observe the peer messages hosted sessions receive: the turn hook hears
+    /// a [`TurnEvent::Peer`] for each. Off until called (read at daemon start).
+    pub fn observe_peers(&mut self) {
+        self.peer_book.set_observing();
     }
 
     /// Switch the authored-PR list on: advertise it, and route its verbs here.
@@ -3792,6 +3815,20 @@ fn run_reader(
                     } else {
                         login::on_cli_turn_started(&shared)
                     };
+                    // A peer message a hosted session received: facts only. The
+                    // state is read before this delta's turn begins.
+                    if shared.peers.observing()
+                        && matches!(author, TurnAuthor::Cli)
+                        && !replayed
+                        && matches!(turn.origin, Some(TurnOrigin::PeerMessage { .. }))
+                    {
+                        let began_turn = *lock_recover(&shared.state) != SessionState::MidTurn;
+                        if let Some(receipt) =
+                            peer_receipt::receipt_of(&line, began_turn, &shared.peers)
+                        {
+                            shared.turn_event(&tag, TurnEvent::Peer(receipt));
+                        }
+                    }
                     // A peer message the CLI began right after an open peer
                     // turn folds into it (no new turn). Only the CLI's own
                     // turn may: a written one is the user's text.

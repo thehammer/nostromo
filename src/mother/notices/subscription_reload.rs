@@ -337,6 +337,7 @@ action = "/standup-report-v2 --instance {instance_id}"
                 review_wake: false,
                 calendar_lead_minutes: Some(15),
                 subscriptions: true,
+                peer_messages: false,
             });
             let (tx, rx) = watch::channel(Arc::new(SubscriptionSet::default()));
             let file = FakeFile::default();

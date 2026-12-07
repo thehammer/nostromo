@@ -47,6 +47,7 @@ use jonesy_github::{PullOutcome, Pulls};
 use super::calendar_source::{self, CalendarRead, CalendarSource, ReadOutcome};
 use super::detect::JobEvent;
 use super::element::{self, job_id_of};
+use super::peer_traffic::{self, PeerLedger, TurnKind};
 use super::pr_claims::{
     self, Decision, Ledger, PrClaim, PrClaimRecord, PrNoticeFacts, PrTold, TurnMark,
 };
@@ -69,7 +70,7 @@ use crate::data::perri_current_pr::BUILTIN_PERRI_TAG;
 use crate::data::perri_queue_targeted::logins_match;
 use crate::data::relay_client::RelayEvent;
 use crate::data::relay_source::{self, RelaySource};
-use crate::ipc::session_manager::{NoticeDelivery, TurnAuthor, TurnEvent};
+use crate::ipc::session_manager::{NoticeDelivery, PeerReceipt, TurnAuthor, TurnEvent};
 use crate::mother::audit::MotherAuditEvent;
 use crate::mother::origin::{is_tag_like, NotifyLevel};
 
@@ -154,6 +155,8 @@ fn turn_of(event: &TurnEvent) -> Turn {
         TurnEvent::Completed => Turn::Completed,
         TurnEvent::Exited => Turn::Exited,
         TurnEvent::Discarded => Turn::Discarded,
+        // Handled before the delivery engine (`State::on_turn`): not a turn.
+        TurnEvent::Peer(_) => unreachable!("a peer receipt is not a turn"),
     }
 }
 
@@ -167,6 +170,27 @@ fn began_by(event: &TurnEvent) -> Option<&'static str> {
         TurnEvent::Started { author } if author.is_subscription() => Some(SUBSCRIPTION_LANE),
         _ => None,
     }
+}
+
+/// Queue the ledger's audit lines, and log a suspected loop: tags and counts
+/// only. Nothing is written to any session.
+fn keep_peer_audits(queue: &mut Vec<MotherAuditEvent>, audits: Vec<MotherAuditEvent>) {
+    for audit in &audits {
+        if let MotherAuditEvent::PeerLoopSuspected {
+            focuses,
+            messages,
+            window_s,
+        } = audit
+        {
+            tracing::info!(
+                focuses = %focuses.join(","),
+                messages,
+                window_s,
+                "peer messages: a suspected loop between focuses (audited only; no session is told)"
+            );
+        }
+    }
+    queue.extend(audits);
 }
 
 /// The audit line for something the PR lane did. Its switches are the job
@@ -494,6 +518,12 @@ pub(super) struct State {
     /// Audit lines the delivery engine does not write (refusals, loads, drops
     /// of restored items).
     extra_audits: Vec<MotherAuditEvent>,
+    /// The peer-message ledger; `None` while `NoticeConfig::peer_messages` is
+    /// off. In memory only.
+    peers: Option<PeerLedger>,
+    /// A peer message whose tag could not be part of a subject was counted
+    /// this run (warned once).
+    peer_unpublishable: u64,
     /// Store snapshots taken, so a write can tell it is stale.
     pub(super) saves: u64,
 }
@@ -534,6 +564,7 @@ impl State {
         review_wake: bool,
         calendar_lead_minutes: Option<u32>,
         subscriptions: bool,
+        peer_messages: bool,
     ) -> Self {
         let mut mother = MotherSource::new(store.jobs, existed);
         // Messages in flight died with the previous daemon's queue: the
@@ -723,6 +754,8 @@ impl State {
             seen_focuses: None,
             unconfirmed,
             extra_audits,
+            peers: peer_messages.then(PeerLedger::new),
+            peer_unpublishable: 0,
             saves: 0,
         }
     }
@@ -1243,7 +1276,62 @@ impl State {
         );
     }
 
+    pub(super) fn observes_peer_messages(&self) -> bool {
+        self.peers.is_some()
+    }
+
+    /// Watch every peer-message observation.
+    pub(super) fn observe_peers(&mut self) -> ObserverId {
+        self.hub.observe(peer_traffic::SUBJECT_PREFIX)
+    }
+
+    /// A peer message reached `tag`'s session: published to observers (once
+    /// per message id) and counted by the loop rule. A no-op while peer
+    /// observation is off.
+    pub(super) fn on_peer(
+        &mut self,
+        tag: &str,
+        receipt: &PeerReceipt,
+        now: i64,
+    ) -> Vec<(ObserverId, Observed)> {
+        let Some(ledger) = self.peers.as_mut() else {
+            return Vec::new();
+        };
+        let sender_turn = receipt
+            .from
+            .as_deref()
+            .map_or(TurnKind::None, |from| ledger.sender_turn(from));
+        let Some(event) = peer_traffic::event_of(tag, receipt, sender_turn, now) else {
+            self.peer_unpublishable += 1;
+            if self.peer_unpublishable == 1 {
+                tracing::warn!("peer messages: a focus tag cannot be a subject; counted, not published");
+            }
+            return Vec::new();
+        };
+        if !self.hub.first_report(&event) {
+            return Vec::new();
+        }
+        let shown = self.hub.observed(&event);
+        if let Some(ledger) = self.peers.as_mut() {
+            keep_peer_audits(&mut self.extra_audits, ledger.on_receipt(tag, receipt, now));
+        }
+        shown
+    }
+
     pub(super) fn on_turn(&mut self, tag: &str, event: &TurnEvent, now: i64) -> Vec<LaneEffect> {
+        if matches!(event, TurnEvent::Peer(_)) {
+            return Vec::new();
+        }
+        if let Some(ledger) = self.peers.as_mut() {
+            let hint = match event {
+                TurnEvent::Started {
+                    author: TurnAuthor::User,
+                } => TurnKind::User,
+                _ if began_by(event).is_some() => TurnKind::Event,
+                _ => TurnKind::Other,
+            };
+            keep_peer_audits(&mut self.extra_audits, ledger.on_turn(tag, event, hint, now));
+        }
         if self.pr_routing {
             let mark = self.turns.entry(tag.to_owned()).or_default();
             match event {
@@ -1254,6 +1342,7 @@ impl State {
                 }
                 // A discarded turn did not run: it opens no self-echo window.
                 TurnEvent::Discarded => mark.in_turn = false,
+                TurnEvent::Peer(_) => {}
             }
         }
         let effects = self.hub.on_turn(
@@ -1294,6 +1383,9 @@ impl State {
         }
         for tag in departed {
             self.turns.remove(tag);
+            if let Some(ledger) = self.peers.as_mut() {
+                ledger.forget(tag);
+            }
         }
         // Which tags the app has ever named: what tells a subscription's tag
         // that never appeared (a typo) from one a partial push left out.
@@ -1306,6 +1398,9 @@ impl State {
 
     pub(super) fn tick(&mut self, now: i64) -> (Vec<LaneEffect>, Vec<(ObserverId, Observed)>) {
         self.confirm_restored(None, now);
+        if let Some(ledger) = self.peers.as_mut() {
+            keep_peer_audits(&mut self.extra_audits, ledger.tick(now));
+        }
         let (mut effects, shown) = self.calendar_due(now);
         effects.extend(self.hub.tick(
             &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),

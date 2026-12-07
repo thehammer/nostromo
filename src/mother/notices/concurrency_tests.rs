@@ -83,6 +83,7 @@ fn concurrent_feed_turns_settings_registry_timers_and_reads_never_deadlock() {
         review_wake: false,
         calendar_lead_minutes: None,
         subscriptions: false,
+        peer_messages: false,
     });
     let manager = Arc::new(Mutex::new(()));
     let port = Arc::new(ReentrantPort {
@@ -272,6 +273,7 @@ fn engine_with_first_write_held() -> (
         review_wake: false,
         calendar_lead_minutes: None,
         subscriptions: false,
+        peer_messages: false,
     });
     let (held_tx, held_rx) = mpsc::channel::<()>();
     let (release_tx, release_rx) = mpsc::channel::<()>();
