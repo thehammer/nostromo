@@ -1,5 +1,5 @@
 //! The line in a turn's `<nostromo-note>` that says a message came from a
-//! paired device (`docs/act.md`, "What the agent is told").
+//! paired device (`docs/message-queue.md`, "What the agent is told").
 //!
 //! The line is built from the queued message's own [`EntryKind::Device`] (the
 //! daemon's record of who sent it, set when the message was accepted), so a
