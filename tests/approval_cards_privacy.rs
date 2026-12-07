@@ -883,7 +883,10 @@ async fn every_outstanding_stall_is_sent_its_own_card_with_its_own_nonce() {
     let mut cards = Vec::new();
     while cards.len() < 2 {
         let card = w.next_card().await;
-        if !cards.iter().any(|c: &DeviceApprovalCardWire| c.card_id == card.card_id) {
+        if !cards
+            .iter()
+            .any(|c: &DeviceApprovalCardWire| c.card_id == card.card_id)
+        {
             cards.push(card);
         }
     }
@@ -891,13 +894,14 @@ async fn every_outstanding_stall_is_sent_its_own_card_with_its_own_nonce() {
     assert_ne!(cards[0].nonce, cards[1].nonce);
     tokio::time::sleep(Duration::from_millis(2500)).await;
     let frames = w.phone_record().await;
-    let mut seen: std::collections::HashMap<String, std::collections::HashSet<String>> =
-        Default::default();
+    let mut seen: std::collections::HashMap<String, Vec<String>> = Default::default();
     for line in frames.lines() {
         if let Ok(ServerMsg::SessionApprovalCard { card, .. }) = serde_json::from_str(line) {
-            seen.entry(card.card_id).or_default().insert(card.nonce);
+            seen.entry(card.card_id).or_default().push(card.nonce);
         }
     }
     assert_eq!(seen.len(), 2, "{seen:?}");
+    // Each stall's card arrived once, with one nonce: an unchanged card is not
+    // sent again while it is held.
     assert!(seen.values().all(|nonces| nonces.len() == 1), "{seen:?}");
 }
