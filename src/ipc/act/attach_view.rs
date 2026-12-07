@@ -21,6 +21,9 @@ use crate::approvals::wire::ApprovalRequestWire;
 use crate::ipc::protocol::{QuestionState, ServerMsg, StallState};
 use crate::ipc::stream_json::{Turn, TurnBlock};
 
+/// The key prefix of a card in [`project`]'s frames.
+const CARD_KEY: &str = "c:";
+
 /// How many of the newest turns are looked at for questions.
 pub const QUESTION_TURNS: usize = 20;
 
@@ -107,7 +110,7 @@ pub fn project(input: &ViewInput<'_>) -> Vec<(String, ServerMsg)> {
         for wire in input.held.iter().filter(|w| !is_answerable_question(w)) {
             let card = crate::approvals::device::card_for(cards.device_kind, wire);
             frames.push((
-                format!("c:{}", card.card_id),
+                format!("{CARD_KEY}{}", card.card_id),
                 ServerMsg::SessionApprovalCard {
                     tag: tag.clone(),
                     host: None,
@@ -263,7 +266,17 @@ pub struct AttachView {
 
 impl AttachView {
     /// The frames of `frames` that differ from what was last sent for their key.
+    ///
+    /// A card the projection no longer holds (the gate closed, or the stall
+    /// ended) is forgotten: the device has withdrawn it, so the same card (same
+    /// id, nonce and digest) is sent again when the device is next eligible
+    /// while the stall is still outstanding. Without this a card withdrawn and
+    /// restored looked "already sent" and never reached the device again.
     pub fn changed(&mut self, frames: Vec<(String, ServerMsg)>) -> Vec<ServerMsg> {
+        let present: std::collections::HashSet<&str> =
+            frames.iter().map(|(k, _)| k.as_str()).collect();
+        self.sent
+            .retain(|k, _| !k.starts_with(CARD_KEY) || present.contains(k.as_str()));
         let mut out = Vec::new();
         for (key, msg) in frames {
             let Ok(json) = serde_json::to_string(&msg) else {
@@ -295,7 +308,7 @@ fn key_for(msg: &ServerMsg) -> Option<String> {
             ..
         } => Some(format!("q:{turn_id}:{block_index}")),
         ServerMsg::SessionDeviceGate { .. } => Some("gate".to_string()),
-        ServerMsg::SessionApprovalCard { card, .. } => Some(format!("c:{}", card.card_id)),
+        ServerMsg::SessionApprovalCard { card, .. } => Some(format!("{CARD_KEY}{}", card.card_id)),
         _ => None,
     }
 }
@@ -408,7 +421,27 @@ mod tests {
         // A changed card replaces the old one under the same key.
         let mut view = AttachView::default();
         assert_eq!(view.changed(open.clone()).len(), open.len());
-        assert!(view.changed(open).is_empty());
+        assert!(view.changed(open.clone()).is_empty());
+        // A card withdrawn (the gate closed) is sent again, unchanged, when the
+        // gate reopens; only the card, and only while it is outstanding.
+        let closed = project_with(ApprovalsGate::SwitchedOff);
+        let sent = view.changed(closed);
+        assert!(sent
+            .iter()
+            .all(|m| !matches!(m, ServerMsg::SessionApprovalCard { .. })));
+        let again = view.changed(open.clone());
+        let cards: Vec<_> = again
+            .iter()
+            .filter(|m| matches!(m, ServerMsg::SessionApprovalCard { .. }))
+            .collect();
+        assert_eq!(cards.len(), 1, "the withdrawn card comes back");
+        let (_, original) = open.iter().find(|(k, _)| k.starts_with("c:")).unwrap();
+        assert_eq!(
+            serde_json::to_string(cards[0]).unwrap(),
+            serde_json::to_string(original).unwrap(),
+            "same card id, nonce and digest"
+        );
+        assert!(view.changed(open).is_empty(), "and then only once");
     }
 
     // ── the projection: stalls, questions and the gate ───────────────────────

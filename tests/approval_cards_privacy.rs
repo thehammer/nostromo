@@ -795,3 +795,113 @@ async fn a_keep_while_a_card_is_outstanding_withdraws_it_and_closes_the_answer()
     assert!(!has_card(&frames), "{frames:#?}");
     assert!(leaks(&frames, &canary).is_empty());
 }
+
+// ── level-triggered emission: a withdrawn card comes back with eligibility ───
+
+/// The device holds the card while it is eligible. When the gate closes (the
+/// card is withdrawn: the gate frame says so) and opens again, the stall is
+/// still outstanding, so the device must be given the card again: the same card
+/// id, nonce and digest, never a second nonce.
+#[tokio::test]
+async fn a_card_withdrawn_by_the_switch_is_sent_again_with_the_same_nonce_when_it_reopens() {
+    let mut w = held_world(true, None, None).await;
+    w.attach_cards().await;
+    let wire = w.hold_bash("reopen", "echo reopen").await;
+    let first = w.next_card().await;
+
+    w.disable_approvals();
+    w.phone
+        .conn
+        .next_matching("the gate closing", |m| {
+            approvals_gate_of(m) == Some(ApprovalsGate::SwitchedOff)
+        })
+        .await;
+    // While the gate is closed the answer is refused too.
+    let msg = w.approve_msg(&first, "allow_once");
+    assert_eq!(w.run(&msg).await, vec![refused(ActRefusal::ApprovalsOff)]);
+
+    w.enable_approvals();
+    let again = w.next_card().await;
+    assert_eq!(again.card_id, first.card_id);
+    assert_eq!(again.nonce, first.nonce, "one live nonce per stall");
+    assert_eq!(again.card_digest, first.card_digest);
+    assert!(w.is_held(&wire.tool_use_id));
+    // And it can be answered.
+    let msg = w.approve_msg(&again, "deny");
+    assert_eq!(
+        w.run(&msg).await.last().map(|o| o.0),
+        Some(ActState::Answered)
+    );
+}
+
+/// A phone that attaches after the prompt was already held is given its card
+/// (the card is not tied to the stall event).
+#[tokio::test]
+async fn a_device_that_attaches_after_the_prompt_is_held_is_sent_its_card() {
+    let mut w = held_world(true, None, None).await;
+    let _wire = w.hold_bash("early", "echo early").await;
+    w.attach_cards().await;
+    let card = w.next_card().await;
+    assert!(!card.card_id.is_empty());
+}
+
+/// Several outstanding stalls: the device is sent one card per stall, each
+/// with its own card id and its own single nonce, all at once (the daemon does
+/// not queue them one behind another), and nothing re-issues one of them.
+#[tokio::test]
+async fn every_outstanding_stall_is_sent_its_own_card_with_its_own_nonce() {
+    let mut w = held_world(true, None, None).await;
+    w.attach_cards().await;
+    // One fixture, two concurrent permission requests from the same turn.
+    let request = |id: &str, command: &str| {
+        json!({
+            "subtype": "can_use_tool", "tool_name": "Bash", "display_name": "Bash",
+            "input": { "command": command, "description": "d" },
+            "description": "d", "decision_reason_type": "rule", "tool_use_id": id,
+        })
+    };
+    let fixture = json!({
+        "description": "two outstanding stalls",
+        "tool_uses": [
+            { "id": "toolu_a", "name": "Bash", "input": { "command": "echo one", "description": "d" } },
+            { "id": "toolu_b", "name": "Bash", "input": { "command": "echo two", "description": "d" } },
+        ],
+        "requests": [
+            { "request": request("toolu_a", "echo one") },
+            { "request": request("toolu_b", "echo two") },
+        ],
+    });
+    std::fs::write(
+        w.fake.join("fixtures").join("two.json"),
+        serde_json::to_string(&fixture).unwrap(),
+    )
+    .unwrap();
+    say(&w.sat, TAG, "please FIXTURE:two");
+    let _ = w.app.next_request().await;
+    let _ = w.app.next_request().await;
+
+    let mut cards = Vec::new();
+    while cards.len() < 2 {
+        let card = w.next_card().await;
+        if !cards
+            .iter()
+            .any(|c: &DeviceApprovalCardWire| c.card_id == card.card_id)
+        {
+            cards.push(card);
+        }
+    }
+    assert_ne!(cards[0].card_id, cards[1].card_id);
+    assert_ne!(cards[0].nonce, cards[1].nonce);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let frames = w.phone_record().await;
+    let mut seen: std::collections::HashMap<String, Vec<String>> = Default::default();
+    for line in frames.lines() {
+        if let Ok(ServerMsg::SessionApprovalCard { card, .. }) = serde_json::from_str(line) {
+            seen.entry(card.card_id).or_default().push(card.nonce);
+        }
+    }
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    // Each stall's card arrived once, with one nonce: an unchanged card is not
+    // sent again while it is held.
+    assert!(seen.values().all(|nonces| nonces.len() == 1), "{seen:?}");
+}

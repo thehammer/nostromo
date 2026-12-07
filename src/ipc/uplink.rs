@@ -3077,7 +3077,10 @@ fn send_act_frames(
                     msg: m,
                 })
                 .is_ok(),
-            // Withheld by the forwarder: nothing to send, nothing to retry.
+            // A card the forwarder withheld (the focus closed between the gate
+            // and here) was not given to the device: look again next time.
+            None if matches!(msg, ServerMsg::SessionApprovalCard { .. }) => false,
+            // Any other frame withheld by the forwarder: nothing to send, nothing to retry.
             None => true,
         };
         if !queued {
