@@ -118,6 +118,7 @@ mod queue_tests;
 #[cfg(test)]
 mod slash_command_tests;
 pub mod slash_commands;
+mod source_note;
 mod task_runtime;
 mod turn_note;
 #[cfg(test)]
@@ -4570,11 +4571,15 @@ fn write_user_message_framed(shared: &Shared, msg: &PendingMessage) -> Result<()
     }
     let model_note = lock_recover(&shared.note_prefix).take();
     let tracker_note = tracker_note_for(shared);
-    if model_note.is_none() && tracker_note.is_none() {
+    // Which device sent it, from the message's own kind: first in the block.
+    let source_note = source_note::source_line(&msg.kind);
+    if source_note.is_none() && model_note.is_none() && tracker_note.is_none() {
         return login::write_recorded(shared, msg, None);
     }
-    // One block: the model note first, a blank line, then the tracker's.
+    // One block: the source line first, then the model note, a blank line
+    // between each, then the tracker's.
     let note = [
+        source_note.as_deref(),
         model_note.as_deref(),
         tracker_note.as_ref().map(|n| n.text()),
     ]
