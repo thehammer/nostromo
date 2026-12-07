@@ -564,3 +564,471 @@ fn an_action_id_seen_before_answers_its_recorded_state_and_asks_nothing_more() {
     // Keep the verb's kind in the unit.
     assert_eq!(ActKind::Approve.as_str(), "approve");
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// A refused signed answer stays refused (`device-approvals-refused-replay-and-report-order`)
+//
+// The rule: a device's Allow counts only if it was signed for a card the device
+// was entitled to hold AT THE TIME IT SIGNED, and is delivered while that is
+// still true; anything refused is refused for good. Here: the executor's own
+// record of an action id. The proof is valid 60 s; the record outlives it
+// (10 minutes), so a refused frame replayed at 59 s or at 61 s gets the
+// RECORDED reason, never `expired`.
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn a_refusal_by_the_gate_is_final_for_that_action_id_after_the_gate_opens_again() {
+    for answer in [DeviceApproveAnswer::AllowOnce, DeviceApproveAnswer::Deny] {
+        for (gate, reason) in [
+            (ApprovalsGate::SwitchedOff, ActRefusal::ApprovalsOff),
+            (ApprovalsGate::NotAccepted, ActRefusal::NotAccepted),
+            (ApprovalsGate::FocusClosed, ActRefusal::FocusClosed),
+            (ApprovalsGate::Unknown, ActRefusal::FocusClosed),
+        ] {
+            let r = rig(Egress::Personal);
+            *r.target.gate.lock().unwrap() = gate;
+            let d = r.draft(40, answer);
+            r.run(&d);
+            // The gate opens again: the same frame (same action id, same proof)
+            // is told the recorded refusal, and the broker is never asked.
+            *r.target.gate.lock().unwrap() = ApprovalsGate::Open;
+            r.run(&d);
+            assert_eq!(
+                r.answers(),
+                vec![refused(reason), refused(reason)],
+                "{answer:?} after {gate:?}: the replay is told the RECORDED reason"
+            );
+            assert!(
+                r.untouched(),
+                "{answer:?} after {gate:?}: nothing was decided"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_refusal_is_of_the_action_id_a_new_answer_to_the_same_card_is_taken() {
+    let r = rig(Egress::Personal);
+    *r.target.gate.lock().unwrap() = ApprovalsGate::SwitchedOff;
+    r.run(&r.draft(41, DeviceApproveAnswer::AllowOnce));
+    *r.target.gate.lock().unwrap() = ApprovalsGate::Open;
+    // A fresh answer (new action id, signed now) is a different action.
+    r.run(&r.draft(42, DeviceApproveAnswer::AllowOnce));
+    let answers = r.answers();
+    assert_eq!(answers.len(), 3, "{answers:?}");
+    assert_eq!(answers[0], refused(ActRefusal::ApprovalsOff));
+    assert_eq!(answers[1], received());
+    assert_eq!(answers[2].0, ActState::Answered);
+    assert_eq!(r.target.asked.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_refused_action_id_is_told_the_recorded_reason_at_59_seconds_and_at_61_seconds() {
+    // Numbers: the proof is fresh for 60 s; the record of an action is kept 10
+    // minutes. At 61 s the proof has expired, and the record still answers.
+    let r = rig(Egress::Personal);
+    *r.target.gate.lock().unwrap() = ApprovalsGate::SwitchedOff;
+    let d = r.draft(43, DeviceApproveAnswer::AllowOnce);
+    r.run(&d);
+    *r.target.gate.lock().unwrap() = ApprovalsGate::Open;
+
+    r.clock.advance(Duration::from_secs(59));
+    r.run(&d);
+    r.clock.advance(Duration::from_secs(2));
+    r.run(&d);
+
+    assert_eq!(
+        r.answers(),
+        vec![
+            refused(ActRefusal::ApprovalsOff),
+            refused(ActRefusal::ApprovalsOff),
+            // The RECORDED reason (approvals_off), not `expired`: it is the
+            // record that answers a frame it has seen.
+            refused(ActRefusal::ApprovalsOff),
+        ]
+    );
+    assert!(r.untouched());
+}
+
+#[test]
+fn every_refusal_the_broker_gives_is_final_for_that_action_id() {
+    for (result, reason) in [
+        (DeviceApproveResult::TimedOut, ActRefusal::TimedOut),
+        (DeviceApproveResult::NotPending, ActRefusal::NotPending),
+        (
+            DeviceApproveResult::RequestChanged,
+            ActRefusal::RequestChanged,
+        ),
+        (DeviceApproveResult::ClockSkew, ActRefusal::ClockSkew),
+        (
+            DeviceApproveResult::DenyOnly(crate::approvals::device::DenyOnly::RemoteCommand),
+            ActRefusal::DenyOnly,
+        ),
+        (DeviceApproveResult::WrongTag, ActRefusal::FocusClosed),
+    ] {
+        let r = rig(Egress::Personal);
+        *r.target.result.lock().unwrap() = result.clone();
+        let d = r.draft(44, DeviceApproveAnswer::AllowOnce);
+        r.run(&d);
+        // Whatever the broker would say now, this action id was refused.
+        *r.target.result.lock().unwrap() = DeviceApproveResult::Applied {
+            outcome: "allowed_once".into(),
+        };
+        r.run(&d);
+        assert_eq!(
+            r.answers(),
+            vec![received(), refused(reason), refused(reason)],
+            "{result:?}"
+        );
+        assert_eq!(r.target.asked.lock().unwrap().len(), 1, "{result:?}");
+    }
+}
+
+#[test]
+fn a_forged_frame_does_not_poison_the_action_id_of_a_genuine_one() {
+    let r = rig(Egress::Personal);
+    let d = r.draft(45, DeviceApproveAnswer::AllowOnce);
+    // Signed by a key that is not the pinned one: refused, and not remembered.
+    r.exec.run(DEVICE, &d.sign(&TestKey::new()));
+    // The genuine frame with the same action id is taken.
+    r.run(&d);
+    let answers = r.answers();
+    assert_eq!(answers[0], refused(ActRefusal::BadProof));
+    assert_eq!(answers.last().map(|a| a.0), Some(ActState::Answered));
+    assert_eq!(r.target.asked.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_replay_of_an_answered_action_is_told_its_answer_even_after_the_proof_window() {
+    let r = rig(Egress::Personal);
+    let d = r.draft(46, DeviceApproveAnswer::AllowOnce);
+    r.run(&d);
+    r.clock.advance(Duration::from_secs(61));
+    r.run(&d);
+    let answers = r.answers();
+    assert_eq!(answers.len(), 3, "{answers:?}");
+    assert_eq!(
+        answers[2],
+        (
+            ActState::Answered,
+            None,
+            Some(NAME.into()),
+            Some("allow_once".into())
+        )
+    );
+    assert_eq!(r.target.asked.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_gate_refusal_is_remembered_across_a_restart_and_the_log_holds_closed_facts_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("device-activity.jsonl");
+    let clock = Arc::new(ActClock::default());
+    let key = TestKey::new();
+    let d = Draft::new(clock.wall_ms(), 47, DeviceApproveAnswer::AllowOnce);
+
+    // Before the restart: the switch is off, the Allow is refused.
+    let log1 = Arc::new(ActivityLog::open(&path));
+    let t1 = target(&log1, &key);
+    *t1.gate.lock().unwrap() = ApprovalsGate::SwitchedOff;
+    let (exec1, _rx) = ActExecutor::new(
+        HOST.into(),
+        Egress::Personal,
+        Arc::clone(&clock),
+        Arc::clone(&log1),
+        Arc::clone(&t1) as Arc<dyn ActTarget>,
+    );
+    exec1.run(DEVICE, &d.sign(&key));
+    drop(exec1);
+
+    // After it: the daemon reads its log; the switch is on. The same frame is
+    // told the recorded refusal and nothing is decided.
+    let log2 = Arc::new(ActivityLog::open(&path));
+    let t2 = target(&log2, &key);
+    let (exec2, _rx2) = ActExecutor::new(
+        HOST.into(),
+        Egress::Personal,
+        Arc::clone(&clock),
+        Arc::clone(&log2),
+        Arc::clone(&t2) as Arc<dyn ActTarget>,
+    );
+    let replies = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&replies);
+    exec2.set_reply(Some(Arc::new(move |m| sink.lock().unwrap().push(m))));
+    exec2.run(DEVICE, &d.sign(&key));
+    let told: Vec<_> = replies
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|m| match m {
+            ServerMsg::DeviceActResult { state, reason, .. } => (*state, *reason),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        told,
+        vec![(ActState::Refused, Some(ActRefusal::ApprovalsOff))],
+        "the recorded refusal, after a restart"
+    );
+    assert!(t2.asked.lock().unwrap().is_empty(), "nothing was decided");
+
+    // What was written down to make that possible is closed facts: the nonce
+    // and the digest (which binds the card's text) are in no line.
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains(NONCE), "{raw}");
+    assert!(!raw.contains(DIGEST), "{raw}");
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// REDD, SEPARATE CHUNK: needs `ActTarget::offered_since` (not in the trait yet)
+//
+// `fn offered_since(&self, tag: &str, device_id: &str, card_id: &str) -> Option<u64>`
+// is the wall-clock ms at which the card was last offered to that device's
+// attach while the gate was open (`None`: never offered; the trait default is
+// `Some(0)`). The executor refuses an AllowOnce with `signed_at_ms <
+// offered_since` as `request_changed`, with no clock-skew tolerance. A Deny
+// fails safe and is not held to it.
+//
+// The module below is switched off with `#[cfg(any())]` so the crate's other
+// unit tests compile today. When you add the trait method, DELETE THE
+// `#[cfg(any())]` LINE; nothing else in this module needs to change.
+// ═════════════════════════════════════════════════════════════════════════════
+mod offered_since {
+    use super::*;
+
+    /// The suite's target, plus what it says about when the card was offered,
+    /// and a record of what it was asked.
+    struct Offered {
+        inner: Arc<Target>,
+        since: Mutex<Option<u64>>,
+        asked: Mutex<Vec<(String, String, String)>>,
+    }
+
+    impl ActTarget for Offered {
+        fn standing(&self, device_id: &str) -> Standing {
+            self.inner.standing(device_id)
+        }
+        fn device_name(&self, device_id: &str) -> Option<String> {
+            self.inner.device_name(device_id)
+        }
+        fn focus_open(&self, tag: &str) -> bool {
+            self.inner.focus_open(tag)
+        }
+        fn device_gate(&self, tag: &str) -> bool {
+            self.inner.device_gate(tag)
+        }
+        fn held_question(&self, tag: &str, tool_use_id: &str) -> Option<HeldQuestion> {
+            self.inner.held_question(tag, tool_use_id)
+        }
+        fn answer_held(
+            &self,
+            tag: &str,
+            tool_use_id: &str,
+            answers: Vec<crate::approvals::wire::QuestionAnswer>,
+            device_name: &str,
+        ) -> DeviceAnswerResult {
+            self.inner
+                .answer_held(tag, tool_use_id, answers, device_name)
+        }
+        fn card(&self, tag: &str, turn_id: &str, block_index: u32) -> Option<CardView> {
+            self.inner.card(tag, turn_id, block_index)
+        }
+        fn focus_label(&self, tag: &str) -> Option<String> {
+            self.inner.focus_label(tag)
+        }
+        fn approval_gate(&self, tag: &str, device_id: &str) -> ApprovalsGate {
+            self.inner.approval_gate(tag, device_id)
+        }
+        // Stands in for the broker's own rule (`not_before_ms`: an Allow signed
+        // before it is a changed request), so what the executor tells the broker
+        // is judged here the way the real one judges it.
+        fn approve(&self, req: &DeviceApprove<'_>) -> DeviceApproveResult {
+            if req.decision == DeviceDecision::AllowOnce && req.signed_at_ms < req.not_before_ms {
+                return DeviceApproveResult::RequestChanged;
+            }
+            self.inner.approve(req)
+        }
+        fn audit_refusal(&self, tag: &str, card_id: &str, device_id: &str, reason: ActRefusal) {
+            self.inner.audit_refusal(tag, card_id, device_id, reason)
+        }
+        fn offered_since(&self, tag: &str, device_id: &str, card_id: &str) -> Option<u64> {
+            self.asked.lock().unwrap().push((
+                tag.to_string(),
+                device_id.to_string(),
+                card_id.to_string(),
+            ));
+            *self.since.lock().unwrap()
+        }
+        fn send(
+            &self,
+            tag: &str,
+            text: &str,
+            sender: DeviceSender,
+            on_outcome: OutcomeHook,
+        ) -> anyhow::Result<()> {
+            self.inner.send(tag, text, sender, on_outcome)
+        }
+        fn stop(
+            &self,
+            tag: &str,
+            device_name: &str,
+            turn_id: Option<&str>,
+        ) -> anyhow::Result<StopResult> {
+            self.inner.stop(tag, device_name, turn_id)
+        }
+    }
+
+    /// The suite's rig over an [`Offered`] target (offered since the epoch
+    /// until a test says otherwise).
+    fn rig_offered() -> (Rig, Arc<Offered>) {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(ActivityLog::open(dir.path().join("device-activity.jsonl")));
+        let key = TestKey::new();
+        let inner = target(&log, &key);
+        let offered = Arc::new(Offered {
+            inner: Arc::clone(&inner),
+            since: Mutex::new(Some(0)),
+            asked: Mutex::new(Vec::new()),
+        });
+        let clock = Arc::new(ActClock::default());
+        let (exec, _rx) = ActExecutor::new(
+            HOST.into(),
+            Egress::Personal,
+            Arc::clone(&clock),
+            Arc::clone(&log),
+            Arc::clone(&offered) as Arc<dyn ActTarget>,
+        );
+        let replies = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&replies);
+        exec.set_reply(Some(Arc::new(move |m| sink.lock().unwrap().push(m))));
+        let rig = Rig {
+            exec,
+            target: inner,
+            clock,
+            log,
+            replies,
+            key,
+            _dir: dir,
+        };
+        (rig, offered)
+    }
+
+    #[test]
+    fn an_allow_signed_before_the_card_was_last_offered_is_refused_request_changed_by_the_broker_and_nothing_is_decided(
+    ) {
+        let (r, offered) = rig_offered();
+        let signed_at = r.clock.wall_ms();
+        *offered.since.lock().unwrap() = Some(signed_at + 1_000);
+        r.run(&Draft::new(signed_at, 50, DeviceApproveAnswer::AllowOnce));
+        let answers = r.answers();
+        assert_eq!(
+            answers.last(),
+            Some(&refused(ActRefusal::RequestChanged)),
+            "{answers:?}"
+        );
+        assert!(
+            answers.iter().all(|a| a.0 != ActState::Answered),
+            "{answers:?}"
+        );
+        assert!(r.untouched(), "nothing was decided");
+        // Audited like every other refusal of an approve: card id and code.
+        assert_eq!(
+            r.target.audits.lock().unwrap().clone(),
+            vec![(
+                TAG.to_string(),
+                CARD.to_string(),
+                ActRefusal::RequestChanged
+            )]
+        );
+    }
+
+    #[test]
+    fn there_is_no_clock_skew_tolerance_one_millisecond_before_is_refused_and_the_instant_itself_is_taken(
+    ) {
+        let (r, offered) = rig_offered();
+        let offered_at = r.clock.wall_ms();
+        *offered.since.lock().unwrap() = Some(offered_at);
+        // One millisecond before the card was offered: refused.
+        r.run(&Draft::new(
+            offered_at - 1,
+            51,
+            DeviceApproveAnswer::AllowOnce,
+        ));
+        assert_eq!(
+            r.answers().last(),
+            Some(&refused(ActRefusal::RequestChanged))
+        );
+        assert!(r.untouched());
+        // Signed at the instant the card was offered, or after: taken.
+        for (n, at) in [(52, offered_at), (53, offered_at + 5)] {
+            r.run(&Draft::new(at, n, DeviceApproveAnswer::AllowOnce));
+            assert_eq!(r.answers().last().map(|a| a.0), Some(ActState::Answered));
+        }
+        assert_eq!(r.target.asked.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_deny_signed_before_the_card_was_last_offered_still_reaches_the_broker() {
+        // A Deny fails safe: only an Allow is held to the offer.
+        let (r, offered) = rig_offered();
+        let signed_at = r.clock.wall_ms();
+        *offered.since.lock().unwrap() = Some(signed_at + 1_000);
+        *r.target.result.lock().unwrap() = DeviceApproveResult::Applied {
+            outcome: "denied".into(),
+        };
+        r.run(&Draft::new(signed_at, 54, DeviceApproveAnswer::Deny));
+        assert_eq!(r.answers().last().map(|a| a.0), Some(ActState::Answered));
+        assert_eq!(r.target.asked.lock().unwrap()[0].2, DeviceDecision::Deny);
+    }
+
+    #[test]
+    fn a_card_never_offered_to_the_device_cannot_be_allowed() {
+        let (r, offered) = rig_offered();
+        *offered.since.lock().unwrap() = None;
+        r.run(&r.draft(55, DeviceApproveAnswer::AllowOnce));
+        let answers = r.answers();
+        assert_eq!(
+            answers.last().map(|a| a.0),
+            Some(ActState::Refused),
+            "{answers:?}"
+        );
+        assert!(r.untouched(), "the broker was not asked");
+    }
+
+    #[test]
+    fn the_refusal_for_signing_before_the_offer_is_final_for_the_action_id() {
+        let (r, offered) = rig_offered();
+        let signed_at = r.clock.wall_ms();
+        *offered.since.lock().unwrap() = Some(signed_at + 1_000);
+        let d = Draft::new(signed_at, 56, DeviceApproveAnswer::AllowOnce);
+        r.run(&d);
+        // Whatever the offer says later, this frame was refused: it is told the
+        // recorded refusal inside the proof window and after it.
+        *offered.since.lock().unwrap() = Some(0);
+        r.run(&d);
+        r.clock.advance(Duration::from_secs(61));
+        r.run(&d);
+        let answers = r.answers();
+        assert_eq!(answers.last(), Some(&refused(ActRefusal::RequestChanged)));
+        assert_eq!(
+            answers
+                .iter()
+                .filter(|a| **a == refused(ActRefusal::RequestChanged))
+                .count(),
+            3,
+            "{answers:?}"
+        );
+        assert!(r.untouched());
+    }
+
+    #[test]
+    fn the_executor_asks_about_the_card_the_answer_names_for_the_device_that_signed() {
+        let (r, offered) = rig_offered();
+        r.run(&r.draft(57, DeviceApproveAnswer::AllowOnce));
+        let asked = offered.asked.lock().unwrap().clone();
+        assert!(
+            asked.contains(&(TAG.to_string(), DEVICE.to_string(), CARD.to_string())),
+            "{asked:?}"
+        );
+    }
+}

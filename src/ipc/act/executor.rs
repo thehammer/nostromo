@@ -138,6 +138,15 @@ pub trait ActTarget: Send + Sync {
         let _ = req;
         DeviceApproveResult::NotPending
     }
+    /// When (wall-clock ms) card `card_id` was last offered to `device_id`'s
+    /// attach on `tag` while the gate was open: the moment from which a
+    /// signature counts. `None`: never offered to a live attach, so nothing
+    /// the device signed can be for it. A test target that models no attach
+    /// keeps the default, which holds a signature to nothing.
+    fn offered_since(&self, tag: &str, device_id: &str, card_id: &str) -> Option<u64> {
+        let _ = (tag, device_id, card_id);
+        Some(0)
+    }
     /// Record a refused approve in the approvals audit (closed facts only).
     fn audit_refusal(&self, tag: &str, card_id: &str, device_id: &str, reason: ActRefusal) {
         let _ = (tag, card_id, device_id, reason);
@@ -316,6 +325,30 @@ impl ActExecutor {
                     choice: None,
                     own: own_of(e.kind),
                 });
+            } else if state == ActState::Refused
+                && matches!(
+                    e.kind,
+                    ActivityKind::ApprovedRequest | ActivityKind::DeniedRequest
+                )
+                && !st.seen.contains_key(&key)
+            {
+                // An approve refused before it was ever received: its last word
+                // (a received one has its own `received` line above).
+                st.seen.insert(
+                    key,
+                    Seen {
+                        state,
+                        reason: e.reason,
+                        at_ms,
+                        changed: mono,
+                        kind: ActKind::Approve,
+                        tag: e.tag.clone(),
+                        device_name: e.device_name.clone(),
+                        by: None,
+                        choice: None,
+                        own: own_of(e.kind),
+                    },
+                );
             } else if let Some(seen) = st.seen.get_mut(&key) {
                 if !seen.state.is_terminal() {
                     seen.state = state;
@@ -400,12 +433,27 @@ impl ActExecutor {
             }
         }
         // 3. Accepted on this Mac, by its own record.
-        let (key, name, kind): (PublicKey, String, DeviceKind) =
-            match self.target.standing(device_id) {
-                Standing::Accepted { key, name, kind } => (key, name, kind),
-                Standing::NotAccepted => return refuse(ActRefusal::NotAccepted),
-                Standing::Revoked => return refuse(ActRefusal::Revoked),
-            };
+        let (key, name, kind): (PublicKey, String, DeviceKind) = match self
+            .target
+            .standing(device_id)
+        {
+            Standing::Accepted { key, name, kind } => (key, name, kind),
+            // An approve refused here is final too (acceptance removed, then
+            // restored, must not let the same signed frame through), but only
+            // for a device this Mac knows: nothing a stranger sends is kept.
+            Standing::NotAccepted => {
+                return self.refuse_approve(
+                    device_id,
+                    &name,
+                    &action,
+                    ActRefusal::NotAccepted,
+                    false,
+                )
+            }
+            Standing::Revoked => {
+                return self.refuse_approve(device_id, &name, &action, ActRefusal::Revoked, false)
+            }
+        };
         let refuse = |reason: ActRefusal| {
             self.refuse(device_id, &name, &action, reason);
         };
@@ -450,7 +498,7 @@ impl ActExecutor {
             action.proof.created_at_ms,
             self.clock.wall_ms(),
         ) {
-            return refuse(reason);
+            return self.refuse_approve(device_id, &name, &action, reason, true);
         }
         // 7. This device's limits on this Mac.
         {
@@ -462,17 +510,49 @@ impl ActExecutor {
                 .or_insert_with(|| DeviceLimits::new(now));
             if !limits.take_action(action.kind, now) {
                 drop(st);
-                return refuse(ActRefusal::RateLimited);
+                return self.refuse_approve(
+                    device_id,
+                    &name,
+                    &action,
+                    ActRefusal::RateLimited,
+                    true,
+                );
             }
         }
         // 8. The focus, then the text. An approve is judged by the one approvals
         // gate (the same function that decides whether a card is shown).
+        let mut not_before_ms = 0;
         if action.kind == ActKind::Approve {
-            match self.target.approval_gate(action.tag, device_id) {
-                ApprovalsGate::Open => {}
-                ApprovalsGate::SwitchedOff => return refuse(ActRefusal::ApprovalsOff),
-                ApprovalsGate::NotAccepted => return refuse(ActRefusal::NotAccepted),
-                _ => return refuse(ActRefusal::FocusClosed),
+            let gate_refusal = match self.target.approval_gate(action.tag, device_id) {
+                ApprovalsGate::Open => None,
+                ApprovalsGate::SwitchedOff => Some(ActRefusal::ApprovalsOff),
+                ApprovalsGate::NotAccepted => Some(ActRefusal::NotAccepted),
+                _ => Some(ActRefusal::FocusClosed),
+            };
+            if let Some(reason) = gate_refusal {
+                return self.refuse_approve(device_id, &name, &action, reason, true);
+            }
+            // An Allow counts only if it was signed after the gate last opened
+            // for this device, and for a card that was offered to it. The first
+            // is judged by the broker under its lock (`not_before_ms`), after
+            // its own checks of the request, so a clock far behind is still
+            // told so; a card never offered is refused here. A Deny is the safe
+            // direction and is not held to either.
+            if let Some(a) = action.approve {
+                if a.answer == DeviceApproveAnswer::AllowOnce {
+                    match self.target.offered_since(action.tag, device_id, a.card_id) {
+                        Some(since) => not_before_ms = since,
+                        None => {
+                            return self.refuse_approve(
+                                device_id,
+                                &name,
+                                &action,
+                                ActRefusal::RequestChanged,
+                                true,
+                            )
+                        }
+                    }
+                }
             }
         } else {
             if !self.target.focus_open(action.tag) || !self.target.device_gate(action.tag) {
@@ -498,7 +578,7 @@ impl ActExecutor {
         );
         if let Err(e) = self.log.append_durable(&entry) {
             warn!(%action_id, "a device action was refused: it could not be recorded: {e}");
-            return refuse(ActRefusal::SessionEnded);
+            return self.refuse_approve(device_id, &name, &action, ActRefusal::SessionEnded, true);
         }
         self.state.lock().unwrap().seen.insert(
             key_seen,
@@ -553,14 +633,21 @@ impl ActExecutor {
                 self.settle(device_id, action_id, state.0, state.1);
             }
             ActKind::Answer => self.do_answer(device_id, &name, kind, &action),
-            ActKind::Approve => self.do_approve(device_id, &name, kind, &action),
+            ActKind::Approve => self.do_approve(device_id, &name, kind, &action, not_before_ms),
         }
     }
 
     /// An approve: the broker decides, atomically, from the held request
     /// itself; this only maps its answer to what the device is told. The
     /// device never supplies a decision kind, a rule or a note.
-    fn do_approve(&self, device_id: &str, name: &str, kind: DeviceKind, action: &Action<'_>) {
+    fn do_approve(
+        &self,
+        device_id: &str,
+        name: &str,
+        kind: DeviceKind,
+        action: &Action<'_>,
+        not_before_ms: u64,
+    ) {
         let action_id = action.proof.action_id.as_str();
         let Some(a) = action.approve else {
             return self.settle(
@@ -589,6 +676,7 @@ impl ActExecutor {
             nonce: a.nonce,
             card_digest: a.card_digest,
             signed_at_ms: action.proof.created_at_ms,
+            not_before_ms,
             decision,
             device_name: name,
             device_kind: kind,
@@ -970,6 +1058,89 @@ impl ActExecutor {
             Some(reason),
             self.clock.wall_ms(),
         );
+    }
+
+    /// Refuse an approve for good. The refusal is the action id's last word:
+    /// written to the seen record (kept [`ACT_DEDUPE_TTL`], 10 minutes, though
+    /// a proof is valid for only [`super::ACT_APPROVAL_EXPIRY`], 60 s) and to the log,
+    /// so a repeat of the same signed frame, after the gate opened again or a
+    /// restart, is told this refusal and never decided. Any other verb is
+    /// refused as before.
+    ///
+    /// `verified`: the signature was checked against the accepted key. An
+    /// unverified refusal (the device is not accepted here) is kept only for a
+    /// device this Mac knows, so a stranger cannot fill the record, and its log
+    /// line goes through the flood gate. A verified one is always written
+    /// (rate-limited ones through the gate: the limiter's own refusals must
+    /// not be a way to flood the log). The line holds closed facts only: ids,
+    /// the tag, the result and the reason, never a card's text, nonce or digest.
+    fn refuse_approve(
+        &self,
+        device_id: &str,
+        name: &str,
+        action: &Action<'_>,
+        reason: ActRefusal,
+        verified: bool,
+    ) {
+        let Some(approve) = action.approve.filter(|_| action.kind == ActKind::Approve) else {
+            return self.refuse(device_id, name, action, reason);
+        };
+        let action_id = action.proof.action_id.as_str();
+        warn!(
+            action_id = %loggable(action_id, LOG_ACTION_ID_MAX),
+            reason = reason.as_str(),
+            "a device approve was refused"
+        );
+        self.target
+            .audit_refusal(action.tag, approve.card_id, device_id, reason);
+        let at_ms = self.clock.wall_ms();
+        let keep = verified || self.target.device_name(device_id).is_some();
+        if keep {
+            let mono = self.clock.mono();
+            self.state
+                .lock()
+                .unwrap()
+                .seen
+                .entry((device_id.to_string(), action_id.to_string()))
+                .or_insert(Seen {
+                    state: ActState::Refused,
+                    reason: Some(reason),
+                    at_ms,
+                    changed: mono,
+                    kind: ActKind::Approve,
+                    tag: action.tag.to_string(),
+                    device_name: name.to_string(),
+                    by: None,
+                    choice: None,
+                    own: Some(approve.answer),
+                });
+        }
+        let line = |kind| {
+            self.entry(
+                device_id,
+                name,
+                action.tag,
+                kind,
+                action_id,
+                Some(ActState::Refused),
+                Some(reason),
+            )
+        };
+        if keep && verified && reason != ActRefusal::RateLimited {
+            // The kind says what the device answered: that is what tells a
+            // restart this line is an approve's last word (see `reload`).
+            self.log.append(&line(match approve.answer {
+                DeviceApproveAnswer::Deny => ActivityKind::DeniedRequest,
+                _ => ActivityKind::ApprovedRequest,
+            }));
+        } else if self.admit(GateClass::Refusal, device_id) {
+            self.log.append(&line(match (keep, approve.answer) {
+                (true, DeviceApproveAnswer::Deny) => ActivityKind::DeniedRequest,
+                (true, _) => ActivityKind::ApprovedRequest,
+                (false, _) => ActivityKind::RefusedAction,
+            }));
+        }
+        self.answer(action_id, ActState::Refused, Some(reason), at_ms);
     }
 
     /// Refuse a frame that names no action this executor can identify (an

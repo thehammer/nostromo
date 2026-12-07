@@ -123,7 +123,16 @@ struct RouterState {
     audits: HashMap<String, Bucket>,
     /// Refusals of each device counted since its last logged one.
     suppressed: HashMap<String, u32>,
+    /// By (device id, action id): an approve this primary refused before it was
+    /// ever forwarded, and the reason. Final, like an answered action: the same
+    /// signed frame sent again (after the host reconnected, or reported the
+    /// device accepted again) is told the same refusal and is never forwarded.
+    /// Kept [`ACT_DEDUPE_TTL`] (10 minutes) though a proof is good for 60 s.
+    refused_approves: HashMap<(String, String), (ActRefusal, Instant)>,
 }
+
+/// The most refused approves the primary remembers at once.
+const MAX_REFUSED_APPROVES: usize = 2048;
 
 /// What the router needs from the hub it belongs to.
 pub trait ActHub {
@@ -178,9 +187,57 @@ impl ActRouter {
         let Some(action) = Action::of(msg) else {
             return;
         };
+        // An approve refused before is refused again, whatever has changed
+        // since: a refusal is for good.
+        if let Some(reason) = self.refused_approve(device_id, &action) {
+            return self.refuse(hub, device_id, &action, reason);
+        }
         if let Err(reason) = self.check_and_forward(hub, device_id, &action, msg) {
+            self.remember_refused_approve(device_id, &action, reason);
             self.refuse(hub, device_id, &action, reason);
         }
+    }
+
+    /// The reason this approve was refused here before, if it was.
+    fn refused_approve(&self, device_id: &str, action: &Action<'_>) -> Option<ActRefusal> {
+        if action.kind != ActKind::Approve {
+            return None;
+        }
+        let now = self.clock.mono();
+        let mut st = self.state.lock().unwrap();
+        st.refused_approves.retain(|_, (_, until)| *until > now);
+        st.refused_approves
+            .get(&(device_id.to_string(), action.proof.action_id.clone()))
+            .map(|(reason, _)| *reason)
+    }
+
+    /// Make a refusal of an approve final. Not a refusal of a signature that
+    /// did not verify (it settles nothing about the id), and not one of an
+    /// action that is already out with a satellite (that one has its own last
+    /// word, which the satellite gives).
+    fn remember_refused_approve(&self, device_id: &str, action: &Action<'_>, reason: ActRefusal) {
+        if action.kind != ActKind::Approve || reason == ActRefusal::BadProof {
+            return;
+        }
+        let now = self.clock.mono();
+        let mut st = self.state.lock().unwrap();
+        if st.out.contains_key(&action.proof.action_id) {
+            return;
+        }
+        st.refused_approves.retain(|_, (_, until)| *until > now);
+        if st.refused_approves.len() >= MAX_REFUSED_APPROVES {
+            if let Some(oldest) = st
+                .refused_approves
+                .iter()
+                .min_by_key(|(_, (_, until))| *until)
+                .map(|(k, _)| k.clone())
+            {
+                st.refused_approves.remove(&oldest);
+            }
+        }
+        st.refused_approves
+            .entry((device_id.to_string(), action.proof.action_id.clone()))
+            .or_insert((reason, now + ACT_DEDUPE_TTL));
     }
 
     fn check_and_forward(

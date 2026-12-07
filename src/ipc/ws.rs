@@ -608,7 +608,21 @@ impl UplinkSession {
         router.touch(&name);
         match frame {
             UplinkFrame::Client { msg } => match self.client.take(now) {
-                Verdict::Allow => Inbound::Client(msg),
+                // A report of the devices this satellite accepts changes who may
+                // be sent a card, which the very next frame (a card) is judged
+                // by. It is applied here, in the order the satellite sent its
+                // frames, and not by the handler task a `client` frame goes to
+                // (a card could be judged first and dropped, and a satellite
+                // counts it as sent).
+                Verdict::Allow => match msg {
+                    ClientMsg::DeviceAcceptancesReport { accepted }
+                        if self.admitted.is_admitted() =>
+                    {
+                        hub.apply_uplink_report(&self.record, &accepted);
+                        Inbound::Done
+                    }
+                    msg => Inbound::Client(msg),
+                },
                 Verdict::Drop => Inbound::Refused,
                 Verdict::Close => Inbound::Close,
             },

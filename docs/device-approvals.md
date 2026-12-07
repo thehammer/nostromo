@@ -102,6 +102,22 @@ atomically under the broker's lock, from the held entry itself:
 * otherwise the broker resolves it with its own Allow-once or Deny (a device never supplies a decision kind), writes
   the audit with `by_window = "device:<name>"`, and broadcasts `approval_resolved` with `by_device`.
 
+* an Allow signed before the gate last opened for that device on that focus (`not_before_ms`, from the satellite's
+  record of what the attach was offered), or while its cards were withdrawn: `request_changed`, with **no** clock
+  tolerance (a tolerance could let a signature from before a withdrawal through; the phone looks again and signs
+  afresh). The nonce and digest checks and `clock_skew` come first. A Deny is the safe direction and is not held to it.
+
+**A refusal is final.** Every refusal of an approve after the signature is known to be the accepted device's
+(satellite: acceptance, freshness, rate limit, the gate, a card never offered to a live attach, a log that could not be
+written; primary: everything it refuses before forwarding except `bad_proof`) is recorded under that (device id, action
+id) like an answer, and a repeat of the same frame is told that refusal and never decided, after the gate opens again
+or the acceptance is restored. The record is kept 10 minutes (`ACT_DEDUPE_TTL`) while a proof is valid 60 s, so a replay
+at 59 s and at 61 s gets the recorded reason. The satellite's record is reloaded from the activity log (a line of kind
+`approved_request`/`denied_request` with result `refused` and no `received` line before it: ids, tag, result and reason
+only, never card text, nonce or digest); the primary's is in memory only. The satellite's refusal lines for a
+verified device are written outside the per-window flood gate, except `rate_limited`, which is gated (so a flood
+cannot fill the log; its finality then holds in memory only).
+
 The nonce is 16 random bytes made when a request is first held and never reused; a re-issued request is a new held
 entry with a new nonce. The Mac's own answer to a request a device already answered gets the existing
 `AlreadyResolved`.
@@ -189,6 +205,10 @@ click that loses the race reads "Already allowed from <device>" / "Already denie
 * The switch lives in `config.toml`, which a local agent with file access could edit. That takes effect only after a
   daemon restart, like every config key. The Mac app's switch is the person-only way to change it live (it writes the
   file first and applies the change only if the write worked).
+* A satellite's acceptance report is applied by the primary in the order of that uplink's frames (inline in
+  `UplinkSession::read`, as `publish` is), so a card sent right after the report is judged against it.
+* A card the forwarder withheld for a reason that can pass is offered again at the next look; one that fails
+  `card_safe` is given up on for that card's lifetime and counted (`UplinkRelay::cards_withheld`, never its content).
 * A routed attach has always been sent a focus's tool calls in its transcript (the chat-redacted `session_turn*`
   frames). A card adds the full approval view, not the first sight of the command.
 

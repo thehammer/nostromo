@@ -820,6 +820,10 @@ pub struct DeviceApprove<'a> {
     pub card_digest: &'a str,
     /// When the device signed it.
     pub signed_at_ms: u64,
+    /// An Allow signed before this was signed before the gate last opened for
+    /// the device (or while its cards were withdrawn): refused as a changed
+    /// request, with no clock tolerance. 0: no limit. Not applied to a Deny.
+    pub not_before_ms: u64,
     pub decision: DeviceDecision,
     pub device_name: &'a str,
     pub device_kind: crate::ipc::devices::DeviceKind,
@@ -1883,6 +1887,9 @@ impl ApprovalBroker {
             // clock is behind is told so, not that the request changed.
             if req.signed_at_ms.saturating_add(DEVICE_SIGN_SKEW_MS) < wire.created_at_ms {
                 return Err(DeviceApproveResult::ClockSkew);
+            }
+            if req.decision == DeviceDecision::AllowOnce && req.signed_at_ms < req.not_before_ms {
+                return Err(DeviceApproveResult::RequestChanged);
             }
             if req.decision == DeviceDecision::AllowOnce {
                 if let Some(why) = super::device::deny_only_for(req.device_kind, wire) {

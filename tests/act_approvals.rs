@@ -854,8 +854,41 @@ async fn two_devices_race_and_exactly_one_answer_takes_effect() {
     other
         .state("the host accepting", |s| s.hosts == [HOST])
         .await;
+    // The second phone is attached for cards too: an Allow counts only for a
+    // card the device was offered.
+    other
+        .conn
+        .send(&ClientMsg::FocusList {
+            host: Some(HOST.into()),
+        })
+        .await;
+    other
+        .conn
+        .next_matching("the focus list", |m| {
+            matches!(m, ServerMsg::FocusListResp { .. })
+        })
+        .await;
+    other
+        .conn
+        .send(&ClientMsg::SessionAttach {
+            tag: TAG.into(),
+            host: Some(HOST.into()),
+            approval_cards: true,
+        })
+        .await;
+    other
+        .conn
+        .next_matching("the transcript snapshot", |m| {
+            matches!(m, ServerMsg::SessionTurns { .. })
+        })
+        .await;
     w.hold_bash("race", "ls").await;
     let card = w.next_card().await;
+    // Both phones hold the card before either answers, as real ones do.
+    other
+        .conn
+        .next_matching("the card on the second phone", |m| card_of(m).is_some())
+        .await;
     let first = w.approve_msg(&card, "allow_once");
     let second =
         Signer::new(&other_key, &other.id).approve(HOST, TAG, &card, "allow_once", w.now_ms());
@@ -1512,4 +1545,692 @@ async fn accepting_the_device_on_the_satellite_is_what_opens_the_gate() {
     let told = v.forward_approve(&card, "deny").await;
     assert_eq!(told.last(), Some(&(ActState::Answered, None)), "{told:?}");
     assert!(!v.held());
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// a refused signed answer stays refused (device-approvals-refused-replay-and-report-order)
+// ═════════════════════════════════════════════════════════════════════════════
+//
+// The rule: a device's Allow counts only if it was signed for a card the device
+// was entitled to hold AT THE TIME IT SIGNED, and is delivered while that is
+// still true; anything refused is refused for good. A signed frame is valid for
+// 60 s; the daemon remembers an action id for 10 minutes. So a frame that was
+// refused and is sent again (same action id, same proof) while the gate has
+// opened in between must be told what it was told the first time, and the held
+// request must stay pending.
+
+use nostromo::ipc::act::AcceptedDevice;
+use nostromo::ipc::device_sharing::SharingSetting;
+use nostromo::ipc::peer::SensitiveTags;
+
+/// The switch goes off while a card is on the phone: the gate frame says so.
+async fn switch_off(w: &mut World) {
+    w.disable_approvals();
+    w.phone
+        .conn
+        .next_matching("the gate closing", |m| {
+            approvals_gate_of(m) == Some(ApprovalsGate::SwitchedOff)
+        })
+        .await;
+}
+
+/// The switch comes back on: the card is sent again (same id, nonce and digest).
+async fn switch_on(w: &mut World, first: &DeviceApprovalCardWire) -> DeviceApprovalCardWire {
+    w.enable_approvals();
+    let again = w.next_card().await;
+    assert_eq!(again.card_id, first.card_id);
+    assert_eq!(again.nonce, first.nonce, "one live nonce per stall");
+    again
+}
+
+/// The held request is still pending and nothing reached the CLI.
+async fn assert_still_pending(w: &World, wire: &ApprovalRequestWire) {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        w.is_held(&wire.tool_use_id),
+        "the request is no longer held"
+    );
+    assert!(
+        w.cli_untouched(),
+        "the CLI was answered: {:?}",
+        cli_answers(&w.fake)
+    );
+}
+
+/// What the satellite's activity log and the tracing logs hold must not carry the
+/// held request's text.
+fn assert_no_text_logged(w: &World, text: &str) {
+    let raw = raw_log(&sat_log(&w.sat));
+    assert!(
+        !raw.contains(text),
+        "the activity log holds the command: {raw}"
+    );
+    assert!(
+        !captured_logs().contains(text),
+        "a log line holds the command"
+    );
+}
+
+#[tokio::test]
+async fn an_allow_refused_while_the_switch_was_off_is_refused_again_when_the_switch_is_back_on() {
+    let mut w = World::new().await;
+    w.enable_approvals();
+    w.attach_cards().await;
+    let wire = w.hold_bash("replay_off", "echo replay-off-text").await;
+    let card = w.next_card().await;
+
+    switch_off(&mut w).await;
+    let allow = w.approve_msg(&card, "allow_once");
+    assert_eq!(w.run(&allow).await, vec![refused(ActRefusal::ApprovalsOff)]);
+
+    switch_on(&mut w, &card).await;
+    // The SAME frame (same action id, same proof, inside its 60 s) again: the
+    // recorded refusal, the same reason as the first time. The tool does not run.
+    assert_eq!(
+        w.run(&allow).await,
+        vec![refused(ActRefusal::ApprovalsOff)],
+        "a replay is told the recorded refusal: approvals_off"
+    );
+    assert_still_pending(&w, &wire).await;
+    assert_no_text_logged(&w, "replay-off-text");
+}
+
+#[tokio::test]
+async fn a_deny_refused_while_the_switch_was_off_stays_refused_and_never_becomes_an_allow() {
+    let mut w = World::new().await;
+    w.enable_approvals();
+    w.attach_cards().await;
+    let wire = w.hold_bash("replay_deny", "echo replay-deny-text").await;
+    let card = w.next_card().await;
+
+    switch_off(&mut w).await;
+    let deny = w.approve_msg(&card, "deny");
+    assert_eq!(w.run(&deny).await, vec![refused(ActRefusal::ApprovalsOff)]);
+
+    switch_on(&mut w, &card).await;
+    assert_eq!(
+        w.run(&deny).await,
+        vec![refused(ActRefusal::ApprovalsOff)],
+        "a refused Deny is refused on replay too"
+    );
+    // Neither a Deny nor, above all, an Allow reached the CLI: still pending.
+    assert_still_pending(&w, &wire).await;
+}
+
+#[tokio::test]
+async fn a_replayed_deny_that_was_answered_is_told_so_and_the_cli_hears_one_deny_and_no_allow() {
+    let mut w = World::new().await;
+    w.enable_approvals();
+    w.attach_cards().await;
+    w.hold_bash("replay_deny_answered", "echo replay-deny-answered")
+        .await;
+    let card = w.next_card().await;
+    let deny = w.approve_msg(&card, "deny");
+    assert_eq!(
+        w.run(&deny).await,
+        vec![received(), answered(PHONE, "deny")]
+    );
+    Rig::wait_until("the CLI to be answered", || cli_answers(&w.fake).len() == 1).await;
+    assert_eq!(w.run(&deny).await, vec![answered(PHONE, "deny")]);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let answers = cli_answers(&w.fake);
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert_eq!(answers[0]["behavior"], "deny", "{answers:?}");
+}
+
+#[tokio::test]
+async fn an_allow_refused_while_the_focus_was_kept_is_refused_again_when_it_is_shared() {
+    let mut w = World::new().await;
+    w.enable_approvals();
+    let audit = w.sat.tmp.path().join("audit").join("sharing.jsonl");
+    replay_tags(&w.sat).configure_sharing(
+        SharingSetting {
+            share_sessions_with_devices: true,
+            ..SharingSetting::default()
+        },
+        w.sat.tmp.path().join("session-sharing.json"),
+        Arc::new(nostromo::terminal::audit::AuditLog::open(&audit).unwrap()),
+    );
+    w.attach_cards().await;
+    let wire = w.hold_bash("replay_kept", "echo replay-kept-text").await;
+    let card = w.next_card().await;
+
+    // "Keep on This Mac": the attach ends, the answer is closed.
+    replay_tags(&w.sat).keep_session(TAG).unwrap();
+    w.phone
+        .conn
+        .next_matching("the withdrawal", |m| {
+            matches!(m, ServerMsg::SessionAttachRefused { .. })
+        })
+        .await;
+    let allow = w.approve_msg(&card, "allow_once");
+    assert_eq!(w.run(&allow).await, vec![refused(ActRefusal::FocusClosed)]);
+
+    // "Share": the session is listed again, the phone looks again and is sent
+    // the card (the premise: the gate really is open).
+    replay_tags(&w.sat).share_session(TAG, "cody").unwrap();
+    wait_until_listed(&mut w).await;
+    w.attach_cards().await;
+    let again = w.next_card().await;
+    assert_eq!(again.card_id, card.card_id);
+
+    assert_eq!(
+        w.run(&allow).await,
+        vec![refused(ActRefusal::FocusClosed)],
+        "a replay is told the recorded refusal: focus_closed"
+    );
+    assert_still_pending(&w, &wire).await;
+    assert_no_text_logged(&w, "replay-kept-text");
+}
+
+fn replay_tags(sat: &Sat) -> SensitiveTags {
+    sat.session_mgr.lock().unwrap().sensitive_tags()
+}
+
+/// Wait until the primary lists the focus under its real tag (a shared one).
+async fn wait_until_listed(w: &mut World) {
+    let listed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            w.phone
+                .conn
+                .send(&ClientMsg::FocusList {
+                    host: Some(HOST.into()),
+                })
+                .await;
+            let m = w
+                .phone
+                .conn
+                .next_matching("the focus list", |m| {
+                    matches!(m, ServerMsg::FocusListResp { .. })
+                })
+                .await;
+            if let ServerMsg::FocusListResp { focuses, .. } = m {
+                if focuses.iter().any(|f| f.tag == TAG) {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await;
+    assert!(listed.is_ok(), "the shared focus was never listed again");
+}
+
+/// The Mac stops accepting the device and accepts it again; the satellite's own
+/// executor is what judges the frame (a primary that vouches for everyone).
+#[tokio::test]
+async fn an_allow_refused_as_not_accepted_on_the_satellite_is_refused_again_once_it_is_accepted_again(
+) {
+    let mut v = Vouched::new().await;
+    v.app.accept(&v.device, &v.key.key_id(), true).await;
+    let id = v.device.clone();
+    Rig::wait_until("the satellite to accept the device", || {
+        v.sat.server.device_accepted(&id).is_some()
+    })
+    .await;
+    v.attach("attach-replay");
+    let frame = v
+        .primary
+        .wait_for_reply("a card", "attach-replay", "session_approval_card")
+        .await;
+    let card: DeviceApprovalCardWire = serde_json::from_value(frame["card"].clone()).unwrap();
+    let allow =
+        Signer::new(&v.key, &v.device).approve(HOST, TAG, &card, "allow_once", real_now_ms());
+
+    // The acceptance is withdrawn on this Mac: refused.
+    v.app.accept(&v.device, &v.key.key_id(), false).await;
+    Rig::wait_until("the satellite to stop accepting the device", || {
+        v.sat.server.device_accepted(&id).is_none()
+    })
+    .await;
+    assert_eq!(
+        v.forward(&allow, 1).await,
+        vec![(ActState::Refused, Some(ActRefusal::NotAccepted))]
+    );
+
+    // Accepted again: the same frame is told the recorded refusal.
+    v.app.accept(&v.device, &v.key.key_id(), true).await;
+    Rig::wait_until("the satellite to accept the device again", || {
+        v.sat.server.device_accepted(&id).is_some()
+    })
+    .await;
+    assert_eq!(
+        v.forward(&allow, 2).await.last(),
+        Some(&(ActState::Refused, Some(ActRefusal::NotAccepted))),
+        "a replay is told the recorded refusal: not_accepted"
+    );
+    assert!(v.held(), "the prompt is still held for the Mac");
+    assert!(
+        cli_answers(&v.cli).is_empty() && !stdin_allows(&v.cli),
+        "nothing reached the CLI"
+    );
+}
+
+impl Vouched {
+    /// The primary forwards the already-signed `msg`; the satellite's answers to
+    /// it once `finals` of them are last words.
+    async fn forward(&self, msg: &ClientMsg, finals: usize) -> Vec<(ActState, Option<ActRefusal>)> {
+        let id = action_id_of(msg);
+        self.primary.send(&UplinkFrame::Act {
+            id: "forwarded".into(),
+            device_id: self.device.clone(),
+            msg: msg.clone(),
+        });
+        Rig::wait_until("the satellite's last word on the approve", || {
+            self.primary
+                .answers_to(&id)
+                .iter()
+                .filter(|o| is_final(o.0))
+                .count()
+                >= finals
+        })
+        .await;
+        self.primary.answers_to(&id)
+    }
+}
+
+/// The same withdrawal seen by the real primary: once it has applied the
+/// satellite's report it refuses the frame itself, and a refusal is final there
+/// too. (Fails today at the primary, not the executor: `primary.rs` forgets a
+/// frame it refused, so after the report accepting the device again the replay
+/// is forwarded and the satellite takes it.)
+#[tokio::test]
+async fn an_allow_refused_as_not_accepted_by_the_primary_is_refused_again_once_it_is_accepted_again(
+) {
+    let mut w = World::new().await;
+    w.enable_approvals();
+    w.attach_cards().await;
+    let wire = w
+        .hold_bash("replay_acceptance", "echo replay-acceptance")
+        .await;
+    let card = w.next_card().await;
+    let (device, key_id) = (w.phone.id.clone(), w.key.key_id());
+
+    w.app.accept(&device, &key_id, false).await;
+    Rig::wait_until("the primary to apply the report", || {
+        !w.primary.hub.host_accepts(HOST, &device)
+    })
+    .await;
+    let allow = w.approve_msg(&card, "allow_once");
+    assert_eq!(w.run(&allow).await, vec![refused(ActRefusal::NotAccepted)]);
+
+    w.app.accept(&device, &key_id, true).await;
+    Rig::wait_until("the primary to apply the report again", || {
+        w.primary.hub.host_accepts(HOST, &device)
+    })
+    .await;
+    assert_eq!(
+        w.run(&allow).await,
+        vec![refused(ActRefusal::NotAccepted)],
+        "a replay is told the recorded refusal: not_accepted"
+    );
+    assert_still_pending(&w, &wire).await;
+}
+
+#[tokio::test]
+async fn an_allow_signed_before_a_close_and_delivered_after_the_re_open_is_refused_request_changed()
+{
+    let mut w = World::new().await;
+    w.enable_approvals();
+    w.attach_cards().await;
+    let wire = w.hold_bash("replay_straddle", "echo replay-straddle").await;
+    let card = w.next_card().await;
+
+    // Signed while the card is on the screen and the gate is open.
+    let allow = w.approve_msg(&card, "allow_once");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The gate closes and opens again before the frame is delivered.
+    switch_off(&mut w).await;
+    switch_on(&mut w, &card).await;
+
+    let told = w.run(&allow).await;
+    assert_eq!(
+        told.last(),
+        Some(&refused(ActRefusal::RequestChanged)),
+        "{told:?}"
+    );
+    assert!(told.iter().all(|o| o.0 != ActState::Answered), "{told:?}");
+    assert_still_pending(&w, &wire).await;
+    // And it is final: the same frame again is told the same.
+    let again = w.run(&allow).await;
+    assert_eq!(
+        again.last(),
+        Some(&refused(ActRefusal::RequestChanged)),
+        "{again:?}"
+    );
+    assert_still_pending(&w, &wire).await;
+}
+
+#[tokio::test]
+async fn an_allow_signed_while_the_card_was_withdrawn_and_delivered_after_the_re_open_is_refused_request_changed(
+) {
+    let mut w = World::new().await;
+    w.enable_approvals();
+    w.attach_cards().await;
+    let wire = w
+        .hold_bash("replay_withdrawn", "echo replay-withdrawn")
+        .await;
+    let card = w.next_card().await;
+
+    switch_off(&mut w).await;
+    // The phone signs while the gate is closed (its own re-check is not a
+    // guarantee), and the frame is held back until the gate has re-opened.
+    let allow = w.approve_msg(&card, "allow_once");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    switch_on(&mut w, &card).await;
+
+    let told = w.run(&allow).await;
+    assert_eq!(
+        told.last(),
+        Some(&refused(ActRefusal::RequestChanged)),
+        "{told:?}"
+    );
+    assert!(told.iter().all(|o| o.0 != ActState::Answered), "{told:?}");
+    assert_still_pending(&w, &wire).await;
+}
+
+#[tokio::test]
+async fn a_legitimate_allow_signed_after_the_re_open_is_taken_though_an_earlier_one_was_refused() {
+    let mut w = World::new().await;
+    w.enable_approvals();
+    w.attach_cards().await;
+    let wire = w.hold_bash("replay_fresh", "echo replay-fresh").await;
+    let card = w.next_card().await;
+
+    switch_off(&mut w).await;
+    let stale = w.approve_msg(&card, "allow_once");
+    assert_eq!(w.run(&stale).await, vec![refused(ActRefusal::ApprovalsOff)]);
+    let again = switch_on(&mut w, &card).await;
+
+    // Signed after the card was sent again, as a new action: answered.
+    let fresh = w.approve_msg(&again, "allow_once");
+    assert_eq!(
+        w.run(&fresh).await,
+        vec![received(), answered(PHONE, "allow_once")]
+    );
+    Rig::wait_until("the CLI to be answered", || cli_answers(&w.fake).len() == 1).await;
+    assert_eq!(cli_answers(&w.fake)[0]["behavior"], "allow");
+    assert!(!w.is_held(&wire.tool_use_id));
+}
+
+#[tokio::test]
+async fn a_refused_frame_is_told_the_recorded_reason_at_59_seconds_and_at_61() {
+    // The proof is valid for 60 s; the satellite remembers the action for 10 min.
+    // Only the satellite's clock moves: the primary still sees the frame fresh, so
+    // what answers at 61 s is the satellite's record, not an expiry.
+    let mut w = World::new().await;
+    w.enable_approvals();
+    w.attach_cards().await;
+    let wire = w.hold_bash("replay_window", "echo replay-window").await;
+    let card = w.next_card().await;
+
+    switch_off(&mut w).await;
+    let allow = w.approve_msg(&card, "allow_once");
+    assert_eq!(w.run(&allow).await, vec![refused(ActRefusal::ApprovalsOff)]);
+    switch_on(&mut w, &card).await;
+
+    // The proof is 59 s old on the satellite's clock (the test's own elapsed time
+    // since it was signed is part of that), then 61 s old.
+    let signed_at = match &allow {
+        ClientMsg::DeviceActApprove { proof, .. } => proof.created_at_ms,
+        other => panic!("not an approve: {other:?}"),
+    };
+    let elapsed = real_now_ms().saturating_sub(signed_at);
+    assert!(elapsed < 20_000, "the test itself took {elapsed} ms");
+    w.sat
+        .server
+        .advance_act_clock(Duration::from_millis(59_000 - elapsed));
+    assert_eq!(
+        w.run(&allow).await,
+        vec![refused(ActRefusal::ApprovalsOff)],
+        "at 59 s: the recorded reason"
+    );
+    w.sat.server.advance_act_clock(Duration::from_secs(2));
+    assert_eq!(
+        w.run(&allow).await,
+        vec![refused(ActRefusal::ApprovalsOff)],
+        "at 61 s: the RECORDED reason (approvals_off), not expired"
+    );
+    assert_still_pending(&w, &wire).await;
+}
+
+#[tokio::test]
+async fn a_replay_of_an_answered_allow_still_reports_it_answered_after_the_proof_window() {
+    let mut w = World::new().await;
+    w.enable_approvals();
+    w.attach_cards().await;
+    w.hold_bash("replay_answered", "echo replay-answered").await;
+    let card = w.next_card().await;
+    let allow = w.approve_msg(&card, "allow_once");
+    assert_eq!(
+        w.run(&allow).await,
+        vec![received(), answered(PHONE, "allow_once")]
+    );
+    Rig::wait_until("the CLI to be answered", || cli_answers(&w.fake).len() == 1).await;
+    w.sat.server.advance_act_clock(Duration::from_secs(61));
+    assert_eq!(w.run(&allow).await, vec![answered(PHONE, "allow_once")]);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(cli_answers(&w.fake).len(), 1, "the CLI heard one answer");
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// the primary applies a satellite's frames in the order it sent them
+// ═════════════════════════════════════════════════════════════════════════════
+//
+// A satellite's `DeviceAcceptancesReport` is a `client` frame, handled
+// elsewhere; a card is a `reply` frame checked at once. "The report came first
+// on the same uplink" must mean the primary applied it first. A hand-written
+// satellite sends the report and the card back to back, and the other way round.
+
+struct Uplinked {
+    primary: Rig,
+    kobe: RawSat,
+    phone: Phone,
+    key: DeviceKey,
+    _admin: Conn,
+}
+
+async fn uplinked() -> Uplinked {
+    let primary = Rig::new().await;
+    let mut admin = primary.unix(vec![Topic::Devices], false).await;
+    let mut kobe = raw_sat(&primary, "kobe", Egress::Personal).await;
+    let meta: nostromo::ipc::protocol::FocusMeta = serde_json::from_value(json!({
+        "tag": TAG, "display_name": "d", "agent_name": "cody", "is_built_in": false,
+    }))
+    .unwrap();
+    kobe.send(&UplinkFrame::Publish {
+        msg: ServerMsg::FocusCreated {
+            meta,
+            host: Some("kobe".into()),
+        },
+    })
+    .await;
+    let mut phone = Phone::new(&primary, "Rivera iPhone").await;
+    let key = DeviceKey::new();
+    grant_act(&mut admin, &mut phone, &key).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    Uplinked {
+        primary,
+        kobe,
+        phone,
+        key,
+        _admin: admin,
+    }
+}
+
+impl RawSat {
+    /// Several frames in ONE write: the primary has the second in hand the
+    /// instant it has read the first, so nothing but its own ordering can make
+    /// the first take effect before the second is looked at.
+    async fn send_together(&mut self, frames: &[UplinkFrame]) {
+        for frame in frames {
+            self.ws
+                .feed(Message::Text(serde_json::to_string(frame).unwrap()))
+                .await
+                .expect("feed an uplink frame");
+        }
+        self.ws.flush().await.expect("flush the uplink frames");
+    }
+}
+
+impl Uplinked {
+    /// The satellite's report: it accepts the device, or accepts nobody.
+    fn report(&self, accepts: bool) -> UplinkFrame {
+        UplinkFrame::Client {
+            msg: ClientMsg::DeviceAcceptancesReport {
+                accepted: if accepts {
+                    vec![AcceptedDevice {
+                        device_id: self.phone.id.clone(),
+                        key_id: self.key.key_id(),
+                    }]
+                } else {
+                    vec![]
+                },
+            },
+        }
+    }
+
+    /// The phone attaches asking for cards; the id the primary routed it under.
+    async fn attach(&mut self) -> String {
+        self.phone
+            .conn
+            .send(&ClientMsg::SessionAttach {
+                tag: TAG.into(),
+                host: Some("kobe".into()),
+                approval_cards: true,
+            })
+            .await;
+        let request = self
+            .kobe
+            .next("the routed attach", |f| {
+                f["uplink"] == "request" && f["msg"]["type"] == "session_attach"
+            })
+            .await;
+        request["id"].as_str().unwrap().to_string()
+    }
+
+    /// An approval card for the focus, as that satellite would answer the attach.
+    fn card_reply(&self, id: &str) -> UplinkFrame {
+        let wire: ApprovalRequestWire = serde_json::from_value(json!({
+            "request_id": "r1", "tag": TAG, "tool_use_id": "t1", "agent": {"name": "Cody"},
+            "tool_name": "Bash", "display_name": "Bash", "tool_kind": "bash",
+            "input": {"command": "ls"},
+            "display": nostromo::approvals::display::ApprovalDisplay::build(
+                nostromo::approvals::request::ToolKind::Bash, &json!({"command": "ls"})),
+            "reason": {"kind": "other", "text": "r"},
+            "flags": {"default_to_no": false, "suppress_always_allow_rule": false,
+                      "requires_user_interaction": false, "classifier_approvable": false},
+            "options": ["allow_once", "deny"], "created_at_ms": 1, "deadline_at_ms": 2
+        }))
+        .unwrap();
+        UplinkFrame::Reply {
+            id: id.to_string(),
+            msg: ServerMsg::SessionApprovalCard {
+                tag: TAG.into(),
+                host: Some("kobe".into()),
+                card: nostromo::approvals::device::card_for(DeviceKind::Iphone, &wire),
+            },
+        }
+    }
+
+    fn reply_drops(&self) -> u64 {
+        self.primary
+            .hub
+            .router()
+            .drops
+            .reply
+            .load(Ordering::Relaxed)
+    }
+
+    fn accepted_by_primary(&self) -> bool {
+        self.primary.hub.host_accepts("kobe", &self.phone.id)
+    }
+}
+
+#[tokio::test]
+async fn a_card_sent_right_after_the_report_that_accepts_the_device_reaches_the_device() {
+    let mut u = uplinked().await;
+    let id = u.attach().await;
+    let drops_before = u.reply_drops();
+    // Repeated, each time starting from "the primary does not accept it": the
+    // card must not be able to win the race against the report in front of it.
+    for round in 0..12 {
+        if round > 0 {
+            u.kobe.send(&u.report(false)).await;
+            Rig::wait_until("the primary to apply the withdrawal", || {
+                !u.accepted_by_primary()
+            })
+            .await;
+        }
+        // Back to back on the one uplink: the report, then the card.
+        let (report, card) = (u.report(true), u.card_reply(&id));
+        u.kobe.send_together(&[report, card]).await;
+        within(
+            &mut u.phone.conn,
+            Duration::from_secs(5),
+            &format!("round {round}: the card the satellite sent right after its report"),
+            |m| card_of(m).is_some(),
+        )
+        .await;
+    }
+    assert_eq!(
+        u.reply_drops(),
+        drops_before,
+        "a card the device may have was counted as dropped"
+    );
+}
+
+#[tokio::test]
+async fn a_card_sent_right_after_the_report_that_withdraws_the_device_is_dropped_and_counted() {
+    let mut u = uplinked().await;
+    let id = u.attach().await;
+    u.kobe.send(&u.report(true)).await;
+    Rig::wait_until("the primary to accept the device", || {
+        u.accepted_by_primary()
+    })
+    .await;
+    for round in 0..8 {
+        let before = u.reply_drops();
+        // The report that withdraws the device, then the card: in that order.
+        let (report, card) = (u.report(false), u.card_reply(&id));
+        u.kobe.send_together(&[report, card]).await;
+        u.kobe.settle().await;
+        assert!(
+            !u.accepted_by_primary(),
+            "round {round}: the report was applied"
+        );
+        u.phone.conn.sync().await;
+        let frames = u.phone.conn.take_all();
+        assert!(
+            !frames.iter().any(|m| card_of(m).is_some()),
+            "round {round}: a card reached a device the satellite had just withdrawn: {frames:#?}"
+        );
+        assert_eq!(
+            u.reply_drops() - before,
+            1,
+            "round {round}: the card was counted as a real drop"
+        );
+        // Accept it again for the next round.
+        u.kobe.send(&u.report(true)).await;
+        Rig::wait_until("the primary to accept the device again", || {
+            u.accepted_by_primary()
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_card_for_a_device_the_satellite_never_accepted_is_dropped_and_counted() {
+    let mut u = uplinked().await;
+    let id = u.attach().await;
+    let before = u.reply_drops();
+    u.kobe.send(&u.card_reply(&id)).await;
+    u.kobe.settle().await;
+    u.phone.conn.sync().await;
+    let frames = u.phone.conn.take_all();
+    assert!(
+        !frames.iter().any(|m| card_of(m).is_some()),
+        "a card reached a device the satellite never accepted: {frames:#?}"
+    );
+    assert_eq!(u.reply_drops() - before, 1, "counted as a real drop");
 }
