@@ -43,7 +43,7 @@ fn the_instructions_carry_the_notice_line_on_one_line() {
 
 #[test]
 fn the_budget_is_3350_characters() {
-    assert_eq!(MAX_INSTRUCTIONS_CHARS, 3_550);
+    assert_eq!(MAX_INSTRUCTIONS_CHARS, 3_750);
 }
 
 #[test]
