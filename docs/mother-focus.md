@@ -175,7 +175,7 @@ name, a session id, a plan path, a reason or a URL.
 | `subscription_dropped` | `focus`, `reason` (the words of `job_notice_dropped`, and `stale`: an item restored after a restart that no read confirmed, or whose meeting or subscription changed; `invalid`: an item restored from the store that is not what this daemon wrote, or fails a check against the read and the configuration: see "A restart") |
 | `subscription_refused` | `focus`, `refused` (a count): a fact failed its placeholder's check, nothing was sent |
 | `subscriptions_loaded` | `count` (subscriptions in force), `rejected` (entries refused): written for every load the daemon applies |
-| `peer_message_observed` | `focus` (the receiver), `from_focus?` (absent when the sender is outside), `began_turn`, `sender_turn?` (`user`, `event`, `peer`, `other`, `none`), `bytes`, `hops`; only with `observe_peer_messages` |
+| `peer_message_observed` | `focus?` (the receiver), `from_focus?` (absent when the sender is outside), `sender` (`focus`, `outside` or `unverified`), `unpublishable?` (true when a tag failed the tag rule and is left out), `began_turn`, `sender_turn?` (`user`, `event`, `peer`, `other`, `none`), `bytes`, `hops`; only with `observe_peer_messages` |
 | `peer_loop_suspected` | `focuses` (sorted tags), `messages` (hosted messages among them inside their spans), `window_s` (900) |
 | `peer_loop_cleared` | `focus`, `reason`: `user_turn` or `quiet` |
 | `mother_notice_settings_changed` | `scope` (`focus`/`global`), `focus?`, `mode?`, `enabled?` |
@@ -530,15 +530,24 @@ host (a terminal `claude`, a Mother job worker, Desktop, cloud): traffic to thos
 
 **Identity.** The sender is a focus only when the message's kernel-verified `verifiedPeerPid` equals the
 pid of a `claude` child this daemon spawned and still runs. Anything else (no pid, a pid the daemon did
-not spawn, a session that exited, a relay) is *outside*: counted, never named. The wrapper's `from`,
+not spawn, a session that exited, a relay) is *outside*: counted, never named. The audit line's `sender`
+says which: `focus`, `outside` (a verified pid that is no hosted session: normal), or `unverified` (the line
+had no usable pid at all). The first `unverified` message of a daemon run logs one fixed sentence ("peer
+message without a verified sender pid: senders will be counted as outside", no pid, tag or text), so an
+operator sees when identification is blind. The wrapper's `from`,
 `from-name`, `from-session`, the name, the socket and the body are never read for identity. A pid can be
 reused: this is provenance, not authentication.
 
 **The event.** `peer.received`, source `peer`, subject `peer://<to>/<from>` (or `peer://<to>/~outside`), not
 waking, no content. Facts: `to`, `from` (absent when outside), `outside`, `bytes` (length of the message
 text), `hops` (the sender-reported hop chain length, display only), `began_turn`, `sender_turn` (absent when
-outside: the kind of turn the sender was last heard in). Its id is the CLI's `msg_id` when it is a uuid, so
-the same message read twice is one observation. Nobody claims `peer://`, so only observers see it.
+outside: the kind of turn the sender was last heard in). The event carries no id. A repeat (the same
+`msg_id` to the same focus) is counted once by the ledger's own bounded memory (1024 `(to, msg_id)` pairs,
+in memory only), so the hub's shared repeat memory is never spent on peer messages. A tag must pass the
+codebase's tag rule (`is_tag_like`: non-empty, bounded, alphanumerics and `: . _ -`, so `teri:fred` is
+fine); every such character is safe in the subject, whose separator `/` and `~outside` marker the rule
+excludes. A message whose tag fails it gets no event, but is still audited (without the tag, with
+`unpublishable: true`) and counted. Nobody claims `peer://`, so only observers see it.
 
 **The loop rule.** A *hosted message* has a focus as sender. A focus's *unattended span* runs from the later
 of 15 minutes ago and its last user turn. A focus is *engaged* when, inside its span, it received at least 6
@@ -546,7 +555,8 @@ hosted messages and sent at least 6. Engaged focuses with a hosted message betwe
 linked; a connected group of two or more (a pair or a ring) is a *suspected loop*. It is audited once
 (`peer_loop_suspected`) and logged once (tags and counts); the group's focuses are flagged until they are no
 longer engaged, then `peer_loop_cleared` (`user_turn` when a user turn in that focus ended it, `quiet`
-otherwise, checked every second). Outside messages never make a focus engaged. Nothing is written to any
+otherwise, checked every second). A user turn in focus A clears A only: its partner B stays flagged until
+B's own window passes. A focus with nothing inside the window keeps no ledger state. Outside messages never make a focus engaged. Nothing is written to any
 session, queued, shown or sent.
 
 **The CLI's own guards stay.** The receiving CLI already limits each sender (token bucket, duplicate
@@ -712,7 +722,7 @@ origin. Never a title or a focus name. Like the Details toggle it is a view acti
 ### Logging
 
 Peer observation logs one line when a suspected loop trips (tags and counts) and one warning per run if a
-focus tag cannot be part of a subject; never an id, a pid, a socket, a name or any text.
+focus tag cannot be part of a subject, and one info line per run for the first `unverified` message; never an id, a pid, a socket, a name or any text.
 
 Nothing in the notice path logs or audits a title, a reason, a question, a PR URL, a focus name or a
 session id; a test drives a job with canary values through wake, hold and drop at TRACE level and scans

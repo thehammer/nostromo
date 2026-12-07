@@ -531,9 +531,13 @@ apply). A sender is a focus only by exact verified pid; a relay, a subprocess of
 that exited reads as outside, and pids can be reused (provenance, not authentication). `hops` and `msg_id` are
 sender-reported; a sender that reuses a `msg_id` hides its own repeat from the audit (the subject holds the
 sender, so it cannot hide another focus's message). Counters and loop flags are in memory: a restart forgets
-them, and the hub's repeat memory holds 4096 ids. The CLI's refusals and holds (`[Cross-session delivery
+them. Peer events carry no id and a repeat is dropped by the peer ledger's own 1024-entry memory, so the hub's
+4096-id repeat memory is not spent on them. The CLI's refusals and holds (`[Cross-session delivery
 notice]`) are not observed. A suspected loop is audited and logged only: nothing is shown in the app and no
 session is told (O1). A peer message sent from a notice turn is not counted toward Jonesy's loop guard (O2).
+A coordinator and one worker exchanging six messages each way within fifteen minutes is flagged as a
+suspected loop (a false positive by design; the alert is an audit line and a log line only). Engagement is per
+focus, not per pair.
 
 Tried on a host (Kobe): job notices through Jonesy, the relay as a source, the authored-PR list as
 an observer, and auto-tell for a job's PR. Not yet tried on a host: Perri's queue refreshing from
