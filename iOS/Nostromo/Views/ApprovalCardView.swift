@@ -37,7 +37,7 @@ struct ApprovalCardView: View {
     let model: ApprovalCardModel
     @ObservedObject var actions: HostedChatActions
     /// The stall is no longer waiting: the card only shows what this phone's answer came to.
-    var readOnly = false
+    let readOnly: Bool
 
     @Environment(\.approvalVisibleArea) private var visibleArea
     @State private var readGate = ReadToEndGate()
@@ -48,9 +48,10 @@ struct ApprovalCardView: View {
     @State private var tick = 0
     @AccessibilityFocusState private var focusedLine: Int?
 
-    init(model: ApprovalCardModel, actions: HostedChatActions) {
+    init(model: ApprovalCardModel, actions: HostedChatActions, readOnly: Bool = false) {
         self.model = model
         self.actions = actions
+        self.readOnly = readOnly
         // Known before the first layout, so the first geometry event is never for an unknown card.
         var gate = ReadToEndGate()
         gate.cardAppeared(digest: model.localDigest, at: .now)
