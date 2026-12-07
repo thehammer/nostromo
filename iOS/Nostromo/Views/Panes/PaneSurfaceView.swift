@@ -408,18 +408,7 @@ struct PaneSurfaceView: View {
     }
 
     private func jsonString(_ value: Any) -> String {
-        if let s = value as? String { return s }
-        if let b = value as? Bool   { return b ? "true" : "false" }
-        if let i = value as? Int    { return "\(i)" }
-        if let d = value as? Double { return "\(d)" }
-        if let arr = value as? [Any] {
-            return "[\(arr.map { jsonString($0) }.joined(separator: ", "))]"
-        }
-        if let dict = value as? [String: Any] {
-            let pairs = dict.map { "\($0.key): \(jsonString($0.value))" }.joined(separator: ", ")
-            return "{\(pairs)}"
-        }
-        return "\(value)"
+        PaneJSONText.string(for: value)
     }
 }
 
