@@ -151,12 +151,14 @@ struct ContentView: View {
             QueueTab()
                 .tag(Tab.queue)
                 .tabItem { Label("Queue", systemImage: "tray.full") }
-                .badge(activeJobCount)
+                .badge(TabBadges.queue(rows: store.mergedQueue(primaryName: HostNames.primary)))
 
             PerriTab()
                 .tag(Tab.perri)
                 .tabItem { Label("Perri", systemImage: "checkmark.seal") }
-                .badge(store.perriQueue.count)
+                .badge(TabBadges.perri(
+                    primaryQueue: store.showsPrimary(primaryName: HostNames.primary) ? store.perriQueue : nil,
+                    sections: store.perriSections(primaryName: HostNames.primary)))
 
             FredTab()
                 .tag(Tab.fred)
@@ -251,12 +253,6 @@ struct ContentView: View {
         if store.decisionStore.claimAnswer(requestId: requestId, record: record) {
             store.answerDecision(requestId: requestId, choiceId: choiceId)
         }
-    }
-
-    private var activeJobCount: Int {
-        store.motherJobs.filter {
-            ["running", "queued", "ready", "awaiting"].contains($0.state)
-        }.count
     }
 
     private var readOnlyDecisions: Bool { !store.canMutate }

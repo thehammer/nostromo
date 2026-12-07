@@ -91,6 +91,9 @@ public final class WebSocketClient: ObservableObject {
     @Published public private(set) var connected: Bool = false
     /// Why the client is (not) connected. Only `.notPaired` means the pairing is gone.
     @Published public private(set) var state: ConnectionState = .connecting
+    /// The app ended the link on purpose and is remaking it inside the `ReconnectGrace` window: the
+    /// screen should not look disconnected (no dimming, no banner).
+    @Published public private(set) var isReconnectingQuietly: Bool = false
     /// `Welcome.features` from the server: `"ws"`, `"pair"`, `"hosts"`, ...
     @Published public private(set) var serverFeatures: Set<String> = []
     /// The last `seq` seen per topic: what the next Subscribe asks to resume from.
@@ -114,6 +117,16 @@ public final class WebSocketClient: ObservableObject {
     private let maxBackoff: TimeInterval
     private let pingInterval: TimeInterval
     private let handshakeTimeout: TimeInterval
+    private let now: () -> Date
+    private let sleep: @Sendable (TimeInterval) async -> Void
+
+    private var grace = ReconnectGrace()
+    /// Set when the app cancelled the channel itself: the end of that connection is not a failure.
+    private var droppedOnPurpose = false
+    /// The backoff wait, which `retryNow()` cancels to wake the loop.
+    private var backoffWait: Task<Void, Never>?
+    /// `retryNow()` arrived while an attempt was running: the next wait is skipped.
+    private var retryPending = false
 
     private var runTask: Task<Void, Never>?
     private var channel: WebSocketChannel?
@@ -127,7 +140,11 @@ public final class WebSocketClient: ObservableObject {
     public init(host: String, port: UInt16 = 47101, credential: DeviceCredential,
                 probe: LocalNetworkProbing = NWLocalNetworkProbe(),
                 initialBackoff: TimeInterval = 1, maxBackoff: TimeInterval = 30,
-                pingInterval: TimeInterval = 20, handshakeTimeout: TimeInterval = 10) {
+                pingInterval: TimeInterval = 20, handshakeTimeout: TimeInterval = 10,
+                now: @escaping () -> Date = Date.init,
+                sleep: @escaping @Sendable (TimeInterval) async -> Void = { seconds in
+                    try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                }) {
         self.host = host
         self.port = port
         self.credential = credential
@@ -136,6 +153,8 @@ public final class WebSocketClient: ObservableObject {
         self.maxBackoff = maxBackoff
         self.pingInterval = pingInterval
         self.handshakeTimeout = handshakeTimeout
+        self.now = now
+        self.sleep = sleep
     }
 
     // MARK: - Lifecycle
@@ -150,9 +169,13 @@ public final class WebSocketClient: ObservableObject {
     public func stop() {
         runTask?.cancel()
         runTask = nil
+        backoffWait?.cancel()
+        backoffWait = nil
         channel?.cancel()
         channel = nil
         connected = false
+        grace.connected()
+        setQuiet(false)
     }
 
     // MARK: - Foreground and refresh
@@ -163,7 +186,7 @@ public final class WebSocketClient: ObservableObject {
     /// meantime is replayed (or a `gap` says it cannot be). A short absence changes nothing.
     public func foreground(backgroundedFor: TimeInterval, threshold: TimeInterval = 10) {
         guard runTask != nil, connected, backgroundedFor >= threshold else { return }
-        channel?.cancel()
+        dropOnPurpose()
     }
 
     /// Forget the numbers seen so far without touching the connection: the next Subscribe asks for
@@ -175,11 +198,32 @@ public final class WebSocketClient: ObservableObject {
     }
 
     /// Start over without `resume`: the next connection is a fresh subscribe (retained snapshots,
-    /// no replay). What a `gap`'s "pull to refresh" does.
+    /// no replay). What the missed-updates banner's Refresh does.
     public func refreshNow() {
         seqTracker.reset()
         guard runTask != nil else { return }
-        channel?.cancel()
+        dropOnPurpose()
+    }
+
+    /// Try now: attempt a connection at once instead of waiting out the backoff. The answer is
+    /// published as classified (no grace). A stopped client (after `.notPaired`) does nothing: a
+    /// revoked device must not hammer the daemon.
+    public func retryNow() {
+        guard runTask != nil, !connected else { return }
+        grace.userRetry(at: now())
+        setQuiet(false)
+        setState(.connecting)
+        if let backoffWait { backoffWait.cancel() } else { retryPending = true }
+    }
+
+    /// End a live channel the app chose to end: published as connecting, remade at once.
+    private func dropOnPurpose() {
+        guard let channel else { return }
+        grace.deliberateDrop(at: now())
+        droppedOnPurpose = true
+        setQuiet(true)
+        setState(.connecting)
+        channel.cancel()
     }
 
     // MARK: - Send
@@ -222,17 +266,43 @@ public final class WebSocketClient: ObservableObject {
             connected = false
             channel = nil
 
+            if droppedOnPurpose {
+                // We cancelled it ourselves: not a failure, no probe, no wait.
+                droppedOnPurpose = false
+                backoff = initialBackoff
+                continue
+            }
+            if outcome.wasConnected { grace.connected(); setQuiet(false) }
+
             let failure = await probe.refine(outcome.failure, host: host, port: port)
+            if Task.isCancelled { return }
             let next = failure.state
-            setState(next)
+            var stayedQuiet = false
+            switch grace.attemptFailed(state: next, at: now()) {
+            case .publish(let published):
+                setQuiet(false)
+                setState(published)
+            case .stayConnecting:
+                stayedQuiet = true
+                setState(.connecting)
+            }
             if case .notPaired = next {
                 // The server said this device is not paired. Do not reconnect.
                 runTask = nil
                 return
             }
             if outcome.wasConnected { backoff = initialBackoff }
-            try? await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000))
-            backoff = min(backoff * 2, maxBackoff)
+            if stayedQuiet { backoff = initialBackoff }
+            if retryPending {
+                retryPending = false
+                backoff = initialBackoff
+                continue
+            }
+            let wait = Task { [sleep, backoff] in await sleep(backoff) }
+            backoffWait = wait
+            await wait.value
+            backoffWait = nil
+            if wait.isCancelled { backoff = initialBackoff } else { backoff = min(backoff * 2, maxBackoff) }
         }
     }
 
@@ -309,6 +379,8 @@ public final class WebSocketClient: ObservableObject {
                     }
                 }
                 connected = true
+                grace.connected()
+                setQuiet(false)
                 setState(.connected)
                 pinger = startPinging(channel)
             }
@@ -336,6 +408,10 @@ public final class WebSocketClient: ObservableObject {
                 }
             }
         }
+    }
+
+    private func setQuiet(_ quiet: Bool) {
+        if isReconnectingQuietly != quiet { isReconnectingQuietly = quiet }
     }
 
     private func setState(_ new: ConnectionState) {
