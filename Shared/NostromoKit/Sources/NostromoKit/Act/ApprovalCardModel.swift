@@ -93,7 +93,18 @@ public struct ApprovalCardModel: Equatable {
     /// The header names the SIGNED tool (`tool_name` is in the digest; `display_name` is not, so on a
     /// plain connection it could say "Read" above a Bash command).
     public var header: String {
-        ActCopy.approvalHeader(agent: card.agentName, host: host, tool: card.toolName)
+        ActCopy.approvalHeader(agent: Self.token(card.agentName), host: host, tool: Self.token(card.toolName))
+    }
+
+    /// The sentence of the Face ID sheet that confirms one Allow: the same names, the same tokens.
+    public var faceIDReason: String {
+        ActCopy.allowReason(agent: Self.token(card.agentName), tool: Self.token(card.toolName), host: host)
+    }
+
+    /// A name from the card with every hidden character as its visible token, so a real U+202C (or
+    /// any other control) in it cannot end the left-to-right override that wraps the header.
+    private static func token(_ name: String) -> String {
+        ApprovalDisplayModel.contextText(name, keepingLineFeeds: false)
     }
 
     /// The header as drawn (forced left to right).

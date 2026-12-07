@@ -55,6 +55,61 @@ final class ApprovalBidiTests: XCTestCase {
         XCTAssertEqual(shown, "\u{202D}" + inner + "\u{202C}", what, file: file, line: line)
     }
 
+    // MARK: - Names from the card cannot end the override
+
+    /// A name that carries the three scalars that close a bidi run (POP DIRECTIONAL FORMATTING,
+    /// RIGHT-TO-LEFT OVERRIDE, POP DIRECTIONAL ISOLATE), the way a hostile agent or tool could.
+    private func hostileNamesModel() throws -> (ApprovalCardModel, agent: String, tool: String) {
+        let agent = "co\u{202C}dy\u{202E}x\u{2069}"
+        let tool = "Ba\u{202C}sh\u{202E}\u{2069}"
+        var card = try ApprovalCardFixtures.card("plain-bash")
+        card["agent"] = ["name": agent]
+        card["tool_name"] = tool
+        return (try ApprovalCardFixtures.model(try ApprovalCardFixtures.consistent(card)), agent, tool)
+    }
+
+    private func count(of scalar: Unicode.Scalar, in text: String) -> Int {
+        text.unicodeScalars.filter { $0 == scalar }.count
+    }
+
+    func testBidiControlsInTheAgentAndToolNameNeverReachTheHeaderOrTheFaceIDSentenceRaw() throws {
+        let (model, agent, tool) = try hostileNamesModel()
+        XCTAssertEqual(model.card.agentName, agent, "the fixture really carries the raw scalars")
+        XCTAssertEqual(model.card.toolName, tool)
+
+        for scalar in ["\u{202C}", "\u{202E}", "\u{2069}"].map({ $0.unicodeScalars.first! }) {
+            XCTAssertEqual(count(of: scalar, in: model.header), 0, "header: no raw U+\(String(scalar.value, radix: 16))")
+            XCTAssertEqual(count(of: scalar, in: model.faceIDReason), 0,
+                           "Face ID sentence: no raw U+\(String(scalar.value, radix: 16))")
+        }
+
+        // The shown header: ONE override in, ONE pop out, both added by ApprovalBidi.
+        let shown = model.shownHeader
+        XCTAssertEqual(count(of: "\u{202C}", in: shown), 1, "only the closing pop ApprovalBidi adds")
+        XCTAssertTrue(shown.hasSuffix(pdf), "and it is the last scalar")
+        XCTAssertEqual(count(of: "\u{202D}", in: shown), 1, "only the opening override ApprovalBidi adds")
+        XCTAssertTrue(shown.hasPrefix(lro), "and it is the first scalar")
+        XCTAssertEqual(count(of: "\u{202E}", in: shown), 0)
+        XCTAssertEqual(count(of: "\u{2069}", in: shown), 0)
+        assertForced(shown, inner: model.header, "shown header")
+    }
+
+    func testTheHiddenCharactersOfANameAreShownAsTheirTokensInsteadInTheHeaderAndFaceIDSentence() throws {
+        let (model, agent, tool) = try hostileNamesModel()
+        let agentShown = ApprovalDisplayModel.contextText(agent, keepingLineFeeds: false)
+        let toolShown = ApprovalDisplayModel.contextText(tool, keepingLineFeeds: false)
+
+        XCTAssertEqual(model.header, "\(agentShown) on kobe wants to run \(toolShown)")
+        XCTAssertEqual(model.faceIDReason, "Allow \(agentShown) to run \(toolShown) on kobe")
+        for cp: UInt32 in [0x202C, 0x202E, 0x2069] {
+            let token = ApprovalDisplayModel.canonicalToken(forCodePoint: cp)
+            XCTAssertTrue(model.header.contains(token), "header shows \(token)")
+            XCTAssertTrue(model.faceIDReason.contains(token), "Face ID sentence shows \(token)")
+        }
+        XCTAssertTrue(model.header.contains("co") && model.header.contains("dy") && model.header.contains("Ba"),
+                      "the visible letters stay")
+    }
+
     // MARK: - What a view is handed
 
     func testEveryRiskyLineIsHandedToTheViewForcedLeftToRight() throws {

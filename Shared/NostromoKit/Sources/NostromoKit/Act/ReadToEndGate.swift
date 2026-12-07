@@ -74,6 +74,13 @@ public struct ReadToEndGate: Equatable {
         endVisibleSince = nil
     }
 
+    /// The card can no longer be seen (the app left the foreground, the card's view went away): a
+    /// second that was not yet up is dropped, so after the return Allow needs a full fresh second
+    /// of the end being visible. A second already up still counts, as in `endLeftScreen`.
+    public mutating func visibilityInterrupted(at now: ContinuousClock.Instant) {
+        if let digest { endLeftScreen(digest: digest, at: now) }
+    }
+
     /// The last page of the paged reader was shown (at `now`).
     public mutating func lastPageShown(digest: String, at now: ContinuousClock.Instant) {
         endBecameVisible(digest: digest, at: now)

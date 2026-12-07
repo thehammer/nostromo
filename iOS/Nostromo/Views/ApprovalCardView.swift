@@ -40,6 +40,7 @@ struct ApprovalCardView: View {
     let readOnly: Bool
 
     @Environment(\.approvalVisibleArea) private var visibleArea
+    @Environment(\.scenePhase) private var scenePhase
     @State private var readGate = ReadToEndGate()
     @State private var markerFrame = CGRect.null
     @State private var boxFrame = CGRect.null
@@ -64,6 +65,12 @@ struct ApprovalCardView: View {
         }
         .environment(\.layoutDirection, .leftToRight)
         .onChange(of: visibleArea) { _, _ in endMoved() }
+        // The one-second read does not run in the background: leaving the foreground (or the card's
+        // view going away) drops a second that was not up; coming back re-reads where the end is.
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { endMoved() } else { readGate.visibilityInterrupted(at: .now) }
+        }
+        .onDisappear { readGate.visibilityInterrupted(at: .now) }
         .task(id: model.localDigest) {
             readGate.cardAppeared(digest: model.localDigest, at: .now)
             try? await Task.sleep(for: ReadToEndGate.fallbackAfter + .milliseconds(50))

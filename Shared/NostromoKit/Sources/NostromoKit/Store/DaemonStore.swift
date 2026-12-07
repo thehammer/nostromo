@@ -1203,8 +1203,9 @@ extension DaemonStore {
         created.keepsCard = { [weak actions] cardId in actions?.keepsCard(cardId: cardId) == true }
         actions.onApprovalProgress = { [weak created] in created?.pruneEndedCards() }
         actions.approvalSource = { [weak created] in
-            (created?.approvalCards ?? [], created?.approvalsGate ?? .unknown)
+            (created?.waitingApprovalCards ?? [], created?.approvalsGate ?? .unknown)
         }
+        actions.approvalStallEnd = { [weak created] cardId in created?.stallEnd(forCard: cardId) }
         let link = Publishers.CombineLatest($connected, $hostRoster)
             .sink { [weak created] connected, roster in
                 created?.update(connected: connected, hostPresent: roster.records[host]?.connected == true)
