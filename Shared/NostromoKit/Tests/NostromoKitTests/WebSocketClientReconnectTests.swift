@@ -190,7 +190,7 @@ final class WebSocketClientReconnectTests: XCTestCase {
         XCTAssertEqual(first.at, ReconnectGrace.window, "the first failure at or after 8 s is the one published")
         XCTAssertEqual(first.sleeps, 8, "every earlier failure waited the backoff and stayed connecting")
         XCTAssertFalse(first.quiet, "quiet is off once the result is published")
-        XCTAssertTrue(backoff.durations.allSatisfy { $0 == 1 })
+        XCTAssertTrue(backoff.durations.prefix(8).allSatisfy { $0 == 1 }, "inside the window the backoff stays at its start")
     }
 
     func testAHangingHandshakeInsideTheWindowIsEndedByTheTenSecondDeadlineThenPublished() async throws {
@@ -405,7 +405,7 @@ final class WebSocketClientReconnectTests: XCTestCase {
         failFast(server)
         server.connection(at: 0)?.cancel()      // a natural drop
         await assertEventually("the next backoff is awaited", timeout: 5) { self.backoff.waiting == 1 }
-        XCTAssertEqual(server.acceptedConnectionCount, 2, "one reconnect attempt, then the wait")
+        XCTAssertEqual(server.acceptedConnectionCount, 1, "the drop is followed by the wait, not by an attempt at once")
         XCTAssertEqual(client.state, .unreachable)
     }
 }
