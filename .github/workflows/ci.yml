@@ -13,7 +13,7 @@ on:
       only:
         description: >-
           Which jobs to run. all = every job; rust = Build & Lint (and its three parts); python = Python
-          tooling tests; swift = Mac app + NostromoKit + iOS simulator build and
+          tooling tests (its Linux and macOS-only parts and the aggregate); swift = Mac app + NostromoKit + iOS simulator build and
           hosted tests; mac = Swift tests (Mac app); kit = Swift tests (NostromoKit);
           ios = iOS simulator build and hosted tests (L5).
         type: choice
@@ -35,17 +35,18 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  # Decides which job groups below can be skipped, with four outputs:
+  # Decides which job groups below can be skipped, with five outputs:
   #   mac:  the Mac app shards (and the `Swift tests (Mac app)` aggregate);
   #   kit:  `Swift tests (NostromoKit)`;
   #   ios:  `iOS simulator build`;
-  #   code: the Rust jobs (fmt, clippy, tests) and `Python tooling tests`.
+  #   code: the Rust jobs (fmt, clippy, tests) and `Python tooling tests (Linux)`;
+  #   pymac: `Python tooling tests (macOS-only set)`, the only Python job on a macOS runner.
   # A group is skipped only on a pull request whose every changed path is
   # provably irrelevant to it (see scripts/ci_changes.py: default-run, short
   # allow-lists, per-group app-area rules). Push and dispatch events always run
   # everything, so the post-merge run on `main` is the safety net for a wrong
   # skip. The job always succeeds, so it never blocks a merge by itself; if the
-  # classification fails for any reason all four outputs are `true` and
+  # classification fails for any reason all five outputs are `true` and
   # everything runs.
   changes:
     name: ${{ github.event_name == 'workflow_dispatch' && 'Detect changed paths (dispatch)' || 'Detect changed paths' }}
@@ -57,6 +58,7 @@ jobs:
       kit: ${{ steps.classify.outputs.kit }}
       ios: ${{ steps.classify.outputs.ios }}
       code: ${{ steps.classify.outputs.code }}
+      pymac: ${{ steps.classify.outputs.pymac }}
 
     steps:
       # The pull_request checkout is the merge commit of the PR head into the
@@ -78,6 +80,7 @@ jobs:
           kit=true
           ios=true
           code=true
+          pymac=true
           if [ "$EVENT_NAME" = pull_request ] && git rev-parse --verify --quiet 'HEAD^2' >/dev/null; then
             # --no-renames lists both sides of a rename; -z keeps odd filenames unquoted.
             # Each output is taken only from an exact `<name>=false` line, so any other
@@ -87,6 +90,7 @@ jobs:
               printf '%s\n' "$out" | grep -qx 'kit=false' && kit=false
               printf '%s\n' "$out" | grep -qx 'ios=false' && ios=false
               printf '%s\n' "$out" | grep -qx 'code=false' && code=false
+              printf '%s\n' "$out" | grep -qx 'pymac=false' && pymac=false
             fi
           fi
           # shellcheck disable=SC2129 # one line per output keeps each name greppable
@@ -94,10 +98,12 @@ jobs:
           echo "kit=$kit" >> "$GITHUB_OUTPUT"
           echo "ios=$ios" >> "$GITHUB_OUTPUT"
           echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "pymac=$pymac" >> "$GITHUB_OUTPUT"
           echo "Mac shards needed: $mac"
           echo "NostromoKit tests needed: $kit"
           echo "iOS build needed: $ios"
           echo "Rust and Python jobs needed: $code"
+          echo "Python macOS-only set needed: $pymac"
           git diff --no-renames --name-only 'HEAD^1' HEAD 2>/dev/null | head -50 || true
 
   # ---------------------------------------------------------------------------
@@ -117,7 +123,7 @@ jobs:
   # every target (lib, bins, tests; the repo has no examples or benches) and
   # `cargo nextest run` compiles and links the lib, the bins and every test binary.
   #
-  # Docs-only gate. The three parts and `Python tooling tests` are gated by the
+  # Docs-only gate. The three parts and `Python tooling tests (Linux)` are gated by the
   # `code` output of the `changes` job exactly the way the Swift jobs are gated by
   # `swift` (see "Shared decisions" below): step-level `if:`, no job-level `if:`,
   # `runs-on` switched to Linux when every step is skipped, check names unchanged.
@@ -275,66 +281,125 @@ jobs:
           echo "rust-fmt=$FMT rust-clippy=$CLIPPY rust-test=$TEST"
           [ "$FMT" = success ] && [ "$CLIPPY" = success ] && [ "$TEST" = success ]
 
-  python-tooling:
+  # ---------------------------------------------------------------------------
+  # Python tooling tests: two parts and an aggregate.
+  #
+  # The suites used to run as one job on macos-26 for every PR that was not docs-only, which
+  # held a scarce macOS runner for Rust-only PRs. Only a small, EXPLICIT set of tests needs macOS
+  # (Mach-O/codesign/lipo/csrutil, the macOS install recipes, BSD `ps` and macOS awk): they are
+  # registered in tests/python_platforms.py (`MACOS_ONLY`, a reason per key). The split:
+  #   * `python-tooling-linux`: every suite MINUS the registered tests, on ubuntu-24.04
+  #     (the `python-test-linux` make target), gated by `code`;
+  #   * `python-tooling-macos`: ONLY the registered tests, on macos-26 (the `python-test-macos-only`
+  #     make target), gated by `pymac` (scripts/ci_changes.py), which is false for a PR that cannot
+  #     affect them;
+  #   * `python-tooling`: the aggregate, which keeps the required check name `Python tooling tests`
+  #     (like `Build & Lint`), so branch protection needs no change.
+  # Nothing is skipped to make Linux pass: a registered test is EXCLUDED from the Linux run by
+  # scripts/python_test_select.py, never run-and-skipped, because a skipped test is a vacuously
+  # passing test, which is the exact bug class this suite exists to catch. Both parts run
+  # scripts/ci_python_skips.py on their own log, and the allowlist of three skips stays strict.
+  # tests/ci_policy/test_python_platforms.py fails when a test that names a macOS tool is not
+  # registered or explained. Pushes to `main` and dispatches set every output `true`, so the
+  # macOS-only set runs on every `main` push and the bulk runs on Linux; the macOS job does not
+  # re-run the bulk.
+  # ---------------------------------------------------------------------------
+  python-tooling-linux:
     needs: changes
     if: github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","python"]'), inputs.only)
-    name: ${{ github.event_name == 'workflow_dispatch' && 'Python tooling tests (dispatch)' || 'Python tooling tests' }}
-    # macOS, not ubuntu. The suite includes `ShellScriptSyntaxTests` (needs bash
-    # and shellcheck), `ShellScriptCpuGuardDeadPidTests` (exercises the driver's
-    # `ps -o time=` guard, whose output format differs between BSD and GNU ps)
-    # and source-scanning policy tests over the Swift tree. On ubuntu those would
-    # either fail for environmental reasons or — worse — *skip*, and a skipped
-    # test is a vacuously passing test, which is the exact bug class this suite
-    # exists to catch.
-    # Pinned to macos-26 like the Swift jobs, not macos-latest: a runner-image rollover
-    # shows up as a diff here, not as an unexplained red.
-    runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-26' || 'ubuntu-24.04' }}
-    # A newer push to a PR supersedes this job: cancel it instead of letting it hold a macOS
-    # slot for a stale head. Per event, like the Swift jobs, and only pull_request runs are
+    name: ${{ github.event_name == 'workflow_dispatch' && 'Python tooling tests (Linux) (dispatch)' || 'Python tooling tests (Linux)' }}
+    # Pinned, not ubuntu-latest: a moving image broke the PTY tests on 2026-11-16; bump on purpose, after the tests tolerate it.
+    runs-on: ubuntu-24.04
+    # A newer push to a PR supersedes this job. Per event, and only pull_request runs are
     # cancelled: a main push or a dispatch run is never cancelled by another run.
     concurrency:
-      group: python-tooling-${{ github.event_name }}-${{ github.ref }}
+      group: python-tooling-linux-${{ github.event_name }}-${{ github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Install shellcheck
+      # A pinned release, not apt: the version is the one brew installs on the macOS runner
+      # (0.11.0), so the shell-syntax tests judge the same rules on both. The sha256 was computed
+      # from the release asset in the RWX sandbox.
+      - name: Install pinned shellcheck
         if: needs.changes.outputs.code == 'true'
-        run: brew install shellcheck
+        run: |
+          set -euo pipefail
+          url=https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz
+          dir=$(mktemp -d)
+          curl -sSfL -o "$dir/shellcheck.tar.xz" "$url"
+          echo "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198  $dir/shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf "$dir/shellcheck.tar.xz" -C "$dir"
+          mkdir -p "$HOME/.local/bin"
+          cp "$dir/shellcheck-v0.11.0/shellcheck" "$HOME/.local/bin/shellcheck"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      # Every dependency the suite needs is installed above, so a skip here means
-      # the suite quietly stopped checking something. If a skip ever becomes
-      # legitimate, add it to an explicit allowlist in this step rather than
-      # relaxing the check.
-      #
-      # The pattern matches how unittest *reports* a skip — the per-test
-      # `... skipped 'reason'` suffix and the `(skipped=N)` summary count — and
-      # deliberately not the bare word. Five tests in the doctor suite are named
-      # things like `test_blank_lines_are_skipped` because skipping a malformed
-      # log line is the behaviour under test, so `grep -i skipped` matches them
-      # and fails the job every single run. A guard that cannot pass is as
-      # useless as a criterion that cannot fail, which is the defect this whole
-      # PR is about; grepping for the report, not the word, is the fix.
-      - name: Python tooling tests
+      - name: Tool versions
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          python3 --version; bash --version | head -1; shellcheck --version; awk -W version 2>&1 | head -1 || true; ps --version || true
+
+      - name: Python tooling tests (Linux)
         if: needs.changes.outputs.code == 'true'
         run: |
           set -o pipefail
-          make python-test 2>&1 | tee /tmp/pytests.txt
-          # The explicit allowlist the note above asks for. These tests compare the vendored
-          # Mother contract with a live Mother checkout, which the runner does not have (the
-          # comparison runs locally and as an advisory gate: see the docstring in tests/mother_contract/test_contract_fixtures.py).
-          # They skip by design on CI; the vendored-copy-versus-manifest tests still run.
-          allow='^test_vendored_copy_matches_mothers_origin_main \(test_contract_fixtures\.UpstreamDriftTests\.test_vendored_copy_matches_mothers_origin_main\) \.\.\. skipped|^test_mothers_contract_check_script_accepts_every_vendored_fixture \(test_contract_fixtures\.MothersOwnCheckerTests\.test_mothers_contract_check_script_accepts_every_vendored_fixture\) \.\.\. skipped|^test_every_broker_message_conforms_to_mothers_contract_check \(test_fake_mother_broker\.ContractTest\.test_every_broker_message_conforms_to_mothers_contract_check\) \.\.\. skipped'
-          reported=$(grep -E '\.\.\. skipped' /tmp/pytests.txt || true)
-          unexpected=$(printf '%s\n' "$reported" | grep -v '^$' | grep -vE "$allow" || true)
-          n_allowed=$(printf '%s\n' "$reported" | grep -cE "$allow" || true)
-          n_summary=$( (grep -oE '\(skipped=[0-9]+\)' /tmp/pytests.txt || true) | (grep -oE '[0-9]+' || true) | awk '{s+=$1} END {print s+0}')
-          if [ -n "$unexpected" ] || [ "$n_summary" -ne "$n_allowed" ]; then
-            echo "$unexpected"
-            echo "::error::a test was skipped that is not on the allowlist (allowed skips reported: $n_allowed, summary count: $n_summary) — see the note in .github/workflows/ci.yml"
-            exit 1
-          fi
+          make python-test-linux 2>&1 | tee /tmp/pytests.txt
+          python3 scripts/ci_python_skips.py --log /tmp/pytests.txt
+
+  python-tooling-macos:
+    needs: changes
+    if: github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","python"]'), inputs.only)
+    name: ${{ github.event_name == 'workflow_dispatch' && 'Python tooling tests (macOS-only set) (dispatch)' || 'Python tooling tests (macOS-only set)' }}
+    # Pinned to macos-26 like the Swift jobs, not macos-latest: a runner-image rollover shows up
+    # as a diff here, not as an unexplained red. The runner follows `pymac`, like the Swift jobs
+    # follow their gates: when every step is skipped the job runs on Linux. No job-level `if:` on
+    # the classifier: a job-level skip posts its check under the raw `name:` expression.
+    runs-on: ${{ needs.changes.outputs.pymac == 'true' && 'macos-26' || 'ubuntu-24.04' }}
+    concurrency:
+      group: python-tooling-macos-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # operator_pin's shellcheck test is the only one that needs it on macOS.
+      - name: Install shellcheck
+        if: needs.changes.outputs.pymac == 'true'
+        run: brew install shellcheck
+
+      - name: Tool versions
+        if: needs.changes.outputs.pymac == 'true'
+        run: |
+          python3 --version; bash --version | head -1; shellcheck --version; awk -W version 2>&1 | head -1 || true; ps --version || true
+
+      - name: Python tooling tests (macOS-only set)
+        if: needs.changes.outputs.pymac == 'true'
+        run: |
+          set -o pipefail
+          make python-test-macos-only 2>&1 | tee /tmp/pytests.txt
+          python3 scripts/ci_python_skips.py --log /tmp/pytests.txt
+
+  # The required status check `Python tooling tests`. Its name is the same as before the split, so
+  # branch protection needs no change. `always()` makes it run (and fail) when a part failed or was
+  # cancelled instead of being skipped, and a skipped required check counts as passing: do not
+  # weaken the `success` tests below.
+  python-tooling:
+    needs: [python-tooling-linux, python-tooling-macos]
+    if: always() && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","python"]'), inputs.only))
+    name: ${{ github.event_name == 'workflow_dispatch' && 'Python tooling tests (dispatch)' || 'Python tooling tests' }}
+    # Pinned, not ubuntu-latest: a moving image broke the PTY tests on 2026-11-16; bump on purpose, after the tests tolerate it.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - name: Both Python parts must have succeeded
+        env:
+          LINUX: ${{ needs.python-tooling-linux.result }}
+          MACOS: ${{ needs.python-tooling-macos.result }}
+        run: |
+          echo "python-tooling-linux=$LINUX python-tooling-macos=$MACOS"
+          [ "$LINUX" = success ] && [ "$MACOS" = success ]
 
   # ---------------------------------------------------------------------------
   # Swift tests. Before these jobs existed, nothing on GitHub ran a single Swift
@@ -367,8 +432,9 @@ jobs:
   #     these jobs ("not acquired by Runner of type hosted") and then failed.
   #     Check names and step gates are unchanged; still no job-level `if:` on
   #     the classifier. tests/ci_policy/test_swift_runner_choice.py guards this.
-  #     `Python tooling tests` (macos-26) uses the same switch on `outputs.code`,
-  #     the Rust parts keep ubuntu-24.04. `Build & Lint` is never gated.
+  #     `Python tooling tests (macOS-only set)` (macos-26) uses the same switch on `outputs.pymac`;
+  #     the Rust parts and `Python tooling tests (Linux)` keep ubuntu-24.04. `Build & Lint` and
+  #     `Python tooling tests` (the aggregates) are never gated.
   #   * `macos-26` + an explicitly selected Xcode, same pins as
   #     macos-launch-smoke.yml, so a runner-image rollover shows up as a diff
   #     here rather than as an unexplained red.

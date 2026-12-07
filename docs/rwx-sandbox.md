@@ -26,7 +26,7 @@ Run these from the worktree root. Give each tool call a 10-minute timeout.
 | Full suite, exactly as CI runs it | `rwx sandbox exec -- cargo nextest run --no-fail-fast`, then `rwx sandbox exec -- cargo test --doc` (nextest skips doc tests); install nextest first, see below |
 | Full suite under libtest (slower, same tests) | `rwx sandbox exec -- cargo test` |
 | Clippy, exactly as CI runs it | `rwx sandbox exec -- cargo clippy --all-targets -- -D warnings` |
-| Python tooling | `rwx sandbox exec -- make python-test` (see §5 for how Linux differs from CI) |
+| Python tooling | `rwx sandbox exec -- make python-test-linux` (see §5 for the split) |
 | List sandboxes | `rwx sandbox list` |
 | Rebuild from scratch | `rwx sandbox reset --wait` |
 | Stop (frees the vCPUs) | `rwx sandbox stop` (check `rwx sandbox list` afterwards; if it still says `active`, run `stop` again) |
@@ -87,7 +87,7 @@ RWX runs Linux only. These need macOS, Xcode or CryptoKit and run elsewhere:
 
 See [`docs/ci.md`](ci.md) for how they run (a remote dispatch section is being added there; until then, the PR's CI).
 
-**`make python-test` on Linux.** The suite passed in the sandbox on 2026-10-16: 1098 tests in 9 suites, 0 failures, 0 skips. CI still runs it on macOS on purpose (BSD `ps`, shellcheck and Swift-source policy tests; see the `python-tooling` comment in `.github/workflows/ci.yml`), and that job is authoritative. A green run here does not replace it.
+**Python tooling on Linux.** PR checks run `make python-test-linux` on ubuntu-24.04: every suite minus an explicit registry of macOS-only tests (`tests/python_platforms.py`; about 62 tests, run on macOS by `make python-test-macos-only`). Excluded tests are never run-and-skipped. See "Python tooling on Linux and the macOS-only set" in [ci.md](ci.md). In the sandbox, install the pinned shellcheck 0.11.0 first (the image has 0.9; see the `Install pinned shellcheck` step in `.github/workflows/ci.yml`) and `python3-yaml` if `.mother/crew.yml` parsing has no ruby, then run `rwx sandbox exec -- make python-test-linux` with `CI=true`; the plain `make python-test` still works but runs the macOS-only tests too, which fail or skip on Linux.
 
 ## 6. `cargo fmt`
 

@@ -32,9 +32,9 @@ check can actually fail, in the spirit of `tests/transcript_load`'s
 `UniversalVacuityTests` / `VacuityTestActuallyBitesTests` pattern and
 `tests/ios_policy`'s per-check bites tests.
 
-This suite must never report a skip — the CI job (`.github/workflows/ci.yml`,
-`python-tooling`) greps its output for `... skipped` / `(skipped=` and fails
-the build if it finds either. `SuiteNeverSkipsTests` below is a second, local
+This suite must never report a skip — the PR checks (`python-tooling-linux` and
+`python-tooling-macos` in `.github/workflows/ci.yml`) read their output with
+scripts/ci_python_skips.py and fail if a skip is reported that is not allowlisted. `SuiteNeverSkipsTests` below is a second, local
 guard against the same mistake, ported from `tests/ios_policy`.
 
 Run with:
@@ -429,36 +429,52 @@ def check_single_job_builds_and_launches(text):
     return violations
 
 
+def _job_body(text, key):
+    m = re.search(
+        r'^  %s:\s*\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\s*$|\Z)' % re.escape(key),
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
+    return None if m is None else m.group("body")
+
+
+def _runs_on_of(body):
+    m = re.search(r'^\s*runs-on:[ \t]*(.*?)[ \t]*$', body, re.MULTILINE)
+    return None if m is None else m.group(1)
+
+
 def check_ci_yml_core_jobs_present(text):
     """`ci.yml`'s pre-existing jobs are untouched by this feature: `build`
-    (on `ubuntu-24.04`) and `python-tooling` (on `macos-26`) are both
-    still defined. Guards against someone "fixing" this feature by editing
-    the wrong workflow file.
+    (on `ubuntu-24.04`) and the three Python jobs are still defined. Guards
+    against someone "fixing" this feature by editing the wrong workflow file.
 
-    `python-tooling`'s `runs-on` may be the classifier switch
-    (`${{ needs.changes.outputs.code == 'true' && 'macos-26' || 'ubuntu-24.04' }}`),
-    so what is required is that `macos-26` appears in its `runs-on` (and
-    `macos-latest` does not), not that the line is the bare literal.
+    The Python tooling tests are split into `python-tooling-linux` and
+    `python-tooling` (the aggregate, which keeps the required check name),
+    both on `ubuntu-24.04`, and `python-tooling-macos`, the only one on a
+    macOS runner. Its `runs-on` may be the classifier switch
+    (`${{ needs.changes.outputs.pymac == 'true' && 'macos-26' || 'ubuntu-24.04' }}`),
+    so what is required is that `macos-26` appears in it (and `macos-latest`
+    does not), not that the line is the bare literal.
     tests/ci_policy/test_swift_runner_choice.py holds the exact expression.
     """
     violations = []
     if not re.search(r'^\s*build:\s*$', text, re.MULTILINE):
         violations.append("no `build:` job found")
-    python_job = re.search(
-        r'^  python-tooling:\s*\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\s*$|\Z)',
-        text,
-        re.MULTILINE | re.DOTALL,
-    )
-    if python_job is None:
-        violations.append("no `python-tooling:` job found")
     if "runs-on: ubuntu-24.04" not in text:
         violations.append("no job runs on `ubuntu-24.04` (expected for `build`)")
-    if python_job is not None:
-        runs_on = re.search(r'^\s*runs-on:[ \t]*(.*?)[ \t]*$', python_job.group("body"), re.MULTILINE)
-        if runs_on is None or "macos-26" not in runs_on.group(1):
-            violations.append("`python-tooling` does not run on `macos-26` (its `runs-on` must contain it)")
-        elif "macos-latest" in runs_on.group(1):
-            violations.append("`python-tooling` floats on `macos-latest`; pin `macos-26`")
+    for key in ("python-tooling", "python-tooling-linux", "python-tooling-macos"):
+        body = _job_body(text, key)
+        if body is None:
+            violations.append("no `%s:` job found" % key)
+            continue
+        runs_on = _runs_on_of(body)
+        if key == "python-tooling-macos":
+            if runs_on is None or "macos-26" not in runs_on:
+                violations.append("`%s` does not run on `macos-26` (its `runs-on` must contain it)" % key)
+            elif "macos-latest" in runs_on:
+                violations.append("`%s` floats on `macos-latest`; pin `macos-26`" % key)
+        elif runs_on != "ubuntu-24.04":
+            violations.append("`%s` must run on `ubuntu-24.04` (no macOS slot), not %r" % (key, runs_on))
     return violations
 
 
@@ -757,94 +773,78 @@ class SingleJobBuildsAndLaunchesTests(unittest.TestCase):
         self.assertEqual(check_single_job_builds_and_launches(text), [])
 
 
+GOOD_PYTHON_JOBS = (
+    "  python-tooling-linux:\n"
+    "    runs-on: ubuntu-24.04\n"
+    "  python-tooling-macos:\n"
+    "    needs: changes\n"
+    "    runs-on: ${{ needs.changes.outputs.pymac == 'true' && 'macos-26' || 'ubuntu-24.04' }}\n"
+    "  python-tooling:\n"
+    "    runs-on: ubuntu-24.04\n"
+)
+BUILD_JOB = "jobs:\n  build:\n    runs-on: ubuntu-24.04\n"
+
+
 class CiYmlCoreJobsPresentTests(unittest.TestCase):
+    def test_passes_with_build_and_the_three_python_jobs(self):
+        self.assertEqual(check_ci_yml_core_jobs_present(BUILD_JOB + GOOD_PYTHON_JOBS), [])
+
     def test_bites_when_python_tooling_job_is_removed(self):
-        text = (
-            "jobs:\n"
-            "  build:\n"
-            "    runs-on: ubuntu-24.04\n"
-        )
-        violations = check_ci_yml_core_jobs_present(text)
+        violations = check_ci_yml_core_jobs_present(BUILD_JOB)
         self.assertTrue(any("python-tooling" in v for v in violations), violations)
 
+    def test_bites_when_each_python_job_is_removed(self):
+        for key in ("python-tooling", "python-tooling-linux", "python-tooling-macos"):
+            text = BUILD_JOB + GOOD_PYTHON_JOBS.replace("  %s:\n" % key, "  %s-renamed:\n" % key)
+            with self.subTest(job=key):
+                self.assertTrue(
+                    any("`%s:`" % key in v for v in check_ci_yml_core_jobs_present(text)))
+
     def test_bites_when_build_job_runner_changes(self):
-        text = (
-            "jobs:\n"
-            "  build:\n"
-            "    runs-on: macos-26\n"
-            "  python-tooling:\n"
-            "    runs-on: macos-26\n"
-        )
+        text = BUILD_JOB.replace("ubuntu-24.04", "macos-26") + GOOD_PYTHON_JOBS.replace("ubuntu-24.04", "macos-26")
         violations = check_ci_yml_core_jobs_present(text)
         self.assertTrue(any("ubuntu-24.04" in v for v in violations), violations)
 
-    def test_bites_when_python_tooling_floats_on_macos_latest(self):
-        text = (
-            "jobs:\n"
-            "  build:\n"
-            "    runs-on: ubuntu-24.04\n"
-            "  python-tooling:\n"
-            "    runs-on: macos-latest\n"
-        )
+    def test_bites_when_the_macos_part_floats_on_macos_latest(self):
+        text = BUILD_JOB + GOOD_PYTHON_JOBS.replace(
+            "${{ needs.changes.outputs.pymac == 'true' && 'macos-26' || 'ubuntu-24.04' }}", "macos-latest")
         violations = check_ci_yml_core_jobs_present(text)
         self.assertTrue(any("macos-26" in v for v in violations), violations)
 
-    def test_passes_when_both_jobs_present_with_original_runners(self):
-        text = (
-            "jobs:\n"
-            "  build:\n"
-            "    runs-on: ubuntu-24.04\n"
-            "  python-tooling:\n"
-            "    runs-on: macos-26\n"
-        )
+    def test_passes_when_the_macos_part_picks_macos_26_with_the_classifier_switch(self):
+        # GOOD_PYTHON_JOBS already uses the switch; the bare literal is accepted too.
+        text = BUILD_JOB + GOOD_PYTHON_JOBS.replace(
+            "${{ needs.changes.outputs.pymac == 'true' && 'macos-26' || 'ubuntu-24.04' }}", "macos-26")
         self.assertEqual(check_ci_yml_core_jobs_present(text), [])
 
-    def test_passes_when_python_tooling_picks_macos_26_with_the_classifier_switch(self):
-        text = (
-            "jobs:\n"
-            "  build:\n"
-            "    runs-on: ubuntu-24.04\n"
-            "  python-tooling:\n"
-            "    needs: changes\n"
-            "    runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-26' || 'ubuntu-24.04' }}\n"
-        )
-        self.assertEqual(check_ci_yml_core_jobs_present(text), [])
-
-    def test_bites_when_python_tooling_switch_no_longer_names_macos_26(self):
-        text = (
-            "jobs:\n"
-            "  build:\n"
-            "    runs-on: ubuntu-24.04\n"
-            "  python-tooling:\n"
-            "    runs-on: ${{ needs.changes.outputs.code == 'true' && 'ubuntu-24.04' || 'ubuntu-24.04' }}\n"
-        )
+    def test_bites_when_the_macos_switch_no_longer_names_macos_26(self):
+        text = BUILD_JOB + GOOD_PYTHON_JOBS.replace("'macos-26'", "'ubuntu-24.04'")
         violations = check_ci_yml_core_jobs_present(text)
         self.assertTrue(any("macos-26" in v for v in violations), violations)
 
-    def test_bites_when_python_tooling_switch_floats_on_macos_latest(self):
-        text = (
-            "jobs:\n"
-            "  build:\n"
-            "    runs-on: ubuntu-24.04\n"
-            "  python-tooling:\n"
-            "    runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-24.04' }}\n"
-        )
+    def test_bites_when_the_macos_switch_floats_on_macos_latest(self):
+        text = BUILD_JOB + GOOD_PYTHON_JOBS.replace("'macos-26'", "'macos-latest'")
         violations = check_ci_yml_core_jobs_present(text)
         self.assertTrue(any("macos-26" in v for v in violations), violations)
 
     def test_bites_when_macos_26_is_only_used_by_some_other_job(self):
-        # The old check accepted a macos-26 anywhere in the file; it must be python-tooling's.
+        # macos-26 anywhere in the file is not enough: it must be the macOS part's.
         text = (
-            "jobs:\n"
-            "  build:\n"
-            "    runs-on: ubuntu-24.04\n"
-            "  swift:\n"
-            "    runs-on: macos-26\n"
-            "  python-tooling:\n"
-            "    runs-on: ubuntu-24.04\n"
+            BUILD_JOB
+            + "  swift:\n    runs-on: macos-26\n"
+            + GOOD_PYTHON_JOBS.replace(
+                "${{ needs.changes.outputs.pymac == 'true' && 'macos-26' || 'ubuntu-24.04' }}", "ubuntu-24.04")
         )
         violations = check_ci_yml_core_jobs_present(text)
-        self.assertTrue(any("python-tooling" in v and "macos-26" in v for v in violations), violations)
+        self.assertTrue(any("python-tooling-macos" in v and "macos-26" in v for v in violations), violations)
+
+    def test_bites_when_the_linux_part_or_the_aggregate_moves_to_macos(self):
+        for key in ("python-tooling-linux", "python-tooling"):
+            text = BUILD_JOB + re.sub(
+                r"(  %s:\n    runs-on: )ubuntu-24.04" % re.escape(key), r"\1macos-26", GOOD_PYTHON_JOBS)
+            with self.subTest(job=key):
+                self.assertNotEqual(text, BUILD_JOB + GOOD_PYTHON_JOBS)
+                self.assertTrue(any("`%s`" % key in v for v in check_ci_yml_core_jobs_present(text)))
 
 
 # ---------------------------------------------------------------------------

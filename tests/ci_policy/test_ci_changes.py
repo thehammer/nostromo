@@ -99,6 +99,10 @@ def ios_needed(paths):
     return _mod().ios_jobs_needed(list(paths))
 
 
+def pymac_needed(paths):
+    return _mod().pymac_jobs_needed(list(paths))
+
+
 def run_cli(stdin_bytes):
     return subprocess.run(
         [sys.executable, CI_CHANGES_PATH],
@@ -177,12 +181,13 @@ class DefaultRunTests(unittest.TestCase):
         # tests/ios_policy/*.py is a Python suite path: no Swift group reads it, so only `ios` is on,
         # with or without that file.
         self.assertEqual(
-            result.stdout.splitlines(), [b"mac=false", b"kit=false", b"ios=true", b"code=true"]
+            result.stdout.splitlines(),
+            [b"mac=false", b"kit=false", b"ios=true", b"code=true", b"pymac=false"],
         )
         without_python = run_cli(nul(*[p for p in parts if not p.endswith(".py")]))
         self.assertEqual(
             without_python.stdout.splitlines(),
-            [b"mac=false", b"kit=false", b"ios=true", b"code=true"],
+            [b"mac=false", b"kit=false", b"ios=true", b"code=true", b"pymac=false"],
         )
 
     def test_shared_kit_source_runs_swift(self):
@@ -784,12 +789,12 @@ class FixtureAndSuiteClassifierTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.verdicts(path), (True, True, True))
 
-    def test_the_cli_prints_four_lines_for_pr_662_and_a_typical_ios_pr(self):
+    def test_the_cli_prints_five_lines_for_pr_662_and_a_typical_ios_pr(self):
         out = run_cli(nul(*PR_662_PATHS)).stdout.decode().splitlines()
-        self.assertEqual(out, ["mac=true", "kit=false", "ios=false", "code=true"])
+        self.assertEqual(out, ["mac=true", "kit=false", "ios=false", "code=true", "pymac=false"])
         ios = ["iOS/Nostromo/Views/X.swift", "iOS/Nostromo.xcodeproj/project.pbxproj", "tests/ios_policy/test_x.py"]
         out = run_cli(nul(*ios)).stdout.decode().splitlines()
-        self.assertEqual(out, ["mac=false", "kit=false", "ios=true", "code=true"])
+        self.assertEqual(out, ["mac=false", "kit=false", "ios=true", "code=true", "pymac=false"])
 
 
 class GroupGateTableTests(unittest.TestCase):
@@ -862,8 +867,204 @@ class GroupGateTableTests(unittest.TestCase):
             with self.subTest(row=row):
                 out = run_cli(nul(*paths)).stdout.decode().splitlines()
                 want = ["%s=%s" % (n, "true" if v else "false")
-                        for n, v in zip(("mac", "kit", "ios", "code"), (mac, kit, ios, code))]
+                        for n, v in zip(("mac", "kit", "ios", "code", "pymac"),
+                                        (mac, kit, ios, code, pymac_needed(paths)))]
                 self.assertEqual(out, want)
+
+
+# Changed-path lists of three merged pull requests, as `gh pr view <n> --json files` lists them
+# (hardcoded: the test never reads git or GitHub).
+# #664 feat(daemon): device approvals, signed Allow once / Deny from an accepted Act phone. It touches the
+# README, so the macOS-only Python job does run for it as filed; PR_664_WITHOUT_README is the same change
+# without that one path.
+PR_664_PATHS = [
+    "README.md",
+    "docs/device-approvals.md",
+    "macOS/Nostromo/Data/DeviceAdminModel.swift",
+    "macOS/NostromoTests/DeviceActivityViewModelTests.swift",
+    "src/approvals/audit.rs",
+    "src/approvals/broker.rs",
+    "src/approvals/device.rs",
+    "src/approvals/device_rules.rs",
+    "src/approvals/device_rules_tests.rs",
+    "src/approvals/display.rs",
+    "src/approvals/mod.rs",
+    "src/approvals/wire.rs",
+    "src/bin/nostromd.rs",
+    "src/config.rs",
+    "src/config/edit.rs",
+    "src/ipc/act/activity_log.rs",
+    "src/ipc/act/attach_view.rs",
+    "src/ipc/act/executor.rs",
+    "src/ipc/act/executor_approve_tests.rs",
+    "src/ipc/act/executor_tests.rs",
+    "src/ipc/act/mod.rs",
+    "src/ipc/act/primary.rs",
+    "src/ipc/act/primary_tests.rs",
+    "src/ipc/act/rules.rs",
+    "src/ipc/chat_safe.rs",
+    "src/ipc/device_approvals.rs",
+    "src/ipc/device_hub.rs",
+    "src/ipc/mod.rs",
+    "src/ipc/peer.rs",
+    "src/ipc/protocol.rs",
+    "src/ipc/router.rs",
+    "src/ipc/server.rs",
+    "src/ipc/uplink.rs",
+    "src/ipc/uplink_gate_tests.rs",
+    "src/ipc/uplink_redact.rs",
+    "src/ipc/ws.rs",
+    "tests/act_approvals.rs",
+    "tests/act_approvals_golden.rs",
+    "tests/act_questions.rs",
+    "tests/act_send.rs",
+    "tests/act_wire_golden.rs",
+    "tests/approval_cards_privacy.rs",
+    "tests/approvals_device_answer.rs",
+    "tests/approvals_unreadable.rs",
+    "tests/chat_wire_golden.rs",
+    "tests/fixtures/act/activity-vocabulary.json",
+    "tests/fixtures/act/approval-card-digest-bash-extras.json",
+    "tests/fixtures/act/approval-card-digest-edit.json",
+    "tests/fixtures/act/approval-card-digest-heredoc.json",
+    "tests/fixtures/act/approval-card-digest-non-ascii.json",
+    "tests/fixtures/act/approval-card-digest-plain-bash.json",
+    "tests/fixtures/act/approval-card-digest-rlo.json",
+    "tests/fixtures/act/approval-card-digest-text-omitted.json",
+    "tests/fixtures/act/approve-signed-bytes.json",
+    "tests/fixtures/act/client-device-act-approve.json",
+    "tests/fixtures/act/client-device-approvals-set.json",
+    "tests/fixtures/act/server-approval-resolved-by-device.json",
+    "tests/fixtures/act/server-device-act-result-approve.json",
+    "tests/fixtures/act/server-device-approvals-state.json",
+    "tests/fixtures/act/server-session-approval-card.json",
+    "tests/fixtures/act/server-session-device-gate-approvals.json",
+    "tests/ipc_peer_gating.rs",
+    "tests/ipc_session_bridge.rs",
+    "tests/ipc_ws_transport.rs",
+    "tests/merged_turns_wire.rs",
+    "tests/phi_single_resolution.rs",
+    "tests/satellite_primary.rs",
+    "tests/session_host_integration.rs",
+    "tests/session_queue_wire.rs",
+    "tests/session_sharing_privacy.rs",
+    "tests/support/act_world.rs",
+    "tests/support/approvals_helpers.rs",
+    "tests/support/fake_claude_perm.py",
+    "tests/terminal_follow.rs",
+    "tests/tokyo_device_sharing.rs",
+    "tests/uplink_chat.rs",
+    "tests/uplink_egress.rs",
+    "tests/uplink_roundtrip.rs",
+]
+PR_664_WITHOUT_README = [p for p in PR_664_PATHS if p != "README.md"]
+# #666 ci: the Python tooling tests split into a Linux part and a macOS-only part (this very change).
+PR_666_PATHS = [
+    "docs/ci.md",
+    "scripts/ci_changes.py",
+    "scripts/ci_remote.py",
+    "tests/ci_policy/test_changes_job_classify_step.py",
+    "tests/ci_policy/test_ci_changes.py",
+    "tests/ci_remote/test_ci_remote.py",
+]
+
+
+def pymac_gate_rows():
+    """(name, changed paths, pymac, code). Rows listing several single-path alternatives are
+    expanded by the test, so each path is also judged alone."""
+    T, F = True, False
+    return [
+        ("docs only", ["docs/ci.md"], F, F),
+        ("rust source and rust test", ["src/lib.rs", "tests/foo.rs"], F, T),
+        ("PR 664 without its README change", PR_664_WITHOUT_README, F, T),
+        ("PR 664 as filed (the README keeps the macOS-only job on)", PR_664_PATHS, T, T),
+        ("PR 662 (Mac app, its tests, the project and fixtures)", PR_662_PATHS, F, T),
+        ("iOS source and an ios_policy test",
+         ["iOS/Nostromo/X.swift", "tests/ios_policy/test_x.py"], F, T),
+        ("Shared kit source", ["Shared/NostromoKit/Sources/X.swift"], F, T),
+        ("an unregistered Python suite", ["tests/ci_policy/test_ci_changes.py"], F, T),
+        ("operator_pin, a registered suite", ["tests/operator_pin/test_operator_pin.py"], T, T),
+        ("restart_guard, a registered suite", ["tests/restart_guard/test_restart_guard.py"], T, T),
+        ("transcript_load, a registered suite", ["tests/transcript_load/x.py"], T, T),
+        ("the registry itself", ["tests/python_platforms.py"], T, T),
+        ("the operator signing script", ["scripts/sign-operator-app.sh"], T, T),
+        ("the classifier script", ["scripts/ci_changes.py"], T, T),
+        ("a bin script", ["bin/nostromo-doctor"], T, T),
+        ("the Makefile", ["Makefile"], T, T),
+        ("the workflow", [".github/workflows/ci.yml"], T, T),
+        ("the awk script under test", ["macOS/scripts/ps-time-seconds.awk"], T, T),
+        ("the Mac shard list", ["macOS/ci/mac-shards.json"], T, T),
+        ("the README", ["README.md"], T, T),
+        ("an unknown root file", ["something-new-at-the-root.txt"], T, T),
+        ("an empty change list", [], T, T),
+        ("malformed: ./ prefix", ["./x"], T, T),
+        ("malformed: empty segment", ["a//b"], T, T),
+        ("malformed: absolute", ["/abs"], T, T),
+        ("PR 666 (this change)", PR_666_PATHS, T, T),
+    ]
+
+
+def pymac_implication_violations(rows, pymac_fn, code_fn):
+    """Rows where pymac is on but code is off: the macOS job would run without the Linux one."""
+    return [name for name, paths, _p, _c in rows if pymac_fn(paths) and not code_fn(paths)]
+
+
+class PymacGateTableTests(unittest.TestCase):
+    """The truth table of the `pymac` gate (docs/ci.md): which changes need `Python tooling tests
+    (macOS-only set)`. Each row is (changed paths, pymac, code); pymac implies code on every row."""
+
+    def test_every_row_gets_the_expected_pymac_and_code_verdicts(self):
+        for name, paths, pymac, code in pymac_gate_rows():
+            with self.subTest(row=name):
+                self.assertIs(pymac_needed(paths), pymac, "pymac")
+                self.assertIs(code_needed(paths), code, "code")
+
+    def test_pymac_implies_code_on_every_row(self):
+        rows = pymac_gate_rows()
+        self.assertEqual(pymac_implication_violations(rows, pymac_needed, code_needed), [])
+        for name, paths, pymac, code in rows:
+            with self.subTest(row=name):
+                self.assertTrue(code or not pymac, "the table itself has pymac without code")
+
+    def test_pymac_implies_code_for_every_single_path_of_every_row(self):
+        for name, paths, _pymac, _code in pymac_gate_rows():
+            for path in paths:
+                with self.subTest(row=name, path=path):
+                    self.assertTrue(code_needed([path]) or not pymac_needed([path]))
+
+    def test_the_implication_check_can_fail(self):
+        rows = pymac_gate_rows()
+        always = lambda _paths: True  # noqa: E731
+        never = lambda _paths: False  # noqa: E731
+        self.assertTrue(pymac_implication_violations(rows, always, never))
+        self.assertTrue(pymac_implication_violations(rows, always, lambda paths: paths != ["docs/ci.md"]))
+
+    def test_one_path_that_needs_the_job_among_skippable_ones_turns_it_on(self):
+        skippable = ["docs/ci.md", "src/lib.rs", "macOS/Nostromo/UI/X.swift", "iOS/Nostromo/X.swift",
+                     "tests/fixtures/standup/copy/a.txt", "tests/ios_policy/test_x.py"]
+        self.assertIs(pymac_needed(skippable), False)
+        for needing in ("tests/operator_pin/test_x.py", "Makefile", "scripts/x.sh", "README.md"):
+            with self.subTest(path=needing):
+                self.assertIs(pymac_needed(skippable + [needing]), True)
+                self.assertIs(pymac_needed([needing] + skippable), True)
+
+    def test_every_registered_python_suite_turns_it_on_for_any_file_under_it(self):
+        for suite in _mod()._PYMAC_SUITES:
+            for name in ("test_x.py", "fixtures/data.json", "helper.sh"):
+                with self.subTest(suite=suite, name=name):
+                    self.assertIs(pymac_needed([suite + "/" + name]), True)
+
+    def test_a_suite_name_lookalike_is_not_a_registered_suite(self):
+        # `tests/operator_pin_extra/` is a different directory: another suite's tests, skippable.
+        self.assertIs(pymac_needed(["tests/operator_pin_extra/test_x.py"]), False)
+        self.assertIs(pymac_needed(["tests/operator_pin"]), True)
+
+    def test_the_cli_prints_the_table_verdicts_on_the_fifth_line(self):
+        for name, paths, pymac, code in pymac_gate_rows():
+            with self.subTest(row=name):
+                lines = run_cli(nul(*paths)).stdout.decode().splitlines()
+                self.assertEqual(lines[3:], ["code=" + ("true" if code else "false"),
+                                             "pymac=" + ("true" if pymac else "false")])
 
 
 class RealPullRequestShapeTests(unittest.TestCase):
@@ -1344,10 +1545,9 @@ class ParseNulSeparatedTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# CLI: stdin NUL-separated paths -> exactly two lines, `swift=...` then
-# `code=...`, exit 0.
+# CLI: stdin NUL-separated paths -> exactly five lines (`mac=`, `kit=`, `ios=`, `code=`, `pymac=`), exit 0.
 # ---------------------------------------------------------------------------
-ALL_TRUE = "mac=true\nkit=true\nios=true\ncode=true\n"
+ALL_TRUE = "mac=true\nkit=true\nios=true\ncode=true\npymac=true\n"
 
 
 class InternalErrorFailSafeTests(unittest.TestCase):
@@ -1385,16 +1585,22 @@ class InternalErrorFailSafeTests(unittest.TestCase):
         # The swift gate already said `false` for a docs-only change: the error must still turn it back.
         self.assertEqual(self.run_main_with_failing("code_jobs_needed"), (0, ALL_TRUE))
 
+    def test_an_error_in_the_pymac_gate_prints_all_five_true_not_a_half_answer(self):
+        # Every other gate already said `false` for this docs-only change; the error must turn them all back.
+        self.assertEqual(self.run_main_with_failing("pymac_jobs_needed"), (0, ALL_TRUE))
+
 
 class CliTests(unittest.TestCase):
-    def assert_cli(self, stdin_bytes, swift, code):
-        """`swift` is one value for mac, kit and ios, or a (mac, kit, ios) tuple."""
+    def assert_cli(self, stdin_bytes, swift, code, pymac=None):
+        """`swift` is one value for mac, kit and ios, or a (mac, kit, ios) tuple. `pymac` defaults to
+        `code`'s value (pymac implies code, so only `code=true` rows need to say it is `false`)."""
         mac, kit, ios = swift if isinstance(swift, tuple) else (swift,) * 3
+        pymac = code if pymac is None else pymac
         result = run_cli(stdin_bytes)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
         self.assertEqual(
             result.stdout,
-            ("mac=%s\nkit=%s\nios=%s\ncode=%s\n" % (mac, kit, ios, code)).encode("ascii"),
+            ("mac=%s\nkit=%s\nios=%s\ncode=%s\npymac=%s\n" % (mac, kit, ios, code, pymac)).encode("ascii"),
         )
 
     def test_docs_only_input_prints_all_false(self):
@@ -1405,59 +1611,63 @@ class CliTests(unittest.TestCase):
 
     def test_skippable_mix_without_trailing_nul_prints_only_code_true(self):
         # tests/foo.rs and Cargo.lock are not Swift inputs, but they are Rust inputs.
-        self.assert_cli(b"docs/a.md\0tests/foo.rs\0Cargo.lock", "false", "true")
+        self.assert_cli(b"docs/a.md\0tests/foo.rs\0Cargo.lock", "false", "true", "false")
 
     def test_rust_only_input_prints_only_code_true(self):
-        self.assert_cli(nul("src/lib.rs", "tests/foo.rs", "Cargo.lock"), "false", "true")
+        self.assert_cli(nul("src/lib.rs", "tests/foo.rs", "Cargo.lock"), "false", "true", "false")
 
     def test_docs_plus_src_input_prints_only_code_true(self):
-        self.assert_cli(nul("docs/a.md", "src/lib.rs"), "false", "true")
+        self.assert_cli(nul("docs/a.md", "src/lib.rs"), "false", "true", "false")
 
     def test_carved_out_doc_input_prints_only_code_true(self):
-        self.assert_cli(nul("docs/terminal.md"), "false", "true")
-        self.assert_cli(nul("docs/mcp/tools.md", "docs/a.md"), "false", "true")
+        self.assert_cli(nul("docs/terminal.md"), "false", "true", "false")
+        self.assert_cli(nul("docs/mcp/tools.md", "docs/a.md"), "false", "true", "false")
 
-    def test_mac_app_input_prints_all_true(self):
-        self.assert_cli(nul("macOS/Nostromo/Data/AppStore.swift"), ("true", "false", "false"), "true")
+    def test_mac_app_input_prints_mac_and_code_true(self):
+        self.assert_cli(nul("macOS/Nostromo/Data/AppStore.swift"), ("true", "false", "false"), "true", "false")
 
-    def test_docs_plus_fixture_input_prints_all_true(self):
-        self.assert_cli(nul("docs/a.md", "tests/fixtures/x.json"), "true", "true")
+    def test_docs_plus_fixture_input_prints_all_true_but_pymac(self):
+        self.assert_cli(nul("docs/a.md", "tests/fixtures/x.json"), "true", "true", "false")
 
-    def test_mixed_rust_and_swift_input_prints_all_true(self):
-        self.assert_cli(nul("src/lib.rs", "macOS/Nostromo/Data/AppStore.swift"), ("true", "false", "false"), "true")
+    def test_mixed_rust_and_swift_input_prints_mac_and_code_true(self):
+        self.assert_cli(nul("src/lib.rs", "macOS/Nostromo/Data/AppStore.swift"), ("true", "false", "false"), "true", "false")
 
-    def test_rename_out_of_macos_into_docs_prints_all_true(self):
-        self.assert_cli(nul("macOS/Nostromo/A.swift", "docs/A.swift"), ("true", "false", "false"), "true")
+    def test_rename_out_of_macos_into_docs_prints_mac_and_code_true(self):
+        self.assert_cli(nul("macOS/Nostromo/A.swift", "docs/A.swift"), ("true", "false", "false"), "true", "false")
 
     def test_group_specific_inputs(self):
-        self.assert_cli(nul("iOS/Nostromo/Views/ActGrantSheet.swift"), ("false", "false", "true"), "true")
-        self.assert_cli(nul("macOS/Nostromo/UI/X.swift", "iOS/Nostromo/B.swift"), ("true", "false", "true"), "true")
-        self.assert_cli(nul("Shared/NostromoKit/Sources/NostromoKit/Wire.swift"), "true", "true")
-        self.assert_cli(nul("macOS/Nostromo/UI/MotherJobGrouping.swift"), ("true", "true", "false"), "true")
+        self.assert_cli(nul("iOS/Nostromo/Views/ActGrantSheet.swift"), ("false", "false", "true"), "true", "false")
+        self.assert_cli(nul("macOS/Nostromo/UI/X.swift", "iOS/Nostromo/B.swift"), ("true", "false", "true"), "true", "false")
+        self.assert_cli(nul("Shared/NostromoKit/Sources/NostromoKit/Wire.swift"), "true", "true", "false")
+        self.assert_cli(nul("macOS/Nostromo/UI/MotherJobGrouping.swift"), ("true", "true", "false"), "true", "false")
+
+    def test_a_registered_python_suite_input_prints_pymac_true(self):
+        self.assert_cli(nul("tests/operator_pin/test_operator_pin.py"), "false", "true", "true")
+        self.assert_cli(nul("src/lib.rs", "tests/python_platforms.py"), "false", "true", "true")
 
     def test_empty_stdin_prints_all_true(self):
         self.assert_cli(b"", "true", "true")
 
-    def test_only_nul_bytes_print_both_true(self):
+    def test_only_nul_bytes_print_all_true(self):
         self.assert_cli(b"\0\0\0", "true", "true")
 
     def test_malformed_path_prints_all_true(self):
         self.assert_cli(nul("docs/a.md", "docs/../macOS/A.swift"), "true", "true")
         self.assert_cli(nul("/docs/a.md"), "true", "true")
 
-    def test_garbage_bytes_print_both_true_and_exit_zero(self):
+    def test_garbage_bytes_print_all_true_and_exit_zero(self):
         self.assert_cli(b"\xff\xfe\x00\x01\x80garbage\xc3\x28\x00\x00", "true", "true")
 
     def test_invalid_utf8_under_docs_still_skips(self):
         # Undecodable bytes in a docs path are just a docs path: nothing odd about it.
         self.assert_cli(b"docs/\xff\xfe.md\0", "false", "false")
 
-    def test_output_is_exactly_four_lines_in_a_fixed_order(self):
+    def test_output_is_exactly_five_lines_in_a_fixed_order(self):
         for stdin_bytes in (nul("docs/a.md"), nul("src/lib.rs"), b"", nul("Makefile")):
             with self.subTest(stdin=stdin_bytes):
                 lines = run_cli(stdin_bytes).stdout.decode("ascii").splitlines()
-                self.assertEqual(len(lines), 4, lines)
-                for line, name in zip(lines, ("mac", "kit", "ios", "code")):
+                self.assertEqual(len(lines), 5, lines)
+                for line, name in zip(lines, ("mac", "kit", "ios", "code", "pymac")):
                     self.assertRegex(line, r"^%s=(true|false)$" % name)
 
     def test_five_thousand_docs_paths_on_stdin(self):

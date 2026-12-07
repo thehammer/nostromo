@@ -11,8 +11,9 @@ script misbehaves. The step's `run:` block is extracted from the real `ci.yml` a
 
 What must hold:
 
-  * a pull request skips a group only when the classifier says so: `mac`, `kit`, `ios` and `code` each
-    come from their own exact `<name>=false` line (an old-format `swift=false` line skips nothing);
+  * a pull request skips a group only when the classifier says so: `mac`, `kit`, `ios`, `code` and `pymac`
+    each come from their own exact `<name>=false` line (an old-format `swift=false` line, or the
+    four-line format that has no `pymac=` line, skips nothing it does not name);
   * everything else runs both groups: pushes, dispatches, a checkout that is not a merge commit, an empty
     diff, a classifier that exits non-zero, crashes, is missing or prints anything unexpected;
   * the diff is `HEAD^1..HEAD` with `--no-renames` (both sides of a rename), NUL-separated.
@@ -50,7 +51,7 @@ BASE_FILES = {
     "Shared/k.swift": "base\n",
 }
 
-OUTPUT_NAMES = ("mac", "kit", "ios", "code")
+OUTPUT_NAMES = ("mac", "kit", "ios", "code", "pymac")
 
 
 def expand(swift_):
@@ -58,9 +59,11 @@ def expand(swift_):
     return swift_ if isinstance(swift_, tuple) else (swift_,) * 3
 
 
-def v(swift_, code):
-    """The four verdicts (mac, kit, ios, code) for a Swift verdict and a code verdict."""
-    return expand(swift_) + (code,)
+def v(swift_, code, pymac=None):
+    """The five verdicts (mac, kit, ios, code, pymac) for a Swift verdict, a code verdict and a pymac
+    verdict (default: the code verdict; pymac implies code, so only rows where code is `true` and
+    pymac is `false` have to say so)."""
+    return expand(swift_) + (code, code if pymac is None else pymac)
 
 
 def step_script():
@@ -300,21 +303,25 @@ def swift():
     return [("write", "macOS/x.swift", "changed\n")]
 
 
-def assert_step_ok(test, run, swift_, code):
-    """The step exited 0, wrote exactly `mac=`, `kit=`, `ios=`, `code=` with these verdicts and logged them."""
+def assert_step_ok(test, run, swift_, code, pymac=None):
+    """The step exited 0, wrote exactly `mac=`, `kit=`, `ios=`, `code=`, `pymac=` with these verdicts and
+    logged them. `pymac` defaults to `code`."""
     mac, kit, ios = expand(swift_)
+    pymac = code if pymac is None else pymac
     test.assertEqual(run.returncode, 0, run.stderr)
-    test.assertEqual(run.verdicts, (mac, kit, ios, code), run.stdout + run.stderr)
-    test.assertEqual(run.output_lines, ["mac=" + mac, "kit=" + kit, "ios=" + ios, "code=" + code])
+    test.assertEqual(run.verdicts, (mac, kit, ios, code, pymac), run.stdout + run.stderr)
+    test.assertEqual(
+        run.output_lines, ["mac=" + mac, "kit=" + kit, "ios=" + ios, "code=" + code, "pymac=" + pymac])
     test.assertIn("Mac shards needed: " + mac, run.stdout)
     test.assertIn("NostromoKit tests needed: " + kit, run.stdout)
     test.assertIn("iOS build needed: " + ios, run.stdout)
     test.assertIn("Rust and Python jobs needed: " + code, run.stdout)
+    test.assertIn("Python macOS-only set needed: " + pymac, run.stdout)
 
 
 class ClassifyStepOnPullRequestsTests(unittest.TestCase):
-    def assert_verdicts(self, run, swift_, code):
-        assert_step_ok(self, run, swift_, code)
+    def assert_verdicts(self, run, swift_, code, pymac=None):
+        assert_step_ok(self, run, swift_, code, pymac)
 
     def test_a_docs_only_pull_request_skips_every_group(self):
         self.assert_verdicts(pr(doc()), "false", "false")
@@ -331,29 +338,29 @@ class ClassifyStepOnPullRequestsTests(unittest.TestCase):
             ("write", "tests/x.rs", "changed\n"),
             ("write", "Cargo.lock", "new\n"),
         ]
-        self.assert_verdicts(pr(ops), "false", "true")
+        self.assert_verdicts(pr(ops), "false", "true", "false")
 
     def test_a_mac_source_change_runs_only_the_mac_shards_and_code(self):
         self.assert_verdicts(pr(swift()), ("true", "false", "false"), "true")
 
     def test_an_ios_change_runs_only_ios_and_code(self):
-        self.assert_verdicts(pr([("write", "iOS/y.swift", "changed\n")]), ("false", "false", "true"), "true")
+        self.assert_verdicts(pr([("write", "iOS/y.swift", "changed\n")]), ("false", "false", "true"), "true", "false")
 
     def test_a_shared_change_runs_every_swift_group(self):
-        self.assert_verdicts(pr([("write", "Shared/k.swift", "changed\n")]), "true", "true")
+        self.assert_verdicts(pr([("write", "Shared/k.swift", "changed\n")]), "true", "true", "false")
 
     def test_docs_plus_src_skips_swift_and_runs_code(self):
-        self.assert_verdicts(pr(doc() + src()), "false", "true")
+        self.assert_verdicts(pr(doc() + src()), "false", "true", "false")
 
     def test_docs_plus_a_mac_change_runs_the_mac_shards(self):
         self.assert_verdicts(pr(doc() + swift()), ("true", "false", "false"), "true")
 
     def test_a_carved_out_doc_skips_swift_and_runs_code(self):
-        self.assert_verdicts(pr(doc("docs/terminal.md")), "false", "true")
-        self.assert_verdicts(pr(doc("docs/mcp/tools.md")), "false", "true")
+        self.assert_verdicts(pr(doc("docs/terminal.md")), "false", "true", "false")
+        self.assert_verdicts(pr(doc("docs/mcp/tools.md")), "false", "true", "false")
 
     def test_a_carved_out_doc_among_other_docs_runs_code(self):
-        self.assert_verdicts(pr(doc("docs/a.md") + doc("docs/mcp/tools.md")), "false", "true")
+        self.assert_verdicts(pr(doc("docs/a.md") + doc("docs/mcp/tools.md")), "false", "true", "false")
 
     def test_a_lookalike_of_a_carved_out_doc_is_an_ordinary_doc(self):
         self.assert_verdicts(pr([("write", "docs/terminal.md.bak", "x\n")]), "false", "false")
@@ -361,12 +368,20 @@ class ClassifyStepOnPullRequestsTests(unittest.TestCase):
     def test_a_fixture_change_runs_swift(self):
         # mother-v2 is read by Mac and Kit tests; an unclassified fixture directory runs all three.
         self.assert_verdicts(
-            pr([("write", "tests/fixtures/mother-v2/jobs.json", "{}\n")]), ("true", "true", "false"), "true"
+            pr([("write", "tests/fixtures/mother-v2/jobs.json", "{}\n")]), ("true", "true", "false"), "true", "false"
         )
-        self.assert_verdicts(pr([("write", "tests/fixtures/brand_new/jobs.json", "{}\n")]), "true", "true")
+        self.assert_verdicts(pr([("write", "tests/fixtures/brand_new/jobs.json", "{}\n")]), "true", "true", "false")
 
     def test_a_workflow_change_runs_both_groups(self):
         self.assert_verdicts(pr([("write", ".github/workflows/ci.yml", "x\n")]), "true", "true")
+
+    def test_a_change_to_a_registered_python_suite_runs_the_macos_only_set(self):
+        with Scenario([("write", "tests/operator_pin/test_operator_pin.py", "x\n")]) as s:
+            assert_step_ok(self, s.run(), "false", "true", "true")
+
+    def test_a_change_to_an_unregistered_python_suite_leaves_the_macos_only_set_off(self):
+        with Scenario([("write", "tests/ci_policy/test_x.py", "x\n")]) as s:
+            assert_step_ok(self, s.run(), "false", "true", "false")
 
     def test_a_new_top_level_directory_runs_both_groups(self):
         self.assert_verdicts(pr([("write", "newdir/x.txt", "x\n")]), "true", "true")
@@ -374,7 +389,7 @@ class ClassifyStepOnPullRequestsTests(unittest.TestCase):
     def test_a_deletion_is_a_change_too(self):
         self.assert_verdicts(pr([("delete", "macOS/x.swift")]), ("true", "false", "false"), "true")
         self.assert_verdicts(pr([("delete", "docs/a.md")]), "false", "false")
-        self.assert_verdicts(pr([("delete", "src/lib.rs")]), "false", "true")
+        self.assert_verdicts(pr([("delete", "src/lib.rs")]), "false", "true", "false")
 
     def test_a_rename_out_of_macos_into_docs_runs_the_mac_shards(self):
         # `--no-renames` reports the deleted macOS path as well as the new docs path.
@@ -387,7 +402,7 @@ class ClassifyStepOnPullRequestsTests(unittest.TestCase):
         self.assert_verdicts(pr([("mv", "docs/a.md", "docs/b.md")]), "false", "false")
 
     def test_a_rename_out_of_src_into_docs_skips_swift_and_runs_code(self):
-        self.assert_verdicts(pr([("mv", "src/lib.rs", "docs/lib.rs.md")]), "false", "true")
+        self.assert_verdicts(pr([("mv", "src/lib.rs", "docs/lib.rs.md")]), "false", "true", "false")
 
     def test_odd_file_names_are_passed_through_unquoted(self):
         # -z keeps unicode, spaces and even a newline in a name intact: one docs-only PR with all of them.
@@ -408,16 +423,16 @@ class ClassifyStepOnPullRequestsTests(unittest.TestCase):
     def test_a_large_docs_only_pull_request_still_skips(self):
         ops = [("write", f"docs/generated/page-{i}.md", "x\n") for i in range(600)]
         self.assert_verdicts(pr(ops), "false", "false")
-        self.assert_verdicts(pr(ops + src()), "false", "true")
+        self.assert_verdicts(pr(ops + src()), "false", "true", "false")
 
     def test_pipefail_does_not_change_any_verdict(self):
         shell = ("bash", "--noprofile", "--norc", "-eo", "pipefail")
         with Scenario(doc()) as docs_only:
             self.assert_verdicts(docs_only.run(), "false", "false")
             self.assert_verdicts(docs_only.run(shell=shell), "false", "false")
-            self.assert_verdicts(docs_only.run(classifier=EXITS_NON_ZERO, shell=shell), "true", "true")
+            self.assert_verdicts(docs_only.run(classifier=EXITS_NON_ZERO, shell=shell), "true", "true", "true")
         with Scenario(src()) as rust_only:
-            self.assert_verdicts(rust_only.run(shell=shell), "false", "true")
+            self.assert_verdicts(rust_only.run(shell=shell), "false", "true", "false")
 
 
 class ClassifyStepGitFailureTests(unittest.TestCase):
@@ -494,17 +509,22 @@ class ClassifyStepRunsEverythingByDefaultTests(unittest.TestCase):
 
 # Classifier stand-ins. Each is installed as scripts/ci_changes.py in place of the real one.
 FOUR_FALSE = "print('mac=false')\nprint('kit=false')\nprint('ios=false')\nprint('code=false')\n"
-EXITS_NON_ZERO = "import sys\n" + FOUR_FALSE + "sys.exit(1)\n"
-CRASHES_AFTER_PRINTING = FOUR_FALSE + "raise RuntimeError('boom')\n"
+FIVE_FALSE = FOUR_FALSE + "print('pymac=false')\n"
+EXITS_NON_ZERO = "import sys\n" + FIVE_FALSE + "sys.exit(1)\n"
+CRASHES_AFTER_PRINTING = FIVE_FALSE + "raise RuntimeError('boom')\n"
 CRASHES_BEFORE_PRINTING = "raise RuntimeError('boom')\n"
 PRINTS_GARBAGE = "print('hello world')\nprint('\\x00\\xff???')\n"
 PRINTS_NOTHING = "pass\n"
 # The old two-line format: `swift=false` is not a line any group reads.
 PRINTS_OLD_FORMAT = "print('swift=false')\nprint('code=false')\n"
+# The four-line format of the classifier before `pymac` existed: it names no `pymac=` line.
+PRINTS_OLD_FOUR_LINE_FORMAT = FOUR_FALSE
 PRINTS_ONLY_MAC = "print('mac=false')\n"
 PRINTS_ONLY_CODE = "print('code=false')\n"
-PRINTS_ALL_FALSE = FOUR_FALSE
-PRINTS_ALL_FALSE_NO_TRAILING_NEWLINE = "import sys\nsys.stdout.write('mac=false\\nkit=false\\nios=false\\ncode=false')\n"
+PRINTS_ONLY_PYMAC = "print('pymac=false')\n"
+PRINTS_ALL_FALSE = FIVE_FALSE
+PRINTS_ALL_FALSE_NO_TRAILING_NEWLINE = (
+    "import sys\nsys.stdout.write('mac=false\\nkit=false\\nios=false\\ncode=false\\npymac=false')\n")
 PRINTS_SYNTAX_ERROR = "def broken(:\n"
 # Records what it was fed (stderr), prints `false` for a non-empty all-docs list.
 ECHOES_ITS_INPUT = (
@@ -512,7 +532,7 @@ ECHOES_ITS_INPUT = (
     "paths = sorted(p.decode() for p in sys.stdin.buffer.read().split(b'\\0') if p)\n"
     "sys.stderr.write('SEEN:' + ','.join(paths) + '\\n')\n"
     "ok = bool(paths) and all(p.startswith('docs/') for p in paths)\n"
-    "for name in ('mac', 'kit', 'ios', 'code'):\n"
+    "for name in ('mac', 'kit', 'ios', 'code', 'pymac'):\n"
     "    print('%s=%s' % (name, 'false' if ok else 'true'))\n"
 )
 
@@ -533,9 +553,9 @@ class ClassifyStepFailSafeTests(unittest.TestCase):
     def run_with(self, classifier, event="pull_request"):
         return self.scenario.run(event, classifier=classifier)
 
-    def assert_verdicts(self, run, swift_, code):
+    def assert_verdicts(self, run, swift_, code, pymac=None):
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(run.verdicts, v(swift_, code), run.stdout + run.stderr)
+        self.assertEqual(run.verdicts, v(swift_, code, pymac), run.stdout + run.stderr)
 
     def test_control_the_real_classifier_skips_both_groups_here(self):
         # Without this control the fail-safe cases below would pass for any step that never skips.
@@ -545,8 +565,18 @@ class ClassifyStepFailSafeTests(unittest.TestCase):
         self.assert_verdicts(self.run_with(PRINTS_ALL_FALSE), "false", "false")
         self.assert_verdicts(self.run_with(PRINTS_ALL_FALSE_NO_TRAILING_NEWLINE), "false", "false")
 
-    def test_a_non_zero_exit_runs_both_groups_even_after_printing_false(self):
+    def test_a_non_zero_exit_runs_every_group_even_after_printing_false(self):
         self.assert_verdicts(self.run_with(EXITS_NON_ZERO), "true", "true")
+
+    def test_a_classifier_failure_leaves_all_five_outputs_true(self):
+        for classifier in (EXITS_NON_ZERO, CRASHES_AFTER_PRINTING, CRASHES_BEFORE_PRINTING, PRINTS_SYNTAX_ERROR,
+                           PRINTS_GARBAGE, PRINTS_NOTHING, False):
+            with self.subTest(classifier=str(classifier)[:40]):
+                run = self.run_with(classifier)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(run.verdicts, ("true",) * 5)
+                self.assertEqual(
+                    run.output_lines, ["%s=true" % n for n in OUTPUT_NAMES])
 
     def test_a_crash_runs_both_groups(self):
         self.assert_verdicts(self.run_with(CRASHES_AFTER_PRINTING), "true", "true")
@@ -562,9 +592,24 @@ class ClassifyStepFailSafeTests(unittest.TestCase):
     def test_no_output_runs_both_groups(self):
         self.assert_verdicts(self.run_with(PRINTS_NOTHING), "true", "true")
 
-    def test_a_classifier_printing_the_old_two_line_format_leaves_every_swift_group_true(self):
-        # `swift=false` is not read: mac, kit and ios stay true. The `code=false` line still counts.
-        self.assert_verdicts(self.run_with(PRINTS_OLD_FORMAT), "true", "false")
+    def test_a_classifier_printing_the_old_two_line_format_leaves_every_swift_group_and_pymac_true(self):
+        # `swift=false` is not read: mac, kit and ios stay true, and so does pymac, which the old
+        # format never names. The `code=false` line still counts.
+        self.assert_verdicts(self.run_with(PRINTS_OLD_FORMAT), "true", "false", "true")
+
+    def test_a_classifier_printing_the_old_four_line_format_leaves_pymac_true(self):
+        # The four-line output of the classifier before `pymac` existed: every line it prints still
+        # counts, and the one it does not print stays `true`, so the macOS job runs.
+        self.assert_verdicts(self.run_with(PRINTS_OLD_FOUR_LINE_FORMAT), "false", "false", "true")
+
+    def test_every_output_is_taken_from_its_own_line_alone(self):
+        for name in OUTPUT_NAMES:
+            printed = "print('%s=false')\n" % name
+            with self.subTest(only=name):
+                run = self.run_with(printed)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(
+                    run.verdicts, tuple("false" if n == name else "true" for n in OUTPUT_NAMES))
 
     def test_a_classifier_that_prints_mac_false_and_then_exits_1_runs_everything(self):
         source = "import sys\nprint('mac=false')\nsys.exit(1)\n"
@@ -572,7 +617,8 @@ class ClassifyStepFailSafeTests(unittest.TestCase):
 
     def test_a_missing_line_leaves_that_output_true(self):
         self.assert_verdicts(self.run_with(PRINTS_ONLY_MAC), ("false", "true", "true"), "true")
-        self.assert_verdicts(self.run_with(PRINTS_ONLY_CODE), "true", "false")
+        self.assert_verdicts(self.run_with(PRINTS_ONLY_CODE), "true", "false", "true")
+        self.assert_verdicts(self.run_with(PRINTS_ONLY_PYMAC), "true", "true", "false")
 
     def test_only_an_exact_false_line_skips(self):
         for template in [
@@ -595,7 +641,7 @@ class ClassifyStepFailSafeTests(unittest.TestCase):
 
     def test_a_false_line_amid_other_output_still_counts(self):
         # grep -x matches whole lines wherever they are: the contract is lines, not the whole output.
-        source = "print('note: scanning')\n" + FOUR_FALSE + "print('done')\n"
+        source = "print('note: scanning')\n" + FIVE_FALSE + "print('done')\n"
         self.assert_verdicts(self.run_with(source), "false", "false")
 
     def test_the_shell_does_not_trust_the_classifier_for_pushes_and_dispatches(self):
@@ -603,6 +649,7 @@ class ClassifyStepFailSafeTests(unittest.TestCase):
             with self.subTest(event=event):
                 self.assert_verdicts(self.run_with(PRINTS_ALL_FALSE, event), "true", "true")
         self.assertEqual(pr(doc(), classifier=PRINTS_ALL_FALSE, merge=False).verdicts, v("true", "true"))
+        self.assertEqual(len(v("true", "true")), 5)
 
     def test_the_classifier_receives_the_diff_on_stdin_as_nul_separated_paths(self):
         run = self.run_with(ECHOES_ITS_INPUT)
@@ -629,7 +676,7 @@ PROBE = (
     "names = run('diff', '--no-renames', '--name-only', 'HEAD^1', 'HEAD').split()\n"
     "sys.stderr.write('PROBE parents=%d first_is_parent=%s second_is_parent=%s names=%s\\n' % (\n"
     "    len(parents), first == parents[0], second == parents[1], ','.join(sorted(names))))\n"
-    "print('mac=true')\nprint('kit=true')\nprint('ios=true')\nprint('code=true')\n"
+    "print('mac=true')\nprint('kit=true')\nprint('ios=true')\nprint('code=true')\nprint('pymac=true')\n"
 )
 
 
@@ -647,7 +694,7 @@ class RealGitMergeTests(unittest.TestCase):
         self.assertEqual(self.run_real(doc()), v("false", "false"))
 
     def test_rust_only(self):
-        self.assertEqual(self.run_real(src() + [("write", "tests/x.rs", "changed\n")]), v("false", "true"))
+        self.assertEqual(self.run_real(src() + [("write", "tests/x.rs", "changed\n")]), v("false", "true", "false"))
 
     def test_a_rename_out_of_macos_into_docs(self):
         self.assertEqual(self.run_real([("mv", "macOS/x.swift", "docs/x.swift")]), v(("true", "false", "false"), "true"))

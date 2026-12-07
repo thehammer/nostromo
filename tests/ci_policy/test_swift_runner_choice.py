@@ -6,12 +6,13 @@ steps, then failed. The shard, NostromoKit and iOS jobs therefore pick `runs-on`
 its own output of `needs.changes` (`mac` for the shards, `kit`, `ios`). A job-level `if:` on the classifier is NOT the fix: a skipped job
 posts its check under the raw `name:` expression, so a required check stays "Expected" (PR #370).
 
-`Python tooling tests` follows the same pattern on the classifier's `code` output: its `runs-on` is
-`needs.changes.outputs.code == 'true' && 'macos-26' || 'ubuntu-24.04'` (macOS, pinned, whenever its
-steps run; Linux when every step is skipped) and every step but checkout is gated on `code`. The Rust
-parts stay on ubuntu-24.04. Each Swift job is gated only on its own output (shards and the
-`Swift tests (Mac app)` aggregate on `mac`, NostromoKit on `kit`, iOS on `ios`); nothing reads the
-old coarse `swift` output.
+`Python tooling tests` is three jobs. `python-tooling-linux` (ubuntu-24.04, every step but checkout
+gated on `code`) and `python-tooling-macos` (the only Python job on a macOS runner: `runs-on` is
+`needs.changes.outputs.pymac == 'true' && 'macos-26' || 'ubuntu-24.04'`, every step but checkout gated
+on `pymac`) are the parts; `python-tooling` is the aggregate that keeps the required check name
+`Python tooling tests` and judges both parts under `always()`, like `Build & Lint`. The Rust parts stay
+on ubuntu-24.04. Each Swift job is gated only on its own output (shards and the `Swift tests (Mac app)`
+aggregate on `mac`, NostromoKit on `kit`, iOS on `ios`); nothing reads the old coarse `swift` output.
 
 Each rule is a check function over the workflow text; the "bites" tests mutate the real file in
 memory and require the check to fail. Stdlib only.
@@ -19,6 +20,7 @@ memory and require the check to fail. Stdlib only.
     python3 -I -m unittest discover -s tests/ci_policy -p 'test_swift_runner_choice.py' -v
 """
 
+import json
 import re
 import unittest
 from pathlib import Path
@@ -27,10 +29,18 @@ import test_ci_dispatch as d
 
 CI_YML = Path(d.CI_YML_PATH)
 RUNNER_JOBS = (d.SHARD_JOB, "swift-tests-kit", "ios-simulator-build")
-ALL_OUTPUTS = ("swift", "mac", "kit", "ios", "code")
+ALL_OUTPUTS = ("swift", "mac", "kit", "ios", "code", "pymac")
 CLASSIFIER_OUTPUT = r"outputs\.(?:swift|mac|kit|ios)\b"
+ANY_CLASSIFIER_OUTPUT = r"outputs\.(?:swift|mac|kit|ios|code|pymac)\b"
+PY_LINUX, PY_MACOS, PY_AGGREGATE, PY_PARTS = d.PY_LINUX, d.PY_MACOS, d.PY_AGGREGATE, d.PY_PARTS
+PY_NAME = {
+    PY_LINUX: "Python tooling tests (Linux)",
+    PY_MACOS: "Python tooling tests (macOS-only set)",
+    PY_AGGREGATE: "Python tooling tests",
+}
+PY_TARGET = {PY_LINUX: "python-test-linux", PY_MACOS: "python-test-macos-only"}
 # Check names GitHub branch protection requires on main -> job key whose `name:` yields them
-# (on a non-dispatch event). Gating the Rust parts and Python tooling on `code` must not rename any.
+# (on a non-dispatch event). Gating the Rust parts and the Python parts on the classifier must not rename any.
 REQUIRED = {
     "Build & Lint": "build",
     "Rust format": "rust-fmt",
@@ -125,35 +135,202 @@ def check_macos_label_when_swift_true(text):
     return [] if re.search(r"== 'true' && 'macos-26' \|\|", expr) else ["swift=true no longer selects macos-26"]
 
 
-def check_python_tooling_runner_follows_the_code_gate(text):
-    """`Python tooling tests` needs macOS (shellcheck, BSD `ps`, Swift-tree policy scans) when its
-    steps run, so `runs-on` is exactly the `code` switch: macos-26 (pinned, not macos-latest) when
-    `code` is true, Linux when the classifier skipped every step. It is gated per step on `code`,
-    never at job level, and never on `swift`."""
-    block = d._job_blocks(text).get("python-tooling", "")
-    if not block:
+def _part_steps(block):
+    return [st for st in d._steps_of(block) if "actions/checkout" not in st.splitlines()[0]]
+
+
+def _step_gate(step):
+    m = re.search(r"(?m)^        if:[ \t]*(.*?)[ \t]*$", step)
+    return m.group(1) if m else ""
+
+
+def check_python_jobs_exist(text):
+    """The three job keys exist, and `python-tooling` still produces the required name."""
+    blocks = d._job_blocks(text)
+    out = ["job `%s` is missing" % key for key in (PY_LINUX, PY_MACOS, PY_AGGREGATE) if key not in blocks]
+    if PY_AGGREGATE in blocks and final_name(d._job_level(blocks[PY_AGGREGATE], "name") or "") != "Python tooling tests":
+        out.append("job `python-tooling` no longer produces the check name `Python tooling tests`")
+    for key in PY_PARTS:
+        if key in blocks and final_name(d._job_level(blocks[key], "name") or "") != PY_NAME[key]:
+            out.append("job `%s` must produce the check name `%s`" % (key, PY_NAME[key]))
+    return out
+
+
+def check_python_aggregate_judges_both_parts(text):
+    """`python-tooling` (`Python tooling tests`, a required check) needs both parts and passes only if
+    each concluded exactly `success`. It runs under `always()` (a skipped required check counts as
+    passing, so a failed or cancelled part must fail it, not skip it) and is never gated on the
+    classifier: no `changes` dependency, no step-level `if:`."""
+    block = d._job_blocks(text).get(PY_AGGREGATE)
+    if block is None:
         return ["job `python-tooling` is missing"]
     out = []
-    got = d._job_level(block, "runs-on")
-    if got != d.CODE_RUNS_ON:
-        out.append("python-tooling runs-on is %r, expected %r" % (got, d.CODE_RUNS_ON))
-    if "macos-latest" in block:
-        out.append("python-tooling must stay pinned to macos-26, not macos-latest")
-    if re.search(CLASSIFIER_OUTPUT, block):
-        out.append("python-tooling must not be gated on a Swift group output")
-    cond = d._job_level(block, "if") or ""
-    if "needs.changes" in cond:
-        out.append("python-tooling has a job-level `if:` on the classifier: %r" % cond)
-    steps = [s for s in d._steps_of(block) if "actions/checkout" not in s.splitlines()[0]]
-    if not steps:
-        out.append("python-tooling has no steps to gate")
+    if sorted(d._needs_of(block) or []) != sorted(PY_PARTS):
+        out.append("job `python-tooling` needs %r, expected exactly %r" % (d._needs_of(block), sorted(PY_PARTS)))
+    cond = d._unquote(d._job_level(block, "if") or "").strip()
+    cond = re.sub(r"^\$\{\{\s*(.*?)\s*\}\}$", r"\1", cond)
+    if not re.match(r"^always\(\)\s*&&\s*\(", cond):
+        out.append("job `python-tooling` `if:` is %r; it must start `always() && (`" % cond)
+    if "needs.changes" in block or re.search(ANY_CLASSIFIER_OUTPUT, block):
+        out.append("job `python-tooling` reads the path classifier; the required check is never gated")
+    if d._job_level(block, "runs-on") != "ubuntu-24.04":
+        out.append("job `python-tooling` runs-on is %r, expected ubuntu-24.04" % d._job_level(block, "runs-on"))
+    bound = dict(
+        (m.group(1), m.group(2))
+        for m in re.finditer(r"(?m)^\s+(\w+):\s*\$\{\{\s*needs\.([a-z-]+)\.result\s*\}\}\s*$", block)
+    )
+    if sorted(bound.values()) != sorted(PY_PARTS):
+        out.append("job `python-tooling` binds results for %r, expected exactly %r" % (sorted(bound.values()), sorted(PY_PARTS)))
+    commands = re.findall(r"(?m)^\s+run:[ \t]*\|?[ \t]*\n?(?:\s*echo[^\n]*\n)?\s*(\[ [^\n]*)$", block)
+    tested = re.findall(r'\[ "\$(\w+)" = success \]', commands[0]) if commands else []
+    rest = re.sub(r'\[ "\$\w+" = success \]', "", commands[0]).replace("&&", "").strip() if commands else "?"
+    if not commands or rest or sorted(tested) != sorted(bound):
+        out.append(
+            "job `python-tooling` must test exactly `[ \"$VAR\" = success ]` for each bound result var %r "
+            "(tests %r, leftover %r)" % (sorted(bound), sorted(tested), rest)
+        )
+    for step in d._steps_of(block):
+        if re.search(r"(?m)^        if:", step):
+            out.append("job `python-tooling` has a step-level `if:`; the aggregate check must always evaluate")
+    if re.search(r"(?m)^\s+continue-on-error:", block):
+        out.append("job `python-tooling` has continue-on-error; a failed part would report success")
+    return out
+
+
+def check_python_linux_part(text):
+    """`python-tooling-linux` runs on ubuntu-24.04 and gates every step after checkout on exactly
+    `code`, never at job level, and never on another output."""
+    block = d._job_blocks(text).get(PY_LINUX)
+    if block is None:
+        return ["job `%s` is missing" % PY_LINUX]
+    out = []
+    if d._job_level(block, "runs-on") != "ubuntu-24.04":
+        out.append("%s runs-on is %r, expected ubuntu-24.04" % (PY_LINUX, d._job_level(block, "runs-on")))
+    if "macos" in block.lower():
+        out.append("%s mentions macOS; it is the Linux part" % PY_LINUX)
+    if re.search(ANY_CLASSIFIER_OUTPUT, d._job_level(block, "if") or ""):
+        out.append("%s has a job-level `if:` on the classifier" % PY_LINUX)
+    if re.search(r"outputs\.(?:swift|mac|kit|ios|pymac)\b", block):
+        out.append("%s reads an output other than `code`" % PY_LINUX)
+    steps = _part_steps(block)
+    if len(steps) < 2:
+        out.append("%s has fewer than two steps after checkout; there is nothing to gate" % PY_LINUX)
     for step in steps:
-        m = re.search(r"(?m)^        if:[ \t]*(.*?)[ \t]*$", step)
-        if (m.group(1) if m else "") != d.CODE_GATE:
-            out.append(
-                "python-tooling step %r is not gated on exactly `%s`"
-                % (step.splitlines()[0].strip(), d.CODE_GATE)
-            )
+        if _step_gate(step) != d.CODE_GATE:
+            out.append("%s step %r is not gated on exactly `%s`" % (PY_LINUX, step.splitlines()[0].strip(), d.CODE_GATE))
+    return out
+
+
+def check_python_macos_part(text):
+    """`python-tooling-macos` is the only Python job on a macOS runner: `runs-on` is exactly the `pymac`
+    switch (macos-26 pinned, never macos-latest, Linux when every step is skipped), every step after
+    checkout is gated on exactly `pymac`, and nothing at job level reads any classifier output."""
+    block = d._job_blocks(text).get(PY_MACOS)
+    if block is None:
+        return ["job `%s` is missing" % PY_MACOS]
+    out = []
+    got = d._job_level(block, "runs-on")
+    if got != d.PYMAC_RUNS_ON:
+        out.append("%s runs-on is %r, expected %r" % (PY_MACOS, got, d.PYMAC_RUNS_ON))
+    if "macos-latest" in block:
+        out.append("%s must stay pinned to macos-26, not macos-latest" % PY_MACOS)
+    if re.search(ANY_CLASSIFIER_OUTPUT, d._job_level(block, "if") or ""):
+        out.append("%s has a job-level `if:` on the classifier" % PY_MACOS)
+    if re.search(r"outputs\.(?:swift|mac|kit|ios|code)\b", block):
+        out.append("%s reads an output other than `pymac`" % PY_MACOS)
+    steps = _part_steps(block)
+    if len(steps) < 2:
+        out.append("%s has fewer than two steps after checkout; there is nothing to gate" % PY_MACOS)
+    for step in steps:
+        if _step_gate(step) != d.PYMAC_GATE:
+            out.append("%s step %r is not gated on exactly `%s`" % (PY_MACOS, step.splitlines()[0].strip(), d.PYMAC_GATE))
+    return out
+
+
+def check_no_python_part_has_a_job_level_if_on_the_classifier(text):
+    blocks = d._job_blocks(text)
+    return [
+        "job `%s` has a job-level `if:` on the classifier: %r" % (key, d._job_level(blocks.get(key, ""), "if"))
+        for key in PY_PARTS
+        if re.search(ANY_CLASSIFIER_OUTPUT, d._job_level(blocks.get(key, ""), "if") or "")
+    ]
+
+
+def check_python_parts_run_their_target_then_the_skip_check(text):
+    """Each part runs its own make target with output teed to a log, then scripts/ci_python_skips.py
+    on that same log. Neither runs the other's target nor the serial `make python-test`."""
+    blocks = d._job_blocks(text)
+    out = []
+    for key, target in PY_TARGET.items():
+        block = blocks.get(key)
+        if block is None:
+            out.append("job `%s` is missing" % key)
+            continue
+        runs = [st for st in d._steps_of(block) if re.search(r"make %s\b" % re.escape(target), st)]
+        if len(runs) != 1:
+            out.append("%s must run `make %s` in exactly one step, found %d" % (key, target, len(runs)))
+            continue
+        lines = runs[0].splitlines()
+        make_at = next(i for i, l in enumerate(lines) if "make %s" % target in l)
+        tee = re.search(r"2>&1 \| tee (\S+)", lines[make_at])
+        if tee is None:
+            out.append("%s must tee the make output (`2>&1 | tee <log>`)" % key)
+        if not any("set -o pipefail" in l for l in lines[:make_at]):
+            out.append("%s must `set -o pipefail` before the make pipeline (a failed run would pass through tee)" % key)
+        skips = [(i, re.search(r"scripts/ci_python_skips\.py --log (\S+)", l)) for i, l in enumerate(lines)]
+        skips = [(i, m) for i, m in skips if m]
+        if len(skips) != 1 or skips[0][0] <= make_at:
+            out.append("%s must run `scripts/ci_python_skips.py --log <log>` once, after the make target" % key)
+        elif tee is not None and skips[0][1].group(1) != tee.group(1):
+            out.append("%s reads %s but tee wrote %s" % (key, skips[0][1].group(1), tee.group(1)))
+        for other_key, other_target in PY_TARGET.items():
+            if other_key != key and re.search(r"make %s\b" % re.escape(other_target), block):
+                out.append("%s runs the other part's target `make %s`" % (key, other_target))
+        if re.search(r"make python-test(?![\w-])", block):
+            out.append("%s runs the serial `make python-test`" % key)
+    return out
+
+
+def check_python_linux_shellcheck_is_pinned(text):
+    """On Linux, shellcheck is a pinned release download verified against a sha256 before it is
+    unpacked, not apt (whose version drifts from the one the macOS runner brews)."""
+    block = d._job_blocks(text).get(PY_LINUX)
+    if block is None:
+        return ["job `%s` is missing" % PY_LINUX]
+    out = []
+    if re.search(r"\bapt(?:-get)?\b", block):
+        out.append("%s installs with apt; shellcheck must be a pinned release download" % PY_LINUX)
+    if "brew" in block:
+        out.append("%s uses brew on a Linux runner" % PY_LINUX)
+    url = re.search(r"https://github\.com/koalaman/shellcheck/releases/download/(v\d+\.\d+\.\d+)/\S+", block)
+    if url is None:
+        out.append("%s does not download a version-pinned shellcheck release" % PY_LINUX)
+    if "latest" in block:
+        out.append("%s mentions `latest`; every download must be pinned" % PY_LINUX)
+    if not re.search(r"\b[0-9a-f]{64}\b", block):
+        out.append("%s has no 64-hex sha256 for the shellcheck archive" % PY_LINUX)
+    check_at, tar_at = block.find("sha256sum -c"), block.find("tar ")
+    if check_at < 0:
+        out.append("%s never verifies the archive with `sha256sum -c`" % PY_LINUX)
+    elif 0 <= tar_at < check_at:
+        out.append("%s unpacks the archive before verifying it" % PY_LINUX)
+    install = next((st for st in d._steps_of(block) if "shellcheck" in st and "koalaman" in st), None)
+    tests = next((st for st in d._steps_of(block) if "make %s" % PY_TARGET[PY_LINUX] in st), None)
+    steps = d._steps_of(block)
+    if install is None or tests is None or steps.index(install) > steps.index(tests):
+        out.append("%s must install shellcheck before it runs the tests" % PY_LINUX)
+    return out
+
+
+def check_python_jobs_are_selected_by_the_python_group(text):
+    """The dispatch `if:` of all three Python jobs includes exactly `["all","python"]`."""
+    blocks = d._job_blocks(text)
+    out = []
+    for key in (PY_LINUX, PY_MACOS, PY_AGGREGATE):
+        cond = d._unquote(d._job_level(blocks.get(key, ""), "if") or "")
+        m = re.search(r"contains\(\s*fromJSON\(\s*'(\[[^']*\])'\s*\)\s*,\s*inputs\.only\s*\)", cond)
+        if m is None or sorted(json.loads(m.group(1))) != ["all", "python"]:
+            out.append("job `%s` is not selected by exactly [\"all\",\"python\"]: %r" % (key, cond))
     return out
 
 
@@ -168,7 +345,8 @@ def check_rust_parts_stay_on_ubuntu(text):
 
 def check_no_job_is_gated_on_the_wrong_output(text):
     """Each Swift job reads only its own output (`mac` for the shards and the aggregate, `kit`,
-    `ios`); the Rust parts and Python tooling read only `code`. Nothing reads `swift`."""
+    `ios`); the Rust parts and the Linux Python part read only `code`, the macOS Python part only
+    `pymac`, the Python aggregate nothing. Nothing reads `swift`."""
     blocks = d._job_blocks(text)
     out = []
     for key in RUNNER_JOBS + (d.MAC_AGGREGATE,):
@@ -179,6 +357,10 @@ def check_no_job_is_gated_on_the_wrong_output(text):
     for key in d.CODE_JOBS:
         if re.search(CLASSIFIER_OUTPUT, blocks.get(key, "")):
             out.append("code job `%s` reads a Swift group output" % key)
+    if re.search(r"outputs\.(?:swift|mac|kit|ios|code)\b", blocks.get(PY_MACOS, "")):
+        out.append("`%s` reads an output other than `pymac`" % PY_MACOS)
+    if re.search(ANY_CLASSIFIER_OUTPUT, blocks.get(PY_AGGREGATE, "")):
+        out.append("`%s` (the required check) reads the classifier" % PY_AGGREGATE)
     return out
 
 
@@ -187,7 +369,14 @@ CHECKS = (
     check_no_job_level_if_on_the_classifier,
     check_required_names_are_produced,
     check_macos_label_when_swift_true,
-    check_python_tooling_runner_follows_the_code_gate,
+    check_python_jobs_exist,
+    check_python_aggregate_judges_both_parts,
+    check_python_linux_part,
+    check_python_macos_part,
+    check_no_python_part_has_a_job_level_if_on_the_classifier,
+    check_python_parts_run_their_target_then_the_skip_check,
+    check_python_linux_shellcheck_is_pinned,
+    check_python_jobs_are_selected_by_the_python_group,
     check_rust_parts_stay_on_ubuntu,
     check_no_job_is_gated_on_the_wrong_output,
 )
@@ -243,71 +432,6 @@ class BitesTests(unittest.TestCase):
             with self.subTest(check=check):
                 self.assertTrue(check_required_names_are_produced(mutated))
 
-    def test_python_tooling_always_linux_fails(self):
-        mutated = mutate_job(
-            self.text, "python-tooling", lambda b: b.replace(d.CODE_RUNS_ON, "ubuntu-24.04"))
-        self.assertTrue(check_python_tooling_runner_follows_the_code_gate(mutated))
-
-    def test_python_tooling_always_macos_fails(self):
-        # The switch is the point: a docs-only PR must not wait for a macOS runner to run zero steps.
-        mutated = mutate_job(
-            self.text, "python-tooling", lambda b: b.replace(d.CODE_RUNS_ON, "macos-26"))
-        self.assertTrue(check_python_tooling_runner_follows_the_code_gate(mutated))
-
-    def test_unpinning_python_tooling_fails(self):
-        mutated = mutate_job(
-            self.text, "python-tooling", lambda b: b.replace("'macos-26'", "'macos-latest'"))
-        self.assertTrue(check_python_tooling_runner_follows_the_code_gate(mutated))
-
-    def test_python_tooling_switch_on_the_swift_output_fails(self):
-        mutated = mutate_job(
-            self.text, "python-tooling",
-            lambda b: b.replace("outputs.code == 'true' && 'macos-26'", "outputs.mac == 'true' && 'macos-26'"))
-        self.assertTrue(check_python_tooling_runner_follows_the_code_gate(mutated))
-        self.assertTrue(check_no_job_is_gated_on_the_wrong_output(mutated))
-
-    def test_python_tooling_switch_with_the_labels_swapped_fails(self):
-        mutated = mutate_job(
-            self.text, "python-tooling",
-            lambda b: b.replace("&& 'macos-26' || 'ubuntu-24.04'", "&& 'ubuntu-24.04' || 'macos-26'"))
-        self.assertTrue(check_python_tooling_runner_follows_the_code_gate(mutated))
-
-    def test_python_tooling_switch_compared_loosely_fails(self):
-        mutated = mutate_job(
-            self.text, "python-tooling", lambda b: b.replace("code == 'true' &&", "code != 'false' &&", 1))
-        self.assertTrue(check_python_tooling_runner_follows_the_code_gate(mutated))
-
-    def test_python_tooling_steps_gated_on_swift_fail(self):
-        mutated = mutate_job(
-            self.text, "python-tooling",
-            lambda b: b.replace("        if: needs.changes.outputs.code == 'true'\n",
-                                "        if: needs.changes.outputs.mac == 'true'\n"))
-        self.assertTrue(check_python_tooling_runner_follows_the_code_gate(mutated))
-        self.assertTrue(check_no_job_is_gated_on_the_wrong_output(mutated))
-
-    def test_python_tooling_job_level_if_on_the_classifier_fails(self):
-        mutated = mutate_job(
-            self.text, "python-tooling",
-            lambda b: b.replace("\n    if: ", "\n    if: needs.changes.outputs.code == 'true' && ", 1))
-        self.assertTrue(check_python_tooling_runner_follows_the_code_gate(mutated))
-
-    def test_every_python_tooling_step_gate_is_load_bearing(self):
-        gate = "        if: needs.changes.outputs.code == 'true'\n"
-        count = d._raw_job(self.text, "python-tooling").count(gate)
-        self.assertGreaterEqual(count, 2)
-        for nth in range(count):
-            def drop(block, nth=nth):
-                parts = block.split(gate)
-                return "".join(p + ("" if i == nth else gate) for i, p in enumerate(parts[:-1])) + parts[-1]
-            with self.subTest(nth=nth):
-                mutated = mutate_job(self.text, "python-tooling", drop)
-                self.assertTrue(check_python_tooling_runner_follows_the_code_gate(mutated))
-
-    def test_python_tooling_without_needs_changes_is_caught(self):
-        # The runs-on expression reads `needs`, so dropping it must not go unnoticed.
-        mutated = mutate_job(self.text, "python-tooling", lambda b: b.replace("    needs: changes\n", "", 1))
-        self.assertTrue(d.check_code_jobs_wait_for_the_path_classifier(mutated))
-
     def test_a_rust_part_on_the_code_switch_fails(self):
         for key in d.RUST_PARTS:
             mutated = mutate_job(
@@ -341,10 +465,258 @@ class BitesTests(unittest.TestCase):
             with self.subTest(job=key, other=other):
                 self.assertTrue(check_no_job_is_gated_on_the_wrong_output(mutated))
 
-    def test_the_real_python_tooling_runner_is_the_pinned_code_switch(self):
-        runs_on = d._job_level(d._job_blocks(self.text)["python-tooling"], "runs-on")
-        self.assertEqual(
-            runs_on, "${{ needs.changes.outputs.code == 'true' && 'macos-26' || 'ubuntu-24.04' }}")
+
+class PythonToolingBitesTests(unittest.TestCase):
+    """Mutation proofs for the three Python jobs: every rule trips on the real workflow, and the
+    unmutated workflow passes it."""
+
+    def setUp(self):
+        self.text = CI_YML.read_text()
+
+    def bite(self, check, key, old, new, count=1):
+        """Apply old -> new inside job `key` and require `check` to fail (it must pass unmutated)."""
+        self.assertEqual(check(self.text), [], "the real workflow must pass %s first" % check.__name__)
+        mutated = mutate_job(self.text, key, lambda b: b.replace(old, new, count))
+        self.assertTrue(check(mutated), "%s did not notice %r -> %r in %s" % (check.__name__, old, new, key))
+        return mutated
+
+    def drop_each(self, check, key, line):
+        count = d._raw_job(self.text, key).count(line)
+        self.assertGreaterEqual(count, 2, "expected at least two gated steps in %s" % key)
+        for nth in range(count):
+            def drop(block, nth=nth):
+                parts = block.split(line)
+                return "".join(p + ("" if i == nth else line) for i, p in enumerate(parts[:-1])) + parts[-1]
+            with self.subTest(job=key, nth=nth):
+                self.assertTrue(check(mutate_job(self.text, key, drop)))
+
+    # -- the three keys and the required name ------------------------------------------------------
+    def test_the_three_job_keys_exist(self):
+        blocks = d._job_blocks(self.text)
+        for key in (PY_LINUX, PY_MACOS, PY_AGGREGATE):
+            self.assertIn(key, blocks)
+
+    def test_a_missing_job_key_fails(self):
+        for key in (PY_LINUX, PY_MACOS, PY_AGGREGATE):
+            mutated = self.text.replace("\n  %s:\n" % key, "\n  %s-renamed:\n" % key, 1)
+            with self.subTest(job=key):
+                self.assertNotEqual(mutated, self.text)
+                self.assertTrue(check_python_jobs_exist(mutated))
+
+    def test_the_aggregate_keeps_producing_the_name_python_tooling_tests(self):
+        blocks = d._job_blocks(self.text)
+        self.assertEqual(final_name(d._job_level(blocks[PY_AGGREGATE], "name")), "Python tooling tests")
+        self.assertIn("'Python tooling tests (dispatch)'", d._job_level(blocks[PY_AGGREGATE], "name"))
+        mutated = self.bite(check_python_jobs_exist, PY_AGGREGATE, "|| 'Python tooling tests' }}", "|| 'Python tests' }}")
+        self.assertTrue(check_required_names_are_produced(mutated))
+
+    def test_the_parts_produce_their_own_names(self):
+        for key in PY_PARTS:
+            with self.subTest(job=key):
+                self.bite(check_python_jobs_exist, key, "|| '%s' }}" % PY_NAME[key], "|| 'Python tooling tests' }}")
+
+    # -- the aggregate -----------------------------------------------------------------------------
+    def test_the_aggregate_not_running_under_always_fails(self):
+        for bad in ("if: (", "if: success() && (", "if: !cancelled() && ("):
+            with self.subTest(wrapper=bad):
+                self.bite(check_python_aggregate_judges_both_parts, PY_AGGREGATE, "if: always() && (", bad)
+
+    def test_the_aggregate_accepting_anything_but_success_fails(self):
+        for var in ("LINUX", "MACOS"):
+            for bad in (
+                '[ "$%s" != failure ]' % var,
+                '{ [ "$%s" = success ] || [ "$%s" = skipped ]; }' % (var, var),
+                '[ "$%s" = success ] || true' % var,
+            ):
+                with self.subTest(var=var, verdict=bad):
+                    self.bite(check_python_aggregate_judges_both_parts, PY_AGGREGATE, '[ "$%s" = success ]' % var, bad)
+
+    def test_the_aggregate_no_longer_testing_a_part_fails(self):
+        self.bite(check_python_aggregate_judges_both_parts, PY_AGGREGATE, ' && [ "$MACOS" = success ]', "")
+        self.bite(check_python_aggregate_judges_both_parts, PY_AGGREGATE, '[ "$LINUX" = success ] && ', "")
+
+    def test_the_aggregate_not_needing_a_part_fails(self):
+        for part in PY_PARTS:
+            needs = ", ".join(p for p in PY_PARTS if p != part)
+            with self.subTest(part=part):
+                self.bite(check_python_aggregate_judges_both_parts, PY_AGGREGATE,
+                          "needs: [%s]" % ", ".join(PY_PARTS), "needs: [%s]" % needs)
+
+    def test_the_aggregate_reading_a_wrong_result_fails(self):
+        self.bite(check_python_aggregate_judges_both_parts, PY_AGGREGATE,
+                  "MACOS: ${{ needs.python-tooling-macos.result }}", "MACOS: ${{ needs.python-tooling-linux.result }}")
+
+    def test_the_aggregate_gated_on_the_classifier_fails(self):
+        self.bite(
+            check_python_aggregate_judges_both_parts, PY_AGGREGATE,
+            "needs: [%s]" % ", ".join(PY_PARTS), "needs: [%s, changes]" % ", ".join(PY_PARTS))
+        for gate in (d.CODE_GATE, d.PYMAC_GATE):
+            with self.subTest(gate=gate):
+                self.bite(check_python_aggregate_judges_both_parts, PY_AGGREGATE,
+                          "      - name: Both Python parts must have succeeded\n",
+                          "      - name: Both Python parts must have succeeded\n        if: %s\n" % gate)
+        self.bite(check_python_aggregate_judges_both_parts, PY_AGGREGATE,
+                  "        env:\n", "        env:\n          CODE: ${{ needs.changes.outputs.code }}\n")
+
+    def test_the_aggregate_with_a_step_condition_or_continue_on_error_fails(self):
+        self.bite(check_python_aggregate_judges_both_parts, PY_AGGREGATE,
+                  "      - name: Both Python parts must have succeeded\n",
+                  "      - name: Both Python parts must have succeeded\n        if: always()\n")
+        self.bite(check_python_aggregate_judges_both_parts, PY_AGGREGATE,
+                  "      - name: Both Python parts must have succeeded\n",
+                  "      - name: Both Python parts must have succeeded\n        continue-on-error: true\n")
+
+    def test_the_aggregate_on_a_macos_runner_fails(self):
+        self.bite(check_python_aggregate_judges_both_parts, PY_AGGREGATE, "runs-on: ubuntu-24.04", "runs-on: macos-26")
+
+    # -- the Linux part ----------------------------------------------------------------------------
+    def test_linux_off_ubuntu_24_04_fails(self):
+        for bad in ("macos-26", "ubuntu-latest", d.PYMAC_RUNS_ON, d.CODE_RUNS_ON):
+            with self.subTest(runs_on=bad):
+                self.bite(check_python_linux_part, PY_LINUX, "runs-on: ubuntu-24.04", "runs-on: " + bad)
+
+    def test_every_linux_step_gate_is_load_bearing(self):
+        self.drop_each(check_python_linux_part, PY_LINUX, "        if: %s\n" % d.CODE_GATE)
+
+    def test_a_linux_step_with_another_condition_fails(self):
+        step = "        if: %s\n" % d.CODE_GATE
+        for bad in (
+            d.PYMAC_GATE,
+            "needs.changes.outputs.mac == 'true'",
+            "needs.changes.outputs.code != 'false'",
+            d.CODE_GATE + " || true",
+            d.CODE_GATE + " && failure()",
+            "always()",
+        ):
+            with self.subTest(gate=bad):
+                self.bite(check_python_linux_part, PY_LINUX, step, "        if: %s\n" % bad)
+
+    def test_a_job_level_if_on_the_classifier_fails_for_both_parts(self):
+        for key in PY_PARTS:
+            for output in ("code", "pymac", "mac", "kit", "ios"):
+                with self.subTest(job=key, output=output):
+                    self.bite(
+                        check_no_python_part_has_a_job_level_if_on_the_classifier, key, "\n    if: ",
+                        "\n    if: needs.changes.outputs.%s == 'true' && " % output)
+
+    def test_a_part_without_needs_changes_is_caught(self):
+        for key, check in ((PY_LINUX, d.check_code_jobs_wait_for_the_path_classifier),
+                           (PY_MACOS, d.check_pymac_job_waits_for_the_path_classifier)):
+            with self.subTest(job=key):
+                self.assertEqual(check(self.text), [])
+                self.assertTrue(check(mutate_job(self.text, key, lambda b: b.replace("    needs: changes\n", "", 1))))
+
+    # -- shellcheck on Linux -----------------------------------------------------------------------
+    def test_linux_shellcheck_via_apt_or_brew_fails(self):
+        run = "          set -euo pipefail\n"
+        for bad in ("sudo apt-get install -y shellcheck", "sudo apt install shellcheck", "brew install shellcheck"):
+            with self.subTest(install=bad):
+                self.bite(check_python_linux_shellcheck_is_pinned, PY_LINUX, run, run + "          %s\n" % bad)
+
+    def test_linux_shellcheck_without_the_sha256_check_fails(self):
+        self.bite(check_python_linux_shellcheck_is_pinned, PY_LINUX, "sha256sum -c -", "cat")
+        self.bite(check_python_linux_shellcheck_is_pinned, PY_LINUX,
+                  "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198", "not-a-digest")
+
+    def test_linux_shellcheck_unpinned_fails(self):
+        self.bite(check_python_linux_shellcheck_is_pinned, PY_LINUX, "download/v0.11.0/", "download/latest/")
+        self.bite(check_python_linux_shellcheck_is_pinned, PY_LINUX, "download/v0.11.0/", "download/stable/")
+
+    def test_linux_shellcheck_unpacked_before_it_is_verified_fails(self):
+        def reorder(block):
+            tar = '          tar -xJf "$dir/shellcheck.tar.xz" -C "$dir"\n'
+            verify = [ln for ln in block.splitlines(True) if "sha256sum -c" in ln][0]
+            return block.replace(tar, "", 1).replace(verify, tar + verify, 1)
+        self.assertEqual(check_python_linux_shellcheck_is_pinned(self.text), [])
+        self.assertTrue(check_python_linux_shellcheck_is_pinned(mutate_job(self.text, PY_LINUX, reorder)))
+
+    def test_linux_shellcheck_installed_after_the_tests_fails(self):
+        def swap(block):
+            parts = block.split("\n      - name: ")
+            names = [p.split("\n", 1)[0] for p in parts[1:]]
+            i, j = names.index("Install pinned shellcheck"), names.index("Python tooling tests (Linux)")
+            parts[1 + i], parts[1 + j] = parts[1 + j], parts[1 + i]
+            return "\n      - name: ".join(parts)
+        self.assertEqual(check_python_linux_shellcheck_is_pinned(self.text), [])
+        self.assertTrue(check_python_linux_shellcheck_is_pinned(mutate_job(self.text, PY_LINUX, swap)))
+
+    # -- the macOS part ----------------------------------------------------------------------------
+    def test_the_real_macos_runner_is_the_pinned_pymac_switch(self):
+        runs_on = d._job_level(d._job_blocks(self.text)[PY_MACOS], "runs-on")
+        self.assertEqual(runs_on, "${{ needs.changes.outputs.pymac == 'true' && 'macos-26' || 'ubuntu-24.04' }}")
+
+    def test_macos_always_linux_fails(self):
+        self.bite(check_python_macos_part, PY_MACOS, d.PYMAC_RUNS_ON, "ubuntu-24.04")
+
+    def test_macos_always_macos_fails(self):
+        # The switch is the point: a PR that cannot affect the macOS-only set must not wait for a
+        # macOS runner to run zero steps.
+        self.bite(check_python_macos_part, PY_MACOS, d.PYMAC_RUNS_ON, "macos-26")
+
+    def test_unpinning_macos_fails(self):
+        self.bite(check_python_macos_part, PY_MACOS, "'macos-26'", "'macos-latest'")
+        self.bite(check_python_macos_part, PY_MACOS, "'macos-26'", "'macos-26-xlarge'")
+
+    def test_the_macos_switch_on_another_output_fails(self):
+        for other in ("code", "mac", "kit", "ios", "swift"):
+            with self.subTest(output=other):
+                self.bite(check_python_macos_part, PY_MACOS, "outputs.pymac == 'true' && 'macos-26'",
+                          "outputs.%s == 'true' && 'macos-26'" % other)
+
+    def test_the_macos_switch_with_the_labels_swapped_or_loose_fails(self):
+        self.bite(check_python_macos_part, PY_MACOS, "&& 'macos-26' || 'ubuntu-24.04'", "&& 'ubuntu-24.04' || 'macos-26'")
+        self.bite(check_python_macos_part, PY_MACOS, "pymac == 'true' &&", "pymac != 'false' &&")
+
+    def test_every_macos_step_gate_is_load_bearing(self):
+        self.drop_each(check_python_macos_part, PY_MACOS, "        if: %s\n" % d.PYMAC_GATE)
+
+    def test_a_macos_step_gated_on_another_output_fails(self):
+        step = "        if: %s\n" % d.PYMAC_GATE
+        for bad in (d.CODE_GATE, "needs.changes.outputs.mac == 'true'", d.PYMAC_GATE + " && failure()",
+                    "needs.changes.outputs.pymac != 'false'"):
+            with self.subTest(gate=bad):
+                self.bite(check_python_macos_part, PY_MACOS, step, "        if: %s\n" % bad)
+
+    # -- what each part runs -----------------------------------------------------------------------
+    def test_each_part_runs_its_own_target(self):
+        for key, target in PY_TARGET.items():
+            other = next(t for k, t in PY_TARGET.items() if k != key)
+            for bad in (other, "python-test", "python-test-par"):
+                with self.subTest(job=key, target=bad):
+                    self.bite(check_python_parts_run_their_target_then_the_skip_check, key,
+                              "make %s" % target, "make %s" % bad)
+
+    def test_each_part_checks_the_skips_of_the_same_log(self):
+        for key in PY_PARTS:
+            with self.subTest(job=key):
+                self.bite(check_python_parts_run_their_target_then_the_skip_check, key,
+                          "ci_python_skips.py --log /tmp/pytests.txt", "ci_python_skips.py --log /tmp/other.txt")
+
+    def test_each_part_runs_the_skip_check_after_the_tests_and_never_drops_it(self):
+        skips = "          python3 scripts/ci_python_skips.py --log /tmp/pytests.txt\n"
+        for key in PY_PARTS:
+            with self.subTest(job=key):
+                self.bite(check_python_parts_run_their_target_then_the_skip_check, key, skips, "")
+
+                def before(block):
+                    run = [ln for ln in block.splitlines(True) if "python-test-" in ln and "tee" in ln][0]
+                    return block.replace(skips, "", 1).replace(run, skips + run, 1)
+                self.assertTrue(check_python_parts_run_their_target_then_the_skip_check(
+                    mutate_job(self.text, key, before)))
+
+    def test_each_part_tees_the_log_and_sets_pipefail(self):
+        for key in PY_PARTS:
+            with self.subTest(job=key):
+                self.bite(check_python_parts_run_their_target_then_the_skip_check, key, "          set -o pipefail\n", "")
+                self.bite(check_python_parts_run_their_target_then_the_skip_check, key, " 2>&1 | tee /tmp/pytests.txt", "")
+
+    # -- dispatch selection ------------------------------------------------------------------------
+    def test_every_python_job_is_selected_by_exactly_all_and_python(self):
+        for key in (PY_LINUX, PY_MACOS, PY_AGGREGATE):
+            for bad in ('["all","rust"]', '["python"]', '["all","python","kit"]', '["all","swift"]'):
+                with self.subTest(job=key, selectors=bad):
+                    mutated = self.bite(check_python_jobs_are_selected_by_the_python_group, key, '["all","python"]', bad)
+                    self.assertTrue(d.check_job_if_selects_by_only_input(mutated))
 
 
 class RequiredCheckNamesTests(unittest.TestCase):

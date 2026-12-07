@@ -7,20 +7,24 @@ function returning a list of violations, a "bites" companion test proves the
 check can fail (run on a synthetic workflow string), and real-file tests run the
 checks against the committed `ci.yml`. No YAML parser: stdlib only.
 
-The path classifier (`changes` job) gates four groups of jobs, all per STEP and
+The path classifier (`changes` job) gates five groups of jobs, all per STEP and
 never per job (a job skipped by a job-level `if:` posts its check under the raw
 `name:` expression, so a required check would stay "Expected"):
 
   * the Swift jobs, each on its own output: the Mac shards and their aggregate on
     `needs.changes.outputs.mac`, NostromoKit on `kit`, iOS on `ios`
     (`check_swift_jobs_wait_for_the_path_classifier`);
-  * `rust-fmt`, `rust-clippy`, `rust-test` and `python-tooling`, on
+  * `rust-fmt`, `rust-clippy`, `rust-test` and `python-tooling-linux`, on
     `needs.changes.outputs.code`
-    (`check_code_jobs_wait_for_the_path_classifier`).
+    (`check_code_jobs_wait_for_the_path_classifier`);
+  * `python-tooling-macos`, on `needs.changes.outputs.pymac`
+    (`check_pymac_job_waits_for_the_path_classifier`).
 
 `build` (`Build & Lint`, the required check) is never gated: it needs the three
 Rust parts and passes only if each concluded `success`
-(`check_build_and_lint_fails_when_a_part_did_not_succeed`).
+(`check_build_and_lint_fails_when_a_part_did_not_succeed`). `python-tooling` (`Python tooling
+tests`, also required) is the aggregate of the two Python parts and is likewise never gated
+(tests/ci_policy/test_swift_runner_choice.py owns its verdict).
 
 Run with:
     python3 -m unittest discover -s tests/ci_policy -v
@@ -50,7 +54,11 @@ JOBS = {
     "rust-clippy": ("Rust clippy", {"all", "rust"}, None),
     "rust-test": ("Rust tests", {"all", "rust"}, None),
     "build": ("Build & Lint", {"all", "rust"}, "always"),
-    "python-tooling": ("Python tooling tests", {"all", "python"}, None),
+    # The two Python parts are selected like any job; the aggregate keeps the required check name
+    # and, like `build`, must run (and fail) even when a part failed or was cancelled.
+    "python-tooling-linux": ("Python tooling tests (Linux)", {"all", "python"}, None),
+    "python-tooling-macos": ("Python tooling tests (macOS-only set)", {"all", "python"}, None),
+    "python-tooling": ("Python tooling tests", {"all", "python"}, "always"),
     "swift-tests-kit": ("Swift tests (NostromoKit)", {"all", "swift", "kit"}, None),
     # `needs` Kit so the two share one macOS slot; `!cancelled()` so a Kit result never skips it.
     "ios-simulator-build": ("iOS simulator build", {"all", "swift", "ios"}, "not-cancelled"),
@@ -67,7 +75,13 @@ SHARD_NAME_RE = re.compile(
     r"^\$\{\{ github\.event_name == 'workflow_dispatch' && format\('Mac tests shard \{0\}/3 \(dispatch\)', matrix\.shard\) "
     r"\|\| format\('Mac tests shard \{0\}/3', matrix\.shard\) \}\}$"
 )
+PY_LINUX = "python-tooling-linux"
+PY_MACOS = "python-tooling-macos"
+PY_AGGREGATE = "python-tooling"
+PY_PARTS = (PY_LINUX, PY_MACOS)
 NEEDS = {
+    PY_MACOS: ["changes"],
+    PY_AGGREGATE: [PY_LINUX, PY_MACOS],
     "swift-tests-mac": ["changes", SHARD_JOB],
     SHARD_JOB: ["changes"],
     "swift-tests-kit": ["changes"],
@@ -95,16 +109,21 @@ RUNS_ON = {
 GATE = {key: "needs.changes.outputs.%s == 'true'" % out for key, out in OWN_OUTPUT.items()}
 # Generic bites tests that do not care which Swift job they mutate use Kit's.
 KIT_GATE = GATE["swift-tests-kit"]
-CHANGES_OUTPUTS = ("mac", "kit", "ios", "code")
-# The Rust parts and Python tooling are gated the same way on the classifier's `code` output.
+CHANGES_OUTPUTS = ("mac", "kit", "ios", "code", "pymac")
+# The Rust parts and the Linux Python part are gated the same way on the classifier's `code` output;
+# the macOS Python part on `pymac`, which implies `code`.
 CODE_GATE = "needs.changes.outputs.code == 'true'"
+PYMAC_GATE = "needs.changes.outputs.pymac == 'true'"
+PYMAC_RUNS_ON = "${{ needs.changes.outputs.pymac == 'true' && 'macos-26' || 'ubuntu-24.04' }}"
 # After a failed `Test` step the step that names the hung tests must still run (when code
 # is true), so it carries `always()`: this exact expression is the only other allowed gate.
 CODE_ALWAYS_GATE = (
     "${{ needs.changes.outputs.code == 'true' && always() && steps.test.outcome != 'success' }}"
 )
 CODE_ALWAYS_STEP = ("rust-test", "Name the tests still running")
-# Python tooling needs macOS only when its steps run (tests/ci_policy/test_swift_runner_choice.py).
+# The old macOS switch on `code`. No job may use it any more: it is the "moved to a macOS runner on
+# the wrong output" mutation the bites tests apply (tests/ci_policy/test_swift_runner_choice.py owns
+# the real Python runner rules).
 CODE_RUNS_ON = "${{ needs.changes.outputs.code == 'true' && 'macos-26' || 'ubuntu-24.04' }}"
 CHANGES_JOB = ("changes", "Detect changed paths")
 # The only job whose display name may be the required check's name.
@@ -112,7 +131,9 @@ REQUIRED_CHECK_NAME = "Build & Lint"
 RUST_PARTS = ("rust-fmt", "rust-clippy", "rust-test")
 # Jobs whose every step (but checkout) is gated per step on the path classifier.
 SWIFT_JOBS = (SHARD_JOB, "swift-tests-kit", "ios-simulator-build")
-CODE_JOBS = ("rust-fmt", "rust-clippy", "rust-test", "python-tooling")
+CODE_JOBS = ("rust-fmt", "rust-clippy", "rust-test", PY_LINUX)
+# Jobs that must stay on ubuntu-24.04 whatever the classifier says.
+UBUNTU_CODE_JOBS = RUST_PARTS + (PY_LINUX,)
 CODE_NEEDS = ["changes"]
 # The aggregate reads the classifier too, but evaluates its verdict unconditionally.
 MAC_AGGREGATE = "swift-tests-mac"
@@ -461,10 +482,10 @@ def check_swift_jobs_wait_for_the_path_classifier(text):
 def _stray_classifier_readers(blocks):
     """Only the Swift jobs (and the Mac aggregate that reads the verdict) and the four code jobs
     may read the classifier. `build` (`Build & Lint`) and every other job must not."""
-    allowed = set(SWIFT_JOBS) | set(CODE_JOBS) | {CHANGES_JOB[0], MAC_AGGREGATE}
+    allowed = set(SWIFT_JOBS) | set(CODE_JOBS) | {CHANGES_JOB[0], MAC_AGGREGATE, PY_MACOS}
     return [
-        "job `%s` is gated on the path classifier; only the Swift jobs and %s may be"
-        % (key, ", ".join("`%s`" % j for j in CODE_JOBS))
+        "job `%s` is gated on the path classifier; only the Swift jobs, %s and `%s` may be"
+        % (key, ", ".join("`%s`" % j for j in CODE_JOBS), PY_MACOS)
         for key, block in blocks.items()
         if key not in allowed and "needs.changes" in block
     ]
@@ -477,10 +498,10 @@ def _step_name(step):
 
 
 def check_code_jobs_wait_for_the_path_classifier(text):
-    """`rust-fmt`, `rust-clippy`, `rust-test` and `python-tooling` depend on `changes` and gate every
-    step (but checkout) on its `code` output, never the whole job (a job-level skip posts the check
-    under an unevaluated name), and never on the `swift` output. The Rust parts stay on ubuntu-24.04;
-    `build` and every other job stay ungated."""
+    """`rust-fmt`, `rust-clippy`, `rust-test` and `python-tooling-linux` depend on `changes` and gate
+    every step (but checkout) on its `code` output, never the whole job (a job-level skip posts the
+    check under an unevaluated name), and never on a Swift group's output or `pymac`. They stay on
+    ubuntu-24.04; `build`, `python-tooling` and every other job stay ungated."""
     blocks = _job_blocks(text)
     violations = []
     if blocks.get(CHANGES_JOB[0]) is None:
@@ -497,12 +518,12 @@ def check_code_jobs_wait_for_the_path_classifier(text):
                 "job `%s` is skipped by a job-level `if:` on the classifier; that posts the check "
                 "under the raw name expression. Gate the steps instead." % key
             )
-        if key in RUST_PARTS and _job_level(block, "runs-on") != "ubuntu-24.04":
+        if key in UBUNTU_CODE_JOBS and _job_level(block, "runs-on") != "ubuntu-24.04":
             violations.append(
                 "job `%s` runs-on is %r, must stay ubuntu-24.04" % (key, _job_level(block, "runs-on"))
             )
-        if re.search(r"outputs\.(?:swift|mac|kit|ios)\b", block):
-            violations.append("job `%s` reads a Swift group output; it is gated on `code`" % key)
+        if re.search(r"outputs\.(?:swift|mac|kit|ios|pymac)\b", block):
+            violations.append("job `%s` reads another group's output; it is gated on `code`" % key)
         gated = 0
         for step in _steps_of(block):
             first = step.splitlines()[0]
@@ -523,6 +544,41 @@ def check_code_jobs_wait_for_the_path_classifier(text):
         if gated == 0:
             violations.append("job `%s` has no step gated on `%s`" % (key, CODE_GATE))
     violations.extend(_stray_classifier_readers(blocks))
+    return violations
+
+
+def check_pymac_job_waits_for_the_path_classifier(text):
+    """`python-tooling-macos` depends on `changes`, picks its runner and gates every step (but
+    checkout) on the `pymac` output only, never the whole job (a job-level skip posts the check under
+    an unevaluated name) and never on another group's output."""
+    block = _job_blocks(text).get(PY_MACOS)
+    if block is None:
+        return ["job `%s` is missing" % PY_MACOS]
+    violations = []
+    if _needs_of(block) != NEEDS[PY_MACOS]:
+        violations.append("job `%s` needs %r, expected %r" % (PY_MACOS, _needs_of(block), NEEDS[PY_MACOS]))
+    if "needs.changes" in (_job_level(block, "if") or ""):
+        violations.append(
+            "job `%s` is skipped by a job-level `if:` on the classifier; that posts the check "
+            "under the raw name expression. Gate the steps instead." % PY_MACOS
+        )
+    if re.search(r"outputs\.(?:swift|mac|kit|ios|code)\b", block):
+        violations.append("job `%s` reads another group's output; it is gated on `pymac` only" % PY_MACOS)
+    gated = 0
+    for step in _steps_of(block):
+        first = step.splitlines()[0]
+        if "actions/checkout" in first:
+            continue
+        m = re.search(r"(?m)^        if:[ \t]*(.*?)[ \t]*$", step)
+        if (m.group(1) if m else "") != PYMAC_GATE:
+            violations.append(
+                "job `%s` step %r `if:` is %r; it must be exactly `%s`"
+                % (PY_MACOS, first.strip(), m.group(1) if m else "", PYMAC_GATE)
+            )
+        else:
+            gated += 1
+    if gated == 0:
+        violations.append("job `%s` has no step gated on `%s`" % (PY_MACOS, PYMAC_GATE))
     return violations
 
 
@@ -652,19 +708,23 @@ def check_concurrency_is_per_event_and_cancels_only_prs(text):
 
 
 def check_python_tooling_cancels_only_superseded_prs(text):
-    """`Python tooling tests` holds a macOS slot, so a newer push to a PR cancels it. The group
-    is per event, so only pull_request runs are ever cancelled (never main, never a dispatch)."""
-    block = _job_blocks(text).get("python-tooling")
-    if block is None:
-        return ["job `python-tooling` is missing"]
-    group = re.search(r"(?m)^      group:[ \t]*(.*?)[ \t]*$", block)
-    cancel = re.search(r"(?m)^      cancel-in-progress:[ \t]*(.*?)[ \t]*$", block)
+    """Each Python part holds a runner, so a newer push to a PR cancels it. The group is per part and
+    per event, so only pull_request runs are ever cancelled (never main, never a dispatch), and the
+    Linux and macOS parts never share a group (one would cancel the other). The aggregate has none."""
+    blocks = _job_blocks(text)
     violations = []
-    expected = "python-tooling-${{ github.event_name }}-${{ github.ref }}"
-    if group is None or group.group(1) != expected:
-        violations.append("job `python-tooling` concurrency group must be exactly `%s`" % expected)
-    if cancel is None or _unquote(cancel.group(1)) != CANCEL_EXPECTED:
-        violations.append("job `python-tooling` must set `cancel-in-progress: %s`" % CANCEL_EXPECTED)
+    for key in PY_PARTS:
+        block = blocks.get(key)
+        if block is None:
+            violations.append("job `%s` is missing" % key)
+            continue
+        group = re.search(r"(?m)^      group:[ \t]*(.*?)[ \t]*$", block)
+        cancel = re.search(r"(?m)^      cancel-in-progress:[ \t]*(.*?)[ \t]*$", block)
+        expected = key + "-${{ github.event_name }}-${{ github.ref }}"
+        if group is None or group.group(1) != expected:
+            violations.append("job `%s` concurrency group must be exactly `%s`" % (key, expected))
+        if cancel is None or _unquote(cancel.group(1)) != CANCEL_EXPECTED:
+            violations.append("job `%s` must set `cancel-in-progress: %s`" % (key, CANCEL_EXPECTED))
     return violations
 
 
@@ -792,14 +852,15 @@ def good_workflow(
             SHARD_JOB: RUNS_ON[SHARD_JOB],
             "swift-tests-kit": RUNS_ON["swift-tests-kit"],
             "ios-simulator-build": RUNS_ON["ios-simulator-build"],
-            "python-tooling": CODE_RUNS_ON,
+            PY_MACOS: PYMAC_RUNS_ON,
         }.get(key, "ubuntu-24.04")
         out.append("    runs-on: %s" % runs_on)
         if key == SHARD_JOB:
             out += ["    strategy:", "      fail-fast: false", "      matrix:", "        shard: [1, 2, 3]"]
-        out.append("    concurrency:")
-        out.append("      group: %s-%s" % (key if key != SHARD_JOB else SHARD_JOB + "-${{ matrix.shard }}", group_suffix))
-        out.append("      cancel-in-progress: %s" % cancel)
+        if key != PY_AGGREGATE:  # the aggregate has no concurrency group
+            out.append("    concurrency:")
+            out.append("      group: %s-%s" % (key if key != SHARD_JOB else SHARD_JOB + "-${{ matrix.shard }}", group_suffix))
+            out.append("      cancel-in-progress: %s" % cancel)
         if extra_job_lines:
             out.append(extra_job_lines)
         out += ["    steps:", "      - uses: actions/checkout@v4"]
@@ -846,6 +907,17 @@ def good_workflow(
             ]
         if key in CODE_JOBS:
             out += ["      - name: Do the work", "        if: %s" % CODE_GATE, "        run: true"]
+        if key == PY_MACOS:
+            out += ["      - name: Do the work", "        if: %s" % PYMAC_GATE, "        run: true"]
+        if key == PY_AGGREGATE:
+            out += [
+                "      - name: Both Python parts must have succeeded",
+                "        env:",
+                "          LINUX: ${{ needs.%s.result }}" % PY_LINUX,
+                "          MACOS: ${{ needs.%s.result }}" % PY_MACOS,
+                "        run: |",
+                '          [ "$LINUX" = success ] && [ "$MACOS" = success ]',
+            ]
         if key == "rust-test":
             out += [
                 "      - name: Test",
@@ -859,7 +931,9 @@ def good_workflow(
         out += ["      - name: Build & Lint inside a step"]
         if key in CODE_JOBS:
             out.append("        if: %s" % CODE_GATE)
-        elif key != "build":  # the aggregate's steps must be unconditional
+        elif key == PY_MACOS:
+            out.append("        if: %s" % PYMAC_GATE)
+        elif key not in ("build", PY_AGGREGATE):  # the aggregates' steps must be unconditional
             out.append("        if: %s" % (GATE[key] + " && failure()" if key in SWIFT_JOBS else "failure()"))
         out += ["        run: true", ""]
     return "\n".join(out)
@@ -913,6 +987,8 @@ class SyntheticBaselineTests(unittest.TestCase):
             check_required_check_is_the_aggregate_of_the_rust_parts,
             check_swift_jobs_wait_for_the_path_classifier,
             check_code_jobs_wait_for_the_path_classifier,
+            check_pymac_job_waits_for_the_path_classifier,
+            check_python_tooling_cancels_only_superseded_prs,
             check_build_and_lint_fails_when_a_part_did_not_succeed,
             check_mac_shard_job,
             check_mac_aggregate_judges_every_shard,
@@ -1061,12 +1137,18 @@ class GroupOutputsTests(unittest.TestCase):
         lines = "".join("      %s: ${{ steps.classify.outputs.%s }}\n" % (o, o) for o in outputs)
         return text.replace(block, block.replace("    runs-on: ubuntu-24.04\n", "    runs-on: ubuntu-24.04\n    outputs:\n" + lines, 1), 1)
 
-    def test_passes_with_the_four_outputs(self):
+    def test_passes_with_the_five_outputs_in_order(self):
         self.assertEqual(
             check_changes_declares_exactly_the_group_outputs(self.good_with_changes_outputs(CHANGES_OUTPUTS)), [])
 
     def test_bites_on_the_old_swift_output(self):
-        for outputs in (("swift", "code"), ("mac", "kit", "ios", "swift", "code"), ("mac", "kit", "code")):
+        for outputs in (
+            ("swift", "code"),
+            ("mac", "kit", "ios", "swift", "code", "pymac"),
+            ("mac", "kit", "code", "pymac"),
+            ("mac", "kit", "ios", "code"),  # the four-output classifier: pymac is missing
+            ("mac", "kit", "ios", "pymac", "code"),  # order matters: it is the CLI's line order
+        ):
             with self.subTest(outputs=outputs):
                 self.assertTrue(check_changes_declares_exactly_the_group_outputs(
                     self.good_with_changes_outputs(outputs)))
@@ -1103,15 +1185,50 @@ class PythonToolingConcurrencyTests(unittest.TestCase):
     def test_bites_when_cancel_is_unconditional(self):
         self.assertTrue(check_python_tooling_cancels_only_superseded_prs(good_workflow(cancel="true")))
 
-    def test_bites_when_the_group_is_missing(self):
-        text = good_workflow()
-        block = _job_blocks(text)["python-tooling"]
-        stripped = re.sub(r"    concurrency:\n      group:.*\n      cancel-in-progress:.*\n", "", block)
-        self.assertNotEqual(block, stripped)
-        self.assertTrue(check_python_tooling_cancels_only_superseded_prs(text.replace(block, stripped, 1)))
+    def test_bites_when_either_part_loses_its_group(self):
+        for key in PY_PARTS:
+            with self.subTest(job=key):
+                text = good_workflow()
+                block = _job_blocks(text)[key]
+                stripped = re.sub(r"    concurrency:\n      group:.*\n      cancel-in-progress:.*\n", "", block)
+                self.assertNotEqual(block, stripped)
+                self.assertTrue(check_python_tooling_cancels_only_superseded_prs(text.replace(block, stripped, 1)))
+
+    def test_bites_when_the_two_parts_share_a_group(self):
+        # One group for both would let the macOS part cancel the Linux one (and the reverse).
+        text = _in_job(good_workflow(), PY_MACOS, "group: %s-" % PY_MACOS, "group: %s-" % PY_LINUX)
+        self.assertTrue(check_python_tooling_cancels_only_superseded_prs(text))
+
+    def test_bites_when_a_part_keeps_the_old_shared_group_name(self):
+        for key in PY_PARTS:
+            with self.subTest(job=key):
+                text = _in_job(good_workflow(), key, "group: %s-" % key, "group: python-tooling-")
+                self.assertTrue(check_python_tooling_cancels_only_superseded_prs(text))
+
+    def test_bites_when_a_part_cancels_every_event(self):
+        for key in PY_PARTS:
+            with self.subTest(job=key):
+                text = _in_job(good_workflow(), key, "cancel-in-progress: " + CANCEL_EXPECTED, "cancel-in-progress: true")
+                self.assertTrue(check_python_tooling_cancels_only_superseded_prs(text))
+
+    def test_bites_when_a_part_is_missing(self):
+        for key in PY_PARTS:
+            with self.subTest(job=key):
+                text = good_workflow().replace("  %s:\n" % key, "  %s-renamed:\n" % key)
+                self.assertTrue(check_python_tooling_cancels_only_superseded_prs(text))
 
     def test_real_ci_yml(self):
         self.assertEqual(check_python_tooling_cancels_only_superseded_prs(_real_ci_yml()), [])
+
+    def test_real_ci_yml_groups_are_the_two_per_part_names(self):
+        blocks = _job_blocks(_real_ci_yml())
+        groups = {
+            key: re.search(r"(?m)^      group:[ \t]*(.*?)[ \t]*$", blocks[key]).group(1) for key in PY_PARTS
+        }
+        self.assertEqual(groups, {
+            PY_LINUX: "python-tooling-linux-${{ github.event_name }}-${{ github.ref }}",
+            PY_MACOS: "python-tooling-macos-${{ github.event_name }}-${{ github.ref }}",
+        })
 
 
 # ---------------------------------------------------------------------------
@@ -1286,7 +1403,7 @@ class CodeJobsPathGateTests(unittest.TestCase):
         return check_code_jobs_wait_for_the_path_classifier(text)
 
     def test_the_four_code_jobs_are_the_gated_ones(self):
-        self.assertEqual(sorted(CODE_JOBS), ["python-tooling", "rust-clippy", "rust-fmt", "rust-test"])
+        self.assertEqual(sorted(CODE_JOBS), ["python-tooling-linux", "rust-clippy", "rust-fmt", "rust-test"])
 
     def test_bites_when_a_step_gate_is_removed_from_each_code_job(self):
         for key in CODE_JOBS:
@@ -1378,6 +1495,28 @@ class CodeJobsPathGateTests(unittest.TestCase):
         text = good_workflow().replace(block, stripped, 1)
         self.assertTrue(self._check(text))
 
+    def test_bites_when_a_code_job_reads_pymac(self):
+        # The Linux Python part follows `code`; `pymac` belongs to the macOS part alone.
+        for key in CODE_JOBS:
+            with self.subTest(job=key):
+                text = _in_job(good_workflow(), key, CODE_GATE, PYMAC_GATE)
+                self.assertTrue(self._check(text))
+
+    def test_bites_when_a_code_job_moves_off_ubuntu(self):
+        for key in UBUNTU_CODE_JOBS:
+            for bad in (CODE_RUNS_ON, PYMAC_RUNS_ON, "macos-26"):
+                with self.subTest(job=key, runs_on=bad):
+                    text = _in_job(good_workflow(), key, "runs-on: ubuntu-24.04", "runs-on: " + bad)
+                    self.assertTrue(self._check(text))
+
+    def test_bites_when_the_python_aggregate_reads_the_classifier(self):
+        # `Python tooling tests` is a required check: like `Build & Lint` it is never gated.
+        text = _in_job(good_workflow(), PY_AGGREGATE, "needs: [%s, %s]" % PY_PARTS,
+                       "needs: [%s, %s, changes]" % PY_PARTS)
+        text = _in_job(text, PY_AGGREGATE, "      - name: Both Python parts must have succeeded\n",
+                       "      - name: Both Python parts must have succeeded\n        if: %s\n" % CODE_GATE)
+        self.assertTrue(self._check(text))
+
     def test_bites_when_a_rust_part_moves_off_ubuntu(self):
         for key in RUST_PARTS:
             with self.subTest(job=key):
@@ -1457,13 +1596,85 @@ class CodeJobsPathGateTests(unittest.TestCase):
         for key in SWIFT_JOBS:
             with self.subTest(job=key):
                 self.assertNotIn("outputs.code", blocks[key])
+                self.assertNotIn("outputs.pymac", blocks[key])
+        self.assertNotIn("needs.changes", blocks[PY_AGGREGATE])
+        self.assertNotIn("outputs.code", blocks[PY_MACOS])
 
-    def test_real_ci_yml_classify_step_exports_the_four_outputs(self):
+    def test_real_ci_yml_classify_step_exports_the_five_outputs(self):
         changes = _job_blocks(_real_ci_yml())["changes"]
         for name in CHANGES_OUTPUTS:
             self.assertIn("%s: ${{ steps.classify.outputs.%s }}" % (name, name), changes)
         self.assertEqual(check_changes_declares_exactly_the_group_outputs(_real_ci_yml()), [])
         self.assertEqual(check_no_job_reads_the_swift_output(_real_ci_yml()), [])
+
+
+# ---------------------------------------------------------------------------
+# 8b'. The macOS Python part is skipped only through the `pymac` output
+# ---------------------------------------------------------------------------
+
+class PymacJobPathGateTests(unittest.TestCase):
+    def _check(self, text):
+        return check_pymac_job_waits_for_the_path_classifier(text)
+
+    def test_the_good_workflow_passes_and_the_real_one_does(self):
+        self.assertEqual(self._check(good_workflow()), [])
+        self.assertEqual(self._check(_real_ci_yml()), [])
+
+    def test_bites_when_the_job_is_missing(self):
+        self.assertTrue(self._check(good_workflow().replace("  %s:\n" % PY_MACOS, "  renamed:\n")))
+
+    def test_bites_when_a_step_gate_is_removed(self):
+        text = _in_job(good_workflow(), PY_MACOS, "        if: %s\n" % PYMAC_GATE, "")
+        self.assertTrue(self._check(text))
+
+    def test_bites_when_each_step_gate_is_removed_from_the_real_workflow(self):
+        real = _real_ci_yml()
+        gate = "        if: %s\n" % PYMAC_GATE
+        count = _raw_job(real, PY_MACOS).count(gate)
+        self.assertGreaterEqual(count, 2)
+        for nth in range(count):
+            def drop(block, nth=nth):
+                parts = block.split(gate)
+                return "".join(part + ("" if i == nth else gate) for i, part in enumerate(parts[:-1])) + parts[-1]
+            with self.subTest(nth=nth):
+                self.assertTrue(self._check(_mutate_raw_job(real, PY_MACOS, drop)))
+
+    def test_bites_when_a_step_is_gated_on_another_output(self):
+        for other in ("code", "mac", "kit", "ios", "swift"):
+            with self.subTest(other=other):
+                step = "        if: %s\n" % PYMAC_GATE
+                text = _in_job(good_workflow(), PY_MACOS, step, step.replace("pymac", other))
+                self.assertTrue(self._check(text))
+
+    def test_bites_when_the_gate_is_compared_loosely_or_extended(self):
+        for bad in (
+            "needs.changes.outputs.pymac != 'false'",
+            PYMAC_GATE + " || true",
+            PYMAC_GATE + " && failure()",
+            "needs.changes.outputs.pymac == 'true' && needs.changes.outputs.code == 'true'",
+        ):
+            with self.subTest(gate=bad):
+                step = "        if: %s\n" % PYMAC_GATE
+                self.assertTrue(self._check(_in_job(good_workflow(), PY_MACOS, step, "        if: %s\n" % bad)))
+
+    def test_bites_when_a_job_level_if_on_the_classifier_is_added(self):
+        for output in ("pymac", "code", "mac", "kit", "ios"):
+            with self.subTest(output=output):
+                text = _in_job(good_workflow(), PY_MACOS, "\n    if: ",
+                               "\n    if: needs.changes.outputs.%s == 'true' && " % output)
+                self.assertTrue(self._check(text))
+
+    def test_bites_when_needs_changes_is_dropped_or_extended(self):
+        self.assertTrue(self._check(_in_job(good_workflow(), PY_MACOS, "    needs: [changes]\n", "")))
+        self.assertTrue(self._check(_in_job(good_workflow(), PY_MACOS, "needs: [changes]", "needs: [changes, %s]" % PY_LINUX)))
+        real = _mutate_raw_job(_real_ci_yml(), PY_MACOS, lambda b: b.replace("    needs: changes\n", "", 1))
+        self.assertTrue(self._check(real))
+
+    def test_the_stray_reader_check_allows_the_macos_part_and_nothing_new(self):
+        self.assertEqual(check_swift_jobs_wait_for_the_path_classifier(good_workflow()), [])
+        text = _in_job(good_workflow(), PY_AGGREGATE, "      - name: Both Python parts must have succeeded\n",
+                       "      - name: Both Python parts must have succeeded\n        if: %s\n" % PYMAC_GATE)
+        self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
 
 
 # ---------------------------------------------------------------------------

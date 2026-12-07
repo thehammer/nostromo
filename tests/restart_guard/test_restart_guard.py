@@ -317,7 +317,7 @@ class MakefileWiringTests(unittest.TestCase):
 
     def test_uninstall_daemon_runs_the_guard_before_anything_else(self):
         out = self.dry_run("uninstall-daemon")
-        first = [l for l in out.splitlines() if not l.startswith("make:")][0]
+        first = [l for l in out.splitlines() if not re.match(r"make(\[\d+\])?:", l)][0]
         self.assertIn("nostromo-restart-guard", first)
 
     def test_the_guard_target_runs_the_script_and_passes_force_through(self):
@@ -386,7 +386,7 @@ class MakefileWiringTests(unittest.TestCase):
 
     def test_uninstall_daemon_linux_runs_the_guard_first(self):
         out = self.dry_run("uninstall-daemon-linux")
-        first = [l for l in out.splitlines() if not l.startswith("make:")][0]
+        first = [l for l in out.splitlines() if not re.match(r"make(\[\d+\])?:", l)][0]
         self.assertIn("nostromo-restart-guard", first)
 
 

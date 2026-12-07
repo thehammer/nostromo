@@ -85,18 +85,28 @@ class LinuxRunnerPinBitesTests(unittest.TestCase):
         self.assertEqual(violations("x", ok), [])
         self.assertTrue(violations("x", ok.replace("ubuntu-24.04", "ubuntu-latest")))
 
-    def test_the_python_tooling_code_switch_is_pinned_on_both_branches(self):
-        ok = "    runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-26' || 'ubuntu-24.04' }}\n"
+    def test_the_python_tooling_macos_switch_is_pinned_on_both_branches(self):
+        ok = "    runs-on: ${{ needs.changes.outputs.pymac == 'true' && 'macos-26' || 'ubuntu-24.04' }}\n"
         self.assertEqual(violations("x", ok), [])
         self.assertTrue(violations("x", ok.replace("'macos-26'", "'macos-latest'")))
         self.assertTrue(violations("x", ok.replace("'ubuntu-24.04'", "'ubuntu-latest'")))
         self.assertTrue(violations("x", ok.replace("'macos-26'", "'macos-26-xlarge-latest'")))
 
-    def test_the_real_python_tooling_runs_on_is_checked_literal_by_literal(self):
+    def test_the_real_python_tooling_macos_runs_on_is_checked_literal_by_literal(self):
         text = (WORKFLOWS / "ci.yml").read_text()
-        line = next(l for l in text.splitlines() if "outputs.code == 'true' && 'macos-26'" in l)
+        line = next(l for l in text.splitlines() if "outputs.pymac == 'true' && 'macos-26'" in l)
         self.assertEqual(violations("ci.yml", line + "\n"), [])
         self.assertTrue(violations("ci.yml", line.replace("'macos-26'", "'macos-latest'") + "\n"))
+        self.assertTrue(violations("ci.yml", line.replace("'ubuntu-24.04'", "'ubuntu-latest'") + "\n"))
+
+    def test_the_real_python_linux_and_aggregate_jobs_are_pinned_ubuntu(self):
+        text = (WORKFLOWS / "ci.yml").read_text()
+        for key in ("python-tooling-linux", "python-tooling"):
+            block = re.search(r"(?ms)^  %s:\n.*?(?=^  [A-Za-z0-9_-]+:\n|\Z)" % re.escape(key), text).group(0)
+            runs_on = RUNS_ON.findall(block)
+            with self.subTest(job=key):
+                self.assertEqual(runs_on, ["ubuntu-24.04"])
+                self.assertTrue(violations("ci.yml", block.replace("ubuntu-24.04", "ubuntu-latest", 1)))
 
     def test_unversioned_fails(self):
         self.assertTrue(violations("x", "    runs-on: ubuntu-24\n"))

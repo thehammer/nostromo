@@ -1,4 +1,4 @@
-.PHONY: doctor build release install daemon-restart-guard test fmt-check python-test python-test-fast python-test-slow python-test-fast-par python-test-slow-par python-test-par gates-fast qa-selftest ci-remote clean daemon install-daemon uninstall-daemon install-daemon-linux uninstall-daemon-linux
+.PHONY: doctor build release install daemon-restart-guard test fmt-check python-test python-test-fast python-test-slow python-test-fast-par python-test-slow-par python-test-par python-test-linux python-test-macos-only gates-fast qa-selftest ci-remote clean daemon install-daemon uninstall-daemon install-daemon-linux uninstall-daemon-linux
 
 # Where cargo writes build output. If the dedicated build-scratch volume is mounted
 # (/Volumes/Scratch: an APFS volume Time Machine excludes, so its churn never pins
@@ -92,6 +92,15 @@ python-test-slow-par:
 
 python-test-par:
 	scripts/python-test-parallel.sh $(PY_SLOW_SUITES) $(PY_FAST_SUITES)
+
+## Linux PR checks: every suite minus the registered macOS-only tests (tests/python_platforms.py).
+## The excluded tests are never run-and-skipped; see docs/ci.md "Python tooling on Linux".
+python-test-linux:
+	set -e; for d in $(PY_FAST_SUITES) $(PY_SLOW_SUITES); do python3 scripts/python_test_select.py run --platform linux --suite $$d; done
+
+## macOS PR checks: only the registered macOS-only tests.
+python-test-macos-only:
+	set -e; for d in $(PY_FAST_SUITES) $(PY_SLOW_SUITES); do python3 scripts/python_test_select.py run --platform macos --suite $$d; done
 
 ## A quick local check (about 25-35 s, no Xcode, no cargo): the fast Python suites in parallel,
 ## shellcheck over the shell files this branch changed, and actionlint (advisory: it has findings on main). The slow suites and the Swift/Rust

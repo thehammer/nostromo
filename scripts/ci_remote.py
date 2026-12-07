@@ -79,7 +79,7 @@ CHANGES_JOB = "Detect changed paths"
 _DISPATCH_SUFFIX = " (dispatch)"
 _GROUP_JOBS = {
     "rust": ("Rust format", "Rust clippy", "Rust tests", "Build & Lint"),
-    "python": ("Python tooling tests",),
+    "python": ("Python tooling tests", "Python tooling tests (Linux)", "Python tooling tests (macOS-only set)"),
     "mac": ("Swift tests (Mac app)",),
     "kit": ("Swift tests (NostromoKit)",),
     "ios": ("iOS simulator build",),
