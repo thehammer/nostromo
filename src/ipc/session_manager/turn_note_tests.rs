@@ -367,6 +367,207 @@ async fn after_a_failed_write_the_same_notes_go_with_the_next_message() {
     assert_eq!(offer.committed(), 1, "committed once, by the delivery");
 }
 
+// ── a device's message: the source line comes first ──────────────────────────
+
+/// A message a paired device sent, as the queue holds it.
+pub(super) fn device_message(
+    text: &str,
+    name: &str,
+    kind: crate::ipc::devices::DeviceKind,
+) -> PendingMessage {
+    let mut m = PendingMessage::user(text, &[]);
+    m.kind = super::queue::EntryKind::Device {
+        device_id: "dev-1".into(),
+        device_name: name.into(),
+        device_kind: kind,
+        action_id: "action-1".into(),
+    };
+    m
+}
+
+fn phone_message(text: &str) -> PendingMessage {
+    device_message(
+        text,
+        "Hammer's iPhone",
+        crate::ipc::devices::DeviceKind::Iphone,
+    )
+}
+
+const PHONE_LINE: &str = "Sent from iPhone \"Hammer's iPhone\" (a paired device). This is the operator; a device has a small screen and cannot run Mac-only actions.";
+
+#[tokio::test]
+async fn a_device_message_with_no_other_note_is_the_line_then_the_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = Arc::new(Offer::default());
+    let (_reap, shared, out) = session(&dir, "t", &offer);
+
+    write_user_message(&shared, &phone_message("hello")).unwrap();
+
+    assert_eq!(
+        wait_for_contents(&out, 1).await,
+        [note_block(PHONE_LINE, "hello")]
+    );
+    assert_eq!(offer.committed(), 0, "no tracker note was owed");
+}
+
+#[tokio::test]
+async fn the_source_line_comes_first_then_the_model_note_then_the_tracker_note_in_one_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = Offer::owing("tracker note");
+    let (_reap, shared, out) = session(&dir, "t", &offer);
+    *shared.note_prefix.lock().unwrap() = Some("model note".into());
+
+    write_user_message(&shared, &phone_message("hello")).unwrap();
+
+    let frames = wait_for_contents(&out, 1).await;
+    assert_eq!(
+        frames,
+        [note_block(
+            &format!("{PHONE_LINE}\n\nmodel note\n\ntracker note"),
+            "hello"
+        )]
+    );
+    assert_eq!(
+        frames[0].matches(NOSTROMO_NOTE_OPEN).count(),
+        1,
+        "one block"
+    );
+    assert_eq!(
+        crate::ipc::stream_json::strip_nostromo_note(&frames[0]),
+        "hello"
+    );
+}
+
+#[tokio::test]
+async fn the_source_line_comes_before_a_tracker_note_that_travels_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = Offer::owing("tracker note");
+    let (_reap, shared, out) = session(&dir, "t", &offer);
+
+    write_user_message(&shared, &phone_message("hello")).unwrap();
+
+    assert_eq!(
+        wait_for_contents(&out, 1).await,
+        [note_block(
+            &format!("{PHONE_LINE}\n\ntracker note"),
+            "hello"
+        )]
+    );
+}
+
+#[tokio::test]
+async fn the_source_line_comes_before_a_model_note_that_travels_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = Arc::new(Offer::default());
+    let (_reap, shared, out) = session(&dir, "t", &offer);
+    *shared.note_prefix.lock().unwrap() = Some("model note".into());
+
+    write_user_message(&shared, &phone_message("hello")).unwrap();
+
+    assert_eq!(
+        wait_for_contents(&out, 1).await,
+        [note_block(&format!("{PHONE_LINE}\n\nmodel note"), "hello")]
+    );
+    assert_eq!(
+        shared.note_prefix.lock().unwrap().as_deref(),
+        None,
+        "the model note was delivered with it"
+    );
+}
+
+#[tokio::test]
+async fn a_device_messages_tracker_note_is_committed_when_its_turn_starts_not_when_it_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = Offer::owing("tracker note");
+    let (_reap, shared, out) = session(&dir, "t", &offer);
+
+    write_user_message(&shared, &phone_message("first")).unwrap();
+    wait_for_contents(&out, 1).await;
+    assert_eq!(offer.committed(), 0, "written, its turn has not started");
+
+    turn_runs(&shared);
+
+    assert_eq!(offer.committed(), 1, "committed once, by its turn");
+    write_user_message(&shared, &phone_message("second")).unwrap();
+    assert_eq!(
+        wait_for_contents(&out, 2).await[1],
+        note_block(PHONE_LINE, "second"),
+        "the tracker note is spent; the line is not a tracker note and comes again"
+    );
+    assert_eq!(offer.committed(), 1);
+}
+
+#[tokio::test]
+async fn a_device_messages_failed_write_restores_the_model_note_and_does_not_commit_the_tracker_note(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = Offer::owing("tracker note");
+    let (_reap, shared, out) = session(&dir, "t", &offer);
+    *shared.note_prefix.lock().unwrap() = Some("model note".into());
+    let stdin = shared.stdin.lock().unwrap().take();
+
+    let result = write_user_message(&shared, &phone_message("hello"));
+
+    assert!(result.is_err(), "no stdin: the write fails");
+    assert_eq!(offer.committed(), 0);
+    assert_eq!(offer.still_owes().as_deref(), Some("tracker note"));
+    assert_eq!(
+        shared.note_prefix.lock().unwrap().as_deref(),
+        Some("model note"),
+        "the model note waits for the next message"
+    );
+    assert!(contents(&out).is_empty(), "nothing reached the child");
+    drop(stdin);
+}
+
+#[tokio::test]
+async fn a_device_frame_whose_session_dies_before_its_turn_never_commits_its_tracker_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = Offer::owing("tracker note");
+    let (_reap, shared, out) = session(&dir, "t", &offer);
+    write_user_message(&shared, &phone_message("hello")).unwrap();
+    wait_for_contents(&out, 1).await;
+
+    shared.login.clear();
+    turn_runs(&shared);
+
+    assert_eq!(offer.committed(), 0);
+    assert_eq!(offer.still_owes().as_deref(), Some("tracker note"));
+}
+
+#[tokio::test]
+async fn a_network_driven_focus_still_tells_the_agent_a_device_sent_the_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = Offer::owing("tracker note");
+    let (_reap, shared, out) = session(&dir, "driven", &offer);
+    shared.sensitive.mark_network_driven("driven");
+    *shared.note_prefix.lock().unwrap() = Some("model note".into());
+
+    write_user_message(&shared, &phone_message("hello")).unwrap();
+
+    assert_eq!(
+        wait_for_contents(&out, 1).await,
+        [note_block(&format!("{PHONE_LINE}\n\nmodel note"), "hello")],
+        "the line and the model note go; the tracker's never does"
+    );
+    assert!(offer.asked().is_empty(), "the provider was never asked");
+}
+
+#[tokio::test]
+async fn a_message_that_is_not_a_devices_never_gets_the_line_whatever_else_rides_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let offer = Offer::owing("tracker note");
+    let (_reap, shared, out) = session(&dir, "t", &offer);
+    *shared.note_prefix.lock().unwrap() = Some("model note".into());
+
+    write_user_message(&shared, &PendingMessage::typed("hello", &[], None)).unwrap();
+
+    assert_eq!(
+        wait_for_contents(&out, 1).await,
+        [note_block("model note\n\ntracker note", "hello")]
+    );
+}
+
 // ── a typed slash command stays first ─────────────────────────────────────────
 
 #[tokio::test]

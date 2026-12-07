@@ -575,6 +575,23 @@ fn an_ordinary_prompt_opens_a_turn_with_no_origin() {
 }
 
 #[test]
+fn a_prompt_with_the_device_source_line_in_front_opens_an_ordinary_turn_showing_only_the_users_text(
+) {
+    let text = "<nostromo-note>Sent from iPad \"Okafor iPad\" (a paired device). This is the \
+                operator; a device has a small screen and cannot run Mac-only \
+                actions.\n\nmodel note\n\ntracker note</nostromo-note>\n\nplease run the tests";
+    let mut transcript = SessionTranscript::new();
+
+    let turn = started_turn(transcript.ingest_line(&user_line(text)));
+
+    assert_eq!(
+        turn.origin, None,
+        "a device's message is an ordinary prompt"
+    );
+    assert_eq!(turn.user_input, "please run the tests");
+}
+
+#[test]
 fn a_user_prompt_that_quotes_a_delivery_after_other_text_opens_a_turn_with_no_origin() {
     let text = format!(
         "what does this mean?\n{}",

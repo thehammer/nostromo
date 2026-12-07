@@ -91,6 +91,7 @@ enum Call {
         tag: String,
         text: String,
         device_name: String,
+        device_kind: DeviceKind,
         action_id: String,
     },
 }
@@ -129,7 +130,7 @@ impl ActTarget for Target {
             DEVICE2 => Standing::Accepted {
                 key: self.key2.public(),
                 name: DEVICE2_NAME.into(),
-                kind: DeviceKind::Iphone,
+                kind: DeviceKind::Ipad,
             },
             _ => Standing::NotAccepted,
         }
@@ -202,6 +203,7 @@ impl ActTarget for Target {
             tag: tag.into(),
             text: text.into(),
             device_name: sender.device_name.clone(),
+            device_kind: sender.device_kind,
             action_id: sender.action_id.clone(),
         });
         self.hooks
@@ -762,6 +764,7 @@ fn with_no_held_request_a_card_option_is_sent_as_a_device_message_and_answered_o
     assert_eq!(choice.as_deref(), Some("SQLite"));
     let Some(Call::Send {
         device_name,
+        device_kind,
         action_id,
         ..
     }) = r.target.calls().pop()
@@ -769,7 +772,36 @@ fn with_no_held_request_a_card_option_is_sent_as_a_device_message_and_answered_o
         panic!("not sent")
     };
     assert_eq!(device_name, DEVICE_NAME, "labelled as the device's message");
+    assert_eq!(
+        device_kind,
+        DeviceKind::Iphone,
+        "and with the kind it paired as, for the line the agent is told"
+    );
     assert_eq!(action_id, d.id);
+}
+
+#[test]
+fn a_card_answer_from_an_ipad_is_sent_as_that_ipads_message() {
+    let r = rig();
+    r.card(TURN, 0, &["Postgres", "SQLite"], false, None);
+
+    r.go(&r.card_only_from_device2(1));
+
+    let calls = r.target.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let Call::Send {
+        tag,
+        text,
+        device_name,
+        device_kind,
+        ..
+    } = &calls[0]
+    else {
+        panic!("not sent: {calls:?}")
+    };
+    assert_eq!((tag.as_str(), text.as_str()), (TAG, "SQLite"));
+    assert_eq!(device_name, DEVICE2_NAME);
+    assert_eq!(*device_kind, DeviceKind::Ipad);
 }
 
 #[test]
