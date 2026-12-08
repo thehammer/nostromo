@@ -78,6 +78,9 @@ public struct OutgoingMessage: Identifiable, Equatable {
     public internal(set) var transmitted: Bool
     /// It was sent and the link dropped before an answer: where it stands is not known.
     public internal(set) var inDoubt: Bool
+    /// The ids of the turns in the host's transcript window when the host reported this delivered
+    /// (nil until then). Only memory; it is how "the window has moved past" is told.
+    var windowAtDelivery: Set<String>? = nil
 }
 
 /// Whether the operator may send into this focus now, and if not, why (what the box says).

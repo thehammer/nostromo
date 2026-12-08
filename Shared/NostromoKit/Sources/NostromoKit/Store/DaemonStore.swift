@@ -1247,10 +1247,12 @@ extension DaemonStore {
             .sink { [weak actions] phase, gate in
                 actions?.update(chatCurrent: phase == .live, gateOpen: gate)
             }
+        let turnsFeed = created.$turns
+            .sink { [weak actions] turns in actions?.reconcile(turns: turns) }
         let gate = created.$approvalsGate
             .dropFirst()
             .sink { [weak self] gate in self?.approvalGates["\(host)|\(tag)"] = gate }
-        hostedChat = (created, actions, [link, feed, gate])
+        hostedChat = (created, actions, [link, feed, turnsFeed, gate])
         return (created, actions)
     }
 
