@@ -16,6 +16,8 @@ struct NostromoApp: App {
     @StateObject private var session = AppSession()
     @Environment(\.scenePhase) private var scenePhase
 
+    init() { ProbeCompanion.shared.activate() } // THROWAWAY SPIKE
+
     var body: some Scene {
         WindowGroup {
             RootView()

@@ -48,6 +48,7 @@ struct DeviceSettingsView: View {
                 }
                 Section("Advanced") {
                     NavigationLink("Local network (legacy)") { LegacyTransportSettingsView() }
+                    NavigationLink("Watch probe") { ProbeResultsView() }
                 }
             }
             .navigationTitle("Settings")
