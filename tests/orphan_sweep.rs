@@ -13,13 +13,31 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nostromo::ipc::orphans::{
-    ledger_path_beside, read_ledger_file, sweep, write_ledger_file, ChildLedger, ChildRecord,
-    LedgerFile, SweepReport,
+    ledger_path_beside, read_ledger_file, sweep, sweep_with_boot, write_ledger_file, Boot,
+    ChildLedger, ChildRecord, LedgerFile, SweepReport,
 };
 
 const DEADLINE: Duration = Duration::from_secs(10);
 
 // ── helpers ──────────────────────────────────────────────────────────────────
+
+/// The boot id every record in these tests was written under, and the one the
+/// sweep is told is current (unless a test says otherwise).
+const TEST_BOOT_ID: &str = "test-boot-id";
+
+/// The current boot, as the sweep is told in a test: the test id, begun at `time`.
+fn boot_at(time: u64) -> Boot {
+    Boot {
+        id: Some(TEST_BOOT_ID.into()),
+        time: Some(time),
+    }
+}
+
+/// A boot long ago: these tests are about the group and the start time, not about
+/// how long the host has been up (the boot checks have tests of their own).
+fn test_boot() -> Boot {
+    boot_at(1)
+}
 
 fn now() -> u64 {
     SystemTime::now()
@@ -109,6 +127,8 @@ impl Proc {
             started_at: now(),
             marker: "test-boot".into(),
             program: self.script.to_string_lossy().into_owned(),
+            run: false,
+            boot_id: Some(TEST_BOOT_ID.into()),
         }
     }
 }
@@ -125,10 +145,13 @@ impl Drop for Proc {
             let _ = self.child.kill();
             let _ = self.child.wait();
         } else if self.leads_group {
-            // Its background children may outlive it; the group id is still ours while any remain.
-            // SAFETY: as above.
+            // Its background children may outlive it; the group id is still ours while any
+            // remain, and only then: a group that is gone has an id that may be a stranger's.
+            // SAFETY: signal 0 only probes; the kill follows only a group that exists.
             unsafe {
-                libc::killpg(self.pid as libc::pid_t, libc::SIGKILL);
+                if libc::killpg(self.pid as libc::pid_t, 0) == 0 {
+                    libc::killpg(self.pid as libc::pid_t, libc::SIGKILL);
+                }
             }
         }
     }
@@ -205,7 +228,7 @@ fn write(path: &Path, daemon_pid: u32, children: Vec<ChildRecord>) {
 /// reaped by init, and until then it would still look like a member of its group).
 fn sweep_reaping(path: &Path, grace: Duration, procs: &mut [&mut Proc]) -> SweepReport {
     let p = path.to_path_buf();
-    let handle = std::thread::spawn(move || sweep(&p, grace));
+    let handle = std::thread::spawn(move || sweep_with_boot(&p, grace, test_boot));
     while !handle.is_finished() {
         for pr in procs.iter_mut() {
             pr.try_reap();
@@ -290,7 +313,8 @@ fn a_record_written_by_the_daemons_ledger_is_one_the_sweep_recognises() {
     let mut cli = spawn(dir.path(), "cli", LEADER_WITH_BG, Group::Own);
     let bg = cli.bg_pid();
 
-    let ledger = ChildLedger::new(ledger_path.clone());
+    // The boot the sweep is told is current (the real boot id has its own test).
+    let ledger = ChildLedger::with_boot_id(ledger_path.clone(), Some(TEST_BOOT_ID.into()));
     ledger.record(cli.pid, true, &cli.script);
     let report = sweep_reaping(&ledger_path, Duration::from_secs(3), &mut [&mut cli]);
 
@@ -434,6 +458,8 @@ fn a_record_of_a_process_that_no_longer_exists_is_dropped_without_a_signal() {
             started_at: now(),
             marker: "m".into(),
             program: "/bin/sh".into(),
+            run: false,
+            boot_id: Some(TEST_BOOT_ID.into()),
         }],
     );
 
@@ -463,6 +489,8 @@ fn records_naming_pid_zero_or_one_are_dropped_and_do_not_stop_the_rest_from_bein
         started_at: now(),
         marker: "m".into(),
         program: "/sbin/init".into(),
+        run: false,
+        boot_id: Some(TEST_BOOT_ID.into()),
     };
     write(&ledger, dead_pid(), vec![bogus(1), bogus(0), cli.record()]);
 
@@ -691,6 +719,8 @@ fn a_ledger_file_that_was_written_reads_back_the_same_and_its_directory_is_creat
             started_at: 1_700_000_000,
             marker: "boot-1".into(),
             program: "/bin/sh".into(),
+            run: false,
+            boot_id: Some(TEST_BOOT_ID.into()),
         }],
     };
 
