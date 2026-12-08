@@ -1066,6 +1066,7 @@ async fn main() -> Result<()> {
             );
 
             state.keep_awake = Some(keep_awake.clone());
+            state.device_hub = Some(server.hub_slot());
 
             // The session manager reads the same bridge registry the MCP server
             // writes, so session lists and attaches can report "tools offline".

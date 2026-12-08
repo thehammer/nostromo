@@ -448,6 +448,12 @@ impl Server {
         self.hub.approvals()
     }
 
+    /// The device-admin slot, so the daemon's diagnostics can read the relay's
+    /// counters once it is wired.
+    pub fn hub_slot(&self) -> HubSlot {
+        Arc::clone(&self.hub)
+    }
+
     /// The device-sharing verbs and state (for the daemon's start-up wiring).
     pub fn sharing(&self) -> Option<&Arc<super::sharing_hub::SharingHub>> {
         self.hub.sharing()
