@@ -14,13 +14,14 @@
 //!   every member is listed and none predates the record;
 //! * nothing of the group is left: the record is dropped, quietly.
 //!
-//! And only a record written since the machine last booted is acted on: after an
-//! unclean reboot the file survives while pids start over, so an older record
-//! names whatever holds that id now. With the boot time unreadable, nothing is.
+//! And only a record written in this very boot is acted on (same boot id, and not
+//! older than the boot time): after an unclean reboot the file survives while pids
+//! start over, so another boot's record names whatever holds that id now. With the
+//! boot id unreadable, or recorded by an older daemon, nothing is.
 //!
 //! Every process signalled here is one the test started itself, and a guard
-//! kills them by exact pid or group even when an assertion fails first. Nothing
-//! here reads `~/.nostromo`. `quiet_runs_left_by_a_daemon_killed_with_sigkill...`
+//! kills them by their group, and only while the group still exists, even when an
+//! assertion fails first. Nothing here reads `~/.nostromo`. `quiet_runs_left_by_a_daemon_killed_with_sigkill...`
 //! really kills a daemon front end (this test binary, run again as a child).
 #![cfg(unix)]
 
@@ -31,8 +32,8 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nostromo::ipc::orphans::{
-    ledger_path_beside, read_ledger_file, run_ledger_path_beside, sweep, sweep_with_boot_time,
-    write_ledger_file, ChildLedger, ChildRecord, LedgerFile, SweepReport,
+    ledger_path_beside, read_ledger_file, run_ledger_path_beside, sweep, sweep_with_boot,
+    write_ledger_file, Boot, ChildLedger, ChildRecord, LedgerFile, SweepReport,
 };
 
 #[path = "support/run_rig.rs"]
@@ -42,6 +43,24 @@ use rig::{Daemon, Peer, TAG};
 const DEADLINE: Duration = Duration::from_secs(10);
 
 // ── helpers ──────────────────────────────────────────────────────────────────
+
+/// The boot id every record in these tests was written under, and the one the
+/// sweep is told is current (unless a test says otherwise).
+const TEST_BOOT_ID: &str = "test-boot-id";
+
+/// The current boot, as the sweep is told in a test: the test id, begun at `time`.
+fn boot_at(time: u64) -> Boot {
+    Boot {
+        id: Some(TEST_BOOT_ID.into()),
+        time: Some(time),
+    }
+}
+
+/// A boot long ago: these tests are about the group and the start time, not about
+/// how long the host has been up (the boot checks have tests of their own).
+fn test_boot() -> Boot {
+    boot_at(1)
+}
 
 fn now() -> u64 {
     SystemTime::now()
@@ -98,6 +117,7 @@ fn run_record(pid: u32) -> ChildRecord {
         marker: "test-boot".into(),
         program: String::new(),
         run: true,
+        boot_id: Some(TEST_BOOT_ID.into()),
     }
 }
 
@@ -182,13 +202,33 @@ impl Started {
     }
 }
 
+/// SIGKILL the group `pgid`, but only while it still exists. A group id is never
+/// handed out as a pid while the group has a member, so a group that exists is the one
+/// the test made; one that is gone must not be signalled, because its id may by now be
+/// a stranger's. Never `kill` a pid the test no longer holds.
+fn end_group_if_present(pgid: u32) {
+    if pgid <= 1 {
+        return;
+    }
+    // SAFETY: signal 0 only probes; the kill follows only a group that exists.
+    unsafe {
+        if libc::killpg(pgid as libc::pid_t, 0) == 0 {
+            libc::killpg(pgid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+}
+
 impl Drop for Started {
     fn drop(&mut self) {
-        // SAFETY: the group is the one this test created for this child.
-        unsafe {
-            libc::killpg(self.pid as libc::pid_t, libc::SIGKILL);
-        }
-        if !self.reaped {
+        if self.reaped {
+            // The leader no longer pins its pid: only a group that still has members is ours.
+            end_group_if_present(self.pid);
+        } else {
+            // The leader is unreaped (a zombie at worst), so its pid and group are still ours.
+            // SAFETY: the group is the one this test created for this child.
+            unsafe {
+                libc::killpg(self.pid as libc::pid_t, libc::SIGKILL);
+            }
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
@@ -233,11 +273,9 @@ impl LeaderlessGroup {
 
 impl Drop for LeaderlessGroup {
     fn drop(&mut self) {
-        // SAFETY: the group this test created; the sleeper is the test's own child's child.
-        unsafe {
-            libc::killpg(self.pid as libc::pid_t, libc::SIGKILL);
-            libc::kill(self.sleeper as libc::pid_t, libc::SIGKILL);
-        }
+        // The sleeper is in this group, so ending the group ends it; the sleeper's own
+        // pid is never signalled (it may be reaped and recycled by now).
+        end_group_if_present(self.pid);
     }
 }
 
@@ -252,10 +290,18 @@ const IGNORES_EVERYTHING: &str = "trap '' HUP TERM INT\nsleep 300 &\necho $! > @
 /// Run the sweep while reaping `procs` (they are children of this test; a real orphan is
 /// reaped by init, and until then it would still look like a member of its group).
 fn sweep_reaping(path: &Path, grace: Duration, procs: &mut [&mut Started]) -> SweepReport {
+    sweep_reaping_in(path, grace, procs, test_boot)
+}
+
+/// [`sweep_reaping`] under the boot the caller names.
+fn sweep_reaping_in(
+    path: &Path,
+    grace: Duration,
+    procs: &mut [&mut Started],
+    boot: fn() -> Boot,
+) -> SweepReport {
     let p = path.to_path_buf();
-    // A boot long ago: these tests are about the group and the start time, not about
-    // how long the host has been up (the boot check has tests of its own below).
-    let handle = std::thread::spawn(move || sweep_with_boot_time(&p, grace, || Some(1)));
+    let handle = std::thread::spawn(move || sweep_with_boot(&p, grace, boot));
     while !handle.is_finished() {
         for pr in procs.iter_mut() {
             pr.try_reap();
@@ -419,7 +465,7 @@ fn a_leftover_run_whose_shell_is_gone_but_whose_background_child_sleeps_on_is_en
     let group = LeaderlessGroup::new(dir.path());
     write(&ledger, dead_pid(), vec![run_record(group.pid)]);
 
-    let report = sweep(&ledger, Duration::from_secs(1));
+    let report = sweep_with_boot(&ledger, Duration::from_secs(1), test_boot);
 
     assert_eq!(
         report,
@@ -523,7 +569,7 @@ fn a_group_with_no_leader_but_a_member_older_than_the_record_is_not_signalled() 
     record.started_at = now() + 3600;
     write(&ledger, dead_pid(), vec![record]);
 
-    let report = sweep(&ledger, Duration::from_secs(1));
+    let report = sweep_with_boot(&ledger, Duration::from_secs(1), test_boot);
 
     assert_eq!(
         report,
@@ -555,7 +601,7 @@ fn a_record_for_a_group_that_no_longer_exists_is_dropped_quietly() {
     let gone = dead_pid();
     write(&ledger, dead_pid(), vec![run_record(gone)]);
 
-    let report = sweep(&ledger, Duration::from_secs(1));
+    let report = sweep_with_boot(&ledger, Duration::from_secs(1), test_boot);
 
     assert_eq!(
         report,
@@ -593,6 +639,7 @@ fn one_file_holding_a_cli_and_a_run_ends_both() {
         marker: "test-boot".into(),
         program: script.to_string_lossy().into_owned(),
         run: false,
+        boot_id: Some(TEST_BOOT_ID.into()),
     };
     write(&ledger, dead_pid(), vec![cli_record, run_record(run.pid)]);
 
@@ -689,22 +736,16 @@ async fn daemon_life_for_the_crash_test() {
 struct Crash {
     daemon: Child,
     group: Option<u32>,
-    sleeper: Option<u32>,
 }
 
 impl Drop for Crash {
     fn drop(&mut self) {
         let _ = self.daemon.kill();
         let _ = self.daemon.wait();
-        // SAFETY: the run's group and its background child, which this test's daemon
-        // stand-in started, by the pids it reported.
-        unsafe {
-            if let Some(g) = self.group {
-                libc::killpg(g as libc::pid_t, libc::SIGKILL);
-            }
-            if let Some(s) = self.sleeper {
-                libc::kill(s as libc::pid_t, libc::SIGKILL);
-            }
+        // The run's group, which holds its background child too, and only while it
+        // exists: pids reported by the stand-in may be recycled once the run is gone.
+        if let Some(g) = self.group {
+            end_group_if_present(g);
         }
     }
 }
@@ -727,7 +768,6 @@ fn quiet_runs_left_by_a_daemon_killed_with_sigkill_are_ended_by_the_next_start()
     let mut crash = Crash {
         daemon,
         group: None,
-        sleeper: None,
     };
 
     let ready = scratch.join("ready");
@@ -746,7 +786,6 @@ fn quiet_runs_left_by_a_daemon_killed_with_sigkill_are_ended_by_the_next_start()
     // assertion below still kills it: the sleeper by its pid, and the run's group by
     // the sleeper's group (the sleeper is in it).
     let sleeper = pid_in(&scratch.join("sleeper.pid")).unwrap();
-    crash.sleeper = Some(sleeper);
     // SAFETY: plain syscall.
     let group = unsafe { libc::getpgid(sleeper as libc::pid_t) };
     crash.group = (group > 1).then_some(group as u32);
@@ -789,7 +828,7 @@ fn quiet_runs_left_by_a_daemon_killed_with_sigkill_are_ended_by_the_next_start()
     assert!(!ledger.exists(), "a swept ledger is removed");
 }
 
-// ── a record from before this boot is never acted on ─────────────────────────
+// ── only a record from this very boot is acted on ────────────────────────────
 
 /// A CLI's record for `proc`, as the daemon wrote it just now.
 fn cli_record(proc: &Started, script: &Path) -> ChildRecord {
@@ -801,7 +840,32 @@ fn cli_record(proc: &Started, script: &Path) -> ChildRecord {
         marker: "test-boot".into(),
         program: script.to_string_lossy().into_owned(),
         run: false,
+        boot_id: Some(TEST_BOOT_ID.into()),
     }
+}
+
+/// `record`, written in the boot with this id (or by a daemon that stored none).
+fn recorded_in(mut record: ChildRecord, boot_id: Option<&str>) -> ChildRecord {
+    record.boot_id = boot_id.map(str::to_string);
+    record
+}
+
+/// The current boot's id cannot be read; its time can.
+fn boot_id_unreadable() -> Boot {
+    Boot {
+        id: None,
+        time: Some(1),
+    }
+}
+
+fn assert_refused_with(pid: u32, reason: &str) {
+    let lines = log_lines_about(pid);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains(" INFO ") && l.contains(reason)),
+        "the refusal is logged at info with `{reason}`; got {lines:?}"
+    );
 }
 
 #[test]
@@ -810,11 +874,15 @@ fn a_record_from_before_this_boot_never_signals_a_group_that_now_holds_its_id() 
     let dir = tempfile::tempdir().unwrap();
     let ledger = run_ledger_in(dir.path());
     let group = LeaderlessGroup::new(dir.path());
-    let mut record = run_record(group.pid);
+    // The boot id is this host's real one, so only the wall clock can refuse it.
+    let mut record = recorded_in(
+        run_record(group.pid),
+        nostromo::ipc::orphans::boot_id().as_deref(),
+    );
     record.started_at = 1_000_000_000; // older than any boot of the test host
     write(&ledger, dead_pid(), vec![record]);
 
-    // The real boot time: the sweep as the daemon runs it.
+    // The real boot: the sweep as the daemon runs it.
     let report = sweep(&ledger, Duration::from_secs(1));
 
     assert!(
@@ -823,25 +891,29 @@ fn a_record_from_before_this_boot_never_signals_a_group_that_now_holds_its_id() 
     );
     assert_eq!(report.terminated, Vec::<u32>::new());
     assert_eq!(report.dropped, 1);
-    let lines = log_lines_about(group.pid);
-    assert!(
-        lines
-            .iter()
-            .any(|l| l.contains(" INFO ") && l.contains("recorded before this boot")),
-        "the refusal is logged at info with its reason; got {lines:?}"
-    );
+    assert_refused_with(group.pid, "recorded before this boot");
 }
 
 #[test]
-fn a_leaderless_run_recorded_in_this_boot_is_still_ended() {
+fn a_run_recorded_in_this_boot_is_ended_whether_its_leader_lives_or_is_gone() {
     let dir = tempfile::tempdir().unwrap();
-    let ledger = run_ledger_in(dir.path());
+    let mut live = Started::quiet_sleeper();
+    let live_ledger = run_ledger_in(dir.path());
+    write(&live_ledger, dead_pid(), vec![run_record(live.pid)]);
+    // The boot began an hour ago; the record is from a minute ago, with this boot's id.
+    let report = sweep_reaping_in(
+        &live_ledger,
+        Duration::from_secs(1),
+        &mut [&mut live],
+        || boot_at(now() - 3600),
+    );
+    assert_eq!(report.terminated, vec![live.pid]);
+    wait_until("the run to be gone", || live.try_reap());
+
     let group = LeaderlessGroup::new(dir.path());
+    let ledger = dir.path().join("second").join("run-processes.json");
     write(&ledger, dead_pid(), vec![run_record(group.pid)]);
-
-    // The boot was an hour ago; the record is from a minute ago.
-    let report = sweep_with_boot_time(&ledger, Duration::from_secs(1), || Some(now() - 3600));
-
+    let report = sweep_with_boot(&ledger, Duration::from_secs(1), || boot_at(now() - 3600));
     assert_eq!(report.terminated, vec![group.pid]);
     assert_eq!(report.dropped, 0);
     wait_until("the leaderless group's sleeper to be gone", || {
@@ -850,24 +922,87 @@ fn a_leaderless_run_recorded_in_this_boot_is_still_ended() {
 }
 
 #[test]
-fn a_live_run_whose_record_predates_the_boot_is_not_signalled_either() {
+fn the_real_boot_id_of_this_host_ends_a_run_recorded_under_it() {
+    // No injection: the id the daemon's ledger stores and the id its sweep reads are
+    // the same function, on whichever OS the suite runs on.
     let dir = tempfile::tempdir().unwrap();
     let ledger = run_ledger_in(dir.path());
     let mut run = Started::quiet_sleeper();
-    // Everything else about the record is right: the leader lives, leads its group and
-    // started when the record says. Only the boot is later than the record.
-    write(&ledger, dead_pid(), vec![run_record(run.pid)]);
+    let recorder = ChildLedger::new(ledger.clone());
+    recorder.record_run(run.pid);
+    // The recorder's file names this process as its daemon, which is alive; say it died.
+    let mut file = read_ledger_file(&ledger).unwrap();
+    file.daemon_pid = dead_pid();
+    write_ledger_file(&ledger, &file).unwrap();
 
-    let report = sweep_with_boot_time(&ledger, Duration::from_secs(1), || Some(now() + 3600));
+    let report = sweep_reaping_in(
+        &ledger,
+        Duration::from_secs(1),
+        &mut [&mut run],
+        Boot::current,
+    );
 
-    assert_eq!(report.terminated, Vec::<u32>::new());
-    assert_eq!(report.dropped, 1);
-    run.assert_untouched("a record from before this boot");
-    assert!(!ledger.exists());
+    assert_eq!(report.terminated, vec![run.pid]);
+    wait_until("the run to be gone", || run.try_reap());
 }
 
 #[test]
-fn with_the_boot_time_unreadable_no_run_is_signalled_and_every_record_is_dropped() {
+fn a_run_recorded_in_another_boot_is_not_signalled_even_when_every_other_fact_fits() {
+    capture_logs();
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = run_ledger_in(dir.path());
+    let mut live = Started::quiet_sleeper();
+    let group = LeaderlessGroup::new(dir.path());
+    // `started_at` is now, so the wall clock alone would accept both: a previous boot
+    // whose clock ran ahead, or a reboot within the tolerance.
+    write(
+        &ledger,
+        dead_pid(),
+        vec![
+            recorded_in(run_record(live.pid), Some("another-boot")),
+            recorded_in(run_record(group.pid), Some("another-boot")),
+        ],
+    );
+
+    let report = sweep_with_boot(&ledger, Duration::from_secs(1), test_boot);
+
+    assert_eq!(report.terminated, Vec::<u32>::new());
+    assert_eq!(report.dropped, 2);
+    live.assert_untouched("a record from another boot");
+    assert!(!is_gone(group.sleeper), "a record from another boot");
+    assert!(!ledger.exists(), "the record is dropped");
+    assert_refused_with(live.pid, "recorded in another boot");
+    assert_refused_with(group.pid, "recorded in another boot");
+}
+
+#[test]
+fn a_run_with_no_boot_id_recorded_is_not_signalled() {
+    capture_logs();
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = run_ledger_in(dir.path());
+    let mut live = Started::quiet_sleeper();
+    let group = LeaderlessGroup::new(dir.path());
+    write(
+        &ledger,
+        dead_pid(),
+        vec![
+            recorded_in(run_record(live.pid), None),
+            recorded_in(run_record(group.pid), None),
+        ],
+    );
+
+    let report = sweep_with_boot(&ledger, Duration::from_secs(1), test_boot);
+
+    assert_eq!(report.terminated, Vec::<u32>::new());
+    assert_eq!(report.dropped, 2);
+    live.assert_untouched("a record from an older daemon");
+    assert!(!is_gone(group.sleeper), "a record from an older daemon");
+    assert!(!ledger.exists());
+    assert_refused_with(live.pid, "no boot id recorded");
+}
+
+#[test]
+fn with_the_current_boot_id_unreadable_no_run_is_signalled_and_every_record_is_dropped() {
     capture_logs();
     let dir = tempfile::tempdir().unwrap();
     let ledger = run_ledger_in(dir.path());
@@ -879,64 +1014,156 @@ fn with_the_boot_time_unreadable_no_run_is_signalled_and_every_record_is_dropped
         vec![run_record(live.pid), run_record(group.pid)],
     );
 
-    let report = sweep_with_boot_time(&ledger, Duration::from_secs(1), || None);
+    let report = sweep_with_boot(&ledger, Duration::from_secs(1), boot_id_unreadable);
 
     assert_eq!(report.terminated, Vec::<u32>::new());
     assert_eq!(report.dropped, 2);
-    live.assert_untouched("an unknown boot time");
-    assert!(!is_gone(group.sleeper), "an unknown boot time");
+    live.assert_untouched("an unknown boot id");
+    assert!(!is_gone(group.sleeper), "an unknown boot id");
     assert!(!ledger.exists());
-    let lines = log_lines_about(live.pid);
-    assert!(
-        lines
-            .iter()
-            .any(|l| l.contains(" INFO ") && l.contains("boot time unknown")),
-        "the refusal says why; got {lines:?}"
-    );
+    assert_refused_with(live.pid, "boot id unknown");
 }
 
 #[test]
-fn a_cli_record_from_before_this_boot_is_not_signalled_one_from_this_boot_is() {
+fn the_wall_clock_refuses_on_its_own_when_the_ids_match() {
+    capture_logs();
     let dir = tempfile::tempdir().unwrap();
-    let before = {
-        let (mut cli, script, _) = Started::script(dir.path(), "old", LEADER_WITH_BG);
-        let ledger = dir.path().join("child-processes.json");
-        write(&ledger, dead_pid(), vec![cli_record(&cli, &script)]);
-        let report = sweep_with_boot_time(&ledger, Duration::from_secs(1), || Some(now() + 3600));
-        cli.assert_untouched("a CLI record from before this boot");
-        report
-    };
-    assert_eq!(before.terminated, Vec::<u32>::new());
-    assert_eq!(before.dropped, 1);
+    let ledger = run_ledger_in(dir.path());
+    let mut run = Started::quiet_sleeper();
+    // Everything else about the record is right: this boot's id, the leader lives, leads
+    // its group and started when the record says. Only the boot time is later than the record.
+    write(&ledger, dead_pid(), vec![run_record(run.pid)]);
 
+    let report = sweep_with_boot(&ledger, Duration::from_secs(1), || boot_at(now() + 3600));
+
+    assert_eq!(report.terminated, Vec::<u32>::new());
+    assert_eq!(report.dropped, 1);
+    run.assert_untouched("a record from before this boot");
+    assert!(!ledger.exists());
+    assert_refused_with(run.pid, "recorded before this boot");
+}
+
+#[test]
+fn with_the_boot_time_unreadable_the_wall_clock_check_refuses_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = run_ledger_in(dir.path());
+    let mut run = Started::quiet_sleeper();
+    write(&ledger, dead_pid(), vec![run_record(run.pid)]);
+
+    let report = sweep_with_boot(&ledger, Duration::from_secs(1), || Boot {
+        id: Some(TEST_BOOT_ID.into()),
+        time: None,
+    });
+
+    assert_eq!(report.terminated, Vec::<u32>::new());
+    assert_eq!(report.dropped, 1);
+    run.assert_untouched("an unknown boot time");
+}
+
+#[test]
+fn a_cli_recorded_in_this_boot_is_ended() {
+    let dir = tempfile::tempdir().unwrap();
     let (mut cli, script, _) = Started::script(dir.path(), "new", LEADER_WITH_BG);
     let ledger = dir.path().join("child-processes.json");
     write(&ledger, dead_pid(), vec![cli_record(&cli, &script)]);
-    let p = ledger.clone();
-    let handle = std::thread::spawn(move || {
-        sweep_with_boot_time(&p, Duration::from_secs(3), || Some(now() - 3600))
+
+    let after = sweep_reaping_in(&ledger, Duration::from_secs(3), &mut [&mut cli], || {
+        boot_at(now() - 3600)
     });
-    while !handle.is_finished() {
-        cli.try_reap();
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let after = handle.join().unwrap();
+
     assert_eq!(after.terminated, vec![cli.pid]);
     wait_until("the CLI to be gone", || cli.try_reap());
 }
 
-#[test]
-fn with_the_boot_time_unreadable_no_cli_is_signalled() {
+/// A CLI with a record that must not be acted on, swept under the current boot `boot`.
+fn assert_cli_refused(record_boot_id: Option<&str>, boot: fn() -> Boot, reason: &str) {
+    capture_logs();
     let dir = tempfile::tempdir().unwrap();
+    let (mut cli, script, _) = Started::script(dir.path(), "old", LEADER_WITH_BG);
     let ledger = dir.path().join("child-processes.json");
-    let (mut cli, script, _) = Started::script(dir.path(), "cli", LEADER_WITH_BG);
-    write(&ledger, dead_pid(), vec![cli_record(&cli, &script)]);
+    let record = recorded_in(cli_record(&cli, &script), record_boot_id);
+    write(&ledger, dead_pid(), vec![record]);
 
-    let report = sweep_with_boot_time(&ledger, Duration::from_secs(1), || None);
+    let report = sweep_with_boot(&ledger, Duration::from_secs(1), boot);
 
     assert_eq!(report.terminated, Vec::<u32>::new());
     assert_eq!(report.dropped, 1);
-    cli.assert_untouched("an unknown boot time");
+    cli.assert_untouched(reason);
+    assert!(!ledger.exists());
+    assert_refused_with(cli.pid, reason);
+}
+
+#[test]
+fn a_cli_recorded_in_another_boot_is_not_signalled() {
+    assert_cli_refused(Some("another-boot"), test_boot, "recorded in another boot");
+}
+
+#[test]
+fn a_cli_with_no_boot_id_recorded_is_not_signalled() {
+    assert_cli_refused(None, test_boot, "no boot id recorded");
+}
+
+#[test]
+fn with_the_current_boot_id_unreadable_no_cli_is_signalled() {
+    assert_cli_refused(Some(TEST_BOOT_ID), boot_id_unreadable, "boot id unknown");
+}
+
+#[test]
+fn a_cli_whose_record_predates_the_boot_is_not_signalled_by_the_wall_clock_alone() {
+    assert_cli_refused(
+        Some(TEST_BOOT_ID),
+        || boot_at(now() + 3600),
+        "recorded before this boot",
+    );
+}
+
+// ── the ledger stores the boot id with every record ──────────────────────────
+
+#[test]
+fn every_record_the_ledger_writes_carries_its_boot_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.json");
+    let ledger = ChildLedger::with_boot_id(path.clone(), Some("boot-xyz".into()));
+
+    ledger.record_run(4_000_001);
+    ledger.record(4_000_002, true, Path::new("/bin/sh"));
+
+    let file = read_ledger_file(&path).unwrap();
+    assert_eq!(file.children.len(), 2);
+    assert!(file.children.iter().any(|r| r.run));
+    assert!(file.children.iter().any(|r| !r.run));
+    for rec in &file.children {
+        assert_eq!(rec.boot_id.as_deref(), Some("boot-xyz"), "{rec:?}");
+    }
+}
+
+#[test]
+fn a_ledger_made_the_ordinary_way_stores_this_hosts_real_boot_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.json");
+
+    ChildLedger::new(path.clone()).record_run(4_000_003);
+
+    let file = read_ledger_file(&path).unwrap();
+    let real = nostromo::ipc::orphans::boot_id().expect("the host's boot id is readable");
+    assert_eq!(file.children[0].boot_id.as_deref(), Some(real.as_str()));
+}
+
+#[test]
+fn a_record_an_older_daemon_wrote_reads_back_with_no_boot_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.json");
+    std::fs::write(
+        &path,
+        r#"{"version":1,"daemon_pid":7,"marker":"m","children":[
+            {"pid":5,"pgid":5,"own_group":true,"started_at":1700000000,
+             "marker":"m","program":"","run":true}]}"#,
+    )
+    .unwrap();
+
+    let file = read_ledger_file(&path).expect("an older record is still readable");
+
+    assert_eq!(file.children[0].boot_id, None);
 }
 
 #[test]
