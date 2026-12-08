@@ -334,7 +334,7 @@ public struct ToolFoldPlanner {
 
     // MARK: - Subagents
 
-    private static func isAgent(_ name: String) -> Bool { name == "Agent" || name == "Task" }
+    public static func isAgent(_ name: String) -> Bool { name == "Agent" || name == "Task" }
 
     /// The Agent/Task call a subagent block belongs to, or nil when it has nowhere to go.
     private func attachTarget(for parentId: String) -> CallRef? {

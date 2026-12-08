@@ -407,7 +407,20 @@ def question_prompt_violations(source):
 
 
 def transcript_view_violations(source):
-    return ["passes expandableTools"] if "expandableTools" in _strip_line_comments(source) else []
+    """The primary's transcript draws tool calls as `BlockView` always has: a summary and a Result chip,
+    never an expandable row (the daemon applies no `chat_safe` on that path, so full input and output
+    must never be drawn). It may pass `foldedItems` only as the layout's PLAIN items (blocks and a
+    title-and-state agent row), never `items` (expandable rows), and never build a `HostedToolRow`."""
+    code = _strip_line_comments(source)
+    out = []
+    if "expandableTools" in code:
+        out.append("passes expandableTools")
+    if "HostedToolRow" in code or "hostedItems" in code:
+        out.append("draws an expandable hosted row")
+    for m in re.finditer(r"foldedItems:\s*([^\s,)]+)", code):
+        if m.group(1) != "laidOut.plainItems":
+            out.append("passes foldedItems that are not the layout's plain items: " + m.group(1))
+    return out
 
 
 def focus_list_chat_violations(source):
@@ -471,9 +484,19 @@ class ChatViewPolicyTests(unittest.TestCase):
 
     def test_transcript_view_bites_on_expandable_tools(self):
         real = _read(TRANSCRIPT_VIEW)
-        edited = real.replace("onAnswer: { store.send($0) })", 'onAnswer: { store.send($0) }, expandableTools: "h")')
+        edited = real.replace("onAnswer: { store.send($0) }", 'onAnswer: { store.send($0) }, expandableTools: "h"')
         self.assertNotEqual(edited, real)
         self.assertTrue(transcript_view_violations(edited))
+
+    def test_transcript_view_bites_on_expandable_rows_under_the_fold_name(self):
+        # The first version of the fold fixup passed the expandable items as `foldedItems`.
+        real = _read(TRANSCRIPT_VIEW)
+        self.assertEqual(transcript_view_violations(real), [])
+        edited = real.replace("foldedItems: laidOut.plainItems", "foldedItems: laidOut.items")
+        self.assertNotEqual(edited, real)
+        self.assertTrue(transcript_view_violations(edited))
+        self.assertTrue(transcript_view_violations(real + "\nHostedToolRow(row: r, host: h)"))
+        self.assertTrue(transcript_view_violations(real + "\nTurnCard(turn: t, hostedItems: x)"))
 
     def test_focus_list_bites_when_the_chat_check_is_wrong(self):
         real = _read(FOCUS_LIST)

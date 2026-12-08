@@ -41,7 +41,7 @@ public final class HostedChatStore: ObservableObject {
     /// How long the last approved or denied prompt stays in `stalls`.
     public static let stallOutcomeLifetime: TimeInterval = 30
 
-    @Published public private(set) var turns: [DaemonTurn] = []
+    @Published public private(set) var turns: [DaemonTurn] = [] { didSet { turnsVersion &+= 1 } }
     @Published public private(set) var phase: Phase = .loading
     @Published public private(set) var lastUpdated: Date?
     @Published public private(set) var sessionState: SessionState?
@@ -93,6 +93,20 @@ public final class HostedChatStore: ObservableObject {
     private var stallEnds: [String: StallState] = [:]
 
     public let host: String
+
+    /// The turns as drawn (a background subagent's blocks under their Agent call). Built once per change
+    /// of `turns`, however many times a view asks.
+    public var layout: HostedChatLayout {
+        if let cached = layoutCache, cached.version == turnsVersion { return cached.layout }
+        let built = HostedChatLayout(turns: turns, host: host)
+        layoutCache = (turnsVersion, built)
+        layoutBuildCount += 1
+        return built
+    }
+    /// How many times `layout` was built, for tests.
+    public private(set) var layoutBuildCount = 0
+    private var turnsVersion = 0
+    private var layoutCache: (version: Int, layout: HostedChatLayout)?
     public let tag: String
 
     private let client: any DaemonTransport

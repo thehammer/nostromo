@@ -282,8 +282,9 @@ private struct HostedChatContent: View {
     }
 
     private var transcriptTail: ConversationScroll.Tail {
+        // Only the main agent's blocks count: a background agent's progress is not new content.
         ConversationScroll.Tail(turnCount: chat.turns.count, lastTurnId: chat.turns.last?.id,
-                                lastTurnBlockCount: chat.turns.last?.blocks.count ?? 0,
+                                lastTurnBlockCount: chat.layout.turns.last?.ownBlockCount ?? 0,
                                 stallCount: chat.stalls.count, messageCount: actions.messages.count)
     }
 
@@ -323,9 +324,10 @@ private struct HostedChatContent: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .center)
-                    ForEach(chat.turns, id: \.id) { turn in
-                        TurnCard(turn: turn, canAnswer: false, onAnswer: { _ in }, expandableTools: host,
-                                 hostedQuestions: questionContext, ownDeviceName: actStore.deviceName)
+                    ForEach(chat.layout.turns, id: \.turn.id) { laidOut in
+                        TurnCard(turn: laidOut.turn, canAnswer: false, onAnswer: { _ in }, expandableTools: host,
+                                 hostedQuestions: questionContext, ownDeviceName: actStore.deviceName,
+                                 hostedItems: laidOut.items)
                     }
                     ForEach(OutgoingRow.visible(actions.messages, turns: chat.turns,
                                                        deviceName: actStore.deviceName)) { message in
