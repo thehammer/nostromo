@@ -861,7 +861,11 @@ fn a_hundred_thousand_lines_keep_a_head_and_tail_within_the_budget_and_count_the
         .find(|r| r.run_id == id)
         .unwrap();
     assert_eq!(record.output, fin.output);
-    // The audit holds the true counts of the raw output.
+    // The audit holds the true counts of the raw output. The line is appended
+    // just after the frame goes out, so wait for it rather than look once.
+    wait_until("run_finished audited", || {
+        rig.audit().iter().any(|l| l["event"] == "run_finished")
+    });
     let finished = rig
         .audit()
         .into_iter()
