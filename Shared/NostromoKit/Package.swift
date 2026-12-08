@@ -6,6 +6,9 @@ let package = Package(
     platforms: [
         .iOS(.v17),
         .macOS(.v14),
+        // watchOS: the watch app reuses the Kit's models, digest and signing. Hudson and A2UI are
+        // display layers for the Mac and phone; HudsonSwiftUI and A2UI are not linked there (see conditions below).
+        .watchOS(.v10),
     ],
     products: [
         .library(
@@ -30,12 +33,12 @@ let package = Package(
             name: "NostromoKit",
             dependencies: [
                 "NostromoObjCGuard",
-                .product(name: "Hudson", package: "hudson"),
-                .product(name: "HudsonSwiftUI", package: "hudson"),
-                .product(name: "A2UISwiftCore", package: "A2UI"),
-                .product(name: "A2UISwiftUI", package: "A2UI"),
-                .product(name: "BasicCatalog", package: "A2UI"),
-                .product(name: "BasicCatalogSwiftUI", package: "A2UI"),
+                .product(name: "Hudson", package: "hudson"),  // Foundation-only: builds for watchOS too
+                .product(name: "HudsonSwiftUI", package: "hudson", condition: .when(platforms: [.iOS, .macOS])),
+                .product(name: "A2UISwiftCore", package: "A2UI", condition: .when(platforms: [.iOS, .macOS])),
+                .product(name: "A2UISwiftUI", package: "A2UI", condition: .when(platforms: [.iOS, .macOS])),
+                .product(name: "BasicCatalog", package: "A2UI", condition: .when(platforms: [.iOS, .macOS])),
+                .product(name: "BasicCatalogSwiftUI", package: "A2UI", condition: .when(platforms: [.iOS, .macOS])),
             ],
             path: "Sources/NostromoKit"
         ),

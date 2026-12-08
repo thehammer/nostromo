@@ -5,6 +5,8 @@
 // (updateDataModel, a whole-model replacement); otherwise it starts a fresh processor. Renderer
 // errors are counted per version; a parse failure or a missing root node counts as one.
 
+#if canImport(A2UISwiftUI)
+
 import A2UICore
 import A2UISwiftUI
 import Foundation
@@ -124,3 +126,5 @@ private final class ErrorCollector: ActionHandling, @unchecked Sendable {
         MainActor.assumeIsolated { count += 1 }
     }
 }
+
+#endif

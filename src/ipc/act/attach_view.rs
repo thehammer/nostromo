@@ -262,6 +262,8 @@ pub fn has_result(turns: &[Turn], tool_use_id: &str) -> bool {
 #[derive(Default)]
 pub struct AttachView {
     sent: HashMap<String, String>,
+    /// Card ids the forwarder withheld for good (kept while the card lasts).
+    given_up: std::collections::HashSet<String>,
 }
 
 impl AttachView {
@@ -277,6 +279,8 @@ impl AttachView {
             frames.iter().map(|(k, _)| k.as_str()).collect();
         self.sent
             .retain(|k, _| !k.starts_with(CARD_KEY) || present.contains(k.as_str()));
+        self.given_up
+            .retain(|id| present.contains(format!("{CARD_KEY}{id}").as_str()));
         let mut out = Vec::new();
         for (key, msg) in frames {
             let Ok(json) = serde_json::to_string(&msg) else {
@@ -288,6 +292,17 @@ impl AttachView {
             }
         }
         out
+    }
+
+    /// A card the forwarder withheld for good: it is not re-offered while it lasts.
+    pub fn give_up(&mut self, card: &ServerMsg) {
+        if let ServerMsg::SessionApprovalCard { card, .. } = card {
+            self.given_up.insert(card.card_id.clone());
+        }
+    }
+
+    pub fn is_given_up(&self, card_id: &str) -> bool {
+        self.given_up.contains(card_id)
     }
 
     /// Forget one key, so its next value is sent again (a frame that could not be queued).

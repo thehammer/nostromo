@@ -349,7 +349,7 @@ else
 IOS_TEST_DERIVED ?= iOS/build/ios-test-derived
 endif
 
-.PHONY: mac mac-test mac-load-test mac-run mac-kill mac-icon mac-release mac-install mac-pin mac-verify-install kit-test ios-build ios-test ios-install ios-install-ipad ios-install-all mac-smoke mac-smoke-validate
+.PHONY: mac mac-test mac-load-test mac-run mac-kill mac-icon mac-release mac-install mac-pin mac-verify-install kit-test ios-build ios-test ios-install kit-build-watchos ios-install-ipad ios-install-all mac-smoke mac-smoke-validate
 
 # Release build uses an explicit derived-data path so the product location is
 # predictable (no DerivedData hash dependency). Ad-hoc signed so the arm64
@@ -447,6 +447,14 @@ mac-release: $(if $(SKIP_DOCTOR),,doctor)
 ## plain `swift test` over pure value types, not an app target.
 kit-test:
 	swift test --package-path Shared/NostromoKit
+
+## Build NostromoKit for watchOS (the watch app reuses its models, digest and signing). Hudson and
+## A2UI are not linked there. Derived data goes to scratch and is removed afterwards, pass or fail.
+kit-build-watchos:
+	@dd="$${RUNNER_TEMP:-/Volumes/Scratch}/kit-watchos"; \
+	cd Shared/NostromoKit && \
+	xcodebuild -scheme NostromoKit -destination 'generic/platform=watchOS Simulator' -derivedDataPath "$$dd" build; \
+	rc=$$?; rm -rf "$$dd"; exit $$rc
 
 ## Build the iOS app for a paired device (release, device code signing).
 ## Override the target device with: make ios-install IOS_DEVICE_ID=<uuid>
