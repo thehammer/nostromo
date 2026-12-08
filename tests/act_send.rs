@@ -1499,7 +1499,7 @@ async fn an_accepted_act_device_sends_and_the_session_gets_it_labelled() {
     // The agent is told which device sent it: the line, then the text.
     assert_eq!(
         raw_user_texts(&fake),
-        [format!("<nostromo-note>Sent from iPhone \"Rivera iPhone\" (a paired device). This is the operator; a device has a small screen and cannot run Mac-only actions.</nostromo-note>\n\n{text}")],
+        [format!("<nostromo-note>Sent from iPhone \"Rivera iPhone\" (a paired device). It has a small screen and no Mac-only controls.</nostromo-note>\n\n{text}")],
         "the daemon's note names the phone"
     );
 

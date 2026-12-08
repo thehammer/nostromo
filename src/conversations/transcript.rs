@@ -304,7 +304,7 @@ fn first_part_of_merged(text: String) -> String {
     let body = crate::ipc::stream_json::strip_nostromo_note(text.trim_start());
     match crate::ipc::session_manager::merge::parse(body) {
         Some(p) => p.parts.into_iter().next().unwrap_or(text),
-        None => text,
+        None => body.to_owned(),
     }
 }
 
@@ -415,20 +415,33 @@ mod tests {
     }
 
     #[test]
-    fn a_device_prompts_source_line_is_never_the_conversations_title() {
-        // What the CLI stored for a message a paired device sent: the daemon's
-        // note (the source line first), then the device's own text.
-        let device = "<nostromo-note>Sent from iPhone \"Hammer's iPhone\" (a paired device). \
-             This is the operator; a device has a small screen and cannot run Mac-only \
-             actions.</nostromo-note>\n\nAdd the picker";
-        let s = line(serde_json::json!({"type":"user","message":{"content":device}}))
-            + &line(serde_json::json!({"type":"user","message":{"content":"and the tests"}}));
+    fn a_noted_prompt_titles_the_conversation_with_the_operators_own_text() {
+        let line_note = "Sent from iPhone \"Hammer's iPhone\" (a paired device). \
+             It has a small screen and no Mac-only controls.";
+        let cases = [
+            ("a device prompt", format!("<nostromo-note>{line_note}</nostromo-note>\n\nAdd the picker")),
+            (
+                "a device prompt with model and tracker notes",
+                format!("<nostromo-note>{line_note}\n\nmodel note\n\ntracker note</nostromo-note>\n\nAdd the picker"),
+            ),
+            (
+                "a model-switch note",
+                "<nostromo-note>model note</nostromo-note>\n\nAdd the picker".to_string(),
+            ),
+            (
+                "a tracker note",
+                "<nostromo-note>tracker note</nostromo-note>\n\nAdd the picker".to_string(),
+            ),
+        ];
+        for (what, text) in cases {
+            // The first prompt is the noted one; a later prompt must not win.
+            let s = line(serde_json::json!({"type":"user","message":{"content":text}}))
+                + &line(serde_json::json!({"type":"user","message":{"content":"and the tests"}}));
 
-        let f = scan(s.as_bytes());
+            let f = scan(s.as_bytes());
 
-        let title = f.first_user.expect("a later prompt still titles it");
-        assert!(!title.contains("Sent from"), "{title}");
-        assert!(!title.contains("paired device"), "{title}");
+            assert_eq!(f.first_user.as_deref(), Some("Add the picker"), "{what}");
+        }
     }
 
     #[test]
