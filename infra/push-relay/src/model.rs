@@ -52,15 +52,26 @@ pub enum DataKind {
     Decision,
     Review,
     Summary,
+    Approval,
 }
 
 impl DataKind {
+    /// Every kind, in the order the relay documents them.
+    pub const ALL: [DataKind; 5] = [
+        Self::Mother,
+        Self::Decision,
+        Self::Review,
+        Self::Summary,
+        Self::Approval,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Mother => "mother",
             Self::Decision => "decision",
             Self::Review => "review",
             Self::Summary => "summary",
+            Self::Approval => "approval",
         }
     }
 }
@@ -168,7 +179,7 @@ pub struct Record {
     pub push_id: String,
     /// Unix seconds.
     pub ts: i64,
-    /// `mother`, `decision`, `review`, `summary`, `withdraw` or `badge`.
+    /// `mother`, `decision`, `review`, `summary`, `approval`, `withdraw` or `badge`.
     pub kind: String,
     /// `accepted`, `rejected` or `error`.
     pub outcome: String,
