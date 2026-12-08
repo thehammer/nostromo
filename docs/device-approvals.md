@@ -99,13 +99,12 @@ atomically under the broker's lock, from the held entry itself:
 * the signature is dated more than 10 s before the request was created (the phone's clock is behind): `clock_skew`
   (never `request_changed`; the nonce and the digest, which holds `created_at_ms`, are what bind an answer);
 * an Allow for a Deny-only prompt: `deny_only`;
-* otherwise the broker resolves it with its own Allow-once or Deny (a device never supplies a decision kind), writes
-  the audit with `by_window = "device:<name>"`, and broadcasts `approval_resolved` with `by_device`.
-
 * an Allow signed before the gate last opened for that device on that focus (`not_before_ms`, from the satellite's
   record of what the attach was offered), or while its cards were withdrawn: `request_changed`, with **no** clock
   tolerance (a tolerance could let a signature from before a withdrawal through; the phone looks again and signs
   afresh). The nonce and digest checks and `clock_skew` come first. A Deny is the safe direction and is not held to it.
+* otherwise the broker resolves it with its own Allow-once or Deny (a device never supplies a decision kind), writes
+  the audit with `by_window = "device:<name>"`, and broadcasts `approval_resolved` with `by_device`.
 
 **A refusal is final.** Every refusal of an approve after the signature is known to be the accepted device's
 (satellite: acceptance, freshness, rate limit, the gate, a card never offered to a live attach, a log that could not be
@@ -116,7 +115,29 @@ at 59 s and at 61 s gets the recorded reason. The satellite's record is reloaded
 `approved_request`/`denied_request` with result `refused` and no `received` line before it: ids, tag, result and reason
 only, never card text, nonce or digest); the primary's is in memory only. The satellite's refusal lines for a
 verified device are written outside the per-window flood gate, except `rate_limited`, which is gated (so a flood
-cannot fill the log; its finality then holds in memory only).
+cannot fill the log; its finality then holds in memory only: a `rate_limited` refusal beyond the first few of a window
+is not in the log, so the only window in which a restart lets its frame through is the 60 s the proof is valid; the
+first refusals of each window are written and do survive a restart, and a test pins both). The primary's remembered
+refusals are capped **per device** (256), so one device flooding refusals only pushes out its own older entries, never
+another device's; the satellite's "signed before the gate opened" check stays the backstop for any entry that was
+pushed out. A refusal of a frame whose signature does not verify for a device this Mac knows (`not_accepted`,
+`revoked`) is told but not remembered, so nobody can use up a device's action ids without its key.
+
+**What the satellite records of an offer.** One record per live attach of a device on a focus: the time its gate has
+been open without a break and the cards queued to that attach. A card counts as offered to the device if **any** live
+attach holds it, and the **earliest** open time among those attaches is the one an Allow's signing time is compared
+to: the device has been entitled to the card since then without a break, and if the gate closed in between, the
+closure cleared every attach's record, so the earliest can never predate a withdrawal. An attach ending removes only
+its own record. A card the attach's view counts as sent but whose record is missing (the executor side cleared it
+when an approve arrived with the gate closed) is sent again at that attach's next look, with the same card id, nonce
+and digest, never left unsent. The consequence for the person: after a quick switch off and on (inside the attach's
+one-second look) the card returns on the phone and a new Face ID is needed; nothing ran from the tap that was
+refused while the switch was off. A sequential re-attach costs at most one `request_changed`, for an answer signed
+before the re-attach; the next signature is taken.
+
+Known residual: the "signed before the gate opened" comparison is against this Mac's clock with a 10 s freshness
+allowance for the phone's; a phone whose clock runs fast could have a signature made just before a withdrawal
+accepted within that allowance.
 
 The nonce is 16 random bytes made when a request is first held and never reused; a re-issued request is a new held
 entry with a new nonce. The Mac's own answer to a request a device already answered gets the existing
@@ -208,7 +229,8 @@ click that loses the race reads "Already allowed from <device>" / "Already denie
 * A satellite's acceptance report is applied by the primary in the order of that uplink's frames (inline in
   `UplinkSession::read`, as `publish` is), so a card sent right after the report is judged against it.
 * A card the forwarder withheld for a reason that can pass is offered again at the next look; one that fails
-  `card_safe` is given up on for that card's lifetime and counted (`UplinkRelay::cards_withheld`, never its content).
+  `card_safe` is given up on for that card's lifetime and counted (`UplinkRelay::cards_withheld`, never its content; the daemon's diagnostics carry it as the number
+  `device_approval_cards_withheld`, present on a satellite only).
 * A routed attach has always been sent a focus's tool calls in its transcript (the chat-redacted `session_turn*`
   frames). A card adds the full approval view, not the first sight of the command.
 
