@@ -301,7 +301,7 @@ pub fn admin_error_text(reason: &str) -> String {
         "unknown_device" => "No such device.".to_string(),
         "ambiguous_name" => "More than one device has that name; use its id.".to_string(),
         "unknown_pairing" => "No such pairing.".to_string(),
-        "already_act" => "That device already holds Act. Run `nostromo device watch <name>` first to start over.".to_string(),
+        "already_act" => "That device already holds Act. Run `nostromo device view <name>` first to start over.".to_string(),
         "not_a_device" => "Only a paired phone or iPad can hold Act.".to_string(),
         "not_permitted_on_this_mac" | "not_permitted" => "This Mac's device-admin level does not allow that.".to_string(),
         "not_saved" => "The change took effect now but could not be saved, so it will be undone when the daemon restarts. Check the disk and the daemon log, then repeat it.".to_string(),
@@ -657,6 +657,14 @@ pub async fn pair(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn already_act_message_points_at_device_view() {
+        let text = admin_error_text("already_act");
+        assert!(text.contains("`nostromo device view <name>`"), "{text}");
+        assert!(!text.contains("device watch"), "{text}");
+    }
+
     use crate::ipc::devices::DeviceKind;
 
     fn summary(name: &str, kind: DeviceKind) -> DeviceSummary {

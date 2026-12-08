@@ -175,11 +175,11 @@ this slice), but the trust is built:
    accepts, it refuses the device whatever the primary says. Only `personal`
    satellites are asked; a `work` satellite never is.
 
-`nostromo device watch "iPhone"` withdraws Act at once; revoking the device does
+`nostromo device view "iPhone"` withdraws Act at once; revoking the device does
 too. A satellite unaccepts within one roster round trip, and also whenever its
 uplink is down, the device is re-keyed or it has not yet heard a roster. Each
 satellite pins the key it accepted and records who accepted it (`user@host`).
-`nostromo device list` shows a TIER column (`watch`, `pending`,
+`nostromo device list` shows a TIER column (`view`, `pending`,
 `act 4F2A 91C3 7B10 E5D2`: the key's fingerprint, never the key).
 
 **Approving tool prompts from a phone** is a separate, per-Mac switch ("Approvals

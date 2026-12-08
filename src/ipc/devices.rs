@@ -269,7 +269,7 @@ impl DeviceRecord {
 }
 
 /// An open Act raise: in memory only, so a daemon restart drops it and the
-/// device is back on Watch (a raise lapses; nothing about it is on disk).
+/// device is back on View (a raise lapses; nothing about it is on disk).
 ///
 /// A raise is over when **either** clock says so: the monotonic `deadline`
 /// (a wall-clock step back cannot extend it) or the wall-clock `expires_at`
@@ -850,7 +850,7 @@ impl DeviceRegistry {
 
     // ── Act grant ─────────────────────────────────────────────────────────────
 
-    /// Step 1: raise Act on an active phone or iPad that is on Watch. Changes
+    /// Step 1: raise Act on an active phone or iPad that is on View. Changes
     /// nothing about what the device may do; it opens a raise the device must
     /// confirm before `expires_at`. A repeat raise replaces the open one.
     pub fn raise_act(
@@ -934,7 +934,7 @@ impl DeviceRegistry {
         match raise.confirmed_key.clone() {
             Some(first) if first == key_id => return Ok(ConfirmOutcome::AlreadyConfirmed),
             Some(_) => {
-                // Two devices answered one raise: void it and drop to Watch.
+                // Two devices answered one raise: void it and drop to View.
                 raises.remove(device_id);
                 state.devices[idx].act = None;
                 let saved = self.save(&state);

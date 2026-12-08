@@ -2,7 +2,7 @@
 //
 // A personal satellite's focus as a chat: title, host badge, status line, and the conversation (user
 // messages, replies, one expandable line per tool call, question cards, tool-permission stalls).
-// A Watch device reads only: the footer says where to answer. An Act device on an accepted host also
+// A View-tier device reads only: the footer says where to answer. An Act device on an accepted host also
 // gets the message box, Stop while a turn runs, and choices on open questions; all of it goes through
 // the Kit's `HostedChatActions` (signed, Face ID on first use). It never approves a tool call.
 // The Kit's HostedChatStore owns attach, cache and refusals; this view only draws its state.
@@ -113,7 +113,7 @@ private struct HostedChatContent: View {
                                                    primaryServesAct: actions.primaryServesAct) {
             footerText(notice)
         } else {
-            // A Watch device: no box, no Stop, no choices.
+            // A View-tier device: no box, no Stop, no choices.
             footerText(ReasonPhrases.answerOn(host: host))
         }
     }

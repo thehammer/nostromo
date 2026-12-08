@@ -46,7 +46,7 @@ public enum ComposerRules {
     }
 }
 
-/// What stands in the box's place when the device may not send: nil when it may (or for Watch,
+/// What stands in the box's place when the device may not send: nil when it may (or for View,
 /// which shows nothing). Each state has its own words.
 public enum ComposerNotice {
     public static func text(for availability: SendAvailability, phase: HostedChatStore.Phase,
@@ -86,7 +86,7 @@ public enum HostedQuestionDisplay: Equatable {
     case sending
     /// "Answered on <surface>: <choice>": taps do nothing.
     case answered(String)
-    /// "Answer it on <host>": taps do nothing (Watch device, multi-question or multi-select).
+    /// "Answer it on <host>": taps do nothing (View-tier device, multi-question or multi-select).
     case answerOnHost(String)
     /// This device's answer was refused: the reason; the choices can be tapped again.
     case failed(String)
