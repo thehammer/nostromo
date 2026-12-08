@@ -436,7 +436,7 @@ final class DeviceAdminModel: ObservableObject {
     /// When each device was first seen with an open raise (or when this Mac raised it).
     private var pendingSince: [String: Date] = [:]
     /// Why the primary just voided a raise (`act_contested`, `act_bad_proofs`); the `devices` frame that
-    /// follows shows the device back on Watch.
+    /// follows shows the device back on View.
     private var voidReason: RaiseOutcome?
     private var pendingPairRequest: String?
     private var cancelledPairRequests = Set<String>()

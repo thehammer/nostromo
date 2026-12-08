@@ -721,7 +721,7 @@ final class ActViewModelsTests: XCTestCase {
 
     func testTierLabels() {
         XCTAssertEqual(ActGrantCopy.tier(.act), "Act")
-        XCTAssertEqual(ActGrantCopy.tier(.watch), "Watch")
+        XCTAssertEqual(ActGrantCopy.tier(.watch), "View")
     }
 
     func testAlertSentences() {

@@ -86,7 +86,7 @@ public struct OutgoingMessage: Identifiable, Equatable {
 /// Whether the operator may send into this focus now, and if not, why (what the box says).
 public enum SendAvailability: Equatable {
     case ok
-    /// This device holds Watch: there is no box at all.
+    /// This device holds View: there is no box at all.
     case watch
     /// The host has not accepted this device's key.
     case notAccepted(host: String)

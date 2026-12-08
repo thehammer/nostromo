@@ -102,7 +102,7 @@ pub struct ActProof {
 #[serde(rename_all = "snake_case")]
 pub enum ActTier {
     Watch,
-    /// A raise is open: the device is still on Watch until it confirms.
+    /// A raise is open: the device is still on View until it confirms.
     Pending,
     Act,
     /// A tier a newer daemon sends. A client that does not know it must treat
