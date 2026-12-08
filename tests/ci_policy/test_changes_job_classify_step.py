@@ -97,6 +97,11 @@ class Run:
     def verdicts(self):
         return tuple(self.outputs.get(name) for name in OUTPUT_NAMES)
 
+    @property
+    def rsmac(self):
+        """The sixth output, `Rust macOS (platform code)`. Kept apart from `verdicts` (the five older gates)."""
+        return self.outputs.get("rsmac")
+
 
 def _quote_path(path):
     """A path as `git fast-import` wants it: C-quoted only when it could not be written bare."""
@@ -254,6 +259,9 @@ class Scenario:
         self.env = _git_env(str(tmp / "home"))
         self.out_file = tmp / "github_output"
         build_repo(self.repo, self.env, self.ops, **self.args)
+        # The step reads files from the checkout (`rsmac` looks inside changed `.rs` files); a fast-import
+        # history has no working tree, so populate it the way `actions/checkout` does.
+        _git(self.repo, self.env, "reset", "-q", "--hard", "HEAD")
         return self
 
     def __exit__(self, *exc):
@@ -303,15 +311,21 @@ def swift():
     return [("write", "macOS/x.swift", "changed\n")]
 
 
-def assert_step_ok(test, run, swift_, code, pymac=None):
-    """The step exited 0, wrote exactly `mac=`, `kit=`, `ios=`, `code=`, `pymac=` with these verdicts and
-    logged them. `pymac` defaults to `code`."""
+def assert_step_ok(test, run, swift_, code, pymac=None, rsmac=None):
+    """The step exited 0, wrote exactly `mac=`, `kit=`, `ios=`, `code=`, `pymac=`, `rsmac=` and logged them.
+    `pymac` defaults to `code`; `rsmac` is asserted only when given (the rows of this file are about the
+    five older gates; the `rsmac` rows are in `ClassifyStepRustMacosTests`)."""
     mac, kit, ios = expand(swift_)
     pymac = code if pymac is None else pymac
     test.assertEqual(run.returncode, 0, run.stderr)
     test.assertEqual(run.verdicts, (mac, kit, ios, code, pymac), run.stdout + run.stderr)
     test.assertEqual(
-        run.output_lines, ["mac=" + mac, "kit=" + kit, "ios=" + ios, "code=" + code, "pymac=" + pymac])
+        run.output_lines[:5], ["mac=" + mac, "kit=" + kit, "ios=" + ios, "code=" + code, "pymac=" + pymac])
+    test.assertEqual(len(run.output_lines), 6, run.output_lines)
+    test.assertIn(run.rsmac, ("true", "false"))
+    if rsmac is not None:
+        test.assertEqual(run.rsmac, rsmac, run.stdout + run.stderr)
+        test.assertIn("Rust macOS job needed: " + rsmac, run.stdout)
     test.assertIn("Mac shards needed: " + mac, run.stdout)
     test.assertIn("NostromoKit tests needed: " + kit, run.stdout)
     test.assertIn("iOS build needed: " + ios, run.stdout)
@@ -477,6 +491,64 @@ class ClassifyStepGitFailureTests(unittest.TestCase):
             self.assertEqual(s.run(script=weakened).verdicts, v("false", "false"))
 
 
+def plain_rs():
+    return [("write", "src/plain.rs", "pub fn f() {}\n")]
+
+
+def platform_rs():
+    return [("write", "src/plat.rs", '#[cfg(target_os = "macos")]\npub fn f() {}\n')]
+
+
+class ClassifyStepRustMacosTests(unittest.TestCase):
+    """`rsmac` through the real step: the classifier reads the PR's version of each `.rs` file from the
+    checkout, so a new or unlisted platform file runs the macOS job and a plain one does not."""
+
+    def test_a_plain_rust_file_leaves_rsmac_false(self):
+        assert_step_ok(self, pr(plain_rs()), "false", "true", "false", "false")
+
+    def test_a_rust_file_with_a_target_os_cfg_sets_rsmac_true_even_when_unlisted(self):
+        assert_step_ok(self, pr(platform_rs()), "false", "true", "false", "true")
+
+    def test_a_docs_only_pull_request_leaves_rsmac_false(self):
+        assert_step_ok(self, pr(doc()), "false", "false", "false", "false")
+
+    def test_a_listed_platform_file_sets_rsmac_true_even_with_plain_text(self):
+        ops = [("write", "src/ipc/orphans.rs", "plain\n")]
+        assert_step_ok(self, pr(ops), "false", "true", "false", "true")
+
+    def test_a_workflow_change_sets_rsmac_true(self):
+        ops = [("write", ".github/workflows/ci.yml", "x\n")]
+        self.assertEqual(pr(ops).rsmac, "true")
+
+    def test_pushes_and_dispatches_always_run_it(self):
+        with Scenario(plain_rs()) as s:
+            for event in ("push", "workflow_dispatch"):
+                self.assertEqual(s.run(event).rsmac, "true", event)
+
+    def test_the_old_five_line_classifier_leaves_rsmac_true(self):
+        run = pr(plain_rs(), classifier=FIVE_FALSE)
+        self.assertEqual(run.verdicts, v("false", "false"))
+        self.assertEqual(run.rsmac, "true")
+
+    def test_only_an_exact_rsmac_false_line_skips(self):
+        run = pr(plain_rs(), classifier=READS_STDIN + "print('rsmac=false')\n")
+        self.assertEqual(run.rsmac, "false")
+        for text in ("rsmac=False", " rsmac=false", "rsmac=false x", "rsmac = false", "rsmac=true"):
+            with self.subTest(text=text):
+                run = pr(plain_rs(), classifier=READS_STDIN + "print(%r)\n" % text)
+                self.assertEqual(run.rsmac, "true")
+
+    def test_the_step_logs_the_verdict_and_the_workflow_reads_only_the_exact_line(self):
+        script = step_script()
+        self.assertIn("rsmac=true", script)
+        self.assertIn("grep -qx 'rsmac=false' && rsmac=false", script)
+        self.assertIn('echo "rsmac=$rsmac" >> "$GITHUB_OUTPUT"', script)
+        weakened = script.replace("grep -qx 'rsmac=false' && rsmac=false", "true")
+        run = pr(plain_rs(), script=weakened)
+        self.assertEqual(run.rsmac, "true")  # the weakened step never skips: it differs from the real one
+        self.assertEqual(pr(plain_rs()).rsmac, "false")
+
+
 class ClassifyStepRunsEverythingByDefaultTests(unittest.TestCase):
     """Anything but a pull request merge checkout with a clean `false` verdict runs both groups."""
 
@@ -579,15 +651,16 @@ class ClassifyStepFailSafeTests(unittest.TestCase):
     def test_a_non_zero_exit_runs_every_group_even_after_printing_false(self):
         self.assert_verdicts(self.run_with(EXITS_NON_ZERO), "true", "true")
 
-    def test_a_classifier_failure_leaves_all_five_outputs_true(self):
+    def test_a_classifier_failure_leaves_all_six_outputs_true(self):
         for classifier in (EXITS_NON_ZERO, CRASHES_AFTER_PRINTING, CRASHES_BEFORE_PRINTING, PRINTS_SYNTAX_ERROR,
                            PRINTS_GARBAGE, PRINTS_NOTHING, False):
             with self.subTest(classifier=str(classifier)[:40]):
                 run = self.run_with(classifier)
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertEqual(run.verdicts, ("true",) * 5)
+                self.assertEqual(run.rsmac, "true")
                 self.assertEqual(
-                    run.output_lines, ["%s=true" % n for n in OUTPUT_NAMES])
+                    run.output_lines, ["%s=true" % n for n in OUTPUT_NAMES + ("rsmac",)])
 
     def test_a_crash_runs_both_groups(self):
         self.assert_verdicts(self.run_with(CRASHES_AFTER_PRINTING), "true", "true")

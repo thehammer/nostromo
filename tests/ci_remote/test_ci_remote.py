@@ -472,7 +472,7 @@ def view(status, conclusion, jobs, url=RUN_URL, event=None):
 
 CHANGES = "Detect changed paths"
 MAC_JOBS = ["Mac tests shard 1/3", "Mac tests shard 2/3", "Mac tests shard 3/3", "Swift tests (Mac app)"]
-RUST_JOBS = ["Rust format", "Rust clippy", "Rust tests", "Build & Lint"]
+RUST_JOBS = ["Rust format", "Rust clippy", "Rust tests", "Rust macOS (platform code)", "Build & Lint"]
 PYTHON_JOBS = ["Python tooling tests", "Python tooling tests (Linux)", "Python tooling tests (macOS-only set)"]
 
 
@@ -848,7 +848,7 @@ SWIFT_OK = [
 class JobInGroupTests(ModuleTestCase):
     def test_every_group(self):
         g = self.mod.job_in_group
-        for name in ("Rust format", "Rust clippy", "Rust tests", "Build & Lint"):
+        for name in ("Rust format", "Rust clippy", "Rust tests", "Rust macOS (platform code)", "Build & Lint"):
             self.assertTrue(g(name, "rust"), name)
             self.assertFalse(g(name, "swift"), name)
         for name in PYTHON_JOBS:
