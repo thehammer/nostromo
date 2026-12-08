@@ -42,7 +42,7 @@ fn the_instructions_carry_the_notice_line_on_one_line() {
 }
 
 #[test]
-fn the_budget_is_3350_characters() {
+fn the_character_ceiling_without_a_kind_part_is_3750() {
     assert_eq!(MAX_INSTRUCTIONS_CHARS, 3_750);
 }
 

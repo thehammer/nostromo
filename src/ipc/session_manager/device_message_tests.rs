@@ -65,8 +65,7 @@ fn sender_as(name: &str, kind: DeviceKind) -> DeviceSender {
 }
 
 /// The sentence every source line ends with.
-const REMINDER: &str =
-    "This is the operator; a device has a small screen and cannot run Mac-only actions.";
+const REMINDER: &str = "It has a small screen and no Mac-only controls.";
 
 /// The line the agent is told for a message from the `PHONE` iPhone.
 fn phone_line() -> String {

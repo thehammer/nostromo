@@ -393,7 +393,7 @@ fn phone_message(text: &str) -> PendingMessage {
     )
 }
 
-const PHONE_LINE: &str = "Sent from iPhone \"Hammer's iPhone\" (a paired device). This is the operator; a device has a small screen and cannot run Mac-only actions.";
+const PHONE_LINE: &str = "Sent from iPhone \"Hammer's iPhone\" (a paired device). It has a small screen and no Mac-only controls.";
 
 #[tokio::test]
 async fn a_device_message_with_no_other_note_is_the_line_then_the_message() {
