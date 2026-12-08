@@ -2072,7 +2072,7 @@ async fn while_the_host_republishes_its_tags_the_item_waits_and_the_tag_is_not_g
 async fn a_host_that_settles_after_the_withdrawal_does_not_re_alert_the_same_request() {
     // The host stays connected but unsettled past the 10-minute limit: the notification is
     // withdrawn once. When it settles with the very request still held (same start), the
-    // device is not told again: the request re-enters the badge silently.
+    // device is not alerted again: the request returns with one passive update.
     let mut rig = alerted().await;
     rig.elig.uplink_drops(PERSONAL);
     rig.engine
@@ -2087,9 +2087,13 @@ async fn a_host_that_settles_after_the_withdrawal_does_not_re_alert_the_same_req
         rig.step(at(t)).await;
     }
     let posts = rig.posts().await;
-    assert_eq!(posts.len(), 2, "{posts:#?}");
+    // Perri round 3: the phone was told "no longer needs you", so the lock screen is
+    // made true again with ONE passive update (never a second alert).
+    assert_eq!(posts.len(), 3, "{posts:#?}");
     assert_eq!(audible(&posts), 1);
-    assert_eq!(rig.waiting("dev-1").1, 1, "counted again, silently");
+    assert_eq!(body(&posts[2]), "Claudia is waiting for your approval");
+    assert_eq!(posts[2]["interruption_level"], "passive");
+    assert_eq!(rig.waiting("dev-1").1, 1, "counted again");
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -2169,4 +2173,229 @@ async fn an_unsettled_host_cannot_hold_another_hosts_items() {
     rig.step(at(130)).await;
     let posts = rig.posts().await;
     assert_eq!(posts.len(), 1, "the work host's item is pushed: {posts:#?}");
+}
+
+// ── a request that returns after its notification was withdrawn ──────────────
+//
+// What the lock screen says is never false; one buzz per request. When the host
+// stays connected and the phone briefly loses the right to answer a request that
+// still waits, the lock screen is told "no longer needs you"; when the request
+// returns ONE passive in-place update says it is waiting again.
+
+const NO_LONGER: &str = "Claudia no longer needs you";
+const WAITING_AGAIN: &str = "Claudia is waiting for your approval";
+
+/// What the lock screen of the phone says after `posts`: the last post that has
+/// text (a badge-only post leaves the text alone).
+fn lock_screen(posts: &[Value]) -> &str {
+    posts
+        .iter()
+        .rev()
+        .find(|p| has_text(p))
+        .map(body)
+        .unwrap_or("")
+}
+
+/// The last post's badge equals the engine's own count for the phone.
+fn assert_badge_true(rig: &mut Rig, posts: &[Value]) {
+    let engine = rig.waiting("dev-1").1;
+    let last = posts.last().expect("a post");
+    assert_eq!(
+        last["badge"], engine,
+        "the badge on the lock screen: {last}"
+    );
+}
+
+/// A passive, in-place update whose text says the request waits.
+fn assert_restore(p: &Value, collapse_id: &str, badge: u32) {
+    assert_eq!(title(p), "Approval · sendai", "{p}");
+    assert_eq!(body(p), WAITING_AGAIN, "{p}");
+    assert_eq!(p["interruption_level"], "passive", "no sound: {p}");
+    assert_eq!(p["collapse_id"], collapse_id, "in place: {p}");
+    assert_eq!(p["badge"], badge, "{p}");
+    assert!(p["data"].get("resolved").is_none(), "{p}");
+}
+
+#[tokio::test]
+async fn a_request_kept_then_shared_again_says_it_is_waiting_again_once_and_silently() {
+    let mut rig = alerted().await;
+    rig.elig.unshare(PERSONAL, &tag(1));
+    rig.step(at(60)).await;
+    rig.step(at(90)).await;
+    rig.elig.reshare(PERSONAL, &tag(1));
+    rig.step(at(120)).await;
+    rig.step(at(150)).await;
+    rig.step(at(400)).await;
+    let posts = rig.posts().await;
+    assert_eq!(posts.len(), 3, "alert, withdrawal, ONE update: {posts:#?}");
+    let collapse = posts[0]["collapse_id"].as_str().unwrap().to_string();
+    assert_approval_withdrawal(&posts[1], &collapse, "Approval · sendai", NO_LONGER);
+    assert_eq!(posts[1]["badge"], 0);
+    assert_restore(&posts[2], &collapse, 1);
+    assert_eq!(audible(&posts), 1);
+    assert_badge_true(&mut rig, &posts);
+}
+
+#[tokio::test]
+async fn acceptance_removed_then_restored_says_it_is_waiting_again() {
+    let mut rig = alerted().await;
+    rig.elig.revoke(PERSONAL, "dev-1");
+    rig.step(at(60)).await;
+    rig.elig.allow(PERSONAL, "dev-1");
+    rig.step(at(120)).await;
+    rig.step(at(200)).await;
+    let posts = rig.posts().await;
+    assert_eq!(posts.len(), 3, "{posts:#?}");
+    assert_eq!(body(&posts[1]), NO_LONGER);
+    assert_restore(&posts[2], posts[0]["collapse_id"].as_str().unwrap(), 1);
+    assert_eq!(audible(&posts), 1);
+    assert_badge_true(&mut rig, &posts);
+}
+
+#[tokio::test]
+async fn the_switch_turned_off_then_on_leaves_the_lock_screen_true() {
+    let mut rig = alerted().await;
+    let mut prefs = PushPrefs::default();
+    prefs.kinds.approval = false;
+    rig.set_prefs("dev-1", prefs);
+    rig.step(at(60)).await;
+    rig.set_prefs("dev-1", PushPrefs::default());
+    rig.step(at(120)).await;
+    rig.step(at(200)).await;
+    let posts = rig.posts().await;
+    assert_eq!(audible(&posts), 1, "{posts:#?}");
+    assert_eq!(
+        lock_screen(&posts),
+        if posts.len() == 1 || body(posts.last().unwrap()) == WAITING_AGAIN {
+            body(&posts[0])
+        } else {
+            WAITING_AGAIN
+        },
+        "{posts:#?}"
+    );
+    assert_ne!(lock_screen(&posts), NO_LONGER, "{posts:#?}");
+    assert_badge_true(&mut rig, &posts);
+}
+
+#[tokio::test]
+async fn a_second_withdrawal_gets_its_own_one_update() {
+    let rig = alerted().await;
+    for (gone, back) in [(60, 90), (120, 150)] {
+        rig.elig.unshare(PERSONAL, &tag(1));
+        rig.step(at(gone)).await;
+        rig.elig.reshare(PERSONAL, &tag(1));
+        rig.step(at(back)).await;
+        rig.step(at(back + 5)).await;
+    }
+    let posts = rig.posts().await;
+    let bodies: Vec<&str> = posts.iter().map(body).collect();
+    assert_eq!(
+        bodies,
+        [
+            "Claudia is waiting for your approval",
+            NO_LONGER,
+            WAITING_AGAIN,
+            NO_LONGER,
+            WAITING_AGAIN
+        ],
+        "{posts:#?}"
+    );
+    assert_eq!(audible(&posts), 1);
+}
+
+#[tokio::test]
+async fn a_request_back_after_more_than_ten_minutes_is_news_again_with_a_second_alert() {
+    // Documented: the phone had been told "no longer needs you"; ten minutes
+    // later the request is news again (the memory of the alert is pruned).
+    let rig = alerted().await;
+    rig.elig.unshare(PERSONAL, &tag(1));
+    rig.step(at(60)).await;
+    rig.step(at(300)).await;
+    rig.step(at(700)).await;
+    rig.elig.reshare(PERSONAL, &tag(1));
+    rig.step(at(701)).await;
+    rig.step(at(740)).await;
+    let posts = rig.posts().await;
+    assert_eq!(audible(&posts), 2, "{posts:#?}");
+    assert_eq!(body(posts.last().unwrap()), WAITING_AGAIN, "{posts:#?}");
+}
+
+/// Flap the session's sharing every `period` seconds from 300 s for ten minutes;
+/// `ends_shared` is where it stops. Returns the posts after a quiet 40 s.
+async fn flap_ten_minutes(rig: &mut Rig, period: i64, ends_shared: bool) -> Vec<Value> {
+    flap_for(rig, 600, period, ends_shared).await
+}
+
+/// [`flap_ten_minutes`] for `len` seconds.
+async fn flap_for(rig: &mut Rig, len: i64, period: i64, ends_shared: bool) -> Vec<Value> {
+    let mut t = 300;
+    let mut shared = true;
+    while t < 300 + len {
+        shared = !shared;
+        if shared {
+            rig.elig.reshare(PERSONAL, &tag(1));
+        } else {
+            rig.elig.unshare(PERSONAL, &tag(1));
+        }
+        rig.step(at(t)).await;
+        t += period;
+    }
+    if shared != ends_shared {
+        if ends_shared {
+            rig.elig.reshare(PERSONAL, &tag(1));
+        } else {
+            rig.elig.unshare(PERSONAL, &tag(1));
+        }
+        rig.step(at(t)).await;
+        t += period;
+    }
+    // Stable from here: the lock screen settles.
+    for dt in [5, 20, 40] {
+        rig.step(at(t + dt)).await;
+    }
+    rig.posts().await
+}
+
+#[tokio::test]
+async fn a_flap_every_five_seconds_for_ten_minutes_ending_shared_leaves_the_lock_screen_saying_waiting(
+) {
+    let mut rig = alerted().await;
+    let posts = flap_ten_minutes(&mut rig, 5, true).await;
+    assert_eq!(audible(&posts), 1, "zero additional audible: {posts:#?}");
+    assert!(posts.len() <= 40, "bounded: {} posts", posts.len());
+    assert_eq!(lock_screen(&posts), WAITING_AGAIN, "{posts:#?}");
+    assert_badge_true(&mut rig, &posts);
+    let last = posts.last().unwrap();
+    assert!(
+        has_text(last) && last["data"].get("resolved").is_none(),
+        "the last post is the restore: {last}"
+    );
+}
+
+#[tokio::test]
+async fn a_flap_every_five_seconds_for_ten_minutes_ending_kept_leaves_the_lock_screen_saying_no_longer(
+) {
+    let mut rig = alerted().await;
+    let posts = flap_ten_minutes(&mut rig, 5, false).await;
+    assert_eq!(audible(&posts), 1, "{posts:#?}");
+    assert!(posts.len() <= 40, "bounded: {} posts", posts.len());
+    assert_eq!(lock_screen(&posts), NO_LONGER, "{posts:#?}");
+    assert_badge_true(&mut rig, &posts);
+}
+
+#[tokio::test]
+async fn with_the_budget_spent_a_flap_that_stops_shared_settles_on_waiting_and_kept_on_no_longer() {
+    // Two minutes of flapping spends the session's budget (4 per 10 minutes); the
+    // restore then waits until the request has stayed back 30 s, and the last post
+    // still says what is true.
+    let mut rig = alerted().await;
+    let posts = flap_for(&mut rig, 120, 5, true).await;
+    assert_eq!(audible(&posts), 1, "{posts:#?}");
+    assert_eq!(lock_screen(&posts), WAITING_AGAIN, "{posts:#?}");
+    assert_badge_true(&mut rig, &posts);
+    let mut rig = alerted().await;
+    let posts = flap_for(&mut rig, 120, 5, false).await;
+    assert_eq!(audible(&posts), 1, "{posts:#?}");
+    assert_eq!(lock_screen(&posts), NO_LONGER, "{posts:#?}");
+    assert_badge_true(&mut rig, &posts);
 }

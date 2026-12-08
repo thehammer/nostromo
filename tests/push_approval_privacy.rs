@@ -163,6 +163,33 @@ async fn register_for_push(phone: &mut Phone, apns_token: &str) {
         .conn
         .next_matching("PushStatus", |m| matches!(m, ServerMsg::PushStatus(_)))
         .await;
+
+    // The rig runs on the REAL clock, so its phones must not be subject to quiet
+    // hours (22:00-07:00 by default): the engine would rightly hold every alert
+    // and the rig would fail for nine hours a night. Turn them off, explicitly.
+    let mut prefs = nostromo::push::wire::PushPrefs {
+        tz: "UTC".into(),
+        ..Default::default()
+    };
+    prefs.quiet.enabled = false;
+    phone.conn.send(&ClientMsg::SetPushPrefs { prefs }).await;
+    let status = phone
+        .conn
+        .next_matching("PushStatus", |m| matches!(m, ServerMsg::PushStatus(_)))
+        .await;
+    let ServerMsg::PushStatus(body) = status else {
+        unreachable!()
+    };
+    let now = chrono::Utc::now().time();
+    assert!(
+        !(body.prefs.quiet.enabled && nostromo::push::schedule::in_quiet(now, &body.prefs.quiet)),
+        "the rig's phone ({apns_token:.8}) is inside a quiet window at {now} UTC \
+         (quiet hours {}-{}, enabled={}): the engine would hold every alert; \
+         the rig must turn quiet hours off",
+        body.prefs.quiet.start,
+        body.prefs.quiet.end,
+        body.prefs.quiet.enabled,
+    );
 }
 
 /// List the host's focuses, attach to `tag` asking for approval cards, read the

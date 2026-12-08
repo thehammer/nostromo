@@ -263,7 +263,8 @@ Slice 2 (daemon part): the primary's push engine (`src/push/`, see [prds/push-re
   is left as it is, nothing is posted, and the item stays in the badge, for at most 10 minutes (the engine forgets a
   silent host after the same time). Past that the notification is withdrawn once, passively. If the host returns and
   the request still waits, nothing is sent; if it is gone, one passive withdrawal. An item that comes back after being
-  withdrawn re-enters the badge silently (a host forgotten for 10 minutes is "first heard" again: D8). A real
+  withdrawn (the host stayed connected; see below) is restored by one passive in-place update (a host forgotten for
+  10 minutes is "first heard" again: D8). A real
   withdrawal with the host connected (answered, switch off, session kept, acceptance removed) is sent at once.
   The one ceiling, in `DeviceSchedule` (`schedule::Budget`): per approval session, at most 4 *badge-only corrections* per
   10 minutes, and 24 per device. It never counts a new request's own announcement: every genuinely new waiting request
@@ -273,7 +274,14 @@ Slice 2 (daemon part): the primary's push engine (`src/push/`, see [prds/push-re
   most). Eligibility that flaps while connected is bounded by the cap on the corrections it causes, which genuine new
   requests never reach. A request is marked told only when its post is handed to the publisher; if it cannot be (nothing
   to render) it stays untold and is retried at the next evaluation, and its end is then a badge-only correction, never
-  "no longer needs you". A withdrawal of a delivered notification happens once per episode.
+  "no longer needs you". A withdrawal of a delivered notification is not counted (an answered request must always
+  clear the lock screen). **A request that returns after its notification was withdrawn** (kept then shared again,
+  acceptance removed then restored, the switch off then on) gets ONE passive in-place update, "<Agent> is waiting for
+  your approval" (no sound), so the lock screen and the badge are true again: at most one per (request, withdrawal)
+  pair, counted in the badge-correction budget. With the budget spent the update waits until the request has stayed
+  back for 30 s, so a fast flap posts nothing more and the last post is true once it stops (shared: "is waiting";
+  kept: "no longer needs you"); in between, the lock screen may be wrong for at most 30 s. After 10 minutes absent
+  the memory of the alert is gone and the returning request is new: a second time-sensitive alert.
 * **`host_settled`.** It needs the host's acceptance report. A personal satellite answers every roster with a report
   (empty when no device is accepted), so it settles on connecting. One with no acceptances store never reports and
   never settles: harmless for pushes (no device is accepted there), and it holds only its own items, never another

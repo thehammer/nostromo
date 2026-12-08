@@ -38,11 +38,34 @@ pub const APPROVAL_AWAY_LIMIT: Duration = Duration::minutes(10);
 /// reconnect sends a request already told straight to "counted"). Genuine
 /// re-asks are bounded by the approval grace: a request must wait
 /// [`ScheduleCfg::approval_grace`] (30 s) before its post, so at most about two
-/// per minute per session. A withdrawal of a delivered notification happens at
-/// most once per episode, so it is not counted either.
+/// per minute per session. A withdrawal of a delivered notification is not
+/// counted (what the lock screen says must not be left stale when a request is
+/// answered); it is bounded instead because the next withdrawal of the same
+/// request needs a restore ([`Effect::PassiveAlert`] on its return) in between,
+/// and a restore is counted here, or waits [`APPROVAL_RESTORE_SETTLE`].
+///
+/// What the lock screen says, in the cases where a request leaves the phone's
+/// reach and comes back while the host stays connected (the session kept on the
+/// Mac then shared again, acceptance removed then restored, the switch turned
+/// off then on): the delivered notification is withdrawn ("no longer needs
+/// you") once, and when the SAME request returns (within [`APPROVAL_AWAY_LIMIT`])
+/// ONE passive in-place update ("<Agent> is waiting for your approval", no
+/// sound) makes the lock screen and badge true again. At most one update per
+/// (request, withdrawal) pair. When the budget is spent the update waits until
+/// the request has stayed back for [`APPROVAL_RESTORE_SETTLE`] (then it is sent,
+/// uncounted), so a fast flap posts nothing more, and the LAST post in any
+/// sequence is true once the flap has stopped for that long: shared again says
+/// "is waiting", kept says "no longer needs you". In between, the lock screen
+/// may say "no longer needs you" for at most that long. Past
+/// [`APPROVAL_AWAY_LIMIT`] the memory of the alert is gone: the returning
+/// request is new, and gets a second time-sensitive alert (the phone had been
+/// told "no longer needs you"; ten minutes later it is news again).
 pub const SESSION_PASSIVE_CAP: usize = 4;
 /// The same ceiling for all of one device's approval sessions together.
 pub const DEVICE_PASSIVE_CAP: usize = 24;
+/// How long a returned request must stay reachable before its restore update is
+/// sent when the budget has none to spare.
+pub const APPROVAL_RESTORE_SETTLE: Duration = Duration::seconds(30);
 /// The window the caps are counted over.
 pub const BUDGET_WINDOW: Duration = Duration::minutes(10);
 
@@ -163,6 +186,11 @@ struct Episode {
     start: DateTime<Utc>,
     /// Since when the item has been absent from what the device may be told.
     absent_since: Option<DateTime<Utc>>,
+    /// The delivered notification was withdrawn ("no longer needs you") and has
+    /// not been restored since.
+    withdrawn: bool,
+    /// Since when the request has been back, while `withdrawn`.
+    back_since: Option<DateTime<Utc>>,
 }
 
 /// The badge-only corrections an approval session and the device have cost the
@@ -320,10 +348,15 @@ impl DeviceSchedule {
                     item: t.item,
                     outcome: PushOutcome::SkippedResolvedInGrace,
                 }),
-                Status::Notified => fx.push(Effect::Withdraw {
-                    item: t.item,
-                    had_notification: true,
-                }),
+                Status::Notified => {
+                    if let Some(e) = self.episodes.get_mut(&key) {
+                        e.withdrawn = e.start == t.start();
+                    }
+                    fx.push(Effect::Withdraw {
+                        item: t.item,
+                        had_notification: true,
+                    })
+                }
                 Status::Coalesced | Status::HeldQuiet | Status::Counted => {
                     fx.push(Effect::Withdraw {
                         item: t.item,
@@ -340,8 +373,14 @@ impl DeviceSchedule {
                 None => {
                     let known_episode = self
                         .episodes
-                        .get(&w.key)
-                        .is_some_and(|e| Some(e.start) == w.start);
+                        .get_mut(&w.key)
+                        .filter(|e| Some(e.start) == w.start)
+                        .map(|e| {
+                            if e.withdrawn {
+                                e.back_since = Some(now);
+                            }
+                        })
+                        .is_some();
                     let status = if baseline || w.preexisting || w.is_count_only() || known_episode
                     {
                         Status::Counted
@@ -365,6 +404,7 @@ impl DeviceSchedule {
         let local = now.with_timezone(&tz);
         let quiet = prefs.quiet.enabled && in_quiet(local.time(), &prefs.quiet);
         let enabled = |t: &Tracked| prefs.kinds.enabled(t.item.kind());
+        self.restore_returned(now, &held, &enabled, &mut fx);
         let due: Vec<ItemKey> = self
             .items
             .iter()
@@ -463,6 +503,51 @@ impl DeviceSchedule {
         self.cap(now, fx)
     }
 
+    /// A request whose delivered notification was withdrawn and that is back:
+    /// one passive in-place update says it is waiting again (see
+    /// [`SESSION_PASSIVE_CAP`] for when it is sent).
+    fn restore_returned(
+        &mut self,
+        now: DateTime<Utc>,
+        held: &BTreeSet<ItemKey>,
+        enabled: &dyn Fn(&Tracked) -> bool,
+        fx: &mut Vec<Effect>,
+    ) {
+        let back: Vec<ItemKey> = self
+            .items
+            .iter()
+            .filter(|(k, t)| {
+                t.status == Status::Counted
+                    && t.item.is_approval()
+                    && enabled(t)
+                    && !held.contains(*k)
+                    && self
+                        .episodes
+                        .get(*k)
+                        .is_some_and(|e| e.withdrawn && Some(e.start) == t.item.start)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in back {
+            let settled = self
+                .episodes
+                .get(&key)
+                .and_then(|e| e.back_since)
+                .is_some_and(|since| now - since >= APPROVAL_RESTORE_SETTLE);
+            if !(self.budget.spend(&key, now) || settled) {
+                continue;
+            }
+            if let Some(e) = self.episodes.get_mut(&key) {
+                e.withdrawn = false;
+                e.back_since = None;
+            }
+            if let Some(t) = self.items.get_mut(&key) {
+                t.status = Status::Notified;
+                fx.push(Effect::PassiveAlert(t.item.clone()));
+            }
+        }
+    }
+
     /// Is `key` tracked (a held item still counts in the badge)?
     pub fn tracks(&self, key: &ItemKey) -> bool {
         self.items.contains_key(key)
@@ -503,6 +588,13 @@ impl DeviceSchedule {
     /// render): the item is not told. It goes back to waiting its turn, and
     /// the request is no episode, so the next step tries again and a later end
     /// is a badge-only correction, never a withdrawal.
+    ///
+    /// For an approval this branch exists for the type's sake and cannot be
+    /// reached today: `render_alert` returns `None` only for `Detail::Attention`,
+    /// and an approval always renders. Do not delete it: a future approval shape
+    /// that does not render must not be recorded as told before its post is
+    /// enqueued (the item would never be sent and its end would withdraw a
+    /// notification the phone never got).
     pub fn not_sent(&mut self, w: &Waiting, audible: bool) {
         let Some(t) = self.items.get_mut(&w.key) else {
             return;
@@ -550,6 +642,8 @@ impl DeviceSchedule {
             Episode {
                 start: t.start(),
                 absent_since: None,
+                withdrawn: false,
+                back_since: None,
             },
         );
         if attached(&t.item) {
