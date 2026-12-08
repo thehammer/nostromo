@@ -664,6 +664,13 @@ jobs:
           swift --version
           sw_vers
 
+      # Prints the installed SDKs and fails with one clear line when the selected Xcode has no
+      # watchOS / watchOS Simulator SDK (after one `-downloadPlatform` attempt), so a required check
+      # never fails with an obscure "platform not found" from inside a build. docs/ci.md, "watchOS".
+      - name: Require the watchOS SDKs
+        if: needs.changes.outputs.kit == 'true'
+        run: scripts/ci_watchos_sdk.sh --check
+
       # The same command a developer runs locally.
       - name: make kit-test
         if: needs.changes.outputs.kit == 'true'
@@ -671,12 +678,28 @@ jobs:
           set -o pipefail
           make kit-test 2>&1 | tee "$RUNNER_TEMP/kit-test.log"
 
+      # Builds NostromoKit for watchOS (output in full: an author reads the compiler errors with
+      # `gh run view --log-failed`). scripts/ci_watchos_sdk.sh --kit-decision picks: the Makefile has
+      # `kit-build-watchos` -> build; no target and Package.swift declares no `.watchOS(` -> one plain
+      # line and success (not a skipped test: there is nothing to build yet); declares watchOS but no
+      # target -> fail, so a renamed or deleted target cannot silently stop the build.
+      - name: Build NostromoKit for watchOS
+        if: needs.changes.outputs.kit == 'true'
+        run: |
+          decision="$(scripts/ci_watchos_sdk.sh --kit-decision Makefile Shared/NostromoKit/Package.swift)"
+          if [ "$decision" = build ]; then
+            set -o pipefail
+            make kit-build-watchos 2>&1 | tee "$RUNNER_TEMP/kit-build-watchos.log"
+          fi
+
       - name: Upload test log
         if: needs.changes.outputs.kit == 'true' && failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: swift-tests-kit-log
-          path: ${{ runner.temp }}/kit-test.log
+          path: |
+            ${{ runner.temp }}/kit-test.log
+            ${{ runner.temp }}/kit-build-watchos.log
           if-no-files-found: warn
           retention-days: 14
 
@@ -712,6 +735,11 @@ jobs:
         run: |
           xcodebuild -version
           sw_vers
+
+      # Same check as in `swift-tests-kit`: see there and docs/ci.md, "watchOS".
+      - name: Require the watchOS SDKs
+        if: needs.changes.outputs.ios == 'true'
+        run: scripts/ci_watchos_sdk.sh --check
 
       # Compile check: no device, no signing. Catches iOS compile breaks (the iOS app is not part
       # of `make mac-test`) for every simulator architecture. Kept as its own step: the test step
