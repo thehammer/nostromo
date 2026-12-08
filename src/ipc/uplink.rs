@@ -1976,10 +1976,19 @@ impl Shared {
                 out.push(stamped);
             }
         }
-        // A session whose count could not be published while it was held from
-        // devices (kept, marked) lost its retained frame; once it may be
-        // published again the primary is told it holds nothing, so no stale item
-        // outlives it there. A focus the registry forgot is forgotten here too.
+        out.extend(self.clear_orphaned_approvals());
+        out
+    }
+
+    /// The zero-count `approval_pending` frames that tell the primary a session
+    /// holds nothing.
+    ///
+    /// A session whose count could not be published while it was held from
+    /// devices (kept, marked) lost its retained frame; once it may be
+    /// published again the primary is told it holds nothing, so no stale item
+    /// outlives it there. A focus the registry forgot is forgotten here too.
+    fn clear_orphaned_approvals(&mut self) -> Vec<ServerMsg> {
+        let mut out = Vec::new();
         let phi = self.forwarder.phi();
         self.approval_sent.retain(|tag, _| phi.is_known(tag));
         let orphaned: Vec<String> = self
