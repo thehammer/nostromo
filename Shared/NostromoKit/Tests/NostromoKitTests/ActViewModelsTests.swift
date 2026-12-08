@@ -244,8 +244,8 @@ final class ActViewModelsTests: XCTestCase {
     }
 
     func testNoticeForAFocusThatStaysOnTheHostSaysToAnswerThere() {
-        XCTAssertEqual(notice(.notCurrent, phase: .staysOnHost(nil)), HostedChatCopy.answerOnHost("Studio"))
-        XCTAssertEqual(notice(.notCurrent, phase: .staysOnHost(nil)), "Answer it on Studio")
+        XCTAssertEqual(notice(.notCurrent, phase: .staysOnHost(nil)), ReasonPhrases.answerOn(host: "Studio"))
+        XCTAssertEqual(notice(.notCurrent, phase: .staysOnHost(nil)), ReasonPhrases.answerOn(host: "Studio"))
     }
 
     func testNoticeForNoConnectionSaysNoConnection() {
@@ -296,23 +296,23 @@ final class ActViewModelsTests: XCTestCase {
     }
 
     func testWatchDeviceIsToldToAnswerOnTheHost() {
-        XCTAssertEqual(resolve(.open(answerable: true), canAnswer: false), .answerOnHost("Answer it on Studio"))
+        XCTAssertEqual(resolve(.open(answerable: true), canAnswer: false), .answerOnHost(ReasonPhrases.answerOn(host: "Studio")))
     }
 
     func testQuestionNoDeviceMayAnswerIsToldToAnswerOnTheHost() {
-        XCTAssertEqual(resolve(.open(answerable: false)), .answerOnHost("Answer it on Studio"))
+        XCTAssertEqual(resolve(.open(answerable: false)), .answerOnHost(ReasonPhrases.answerOn(host: "Studio")))
     }
 
     func testUnknownQuestionStateIsToldToAnswerOnTheHost() {
-        XCTAssertEqual(resolve(.unknown), .answerOnHost("Answer it on Studio"))
+        XCTAssertEqual(resolve(.unknown), .answerOnHost(ReasonPhrases.answerOn(host: "Studio")))
     }
 
     func testQuestionWithNoStateYetIsToldToAnswerOnTheHost() {
-        XCTAssertEqual(resolve(nil), .answerOnHost("Answer it on Studio"))
+        XCTAssertEqual(resolve(nil), .answerOnHost(ReasonPhrases.answerOn(host: "Studio")))
     }
 
     func testMultiSelectQuestionIsToldToAnswerOnTheHost() {
-        XCTAssertEqual(resolve(.open(answerable: true), multiSelect: true), .answerOnHost("Answer it on Studio"))
+        XCTAssertEqual(resolve(.open(answerable: true), multiSelect: true), .answerOnHost(ReasonPhrases.answerOn(host: "Studio")))
     }
 
     func testAnsweredQuestionNamesTheSurfaceAndTheChoice() {
@@ -374,10 +374,10 @@ final class ActViewModelsTests: XCTestCase {
 
     func testInFlightDoesNotChangeWhatTheCardShowsWhenThisDeviceMayNotAnswer() {
         XCTAssertEqual(resolve(.open(answerable: true), canAnswer: false, inFlight: true),
-                       .answerOnHost("Answer it on Studio"))
+                       .answerOnHost(ReasonPhrases.answerOn(host: "Studio")))
         XCTAssertEqual(resolve(.open(answerable: true), multiSelect: true, inFlight: true),
-                       .answerOnHost("Answer it on Studio"))
-        XCTAssertEqual(resolve(.open(answerable: false), inFlight: true), .answerOnHost("Answer it on Studio"))
+                       .answerOnHost(ReasonPhrases.answerOn(host: "Studio")))
+        XCTAssertEqual(resolve(.open(answerable: false), inFlight: true), .answerOnHost(ReasonPhrases.answerOn(host: "Studio")))
     }
 
     func testInFlightDoesNotHideTheHostsWordThatTheQuestionWasAnswered() {
@@ -424,13 +424,13 @@ final class ActViewModelsTests: XCTestCase {
         XCTAssertTrue(HostedQuestionDisplay.tappable(.failed("Too many messages, wait a moment"), unlocking: false))
         XCTAssertFalse(HostedQuestionDisplay.tappable(.sending, unlocking: false))
         XCTAssertFalse(HostedQuestionDisplay.tappable(.answered("Answered on Mac: Yes"), unlocking: false))
-        XCTAssertFalse(HostedQuestionDisplay.tappable(.answerOnHost("Answer it on Studio"), unlocking: false))
+        XCTAssertFalse(HostedQuestionDisplay.tappable(.answerOnHost(ReasonPhrases.answerOn(host: "Studio")), unlocking: false))
         XCTAssertFalse(HostedQuestionDisplay.tappable(.closed, unlocking: false))
     }
 
     func testNothingCanBeTappedWhileTheSessionIsUnlocking() {
         let displays: [HostedQuestionDisplay] = [
-            .interactive, .sending, .answered("Answered on Mac: Yes"), .answerOnHost("Answer it on Studio"),
+            .interactive, .sending, .answered("Answered on Mac: Yes"), .answerOnHost(ReasonPhrases.answerOn(host: "Studio")),
             .failed("Too many messages, wait a moment"), .closed,
         ]
         for display in displays {

@@ -95,6 +95,14 @@ public struct ReadToEndGate: Equatable {
         return now - since >= Self.readFor
     }
 
+    /// Whether the card with `digest` has been on screen for `readFor` (since `cardAppeared`). The tap
+    /// guard of a card that has just become current: a tap that was aimed at the previous card's
+    /// Allow or Deny position lands on nothing until this is true, even when the end was already visible.
+    public func hasBeenShownLongEnough(digest: String, at now: ContinuousClock.Instant) -> Bool {
+        guard digest == self.digest, let appearedAt else { return false }
+        return now - appearedAt >= Self.readFor
+    }
+
     /// Which way the end is shown at `now`: the paged reader once a card has waited `fallbackAfter`
     /// with no geometry event, the scroll view otherwise.
     public func mode(digest: String, at now: ContinuousClock.Instant) -> Mode {

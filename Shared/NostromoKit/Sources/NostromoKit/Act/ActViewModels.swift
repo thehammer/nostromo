@@ -63,7 +63,7 @@ public enum ComposerNotice {
         case .notCurrent:
             switch phase {
             case .loading, .live:  return ActCopy.loading
-            case .staysOnHost:     return HostedChatCopy.answerOnHost(host)
+            case .staysOnHost:     return ReasonPhrases.answerOn(host: host)
             case .notCurrent(let reason):
                 switch reason {
                 case .noConnection:    return ActCopy.noConnection
@@ -97,7 +97,7 @@ public enum HostedQuestionDisplay: Equatable {
     public static func resolve(state: QuestionState?, progress: ControlProgress?, canAnswer: Bool,
                                multiSelect: Bool, host: String, device: String,
                                inFlight: Bool = false) -> HostedQuestionDisplay {
-        let onHost = HostedChatCopy.answerOnHost(host)
+        let onHost = ReasonPhrases.answerOn(host: host)
         if multiSelect { return .answerOnHost(onHost) }
         switch state {
         case .answered(let by, let choice)?:

@@ -191,7 +191,7 @@ final class MergedQueueScopeTests: XCTestCase {
         XCTAssertEqual(row.host, "studio")
         XCTAssertTrue(row.needsYou)
         XCTAssertEqual(row.text, "Ship the export behind a flag?")
-        XCTAssertEqual(row.footnote, ReasonPhrases.answerOnYourMac)
+        XCTAssertEqual(row.footnote, ReasonPhrases.answerOn(host: "studio"), "a personal satellite is named")
         XCTAssertNil(row.job)
         XCTAssertNil(row.session)
     }
@@ -200,7 +200,7 @@ final class MergedQueueScopeTests: XCTestCase {
         let row = try XCTUnwrap(rows(decisions: ["kobe": [decision("kobe", id: "req-1", prompt: "")]]).first)
         XCTAssertEqual(row.text, ReasonPhrases.decisionLine)
         XCTAssertFalse(row.text.isEmpty)
-        XCTAssertEqual(row.footnote, ReasonPhrases.answerOnYourMac)
+        XCTAssertEqual(row.footnote, ReasonPhrases.answerOnYourMac, "a work host's row reveals nothing new")
         XCTAssertTrue(row.needsYou)
     }
 
@@ -237,7 +237,7 @@ final class MergedQueueScopeTests: XCTestCase {
             XCTAssertEqual(row.kind, .approval)
             XCTAssertEqual(row.host, "studio")
             XCTAssertTrue(row.needsYou)
-            XCTAssertEqual(row.footnote, ReasonPhrases.answerOnYourMac)
+            XCTAssertEqual(row.footnote, ReasonPhrases.answerOn(host: "studio"))
             XCTAssertNil(row.job)
             XCTAssertNil(row.session)
         }

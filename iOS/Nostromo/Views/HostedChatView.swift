@@ -75,6 +75,10 @@ private struct HostedChatContent: View {
     /// an approval card's end of text must be inside to count as on screen.
     @State private var visibleArea = CGRect.null
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    /// Cards this screen has already had as the current one: a card that comes back (a reconnect, a
+    /// re-attach) is not new, so it earns no tick. Only ids; no request text.
+    @State private var seenCardIds: Set<String> = []
     @State private var marker = ConversationScroll.LatestMarker()
     private static let bottomID = "hosted-chat-bottom"
 
@@ -110,7 +114,7 @@ private struct HostedChatContent: View {
             footerText(notice)
         } else {
             // A Watch device: no box, no Stop, no choices.
-            footerText(HostedChatCopy.answerOnHost(host))
+            footerText(ReasonPhrases.answerOn(host: host))
         }
     }
 
@@ -249,12 +253,26 @@ private struct HostedChatContent: View {
                               answer: { actions.answer(question: $0, option: $1) })
     }
 
+    /// Where each stall stands among the prompts this phone may answer (one pure function in the Kit).
+    private var approvalPlaces: [String: ApprovalSequence.Place] {
+        ApprovalSequence.places(stalls: chat.stalls, waitingCards: chat.waitingApprovalCards,
+                                gate: chat.approvalsGate)
+    }
+
+    private var currentCardId: String? {
+        ApprovalSequence.currentCardId(stalls: chat.stalls, waitingCards: chat.waitingApprovalCards,
+                                       gate: chat.approvalsGate)
+    }
+
     /// The card of a waiting prompt, shown in place of the stall when this device may answer it: the
-    /// gate is open and it is the oldest card (several are shown one at a time, oldest first).
-    private func answerableCard(for stall: ApprovalStall) -> ApprovalCardModel? {
-        guard stall.state == .waiting, chat.approvalsGate == .open,
+    /// gate is open and it is the oldest card (several are shown one at a time, oldest first). A later
+    /// card is NOT built here, so its text is not drawn and its read gate cannot start early.
+    private func answerableCard(for stall: ApprovalStall,
+                                place: ApprovalSequence.Place) -> (model: ApprovalCardModel, position: String?)? {
+        guard case .current(let position, let count) = place,
               let card = chat.currentApprovalCard, card.stallId == stall.stallId else { return nil }
-        return ApprovalCardModel(card: card, gate: chat.approvalsGate, host: host)
+        return (ApprovalCardModel(card: card, gate: chat.approvalsGate, host: host),
+                ApprovalSequence.positionLabel(position: position, of: count))
     }
 
     private func keptCard(for stall: ApprovalStall) -> ApprovalCardModel? {
@@ -313,16 +331,18 @@ private struct HostedChatContent: View {
                                                        deviceName: actStore.deviceName)) { message in
                         OutgoingMessageRow(message: message, actions: actions)
                     }
+                    let places = approvalPlaces
                     ForEach(chat.stalls) { stall in
-                        if let card = answerableCard(for: stall) {
-                            ApprovalCardView(model: card, actions: actions)
-                                .id(card.card.cardId)
+                        let place = places[stall.stallId] ?? .elsewhere
+                        if let answerable = answerableCard(for: stall, place: place) {
+                            ApprovalCardView(model: answerable.model, actions: actions, position: answerable.position)
+                                .id(answerable.model.card.cardId)
                         } else if let card = keptCard(for: stall) {
                             // This phone's answer is out or accepted: the card stays, without buttons.
                             ApprovalCardView(model: card, actions: actions, readOnly: true)
                                 .id(card.card.cardId)
                         } else {
-                            ApprovalStallCard(stall: stall, host: host, gate: chat.approvalsGate)
+                            ApprovalStallCard(stall: stall, host: host, gate: chat.approvalsGate, place: place)
                         }
                     }
                     Color.clear.frame(height: 1)
@@ -349,6 +369,21 @@ private struct HostedChatContent: View {
                 case .error: return .error
                 case nil: return nil
                 }
+            }
+            // The approval card's own haptics, apart from the chat's: a card that becomes the current
+            // one (a light tick, once per card), and this phone's own answer's outcome.
+            .sensoryFeedback(trigger: actions.approvalFeedbackSnapshot(
+                currentCardId: currentCardId, seenCardIds: seenCardIds, appActive: scenePhase == .active)) { old, new in
+                switch ApprovalFeedback.event(from: old, to: new) {
+                case .arrival: return .selection
+                case .allowed: return .success
+                case .denied:  return .impact(weight: .light)
+                case .refused: return .error
+                case nil:      return nil
+                }
+            }
+            .onChange(of: currentCardId, initial: true) { _, id in
+                if let id { seenCardIds.insert(id) }
             }
             .opacity(isNotCurrent ? 0.55 : 1)
             .onChange(of: chat.lastUpdated) { _, _ in

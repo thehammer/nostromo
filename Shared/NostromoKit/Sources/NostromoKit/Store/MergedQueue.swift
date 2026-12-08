@@ -94,7 +94,7 @@ public enum MergedQueue {
             let metadataOnly = host != nil && hostEgress == .work
             var added = jobs.map { jobRow($0, host: host, metadataOnly: metadataOnly) }
             added += sessions.map { sessionRow($0, host: host, metadataOnly: metadataOnly) }
-            if let host { added += decisions.map { decisionRow($0, host: host) } }
+            if let host { added += decisions.map { decisionRow($0, host: host, metadataOnly: metadataOnly) } }
             let labels = focusLabels[host ?? ""] ?? [:]
             added += approvals.filter { $0.value > 0 }.sorted { $0.key < $1.key }
                 .map { approvalRow(tag: $0.key, count: $0.value, host: host, hostName: host ?? primaryName,
@@ -168,11 +168,11 @@ public enum MergedQueue {
     }
 
     /// A decision a satellite is holding. It needs the operator, and the phone cannot answer it.
-    private static func decisionRow(_ decision: HostedDecision, host: String) -> MergedQueueRow {
+    private static func decisionRow(_ decision: HostedDecision, host: String, metadataOnly: Bool) -> MergedQueueRow {
         let text = decision.prompt.isEmpty ? ReasonPhrases.decisionLine : decision.prompt
         return MergedQueueRow(id: "\(host)|decision|\(decision.requestId)", kind: .decision, host: host,
                               hostBadge: nil, isMetadataOnly: false, needsYou: true, text: text, recency: nil,
-                              job: nil, session: nil, footnote: ReasonPhrases.answerOnYourMac,
+                              job: nil, session: nil, footnote: answerLine(host: host, metadataOnly: metadataOnly),
                               isLastKnown: false, lastKnownLabel: nil)
     }
 
@@ -192,9 +192,16 @@ public enum MergedQueue {
                               text: text, recency: nil,
                               job: nil, session: nil,
                               // Only a personal host, where this phone holds Act and the gate was open.
-                              footnote: answerHere && !metadataOnly ? ActCopy.answerHere : ReasonPhrases.answerOnYourMac,
+                              footnote: answerHere && !metadataOnly ? ActCopy.answerHere : answerLine(host: host, metadataOnly: metadataOnly),
                               isLastKnown: false, lastKnownLabel: nil,
                               tag: (metadataOnly || builtIn != nil) ? nil : tag, statusLine: status)
+    }
+
+    /// Where to answer: a personal satellite's row names its host (the row's own host, as the Sessions list
+    /// names it). The primary's rows (no host name of their own to show) and a work host's rows (metadata
+    /// only, nothing new revealed) keep "your Mac".
+    private static func answerLine(host: String?, metadataOnly: Bool) -> String {
+        ReasonPhrases.answerOn(host: metadataOnly ? nil : host)
     }
 
     private static func shortHash(_ text: String) -> String {

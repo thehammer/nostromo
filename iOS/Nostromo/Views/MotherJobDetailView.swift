@@ -12,6 +12,8 @@ import NostromoKit
 
 struct MotherJobDetailView: View {
     let job: MotherJob
+    /// The satellite that holds the job, when the row it was opened from says so; nil for the primary's.
+    var host: String? = nil
     @EnvironmentObject var store: DaemonStore
 
     @State private var showCancelConfirm     = false
@@ -85,7 +87,7 @@ struct MotherJobDetailView: View {
                         .disabled(answerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     } else {
                         // B10: the phone answers nothing over the WebSocket transport.
-                        Text("Answer it on your Mac").foregroundStyle(.secondary)
+                        Text(ReasonPhrases.answerOn(host: host)).foregroundStyle(.secondary)
                     }
                 }
             }

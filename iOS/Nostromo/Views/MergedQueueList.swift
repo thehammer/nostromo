@@ -56,7 +56,7 @@ struct MergedQueueList: View {
         if row.isMetadataOnly, let host = row.host {
             NavigationLink { WorkHostCardView(row: row, host: host) } label: { label(row) }
         } else if let job = row.job {
-            NavigationLink { MotherJobDetailView(job: job) } label: { label(row) }
+            NavigationLink { MotherJobDetailView(job: job, host: row.host) } label: { label(row) }
         } else if row.kind == .approval, let tag = row.tag {
             if let host = row.host {
                 NavigationLink { HostedChatView(host: host, tag: tag, label: row.text) } label: { label(row) }
