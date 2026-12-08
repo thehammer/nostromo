@@ -13,8 +13,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nostromo::ipc::orphans::{
-    ledger_path_beside, read_ledger_file, sweep, write_ledger_file, ChildLedger, ChildRecord,
-    LedgerFile, SweepReport,
+    ledger_path_beside, read_ledger_file, sweep, sweep_with_boot_time, write_ledger_file,
+    ChildLedger, ChildRecord, LedgerFile, SweepReport,
 };
 
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -206,7 +206,7 @@ fn write(path: &Path, daemon_pid: u32, children: Vec<ChildRecord>) {
 /// reaped by init, and until then it would still look like a member of its group).
 fn sweep_reaping(path: &Path, grace: Duration, procs: &mut [&mut Proc]) -> SweepReport {
     let p = path.to_path_buf();
-    let handle = std::thread::spawn(move || sweep(&p, grace));
+    let handle = std::thread::spawn(move || sweep_with_boot_time(&p, grace, || Some(1)));
     while !handle.is_finished() {
         for pr in procs.iter_mut() {
             pr.try_reap();

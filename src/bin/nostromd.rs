@@ -115,6 +115,10 @@ async fn main() -> Result<()> {
     // CLIs (and the background servers they started) that a previous daemon left
     // running when it died without cleaning up. Runs before this daemon spawns
     // anything, and only touches processes the ledger proves are the same ones.
+    // ORDER MATTERS: this must stay above `TerminalManager::new` and `set_run_ledger`
+    // (and the IPC server bind), so that when it runs the run manager has no ledger
+    // and no runs, and no run of this boot can be mistaken for a leftover.
+    // `tests/run_orphan_sweep.rs` (`the_sweep_runs_before_...`) checks the order.
     {
         let store = nostromo::ipc::session_manager::default_store_path();
         let ledger_path = nostromo::ipc::orphans::ledger_path_beside(&store);

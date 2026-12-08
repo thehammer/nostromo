@@ -473,6 +473,16 @@ pub struct SweepReport {
 /// Reap what the previous daemon's CLIs left running. Call once at startup,
 /// before this daemon records anything. The file is removed afterwards.
 pub fn sweep(path: &Path, grace: Duration) -> SweepReport {
+    sweep_with_boot_time(path, grace, boot_time)
+}
+
+/// [`sweep`] with the source of the boot time injectable, so a test can say
+/// what boot it is, or that it cannot be read.
+pub fn sweep_with_boot_time(
+    path: &Path,
+    grace: Duration,
+    boot: impl FnOnce() -> Option<u64>,
+) -> SweepReport {
     let mut report = SweepReport::default();
     let Some(file) = read_ledger_file(path) else {
         // Missing is the normal case; a corrupt file is no use to anyone.
@@ -493,6 +503,11 @@ pub fn sweep(path: &Path, grace: Duration) -> SweepReport {
         return report;
     }
 
+    let boot = if file.children.is_empty() {
+        None
+    } else {
+        boot()
+    };
     let mut targets: Vec<(Target, libc::c_int)> = Vec::new();
     let mut seen = HashSet::new();
     for rec in &file.children {
@@ -500,7 +515,7 @@ pub fn sweep(path: &Path, grace: Duration) -> SweepReport {
             continue;
         }
         if rec.run {
-            match verified_run(rec) {
+            match verified_run(rec, boot) {
                 RunVerdict::Kill(t) => {
                     info!(
                         pid = rec.pid,
@@ -529,7 +544,7 @@ pub fn sweep(path: &Path, grace: Duration) -> SweepReport {
             }
             continue;
         }
-        match verified_target(rec) {
+        match verified_target(rec, boot) {
             Some(t) => {
                 info!(
                     pid = rec.pid,
@@ -542,6 +557,8 @@ pub fn sweep(path: &Path, grace: Duration) -> SweepReport {
             None => {
                 info!(
                     pid = rec.pid,
+                    reason =
+                        boot_refusal(rec, boot).unwrap_or("record does not match a live process"),
                     "orphan sweep: record does not match a live process, dropped"
                 );
                 report.dropped += 1;
@@ -562,8 +579,11 @@ pub fn sweep(path: &Path, grace: Duration) -> SweepReport {
 }
 
 /// The target for `rec`, only if the live process is the one that was recorded.
-fn verified_target(rec: &ChildRecord) -> Option<Target> {
+fn verified_target(rec: &ChildRecord, boot: Option<u64>) -> Option<Target> {
     if rec.pid <= 1 || rec.pgid <= 1 || rec.program.trim().is_empty() {
+        return None;
+    }
+    if boot_refusal(rec, boot).is_some() {
         return None;
     }
     let live_pgid = current_pgid_of(rec.pid)?;
@@ -597,6 +617,11 @@ enum RunVerdict {
 /// How a run's group is shown to be the recorded one. A run's shell leads its
 /// own group, so the group id is the shell's pid.
 ///
+/// * **Recorded in this boot**: a record older than the last boot names a pid
+///   the kernel has since handed out again (after a crash, a power loss or a
+///   forced restart the file survives, the processes do not). It is refused
+///   before anything else is looked at, and so is every record when the boot
+///   time cannot be read. See [`boot_refusal`].
 /// * **Leader alive**: it must still lead that group and have started when the
 ///   record says (within [`START_TIME_TOLERANCE_SECS`]). A recycled pid fails
 ///   the start time. Its command line is not looked at: the shell may have
@@ -609,9 +634,12 @@ enum RunVerdict {
 ///   record (a run's members are its shell's descendants). When `ps` cannot
 ///   list them, or one predates the record, nothing is signalled.
 /// * **Nothing there**: dropped.
-fn verified_run(rec: &ChildRecord) -> RunVerdict {
+fn verified_run(rec: &ChildRecord, boot: Option<u64>) -> RunVerdict {
     if rec.pid <= 1 || rec.pgid != rec.pid {
         return RunVerdict::Refused("malformed record");
+    }
+    if let Some(why) = boot_refusal(rec, boot) {
+        return RunVerdict::Refused(why);
     }
     let leader_alive = Target::Pid(rec.pid).exists();
     if leader_alive {
@@ -642,6 +670,63 @@ fn verified_run(rec: &ChildRecord) -> RunVerdict {
         return RunVerdict::Refused("group member older than the run");
     }
     RunVerdict::Kill(Target::Group(rec.pgid))
+}
+
+/// Why `rec` cannot be trusted given when this boot began, or `None` when it
+/// can: a record written before the boot (with the start-time tolerance) is
+/// stale, and with no boot time at all nothing can be shown to be from this boot.
+fn boot_refusal(rec: &ChildRecord, boot: Option<u64>) -> Option<&'static str> {
+    match boot {
+        None => Some("boot time unknown"),
+        Some(b) if rec.started_at + START_TIME_TOLERANCE_SECS < b => {
+            Some("recorded before this boot")
+        }
+        Some(_) => None,
+    }
+}
+
+/// When this machine booted, in Unix seconds. `None` when it cannot be read.
+pub fn boot_time() -> Option<u64> {
+    boot_time_impl()
+}
+
+#[cfg(target_os = "macos")]
+fn boot_time_impl() -> Option<u64> {
+    let mut tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let mut len = std::mem::size_of::<libc::timeval>() as libc::size_t;
+    // SAFETY: `kern.boottime` fills a `timeval`; `len` is its size and both
+    // outlive the call.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.boottime".as_ptr(),
+            (&raw mut tv).cast::<libc::c_void>(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && tv.tv_sec > 0).then_some(tv.tv_sec as u64)
+}
+
+#[cfg(target_os = "linux")]
+fn boot_time_impl() -> Option<u64> {
+    parse_btime(&std::fs::read_to_string("/proc/stat").ok()?)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn boot_time_impl() -> Option<u64> {
+    None
+}
+
+/// The `btime` line of `/proc/stat`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_btime(stat: &str) -> Option<u64> {
+    stat.lines()
+        .find_map(|l| l.strip_prefix("btime "))
+        .and_then(|v| v.trim().parse().ok())
 }
 
 fn same_start(recorded: u64, elapsed: u64) -> bool {
@@ -716,22 +801,23 @@ fn group_member_elapsed(pgid: u32) -> Option<Vec<u64>> {
     if !out.status.success() {
         return None;
     }
-    Some(parse_group_elapsed(
-        &String::from_utf8_lossy(&out.stdout),
-        pgid,
-    ))
+    parse_group_elapsed(&String::from_utf8_lossy(&out.stdout), pgid)
 }
 
-fn parse_group_elapsed(listing: &str, pgid: u32) -> Vec<u64> {
-    listing
-        .lines()
-        .filter_map(|line| {
-            let mut words = line.split_whitespace();
-            let g: u32 = words.next()?.parse().ok()?;
-            let elapsed = parse_etime(words.next()?)?;
-            (g == pgid).then_some(elapsed)
-        })
-        .collect()
+/// The elapsed seconds of the members of `pgid` in a `pgid etime` listing.
+/// `None` when a line's group id cannot be read, or a member's elapsed time
+/// cannot: such a line might be the member that predates the run, so identity
+/// is not established.
+fn parse_group_elapsed(listing: &str, pgid: u32) -> Option<Vec<u64>> {
+    let mut members = Vec::new();
+    for line in listing.lines().filter(|l| !l.trim().is_empty()) {
+        let mut words = line.split_whitespace();
+        let g: u32 = words.next()?.parse().ok()?;
+        if g == pgid {
+            members.push(parse_etime(words.next()?)?);
+        }
+    }
+    Some(members)
 }
 
 fn parse_ps_line(line: &str) -> Option<ProcessInfo> {
@@ -768,6 +854,35 @@ fn parse_etime(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_real_boot_time_is_a_moment_in_the_past_after_2020() {
+        // Runs on whichever host the suite runs on: the sysctl on macOS, /proc/stat on Linux.
+        let boot = boot_time().expect("the host's boot time must be readable");
+        assert!(boot > 1_577_836_800, "boot time {boot} is before 2020");
+        assert!(boot <= unix_now(), "boot time {boot} is in the future");
+    }
+
+    #[test]
+    fn btime_is_read_from_the_proc_stat_line() {
+        let stat = "cpu  1 2 3\nbtime 1700000000\nprocesses 5\n";
+        assert_eq!(parse_btime(stat), Some(1_700_000_000));
+        assert_eq!(parse_btime("cpu 1\n"), None);
+        assert_eq!(parse_btime("btime soon\n"), None);
+    }
+
+    #[test]
+    fn an_unparseable_member_line_means_the_group_is_not_established() {
+        assert_eq!(
+            parse_group_elapsed("  42 00:10\n  42 01:00\n 7 00:01\n", 42),
+            Some(vec![10, 60])
+        );
+        // A member whose time cannot be read, or a line whose group cannot.
+        assert_eq!(parse_group_elapsed("42 00:10\n42 ???\n", 42), None);
+        assert_eq!(parse_group_elapsed("42 00:10\nx 00:05\n", 42), None);
+        // Another group's bad time is not this group's problem.
+        assert_eq!(parse_group_elapsed("42 00:10\n7 ???\n", 42), Some(vec![10]));
+    }
 
     #[test]
     fn etime_formats() {

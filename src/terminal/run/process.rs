@@ -71,15 +71,20 @@ impl Proc {
         let _guard = self.signal_lock.lock().unwrap_or_else(|e| e.into_inner());
         // The shell is a zombie, not reaped: its pid and group are still ours.
         self.signal_locked(libc::SIGKILL);
-        let status = child.wait();
+        // Out of the ledger just before the reap, not after: a crash between the
+        // two must not leave a record for a pid that is about to be free. No window
+        // opens where a live run is unrecorded: the group has just been sent
+        // SIGKILL, under the same signal lock that every other signal to it takes,
+        // and the zombie shell keeps the pid until `wait` below.
         self.leave_ledger();
+        let status = child.wait();
         self.reaped.store(true, Ordering::SeqCst);
         status.ok().and_then(|s| s.code())
     }
 
-    /// Take the run out of the orphan ledger: its shell is reaped and its group
-    /// was just sent SIGKILL. Done before `reaped` is set, so a shutdown that
-    /// sees every run reaped sees the ledger without them.
+    /// Take the run out of the orphan ledger: its group was just sent SIGKILL
+    /// and its shell is about to be reaped. Done before `reaped` is set, so a
+    /// shutdown that sees every run reaped sees the ledger without them.
     pub fn leave_ledger(&self) {
         if let Some(ledger) = &self.ledger {
             ledger.forget(self.pid);
