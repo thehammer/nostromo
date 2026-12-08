@@ -281,11 +281,7 @@ impl DeviceSchedule {
         }
         self.away_since
             .retain(|k, _| live_all.iter().any(|w| w.key == *k && away(w)));
-        let present: BTreeSet<&ItemKey> = live
-            .iter()
-            .map(|w| &w.key)
-            .chain(held.iter())
-            .collect();
+        let present: BTreeSet<&ItemKey> = live.iter().map(|w| &w.key).chain(held.iter()).collect();
         // A request with a new start is a new episode, however quickly it
         // replaced the old one.
         let replaced: BTreeSet<&ItemKey> = live

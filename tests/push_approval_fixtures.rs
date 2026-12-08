@@ -354,11 +354,21 @@ fn a_text_with_a_tool_a_path_or_a_command_is_not_in_the_vocabulary() {
 struct Eligibility {
     eligible: Vec<&'static str>,
     attached: Arc<AtomicBool>,
+    /// The host's uplink is down: nothing is accepted or published, and it is not settled.
+    away: Arc<AtomicBool>,
 }
 
 impl ApprovalEligibility for Eligibility {
     fn may_answer(&self, host: &str, device_id: &str) -> bool {
-        host == HOST && self.eligible.contains(&device_id)
+        host == HOST && self.eligible.contains(&device_id) && !self.away.load(Ordering::SeqCst)
+    }
+
+    fn session_shared(&self, _host: &str, _tag: &str) -> bool {
+        !self.away.load(Ordering::SeqCst)
+    }
+
+    fn host_settled(&self, _host: &str) -> bool {
+        !self.away.load(Ordering::SeqCst)
     }
 
     fn attached_with_cards(&self, device_id: &str, host: &str, _tag: &str) -> bool {
@@ -372,6 +382,7 @@ struct Harness {
     _tmp: TempDir,
     tx: mpsc::UnboundedSender<ServerMsg>,
     rx: mpsc::UnboundedReceiver<ServerMsg>,
+    away: Arc<AtomicBool>,
 }
 
 impl Harness {
@@ -395,9 +406,11 @@ impl Harness {
         let cfg = Arc::new(Mutex::new(cfg));
         let source: ConfigSource = Arc::new(move || cfg.lock().unwrap().clone());
         let engine = PushEngine::new(source, "tokyo".into(), None).expect("an engine");
+        let away = Arc::new(AtomicBool::new(false));
         engine.set_approval_eligibility(Arc::new(Eligibility {
             eligible: eligible.to_vec(),
             attached: Arc::new(AtomicBool::new(attached)),
+            away: Arc::clone(&away),
         }));
         let (tx, rx) = mpsc::unbounded_channel();
         Harness {
@@ -406,6 +419,7 @@ impl Harness {
             _tmp: tmp,
             tx,
             rx,
+            away,
         }
     }
 
@@ -591,7 +605,13 @@ async fn produce() -> Produced {
         }
     };
     let eligible_detail = detail(&mut h, "dev-1", &item);
-    let other_detail = detail(&mut h, "dev-2", &item);
+    // A device the host does not accept is answered as for a stale reference.
+    let refused_detail = detail(&mut h, "dev-2", &item);
+    // The eligible device while the host's uplink is down: still waiting (the item is held
+    // as it is), but no tag is given.
+    h.away.store(true, Ordering::SeqCst);
+    let other_detail = detail(&mut h, "dev-1", &item);
+    h.away.store(false, Ordering::SeqCst);
     let gone_detail = detail(&mut h, "dev-1", UNKNOWN_ITEM);
     match &eligible_detail {
         ServerMsg::PushDetail {
@@ -613,6 +633,19 @@ async fn produce() -> Produced {
         } => assert!(
             *waiting && text.is_none() && tag.is_none(),
             "{other_detail:?}"
+        ),
+        _ => unreachable!(),
+    }
+    match &refused_detail {
+        ServerMsg::PushDetail {
+            waiting,
+            text,
+            host,
+            tag,
+            ..
+        } => assert!(
+            !*waiting && text.is_none() && host.is_none() && tag.is_none(),
+            "{refused_detail:?}"
         ),
         _ => unreachable!(),
     }

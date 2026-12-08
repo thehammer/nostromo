@@ -140,7 +140,8 @@ impl Eligible {
     /// May `device_id` be told the tag of `tag` on `host`: it may answer there
     /// and the host publishes the session.
     fn may_see_tag(&self, host: &str, tag: &str, device_id: &str) -> bool {
-        self.may_answer(host, device_id) && self.shared.contains(&(host.to_string(), tag.to_string()))
+        self.may_answer(host, device_id)
+            && self.shared.contains(&(host.to_string(), tag.to_string()))
     }
 
     /// May `device_id`, with `caps`, be told about `w` at all? Every item but an
@@ -581,20 +582,27 @@ impl PushEngine {
             // may not be told about answers like a stale reference.
             waiting
                 .iter()
-                .filter(|w| eligible.reachable(w, caps, device_id, schedule.is_some_and(|s| s.tracks(&w.key))))
+                .filter(|w| {
+                    eligible.reachable(
+                        w,
+                        caps,
+                        device_id,
+                        schedule.is_some_and(|s| s.tracks(&w.key)),
+                    )
+                })
                 .find(|w| w.item_ref == item_ref)
                 .map(|w| {
-                let session = match &w.key {
-                    ItemKey::Approval { host, tag } => Some((host.clone(), tag.clone())),
-                    _ => None,
-                };
-                (
-                    w.item_ref.clone(),
-                    vocab::host_label(&w.host).to_string(),
-                    detail::text_for(w, st.texts.get(&w.key), &cfg, &sensitive),
-                    session,
-                )
-            })
+                    let session = match &w.key {
+                        ItemKey::Approval { host, tag } => Some((host.clone(), tag.clone())),
+                        _ => None,
+                    };
+                    (
+                        w.item_ref.clone(),
+                        vocab::host_label(&w.host).to_string(),
+                        detail::text_for(w, st.texts.get(&w.key), &cfg, &sensitive),
+                        session,
+                    )
+                })
         };
         match found {
             Some((item_ref, host, text, session)) => ServerMsg::PushDetail {
@@ -990,8 +998,13 @@ impl PushEngine {
             }
             let fresh = !st.schedules.contains_key(&id);
             let schedule = st.schedules.entry(id.clone()).or_default();
-            let mut reachable =
-                device_waiting(&waiting, device.capabilities, &id, eligible, Some(&*schedule));
+            let mut reachable = device_waiting(
+                &waiting,
+                device.capabilities,
+                &id,
+                eligible,
+                Some(&*schedule),
+            );
             let effects = schedule.step_full(
                 now,
                 &reachable,

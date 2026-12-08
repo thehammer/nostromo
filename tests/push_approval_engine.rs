@@ -172,9 +172,9 @@ impl ApprovalEligibility for Eligibility {
         !self.away.lock().unwrap().contains(host)
             && self
                 .may
-            .lock()
-            .unwrap()
-            .contains(&(host.to_string(), device_id.to_string()))
+                .lock()
+                .unwrap()
+                .contains(&(host.to_string(), device_id.to_string()))
     }
     fn session_shared(&self, host: &str, tag: &str) -> bool {
         !self.away.lock().unwrap().contains(host)
@@ -1729,8 +1729,15 @@ async fn push_detail_for_an_approval_never_has_text_and_has_the_tag_only_for_an_
     // agrees with `push_waiting`, which does not list the item for it either.
     let d = rig.detail("dev-2", &item_ref);
     assert!(!d.waiting, "{}", d.json);
-    assert_eq!((d.text.clone(), d.host.clone(), d.tag.clone()), (None, None, None));
-    assert!(d.json.get("tag").is_none() && d.json.get("host").is_none(), "{}", d.json);
+    assert_eq!(
+        (d.text.clone(), d.host.clone(), d.tag.clone()),
+        (None, None, None)
+    );
+    assert!(
+        d.json.get("tag").is_none() && d.json.get("host").is_none(),
+        "{}",
+        d.json
+    );
     assert!(rig.approvals_waiting("dev-2").is_empty());
     assert!(
         !d.json.to_string().contains(&canary()),
@@ -1872,7 +1879,11 @@ async fn an_eligibility_that_flaps_while_connected_is_bounded_by_the_caps() {
         "{} posts",
         posts.len()
     );
-    assert!(posts.len() >= 3, "the cap is a ceiling, not a stop: {}", posts.len());
+    assert!(
+        posts.len() >= 3,
+        "the cap is a ceiling, not a stop: {}",
+        posts.len()
+    );
 }
 
 #[tokio::test]
@@ -1895,7 +1906,10 @@ async fn a_mac_asleep_three_minutes_with_the_request_still_waiting_sends_nothing
 async fn a_mac_asleep_three_minutes_whose_request_was_answered_meanwhile_withdraws_once_on_return()
 {
     let mut rig = alerted().await;
-    let collapse = rig.posts().await[0]["collapse_id"].as_str().unwrap().to_string();
+    let collapse = rig.posts().await[0]["collapse_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     uplink_drops(&rig, 100).await;
     rig.step(at(250)).await;
     assert_eq!(rig.posts().await.len(), 1, "nothing while it is away");
@@ -1904,7 +1918,12 @@ async fn a_mac_asleep_three_minutes_whose_request_was_answered_meanwhile_withdra
     rig.step(at(300)).await;
     let posts = rig.posts().await;
     assert_eq!(posts.len(), 2, "{posts:#?}");
-    assert_approval_withdrawal(&posts[1], &collapse, "Approval · sendai", "Claudia no longer needs you");
+    assert_approval_withdrawal(
+        &posts[1],
+        &collapse,
+        "Approval · sendai",
+        "Claudia no longer needs you",
+    );
     assert_eq!(posts[1]["badge"], 0);
     assert_eq!(rig.waiting("dev-1").1, 0);
 }

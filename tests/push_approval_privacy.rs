@@ -867,7 +867,10 @@ async fn keeping_a_session_inside_the_grace_sends_no_push_and_leaks_no_tag() {
     let open_fake = spawn_fake_session(&sat, &open_tag);
     open_registry(
         &sat,
-        &[(kept_tag.as_str(), "/code/kept"), (open_tag.as_str(), "/code/open")],
+        &[
+            (kept_tag.as_str(), "/code/kept"),
+            (open_tag.as_str(), "/code/open"),
+        ],
     );
     register_for_push(&mut b, APNS_B).await;
     // The phone lists the host's focuses: the primary learns which the host publishes.
@@ -888,7 +891,13 @@ async fn keeping_a_session_inside_the_grace_sends_no_push_and_leaks_no_tag() {
         b.conn.sync().await;
     }
     for (fake, tag) in [(&kept_fake, &kept_tag), (&open_fake, &open_tag)] {
-        write_fixture(fake, "held", "Bash", json!({ "command": "ls", "description": "d" }), None);
+        write_fixture(
+            fake,
+            "held",
+            "Bash",
+            json!({ "command": "ls", "description": "d" }),
+            None,
+        );
         say(&sat, tag, "please FIXTURE:held");
         let _ = app.next_request().await;
     }
@@ -915,10 +924,14 @@ async fn keeping_a_session_inside_the_grace_sends_no_push_and_leaks_no_tag() {
     let alert = relay_gets(&relay, Duration::from_secs(20), |p| {
         p["apns_token"] == APNS_B && p["data"]["kind"] == "approval"
     })
-    .await.unwrap_or_else(|| {
+    .await
+    .unwrap_or_else(|| {
         let mut seen = Vec::new();
         while let Ok(m) = primary_rx.try_recv() {
-            if matches!(m, ServerMsg::ApprovalPending { .. } | ServerMsg::Hosts { .. }) {
+            if matches!(
+                m,
+                ServerMsg::ApprovalPending { .. } | ServerMsg::Hosts { .. }
+            ) {
                 seen.push(serde_json::to_string(&m).unwrap());
             }
         }
@@ -932,11 +945,11 @@ async fn keeping_a_session_inside_the_grace_sends_no_push_and_leaks_no_tag() {
     for item_ref in [open_item.clone()] {
         b.conn.send(&ClientMsg::PushWaiting).await;
         b.conn
-            .next_matching("PushWaiting", |m| matches!(m, ServerMsg::PushWaiting { .. }))
+            .next_matching("PushWaiting", |m| {
+                matches!(m, ServerMsg::PushWaiting { .. })
+            })
             .await;
-        b.conn
-            .send(&ClientMsg::PushDetail { item_ref })
-            .await;
+        b.conn.send(&ClientMsg::PushDetail { item_ref }).await;
         b.conn
             .next_matching("PushDetail", |m| matches!(m, ServerMsg::PushDetail { .. }))
             .await;
@@ -956,7 +969,10 @@ async fn keeping_a_session_inside_the_grace_sends_no_push_and_leaks_no_tag() {
         .filter_map(|b| serde_json::from_str::<Value>(b).ok())
         .filter(|p| p["apns_token"] == APNS_B && p["data"]["kind"] == "approval")
         .count();
-    assert_eq!(approvals_to_b, 1, "only the unkept session is pushed: {bodies:#?}");
+    assert_eq!(
+        approvals_to_b, 1,
+        "only the unkept session is pushed: {bodies:#?}"
+    );
     let mut state_files = Vec::new();
     read_tree(&state_dir, &mut state_files);
     let waiting_items = frames
@@ -966,7 +982,10 @@ async fn keeping_a_session_inside_the_grace_sends_no_push_and_leaks_no_tag() {
         .flat_map(|v| v["items"].as_array().cloned().unwrap_or_default())
         .filter(|i| i["kind"] == "approval")
         .count();
-    assert_eq!(waiting_items, 1, "the kept session is not counted: {frames:#?}");
+    assert_eq!(
+        waiting_items, 1,
+        "the kept session is not counted: {frames:#?}"
+    );
     let everywhere: Vec<String> = bodies
         .iter()
         .cloned()
