@@ -18,9 +18,23 @@
 //    host still has it);
 //  * a result that answers an Agent call from a later turn (the background agent's final result)
 //    goes to the call's turn too;
-//  * a subagent block the fold cannot attach (parent `"?"` with no unfinished Agent) is not drawn;
+//  * a subagent block whose parent is unknown (`"?"`) is not drawn, whatever agent is open: it never
+//    joins another agent's row and is never top-level;
+//  * a BACKGROUND agent's row finishes from the later turn whose origin is a task wake
+//    (`{"type":"task_wake","items":[{"tool_use_id":…,"kind":"agent","outcome":"completed"|"failed"|
+//    "stopped"}]}`): the CLI sends no second `tool_result` for the call. A foreground agent finishes at
+//    its single result. A background agent is read from the Agent call's input (parsed as JSON, never a
+//    substring) OR a wake that names it OR a launch-ack first result, so a folded input is not read as
+//    foreground. A background row older than the last compaction the phone can see says "state
+//    unknown"; a restart leaves no mark the phone can see, so none is judged;
 //  * `ownBlockCount` counts only the blocks that are the main agent's, so a background agent's
-//    progress is never "new content" for the Latest button, the tab dot or haptics.
+//    progress is never "new content" for the Latest button, the tab dot or haptics. An Agent call's
+//    results (the launch ack, a foreground answer) do not count either; the completion is news once,
+//    as the wake turn the main agent then answers.
+//
+// `Turn.items` is the hosted chat's drawing (expandable rows). `Turn.plainItems` is the primary's
+// transcript: the main agent's blocks exactly as the transcript has always drawn them, with each
+// subagent a non-expanding row (title and state); it carries no tool input or output.
 
 import Foundation
 
@@ -46,16 +60,32 @@ public struct HostedChatLayout {
         }
     }
 
+    /// What the primary's transcript draws: blocks as themselves, a subagent as a plain row.
+    public enum PlainItem {
+        case block(DaemonTurnBlock)
+        case agent(HostedSubagentRow)
+
+        public var id: String {
+            switch self {
+            case .block: return "b"
+            case .agent(let agent): return "a\(agent.key)"
+            }
+        }
+    }
+
     public struct Turn {
         public let turn: DaemonTurn
         public let items: [Item]
+        public let plainItems: [PlainItem]
         /// The blocks that are the main agent's (not a subagent's), for the Latest button.
         public let ownBlockCount: Int
     }
 
     public let turns: [Turn]
 
-    public init(turns held: [DaemonTurn], host: String) {
+    /// `host` words the hosted chat's expanded tool output; the primary's transcript draws no such
+    /// output (`plainItems`) and passes none.
+    public init(turns held: [DaemonTurn], host: String = "") {
         // Where each Agent/Task call lives.
         var agentTurn: [String: Int] = [:]
         for (t, turn) in held.enumerated() {
@@ -66,6 +96,21 @@ public struct HostedChatLayout {
                 }
             }
         }
+
+        // What the later task-wake turns say about each Agent call, and where the last compaction is.
+        var wake: [String: String] = [:]
+        var lastCompaction = -1
+        for (t, turn) in held.enumerated() {
+            if case .localCommand(_, _, _, _, _, let compact)? = turn.origin, let compact, !compact.failed {
+                lastCompaction = t
+            }
+            for item in turn.origin?.taskWakeItems ?? [] {
+                guard let id = item.toolUseId, agentTurn[id] != nil else { continue }
+                if Self.isTerminal(wake[id]) && !Self.isTerminal(item.outcome) { continue }
+                wake[id] = item.outcome
+            }
+        }
+        let context = Context(wake: wake, agentIds: Set(agentTurn.keys), lastCompaction: lastCompaction)
 
         // Split each turn's blocks into those it keeps and those that belong to another turn's agent.
         var kept: [[(index: Int?, block: DaemonTurnBlock)]] = Array(repeating: [], count: held.count)
@@ -83,33 +128,19 @@ public struct HostedChatLayout {
         var built: [Turn] = []
         for (t, turn) in held.enumerated() {
             let fed = kept[t] + moved[t].map { (index: nil, block: $0) }
-            built.append(Self.build(turn, fed: fed, host: host))
+            built.append(Self.build(turn, at: t, fed: fed, host: host, context: context))
         }
         turns = built
     }
 
-    /// The agent that most plausibly asked for a waiting tool prompt: the one running subagent call
-    /// that matches the prompt's tool and target, when no call of the main agent matches as well.
-    /// Nil when it cannot be told (the prompt is then drawn without the line, still top-level).
-    public func agentAsking(tool: String, target: String) -> String? {
-        func matches(_ row: HostedChatToolRow) -> Bool {
-            guard row.isRunning, row.toolName == tool else { return false }
-            return target.isEmpty || row.target == target || row.inputText.contains(target)
-        }
-        var found: [String] = []
-        for turn in turns {
-            for item in turn.items {
-                switch item {
-                case .tool(_, let row) where matches(row): return nil
-                case .agent(let agent):
-                    if agent.entries.contains(where: { if case .tool(let r) = $0 { return matches(r) } else { return false } }) {
-                        found.append(agent.title)
-                    }
-                default: break
-                }
-            }
-        }
-        return found.count == 1 ? found[0] : nil
+    private static func isTerminal(_ outcome: String?) -> Bool {
+        outcome == "completed" || outcome == "failed" || outcome == "stopped"
+    }
+
+    private struct Context {
+        let wake: [String: String]
+        let agentIds: Set<String>
+        let lastCompaction: Int
     }
 
     // MARK: - Routing
@@ -134,14 +165,15 @@ public struct HostedChatLayout {
 
     private static func route(parent: String?, in t: Int, agentTurn: [String: Int]) -> Home {
         guard let parent else { return .stay }
-        if parent == "?" { return .stay }   // the fold attaches it, or it is dropped below
+        if parent == "?" { return .drop }   // unknown parent: never another agent's, never top-level
         guard let at = agentTurn[parent] else { return .drop }
         return at == t ? .stay : .move(to: at)
     }
 
     // MARK: - Building a turn
 
-    private static func build(_ turn: DaemonTurn, fed: [(index: Int?, block: DaemonTurnBlock)], host: String) -> Turn {
+    private static func build(_ turn: DaemonTurn, at t: Int, fed: [(index: Int?, block: DaemonTurnBlock)], host: String,
+                              context: Context) -> Turn {
         let blocks = fed.map(\.block)
         let fold = FoldBlock.blocks(from: blocks)
         let planned = ToolFoldPlanner.plan(blocks: fold, outcome: FoldOutcome.of(turn.withBlocks(blocks)),
@@ -155,9 +187,10 @@ public struct HostedChatLayout {
             if case .toolCall = block { rowAt[i] = rows[calls]; calls += 1 }
         }
 
-        let results = agentResultCounts(blocks)
+        let results = agentResults(blocks)
 
         var items: [Item] = []
+        var agentRows: [Int: HostedSubagentRow] = [:]
         for item in planned {
             switch item {
             case .block(let i):
@@ -176,26 +209,46 @@ public struct HostedChatLayout {
                             default: return nil
                             }
                         }
-                        items.append(.agent(HostedSubagentRow(call: call, row: row, entries: inner,
-                                                              resultCount: call.toolUseId.flatMap { results[$0] } ?? 0,
-                                                              turnIsRunning: !turn.isComplete)))
+                        let id = call.toolUseId
+                        let agent = HostedSubagentRow(call: call, row: row, entries: inner,
+                                                      results: id.flatMap { results[$0] } ?? [],
+                                                      wake: id.flatMap { context.wake[$0] },
+                                                      beforeCompaction: t < context.lastCompaction,
+                                                      turnIsRunning: !turn.isComplete)
+                        agentRows[callIndex] = agent
+                        items.append(.agent(agent))
                     } else {
                         items.append(.tool(key: call.toolUseId ?? "call-\(callIndex)", row))
                     }
                 }
             }
         }
-        let own = turn.blocks.filter { $0.subagentParent == nil }.count
-        return Turn(turn: turn, items: items, ownBlockCount: own)
+
+        // The primary's drawing: the main agent's blocks in arrival order, as the transcript always
+        // drew them; an Agent call is its row, and its results (state lives in the row) are not drawn.
+        var plain: [PlainItem] = []
+        for (i, block) in blocks.enumerated() {
+            if block.subagentParent != nil { continue }
+            if case .toolCall(let name, _, _, _) = block, ToolFoldPlanner.isAgent(name) {
+                if let agent = agentRows[i] { plain.append(.agent(agent)) }
+            } else if block.answers(agents: context.agentIds) {
+                continue
+            } else {
+                plain.append(.block(block))
+            }
+        }
+
+        let own = turn.blocks.filter { $0.subagentParent == nil && !$0.answers(agents: context.agentIds) }.count
+        return Turn(turn: turn, items: items, plainItems: plain, ownBlockCount: own)
     }
 
-    /// How many results (acknowledgement and final) each tool call id got.
-    private static func agentResultCounts(_ blocks: [DaemonTurnBlock]) -> [String: Int] {
-        var counts: [String: Int] = [:]
-        for case .toolResult(_, _, let meta) in blocks where meta.parentToolUseId == nil {
-            if let id = meta.toolUseId { counts[id, default: 0] += 1 }
+    /// The contents of the results (acknowledgement, answer) each tool call id got, in order.
+    private static func agentResults(_ blocks: [DaemonTurnBlock]) -> [String: [String]] {
+        var found: [String: [String]] = [:]
+        for case .toolResult(let content, _, let meta) in blocks where meta.parentToolUseId == nil {
+            if let id = meta.toolUseId { found[id, default: []].append(content) }
         }
-        return counts
+        return found
     }
 }
 
@@ -215,13 +268,19 @@ public struct HostedSubagentRow {
         case runningInBackground
         case finished
         case failed
-        /// The turn ended (Stop) before the agent reported.
+        /// The turn ended (Stop) before the agent reported, or the host said it was stopped.
         case stopped
+        /// A background agent the phone can no longer follow (a compaction came after it started), or
+        /// whose Agent call was folded so far that the phone cannot tell how it runs.
+        case unknown
     }
 
     public let key: String
-    /// `general-purpose · Review the plan`, from the Agent call's own input.
+    /// `general-purpose · Review the plan`, from the Agent call's own input; `Agent` when the input is
+    /// folded.
     public let title: String
+    /// What the transcript has always drawn for the call (`Agent — summary`): the primary's row title.
+    public let plainTitle: String
     public let state: State
     /// The subagent's tool calls so far.
     public let stepCount: Int
@@ -230,42 +289,66 @@ public struct HostedSubagentRow {
 
     /// `running in the background · 12 steps`, then `finished · 12 steps` / `failed · 12 steps`.
     public var stateLine: String {
-        let word: String
-        switch state {
-        case .running:             word = "running"
-        case .runningInBackground: word = "running in the background"
-        case .finished:            word = "finished"
-        case .failed:              word = "failed"
-        case .stopped:             word = "stopped"
-        }
-        return stepCount == 0 ? word : "\(word) · \(stepCount) \(stepCount == 1 ? "step" : "steps")"
+        stepCount == 0 ? stateWord : "\(stateWord) · \(stepCount) \(stepCount == 1 ? "step" : "steps")"
     }
 
-    init(call: FoldCall, row: HostedChatToolRow, entries: [Entry], resultCount: Int, turnIsRunning: Bool) {
+    /// The state alone, for the row that shows nothing of what the agent did.
+    public var stateWord: String {
+        switch state {
+        case .running:             return "running"
+        case .runningInBackground: return "running in the background"
+        case .finished:            return "finished"
+        case .failed:              return "failed"
+        case .stopped:             return "stopped"
+        case .unknown:             return "state unknown"
+        }
+    }
+
+    /// `results`: what the call's own results said, in order. `wake`: the outcome a later task-wake
+    /// turn gave this call, if one did.
+    init(call: FoldCall, row: HostedChatToolRow, entries: [Entry], results: [String], wake: String?,
+         beforeCompaction: Bool, turnIsRunning: Bool) {
         key = call.toolUseId ?? "agent-\(call.inputSummary)"
-        title = Self.title(for: call, fallback: row.collapsedLine)
+        let parsed = Self.parse(call.inputFull)
+        title = Self.title(for: call, parsed: parsed)
+        plainTitle = "\(call.name) — \(call.inputSummary)"
         self.entries = entries
         stepCount = entries.reduce(0) { if case .tool = $1 { return $0 + 1 } else { return $0 } }
         isError = row.isError
-        let background = Self.runsInBackground(call.inputFull)
-        // A background agent answers twice: once to say it started, once with its report.
-        let reported = background ? resultCount >= 2 : resultCount >= 1
-        if row.isError { state = .failed }
-        else if reported { state = .finished }
-        else if background { state = .runningInBackground }
+        let launchedAck = results.first.map(Self.isLaunchAck) ?? false
+        let background = wake != nil || launchedAck || (parsed?["run_in_background"] as? Bool) == true
+        if background {
+            switch wake {
+            case "completed"?: state = .finished
+            case "failed"?:    state = .failed
+            case "stopped"?:   state = .stopped
+            default:
+                if row.isError && !results.isEmpty && !launchedAck { state = .failed }
+                else { state = beforeCompaction ? .unknown : .runningInBackground }
+            }
+        } else if row.isError { state = .failed }
+        else if parsed == nil {
+            // The input is folded: the phone cannot tell whether this runs in the background, so a
+            // result is not taken for the answer.
+            state = turnIsRunning ? .running : .unknown
+        }
+        else if !results.isEmpty { state = .finished }
         else { state = turnIsRunning ? .running : .stopped }
     }
 
-    private static func runsInBackground(_ input: String) -> Bool {
-        let squeezed = input.filter { !$0.isWhitespace }
-        return squeezed.contains("\"run_in_background\":true")
+    private static func isLaunchAck(_ content: String) -> Bool {
+        content.hasPrefix("Async agent launched")
     }
 
-    private static func title(for call: FoldCall, fallback: String) -> String {
-        guard let data = call.inputFull.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return fallback }
+    private static func parse(_ input: String) -> [String: Any]? {
+        guard let data = input.data(using: .utf8) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    private static func title(for call: FoldCall, parsed object: [String: Any]?) -> String {
+        guard let object else { return call.name }
         let kind = (object["subagent_type"] as? String) ?? call.name
-        guard let description = object["description"] as? String, !description.isEmpty else { return fallback }
+        guard let description = object["description"] as? String, !description.isEmpty else { return call.name }
         return FoldTextSanitizer.sanitize("\(kind)\(ToolGroupSummary.separator)\(description)")
     }
 }
@@ -281,6 +364,14 @@ extension DaemonTurn {
 }
 
 extension DaemonTurnBlock {
+    /// A result that answers one of these Agent calls (the row says what it came to).
+    func answers(agents: Set<String>) -> Bool {
+        if case .toolResult(_, _, let meta) = self, meta.parentToolUseId == nil, let id = meta.toolUseId {
+            return agents.contains(id)
+        }
+        return false
+    }
+
     /// The Agent/Task call a subagent said or did this under, nil for the main agent's own block.
     var subagentParent: String? {
         switch self {

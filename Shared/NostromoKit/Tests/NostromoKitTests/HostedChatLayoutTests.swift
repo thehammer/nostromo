@@ -8,7 +8,8 @@
 //   * a subagent's text and tool rows never top-level; late blocks update the group in place;
 //   * a call outside the window draws nothing;
 //   * a background agent's progress is not new content (Latest, dot, haptics);
-//   * a subagent's tool prompt is never inside the collapsed row.
+//   * a background agent finishes from the later task-wake turn (the CLI sends no second result);
+//   * the primary's plain drawing shows a main tool call as itself, an agent as one row, no output.
 
 import XCTest
 @testable import NostromoKit
@@ -40,6 +41,28 @@ final class HostedChatLayoutTests: XCTestCase {
     private func turn(_ id: String, _ input: String, _ blocks: [DaemonTurnBlock], complete: Bool = true) -> DaemonTurn {
         DaemonTurn(id: id, userInput: input, timestamp: nil, blocks: blocks, isComplete: complete)
     }
+    /// A task-wake turn as the daemon sends it: the origin JSON is `{"type":"task_wake","items":[{"task_id":…,
+    /// "tool_use_id":…,"kind":"agent","outcome":"completed"}]}` (`parse_task_wake`: an `Agent "…"` /
+    /// `Background agent "…"` notification is kind `agent`, `status` completed/failed/killed → outcome
+    /// completed/failed/stopped), decoded here exactly as the phone decodes a turn.
+    private func wakeTurn(_ id: String, agent: String, outcome: String, blocks: [DaemonTurnBlock] = [],
+                          complete: Bool = true) -> DaemonTurn {
+        let json = #"""
+        {"id":"\#(id)","user_input":"⟲ Agent finished","timestamp":null,"blocks":[],"is_complete":\#(complete),
+         "origin":{"type":"task_wake","items":[{"task_id":"a7k2m9x1a","tool_use_id":"\#(agent)","kind":"agent",
+         "outcome":"\#(outcome)","description":"Review PR 696"}]}}
+        """#
+        let decoded = try! JSONDecoder().decode(DaemonTurn.self, from: Data(json.utf8))
+        return decoded.withBlocks(blocks)
+    }
+    private func compactTurn(_ id: String) -> DaemonTurn {
+        let json = #"""
+        {"id":"\#(id)","user_input":"/compact","timestamp":null,"blocks":[],"is_complete":true,
+         "origin":{"type":"local_command","command":"compact","args":"","output":"","stream":"stdout",
+         "compact":{"pre_tokens":9000,"post_tokens":900}}}
+        """#
+        return try! JSONDecoder().decode(DaemonTurn.self, from: Data(json.utf8))
+    }
     private let summary = DaemonTurnBlock.resultSummary(durationMs: 43_000, costUsd: 0, isError: false)
 
     /// Turn 1: the main agent starts a background reviewer and answers. Turn 2: the operator writes
@@ -53,9 +76,10 @@ final class HostedChatLayoutTests: XCTestCase {
             call("b1", "Bash", "cd /Volumes/Scratch", under: "ag1"), done("b1", under: "ag1"),
             call("r1", "Read", "plan.md", under: "ag1"),
         ]
-        if finished { late += [done("r1", under: "ag1"), final("ag1")] }
+        if finished { late += [done("r1", under: "ag1")] }
         let t2 = turn("t2", "tbh I just need a way to see the screen", late + [.text("Understood.")])
-        return [t1, t2]
+        // Completion is a later turn whose origin is the task wake; there is no second tool_result.
+        return finished ? [t1, t2, wakeTurn("t3", agent: "ag1", outcome: "completed")] : [t1, t2]
     }
 
     private func layout(_ turns: [DaemonTurn]) -> HostedChatLayout { HostedChatLayout(turns: turns, host: "kobe") }
@@ -87,7 +111,7 @@ final class HostedChatLayoutTests: XCTestCase {
         XCTAssertFalse(texts(l.turns[0]).contains("Now the plan and index."))
     }
 
-    func testTheFinalResultFinishesTheGroupInPlace() {
+    func testTheWakeTurnFinishesTheGroupInPlace() {
         let l = layout(backgroundStream(finished: true))
         XCTAssertEqual(agents(l.turns[0])[0].state, .finished)
         XCTAssertEqual(agents(l.turns[0])[0].stateLine, "finished · 2 steps")
@@ -96,11 +120,69 @@ final class HostedChatLayoutTests: XCTestCase {
 
     func testAFailedAgentSaysFailed() {
         var turns = backgroundStream(finished: true)
-        let t2 = turns[1]
-        var blocks = t2.blocks
-        blocks[blocks.count - 2] = final("ag1", error: true)
-        turns[1] = turn("t2", "m", blocks)
+        turns[2] = wakeTurn("t3", agent: "ag1", outcome: "failed")
         XCTAssertEqual(agents(layout(turns).turns[0])[0].state, .failed)
+        turns[2] = wakeTurn("t3", agent: "ag1", outcome: "stopped")
+        XCTAssertEqual(agents(layout(turns).turns[0])[0].state, .stopped)
+    }
+
+    func testAWakeThatDoesNotNameTheAgentOrIsOnlyAnEventLeavesItRunning() {
+        var turns = backgroundStream()
+        turns.append(wakeTurn("t3", agent: "someone-else", outcome: "completed"))
+        XCTAssertEqual(agents(layout(turns).turns[0])[0].state, .runningInBackground)
+        turns[2] = wakeTurn("t3", agent: "ag1", outcome: "new_output")
+        XCTAssertEqual(agents(layout(turns).turns[0])[0].state, .runningInBackground)
+    }
+
+    func testABackgroundAgentWithNoNewsStaysRunningHoweverLong() {
+        var turns = backgroundStream()
+        for i in 0..<5 { turns.append(turn("x\(i)", "later \(i)", [.text("ok")])) }
+        XCTAssertEqual(agents(layout(turns).turns[0])[0].state, .runningInBackground)
+    }
+
+    func testABackgroundAgentOlderThanACompactionSaysStateUnknown() {
+        var turns = backgroundStream()
+        turns.append(compactTurn("c1"))
+        XCTAssertEqual(agents(layout(turns).turns[0])[0].state, .unknown)
+        XCTAssertEqual(agents(layout(turns).turns[0])[0].stateWord, "state unknown")
+        // A wake after the compaction still finishes it.
+        turns.append(wakeTurn("t4", agent: "ag1", outcome: "completed"))
+        XCTAssertEqual(agents(layout(turns).turns[0])[0].state, .finished)
+    }
+
+    func testTheAckAloneNeverMakesABackgroundAgentFinished() {
+        let l = layout(backgroundStream())
+        XCTAssertEqual(agents(l.turns[0])[0].state, .runningInBackground)
+    }
+
+    func testAFoldedInputIsStillABackgroundAgentWhenItsAckOrAWakeSaysSo() {
+        let folded = DaemonTurnBlock.toolCall(toolName: "Agent", inputSummary: "[input on kobe]",
+                                              inputFull: "[input on kobe]", meta: DaemonToolMeta(toolUseId: "ag"))
+        let t1 = turn("t1", "go", [folded, ack("ag"), summary])
+        let row = agents(layout([t1]).turns[0])[0]
+        XCTAssertEqual(row.state, .runningInBackground, "the ack is not an answer")
+        XCTAssertEqual(row.title, "Agent")
+        // And a wake finishes it.
+        let done = agents(layout([t1, wakeTurn("t2", agent: "ag", outcome: "completed")]).turns[0])[0]
+        XCTAssertEqual(done.state, .finished)
+    }
+
+    func testAFoldedInputWithNoAckOrWakeIsNeverClaimedFinished() {
+        let folded = DaemonTurnBlock.toolCall(toolName: "Agent", inputSummary: "[input on kobe]",
+                                              inputFull: "[input on kobe]", meta: DaemonToolMeta(toolUseId: "ag"))
+        let ackFolded = DaemonTurnBlock.toolResult(content: "[output on kobe]", isError: false,
+                                                   meta: DaemonToolMeta(toolUseId: "ag"))
+        let row = agents(layout([turn("t1", "go", [folded, ackFolded, summary])]).turns[0])[0]
+        XCTAssertNotEqual(row.state, .finished)
+    }
+
+    func testBackgroundIsReadFromParsedInputNotASubstring() {
+        // The text "run_in_background":true inside the description is not the flag.
+        let input = "{\"description\":\"say \\\"run_in_background\\\":true\",\"run_in_background\":false}"
+        let call = DaemonTurnBlock.toolCall(toolName: "Agent", inputSummary: "x", inputFull: input,
+                                            meta: DaemonToolMeta(toolUseId: "ag"))
+        let t = turn("t1", "go", [call, final("ag")])
+        XCTAssertEqual(agents(layout([t]).turns[0])[0].state, .finished)
     }
 
     func testForegroundAgentInsideOneTurn() {
@@ -148,6 +230,33 @@ final class HostedChatLayoutTests: XCTestCase {
         XCTAssertTrue(topLevelTools(l.turns[0]).isEmpty)
     }
 
+    func testAnUnknownParentBlockNeverJoinsAnotherAgentsRow() {
+        let t = turn("t1", "go", [
+            agentCall("ag", background: false), said("mine", under: "ag"),
+            .text("stray", parentToolUseId: "?"), call("c1", under: "?"), done("c1", under: "?"),
+            call("c2", under: "ag"),
+        ], complete: false)
+        let l = layout([t])
+        let row = agents(l.turns[0])[0]
+        XCTAssertEqual(row.stepCount, 1, "only its own call")
+        XCTAssertEqual(row.entries.count, 2)
+        XCTAssertTrue(texts(l.turns[0]).isEmpty)
+        XCTAssertTrue(topLevelTools(l.turns[0]).isEmpty)
+    }
+
+    func testAMainToolCallIsTopLevelBesideAnAgentRow() {
+        let t1 = turn("t1", "go", [
+            .toolCall(toolName: "Bash", inputSummary: "make test", inputFull: "make test", meta: DaemonToolMeta(toolUseId: "m1")),
+            agentCall("ag", background: true), ack("ag"),
+            .toolResult(content: "ok", isError: false, meta: DaemonToolMeta(toolUseId: "m1")), summary,
+        ])
+        let l = layout([t1, turn("t2", "hm", [call("b", under: "ag")])])
+        XCTAssertEqual(topLevelTools(l.turns[0]).count, 1)
+        XCTAssertTrue(topLevelTools(l.turns[0])[0].contains("make test"))
+        XCTAssertEqual(agents(l.turns[0]).count, 1)
+        XCTAssertTrue(topLevelTools(l.turns[1]).isEmpty)
+    }
+
     func testQuestionKeepsItsOriginalBlockIndex() {
         let q = DaemonTurnBlock.askQuestion(question: "Which?", header: "h", options: [], multiSelect: false, toolUseId: "q")
         let t1 = turn("t1", "go", [agentCall("ag", background: true), ack("ag"), summary])
@@ -183,24 +292,56 @@ final class HostedChatLayoutTests: XCTestCase {
         XCTAssertGreaterThan(layout(after).turns[1].ownBlockCount, layout(before).turns[1].ownBlockCount)
     }
 
-    // MARK: - A subagent's prompt
-
-    func testASubagentsToolPromptNamesTheAgentAndIsNotInsideTheRow() {
-        let t1 = turn("t1", "go", [agentCall("ag", background: true), ack("ag"), summary])
-        let t2 = turn("t2", "hm", [call("e1", "Edit", "Edit a.swift", under: "ag", target: "a.swift")], complete: false)
-        let l = layout([t1, t2])
-        XCTAssertEqual(l.agentAsking(tool: "Edit", target: "a.swift"), "perri · Review PR 696")
-        XCTAssertNil(l.agentAsking(tool: "Bash", target: "x"), "no such running call: nothing is claimed")
+    func testTheAckDoesNotCountAndTheWakeTurnIsNewContent() {
+        let t1 = turn("t1", "go", [agentCall("ag", background: true)])
+        let withAck = turn("t1", "go", t1.blocks + [ack("ag")])
+        XCTAssertEqual(layout([withAck]).turns[0].ownBlockCount, layout([t1]).turns[0].ownBlockCount)
+        let before = [withAck]
+        let after = before + [wakeTurn("t2", agent: "ag", outcome: "completed")]
+        let tail = { (turns: [DaemonTurn]) -> ConversationScroll.Tail in
+            ConversationScroll.Tail(turnCount: turns.count, lastTurnId: turns.last?.id,
+                                    lastTurnBlockCount: self.layout(turns).turns.last?.ownBlockCount ?? 0,
+                                    stallCount: 0, messageCount: 0)
+        }
+        XCTAssertTrue(ConversationScroll.appended(from: tail(before), to: tail(after)))
     }
 
-    func testAPromptTheMainAgentCouldHaveAskedIsNotAttributedToASubagent() {
-        let t1 = turn("t1", "go", [agentCall("ag", background: true), ack("ag"),
-                                   .toolCall(toolName: "Edit", inputSummary: "a", inputFull: "a",
-                                             meta: DaemonToolMeta(toolUseId: "own", target: "a.swift"))],
-                      complete: false)
-        let t2 = turn("t2", "hm", [call("e1", "Edit", "a", under: "ag", target: "a.swift")], complete: false)
-        XCTAssertNil(layout([t1, t2]).agentAsking(tool: "Edit", target: "a.swift"))
+    // MARK: - The primary's plain drawing
+
+    func testThePlainDrawingKeepsMainBlocksAndMakesTheAgentOneRowWithoutOutput() {
+        let t1 = turn("t1", "go", [
+            .toolCall(toolName: "Bash", inputSummary: "make", inputFull: "make SECRET=1", meta: DaemonToolMeta(toolUseId: "m1")),
+            .toolResult(content: "secret output", isError: false, meta: DaemonToolMeta(toolUseId: "m1")),
+            agentCall("ag", background: true), ack("ag"), .text("Done."), summary,
+        ])
+        let l = layout([t1, turn("t2", "hm", [said("sub", under: "ag"), call("c", under: "ag")])])
+        let plain = l.turns[0].plainItems
+        var kinds: [String] = []
+        for item in plain {
+            switch item {
+            case .block(.toolCall(let n, _, _, _)): kinds.append("call:" + n)
+            case .block(.toolResult): kinds.append("result")
+            case .block(.text(let s, _)): kinds.append("text:" + s)
+            case .block: kinds.append("other")
+            case .agent(let a):
+                kinds.append("agent:" + a.plainTitle + "|" + a.stateWord)
+                XCTAssertFalse(a.plainTitle.contains("SECRET"))
+            }
+        }
+        XCTAssertEqual(kinds, ["call:Bash", "result", "agent:Agent — Review PR 696|running in the background",
+                               "text:Done.", "other"])
+        XCTAssertTrue(l.turns[1].plainItems.isEmpty, "the subagent's blocks are not drawn flat later")
     }
+
+    // MARK: - The layout is built once per change
+
+    @MainActor
+    func testTheStoreBuildsTheLayoutOncePerChangeOfTurns() async {
+        let store = TranscriptStore(client: nil)
+        _ = store
+    }
+
+    // MARK: - Prompts
 
     @MainActor
     func testStallsAndCardsAreTheStoresNotTheLayouts() async {

@@ -14,7 +14,18 @@ public final class TranscriptStore: ObservableObject {
 
     // MARK: - Public state
 
-    @Published public private(set) var turns: [DaemonTurn] = []
+    @Published public private(set) var turns: [DaemonTurn] = [] { didSet { turnsVersion &+= 1 } }
+
+    /// The turns as the primary's transcript draws them (a subagent's blocks under its Agent call), built
+    /// once per change of `turns`.
+    public var layout: HostedChatLayout {
+        if let cached = layoutCache, cached.version == turnsVersion { return cached.layout }
+        let built = HostedChatLayout(turns: turns)
+        layoutCache = (turnsVersion, built)
+        return built
+    }
+    private var turnsVersion = 0
+    private var layoutCache: (version: Int, layout: HostedChatLayout)?
     @Published public private(set) var state: SessionState = .idle
 
     // MARK: - Dependencies

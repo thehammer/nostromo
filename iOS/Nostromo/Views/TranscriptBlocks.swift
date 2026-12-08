@@ -2,7 +2,9 @@
 //
 // How one turn renders, shared by the primary's TranscriptView and the read-only HostedChatView.
 // `expandableTools` (a host name) is set only by the hosted chat: tool calls and results then render
-// as one expandable row per call. When nil, rendering is exactly the primary's.
+// as one expandable row per call. When nil, a tool call draws its summary and a result its chip, nothing
+// expandable (the primary's transcript, which passes `foldedItems`: those same blocks with a subagent
+// as one plain row of title and state).
 
 import SwiftUI
 import NostromoKit
@@ -22,8 +24,10 @@ struct TurnCard: View {
     /// Hosted chat only: what the turn draws, from `HostedChatLayout` (the fold: a subagent's blocks
     /// are one row under their Agent call). Nothing of the turn is drawn without it.
     var hostedItems: [HostedChatLayout.Item] = []
-    /// The primary's transcript only: the same layout, for a turn drawn without `expandableTools`.
-    var foldedItems: [HostedChatLayout.Item]? = nil
+    /// The primary's transcript only: the same layout, for a turn drawn without `expandableTools`. The
+    /// main agent's blocks draw as `BlockView` always has (summary, Result chip, nothing expandable);
+    /// a subagent is a row with a title and a state, nothing of its input or output.
+    var foldedItems: [HostedChatLayout.PlainItem]? = nil
 
     /// Which tool rows are expanded (view-local, default collapsed; keyed by `tool_use_id`).
     @State private var expanded: Set<String> = []
@@ -79,8 +83,15 @@ struct TurnCard: View {
             if let host = expandableTools {
                 hostedBlocks(host: host)
             } else if let items = foldedItems {
-                // The primary's transcript: the same fold, so a subagent is one row under its Agent call.
-                hostedBlocks(host: "this Mac", items: items)
+                // The primary's transcript: a subagent is one plain row, where its Agent call is.
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    switch item {
+                    case .block(let block):
+                        BlockView(block: block, canAnswer: canAnswer, onAnswer: onAnswer)
+                    case .agent(let agent):
+                        HostedSubagentRowView(agent: agent, isExpanded: .constant(false), expandable: false)
+                    }
+                }
             } else {
                 ForEach(Array(turn.blocks.enumerated()), id: \.offset) { _, block in
                     BlockView(block: block, canAnswer: canAnswer, onAnswer: onAnswer)
@@ -101,13 +112,13 @@ struct TurnCard: View {
     /// What `HostedChatLayout` made of the turn: one row per tool call, one collapsed row per subagent,
     /// everything else as usual.
     @ViewBuilder
-    private func hostedBlocks(host: String, items: [HostedChatLayout.Item]? = nil) -> some View {
-        ForEach(items ?? hostedItems, id: \.id) { item in
+    private func hostedBlocks(host: String) -> some View {
+        ForEach(hostedItems, id: \.id) { item in
             switch item {
             case .tool(let key, let row):
                 HostedToolRow(row: row, host: host, turnIsRunning: !turn.isComplete, isExpanded: expandedBinding(key))
             case .agent(let agent):
-                HostedSubagentRowView(agent: agent, host: host, isExpanded: expandedBinding("agent:" + agent.key))
+                HostedSubagentRowView(agent: agent, isExpanded: expandedBinding("agent:" + agent.key))
             case .block(let index, let block):
                 BlockView(block: block, canAnswer: canAnswer, onAnswer: onAnswer,
                           hostedQuestions: hostedQuestions, turnId: turn.id, blockIndex: index,
@@ -192,10 +203,34 @@ struct HostedToolRow: View {
 /// is shown here, in the group, never as the main agent's reply.
 struct HostedSubagentRowView: View {
     let agent: HostedSubagentRow
-    let host: String
     @Binding var isExpanded: Bool
+    /// False on the primary's transcript: a title and a state, no steps and no text.
+    var expandable: Bool = true
 
     var body: some View {
+        if expandable { expandableBody } else { plainBody }
+    }
+
+    private var plainBody: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "person.2").imageScale(.small)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(agent.plainTitle).font(.caption).lineLimit(1)
+                Text(agent.stateWord).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            }
+            if agent.state == .running || agent.state == .runningInBackground {
+                ProgressView().controlSize(.mini)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Color.secondary.opacity(0.1))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .combine)
+    }
+
+    private var expandableBody: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button { isExpanded.toggle() } label: {
                 HStack(spacing: 6) {

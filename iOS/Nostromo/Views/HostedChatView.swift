@@ -281,13 +281,10 @@ private struct HostedChatContent: View {
         return ApprovalCardModel(card: card, gate: chat.approvalsGate, host: host)
     }
 
-    /// The turns as drawn: a background subagent's late blocks are under their Agent call.
-    private var layout: HostedChatLayout { HostedChatLayout(turns: chat.turns, host: host) }
-
     private var transcriptTail: ConversationScroll.Tail {
         // Only the main agent's blocks count: a background agent's progress is not new content.
         ConversationScroll.Tail(turnCount: chat.turns.count, lastTurnId: chat.turns.last?.id,
-                                lastTurnBlockCount: layout.turns.last?.ownBlockCount ?? 0,
+                                lastTurnBlockCount: chat.layout.turns.last?.ownBlockCount ?? 0,
                                 stallCount: chat.stalls.count, messageCount: actions.messages.count)
     }
 
@@ -327,8 +324,7 @@ private struct HostedChatContent: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .center)
-                    let drawn = layout
-                    ForEach(drawn.turns, id: \.turn.id) { laidOut in
+                    ForEach(chat.layout.turns, id: \.turn.id) { laidOut in
                         TurnCard(turn: laidOut.turn, canAnswer: false, onAnswer: { _ in }, expandableTools: host,
                                  hostedQuestions: questionContext, ownDeviceName: actStore.deviceName,
                                  hostedItems: laidOut.items)
@@ -348,11 +344,6 @@ private struct HostedChatContent: View {
                             ApprovalCardView(model: card, actions: actions, readOnly: true)
                                 .id(card.card.cardId)
                         } else {
-                            if stall.state == .waiting,
-                               let agent = drawn.agentAsking(tool: stall.tool, target: stall.target) {
-                                // A subagent's prompt stays here, never inside its collapsed row.
-                                Text("Asked by \(agent)").font(.caption).foregroundStyle(.secondary)
-                            }
                             ApprovalStallCard(stall: stall, host: host, gate: chat.approvalsGate, place: place)
                         }
                     }
