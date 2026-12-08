@@ -511,7 +511,10 @@ pub fn sweep(path: &Path, grace: Duration) -> SweepReport {
                     targets.push((t, libc::SIGHUP));
                 }
                 RunVerdict::Gone => {
-                    debug!(pid = rec.pid, "orphan sweep: a run's group is gone, dropped");
+                    debug!(
+                        pid = rec.pid,
+                        "orphan sweep: a run's group is gone, dropped"
+                    );
                     report.dropped += 1;
                 }
                 RunVerdict::Refused(why) => {
@@ -615,7 +618,8 @@ fn verified_run(rec: &ChildRecord) -> RunVerdict {
         let Some(info) = process_info(rec.pid) else {
             return RunVerdict::Refused("leader unreadable");
         };
-        if current_pgid_of(rec.pid) != Some(rec.pgid) || !same_start(rec.started_at, info.elapsed_secs)
+        if current_pgid_of(rec.pid) != Some(rec.pgid)
+            || !same_start(rec.started_at, info.elapsed_secs)
         {
             return RunVerdict::Refused("pid recycled");
         }
@@ -712,7 +716,10 @@ fn group_member_elapsed(pgid: u32) -> Option<Vec<u64>> {
     if !out.status.success() {
         return None;
     }
-    Some(parse_group_elapsed(&String::from_utf8_lossy(&out.stdout), pgid))
+    Some(parse_group_elapsed(
+        &String::from_utf8_lossy(&out.stdout),
+        pgid,
+    ))
 }
 
 fn parse_group_elapsed(listing: &str, pgid: u32) -> Vec<u64> {

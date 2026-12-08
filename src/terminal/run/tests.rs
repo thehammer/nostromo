@@ -21,7 +21,7 @@ use tempfile::TempDir;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 use super::{RunLimits, RunManager, RunRefusal, RunStart, Shell};
-use crate::ipc::orphans::Target;
+use crate::ipc::orphans::{read_ledger_file, ChildLedger, ChildRecord, Target};
 use crate::ipc::protocol::{
     RunGesture, RunInfoWire, RunOutcome, RunOutputWire, RunSource, ServerMsg,
 };
@@ -2162,4 +2162,321 @@ fn reconciling_at_daemon_start_closes_the_runs_the_last_daemon_left_open() {
     // Another start finds nothing more to close.
     mgr.lock().unwrap().reconcile();
     assert_eq!(events_of(&path, "crashed-1").len(), 2);
+}
+
+// ── the orphan ledger: a run is in it from its spawn until its shell is reaped ─
+//
+// What the next daemon does with a leftover record is `tests/run_orphan_sweep.rs`;
+// here only what the running daemon writes, and when it stops writing it.
+
+/// How long a record may take to leave the ledger once its run has ended.
+const LEDGER_WAIT: Duration = Duration::from_secs(8);
+
+/// Turn the ledger on for `rig`'s runs; the file it will write.
+fn ledger_for(rig: &Rig) -> PathBuf {
+    let path = rig.file("ledger").join("run-processes.json");
+    rig.mgr.set_ledger(Arc::new(ChildLedger::new(path.clone())));
+    path
+}
+
+/// The records in the ledger file (none when there is no file).
+fn ledgered(path: &Path) -> Vec<ChildRecord> {
+    read_ledger_file(path)
+        .map(|f| f.children)
+        .unwrap_or_default()
+}
+
+fn wait_ledger_empty(path: &Path) {
+    let end = Instant::now() + LEDGER_WAIT;
+    while !ledgered(path).is_empty() {
+        assert!(
+            Instant::now() < end,
+            "the run's record never left the ledger: {:?}",
+            ledgered(path)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The ledger holds exactly one record, and it is the run whose shell is
+/// `shell`: its own group, marked as a run.
+fn assert_ledgered_as_the_only_run(path: &Path, shell: u32) {
+    let file = read_ledger_file(path).expect("the ledger file exists and reads");
+    assert_eq!(file.daemon_pid, std::process::id(), "it names this daemon");
+    assert_eq!(file.children.len(), 1, "{:?}", file.children);
+    let rec = &file.children[0];
+    assert_eq!(rec.pid, shell, "the record is the shell's pid");
+    assert_eq!(rec.pgid, shell, "the shell leads its own group");
+    assert!(rec.run, "the record says it is a run");
+}
+
+/// A script that tells its shell's pid, then waits until `gate` exists.
+fn gated(pidfile: &Path, gate: &Path) -> String {
+    format!(
+        "echo $$ > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done",
+        pidfile.display(),
+        gate.display()
+    )
+}
+
+/// A script that tells its shell's pid, then sleeps for ten minutes.
+fn sleeping(pidfile: &Path) -> String {
+    format!("echo $$ > '{}'\nsleep 600", pidfile.display())
+}
+
+fn shell_pid(pidfile: &Path) -> u32 {
+    wait_until("the shell to say its pid", || pid_from(pidfile).is_some());
+    pid_from(pidfile).unwrap() as u32
+}
+
+#[test]
+fn a_run_is_in_the_ledger_as_soon_as_it_has_started_and_leaves_it_when_it_exits_on_its_own() {
+    let mut rig = Rig::new();
+    let ledger = ledger_for(&rig);
+    let (pidfile, gate) = (rig.file("shell.pid"), rig.file("gate"));
+    let id = rig.start_ok(&gated(&pidfile, &gate));
+    // No waiting: a started run is already recorded.
+    let shell = shell_pid(&pidfile);
+    assert_ledgered_as_the_only_run(&ledger, shell);
+    assert!(alive(shell as i32), "it is a live process while recorded");
+
+    fs::write(&gate, "").unwrap();
+    assert_eq!(rig.finished(&id).outcome, RunOutcome::Exit);
+    wait_ledger_empty(&ledger);
+}
+
+#[test]
+fn a_run_that_is_stopped_is_in_the_ledger_until_it_is_gone() {
+    let mut rig = Rig::new();
+    let ledger = ledger_for(&rig);
+    let pidfile = rig.file("shell.pid");
+    let id = rig.start_ok(&sleeping(&pidfile));
+    let shell = shell_pid(&pidfile);
+    assert_ledgered_as_the_only_run(&ledger, shell);
+
+    assert!(rig.stop(&id));
+    assert_eq!(rig.finished(&id).outcome, RunOutcome::Stopped);
+    wait_ledger_empty(&ledger);
+    wait_until("the shell to be gone", || !alive(shell as i32));
+}
+
+#[test]
+fn a_run_that_times_out_is_in_the_ledger_until_it_is_gone() {
+    let mut rig = Rig::with_limits(RunLimits {
+        timeout: Duration::from_secs(3),
+        ..quick_limits()
+    });
+    let ledger = ledger_for(&rig);
+    let pidfile = rig.file("shell.pid");
+    let id = rig.start_ok(&sleeping(&pidfile));
+    let shell = shell_pid(&pidfile);
+    assert_ledgered_as_the_only_run(&ledger, shell);
+
+    assert_eq!(rig.finished(&id).outcome, RunOutcome::TimedOut);
+    wait_ledger_empty(&ledger);
+    wait_until("the shell to be gone", || !alive(shell as i32));
+}
+
+#[test]
+fn a_clean_shutdown_that_ended_every_run_leaves_no_ledger_file_even_for_a_run_that_ignores_hangups()
+{
+    let rig = Rig::new();
+    let ledger = ledger_for(&rig);
+    let (polite, stubborn) = (rig.file("polite.pid"), rig.file("stubborn.pid"));
+    rig.start_ok(&sleeping(&polite));
+    rig.start_ok(&format!(
+        "echo $$ > '{}'\ntrap '' HUP INT TERM\nsleep 600 &\nwait",
+        stubborn.display()
+    ));
+    let (polite, stubborn) = (shell_pid(&polite), shell_pid(&stubborn));
+    let recorded: Vec<u32> = ledgered(&ledger).iter().map(|r| r.pid).collect();
+    assert!(
+        recorded.contains(&polite) && recorded.contains(&stubborn) && recorded.len() == 2,
+        "both runs are recorded while running: {recorded:?}"
+    );
+
+    rig.mgr.shutdown();
+
+    assert!(
+        !ledger.exists(),
+        "every shell was reaped, so nothing is left for a next start to sweep: {:?}",
+        ledgered(&ledger)
+    );
+    wait_until("both shells to be gone", || {
+        !alive(polite as i32) && !alive(stubborn as i32)
+    });
+}
+
+#[test]
+fn a_run_that_ends_leaves_the_record_of_a_run_that_is_still_going() {
+    let mut rig = Rig::new();
+    let ledger = ledger_for(&rig);
+    let (first_pid, second_pid) = (rig.file("first.pid"), rig.file("second.pid"));
+    let first = rig.start_ok(&sleeping(&first_pid));
+    rig.start_ok(&sleeping(&second_pid));
+    let (first_shell, second_shell) = (shell_pid(&first_pid), shell_pid(&second_pid));
+    assert_eq!(ledgered(&ledger).len(), 2);
+
+    assert!(rig.stop(&first));
+    rig.finished(&first);
+    let end = Instant::now() + LEDGER_WAIT;
+    while ledgered(&ledger).iter().any(|r| r.pid == first_shell) {
+        assert!(Instant::now() < end, "the stopped run's record stayed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let left = ledgered(&ledger);
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].pid, second_shell);
+    assert!(alive(second_shell as i32));
+}
+
+#[test]
+fn a_start_that_is_refused_leaves_no_record() {
+    let rig = Rig::with(Setup {
+        audit_unavailable: true,
+        ..Setup::default()
+    });
+    let ledger = ledger_for(&rig);
+    let refusal = rig.start(TAG, "sleep 600").expect_err("refused");
+    assert_eq!(refusal.code(), "run_audit_unavailable");
+    let empty = rig.start(TAG, "  ").expect_err("refused");
+    assert_eq!(empty.code(), "empty_command");
+    assert!(ledgered(&ledger).is_empty(), "{:?}", ledgered(&ledger));
+}
+
+#[test]
+fn a_run_that_could_not_start_leaves_no_record() {
+    let mut rig = Rig::with(Setup {
+        shell: Some(PathBuf::from("/nonexistent/no-such-shell")),
+        ..Setup::default()
+    });
+    let ledger = ledger_for(&rig);
+    let id = rig.start_ok("sleep 600");
+    assert_eq!(rig.finished(&id).outcome, RunOutcome::CouldNotStart);
+    assert!(ledgered(&ledger).is_empty(), "{:?}", ledgered(&ledger));
+}
+
+// ── what the ledger and the logs may never hold ──────────────────────────────
+
+fn contains_bytes(hay: &[u8], needle: &str) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+#[test]
+fn nothing_of_the_command_its_directory_or_its_output_reaches_the_ledger_or_the_logs() {
+    let (logs, _capture) = crate::test_log::capture_logs();
+    let mut rig = Rig::new();
+    let ledger = ledger_for(&rig);
+    let marker = format!("CANARY{}", uuid::Uuid::new_v4().simple());
+    let cwd = rig.work.join(format!("dir-{marker}"));
+    fs::create_dir_all(&cwd).unwrap();
+    let script = format!("echo OUT-{marker}\n: script-{marker}\nsleep 600");
+    let mut req = rig.request(TAG, &script);
+    req.cwd = Some(cwd.display().to_string());
+    let id = rig
+        .mgr
+        .start(&cap(), CONN, true, req)
+        .unwrap_or_else(|r| panic!("refused: {}", r.code()));
+    let printed = format!("OUT-{marker}");
+    rig.wait("the run's output", |log| {
+        log.iter().any(|m| {
+            matches!(m, ServerMsg::RunCommandOutput { run_id, text, .. }
+                if *run_id == id && text.contains(&printed))
+        })
+    });
+
+    // While it runs: the file holds the run, and no canary is anywhere in the
+    // ledger's directory (the file, its lock, a temp file).
+    assert_eq!(ledgered(&ledger).len(), 1, "the run is recorded");
+    let dir = ledger.parent().unwrap();
+    let scan = |when: &str| {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let bytes = fs::read(entry.path()).unwrap_or_default();
+            for secret in [marker.as_str(), script.as_str(), &cwd.display().to_string()] {
+                assert!(
+                    !contains_bytes(&bytes, secret),
+                    "{when}: {} holds {secret:?}",
+                    entry.path().display()
+                );
+            }
+        }
+    };
+    scan("while it ran");
+
+    assert!(rig.stop(&id));
+    rig.finished(&id);
+    scan("after it ended");
+
+    let everything = format!(
+        "{}\n{}",
+        logs.text(),
+        crate::test_log::global_lines().join("\n")
+    );
+    assert!(
+        !everything.contains(&marker),
+        "the logs name the command, its directory or its output"
+    );
+}
+
+// ── shutdown through the shared handle ───────────────────────────────────────
+
+#[test]
+fn a_panic_elsewhere_that_poisoned_the_terminal_manager_does_not_keep_shutdown_from_ending_runs() {
+    use crate::terminal::store::TerminalStore;
+    use crate::terminal::{TerminalConfig, TerminalManager};
+
+    let rig = Rig::new(); // only for its fake shell and working directory
+    let terminals = TerminalManager::new(TerminalConfig {
+        audit: AuditLog::open(&rig.file("terminals-audit").join("terminal.jsonl"))
+            .expect("open the audit log"),
+        store: TerminalStore::in_memory(),
+        pane_registry: None,
+    });
+    // Whatever happens below, no run outlives this test.
+    struct EndRuns(Arc<Mutex<TerminalManager>>);
+    impl Drop for EndRuns {
+        fn drop(&mut self) {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).shutdown();
+        }
+    }
+    let _end_runs = EndRuns(Arc::clone(&terminals));
+    let ledger = rig.file("terminals-ledger").join("run-processes.json");
+    let (shell_file, sleeper_file) = (rig.file("shell.pid"), rig.file("sleeper.pid"));
+    let (tx, _rx) = unbounded_channel();
+    {
+        let mut tm = terminals.lock().unwrap();
+        tm.configure_runs_for_test(quick_limits(), rig.file("login-shell"));
+        tm.set_run_ledger(Arc::new(ChildLedger::new(ledger.clone())));
+        tm.runs().attach_conn(CONN, tx);
+        let script = format!(
+            "echo $$ > '{}'\nsleep 600 &\necho $! > '{}'\nwait",
+            shell_file.display(),
+            sleeper_file.display()
+        );
+        tm.runs()
+            .start(&cap(), CONN, true, rig.request(TAG, &script))
+            .unwrap_or_else(|r| panic!("refused: {}", r.code()));
+    }
+    let shell = shell_pid(&shell_file);
+    let sleeper = shell_pid(&sleeper_file);
+    assert!(alive(shell as i32) && alive(sleeper as i32));
+    assert_eq!(ledgered(&ledger).len(), 1);
+
+    // A thread panics while it holds the manager's lock.
+    let holder = Arc::clone(&terminals);
+    let died = std::thread::spawn(move || {
+        let _held = holder.lock().unwrap();
+        panic!("poisoning the terminal manager's lock on purpose");
+    })
+    .join();
+    assert!(died.is_err());
+    assert!(terminals.is_poisoned(), "setup: the lock is poisoned");
+
+    TerminalManager::shutdown_shared(&terminals);
+
+    wait_until(
+        "the run's shell and its background child to be gone",
+        || !alive(shell as i32) && !alive(sleeper as i32),
+    );
+    assert!(!ledger.exists(), "{:?}", ledgered(&ledger));
 }

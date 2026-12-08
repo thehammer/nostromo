@@ -30,12 +30,7 @@ pub(super) struct Proc {
 }
 
 impl Proc {
-    fn new(
-        pid: u32,
-        ops: SignalOps,
-        wake: Sender<()>,
-        ledger: Option<Arc<ChildLedger>>,
-    ) -> Self {
+    fn new(pid: u32, ops: SignalOps, wake: Sender<()>, ledger: Option<Arc<ChildLedger>>) -> Self {
         Self {
             pid,
             ops,
