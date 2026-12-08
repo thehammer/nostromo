@@ -298,5 +298,202 @@ class RunTests(unittest.TestCase):
             self.assertIn("tests/ci_policy/test_code_identity_host_modes.py", f.read())
 
 
+HOSTED = {"RUNNER_ENVIRONMENT": "github-hosted"}
+SELF_HOSTED = {"RUNNER_ENVIRONMENT": "self-hosted"}
+
+
+class HostedRunnerCountTests(unittest.TestCase):
+    def test_hosted_with_thirteen_is_ok(self):
+        ok, headline, _, problems = runner.code_identity_report(binary_output(names(13)), HOSTED)
+        self.assertTrue(ok, problems)
+        self.assertIn("13 of 19 NOT EXERCISED", headline)
+
+    def test_hosted_with_zero_fails_with_the_reason_and_names_the_constant(self):
+        ok, _, _, problems = runner.code_identity_report(binary_output([]), HOSTED)
+        self.assertFalse(ok)
+        self.assertIn(runner.HOSTED_ZERO_REASON, problems)
+        self.assertIn("GitHub-hosted macOS runners do not enforce the hardened runtime", runner.HOSTED_ZERO_REASON)
+        self.assertIn("GITHUB_HOSTED_RUNNERS_ENFORCE_RUNTIME", runner.HOSTED_ZERO_REASON)
+        self.assertNotIn("\n", runner.HOSTED_ZERO_REASON)
+
+    def test_not_hosted_with_zero_is_ok_and_says_all_exercised(self):
+        for env in (None, {}, SELF_HOSTED, {"RUNNER_ENVIRONMENT": ""}, {"RUNNER_ENVIRONMENT": "GitHub-Hosted"}):
+            ok, headline, _, problems = runner.code_identity_report(binary_output([]), env)
+            self.assertTrue(ok, (env, problems))
+            self.assertEqual(headline, "code identity: all 19 exercised (this host enforces the hardened runtime)")
+
+    def test_hosted_with_fourteen_fails_the_bound(self):
+        ok, _, _, problems = runner.code_identity_report(binary_output(names(14)), HOSTED)
+        self.assertFalse(ok)
+        self.assertTrue(any("bound" in p for p in problems))
+
+    def test_a_total_of_zero_fails_on_every_host(self):
+        for env in (None, HOSTED, SELF_HOSTED):
+            ok, _, _, problems = runner.code_identity_report(binary_output([], passed=0), env)
+            self.assertFalse(ok, env)
+            self.assertTrue(any("0 tests" in p for p in problems), problems)
+
+    def test_a_total_of_zero_with_lines_still_fails(self):
+        ok, _, _, problems = runner.code_identity_report(binary_output(names(2), passed=0), HOSTED)
+        self.assertFalse(ok)
+        self.assertTrue(any("0 tests" in p for p in problems), problems)
+
+    def test_the_override_is_a_constant_not_an_environment_switch(self):
+        self.assertIs(runner.GITHUB_HOSTED_RUNNERS_ENFORCE_RUNTIME, False)
+        saved = runner.GITHUB_HOSTED_RUNNERS_ENFORCE_RUNTIME
+        try:
+            runner.GITHUB_HOSTED_RUNNERS_ENFORCE_RUNTIME = True
+            ok, _, _, problems = runner.code_identity_report(binary_output([]), HOSTED)
+            self.assertTrue(ok, problems)
+        finally:
+            runner.GITHUB_HOSTED_RUNNERS_ENFORCE_RUNTIME = saved
+        with open(os.path.join(REPO_ROOT, "scripts", "ci_rust_macos.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotRegex(src, r"environ[^\n]*ENFORCE")
+
+    def test_run_reads_the_real_environment_on_a_hosted_runner(self):
+        saved = os.environ.get("RUNNER_ENVIRONMENT")
+        os.environ["RUNNER_ENVIRONMENT"] = "github-hosted"
+        try:
+            status, out, _ = RunTests()._run(binary_output([]))
+        finally:
+            if saved is None:
+                del os.environ["RUNNER_ENVIRONMENT"]
+            else:
+                os.environ["RUNNER_ENVIRONMENT"] = saved
+        self.assertEqual(status, 1, out)
+        self.assertIn("::error::code identity: GitHub-hosted macOS runners", out)
+
+
+def _helper_text():
+    with open(os.path.join(REPO_ROOT, "tests", "support", "runtime_enforcement.rs"), encoding="utf-8") as f:
+        return f.read()
+
+
+def render_not_exercised_line(helper_text, test):
+    """Render the line `not_exercised_line` builds, from the helper's source text. Raises AssertionError
+    when the function, its `format!` or the `{test}` placeholder cannot be found (a failure, not a pass).
+
+    Extraction: find `fn not_exercised_line(`, take the first `format!("...")` literal in its body, and
+    substitute the `{test}` placeholder (the only one allowed)."""
+    m = re.search(r'fn\s+not_exercised_line\s*\(\s*test\s*:\s*&str\s*\)\s*->\s*String\s*\{\s*format!\(\s*"((?:[^"\\]|\\.)*)"\s*\)\s*\}',
+                  helper_text)
+    if m is None:
+        raise AssertionError("tests/support/runtime_enforcement.rs: `fn not_exercised_line(test: &str) -> String "
+                             "{ format!(\"...\") }` not found")
+    template = m.group(1)
+    if "{test}" not in template or re.search(r"\{(?!test\})", template):
+        raise AssertionError("not_exercised_line's format string must use exactly the `{test}` placeholder: %r" % template)
+    return template.replace("{test}", test)
+
+
+class PatternMatchesTheHelperTests(unittest.TestCase):
+    SAMPLE = "some_module::a_test_name"
+
+    def test_the_helpers_line_matches_the_runners_pattern_in_full(self):
+        rendered = render_not_exercised_line(_helper_text(), self.SAMPLE)
+        m = runner.NOT_EXERCISED_LINE.fullmatch(rendered)
+        self.assertIsNotNone(m, rendered)
+        self.assertEqual(m.group(1), self.SAMPLE)
+
+    def test_the_runner_counts_the_rendered_line(self):
+        rendered = render_not_exercised_line(_helper_text(), self.SAMPLE)
+        self.assertEqual(runner.code_identity_report(binary_output([]) + rendered + "\n")[2], [self.SAMPLE])
+
+    def test_a_mutated_helper_does_not_match(self):
+        text = _helper_text()
+        original = "NOT EXERCISED on this host (hardened runtime not enforced): {test}"
+        self.assertIn(original, text)
+        for mutated in ("NOT EXERCISED on this host (the hardened runtime is not enforced): {test}",
+                        original + " (skipped)",
+                        original + ".",
+                        "NOT EXERCISED on this host (hardened runtime not enforced) - {test}",
+                        "NOT EXERCISED on this host: {test}",
+                        "not exercised on this host (hardened runtime not enforced): {test}"):
+            rendered = render_not_exercised_line(text.replace(original, mutated), self.SAMPLE)
+            self.assertIsNone(runner.NOT_EXERCISED_LINE.fullmatch(rendered), mutated)
+
+    def test_a_missing_function_or_string_is_a_failure(self):
+        text = _helper_text()
+        for broken in (text.replace("fn not_exercised_line", "fn renamed_line"),
+                       text.replace("format!(\"NOT EXERCISED", "String::from(\"NOT EXERCISED"),
+                       text.replace("{test}\")\n}", "{}\", test)\n}", 1)):
+            with self.assertRaises(AssertionError):
+                render_not_exercised_line(broken, self.SAMPLE)
+
+
+def _host_modes():
+    spec = importlib.util.spec_from_file_location(
+        "host_modes_policy", os.path.join(HERE, "test_code_identity_host_modes.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# `on_a_host_that_does_not_enforce_the_runtime_no_helper_is_ever_accepted_as_the_app` is not in
+# PASSES_ON_BOTH but never prints NOT EXERCISED: it is about both kinds of host, so it calls
+# `runtime_enforcement::expected_on` directly instead of `c.code` / `c.expected_here` (the only
+# callers of `not_exercised_line`), and says so in a comment in its body.
+SILENT_BUT_NOT_PASSES_ON_BOTH = {
+    "on_a_host_that_does_not_enforce_the_runtime_no_helper_is_ever_accepted_as_the_app",
+}
+
+
+def peer_test_bodies(text):
+    """name -> body text of every `#[test]` / `#[tokio::test]` function (to the next test attribute)."""
+    pattern = r"#\[(?:tokio::)?test[^\]]*\][ \t]*\n(?:[ \t]*(?:#\[[^\n]*|//[^\n]*)\n)*[ \t]*(?:async\s+)?fn\s+(\w+)"
+    marks = [(m.group(1), m.start(), m.end()) for m in re.finditer(pattern, text)]
+    bodies = {}
+    for i, (name, _, end) in enumerate(marks):
+        stop = marks[i + 1][1] if i + 1 < len(marks) else len(text)
+        bodies[name] = text[end:stop]
+    return bodies
+
+
+def expected_not_exercised_max(text, passes_on_both, silent):
+    bodies = peer_test_bodies(text)
+    return len(set(bodies) - set(passes_on_both) - set(silent)), bodies
+
+
+class TheBoundAgreesWithTheOwningListTests(unittest.TestCase):
+    def _text(self):
+        with open(os.path.join(REPO_ROOT, "tests", "peer_code_identity_macos.rs"), encoding="utf-8") as f:
+            return f.read()
+
+    def test_the_bound_is_every_test_but_the_two_kinds_that_print_nothing(self):
+        passes = _host_modes().PASSES_ON_BOTH
+        expected, bodies = expected_not_exercised_max(self._text(), passes, SILENT_BUT_NOT_PASSES_ON_BOTH)
+        self.assertGreaterEqual(len(bodies), 19)
+        self.assertTrue(passes <= set(bodies), "PASSES_ON_BOTH names a test that does not exist")
+        self.assertTrue(SILENT_BUT_NOT_PASSES_ON_BOTH <= set(bodies))
+        self.assertEqual(runner.CODE_IDENTITY_NOT_EXERCISED_MAX, expected,
+                         "CODE_IDENTITY_NOT_EXERCISED_MAX must be the tests of tests/peer_code_identity_macos.rs "
+                         "minus PASSES_ON_BOTH minus the silent test")
+
+    def test_the_silent_test_really_prints_nothing_and_the_others_can_print(self):
+        passes = _host_modes().PASSES_ON_BOTH
+        bodies = peer_test_bodies(self._text())
+        for name in SILENT_BUT_NOT_PASSES_ON_BOTH:
+            self.assertNotIn("c.code(", bodies[name])
+            self.assertNotIn("c.expected_here(", bodies[name])
+            self.assertIn("expected_on(", bodies[name])
+        for name, body in bodies.items():
+            if name not in passes and name not in SILENT_BUT_NOT_PASSES_ON_BOTH:
+                self.assertTrue("c.code(" in body or "c.expected_here(" in body, name)
+
+    def test_the_derivation_bites(self):
+        text = self._text()
+        passes = _host_modes().PASSES_ON_BOTH
+        base, _ = expected_not_exercised_max(text, passes, SILENT_BUT_NOT_PASSES_ON_BOTH)
+        # a new test that goes through the helper raises the expected maximum
+        extra = text + "\n#[test]\nfn one_more_case() {\n    let c = check(\"one_more_case\");\n}\n"
+        self.assertEqual(expected_not_exercised_max(extra, passes, SILENT_BUT_NOT_PASSES_ON_BOTH)[0], base + 1)
+        # a test moved into PASSES_ON_BOTH lowers it
+        some = sorted(set(peer_test_bodies(text)) - set(passes) - SILENT_BUT_NOT_PASSES_ON_BOTH)[0]
+        self.assertEqual(expected_not_exercised_max(text, set(passes) | {some}, SILENT_BUT_NOT_PASSES_ON_BOTH)[0],
+                         base - 1)
+        self.assertNotEqual(base + 1, runner.CODE_IDENTITY_NOT_EXERCISED_MAX)
+
+
 if __name__ == "__main__":
     unittest.main()

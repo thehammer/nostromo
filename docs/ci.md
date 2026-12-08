@@ -275,6 +275,18 @@ This job never sets that variable and removes it from the environment of its com
 "this host does not enforce the hardened runtime", the job fails and names the leak. Do not move this job to
 nextest without `--success-output` for that binary: nextest captures at the descriptor level and the lines would vanish.
 
+Three more rules keep the count from reading "all exercised" by accident. (1) On a GitHub-hosted runner
+(`RUNNER_ENVIRONMENT` is `github-hosted`, which GitHub sets on every runner) a count of 0 is a failure: those
+runners do not enforce the runtime, so no lines means the message was reworded or its output lost. On any other
+host (a developer's Mac, a self-hosted runner) 0 stays legitimate. The failure names the constant to change,
+`GITHUB_HOSTED_RUNNERS_ENFORCE_RUNTIME` in `scripts/ci_rust_macos.py`, for the day GitHub starts enforcing; there is
+no environment switch. (2) A `test result:` total of 0 fails on every host. (3) Policy tests in
+`tests/ci_policy/test_ci_rust_macos.py` tie the pattern to the helper's `format!` string in
+`tests/support/runtime_enforcement.rs`, and tie 13 to the source: the `#[test]` functions of
+`tests/peer_code_identity_macos.rs` (19) minus `PASSES_ON_BOTH` (5) minus
+`on_a_host_that_does_not_enforce_the_runtime_no_helper_is_ever_accepted_as_the_app`, which calls `expected_on`
+directly and prints nothing.
+
 ### Local quick set and parallel Python suites
 
 `make python-test` is unchanged (every suite, serially: it is what CI runs). Extra

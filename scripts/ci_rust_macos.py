@@ -60,6 +60,19 @@ CODE_IDENTITY_NOT_EXERCISED_MAX = 13
 # The ONE line the helper (`tests/support/runtime_enforcement.rs`) writes per unexercised test.
 NOT_EXERCISED_LINE = re.compile(r"NOT EXERCISED on this host \(hardened runtime not enforced\): ([A-Za-z0-9_:]+)")
 TEST_RESULT_LINE = re.compile(r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;")
+
+# GitHub sets RUNNER_ENVIRONMENT on every runner: `github-hosted` for its own, `self-hosted` otherwise
+# (https://docs.github.com/en/actions/reference/workflows-and-actions/variables#default-environment-variables).
+# A developer's Mac does not set it. On a hosted runner a count of 0 cannot be true today.
+HOSTED_RUNNER_ENVIRONMENT = "github-hosted"
+# Change to True, in a reviewed commit, the day GitHub's hosted macOS runners enforce the hardened runtime
+# (the count of 0 is then expected there). There is deliberately no environment switch for this.
+GITHUB_HOSTED_RUNNERS_ENFORCE_RUNTIME = False
+HOSTED_ZERO_REASON = (
+    "GitHub-hosted macOS runners do not enforce the hardened runtime, so NOT EXERCISED lines are expected; "
+    "none were found: the message may have been reworded or its output lost "
+    "(if GitHub now enforces the runtime, set GITHUB_HOSTED_RUNNERS_ENFORCE_RUNTIME = True in scripts/ci_rust_macos.py)"
+)
 DEMAND_VAR = "NOSTROMO_REQUIRE_RUNTIME_ENFORCED"
 DEMAND_TEXT = "this host does not enforce the hardened runtime"
 
@@ -140,8 +153,12 @@ def plan(files=None, extras=None, compile_only=None, known=None, read=None):
     return commands
 
 
-def code_identity_report(output):
-    """Judge the combined output of the code-identity command: (ok, headline, names, problems)."""
+def code_identity_report(output, env=None):
+    """Judge the combined output of the code-identity command: (ok, headline, names, problems).
+
+    `env` is the process environment (a mapping); only RUNNER_ENVIRONMENT is read, to decide whether
+    this is a GitHub-hosted runner, where a count of 0 is a failure."""
+    env = {} if env is None else env
     names = []
     for line in output.splitlines():
         m = NOT_EXERCISED_LINE.fullmatch(line.strip())
@@ -158,8 +175,13 @@ def code_identity_report(output):
         total = sum(int(p) + int(f) for p, f, _ in results)
         if any(int(f) for _, f, _ in results):
             problems.append("a code-identity test failed")
+        if total == 0:
+            problems.append("the code-identity binary ran 0 tests (its `test result:` total is 0)")
     if len(names) > CODE_IDENTITY_NOT_EXERCISED_MAX:
         problems.append("%d tests NOT EXERCISED, more than the bound %d" % (len(names), CODE_IDENTITY_NOT_EXERCISED_MAX))
+    hosted = env.get("RUNNER_ENVIRONMENT") == HOSTED_RUNNER_ENVIRONMENT and not GITHUB_HOSTED_RUNNERS_ENFORCE_RUNTIME
+    if hosted and not names:
+        problems.append(HOSTED_ZERO_REASON)
     if names:
         headline = "code identity: %d of %d NOT EXERCISED on this host (hardened runtime not enforced)" % (len(names), total)
     else:
@@ -209,7 +231,7 @@ def run(commands, stream=sys.stdout, summary_path=None):
         if proc.wait() != 0:
             failed.append(command)
         if CODE_IDENTITY_TEST in command:
-            identity = (command, code_identity_report("".join(captured)))
+            identity = (command, code_identity_report("".join(captured), os.environ))
     print("\n== summary ==", file=stream)
     for command, result in results:
         print("%s\n    %s" % (" ".join(command), result), file=stream)
