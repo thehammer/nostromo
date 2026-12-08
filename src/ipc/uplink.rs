@@ -2219,8 +2219,11 @@ async fn approval_recheck_task(shared: Arc<Mutex<Shared>>, dispatch: LocalDispat
 struct ApprovalFactsCache {
     /// Each project path's remote and when it was looked up. A `None` (a slow or
     /// failed `git`) is looked up again after [`REMOTE_RETRY_AFTER`].
-    remotes: Arc<Mutex<HashMap<String, (Option<crate::push::owner::Remote>, Instant)>>>,
+    remotes: Arc<Mutex<HashMap<String, LookedUp>>>,
 }
+
+/// A project path's remote, and when it was looked up.
+type LookedUp = (Option<crate::push::owner::Remote>, Instant);
 
 /// How long a project path with no known remote waits before `git` is asked again.
 const REMOTE_RETRY_AFTER: Duration = Duration::from_secs(60);
