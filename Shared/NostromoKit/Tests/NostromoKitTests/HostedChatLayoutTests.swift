@@ -333,14 +333,6 @@ final class HostedChatLayoutTests: XCTestCase {
         XCTAssertTrue(l.turns[1].plainItems.isEmpty, "the subagent's blocks are not drawn flat later")
     }
 
-    // MARK: - The layout is built once per change
-
-    @MainActor
-    func testTheStoreBuildsTheLayoutOncePerChangeOfTurns() async {
-        let store = TranscriptStore(client: nil)
-        _ = store
-    }
-
     // MARK: - Prompts
 
     @MainActor
