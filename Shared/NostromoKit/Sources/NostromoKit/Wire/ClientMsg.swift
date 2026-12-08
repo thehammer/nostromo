@@ -465,7 +465,8 @@ public enum DeviceKindWire: String, Codable, Equatable {
     /// This device's kind. Kept in Kit so no app view reads the device idiom (the iOS policy: the
     /// presentation is chosen by width class alone).
     public static var current: DeviceKindWire {
-        #if canImport(UIKit)
+        // watchOS: the watch app sets its own kind (UIDevice does not exist there).
+        #if canImport(UIKit) && !os(watchOS)
         return UIDevice.current.userInterfaceIdiom == .pad ? .ipad : .iphone
         #else
         return .iphone
