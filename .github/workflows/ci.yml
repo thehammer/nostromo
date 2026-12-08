@@ -12,7 +12,7 @@ on:
     inputs:
       only:
         description: >-
-          Which jobs to run. all = every job; rust = Build & Lint (and its three parts); python = Python
+          Which jobs to run. all = every job; rust = Build & Lint (and its four parts); python = Python
           tooling tests (its Linux and macOS-only parts and the aggregate); swift = Mac app + NostromoKit + iOS simulator build and
           hosted tests; mac = Swift tests (Mac app); kit = Swift tests (NostromoKit);
           ios = iOS simulator build and hosted tests (L5).
@@ -35,18 +35,20 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  # Decides which job groups below can be skipped, with five outputs:
+  # Decides which job groups below can be skipped, with six outputs:
   #   mac:  the Mac app shards (and the `Swift tests (Mac app)` aggregate);
   #   kit:  `Swift tests (NostromoKit)`;
   #   ios:  `iOS simulator build`;
   #   code: the Rust jobs (fmt, clippy, tests) and `Python tooling tests (Linux)`;
-  #   pymac: `Python tooling tests (macOS-only set)`, the only Python job on a macOS runner.
+  #   pymac: `Python tooling tests (macOS-only set)`, the only Python job on a macOS runner;
+  #   rsmac: `Rust macOS (platform code)`, the only Rust job on a macOS runner (false unless a file
+  #          with a target_os/target_vendor cfg, a Cargo/toolchain file or the job's wiring changed).
   # A group is skipped only on a pull request whose every changed path is
   # provably irrelevant to it (see scripts/ci_changes.py: default-run, short
   # allow-lists, per-group app-area rules). Push and dispatch events always run
   # everything, so the post-merge run on `main` is the safety net for a wrong
   # skip. The job always succeeds, so it never blocks a merge by itself; if the
-  # classification fails for any reason all five outputs are `true` and
+  # classification fails for any reason all six outputs are `true` and
   # everything runs.
   changes:
     name: ${{ github.event_name == 'workflow_dispatch' && 'Detect changed paths (dispatch)' || 'Detect changed paths' }}
@@ -59,6 +61,7 @@ jobs:
       ios: ${{ steps.classify.outputs.ios }}
       code: ${{ steps.classify.outputs.code }}
       pymac: ${{ steps.classify.outputs.pymac }}
+      rsmac: ${{ steps.classify.outputs.rsmac }}
 
     steps:
       # The pull_request checkout is the merge commit of the PR head into the
@@ -81,6 +84,7 @@ jobs:
           ios=true
           code=true
           pymac=true
+          rsmac=true
           if [ "$EVENT_NAME" = pull_request ] && git rev-parse --verify --quiet 'HEAD^2' >/dev/null; then
             # --no-renames lists both sides of a rename; -z keeps odd filenames unquoted.
             # Each output is taken only from an exact `<name>=false` line, so any other
@@ -91,6 +95,7 @@ jobs:
               printf '%s\n' "$out" | grep -qx 'ios=false' && ios=false
               printf '%s\n' "$out" | grep -qx 'code=false' && code=false
               printf '%s\n' "$out" | grep -qx 'pymac=false' && pymac=false
+              printf '%s\n' "$out" | grep -qx 'rsmac=false' && rsmac=false
             fi
           fi
           # shellcheck disable=SC2129 # one line per output keeps each name greppable
@@ -99,17 +104,20 @@ jobs:
           echo "ios=$ios" >> "$GITHUB_OUTPUT"
           echo "code=$code" >> "$GITHUB_OUTPUT"
           echo "pymac=$pymac" >> "$GITHUB_OUTPUT"
+          echo "rsmac=$rsmac" >> "$GITHUB_OUTPUT"
           echo "Mac shards needed: $mac"
           echo "NostromoKit tests needed: $kit"
           echo "iOS build needed: $ios"
           echo "Rust and Python jobs needed: $code"
           echo "Python macOS-only set needed: $pymac"
+          echo "Rust macOS job needed: $rsmac"
           git diff --no-renames --name-only 'HEAD^1' HEAD 2>/dev/null | head -50 || true
 
   # ---------------------------------------------------------------------------
-  # Rust. Three independent jobs run in parallel and `Build & Lint` (the
+  # Rust. Four independent jobs run in parallel (the fourth, `rust-macos`, only
+  # uses a macOS runner when a platform file changed) and `Build & Lint` (the
   # required status check) is the aggregate of them: it succeeds only if all
-  # three did.
+  # four did.
   #
   # No cargo cache, on purpose. The old job cached `target` plus the registry
   # under a key with a restore-keys fallback: the cache was ~7.6 GB, restoring
@@ -259,6 +267,68 @@ jobs:
           comm -23 "$RUNNER_TEMP/slow.txt" "$RUNNER_TEMP/finished.txt" \
             | while IFS= read -r name; do echo "::error::still running when the step ended: $name"; done
 
+  # The daemon's platform-specific Rust on macOS, the hosts it really runs on. The Linux jobs above
+  # cannot compile or run a `target_os = "macos"` branch. This job type-checks EVERY target for macOS
+  # (clippy) and runs only the tests of the files that hold a platform cfg (scripts/ci_rust_macos.py,
+  # which reads the same file list as the gate). The runner follows `rsmac`
+  # (scripts/ci_changes.py): a pull request that changes none of those files, Cargo/toolchain files or
+  # this wiring runs the job on Linux with every step skipped (a `success`, no macOS runner), like
+  # `python-tooling-macos`. Pushes to `main` and dispatches always run it. It feeds `Build & Lint`.
+  # No cargo cache, for the same reason as the Linux jobs (docs/ci.md, "Where the time goes"); the
+  # measured macOS times are recorded there.
+  rust-macos:
+    needs: changes
+    if: github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","rust"]'), inputs.only)
+    name: ${{ github.event_name == 'workflow_dispatch' && 'Rust macOS (platform code) (dispatch)' || 'Rust macOS (platform code)' }}
+    # Pinned to macos-26 like the Swift jobs, not macos-latest. No job-level `if:` on the classifier:
+    # a job-level skip posts its check under the raw `name:` expression.
+    runs-on: ${{ needs.changes.outputs.rsmac == 'true' && 'macos-26' || 'ubuntu-24.04' }}
+    timeout-minutes: 40
+    # A newer push to a PR supersedes this job. Per event, and only pull_request runs are cancelled.
+    concurrency:
+      group: rust-macos-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust toolchain
+        if: needs.changes.outputs.rsmac == 'true'
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15 (no release tags)
+        with:
+          toolchain: 1.100.0
+          components: clippy
+
+      - name: Log toolchain and OS versions
+        if: needs.changes.outputs.rsmac == 'true'
+        run: |
+          rustc -V; cargo -V; sw_vers; sysctl -n hw.ncpu; cc --version | head -1
+
+      # Type-checks the lib, both bins, every lib/bin test and every integration test under macOS
+      # cfgs (without linking), so any platform branch that does not compile or warns fails here.
+      - name: Compile every target for macOS (clippy)
+        if: needs.changes.outputs.rsmac == 'true'
+        timeout-minutes: 20
+        run: cargo clippy --all-targets -- -D warnings
+
+      # Only the platform files' tests (see scripts/ci_rust_macos.py), never the full suite.
+      - name: Platform tests (macOS)
+        if: needs.changes.outputs.rsmac == 'true'
+        id: test
+        timeout-minutes: 15
+        run: |
+          set -o pipefail
+          python3 scripts/ci_rust_macos.py run 2>&1 | tee "$RUNNER_TEMP/rust-macos.log"
+
+      # A hung or failed test: say which tests had started and what failed.
+      - name: Name the last tests started
+        if: ${{ needs.changes.outputs.rsmac == 'true' && always() && steps.test.outcome != 'success' && steps.test.outcome != 'skipped' }}
+        run: |
+          log="$RUNNER_TEMP/rust-macos.log"
+          [ -f "$log" ] || exit 0
+          grep -a -E '^test .* \.\.\. (FAILED|ok|ignored)$|^test .* \.\.\. $' "$log" | tail -20 || true
+          grep -a -E '^test .* \.\.\. FAILED$' "$log" | while IFS= read -r line; do echo "::error::$line"; done || true
+
   # The required status check. Its name is the same as before the split, so
   # branch protection needs no change. `always()` makes it run (and fail) when a
   # part failed or was cancelled instead of being skipped, and a skipped
@@ -266,7 +336,7 @@ jobs:
   build:
     if: always() && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","rust"]'), inputs.only))
     name: ${{ github.event_name == 'workflow_dispatch' && 'Build & Lint (dispatch)' || 'Build & Lint' }}
-    needs: [rust-fmt, rust-clippy, rust-test]
+    needs: [rust-fmt, rust-clippy, rust-test, rust-macos]
     # Pinned, not ubuntu-latest: a moving image broke the PTY tests on 2026-11-16; bump on purpose, after the tests tolerate it.
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -277,9 +347,10 @@ jobs:
           FMT: ${{ needs.rust-fmt.result }}
           CLIPPY: ${{ needs.rust-clippy.result }}
           TEST: ${{ needs.rust-test.result }}
+          MACOS: ${{ needs.rust-macos.result }}
         run: |
-          echo "rust-fmt=$FMT rust-clippy=$CLIPPY rust-test=$TEST"
-          [ "$FMT" = success ] && [ "$CLIPPY" = success ] && [ "$TEST" = success ]
+          echo "rust-fmt=$FMT rust-clippy=$CLIPPY rust-test=$TEST rust-macos=$MACOS"
+          [ "$FMT" = success ] && [ "$CLIPPY" = success ] && [ "$TEST" = success ] && [ "$MACOS" = success ]
 
   # ---------------------------------------------------------------------------
   # Python tooling tests: two parts and an aggregate.

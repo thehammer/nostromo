@@ -12,11 +12,12 @@ instead; see "Skipping jobs by path" below.
 
 | Check name | Runner | What it runs | Local equivalent | Typical runtime |
 |---|---|---|---|---|
-| `Build & Lint` | ubuntu-24.04 | **the aggregate of the three Rust jobs below**: succeeds only if all three did. This is the required status check. | fmt, clippy and test together | the slowest of the three |
+| `Build & Lint` | ubuntu-24.04 | **the aggregate of the four Rust jobs below**: succeeds only if all four did (a `Rust macOS (platform code)` that skipped its steps counts as success). This is the required status check. | fmt, clippy and test together | the slowest of the four |
 | `Rust format` | ubuntu-24.04 | `cargo fmt --check` | same | ~15 s |
 | `Rust clippy` | ubuntu-24.04 | `cargo clippy --all-targets -- -D warnings`, then `systemd-analyze verify` on the rendered `dist/systemd/nostromd.service` (the Linux primary's unit) | same; the verify step needs a Linux host with systemd | ~2.5 min |
 | `Rust tests` | ubuntu-24.04 | `cargo nextest run --no-fail-fast` (compiles and links the lib, the bins and every test binary; cargo-nextest pinned, no retries), then `cargo test --doc` as its own step because nextest skips doc tests | same (see `docs/rwx-sandbox.md` for the install) | see "Where the time goes" |
-| `Detect changed paths` | ubuntu-24.04 | `scripts/ci_changes.py` over the PR's changed paths; publishes `mac`, `kit`, `ios`, `code` and `pymac` | n/a | ~10 s |
+| `Rust macOS (platform code)` | macos-26 (ubuntu-24.04 when `rsmac` is `false`, where every step is skipped) | `cargo clippy --all-targets -- -D warnings` on macOS (every target, every macOS cfg), then `python3 scripts/ci_rust_macos.py run`: only the tests of the files that hold a `target_os` cfg (three `cargo test` commands, never the full suite). Feeds `Build & Lint`. | none: the operator does not run cargo on the Mac; `Rust tests` stays on Linux | see "Where the time goes" |
+| `Detect changed paths` | ubuntu-24.04 | `scripts/ci_changes.py` over the PR's changed paths; publishes `mac`, `kit`, `ios`, `code`, `pymac` and `rsmac` | n/a | ~10 s |
 | `Python tooling tests` | ubuntu-24.04 | **the aggregate of the two Python parts below**: succeeds only if both did. This is the required check name, unchanged. | n/a | seconds after the slower part |
 | `Python tooling tests (Linux)` | ubuntu-24.04 | `make python-test-linux`: every Python suite minus the registered macOS-only tests, then `scripts/ci_python_skips.py` (fails on any unallowed skip). Pinned shellcheck 0.11.0 (sha256-checked). | `make python-test-linux` | ~3-4 min |
 | `Python tooling tests (macOS-only set)` | macos-26 (ubuntu-24.04 when `pymac` is `false`, where every step is skipped) | `make python-test-macos-only`: only the tests registered in `tests/python_platforms.py` (about 64 of about 3,000), then the same skip check | `make python-test-macos-only` | ~1 min of tests |
@@ -244,6 +245,16 @@ the overloaded one. Measured per-shard times and the 5-slot cap result are recor
 
 The required check name `Build & Lint` is unchanged (it is the aggregate job), so
 branch protection needs no change.
+
+**`Rust macOS (platform code)`: times and the no-cache decision.** No workflow built Rust on macOS before this job
+(`macos-launch-smoke.yml` builds the Swift app only). Expected before the first run, on `macos-26`: clippy over all
+targets 2-4 min, building the lib/bin test harnesses and the integration test binaries 4-7 min, the tests under 2 min
+plus the C and codesign work of `peer_code_identity_macos`; about 10-15 min in all. MEASURED (the PR's own run):
+see the PR that introduced the job (its "Proof on the real runner" section) and replace this sentence with the
+figures from the next green `main` run. There is no cargo cache, for the Linux reason (restoring a 7.6 GB `target/`
+took 250-295 s while compiling every dependency from scratch took about 45 s) and two more that are worse on macOS:
+a gated job runs rarely, so a cache would mostly miss or be evicted (7 days idle, 10 GB per repo), and a restore costs
+network time on the scarce runner. Revisit with the measured times.
 
 ### Local quick set and parallel Python suites
 
@@ -546,7 +557,7 @@ Swift jobs always start and report success under their real names (next section)
 A `changes` job (`Detect changed paths`) runs `scripts/ci_changes.py` on the
 paths a pull request changes (`git diff -z --no-renames --name-only HEAD^1 HEAD`
 on the merge commit; both sides of a rename are listed) and publishes two
-outputs (`mac`, `kit`, `ios`, `code`, `pymac`; there is no `swift` output any more). Every step after
+outputs (`mac`, `kit`, `ios`, `code`, `pymac`, `rsmac`; there is no `swift` output any more). Every step after
 checkout of the gated jobs is conditioned on one of them, each Swift job on its own, so a PR that
 cannot affect a job does none of its work: the job starts, reports **success** in seconds under its
 real name, and skips the rest.
@@ -558,6 +569,7 @@ real name, and skips the rest.
 | `ios` | `iOS simulator build` | in the base list below, or under `macOS/` |
 | `code` | `Rust format`, `Rust clippy`, `Rust tests`, `Python tooling tests (Linux)` | under `docs/` or `.claude/`, except `docs/terminal.md` and `docs/mcp/tools.md` |
 | `pymac` | `Python tooling tests (macOS-only set)` | in the `pymac` list below (docs, Rust, the Swift app and test sources, fixtures, Python suites without a macOS-only test) |
+| `rsmac` | `Rust macOS (platform code)` | skippable under the `rsmac` rules below |
 
 The base list, skippable for all three Swift groups: `docs/**`, `.claude/**`, `src/**`, `build.rs`,
 `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `tests/**/*.rs` outside `tests/fixtures/`, and the
@@ -565,6 +577,46 @@ Python test suites (the suite rule below). Prefix matching is case-sensitive and
 `ios/x`, `iOSX/y`, `macOSfoo` and a bare `iOS` are unknown paths, so every group runs. `Shared/**`,
 `.github/**`, `scripts/**`, `bin/**`, `Makefile`, `README.md` and any unknown path are not skippable for any
 group. `tests/fixtures/**` is decided per fixture directory (next section).
+
+**The `rsmac` gate (`Rust macOS (platform code)`).** The Linux jobs cannot compile or run a `target_os = "macos"`
+branch, and the daemon's hosts are Macs. `rsmac` is `true` when ANY changed path is relevant:
+
+1. it is in `_RUST_PLATFORM_FILES` or `_RUST_MACOS_RUN_EXTRA` (`scripts/ci_changes.py`);
+2. it is a `.rs` file under `src/` or `tests/` that exists in the checkout and whose text matches `has_platform_cfg`
+   (`target_os = "` or `target_vendor = "` in any cfg form: `#[cfg]`, `#![cfg]`, `cfg_attr`, `cfg!`). So a new,
+   not-yet-listed platform file runs the job. A read error other than "no such file" counts as relevant;
+3. it is `Cargo.toml`, `Cargo.lock`, `build.rs`, `rust-toolchain.toml` or under `.cargo/`;
+4. it is the job's own wiring or unknown: `.github/**`, `scripts/ci_changes.py`, `scripts/ci_rust_macos.py`, `.config/**`,
+   other root files (`README.md`, `Makefile`), any top-level directory not named below.
+
+Skippable: `docs/**`, `.claude/**`, `macOS/**`, `iOS/**`, `Shared/**`, `tests/fixtures/**`, `bin/**`, `dist/**`, other
+`scripts/**`, Python suite paths, and any other file under `src/` or `tests/` (a deleted file that is not listed was not
+a platform file). `cfg(unix)` is NOT a platform cfg here: it is true on Linux and macOS. On `push` and `workflow_dispatch`
+it is always `true`.
+
+| Changed paths | `rsmac` | `code` |
+|---|---|---|
+| `docs/ci.md` | F | F |
+| `src/lib.rs`, `tests/foo.rs` (no platform cfg) | F | T |
+| `src/ipc/orphans.rs`, `src/data/keep_awake/macos.rs`, `tests/peer_code_identity_macos.rs`, `tests/run_orphan_sweep.rs` | T | T |
+| a new `src/x.rs` containing `#[cfg(target_os = "macos")]` | T | T |
+| a deleted, unlisted `src/gone.rs` | F | T |
+| `Cargo.toml`, `Cargo.lock`, `build.rs`, `rust-toolchain.toml`, `.cargo/config.toml` | T | T |
+| `.github/workflows/ci.yml`, `scripts/ci_changes.py`, `scripts/ci_rust_macos.py` | T | T |
+| `scripts/ci_remote.py`, `tests/ci_policy/test_x.py`, `macOS/**`, `iOS/**`, `Shared/**`, `tests/fixtures/**` | F | T |
+| `README.md`, an unknown root file or directory, an empty or malformed list | T | T |
+
+`tests/ci_policy/test_ci_changes.py` (`RsmacGateTableTests`, `RustPlatformFileTests`) holds the table (with the real path
+lists of PRs #664, #690 and #662) and a guard: it derives every platform file from the tree (including children of a
+cfg-gated `mod`, honouring `#[path]`) and FAILS when one is missing from `_RUST_PLATFORM_FILES`, with the one-line fix.
+The failure can only appear on the PR that adds the cfg (its own gate has already run the job, by rule 2). A listed file
+that lost its cfg is only printed. `scripts/ci_rust_macos.py` derives the test commands from the same constants.
+
+What it does NOT catch on a pull request: (a) a change to an unlisted file that breaks a listed macOS branch (renaming a
+function that `#[cfg(target_os = "macos")]` code calls); the run on every push to `main`, where `rsmac` is always `true`,
+is the net for that; (b) behavioural differences in code without a platform cfg (POSIX `libc` code that behaves differently
+on macOS), beyond `tests/run_orphan_sweep.rs`. Compile-only on macOS: `src/terminal/session.rs` (no tests),
+`tests/ws_heartbeat.rs` (timing test of Linux ACK behaviour) and `tests/linux_startup.rs` (Linux-only).
 
 **Fixtures by reader.** A fixture path is keyed by its first segment under `tests/fixtures/`
 (`tests/fixtures/standup/copy/x.txt` is `standup`; a file directly in `tests/fixtures/` is its own key,
@@ -880,7 +932,7 @@ own `permissions:` stay `contents: read`).
 | `ONLY` | Jobs that run |
 |---|---|
 | `all` (default) | every job |
-| `rust` | `Build & Lint` and its three parts (`Rust format`, `Rust clippy`, `Rust tests`) |
+| `rust` | `Build & Lint` and its four parts (`Rust format`, `Rust clippy`, `Rust tests`, `Rust macOS (platform code)`) |
 | `python` | `Python tooling tests`, `Python tooling tests (Linux)`, `Python tooling tests (macOS-only set)` |
 | `swift` | `Swift tests (Mac app)` (and its three shards), `Swift tests (NostromoKit)`, `iOS simulator build` (a dispatch never path-gates them: `ONLY` alone selects) |
 | `mac` | `Swift tests (Mac app)` (and its three shards) |
