@@ -13,6 +13,13 @@
 //! names the recorded program. Anything else is dropped without a signal.
 //! Command text is never logged, only pids and group ids.
 //!
+//! Every record also carries the **boot id** of the machine boot it was written
+//! in (see [`boot_id`]). The sweep acts on a record only when that id equals the
+//! current boot's: a record from another boot, one with no id (an older daemon
+//! wrote it) or an unreadable current id is dropped without a signal. A second,
+//! independent check on the wall clock ([`BOOT_TOLERANCE_SECS`]) also refuses
+//! what looks older than the boot; neither check can turn a refusal into a signal.
+//!
 //! Run Command's shells are ledgered too, in their own file ([`run_ledger_path_beside`])
 //! so the CLIs' clean-exit `clear` never touches them. A run's record names
 //! the group it leads and when it started, and says it is a run
@@ -43,6 +50,11 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 /// How far a live process's start time may differ from the recorded one and
 /// still count as the same process.
 pub const START_TIME_TOLERANCE_SECS: u64 = 5;
+
+/// How much earlier than the boot time a record's `started_at` may be before
+/// the wall-clock check calls it stale. Only a second refusal next to the boot
+/// id, so it can stay tight.
+pub const BOOT_TOLERANCE_SECS: u64 = 1;
 
 /// How long to wait for SIGKILLed children to be reaped.
 pub const REAP_WAIT: Duration = Duration::from_millis(500);
@@ -80,6 +92,11 @@ pub struct ChildRecord {
     /// verifies it by [`verified_run`].
     #[serde(default)]
     pub run: bool,
+    /// The machine boot it was recorded in ([`boot_id`]). Absent in a record
+    /// written by a daemon from before boot ids, and when the id could not be
+    /// read: the sweep acts on neither.
+    #[serde(default)]
+    pub boot_id: Option<String>,
 }
 
 /// The file's content.
@@ -130,6 +147,8 @@ fn unix_now() -> u64 {
 pub struct ChildLedger {
     path: PathBuf,
     marker: String,
+    /// The boot this daemon runs in, stored with every record.
+    boot_id: Option<String>,
     entries: Mutex<Vec<ChildRecord>>,
     /// Whether this ledger has written the file: a ledger that never did has
     /// no claim on a file it finds there (another daemon's).
@@ -140,9 +159,16 @@ impl ChildLedger {
     /// A ledger writing to `path`. Nothing is written until a child is
     /// recorded, so the previous daemon's file can still be swept first.
     pub fn new(path: PathBuf) -> Self {
+        Self::with_boot_id(path, boot_id())
+    }
+
+    /// [`ChildLedger::new`] with the boot id given, so a test can say which boot
+    /// the records are written in (or that it could not be read).
+    pub fn with_boot_id(path: PathBuf, boot_id: Option<String>) -> Self {
         Self {
             path,
             marker: new_marker(),
+            boot_id,
             entries: Mutex::new(Vec::new()),
             wrote: AtomicBool::new(false),
         }
@@ -167,6 +193,7 @@ impl ChildLedger {
             marker: self.marker.clone(),
             program: program.to_string_lossy().into_owned(),
             run: false,
+            boot_id: self.boot_id.clone(),
         };
         self.insert(record);
     }
@@ -182,6 +209,7 @@ impl ChildLedger {
             marker: self.marker.clone(),
             program: String::new(),
             run: true,
+            boot_id: self.boot_id.clone(),
         });
     }
 
@@ -473,16 +501,12 @@ pub struct SweepReport {
 /// Reap what the previous daemon's CLIs left running. Call once at startup,
 /// before this daemon records anything. The file is removed afterwards.
 pub fn sweep(path: &Path, grace: Duration) -> SweepReport {
-    sweep_with_boot_time(path, grace, boot_time)
+    sweep_with_boot(path, grace, Boot::current)
 }
 
-/// [`sweep`] with the source of the boot time injectable, so a test can say
-/// what boot it is, or that it cannot be read.
-pub fn sweep_with_boot_time(
-    path: &Path,
-    grace: Duration,
-    boot: impl FnOnce() -> Option<u64>,
-) -> SweepReport {
+/// [`sweep`] with the source of the boot injectable, so a test can say what
+/// boot it is, or that it cannot be read.
+pub fn sweep_with_boot(path: &Path, grace: Duration, boot: impl FnOnce() -> Boot) -> SweepReport {
     let mut report = SweepReport::default();
     let Some(file) = read_ledger_file(path) else {
         // Missing is the normal case; a corrupt file is no use to anyone.
@@ -504,7 +528,7 @@ pub fn sweep_with_boot_time(
     }
 
     let boot = if file.children.is_empty() {
-        None
+        Boot::default()
     } else {
         boot()
     };
@@ -515,7 +539,7 @@ pub fn sweep_with_boot_time(
             continue;
         }
         if rec.run {
-            match verified_run(rec, boot) {
+            match verified_run(rec, &boot) {
                 RunVerdict::Kill(t) => {
                     info!(
                         pid = rec.pid,
@@ -544,7 +568,7 @@ pub fn sweep_with_boot_time(
             }
             continue;
         }
-        match verified_target(rec, boot) {
+        match verified_target(rec, &boot) {
             Some(t) => {
                 info!(
                     pid = rec.pid,
@@ -558,7 +582,7 @@ pub fn sweep_with_boot_time(
                 info!(
                     pid = rec.pid,
                     reason =
-                        boot_refusal(rec, boot).unwrap_or("record does not match a live process"),
+                        boot_refusal(rec, &boot).unwrap_or("record does not match a live process"),
                     "orphan sweep: record does not match a live process, dropped"
                 );
                 report.dropped += 1;
@@ -579,7 +603,7 @@ pub fn sweep_with_boot_time(
 }
 
 /// The target for `rec`, only if the live process is the one that was recorded.
-fn verified_target(rec: &ChildRecord, boot: Option<u64>) -> Option<Target> {
+fn verified_target(rec: &ChildRecord, boot: &Boot) -> Option<Target> {
     if rec.pid <= 1 || rec.pgid <= 1 || rec.program.trim().is_empty() {
         return None;
     }
@@ -617,11 +641,11 @@ enum RunVerdict {
 /// How a run's group is shown to be the recorded one. A run's shell leads its
 /// own group, so the group id is the shell's pid.
 ///
-/// * **Recorded in this boot**: a record older than the last boot names a pid
-///   the kernel has since handed out again (after a crash, a power loss or a
+/// * **Recorded in this boot**: a record from another boot names a pid the
+///   kernel has since handed out again (after a crash, a power loss or a
 ///   forced restart the file survives, the processes do not). It is refused
 ///   before anything else is looked at, and so is every record when the boot
-///   time cannot be read. See [`boot_refusal`].
+///   cannot be identified. See [`boot_refusal`].
 /// * **Leader alive**: it must still lead that group and have started when the
 ///   record says (within [`START_TIME_TOLERANCE_SECS`]). A recycled pid fails
 ///   the start time. Its command line is not looked at: the shell may have
@@ -634,7 +658,7 @@ enum RunVerdict {
 ///   record (a run's members are its shell's descendants). When `ps` cannot
 ///   list them, or one predates the record, nothing is signalled.
 /// * **Nothing there**: dropped.
-fn verified_run(rec: &ChildRecord, boot: Option<u64>) -> RunVerdict {
+fn verified_run(rec: &ChildRecord, boot: &Boot) -> RunVerdict {
     if rec.pid <= 1 || rec.pgid != rec.pid {
         return RunVerdict::Refused("malformed record");
     }
@@ -672,17 +696,96 @@ fn verified_run(rec: &ChildRecord, boot: Option<u64>) -> RunVerdict {
     RunVerdict::Kill(Target::Group(rec.pgid))
 }
 
-/// Why `rec` cannot be trusted given when this boot began, or `None` when it
-/// can: a record written before the boot (with the start-time tolerance) is
-/// stale, and with no boot time at all nothing can be shown to be from this boot.
-fn boot_refusal(rec: &ChildRecord, boot: Option<u64>) -> Option<&'static str> {
-    match boot {
-        None => Some("boot time unknown"),
-        Some(b) if rec.started_at + START_TIME_TOLERANCE_SECS < b => {
-            Some("recorded before this boot")
+/// What identifies the current boot: an opaque id (compared for equality) and
+/// when it began (a wall-clock cross-check). Either may be unreadable.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Boot {
+    pub id: Option<String>,
+    pub time: Option<u64>,
+}
+
+impl Boot {
+    /// This machine's current boot.
+    pub fn current() -> Self {
+        Self {
+            id: boot_id(),
+            time: boot_time(),
         }
+    }
+}
+
+/// Why `rec` cannot be trusted in the current boot, or `None` when it can.
+///
+/// Two independent refusals, either one enough, neither able to undo the other:
+/// the record's boot id must equal the current one (a missing id on either side
+/// never matches), and its `started_at` must not precede the boot time by more
+/// than [`BOOT_TOLERANCE_SECS`] (also refused when the boot time is unreadable).
+fn boot_refusal(rec: &ChildRecord, boot: &Boot) -> Option<&'static str> {
+    let Some(current) = boot.id.as_deref() else {
+        return Some("boot id unknown");
+    };
+    let Some(recorded) = rec.boot_id.as_deref() else {
+        return Some("no boot id recorded");
+    };
+    if recorded != current {
+        return Some("recorded in another boot");
+    }
+    match boot.time {
+        None => Some("boot time unknown"),
+        Some(b) if rec.started_at + BOOT_TOLERANCE_SECS < b => Some("recorded before this boot"),
         Some(_) => None,
     }
+}
+
+/// An opaque identifier of the current boot, equal for the whole life of one
+/// boot and different after every reboot. `None` when it cannot be read.
+///
+/// macOS: the sysctl `kern.bootsessionuuid` (a fresh UUID per boot; not in the
+/// public headers but present since macOS 10.12), else the exact
+/// `kern.boottime` (seconds and microseconds) when that sysctl is unavailable.
+/// Linux: `/proc/sys/kernel/random/boot_id`.
+pub fn boot_id() -> Option<String> {
+    boot_id_impl()
+}
+
+#[cfg(target_os = "macos")]
+fn boot_id_impl() -> Option<String> {
+    let mut buf = [0u8; 64];
+    let mut len = buf.len() as libc::size_t;
+    // SAFETY: the sysctl fills at most `len` bytes of `buf` and updates `len`;
+    // both outlive the call.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 {
+        if let Some(id) = clean_boot_id(&String::from_utf8_lossy(&buf[..len.min(buf.len())])) {
+            return Some(id);
+        }
+    }
+    kern_boottime().map(|tv| format!("boottime:{}.{:06}", tv.tv_sec, tv.tv_usec))
+}
+
+#[cfg(target_os = "linux")]
+fn boot_id_impl() -> Option<String> {
+    clean_boot_id(&std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn boot_id_impl() -> Option<String> {
+    None
+}
+
+/// The id text without its terminator (a C string's NUL, a file's newline);
+/// `None` when nothing is left.
+fn clean_boot_id(raw: &str) -> Option<String> {
+    let id = raw.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    (!id.is_empty()).then(|| id.to_string())
 }
 
 /// When this machine booted, in Unix seconds. `None` when it cannot be read.
@@ -691,7 +794,7 @@ pub fn boot_time() -> Option<u64> {
 }
 
 #[cfg(target_os = "macos")]
-fn boot_time_impl() -> Option<u64> {
+fn kern_boottime() -> Option<libc::timeval> {
     let mut tv = libc::timeval {
         tv_sec: 0,
         tv_usec: 0,
@@ -708,7 +811,12 @@ fn boot_time_impl() -> Option<u64> {
             0,
         )
     };
-    (rc == 0 && tv.tv_sec > 0).then_some(tv.tv_sec as u64)
+    (rc == 0 && tv.tv_sec > 0).then_some(tv)
+}
+
+#[cfg(target_os = "macos")]
+fn boot_time_impl() -> Option<u64> {
+    kern_boottime().map(|tv| tv.tv_sec as u64)
 }
 
 #[cfg(target_os = "linux")]
@@ -861,6 +969,77 @@ mod tests {
         let boot = boot_time().expect("the host's boot time must be readable");
         assert!(boot > 1_577_836_800, "boot time {boot} is before 2020");
         assert!(boot <= unix_now(), "boot time {boot} is in the future");
+    }
+
+    #[test]
+    fn the_real_boot_id_is_readable_and_stable_within_a_boot() {
+        // Runs on whichever host the suite runs on: the sysctl on macOS, /proc on Linux.
+        let id = boot_id().expect("the host's boot id must be readable");
+        assert!(id.len() >= 8, "implausibly short boot id {id:?}");
+        assert!(
+            !id.contains('\0') && id.trim() == id,
+            "boot id {id:?} keeps a terminator"
+        );
+        assert_eq!(boot_id().as_deref(), Some(id.as_str()));
+    }
+
+    #[test]
+    fn a_boot_id_loses_its_terminator_and_an_empty_one_is_none() {
+        assert_eq!(clean_boot_id("abc-123\n").as_deref(), Some("abc-123"));
+        assert_eq!(clean_boot_id("E79F-84A1\0\0").as_deref(), Some("E79F-84A1"));
+        assert_eq!(clean_boot_id("\0"), None);
+        assert_eq!(clean_boot_id("  \n"), None);
+    }
+
+    fn rec_in(boot_id: Option<&str>, started_at: u64) -> ChildRecord {
+        ChildRecord {
+            pid: 4242,
+            pgid: 4242,
+            own_group: true,
+            started_at,
+            marker: "m".into(),
+            program: String::new(),
+            run: true,
+            boot_id: boot_id.map(str::to_string),
+        }
+    }
+
+    fn boot_of(id: Option<&str>, time: Option<u64>) -> Boot {
+        Boot {
+            id: id.map(str::to_string),
+            time,
+        }
+    }
+
+    #[test]
+    fn the_boot_rule_needs_the_same_id_and_a_record_no_older_than_the_boot() {
+        let boot = boot_of(Some("A"), Some(1_000));
+        assert_eq!(boot_refusal(&rec_in(Some("A"), 1_000), &boot), None);
+        assert_eq!(
+            boot_refusal(&rec_in(Some("A"), 999), &boot),
+            None,
+            "1 s of tolerance"
+        );
+        assert_eq!(
+            boot_refusal(&rec_in(Some("A"), 998), &boot),
+            Some("recorded before this boot")
+        );
+        assert_eq!(
+            boot_refusal(&rec_in(Some("B"), 2_000), &boot),
+            Some("recorded in another boot")
+        );
+        assert_eq!(
+            boot_refusal(&rec_in(None, 2_000), &boot),
+            Some("no boot id recorded")
+        );
+        assert_eq!(
+            boot_refusal(&rec_in(Some("A"), 2_000), &boot_of(None, Some(1_000))),
+            Some("boot id unknown")
+        );
+        assert_eq!(
+            boot_refusal(&rec_in(Some("A"), 2_000), &boot_of(Some("A"), None)),
+            Some("boot time unknown")
+        );
     }
 
     #[test]
