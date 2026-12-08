@@ -471,7 +471,7 @@ class ChatViewPolicyTests(unittest.TestCase):
 
     def test_transcript_view_bites_on_expandable_tools(self):
         real = _read(TRANSCRIPT_VIEW)
-        edited = real.replace("onAnswer: { store.send($0) })", 'onAnswer: { store.send($0) }, expandableTools: "h")')
+        edited = real.replace("foldedItems: laidOut.items)", 'foldedItems: laidOut.items, expandableTools: "h")')
         self.assertNotEqual(edited, real)
         self.assertTrue(transcript_view_violations(edited))
 
