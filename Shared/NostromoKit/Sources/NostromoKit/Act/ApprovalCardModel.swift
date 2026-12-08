@@ -188,14 +188,14 @@ public struct ApprovalCardControls: Equatable {
     public let allowOpensReader: Bool
     public let denyEnabled: Bool
 
-    /// `appearanceGuard`: the card's own first second (the chat view always sets it).
+    /// Neither button works until the card has been on screen for its first second: always, there is
+    /// no way to turn that off (the guard is the model's, not a flag the view may pass).
     /// `canAnswer`: the chat is current and the gate open, so a tap would do something. Without it both
     /// buttons look disabled. `now` is the monotonic clock (for the pause before Allow).
     public init(model: ApprovalCardModel, readGate: ReadToEndGate, state: ApprovalChoiceState?,
                 mode: ReadToEndGate.Mode, nowMs: UInt64, now: ContinuousClock.Instant,
-                canAnswer: Bool = true, readOnly: Bool = false, appearanceGuard: Bool = false) {
-        // With the guard on, neither button works until the card has been on screen for a second.
-        let armed = !appearanceGuard || readGate.hasBeenShownLongEnough(digest: model.localDigest, at: now)
+                canAnswer: Bool = true, readOnly: Bool = false) {
+        let armed = readGate.hasBeenShownLongEnough(digest: model.localDigest, at: now)
         let inFlight = state?.isInFlight == true
         let finished: Bool
         switch state {

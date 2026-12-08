@@ -42,6 +42,9 @@ final class ApprovalKeptCardTests: XCTestCase {
         store.keepsCard = { [weak actions] cardId in actions?.keepsCard(cardId: cardId) == true }
         actions.onApprovalProgress = { [weak store] in store?.pruneEndedCards() }
         actions.approvalSource = { [weak store] in (store?.approvalCards ?? [], store?.approvalsGate ?? .unknown) }
+        actions.approvalCurrentCardId = { [weak store] in
+            store.flatMap { ApprovalSequence.currentCardId(stalls: $0.stalls, waitingCards: $0.waitingApprovalCards, gate: $0.approvalsGate) }
+        }
         return Rig(store: store, chatTransport: chatTransport, act: act, actions: actions)
     }
 
@@ -64,6 +67,8 @@ final class ApprovalKeptCardTests: XCTestCase {
         card["created_at_ms"] = ActRig.serverTimeMs - createdOffsetMs
         card["deadline_at_ms"] = ActRig.serverTimeMs + 900_000
         card = try ApprovalCardFixtures.consistent(card)
+        // The chat draws a card only beside its waiting stall, and only a waiting stall's card is current.
+        try await deliverStall(rig, id: id, state: "waiting")
         try await deliver(["type": "session_approval_card", "tag": "cody-1", "host": host, "card": card], rig)
     }
 
@@ -274,6 +279,8 @@ final class ApprovalKeptCardTests: XCTestCase {
         rig.actions.handle(try allowedResult(rig))
         XCTAssertTrue(rig.actions.keepsCard(cardId: "a"), "answered")
         XCTAssertFalse(rig.actions.keepsCard(cardId: "b"), "another card is not kept")
+        // a's stall ended, so b is now the current card.
+        try await deliverStall(rig, id: "a", state: "approved")
 
         // Answered elsewhere, refused: not kept.
         rig.act.authenticator.mode = .succeed

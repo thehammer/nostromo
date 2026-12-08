@@ -214,3 +214,27 @@ final class HostAnswerPhraseTests: XCTestCase {
         }
     }
 }
+
+// The primary has no Mac app of its own to name: an item whose host is the primary says "your Mac".
+final class PrimaryHostAnswerPhraseTests: XCTestCase {
+
+    func testTheHostThePhoneReachesTheprimaryAtIsNotNamed() {
+        XCTAssertEqual(ReasonPhrases.answerOn(host: "tokyo", primaryAddress: "tokyo.local"), ReasonPhrases.answerOnYourMac)
+        XCTAssertEqual(ReasonPhrases.answerOn(host: "Tokyo", primaryAddress: "tokyo"), ReasonPhrases.answerOnYourMac)
+        XCTAssertEqual(ReasonPhrases.answerOn(host: "tokyo.local", primaryAddress: "tokyo.local"), ReasonPhrases.answerOnYourMac)
+    }
+
+    func testAnotherHostIsStillNamed() {
+        XCTAssertEqual(ReasonPhrases.answerOn(host: "studio", primaryAddress: "tokyo.local"), ReasonPhrases.answerOn(host: "studio"))
+    }
+
+    func testAnIPAddressOnlyMatchesExactly() {
+        XCTAssertEqual(ReasonPhrases.answerOn(host: "10", primaryAddress: "10.0.0.5"), ReasonPhrases.answerOn(host: "10"))
+        XCTAssertEqual(ReasonPhrases.answerOn(host: "10.0.0.5", primaryAddress: "10.0.0.5"), ReasonPhrases.answerOnYourMac)
+    }
+
+    func testNoKnownPrimaryOrNoHostFallsBackToTheOrdinaryPhrase() {
+        XCTAssertEqual(ReasonPhrases.answerOn(host: "tokyo", primaryAddress: nil), ReasonPhrases.answerOn(host: "tokyo"))
+        XCTAssertEqual(ReasonPhrases.answerOn(host: nil, primaryAddress: "tokyo.local"), ReasonPhrases.answerOnYourMac)
+    }
+}

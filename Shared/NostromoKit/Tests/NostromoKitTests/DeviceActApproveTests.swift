@@ -296,6 +296,8 @@ final class DeviceActApproveTests: XCTestCase {
         XCTAssertEqual(setup.actions.answerApproval(card: first, answer: .allowOnce), .started)
         await waitUntilSent(setup, "card-1", .allowOnce)
         XCTAssertEqual(auth.callCount, 1)
+        // The host took the first answer, so its stall ended and the second card is now the current one.
+        source.cards.removeAll { $0.cardId == "card-1" }
 
         XCTAssertEqual(setup.actions.answerApproval(card: second, answer: .allowOnce), .started)
         await waitUntilSent(setup, "card-2", .allowOnce)

@@ -1238,6 +1238,12 @@ extension DaemonStore {
         actions.approvalSource = { [weak created] in
             (created?.waitingApprovalCards ?? [], created?.approvalsGate ?? .unknown)
         }
+        actions.approvalCurrentCardId = { [weak created] in
+            created.flatMap {
+                ApprovalSequence.currentCardId(stalls: $0.stalls, waitingCards: $0.waitingApprovalCards,
+                                               gate: $0.approvalsGate)
+            }
+        }
         actions.approvalStallEnd = { [weak created] cardId in created?.stallEnd(forCard: cardId) }
         let link = Publishers.CombineLatest($connected, $hostRoster)
             .sink { [weak created] connected, roster in
