@@ -113,9 +113,32 @@ fn ok_response() -> ResponseTemplate {
 struct Eligibility {
     may: Mutex<BTreeSet<(String, String)>>,
     attached: Mutex<BTreeSet<(String, String, String)>>,
+    /// `(host, tag)` sessions their host does not publish (kept or marked).
+    unshared: Mutex<BTreeSet<(String, String)>>,
+    /// Hosts whose uplink is down, or up and not yet settled: as the hub, nothing is
+    /// accepted and nothing is published for them.
+    away: Mutex<BTreeSet<String>>,
 }
 
 impl Eligibility {
+    fn unshare(&self, host: &str, tag: &str) {
+        self.unshared
+            .lock()
+            .unwrap()
+            .insert((host.to_string(), tag.to_string()));
+    }
+    fn reshare(&self, host: &str, tag: &str) {
+        self.unshared
+            .lock()
+            .unwrap()
+            .remove(&(host.to_string(), tag.to_string()));
+    }
+    fn uplink_drops(&self, host: &str) {
+        self.away.lock().unwrap().insert(host.to_string());
+    }
+    fn uplink_settles(&self, host: &str) {
+        self.away.lock().unwrap().remove(host);
+    }
     fn allow(&self, host: &str, device: &str) {
         self.may
             .lock()
@@ -146,10 +169,23 @@ impl Eligibility {
 
 impl ApprovalEligibility for Eligibility {
     fn may_answer(&self, host: &str, device_id: &str) -> bool {
-        self.may
+        !self.away.lock().unwrap().contains(host)
+            && self
+                .may
             .lock()
             .unwrap()
             .contains(&(host.to_string(), device_id.to_string()))
+    }
+    fn session_shared(&self, host: &str, tag: &str) -> bool {
+        !self.away.lock().unwrap().contains(host)
+            && !self
+                .unshared
+                .lock()
+                .unwrap()
+                .contains(&(host.to_string(), tag.to_string()))
+    }
+    fn host_settled(&self, host: &str) -> bool {
+        !self.away.lock().unwrap().contains(host)
     }
     fn attached_with_cards(&self, device_id: &str, host: &str, tag: &str) -> bool {
         self.attached.lock().unwrap().contains(&(
@@ -1689,24 +1725,24 @@ async fn push_detail_for_an_approval_never_has_text_and_has_the_tag_only_for_an_
     assert_eq!(d.host.as_deref(), Some(PERSONAL));
     assert_eq!(d.tag, Some(tag(1)));
 
-    // A device the host does not accept: waiting, but no tag and no text.
+    // A device the host does not accept is answered as for a stale reference: it
+    // agrees with `push_waiting`, which does not list the item for it either.
     let d = rig.detail("dev-2", &item_ref);
-    assert!(d.waiting, "{}", d.json);
-    assert_eq!(d.text, None);
-    assert_eq!(d.host.as_deref(), Some(PERSONAL));
-    assert_eq!(d.tag, None, "{}", d.json);
-    assert!(d.json.get("tag").is_none(), "{}", d.json);
+    assert!(!d.waiting, "{}", d.json);
+    assert_eq!((d.text.clone(), d.host.clone(), d.tag.clone()), (None, None, None));
+    assert!(d.json.get("tag").is_none() && d.json.get("host").is_none(), "{}", d.json);
+    assert!(rig.approvals_waiting("dev-2").is_empty());
     assert!(
         !d.json.to_string().contains(&canary()),
         "the tag reached an ineligible device: {}",
         d.json
     );
 
-    // The eligible device that loses the right to answer stops getting the tag.
+    // The eligible device that loses the right to answer stops getting the item.
     rig.elig.revoke(PERSONAL, "dev-1");
     let d = rig.detail("dev-1", &item_ref);
-    assert!(d.waiting);
-    assert_eq!((d.text, d.tag), (None, None));
+    assert!(!d.waiting, "{}", d.json);
+    assert_eq!((d.text, d.tag, d.host), (None, None, None));
 
     // Answered: not waiting, nothing else.
     rig.elig.allow(PERSONAL, "dev-1");
@@ -1741,4 +1777,249 @@ async fn no_text_is_ever_returned_for_an_approval_whatever_the_host_class_or_own
         assert_eq!(d.text, None, "{host} {repo:?}: {}", d.json);
         assert_eq!(d.tag, Some(tag(1)), "{host} {repo:?}");
     }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Perri round 1: a satellite's reconnect, the episode, the caps, `session_shared`
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// A rig with one eligible device, its baseline taken, and `tag(1)` alerted at 31 s.
+async fn alerted() -> Rig {
+    let mut rig = Rig::new().await;
+    rig.eligible_device("dev-1", &token_a());
+    rig.begin().await;
+    rig.ask(&tag(1), 1, at(0)).await;
+    rig.step(at(31)).await;
+    assert_eq!(rig.posts().await.len(), 1);
+    rig
+}
+
+fn audible(posts: &[Value]) -> usize {
+    posts
+        .iter()
+        .filter(|p| p["interruption_level"] == "time-sensitive")
+        .count()
+}
+
+/// The uplink of `PERSONAL` drops at `t`.
+async fn uplink_drops(rig: &Rig, t: i64) {
+    rig.elig.uplink_drops(PERSONAL);
+    rig.engine.ingest(hosts_frame(&[WORK], at(t)), at(t));
+    rig.step(at(t)).await;
+}
+
+/// The uplink is back at `t` (settled, its tags and report republished); the satellite
+/// replays what it holds when `still_held`.
+async fn uplink_returns(rig: &Rig, t: i64, still_held: bool) {
+    rig.engine
+        .ingest(hosts_frame(&[WORK, PERSONAL], at(t)), at(t));
+    rig.elig.uplink_settles(PERSONAL);
+    if still_held {
+        rig.feed(approval_frame(PERSONAL, &tag(1), 1), at(t)).await;
+    } else {
+        rig.step(at(t)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_two_second_uplink_drop_after_the_alert_sends_nothing_at_all() {
+    let rig = alerted().await;
+    uplink_drops(&rig, 300).await;
+    rig.step(at(301)).await;
+    uplink_returns(&rig, 302, true).await;
+    for t in [303, 330, 600, 900] {
+        rig.step(at(t)).await;
+    }
+    let posts = rig.posts().await;
+    assert_eq!(posts.len(), 1, "the alert only: {posts:#?}");
+}
+
+#[tokio::test]
+async fn an_uplink_flapping_every_five_seconds_for_ten_minutes_is_one_alert_and_nothing_else() {
+    let mut rig = alerted().await;
+    let mut t = 300;
+    while t < 900 {
+        uplink_drops(&rig, t).await;
+        uplink_returns(&rig, t + 2, true).await;
+        // Counted all the while.
+        assert_eq!(rig.waiting("dev-1").1, 1);
+        t += 5;
+    }
+    let posts = rig.posts().await;
+    assert_eq!(posts.len(), 1, "{} posts", posts.len());
+    assert_eq!(audible(&posts), 1);
+}
+
+#[tokio::test]
+async fn an_eligibility_that_flaps_while_connected_is_bounded_by_the_caps() {
+    // The per-session ceiling holds whatever the cause: the session is unshared and reshared
+    // every five seconds (kept, then un-kept) for ten minutes.
+    let rig = alerted().await;
+    let mut t = 300;
+    while t < 900 {
+        rig.elig.unshare(PERSONAL, &tag(1));
+        rig.step(at(t)).await;
+        rig.elig.reshare(PERSONAL, &tag(1));
+        rig.step(at(t + 2)).await;
+        t += 5;
+    }
+    let posts = rig.posts().await;
+    // The alert, the one withdrawal of the delivered notification, then at most the cap of
+    // passive corrections per ten minutes (the window slides once over a 600 s run).
+    assert_eq!(audible(&posts), 1, "never a second alert");
+    assert!(
+        posts.len() <= 2 + 2 * nostromo::push::schedule::SESSION_PASSIVE_CAP,
+        "{} posts",
+        posts.len()
+    );
+    assert!(posts.len() >= 3, "the cap is a ceiling, not a stop: {}", posts.len());
+}
+
+#[tokio::test]
+async fn a_mac_asleep_three_minutes_with_the_request_still_waiting_sends_nothing() {
+    let mut rig = alerted().await;
+    uplink_drops(&rig, 100).await;
+    for t in [101, 150, 200, 279] {
+        rig.step(at(t)).await;
+        rig.engine.housekeeping(None, at(t));
+    }
+    // Still counted while it is away: counted, not pushed.
+    assert_eq!(rig.waiting("dev-1").1, 1);
+    uplink_returns(&rig, 280, true).await;
+    rig.step(at(300)).await;
+    assert_eq!(rig.posts().await.len(), 1);
+    assert_eq!(rig.waiting("dev-1").1, 1);
+}
+
+#[tokio::test]
+async fn a_mac_asleep_three_minutes_whose_request_was_answered_meanwhile_withdraws_once_on_return()
+{
+    let mut rig = alerted().await;
+    let collapse = rig.posts().await[0]["collapse_id"].as_str().unwrap().to_string();
+    uplink_drops(&rig, 100).await;
+    rig.step(at(250)).await;
+    assert_eq!(rig.posts().await.len(), 1, "nothing while it is away");
+    uplink_returns(&rig, 280, false).await;
+    rig.answer(&tag(1), at(281)).await;
+    rig.step(at(300)).await;
+    let posts = rig.posts().await;
+    assert_eq!(posts.len(), 2, "{posts:#?}");
+    assert_approval_withdrawal(&posts[1], &collapse, "Approval · sendai", "Claudia no longer needs you");
+    assert_eq!(posts[1]["badge"], 0);
+    assert_eq!(rig.waiting("dev-1").1, 0);
+}
+
+#[tokio::test]
+async fn a_mac_asleep_twelve_minutes_is_withdrawn_once_and_never_alerted_again_for_that_request() {
+    let mut rig = alerted().await;
+    uplink_drops(&rig, 100).await;
+    // Past ten minutes of silence the engine forgets the host's items; the notification is
+    // withdrawn, once, passively.
+    for t in [400, 700, 701, 760] {
+        rig.engine.housekeeping(None, at(t));
+        rig.step(at(t)).await;
+    }
+    let posts = rig.posts().await;
+    assert_eq!(posts.len(), 2, "{posts:#?}");
+    assert_eq!(posts[1]["data"]["resolved"], true);
+    assert_eq!(rig.waiting("dev-1").1, 0);
+    // The Mac wakes and replays the request: it re-enters the badge silently (D8: a host
+    // heard for the first time after being forgotten has its held requests counted, not pushed).
+    uplink_returns(&rig, 800, true).await;
+    for t in [801, 840, 1000, 2000] {
+        rig.step(at(t)).await;
+    }
+    let posts = rig.posts().await;
+    assert_eq!(posts.len(), 2, "nothing more: {posts:#?}");
+    assert_eq!(audible(&posts), 1);
+    assert_eq!(rig.waiting("dev-1").1, 1, "counted again, silently");
+}
+
+#[tokio::test]
+async fn a_host_that_stays_connected_but_never_settles_is_withdrawn_once_at_ten_minutes() {
+    let rig = alerted().await;
+    // Connected (the host list says so) but its report and tags never come back.
+    rig.elig.uplink_drops(PERSONAL);
+    rig.engine
+        .ingest(hosts_frame(&[WORK, PERSONAL], at(100)), at(100));
+    for t in [100, 400, 699] {
+        rig.step(at(t)).await;
+    }
+    assert_eq!(rig.posts().await.len(), 1);
+    for t in [701, 702, 900, 1500] {
+        rig.step(at(t)).await;
+    }
+    let posts = rig.posts().await;
+    assert_eq!(posts.len(), 2, "{posts:#?}");
+    assert_eq!(posts[1]["data"]["resolved"], true);
+}
+
+#[tokio::test]
+async fn a_new_request_after_the_old_one_was_answered_alerts_normally_even_across_a_reconnect() {
+    let rig = alerted().await;
+    rig.answer(&tag(1), at(40)).await;
+    uplink_drops(&rig, 100).await;
+    uplink_returns(&rig, 102, false).await;
+    rig.ask(&tag(1), 1, at(200)).await;
+    rig.step(at(231)).await;
+    let posts = rig.posts().await;
+    assert_eq!(posts.len(), 3, "alert, withdrawal, a new alert: {posts:#?}");
+    assert_eq!(audible(&posts), 2);
+}
+
+#[tokio::test]
+async fn a_request_first_seen_while_its_host_is_away_is_not_pushed_until_it_settles() {
+    let mut rig = Rig::new().await;
+    rig.eligible_device("dev-1", &token_a());
+    rig.begin().await;
+    rig.elig.uplink_drops(PERSONAL);
+    rig.feed(approval_frame(PERSONAL, &tag(1), 1), at(0)).await;
+    rig.step(at(60)).await;
+    assert!(rig.posts().await.is_empty());
+    assert_eq!(rig.waiting("dev-1").1, 0, "unknown yet, so not counted");
+    rig.elig.uplink_settles(PERSONAL);
+    rig.step(at(61)).await;
+    assert_eq!(rig.waiting("dev-1").1, 1);
+}
+
+#[tokio::test]
+async fn a_session_not_shared_inside_the_grace_is_never_pushed() {
+    let mut rig = Rig::new().await;
+    rig.eligible_device("dev-1", &token_a());
+    rig.begin().await;
+    rig.ask(&tag(1), 1, at(0)).await;
+    // `Keep on This Mac`: the host stops publishing the session; the satellite cannot send
+    // a count of 0 for a kept session.
+    rig.elig.unshare(PERSONAL, &tag(1));
+    for t in [10, 31, 120, 600] {
+        rig.step(at(t)).await;
+    }
+    assert!(rig.posts().await.is_empty(), "{:#?}", rig.posts().await);
+    assert_eq!(rig.waiting("dev-1").1, 0);
+}
+
+#[tokio::test]
+async fn a_session_not_shared_after_the_alert_is_withdrawn_and_gives_no_tag() {
+    let mut rig = alerted().await;
+    let item_ref = rig.approvals_waiting("dev-1")[0].item_ref.clone();
+    assert_eq!(rig.detail("dev-1", &item_ref).tag, Some(tag(1)));
+    rig.elig.unshare(PERSONAL, &tag(1));
+    rig.step(at(60)).await;
+    let posts = rig.posts().await;
+    assert_eq!(posts.len(), 2, "{posts:#?}");
+    assert_eq!(posts[1]["data"]["resolved"], true);
+    let d = rig.detail("dev-1", &item_ref);
+    assert!(!d.waiting, "{}", d.json);
+    assert_eq!(d.tag, None);
+    assert!(!d.json.to_string().contains(&canary()));
+}
+
+#[tokio::test]
+async fn while_the_host_is_away_the_item_waits_but_the_tag_is_not_given() {
+    let mut rig = alerted().await;
+    let item_ref = rig.approvals_waiting("dev-1")[0].item_ref.clone();
+    uplink_drops(&rig, 100).await;
+    let d = rig.detail("dev-1", &item_ref);
+    assert!(d.waiting, "{}", d.json);
+    assert_eq!(d.tag, None, "{}", d.json);
 }

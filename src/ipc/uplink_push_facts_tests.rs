@@ -672,7 +672,11 @@ fn a_work_satellites_shared_state_never_stamps() {
     }
     rig.switch.configure(false, None);
     rig.switch.configure(true, None);
-    assert!(sh.approval_rechecks().is_empty(), "nothing to re-send");
+    // However often it is re-checked: no tag the registry does not know is ever
+    // swept into a re-send of the held request.
+    for _ in 0..6 {
+        assert!(sh.approval_rechecks().is_empty(), "nothing to re-send");
+    }
 }
 
 #[test]

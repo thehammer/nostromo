@@ -1924,7 +1924,11 @@ impl Shared {
             }
             None => crate::ipc::peer::without_push_facts(msg),
         };
-        self.approval_sent.insert(tag, stamped.clone());
+        // A work satellite stamps nothing and re-checks nothing: its tags are
+        // pseudonymous, so the orphan sweep would never know them.
+        if self.forwarder.is_personal() {
+            self.approval_sent.insert(tag, stamped.clone());
+        }
         stamped
     }
 
@@ -1952,6 +1956,9 @@ impl Shared {
     /// every retained one with a request held is shaped and stamped again, and
     /// sent only when it differs from what was last sent for its tag.
     fn approval_rechecks(&mut self) -> Vec<ServerMsg> {
+        if !self.forwarder.is_personal() {
+            return Vec::new();
+        }
         self.evict_dead_tags();
         let held: Vec<ServerMsg> = self
             .cache
@@ -2211,8 +2218,13 @@ async fn approval_recheck_task(shared: Arc<Mutex<Shared>>, dispatch: LocalDispat
 /// recheck sends the facts once they are known).
 #[derive(Default, Clone)]
 struct ApprovalFactsCache {
-    remotes: Arc<Mutex<HashMap<String, Option<crate::push::owner::Remote>>>>,
+    /// Each project path's remote and when it was looked up. A `None` (a slow or
+    /// failed `git`) is looked up again after [`REMOTE_RETRY_AFTER`].
+    remotes: Arc<Mutex<HashMap<String, (Option<crate::push::owner::Remote>, Instant)>>>,
 }
+
+/// How long a project path with no known remote waits before `git` is asked again.
+const REMOTE_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 impl ApprovalFactsCache {
     /// Record `tag`'s facts in `shared` now, with the repository if it is
@@ -2228,9 +2240,15 @@ impl ApprovalFactsCache {
             lock_shared(shared).set_approval_facts(tag, facts(None));
             return;
         };
-        let known = self.remotes.lock().unwrap().get(&path).cloned();
+        let known = self
+            .remotes
+            .lock()
+            .unwrap()
+            .get(&path)
+            .filter(|(remote, at)| remote.is_some() || at.elapsed() < REMOTE_RETRY_AFTER)
+            .cloned();
         match known {
-            Some(remote) => lock_shared(shared).set_approval_facts(tag, facts(remote)),
+            Some((remote, _)) => lock_shared(shared).set_approval_facts(tag, facts(remote)),
             None => {
                 lock_shared(shared).set_approval_facts(tag, facts(None));
                 let (remotes, shared, tag) = (
@@ -2240,7 +2258,10 @@ impl ApprovalFactsCache {
                 );
                 tokio::spawn(async move {
                     let remote = crate::push::owner::origin_remote(Path::new(&path)).await;
-                    remotes.lock().unwrap().insert(path, remote.clone());
+                    remotes
+                        .lock()
+                        .unwrap()
+                        .insert(path, (remote.clone(), Instant::now()));
                     lock_shared(&shared).set_approval_facts(&tag, facts(remote));
                 });
             }

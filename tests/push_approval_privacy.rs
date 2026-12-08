@@ -822,3 +822,161 @@ async fn a_work_egress_satellites_request_yields_no_stamped_field_no_approval_it
         );
     }
 }
+
+// ── keeping a session while its request is held ──────────────────────────────
+
+/// `Keep on This Mac` inside the grace: the satellite cannot send a count of 0 for a
+/// kept session (it stops being published), so the primary's `session_shared` rule is what
+/// stops the push. Two sessions hold a request; one is kept at once, the other (the control,
+/// so that the silence is not vacuous) is not.
+#[tokio::test]
+async fn keeping_a_session_inside_the_grace_sends_no_push_and_leaks_no_tag() {
+    let kept_tag = format!("focus-{}", uuid::Uuid::new_v4().simple());
+    let open_tag = format!("focus-{}", uuid::Uuid::new_v4().simple());
+    let primary = Rig::with_sessions().await;
+    let relay = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/push"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"apns_status": 200})))
+        .mount(&relay)
+        .await;
+    let relay_token = primary.tmp.path().join("relay-token");
+    std::fs::write(&relay_token, "fake-relay-token\n").unwrap();
+    let state_dir = primary.tmp.path().join("push");
+    let mut cfg = PushConfig {
+        relay_url: Some(relay.uri()),
+        relay_token_path: Some(relay_token),
+        state_dir: Some(state_dir.clone()),
+        // Long enough to keep the session inside it, short enough for a test.
+        approval_grace_secs: Some(6),
+        ..Default::default()
+    };
+    cfg.hosts.insert(HOST.into(), HostClass::Personal);
+    let source: ConfigSource = Arc::new(move || cfg.clone());
+    assert!(primary.server.start_push(source, "tokyo".into()));
+    let mut primary_rx = primary.server.tx.subscribe();
+
+    let mut admin = primary.unix(vec![Topic::Devices], false).await;
+    let sat = join_with(&primary, HOST, Egress::Personal, true, &Opts::default()).await;
+    let heard_from = Instant::now();
+    let mut app = App::connect(&sat.socket).await;
+    sat.server.device_approvals().configure(true, None);
+    let (mut b, _) = accepted_phone(&primary, &mut admin, &mut app, "Phone B").await;
+    let _sessions = SatelliteSessions(Arc::clone(&sat.session_mgr));
+    let kept_fake = spawn_fake_session(&sat, &kept_tag);
+    let open_fake = spawn_fake_session(&sat, &open_tag);
+    open_registry(
+        &sat,
+        &[(kept_tag.as_str(), "/code/kept"), (open_tag.as_str(), "/code/open")],
+    );
+    register_for_push(&mut b, APNS_B).await;
+    // The phone lists the host's focuses: the primary learns which the host publishes.
+    b.conn
+        .send(&ClientMsg::FocusList {
+            host: Some(HOST.into()),
+        })
+        .await;
+    b.conn
+        .next_matching("the focus list", |m| {
+            matches!(m, ServerMsg::FocusListResp { .. })
+        })
+        .await;
+
+    // The engine pushes an approval only for a host it has heard from for 10 s.
+    while heard_from.elapsed() < Duration::from_millis(11_500) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        b.conn.sync().await;
+    }
+    for (fake, tag) in [(&kept_fake, &kept_tag), (&open_fake, &open_tag)] {
+        write_fixture(fake, "held", "Bash", json!({ "command": "ls", "description": "d" }), None);
+        say(&sat, tag, "please FIXTURE:held");
+        let _ = app.next_request().await;
+    }
+    // Kept at once, well inside the grace.
+    sat.session_mgr
+        .lock()
+        .unwrap()
+        .sensitive_tags()
+        .keep_session(&kept_tag)
+        .unwrap();
+    // The host republishes what it shares (here the phone's own list asks it to).
+    b.conn
+        .send(&ClientMsg::FocusList {
+            host: Some(HOST.into()),
+        })
+        .await;
+    b.conn
+        .next_matching("the focus list", |m| {
+            matches!(m, ServerMsg::FocusListResp { .. })
+        })
+        .await;
+
+    // The control's alert arrives (so a push is possible at all) ...
+    let alert = relay_gets(&relay, Duration::from_secs(20), |p| {
+        p["apns_token"] == APNS_B && p["data"]["kind"] == "approval"
+    })
+    .await.unwrap_or_else(|| {
+        let mut seen = Vec::new();
+        while let Ok(m) = primary_rx.try_recv() {
+            if matches!(m, ServerMsg::ApprovalPending { .. } | ServerMsg::Hosts { .. }) {
+                seen.push(serde_json::to_string(&m).unwrap());
+            }
+        }
+        panic!("no alert for the unkept session; primary saw: {seen:#?}")
+    });
+    let open_item = alert["data"]["item"].as_str().unwrap().to_string();
+    // ... and a little longer for a second one that must not come.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+
+    let mut frames = Vec::new();
+    for item_ref in [open_item.clone()] {
+        b.conn.send(&ClientMsg::PushWaiting).await;
+        b.conn
+            .next_matching("PushWaiting", |m| matches!(m, ServerMsg::PushWaiting { .. }))
+            .await;
+        b.conn
+            .send(&ClientMsg::PushDetail { item_ref })
+            .await;
+        b.conn
+            .next_matching("PushDetail", |m| matches!(m, ServerMsg::PushDetail { .. }))
+            .await;
+    }
+    for raw in &b.conn.raw {
+        if raw.contains("push_waiting") || raw.contains("push_detail") {
+            frames.push(raw.clone());
+        }
+    }
+    let received = relay.received_requests().await.unwrap_or_default();
+    let bodies: Vec<String> = received
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect();
+    let approvals_to_b = bodies
+        .iter()
+        .filter_map(|b| serde_json::from_str::<Value>(b).ok())
+        .filter(|p| p["apns_token"] == APNS_B && p["data"]["kind"] == "approval")
+        .count();
+    assert_eq!(approvals_to_b, 1, "only the unkept session is pushed: {bodies:#?}");
+    let mut state_files = Vec::new();
+    read_tree(&state_dir, &mut state_files);
+    let waiting_items = frames
+        .iter()
+        .filter_map(|f| serde_json::from_str::<Value>(f).ok())
+        .filter(|v| v["type"] == "push_waiting")
+        .flat_map(|v| v["items"].as_array().cloned().unwrap_or_default())
+        .filter(|i| i["kind"] == "approval")
+        .count();
+    assert_eq!(waiting_items, 1, "the kept session is not counted: {frames:#?}");
+    let everywhere: Vec<String> = bodies
+        .iter()
+        .cloned()
+        .chain(frames.iter().cloned())
+        .chain(state_files.iter().map(|(_, t)| t.clone()))
+        .collect();
+    for (what, text) in everywhere.iter().enumerate() {
+        assert!(
+            !text.contains(&kept_tag),
+            "the kept session's tag reached place {what}: {text}"
+        );
+    }
+}

@@ -239,7 +239,7 @@ Slice 2 (daemon part): the primary's push engine (`src/push/`, see [prds/push-re
   unchanged. The value follows the gate without a new request: every held count is judged again every 3 s
   (`APPROVAL_RECHECK`) and re-sent when its facts change; a reconnect replays it as the gate is now; a session that
   was kept or marked while a request was held is told `count: 0` once it may be published again. A work satellite
-  never stamps them (its metadata copy is rebuilt field by field).
+  never stamps them or re-checks them (its metadata copy is rebuilt field by field; its tags are pseudonymous, so a re-check would re-send every 3 s). A project path whose `git` remote could not be read is asked again after 60 s.
 * **Who strips them.** The primary's ingest check refuses an `approval_pending` whose facts are inconsistent (a fact
   without `devices_may_answer`, `devices_may_answer` with nothing held, a repository or owner out of shape) from any
   host, drops them from a work host's frame, and keeps them only for a personal host. `peer::outbound` removes them
@@ -256,8 +256,20 @@ Slice 2 (daemon part): the primary's push engine (`src/push/`, see [prds/push-re
   session's last audible alert is passive. The collapse id stays the session's for 10 min after its item ends, so a
   re-ask replaces its own notification. `mutable_content` is always false: the extension never runs for it. Already
   waiting when the engine first heard from the host (10 s, a restart or a reconnect): counted, not pushed (D8).
+* **Episodes and reconnects.** A request is an *episode*: the session plus its start time. A device is alerted at most
+  once per episode, whatever happens to the host's uplink in between; a genuinely new request (a new start) follows the
+  30 s grace and the 2-minute quiet re-ask. While the host's uplink is down, or up but not yet settled (its Act report
+  and its published tags not yet back), whether a device may be told is *unknown, not no*: a notification already sent
+  is left as it is, nothing is posted, and the item stays in the badge, for at most 10 minutes (the engine forgets a
+  silent host after the same time). Past that the notification is withdrawn once, passively. If the host returns and
+  the request still waits, nothing is sent; if it is gone, one passive withdrawal. An item that comes back after being
+  withdrawn re-enters the badge silently (a host forgotten for 10 minutes is "first heard" again: D8). A real
+  withdrawal with the host connected (answered, switch off, session kept, acceptance removed) is sent at once.
+  The one ceiling, in `DeviceSchedule` (`schedule::Budget`): per approval session, at most 4 passive posts (silent
+  re-asks and badge-only corrections) per 10 minutes, and 24 per device; audible alerts are one per episode, and the
+  withdrawal of a delivered notification happens once per episode. Whatever flaps, the relay sees fewer posts.
 * **The tag in `push_detail`.** `push_detail` for an approval item never carries text; it carries the session's
-  `tag` only to a device that may answer it, so the phone's app can open that chat after a tap. The tag never goes to
+  `tag` only to a device that may answer it; to a device that may not be told about the item, it answers like a stale reference (not waiting), as `push_waiting` does; so the phone's app can open that chat after a tap. The tag never goes to
   the relay or into a log line at INFO or above.
 * **What never leaves.** Request text, tool, command, path, cwd, card, stall, nonce, digest: none reaches a relay
   body, the sent log, the devices file, `push_waiting`, `push_detail` or a phone's frames

@@ -1042,6 +1042,14 @@ impl crate::push::ApprovalEligibility for HubApprovalEligibility {
             .upgrade()
             .is_some_and(|hub| hub.router.publishes(host, tag))
     }
+
+    fn host_settled(&self, host: &str) -> bool {
+        self.0.upgrade().is_some_and(|hub| {
+            hub.router.personal_hosts().iter().any(|h| h == host)
+                && hub.accepted_by_host.lock().unwrap().contains_key(host)
+                && hub.router.has_published(host)
+        })
+    }
 }
 
 impl super::act::primary::ActHub for DeviceHub {

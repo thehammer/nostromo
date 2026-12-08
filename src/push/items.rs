@@ -145,6 +145,10 @@ impl Waiting {
         self.key.kind()
     }
 
+    pub fn is_approval(&self) -> bool {
+        matches!(self.detail, Detail::Approval { .. })
+    }
+
     /// Count-only items never push on their own.
     pub fn is_count_only(&self) -> bool {
         matches!(self.detail, Detail::Attention)

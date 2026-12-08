@@ -93,6 +93,13 @@ pub trait ApprovalEligibility: Send + Sync {
     fn session_shared(&self, _host: &str, _tag: &str) -> bool {
         true
     }
+    /// `host` is connected and has reported what it accepts and what it
+    /// publishes since it (re)connected. False while its uplink is down, or up
+    /// but not yet settled: the other answers are then unknown, not no, and the
+    /// engine keeps what it already told a device exactly as it is.
+    fn host_settled(&self, _host: &str) -> bool {
+        true
+    }
 }
 
 /// What [`ApprovalEligibility`] said, asked once per plan without the state
@@ -104,6 +111,9 @@ struct Eligible {
     attached: BTreeSet<(String, String, String)>,
     /// `(host, tag)` sessions their host publishes now.
     shared: BTreeSet<(String, String)>,
+    /// Hosts of held sessions that are not settled (see
+    /// [`ApprovalEligibility::host_settled`]).
+    unsettled: BTreeSet<String>,
 }
 
 impl Eligible {
@@ -122,15 +132,37 @@ impl Eligible {
         }
     }
 
+    /// Is `w` an approval item whose host is away (not settled)?
+    fn away(&self, w: &Waiting) -> bool {
+        matches!(&w.key, ItemKey::Approval { host, .. } if self.unsettled.contains(host))
+    }
+
+    /// May `device_id` be told the tag of `tag` on `host`: it may answer there
+    /// and the host publishes the session.
+    fn may_see_tag(&self, host: &str, tag: &str, device_id: &str) -> bool {
+        self.may_answer(host, device_id) && self.shared.contains(&(host.to_string(), tag.to_string()))
+    }
+
     /// May `device_id`, with `caps`, be told about `w` at all? Every item but an
     /// approval; an approval only to a build that decodes the kind and a device
-    /// that may answer it.
-    fn reachable(&self, w: &Waiting, caps: PushCapabilities, device_id: &str) -> bool {
+    /// that may answer it. While its host is away the answer is unknown: an
+    /// approval the device's schedule already tracks (`tracked`) stays, any
+    /// other is not reachable yet.
+    fn reachable(
+        &self,
+        w: &Waiting,
+        caps: PushCapabilities,
+        device_id: &str,
+        tracked: bool,
+    ) -> bool {
         match &w.key {
             ItemKey::Approval { host, tag } => {
                 caps.approvals
-                    && self.may_answer(host, device_id)
-                    && self.shared.contains(&(host.clone(), tag.clone()))
+                    && if self.away(w) {
+                        tracked
+                    } else {
+                        self.may_see_tag(host, tag, device_id)
+                    }
             }
             _ => true,
         }
@@ -146,10 +178,14 @@ fn device_waiting(
     caps: PushCapabilities,
     device_id: &str,
     eligible: &Eligible,
+    schedule: Option<&DeviceSchedule>,
 ) -> Vec<Waiting> {
     waiting
         .iter()
-        .filter(|w| eligible.reachable(w, caps, device_id))
+        .filter(|w| {
+            let tracked = schedule.is_some_and(|s| s.tracks(&w.key));
+            eligible.reachable(w, caps, device_id, tracked)
+        })
         .cloned()
         .collect()
 }
@@ -317,6 +353,11 @@ impl PushEngine {
         };
         let mut out = Eligible::default();
         let hosts: BTreeSet<&String> = sessions.iter().map(|(h, _)| h).collect();
+        for host in &hosts {
+            if !eligibility.host_settled(host) {
+                out.unsettled.insert((*host).clone());
+            }
+        }
         for (host, tag) in &sessions {
             if eligibility.session_shared(host, tag) {
                 out.shared.insert((host.clone(), tag.clone()));
@@ -336,13 +377,6 @@ impl PushEngine {
             }
         }
         out
-    }
-
-    /// May `device_id` answer the approvals of `tag` on `host` now (asked with
-    /// no lock held)?
-    fn may_answer(&self, host: &str, tag: &str, device_id: &str) -> bool {
-        let eligibility = self.eligibility.lock().unwrap().clone();
-        eligibility.is_some_and(|e| e.may_answer(host, device_id) && e.session_shared(host, tag))
     }
 
     /// Run the engine: watch the broadcast channel, and step every device's
@@ -502,7 +536,13 @@ impl PushEngine {
             .map(|d| (d.prefs.clone(), d.capabilities))
             .unwrap_or_default();
         let waiting = self.waiting(&mut st, now);
-        let reachable = device_waiting(&waiting, caps, device_id, &eligible);
+        let reachable = device_waiting(
+            &waiting,
+            caps,
+            device_id,
+            &eligible,
+            st.schedules.get(device_id),
+        );
         let enabled = enabled_waiting(&reachable, &prefs, now);
         let items = enabled
             .iter()
@@ -527,10 +567,23 @@ impl PushEngine {
     fn detail_for(&self, device_id: &str, item_ref: &str, now: DateTime<Utc>) -> ServerMsg {
         let cfg = (self.config)();
         let sensitive = self.sensitive.lock().unwrap().clone();
+        let eligible = self.eligible_now();
         let found = {
             let mut st = self.state.lock().unwrap();
+            let caps = st
+                .devices
+                .get(device_id)
+                .map(|d| d.capabilities)
+                .unwrap_or_default();
             let waiting = self.waiting(&mut st, now);
-            waiting.iter().find(|w| w.item_ref == item_ref).map(|w| {
+            let schedule = st.schedules.get(device_id);
+            // The same per-device filter as `push_waiting`: an item this device
+            // may not be told about answers like a stale reference.
+            waiting
+                .iter()
+                .filter(|w| eligible.reachable(w, caps, device_id, schedule.is_some_and(|s| s.tracks(&w.key))))
+                .find(|w| w.item_ref == item_ref)
+                .map(|w| {
                 let session = match &w.key {
                     ItemKey::Approval { host, tag } => Some((host.clone(), tag.clone())),
                     _ => None,
@@ -550,7 +603,7 @@ impl PushEngine {
                 text,
                 host: Some(host),
                 tag: session
-                    .filter(|(host, tag)| self.may_answer(host, tag, device_id))
+                    .filter(|(host, tag)| eligible.may_see_tag(host, tag, device_id))
                     .map(|(_, tag)| tag),
             },
             None => ServerMsg::PushDetail {
@@ -936,18 +989,23 @@ impl PushEngine {
                 continue;
             }
             let fresh = !st.schedules.contains_key(&id);
-            let reachable = device_waiting(&waiting, device.capabilities, &id, eligible);
-            let effects = st.schedules.entry(id.clone()).or_default().step_with(
+            let schedule = st.schedules.entry(id.clone()).or_default();
+            let mut reachable =
+                device_waiting(&waiting, device.capabilities, &id, eligible, Some(&*schedule));
+            let effects = schedule.step_full(
                 now,
                 &reachable,
                 &device.prefs,
                 &schedule_cfg,
                 fresh,
                 &|w| eligible.attached(&id, w),
+                &|w| eligible.away(w),
             );
             if effects.is_empty() {
                 continue;
             }
+            // An item whose host is away counts only if it was tracked.
+            reachable.retain(|w| !eligible.away(w) || schedule.tracks(&w.key));
             let enabled = enabled_waiting(&reachable, &device.prefs, now);
             let badge = enabled.len() as u32;
             for effect in effects {

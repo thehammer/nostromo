@@ -9,7 +9,7 @@
 //! quiet hours; the morning and evening summaries; per-kind switches; and
 //! withdrawal when an item leaves the waiting set.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use chrono_tz::Tz;
@@ -25,6 +25,21 @@ const SUMMARY_LATE_LIMIT: Duration = Duration::minutes(10);
 /// A session that asks again this soon after its last audible approval alert to
 /// a device is told silently (passive), in place.
 pub const APPROVAL_REASK_QUIET: Duration = Duration::seconds(120);
+/// How long an approval item whose host is away (uplink dropped, or reconnected
+/// and not yet settled) is kept as it is: no withdrawal, no alert, still in the
+/// badge. Past it the item is withdrawn once, passively. The engine forgets a
+/// disconnected host's items after the same time.
+pub const APPROVAL_AWAY_LIMIT: Duration = Duration::minutes(10);
+/// The relay-traffic ceiling, enforced in one place ([`Budget`]): per approval
+/// session, at most this many passive posts (a silent re-ask, a badge-only
+/// correction) in [`BUDGET_WINDOW`]. Audible alerts are bounded by episode (one
+/// each, never again for the same request) and a withdrawal of a delivered
+/// notification happens at most once per episode, so neither is counted.
+pub const SESSION_PASSIVE_CAP: usize = 4;
+/// The same ceiling for all of one device's approval sessions together.
+pub const DEVICE_PASSIVE_CAP: usize = 24;
+/// The window the caps are counted over.
+pub const BUDGET_WINDOW: Duration = Duration::minutes(10);
 
 #[derive(Debug, Clone, Copy)]
 pub struct ScheduleCfg {
@@ -136,6 +151,45 @@ impl Tracked {
     }
 }
 
+/// A request (an approval item and its start time) this device was already
+/// told about, or had attached cards for.
+#[derive(Debug)]
+struct Episode {
+    start: DateTime<Utc>,
+    /// Since when the item has been absent from what the device may be told.
+    absent_since: Option<DateTime<Utc>>,
+}
+
+/// The passive posts an approval session and the device have cost the relay
+/// lately.
+#[derive(Debug, Default)]
+struct Budget {
+    per_session: BTreeMap<ItemKey, VecDeque<DateTime<Utc>>>,
+    device: VecDeque<DateTime<Utc>>,
+}
+
+impl Budget {
+    /// Spend one passive post on `key`: false (and nothing spent) past a cap.
+    fn spend(&mut self, key: &ItemKey, now: DateTime<Utc>) -> bool {
+        self.device.retain(|at| now - *at < BUDGET_WINDOW);
+        let session = self.per_session.entry(key.clone()).or_default();
+        session.retain(|at| now - *at < BUDGET_WINDOW);
+        if session.len() >= SESSION_PASSIVE_CAP || self.device.len() >= DEVICE_PASSIVE_CAP {
+            return false;
+        }
+        session.push_back(now);
+        self.device.push_back(now);
+        true
+    }
+
+    fn prune(&mut self, now: DateTime<Utc>) {
+        self.per_session.retain(|_, q| {
+            q.retain(|at| now - *at < BUDGET_WINDOW);
+            !q.is_empty()
+        });
+    }
+}
+
 /// One device's schedule.
 #[derive(Debug, Default)]
 pub struct DeviceSchedule {
@@ -144,6 +198,12 @@ pub struct DeviceSchedule {
     last_evening: Option<NaiveDate>,
     /// When each session last had an audible approval alert on this device.
     last_audible: BTreeMap<ItemKey, DateTime<Utc>>,
+    /// The approval requests already notified, by session: the same request is
+    /// never alerted twice, whatever happens to its host's uplink meanwhile.
+    episodes: BTreeMap<ItemKey, Episode>,
+    /// Since when each approval item's host has been away.
+    away_since: BTreeMap<ItemKey, DateTime<Utc>>,
+    budget: Budget,
 }
 
 impl DeviceSchedule {
@@ -179,17 +239,72 @@ impl DeviceSchedule {
         baseline: bool,
         attached: &dyn Fn(&Waiting) -> bool,
     ) -> Vec<Effect> {
+        self.step_full(now, waiting, prefs, cfg, baseline, attached, &|_| false)
+    }
+
+    /// [`Self::step_with`], where `away(item)` says an approval item's host is
+    /// away (its uplink dropped, or it reconnected and has not yet republished):
+    /// whether the device may be told about it is then unknown, not no. A tracked
+    /// item is kept exactly as it is for [`APPROVAL_AWAY_LIMIT`] (nothing sent,
+    /// nothing withdrawn); an untracked one is ignored until its host settles.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_full(
+        &mut self,
+        now: DateTime<Utc>,
+        waiting: &[Waiting],
+        prefs: &PushPrefs,
+        cfg: &ScheduleCfg,
+        baseline: bool,
+        attached: &dyn Fn(&Waiting) -> bool,
+        away: &dyn Fn(&Waiting) -> bool,
+    ) -> Vec<Effect> {
         let mut fx = Vec::new();
         self.last_audible
             .retain(|_, at| now - *at < APPROVAL_REASK_QUIET);
-        let live: Vec<&Waiting> = waiting.iter().filter(|w| !expired(w, now)).collect();
-        let present: BTreeSet<&ItemKey> = live.iter().map(|w| &w.key).collect();
+        let live_all: Vec<&Waiting> = waiting.iter().filter(|w| !expired(w, now)).collect();
+        self.note_presence(now, &live_all);
+
+        // Approval items whose host is away: kept while tracked and not away for
+        // too long; otherwise treated as absent.
+        let mut held: BTreeSet<ItemKey> = BTreeSet::new();
+        let mut live: Vec<&Waiting> = Vec::new();
+        for w in &live_all {
+            if !away(w) {
+                self.away_since.remove(&w.key);
+                live.push(w);
+                continue;
+            }
+            let since = *self.away_since.entry(w.key.clone()).or_insert(now);
+            if self.items.contains_key(&w.key) && now - since < APPROVAL_AWAY_LIMIT {
+                held.insert(w.key.clone());
+            }
+        }
+        self.away_since
+            .retain(|k, _| live_all.iter().any(|w| w.key == *k && away(w)));
+        let present: BTreeSet<&ItemKey> = live
+            .iter()
+            .map(|w| &w.key)
+            .chain(held.iter())
+            .collect();
+        // A request with a new start is a new episode, however quickly it
+        // replaced the old one.
+        let replaced: BTreeSet<&ItemKey> = live
+            .iter()
+            .filter(|w| {
+                matches!(w.detail, Detail::Approval { .. })
+                    && self
+                        .items
+                        .get(&w.key)
+                        .is_some_and(|t| t.item.start != w.start)
+            })
+            .map(|w| &w.key)
+            .collect();
 
         // 1. Items that left the waiting set.
         let gone: Vec<ItemKey> = self
             .items
             .keys()
-            .filter(|k| !present.contains(k))
+            .filter(|k| !present.contains(k) || replaced.contains(k))
             .cloned()
             .collect();
         for key in gone {
@@ -222,7 +337,12 @@ impl DeviceSchedule {
             match self.items.get_mut(&w.key) {
                 Some(t) => t.item = (*w).clone(),
                 None => {
-                    let status = if baseline || w.preexisting || w.is_count_only() {
+                    let known_episode = self
+                        .episodes
+                        .get(&w.key)
+                        .is_some_and(|e| Some(e.start) == w.start);
+                    let status = if baseline || w.preexisting || w.is_count_only() || known_episode
+                    {
                         Status::Counted
                     } else {
                         Status::Pending
@@ -247,7 +367,12 @@ impl DeviceSchedule {
         let due: Vec<ItemKey> = self
             .items
             .iter()
-            .filter(|(_, t)| t.status == Status::Pending && enabled(t) && t.due_at(cfg) <= now)
+            .filter(|(k, t)| {
+                t.status == Status::Pending
+                    && enabled(t)
+                    && !held.contains(*k)
+                    && t.due_at(cfg) <= now
+            })
             .map(|(k, _)| k.clone())
             .collect();
         if quiet {
@@ -334,7 +459,43 @@ impl DeviceSchedule {
                 });
             }
         }
-        fx
+        self.cap(now, fx)
+    }
+
+    /// Is `key` tracked (a held item still counts in the badge)?
+    pub fn tracks(&self, key: &ItemKey) -> bool {
+        self.items.contains_key(key)
+    }
+
+    /// Forget episodes whose item has been absent for [`APPROVAL_AWAY_LIMIT`].
+    fn note_presence(&mut self, now: DateTime<Utc>, live: &[&Waiting]) {
+        self.episodes.retain(|k, e| {
+            if live.iter().any(|w| w.key == *k) {
+                e.absent_since = None;
+                return true;
+            }
+            let since = *e.absent_since.get_or_insert(now);
+            now - since < APPROVAL_AWAY_LIMIT
+        });
+        self.budget.prune(now);
+    }
+
+    /// The one place relay traffic for approvals is bounded: a passive post
+    /// (a silent re-ask, a badge-only correction) past [`SESSION_PASSIVE_CAP`]
+    /// for its session, or [`DEVICE_PASSIVE_CAP`] for the device, in
+    /// [`BUDGET_WINDOW`], is dropped. Whatever the cause (an eligibility that
+    /// flaps, a host that reconnects), no storm.
+    fn cap(&mut self, now: DateTime<Utc>, fx: Vec<Effect>) -> Vec<Effect> {
+        fx.into_iter()
+            .filter(|e| match e {
+                Effect::PassiveAlert(w) if w.is_approval() => self.budget.spend(&w.key, now),
+                Effect::Withdraw {
+                    item,
+                    had_notification: false,
+                } if item.is_approval() => self.budget.spend(&item.key, now),
+                _ => true,
+            })
+            .collect()
     }
 
     fn notify(&mut self, key: &ItemKey, fx: &mut Vec<Effect>) {
@@ -363,6 +524,13 @@ impl DeviceSchedule {
             fx.push(Effect::Alert(t.item.clone()));
             return;
         }
+        self.episodes.insert(
+            key.clone(),
+            Episode {
+                start: t.start(),
+                absent_since: None,
+            },
+        );
         if attached(&t.item) {
             t.status = Status::Counted;
             fx.push(Effect::Suppressed(t.item.clone()));

@@ -1370,6 +1370,11 @@ impl Router {
             .is_some_and(|o| o.host == host && o.verb == Verb::SessionAttach)
     }
 
+    /// `host` has published its focus set since it (re)connected.
+    pub fn has_published(&self, host: &str) -> bool {
+        self.inner.lock().unwrap().published.contains_key(host)
+    }
+
     /// Does `host` publish `tag` under its real name right now? The rule a card
     /// is delivered by (see [`Self::accept_routed_reply_for`]); the push engine
     /// asks it before it tells a device about the session's approvals.
