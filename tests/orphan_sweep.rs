@@ -109,6 +109,7 @@ impl Proc {
             started_at: now(),
             marker: "test-boot".into(),
             program: self.script.to_string_lossy().into_owned(),
+            run: false,
         }
     }
 }
@@ -434,6 +435,7 @@ fn a_record_of_a_process_that_no_longer_exists_is_dropped_without_a_signal() {
             started_at: now(),
             marker: "m".into(),
             program: "/bin/sh".into(),
+            run: false,
         }],
     );
 
@@ -463,6 +465,7 @@ fn records_naming_pid_zero_or_one_are_dropped_and_do_not_stop_the_rest_from_bein
         started_at: now(),
         marker: "m".into(),
         program: "/sbin/init".into(),
+        run: false,
     };
     write(&ledger, dead_pid(), vec![bogus(1), bogus(0), cli.record()]);
 
@@ -691,6 +694,7 @@ fn a_ledger_file_that_was_written_reads_back_the_same_and_its_directory_is_creat
             started_at: 1_700_000_000,
             marker: "boot-1".into(),
             program: "/bin/sh".into(),
+            run: false,
         }],
     };
 

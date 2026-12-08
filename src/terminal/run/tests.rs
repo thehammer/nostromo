@@ -1506,10 +1506,12 @@ fn shutdown_leaves_no_run_process_alive_even_one_that_ignores_hangups() {
     let pids = [pid_from(&polite).unwrap(), pid_from(&stubborn).unwrap()];
     assert!(pids.iter().all(|p| alive(*p)));
     rig.mgr.shutdown();
-    // `shutdown` returns once the shells are reaped and the group SIGKILL is
-    // delivered. An orphaned grandchild's SIGKILL takes effect when the kernel
+    // `shutdown` returns once the shells are reaped (or after giving up 2 s
+    // past the SIGKILL) and the group SIGKILL is delivered. An orphaned grandchild's SIGKILL takes effect when the kernel
     // next schedules it, which on a starved runner can be after the shell was
-    // reaped: poll until it is gone (a zombie counts as gone), no fixed sleep.
+    // reaped: poll until it is gone, no fixed sleep (`alive` counts a zombie as gone on
+    // Linux only, where `/proc` says so; elsewhere it probes with signal 0, which
+    // a zombie still answers).
     let deadline = Instant::now() + Duration::from_secs(10);
     for pid in pids {
         while alive(pid) {

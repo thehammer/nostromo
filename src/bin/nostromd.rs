@@ -116,11 +116,21 @@ async fn main() -> Result<()> {
     // running when it died without cleaning up. Runs before this daemon spawns
     // anything, and only touches processes the ledger proves are the same ones.
     {
-        let ledger_path = nostromo::ipc::orphans::ledger_path_beside(
-            &nostromo::ipc::session_manager::default_store_path(),
-        );
+        let store = nostromo::ipc::session_manager::default_store_path();
+        let ledger_path = nostromo::ipc::orphans::ledger_path_beside(&store);
+        let run_ledger_path = nostromo::ipc::orphans::run_ledger_path_beside(&store);
         let swept = tokio::task::spawn_blocking(move || {
-            nostromo::ipc::orphans::sweep(&ledger_path, nostromo::ipc::orphans::SHUTDOWN_GRACE)
+            // Run Command's shells too: a run that prints nothing outlives a
+            // daemon that was killed.
+            let runs = nostromo::ipc::orphans::sweep(
+                &run_ledger_path,
+                nostromo::ipc::orphans::SHUTDOWN_GRACE,
+            );
+            let mut sessions =
+                nostromo::ipc::orphans::sweep(&ledger_path, nostromo::ipc::orphans::SHUTDOWN_GRACE);
+            sessions.terminated.extend(runs.terminated);
+            sessions.dropped += runs.dropped;
+            sessions
         })
         .await;
         match swept {
@@ -274,6 +284,11 @@ async fn main() -> Result<()> {
             &config.terminal,
         ));
         terminals.reconcile();
+        terminals.set_run_ledger(Arc::new(nostromo::ipc::orphans::ChildLedger::new(
+            nostromo::ipc::orphans::run_ledger_path_beside(
+                &nostromo::ipc::session_manager::default_store_path(),
+            ),
+        )));
         // The offer registry hears each session's own stdout (see
         // `nostromo::terminal::offers`) and sweeps what has run out.
         let offers = terminals.offers();
@@ -1232,7 +1247,8 @@ async fn main() -> Result<()> {
 
     // Kill all child processes cleanly before exiting.
     {
-        let mut mgr = session_mgr.lock().unwrap();
+        // A poisoned lock is recovered: nothing may stop the runs below from ending.
+        let mut mgr = session_mgr.lock().unwrap_or_else(|e| e.into_inner());
         // First, tell every agent with a permission request pending that it was
         // not approved (and give it a moment to hear it).
         let started = std::time::Instant::now();
@@ -1246,7 +1262,7 @@ async fn main() -> Result<()> {
     }
     // Every terminal's shell ends with the daemon; the records stay, so the
     // next daemon shows them ended (`daemon_stopped`).
-    terminals.lock().unwrap().shutdown();
+    nostromo::terminal::TerminalManager::shutdown_shared(&terminals);
 
     // `server` drop impl removes the socket file.
     drop(server);

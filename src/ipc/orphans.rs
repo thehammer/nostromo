@@ -12,6 +12,14 @@
 //! it did (within [`START_TIME_TOLERANCE_SECS`]) and its command line still
 //! names the recorded program. Anything else is dropped without a signal.
 //! Command text is never logged, only pids and group ids.
+//!
+//! Run Command's shells are ledgered too, in their own file ([`run_ledger_path_beside`])
+//! so the CLIs' clean-exit `clear` never touches them. A run's record names
+//! the group it leads and when it started, and says it is a run
+//! ([`ChildRecord::run`]); it carries no command, argument, directory or output.
+//! The sweep ends a leftover run's group with SIGHUP, then SIGKILL after the
+//! grace (what Run Command's own shutdown does). See [`verified_run`] for how a
+//! run's identity is established, also when its leader is already gone.
 
 use std::collections::HashSet;
 use std::io::Write as _;
@@ -22,7 +30,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// Whether every session's CLI leads its own process group, so a group signal
 /// reaches the background servers and subagents it started. One switch, so the
@@ -65,7 +73,13 @@ pub struct ChildRecord {
     /// The daemon boot that spawned it.
     pub marker: String,
     /// The program that was executed (its command line must still contain it).
+    /// Empty for a run: a run's shell may `exec` its command, so nothing about
+    /// its command line is checked, or recorded.
     pub program: String,
+    /// A Run Command shell, not a CLI: the sweep ends it with SIGHUP and
+    /// verifies it by [`verified_run`].
+    #[serde(default)]
+    pub run: bool,
 }
 
 /// The file's content.
@@ -85,6 +99,11 @@ pub struct LedgerFile {
 /// Where the ledger sits beside a session id store.
 pub fn ledger_path_beside(store_path: &Path) -> PathBuf {
     store_path.with_file_name("child-processes.json")
+}
+
+/// Where Run Command's ledger sits beside a session id store.
+pub fn run_ledger_path_beside(store_path: &Path) -> PathBuf {
+    store_path.with_file_name("run-processes.json")
 }
 
 /// The lock file that serialises ledger writers: a sibling of the ledger, never
@@ -147,7 +166,27 @@ impl ChildLedger {
             started_at: unix_now(),
             marker: self.marker.clone(),
             program: program.to_string_lossy().into_owned(),
+            run: false,
         };
+        self.insert(record);
+    }
+
+    /// Record a freshly spawned Run Command shell, which leads its own group
+    /// (`pid` is the group id). Nothing of the command is recorded.
+    pub fn record_run(&self, pid: u32) {
+        self.insert(ChildRecord {
+            pid,
+            pgid: pid,
+            own_group: true,
+            started_at: unix_now(),
+            marker: self.marker.clone(),
+            program: String::new(),
+            run: true,
+        });
+    }
+
+    fn insert(&self, record: ChildRecord) {
+        let pid = record.pid;
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries.retain(|r| r.pid != pid);
         entries.push(record);
@@ -367,10 +406,27 @@ fn current_pgid_of(pid: u32) -> Option<u32> {
 /// gone (as judged by `gone`, polled), then SIGKILL the ones still there.
 /// `reap` is called on every poll so the caller can `try_wait` its children.
 /// Returns the targets that needed SIGKILL.
-pub fn terminate(targets: &[Target], grace: Duration, mut reap: impl FnMut()) -> Vec<Target> {
-    for t in targets {
-        t.signal(libc::SIGTERM);
-    }
+pub fn terminate(targets: &[Target], grace: Duration, reap: impl FnMut()) -> Vec<Target> {
+    let signalled: Vec<(Target, libc::c_int)> =
+        targets.iter().map(|t| (*t, libc::SIGTERM)).collect();
+    terminate_with(&signalled, grace, reap)
+}
+
+/// [`terminate`] with the first signal chosen per target (Run Command's
+/// shells get SIGHUP, as at its own shutdown).
+pub fn terminate_with(
+    targets: &[(Target, libc::c_int)],
+    grace: Duration,
+    mut reap: impl FnMut(),
+) -> Vec<Target> {
+    let targets: Vec<Target> = targets
+        .iter()
+        .map(|(t, sig)| {
+            t.signal(*sig);
+            *t
+        })
+        .collect();
+    let targets = targets.as_slice();
     let deadline = std::time::Instant::now() + grace;
     loop {
         reap();
@@ -437,10 +493,37 @@ pub fn sweep(path: &Path, grace: Duration) -> SweepReport {
         return report;
     }
 
-    let mut targets = Vec::new();
+    let mut targets: Vec<(Target, libc::c_int)> = Vec::new();
     let mut seen = HashSet::new();
     for rec in &file.children {
         if !seen.insert(rec.pid) {
+            continue;
+        }
+        if rec.run {
+            match verified_run(rec) {
+                RunVerdict::Kill(t) => {
+                    info!(
+                        pid = rec.pid,
+                        pgid = rec.pgid,
+                        "orphan sweep: ending a leftover run"
+                    );
+                    report.terminated.push(rec.pid);
+                    targets.push((t, libc::SIGHUP));
+                }
+                RunVerdict::Gone => {
+                    debug!(pid = rec.pid, "orphan sweep: a run's group is gone, dropped");
+                    report.dropped += 1;
+                }
+                RunVerdict::Refused(why) => {
+                    info!(
+                        pid = rec.pid,
+                        pgid = rec.pgid,
+                        reason = why,
+                        "orphan sweep: a run's record does not match its group, dropped without a signal"
+                    );
+                    report.dropped += 1;
+                }
+            }
             continue;
         }
         match verified_target(rec) {
@@ -451,7 +534,7 @@ pub fn sweep(path: &Path, grace: Duration) -> SweepReport {
                     "orphan sweep: stopping a leftover session process"
                 );
                 report.terminated.push(rec.pid);
-                targets.push(t);
+                targets.push((t, libc::SIGTERM));
             }
             None => {
                 info!(
@@ -463,7 +546,7 @@ pub fn sweep(path: &Path, grace: Duration) -> SweepReport {
         }
     }
     if !targets.is_empty() {
-        let killed = terminate(&targets, grace, || {});
+        let killed = terminate_with(&targets, grace, || {});
         for t in killed {
             match t {
                 Target::Group(g) => info!(pgid = g, "orphan sweep: SIGKILL after grace"),
@@ -495,6 +578,66 @@ fn verified_target(rec: &ChildRecord) -> Option<Target> {
     } else {
         Target::Pid(rec.pid)
     })
+}
+
+/// What the sweep concluded about a run's record.
+#[derive(Debug, PartialEq, Eq)]
+enum RunVerdict {
+    /// The group is the run's: end it.
+    Kill(Target),
+    /// Nothing of the group is left.
+    Gone,
+    /// Something is there but it cannot be shown to be the run's: left alone.
+    Refused(&'static str),
+}
+
+/// How a run's group is shown to be the recorded one. A run's shell leads its
+/// own group, so the group id is the shell's pid.
+///
+/// * **Leader alive**: it must still lead that group and have started when the
+///   record says (within [`START_TIME_TOLERANCE_SECS`]). A recycled pid fails
+///   the start time. Its command line is not looked at: the shell may have
+///   `exec`ed the command.
+/// * **Leader gone, group still has members** (a quiet grandchild): the kernel
+///   does not hand a pid out again while a group of that id exists, so the id
+///   still names the run's group unless the run's group emptied, the pid
+///   wrapped, and a new leader's group lost its leader too. To rule out old
+///   groups, every member must be listed and none may have started before the
+///   record (a run's members are its shell's descendants). When `ps` cannot
+///   list them, or one predates the record, nothing is signalled.
+/// * **Nothing there**: dropped.
+fn verified_run(rec: &ChildRecord) -> RunVerdict {
+    if rec.pid <= 1 || rec.pgid != rec.pid {
+        return RunVerdict::Refused("malformed record");
+    }
+    let leader_alive = Target::Pid(rec.pid).exists();
+    if leader_alive {
+        let Some(info) = process_info(rec.pid) else {
+            return RunVerdict::Refused("leader unreadable");
+        };
+        if current_pgid_of(rec.pid) != Some(rec.pgid) || !same_start(rec.started_at, info.elapsed_secs)
+        {
+            return RunVerdict::Refused("pid recycled");
+        }
+        return RunVerdict::Kill(Target::Group(rec.pgid));
+    }
+    if !Target::Group(rec.pgid).exists() {
+        return RunVerdict::Gone;
+    }
+    let Some(members) = group_member_elapsed(rec.pgid) else {
+        return RunVerdict::Refused("group members unreadable");
+    };
+    if members.is_empty() {
+        return RunVerdict::Refused("group members unreadable");
+    }
+    let now = unix_now();
+    let predates = members
+        .iter()
+        .any(|e| now.saturating_sub(*e) + START_TIME_TOLERANCE_SECS < rec.started_at);
+    if predates {
+        return RunVerdict::Refused("group member older than the run");
+    }
+    RunVerdict::Kill(Target::Group(rec.pgid))
 }
 
 fn same_start(recorded: u64, elapsed: u64) -> bool {
@@ -553,6 +696,35 @@ fn process_info(pid: u32) -> Option<ProcessInfo> {
         return None;
     }
     parse_ps_line(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Elapsed seconds of every process in group `pgid`, from `ps`. `None` when
+/// `ps` cannot say.
+fn group_member_elapsed(pgid: u32) -> Option<Vec<u64>> {
+    let ps = ["/bin/ps", "/usr/bin/ps"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())?;
+    let out = Command::new(ps)
+        .args(["-A", "-o", "pgid=", "-o", "etime="])
+        .env("LC_ALL", "C")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(parse_group_elapsed(&String::from_utf8_lossy(&out.stdout), pgid))
+}
+
+fn parse_group_elapsed(listing: &str, pgid: u32) -> Vec<u64> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let g: u32 = words.next()?.parse().ok()?;
+            let elapsed = parse_etime(words.next()?)?;
+            (g == pgid).then_some(elapsed)
+        })
+        .collect()
 }
 
 fn parse_ps_line(line: &str) -> Option<ProcessInfo> {

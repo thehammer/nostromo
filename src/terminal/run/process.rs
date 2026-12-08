@@ -7,9 +7,9 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use crate::ipc::orphans::Target;
+use crate::ipc::orphans::{ChildLedger, Target};
 use crate::terminal::session::{SignalOps, SCRUBBED_ENV};
 
 /// A run's process, as the threads that watch it share it.
@@ -23,17 +23,25 @@ pub(super) struct Proc {
     ops: SignalOps,
     signal_lock: Mutex<()>,
     reaped: AtomicBool,
+    /// The orphan ledger this shell's group is in until it is reaped.
+    ledger: Option<Arc<ChildLedger>>,
     /// Wakes the run's ticker (stop requested, run over).
     wake: Sender<()>,
 }
 
 impl Proc {
-    fn new(pid: u32, ops: SignalOps, wake: Sender<()>) -> Self {
+    fn new(
+        pid: u32,
+        ops: SignalOps,
+        wake: Sender<()>,
+        ledger: Option<Arc<ChildLedger>>,
+    ) -> Self {
         Self {
             pid,
             ops,
             signal_lock: Mutex::new(()),
             reaped: AtomicBool::new(false),
+            ledger,
             wake,
         }
     }
@@ -69,8 +77,18 @@ impl Proc {
         // The shell is a zombie, not reaped: its pid and group are still ours.
         self.signal_locked(libc::SIGKILL);
         let status = child.wait();
+        self.leave_ledger();
         self.reaped.store(true, Ordering::SeqCst);
         status.ok().and_then(|s| s.code())
+    }
+
+    /// Take the run out of the orphan ledger: its shell is reaped and its group
+    /// was just sent SIGKILL. Done before `reaped` is set, so a shutdown that
+    /// sees every run reaped sees the ledger without them.
+    pub fn leave_ledger(&self) {
+        if let Some(ledger) = &self.ledger {
+            ledger.forget(self.pid);
+        }
     }
 }
 
@@ -89,6 +107,7 @@ pub(super) fn spawn(
     cwd: &Path,
     ops: SignalOps,
     wake: Sender<()>,
+    ledger: Option<Arc<ChildLedger>>,
 ) -> io::Result<Spawned> {
     let (reader, writer) = io::pipe()?;
     // Our end never blocks: the reader polls it, so it can let go of the pipe
@@ -114,8 +133,14 @@ pub(super) fn spawn(
     // once the shell and everything that inherited the pipe is gone.
     drop(cmd);
     let pid = child.id();
+    // Ledgered right here, by the caller's lock (the one that registers the
+    // run): a daemon killed after this line leaves a record for the next start
+    // to sweep. The window before it is the fork-to-fsync gap, milliseconds.
+    if let Some(ledger) = &ledger {
+        ledger.record_run(pid);
+    }
     Ok(Spawned {
-        proc: Proc::new(pid, ops, wake),
+        proc: Proc::new(pid, ops, wake, ledger),
         child,
         reader,
     })
