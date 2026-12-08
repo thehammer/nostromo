@@ -1642,7 +1642,7 @@ mod tests {
             // The attach did not ask for cards.
             (false, Some("d1"), true, true, card("ls"), false),
             (false, Some("d1"), true, true, gate.clone(), false),
-            // The device holds no Act now (a watch-tier token, a pending raise).
+            // The device holds no Act now (a View-tier token (wire value `watch`), a pending raise).
             (true, Some("d1"), false, true, card("ls"), false),
             (true, Some("d1"), false, true, gate.clone(), false),
             // The host does not accept it.

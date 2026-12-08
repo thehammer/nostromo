@@ -297,8 +297,10 @@ fn stdin_frames(fake_dir: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// Everything the fake CLI read on stdin as user messages' text, in order.
-fn user_texts(fake_dir: &Path) -> Vec<String> {
+/// Everything the fake CLI read on stdin as user messages' text, in order,
+/// exactly as written: a device's message has the daemon's `<nostromo-note>`
+/// (the "Sent from" line) in front of it.
+fn raw_user_texts(fake_dir: &Path) -> Vec<String> {
     stdin_frames(fake_dir)
         .into_iter()
         .filter(|f| f["type"] == "user")
@@ -308,6 +310,14 @@ fn user_texts(fake_dir: &Path) -> Vec<String> {
                 .unwrap_or_else(|| panic!("a user frame that is not plain text: {f}"))
                 .to_string()
         })
+        .collect()
+}
+
+/// [`raw_user_texts`] with the daemon's note removed: what the sender typed.
+fn user_texts(fake_dir: &Path) -> Vec<String> {
+    raw_user_texts(fake_dir)
+        .iter()
+        .map(|t| nostromo::ipc::stream_json::strip_nostromo_note(t).to_string())
         .collect()
 }
 
@@ -1486,6 +1496,12 @@ async fn an_accepted_act_device_sends_and_the_session_gets_it_labelled() {
     })
     .await;
     assert_eq!(user_texts(&fake), [text]);
+    // The agent is told which device sent it: the line, then the text.
+    assert_eq!(
+        raw_user_texts(&fake),
+        [format!("<nostromo-note>Sent from iPhone \"Rivera iPhone\" (a paired device). It has a small screen and no Mac-only controls.</nostromo-note>\n\n{text}")],
+        "the daemon's note names the phone"
+    );
 
     // Whoever watches the transcript sees the turn labelled with the phone.
     let turn = next_started(&mut local).await;

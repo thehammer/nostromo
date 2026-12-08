@@ -1157,13 +1157,22 @@ fn a_send_the_session_cannot_take_is_refused_session_ended_after_received() {
 
 // ── what becomes of a message ────────────────────────────────────────────────
 
-fn written_texts(stdin: &Path) -> Vec<String> {
+/// The user frames the session has read, exactly as written.
+fn written_frames(stdin: &Path) -> Vec<String> {
     std::fs::read_to_string(stdin)
         .unwrap_or_default()
         .lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .filter(|f| f["type"] == "user")
         .filter_map(|f| f["message"]["content"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// What the device wrote: the frames without the daemon's note in front.
+fn written_texts(stdin: &Path) -> Vec<String> {
+    written_frames(stdin)
+        .iter()
+        .map(|f| crate::ipc::stream_json::strip_nostromo_note(f).to_owned())
         .collect()
 }
 
@@ -1192,6 +1201,28 @@ async fn a_message_to_an_idle_session_is_answered_received_then_delivered() {
         written_texts(&r.session_stdin) == ["hello from the phone"]
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_message_reaches_the_session_with_a_line_saying_which_device_sent_it() {
+    let r = session_rig();
+    let d = r.send(1, "hello from the phone");
+
+    r.go(&d);
+
+    eventually("the session to read the message", || {
+        !written_frames(&r.session_stdin).is_empty()
+    })
+    .await;
+    assert_eq!(
+        written_frames(&r.session_stdin),
+        [
+            "<nostromo-note>Sent from iPhone \"Hammer's iPhone\" (a paired device). \
+             It has a small screen and no Mac-only controls.</nostromo-note>\n\nhello from the phone"
+                .to_string()
+        ],
+        "the name and kind are the Mac's record of the device, not the frame's"
+    );
 }
 
 #[tokio::test]

@@ -128,6 +128,24 @@ host. A concurrent Mac draft is untouched.
   `sent_from: {device_name, device_kind}` (set from the queue entry the daemon wrote when its echo binds, never read
   from text), and the notes ledger records a `sent_from_device` note so a transcript rebuilt from the CLI's JSONL
   labels that turn again (it is never shown as a block).
+* **What the agent is told.** The frame written for a device's message carries one line first in its
+  `<nostromo-note>` block (before the model-switch note and the tracker's changes):
+
+  ```
+  Sent from iPhone "Hammer's iPhone" (a paired device). It has a small screen and no Mac-only controls.
+  ```
+
+  `iPhone` / `iPad` is the kind pairing recorded (a kind with no label is left out: `Sent from "<name>" (a paired
+  device).`); with no name the line is `Sent from iPhone (a paired device).` / `Sent from a paired device.`, each
+  followed by the second sentence. The name is the one the host knows the device by, with control, bidi and invisible
+  characters removed or shown as `⟨U+202E⟩`, `<nostromo-note` neutralised, angle brackets, backticks and double
+  quotes turned into apostrophes, and at most 64 characters (`…` when cut). The line is built from the queue entry's
+  own kind when the message is written, so it travels with a queued message, is in the held frame a sign-in resend
+  writes again (once), and marks a card answer sent as a message. Messages typed at the Mac, injected notices and
+  the tracker and model-switch notes carry no such line: no line means "not from a device". Because a device entry
+  never merges, no merged frame carries one. The line is information only: no permission, gate or tool decision
+  reads it, the stored transcript and every client strip the whole note block, and text inside a message that looks
+  like the block or the sentence stays message text. It does not say which device answered a permission prompt.
 * **Take back.** The Mac may take a device entry back or remove it, like a typed one; the device is told
   `taken_back`. App-composed entries still cannot be.
 * **Never merged.** Merging needs `typed` entries only, so a device entry is always its own frame and its own turn.

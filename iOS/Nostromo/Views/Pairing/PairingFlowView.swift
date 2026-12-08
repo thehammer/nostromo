@@ -52,7 +52,8 @@ struct PairingFlowView: View {
                 PairWithNostromoView(onScan: { screen = .scanner },
                                      onEnterCode: { screen = .entry },
                                      onDigit: { digit in code = digit; screen = .entry },
-                                     onUseLegacy: { session.setTransport(.legacyTCP) })
+                                     onUseLegacy: { session.setTransport(.legacyTCP) },
+                                     notice: session.forgottenNotice)
             case .scanner:
                 QRScannerView(onLink: { link in
                     address = link.host

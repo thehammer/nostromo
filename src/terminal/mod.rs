@@ -548,6 +548,19 @@ impl TerminalManager {
         self.follow.clone()
     }
 
+    /// Register every Run Command shell in the orphan `ledger` (see
+    /// [`run::RunManager::set_ledger`]). Call at daemon start.
+    pub fn set_run_ledger(&self, ledger: Arc<crate::ipc::orphans::ChildLedger>) {
+        self.runs.set_ledger(ledger);
+    }
+
+    /// Daemon shutdown through the shared handle: ends every shell and run.
+    /// A poisoned lock (a thread panicked holding it) is recovered, so a panic
+    /// elsewhere cannot leave runs alive past the daemon.
+    pub fn shutdown_shared(this: &Mutex<TerminalManager>) {
+        this.lock().unwrap_or_else(|e| e.into_inner()).shutdown();
+    }
+
     pub(crate) fn set_follow(&mut self, follow: Arc<follow::FollowManager>) {
         self.follow = Some(follow);
     }

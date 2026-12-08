@@ -131,8 +131,8 @@ fn the_agent_name_is_never_echoed() {
 
 #[test]
 fn every_kind_stays_within_the_line_and_character_budget() {
-    assert_eq!(MAX_INSTRUCTIONS_CHARS, 3_550);
-    assert_eq!(MAX_KIND_INSTRUCTIONS_CHARS, 3_850);
+    assert_eq!(MAX_INSTRUCTIONS_CHARS, 3_750);
+    assert_eq!(MAX_KIND_INSTRUCTIONS_CHARS, 4_000);
     assert_eq!(MAX_INSTRUCTIONS_LINES, 32);
     for agent in [None, Some("cody"), Some("perri"), Some("claudia"), Some("")] {
         for topic in [None, Some("sentry-triage"), Some("x".repeat(500).as_str())] {

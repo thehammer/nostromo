@@ -5,7 +5,8 @@
 // Every row carries its Mac's name only when the list holds rows from more than one Mac, or while
 // the scope is a group of Macs (All, Work, Personal). It is
 // read-only: no cancel, retry, answer or approve control (B10). A work host's row is a fixed phrase;
-// tapping it opens a card that says where the details are. A satellite's held decision is a row that
+// tapping it opens a card that says where the details are. No Mac's sessions are listed here (the
+// Sessions tab lists them). A satellite's held decision is a row that
 // says to answer it on the Mac. An approval row (the primary's too) names its focus and opens that
 // focus's chat (work host: the card); the phone still answers nothing. A Mac that is not connected shows its last-known rows
 // dimmed, with when it was last seen.
@@ -17,9 +18,8 @@ struct MergedQueueList: View {
     @EnvironmentObject var store: DaemonStore
 
     var body: some View {
-        // The phone's own Sessions tab shows the primary's sessions; this list adds every job and
-        // the other Macs' sessions.
-        let rows = store.mergedQueue(primaryName: HostNames.primary).filter { $0.kind == .job || $0.kind == .approval || $0.host != nil }
+        // Sessions of every Mac are the Sessions tab's; this list is jobs, approvals and decisions.
+        let rows = TabBadges.queueTabRows(store.mergedQueue(primaryName: HostNames.primary))
         content(rows)
             .safeAreaInset(edge: .top, spacing: 0) { HostScopePicker() }
     }
@@ -56,7 +56,7 @@ struct MergedQueueList: View {
         if row.isMetadataOnly, let host = row.host {
             NavigationLink { WorkHostCardView(row: row, host: host) } label: { label(row) }
         } else if let job = row.job {
-            NavigationLink { MotherJobDetailView(job: job) } label: { label(row) }
+            NavigationLink { MotherJobDetailView(job: job, host: row.host) } label: { label(row) }
         } else if row.kind == .approval, let tag = row.tag {
             if let host = row.host {
                 NavigationLink { HostedChatView(host: host, tag: tag, label: row.text) } label: { label(row) }

@@ -349,7 +349,8 @@ final class ApprovalCardControlsTests: XCTestCase {
                           nowMs: UInt64? = nil, canAnswer: Bool = true,
                           readOnly: Bool = false) -> ApprovalCardControls {
         var gate = ReadToEndGate()
-        gate.cardAppeared(digest: model.localDigest, at: t0)
+        // The card has been on screen for a while: the appearance guard (always on) is not what these test.
+        gate.cardAppeared(digest: model.localDigest, at: t0 - .seconds(5))
         var now = t0
         if let seconds {
             gate.endBecameVisible(digest: model.localDigest, at: t0)

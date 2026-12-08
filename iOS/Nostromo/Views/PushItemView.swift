@@ -62,12 +62,12 @@ struct PushItemView: View {
         case .mother:
             Section("Mother") {
                 Text("A job is waiting on an answer.")
-                Text("Answer it on your Mac.").foregroundStyle(.secondary)
+                Text(ReasonPhrases.answerOn(host: payload.host, primaryAddress: ConnectionSettings.lastAddress)).foregroundStyle(.secondary)
             }
         case .decision:
             Section("Decision") {
                 Text("An agent is waiting on a decision.")
-                Text("Answer it on your Mac.").font(.headline)
+                Text(ReasonPhrases.answerOn(host: payload.host, primaryAddress: ConnectionSettings.lastAddress)).font(.headline)
             }
         case .review:
             Section("Review") {

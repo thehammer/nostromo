@@ -29,14 +29,14 @@ final class MergedQueueAnswerHereTests: XCTestCase {
         XCTAssertEqual(row.footnote, "Answer it on your Mac")
     }
 
-    func testAnApprovalRowWhoseFocusIsNotAnswerableSaysAnswerItOnYourMac() throws {
+    func testAnApprovalRowWhoseFocusIsNotAnswerableNamesItsPersonalHost() throws {
         let absent = try XCTUnwrap(approvalRows(egress: ["kobe": .personal], answerHere: []).first)
         let otherFocus = try XCTUnwrap(approvalRows(egress: ["kobe": .personal], answerHere: ["kobe|cody-2"]).first)
         let otherHost = try XCTUnwrap(approvalRows(egress: ["kobe": .personal], answerHere: ["studio|cody-1"]).first)
 
-        XCTAssertEqual(absent.footnote, "Answer it on your Mac")
-        XCTAssertEqual(otherFocus.footnote, "Answer it on your Mac")
-        XCTAssertEqual(otherHost.footnote, "Answer it on your Mac")
+        XCTAssertEqual(absent.footnote, ReasonPhrases.answerOn(host: "kobe"))
+        XCTAssertEqual(otherFocus.footnote, ReasonPhrases.answerOn(host: "kobe"))
+        XCTAssertEqual(otherHost.footnote, ReasonPhrases.answerOn(host: "kobe"))
     }
 
     func testAnUnknownHostIsTreatedAsWorkAndNeverSaysAnswerItHere() throws {

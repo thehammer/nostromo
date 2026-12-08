@@ -66,10 +66,12 @@ final class WebSocketClientTests: XCTestCase {
 
     private func makeClient(port: UInt16, host: String = "127.0.0.1",
                             probe: FakeLocalNetworkProbe = FakeLocalNetworkProbe(),
-                            handshakeTimeout: TimeInterval = 5) -> WebSocketClient {
+                            handshakeTimeout: TimeInterval = 5,
+                            initialBackoff: TimeInterval = 0.05,
+                            maxBackoff: TimeInterval = 0.2) -> WebSocketClient {
         let credential = DeviceCredential(token: secretToken, deviceId: "dev-1", serverId: "srv-1", name: "Test Phone")
         let client = WebSocketClient(host: host, port: port, credential: credential, probe: probe,
-                                     initialBackoff: 0.05, maxBackoff: 0.2,
+                                     initialBackoff: initialBackoff, maxBackoff: maxBackoff,
                                      pingInterval: 30, handshakeTimeout: handshakeTimeout)
         clients.append(client)
         return client
@@ -451,12 +453,14 @@ final class WebSocketClientTests: XCTestCase {
             if connection.index == 0 { connection.send(#"{"type":"perri_state","tag":"perri","queue":[],"seq":4}"#) }
         })
         let client = makeClient(port: server.port)
+        let recorder = ClientRecorder(client)
         client.start()
         await assertEventually("a number was seen") { client.resumePoints["perri"] == 4 }
         client.refreshNow()
         XCTAssertTrue(client.resumePoints.isEmpty)
         await assertEventually("subscribed again") { self.subscribeFrame(of: server, connection: 1) != nil }
         XCTAssertNil(subscribeFrame(of: server, connection: 1)?["resume"])
+        XCTAssertFalse(recorder.states.contains(.unreachable), "an app-made refresh never looks like a failure")
     }
 
     func testAForegroundAfterALongAbsenceReconnectsWithResumeAndAShortOneDoesNot() async throws {
@@ -466,6 +470,7 @@ final class WebSocketClientTests: XCTestCase {
             if connection.index == 0 { connection.send(#"{"type":"perri_state","tag":"perri","queue":[],"seq":4}"#) }
         })
         let client = makeClient(port: server.port)
+        let recorder = ClientRecorder(client)
         client.start()
         await assertEventually("connected with a number") { client.connected && client.resumePoints["perri"] == 4 }
 
@@ -476,6 +481,37 @@ final class WebSocketClientTests: XCTestCase {
         client.foreground(backgroundedFor: 60)
         await assertEventually("a long absence reconnects") { self.subscribeFrame(of: server, connection: 1) != nil }
         XCTAssertEqual(subscribeFrame(of: server, connection: 1)?["resume"] as? [String: Int], ["perri": 4])
+        await assertEventually("connected again") { client.connected }
+        XCTAssertFalse(recorder.states.contains(.unreachable), "an app-made reconnect never looks like a failure")
+    }
+
+    func testTryNowConnectsAtOnceInsteadOfWaitingOutAnHourLongBackoff() async throws {
+        let port = try await TestWebSocketServer.unusedPort()
+        let client = makeClient(port: port, initialBackoff: 3600, maxBackoff: 3600)
+        client.start()
+        await assertEventually("the first attempt fails") { client.state == .unreachable }
+
+        let server = try await TestWebSocketServer.start(port: port, onReady: { $0.send(welcomeFrame) })
+        servers.append(server)
+        client.retryNow()
+
+        await assertEventually("the client connects without waiting out the backoff") { client.state == .connected }
+        XCTAssertTrue(client.connected)
+    }
+
+    func testTryNowDoesNotReconnectAfterTheServerSaidNotPaired() async throws {
+        let server = try await startServer(onReady: { connection in
+            connection.send(unauthorizedFrame)
+            connection.close(code: .applicationCode(4001))
+        })
+        let client = makeClient(port: server.port)
+        client.start()
+        await assertEventually("the client reports notPaired") { self.notPairedReason(client.state) != nil }
+
+        client.retryNow()
+        await observationWindow(0.6)
+        XCTAssertEqual(server.acceptedConnectionCount, 1, "a revoked device must not hammer the daemon")
+        XCTAssertNotNil(notPairedReason(client.state))
     }
 
     func testAGapFromTheDaemonIsPublishedToTheApp() async throws {

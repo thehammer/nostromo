@@ -69,7 +69,7 @@ struct AskQuestionPrompt: View {
             }
 
             if !canAnswer {
-                Text("Answer it on your Mac")
+                Text(ReasonPhrases.answerOn(host: nil))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

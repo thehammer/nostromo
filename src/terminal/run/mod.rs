@@ -39,7 +39,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -51,6 +51,7 @@ use uuid::Uuid;
 use super::access::OperatorCap;
 use super::audit::{AuditEvent, AuditLog};
 use super::session::SignalOps;
+use crate::ipc::orphans::ChildLedger;
 use crate::ipc::protocol::{
     RunGesture, RunInfoWire, RunOutcome, RunOutputWire, RunSource, ServerMsg, MAX_FRAME_LEN,
 };
@@ -490,6 +491,9 @@ struct Shared {
     shell: Shell,
     signals: SignalOps,
     audit: AuditLog,
+    /// The orphan ledger every run is in from spawn to reap (set once at daemon
+    /// start; unset in tests that do not look at it).
+    ledger: OnceLock<Arc<ChildLedger>>,
     inner: Mutex<Inner>,
     /// Output readers still running (see `process::spawn`: one per run until
     /// its pipe is let go).
@@ -521,6 +525,7 @@ impl RunManager {
                 shell,
                 signals,
                 audit,
+                ledger: OnceLock::new(),
                 inner: Mutex::new(Inner {
                     frame_budget: limits.frame_budget,
                     ..Inner::default()
@@ -529,6 +534,13 @@ impl RunManager {
                 limits,
             }),
         }
+    }
+
+    /// Register every run from now on in `ledger` (once; call before any run
+    /// can start). A run is in it from its spawn, under the lock that
+    /// registers the run, until its shell is reaped.
+    pub fn set_ledger(&self, ledger: Arc<ChildLedger>) {
+        let _ = self.shared.ledger.set(ledger);
     }
 
     pub fn limits(&self) -> &RunLimits {
@@ -606,6 +618,7 @@ impl RunManager {
             &cwd,
             sh.signals.clone(),
             wake_tx,
+            sh.ledger.get().cloned(),
         );
         let mut run = Run {
             id: id.clone(),
@@ -781,7 +794,11 @@ impl RunManager {
     }
 
     /// Daemon shutdown: SIGHUP every run's group, SIGKILL what is still there
-    /// after the grace, and wait for the shells to be reaped.
+    /// after the grace, and wait for the shells to be reaped, for up to 2 s
+    /// after the SIGKILL (a shell that is still not reaped by then, stuck in
+    /// the kernel, is given up on: shutdown returns without it, and its ledger
+    /// record stays for the next start's sweep). When every shell was reaped
+    /// the ledger file is removed.
     pub fn shutdown(&self) {
         let procs: Vec<Arc<Proc>> = {
             let mut inner = self.shared.lock();
@@ -813,6 +830,11 @@ impl RunManager {
             p.signal(libc::SIGKILL);
         }
         wait_for(Instant::now() + Duration::from_secs(2), &procs);
+        if procs.iter().all(|p| p.is_reaped()) {
+            if let Some(ledger) = self.shared.ledger.get() {
+                ledger.clear();
+            }
+        }
     }
 }
 
@@ -883,6 +905,9 @@ fn spawn_threads(
         if let Some(r) = inner.runs.values().find(|r| r.id == id) {
             if let State::Running(a) = &r.state {
                 a.proc.signal(libc::SIGKILL);
+                // No waiter will reap it: the ledger must not keep a group the
+                // daemon has already killed.
+                a.proc.leave_ledger();
             }
         }
     }

@@ -46,7 +46,7 @@ public enum ComposerRules {
     }
 }
 
-/// What stands in the box's place when the device may not send: nil when it may (or for Watch,
+/// What stands in the box's place when the device may not send: nil when it may (or for View,
 /// which shows nothing). Each state has its own words.
 public enum ComposerNotice {
     public static func text(for availability: SendAvailability, phase: HostedChatStore.Phase,
@@ -63,7 +63,7 @@ public enum ComposerNotice {
         case .notCurrent:
             switch phase {
             case .loading, .live:  return ActCopy.loading
-            case .staysOnHost:     return HostedChatCopy.answerOnHost(host)
+            case .staysOnHost:     return ReasonPhrases.answerOn(host: host)
             case .notCurrent(let reason):
                 switch reason {
                 case .noConnection:    return ActCopy.noConnection
@@ -86,7 +86,7 @@ public enum HostedQuestionDisplay: Equatable {
     case sending
     /// "Answered on <surface>: <choice>": taps do nothing.
     case answered(String)
-    /// "Answer it on <host>": taps do nothing (Watch device, multi-question or multi-select).
+    /// "Answer it on <host>": taps do nothing (View-tier device, multi-question or multi-select).
     case answerOnHost(String)
     /// This device's answer was refused: the reason; the choices can be tapped again.
     case failed(String)
@@ -97,7 +97,7 @@ public enum HostedQuestionDisplay: Equatable {
     public static func resolve(state: QuestionState?, progress: ControlProgress?, canAnswer: Bool,
                                multiSelect: Bool, host: String, device: String,
                                inFlight: Bool = false) -> HostedQuestionDisplay {
-        let onHost = HostedChatCopy.answerOnHost(host)
+        let onHost = ReasonPhrases.answerOn(host: host)
         if multiSelect { return .answerOnHost(onHost) }
         switch state {
         case .answered(let by, let choice)?:
@@ -201,7 +201,7 @@ public enum ActGrantCopy {
         return String(format: "Expires in %d:%02d", seconds / 60, seconds % 60)
     }
 
-    public static func tier(_ tier: ActTier) -> String { tier == .act ? "Act" : "Watch" }
+    public static func tier(_ tier: ActTier) -> String { tier == .act ? "Act" : "View" }
 
     /// The plain sentence for an alert.
     public static func alert(_ alert: DeviceActStore.Alert) -> String {

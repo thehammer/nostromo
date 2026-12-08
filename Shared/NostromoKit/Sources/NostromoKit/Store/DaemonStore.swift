@@ -107,8 +107,13 @@ public final class DaemonStore: ObservableObject {
     /// What the screen shows is last-known, not live: it came from the cache or from before a drop.
     @Published public private(set) var isStale: Bool = false
 
-    /// When the cached snapshot was saved, while `isStale` because of a relaunch.
+    /// When what the screen shows stopped being live: the cache's save time after a relaunch, or the
+    /// moment of a drop. Cleared when a connection is made.
     @Published public private(set) var lastKnownAt: Date? = nil
+
+    /// The client is remaking a link the app ended on purpose: content stays live-looking (no dimming,
+    /// not stale) until that ends without a connection.
+    @Published public private(set) var isReconnectingQuietly: Bool = false
 
     /// Why a topic is withheld, from `Withheld.reason` (`not_shared` in v1: Q2).
     @Published public private(set) var withheldReasons: [String: String] = [:]
@@ -203,7 +208,7 @@ public final class DaemonStore: ObservableObject {
             .union(hostedPerri.keys).union(hostedDecisions.keys)
             .union(approvalCounts.keys.filter { !$0.isEmpty })
         return hostRoster.entries(primaryName: primaryName, hostsWithContent: withContent,
-                                  linkLive: connected && !isStale)
+                                  linkLive: (connected || isReconnectingQuietly) && !isStale)
     }
 
     /// The selected scope, or All when it names a host that is gone (or a kind no host has).
@@ -349,6 +354,7 @@ public final class DaemonStore: ObservableObject {
     // MARK: - Private
 
     private var cancellables = Set<AnyCancellable>()
+    private let now: () -> Date
     /// The on-disk last-known content, or `nil` for the legacy transport (which keeps no content
     /// across a drop and clears the screen on disconnect, as it always has).
     private let cache: ContentCache?
@@ -393,7 +399,9 @@ public final class DaemonStore: ObservableObject {
                 actKeyStore: any ActKeyStore = SecureEnclaveActKeyStore(),
                 actAuthenticator: any ActAuthenticator = LocalAuthenticationAuthenticator(),
                 actCredential: @escaping () -> DeviceCredential? = { nil },
-                actDrafts: ActDraftStore? = nil) {
+                actDrafts: ActDraftStore? = nil,
+                now: @escaping () -> Date = Date.init) {
+        self.now = now
         self.client = client
         self.cache = cache
         self.chatCache = chatCache
@@ -421,6 +429,11 @@ public final class DaemonStore: ObservableObject {
 
     public func stop() {
         client.stop()
+    }
+
+    /// Try now: connect at once instead of waiting out the backoff.
+    public func retryConnectionNow() {
+        client.retryNow()
     }
 
     /// Request a fresh `SessionListResp` from the daemon.  Views can call this
@@ -496,9 +509,22 @@ public final class DaemonStore: ObservableObject {
             .sink { [weak self] in self?.connectionState = $0 }
             .store(in: &cancellables)
 
+        client.quietReconnectPublisher
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] quiet in
+                guard let self else { return }
+                self.isReconnectingQuietly = quiet
+                if !quiet, !self.connected, self.cache != nil {
+                    self.isStale = self.hasLastKnownContent
+                }
+            }
+            .store(in: &cancellables)
+
         client.connectedPublisher
             .receive(on: RunLoop.main)
             .sink { [weak self] isConnected in
+                let wasConnected = self?.connected ?? false
                 self?.connected = isConnected
                 if isConnected {
                     self?.isWiped = false
@@ -524,7 +550,14 @@ public final class DaemonStore: ObservableObject {
                     // Without one (legacy transport) clear them so the list doesn't show ghost
                     // entries if the daemon is restarted.
                     if self?.cache != nil {
-                        self?.isStale = self?.hasLastKnownContent ?? false
+                        if wasConnected, self?.lastKnownAt == nil, self?.hasLastKnownContent == true {
+                            self?.lastKnownAt = self?.now()
+                        }
+                        // While the app remakes the link quietly the content still looks live;
+                        // the quiet sink below applies this when the quiet ends unconnected.
+                        if self?.isReconnectingQuietly != true {
+                            self?.isStale = self?.hasLastKnownContent ?? false
+                        }
                     } else {
                         self?.clearLastKnownContent()
                     }
@@ -1205,6 +1238,12 @@ extension DaemonStore {
         actions.approvalSource = { [weak created] in
             (created?.waitingApprovalCards ?? [], created?.approvalsGate ?? .unknown)
         }
+        actions.approvalCurrentCardId = { [weak created] in
+            created.flatMap {
+                ApprovalSequence.currentCardId(stalls: $0.stalls, waitingCards: $0.waitingApprovalCards,
+                                               gate: $0.approvalsGate)
+            }
+        }
         actions.approvalStallEnd = { [weak created] cardId in created?.stallEnd(forCard: cardId) }
         let link = Publishers.CombineLatest($connected, $hostRoster)
             .sink { [weak created] connected, roster in
@@ -1214,10 +1253,12 @@ extension DaemonStore {
             .sink { [weak actions] phase, gate in
                 actions?.update(chatCurrent: phase == .live, gateOpen: gate)
             }
+        let turnsFeed = created.$turns
+            .sink { [weak actions] turns in actions?.reconcile(turns: turns) }
         let gate = created.$approvalsGate
             .dropFirst()
             .sink { [weak self] gate in self?.approvalGates["\(host)|\(tag)"] = gate }
-        hostedChat = (created, actions, [link, feed, gate])
+        hostedChat = (created, actions, [link, feed, turnsFeed, gate])
         return (created, actions)
     }
 

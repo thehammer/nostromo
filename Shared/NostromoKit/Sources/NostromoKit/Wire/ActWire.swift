@@ -18,7 +18,7 @@ import Foundation
 /// Where a device's Act grant stands (`ActTier`). Unknown is never Act.
 public enum ActTier: String, Equatable {
     case watch
-    /// A raise is open: the device is still on Watch until it confirms.
+    /// A raise is open: the device is still on View until it confirms.
     case pending
     case act
     case unknown

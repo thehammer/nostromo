@@ -78,12 +78,15 @@ public struct OutgoingMessage: Identifiable, Equatable {
     public internal(set) var transmitted: Bool
     /// It was sent and the link dropped before an answer: where it stands is not known.
     public internal(set) var inDoubt: Bool
+    /// The ids of the turns in the host's transcript window when the host reported this delivered
+    /// (nil until then). Only memory; it is how "the window has moved past" is told.
+    var windowAtDelivery: Set<String>? = nil
 }
 
 /// Whether the operator may send into this focus now, and if not, why (what the box says).
 public enum SendAvailability: Equatable {
     case ok
-    /// This device holds Watch: there is no box at all.
+    /// This device holds View: there is no box at all.
     case watch
     /// The host has not accepted this device's key.
     case notAccepted(host: String)

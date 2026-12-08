@@ -79,6 +79,10 @@ public final class HostedChatActions: ObservableObject {
     /// The store's current cards and gate, asked again after Face ID returns and before anything is
     /// signed. Wired by whoever owns both. With none the answer cannot be re-checked, and Allow signs nothing.
     public var approvalSource: (@MainActor () -> (cards: [ApprovalCardWire], gate: ApprovalsGate))?
+    /// The card id `ApprovalSequence` marks current for this chat right now, nil when none is. The ONE
+    /// card this phone may answer: asked at the tap, so a card that is not current (a "Next" card, a
+    /// stale one, any id) is refused whoever calls. With none wired nothing is answerable.
+    public var approvalCurrentCardId: (@MainActor () -> String?)?
     /// How the stall behind a card ended (`approved` or `denied`), nil while it still waits or when
     /// nothing is wired. Asked first by the re-check after Face ID: a card an answer keeps on screen
     /// is not current once its stall has ended.
@@ -133,6 +137,11 @@ public final class HostedChatActions: ObservableObject {
         var asked = false
     }
     private var approvalSends: [String: ApprovalSend] = [:]
+    /// The host's transcript window as last seen, and the (turn id, part) slots already paired with a
+    /// message that has finished.
+    private var windowTurns: [DaemonTurn] = []
+    private var pairedSlots: Set<Slot> = []
+    private struct Slot: Hashable { let turnId: String; let part: Int }
 
     public init(host: String, tag: String, transport: any DaemonTransport, client: DeviceActClient,
                 store: DeviceActStore, session: ActSession, clock: ActClock, drafts: ActDraftStore?) {
@@ -226,6 +235,22 @@ public final class HostedChatActions: ObservableObject {
     public func update(chatCurrent: Bool, gateOpen: Bool) {
         if self.chatCurrent != chatCurrent { self.chatCurrent = chatCurrent }
         if self.gateOpen != gateOpen { self.gateOpen = gateOpen }
+    }
+
+    /// How many turns may start after a message was delivered, with none of them the message, before
+    /// it is finished without ever having been matched.
+    static let turnsBeforeUnmatchedIsFinished = 3
+
+    /// The host's transcript window as it is now. A delivered message is finished (removed) once a
+    /// turn of this device with its text is in the window, one message per turn (a merged turn
+    /// answers each of its parts), oldest first; or, if no turn ever matched, once the window has
+    /// moved past it: none of the turns it held at delivery remain, or three turns that were not
+    /// there at delivery have arrived. A message that is sending, queued or not sent is never
+    /// touched. Removing a finished message is not an event: nothing buzzes.
+    public func reconcile(turns: [DaemonTurn]) {
+        guard !retired else { return }
+        windowTurns = turns
+        finishDeliveredMessages()
     }
 
     public func handle(_ frame: HostedServerMsg) {
@@ -374,6 +399,8 @@ public final class HostedChatActions: ObservableObject {
     @discardableResult
     public func answerApproval(card: ApprovalCardModel, answer: ApprovalChoice) -> ApprovalStart {
         let cardId = card.card.cardId
+        // Only the current card is answerable, Allow or Deny: refused with nothing signed, sent or shown.
+        guard approvalCurrentCardId?() == cardId else { return .unavailable }
         guard canSend == .ok, card.gate == .open else { return .unavailable }
         if answer == .allowOnce, !card.allowAvailable(atMs: clock.createdAtMs()) { return .unavailable }
         guard approvalProgress[cardId]?.isInFlight != true else { return .busy }
@@ -390,6 +417,14 @@ public final class HostedChatActions: ObservableObject {
             }, onDrop: drop)
         }
         return .started
+    }
+
+    /// What the approval card's haptics watch: the current card's id, the cards already seen, whether the
+    /// app is active and this phone's own answers. Ids and answer phases only; no request text.
+    public func approvalFeedbackSnapshot(currentCardId: String?, seenCardIds: Set<String>,
+                                         appActive: Bool) -> ApprovalFeedback.Snapshot {
+        ApprovalFeedback.Snapshot(currentCardId: currentCardId, seenCardIds: seenCardIds, appActive: appActive,
+                                  answers: approvalProgress)
     }
 
     /// Whether this phone has an answer to the card in flight or accepted: the card stays on screen
@@ -448,7 +483,11 @@ public final class HostedChatActions: ObservableObject {
         signAndSend(card: card, answer: .allowOnce, signer: signer)
     }
 
-    /// Why the card captured at the tap may no longer be signed, nil when it still may. First the
+    /// Why the card captured at the tap may no longer be signed, nil when it still may. The card was
+    /// the current one at the tap (`answerApproval` refuses any other). It may be signed if it is still
+    /// the current card, OR an OLDER card arrived during Face ID and took over as current: the tapped
+    /// card was read, and as long as it is still a waiting, unchanged request (same digest and nonce,
+    /// below) signing it stays correct (PR #673). First the
     /// STALL's live state (a card that a kept answer is holding on screen is not current once its
     /// stall ended): answered elsewhere, timed out or withdrawn. Then the store's current card: gone,
     /// another card (a different digest or nonce, or now Deny-only), the gate closed (each value with
@@ -683,6 +722,35 @@ public final class HostedChatActions: ObservableObject {
         if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { draft = messages[index].text }
     }
 
+    private func finishDeliveredMessages() {
+        let windowIds = Set(windowTurns.map(\.id))
+        pairedSlots = pairedSlots.filter { windowIds.contains($0.turnId) }
+        let device = actStore.deviceName
+        var finished = Set<String>()
+        for message in messages where message.state == .delivered {
+            if let slot = firstFreeSlot(for: message.text, device: device) {
+                pairedSlots.insert(slot)
+                finished.insert(message.id)
+            } else if let seen = message.windowAtDelivery {
+                let arrived = windowIds.subtracting(seen).count
+                let movedPast = !seen.isEmpty && !windowIds.isEmpty && seen.isDisjoint(with: windowIds)
+                if movedPast || arrived >= Self.turnsBeforeUnmatchedIsFinished { finished.insert(message.id) }
+            }
+        }
+        if !finished.isEmpty { messages.removeAll { finished.contains($0.id) } }
+    }
+
+    private func firstFreeSlot(for text: String, device: String) -> Slot? {
+        for turn in windowTurns where turn.sentFrom?.deviceName == device {
+            let parts = turn.userParts.count >= 2 ? turn.userParts : [turn.userInput]
+            for (i, part) in parts.enumerated() where part == text {
+                let slot = Slot(turnId: turn.id, part: i)
+                if !pairedSlots.contains(slot) { return slot }
+            }
+        }
+        return nil
+    }
+
     private func trimMessages() {
         while messages.count > Self.maxMessages, let old = messages.firstIndex(where: { $0.state.isTerminal }) {
             messages.remove(at: old)
@@ -703,6 +771,8 @@ public final class HostedChatActions: ObservableObject {
         case .delivered:
             messages[index].state = .delivered
             messages[index].inDoubt = false
+            messages[index].windowAtDelivery = Set(windowTurns.map(\.id))
+            finishDeliveredMessages()
         case .takenBack:
             messages[index].state = .takenBack
             messages[index].inDoubt = false

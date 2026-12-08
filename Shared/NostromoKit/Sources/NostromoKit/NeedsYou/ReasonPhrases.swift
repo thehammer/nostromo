@@ -95,7 +95,38 @@ public enum ReasonPhrases {
         count == 1 ? "A session on \(host) is waiting for approval" : "A session on \(host) has \(count) approvals waiting"
     }
 
-    /// What a row says when only the Mac can answer it. The phone answers nothing (B10).
+    /// The longest host name a sentence will carry (the push state's own limit); a longer one is not drawn.
+    public static let maxHostNameLength = 64
+
+    /// What a row says when only a Mac can answer it. `host` is the display name of the host the phone
+    /// KNOWS holds the item (the row's own host, as the Sessions list names it); nil, empty or too long
+    /// (an old cached item, a push naming no host) says "your Mac". Never a guess, never the paired
+    /// host by default. The name is drawn as plain text, forced left to right.
+    public static func answerOn(host: String?) -> String {
+        guard let host, host.count <= maxHostNameLength else { return answerOnYourMac }
+        // Control and format characters (bidi marks and overrides among them) are dropped, so a name
+        // cannot close the left-to-right override it is wrapped in.
+        let name = String(String.UnicodeScalarView(host.unicodeScalars.filter {
+            $0.properties.generalCategory != .control && $0.properties.generalCategory != .format
+        }))
+        guard !name.isEmpty else { return answerOnYourMac }
+        return "Answer it on \(ApprovalBidi.forced(name))"
+    }
+
+    /// `answerOn(host:)` for an item whose `host` is the machine's own name (a push, a Mother job): the
+    /// PRIMARY has no Mac app of its own to name, so when `host` is the primary (`primaryAddress` is the
+    /// address the phone reaches it at: the same name, or its first DNS label, ignoring case) the phrase
+    /// stays "Answer it on your Mac". Any other host is named. An address that is an IP says nothing
+    /// about names, so it matches only exactly.
+    public static func answerOn(host: String?, primaryAddress: String?) -> String {
+        guard let host, let address = primaryAddress?.lowercased(), !address.isEmpty else { return answerOn(host: host) }
+        let name = host.lowercased()
+        let isIPAddress = address.allSatisfy { $0.isNumber || $0 == "." || $0 == ":" }
+        let label = isIPAddress ? address : String(address.prefix { $0 != "." })
+        return name == address || name == label ? answerOnYourMac : answerOn(host: host)
+    }
+
+    /// The sentence for a host that is not known.
     public static let answerOnYourMac = "Answer it on your Mac"
 
     /// The card's closing line for a row whose content stays on its host.

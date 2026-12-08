@@ -21,7 +21,7 @@ public protocol DaemonTransport: AnyObject {
     /// Whether this link may carry anything that changes state on the Mac (answer, approve, send,
     /// cancel...). The WebSocket transport cannot (`OutboundPolicy`), so views hide those controls.
     var canMutate: Bool { get }
-    /// Start the subscription over without resuming (the "pull to refresh" after a `gap`). A
+    /// Start the subscription over without resuming (the missed-updates banner's Refresh after a `gap`). A
     /// transport with nothing to resume from does nothing.
     func refreshNow()
     /// Forget what was seen so far, so the next subscription resumes from nothing (the store's
@@ -30,12 +30,19 @@ public protocol DaemonTransport: AnyObject {
     /// `Welcome.features` of the primary on the live connection (`"act"`, ...). Empty for a
     /// transport that has none.
     var features: Set<String> { get }
+    /// True while the app remakes a link it ended on purpose (back from the background, Refresh),
+    /// so the screen need not look disconnected.
+    var quietReconnectPublisher: AnyPublisher<Bool, Never> { get }
+    /// Try to connect now instead of waiting out the backoff.
+    func retryNow()
 }
 
 extension DaemonTransport {
     public var features: Set<String> { [] }
     public func refreshNow() {}
     public func resetResume() {}
+    public var quietReconnectPublisher: AnyPublisher<Bool, Never> { Just(false).eraseToAnyPublisher() }
+    public func retryNow() {}
 
     /// Fails safe: a transport says so explicitly to be allowed to mutate.
     public var canMutate: Bool { false }
@@ -62,4 +69,5 @@ extension WebSocketClient: DaemonTransport {
     public var connectedPublisher: AnyPublisher<Bool, Never> { $connected.eraseToAnyPublisher() }
     public var framePublisher: AnyPublisher<HostedServerMsg, Never> { hostedMessages.eraseToAnyPublisher() }
     public var connectionStatePublisher: AnyPublisher<ConnectionState, Never> { $state.eraseToAnyPublisher() }
+    public var quietReconnectPublisher: AnyPublisher<Bool, Never> { $isReconnectingQuietly.eraseToAnyPublisher() }
 }

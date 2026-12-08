@@ -590,7 +590,7 @@ final class ApprovalCardStoreTests: XCTestCase {
 
         let attach = try XCTUnwrap(rig.transport.sends("session_attach").first)
 
-        XCTAssertFalse(attach.keys.contains("approval_cards"), "a Watch device does not even name the key")
+        XCTAssertFalse(attach.keys.contains("approval_cards"), "a View-tier device does not even name the key")
     }
 
     // MARK: Gate

@@ -245,7 +245,7 @@ final class MergedQueueTests: XCTestCase {
         let row = try XCTUnwrap(approvalRows(["kobe": ["f-1": 1]], labels: ["kobe": ["f-1": "Cody · app"]]).first)
         XCTAssertEqual(row.text, "Cody · app")
         XCTAssertEqual(row.statusLine, "Waiting for approval on kobe")
-        XCTAssertEqual(row.footnote, "Answer it on your Mac")
+        XCTAssertEqual(row.footnote, ReasonPhrases.answerOn(host: "kobe"))
         XCTAssertEqual(row.tag, "f-1")
     }
 

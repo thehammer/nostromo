@@ -112,7 +112,7 @@ final class HostedChatStatusTests: XCTestCase {
         XCTAssertEqual(HostedChatCopy.fullOutputOnHost("studio"), "Full output on studio")
         XCTAssertEqual(HostedChatCopy.showMore, "Show more")
         XCTAssertEqual(HostedChatCopy.showLess, "Show less")
-        XCTAssertEqual(HostedChatCopy.answerOnHost("studio"), "Answer it on studio")
+        XCTAssertEqual(ReasonPhrases.answerOn(host: "studio"), "Answer it on \(ApprovalBidi.forced("studio"))")
         XCTAssertEqual(HostedChatCopy.thinking, "Thinking")
         XCTAssertEqual(HostedChatCopy.runningTool("Bash"), "Running Bash")
         XCTAssertEqual(HostedChatCopy.waitingForYou, "Waiting for you")
@@ -123,7 +123,7 @@ final class HostedChatStatusTests: XCTestCase {
     func testTheHostNameIsWhateverHostItIs() {
         XCTAssertEqual(HostedChatCopy.staysOnHost("kobe"), "This focus stays on kobe.")
         XCTAssertEqual(HostedChatCopy.hostUnreachable("kobe"), "kobe is not reachable")
-        XCTAssertEqual(HostedChatCopy.answerOnHost("kobe"), "Answer it on kobe")
+        XCTAssertEqual(ReasonPhrases.answerOn(host: "kobe"), "Answer it on \(ApprovalBidi.forced("kobe"))")
     }
 
     func testTheLastUpdatedTimeReadsLikeAClockWithLowercaseAmAndPm() throws {

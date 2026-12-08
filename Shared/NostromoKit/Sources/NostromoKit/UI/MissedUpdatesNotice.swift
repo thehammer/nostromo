@@ -7,7 +7,7 @@ import Foundation
 
 public enum MissedUpdatesNotice {
     /// The line shown above a list whose topic had a `gap`.
-    public static let text = "Updates may have been missed — pull to refresh"
+    public static let text = "Updates may have been missed. Tap Refresh."
 
     /// The topics the Mother jobs list follows.
     public static let motherTopics: Set<String> = ["mother_jobs"]

@@ -621,7 +621,10 @@ final class DaemonStoreHostedTests: XCTestCase {
 
         XCTAssertEqual(rows.count, 4)
         XCTAssertTrue(rows.allSatisfy { $0.needsYou })
-        XCTAssertTrue(rows.allSatisfy { $0.footnote == ReasonPhrases.answerOnYourMac })
+        // The personal host (studio) is named; the work host (kobe) keeps "your Mac".
+        XCTAssertTrue(rows.allSatisfy {
+            $0.footnote == ($0.host == "studio" ? ReasonPhrases.answerOn(host: "studio") : ReasonPhrases.answerOnYourMac)
+        })
         let decisions = rows.filter { $0.kind == .decision }
         XCTAssertEqual(Dictionary(uniqueKeysWithValues: decisions.map { ($0.host ?? "", $0.text) }),
                        ["kobe": ReasonPhrases.decisionLine, "studio": "Ship the export behind a flag?"])

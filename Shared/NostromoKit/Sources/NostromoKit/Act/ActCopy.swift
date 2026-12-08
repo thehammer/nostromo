@@ -47,7 +47,6 @@ public enum ActCopy {
     public static func fileMentionsStay(_ host: String) -> String { "File mentions stay on \(host)" }
     public static let tooLong = "Too long to send"
     public static let emptyMessage = "Nothing to send"
-    public static func answerOnHost(_ host: String) -> String { "Answer it on \(host)" }
     /// The box's place while the conversation is still loading.
     public static let loading = "Loading"
     /// The primary does not serve Act, or Act cannot be used for a reason with no sentence of its own.

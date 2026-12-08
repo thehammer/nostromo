@@ -28,6 +28,12 @@ private final class FakeDaemonTransport: DaemonTransport {
 
     private(set) var refreshes = 0
     private(set) var resetResumes = 0
+    private(set) var retries = 0
+
+    /// True while the transport remakes a link the app ended on purpose.
+    let quietSubject = CurrentValueSubject<Bool, Never>(false)
+    var quietReconnectPublisher: AnyPublisher<Bool, Never> { quietSubject.eraseToAnyPublisher() }
+    func retryNow() { retries += 1 }
 
     func start() {}
     func stop() {}
@@ -101,11 +107,12 @@ final class DaemonStoreBackplaneTests: XCTestCase {
     }
 
     private func makeStore(cache: ContentCache? = nil,
-                           transport suppliedTransport: FakeDaemonTransport? = nil) async
+                           transport suppliedTransport: FakeDaemonTransport? = nil,
+                           now: @escaping () -> Date = Date.init) async
         -> (store: DaemonStore, transport: FakeDaemonTransport) {
         let (store, transport) = await MainActor.run { () -> (DaemonStore, FakeDaemonTransport) in
             let transport = suppliedTransport ?? FakeDaemonTransport()
-            return (DaemonStore(client: transport, cache: cache), transport)
+            return (DaemonStore(client: transport, cache: cache, now: now), transport)
         }
         await letMainLoopTurn()   // the transport's initial "disconnected" is delivered first
         return (store, transport)
@@ -187,6 +194,81 @@ final class DaemonStoreBackplaneTests: XCTestCase {
         await letMainLoopTurn()
         XCTAssertFalse(store.isStale, "A reconnect clears stale")
         XCTAssertNil(store.lastKnownAt)
+    }
+
+    func testTheTimeOfADropIsTheLastKnownTimeAndAReconnectClearsIt() async throws {
+        let dropAt = Date(timeIntervalSinceReferenceDate: 790_000_000)
+        let (store, transport) = await makeStore(cache: makeCache(), now: { dropAt })
+        transport.connectedSubject.send(true)
+        await letMainLoopTurn()
+        await deliver(Sample.motherJobs, via: transport)
+        XCTAssertNil(store.lastKnownAt, "live content has no last-known time")
+
+        transport.connectedSubject.send(false)
+        await letMainLoopTurn()
+        XCTAssertEqual(store.lastKnownAt, dropAt)
+        XCTAssertTrue(store.isStale)
+
+        transport.connectedSubject.send(true)
+        await letMainLoopTurn()
+        XCTAssertNil(store.lastKnownAt)
+        XCTAssertFalse(store.isStale)
+    }
+
+    func testAQuietReconnectKeepsTheContentLiveLookingAndTheMacsConnected() async throws {
+        let (store, transport) = await makeStore(cache: makeCache())
+        transport.connectedSubject.send(true)
+        await letMainLoopTurn()
+        await deliver(Sample.motherJobs, via: transport)
+
+        // The transport announces the quiet reconnect, then the link goes down.
+        transport.quietSubject.send(true)
+        await letMainLoopTurn()
+        transport.connectedSubject.send(false)
+        await letMainLoopTurn()
+
+        XCTAssertTrue(store.isReconnectingQuietly)
+        XCTAssertFalse(store.isStale, "the content must not dim while the app remakes the link")
+        XCTAssertEqual(store.motherJobs.map(\.id), ["j1"])
+        XCTAssertEqual(store.hostEntries(primaryName: "Sendai").first(where: \.isPrimary)?.connected, true)
+
+        transport.connectedSubject.send(true)
+        transport.quietSubject.send(false)
+        await letMainLoopTurn()
+        XCTAssertFalse(store.isReconnectingQuietly)
+        XCTAssertFalse(store.isStale)
+    }
+
+    func testAQuietReconnectThatEndsWithoutAConnectionMakesTheContentStale() async throws {
+        let dropAt = Date(timeIntervalSinceReferenceDate: 790_000_000)
+        let (store, transport) = await makeStore(cache: makeCache(), now: { dropAt })
+        transport.connectedSubject.send(true)
+        await letMainLoopTurn()
+        await deliver(Sample.motherJobs, via: transport)
+        transport.quietSubject.send(true)
+        await letMainLoopTurn()
+        transport.connectedSubject.send(false)
+        await letMainLoopTurn()
+        XCTAssertFalse(store.isStale)
+
+        transport.quietSubject.send(false)
+        await letMainLoopTurn()
+
+        XCTAssertTrue(store.isStale, "the reconnect did not work out: what is shown is last-known")
+        XCTAssertEqual(store.lastKnownAt, dropAt)
+        XCTAssertEqual(store.motherJobs.map(\.id), ["j1"])
+        XCTAssertEqual(store.hostEntries(primaryName: "Sendai").first(where: \.isPrimary)?.connected, false)
+    }
+
+    func testRetryingTheConnectionNowReachesTheTransport() async throws {
+        let (store, transport) = await makeStore(cache: makeCache())
+        XCTAssertEqual(transport.retries, 0)
+        store.retryConnectionNow()
+        XCTAssertEqual(transport.retries, 1)
+    }
+
+    func testTheMissedUpdatesNoticeTellsTheOperatorToTapRefresh() {
+        XCTAssertEqual(MissedUpdatesNotice.text, "Updates may have been missed. Tap Refresh.")
     }
 
     func testADisconnectWithoutACacheStillClearsTheContent() async throws {
