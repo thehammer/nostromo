@@ -68,6 +68,12 @@ impl HubCell {
         self.hub.set(hub)
     }
 
+    /// Approval cards this satellite's forwarder withheld (a number, never
+    /// content); `None` where there is no relay (a primary).
+    pub fn cards_withheld(&self) -> Option<u64> {
+        self.relay.get().map(|r| r.cards_withheld())
+    }
+
     /// The satellite's admin relay, once its uplink is wired.
     pub fn relay(&self) -> Option<&Arc<UplinkRelay>> {
         self.relay.get()

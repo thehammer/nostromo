@@ -913,14 +913,15 @@ pub struct UplinkRelay {
     facts: std::sync::OnceLock<UplinkFacts>,
     /// Which approval cards each device's attach holds, and since when (see
     /// [`CardOffers`]).
-    offers: Mutex<HashMap<(String, String), CardOffers>>,
+    offers: Mutex<HashMap<(String, String), HashMap<u64, CardOffers>>>,
     /// The number of the next attach that asked for cards.
     attach_seq: std::sync::atomic::AtomicU64,
     /// Cards the forwarder withheld from an attach (never their content).
     cards_withheld: std::sync::atomic::AtomicU64,
 }
 
-/// What one attach (its `attach` number) of a device holds on a focus: the
+/// What one attach (its `attach` number) of a device holds on a focus (one
+/// record per live attach; see [`UplinkRelay::card_offered_since`]): the
 /// wall-clock ms (on the steady clock) from which the approvals gate for the
 /// device has been open without a break, and the cards queued to it. A signed
 /// Allow counts only if it was signed at or after `open_since`: not one signed
@@ -930,7 +931,6 @@ pub struct UplinkRelay {
 /// when the attach ends. A card that only changes its preview counts keeps its
 /// place.
 struct CardOffers {
-    attach: u64,
     open_since: u64,
     cards: std::collections::HashSet<String>,
 }
@@ -1024,9 +1024,16 @@ impl UplinkRelay {
         self.cards_withheld.load(Ordering::Relaxed)
     }
 
-    /// The wall-clock ms at which `card_id` was offered to `device_id`'s attach
-    /// on `tag`, on this Mac's steady clock (`None`: it was not offered to a
-    /// live attach, so the device cannot have signed for it).
+    /// The wall-clock ms at which `card_id` was offered to `device_id` on
+    /// `tag`, on this Mac's steady clock (`None`: no live attach of the device
+    /// holds it, so the device cannot have signed for it).
+    ///
+    /// A card counts if ANY live attach of the device holds it, and the
+    /// EARLIEST `open_since` among those that do is used for the
+    /// signed-before-open comparison. Earliest is right: the device has been
+    /// entitled to hold the card since then without interruption. If the gate
+    /// closed for the device in between, [`Self::withdraw_offers`] cleared every
+    /// attach's record, so the earliest can never predate a withdrawal.
     pub(crate) fn card_offered_since(
         &self,
         tag: &str,
@@ -1036,9 +1043,21 @@ impl UplinkRelay {
         self.offers
             .lock()
             .unwrap()
-            .get(&(tag.to_string(), device_id.to_string()))
+            .get(&(tag.to_string(), device_id.to_string()))?
+            .values()
             .filter(|e| e.cards.contains(card_id))
             .map(|e| e.open_since)
+            .min()
+    }
+
+    /// Does attach `attach`'s own record hold `card_id`?
+    fn attach_holds(&self, tag: &str, device_id: &str, attach: u64, card_id: &str) -> bool {
+        self.offers
+            .lock()
+            .unwrap()
+            .get(&(tag.to_string(), device_id.to_string()))
+            .and_then(|m| m.get(&attach))
+            .is_some_and(|e| e.cards.contains(card_id))
     }
 
     fn next_attach(&self) -> u64 {
@@ -1051,20 +1070,20 @@ impl UplinkRelay {
             .map_or(0, |e| e.clock().steady_wall_ms())
     }
 
-    /// The gate for `device_id` on `tag` is open as seen by attach `attach`. A
-    /// later attach of the same device replaces the record of an earlier one.
+    /// The gate for `device_id` on `tag` is open as seen by attach `attach`:
+    /// it gets its own record if it has none (another attach's is untouched).
     fn note_gate_open(&self, tag: &str, device_id: &str, attach: u64) {
-        let now = self.steady_now_ms();
+        self.note_gate_open_at(tag, device_id, attach, self.steady_now_ms());
+    }
+
+    fn note_gate_open_at(&self, tag: &str, device_id: &str, attach: u64, now: u64) {
         self.offers
             .lock()
             .unwrap()
             .entry((tag.to_string(), device_id.to_string()))
-            .and_modify(|e| {
-                if e.attach != attach {
-                    *e = CardOffers::new(attach, now);
-                }
-            })
-            .or_insert_with(|| CardOffers::new(attach, now));
+            .or_default()
+            .entry(attach)
+            .or_insert_with(|| CardOffers::new(now));
     }
 
     /// `card_id` was queued to attach number `attach`.
@@ -1075,6 +1094,7 @@ impl UplinkRelay {
             .lock()
             .unwrap()
             .get_mut(&(tag.to_string(), device_id.to_string()))
+            .and_then(|m| m.get_mut(&attach))
         {
             entry.cards.insert(card_id.to_string());
         }
@@ -1090,15 +1110,16 @@ impl UplinkRelay {
         present: &std::collections::HashSet<String>,
     ) {
         let mut offers = self.offers.lock().unwrap();
-        if let Some(entry) = offers.get_mut(&(tag.to_string(), device_id.to_string())) {
-            if entry.attach == attach {
-                entry.cards.retain(|id| present.contains(id));
-            }
+        if let Some(entry) = offers
+            .get_mut(&(tag.to_string(), device_id.to_string()))
+            .and_then(|m| m.get_mut(&attach))
+        {
+            entry.cards.retain(|id| present.contains(id));
         }
     }
 
-    /// Whatever was offered to `device_id` on `tag` no longer counts: the gate
-    /// was seen closed.
+    /// Whatever was offered to `device_id` on `tag` (to every attach) no longer
+    /// counts: the gate was seen closed.
     fn withdraw_offers(&self, tag: &str, device_id: &str) {
         self.offers
             .lock()
@@ -1106,11 +1127,15 @@ impl UplinkRelay {
             .remove(&(tag.to_string(), device_id.to_string()));
     }
 
+    /// An attach ending removes only its own record.
     fn attach_ended(&self, tag: &str, device_id: &str, attach: u64) {
         let mut offers = self.offers.lock().unwrap();
         let key = (tag.to_string(), device_id.to_string());
-        if offers.get(&key).is_some_and(|e| e.attach == attach) {
-            offers.remove(&key);
+        if let Some(m) = offers.get_mut(&key) {
+            m.remove(&attach);
+            if m.is_empty() {
+                offers.remove(&key);
+            }
         }
     }
 
@@ -1278,6 +1303,17 @@ impl UplinkRelay {
             .map_or(acceptances::Standing::NotAccepted, |s| {
                 s.standing(device_id)
             })
+    }
+
+    /// The key of a device this Mac knows, live or not (see
+    /// `AcceptanceStore::known_key`).
+    pub fn known_key(&self, device_id: &str) -> Option<crate::ipc::act::proof::PublicKey> {
+        self.acceptances
+            .lock()
+            .unwrap()
+            .store
+            .as_ref()
+            .and_then(|s| s.known_key(device_id))
     }
 
     /// The name this Mac knows a device by, for its activity log.
@@ -2573,6 +2609,10 @@ impl ActTarget for SatelliteTarget {
         self.relay.upgrade()?.device_name(device_id)
     }
 
+    fn known_key(&self, device_id: &str) -> Option<crate::ipc::act::proof::PublicKey> {
+        self.relay.upgrade()?.known_key(device_id)
+    }
+
     fn focus_open(&self, tag: &str) -> bool {
         // The registry is read before the lock, as everywhere else.
         let registry = self.dispatch.focus_registry();
@@ -2939,9 +2979,8 @@ struct ActAttach {
 }
 
 impl CardOffers {
-    fn new(attach: u64, open_since: u64) -> Self {
+    fn new(open_since: u64) -> Self {
         Self {
-            attach,
             open_since,
             cards: std::collections::HashSet::new(),
         }
@@ -3252,6 +3291,20 @@ fn send_act_frames(
             })
             .collect();
         relay.note_cards_present(tag, &attach.device_id, attach.seq, &present);
+        // A card this attach's view counts as sent but its record lacks (the
+        // record was wiped from the executor side) is sent again, so it is
+        // recorded again; never silence. A card given up on stays given up.
+        if cards.is_some_and(|c| c.gate == ApprovalsGate::Open) {
+            for (_, m) in &frames {
+                if let ServerMsg::SessionApprovalCard { card, .. } = m {
+                    if !view.is_given_up(&card.card_id)
+                        && !relay.attach_holds(tag, &attach.device_id, attach.seq, &card.card_id)
+                    {
+                        view.forget(m);
+                    }
+                }
+            }
+        }
     }
     for msg in view.changed(frames) {
         let sent = match msg {
@@ -3284,6 +3337,7 @@ fn send_act_frames(
             // Not sent: send it again on the next look.
             AfterDelivery::Again => view.forget(&msg),
             AfterDelivery::GiveUp => {
+                view.give_up(&msg);
                 relay.cards_withheld.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -5713,18 +5767,48 @@ mod tests {
     }
 
     #[test]
-    fn a_later_attach_replaces_the_record_and_an_earlier_one_ending_does_not_remove_it() {
+    fn each_attach_keeps_its_own_record_and_any_live_attach_holding_the_card_counts() {
         let relay = UplinkRelay::new(SatelliteAdmin::Full);
         relay.note_card_offered("t", "dev", 1, "c1");
-        relay.note_card_offered("t", "dev", 2, "c1");
-        relay.attach_ended("t", "dev", 1);
+        // A second attach looking never disturbs the first one's record.
+        relay.note_gate_open("t", "dev", 2);
+        assert!(relay.attach_holds("t", "dev", 1, "c1"));
+        assert!(!relay.attach_holds("t", "dev", 2, "c1"));
         assert!(relay.card_offered_since("t", "dev", "c1").is_some());
+        // The second attach ending removes only its own record.
         relay.attach_ended("t", "dev", 2);
+        assert!(relay.card_offered_since("t", "dev", "c1").is_some());
+        // And the first one ending removes the last.
+        relay.attach_ended("t", "dev", 1);
         assert_eq!(relay.card_offered_since("t", "dev", "c1"), None);
-        // Cards that left the attach stop counting.
+        // Cards that left an attach stop counting.
         relay.note_card_offered("t", "dev", 3, "c1");
         relay.note_cards_present("t", "dev", 3, &std::collections::HashSet::new());
         assert_eq!(relay.card_offered_since("t", "dev", "c1"), None);
+    }
+
+    #[test]
+    fn the_earliest_open_among_the_attaches_holding_the_card_is_used() {
+        let relay = UplinkRelay::new(SatelliteAdmin::Full);
+        relay.note_gate_open_at("t", "dev", 1, 1_000);
+        relay.note_gate_open_at("t", "dev", 2, 5_000);
+        for a in [1, 2] {
+            relay.note_card_offered("t", "dev", a, "c1");
+        }
+        assert_eq!(relay.card_offered_since("t", "dev", "c1"), Some(1_000));
+        // The earlier attach goes away: the device has been entitled since the
+        // earliest one that still holds the card.
+        relay.attach_ended("t", "dev", 1);
+        assert_eq!(relay.card_offered_since("t", "dev", "c1"), Some(5_000));
+        // A closure clears every attach's record, so the earliest can never
+        // predate a withdrawal: the reopening starts afresh.
+        relay.note_gate_open_at("t", "dev", 3, 2_000);
+        relay.note_card_offered("t", "dev", 3, "c1");
+        relay.withdraw_offers("t", "dev");
+        relay.note_gate_open_at("t", "dev", 2, 9_000);
+        relay.note_gate_open_at("t", "dev", 3, 9_500);
+        relay.note_card_offered("t", "dev", 3, "c1");
+        assert_eq!(relay.card_offered_since("t", "dev", "c1"), Some(9_500));
     }
 
     #[test]

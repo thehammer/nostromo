@@ -86,6 +86,12 @@ pub fn handle(state: &McpSharedState) -> Value {
         }
     }
 
+    // Approval cards the satellite's forwarder withheld from a device: a
+    // number only. Absent where there is no relay (a primary, or no daemon).
+    if let Some(n) = state.device_hub.as_ref().and_then(|h| h.cards_withheld()) {
+        obj.insert("device_approval_cards_withheld".to_string(), json!(n));
+    }
+
     // The Perri queue's review-rules health: enums and counts only (no repo,
     // team or login), the same fact `perri.get_state` carries.
     let review_rules = state

@@ -2014,6 +2014,161 @@ async fn a_replay_of_an_answered_allow_still_reports_it_answered_after_the_proof
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
+// a person who reads the card again and signs again must be able to answer
+// ═════════════════════════════════════════════════════════════════════════════
+//
+// The satellite keeps what each attach was offered per attach: a card counts if
+// ANY live attach of the device holds it, and a record the executor side wiped
+// (a refusal that saw the gate closed) is rebuilt by sending the card again.
+
+/// Open a second attach for the phone's device on a new connection (the old
+/// one stays open: the caller drops it when it wants the overlap to end), and
+/// read its snapshot. The new connection becomes the phone's.
+async fn second_attach(w: &mut World) -> Conn {
+    let conn = w.primary.device(&w.phone.token, &[], vec![]).await;
+    let old = std::mem::replace(&mut w.phone.conn, conn);
+    w.attach_cards().await;
+    old
+}
+
+/// A fresh signature on `card`, answered: the CLI heard exactly one Allow.
+async fn assert_answered_afresh(
+    w: &mut World,
+    card: &DeviceApprovalCardWire,
+    wire: &ApprovalRequestWire,
+) {
+    let fresh = w.approve_msg(card, "allow_once");
+    assert_eq!(
+        w.run(&fresh).await,
+        vec![received(), answered(PHONE, "allow_once")],
+        "the first fresh signature after the card is back is taken"
+    );
+    Rig::wait_until("the CLI to be answered", || cli_answers(&w.fake).len() == 1).await;
+    assert_eq!(cli_answers(&w.fake)[0]["behavior"], "allow");
+    assert!(!w.is_held(&wire.tool_use_id));
+}
+
+#[tokio::test]
+async fn e1_two_live_card_attaches_of_one_device_still_take_a_fresh_allow() {
+    let mut w = World::new().await;
+    w.enable_approvals();
+    w.attach_cards().await;
+    let wire = w.hold_bash("offers_e1", "echo offers-e1").await;
+    let _first = w.next_card().await;
+    let _old = second_attach(&mut w).await;
+    let card = w.next_card().await;
+    // Both attaches look a few times (each look once replaced the other's record).
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+
+    assert_answered_afresh(&mut w, &card, &wire).await;
+}
+
+#[tokio::test]
+async fn e2_an_overlapping_re_attach_takes_a_fresh_allow_after_the_old_connection_drops() {
+    let mut w = World::new().await;
+    w.enable_approvals();
+    w.attach_cards().await;
+    let wire = w.hold_bash("offers_e2", "echo offers-e2").await;
+    let _first = w.next_card().await;
+    // The new attach starts before the old connection drops.
+    let old = second_attach(&mut w).await;
+    let card = w.next_card().await;
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    drop(old);
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+
+    assert_answered_afresh(&mut w, &card, &wire).await;
+}
+
+#[tokio::test]
+async fn e6_a_quick_switch_off_and_on_brings_the_card_back_and_a_new_signature_is_taken() {
+    let mut w = World::new().await;
+    w.enable_approvals();
+    w.attach_cards().await;
+    let wire = w.hold_bash("offers_e6", "echo offers-e6").await;
+    let card = w.next_card().await;
+
+    // Off, the phone's Allow is refused, on again, all inside the attach's look.
+    w.disable_approvals();
+    let refused_allow = w.approve_msg(&card, "allow_once");
+    assert_eq!(
+        w.run(&refused_allow).await,
+        vec![refused(ActRefusal::ApprovalsOff)]
+    );
+    w.enable_approvals();
+
+    // The card comes back (same id and nonce), and nothing ran from the tap.
+    let again = w.next_card().await;
+    assert_eq!(again.card_id, card.card_id);
+    assert_eq!(again.nonce, card.nonce);
+    assert_still_pending(&w, &wire).await;
+
+    // The refused tap stays refused; a new signature is taken at once.
+    assert_eq!(
+        w.run(&refused_allow).await.last(),
+        Some(&refused(ActRefusal::ApprovalsOff))
+    );
+    assert_answered_afresh(&mut w, &again, &wire).await;
+}
+
+#[tokio::test]
+async fn e5b_a_sequential_re_attach_costs_one_request_changed_and_then_the_fresh_answer_is_taken() {
+    let mut w = World::new().await;
+    w.enable_approvals();
+    w.attach_cards().await;
+    let wire = w.hold_bash("offers_e5b", "echo offers-e5b").await;
+    let card = w.next_card().await;
+    let before = w.approve_msg(&card, "allow_once");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // The old connection drops, then the phone attaches again.
+    let old = second_attach(&mut w).await;
+    drop(old);
+    let card = w.next_card().await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+    // Exactly one `request_changed`, for the answer signed before the re-attach.
+    let told = w.run(&before).await;
+    assert_eq!(
+        told.last(),
+        Some(&refused(ActRefusal::RequestChanged)),
+        "{told:?}"
+    );
+    assert_still_pending(&w, &wire).await;
+    assert_answered_afresh(&mut w, &card, &wire).await;
+}
+
+#[tokio::test]
+async fn a_flapping_attach_never_needs_more_than_one_look_again() {
+    let mut w = World::new().await;
+    w.enable_approvals();
+    w.attach_cards().await;
+    let wire = w.hold_bash("offers_flap", "echo offers-flap").await;
+    let card = w.next_card().await;
+    let before = w.approve_msg(&card, "allow_once");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut card = card;
+    for _ in 0..10 {
+        let old = second_attach(&mut w).await;
+        drop(old);
+        card = w.next_card().await;
+    }
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+    // The answer signed before the flapping: at most the one refusal.
+    let told = w.run(&before).await;
+    assert_eq!(
+        told.last(),
+        Some(&refused(ActRefusal::RequestChanged)),
+        "{told:?}"
+    );
+    assert_still_pending(&w, &wire).await;
+    // The first signature after it is taken: one "look again", never more.
+    assert_answered_afresh(&mut w, &card, &wire).await;
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
 // the primary applies a satellite's frames in the order it sent them
 // ═════════════════════════════════════════════════════════════════════════════
 //

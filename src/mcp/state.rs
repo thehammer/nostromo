@@ -201,6 +201,10 @@ pub struct McpSharedState {
     /// `nostromo.get_daemon_diagnostics` reports its state.
     pub keep_awake: Option<crate::data::keep_awake::KeepAwakeHandle>,
 
+    /// The device-admin slot, for the approval-cards-withheld counter in
+    /// `nostromo.get_daemon_diagnostics` (a number only).
+    pub device_hub: Option<crate::ipc::device_hub::HubSlot>,
+
     /// Live per-focus PR-under-review snapshots (W7 — D6).
     ///
     /// Read it through [`McpSharedState::pr_for`], never by indexing directly:
@@ -318,6 +322,7 @@ impl McpSharedState {
             ptys: Arc::new(RwLock::new(HashMap::new())),
             perri_queue_rx,
             keep_awake: None,
+            device_hub: None,
             perri_pr_rx,
             perri_pr_tx: None,
             fred_mailbox_rx,

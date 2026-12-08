@@ -131,8 +131,12 @@ struct RouterState {
     refused_approves: HashMap<(String, String), (ActRefusal, Instant)>,
 }
 
-/// The most refused approves the primary remembers at once.
-const MAX_REFUSED_APPROVES: usize = 2048;
+/// The most refused approves the primary remembers at once for ONE device.
+/// A device that floods refusals pushes out only its own older entries, never
+/// another device's. The satellite's signed-before-open check remains the
+/// backstop for an entry that was pushed out: it refuses a replayed Allow that
+/// was signed before the card was last offered, whatever this store says.
+const MAX_REFUSED_APPROVES_PER_DEVICE: usize = 256;
 
 /// What the router needs from the hub it belongs to.
 pub trait ActHub {
@@ -225,10 +229,16 @@ impl ActRouter {
             return;
         }
         st.refused_approves.retain(|_, (_, until)| *until > now);
-        if st.refused_approves.len() >= MAX_REFUSED_APPROVES {
+        let own = st
+            .refused_approves
+            .keys()
+            .filter(|(d, _)| d == device_id)
+            .count();
+        if own >= MAX_REFUSED_APPROVES_PER_DEVICE {
             if let Some(oldest) = st
                 .refused_approves
                 .iter()
+                .filter(|((d, _), _)| d == device_id)
                 .min_by_key(|(_, (_, until))| *until)
                 .map(|(k, _)| k.clone())
             {
@@ -581,4 +591,77 @@ fn is_answer_state(state: ActState) -> bool {
 /// 128 characters, no control characters.
 fn bounded(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(128).collect()
+}
+
+#[cfg(test)]
+mod refused_cap_tests {
+    use super::*;
+    use crate::ipc::act::rules::ApproveBody;
+    use crate::ipc::act::ActProof;
+    use crate::ipc::protocol::DeviceApproveAnswer;
+
+    fn router() -> (ActRouter, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(ActivityLog::open(dir.path().join("device-activity.jsonl")));
+        (ActRouter::new(Arc::new(ActClock::default()), log), dir)
+    }
+
+    fn proof(n: usize) -> ActProof {
+        ActProof {
+            action_id: format!("{n:08x}-1111-4111-8111-111111111111"),
+            created_at_ms: 0,
+            sig: String::new(),
+        }
+    }
+
+    fn action(proof: &ActProof) -> Action<'_> {
+        Action {
+            kind: ActKind::Approve,
+            host: "h",
+            tag: "t",
+            text: None,
+            turn_id: None,
+            answer: None,
+            approve: Some(ApproveBody {
+                card_id: "c",
+                card_digest: "d",
+                nonce: "n",
+                answer: DeviceApproveAnswer::AllowOnce,
+            }),
+            proof,
+        }
+    }
+
+    #[test]
+    fn one_device_flooding_refusals_cannot_evict_another_devices_remembered_refusal() {
+        let (r, _dir) = router();
+        let victim = proof(0);
+        r.remember_refused_approve("victim", &action(&victim), ActRefusal::ApprovalsOff);
+        // Far more than the cap, all from one device.
+        for n in 1..=(MAX_REFUSED_APPROVES_PER_DEVICE * 3) {
+            let p = proof(n);
+            r.remember_refused_approve("flooder", &action(&p), ActRefusal::ApprovalsOff);
+        }
+        assert_eq!(
+            r.refused_approve("victim", &action(&victim)),
+            Some(ActRefusal::ApprovalsOff),
+            "the other device's entry is still there"
+        );
+        let own = r
+            .state
+            .lock()
+            .unwrap()
+            .refused_approves
+            .keys()
+            .filter(|(d, _)| d == "flooder")
+            .count();
+        assert_eq!(
+            own, MAX_REFUSED_APPROVES_PER_DEVICE,
+            "the flooder is held to its own cap"
+        );
+        // Its oldest entries were the ones pushed out.
+        assert_eq!(r.refused_approve("flooder", &action(&proof(1))), None);
+        let newest = proof(MAX_REFUSED_APPROVES_PER_DEVICE * 3);
+        assert!(r.refused_approve("flooder", &action(&newest)).is_some());
+    }
 }

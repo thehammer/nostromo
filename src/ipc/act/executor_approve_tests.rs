@@ -19,6 +19,7 @@ use super::activity_log::ActivityLog;
 use super::clock::ActClock;
 use super::executor::{ActExecutor, ActTarget, CardView, HeldQuestion, StopResult};
 use super::proof::testing::TestKey;
+use super::proof::PublicKey;
 use super::{ActKind, ActProof, ActRefusal, ActState, ActivityEntry, ActivityKind};
 use crate::approvals::broker::{
     DeviceAnswerResult, DeviceApprove, DeviceApproveResult, DeviceDecision,
@@ -50,9 +51,14 @@ struct Target {
     log_at_approve: Mutex<Vec<Vec<ActivityEntry>>>,
     asked: Mutex<Vec<(String, String, DeviceDecision, String)>>,
     audits: Mutex<Vec<(String, String, ActRefusal)>>,
+    /// The key of a device this Mac knows but does not accept now.
+    known: Mutex<Option<PublicKey>>,
 }
 
 impl ActTarget for Target {
+    fn known_key(&self, _device_id: &str) -> Option<PublicKey> {
+        self.known.lock().unwrap().clone()
+    }
     fn standing(&self, device_id: &str) -> Standing {
         self.standing
             .lock()
@@ -161,6 +167,7 @@ fn target(log: &Arc<ActivityLog>, key: &TestKey) -> Arc<Target> {
         log_at_approve: Mutex::new(Vec::new()),
         asked: Mutex::new(Vec::new()),
         audits: Mutex::new(Vec::new()),
+        known: Mutex::new(None),
     })
 }
 
@@ -717,6 +724,108 @@ fn a_replay_of_an_answered_action_is_told_its_answer_even_after_the_proof_window
         )
     );
     assert_eq!(r.target.asked.lock().unwrap().len(), 1);
+}
+
+/// Take `DEVICE` out of the accepted set; this Mac still knows its key.
+fn stop_accepting(r: &Rig) -> Standing {
+    *r.target.known.lock().unwrap() = Some(r.key.public());
+    r.target
+        .standing
+        .lock()
+        .unwrap()
+        .insert(DEVICE.into(), Standing::NotAccepted)
+        .unwrap()
+}
+
+#[test]
+fn a_not_accepted_refusal_is_final_only_for_a_frame_the_known_key_signed() {
+    let r = rig(Egress::Personal);
+    let accepted = stop_accepting(&r);
+    let d = r.draft(60, DeviceApproveAnswer::AllowOnce);
+    // A frame with the right ids but another key's signature: refused, and the
+    // action id is not burned.
+    r.exec.run(DEVICE, &d.sign(&TestKey::new()));
+    r.target
+        .standing
+        .lock()
+        .unwrap()
+        .insert(DEVICE.into(), accepted.clone());
+    r.run(&d);
+    assert_eq!(
+        r.answers().iter().map(|a| a.0).collect::<Vec<_>>(),
+        vec![ActState::Refused, ActState::Received, ActState::Answered],
+        "the genuine frame is taken: {:?}",
+        r.answers()
+    );
+
+    // A frame the known key did sign is final, also once accepted again.
+    let r = rig(Egress::Personal);
+    let accepted = stop_accepting(&r);
+    let d = r.draft(61, DeviceApproveAnswer::AllowOnce);
+    r.run(&d);
+    r.target
+        .standing
+        .lock()
+        .unwrap()
+        .insert(DEVICE.into(), accepted);
+    r.run(&d);
+    assert_eq!(
+        r.answers(),
+        vec![
+            refused(ActRefusal::NotAccepted),
+            refused(ActRefusal::NotAccepted)
+        ]
+    );
+    assert!(r.untouched());
+}
+
+#[test]
+fn a_rate_limited_refusal_is_final_in_memory_and_survives_a_restart_once_its_line_is_written() {
+    let r = rig(Egress::Personal);
+    for n in 0..120u32 {
+        r.run(&r.draft(1_000 + n, DeviceApproveAnswer::AllowOnce));
+    }
+    assert_eq!(r.target.asked.lock().unwrap().len(), 120);
+    let over = r.draft(2_000, DeviceApproveAnswer::AllowOnce);
+    r.run(&over);
+    assert_eq!(r.answers().last(), Some(&refused(ActRefusal::RateLimited)));
+    // In memory: told the recorded reason again at 61 s, never decided.
+    r.clock.advance(Duration::from_secs(61));
+    r.run(&over);
+    assert_eq!(r.answers().last(), Some(&refused(ActRefusal::RateLimited)));
+    assert_eq!(r.target.asked.lock().unwrap().len(), 120);
+
+    // After a restart (the first refusal of a window is always written): the
+    // same frame is told the same, still not decided.
+    let log2 = Arc::new(ActivityLog::open(
+        r._dir.path().join("device-activity.jsonl"),
+    ));
+    let t2 = target(&log2, &r.key);
+    let (exec2, _rx) = ActExecutor::new(
+        HOST.into(),
+        Egress::Personal,
+        Arc::clone(&r.clock),
+        Arc::clone(&log2),
+        Arc::clone(&t2) as Arc<dyn ActTarget>,
+    );
+    let replies = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&replies);
+    exec2.set_reply(Some(Arc::new(move |m| sink.lock().unwrap().push(m))));
+    exec2.run(DEVICE, &over.sign(&r.key));
+    let told: Vec<_> = replies
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|m| match m {
+            ServerMsg::DeviceActResult { state, reason, .. } => (*state, *reason),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        told,
+        vec![(ActState::Refused, Some(ActRefusal::RateLimited))]
+    );
+    assert!(t2.asked.lock().unwrap().is_empty());
 }
 
 #[test]

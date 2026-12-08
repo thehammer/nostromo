@@ -107,6 +107,12 @@ pub trait ActTarget: Send + Sync {
     fn standing(&self, device_id: &str) -> Standing;
     /// The name this Mac knows a device by, for the log.
     fn device_name(&self, device_id: &str) -> Option<String>;
+    /// The key of a device this Mac knows but does not (now) accept, so a
+    /// refused frame is remembered only if that key signed it.
+    fn known_key(&self, device_id: &str) -> Option<PublicKey> {
+        let _ = device_id;
+        None
+    }
     /// May a device act on focus `tag`? Not for an unknown, sensitive or
     /// PHI-scoped focus, nor on a host that shares no transcripts.
     fn focus_open(&self, tag: &str) -> bool;
@@ -433,27 +439,34 @@ impl ActExecutor {
             }
         }
         // 3. Accepted on this Mac, by its own record.
-        let (key, name, kind): (PublicKey, String, DeviceKind) = match self
-            .target
-            .standing(device_id)
-        {
-            Standing::Accepted { key, name, kind } => (key, name, kind),
-            // An approve refused here is final too (acceptance removed, then
-            // restored, must not let the same signed frame through), but only
-            // for a device this Mac knows: nothing a stranger sends is kept.
-            Standing::NotAccepted => {
-                return self.refuse_approve(
-                    device_id,
-                    &name,
-                    &action,
-                    ActRefusal::NotAccepted,
-                    false,
-                )
-            }
-            Standing::Revoked => {
-                return self.refuse_approve(device_id, &name, &action, ActRefusal::Revoked, false)
-            }
-        };
+        let (key, name, kind): (PublicKey, String, DeviceKind) =
+            match self.target.standing(device_id) {
+                Standing::Accepted { key, name, kind } => (key, name, kind),
+                // An approve refused here is final too (acceptance removed, then
+                // restored, must not let the same signed frame through), but only
+                // when the frame's signature verifies for a device this Mac knows:
+                // nobody can burn a device's action ids without its key.
+                Standing::NotAccepted => {
+                    let verified = self.signed_by_known_key(device_id, &action);
+                    return self.refuse_approve(
+                        device_id,
+                        &name,
+                        &action,
+                        ActRefusal::NotAccepted,
+                        verified,
+                    );
+                }
+                Standing::Revoked => {
+                    let verified = self.signed_by_known_key(device_id, &action);
+                    return self.refuse_approve(
+                        device_id,
+                        &name,
+                        &action,
+                        ActRefusal::Revoked,
+                        verified,
+                    );
+                }
+            };
         let refuse = |reason: ActRefusal| {
             self.refuse(device_id, &name, &action, reason);
         };
@@ -1060,6 +1073,13 @@ impl ActExecutor {
         );
     }
 
+    /// Does `action`'s signature verify for the key this Mac knows `device_id` by?
+    fn signed_by_known_key(&self, device_id: &str, action: &Action<'_>) -> bool {
+        self.target
+            .known_key(device_id)
+            .is_some_and(|key| action.verify(&key, device_id, &self.host))
+    }
+
     /// Refuse an approve for good. The refusal is the action id's last word:
     /// written to the seen record (kept [`ACT_DEDUPE_TTL`], 10 minutes, though
     /// a proof is valid for only [`super::ACT_APPROVAL_EXPIRY`], 60 s) and to the log,
@@ -1094,7 +1114,7 @@ impl ActExecutor {
         self.target
             .audit_refusal(action.tag, approve.card_id, device_id, reason);
         let at_ms = self.clock.wall_ms();
-        let keep = verified || self.target.device_name(device_id).is_some();
+        let keep = verified;
         if keep {
             let mono = self.clock.mono();
             self.state
