@@ -20,7 +20,8 @@ Plan: [`docs/plans/backplane/W13-push-relay.md`](../../docs/plans/backplane/W13-
 > of event, the name of the machine it came from, a short reference number,
 > and fixed phrases such as "asked a question" or "times out in 4 min". It
 > never contains questions, prompts, PR titles, people's names, mail
-> subjects, or the names of work repositories; repository names appear only
+> subjects, a request to approve a tool, its command, file or target, or the
+> names of work repositories; repository names appear only
 > for machines the operator has marked personal, and never for repositories
 > owned by the operator's employer. The relay passes each notification to
 > Apple and does not store it. It keeps a delivery record — the time, the
@@ -32,10 +33,29 @@ Plan: [`docs/plans/backplane/W13-push-relay.md`](../../docs/plans/backplane/W13-
 > and are never sent through the relay. For work machines, no fuller details
 > reach the phone at all.
 
+Approval notifications carry only the kind, the host, the asking agent from a fixed
+set and a count.
+
 What the relay stores: one DynamoDB item per attempt, `{push_id, ts, kind,
 outcome, expires_at}` (TTL on `expires_at`), plus a rate counter. What it logs: the
 kind, a 6-hex prefix of `push_id`, and Apple's status code. It never stores or logs
 a title, body, host, reference or repository, and it has no device registry.
+
+## Before the first deploy (device approvals slice 2)
+
+In order, by hand (nothing here is automated):
+
+1. Steps 1-4 below: create the APNs key, deploy, fill in the secrets, point the primary
+   at the relay.
+2. On the primary, in `~/.config/nostromo/config.toml`: `[push] relay_url = "<FunctionUrl>"`.
+3. Write the daemon token to the token file (`~/.nostromo/push-relay-token`, step 4).
+4. Classify each machine: `nostromo push host <name> personal|work`.
+5. **Restart `nostromd` once.** The push engine is created at start
+   (`src/push/mod.rs:140-147`), so a `relay_url` set afterwards is not seen.
+
+Every alert carries `aps.category = "nostromo.<kind>"` (`mother`, `decision`, `review`,
+`summary`, `approval`), derived from the kind; there is no request field for it and no
+actions are attached.
 
 ## What you need
 
@@ -240,3 +260,6 @@ the RWX sandbox: `rwx sandbox exec -- <that command>`. CI runs fmt, clippy with
   badge on a physical iPhone.
 - Whether a passive replacement of a delivered notification lights the screen or
   moves it in the list.
+- That the category id is present on a delivered notification (Xcode's Console, or a
+  debug build's `notification.request.content.categoryIdentifier`), and that a mirrored
+  notification on the Apple Watch has no buttons.

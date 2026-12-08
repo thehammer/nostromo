@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use p256::ecdsa::SigningKey;
 use p256::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
-use push_relay::model::Record;
+use push_relay::model::{DataKind, Record};
 use push_relay::{ApnsCredentials, Clock, Relay, Request, Response, Secrets, Store};
 use serde_json::{json, Value};
 use wiremock::matchers::any;
@@ -742,7 +742,15 @@ async fn interruption_level_is_one_of_the_three_known_levels() {
 async fn environment_and_data_kind_are_closed_vocabularies() {
     let h = Harness::new().await;
     assert_refused(&h, "env", &with(|v| v["environment"] = json!("staging"))).await;
-    for kind in ["withdraw", "badge", "other", "Mother", ""] {
+    for kind in [
+        "withdraw",
+        "badge",
+        "other",
+        "Mother",
+        "",
+        "approvals",
+        "Approval",
+    ] {
         assert_refused(&h, kind, &with(|v| v["data"]["kind"] = json!(kind))).await;
     }
 }
@@ -899,7 +907,7 @@ async fn the_records_endpoint_returns_the_same_five_fields_and_nothing_about_con
 
 #[tokio::test]
 async fn the_record_kind_follows_the_notification_kind() {
-    for kind in ["mother", "decision", "review", "summary"] {
+    for kind in ["mother", "decision", "review", "summary", "approval"] {
         let h = Harness::new().await;
         h.post(&with(|v| v["data"]["kind"] = json!(kind))).await;
         assert_eq!(h.store.all()[0].kind, kind);
@@ -1720,8 +1728,16 @@ async fn an_alert_carries_title_body_level_thread_sound_badge_and_the_routing_ke
     );
     assert_eq!(
         keys(&body["aps"]),
-        set(&["alert", "interruption-level", "thread-id", "sound", "badge"])
+        set(&[
+            "alert",
+            "interruption-level",
+            "thread-id",
+            "sound",
+            "category",
+            "badge"
+        ])
     );
+    assert_eq!(body["aps"]["category"], "nostromo.mother");
     assert_eq!(
         body["aps"]["alert"],
         json!({"title": "Job finished", "body": "Mother finished the job"})
@@ -1768,6 +1784,7 @@ async fn a_badge_only_push_sends_nothing_but_the_badge_in_aps() {
     .await;
     let body = apns_body(&h.only_apns_request().await);
     assert_eq!(body["aps"], json!({"badge": 7}));
+    assert!(body["aps"].get("category").is_none());
     // Still an `alert` push type, as the plan says (the device corrects the badge).
     assert_eq!(
         header(&h.only_apns_request().await, "apns-push-type"),
@@ -2256,4 +2273,142 @@ fn apns_credentials_parse_from_the_secret_json() {
         ),
         ("pem", "kid", "team", "com.x.y")
     );
+}
+
+// ─── approval kind and per-kind category ─────────────────────────────────────
+
+#[tokio::test]
+async fn an_approval_is_accepted_sent_to_apns_and_recorded_as_approval() {
+    let h = Harness::new().await;
+    let r = h
+        .post(&with(|v| v["data"]["kind"] = json!("approval")))
+        .await;
+    assert_eq!(r.status, 200);
+    let body = apns_body(&h.only_apns_request().await);
+    assert_eq!(body["kind"], "approval");
+    let all = h.store.all();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].kind, "approval");
+}
+
+#[tokio::test]
+async fn an_unknown_kind_word_never_reaches_apns_or_the_store() {
+    let h = Harness::new().await;
+    for kind in ["approvals", "Approval", ""] {
+        assert_refused(&h, kind, &with(|v| v["data"]["kind"] = json!(kind))).await;
+    }
+    assert!(h.apns_requests().await.is_empty());
+    assert!(h.store.all().is_empty());
+}
+
+#[tokio::test]
+async fn every_alert_carries_the_category_of_its_kind() {
+    for kind in ["mother", "decision", "review", "summary", "approval"] {
+        let h = Harness::new().await;
+        h.post(&with(|v| v["data"]["kind"] = json!(kind))).await;
+        let aps = apns_body(&h.only_apns_request().await)["aps"].clone();
+        assert_eq!(aps["category"], format!("nostromo.{kind}"), "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn a_passive_replacement_carries_the_category_of_its_kind() {
+    for kind in ["mother", "decision", "review", "summary", "approval"] {
+        let h = Harness::new().await;
+        h.post(&with(|v| {
+            v["data"]["kind"] = json!(kind);
+            v["data"]["resolved"] = json!(true);
+            v["interruption_level"] = json!("passive");
+        }))
+        .await;
+        let aps = apns_body(&h.only_apns_request().await)["aps"].clone();
+        assert_eq!(aps["category"], format!("nostromo.{kind}"), "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn the_aps_keys_of_an_alert_are_exactly_the_known_set() {
+    let h = Harness::new().await;
+    h.post(&with(|v| v["data"]["kind"] = json!("approval")))
+        .await;
+    let aps = apns_body(&h.only_apns_request().await)["aps"].clone();
+    assert_eq!(
+        keys(&aps),
+        set(&[
+            "alert",
+            "interruption-level",
+            "thread-id",
+            "sound",
+            "category",
+            "badge"
+        ])
+    );
+    let h = Harness::new().await;
+    h.post(&with(|v| {
+        v["data"]["kind"] = json!("approval");
+        v["interruption_level"] = json!("passive");
+        v["mutable_content"] = json!(true);
+    }))
+    .await;
+    let aps = apns_body(&h.only_apns_request().await)["aps"].clone();
+    assert_eq!(
+        keys(&aps),
+        set(&[
+            "alert",
+            "interruption-level",
+            "thread-id",
+            "category",
+            "badge",
+            "mutable-content"
+        ])
+    );
+}
+
+#[test]
+fn the_kinds_fixture_equals_the_words_the_relay_accepts() {
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/kinds.json"
+    ))
+    .unwrap();
+    let words: Vec<String> = serde_json::from_str(&text).unwrap();
+    let accepted: Vec<&str> = DataKind::ALL.iter().map(|k| k.as_str()).collect();
+    assert_eq!(words, accepted);
+    // Every variant is listed in ALL: this match stops compiling if one is added.
+    for k in DataKind::ALL {
+        match k {
+            DataKind::Mother
+            | DataKind::Decision
+            | DataKind::Review
+            | DataKind::Summary
+            | DataKind::Approval => {}
+        }
+        let decoded: DataKind = serde_json::from_value(json!(k.as_str())).unwrap();
+        assert_eq!(decoded, k);
+    }
+    assert_eq!(words.len(), 5);
+}
+
+#[tokio::test]
+async fn an_approval_push_logs_and_records_no_content() {
+    let (capture, _guard) = capture_logs();
+    let h = Harness::new().await;
+    let r = h
+        .post(&with(|v| {
+            *v = marked();
+            v["data"]["kind"] = json!("approval");
+        }))
+        .await;
+    assert_eq!(r.status, 200);
+    let events = capture.take();
+    assert!(!events.is_empty());
+    assert_no_content_in(&events, "approval");
+    for e in &events {
+        assert!(
+            !e.text().contains("nostromo."),
+            "category logged: {}",
+            e.text()
+        );
+    }
+    assert_eq!(h.store.all()[0].kind, "approval");
 }
