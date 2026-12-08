@@ -105,8 +105,9 @@ enum Device {
     /// Raise a phone or iPad to Act, then wait for it to confirm on the device
     /// (10 minutes). Changes nothing until the device confirms.
     Act { device: String },
-    /// Put a phone or iPad back on Watch, at once.
-    Watch { device: String },
+    /// Put a phone or iPad back on View, at once.
+    #[command(alias = "watch")]
+    View { device: String },
     /// Change a satellite's device-admin level.
     Admin {
         host: String,
@@ -167,7 +168,7 @@ async fn run(device: Device) -> anyhow::Result<i32> {
         Device::List { all } => device_cli::list(&client, all, &mut out).await,
         Device::Revoke { device } => device_cli::revoke(&client, &device, &mut out).await,
         Device::Act { device } => device_cli::act(&client, &device, &mut out).await,
-        Device::Watch { device } => device_cli::watch(&client, &device, &mut out).await,
+        Device::View { device } => device_cli::watch(&client, &device, &mut out).await,
         Device::Admin { host, level } => {
             device_cli::set_admin(&client, &host, level, &mut out).await
         }
@@ -246,9 +247,29 @@ mod tests {
             .map(|c| c.get_name().to_string())
             .collect();
         assert!(names.iter().any(|n| n == "act"), "{names:?}");
-        assert!(names.iter().any(|n| n == "watch"), "{names:?}");
+        assert!(names.iter().any(|n| n == "view"), "{names:?}");
         assert!(!names.iter().any(|n| n.contains("accept")), "{names:?}");
         let help = device.render_long_help().to_string().to_lowercase();
         assert!(!help.contains("accept"), "{help}");
+        assert!(help.contains("view"), "{help}");
+    }
+
+    /// The old verb keeps working (hidden alias) and means the same command.
+    #[test]
+    fn device_watch_is_a_hidden_alias_of_view() {
+        for verb in ["view", "watch"] {
+            let cli = Cli::try_parse_from(["nostromo", "device", verb, "iPad"]).expect(verb);
+            assert!(
+                matches!(
+                    cli.command,
+                    Some(Command::Device(Device::View { ref device })) if device == "iPad"
+                ),
+                "{verb}"
+            );
+        }
+        let mut cli = Cli::command();
+        let device = cli.find_subcommand_mut("device").expect("device group");
+        let help = device.render_long_help().to_string();
+        assert!(!help.contains("watch"), "{help}");
     }
 }

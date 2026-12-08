@@ -152,12 +152,12 @@ shared from your Macs in this version.
 
 #### Act tier: letting a phone send to sessions (grant only)
 
-A paired phone or iPad is **Watch** (read-only) by default. **Act** is a
+A paired phone or iPad is **View** (read-only) by default. **Act** is a
 three-step human grant; nothing can be done with it yet (no action verb ships in
 this slice), but the trust is built:
 
 1. **Raise** on the primary: `nostromo device act "iPhone"` (or a full-admin Mac
-   app). This alone changes nothing: the device stays on Watch.
+   app). This alone changes nothing: the device stays on View.
 2. **Confirm on the device** with Face ID within 10 minutes, or the raise lapses.
    The phone creates a key in its Secure Enclave and proves it holds it; a second
    device answering the same raise with a different key voids it ("Two devices
@@ -167,7 +167,7 @@ this slice), but the trust is built:
    someone confirmed it, so a phone that finds another key already confirmed
    can still void the grant by confirming with its own. A raise is held in
    memory only: if the daemon restarts, the raise lapses and the device stays
-   on Watch. It ends when either the monotonic clock or the wall clock says
+   on View. It ends when either the monotonic clock or the wall clock says
    its 10 minutes are up, so a raise that spans a Mac's sleep ends on time and
    a clock change can cut it short but never stretch it.
 3. **Accept per satellite**, in that satellite's Mac app only ("Let iPhone send

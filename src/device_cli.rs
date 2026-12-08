@@ -216,10 +216,10 @@ pub fn format_device_list(
     out
 }
 
-/// `watch`, `pending`, or `act 4F2A 91C3 7B10 E5D2` (the fingerprint, never the key).
+/// `view`, `pending`, or `act 4F2A 91C3 7B10 E5D2` (the fingerprint, never the key).
 pub fn tier_cell(d: &DeviceSummary) -> String {
     match d.tier {
-        None | Some(ActTier::Watch) => "watch".to_string(),
+        None | Some(ActTier::Watch) => "view".to_string(),
         Some(ActTier::Pending) => "pending".to_string(),
         Some(ActTier::Unknown) => "unknown".to_string(),
         Some(ActTier::Act) => match &d.act_key_fingerprint {
@@ -230,13 +230,13 @@ pub fn tier_cell(d: &DeviceSummary) -> String {
 }
 
 pub const ACT_LAPSED_LINE: &str =
-    "The raise lapsed. The device is still on Watch. Run the command again.";
+    "The raise lapsed. The device is still on View. Run the command again.";
 pub const ACT_CONTESTED_LINE: &str =
-    "Two devices answered: raise again. The device is back on Watch.";
+    "Two devices answered: raise again. The device is back on View.";
 pub const ACT_BAD_PROOFS_LINE: &str =
-    "Three bad proofs voided the raise. The device is back on Watch. Raise again.";
+    "Three bad proofs voided the raise. The device is back on View. Raise again.";
 pub const ACT_CANCELLED_LINE: &str =
-    "The raise ended before the device confirmed (withdrawn or revoked). The device is on Watch.";
+    "The raise ended before the device confirmed (withdrawn or revoked). The device is on View.";
 
 /// How close to its deadline a raise that ended counts as having lapsed: the
 /// daemon's timer and this command's clock start a little apart.
@@ -441,7 +441,7 @@ fn find_device<'a>(devices: &'a [DeviceSummary], who: &str) -> Option<&'a Device
 
 /// Run `device act`: raise Act, then wait, showing the countdown, until the
 /// device confirms, the raise lapses or it is voided. Exit 0 only on confirmed.
-/// Raising changes nothing by itself: the device stays on Watch until it confirms.
+/// Raising changes nothing by itself: the device stays on View until it confirms.
 pub async fn act(client: &DaemonClient, who: &str, out: &mut impl Write) -> Result<i32> {
     let mut rx = client.subscribe();
     let mut state = client.connection_state();
@@ -480,7 +480,7 @@ pub async fn act(client: &DaemonClient, who: &str, out: &mut impl Write) -> Resu
             .unwrap_or_else(|_| chrono::Duration::minutes(10));
     writeln!(
         out,
-        "Raised: confirm on {name} within {}. It stays on Watch until then.",
+        "Raised: confirm on {name} within {}. It stays on View until then.",
         countdown(deadline, Utc::now())
     )?;
     out.flush()?;
@@ -535,7 +535,7 @@ pub async fn act(client: &DaemonClient, who: &str, out: &mut impl Write) -> Resu
     }
 }
 
-/// Run `device watch`: take Act away (and any open raise), at once.
+/// Run `device view` (`device watch` still works): take Act away (and any open raise), at once.
 pub async fn watch(client: &DaemonClient, who: &str, out: &mut impl Write) -> Result<i32> {
     let mut rx = client.subscribe();
     let request_id = new_request_id();
@@ -550,7 +550,7 @@ pub async fn watch(client: &DaemonClient, who: &str, out: &mut impl Write) -> Re
     })
     .await?;
     let name = find_device(&devices, who).map_or(who, |d| d.name.as_str());
-    writeln!(out, "{name} is on Watch.")?;
+    writeln!(out, "{name} is on View.")?;
     Ok(EXIT_OK)
 }
 
@@ -778,7 +778,7 @@ mod tests {
         assert!(text.contains("TIER"), "{text}");
         assert!(text.contains("act 4F2A 91C3 7B10 E5D2"), "{text}");
         assert!(text.contains("pending"), "{text}");
-        assert!(text.contains("watch"), "{text}");
+        assert!(text.contains("view"), "{text}");
         assert!(!text.to_lowercase().contains("public"), "{text}");
     }
 
@@ -786,7 +786,7 @@ mod tests {
     fn only_the_confirmed_line_names_act_as_held() {
         assert!(act_confirmed_line("iPhone", Some("4F2A 91C3 7B10 E5D2"))
             .contains("4F2A 91C3 7B10 E5D2"));
-        assert!(ACT_LAPSED_LINE.contains("Watch"));
+        assert!(ACT_LAPSED_LINE.contains("View"));
         assert!(ACT_CONTESTED_LINE.contains("raise again"));
     }
 
@@ -816,7 +816,7 @@ mod tests {
             ACT_CANCELLED_LINE,
         ];
         for (i, a) in lines.iter().enumerate() {
-            assert!(a.contains("Watch"), "{a}");
+            assert!(a.contains("View"), "{a}");
             for b in &lines[i + 1..] {
                 assert_ne!(a, b);
             }

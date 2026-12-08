@@ -201,7 +201,7 @@ public enum ActGrantCopy {
         return String(format: "Expires in %d:%02d", seconds / 60, seconds % 60)
     }
 
-    public static func tier(_ tier: ActTier) -> String { tier == .act ? "Act" : "Watch" }
+    public static func tier(_ tier: ActTier) -> String { tier == .act ? "Act" : "View" }
 
     /// The plain sentence for an alert.
     public static func alert(_ alert: DeviceActStore.Alert) -> String {
