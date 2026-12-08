@@ -31,10 +31,15 @@ pub const APPROVAL_REASK_QUIET: Duration = Duration::seconds(120);
 /// disconnected host's items after the same time.
 pub const APPROVAL_AWAY_LIMIT: Duration = Duration::minutes(10);
 /// The relay-traffic ceiling, enforced in one place ([`Budget`]): per approval
-/// session, at most this many passive posts (a silent re-ask, a badge-only
-/// correction) in [`BUDGET_WINDOW`]. Audible alerts are bounded by episode (one
-/// each, never again for the same request) and a withdrawal of a delivered
-/// notification happens at most once per episode, so neither is counted.
+/// session, at most this many badge-only corrections in [`BUDGET_WINDOW`]. It
+/// never counts a new request's own announcement (audible, or the silent
+/// in-place [`Effect::PassiveAlert`] inside [`APPROVAL_REASK_QUIET`]): each
+/// request is owed exactly one post, and a flap cannot make a new request (a
+/// reconnect sends a request already told straight to "counted"). Genuine
+/// re-asks are bounded by the approval grace: a request must wait
+/// [`ScheduleCfg::approval_grace`] (30 s) before its post, so at most about two
+/// per minute per session. A withdrawal of a delivered notification happens at
+/// most once per episode, so it is not counted either.
 pub const SESSION_PASSIVE_CAP: usize = 4;
 /// The same ceiling for all of one device's approval sessions together.
 pub const DEVICE_PASSIVE_CAP: usize = 24;
@@ -160,8 +165,8 @@ struct Episode {
     absent_since: Option<DateTime<Utc>>,
 }
 
-/// The passive posts an approval session and the device have cost the relay
-/// lately.
+/// The badge-only corrections an approval session and the device have cost the
+/// relay lately.
 #[derive(Debug, Default)]
 struct Budget {
     per_session: BTreeMap<ItemKey, VecDeque<DateTime<Utc>>>,
@@ -169,7 +174,7 @@ struct Budget {
 }
 
 impl Budget {
-    /// Spend one passive post on `key`: false (and nothing spent) past a cap.
+    /// Spend one badge-only post on `key`: false (and nothing spent) past a cap.
     fn spend(&mut self, key: &ItemKey, now: DateTime<Utc>) -> bool {
         self.device.retain(|at| now - *at < BUDGET_WINDOW);
         let session = self.per_session.entry(key.clone()).or_default();
@@ -476,15 +481,15 @@ impl DeviceSchedule {
         self.budget.prune(now);
     }
 
-    /// The one place relay traffic for approvals is bounded: a passive post
-    /// (a silent re-ask, a badge-only correction) past [`SESSION_PASSIVE_CAP`]
-    /// for its session, or [`DEVICE_PASSIVE_CAP`] for the device, in
-    /// [`BUDGET_WINDOW`], is dropped. Whatever the cause (an eligibility that
-    /// flaps, a host that reconnects), no storm.
+    /// The one place relay traffic for approvals is bounded: a badge-only
+    /// correction past [`SESSION_PASSIVE_CAP`] for its session, or
+    /// [`DEVICE_PASSIVE_CAP`] for the device, in [`BUDGET_WINDOW`], is dropped.
+    /// A new request's announcement (`Alert`, `PassiveAlert`) is never dropped
+    /// here: it is the one post the request is owed. Eligibility that flaps
+    /// while connected is bounded by this cap on the corrections it causes.
     fn cap(&mut self, now: DateTime<Utc>, fx: Vec<Effect>) -> Vec<Effect> {
         fx.into_iter()
             .filter(|e| match e {
-                Effect::PassiveAlert(w) if w.is_approval() => self.budget.spend(&w.key, now),
                 Effect::Withdraw {
                     item,
                     had_notification: false,
@@ -492,6 +497,26 @@ impl DeviceSchedule {
                 _ => true,
             })
             .collect()
+    }
+
+    /// The engine could not hand `w`'s post to the publisher (nothing to
+    /// render): the item is not told. It goes back to waiting its turn, and
+    /// the request is no episode, so the next step tries again and a later end
+    /// is a badge-only correction, never a withdrawal.
+    pub fn not_sent(&mut self, w: &Waiting, audible: bool) {
+        let Some(t) = self.items.get_mut(&w.key) else {
+            return;
+        };
+        if t.status != Status::Notified || t.item.start != w.start {
+            return;
+        }
+        t.status = Status::Pending;
+        if w.is_approval() {
+            self.episodes.remove(&w.key);
+            if audible {
+                self.last_audible.remove(&w.key);
+            }
+        }
     }
 
     fn notify(&mut self, key: &ItemKey, fx: &mut Vec<Effect>) {

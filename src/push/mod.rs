@@ -995,6 +995,7 @@ impl PushEngine {
                 eligible,
                 Some(&*schedule),
             );
+            let mut unsent: Vec<(Waiting, bool)> = Vec::new();
             let effects = schedule.step_full(
                 now,
                 &reachable,
@@ -1013,16 +1014,14 @@ impl PushEngine {
             let badge = enabled.len() as u32;
             for effect in effects {
                 match effect {
-                    Effect::Alert(w) => {
-                        if let Some(r) = render_alert(&w, &ctx) {
-                            out.push(alert(&device, &w, r, badge, now, false));
-                        }
-                    }
-                    Effect::PassiveAlert(w) => {
-                        if let Some(r) = render_alert(&w, &ctx) {
-                            out.push(alert(&device, &w, r, badge, now, true));
-                        }
-                    }
+                    Effect::Alert(w) => match render_alert(&w, &ctx) {
+                        Some(r) => out.push(alert(&device, &w, r, badge, now, false)),
+                        None => unsent.push((w, true)),
+                    },
+                    Effect::PassiveAlert(w) => match render_alert(&w, &ctx) {
+                        Some(r) => out.push(alert(&device, &w, r, badge, now, true)),
+                        None => unsent.push((w, false)),
+                    },
                     // Attached to the session with cards: the card is on screen.
                     Effect::Suppressed(_) => {}
                     Effect::Summary { covered, .. } => {
@@ -1052,6 +1051,12 @@ impl PushEngine {
                             log_line(st, &device, &item, r, outcome, now);
                         }
                     }
+                }
+            }
+            // Never told unless the post was enqueued: it is tried again.
+            if let Some(schedule) = st.schedules.get_mut(&id) {
+                for (w, audible) in &unsent {
+                    schedule.not_sent(w, *audible);
                 }
             }
         }

@@ -1867,7 +1867,7 @@ async fn an_uplink_flapping_every_five_seconds_for_ten_minutes_is_one_alert_and_
 
 #[tokio::test]
 async fn an_eligibility_that_flaps_while_connected_is_bounded_by_the_caps() {
-    // The per-session ceiling holds whatever the cause: the session is unshared and reshared
+    // The cap bounds the badge-only corrections a flap causes (a new request is never capped): the session is unshared and reshared
     // every five seconds (kept, then un-kept) for ten minutes.
     let rig = alerted().await;
     let mut t = 300;
@@ -2090,4 +2090,83 @@ async fn a_host_that_settles_after_the_withdrawal_does_not_re_alert_the_same_req
     assert_eq!(posts.len(), 2, "{posts:#?}");
     assert_eq!(audible(&posts), 1);
     assert_eq!(rig.waiting("dev-1").1, 1, "counted again, silently");
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Perri round 2: the cap never swallows a new request's one notification
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// Posts that announce a request (text, not an end).
+fn announcements(posts: &[Value]) -> Vec<&Value> {
+    posts
+        .iter()
+        .filter(|p| has_text(p) && p["data"].get("resolved").is_none())
+        .collect()
+}
+
+/// Posts that say a request ended, with text ("no longer needs you").
+fn text_withdrawals(posts: &[Value]) -> Vec<&Value> {
+    posts
+        .iter()
+        .filter(|p| has_text(p) && p["data"]["resolved"] == true)
+        .collect()
+}
+
+#[tokio::test]
+async fn six_answered_requests_then_a_seventh_left_waiting_is_announced_and_the_badge_is_true() {
+    let mut rig = Rig::new().await;
+    rig.eligible_device("dev-1", &token_a());
+    rig.begin().await;
+    let mut t = 0;
+    for _ in 0..6 {
+        rig.ask(&tag(1), 1, at(t)).await;
+        rig.step(at(t + 31)).await;
+        rig.answer(&tag(1), at(t + 32)).await;
+        t += 35;
+    }
+    rig.ask(&tag(1), 1, at(t)).await;
+    rig.step(at(t + 31)).await;
+    let posts = rig.posts().await;
+    assert_eq!(announcements(&posts).len(), 7, "{posts:#?}");
+    let last = posts.last().unwrap();
+    assert!(
+        has_text(last) && last["data"].get("resolved").is_none(),
+        "the last thing on the lock screen is the seventh's request: {last}"
+    );
+    assert_eq!(last["badge"], 1);
+    assert_eq!(rig.waiting("dev-1").1, 1, "the engine's own badge");
+}
+
+#[tokio::test]
+async fn a_request_every_40_seconds_for_ten_minutes_gets_exactly_one_post_each() {
+    let mut rig = Rig::new().await;
+    rig.eligible_device("dev-1", &token_a());
+    rig.begin().await;
+    for i in 0..15 {
+        let t = i * 40;
+        rig.ask(&tag(1), 1, at(t)).await;
+        rig.step(at(t + 31)).await;
+        rig.answer(&tag(1), at(t + 35)).await;
+    }
+    let posts = rig.posts().await;
+    let announced = announcements(&posts).len();
+    assert_eq!(announced, 15, "{posts:#?}");
+    // Each announced request is withdrawn once; no end is said for one never announced.
+    assert_eq!(text_withdrawals(&posts).len(), announced, "{posts:#?}");
+    assert_eq!(posts.len(), 2 * announced, "nothing else: {posts:#?}");
+}
+
+#[tokio::test]
+async fn an_unsettled_host_cannot_hold_another_hosts_items() {
+    // The personal host never settles (a satellite with no acceptances store never reports):
+    // it holds only its own items. A work-host item is counted and pushed as ever.
+    let mut rig = Rig::new().await;
+    rig.eligible_device("dev-1", &token_a());
+    rig.begin().await;
+    rig.elig.uplink_drops(PERSONAL);
+    rig.feed(jobs_frame(WORK, vec![job_json("a", at(0))]), at(0))
+        .await;
+    rig.step(at(130)).await;
+    let posts = rig.posts().await;
+    assert_eq!(posts.len(), 1, "the work host's item is pushed: {posts:#?}");
 }

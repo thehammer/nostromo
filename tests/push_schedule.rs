@@ -1766,3 +1766,62 @@ fn an_approval_already_waiting_when_the_device_or_engine_started_is_counted_not_
     let fx = step(&mut s, at(90), &[], &p);
     assert_eq!(withdrawn(&fx), vec![("approval:t2".to_string(), false)]);
 }
+
+// ── Perri round 2: the cap never swallows a new request's one notification ────
+
+#[test]
+fn a_new_request_inside_the_quiet_window_is_announced_however_many_came_before() {
+    // 30 requests of one session, each asked 40 s after the last and still waiting 30 s
+    // later: every one is announced (the first audibly, the rest silently, then audibly
+    // again once the window lapses), none dropped by a budget.
+    let p = prefs();
+    let mut s = started(&p, at(-1));
+    let mut announced = 0;
+    for i in 0..30 {
+        let start = at(i * 40);
+        let w = [approval("t1", start)];
+        step(&mut s, start, &w, &p);
+        let fx = step(&mut s, start + Duration::seconds(30), &w, &p);
+        announced += fx
+            .iter()
+            .filter(|e| matches!(e, Effect::Alert(_) | Effect::PassiveAlert(_)))
+            .count();
+        step(&mut s, start + Duration::seconds(35), &[], &p);
+    }
+    assert_eq!(announced, 30);
+}
+
+#[test]
+fn a_post_that_could_not_be_enqueued_leaves_the_request_untold_and_is_retried() {
+    let p = prefs();
+    let mut s = started(&p, at(-1));
+    let w = [approval("t1", at(0))];
+    step(&mut s, at(0), &w, &p);
+    let fx = step(&mut s, at(30), &w, &p);
+    let Effect::Alert(item) = &fx[0] else {
+        panic!("{fx:?}")
+    };
+    s.not_sent(item, true);
+    // Tried again at the next evaluation, audibly (the first one never went out).
+    let fx = step(&mut s, at(31), &w, &p);
+    assert_eq!(alerts(&fx), vec!["approval:t1"], "{fx:?}");
+    // Answered meanwhile (before the retry): a badge-only correction, no withdrawal.
+    let mut s = started(&p, at(-1));
+    step(&mut s, at(0), &w, &p);
+    let fx = step(&mut s, at(30), &w, &p);
+    let Effect::Alert(item) = &fx[0] else {
+        panic!("{fx:?}")
+    };
+    s.not_sent(item, true);
+    let fx = step(&mut s, at(40), &[], &p);
+    assert!(
+        fx.iter().all(|e| !matches!(
+            e,
+            Effect::Withdraw {
+                had_notification: true,
+                ..
+            }
+        )),
+        "nothing to withdraw: {fx:?}"
+    );
+}

@@ -265,9 +265,19 @@ Slice 2 (daemon part): the primary's push engine (`src/push/`, see [prds/push-re
   the request still waits, nothing is sent; if it is gone, one passive withdrawal. An item that comes back after being
   withdrawn re-enters the badge silently (a host forgotten for 10 minutes is "first heard" again: D8). A real
   withdrawal with the host connected (answered, switch off, session kept, acceptance removed) is sent at once.
-  The one ceiling, in `DeviceSchedule` (`schedule::Budget`): per approval session, at most 4 passive posts (silent
-  re-asks and badge-only corrections) per 10 minutes, and 24 per device; audible alerts are one per episode, and the
-  withdrawal of a delivered notification happens once per episode. Whatever flaps, the relay sees fewer posts.
+  The one ceiling, in `DeviceSchedule` (`schedule::Budget`): per approval session, at most 4 *badge-only corrections* per
+  10 minutes, and 24 per device. It never counts a new request's own announcement: every genuinely new waiting request
+  the phone could answer gets exactly one post (audible after the 30 s grace, or the silent in-place update for a re-ask
+  within 2 minutes), however many came before. A flap cannot produce one (a reconnect sends a request the phone was told
+  about straight to "counted"), and genuine re-asks are bounded by the 30 s grace (about two a minute per session at
+  most). Eligibility that flaps while connected is bounded by the cap on the corrections it causes, which genuine new
+  requests never reach. A request is marked told only when its post is handed to the publisher; if it cannot be (nothing
+  to render) it stays untold and is retried at the next evaluation, and its end is then a badge-only correction, never
+  "no longer needs you". A withdrawal of a delivered notification happens once per episode.
+* **`host_settled`.** It needs the host's acceptance report. A personal satellite answers every roster with a report
+  (empty when no device is accepted), so it settles on connecting. One with no acceptances store never reports and
+  never settles: harmless for pushes (no device is accepted there), and it holds only its own items, never another
+  host's.
 * **The tag in `push_detail`.** `push_detail` for an approval item never carries text; it carries the session's
   `tag` only to a device that may answer it; to a device that may not be told about the item, it answers like a stale reference (not waiting), as `push_waiting` does; so the phone's app can open that chat after a tap. The tag never goes to
   the relay or into a log line at INFO or above.
