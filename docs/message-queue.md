@@ -132,7 +132,7 @@ host. A concurrent Mac draft is untouched.
   `<nostromo-note>` block (before the model-switch note and the tracker's changes):
 
   ```
-  Sent from iPhone "Hammer's iPhone" (a paired device). This is the operator; a device has a small screen and cannot run Mac-only actions.
+  Sent from iPhone "Hammer's iPhone" (a paired device). It has a small screen and no Mac-only controls.
   ```
 
   `iPhone` / `iPad` is the kind pairing recorded (a kind with no label is left out: `Sent from "<name>" (a paired

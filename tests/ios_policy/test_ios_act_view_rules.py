@@ -620,13 +620,13 @@ class StallCardBitesTests(unittest.TestCase):
 
     def test_bites_on_a_hidden_action_where_the_chat_view_draws_the_card(self):
         for bad in (".onTapGesture { }", ".contextMenu { }", '.accessibilityAction(named: "x") { }', ".swipeActions { }"):
-            mutated = mutate(CHAT_VIEW, "ApprovalStallCard(stall: stall, host: host, gate: chat.approvalsGate)",
-                             "ApprovalStallCard(stall: stall, host: host, gate: chat.approvalsGate)\n                        " + bad)
+            mutated = mutate(CHAT_VIEW, "ApprovalStallCard(stall: stall, host: host, gate: chat.approvalsGate, place: place)",
+                             "ApprovalStallCard(stall: stall, host: host, gate: chat.approvalsGate, place: place)\n                        " + bad)
             self.assertTrue(stall_card_use_violations(mutated), bad)
 
     def test_bites_on_a_hidden_action_on_the_block_around_the_card(self):
         real = _read(CHAT_VIEW)
-        anchor = "ApprovalStallCard(stall: stall, host: host, gate: chat.approvalsGate)\n                        }\n                    }"
+        anchor = "ApprovalStallCard(stall: stall, host: host, gate: chat.approvalsGate, place: place)\n                        }\n                    }"
         self.assertIn(anchor, real)
         for bad in (".onTapGesture { }", ".contextMenu { }"):
             mutated = real.replace(anchor, anchor + "\n                    " + bad)

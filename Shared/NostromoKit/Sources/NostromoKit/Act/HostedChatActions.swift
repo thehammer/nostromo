@@ -392,6 +392,14 @@ public final class HostedChatActions: ObservableObject {
         return .started
     }
 
+    /// What the approval card's haptics watch: the current card's id, the cards already seen, whether the
+    /// app is active and this phone's own answers. Ids and answer phases only; no request text.
+    public func approvalFeedbackSnapshot(currentCardId: String?, seenCardIds: Set<String>,
+                                         appActive: Bool) -> ApprovalFeedback.Snapshot {
+        ApprovalFeedback.Snapshot(currentCardId: currentCardId, seenCardIds: seenCardIds, appActive: appActive,
+                                  answers: approvalProgress)
+    }
+
     /// Whether this phone has an answer to the card in flight or accepted: the card stays on screen
     /// (read-only, with its outcome) even once its stall is no longer waiting.
     public func keepsCard(cardId: String) -> Bool {

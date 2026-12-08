@@ -1777,7 +1777,7 @@ async fn a_card_question_is_answered_as_a_labelled_device_message() {
     .await;
     // The agent was told which device answered, in the note in front of it.
     assert!(
-        raw_user_texts(&w.fake).contains(&"<nostromo-note>Sent from iPhone \"Rivera iPhone\" (a paired device). This is the operator; a device has a small screen and cannot run Mac-only actions.</nostromo-note>\n\nSQLite".to_string()),
+        raw_user_texts(&w.fake).contains(&"<nostromo-note>Sent from iPhone \"Rivera iPhone\" (a paired device). It has a small screen and no Mac-only controls.</nostromo-note>\n\nSQLite".to_string()),
         "{:?}",
         raw_user_texts(&w.fake)
     );

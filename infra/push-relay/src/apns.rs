@@ -65,6 +65,11 @@ pub fn payload(req: &PushRequest) -> serde_json::Value {
             req.interruption_level.as_str().into(),
         );
         aps.insert("thread-id".into(), req.thread_id.clone().into());
+        // One category id per kind, derived from the kind; no actions are attached.
+        aps.insert(
+            "category".into(),
+            format!("nostromo.{}", req.data.kind.as_str()).into(),
+        );
         // A passive replacement makes no sound; an alert does.
         if req.interruption_level.as_str() != "passive" {
             aps.insert("sound".into(), "default".into());

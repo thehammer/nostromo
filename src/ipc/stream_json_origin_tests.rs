@@ -577,9 +577,8 @@ fn an_ordinary_prompt_opens_a_turn_with_no_origin() {
 #[test]
 fn a_prompt_with_the_device_source_line_in_front_opens_an_ordinary_turn_showing_only_the_users_text(
 ) {
-    let text = "<nostromo-note>Sent from iPad \"Okafor iPad\" (a paired device). This is the \
-                operator; a device has a small screen and cannot run Mac-only \
-                actions.\n\nmodel note\n\ntracker note</nostromo-note>\n\nplease run the tests";
+    let text = "<nostromo-note>Sent from iPad \"Okafor iPad\" (a paired device). It has a small \
+                screen and no Mac-only controls.\n\nmodel note\n\ntracker note</nostromo-note>\n\nplease run the tests";
     let mut transcript = SessionTranscript::new();
 
     let turn = started_turn(transcript.ingest_line(&user_line(text)));

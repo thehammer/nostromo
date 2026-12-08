@@ -342,7 +342,7 @@ final class QueueStateGroupsTests: XCTestCase {
         let p = QueueStateGroups.presentation(for: held)
         XCTAssertEqual(p.stateLabel, "Needs you")
         XCTAssertEqual(p.colorRole, .attention)
-        XCTAssertEqual(p.statusLine, ReasonPhrases.answerOnYourMac)
+        XCTAssertEqual(p.statusLine, ReasonPhrases.answerOn(host: "kobe"))
     }
 
     /// Mutation: change a session state's label, role or activity flag -> fails.
