@@ -14,9 +14,8 @@ use crate::tracker::render::quote_untrusted;
 /// Most characters of a device name shown to the agent.
 pub(super) const NAME_MAX_CHARS: usize = 64;
 
-/// The fixed second sentence.
-const REMINDER: &str =
-    "This is the operator; a device has a small screen and cannot run Mac-only actions.";
+/// The fixed second sentence. It describes the device, not who holds it.
+const REMINDER: &str = "It has a small screen and no Mac-only controls.";
 
 /// A device's name as the agent may read it: control, bidi and invisible
 /// characters removed or made visible, wrapper tags neutralised, angle
@@ -35,6 +34,8 @@ pub(super) fn clean_name(name: &str) -> String {
     }
 }
 
+/// `Satellite` is kept so the match is exhaustive; a satellite is not in the
+/// Act roster today, so this arm is not expected to be reached.
 fn kind_label(kind: DeviceKind) -> Option<&'static str> {
     match kind {
         DeviceKind::Iphone => Some("iPhone"),
@@ -69,8 +70,7 @@ mod tests {
     use super::*;
     use crate::ipc::stream_json::{NOSTROMO_NOTE_CLOSE, NOSTROMO_NOTE_OPEN};
 
-    const REMINDER_TEXT: &str =
-        "This is the operator; a device has a small screen and cannot run Mac-only actions.";
+    const REMINDER_TEXT: &str = "It has a small screen and no Mac-only controls.";
 
     fn device(name: &str, kind: DeviceKind) -> EntryKind {
         EntryKind::Device {
