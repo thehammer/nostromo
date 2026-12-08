@@ -34,7 +34,10 @@ public struct LocalAuthenticationAuthenticator: ActAuthenticator {
     public func authenticate(reason: String) async -> LAContext? {
         let context = LAContext()
         // Never a reused authentication: every prompt is the system's own, fresh.
+        // watchOS: the property is unavailable there (no Touch ID reuse window exists to turn off).
+        #if !os(watchOS)
         context.touchIDAuthenticationAllowableReuseDuration = 0
+        #endif
         do {
             let passed = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
             if passed { return context }

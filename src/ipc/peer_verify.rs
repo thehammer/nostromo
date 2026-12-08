@@ -707,7 +707,6 @@ mod cs {
 /// `0x22011311` for the installed recipe.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn check_status_flags(status: u32) -> Result<(), UnverifiedReason> {
-    const ENFORCED: u32 = cs::HARD | cs::KILL | cs::ENFORCEMENT;
     if status & cs::VALID == 0 {
         Err(UnverifiedReason::NotValid)
     } else if status & cs::RUNTIME == 0 {
@@ -716,11 +715,31 @@ fn check_status_flags(status: u32) -> Result<(), UnverifiedReason> {
         Err(UnverifiedReason::GetTaskAllow)
     } else if status & cs::DEBUGGED != 0 {
         Err(UnverifiedReason::Debugged)
-    } else if status & ENFORCED != ENFORCED {
+    } else if !runtime_is_enforced(status) {
         Err(UnverifiedReason::RuntimeNotEnforced)
     } else {
         Ok(())
     }
+}
+
+/// Does the kernel enforce the hardened runtime on code with these status
+/// flags? The one condition behind [`UnverifiedReason::RuntimeNotEnforced`].
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn runtime_is_enforced(status: u32) -> bool {
+    const ENFORCED: u32 = cs::HARD | cs::KILL | cs::ENFORCEMENT;
+    status & ENFORCED == ENFORCED
+}
+
+/// Whether the kernel enforces the hardened runtime on the running code
+/// `token` names, by the same condition [`verify_code`] refuses as
+/// [`UnverifiedReason::RuntimeNotEnforced`]; `None` when that code or its
+/// status cannot be read. Read-only and pin-free: it judges nothing and is not
+/// part of any decision. For tests that must know whether a host can reach the
+/// checks after the runtime check (`tests/peer_code_identity_macos.rs`).
+#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+pub fn runtime_enforced(token: &AuditToken) -> Option<bool> {
+    let code = guest_code(token).ok()?;
+    dynamic_status(&code).map(runtime_is_enforced)
 }
 
 /// The code `token` names, checked against `pin`: looked up by audit token,
@@ -746,11 +765,7 @@ pub fn verify_code(_token: &AuditToken, _pin: &OperatorPin) -> CodeIdentity {
 
 #[cfg(target_os = "macos")]
 fn check_code(token: &AuditToken, pin: &OperatorPin) -> Result<(), UnverifiedReason> {
-    use core_foundation::base::TCFType;
-    use core_foundation::data::CFData;
-    use security_framework::os::macos::code_signing::{
-        Flags, GuestAttributes, SecCode, SecRequirement,
-    };
+    use security_framework::os::macos::code_signing::{Flags, SecRequirement};
 
     /// `errSecCSReqFailed`: the code does not satisfy the requirement.
     const ERR_REQ_FAILED: i32 = -67050;
@@ -759,12 +774,7 @@ fn check_code(token: &AuditToken, pin: &OperatorPin) -> Result<(), UnverifiedRea
         .requirement()
         .parse()
         .map_err(|_| UnverifiedReason::BadPin)?;
-    let bytes: Vec<u8> = token.0.iter().flat_map(|v| v.to_ne_bytes()).collect();
-    let token_data = CFData::from_buffer(&bytes);
-    let mut attrs = GuestAttributes::new();
-    attrs.set_audit_token(token_data.as_concrete_TypeRef());
-    let code = SecCode::copy_guest_with_attribues(None, &attrs, Flags::NONE)
-        .map_err(|_| UnverifiedReason::NoSuchCode)?;
+    let code = guest_code(token)?;
     code.check_validity(Flags::NONE, &requirement)
         .map_err(|e| {
             if e.code() == ERR_REQ_FAILED {
@@ -775,6 +785,23 @@ fn check_code(token: &AuditToken, pin: &OperatorPin) -> Result<(), UnverifiedRea
         })?;
     let status = dynamic_status(&code).ok_or(UnverifiedReason::NotValid)?;
     check_status_flags(status)
+}
+
+/// The running code `token` names (`SecCodeCopyGuestWithAttributes`).
+#[cfg(target_os = "macos")]
+fn guest_code(
+    token: &AuditToken,
+) -> Result<security_framework::os::macos::code_signing::SecCode, UnverifiedReason> {
+    use core_foundation::base::TCFType;
+    use core_foundation::data::CFData;
+    use security_framework::os::macos::code_signing::{Flags, GuestAttributes, SecCode};
+
+    let bytes: Vec<u8> = token.0.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let token_data = CFData::from_buffer(&bytes);
+    let mut attrs = GuestAttributes::new();
+    attrs.set_audit_token(token_data.as_concrete_TypeRef());
+    SecCode::copy_guest_with_attribues(None, &attrs, Flags::NONE)
+        .map_err(|_| UnverifiedReason::NoSuchCode)
 }
 
 /// The kernel's status flags for running `code`

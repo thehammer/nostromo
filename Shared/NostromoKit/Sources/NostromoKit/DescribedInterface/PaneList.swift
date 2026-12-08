@@ -4,6 +4,8 @@
 // vertical only (a horizontal list draws as a vertical one and counts no error). It keeps the basic
 // catalog's `List` schema, so validation is the stock one.
 
+#if canImport(A2UISwiftUI)
+
 import A2UICore
 import A2UISwiftUI
 import BasicCatalog
@@ -29,3 +31,5 @@ struct PaneList: View {
         .a2uiAccessibilityElement(for: node, children: .contain)
     }
 }
+
+#endif

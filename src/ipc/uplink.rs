@@ -18,6 +18,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -37,7 +38,7 @@ use crate::ipc::act::attach_view::{self, AttachView, ViewInput};
 use crate::ipc::act::executor::{
     ActExecutor, ActTarget, CardView, HeldQuestion, LaterTurn, StopResult,
 };
-use crate::ipc::chat_safe::{chat_safe, is_chat_safe};
+use crate::ipc::chat_safe::{self, is_chat_safe};
 use crate::ipc::device_sharing::KeptWire;
 use crate::ipc::devices::{Egress, SatelliteAdmin};
 use crate::ipc::peer::{
@@ -109,8 +110,8 @@ pub struct PhiScope {
     repos: Vec<String>,
     /// Recent [`gitdir_of`] answers (see [`GitdirCache`]).
     gitdirs: Arc<Mutex<GitdirCache>>,
-    /// Every tag in the registry.
-    known: HashSet<String>,
+    /// Every tag in the registry, with the agent its focus runs.
+    known: HashMap<String, String>,
     /// The subset whose project is a PHI repo.
     phi: HashSet<String>,
 }
@@ -125,7 +126,7 @@ impl PhiScope {
         Self {
             repos: repos.iter().map(|r| norm(r)).collect(),
             gitdirs: Arc::default(),
-            known: HashSet::new(),
+            known: HashMap::new(),
             phi: HashSet::new(),
         }
     }
@@ -175,7 +176,10 @@ impl PhiScope {
 
     /// Replace what is known with the registry's focuses.
     pub fn refresh(&mut self, focuses: &[crate::ipc::protocol::FocusMeta]) {
-        self.known = focuses.iter().map(|f| f.tag.clone()).collect();
+        self.known = focuses
+            .iter()
+            .map(|f| (f.tag.clone(), f.agent_name.clone()))
+            .collect();
         self.phi = focuses
             .iter()
             .filter(|f| self.focus_is_phi(f))
@@ -189,7 +193,7 @@ impl PhiScope {
             ServerMsg::FocusListResp { focuses, .. }
             | ServerMsg::FocusRegistryUpdated { focuses, .. } => self.refresh(focuses),
             ServerMsg::FocusCreated { meta, .. } => {
-                self.known.insert(meta.tag.clone());
+                self.known.insert(meta.tag.clone(), meta.agent_name.clone());
                 if self.focus_is_phi(meta) {
                     self.phi.insert(meta.tag.clone());
                 }
@@ -201,7 +205,13 @@ impl PhiScope {
     /// May a frame or read about this tag leave? Only a tag the registry
     /// holds, and which is not PHI-scoped.
     pub fn is_known(&self, tag: &str) -> bool {
-        self.known.contains(tag)
+        self.known.contains_key(tag)
+    }
+
+    /// The agent the registry says `tag`'s focus runs; `None` for a tag it
+    /// does not hold.
+    pub fn agent_of(&self, tag: &str) -> Option<String> {
+        self.known.get(tag).cloned()
     }
 
     /// The configured repo a focus is protected by, for the operator's state
@@ -237,7 +247,7 @@ impl PhiScope {
     }
 
     pub fn tag_is_shareable(&self, tag: &str) -> bool {
-        self.known.contains(tag) && !self.phi.contains(tag)
+        self.known.contains_key(tag) && !self.phi.contains(tag)
     }
 
     /// A Mother job is PHI by its repo, its plan path, its pull-request URL
@@ -248,7 +258,7 @@ impl PhiScope {
         let origin_phi = job.origin.as_ref().is_some_and(|o| {
             o.focus
                 .as_deref()
-                .is_some_and(|t| !self.known.contains(t) || self.phi.contains(t))
+                .is_some_and(|t| !self.known.contains_key(t) || self.phi.contains(t))
                 || o.focus_name.as_deref().is_some_and(|n| self.name_is_phi(n))
         });
         self.path_is_phi(&job.repo)
@@ -608,12 +618,13 @@ impl Forwarder {
             | ServerMsg::SessionTurnOrigin { tag, .. } => Some(tag.clone()),
             _ => None,
         };
-        let msg = chat_safe(msg, &self.host);
         let msg = if server_msg_host(&msg).is_some() {
             stamp_host(msg, &self.host)?
         } else {
             msg
         };
+        // The same trimming the primary's filter applies for a paired device.
+        let msg = chat_safe::for_device(msg);
         // The Act tier's attach frames are held to the same trimming: one that
         // `chat_safe` would still change is withheld, never sent.
         if matches!(
@@ -698,32 +709,33 @@ impl Forwarder {
     /// to decide, and the refusal still names only the id the device sent. An
     /// id it never issued is an unknown tag, told nothing.
     pub fn stays_on_host_refusal(&self, requested: &str) -> Option<ServerMsg> {
-        let tag = self
-            .tags
-            .tag_for_opaque(requested)
-            .unwrap_or_else(|| requested.to_string());
-        let tag = tag.as_str();
-        let kept = if !self.phi.tag_is_shareable(tag) {
-            None
-        } else if !self.share_transcripts {
-            Some(KeptWire {
-                reason: "host_not_sharing".to_string(),
-                shareable: false,
-            })
-        } else {
-            self.tags.device_access(tag, "").kept_wire()
-        };
+        let kept = self.read_decision(requested).err().and_then(|r| r.kept);
         self.attach_refusal_kept(requested, AttachRefusal::StaysOnHost, kept)
     }
 
     /// May a transcript of `tag` be served right now? Not when this host does
-    /// not share transcripts, and not for an unknown or PHI-scoped focus or a
-    /// sensitive one.
+    /// not share transcripts, and not for an unknown or PHI-scoped focus, a
+    /// built-in (by its tag or the agent it runs) or a held one.
     pub fn attach_allowed(&self, tag: &str) -> bool {
-        self.share_transcripts
-            && self.phi.tag_is_shareable(tag)
-            && !crate::ipc::peer::is_builtin_focus(tag, "")
-            && !self.tags.tag_is_sensitive(tag)
+        self.read_decision(tag).is_ok()
+    }
+
+    /// The one decision a device's read is held to, with this host's
+    /// `[uplink]` settings (see [`crate::ipc::device_read`]).
+    fn read_decision(
+        &self,
+        requested: &str,
+    ) -> Result<String, crate::ipc::device_read::ReadRefusal> {
+        use crate::ipc::device_read::{device_read_decision, ReadHost};
+        device_read_decision(
+            &self.tags,
+            ReadHost::Satellite {
+                phi: &self.phi,
+                share_transcripts: self.share_transcripts,
+            },
+            &|tag| self.phi.agent_of(tag),
+            requested,
+        )
     }
 
     /// Re-read the daemon's focus registry (the authority on which tag is
@@ -910,6 +922,28 @@ pub struct UplinkRelay {
     approvals: Mutex<Arc<super::device_approvals::DeviceApprovalsSwitch>>,
     /// What the uplink publishes under, for the operator's sharing state.
     facts: std::sync::OnceLock<UplinkFacts>,
+    /// Which approval cards each device's attach holds, and since when (see
+    /// [`CardOffers`]).
+    offers: Mutex<HashMap<(String, String), HashMap<u64, CardOffers>>>,
+    /// The number of the next attach that asked for cards.
+    attach_seq: std::sync::atomic::AtomicU64,
+    /// Cards the forwarder withheld from an attach (never their content).
+    cards_withheld: std::sync::atomic::AtomicU64,
+}
+
+/// What one attach (its `attach` number) of a device holds on a focus (one
+/// record per live attach; see [`UplinkRelay::card_offered_since`]): the
+/// wall-clock ms (on the steady clock) from which the approvals gate for the
+/// device has been open without a break, and the cards queued to it. A signed
+/// Allow counts only if it was signed at or after `open_since`: not one signed
+/// before the gate last opened, nor while the cards were withdrawn. The record
+/// is dropped the moment the gate is seen closed (so the next look starts a
+/// new one, at the reopening, and every card is offered again under it), and
+/// when the attach ends. A card that only changes its preview counts keeps its
+/// place.
+struct CardOffers {
+    open_since: u64,
+    cards: std::collections::HashSet<String>,
 }
 
 /// The uplink's fixed settings, read by the sharing state frame.
@@ -989,7 +1023,131 @@ impl UplinkRelay {
             acceptances: Mutex::new(Acceptances::default()),
             executor: std::sync::OnceLock::new(),
             approvals: Mutex::new(Arc::default()),
+            offers: Mutex::new(HashMap::new()),
+            attach_seq: std::sync::atomic::AtomicU64::new(0),
+            cards_withheld: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// Cards the forwarder withheld from a device's attach, for the life of
+    /// each card (counted once per card; never what the card said).
+    pub fn cards_withheld(&self) -> u64 {
+        self.cards_withheld.load(Ordering::Relaxed)
+    }
+
+    /// The wall-clock ms at which `card_id` was offered to `device_id` on
+    /// `tag`, on this Mac's steady clock (`None`: no live attach of the device
+    /// holds it, so the device cannot have signed for it).
+    ///
+    /// A card counts if ANY live attach of the device holds it, and the
+    /// EARLIEST `open_since` among those that do is used for the
+    /// signed-before-open comparison. Earliest is right: the device has been
+    /// entitled to hold the card since then without interruption. If the gate
+    /// closed for the device in between, [`Self::withdraw_offers`] cleared every
+    /// attach's record, so the earliest can never predate a withdrawal.
+    pub(crate) fn card_offered_since(
+        &self,
+        tag: &str,
+        device_id: &str,
+        card_id: &str,
+    ) -> Option<u64> {
+        self.offers
+            .lock()
+            .unwrap()
+            .get(&(tag.to_string(), device_id.to_string()))?
+            .values()
+            .filter(|e| e.cards.contains(card_id))
+            .map(|e| e.open_since)
+            .min()
+    }
+
+    /// Does attach `attach`'s own record hold `card_id`?
+    fn attach_holds(&self, tag: &str, device_id: &str, attach: u64, card_id: &str) -> bool {
+        self.offers
+            .lock()
+            .unwrap()
+            .get(&(tag.to_string(), device_id.to_string()))
+            .and_then(|m| m.get(&attach))
+            .is_some_and(|e| e.cards.contains(card_id))
+    }
+
+    fn next_attach(&self) -> u64 {
+        self.attach_seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn steady_now_ms(&self) -> u64 {
+        self.executor
+            .get()
+            .map_or(0, |e| e.clock().steady_wall_ms())
+    }
+
+    /// The gate for `device_id` on `tag` is open as seen by attach `attach`:
+    /// it gets its own record if it has none (another attach's is untouched).
+    fn note_gate_open(&self, tag: &str, device_id: &str, attach: u64) {
+        self.note_gate_open_at(tag, device_id, attach, self.steady_now_ms());
+    }
+
+    fn note_gate_open_at(&self, tag: &str, device_id: &str, attach: u64, now: u64) {
+        self.offers
+            .lock()
+            .unwrap()
+            .entry((tag.to_string(), device_id.to_string()))
+            .or_default()
+            .entry(attach)
+            .or_insert_with(|| CardOffers::new(now));
+    }
+
+    /// `card_id` was queued to attach number `attach`.
+    fn note_card_offered(&self, tag: &str, device_id: &str, attach: u64, card_id: &str) {
+        self.note_gate_open(tag, device_id, attach);
+        if let Some(entry) = self
+            .offers
+            .lock()
+            .unwrap()
+            .get_mut(&(tag.to_string(), device_id.to_string()))
+            .and_then(|m| m.get_mut(&attach))
+        {
+            entry.cards.insert(card_id.to_string());
+        }
+    }
+
+    /// Of the cards offered to attach `attach`, only `present` are still
+    /// offered; the others are gone (their request ended).
+    fn note_cards_present(
+        &self,
+        tag: &str,
+        device_id: &str,
+        attach: u64,
+        present: &std::collections::HashSet<String>,
+    ) {
+        let mut offers = self.offers.lock().unwrap();
+        if let Some(entry) = offers
+            .get_mut(&(tag.to_string(), device_id.to_string()))
+            .and_then(|m| m.get_mut(&attach))
+        {
+            entry.cards.retain(|id| present.contains(id));
+        }
+    }
+
+    /// Whatever was offered to `device_id` on `tag` (to every attach) no longer
+    /// counts: the gate was seen closed.
+    fn withdraw_offers(&self, tag: &str, device_id: &str) {
+        self.offers
+            .lock()
+            .unwrap()
+            .remove(&(tag.to_string(), device_id.to_string()));
+    }
+
+    /// An attach ending removes only its own record.
+    fn attach_ended(&self, tag: &str, device_id: &str, attach: u64) {
+        let mut offers = self.offers.lock().unwrap();
+        let key = (tag.to_string(), device_id.to_string());
+        if let Some(m) = offers.get_mut(&key) {
+            m.remove(&attach);
+            if m.is_empty() {
+                offers.remove(&key);
+            }
+        }
     }
 
     /// Use the daemon's own "Approvals from devices" switch.
@@ -1156,6 +1314,17 @@ impl UplinkRelay {
             .map_or(acceptances::Standing::NotAccepted, |s| {
                 s.standing(device_id)
             })
+    }
+
+    /// The key of a device this Mac knows, live or not (see
+    /// `AcceptanceStore::known_key`).
+    pub fn known_key(&self, device_id: &str) -> Option<crate::ipc::act::proof::PublicKey> {
+        self.acceptances
+            .lock()
+            .unwrap()
+            .store
+            .as_ref()
+            .and_then(|s| s.known_key(device_id))
     }
 
     /// The name this Mac knows a device by, for its activity log.
@@ -2451,6 +2620,10 @@ impl ActTarget for SatelliteTarget {
         self.relay.upgrade()?.device_name(device_id)
     }
 
+    fn known_key(&self, device_id: &str) -> Option<crate::ipc::act::proof::PublicKey> {
+        self.relay.upgrade()?.known_key(device_id)
+    }
+
     fn focus_open(&self, tag: &str) -> bool {
         // The registry is read before the lock, as everywhere else.
         let registry = self.dispatch.focus_registry();
@@ -2470,7 +2643,19 @@ impl ActTarget for SatelliteTarget {
         let registry = self.dispatch.focus_registry();
         let mut sh = self.shared.lock().unwrap();
         sh.forwarder.refresh_registry(&registry);
-        device_approval_gate(&relay, &sh.forwarder, tag, device_id)
+        let gate = device_approval_gate(&relay, &sh.forwarder, tag, device_id);
+        // A closure seen here (an approve arrived while it was closed) is not
+        // lost between two looks of the attach: what was offered stops counting.
+        if gate != ApprovalsGate::Open {
+            relay.withdraw_offers(tag, device_id);
+        }
+        gate
+    }
+
+    fn offered_since(&self, tag: &str, device_id: &str, card_id: &str) -> Option<u64> {
+        self.relay
+            .upgrade()?
+            .card_offered_since(tag, device_id, card_id)
     }
 
     fn approve(
@@ -2756,6 +2941,7 @@ fn handle_request_from(
                 relay: Arc::clone(&env.relay),
                 device_id,
                 cards,
+                seq: env.relay.next_attach(),
             })
         })
         .flatten();
@@ -2799,6 +2985,32 @@ struct ActAttach {
     device_id: String,
     /// The attach asked for approval cards (`approval_cards: true`).
     cards: bool,
+    /// This attach's number, for the record of what it was offered.
+    seq: u64,
+}
+
+impl CardOffers {
+    fn new(open_since: u64) -> Self {
+        Self {
+            open_since,
+            cards: std::collections::HashSet::new(),
+        }
+    }
+}
+
+/// What an attach was offered stops counting when the attach ends.
+struct OffersGuard {
+    relay: Arc<UplinkRelay>,
+    tag: String,
+    device_id: String,
+    attach: u64,
+}
+
+impl Drop for OffersGuard {
+    fn drop(&mut self) {
+        self.relay
+            .attach_ended(&self.tag, &self.device_id, self.attach);
+    }
 }
 
 /// An accepted Act device is present on a focus for as long as this lives.
@@ -2895,6 +3107,16 @@ async fn serve_routed(read: RoutedRead) {
                 relay: Arc::clone(&v.relay),
                 id: reply_id.clone(),
             })
+        });
+    let _offers = view
+        .as_ref()
+        .zip(attach_tag.as_deref())
+        .filter(|(v, _)| v.cards)
+        .map(|(v, tag)| OffersGuard {
+            relay: Arc::clone(&v.relay),
+            tag: tag.to_string(),
+            device_id: v.device_id.clone(),
+            attach: v.seq,
         });
     let started = tokio::time::Instant::now();
     let mut changes = lock_shared(&shared).forwarder.tags().subscribe_changes();
@@ -3063,6 +3285,38 @@ fn send_act_frames(
         host_name: &host_name,
         cards,
     });
+    // Which cards are offered now (none while the gate is closed): the others
+    // stop counting for a signed Allow.
+    if attach.cards {
+        match cards {
+            Some(c) if c.gate == ApprovalsGate::Open => {
+                relay.note_gate_open(tag, &attach.device_id, attach.seq)
+            }
+            _ => relay.withdraw_offers(tag, &attach.device_id),
+        }
+        let present: std::collections::HashSet<String> = frames
+            .iter()
+            .filter_map(|(_, m)| match m {
+                ServerMsg::SessionApprovalCard { card, .. } => Some(card.card_id.clone()),
+                _ => None,
+            })
+            .collect();
+        relay.note_cards_present(tag, &attach.device_id, attach.seq, &present);
+        // A card this attach's view counts as sent but its record lacks (the
+        // record was wiped from the executor side) is sent again, so it is
+        // recorded again; never silence. A card given up on stays given up.
+        if cards.is_some_and(|c| c.gate == ApprovalsGate::Open) {
+            for (_, m) in &frames {
+                if let ServerMsg::SessionApprovalCard { card, .. } = m {
+                    if !view.is_given_up(&card.card_id)
+                        && !relay.attach_holds(tag, &attach.device_id, attach.seq, &card.card_id)
+                    {
+                        view.forget(m);
+                    }
+                }
+            }
+        }
+    }
     for msg in view.changed(frames) {
         let sent = match msg {
             ServerMsg::SessionApprovalCard { .. } => {
@@ -3070,23 +3324,78 @@ fn send_act_frames(
             }
             _ => lock_shared(shared).forwarder.reply(msg.clone()),
         };
-        let queued = match sent {
-            Some(m) => out
-                .try_send(UplinkFrame::Reply {
-                    id: reply_id.to_string(),
-                    msg: m,
-                })
-                .is_ok(),
-            // A card the forwarder withheld (the focus closed between the gate
-            // and here) was not given to the device: look again next time.
-            None if matches!(msg, ServerMsg::SessionApprovalCard { .. }) => false,
-            // Any other frame withheld by the forwarder: nothing to send, nothing to retry.
-            None => true,
+        let delivery = match sent {
+            Some(m) => {
+                let queued = out
+                    .try_send(UplinkFrame::Reply {
+                        id: reply_id.to_string(),
+                        msg: m,
+                    })
+                    .is_ok();
+                if let (true, ServerMsg::SessionApprovalCard { card, .. }) = (queued, &msg) {
+                    relay.note_card_offered(tag, &attach.device_id, attach.seq, &card.card_id);
+                }
+                if queued {
+                    Delivery::Queued
+                } else {
+                    Delivery::QueueFull
+                }
+            }
+            None => Delivery::Withheld,
         };
-        if !queued {
-            // The queue is full: send it again on the next look.
-            view.forget(&msg);
+        match after(&msg, delivery) {
+            AfterDelivery::Done => {}
+            // Not sent: send it again on the next look.
+            AfterDelivery::Again => view.forget(&msg),
+            AfterDelivery::GiveUp => {
+                view.give_up(&msg);
+                relay.cards_withheld.fetch_add(1, Ordering::Relaxed);
+            }
         }
+    }
+}
+
+/// What became of one frame of the Act tier on its way up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Queued,
+    /// The uplink's queue had no room.
+    QueueFull,
+    /// The forwarder gave it to no one.
+    Withheld,
+}
+
+/// What the attach does next about a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterDelivery {
+    Done,
+    /// Offer it again at the next look.
+    Again,
+    /// A card that is never offered: counted once, not looked at again for as
+    /// long as the card lasts.
+    GiveUp,
+}
+
+/// Decide what follows `delivery` of `msg`.
+///
+/// A card the forwarder withheld for a reason that can pass (the focus closed
+/// between the gate and here, so the next look may offer it) is looked at
+/// again. One that fails [`card_safe`](crate::approvals::device::card_safe)
+/// never will pass: it is given up on for its lifetime (it is forgotten with
+/// the card, so a card that goes and returns is judged afresh), not tried every
+/// second for ever. Any other frame the forwarder withheld has nothing to retry.
+fn after(msg: &ServerMsg, delivery: Delivery) -> AfterDelivery {
+    match (delivery, msg) {
+        (Delivery::Queued, _) => AfterDelivery::Done,
+        (Delivery::QueueFull, _) => AfterDelivery::Again,
+        (Delivery::Withheld, ServerMsg::SessionApprovalCard { card, .. }) => {
+            if crate::approvals::device::card_safe(card) {
+                AfterDelivery::Again
+            } else {
+                AfterDelivery::GiveUp
+            }
+        }
+        (Delivery::Withheld, _) => AfterDelivery::Done,
     }
 }
 
@@ -5403,6 +5712,141 @@ mod tests {
             replaced: false,
         });
         assert!(relay.state.lock().unwrap().requests.is_empty());
+    }
+
+    fn a_card_frame(safe: bool) -> ServerMsg {
+        use crate::approvals::display::ApprovalDisplay;
+        use crate::approvals::request::ToolKind;
+        let input = serde_json::json!({ "command": "ls" });
+        let kind = ToolKind::of("Bash");
+        let wire: crate::approvals::wire::ApprovalRequestWire =
+            serde_json::from_value(serde_json::json!({
+                "request_id": "req-1",
+                "tag": "t",
+                "tool_use_id": "tu-1",
+                "agent": { "name": "Cody" },
+                "tool_name": "Bash",
+                "display_name": "Bash",
+                "tool_kind": kind,
+                "input": input,
+                "display": ApprovalDisplay::build(kind, &input),
+                "cwd": "/Users/x/repo",
+                "reason": { "kind": "ask_rule", "text": "r" },
+                "flags": {
+                    "default_to_no": false,
+                    "suppress_always_allow_rule": false,
+                    "requires_user_interaction": false,
+                    "classifier_approvable": false
+                },
+                "options": ["allow_once", "deny", "deny_and_stop", "deny_with_note"],
+                "created_at_ms": 1_733_400_000_000u64,
+                "deadline_at_ms": 1_733_400_900_000u64
+            }))
+            .unwrap();
+        let mut card =
+            crate::approvals::device::card_for(crate::ipc::devices::DeviceKind::Iphone, &wire);
+        if !safe {
+            card.card_digest = "not the digest of this card".into();
+        }
+        assert_eq!(crate::approvals::device::card_safe(&card), safe);
+        ServerMsg::SessionApprovalCard {
+            tag: "t".into(),
+            host: None,
+            card,
+        }
+    }
+
+    #[test]
+    fn a_card_counts_as_offered_only_while_its_attach_holds_it_with_the_gate_open() {
+        let relay = UplinkRelay::new(SatelliteAdmin::Full);
+        let since = |card: &str| relay.card_offered_since("t", "dev", card);
+        assert_eq!(since("c1"), None, "never offered");
+        relay.note_card_offered("t", "dev", 1, "c1");
+        assert!(since("c1").is_some());
+        assert_eq!(since("c2"), None, "another card was not offered");
+        // The preview counts of an offered card change: still the same offer.
+        relay.note_card_offered("t", "dev", 1, "c1");
+        assert!(since("c1").is_some());
+        // The gate is seen closed: nothing offered counts, and a card that
+        // returns must be offered again.
+        relay.withdraw_offers("t", "dev");
+        assert_eq!(since("c1"), None);
+        // Another device's offers are its own.
+        relay.note_card_offered("t", "other", 2, "c1");
+        assert_eq!(since("c1"), None);
+        assert!(relay.card_offered_since("t", "other", "c1").is_some());
+    }
+
+    #[test]
+    fn each_attach_keeps_its_own_record_and_any_live_attach_holding_the_card_counts() {
+        let relay = UplinkRelay::new(SatelliteAdmin::Full);
+        relay.note_card_offered("t", "dev", 1, "c1");
+        // A second attach looking never disturbs the first one's record.
+        relay.note_gate_open("t", "dev", 2);
+        assert!(relay.attach_holds("t", "dev", 1, "c1"));
+        assert!(!relay.attach_holds("t", "dev", 2, "c1"));
+        assert!(relay.card_offered_since("t", "dev", "c1").is_some());
+        // The second attach ending removes only its own record.
+        relay.attach_ended("t", "dev", 2);
+        assert!(relay.card_offered_since("t", "dev", "c1").is_some());
+        // And the first one ending removes the last.
+        relay.attach_ended("t", "dev", 1);
+        assert_eq!(relay.card_offered_since("t", "dev", "c1"), None);
+        // Cards that left an attach stop counting.
+        relay.note_card_offered("t", "dev", 3, "c1");
+        relay.note_cards_present("t", "dev", 3, &std::collections::HashSet::new());
+        assert_eq!(relay.card_offered_since("t", "dev", "c1"), None);
+    }
+
+    #[test]
+    fn the_earliest_open_among_the_attaches_holding_the_card_is_used() {
+        let relay = UplinkRelay::new(SatelliteAdmin::Full);
+        relay.note_gate_open_at("t", "dev", 1, 1_000);
+        relay.note_gate_open_at("t", "dev", 2, 5_000);
+        for a in [1, 2] {
+            relay.note_card_offered("t", "dev", a, "c1");
+        }
+        assert_eq!(relay.card_offered_since("t", "dev", "c1"), Some(1_000));
+        // The earlier attach goes away: the device has been entitled since the
+        // earliest one that still holds the card.
+        relay.attach_ended("t", "dev", 1);
+        assert_eq!(relay.card_offered_since("t", "dev", "c1"), Some(5_000));
+        // A closure clears every attach's record, so the earliest can never
+        // predate a withdrawal: the reopening starts afresh.
+        relay.note_gate_open_at("t", "dev", 3, 2_000);
+        relay.note_card_offered("t", "dev", 3, "c1");
+        relay.withdraw_offers("t", "dev");
+        relay.note_gate_open_at("t", "dev", 2, 9_000);
+        relay.note_gate_open_at("t", "dev", 3, 9_500);
+        relay.note_card_offered("t", "dev", 3, "c1");
+        assert_eq!(relay.card_offered_since("t", "dev", "c1"), Some(9_500));
+    }
+
+    #[test]
+    fn a_card_the_forwarder_withheld_for_a_reason_that_can_pass_is_looked_at_again() {
+        let card = a_card_frame(true);
+        assert_eq!(after(&card, Delivery::Withheld), AfterDelivery::Again);
+        // A full queue is looked at again too, and a sent card is done.
+        assert_eq!(after(&card, Delivery::QueueFull), AfterDelivery::Again);
+        assert_eq!(after(&card, Delivery::Queued), AfterDelivery::Done);
+    }
+
+    #[test]
+    fn a_card_that_fails_card_safe_is_given_up_on_not_retried_every_second() {
+        let card = a_card_frame(false);
+        assert_eq!(after(&card, Delivery::Withheld), AfterDelivery::GiveUp);
+    }
+
+    #[test]
+    fn another_frame_the_forwarder_withheld_has_nothing_to_retry() {
+        let gate = ServerMsg::SessionDeviceGate {
+            tag: "t".into(),
+            host: None,
+            open: true,
+            approvals: None,
+        };
+        assert_eq!(after(&gate, Delivery::Withheld), AfterDelivery::Done);
+        assert_eq!(after(&gate, Delivery::QueueFull), AfterDelivery::Again);
     }
 
     #[test]

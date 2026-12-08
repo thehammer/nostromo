@@ -1309,6 +1309,7 @@ impl Rig {
             nonce,
             card_digest: digest,
             signed_at_ms,
+            not_before_ms: 0,
             decision: DeviceDecision::AllowOnce,
             device_name: DEVICE,
             device_kind: DeviceKind::Iphone,
@@ -1395,4 +1396,46 @@ async fn a_wrong_nonce_or_digest_is_request_changed_even_when_the_clock_is_behin
     assert!(rig.is_held("toolu_wrong"));
     rig.barrier().await;
     assert!(rig.writes().is_empty());
+}
+
+// The satellite's record of when the gate last opened for the device reaches the
+// broker as `not_before_ms`: an Allow signed before it is a changed request (no
+// tolerance), a Deny is not held to it, and the clock-skew answer still comes
+// first for a phone far behind the prompt.
+#[tokio::test(start_paused = true)]
+async fn an_allow_signed_before_the_gate_last_opened_is_a_changed_request_and_a_deny_is_not() {
+    let rig = Rig::new();
+    rig.broker.presenter_connected("app");
+    rig.hold_command("toolu_open", "ls").await;
+    let card = card_of_held(&rig, "toolu_open");
+    let opened = card.created_at_ms + 5_000;
+    let answer = |signed_at_ms: u64, decision: DeviceDecision| {
+        rig.broker.answer_from_device(&DeviceApprove {
+            tag: T,
+            card_id: &card.card_id,
+            nonce: &card.nonce,
+            card_digest: &card.card_digest,
+            signed_at_ms,
+            not_before_ms: opened,
+            decision,
+            device_name: DEVICE,
+            device_kind: DeviceKind::Iphone,
+        })
+    };
+    // One millisecond before: refused, though inside the 10 s a clock may be behind.
+    assert_eq!(
+        answer(opened - 1, DeviceDecision::AllowOnce),
+        DeviceApproveResult::RequestChanged
+    );
+    assert!(rig.is_held("toolu_open"));
+    // Far behind the prompt itself: still the clock-skew answer.
+    assert_eq!(
+        answer(card.created_at_ms - 11_000, DeviceDecision::AllowOnce),
+        DeviceApproveResult::ClockSkew
+    );
+    // A Deny signed before it is taken: the safe direction.
+    assert!(matches!(
+        answer(opened - 1, DeviceDecision::Deny),
+        DeviceApproveResult::Applied { .. }
+    ));
 }

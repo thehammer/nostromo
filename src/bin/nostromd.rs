@@ -429,6 +429,12 @@ async fn main() -> Result<()> {
         ),
     };
     let is_satellite = satellite.is_some();
+    // What a device's conversation frames name as this host in their
+    // truncation markers (`[truncated: the rest is on <host>]`).
+    nostromo::ipc::chat_safe::set_local_host(match &satellite {
+        Some(setup) => setup.host.clone(),
+        None => nostromo::push::local_host_label(config.host_name.as_deref()),
+    });
 
     // ── PHI repository exemption audit ────────────────────────────────────────
     // The built-in PHI list can only be loosened by an explicit, named
@@ -1066,6 +1072,7 @@ async fn main() -> Result<()> {
             );
 
             state.keep_awake = Some(keep_awake.clone());
+            state.device_hub = Some(server.hub_slot());
 
             // The session manager reads the same bridge registry the MCP server
             // writes, so session lists and attaches can report "tools offline".

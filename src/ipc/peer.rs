@@ -1506,10 +1506,12 @@ pub fn outbound(trust: PeerTrust, msg: ServerMsg, tags: &SensitiveTags) -> Optio
     if !may_receive(trust, &msg, tags) {
         return None;
     }
-    Some(if trust.is_network() {
-        redact_for_network_as(trust, msg, tags)
-    } else {
-        msg
+    Some(match trust {
+        // A paired device is the operator's own: it is disclosed conversation
+        // text, redacted and capped by the one trimming both paths use.
+        PeerTrust::Paired => super::chat_safe::for_device(redact_for_network_as(trust, msg, tags)),
+        _ if trust.is_network() => redact_for_network_as(trust, msg, tags),
+        _ => msg,
     })
 }
 

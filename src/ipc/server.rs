@@ -73,6 +73,7 @@ use crate::data::authored_prs::wire::AuthoredPrResult;
 use crate::data::work::{
     fred_detail_service, work_service, SendOutcome, SendRequest, SourceState, WorkError, WorkResult,
 };
+use crate::ipc::device_read::{conversation_read_tag, device_read_decision, ReadHost, ReadRefusal};
 use crate::ipc::device_sharing::{MarkCode, MarkReason};
 use crate::terminal::{
     self, access, audit::RefusalChannel as TerminalRefusalChannel, OperatorCap, TerminalManager,
@@ -446,6 +447,12 @@ impl Server {
     /// The Mac's "Approvals from devices" switch (off until configured).
     pub fn device_approvals(&self) -> &Arc<super::device_approvals::DeviceApprovalsSwitch> {
         self.hub.approvals()
+    }
+
+    /// The device-admin slot, so the daemon's diagnostics can read the relay's
+    /// counters once it is wired.
+    pub fn hub_slot(&self) -> HubSlot {
+        Arc::clone(&self.hub)
     }
 
     /// The device-sharing verbs and state (for the daemon's start-up wiring).
@@ -1857,6 +1864,16 @@ where
         }
     });
 
+    // A paired device's reads of this daemon's own sessions end when they are held.
+    let attach_watch = (trust == PeerTrust::Paired).then(|| {
+        spawn_device_attach_watch(
+            Arc::clone(&session_mgr),
+            sensitive.clone(),
+            conn_key.clone(),
+            targeted_tx.clone(),
+        )
+    });
+
     let result: Result<()> = loop {
         tokio::select! {
             // Broadcast events (activity, Mother, etc.), from the bounded queue.
@@ -2369,6 +2386,9 @@ where
 
     reader_task.abort();
     forwarder.abort();
+    if let Some(watch) = attach_watch {
+        watch.abort();
+    }
     debug!(
         claimed_id,
         conn_key, "client handler exiting; detaching sessions"
@@ -2938,6 +2958,22 @@ fn handle_client_msg(
     cap: Option<&OperatorCap>,
     terminals: &Arc<Mutex<TerminalManager>>,
 ) {
+    // A paired device reads one of this daemon's own conversations only when
+    // the one decision both paths use says so (`device_read`): a refused
+    // attach is told so, typed and with its reason; a refused activity or
+    // model read gets the network refusal, as a satellite answers it.
+    if trust == PeerTrust::Paired && client_host(&msg).is_none() {
+        if let Some(requested) = conversation_read_tag(&msg) {
+            if let Err(refusal) = primary_read_decision(session_mgr, sensitive, requested) {
+                if matches!(msg, ClientMsg::SessionAttach { .. }) {
+                    let _ = targeted_tx.send(refusal.frame(requested, None));
+                } else {
+                    refuse_over_network(&msg, targeted_tx);
+                }
+                return;
+            }
+        }
+    }
     // Default-deny for network peers (see `peer::refuse_for_network`): anything
     // but an explicitly allowed read-only request changes nothing.
     if trust.is_network() && refuse_for_network(&msg, sensitive) {
@@ -6439,6 +6475,75 @@ fn merge_result_code(result: &AuthoredPrResult<MergeDone>) -> &str {
     match result {
         AuthoredPrResult::Ok(d) => d.code.as_deref().unwrap_or("ok"),
         AuthoredPrResult::Err(e) => e.code.as_str(),
+    }
+}
+
+/// [`device_read_decision`] for a session this daemon hosts: no protected
+/// repos, no `share_transcripts`, no Share, and the agent its session runs.
+fn primary_read_decision(
+    session_mgr: &Arc<Mutex<SessionManager>>,
+    devices: &SensitiveTags,
+    requested: &str,
+) -> std::result::Result<String, ReadRefusal> {
+    let mgr = session_mgr.lock().unwrap();
+    device_read_decision(
+        devices,
+        ReadHost::Primary,
+        &|tag| mgr.agent_of(tag),
+        requested,
+    )
+}
+
+/// How often a paired device's attaches are judged again when nothing has
+/// signalled a change (an unreadable registry, say): the read ends within it.
+const DEVICE_ATTACH_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// End a paired device's read of one of this daemon's sessions once it may no
+/// longer read it (sharing turned off, a remote follow started, the registry
+/// unreadable): judged on every sharing change and every
+/// [`DEVICE_ATTACH_RECHECK`], as a satellite ends a routed attach.
+fn spawn_device_attach_watch(
+    session_mgr: Arc<Mutex<SessionManager>>,
+    devices: SensitiveTags,
+    conn_key: String,
+    tx: mpsc::UnboundedSender<ServerMsg>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut changes = devices.subscribe_changes();
+        let mut signalled = true;
+        let mut tick = tokio::time::interval(DEVICE_ATTACH_RECHECK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                changed = changes.changed(), if signalled => signalled = changed.is_ok(),
+            }
+            end_unreadable_attaches(&session_mgr, &devices, &conn_key, &tx);
+        }
+    })
+}
+
+/// Detach `conn_key` from each session it may no longer read, then tell it
+/// why. Detached first, so no frame of the session is produced for it after
+/// the refusal (one already queued is dropped by the network filter, which
+/// withholds the session now too).
+fn end_unreadable_attaches(
+    session_mgr: &Arc<Mutex<SessionManager>>,
+    devices: &SensitiveTags,
+    conn_key: &str,
+    tx: &mpsc::UnboundedSender<ServerMsg>,
+) {
+    let mut mgr = session_mgr.lock().unwrap();
+    for tag in mgr.tags_attached_by(conn_key) {
+        let decision = device_read_decision(devices, ReadHost::Primary, &|t| mgr.agent_of(t), &tag);
+        if let Err(refusal) = decision {
+            mgr.detach(&tag, conn_key);
+            info!(
+                conn_key,
+                "a paired device's read ended: the session is held"
+            );
+            let _ = tx.send(refusal.frame(&tag, None));
+        }
     }
 }
 

@@ -6,6 +6,8 @@
 // basic catalog's `Row` of two `Text`s beside `KeyValueRow` (why `KeyValueRow` exists).
 
 #if DEBUG
+#if canImport(A2UISwiftUI)
+
 import A2UICore
 import A2UISwiftUI
 import BasicCatalog
@@ -181,4 +183,6 @@ private struct Matrix: View {
     }
     .padding()
 }
+#endif
+
 #endif

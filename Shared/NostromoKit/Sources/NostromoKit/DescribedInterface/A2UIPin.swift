@@ -5,6 +5,8 @@
 // the v1.0 basic catalog. `tests/vendor_policy` checks `tag` and `revision` against
 // `scripts/vendor-a2ui.sh`.
 
+#if canImport(A2UISwiftUI)
+
 import A2UICore
 import A2UISwiftUI
 import BasicCatalog
@@ -24,3 +26,5 @@ public enum A2UIPin {
         )
     }
 }
+
+#endif

@@ -58,10 +58,17 @@ public struct FredEventRow: View {
         event.status == "cancelled" || event.status == "declined"
     }
 
+    // watchOS has no `systemGray`; plain gray is the nearest stock colour there.
+    #if os(watchOS)
+    private static let tentativeColor = Color.gray
+    #else
+    private static let tentativeColor = Color(.systemGray)
+    #endif
+
     private var statusColor: Color {
         if event.isNow               { return .orange }
         if isCancelledOrDeclined     { return .secondary }
-        if event.status == "tentativelyAccepted" { return Color(.systemGray) }
+        if event.status == "tentativelyAccepted" { return Self.tentativeColor }
         return .accentColor
     }
 }

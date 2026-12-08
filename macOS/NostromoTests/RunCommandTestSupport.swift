@@ -483,6 +483,15 @@ final class OfferCardRig {
         RunLoop.current.run(until: Date().addingTimeInterval(0.01))
     }
 
+    /// The card's first look at where its run icon is, taken now (by the test clock) rather than whenever the run
+    /// loop gets to the card's own deferred sample. `relayout` spins the run loop for only 10 ms: on a loaded runner
+    /// that can end before the deferred sample ran, the clock then moves on (the guard's second), and the first
+    /// look is taken at the later time, as a card that appeared then. Called before the clock moves.
+    func takeFirstGuardSample() { card.updateGuardClock() }
+
+    /// What restarted the card's guard, oldest first (a card that sat still has only `.cameIntoView`).
+    var guardRestartCauses: [CommandOfferCardView.GuardRestart.Cause] { card.guardRestarts.map(\.cause) }
+
     func setWidth(_ width: CGFloat) {
         widthConstraint.constant = width
         relayout()
@@ -782,6 +791,7 @@ extension RunCommandTestCase {
         let rig = OfferCardRig(runs: runs, offers: store, tag: tag, call: call, window: window, card: card,
                                log: log, widthConstraint: widthConstraint)
         rig.relayout()
+        rig.takeFirstGuardSample()
         if settle { rig.advance(CommandOfferStore.renderGuardInterval) }
         return rig
     }

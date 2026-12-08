@@ -3311,6 +3311,15 @@ impl SessionManager {
         self.sessions.get(tag).map(|s| s.alive()).unwrap_or(false)
     }
 
+    /// The tags connection `client_id` is attached to.
+    pub fn tags_attached_by(&self, client_id: &str) -> Vec<String> {
+        self.sessions
+            .values()
+            .filter(|s| s.attached_clients.contains(client_id))
+            .map(|s| s.tag.clone())
+            .collect()
+    }
+
     /// Run every future session of `tag` under `restrictions` (a restart or a
     /// crash recovery included). Not undone for the life of the process: the
     /// tag is reserved for restricted use.
