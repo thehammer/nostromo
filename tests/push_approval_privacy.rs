@@ -41,7 +41,7 @@
 //! ## Which leg is covered where
 //!
 //! * "Pushed at all", the alert's exact text, level and the withdrawal are
-//!   covered by `tests/push_engine.rs` on a fabricated clock, and the rendered
+//!   covered by `tests/push_approval_engine.rs` on a fabricated clock, and the rendered
 //!   texts by `tests/push_approval_fixtures.rs`. This file does assert that an
 //!   approval alert really reaches the relay for the right device, because
 //!   every "nothing leaks" assertion about a relay body is empty otherwise.
