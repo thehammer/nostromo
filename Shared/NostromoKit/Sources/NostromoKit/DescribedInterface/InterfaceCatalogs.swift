@@ -4,6 +4,8 @@
 // `KeyValueRow` (instruments catalog id). Anything else an interface names cannot resolve, counts an
 // error, and the pane draws its fallback.
 
+#if canImport(A2UISwiftUI)
+
 import A2UICore
 import A2UISwiftUI
 import BasicCatalog
@@ -21,3 +23,5 @@ public enum InterfaceCatalogs {
 
     public static let all = [basic, instruments]
 }
+
+#endif

@@ -8,6 +8,8 @@
 //
 // `LayoutPlanTests` and `TabPlanTests` guard the wrappers; Hudson owns copies
 // of the layout tests themselves.
+#if canImport(Hudson)
+
 import Foundation
 import Hudson
 
@@ -38,3 +40,5 @@ public func layoutPlan(
         caption: { id in TabPlan.fallbackLabel(paneId: id, content: content[id]) }
     )
 }
+
+#endif

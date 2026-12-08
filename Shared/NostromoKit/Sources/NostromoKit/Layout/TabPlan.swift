@@ -5,6 +5,8 @@
 // flattening is Hudson's (`Hudson.TabPlan`); this file supplies Nostromo's
 // anchor (`"repl"`, always first) and its label fallbacks, which depend on
 // the host's own content kinds.
+#if canImport(Hudson)
+
 import Foundation
 import Hudson
 
@@ -46,3 +48,5 @@ public enum TabPlan {
         }
     }
 }
+
+#endif

@@ -4,6 +4,8 @@
 // pane's background (or the host's wash) shows through. When there is nothing to draw, or the current
 // version counted errors, it draws the fallback, never a blank pane.
 
+#if canImport(A2UISwiftUI)
+
 import A2UISwiftUI
 import SwiftUI
 
@@ -47,3 +49,5 @@ public struct DescribedInterfaceView<Fallback: View>: View {
         }
     }
 }
+
+#endif
