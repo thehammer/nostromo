@@ -68,6 +68,12 @@ impl HubCell {
         self.hub.set(hub)
     }
 
+    /// Approval cards this satellite's forwarder withheld (a number, never
+    /// content); `None` where there is no relay (a primary).
+    pub fn cards_withheld(&self) -> Option<u64> {
+        self.relay.get().map(|r| r.cards_withheld())
+    }
+
     /// The satellite's admin relay, once its uplink is wired.
     pub fn relay(&self) -> Option<&Arc<UplinkRelay>> {
         self.relay.get()
@@ -954,7 +960,23 @@ impl DeviceHub {
         let Some(info) = ws_device.and_then(|id| self.registry.satellite_info(id)) else {
             return;
         };
-        if info.egress != Egress::Personal {
+        self.apply_report(&info.name, info.egress, accepted);
+    }
+
+    /// Apply a satellite's acceptance report as it arrives on its uplink, in
+    /// the order of that uplink's frames (see `UplinkSession::read`): a card
+    /// sent after the report is judged against it, never against the report
+    /// before. The satellite is the connection's own record.
+    pub(super) fn apply_uplink_report(
+        &self,
+        satellite: &super::router::SatelliteRecord,
+        accepted: &[super::act::AcceptedDevice],
+    ) {
+        self.apply_report(&satellite.name, satellite.egress, accepted);
+    }
+
+    fn apply_report(&self, name: &str, egress: Egress, accepted: &[super::act::AcceptedDevice]) {
+        if egress != Egress::Personal {
             self.report_drops.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -966,10 +988,10 @@ impl DeviceHub {
             .collect();
         {
             let mut reports = self.accepted_by_host.lock().unwrap();
-            if reports.get(&info.name) == Some(&set) {
+            if reports.get(name) == Some(&set) {
                 return;
             }
-            reports.insert(info.name, set);
+            reports.insert(name.to_string(), set);
         }
         self.push_act_state_to_all();
     }

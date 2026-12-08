@@ -148,3 +148,31 @@ async fn diagnostics_omits_keep_awake_without_a_service_and_reports_it_with_one(
         })
     );
 }
+
+#[tokio::test]
+async fn diagnostics_reports_the_withheld_card_count_as_a_number_only_where_there_is_a_relay() {
+    use nostromo::ipc::device_hub::HubCell;
+    use nostromo::ipc::devices::SatelliteAdmin;
+    use nostromo::ipc::uplink::UplinkRelay;
+
+    let mut state = test_state();
+    let diag = dispatch_json("nostromo.get_daemon_diagnostics", &state).await;
+    assert!(
+        diag.get("device_approval_cards_withheld").is_none(),
+        "{diag}"
+    );
+
+    // A primary's slot has no relay: nothing to report.
+    let slot = std::sync::Arc::new(HubCell::default());
+    state.device_hub = Some(std::sync::Arc::clone(&slot));
+    let diag = dispatch_json("nostromo.get_daemon_diagnostics", &state).await;
+    assert!(
+        diag.get("device_approval_cards_withheld").is_none(),
+        "{diag}"
+    );
+
+    // A satellite's relay: a bare number.
+    let _ = slot.set_relay(UplinkRelay::new(SatelliteAdmin::Full));
+    let diag = dispatch_json("nostromo.get_daemon_diagnostics", &state).await;
+    assert_eq!(diag["device_approval_cards_withheld"], serde_json::json!(0));
+}

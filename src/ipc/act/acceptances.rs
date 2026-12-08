@@ -366,6 +366,25 @@ impl AcceptanceStore {
             })
     }
 
+    /// The key of a device this Mac knows (its acceptance record, live or not,
+    /// else the roster entry), to tell whether a frame that was refused really
+    /// came from it. Not an authorisation: only a live record accepts.
+    pub fn known_key(&self, device_id: &str) -> Option<PublicKey> {
+        self.file
+            .accepted
+            .iter()
+            .find(|r| r.device_id == device_id)
+            .map(|r| r.public_key.clone())
+            .or_else(|| {
+                self.roster
+                    .iter()
+                    .flatten()
+                    .find(|e| e.device_id == device_id)
+                    .map(|e| e.public_key.clone())
+            })
+            .and_then(|k| PublicKey::parse(&k))
+    }
+
     /// The key a satellite verifies the device's actions against (slice 2).
     pub fn pinned_key(&self, device_id: &str) -> Option<PublicKey> {
         self.live_record(device_id)
