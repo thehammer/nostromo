@@ -1237,7 +1237,8 @@ pub const FEATURE_FOCUS_ACTIVITY: &str = "focus_activity_v1";
 /// `session_attach_refused`. A property of the code, not a setting: announced
 /// unconditionally to every peer kind that receives a features list. A
 /// satellite's routed chats were already redacted before this and are not what
-/// it is about: never key routed behaviour on it.
+/// it is about: never key routed behaviour on it. It says nothing about PANE
+/// content (untouched by PR #695).
 pub const FEATURE_DEVICE_READ_SAFE: &str = "device_read_safe_v1";
 
 /// The optional capability advertised in `Welcome.features`: this daemon takes

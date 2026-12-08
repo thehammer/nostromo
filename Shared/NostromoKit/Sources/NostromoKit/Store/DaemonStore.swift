@@ -283,8 +283,14 @@ public final class DaemonStore: ObservableObject {
 
     /// True when the paired machine's daemon guarantees that every conversation frame it sends this
     /// device for a session it hosts has been redacted and capped. False from an older daemon (or
-    /// before the first Welcome). Not used by any screen yet.
-    public var pairedMachineReadsAreSafe: Bool { client.features.contains(Self.deviceReadSafeFeature) }
+    /// before the first Welcome, and whenever the phone is not connected to that daemon: the transport keeps
+    /// the last Welcome's features after a drop, so the capability follows `connected` (like Send and
+    /// Allow do), including through the quiet-reconnect window. Observable: driven by the published
+    /// `connected` (the transport sets its features before it reports connected, so every change of
+    /// the answer is preceded by a `connected` change). Not used by any screen yet.
+    public var pairedMachineReadsAreSafe: Bool {
+        connected && client.connected && client.features.contains(Self.deviceReadSafeFeature)
+    }
 
     /// Whether anything last-known is on screen. While it is, the tabs keep showing it under a banner
     /// instead of replacing it with "Disconnected".

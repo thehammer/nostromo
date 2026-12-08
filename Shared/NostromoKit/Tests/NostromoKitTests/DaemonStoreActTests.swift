@@ -243,4 +243,72 @@ final class DaemonStoreReadSafeTests: XCTestCase {
         XCTAssertTrue(try store(features: ["device_read_safe_v1", "something_new_v9"]).pairedMachineReadsAreSafe)
         XCTAssertFalse(try store(features: ["something_new_v9", "device_read_safe_v2"]).pairedMachineReadsAreSafe)
     }
+
+    // MARK: Follows the connection
+
+    private func turn() async {
+        for _ in 0..<3 {
+            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                RunLoop.main.perform { c.resume() }
+            }
+        }
+    }
+
+    private func liveStore(features: Set<String>) async throws -> (DaemonStore, ActFakeTransport) {
+        let suite = "DaemonStoreReadSafeTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let transport = ActFakeTransport()
+        transport.features = features
+        let store = DaemonStore(client: transport, cache: nil, chatCache: nil, scopeDefaults: defaults)
+        await turn()
+        return (store, transport)
+    }
+
+    func testNoWelcomeYetIsFalse() async throws {
+        let (store, transport) = try await liveStore(features: [])
+        transport.connectedSubject.send(false)
+        await turn()
+        XCTAssertFalse(store.pairedMachineReadsAreSafe)
+    }
+
+    func testADisconnectIsFalseAtOnceAndReconnectFollowsTheNewWelcome() async throws {
+        let (store, transport) = try await liveStore(features: ["device_read_safe_v1"])
+        XCTAssertTrue(store.pairedMachineReadsAreSafe)
+
+        var changes = 0
+        let sub = store.objectWillChange.sink { changes += 1 }
+        defer { sub.cancel() }
+        transport.connectedSubject.send(false)
+        XCTAssertFalse(store.pairedMachineReadsAreSafe, "false the moment the link drops")
+        await turn()
+        XCTAssertFalse(store.pairedMachineReadsAreSafe)
+        XCTAssertGreaterThan(changes, 0, "views are told when it changes")
+
+        // Reconnect to an older daemon: the transport still holds nothing newer than its Welcome.
+        transport.features = ["ws"]
+        transport.connectedSubject.send(true)
+        await turn()
+        XCTAssertFalse(store.pairedMachineReadsAreSafe)
+
+        transport.connectedSubject.send(false)
+        transport.features = ["ws", "device_read_safe_v1"]
+        transport.connectedSubject.send(true)
+        await turn()
+        XCTAssertTrue(store.pairedMachineReadsAreSafe)
+    }
+
+    func testTheQuietReconnectWindowIsFalseToo() async throws {
+        let (store, transport) = try await liveStore(features: ["device_read_safe_v1"])
+        transport.quietSubject.send(true)
+        transport.connectedSubject.send(false)
+        await turn()
+        XCTAssertTrue(store.isReconnectingQuietly)
+        XCTAssertFalse(store.pairedMachineReadsAreSafe, "follows `connected`, like Send and Allow")
+
+        transport.connectedSubject.send(true)
+        transport.quietSubject.send(false)
+        await turn()
+        XCTAssertTrue(store.pairedMachineReadsAreSafe)
+    }
 }
