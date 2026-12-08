@@ -1,4 +1,4 @@
-.PHONY: doctor build release install daemon-restart-guard test fmt-check python-test python-test-fast python-test-slow python-test-fast-par python-test-slow-par python-test-par python-test-linux python-test-macos-only gates-fast qa-selftest ci-remote clean daemon install-daemon uninstall-daemon install-daemon-linux uninstall-daemon-linux
+.PHONY: doctor build release install daemon-restart-guard test test-code-identity fmt-check python-test python-test-fast python-test-slow python-test-fast-par python-test-slow-par python-test-par python-test-linux python-test-macos-only gates-fast qa-selftest ci-remote clean daemon install-daemon uninstall-daemon install-daemon-linux uninstall-daemon-linux
 
 # Where cargo writes build output. If the dedicated build-scratch volume is mounted
 # (/Volumes/Scratch: an APFS volume Time Machine excludes, so its churn never pins
@@ -34,6 +34,24 @@ install: release
 
 test:
 	cargo test
+
+## The real verification of the operator-app code-identity check (docs/operator-app-trust.md):
+## run it on a Mac with System Integrity Protection enabled before a daemon install that changes
+## src/ipc/peer_verify.rs or the pinning code. It runs every test in tests/peer_code_identity_macos.rs
+## demanding a host that enforces the hardened runtime (NOSTROMO_REQUIRE_RUNTIME_ENFORCED=1: on a
+## host that does not, every one of them FAILS instead of asserting the early refusal only), then
+## the verifier's unit tests. It builds into a target directory of its own under /Volumes/Scratch
+## when that volume is mounted, and removes it afterwards (`cargo clean`); elsewhere it uses the
+## usual one and leaves it alone.
+CODE_IDENTITY_SCRATCH := $(if $(wildcard /Volumes/Scratch/.),/Volumes/Scratch/cargo-target/$(notdir $(CURDIR))-code-identity)
+CODE_IDENTITY_TARGET_DIR := $(if $(CODE_IDENTITY_SCRATCH),$(CODE_IDENTITY_SCRATCH),$(NOSTROMO_TARGET_DIR))
+test-code-identity:
+	@if [ "$$(uname -s)" != Darwin ]; then echo "test-code-identity: needs a Mac (the code-identity tests are macOS-only)" >&2; exit 2; fi
+	@status=0; \
+	NOSTROMO_REQUIRE_RUNTIME_ENFORCED=1 cargo test --target-dir "$(CODE_IDENTITY_TARGET_DIR)" --test peer_code_identity_macos || status=1; \
+	cargo test --target-dir "$(CODE_IDENTITY_TARGET_DIR)" --lib ipc::peer_verify || status=1; \
+	$(if $(CODE_IDENTITY_SCRATCH),cargo clean --target-dir "$(CODE_IDENTITY_SCRATCH)";) \
+	exit $$status
 
 ## The formatting gate CI runs (`cargo fmt` fixes it). Run it in the RWX sandbox
 ## from a worktree that has one: `rwx sandbox exec -- cargo fmt --check`.

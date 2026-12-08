@@ -32,6 +32,7 @@ mod control_scan;
 pub mod decisions;
 pub mod device_approvals;
 pub mod device_hub;
+pub mod device_read;
 pub mod device_sharing;
 pub mod devices;
 pub mod drawn_reports;

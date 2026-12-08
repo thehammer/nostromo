@@ -279,12 +279,48 @@ fn read_lid() -> Lid {
 mod tests {
     use super::*;
 
-    /// Hand-run on a Mac: reads only, never takes an assertion. Compare with
+    /// Reads the real power facts from this Mac (never takes an assertion: only
+    /// `read()` and `supported()`) and asserts what holds on every Mac the tests
+    /// can run on: a laptop, a desktop with no battery, a headless CI runner.
+    /// So it assumes no hardware: the lid and the power source may be any
+    /// variant (`Unknown` included); the battery percentage, when there is one,
+    /// is at most 100; the external display count, when it could be read, is
+    /// within what the read can report. What it does guard: the read returns
+    /// facts rather than an error, within a deadline (a hang fails with a
+    /// message instead of blocking the run), and the platform says it is
+    /// supported. The facts are printed (`--nocapture`) to compare by hand with
     /// `pmset -g batt` and `ioreg -r -k AppleClamshellState -d 1`.
     #[test]
-    #[ignore]
-    fn reads_power_facts_without_asserting() {
-        let facts = MacPower::new().read().expect("read");
-        println!("{facts:?}");
+    fn reading_power_facts_returns_plausible_facts_in_time_on_any_mac() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        const DEADLINE: Duration = Duration::from_secs(10);
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(MacPower::new().read());
+        });
+        let read = rx.recv_timeout(DEADLINE).unwrap_or_else(|e| {
+            panic!("reading the power facts did not finish within {DEADLINE:?}: {e}")
+        });
+        let facts = read.expect(
+            "reading the power facts returned an error; a failed read must become Unknown/None",
+        );
+        eprintln!("{facts:?}");
+
+        if let Some(percent) = facts.battery_percent {
+            assert!(percent <= 100, "battery percent {percent} is above 100");
+        }
+        if let Some(displays) = facts.external_displays {
+            assert!(
+                displays <= MAX_DISPLAYS,
+                "{displays} external displays is more than the {MAX_DISPLAYS} the read can report"
+            );
+        }
+        assert!(
+            MacPower::new().supported(),
+            "macOS must report the platform as supported"
+        );
     }
 }

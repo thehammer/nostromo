@@ -23,7 +23,7 @@
 //! sensitive ones: the broadcast channel is ordered, so once the control frame
 //! shows up any earlier frame that was going to be delivered already has been.
 
-use nostromo::ipc::protocol::ReplLeaf;
+use nostromo::ipc::protocol::{AttachRefusal, ReplLeaf};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14218,7 +14218,15 @@ async fn a_paired_device_cannot_attach_to_the_fred_session_and_never_receives_it
         },
     )
     .await;
-    assert_refused(&seen, "session_attach fred");
+    // The typed refusal, with no reason: a built-in is not a session on a device.
+    assert!(
+        seen.iter().any(|m| matches!(
+            m,
+            ServerMsg::SessionAttachRefused { tag, host: None, reason: AttachRefusal::StaysOnHost, kept: None }
+                if tag == "fred"
+        )),
+        "session_attach fred: expected `session_attach_refused`, got {seen:?}"
+    );
 
     // Control: a local peer attaches and sees the transcript, and a later turn
     // streams to it. Anything wrongly registered for the device would stream too.

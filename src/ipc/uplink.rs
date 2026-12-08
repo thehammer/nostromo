@@ -38,7 +38,7 @@ use crate::ipc::act::attach_view::{self, AttachView, ViewInput};
 use crate::ipc::act::executor::{
     ActExecutor, ActTarget, CardView, HeldQuestion, LaterTurn, StopResult,
 };
-use crate::ipc::chat_safe::{chat_safe, is_chat_safe};
+use crate::ipc::chat_safe::{self, is_chat_safe};
 use crate::ipc::device_sharing::KeptWire;
 use crate::ipc::devices::{Egress, SatelliteAdmin};
 use crate::ipc::peer::{
@@ -111,8 +111,8 @@ pub struct PhiScope {
     repos: Vec<String>,
     /// Recent [`gitdir_of`] answers (see [`GitdirCache`]).
     gitdirs: Arc<Mutex<GitdirCache>>,
-    /// Every tag in the registry.
-    known: HashSet<String>,
+    /// Every tag in the registry, with the agent its focus runs.
+    known: HashMap<String, String>,
     /// The subset whose project is a PHI repo.
     phi: HashSet<String>,
 }
@@ -127,7 +127,7 @@ impl PhiScope {
         Self {
             repos: repos.iter().map(|r| norm(r)).collect(),
             gitdirs: Arc::default(),
-            known: HashSet::new(),
+            known: HashMap::new(),
             phi: HashSet::new(),
         }
     }
@@ -177,7 +177,10 @@ impl PhiScope {
 
     /// Replace what is known with the registry's focuses.
     pub fn refresh(&mut self, focuses: &[crate::ipc::protocol::FocusMeta]) {
-        self.known = focuses.iter().map(|f| f.tag.clone()).collect();
+        self.known = focuses
+            .iter()
+            .map(|f| (f.tag.clone(), f.agent_name.clone()))
+            .collect();
         self.phi = focuses
             .iter()
             .filter(|f| self.focus_is_phi(f))
@@ -191,7 +194,7 @@ impl PhiScope {
             ServerMsg::FocusListResp { focuses, .. }
             | ServerMsg::FocusRegistryUpdated { focuses, .. } => self.refresh(focuses),
             ServerMsg::FocusCreated { meta, .. } => {
-                self.known.insert(meta.tag.clone());
+                self.known.insert(meta.tag.clone(), meta.agent_name.clone());
                 if self.focus_is_phi(meta) {
                     self.phi.insert(meta.tag.clone());
                 }
@@ -203,7 +206,13 @@ impl PhiScope {
     /// May a frame or read about this tag leave? Only a tag the registry
     /// holds, and which is not PHI-scoped.
     pub fn is_known(&self, tag: &str) -> bool {
-        self.known.contains(tag)
+        self.known.contains_key(tag)
+    }
+
+    /// The agent the registry says `tag`'s focus runs; `None` for a tag it
+    /// does not hold.
+    pub fn agent_of(&self, tag: &str) -> Option<String> {
+        self.known.get(tag).cloned()
     }
 
     /// The configured repo a focus is protected by, for the operator's state
@@ -239,7 +248,7 @@ impl PhiScope {
     }
 
     pub fn tag_is_shareable(&self, tag: &str) -> bool {
-        self.known.contains(tag) && !self.phi.contains(tag)
+        self.known.contains_key(tag) && !self.phi.contains(tag)
     }
 
     /// A Mother job is PHI by its repo, its plan path, its pull-request URL
@@ -250,7 +259,7 @@ impl PhiScope {
         let origin_phi = job.origin.as_ref().is_some_and(|o| {
             o.focus
                 .as_deref()
-                .is_some_and(|t| !self.known.contains(t) || self.phi.contains(t))
+                .is_some_and(|t| !self.known.contains_key(t) || self.phi.contains(t))
                 || o.focus_name.as_deref().is_some_and(|n| self.name_is_phi(n))
         });
         self.path_is_phi(&job.repo)
@@ -610,12 +619,13 @@ impl Forwarder {
             | ServerMsg::SessionTurnOrigin { tag, .. } => Some(tag.clone()),
             _ => None,
         };
-        let msg = chat_safe(msg, &self.host);
         let msg = if server_msg_host(&msg).is_some() {
             stamp_host(msg, &self.host)?
         } else {
             msg
         };
+        // The same trimming the primary's filter applies for a paired device.
+        let msg = chat_safe::for_device(msg);
         // The Act tier's attach frames are held to the same trimming: one that
         // `chat_safe` would still change is withheld, never sent.
         if matches!(
@@ -700,32 +710,33 @@ impl Forwarder {
     /// to decide, and the refusal still names only the id the device sent. An
     /// id it never issued is an unknown tag, told nothing.
     pub fn stays_on_host_refusal(&self, requested: &str) -> Option<ServerMsg> {
-        let tag = self
-            .tags
-            .tag_for_opaque(requested)
-            .unwrap_or_else(|| requested.to_string());
-        let tag = tag.as_str();
-        let kept = if !self.phi.tag_is_shareable(tag) {
-            None
-        } else if !self.share_transcripts {
-            Some(KeptWire {
-                reason: "host_not_sharing".to_string(),
-                shareable: false,
-            })
-        } else {
-            self.tags.device_access(tag, "").kept_wire()
-        };
+        let kept = self.read_decision(requested).err().and_then(|r| r.kept);
         self.attach_refusal_kept(requested, AttachRefusal::StaysOnHost, kept)
     }
 
     /// May a transcript of `tag` be served right now? Not when this host does
-    /// not share transcripts, and not for an unknown or PHI-scoped focus or a
-    /// sensitive one.
+    /// not share transcripts, and not for an unknown or PHI-scoped focus, a
+    /// built-in (by its tag or the agent it runs) or a held one.
     pub fn attach_allowed(&self, tag: &str) -> bool {
-        self.share_transcripts
-            && self.phi.tag_is_shareable(tag)
-            && !crate::ipc::peer::is_builtin_focus(tag, "")
-            && !self.tags.tag_is_sensitive(tag)
+        self.read_decision(tag).is_ok()
+    }
+
+    /// The one decision a device's read is held to, with this host's
+    /// `[uplink]` settings (see [`crate::ipc::device_read`]).
+    fn read_decision(
+        &self,
+        requested: &str,
+    ) -> Result<String, crate::ipc::device_read::ReadRefusal> {
+        use crate::ipc::device_read::{device_read_decision, ReadHost};
+        device_read_decision(
+            &self.tags,
+            ReadHost::Satellite {
+                phi: &self.phi,
+                share_transcripts: self.share_transcripts,
+            },
+            &|tag| self.phi.agent_of(tag),
+            requested,
+        )
     }
 
     /// Re-read the daemon's focus registry (the authority on which tag is
