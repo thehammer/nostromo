@@ -25,6 +25,8 @@ final class ApprovalSourceBox {
 
     func install(on actions: HostedChatActions) {
         actions.approvalSource = { [self] in (cards, gate) }
+        // The box's cards are the waiting ones, oldest first; the first is the current card.
+        actions.approvalCurrentCardId = { [self] in gate == .open ? cards.first?.cardId : nil }
     }
 
     /// The store now holds exactly this card under its id (a new card with that id replaces the old).

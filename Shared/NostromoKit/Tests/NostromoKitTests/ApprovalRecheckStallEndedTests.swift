@@ -73,6 +73,8 @@ final class ApprovalRecheckStallEndedTests: XCTestCase {
         card["created_at_ms"] = ActRig.serverTimeMs - createdOffsetMs
         card["deadline_at_ms"] = ActRig.serverTimeMs + 900_000
         card = try ApprovalCardFixtures.consistent(card)
+        // The chat draws a card only beside its waiting stall, and only a waiting stall's card is current.
+        try await deliverStall(rig, id: id, state: "waiting")
         try await deliver(["type": "session_approval_card", "tag": "cody-1", "host": host, "card": card], rig)
     }
 
