@@ -2,7 +2,9 @@
 //
 // How one turn renders, shared by the primary's TranscriptView and the read-only HostedChatView.
 // `expandableTools` (a host name) is set only by the hosted chat: tool calls and results then render
-// as one expandable row per call. When nil, rendering is exactly the primary's.
+// as one expandable row per call. When nil, a tool call draws its summary and a result its chip, nothing
+// expandable (the primary's transcript, which passes `foldedItems`: those same blocks with a subagent
+// as one plain row of title and state).
 
 import SwiftUI
 import NostromoKit
@@ -19,6 +21,13 @@ struct TurnCard: View {
     var hostedQuestions: HostedQuestionContext? = nil
     /// Hosted chat only: this device's own name, so a message from another device says so.
     var ownDeviceName: String? = nil
+    /// Hosted chat only: what the turn draws, from `HostedChatLayout` (the fold: a subagent's blocks
+    /// are one row under their Agent call). Nothing of the turn is drawn without it.
+    var hostedItems: [HostedChatLayout.Item] = []
+    /// The primary's transcript only: the same layout, for a turn drawn without `expandableTools`. The
+    /// main agent's blocks draw as `BlockView` always has (summary, Result chip, nothing expandable);
+    /// a subagent is a row with a title and a state, nothing of its input or output.
+    var foldedItems: [HostedChatLayout.PlainItem]? = nil
 
     /// Which tool rows are expanded (view-local, default collapsed; keyed by `tool_use_id`).
     @State private var expanded: Set<String> = []
@@ -73,6 +82,16 @@ struct TurnCard: View {
             // Assistant blocks
             if let host = expandableTools {
                 hostedBlocks(host: host)
+            } else if let items = foldedItems {
+                // The primary's transcript: a subagent is one plain row, where its Agent call is.
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    switch item {
+                    case .block(let block):
+                        BlockView(block: block, canAnswer: canAnswer, onAnswer: onAnswer)
+                    case .agent(let agent):
+                        HostedSubagentRowView(agent: agent, isExpanded: .constant(false), expandable: false)
+                    }
+                }
             } else {
                 ForEach(Array(turn.blocks.enumerated()), id: \.offset) { _, block in
                     BlockView(block: block, canAnswer: canAnswer, onAnswer: onAnswer)
@@ -90,47 +109,22 @@ struct TurnCard: View {
         return turn.sentFrom?.deviceName
     }
 
-    /// Tool calls and their results fold into one row per call; everything else renders as usual.
+    /// What `HostedChatLayout` made of the turn: one row per tool call, one collapsed row per subagent,
+    /// everything else as usual.
     @ViewBuilder
     private func hostedBlocks(host: String) -> some View {
-        let rows = HostedChatToolRow.rows(in: turn, host: host)
-        let items = hostedItems()
-        ForEach(items, id: \.offset) { item in
-            switch item.kind {
-            case .tool(let callIndex):
-                if rows.indices.contains(callIndex) {
-                    HostedToolRow(row: rows[callIndex], host: host, turnIsRunning: !turn.isComplete, isExpanded: expandedBinding(item.key))
-                }
-            case .other(let block):
+        ForEach(hostedItems, id: \.id) { item in
+            switch item {
+            case .tool(let key, let row):
+                HostedToolRow(row: row, host: host, turnIsRunning: !turn.isComplete, isExpanded: expandedBinding(key))
+            case .agent(let agent):
+                HostedSubagentRowView(agent: agent, isExpanded: expandedBinding("agent:" + agent.key))
+            case .block(let index, let block):
                 BlockView(block: block, canAnswer: canAnswer, onAnswer: onAnswer,
-                          hostedQuestions: hostedQuestions, turnId: turn.id, blockIndex: item.offset,
+                          hostedQuestions: hostedQuestions, turnId: turn.id, blockIndex: index,
                           ownDeviceName: ownDeviceName)
             }
         }
-    }
-
-    private struct HostedItem {
-        enum Kind { case tool(callIndex: Int), other(DaemonTurnBlock) }
-        let offset: Int
-        let key: String
-        let kind: Kind
-    }
-
-    private func hostedItems() -> [HostedItem] {
-        var items: [HostedItem] = []
-        var calls = 0
-        for (offset, block) in turn.blocks.enumerated() {
-            switch block {
-            case .toolCall(_, _, _, let meta):
-                items.append(HostedItem(offset: offset, key: meta.toolUseId ?? "call-\(calls)", kind: .tool(callIndex: calls)))
-                calls += 1
-            case .toolResult:
-                break
-            default:
-                items.append(HostedItem(offset: offset, key: "", kind: .other(block)))
-            }
-        }
-        return items
     }
 
     private func expandedBinding(_ key: String) -> Binding<Bool> {
@@ -200,6 +194,81 @@ struct HostedToolRow: View {
                 .textSelection(.enabled)
                 .fixedSize(horizontal: true, vertical: true)
         }
+    }
+}
+
+// MARK: - HostedSubagentRowView
+
+/// A subagent as one collapsed row: its name, its live state, and (expanded) what it did. Its text
+/// is shown here, in the group, never as the main agent's reply.
+struct HostedSubagentRowView: View {
+    let agent: HostedSubagentRow
+    @Binding var isExpanded: Bool
+    /// False on the primary's transcript: a title and a state, no steps and no text.
+    var expandable: Bool = true
+
+    var body: some View {
+        if expandable { expandableBody } else { plainBody }
+    }
+
+    private var plainBody: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "person.2").imageScale(.small)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(agent.plainTitle).font(.caption).lineLimit(1)
+                Text(agent.stateWord).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            }
+            if agent.state == .running || agent.state == .runningInBackground {
+                ProgressView().controlSize(.mini)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Color.secondary.opacity(0.1))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .combine)
+    }
+
+    private var expandableBody: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button { isExpanded.toggle() } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "person.2").imageScale(.small)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(agent.title).font(.caption).lineLimit(1)
+                        Text(agent.stateLine).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    if agent.state == .running || agent.state == .runningInBackground {
+                        ProgressView().controlSize(.mini)
+                    }
+                    Spacer(minLength: 0)
+                    Text(isExpanded ? HostedChatCopy.showLess : HostedChatCopy.showMore)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(agent.title), \(agent.stateLine)")
+            .accessibilityHint(isExpanded ? HostedChatCopy.showLess : HostedChatCopy.showMore)
+
+            if isExpanded {
+                ForEach(Array(agent.entries.enumerated()), id: \.offset) { _, entry in
+                    switch entry {
+                    case .text(let text):
+                        Text(text).font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    case .tool(let row):
+                        Text(row.collapsedLine).font(.caption2).lineLimit(1)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Color.secondary.opacity(0.1))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 }
 

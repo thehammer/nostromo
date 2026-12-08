@@ -77,8 +77,9 @@ struct TranscriptView<Accessory: View>: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    ForEach(Array(store.turns.enumerated()), id: \.element.id) { index, turn in
-                        TurnCard(turn: turn, canAnswer: store.canMutate, onAnswer: { store.send($0) })
+                    ForEach(Array(store.layout.turns.enumerated()), id: \.element.turn.id) { index, laidOut in
+                        TurnCard(turn: laidOut.turn, canAnswer: store.canMutate, onAnswer: { store.send($0) },
+                                 foldedItems: laidOut.plainItems)
                             // Turn rendering itself is untouched (W6 is not
                             // allowed to assume a turn is one fixed-height
                             // row, and doesn't): these only record which

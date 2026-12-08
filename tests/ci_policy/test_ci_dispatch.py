@@ -53,6 +53,8 @@ JOBS = {
     "rust-fmt": ("Rust format", {"all", "rust"}, None),
     "rust-clippy": ("Rust clippy", {"all", "rust"}, None),
     "rust-test": ("Rust tests", {"all", "rust"}, None),
+    # The only Rust part on a macOS runner when `rsmac` is true; feeds `Build & Lint`.
+    "rust-macos": ("Rust macOS (platform code)", {"all", "rust"}, None),
     "build": ("Build & Lint", {"all", "rust"}, "always"),
     # The two Python parts are selected like any job; the aggregate keeps the required check name
     # and, like `build`, must run (and fail) even when a part failed or was cancelled.
@@ -79,8 +81,10 @@ PY_LINUX = "python-tooling-linux"
 PY_MACOS = "python-tooling-macos"
 PY_AGGREGATE = "python-tooling"
 PY_PARTS = (PY_LINUX, PY_MACOS)
+RUST_MACOS = "rust-macos"
 NEEDS = {
     PY_MACOS: ["changes"],
+    RUST_MACOS: ["changes"],
     PY_AGGREGATE: [PY_LINUX, PY_MACOS],
     "swift-tests-mac": ["changes", SHARD_JOB],
     SHARD_JOB: ["changes"],
@@ -109,11 +113,17 @@ RUNS_ON = {
 GATE = {key: "needs.changes.outputs.%s == 'true'" % out for key, out in OWN_OUTPUT.items()}
 # Generic bites tests that do not care which Swift job they mutate use Kit's.
 KIT_GATE = GATE["swift-tests-kit"]
-CHANGES_OUTPUTS = ("mac", "kit", "ios", "code", "pymac")
+CHANGES_OUTPUTS = ("mac", "kit", "ios", "code", "pymac", "rsmac")
 # The Rust parts and the Linux Python part are gated the same way on the classifier's `code` output;
 # the macOS Python part on `pymac`, which implies `code`.
 CODE_GATE = "needs.changes.outputs.code == 'true'"
 PYMAC_GATE = "needs.changes.outputs.pymac == 'true'"
+RSMAC_GATE = "needs.changes.outputs.rsmac == 'true'"
+RSMAC_GATE_ALWAYS = (
+    "${{ needs.changes.outputs.rsmac == 'true' && always() && steps.test.outcome != 'success' "
+    "&& steps.test.outcome != 'skipped' }}"
+)
+RSMAC_RUNS_ON = "${{ needs.changes.outputs.rsmac == 'true' && 'macos-26' || 'ubuntu-24.04' }}"
 PYMAC_RUNS_ON = "${{ needs.changes.outputs.pymac == 'true' && 'macos-26' || 'ubuntu-24.04' }}"
 # After a failed `Test` step the step that names the hung tests must still run (when code
 # is true), so it carries `always()`: this exact expression is the only other allowed gate.
@@ -128,12 +138,15 @@ CODE_RUNS_ON = "${{ needs.changes.outputs.code == 'true' && 'macos-26' || 'ubunt
 CHANGES_JOB = ("changes", "Detect changed paths")
 # The only job whose display name may be the required check's name.
 REQUIRED_CHECK_NAME = "Build & Lint"
-RUST_PARTS = ("rust-fmt", "rust-clippy", "rust-test")
+# The Rust parts that stay on ubuntu-24.04, and every part `Build & Lint` aggregates (the macOS one too).
+RUST_LINUX_PARTS = ("rust-fmt", "rust-clippy", "rust-test")
+RUST_PARTS = RUST_LINUX_PARTS + (RUST_MACOS,)
+BUILD_NEEDS = "needs: [%s]" % ", ".join(RUST_PARTS)
 # Jobs whose every step (but checkout) is gated per step on the path classifier.
 SWIFT_JOBS = (SHARD_JOB, "swift-tests-kit", "ios-simulator-build")
 CODE_JOBS = ("rust-fmt", "rust-clippy", "rust-test", PY_LINUX)
 # Jobs that must stay on ubuntu-24.04 whatever the classifier says.
-UBUNTU_CODE_JOBS = RUST_PARTS + (PY_LINUX,)
+UBUNTU_CODE_JOBS = RUST_LINUX_PARTS + (PY_LINUX,)
 CODE_NEEDS = ["changes"]
 # The aggregate reads the classifier too, but evaluates its verdict unconditionally.
 MAC_AGGREGATE = "swift-tests-mac"
@@ -482,10 +495,10 @@ def check_swift_jobs_wait_for_the_path_classifier(text):
 def _stray_classifier_readers(blocks):
     """Only the Swift jobs (and the Mac aggregate that reads the verdict) and the four code jobs
     may read the classifier. `build` (`Build & Lint`) and every other job must not."""
-    allowed = set(SWIFT_JOBS) | set(CODE_JOBS) | {CHANGES_JOB[0], MAC_AGGREGATE, PY_MACOS}
+    allowed = set(SWIFT_JOBS) | set(CODE_JOBS) | {CHANGES_JOB[0], MAC_AGGREGATE, PY_MACOS, RUST_MACOS}
     return [
-        "job `%s` is gated on the path classifier; only the Swift jobs, %s and `%s` may be"
-        % (key, ", ".join("`%s`" % j for j in CODE_JOBS), PY_MACOS)
+        "job `%s` is gated on the path classifier; only the Swift jobs, %s, `%s` and `%s` may be"
+        % (key, ", ".join("`%s`" % j for j in CODE_JOBS), PY_MACOS, RUST_MACOS)
         for key, block in blocks.items()
         if key not in allowed and "needs.changes" in block
     ]
@@ -853,6 +866,7 @@ def good_workflow(
             "swift-tests-kit": RUNS_ON["swift-tests-kit"],
             "ios-simulator-build": RUNS_ON["ios-simulator-build"],
             PY_MACOS: PYMAC_RUNS_ON,
+            RUST_MACOS: RSMAC_RUNS_ON,
         }.get(key, "ubuntu-24.04")
         out.append("    runs-on: %s" % runs_on)
         if key == SHARD_JOB:
@@ -902,13 +916,16 @@ def good_workflow(
                 "          FMT: ${{ needs.rust-fmt.result }}",
                 "          CLIPPY: ${{ needs.rust-clippy.result }}",
                 "          TEST: ${{ needs.rust-test.result }}",
+                "          MACOS: ${{ needs.rust-macos.result }}",
                 "        run: |",
-                '          [ "$FMT" = success ] && [ "$CLIPPY" = success ] && [ "$TEST" = success ]',
+                '          [ "$FMT" = success ] && [ "$CLIPPY" = success ] && [ "$TEST" = success ] && [ "$MACOS" = success ]',
             ]
         if key in CODE_JOBS:
             out += ["      - name: Do the work", "        if: %s" % CODE_GATE, "        run: true"]
         if key == PY_MACOS:
             out += ["      - name: Do the work", "        if: %s" % PYMAC_GATE, "        run: true"]
+        if key == RUST_MACOS:
+            out += ["      - name: Do the work", "        if: %s" % RSMAC_GATE, "        run: true"]
         if key == PY_AGGREGATE:
             out += [
                 "      - name: Both Python parts must have succeeded",
@@ -933,6 +950,8 @@ def good_workflow(
             out.append("        if: %s" % CODE_GATE)
         elif key == PY_MACOS:
             out.append("        if: %s" % PYMAC_GATE)
+        elif key == RUST_MACOS:
+            out.append("        if: %s" % RSMAC_GATE)
         elif key not in ("build", PY_AGGREGATE):  # the aggregates' steps must be unconditional
             out.append("        if: %s" % (GATE[key] + " && failure()" if key in SWIFT_JOBS else "failure()"))
         out += ["        run: true", ""]
@@ -1147,6 +1166,7 @@ class GroupOutputsTests(unittest.TestCase):
             ("mac", "kit", "ios", "swift", "code", "pymac"),
             ("mac", "kit", "code", "pymac"),
             ("mac", "kit", "ios", "code"),  # the four-output classifier: pymac is missing
+            ("mac", "kit", "ios", "code", "pymac"),  # the five-output classifier: rsmac is missing
             ("mac", "kit", "ios", "pymac", "code"),  # order matters: it is the CLI's line order
         ):
             with self.subTest(outputs=outputs):
@@ -1289,7 +1309,7 @@ class RequiredCheckAggregateTests(unittest.TestCase):
         return check_required_check_is_the_aggregate_of_the_rust_parts(text)
 
     def test_bites_when_a_part_is_not_a_dependency(self):
-        text = good_workflow().replace("needs: [rust-fmt, rust-clippy, rust-test]", "needs: [rust-fmt, rust-test]")
+        text = good_workflow().replace(BUILD_NEEDS, "needs: [rust-fmt, rust-test]")
         self.assertTrue(self._check(text))
 
     def test_bites_when_a_part_result_is_never_read(self):
@@ -1379,8 +1399,8 @@ class SwiftJobsPathGateTests(unittest.TestCase):
 
     def test_bites_when_a_non_swift_non_code_job_is_gated_on_the_classifier(self):
         # The four code jobs may read the classifier; any other job (here `build`) may not.
-        text = _in_job(good_workflow(), "build", "needs: [rust-fmt, rust-clippy, rust-test]",
-                       "needs: [rust-fmt, rust-clippy, rust-test, changes]")
+        text = _in_job(good_workflow(), "build", BUILD_NEEDS,
+                       BUILD_NEEDS[:-1] + ", changes]")
         text = _in_job(text, "build", "      - name: Every Rust part must have succeeded\n",
                        "      - name: Every Rust part must have succeeded\n        if: %s\n" % CODE_GATE)
         self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
@@ -1518,14 +1538,14 @@ class CodeJobsPathGateTests(unittest.TestCase):
         self.assertTrue(self._check(text))
 
     def test_bites_when_a_rust_part_moves_off_ubuntu(self):
-        for key in RUST_PARTS:
+        for key in RUST_LINUX_PARTS:
             with self.subTest(job=key):
                 text = _in_job(good_workflow(), key, "runs-on: ubuntu-24.04", "runs-on: " + CODE_RUNS_ON)
                 self.assertTrue(self._check(text))
 
     def test_bites_when_build_is_gated_on_the_classifier(self):
-        text = _in_job(good_workflow(), "build", "needs: [rust-fmt, rust-clippy, rust-test]",
-                       "needs: [rust-fmt, rust-clippy, rust-test, changes]")
+        text = _in_job(good_workflow(), "build", BUILD_NEEDS,
+                       BUILD_NEEDS[:-1] + ", changes]")
         text = _in_job(text, "build", "      - name: Every Rust part must have succeeded\n",
                        "      - name: Every Rust part must have succeeded\n        if: %s\n" % CODE_GATE)
         self.assertTrue(self._check(text))
@@ -1720,8 +1740,8 @@ class BuildAndLintFailsWhenAPartDidNotSucceedTests(unittest.TestCase):
                 self.assertTrue(self._check(text))
 
     def test_bites_when_build_is_gated_on_the_classifier(self):
-        text = _in_job(good_workflow(), "build", "needs: [rust-fmt, rust-clippy, rust-test]",
-                       "needs: [rust-fmt, rust-clippy, rust-test, changes]")
+        text = _in_job(good_workflow(), "build", BUILD_NEEDS,
+                       BUILD_NEEDS[:-1] + ", changes]")
         self.assertTrue(self._check(text))
 
     def test_bites_when_build_is_missing(self):
