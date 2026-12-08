@@ -2057,8 +2057,9 @@ async fn e1_two_live_card_attaches_of_one_device_still_take_a_fresh_allow() {
     let _first = w.next_card().await;
     let _old = second_attach(&mut w).await;
     let card = w.next_card().await;
-    // Both attaches look a few times (each look once replaced the other's record).
-    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    // Both attaches look a few times (each look once replaced the other's
+    // record); a card is not sent again for it.
+    w.no_card_arrives(Duration::from_millis(2_500)).await;
 
     assert_answered_afresh(&mut w, &card, &wire).await;
 }
@@ -2075,7 +2076,7 @@ async fn e2_an_overlapping_re_attach_takes_a_fresh_allow_after_the_old_connectio
     let card = w.next_card().await;
     tokio::time::sleep(Duration::from_millis(1_200)).await;
     drop(old);
-    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    w.no_card_arrives(Duration::from_millis(2_500)).await;
 
     assert_answered_afresh(&mut w, &card, &wire).await;
 }
