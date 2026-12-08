@@ -580,29 +580,19 @@ impl PushEngine {
             let schedule = st.schedules.get(device_id);
             // The same per-device filter as `push_waiting`: an item this device
             // may not be told about answers like a stale reference.
-            waiting
-                .iter()
-                .filter(|w| {
-                    eligible.reachable(
-                        w,
-                        caps,
-                        device_id,
-                        schedule.is_some_and(|s| s.tracks(&w.key)),
-                    )
-                })
-                .find(|w| w.item_ref == item_ref)
-                .map(|w| {
-                    let session = match &w.key {
-                        ItemKey::Approval { host, tag } => Some((host.clone(), tag.clone())),
-                        _ => None,
-                    };
-                    (
-                        w.item_ref.clone(),
-                        vocab::host_label(&w.host).to_string(),
-                        detail::text_for(w, st.texts.get(&w.key), &cfg, &sensitive),
-                        session,
-                    )
-                })
+            let reachable = device_waiting(&waiting, caps, device_id, &eligible, schedule);
+            reachable.iter().find(|w| w.item_ref == item_ref).map(|w| {
+                let session = match &w.key {
+                    ItemKey::Approval { host, tag } => Some((host.clone(), tag.clone())),
+                    _ => None,
+                };
+                (
+                    w.item_ref.clone(),
+                    vocab::host_label(&w.host).to_string(),
+                    detail::text_for(w, st.texts.get(&w.key), &cfg, &sensitive),
+                    session,
+                )
+            })
         };
         match found {
             Some((item_ref, host, text, session)) => ServerMsg::PushDetail {

@@ -118,6 +118,7 @@ struct Eligibility {
     /// Hosts whose uplink is down, or up and not yet settled: as the hub, nothing is
     /// accepted and nothing is published for them.
     away: Mutex<BTreeSet<String>>,
+    republishing: Mutex<BTreeSet<String>>,
 }
 
 impl Eligibility {
@@ -138,6 +139,11 @@ impl Eligibility {
     }
     fn uplink_settles(&self, host: &str) {
         self.away.lock().unwrap().remove(host);
+        self.republishing.lock().unwrap().remove(host);
+    }
+    /// The uplink is back and its report is in, but its tags are not republished yet.
+    fn uplink_republishing(&self, host: &str) {
+        self.republishing.lock().unwrap().insert(host.to_string());
     }
     fn allow(&self, host: &str, device: &str) {
         self.may
@@ -178,6 +184,7 @@ impl ApprovalEligibility for Eligibility {
     }
     fn session_shared(&self, host: &str, tag: &str) -> bool {
         !self.away.lock().unwrap().contains(host)
+            && !self.republishing.lock().unwrap().contains(host)
             && !self
                 .unshared
                 .lock()
@@ -186,6 +193,7 @@ impl ApprovalEligibility for Eligibility {
     }
     fn host_settled(&self, host: &str) -> bool {
         !self.away.lock().unwrap().contains(host)
+            && !self.republishing.lock().unwrap().contains(host)
     }
     fn attached_with_cards(&self, device_id: &str, host: &str, tag: &str) -> bool {
         self.attached.lock().unwrap().contains(&(
@@ -2041,4 +2049,21 @@ async fn while_the_host_is_away_the_item_waits_but_the_tag_is_not_given() {
     let d = rig.detail("dev-1", &item_ref);
     assert!(d.waiting, "{}", d.json);
     assert_eq!(d.tag, None, "{}", d.json);
+}
+
+#[tokio::test]
+async fn while_the_host_republishes_its_tags_the_item_waits_and_the_tag_is_not_given() {
+    // Reconnected, the report is in (the device may answer) but the tags are not back.
+    let mut rig = alerted().await;
+    let item_ref = rig.approvals_waiting("dev-1")[0].item_ref.clone();
+    rig.elig.uplink_republishing(PERSONAL);
+    rig.step(at(100)).await;
+    let d = rig.detail("dev-1", &item_ref);
+    assert!(d.waiting, "{}", d.json);
+    assert_eq!(d.tag, None, "{}", d.json);
+    assert_eq!(rig.posts().await.len(), 1, "and nothing is sent");
+    rig.elig.uplink_settles(PERSONAL);
+    rig.step(at(101)).await;
+    assert_eq!(rig.detail("dev-1", &item_ref).tag, Some(tag(1)));
+    assert_eq!(rig.posts().await.len(), 1);
 }

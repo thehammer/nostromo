@@ -1924,11 +1924,7 @@ impl Shared {
             }
             None => crate::ipc::peer::without_push_facts(msg),
         };
-        // A work satellite stamps nothing and re-checks nothing: its tags are
-        // pseudonymous, so the orphan sweep would never know them.
-        if self.forwarder.is_personal() {
-            self.approval_sent.insert(tag, stamped.clone());
-        }
+        self.approval_sent.insert(tag, stamped.clone());
         stamped
     }
 
@@ -1956,6 +1952,9 @@ impl Shared {
     /// every retained one with a request held is shaped and stamped again, and
     /// sent only when it differs from what was last sent for its tag.
     fn approval_rechecks(&mut self) -> Vec<ServerMsg> {
+        // A work satellite stamps nothing, so there is nothing to re-check; its
+        // tags are pseudonymous too, so the orphan sweep below would never know
+        // them and would re-send every held count each time.
         if !self.forwarder.is_personal() {
             return Vec::new();
         }
