@@ -216,3 +216,31 @@ final class DaemonStoreActTests: XCTestCase {
         XCTAssertTrue(actTypes.isEmpty, "only a tap sends an Act verb: \(actTypes)")
     }
 }
+
+// MARK: - Paired machine's reads are redacted and capped
+
+@MainActor
+final class DaemonStoreReadSafeTests: XCTestCase {
+    private func store(features: Set<String>) throws -> DaemonStore {
+        let suite = "DaemonStoreReadSafeTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let transport = ActFakeTransport()
+        transport.features = features
+        return DaemonStore(client: transport, cache: nil, chatCache: nil, scopeDefaults: defaults)
+    }
+
+    func testPresentIsTrue() throws {
+        XCTAssertTrue(try store(features: ["ws", "device_read_safe_v1"]).pairedMachineReadsAreSafe)
+    }
+
+    func testAbsentIsFalse() throws {
+        XCTAssertFalse(try store(features: ["ws", "act"]).pairedMachineReadsAreSafe)
+        XCTAssertFalse(try store(features: []).pairedMachineReadsAreSafe)
+    }
+
+    func testUnknownExtraFeaturesAreIgnored() throws {
+        XCTAssertTrue(try store(features: ["device_read_safe_v1", "something_new_v9"]).pairedMachineReadsAreSafe)
+        XCTAssertFalse(try store(features: ["something_new_v9", "device_read_safe_v2"]).pairedMachineReadsAreSafe)
+    }
+}

@@ -170,6 +170,12 @@ than through an uplink. It reads the same `[device_sharing]` table, with a hand 
   20 turns, secrets replaced by `[redacted: ...]` markers, text capped at 16 KiB, user input at 8 KiB, origins at
   2 KiB, each cut marked "the rest is on tokyo"). Attach, activity and model reads are judged by the same
   `device_read_decision` a satellite uses.
+- **The Welcome says so.** A daemon that does all of the above (every conversation frame for a session it hosts
+  itself passes `chat_safe`, built-in sessions' conversations are refused, a withheld session answers
+  `session_attach_refused`) lists `device_read_safe_v1` in `Welcome.features`, to every peer kind. It is a property of
+  the code, not a setting. A phone offers expandable tool rows and copyable replies on a paired machine's focus only
+  when it is present (Kit: `DaemonStore.pairedMachineReadsAreSafe`). A satellite's routed chats were redacted before
+  it and are not what it is about.
 - **Protected repos and `share_transcripts` are not enforced on Tokyo.** They are `[uplink]` settings of a satellite.
   By the operator's decision of 2026-12-06 ("No need to enforce protected repos on Tokyo. There are none anyway.") a
   Tokyo-hosted session in a repo on a protected list is read by a device whenever the sharing rule opens it.

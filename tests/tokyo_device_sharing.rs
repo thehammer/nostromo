@@ -630,6 +630,16 @@ fn secret_turn(aws: &str, bearer: &str) -> Vec<Value> {
 #[tokio::test]
 async fn a_tokyo_transcript_reaches_the_paired_device_redacted_and_capped() {
     let mut t = Tokyo::new().await;
+    // The name is tied to this behaviour: a daemon that announces `device_read_safe_v1` to a
+    // paired device must be one that does everything below.
+    assert!(
+        t.phone
+            .features()
+            .iter()
+            .any(|f| f == "device_read_safe_v1"),
+        "the paired device's Welcome names the capability: {:?}",
+        t.phone.features()
+    );
     t.tags().mark_tag_for("cody-1", work_item_now());
     t.tags().apply_setting(true, false);
     let (aws1, bearer1) = (aws_key(), bearer_token());
