@@ -1,4 +1,4 @@
-.PHONY: doctor build release install daemon-restart-guard test test-code-identity fmt-checkpython-test python-test-fast python-test-slow python-test-fast-par python-test-slow-par python-test-par python-test-linux python-test-macos-only gates-fast qa-selftest ci-remote clean daemon install-daemon uninstall-daemon install-daemon-linux uninstall-daemon-linux
+.PHONY: doctor build release install daemon-restart-guard test test-code-identity fmt-check python-test python-test-fast python-test-slow python-test-fast-par python-test-slow-par python-test-par python-test-linux python-test-macos-only gates-fast qa-selftest ci-remote clean daemon install-daemon uninstall-daemon install-daemon-linux uninstall-daemon-linux
 
 # Where cargo writes build output. If the dedicated build-scratch volume is mounted
 # (/Volumes/Scratch: an APFS volume Time Machine excludes, so its churn never pins

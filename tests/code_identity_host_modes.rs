@@ -12,6 +12,7 @@
 use std::any::Any;
 use std::ffi::OsStr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Mutex};
 
 use nostromo::ipc::peer_verify::{CodeIdentity, UnverifiedReason};
 
@@ -42,11 +43,11 @@ const DECIDED_BEFORE_THE_RUNTIME_CHECK: [UnverifiedReason; 4] = [
 ];
 
 fn enforcing(test: &'static str) -> CodeCheck {
-    CodeCheck::begin(test, Host::EnforcesRuntime, false)
+    CodeCheck::begin(test, Host::EnforcesRuntime, false).reporting_to(Box::new(|_| {}))
 }
 
 fn not_enforcing(test: &'static str) -> CodeCheck {
-    CodeCheck::begin(test, Host::DoesNotEnforceRuntime, false)
+    CodeCheck::begin(test, Host::DoesNotEnforceRuntime, false).reporting_to(Box::new(|_| {}))
 }
 
 fn panics<R>(f: impl FnOnce() -> R) -> bool {
@@ -364,6 +365,41 @@ fn a_mistyped_demand_names_the_variable_in_the_failure() {
 fn not_exercised_line_says_the_real_property_was_not_exercised() {
     assert_eq!(
         not_exercised_line("t"),
-        "NOT EXERCISED on this host (hardened runtime not enforced): t: asserted the early refusal only"
+        "NOT EXERCISED on this host (hardened runtime not enforced): t"
     );
+}
+
+// ---- The report is printed (to the sink, never to stderr, in these tests) ----
+
+fn capturing(host: Host) -> (CodeCheck, Arc<Mutex<Vec<String>>>) {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&lines);
+    let check = CodeCheck::begin("t", host, false).reporting_to(Box::new(move |line| {
+        sink.lock().unwrap().push(line.to_string())
+    }));
+    (check, lines)
+}
+
+#[test]
+fn asserting_the_early_refusal_on_a_non_enforcing_host_emits_exactly_one_line() {
+    let (check, lines) = capturing(Host::DoesNotEnforceRuntime);
+    let refusal = unverified(UnverifiedReason::RuntimeNotEnforced);
+    check.code(&refusal, pinned(), "pinned");
+    check.code(&refusal, pinned(), "pinned again");
+    assert_eq!(
+        *lines.lock().unwrap(),
+        ["NOT EXERCISED on this host (hardened runtime not enforced): t"]
+    );
+}
+
+#[test]
+fn nothing_is_emitted_where_the_real_property_is_exercised() {
+    let (check, lines) = capturing(Host::EnforcesRuntime);
+    check.code(&pinned(), pinned(), "pinned");
+    assert!(lines.lock().unwrap().is_empty());
+
+    let (check, lines) = capturing(Host::DoesNotEnforceRuntime);
+    let early = unverified(UnverifiedReason::NoRuntime);
+    check.code(&early, early.clone(), "early reason");
+    assert!(lines.lock().unwrap().is_empty());
 }

@@ -76,7 +76,7 @@ pub fn demanded() -> bool {
 
 /// The line a test prints when it asserted the early refusal only.
 pub fn not_exercised_line(test: &str) -> String {
-    format!("NOT EXERCISED on this host (hardened runtime not enforced): {test}: asserted the early refusal only")
+    format!("NOT EXERCISED on this host (hardened runtime not enforced): {test}")
 }
 
 /// Writes `line` to the process's stderr, past the test harness's output
@@ -91,8 +91,8 @@ pub fn say(line: &str) {
 /// enforce the runtime.
 pub fn demand_failure(test: &str) -> String {
     format!(
-        "{DEMAND_VAR}=1 demands a host that enforces the hardened runtime, and this one does not \
-         (System Integrity Protection disabled?): {test} cannot exercise the code-identity check here. \
+        "this host does not enforce the hardened runtime (System Integrity Protection disabled?), \
+         and {DEMAND_VAR}=1 demands one that does: {test} cannot exercise the code-identity check here. \
          Run `make test-code-identity` on a Mac with SIP enabled."
     )
 }
@@ -140,12 +140,17 @@ pub fn expected_on(host: Host, on_an_enforcing_host: CodeIdentity) -> CodeIdenti
     }
 }
 
+/// Where a NOT EXERCISED line goes: [`say`] for the real tests; a capture in
+/// the helper's own unit tests, which must print nothing.
+pub type Sink = Box<dyn Fn(&str) + Send + Sync>;
+
 /// One test's view of the host: what to expect from the verifier here, and
 /// the NOT EXERCISED report (once per test).
 pub struct CodeCheck {
     test: &'static str,
     host: Host,
     reported: AtomicBool,
+    sink: Sink,
 }
 
 impl CodeCheck {
@@ -159,7 +164,14 @@ impl CodeCheck {
             test,
             host,
             reported: AtomicBool::new(false),
+            sink: Box::new(say),
         }
+    }
+
+    /// Sends the NOT EXERCISED line to `sink` instead of stderr.
+    pub fn reporting_to(mut self, sink: Sink) -> Self {
+        self.sink = sink;
+        self
     }
 
     pub fn host(&self) -> Host {
@@ -172,7 +184,7 @@ impl CodeCheck {
     pub fn expected_here(&self, on_an_enforcing_host: CodeIdentity) -> CodeIdentity {
         let expected = expected_on(self.host, on_an_enforcing_host.clone());
         if expected != on_an_enforcing_host && !self.reported.swap(true, Ordering::SeqCst) {
-            say(&not_exercised_line(self.test));
+            (self.sink)(&not_exercised_line(self.test));
         }
         expected
     }

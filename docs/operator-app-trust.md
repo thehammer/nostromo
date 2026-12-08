@@ -218,7 +218,7 @@ that does not (SIP disabled: GitHub's hosted macOS runners are one) the verifier
 correctly refuses every peer `RuntimeNotEnforced` first, and nothing in the
 product lets a test get past that. There, each test asserts exactly that early
 refusal (an acceptance always fails) and prints
-`NOT EXERCISED on this host (hardened runtime not enforced): <test>: asserted the early refusal only`.
+`NOT EXERCISED on this host (hardened runtime not enforced): <test name>` (the name is the rest of the line).
 The tests decide which kind of host they are on with the verifier's own
 condition (`peer_verify::runtime_enforced`, asked of a running runtime-signed
 fixture), once per run; the rule lives in `tests/support/runtime_enforcement.rs`.

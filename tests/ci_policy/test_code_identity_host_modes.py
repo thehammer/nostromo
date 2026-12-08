@@ -108,12 +108,30 @@ def test_functions(src):
     return found
 
 
+def attributes_above_tests(src):
+    """{name: the outer attributes written directly above} of every test function in `src`."""
+    bare = _strip_strings_and_comments(src)
+    found = {}
+    for m in re.finditer(r"#\[(?:tokio::)?test\b[^\]]*\]", bare):
+        fn = re.compile(r"\bfn\s+([A-Za-z0-9_]+)\s*\(").search(bare, m.end())
+        assert fn, "a test attribute with no function after it"
+        head = bare[: fn.start()]
+        above = re.search(r"((?:\s*#\[[^\]]*(?:\[[^\]]*\][^\]]*)*\])+)\s*(?:(?:pub|async)\s+)*$", head)
+        found[fn.group(1)] = above.group(1) if above else ""
+    return found
+
+
 def problems(src, passes_on_both=frozenset(PASSES_ON_BOTH)):
     """What breaks the rule in the code-identity test file `src`, as readable lines."""
     out = []
     bare = _strip_strings_and_comments(src)
     if re.search(r"#\[\s*ignore\b", bare):
         out.append("has an #[ignore]")
+    for name, attrs in sorted(attributes_above_tests(src).items()):
+        if re.search(r"\bignore\b", attrs) and "has an #[ignore]" not in out:
+            out.append(f"{name}: has an attribute that ignores it")
+        if re.search(r"#\[\s*cfg\s*\(", attrs):
+            out.append(f"{name}: has a #[cfg(...)] that could compile it out")
     tests = test_functions(src)
     if not tests:
         out.append("has no tests")
@@ -171,6 +189,21 @@ class TheCheckerCatchesBreakage(unittest.TestCase):
 
     def test_an_ignore_is_reported(self):
         self.assertIn("has an #[ignore]", problems(self.GOOD.replace("#[test]\n", "#[test]\n#[ignore]\n"), passes_on_both=set()))
+
+    def test_an_ignore_inside_any_attribute_is_reported(self):
+        bad = self.GOOD.replace("#[test]\n", '#[test]\n#[cfg_attr(target_os = "macos", ignore)]\n')
+        self.assertIn("a: has an attribute that ignores it", problems(bad, passes_on_both=set()))
+
+    def test_a_cfg_on_a_test_function_is_reported(self):
+        for cfg in ('#[cfg(target_os = "macos")]', '#[cfg(not(ci))]'):
+            bad = self.GOOD.replace("#[test]\n", "#[test]\n" + cfg + "\n")
+            self.assertIn("a: has a #[cfg(...)] that could compile it out", problems(bad, passes_on_both=set()), cfg)
+            bad = self.GOOD.replace("#[test]\n", cfg + "\n#[test]\n")
+            self.assertIn("a: has a #[cfg(...)] that could compile it out", problems(bad, passes_on_both=set()), cfg)
+
+    def test_the_file_level_cfg_is_allowed(self):
+        ok = '#![cfg(target_os = "macos")]\n' + self.GOOD
+        self.assertEqual(problems(ok, passes_on_both=set()), [])
 
     def test_a_return_in_a_test_is_reported(self):
         bad = self.GOOD.replace('    let s =', "    if host() == Host::DoesNotEnforceRuntime { return; }\n    let s =")
