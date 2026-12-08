@@ -185,6 +185,35 @@ covers every simulator architecture.
   not depend on a particular display setup, on wall-clock run-loop pump
   durations, or on fonts that are not installed by the workflow.
 
+#### watchOS
+
+Both `Swift tests (NostromoKit)` and `iOS simulator build` have a step `Require the watchOS SDKs`
+(gated on their own output, `kit` / `ios`) that runs `scripts/ci_watchos_sdk.sh --check`. It prints
+`xcodebuild -version` and `xcodebuild -showsdks` in full and requires a `watchos` and a `watchsimulator`
+SDK (matched by the `-sdk` identifier at the end of a line, not by the word in a path). When one is
+missing it tries `xcodebuild -downloadPlatform watchOS` once (printing how long it took) and re-checks;
+if the SDKs are still missing the step fails with one line naming the Xcode path and version and saying
+the watchOS platform is not installed on this runner image. The job fails, not warns, so a required
+check never dies with an obscure "platform not found" from inside a build.
+
+`Swift tests (NostromoKit)` then runs `Build NostromoKit for watchOS` after `make kit-test`.
+`scripts/ci_watchos_sdk.sh --kit-decision Makefile Shared/NostromoKit/Package.swift` decides:
+
+- The Makefile has a `kit-build-watchos` rule: run `make kit-build-watchos` with `pipefail`, the output in
+  full in the job log and in `$RUNNER_TEMP/kit-build-watchos.log`. A build failure fails the required check.
+- No such rule and `Package.swift` has no `.watchOS(` platform (comments do not count): one plain line,
+  `NostromoKit does not declare watchOS yet (no .watchOS in Package.swift); watchOS build not run`, and
+  success. That is "nothing to build yet", not a skipped test.
+- No such rule but `Package.swift` declares `.watchOS(`: the step fails, so a renamed or deleted target
+  cannot silently stop the build.
+
+The watchOS Makefile target and the `.watchOS(` platform arrive together in PR #689, so nothing in
+`ci.yml` has to change when it merges, in either order: the step starts building by itself.
+
+When the watchOS build fails, read the compiler errors with `gh run view <run-id> --log-failed`; the same
+log is the `swift-tests-kit-log` artifact (`kit-build-watchos.log`) for 14 days. The tests for the script
+and the wiring are `tests/ci_policy/test_watchos_ci.py`.
+
 ### Where the time goes (measured 2026-10-28)
 
 From main run 40720495299 (`40f95ba4`) and the same source after the Rust split
