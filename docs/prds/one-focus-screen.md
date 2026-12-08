@@ -1,12 +1,10 @@
 # PRD: One focus screen on iPhone and iPad
 
 **Author:** Ada
-**Status:** Decided by the operator, 2026-12-08 (see "Operator decisions"). Ready for Archie for slices 1 and 2. Nothing in it is conditional.
+**Status:** Decided by the operator, 2026-12-08 (see "Operator decisions"). Ready for Archie for slices 1 and 2: nothing those two slices need is undecided. Three items outside this document's scope are listed at the end with their owners.
 **Source:** the operator approved "One focus screen" as the first larger bet from the iOS UX review of 2026-12-07 (finding H1: two focus screens, never both).
-**Builds on, and does not repeat:** `docs/prds/device-chat-and-perri-review.md` (tiers, the three-step grant, the Act session, R1 to R8, A1 to A20); `docs/prds/device-approvals.md` and `docs/device-approvals.md` (the approval card and its rules); `docs/prds/session-device-access-unlock-and-indicator.md` and `docs/device-sharing.md` (sharing by default, Share / Keep, kept reasons, built-ins off the phone); `docs/prds/a2ui-adoption.md` (described interfaces, T7 and T10); `docs/prds/apple-watch.md` (the watch reuses the phone's models; "Open on iPhone"); `docs/prds/push-relay.md`; `docs/prds/siri-app-intents.md`.
+**Builds on, and does not repeat:** `docs/prds/device-chat-and-perri-review.md` (tiers, the three-step grant, the Act session, its bounding rules R1 to R8 and Feature A's criteria A1 to A20, each restated in one line where this document leans on it); `docs/prds/device-approvals.md` and `docs/device-approvals.md` (the approval card and its rules); `docs/prds/session-device-access-unlock-and-indicator.md` and `docs/device-sharing.md` (sharing by default, Share / Keep, kept reasons, built-ins off the phone); `docs/prds/a2ui-adoption.md` (described interfaces, T7 and T10); `docs/prds/apple-watch.md` (the watch reuses the phone's models; "Open on iPhone"); `docs/prds/push-relay.md`; `docs/prds/siri-app-intents.md`.
 **Surface:** the iPhone and iPad app, and for slice 2 the daemon on each Mac and the wire between them (see "Dependencies on the daemon and the wire").
-
-**History:** written 2026-12-08; checked the same day against the code of the approval, sharing and Act paths; the operator's decisions, all of 2026-12-08, are recorded at the end. This text stands alone.
 
 > In one paragraph: a focus opens the same screen wherever it is hosted. The
 > screen is the conversation plus the focus's panes, as one tab strip with
@@ -16,7 +14,7 @@
 > conversation, and only the kinds the operator has allowed to leave a Mac.
 > Nothing a device can do is added.
 
-**The app was not run for this document.** Everything under "Today" is read from source at `origin/main` `f47ae93c` and carries a file and line. `iOS/` means `iOS/Nostromo/`, `Kit/` means `Shared/NostromoKit/Sources/NostromoKit/`. Checks that need a device are marked **[device]** in the acceptance criteria.
+**The app was not run for this document.** Everything under "Today" is read from source and carries a file and line; every citation was verified against `origin/main` at `f7a0271d`. `iOS/` means `iOS/Nostromo/`, `Kit/` means `Shared/NostromoKit/Sources/NostromoKit/`. Checks that need a device are marked **[device]** in the acceptance criteria.
 
 ---
 
@@ -53,7 +51,7 @@ He has never used the pane screen on his own phone. The first time he sees panes
 
 ---
 
-## Today (read from `origin/main` at `f47ae93c`)
+## Today (read from `origin/main` at `f7a0271d`)
 
 ### Which condition selects which screen
 
@@ -87,7 +85,7 @@ Policy tests hold the split in place: `test_the_satellite_branch_of_the_focus_li
 
 | | Pane screen (paired machine's focuses) | Chat (another personal Mac's focuses) |
 |---|---|---|
-| Conversation | Newest 30 turns, as the daemon holds them: no secret redaction, no size caps (`src/ipc/session_manager/mod.rs:2212-2217`; `src/ipc/peer.rs:2165`). Being fixed in PR #695 | Newest 20 turns, secrets redacted, capped (16 KiB a text block, a tool input and a tool output), with "Earlier messages stay on <host>." The primary re-checks what the other Mac sent (`src/ipc/chat_safe.rs:25-41`; `src/ipc/uplink.rs:594-612`; `src/ipc/router.rs:1169`, `:1199`) |
+| Conversation | Newest 30 turns, as the daemon holds them: no secret redaction, no size caps (`src/ipc/session_manager/mod.rs:2212-2217`; `redact_frame` has no arm for conversation frames and passes them through, `src/ipc/peer.rs:2101-2166`). Being fixed in PR #695 | Newest 20 turns, secrets redacted, capped (16 KiB a text block, a tool input and a tool output), with "Earlier messages stay on <host>." The primary re-checks what the other Mac sent (`src/ipc/chat_safe.rs:25-41`; `src/ipc/uplink.rs:594-612`; `src/ipc/router.rs:1169`, `:1199`) |
 | Reading | Plain turns; scrolls to the newest on every new turn (`TranscriptView.swift:92-96`) | Copyable replies, expandable tool lines, a Latest button with a "new below" dot, holds your place (`iOS/Views/HostedChatView.swift:295-316`, `:389-397`) |
 | Header | Navigation title only; it becomes the frontmost tab's name (`DynamicFocusView.swift:195`) | Host capsule, status line, Stop (`HostedChatView.swift:134-170`) |
 | Panes | Tab strip at compact width, side-by-side regions at regular width (`DynamicFocusView.swift:99-111`). Every kind the daemon sends, ticket and PR comments included | None |
@@ -97,23 +95,23 @@ Policy tests hold the split in place: `test_the_satellite_branch_of_the_focus_li
 | PR line | Always, including "no PR" (`DynamicFocusView.swift:119`, `:260-264`) | None |
 | Message box, Stop, question choices | None | With Act, on an accepted host (`HostedChatView.swift:104-119`, `:153-157`, `:248-254`) |
 | Approval card | None. A waiting prompt shows nothing in the conversation | Yes, with "1 of 3" and "Next" rows (`HostedChatView.swift:334-347`) |
-| Kept focus | Nothing: the read is refused with a generic error the screen ignores, so the conversation stays empty with no words (`src/ipc/server.rs:6524-6526`; `Kit/Store/TranscriptStore.swift:148-158`). PR #695 | "Kept on <host>: <reason>" card, cached copy removed (`HostedChatView.swift:206-220`; `Kit/Store/HostedChatStore.swift:372-380`) |
+| Kept focus | Nothing: the read is refused with a generic error the screen ignores, so the conversation stays empty with no words (`src/ipc/server.rs:3184-3187`; `Kit/Store/TranscriptStore.swift:148-158`). PR #695 | "Kept on <host>: <reason>" card, cached copy removed (`HostedChatView.swift:206-220`; `Kit/Store/HostedChatStore.swift:372-380`) |
 | Not current | App banner only | Dimmed, "Not current: last updated 2:41 pm", reason, Try again (`HostedChatView.swift:172-188`, `:388`) |
-| Kept on the phone | In memory only: the on-disk cache accepts neither conversations nor panes (`Kit/Store/ContentCache.swift:18-20`) | Last 5 focuses, 24 hours, protected file (chat PRD A-cache) |
+| Kept on the phone | In memory only: the on-disk cache accepts neither conversations nor panes (`Kit/Store/ContentCache.swift:18-20`) | Last 5 focuses opened, each at most 24 hours, strongest file protection, excluded from backup, wiped on revoke or unpair (the chat PRD's cache rule) |
 
 ### Capabilities that exist on only one path (the gap, for Archie)
 
 | Capability | Paired machine's focuses | Another Mac's focuses | Evidence |
 |---|---|---|---|
 | Pane layout and pane content | Yes | **No path exists** | `src/ipc/uplink.rs:600-603`; `src/ipc/router.rs:494-506` |
-| Send, Stop, answer a question, answer an approval | **No path, by documented decision**: "a focus the primary itself hosts gets no card: devices never act on it" | Yes | `src/ipc/act/primary.rs:194-197`; `docs/device-approvals.md:37-39` |
+| Send, Stop, answer a question, answer an approval | **No path, by documented decision**: "a focus the primary itself hosts gets no card: devices never act on it" | Yes | `docs/device-approvals.md:37-39` (the quoted rule). In code: every Act verb must name a connected personal satellite, `src/ipc/act/primary.rs:261-264`; a device's action "names a focus on a satellite", `src/ipc/peer.rs:1879-1880` |
 | Question state, approval stalls, the device gate, approval cards | **None sent** | Yes | `src/ipc/router.rs:502-505` |
-| Typed "stays on host" refusal with a kept reason; a read that ends when the focus becomes kept | No: a generic error, then frames silently filtered. PR #695 | Yes, within a second | `src/ipc/server.rs:6524-6526`, `:1984`; `src/ipc/uplink.rs:694-727`, `:3070-3152` |
+| Typed "stays on host" refusal with a kept reason; a read that ends when the focus becomes kept | No: a generic error, then frames silently filtered. PR #695 | Yes, within a second | `src/ipc/server.rs:3184-3187` (a plain `Error` frame), `:1911` (each later frame filtered on its own); `src/ipc/uplink.rs:694-727`, `:3070-3152` |
 | Redacted, capped conversation | No. PR #695 | Yes | as above |
 | Built-ins refused before a read | No: `mother` and `perri` conversations can be read (by a scripted client or an older app; no screen in today's app reaches them). PR #695 | Yes | `src/ipc/peer.rs:212-217`, `:454-462`; `src/ipc/uplink.rs:723-727` |
 | Protected repositories and the host's transcripts switch checked before a read | No, and by the operator's decision of 2026-12-06 not enforced on the primary | Yes | `src/ipc/uplink.rs:723-727` |
 | Per-session Share / Keep | None: a config key only, hand edit and restart | Yes, from the Mac | `src/ipc/sharing_hub.rs:241-246`; `src/config.rs:444-447` |
-| Activity line | Yes | No | `src/ipc/protocol.rs:5167-5189` |
+| Activity line | Yes | No | The phone keeps only the listed frame kinds from another Mac, and activity is not among them: `Kit/Store/DaemonStore.swift:720-757` |
 | PR under review per focus | Yes | Yes, already on the wire | `HostedContent.swift:86-91` |
 
 **The sharing gate, stated exactly.** Both paths ask the same question of the same registry ("is this focus withheld from his devices?"), and on the paired machine a pane frame is withheld exactly when that focus's conversation is (`src/ipc/peer.rs:1126-1136`, `:1490-1497`). That is where the sameness ends:
@@ -155,7 +153,7 @@ Why the strip wins: it is built and tested, it puts the agent's own pane titles 
 Rules for the strip:
 
 - **Order**: Chat, then the panes in the order the Mac's layout lists them (the existing flattening of regions and tab groups, `Kit/Layout/TabPlan.swift:21-27`).
-- **Names**: a pane's own title; otherwise the name of its kind: "Queue", "Diff", "File", "Ticket", "PR comments" (today "Conversation", which would sit beside "Chat"), "Interface" for a described interface, "Terminal", and "Pane" for everything else. The first tab reads **Chat** (today "Repl", `TabPlan.swift:36`). No tab is ever named "View": that is the read-only tier's name (today it is the fallback for seven kinds, `TabPlan.swift:44-45`). Never a pane id.
+- **Names**: a pane's own title; otherwise the name of its kind: "Queue", "Diff", "File", "Ticket", "PR comments" (today "Conversation", which would sit beside "Chat"), "Interface" for a described interface, "Terminal", and "Pane" for everything else. The first tab reads **Chat** (today "Repl", `TabPlan.swift:36`). No tab is ever named "View": that is the read-only tier's name (today it is the fallback for eight content kinds and for a pane with no content yet, `TabPlan.swift:37`, `:44-45`). Never a pane id. **A name appears only for a pane whose content is shown.** A pane that stays on its Mac is always the tab "Pane", whatever its title or kind, so the strip never reads "Ticket", "PR comments" or "Queue" for a pane the device may not see.
 - **Which tab is in front when the screen opens**: Chat whenever a card this phone may answer is current, a question is open, or he arrived from a notification, a Queue "Needs you" row, the watch or Siri. Otherwise the tab he last had in front for this focus; the first time, Chat.
 - **When the agent shows a pane** (the Mac brings it forward): the phone brings that tab forward too, as today, **except** while the message box has the keyboard or an approval card is current. Then the tab gets its dot and nothing moves.
 - **While an approval card is current, nothing but his own tap selects a pane tab**: not a restore, not an agent's show, not a deep link.
@@ -183,22 +181,22 @@ A pane tab shows one pane, full width, read-only. For a focus on Sendai or Kobe:
 
 | Pane kind | Leaves the Mac? | What the phone shows |
 |---|---|---|
-| Described interface | **Yes** | The shared renderer. If it cannot draw, the native key/value list. Never a blank pane. Nothing is tappable and nothing is fetched (controls are the A2UI PRD's later slice and need Act under its T10) |
+| Described interface | **Yes** | The shared renderer. If it cannot draw, the native key/value list. Never a blank pane. Nothing is tappable and nothing is fetched (controls are the A2UI PRD's later slice and need Act under its rule T10, "a device gains no power to reach a session by tapping") |
 | Text | **Yes** | The text |
 | File | **Yes** | The existing renderer with its anchors and emphasis |
 | Diff | **Yes** | The existing renderer, file list and selected file |
 | Terminal | The label always; the environment name only from a Mac that shares remote-shell sessions | A card: "Terminal: open on <host>", the terminal's label (his own name for the shell), and the red environment badge only where that Mac has "Also share sessions that have shown remote-shell output" on. Never terminal content |
-| Ticket | **No, at first** | "This pane stays on <host>." |
-| PR comments | **No, at first** | "This pane stays on <host>." |
+| Ticket | **No** | "This pane stays on <host>." |
+| PR comments | **No** | "This pane stays on <host>." |
 | PR queue, document, tracker board, and any kind not named above, including kinds added later | **No** | "This pane stays on <host>." |
 | Loading | State only | "Refreshing…", for at most 10 seconds, then "<host> did not send this pane." with **Try again** |
 | The Mac reported an error for the pane | The message, redacted and capped like an error line in the conversation | The error text |
 
-**The list of kinds that travel is closed.** A kind is sent only if it is named "Yes" above. A kind this table does not name, and any kind a later version of the daemon adds, stays on the host until the operator decides otherwise. Widening the list (ticket, PR comments, PR queue) is a future decision of his, never a default.
+**The list of kinds that travel is closed.** A kind is sent only if it is named "Yes" above. A kind this table does not name, and any kind a later version of the daemon adds, stays on the host until the operator decides otherwise. Widening the list (ticket, PR comments, PR queue) is a future decision of his, never a default; until then "No" means no.
 
-**A pane that stays on its Mac** shows as a tab that reads "Pane" with the card "This pane stays on <host>." The phone is told nothing else about it: no title, size, author or kind.
+**A pane that stays on its Mac** shows as a tab that reads "Pane" with the card "This pane stays on <host>." The phone is told nothing else about it: no title, size, author or kind. What the phone does learn is that a pane is there and where it sits among the others: withheld panes keep their place in the strip and are counted. That much is deliberate (decision 15): he needs to know the Mac has something the phone is not showing, and a count and a position carry no content.
 
-**A pane shortened to fit** shows what arrived, cut at a line boundary, and ends with "Shortened. The rest stays on <host>." A described interface that is too large cannot be cut and shows "Too large to show here. Open it on <host>." Nothing is ever cut without saying so.
+**A pane shortened to fit** shows what arrived, cut at a line boundary, and ends with "Shortened. The rest stays on <host>." A described interface that is too large cannot be cut and shows "Too large to show here. Open it on <host>." So does any pane that would take one open of a focus past 1 MiB of pane content: the panes that fit are shown, the rest show that card. Nothing is ever cut or left out without saying so.
 
 **A kind this version of the app does not know** (possible only with a daemon older than slice 2, or newer than this app) shows the raw keys and values under one line: "Shown as raw data. Update Nostromo on this iPhone to see this pane properly."
 
@@ -215,7 +213,7 @@ Whether a pane of a readable focus reaches a device depends on who put its conte
 | Who wrote the pane's content | How the host knows | Rule |
 |---|---|---|
 | **(a) The focus's own agent session** | The recorded origin is an agent, and its author tag is this focus's tag | Follows this focus's sharing decision, exactly as its conversation does. The `local_only` bit stamped at write time is not consulted for the focus's own panes: the question is whether this focus is readable by this device now, with all of today's gates (shared, not kept, not a protected repository, not a `work` host) |
-| **(b) Another focus writing into this one** | The recorded origin is an agent, and its author tag is a different focus | Readable only if that author is also readable by this device now, and its `local_only` bit was not set when it wrote. A built-in author always stays. This is A2UI rule T7, unchanged. **Any focus can be the author this way, not only a built-in:** the tools that load or clear a PR in a focus and that show a Huey report write into whatever focus they are pointed at and are stamped with the caller's tag (`src/mcp/tools/perri_mutators.rs:170-185`; `src/mcp/tools/huey.rs:360-379`), so the usual author is an ordinary session such as a coordinator |
+| **(b) Another focus writing into this one** | The recorded origin is an agent, and its author tag is a different focus | Readable only if that author is also readable by this device now, and its `local_only` bit was not set when it wrote. A built-in author always stays. This is A2UI rule T7 (content is as private as the stricter of its pane's focus and its author's focus), unchanged. **Any focus can be the author this way, not only a built-in:** the tools that load or clear a PR in a focus and that show a Huey report write into whatever focus they are pointed at and are stamped with the caller's tag (`src/mcp/tools/perri_mutators.rs:170-185`; `src/mcp/tools/huey.rs:360-379`), so the usual author is an ordinary session such as a coordinator |
 | **(c) The operator's own click in the Mac app, or the daemon** (a file or diff he opened himself, a built-in layout's default pane, the terminal card) | The recorded origin is the operator or the daemon | Follows the kind rule and the content-source rule below (decision 20) |
 | **Unknown origin** | No origin is recorded, the author tag is empty, or the record cannot be read | Stays on the Mac |
 
@@ -241,7 +239,7 @@ The iPad is a bigger phone for now: same tabs, same app structure, no list besid
 
 ### What he should not be able to notice, and what he can
 
-**Should not notice: which machine hosts the focus.** Same structure, same controls, same words, same rules, the same time to first content (3 seconds on a healthy connection, as chat PRD A1).
+**Should not notice: which machine hosts the focus.** Same structure, same controls, same words, same rules, the same time to first content (3 seconds on a healthy connection, the chat PRD's A1).
 
 **May legitimately notice:**
 
@@ -256,10 +254,11 @@ The iPad is a bigger phone for now: same tabs, same app structure, no list besid
 
 ## Trust and sharing: preserved, and stated
 
-**The rule for this PRD: unifying the screens adds no verb, no tier power and no audience.** One thing changes what leaves a Mac, by the operator's decision of 2026-12-08: described-interface, text, file and diff panes of a focus on Sendai or Kobe, for devices that may already read that focus's conversation.
+**The rule for this PRD: unifying the screens adds no verb, no tier power and no audience.** Two things change what leaves Sendai and Kobe, by the operator's decisions of 2026-12-08, both for devices that may already read that focus's conversation: described-interface, text, file and diff panes; and a terminal pane's card with its label (and its environment name only where that Mac shares remote-shell sessions).
 
 ### The model, as it stands
 
+- **The bounding rules for Act** (the chat PRD's R1 to R8), none changed here: a copied token alone cannot act (R1); every action at most once (R2); rate limits per device (R3); the hosting Mac has the last word (R4); revoke is immediate (R5); granting needs human hands on the device and on the Mac (R6); every device action is in that Mac's Device activity (R7) and labelled with the device where it takes effect (R8).
 - **Tiers.** Every paired device is **View**: it reads, and sends only reads. **Act** is granted per device in three human steps (raise, confirm on the device with Face ID, accept on each Mac) and adds exactly: send a message, answer a single-choice question, Stop, and Allow once / Deny on an approval where that Mac has "Approvals from devices" on.
 - **Sharing.** A session with no marks is shared with his devices. A marked session is kept unless that Mac has "Share sessions with my devices" on and the mark is one the setting opens, or he clicked **Share with My Devices** on it. **Keep on This Mac** always wins. Sessions that showed production remote-shell output stay kept unless shared one by one or that Mac's remote-shell sub-option is on. Protected repositories are never published to a device. `work` hosts send metadata only.
 - **Kept and sensitive focuses never reach a device**: no conversation, no pane, no layout, no tab name, no cached copy. This holds on the routed path today. For the paired machine's own sessions PR #695 makes it hold for conversations; it leaves pane frames there as they are (later frames of a kept focus are filtered one by one, `src/ipc/peer.rs:1490-1497`, and nothing tells the phone to drop what it holds). Slice 1 closes that on the phone: see difference 3.
@@ -274,7 +273,8 @@ The iPad is a bigger phone for now: same tabs, same app structure, no list besid
 | The focus's row on Sessions | View | The host lists it to devices (not built-in, not a protected repository) | No row |
 | Opening the focus screen | View | Host egress `personal` | `work` host: the "Open this focus on <host>" sheet |
 | Conversation | View | Focus shared; host shares transcripts; not built-in; not a protected repository | "Kept on <host>: <reason>" and, on a Mac that has Share, "You can share it from this session on <host>." Nothing else of the focus |
-| Tab strip and pane names | View | Same as the conversation | No strip. A kept focus shows no tabs and no pane count |
+| Tab strip (how many panes, in what order) | View | Same as the conversation | No strip. A kept focus shows no tabs and no pane count |
+| A pane's name, kind, size and author | View | Exactly what that pane's content needs (next row). Never sent for a pane whose content is not | The tab reads "Pane" |
 | A pane's content | View | Everything the conversation needs, **and all of**: the kind is described interface, text, file or diff; the author rule ("Whose pane it is"); the content's own source is not a protected repository and, for a file or diff, is inside the focus's repository | The tab reads "Pane" and shows "This pane stays on <host>." |
 | Ticket, PR comments, PR queue, document, tracker board, any unnamed or future kind | none | Never from Sendai or Kobe in this PRD | "This pane stays on <host>." |
 | Described interface | View | As a pane's content | As a pane's content. Its controls: none on a device in this PRD |
@@ -301,7 +301,7 @@ A View device therefore gains pane reading (where it could already read the conv
 
 **Why the narrower set.** Ticket and PR-comment panes hold other people's words and data pulled from Jira and GitHub. The set is easy to widen later and awkward to narrow once he relies on it.
 
-**How much of a pane.** A pane the focus's own agent wrote is a tool input in the transcript, which the chat already shows to the same device, redacted and capped at 16 KiB (`src/ipc/chat_safe.rs:39`). That is why sharing the focus's own panes exposes nothing new in kind. Panes are the larger surface in size: a file or diff pane can be far bigger than what the transcript shows of it. The limits in criteria 47 and 47a are decided (decision 21): this is the one place a device is shown more than the chat would show of the same content, chosen so a diff can be read to the end, and bounded so pane traffic cannot delay approval cards.
+**How much of a pane.** A pane the focus's own agent wrote is a tool input in the transcript, which the chat already shows to the same device, redacted and capped at 16 KiB (`src/ipc/chat_safe.rs:39`). So for a text pane or a described interface the focus wrote, sharing the pane exposes nothing new in kind. **That is not true of a file or diff pane.** Its content is a path the daemon reads, not text in the transcript, and file text and diffs are new data classes (above). For those the real controls are the content-source rule ("Whose pane it is") and the size limits, not the conversation's gate alone. The limits in criteria 47 and 47a are decided (decision 21): this is the one place a device is shown more than the chat would show of the same content, chosen so a diff can be read to the end, and bounded so pane traffic cannot delay approval cards.
 
 ### Differences between the two paths today, each decided
 
@@ -386,6 +386,7 @@ One table for the whole screen. "Bottom of Chat" is the message box or the line 
 | A pane is badly stale | Unchanged | Unchanged | "stale · as of 2:41 pm" on that pane | Unchanged |
 | A pane stays on its Mac | Unchanged | Unchanged | Tab "Pane": "This pane stays on <host>." | Unchanged |
 | A pane was shortened | Unchanged | Unchanged | Content, then "Shortened. The rest stays on <host>." | Unchanged |
+| A pane is too large, or the focus is past its 1 MiB of pane content | Unchanged | Unchanged | That tab keeps its name and shows "Too large to show here. Open it on <host>." | Unchanged |
 | Empty conversation | Host, "Idle" | "No messages yet." | As usual | As the tier allows |
 | No panes | Unchanged | Unchanged | No strip | Unchanged |
 | One approval waiting, this phone may answer | "Waiting for approval on kobe" | The card, current. The screen opens on Chat | Chat tab dotted when another tab is in front | Message box; messages sent now show "Queued on kobe" |
@@ -395,7 +396,7 @@ One table for the whole screen. "Bottom of Chat" is the message box or the line 
 | Focus on the paired machine | Host, status | Conversation | Panes | "Sessions on your Mac don't take messages from devices." |
 | App in the switcher | The screen is covered: no conversation and no pane in the snapshot | | | |
 
-Today, by the code, the chat dims and shows "Not current … No connection to Nostromo" the moment the link drops, including during the app's own quiet reconnect (`DaemonStore.swift`, `openHostedChat`: the chat is fed the real `connected` value). The row above keeps the honesty (nothing can be sent) and drops the flash. **[device]** to confirm what is seen today.
+Today, by the code, the chat dims and shows "Not current … No connection to Nostromo" the moment the link drops, including during the app's own quiet reconnect (`DaemonStore.swift`, `openHostedChat`: the chat is fed the real `connected` value). The row above keeps the honesty (nothing can be sent) and drops the flash (criterion 26a).
 
 ### Arriving from somewhere else
 
@@ -405,15 +406,15 @@ One entry: "open the focus on <host> with tag <tag>, optionally at what is waiti
 
 | From | Lands on |
 |---|---|
-| Sessions row | The focus screen; Chat if something waits there, else the last tab |
+| Sessions row | The focus screen; Chat if a card this phone may answer is current or a question is open, else the last tab (a stall this phone cannot answer does not override the last tab) |
 | Queue "Needs you" approval row | Chat, at the current card or the stall row |
 | A tapped approval notification, and the detail names a focus | Chat of that focus, at the current card |
 | A tapped approval notification, no focus named, exactly one session waiting on that host | That session's Chat, at the current card |
 | A tapped approval notification, no focus named, several sessions waiting on that host | The Queue tab. Never a guess at which focus |
 | A tapped approval notification, nothing waiting on that host any more | The "This no longer needs you" sheet |
 | A tapped Decision notification | The Queue tab, until a decision's detail can name its focus (W6b); then the asking focus's Chat |
-| The watch's "Open on iPhone" | Chat of that focus, at the **current** card, with the watch's card marked if it is a "Next" row. The phone never makes a later card current (apple-watch criterion 39, read with invariant 2) |
-| Siri, "Open Cody in Nostromo" | The focus screen (siri criterion 31) |
+| The watch's "Open on iPhone" | Chat of that focus, at the **current** card, with the watch's card marked if it is a "Next" row. The phone never makes a later card current (the Apple Watch PRD's criterion 39 says only that "Open on iPhone" makes the iPhone app open on that card the next time it is opened; invariant 2 is why it cannot be made current) |
+| Siri, "Open Cody in Nostromo" | The focus screen (the Siri PRD's criterion 31: the phrase opens the app at that chat, and a locked phone asks to unlock first) |
 | The screenshot banner's session picker (planned work) | Chat of the chosen focus, with the picture in the tray. Nothing is sent without his tap on Send |
 
 If the focus cannot open (kept, `work` host, built-in, host offline with nothing cached, item already resolved), the tap lands on the same words the screen would show for that state, never on a blank screen. The facts sheet a notification opens today (`iOS/Views/PushItemView.swift:21-77`) remains only for "no longer needs you" and "unreachable". Where a Mother job or a PR notification lands is not this PRD's.
@@ -441,12 +442,12 @@ The phone side of the approval push lands first and opens today's chat for a tap
 
 **Must not regress**
 
-- Every acceptance criterion of the chat PRD's Feature A (A1 to A20) and of device-approvals slices 0 and 1, on the new screen.
+- Every acceptance criterion of the chat PRD's Feature A and of device-approvals slices 0 and 1, on the new screen. In one line each, so this document can be planned alone: opens within 3 seconds with title, host and conversation (A1); replies stream within 2 seconds (A2); the status line matches the Mac (A3); on losing the link it keeps the last content with "Not current" and a plain reason, never an empty view or endless spinner (A4); a kept focus shows the kept card and no text reaches the device (A5); a focus that becomes kept while open stops within 2 seconds and its cached copy is gone (A6); content is redacted and capped at 20 turns and 16 KiB a block, each cut marked (A7); a View device has no box, Stop or choices (A8); an Act device on an accepted host can send (A9); every message ends Delivered, Taken back or Not sent with a reason (A10); no double delivery (A11); no late delivery after 2 minutes (A12); a mid-turn message queues with the Mac's and can be taken back there (A13); it is labelled with the device at the Mac (A14); single-choice questions are answerable and say who answered first (A15); Stop works as Escape and is labelled (A16); the Mac's per-focus switch disables the box within 2 seconds (A17); text only, 8,000 characters (A18); a tool-permission stall shows a control-less card and "Waiting for approval on <host>" (A19); Face ID on the first action of an Act session, ended by backgrounding, lock, Lock or revoke (A20). Device-approvals slice 0: "Waiting for approval" in words on the Sessions row, and a tappable, named "Needs you" row on Queue.
 - Every approval card invariant above.
 - A focus with no panes looks exactly like today's chat, apart from the PR line.
 - The attach button and picture tray (planned work): wherever the message box is, they are; the tray stays per focus and in memory; the card's visible area keeps excluding them.
 - Nothing about a `work` host changes.
-- The watch: the Kit models the watch reuses (stalls, cards, the approvals gate, the approval sequence, the read gate, the Act verbs) keep their meaning. The PR checks build NostromoKit for watchOS (#691), so everything this PRD adds to the Kit must build there too; the fail-closed visibility rule is added beside the existing one and does not change what the watch computes.
+- The watch: the Kit models the watch reuses (stalls, cards, the approvals gate, the approval sequence, the read gate, the Act verbs) keep their meaning. NostromoKit builds for watchOS (#689) and the PR checks build it (#691), so everything this PRD adds to the Kit must build there too; the fail-closed visibility rule is added beside the existing one and does not change what the watch computes.
 
 ### The parked keyboard follow-ups, decided
 
@@ -484,7 +485,8 @@ Numbered for a reviewer. **[device]** means it can only be checked on an iPhone 
 5. A Queue "Needs you" approval row opens the same focus screen on Chat, for a focus on any personal host. A built-in's row still has no tap target. [S1]
 6. No built-in focus can be opened in the focus screen from any entry, on any host. [S1]
 7. On a View device, no message box, Stop, choice button or Allow / Deny appears on any tab of any focus. [S1]
-8. On an Act device, the message box appears only on Chat, and only under the conditions in the trust table; in every other case exactly one line says why. Once pictures ship, the attach button and the tray appear exactly where the message box does and nowhere else. [S1]
+8. On an Act device, the message box appears only on Chat, and only under the conditions in the trust table; in every other case exactly one line says why. [S1]
+8a. *Applies once pictures ship (planned work, not on main).* The attach button and the picture tray appear exactly where the message box does and nowhere else. [with the picture work]
 9. A focus on the paired machine shows "Sessions on your Mac don't take messages from devices." in place of the box, on every tier, and never an approval card. [S1]
 10. With the legacy transport selected, the focus screen shows no send box, no Stop / Restart / New Session and no Approve. [S1]
 11. For a focus on the paired machine, the conversation holds the reader's place when new turns arrive, shows the Latest button when not at the bottom, and replies can be copied; and what it shows is redacted and capped as another Mac's is. [S1; the second half is PR #695's and is why S1 waits for it]
@@ -503,23 +505,25 @@ Numbered for a reviewer. **[device]** means it can only be checked on an iPhone 
 
 ### The approval card on the new screen (slice 1)
 
-21. A card whose text has not been read never becomes allowable while another tab is in front, however long the screen stays open, by scrolling, by VoiceOver or by the paged reader. **Ambitious bet:** the strip keeps hidden tabs alive so they keep their place, which is exactly how a hidden card could count as read. Worth a redesign of how tabs are kept if it cannot otherwise be met. [S1] **[device]**
+21. A card whose text has not been read never becomes allowable while another tab is in front, however long the screen stays open, by scrolling, by VoiceOver or by the paged reader. [S1] **[device]**
 22. The visibility rule fails closed and is testable without a device: an empty or missing visible area means not visible; an end marker outside the area horizontally means not visible; an end marker inside on both axes means visible. [S1]
 23. Returning to Chat with a waiting card restarts its one-second tap guard. A card already read stays read; a card not yet read still needs its continuous second. [S1] **[device]**
-24. A card's last line under the tab strip, the header, the PR line, the box (its picture tray included, once that ships), the keyboard or the Latest button's strip does not count as on screen. At regular width the same holds against the conversation region's frame. [S1] **[device]**
+24. A card's last line under the tab strip, the header, the PR line, the box, the keyboard or the Latest button's strip does not count as on screen. At regular width the same holds against the conversation region's frame. [S1] **[device]**
+24a. *Applies once pictures ship.* A card's last line under the picture tray does not count as on screen. [with the picture work]
 25. With three prompts waiting, exactly one card has text and buttons; the other two are "Next" rows with no text beyond the stall row's; answering the first makes the second the card with a fresh guard and its own read. [S1]
 26. During a quiet reconnect and whenever the screen is not current, Allow once, Deny, Send, Stop and choices are off. [S1]
+26a. Returning to the app after more than 10 seconds away, with the link coming back inside 8 seconds: the focus screen does not dim and shows no "Not current" line at any point. [S1] **[device]**
 27. No dedicated key, shortcut, swipe or long-press answers a card. Card text cannot be selected. Activating Allow through Full Keyboard Access or Switch Control behaves as a tap and still asks Face ID. [S1]
 28. Leaving the focus screen, or the app, while Face ID is up for an Allow sends nothing. [S1] **[device]**
 29. A card that became current behind a pane tab produces no haptic on return to Chat. [S1] **[device]**
-30. Every criterion of device-approvals S1.1 to S1.12 passes on the focus screen. [S1]
+30. Every slice 1 criterion of the device-approvals PRD (S1.1 to S1.12) passes on the focus screen. Restated here so this document can be planned alone: the card appears only with that Mac's switch on, else the stall row with the reason (S1.1); full text and working directory, never truncated, hidden characters drawn as tokens (S1.2); Deny-only rows show Deny and a reason (S1.3); Allow is off until the end of the text has been on screen (S1.4); Face ID for each Allow, none extra for Deny (S1.5); an Allow for changed or replaced text is refused (S1.6); a replayed, late (over 1 minute) or timed-out answer is refused (S1.7); phone and Mac answering together, exactly one takes effect and the other says who (S1.8); the Mac shows "Allowed from iPhone" and logs it (S1.9); no "this session", "always allow", note, stop or batch on a device (S1.10); a prompt in a focus the device cannot send to is not answerable and says why (S1.11); a copied token alone cannot answer (S1.12). [S1]
 
 ### Panes for focuses on other Macs (slice 2)
 
 *Which kinds*
 
 31. For a focus on Sendai or Kobe that the device may read, its described-interface, text, file and diff panes appear in the Mac's order, with the Mac's names, within 3 seconds of opening on a healthy connection. [S2]
-32. A described interface an agent put up on Kobe draws on the phone in that focus's tab, with the message box one tap away on Chat. **Ambitious bet:** this is the reason for the PRD. [S2] **[device]**
+32. A described interface an agent put up on Kobe draws on the phone in that focus's tab, with the message box one tap away on Chat. [S2] **[device]**
 33. A ticket pane and a PR-comments pane of the same focus each show as a tab named "Pane" with "This pane stays on <host>.", and a scripted client holding the device's token receives none of their content, title, size, author or kind. [S2]
 34. The same holds for a PR queue pane, a document pane, a tracker board, and a pane of a kind the host's daemon knows and this list does not name: a kind added to the daemon later is not sent until the list is changed on purpose. [S2]
 35. A terminal pane shows "Terminal: open on <host>" and the terminal's label. The environment badge appears only when that Mac has "Also share sessions that have shown remote-shell output" on; with it off, no environment name reaches the device. This holds for a focus on the paired machine too. No terminal content reaches a device on any host. [S2]
@@ -529,7 +533,7 @@ Numbered for a reviewer. **[device]** means it can only be checked on an iPhone 
 36. A pane the focus's own agent wrote is readable exactly when the focus's conversation is: a marked focus that is shared shows its own panes. [S2]
 37. A focus shared after it wrote its panes shows them without the panes being rewritten. A focus kept after it wrote them stops showing them within 2 seconds. [S2]
 38. A pane holding content written from a different focus is readable only if that author is readable by this device now and was not kept when it wrote; content written by a built-in never reaches the device. [S2]
-39. A pane of unknown origin stays on the Mac: no origin recorded, an empty author tag, or a binding saved before origins were recorded. After the upgrade, a live pane an agent bound before 2026-12-01 does not reach a device until it is re-bound or rewritten. [S2]
+39. A pane of unknown origin stays on the Mac: no origin recorded, an empty author tag, or an unstamped binding. Every pane and binding that is unstamped at the upgrade becomes unknown, whoever made it and whenever (an agent's from before stamps existed, and the operator's and the daemon's from any date), and does not reach a device until it is re-bound or rewritten with a recorded origin. [S2]
 40. A pane of a readable focus whose recorded origin is the operator (a file or diff he opened himself in the Mac app) or the daemon follows criteria 31 to 35 and 41. [S2]
 41. A file or diff pane showing a path in a protected repository, or outside the focus's own repository, stays on the Mac even when the focus is readable. [S2]
 
@@ -543,8 +547,8 @@ Numbered for a reviewer. **[device]** means it can only be checked on an iPhone 
 *Safety and size*
 
 46. Every string of a pane, titles and terminal labels included, is redacted with the host's secret redactor before it leaves; titles and labels are bounded like focus labels. [S2]
-47. Size, every limit measured on the frame as sent, not on the source text: a file or diff pane carries at most 256 KiB of text; a text pane and each string of a described interface at most 16 KiB; a described interface at most 256 KiB in total; any one pane frame at most 1 MiB; and one open of one focus at most 1 MiB of pane content. A pane cut to fit ends with "Shortened. The rest stays on <host>." A described interface over its limit, and any pane beyond the focus's 1 MiB, shows "Too large to show here. Open it on <host>." Nothing is cut without saying so. [S2]
-47a. A pane that repaints quickly reaches the device at most once a second, latest content wins, and an unchanged repaint is not sent again. With ten panes repainting, an approval card for the same host still reaches the device within the time it does today. [S2]
+47. Size. Two limits are on a pane's text after redaction: a file or diff pane carries at most 256 KiB of text; a text pane and each string of a described interface at most 16 KiB. Three are on the frame as sent, JSON escaping included: a described interface at most 256 KiB in total; any one pane frame at most 1 MiB; one open of one focus at most 1 MiB of pane content. A pane within its text limit that would exceed 1 MiB once escaped is shortened further. A shortened pane ends with "Shortened. The rest stays on <host>." A described interface over its limit, and any pane beyond the focus's 1 MiB, shows "Too large to show here. Open it on <host>." Nothing is cut or left out without saying so. [S2]
+47a. A pane that repaints quickly reaches the device at most once a second, latest content wins, and an unchanged repaint is not sent again. Pane traffic does not hold up a card: with 20 pane repaints of 256 KiB each queued on a Mac's uplink, an approval card frame queued after them is delivered within 2 seconds of being queued, measured in a daemon test with an injected clock. (20 and 2 seconds are starting values chosen against the uplink's 256-frame queue, `src/ipc/uplink.rs:85`; the planner confirms them.) [S2]
 48. Pane content reaches only the device that opened the focus, only while it has it open. The primary keeps none of it and replays none of it to another device or a later connection, and passes on nothing the host's own redaction would still change. [S2]
 49. No pane shows "Refreshing…" or "waiting for content…" for more than 10 seconds. [S2]
 50. A View device sees panes wherever it can read the conversation. No pane offers any control that changes anything on a Mac, on either tier. [S2]
@@ -558,7 +562,7 @@ Numbered for a reviewer. **[device]** means it can only be checked on an iPhone 
 55. Tapping one whose detail names no focus: with exactly one session waiting on that host it opens that session's Chat; with several it opens the Queue tab; with none it opens the "This no longer needs you" sheet. A tapped decision notification opens the Queue tab until W6b lands. [S3] **[device]**
 56. No notification payload, relay body or log line contains a focus tag (the approval push's own criterion; S3 must not weaken it). [S3]
 57. A tap for a focus that cannot open lands on that state's words, never on a blank screen. [S3]
-58. The watch's "Open on iPhone" lands on Chat at the current card; if the watch's card is a "Next" row there, it is marked and not made current. Siri's "Open Cody in Nostromo" lands through the same entry. [S3, when those ship]
+58. *Applies when the watch's "Open on iPhone" and Siri's "Open Cody in Nostromo" exist; neither is a dependency of slice 3.* Each lands through the same entry: the watch's on Chat at the current card (if the watch's card is a "Next" row there, it is marked and not made current), Siri's on the focus screen. [with that work]
 
 ### Text size and bars (slice 4)
 
@@ -589,9 +593,9 @@ Source-scanning tests in `tests/ios_policy/` pin today's split and several of th
 
 | Slice | What ships | What the operator sees | Owner | Depends on |
 |---|---|---|---|---|
-| **S1 One screen** | One destination for every focus; header, tabs, Chat rules, keyboard decisions, card invariants with the fail-closed visibility rule; the app-switcher cover; legacy controls, "Repl" and "View" tab names gone; the phone drops a paired-machine focus's layout and panes when its read is refused | With Tokyo as primary and no sessions there: almost nothing new. It is the groundwork | App and Kit | **PR #695 merged** (paired-machine read parity). Until then a paired-machine focus keeps opening the old pane screen; the new screen must not read through that path. The policy-test edits above |
+| **S1 One screen** | One destination for every focus; header, tabs, Chat rules, keyboard decisions, card invariants with the fail-closed visibility rule; the app-switcher cover; legacy controls, "Repl" and "View" tab names gone; the phone drops a paired-machine focus's layout and panes when its read is refused. **Until W9 lands in slice 2, a focus on the paired machine still shows its ticket and PR-comment panes as it does today** | With Tokyo as primary and no sessions there: almost nothing new. It is the groundwork | App and Kit | **PR #695 merged** (paired-machine read parity). Until then a paired-machine focus keeps opening the old pane screen; the new screen must not read through that path. The policy-test edits above |
 | **S2 Panes for focuses on other Macs** | Described-interface, text, file and diff panes and the terminal card on Sendai's and Kobe's focuses; the rest as "stays on <host>" | The whole point: the checklist or diff, and a box to reply in, one tap apart | Daemon and wire (W1, W2, W8, W9; W3 optional); then app and Kit | S1 |
-| **S3 Arrive at the item** | Notification, watch and Siri taps land on the focus screen | A tapped approval notification opens the card | App and Kit | S1; PR #696 and the phone side of the approval push merged. For the decision row to open the focus: W6b (daemon, unplanned); until then it opens Queue |
+| **S3 Arrive at the item** | Notification, watch and Siri taps land on the focus screen | A tapped approval notification opens the card | App and Kit | S1; PR #696 and the phone side of the approval push merged. For the decision row to open the focus: W6b (daemon, unplanned); until then it opens Queue. Not dependencies: the watch's "Open on iPhone" and Siri's phrase use this entry when they ship (criterion 58) |
 | **S4 Text size and bars** | Dynamic Type for bars and panes, the PR line rule, header at large sizes, targets, VoiceOver on tabs | Readable at his text size | App only | S1 |
 | **S5 Paired-machine reading, the rest** | Stall rows, read-only questions and the waiting status for a focus the paired machine hosts | Nothing, unless a primary of his hosts sessions | Daemon (W4b); then app | **Not scheduled** (decision 3). S1 and PR #695 |
 
@@ -607,11 +611,12 @@ Stated as what must become true, not how.
 
 | # | What must become true | Needed by | Today |
 |---|---|---|---|
-| **W1** | A device that has a shared focus on another personal Mac open also receives that focus's pane layout and the content of its allowed panes, live, naming the host. **Kinds:** described interface, text, file, diff, and the terminal card; a closed list held by the host, so an unnamed or later kind is not sent. **Delivery:** to that one device, as part of that open, like the conversation; never broadcast, never kept or replayed by the primary. **Gates, all of them, at every moment** (open, each update, on becoming kept, with a stale primary list): the device's own sharing view; kept by him; built-ins; the host's transcripts switch; never from a `work` host; protected repositories after that Mac's exemptions, judged by the content's own source as well as by the focus; for a file or diff, the path is inside the focus's repository. **Origin and author, judged at read time (decisions 2 and 20):** every pane and every live binding records its origin (an agent with its author, the operator, or the daemon); a one-time pass marks today's unstamped bindings unknown; the origin decides which rule in "Whose pane it is" applies; for the focus's own panes the write-time `local_only` bit is not consulted; unknown stays. **Safety:** every string redacted, titles and labels included and bounded; the size and repaint limits of criteria 47 and 47a (decision 21), measured on the frame as sent, with a visible "shortened" marker; applying the redaction twice changes nothing; the primary independently drops anything the redaction would still change, as it does for conversations (`src/ipc/router.rs:1169`, `:1199`). **Ends** on: a kept refusal, the host no longer listing the focus (`docs/device-sharing.md:134-137`), unpair or revoke | S2 | No path: `src/ipc/uplink.rs:600-603`, `src/ipc/router.rs:494-506`, `:459-460`; the Kit discards them, `DaemonStore.swift:717-719`. Author stamp: `src/ipc/protocol.rs:1128-1144`, set at `src/mcp/tools/pane_scope.rs:80-98`, judged at `src/ipc/peer.rs:1108-1111`, `:1481-1488` |
-| **W2** | A device can tell "this pane stays on its Mac" from "this pane has not arrived yet". The marker is sent only inside a focus the device may read and says nothing about the pane: no title, size, author or kind | S2 (and it fixes the paired machine today) | A withheld pane frame is simply not sent, `src/ipc/peer.rs:1096-1111`, `:1490-1497` |
+| **W1** | A device that has a shared focus on another personal Mac open also receives that focus's pane layout and the content of its allowed panes, live, naming the host. **The layout a device receives names only the panes whose content it is sent:** title, kind and anything else about a pane travel with that pane's content or not at all. For every other pane the layout carries one nameless, kindless marker in the pane's place (W2), so the device learns how many panes there are and in what order, and nothing else. **Kinds:** described interface, text, file, diff, and the terminal card; a closed list held by the host, so an unnamed or later kind is not sent. **Delivery:** to that one device, as part of that open, like the conversation; never broadcast, never kept or replayed by the primary. **Gates, all of them, at every moment** (open, each update, on becoming kept, with a stale primary list): the device's own sharing view; kept by him; built-ins; the host's transcripts switch; never from a `work` host; protected repositories after that Mac's exemptions, judged by the content's own source as well as by the focus; for a file or diff, the path is inside the focus's repository. **Origin and author, judged at read time (decisions 2 and 20):** every pane and every live binding records its origin (an agent with its author, the operator, or the daemon); a one-time pass marks today's unstamped bindings unknown; the origin decides which rule in "Whose pane it is" applies; for the focus's own panes the write-time `local_only` bit is not consulted; unknown stays. **Safety:** every string redacted, titles and labels included and bounded; the size and repaint limits of criteria 47 and 47a (decision 21), measured on the frame as sent, with a visible "shortened" marker; applying the redaction twice changes nothing; the primary independently drops anything the redaction would still change, as it does for conversations (`src/ipc/router.rs:1169`, `:1199`). **Ends** on: a kept refusal, the host no longer listing the focus (`docs/device-sharing.md:134-137`), unpair or revoke | S2 | No path: `src/ipc/uplink.rs:600-603`, `src/ipc/router.rs:494-506`, `:459-460`; the Kit discards them, `DaemonStore.swift:717-719`. Author stamp: `src/ipc/protocol.rs:1128-1144`, set at `src/mcp/tools/pane_scope.rs:80-98`, judged at `src/ipc/peer.rs:1108-1111`, `:1481-1488` |
+| **W2** | A device can tell "this pane stays on its Mac" from "this pane has not arrived yet". The marker is sent only inside a focus the device may read and says nothing about the pane: no title, size, author or kind. It holds the pane's place in the layout, so count and order are visible and nothing else is | S2 (and it fixes the paired machine today) | A withheld pane frame is simply not sent, `src/ipc/peer.rs:1096-1111`, `:1490-1497` |
 | **W3** | The phone's "drawn" report for a described interface on another Mac reaches that Mac. Optional: without it the agent sees "no report", which the A2UI PRD defines as unknown, never drawn | S2, optional | Sent for the paired machine's panes only; whether it is routed is not established |
-| **W4** | *PR #695, open as a draft; a prerequisite, not planned here.* Conversations only; it leaves the paired machine's pane frames untouched. For a focus the paired machine hosts: the conversation redacted and capped through the same rule as the routed path; every built-in's conversation refused while the built-ins' tab data still flows; a typed refusal with its reason (no share hint); a read ended when the focus becomes kept; and the phone handling that refusal. It deliberately does not enforce protected repositories or the transcripts switch on the primary's own sessions (operator decision, 2026-12-06) | S1 (paired-machine half), S5 | `src/ipc/server.rs:6524-6526`, `:1984`; `src/ipc/session_manager/mod.rs:2212-2217`; `src/ipc/peer.rs:212-217` |
+| **W4** | *PR #695 (not merged at the time of writing); a prerequisite, not planned here.* Conversations only; it leaves the paired machine's pane frames untouched. For a focus the paired machine hosts: the conversation redacted and capped through the same rule as the routed path; every built-in's conversation refused while the built-ins' tab data still flows; a typed refusal with its reason (no share hint); a read ended when the focus becomes kept; and the phone handling that refusal. It deliberately does not enforce protected repositories or the transcripts switch on the primary's own sessions (operator decision, 2026-12-06) | S1 (paired-machine half), S5 | `src/ipc/server.rs:3184-3187` (a plain `Error` frame), `:1911` (each later frame filtered on its own); `src/ipc/session_manager/mod.rs:2212-2217`; `src/ipc/peer.rs:212-217` |
 | **W4b** | For a focus the paired machine hosts, a device also learns of approval stalls and question states, read-only | S5, not scheduled | None sent |
+| **W5** | Intentionally unused. It was "Act verbs on a focus the paired machine hosts", removed by decision 3 | n/a | n/a |
 | **W6** | For approvals: nothing new here. The tag reaches an eligible device only in the detail it asks for after a tap, never in a notification (PR #696 on the daemon; the phone side follows) | S3 | `src/push/wire.rs:212-222`: no tag. Kinds on main: Mother, Decision, Review (`:52-58`) |
 | **W6b** | The same for the Decision kind: a decision's detail names its focus to an eligible device. **Unplanned: no open PR covers it.** Until it lands a tapped decision notification opens the Queue tab | S3's decision row only | Not built |
 | **W7** | The paired machine tells the phone its own name, so nothing says "This Mac" or "your Mac" for a Linux box | Small, can follow | `iOS/Views/HostScopePicker.swift:15-17` |
@@ -635,7 +640,7 @@ Not a dependency, listed so it is not assumed: Act verbs on a focus the paired m
 
 - Ticket, PR-comment and PR-queue panes from Sendai or Kobe, and any pane kind not named as travelling. Widening is a future decision of the operator's.
 - Any new device power: no pane actions, no described-interface controls (A2UI later slices), no PR Approve or Load, no Perri review actions, no Restart / New Session, no creating sessions.
-- Any loosening of the approval card's rules, text, timings, read gate, or the Deny-only table. The tightenings in invariants 10, 12 and 13 are decided (decisions 6 and 8) and are in scope; nothing else about the card changes.
+- Any loosening of the approval card's rules, text, timings, read gate, or the Deny-only table. Three invariants are tightened, each decided and in scope: 10 (not on screen unless Chat is in front; fail closed; decision 23), 12 (the tap guard restarts on return to Chat; decision 6) and 13 (leaving during Face ID signs nothing; decision 8). Nothing else about the card changes.
 - Sending, Stop, answers or approvals on a focus the paired machine hosts. It reverses a documented decision and needs a new trust decision and its own PRD: a host with no operator app has no person-only way to accept a device, switch a focus off or turn on "Approvals from devices".
 - The paired-machine read parity fix itself (PR #695) and the approval push (PR #696 and its phone side).
 - Markdown in replies. The conversation takes it when it lands.
@@ -648,7 +653,7 @@ Not a dependency, listed so it is not assumed: Act verbs on a focus the paired m
 - Terminal content on a device, ever.
 - Anything on a `work` host.
 - The watch's own screens. The watch shows no panes.
-- TLS on the primary (chat PRD D8).
+- TLS on the primary (the chat PRD's decision D8: an encrypted path is not required for actions now; planned later).
 
 ## Product risks
 
@@ -683,34 +688,36 @@ Not a dependency, listed so it is not assumed: Act verbs on a focus the paired m
 
 ## Operator decisions, 2026-12-08
 
+All decided by the operator on 2026-12-08.
 
-| # | Question | Options | Chosen | Date |
-|---|---|---|---|---|
-| 1 | Which pane kinds may leave Sendai and Kobe for his devices | Ada: every kind the paired machine sends, ticket and PR comments included. Review of the approval, sharing and Act parts: described interface, text, file and diff; ticket and PR comments stay at first | **The narrower set.** Described-interface, text, file and diff panes travel, under the conversation's gate, redacted, memory-only on the phone, off with that Mac's transcripts switch. Ticket and PR-comment panes stay on the host and say so. Reason: other people's words and data pulled from Jira and GitHub; easy to widen later, awkward to narrow. Widening is a future decision, not a default; an unknown or later kind stays | 2026-12-08 |
-| 2 | Panes a marked-but-shared focus wrote itself | Review: keep today's stricter rule (they stay on the Mac). Ada: they follow that focus's sharing decision; content from a different, kept focus still stays | **They follow the focus's sharing decision.** Reason: withholding the focus's own panes protects nothing its shared conversation does not already show, and makes the screen look broken. A pane holding content from a different, kept focus still stays. Where an agent author cannot be established, the pane stays | 2026-12-08 |
-| 3 | Focuses hosted on the paired machine | Both recommendations agreed | **No sending there.** The read-only parts (stalls and questions shown, S5) are built only when a primary of his hosts sessions. Act on such a focus stays out and would need a new trust decision | 2026-12-08 |
-| 4 | Terminal pane card | Ada: the kind only. Review: keep the label; the environment name only where the host shares remote-shell sessions | **Label always; environment name only from a Mac with "Also share sessions that have shown remote-shell output" on; the same on both paths.** For the paired machine, which sends both today, this narrows the environment name only | 2026-12-08 |
-| 5 | Refuse `mother` and `perri` conversation reads on the paired machine | Yes | **Yes** (PR #695) | 2026-12-08 |
-| 6 | Returning to Chat with a waiting card | Restart the one-second tap guard; the read stays as built | **As recommended** | 2026-12-08 |
-| 7 | Opening a focus from Sessions while a card waits | Open on Chat, overriding the last tab | **As recommended** | 2026-12-08 |
-| 8 | Leaving the focus screen during Face ID | Sign nothing | **As recommended** | 2026-12-08 |
-| 9 | App-switcher snapshot of Chat and panes | Cover it | **As recommended** | 2026-12-08 |
-| 10 | How chat and panes share the phone's column | Tab strip, Chat first; or a Chat / Panes segmented control | **Tab strip, Chat first** | 2026-12-08 |
-| 11 | Where the message box lives | Chat only; or under every tab | **Chat only** | 2026-12-08 |
-| 12 | iPad at regular width | Keep the side-by-side regions; or the single strip at every width | **Keep the regions** | 2026-12-08 |
-| 13 | Tab names | "Chat"; "PR comments", "Interface", "Pane" as defaults; never "View" or "Repl" | **As recommended** | 2026-12-08 |
-| 14 | The legacy transport's controls | Remove with the pane screen; or keep the old screen for legacy only | **Remove** | 2026-12-08 |
-| 15 | A pane that stays on its Mac | A tab named "Pane" with "This pane stays on <host>."; or no tab | **The tab** | 2026-12-08 |
-| 16 | An agent shows a pane while he types or a card is current | Never move him; dot the tab | **As recommended** | 2026-12-08 |
-| 17 | Pane content on the phone's storage | None; or cache under the conversation's rule | **None** | 2026-12-08 |
-| 18 | The PR line | Only when there is a PR; or always | **Only when there is a PR** | 2026-12-08 |
-| 19 | Slice order | S1 (after PR #695), S2, then S4 and S3 as the push work lands; S5 per decision 3 | **As recommended** | 2026-12-08 |
-| 20 | Panes the operator or the daemon put there | Ada, with the origin requirement from the review of the sharing parts: they follow the kind rule. Alternative: they stay on the Mac, and only agent-written panes travel | **They follow the kind rule and the content-source rule.** A pane whose recorded origin is the operator (a file or diff he opened himself in the Mac app) or the daemon (a built-in layout's default pane, the terminal card) is treated like any allowed pane of a readable focus. A pane of unknown origin stays on the Mac. W1 records the origin on every pane and binding and marks today's unstamped bindings unknown; those clear as they are re-bound or rewritten. Reason: otherwise the file and diff panes decision 1 allows would be withheld whenever he opened them himself | 2026-12-08 |
-| 21 | How much of a pane a device is shown | As below. Alternative: file and diff panes cut at the chat's 16 KiB | **File or diff pane: up to 256 KiB of text. Text pane and each string of a described interface: 16 KiB. A described interface: 256 KiB in total. Any one pane frame: at most 1 MiB. One open of one focus: at most 1 MiB of pane content; beyond that "Too large to show here. Open it on <host>." A cut pane ends "Shortened. The rest stays on <host>." Repaints: latest wins, at most one per pane per second, an unchanged repaint is not sent again. Every limit is measured on the frame as sent.** Reason: this is the one place a device is shown more than the chat would show of the same content (16 KiB, `src/ipc/chat_safe.rs:39`), chosen so a diff can be read to the end, and bounded so pane traffic cannot delay approval cards: one uplink from each Mac carries every device's traffic and its queue is counted in frames, not bytes (`src/ipc/uplink.rs:85`; a frame may be 4 MiB, `src/ipc/protocol.rs:53`) | 2026-12-08 |
-| 22 | The paired machine's own focuses and the closed list of pane kinds | Apply the same list there (W9). Alternative: leave the paired machine sending every kind until a primary of his hosts sessions | **The closed list applies to the paired machine's own focuses too, built-ins' panes included.** It only narrows what is sent. He was asked and agreed | 2026-12-08 |
+| # | Question | Decided | Why |
+|---|---|---|---|
+| 1 | Which pane kinds may leave Sendai and Kobe for his devices | Described-interface, text, file and diff panes, under the conversation's gate, redacted, memory-only on the phone, off with that Mac's transcripts switch. Ticket and PR-comment panes stay on the host and say so. An unknown or later kind stays | Ticket and PR-comment panes hold other people's words and data pulled from Jira and GitHub; the list is easy to widen later and awkward to narrow. The wider alternative was every kind the paired machine sends. Widening is a future decision, not a default |
+| 2 | Panes a marked-but-shared focus wrote itself | They follow that focus's sharing decision. A pane holding content from a different, kept focus still stays. Where an agent author cannot be established, the pane stays | For a text pane or a described interface, withholding protects nothing the shared conversation does not already show, and makes the screen look broken. For file and diff panes the content-source rule and the size limits are the controls. The alternative was today's stricter rule (they stay on the Mac) |
+| 3 | Focuses hosted on the paired machine | No sending there. The read-only parts (stalls and questions shown, S5) are built only when a primary of his hosts sessions | Sending there reverses a documented rule and has no person-only way to accept a device on a host with no Mac app; it would need a new trust decision |
+| 4 | Terminal pane card | The terminal's label always; the environment name only from a Mac with "Also share sessions that have shown remote-shell output" on; the same on both paths | The label is his own name for the shell. For the paired machine, which sends both today, this narrows the environment name only. The alternative was the kind alone |
+| 5 | `mother` and `perri` conversation reads on the paired machine | Refused (PR #695) | Built-ins are not sessions on the phone |
+| 6 | Returning to Chat with a waiting card | The one-second tap guard restarts; the read stays as built | A tap aimed at something else must not land on Allow; the read gate is not this document's to change |
+| 7 | Opening a focus from Sessions while a card this phone may answer is current | Opens on Chat, overriding the last tab | A 15-minute clock is running |
+| 8 | Leaving the focus screen during Face ID | Nothing is signed | He is no longer looking at what he approved |
+| 9 | The app-switcher snapshot of Chat and panes | Covered | Conversation and file text should not sit in a system snapshot |
+| 10 | How chat and panes share the phone's column | A tab strip, Chat first | Built, costs nothing without panes, shows the agent's own titles. The alternative was a Chat / Panes segmented control |
+| 11 | Where the message box lives | On Chat only | On a phone the keyboard would cover most of a pane. The alternative was under every tab |
+| 12 | iPad at regular width | Today's side-by-side regions are kept | Built, and the one place he can read a pane and type at once. The alternative was the single strip at every width |
+| 13 | Tab names | "Chat" first; "PR comments", "Interface" and "Pane" as defaults; never "View" or "Repl" | "View" is the tier's name; "Repl" is jargon |
+| 14 | The legacy transport's controls | Removed with the pane screen | The only message box is the signed one. The alternative kept two focus screens in the app |
+| 15 | A pane that stays on its Mac | A tab named "Pane" in the pane's place, with "This pane stays on <host>."; its count and position are visible, nothing else | He needs to know the Mac has more. The alternative was no tab |
+| 16 | An agent shows a pane while he types or a card is current | He is never moved; the tab is dotted | An agent must not be able to move him off a card or a draft |
+| 17 | Pane content on the phone's storage | None; memory only | Less at rest on the phone. The alternative was caching under the conversation's rule |
+| 18 | The PR line | Shown only when there is a PR | A permanent line that usually says nothing |
+| 19 | Slice order | S1 (after PR #695), S2, then S4 and S3 as the push work lands; S5 per decision 3 | S1 settles the card's invariants before new content arrives beside the card |
+| 20 | Panes the operator or the daemon put there | A pane whose recorded origin is the operator (a file or diff he opened himself in the Mac app) or the daemon (a built-in layout's default pane, the terminal card) follows the kind rule and the content-source rule. A pane of unknown origin stays. W1 records the origin on every pane and binding and marks today's unstamped ones unknown; they clear as they are re-bound or rewritten | Otherwise the file and diff panes decision 1 allows would be withheld whenever he opened them himself. The alternative was that such panes stay |
+| 21 | How much of a pane a device is shown | On the pane's text after redaction: a file or diff pane up to 256 KiB; a text pane and each string of a described interface 16 KiB. On the frame as sent: a described interface 256 KiB in total; any one pane frame 1 MiB; one open of one focus 1 MiB of pane content, beyond that "Too large to show here. Open it on <host>." A cut pane ends "Shortened. The rest stays on <host>." Repaints: latest wins, at most one per pane per second, an unchanged repaint is not sent again | This is the one place a device is shown more than the chat would show of the same content (16 KiB, `src/ipc/chat_safe.rs:39`), chosen so a diff can be read to the end, and bounded so pane traffic cannot delay approval cards: one uplink from each Mac carries every device's traffic and its queue is counted in frames, not bytes (`src/ipc/uplink.rs:85`; a frame may be 4 MiB, `src/ipc/protocol.rs:53`). The alternative was 16 KiB for file and diff panes too |
+| 22 | The paired machine's own focuses and the closed list of pane kinds | The closed list applies there too, built-ins' panes included (W9) | The same class of text leaves a Mac there today; this only narrows what is sent. The alternative was to leave it until a primary of his hosts sessions |
+| 23 | When an approval card counts as on screen | Only while Chat is the frontmost tab (at regular width, inside the conversation region's visible frame) and the app is active; the rule fails closed (invariant 10) | Tabs are kept alive when hidden, which is how a hidden card could otherwise count as read. Accepted with the card invariants as a whole on 2026-12-08; it was not put to him as a separate question |
 
-### Still open (nothing here blocks any slice as scoped)
+## Outside this document (owners named; none is needed for slices 1 or 2)
 
-- **The PR queue as a pane.** Decision 1 names four kinds that travel and two that stay; it does not name the PR queue pane. Under the closed-list rule it stays on the host. Its rows already reach the phone through the Perri tab, so widening it would be cheap. Decide it when the list is next widened.
-- **A screenshot taken while a pane tab is in front.** The planned screenshot banner captures the app's own window, so with a pane tab in front it would offer to send a pane of one focus into a session that may be on another Mac. Whether that is offered belongs to that work's eligibility rule, not to this PRD; it needs an answer before that job meets slice 2. The same job should confirm that slice 1's app-switcher cover does not blank its capture.
-- **A decision notification opening its focus** (W6b). No open PR plans it. Slice 3 ships without it: the tap opens the Queue tab.
+- **The PR queue as a pane.** Owner: the operator, when he next widens the list of pane kinds. Decision 1 names four kinds that travel and two that stay and does not name the PR queue pane; under the closed list it stays on the host. Its rows already reach the phone through the Perri tab.
+- **A screenshot taken while a pane tab is in front.** Owner: the "Send this screen" work (its eligibility rule). Its planned banner captures the app's own window, so with a pane tab in front it would offer to send a pane of one focus into a session that may be on another Mac. It needs an answer before that work meets slice 2, and the same work should confirm that slice 1's app-switcher cover does not blank its capture.
+- **A decision notification opening its focus** (W6b). Owner: the push work on the daemon; no open PR plans it. Slice 3 ships without it: the tap opens the Queue tab.
