@@ -103,6 +103,10 @@ def pymac_needed(paths):
     return _mod().pymac_jobs_needed(list(paths))
 
 
+def rsmac_needed(paths, read=None):
+    return _mod().rsmac_jobs_needed(list(paths), read)
+
+
 def run_cli(stdin_bytes):
     return subprocess.run(
         [sys.executable, CI_CHANGES_PATH],
@@ -182,12 +186,12 @@ class DefaultRunTests(unittest.TestCase):
         # with or without that file.
         self.assertEqual(
             result.stdout.splitlines(),
-            [b"mac=false", b"kit=false", b"ios=true", b"code=true", b"pymac=false"],
+            [b"mac=false", b"kit=false", b"ios=true", b"code=true", b"pymac=false", b"rsmac=false"],
         )
         without_python = run_cli(nul(*[p for p in parts if not p.endswith(".py")]))
         self.assertEqual(
             without_python.stdout.splitlines(),
-            [b"mac=false", b"kit=false", b"ios=true", b"code=true", b"pymac=false"],
+            [b"mac=false", b"kit=false", b"ios=true", b"code=true", b"pymac=false", b"rsmac=false"],
         )
 
     def test_shared_kit_source_runs_swift(self):
@@ -791,10 +795,12 @@ class FixtureAndSuiteClassifierTests(unittest.TestCase):
 
     def test_the_cli_prints_five_lines_for_pr_662_and_a_typical_ios_pr(self):
         out = run_cli(nul(*PR_662_PATHS)).stdout.decode().splitlines()
-        self.assertEqual(out, ["mac=true", "kit=false", "ios=false", "code=true", "pymac=false"])
+        self.assertEqual(out[:5], ["mac=true", "kit=false", "ios=false", "code=true", "pymac=false"])
+        self.assertRegex(out[5], r"^rsmac=(true|false)$")
         ios = ["iOS/Nostromo/Views/X.swift", "iOS/Nostromo.xcodeproj/project.pbxproj", "tests/ios_policy/test_x.py"]
         out = run_cli(nul(*ios)).stdout.decode().splitlines()
-        self.assertEqual(out, ["mac=false", "kit=false", "ios=true", "code=true", "pymac=false"])
+        self.assertEqual(out[:5], ["mac=false", "kit=false", "ios=true", "code=true", "pymac=false"])
+        self.assertEqual(out[5], "rsmac=false")
 
 
 class GroupGateTableTests(unittest.TestCase):
@@ -867,8 +873,8 @@ class GroupGateTableTests(unittest.TestCase):
             with self.subTest(row=row):
                 out = run_cli(nul(*paths)).stdout.decode().splitlines()
                 want = ["%s=%s" % (n, "true" if v else "false")
-                        for n, v in zip(("mac", "kit", "ios", "code", "pymac"),
-                                        (mac, kit, ios, code, pymac_needed(paths)))]
+                        for n, v in zip(("mac", "kit", "ios", "code", "pymac", "rsmac"),
+                                        (mac, kit, ios, code, pymac_needed(paths), rsmac_needed(paths)))]
                 self.assertEqual(out, want)
 
 
@@ -1063,8 +1069,8 @@ class PymacGateTableTests(unittest.TestCase):
         for name, paths, pymac, code in pymac_gate_rows():
             with self.subTest(row=name):
                 lines = run_cli(nul(*paths)).stdout.decode().splitlines()
-                self.assertEqual(lines[3:], ["code=" + ("true" if code else "false"),
-                                             "pymac=" + ("true" if pymac else "false")])
+                self.assertEqual(lines[3:5], ["code=" + ("true" if code else "false"),
+                                              "pymac=" + ("true" if pymac else "false")])
 
 
 class RealPullRequestShapeTests(unittest.TestCase):
@@ -1545,9 +1551,357 @@ class ParseNulSeparatedTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# The `rsmac` gate: `Rust macOS (platform code)`.
+# ---------------------------------------------------------------------------
+PR_664_RSMAC_PATHS = PR_664_PATHS  # touches src/bin/nostromd.rs, a listed platform file
+
+
+def _reader(files):
+    """A `read(path)` over `{path: text}`: a path not in it is a deleted file."""
+    def read(path):
+        if path not in files:
+            raise FileNotFoundError(path)
+        return files[path]
+    return read
+
+
+def _raises(exc):
+    def read(path):
+        raise exc
+    return read
+
+
+PLAIN = "pub fn f() {}\n"
+PLATFORM = '#[cfg(target_os = "macos")]\npub fn f() {}\n'
+
+
+def rsmac_gate_rows():
+    """(name, paths, read, rsmac, code). `read` serves the PR's version of each file."""
+    plain = _reader({"src/lib.rs": PLAIN, "tests/foo.rs": PLAIN})
+    nothing = _reader({})
+    rows = [
+        ("docs only", ["docs/ci.md"], nothing, False, False),
+        ("plain rust", ["src/lib.rs", "tests/foo.rs"], plain, False, True),
+        ("PR 664 (touches the listed src/bin/nostromd.rs)", PR_664_RSMAC_PATHS, plain, True, True),
+        ("PR 664 as filed touches README.md, an unknown root file", ["README.md"], plain, True, True),
+        ("PR 664 without README.md and the listed file",
+         [p for p in PR_664_RSMAC_PATHS if p not in ("src/bin/nostromd.rs", "README.md")], plain, False, True),
+        ("orphans", ["src/ipc/orphans.rs"], nothing, True, True),
+        ("gated child", ["src/data/keep_awake/macos.rs"], nothing, True, True),
+        ("peer identity test", ["tests/peer_code_identity_macos.rs"], nothing, True, True),
+        ("run extra", ["tests/run_orphan_sweep.rs"], nothing, True, True),
+        ("run extra helper", ["tests/support/run_rig.rs"], nothing, True, True),
+        ("new platform file", ["src/new_plat.rs"], _reader({"src/new_plat.rs": PLATFORM}), True, True),
+        ("new plain file", ["src/new_plain.rs"], _reader({"src/new_plain.rs": PLAIN}), False, True),
+        ("deleted unlisted file", ["src/gone.rs"], nothing, False, True),
+        ("unreadable file", ["src/x.rs"], _raises(PermissionError("denied")), True, True),
+        ("undecodable read error", ["tests/x.rs"], _raises(OSError("io")), True, True),
+        ("Cargo.toml", ["Cargo.toml"], nothing, True, True),
+        ("Cargo.lock", ["Cargo.lock"], nothing, True, True),
+        ("build.rs", ["build.rs"], nothing, True, True),
+        ("toolchain", ["rust-toolchain.toml"], nothing, True, True),
+        (".cargo", [".cargo/config.toml"], nothing, True, True),
+        ("workflow", [".github/workflows/ci.yml"], nothing, True, True),
+        ("classifier", ["scripts/ci_changes.py"], nothing, True, True),
+        ("runner", ["scripts/ci_rust_macos.py"], nothing, True, True),
+        (".config", [".config/nextest.toml"], nothing, True, True),
+        ("other scripts", ["scripts/ci_remote.py", "bin/nostromo-doctor", "tests/ci_policy/test_x.py"],
+         nothing, False, True),
+        ("swift and fixtures", ["macOS/Nostromo/X.swift", "iOS/Nostromo/X.swift", "Shared/NostromoKit/X.swift",
+                                "tests/fixtures/standup/x.json"], nothing, False, True),
+        ("README", ["README.md"], nothing, True, True),
+        ("unknown root", ["Makefile"], nothing, True, True),
+        ("unknown top-level directory", ["infra/x.tf"], nothing, True, True),
+        ("empty", [], nothing, True, True),
+        ("malformed", ["src/../x.rs"], nothing, True, True),
+        ("PR 690", ["docs/terminal.md", "src/ipc/orphans.rs", "tests/orphan_sweep.rs", "tests/run_orphan_sweep.rs"],
+         nothing, True, True),
+        ("PR 662 (Mac app and fixtures)", PR_662_PATHS, nothing, False, True),
+    ]
+    return rows
+
+
+class RsmacGateTableTests(unittest.TestCase):
+    def test_every_row_gets_the_expected_rsmac_and_code_verdicts(self):
+        for name, paths, read, rsmac, code in rsmac_gate_rows():
+            with self.subTest(row=name):
+                self.assertIs(rsmac_needed(paths, read), rsmac, "rsmac")
+                self.assertIs(code_needed(paths), code, "code")
+
+    def test_rsmac_implies_code_on_every_row(self):
+        for name, paths, _read, rsmac, code in rsmac_gate_rows():
+            with self.subTest(row=name):
+                self.assertTrue(code or not rsmac, "the table itself has rsmac without code")
+
+    def test_rsmac_implies_code_for_every_single_path_of_every_row(self):
+        for name, paths, read, _rsmac, _code in rsmac_gate_rows():
+            for path in paths:
+                with self.subTest(row=name, path=path):
+                    self.assertTrue(code_needed([path]) or not rsmac_needed([path], read))
+
+    def test_one_relevant_path_among_skippable_ones_turns_it_on(self):
+        skippable = ["docs/ci.md", "src/lib.rs", "macOS/Nostromo/X.swift", "tests/fixtures/a/b.json",
+                     "scripts/ci_remote.py", "tests/ci_policy/test_x.py"]
+        read = _reader({"src/lib.rs": PLAIN})
+        self.assertIs(rsmac_needed(skippable, read), False)
+        for needing in ("src/ipc/peer_verify.rs", "Cargo.lock", ".github/workflows/ci.yml", "README.md"):
+            with self.subTest(path=needing):
+                self.assertIs(rsmac_needed(skippable + [needing], read), True)
+                self.assertIs(rsmac_needed([needing] + skippable, read), True)
+
+    def test_every_listed_file_and_run_extra_turns_it_on_whatever_its_text(self):
+        for path in sorted(_mod()._RUST_PLATFORM_FILES) + sorted(_mod()._RUST_MACOS_RUN_EXTRA):
+            with self.subTest(path=path):
+                self.assertIs(rsmac_needed([path], _reader({path: PLAIN})), True)
+
+    def test_the_default_reader_reads_the_working_tree(self):
+        old = os.getcwd()
+        try:
+            os.chdir(REPO_ROOT)
+            self.assertIs(rsmac_needed(["src/ipc/mod.rs"]), False if not _has_cfg("src/ipc/mod.rs") else True)
+            self.assertIs(rsmac_needed(["src/this_file_does_not_exist.rs"]), False)
+        finally:
+            os.chdir(old)
+
+    def test_the_cli_prints_the_table_verdicts_on_the_sixth_line_for_rows_that_need_no_read(self):
+        for name, paths, _read, rsmac, _code in rsmac_gate_rows():
+            if name in ("new platform file", "new plain file", "unreadable file", "undecodable read error",
+                        "plain rust", "PR 664 without README.md and the listed file", "deleted unlisted file"):
+                continue  # these depend on the working tree, which the CLI reads
+            with self.subTest(row=name):
+                lines = run_cli(nul(*paths)).stdout.decode().splitlines()
+                self.assertEqual(lines[5], "rsmac=" + ("true" if rsmac else "false"))
+
+    def test_a_mutation_that_ignores_the_content_rule_is_caught(self):
+        mutated = lambda paths, read: _mod().rsmac_jobs_needed(  # noqa: E731
+            paths, lambda p: PLAIN if p == "src/new_plat.rs" else read(p))
+        row = [r for r in rsmac_gate_rows() if r[0] == "new platform file"][0]
+        self.assertIs(mutated(row[1], row[2]), False)
+        self.assertIsNot(mutated(row[1], row[2]), row[3])
+
+
+def _has_cfg(rel):
+    with open(os.path.join(REPO_ROOT, rel), encoding="utf-8") as f:
+        return _mod().has_platform_cfg(f.read())
+
+
+# ---------------------------------------------------------------------------
+# Drift guard, Rust side: every file with a target_os / target_vendor cfg (or gated by a parent's
+# cfg'd `mod`) must be in `_RUST_PLATFORM_FILES`.
+# ---------------------------------------------------------------------------
+_GATED_MOD_RE = re.compile(
+    r'((?:[ \t]*#\[[^\n]*\][ \t]*\n|[ \t]*\n)*)[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?mod[ \t]+(\w+)[ \t]*;'
+)
+_ATTR_RE = re.compile(r'#\[([^\n]*)\]')
+_PATH_ATTR_RE = re.compile(r'path\s*=\s*"([^"]*)"')
+
+
+def gated_module_files(rel, text, exists):
+    """Files of modules declared in `rel` after a `#[cfg(...target_os...)]`, resolved relative to
+    `rel` (honouring `#[path]`), and recursively their own submodules. `exists(path)` and the reader
+    are supplied by `_Tree`."""
+    return _Tree.gated_from(rel, text, exists)
+
+
+class _Tree:
+    """A source tree: a directory on disk or an in-memory {path: text}."""
+
+    def __init__(self, files=None, root=None):
+        self.files, self.root = files, root
+
+    def exists(self, rel):
+        return rel in self.files if self.files is not None else os.path.isfile(os.path.join(self.root, rel))
+
+    def read(self, rel):
+        if self.files is not None:
+            return self.files[rel]
+        with open(os.path.join(self.root, rel), encoding="utf-8", errors="replace") as f:
+            return f.read()
+
+    def rust_files(self):
+        if self.files is not None:
+            return sorted(p for p in self.files if p.endswith(".rs"))
+        out = []
+        for top in ("src", "tests"):
+            for dirpath, _dirs, names in os.walk(os.path.join(self.root, top)):
+                for n in names:
+                    if n.endswith(".rs"):
+                        out.append(os.path.relpath(os.path.join(dirpath, n), self.root).replace(os.sep, "/"))
+        if os.path.isfile(os.path.join(self.root, "build.rs")):
+            out.append("build.rs")
+        return sorted(out)
+
+    def gated_children(self, rel):
+        text = self.read(rel)
+        base = os.path.dirname(rel)
+        stem = os.path.splitext(os.path.basename(rel))[0]
+        # Children of src/a/b.rs live in src/a/b/; of src/a/mod.rs, lib.rs, main.rs in src/a/.
+        child_dir = base if stem in ("mod", "lib", "main") else (base + "/" + stem if base else stem)
+        found = []
+        for m in _GATED_MOD_RE.finditer(text):
+            attrs = _ATTR_RE.findall(m.group(1))
+            if not any(_mod().has_platform_cfg(a) and a.lstrip().startswith("cfg") for a in attrs):
+                continue
+            target = None
+            for a in attrs:
+                pm = _PATH_ATTR_RE.search(a)
+                if pm:
+                    target = os.path.normpath(os.path.join(base, pm.group(1))).replace(os.sep, "/")
+            if target is None:
+                name = m.group(2)
+                for cand in (child_dir + "/" + name + ".rs", child_dir + "/" + name + "/mod.rs"):
+                    if self.exists(cand):
+                        target = cand
+                        break
+            if target and self.exists(target):
+                found.append(target)
+        return found
+
+    def derived_platform_files(self):
+        derived = set()
+        for rel in self.rust_files():
+            if _mod().has_platform_cfg(self.read(rel)):
+                derived.add(rel)
+            stack = list(self.gated_children(rel))
+            while stack:
+                child = stack.pop()
+                if child in derived:
+                    continue
+                derived.add(child)
+                stack.extend(self._all_children(child))
+        return derived
+
+    def _all_children(self, rel):
+        """Every module file declared in `rel` (all `mod x;` lines): a gated module's whole subtree is gated."""
+        text = self.read(rel)
+        base = os.path.dirname(rel)
+        stem = os.path.splitext(os.path.basename(rel))[0]
+        child_dir = base if stem in ("mod", "lib", "main") else (base + "/" + stem if base else stem)
+        out = []
+        for m in _GATED_MOD_RE.finditer(text):
+            attrs = _ATTR_RE.findall(m.group(1))
+            target = None
+            for a in attrs:
+                pm = _PATH_ATTR_RE.search(a)
+                if pm:
+                    target = os.path.normpath(os.path.join(base, pm.group(1))).replace(os.sep, "/")
+            if target is None:
+                for cand in (child_dir + "/" + m.group(2) + ".rs", child_dir + "/" + m.group(2) + "/mod.rs"):
+                    if self.exists(cand):
+                        target = cand
+                        break
+            if target and self.exists(target):
+                out.append(target)
+        return out
+
+
+def missing_from_constant(tree, listed):
+    return sorted(tree.derived_platform_files() - set(listed))
+
+
+def fix_message(path):
+    return ('%s has a target_os cfg but is not in _RUST_PLATFORM_FILES (scripts/ci_changes.py); add "%s",'
+            % (path, path))
+
+
+class RustPlatformFileTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tree = _Tree(root=REPO_ROOT)
+        cls.derived = cls.tree.derived_platform_files()
+
+    def test_every_derived_platform_file_is_listed(self):
+        listed = _mod()._RUST_PLATFORM_FILES
+        missing = missing_from_constant(self.tree, listed)
+        self.assertEqual(missing, [], "\n".join(fix_message(p) for p in missing))
+
+    def test_stale_entries_are_informational_only(self):
+        stale = sorted(set(_mod()._RUST_PLATFORM_FILES) - self.derived)
+        if stale:
+            print("stale _RUST_PLATFORM_FILES entries (no platform cfg any more; harmless): %s" % ", ".join(stale))
+
+    def test_run_extras_exist_and_have_reasons(self):
+        for path, reason in _mod()._RUST_MACOS_RUN_EXTRA.items():
+            with self.subTest(path=path):
+                self.assertTrue(os.path.isfile(os.path.join(REPO_ROOT, path)), path)
+                self.assertTrue(reason.strip())
+
+    def test_no_listed_file_or_run_extra_reads_fixtures(self):
+        for path in sorted(set(_mod()._RUST_PLATFORM_FILES) | set(_mod()._RUST_MACOS_RUN_EXTRA)):
+            full = os.path.join(REPO_ROOT, path)
+            if not os.path.isfile(full):
+                continue
+            with self.subTest(path=path):
+                with open(full, encoding="utf-8", errors="replace") as f:
+                    self.assertNotIn(
+                        "tests/fixtures", f.read(),
+                        "%s reads tests/fixtures: make tests/fixtures/** relevant for rsmac (or narrower) "
+                        "in scripts/ci_changes.py" % path)
+
+    def test_the_derivation_finds_the_files_that_matter(self):
+        for path in ("src/ipc/orphans.rs", "src/ipc/peer_verify.rs", "tests/peer_code_identity_macos.rs",
+                     "src/data/keep_awake/macos.rs"):
+            self.assertIn(path, self.derived)
+
+
+class RustPlatformBitesTests(unittest.TestCase):
+    def test_a_new_unlisted_platform_file_fails_the_safety_test(self):
+        tree = _Tree(files={"src/a.rs": '#[cfg(target_os = "macos")]\nfn f() {}\n', "src/lib.rs": "mod a;\n"})
+        self.assertEqual(missing_from_constant(tree, ()), ["src/a.rs"])
+        self.assertIn('add "src/a.rs",', fix_message("src/a.rs"))
+        self.assertEqual(missing_from_constant(tree, ("src/a.rs",)), [])
+
+    def test_every_cfg_spelling_is_detected_and_unix_is_not(self):
+        has = _mod().has_platform_cfg
+        for text in ('if cfg!(target_os = "macos") {}',
+                     '#[cfg_attr(not(target_os = "macos"), allow(dead_code))]',
+                     '#![cfg(target_vendor = "apple")]',
+                     '#[cfg(not(target_os = "macos"))]',
+                     '#[cfg(any(target_os = "macos", target_os = "linux"))]',
+                     "[target.'cfg(target_os = \"macos\")'.dependencies]",
+                     '#[cfg(target_os="linux")]'):
+            with self.subTest(text=text):
+                self.assertTrue(has(text))
+        for text in ("#[cfg(unix)]", '#[cfg(target_family = "unix")]', "#[cfg(test)]", "fn target_os() {}"):
+            with self.subTest(text=text):
+                self.assertFalse(has(text))
+
+    def test_a_gated_mod_with_a_path_attribute_resolves_and_so_does_its_submodule(self):
+        files = {
+            "src/lib.rs": '#[cfg(target_os = "macos")]\n#[path = "plat/m.rs"]\nmod m;\n',
+            "src/plat/m.rs": "mod sub;\n",
+            "src/plat/m/sub.rs": "fn g() {}\n",
+            "src/other.rs": "fn h() {}\n",
+        }
+        derived = _Tree(files=files).derived_platform_files()
+        self.assertIn("src/lib.rs", derived)
+        self.assertIn("src/plat/m.rs", derived)
+        self.assertIn("src/plat/m/sub.rs", derived)
+        self.assertNotIn("src/other.rs", derived)
+
+    def test_a_gated_mod_without_a_path_resolves_to_name_rs_or_name_mod_rs(self):
+        files = {
+            "src/data/mod.rs": '#[cfg(target_os = "macos")]\npub mod macos;\n\n#[cfg(target_os = "macos")]\n#[allow(dead_code)]\npub(crate) mod deep;\n',
+            "src/data/macos.rs": "fn a() {}\n",
+            "src/data/deep/mod.rs": "fn b() {}\n",
+        }
+        derived = _Tree(files=files).derived_platform_files()
+        self.assertEqual(derived, {"src/data/mod.rs", "src/data/macos.rs", "src/data/deep/mod.rs"})
+
+    def test_an_ungated_mod_is_not_derived(self):
+        files = {"src/lib.rs": '#[cfg(unix)]\nmod u;\nmod plain;\n', "src/u.rs": "x\n", "src/plain.rs": "y\n"}
+        self.assertEqual(_Tree(files=files).derived_platform_files(), set())
+
+    def test_removing_the_gated_child_from_the_constant_fails_the_safety_test(self):
+        tree = _Tree(root=REPO_ROOT)
+        patched = set(_mod()._RUST_PLATFORM_FILES) - {"src/data/keep_awake/macos.rs"}
+        self.assertEqual(missing_from_constant(tree, patched), ["src/data/keep_awake/macos.rs"])
+
+
+# ---------------------------------------------------------------------------
 # CLI: stdin NUL-separated paths -> exactly five lines (`mac=`, `kit=`, `ios=`, `code=`, `pymac=`), exit 0.
 # ---------------------------------------------------------------------------
-ALL_TRUE = "mac=true\nkit=true\nios=true\ncode=true\npymac=true\n"
+ALL_TRUE = "mac=true\nkit=true\nios=true\ncode=true\npymac=true\nrsmac=true\n"
 
 
 class InternalErrorFailSafeTests(unittest.TestCase):
@@ -1585,23 +1939,29 @@ class InternalErrorFailSafeTests(unittest.TestCase):
         # The swift gate already said `false` for a docs-only change: the error must still turn it back.
         self.assertEqual(self.run_main_with_failing("code_jobs_needed"), (0, ALL_TRUE))
 
-    def test_an_error_in_the_pymac_gate_prints_all_five_true_not_a_half_answer(self):
+    def test_an_error_in_the_rsmac_gate_prints_all_six_true_not_a_half_answer(self):
+        self.assertEqual(self.run_main_with_failing("rsmac_jobs_needed"), (0, ALL_TRUE))
+
+    def test_an_error_in_the_pymac_gate_prints_all_six_true_not_a_half_answer(self):
         # Every other gate already said `false` for this docs-only change; the error must turn them all back.
         self.assertEqual(self.run_main_with_failing("pymac_jobs_needed"), (0, ALL_TRUE))
 
 
 class CliTests(unittest.TestCase):
-    def assert_cli(self, stdin_bytes, swift, code, pymac=None):
+    def assert_cli(self, stdin_bytes, swift, code, pymac=None, rsmac=None):
         """`swift` is one value for mac, kit and ios, or a (mac, kit, ios) tuple. `pymac` defaults to
         `code`'s value (pymac implies code, so only `code=true` rows need to say it is `false`)."""
         mac, kit, ios = swift if isinstance(swift, tuple) else (swift,) * 3
         pymac = code if pymac is None else pymac
         result = run_cli(stdin_bytes)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
-        self.assertEqual(
-            result.stdout,
-            ("mac=%s\nkit=%s\nios=%s\ncode=%s\npymac=%s\n" % (mac, kit, ios, code, pymac)).encode("ascii"),
-        )
+        lines = result.stdout.decode("ascii").splitlines()
+        self.assertEqual(lines[:5], ["mac=%s" % mac, "kit=%s" % kit, "ios=%s" % ios, "code=%s" % code, "pymac=%s" % pymac])
+        self.assertEqual(len(lines), 6, lines)
+        # The `rsmac` rows are in RsmacGateTableTests; here it must be present, and `true` where asked.
+        self.assertRegex(lines[5], r"^rsmac=(true|false)$")
+        if rsmac is not None:
+            self.assertEqual(lines[5], "rsmac=%s" % rsmac)
 
     def test_docs_only_input_prints_all_false(self):
         self.assert_cli(nul("docs/a.md"), "false", "false")
@@ -1662,12 +2022,12 @@ class CliTests(unittest.TestCase):
         # Undecodable bytes in a docs path are just a docs path: nothing odd about it.
         self.assert_cli(b"docs/\xff\xfe.md\0", "false", "false")
 
-    def test_output_is_exactly_five_lines_in_a_fixed_order(self):
+    def test_output_is_exactly_six_lines_in_a_fixed_order(self):
         for stdin_bytes in (nul("docs/a.md"), nul("src/lib.rs"), b"", nul("Makefile")):
             with self.subTest(stdin=stdin_bytes):
                 lines = run_cli(stdin_bytes).stdout.decode("ascii").splitlines()
-                self.assertEqual(len(lines), 5, lines)
-                for line, name in zip(lines, ("mac", "kit", "ios", "code", "pymac")):
+                self.assertEqual(len(lines), 6, lines)
+                for line, name in zip(lines, ("mac", "kit", "ios", "code", "pymac", "rsmac")):
                     self.assertRegex(line, r"^%s=(true|false)$" % name)
 
     def test_five_thousand_docs_paths_on_stdin(self):
