@@ -7,9 +7,7 @@
 // The macOS app additionally defines its own AppKit-coupled variants
 // in Models.swift; those shadow these types within the macOS module.
 import Foundation
-#if canImport(Hudson)
 import Hudson
-#endif
 import os
 
 /// Wire-decode complaints. Deliberately its own category: a lenient decoder
@@ -19,8 +17,6 @@ import os
 private let wireLog = Logger(subsystem: "com.hammer.nostromo", category: "wire")
 
 // MARK: - Pane tree (Hudson's)
-
-#if canImport(Hudson)
 
 /// Axis of a split node in a pane tree (Hudson's `Direction`).
 public typealias SplitDirection = Hudson.Direction
@@ -33,18 +29,6 @@ extension PaneTree {
     /// Hudson knows no pane by name, so this stays here.
     public static let replLeaf = PaneTree.leaf(paneId: "repl")
 }
-
-#else
-
-/// watchOS: Hudson is not linked there and the watch never draws panes. The `focus_layout` frame
-/// still has to decode, so its tree is an opaque payload that decodes anything and drops it.
-public struct PaneTree: Codable, Equatable {
-    public init() {}
-    public init(from decoder: Decoder) throws {}
-    public func encode(to encoder: Encoder) throws {}
-}
-
-#endif
 
 // MARK: - PrListItemModel
 

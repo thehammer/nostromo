@@ -1,8 +1,9 @@
 """NostromoKit builds for watchOS without forking the logic the watch shares with the phone.
 
 Source scan only (the watchOS compile itself is `make kit-build-watchos`). Three properties:
-  (a) Package.swift lists .watchOS and links every Hudson / A2UI product on iOS and macOS only;
-  (b) every Kit file importing Hudson or A2UI is guarded by a matching `#if canImport(...)`, either
+  (a) Package.swift lists .watchOS and links every HudsonSwiftUI / A2UI product on iOS and macOS only
+      (`Hudson` itself is Foundation-only and builds for watchOS, so it is linked everywhere);
+  (b) every Kit file importing HudsonSwiftUI or A2UI is guarded by a matching `#if canImport(...)`, either
       around the whole file or directly around the import;
   (c) no watchOS conditional appears inside the logic the watch must share exactly (Act/, Approvals/,
       Store/MergedQueue.swift, Store/TabBadges.swift, NeedsYou/), except the one existing
@@ -28,7 +29,7 @@ CONDITION = "condition: .when(platforms: [.iOS, .macOS])"
 SHARED_LOGIC = ["Act/", "Approvals/", "Store/MergedQueue.swift", "Store/TabBadges.swift", "NeedsYou/"]
 ALLOWED_WATCHOS = {"Act/DeviceActStore.swift": 1}  # the one pre-existing `!os(watchOS)` line
 
-HUDSON_MODULES = {"Hudson", "HudsonSwiftUI"}
+HUDSON_MODULES = {"HudsonSwiftUI"}
 A2UI_MODULES = {"A2UISwiftCore", "A2UISwiftUI", "BasicCatalog", "BasicCatalogSwiftUI", "A2UICore", "A2UIJSON"}
 
 IMPORT_RE = re.compile(r"^import (\w+)\s*$")
@@ -41,7 +42,7 @@ def package_violations(text):
         out.append("Package.swift has no .watchOS platform")
     for line in text.splitlines():
         m = re.search(r'\.product\(name: "(\w+)", package: "(hudson|A2UI)"', line)
-        if m and CONDITION not in line:
+        if m and m.group(1) != "Hudson" and CONDITION not in line:
             out.append(f"{m.group(1)} is not limited to iOS and macOS")
     if 'package: "hudson"' not in text:
         out.append("no hudson product found (the scan is not reading the right file)")
@@ -50,7 +51,7 @@ def package_violations(text):
 
 def _guard_for(module):
     if module in HUDSON_MODULES:
-        return "Hudson"
+        return "HudsonSwiftUI"
     if module in A2UI_MODULES:
         return "A2UISwiftUI"
     return None
@@ -131,7 +132,8 @@ class KitWatchosPolicyTests(unittest.TestCase):
 class BitesTests(unittest.TestCase):
     PKG_OK = (
         ".watchOS(.v10),\n"
-        '.product(name: "Hudson", package: "hudson", ' + CONDITION + "),\n"
+        '.product(name: "Hudson", package: "hudson"),\n'
+        '.product(name: "HudsonSwiftUI", package: "hudson", ' + CONDITION + "),\n"
         '.product(name: "A2UISwiftUI", package: "A2UI", ' + CONDITION + "),\n"
     )
 
@@ -144,24 +146,28 @@ class BitesTests(unittest.TestCase):
     def test_package_check_bites_on_unconditional_product(self):
         bad = self.PKG_OK.replace(", " + CONDITION, "", 1)
         self.assertTrue(package_violations(bad))
+        self.assertTrue(package_violations(self.PKG_OK.replace('"A2UISwiftUI", package: "A2UI", ' + CONDITION, '"A2UISwiftUI", package: "A2UI"')))
 
     def test_import_guard_accepts_whole_file_guard(self):
-        src = "// header\n#if canImport(Hudson)\n\nimport Foundation\nimport Hudson\n\nlet x = 1\n\n#endif\n"
+        src = "// header\n#if canImport(HudsonSwiftUI)\n\nimport Foundation\nimport HudsonSwiftUI\n\nlet x = 1\n\n#endif\n"
         self.assertEqual(import_guard_violations(src), [])
 
     def test_import_guard_accepts_import_level_guard(self):
-        src = "import Foundation\n#if canImport(Hudson)\nimport Hudson\n#endif\nlet x = 1\n"
+        src = "import Foundation\n#if canImport(HudsonSwiftUI)\nimport HudsonSwiftUI\n#endif\nlet x = 1\n"
         self.assertEqual(import_guard_violations(src), [])
 
+    def test_import_guard_does_not_ask_for_a_guard_on_core_hudson(self):
+        self.assertEqual(import_guard_violations("import Foundation\nimport Hudson\nlet x = 1\n"), [])
+
     def test_import_guard_bites_on_unguarded_import(self):
-        self.assertTrue(import_guard_violations("import Foundation\nimport Hudson\nlet x = 1\n"))
+        self.assertTrue(import_guard_violations("import Foundation\nimport HudsonSwiftUI\nlet x = 1\n"))
 
     def test_import_guard_bites_on_wrong_module_guard(self):
-        src = "#if canImport(Hudson)\nimport Foundation\nimport A2UISwiftUI\n#endif\n"
+        src = "#if canImport(HudsonSwiftUI)\nimport Foundation\nimport A2UISwiftUI\n#endif\n"
         self.assertTrue(import_guard_violations(src))
 
     def test_import_guard_bites_when_guard_does_not_cover_the_file(self):
-        src = "#if canImport(Hudson)\nimport Hudson\n#endif\nimport A2UICore\nlet x = 1\n"
+        src = "#if canImport(HudsonSwiftUI)\nimport HudsonSwiftUI\n#endif\nimport A2UICore\nlet x = 1\n"
         self.assertTrue(import_guard_violations(src))
 
     def test_shared_logic_check_bites_on_watchos_conditional(self):

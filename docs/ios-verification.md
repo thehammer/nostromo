@@ -143,10 +143,10 @@ Simulator; derived data goes to scratch and is removed). The watch app reuses th
 signing and stores, so the logic the watch shares with the phone (`Act/`, `Approvals/`, `Store/MergedQueue`,
 `Store/TabBadges`, `NeedsYou/`) carries no `os(watchOS)` conditional, and a policy test enforces that
 (`tests/ios_policy/test_kit_watchos_policy.py`). What does not build there is phone/Mac display code:
-Hudson and A2UI are linked on iOS and macOS only (`Package.swift` conditions), and the files that import
-them (`DescribedInterface/`, `Layout/LayoutPlan`, `SplitDecisions`, `TabPlan`) are guarded whole with
-`#if canImport(...)`. `PaneTree` has an opaque decode-and-drop stand-in on watchOS, because the watch never
-draws panes. Watch logic lives in Kit and is tested by `swift test` on macOS (`make kit-test`); only the
+HudsonSwiftUI and A2UI are linked on iOS and macOS only (`Package.swift` conditions), and the files that
+import them (`DescribedInterface/`) are guarded whole with `#if canImport(...)`. Hudson's core is
+Foundation-only and builds for watchOS, so `PaneTree`, `LayoutPlan` and the layout types need no guard or
+stand-in there. Watch logic lives in Kit and is tested by `swift test` on macOS (`make kit-test`); only the
 watch app's views need a watch build.
 
 ## L4 — does the thing actually run (macOS)
