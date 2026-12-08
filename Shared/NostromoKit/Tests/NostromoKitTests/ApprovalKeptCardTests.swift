@@ -279,6 +279,8 @@ final class ApprovalKeptCardTests: XCTestCase {
         rig.actions.handle(try allowedResult(rig))
         XCTAssertTrue(rig.actions.keepsCard(cardId: "a"), "answered")
         XCTAssertFalse(rig.actions.keepsCard(cardId: "b"), "another card is not kept")
+        // a's stall ended, so b is now the current card.
+        try await deliverStall(rig, id: "a", state: "approved")
 
         // Answered elsewhere, refused: not kept.
         rig.act.authenticator.mode = .succeed
