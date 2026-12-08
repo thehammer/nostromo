@@ -1290,11 +1290,13 @@ async fn quiet_hours_hold_an_approval_and_the_morning_summary_counts_it() {
     let mut rig = Rig::new().await;
     rig.eligible_device("dev-1", &token_a());
     // Quiet from 09:00 to 10:05 UTC: the scenario's 10:00 is inside it.
-    let mut prefs = PushPrefs::default();
-    prefs.quiet = QuietHours {
-        start: "09:00".into(),
-        end: "10:05".into(),
-        enabled: true,
+    let prefs = PushPrefs {
+        quiet: QuietHours {
+            start: "09:00".into(),
+            end: "10:05".into(),
+            enabled: true,
+        },
+        ..PushPrefs::default()
     };
     rig.set_prefs("dev-1", prefs);
     rig.begin().await;

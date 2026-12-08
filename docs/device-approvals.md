@@ -215,6 +215,54 @@ When a device answers, the Mac card resolves in place to "Allowed from <device> 
 the Approvals log's Outcome column names the device. Any other outcome with a device name drops the name. A Mac
 click that loses the race reads "Already allowed from <device>" / "Already denied from <device>".
 
+## Push
+
+Slice 2 (daemon part): the primary's push engine (`src/push/`, see [prds/push-relay.md](prds/push-relay.md),
+"Approval request") notifies a phone when a request it could answer is waiting, so it need not have the app open.
+
+* **When (D1).** Only for a **satellite** session whose focus-level gate is open (steps 1, 2 and 4 to 6 above:
+  personal, the switch on, attachable, the per-focus switch on, not network-steered) with a request held, and only
+  to a device for which step 3 holds on the primary: it holds Act now and the host's last acceptance report accepts
+  it (the router's own card rule, `HubApprovalEligibility` in `src/ipc/device_hub.rs`), and the host publishes the
+  session under its real tag right now. A request no device could answer (switch off, kept, protected, work host,
+  not accepted, a session on the primary) pushes nothing: it stays red on the Mac and a "Needs you" row in the
+  Queue. A Deny-only request pushes the same (D3): the engine never learns which requests are Deny-only.
+* **What it says (D2).** `Approval · <host>[ · <repo>]` / `<Agent> is waiting for your approval[ · <n> requests]`
+  (`<n>` ≥ 2, the count when sent); withdrawn in place, silently, as `<Agent> no longer needs you`. The agent is the
+  fixed set (else *A session*); the repository only under the personal-host, non-work-owner rule. No tool, tool
+  kind, command, path, working directory, card id, stall id, nonce, digest or tag can be expressed
+  (`vocab::conforms`).
+* **The facts on the uplink copy.** A personal satellite's uplink stamps four optional fields on its copy of
+  `approval_pending` after the forwarder shaped it: `devices_may_answer` (`focus_approvals_open` is open and the
+  count is above zero; the **same** function `device_approval_gate` calls, so there is one rule), and, only with it,
+  `agent_class`, `repo`, `repo_owner` (the focus's `origin` remote, read locally). The Mac's own broadcast is
+  unchanged. The value follows the gate without a new request: every held count is judged again every 3 s
+  (`APPROVAL_RECHECK`) and re-sent when its facts change; a reconnect replays it as the gate is now; a session that
+  was kept or marked while a request was held is told `count: 0` once it may be published again. A work satellite
+  never stamps them (its metadata copy is rebuilt field by field).
+* **Who strips them.** The primary's ingest check refuses an `approval_pending` whose facts are inconsistent (a fact
+  without `devices_may_answer`, `devices_may_answer` with nothing held, a repository or owner out of shape) from any
+  host, drops them from a work host's frame, and keeps them only for a personal host. `peer::outbound` removes them
+  for **every** peer trust, so no phone or Mac is ever sent them; only the in-process push engine, which reads the
+  broadcast channel, sees them.
+* **Eligibility per device.** One item per session. It is pushed, listed in `push_waiting` and counted in the badge
+  only for a device that registered `capabilities.approvals` (an older phone cannot decode the kind), has the
+  "Approvals" kind switch on (D6, default on) and passes the eligibility above. One filter feeds all three, so they
+  always agree.
+* **Timing (D4).** Due 30 s after the session's first held request (`[push] approval_grace_secs`); answered at the Mac
+  in that time, nothing is sent. Time-sensitive, priority 10, expiring 15 min after sending (`APPROVAL_TIMEOUT`).
+  Never coalesced, never counted toward a burst; held by quiet hours and counted in the Summaries. Nothing is sent to
+  a device attached to the session with cards (its end corrects only the badge). A re-ask within 2 min of the
+  session's last audible alert is passive. The collapse id stays the session's for 10 min after its item ends, so a
+  re-ask replaces its own notification. `mutable_content` is always false: the extension never runs for it. Already
+  waiting when the engine first heard from the host (10 s, a restart or a reconnect): counted, not pushed (D8).
+* **The tag in `push_detail`.** `push_detail` for an approval item never carries text; it carries the session's
+  `tag` only to a device that may answer it, so the phone's app can open that chat after a tap. The tag never goes to
+  the relay or into a log line at INFO or above.
+* **What never leaves.** Request text, tool, command, path, cwd, card, stall, nonce, digest: none reaches a relay
+  body, the sent log, the devices file, `push_waiting`, `push_detail` or a phone's frames
+  (`tests/push_approval_privacy.rs`).
+
 ## Threat notes
 
 * The phone to primary hop is plain `ws://` with a bearer token (D8). A party that can read LAN traffic can read a

@@ -624,7 +624,7 @@ async fn nothing_a_request_says_or_a_card_holds_reaches_the_relay_the_state_file
         for frame in frames_of_type(frames, "push_detail") {
             if frame["waiting"] == true {
                 assert!(
-                    frame.get("text").map_or(true, Value::is_null),
+                    frame.get("text").is_none_or(Value::is_null),
                     "a push_detail to {who} carries text: {frame}"
                 );
             }
@@ -668,7 +668,7 @@ async fn a_phones_approval_pending_frames_carry_no_push_facts_and_no_request_tex
                     "{who}'s approval_pending carries {field}: {frame}"
                 );
             }
-            for what in o.holds(&frame.to_string()) {
+            if let Some(what) = o.holds(&frame.to_string()).first() {
                 panic!("{who}'s approval_pending holds {what}: {frame}");
             }
         }
@@ -683,7 +683,7 @@ fn log_events(logs: &str) -> Vec<(String, String, &str)> {
     let mut current = ("TRACE".to_string(), String::new());
     let mut out = Vec::new();
     for line in logs.lines() {
-        let mut words = line.trim_start().split_whitespace();
+        let mut words = line.split_whitespace();
         if let Some(level) = words.next() {
             if ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"].contains(&level) {
                 let target = words.next().unwrap_or("").trim_end_matches(':');
