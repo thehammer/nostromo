@@ -3,6 +3,8 @@
 // `KeyValueRow` of the instruments catalog: a key and a value as plain text, drawn verbatim (no
 // markdown, links or images), the way a pane has always drawn a JSON snapshot.
 
+#if canImport(A2UISwiftUI)
+
 import A2UICore
 import A2UIJSON
 import A2UISwiftUI
@@ -111,3 +113,5 @@ struct KeyValueRow: View {
         .accessibilityElement(children: .combine)
     }
 }
+
+#endif
