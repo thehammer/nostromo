@@ -2067,3 +2067,27 @@ async fn while_the_host_republishes_its_tags_the_item_waits_and_the_tag_is_not_g
     assert_eq!(rig.detail("dev-1", &item_ref).tag, Some(tag(1)));
     assert_eq!(rig.posts().await.len(), 1);
 }
+
+#[tokio::test]
+async fn a_host_that_settles_after_the_withdrawal_does_not_re_alert_the_same_request() {
+    // The host stays connected but unsettled past the 10-minute limit: the notification is
+    // withdrawn once. When it settles with the very request still held (same start), the
+    // device is not told again: the request re-enters the badge silently.
+    let mut rig = alerted().await;
+    rig.elig.uplink_drops(PERSONAL);
+    rig.engine
+        .ingest(hosts_frame(&[WORK, PERSONAL], at(100)), at(100));
+    for t in [100, 701, 900] {
+        rig.step(at(t)).await;
+    }
+    assert_eq!(rig.posts().await.len(), 2, "alert and one withdrawal");
+    assert_eq!(rig.waiting("dev-1").1, 0);
+    rig.elig.uplink_settles(PERSONAL);
+    for t in [901, 960, 1500] {
+        rig.step(at(t)).await;
+    }
+    let posts = rig.posts().await;
+    assert_eq!(posts.len(), 2, "{posts:#?}");
+    assert_eq!(audible(&posts), 1);
+    assert_eq!(rig.waiting("dev-1").1, 1, "counted again, silently");
+}
