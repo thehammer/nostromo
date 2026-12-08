@@ -429,12 +429,18 @@ impl Server {
     /// `false` when there is no registry or `[push]` does not configure a relay.
     /// Call after [`Server::bind_ws`].
     pub fn start_push(&self, config: crate::push::ConfigSource, local_host: String) -> bool {
-        let Some(registry) = self.hub.get().map(|h| Arc::clone(h.registry())) else {
+        let Some(hub) = self.hub.get().cloned() else {
             return false;
         };
+        let registry = Arc::clone(hub.registry());
         let Some(engine) = crate::push::PushEngine::new(config, local_host, Some(registry)) else {
             return false;
         };
+        // An approval is pushed to exactly the devices the router would deliver
+        // its card to (device approvals slice 2).
+        engine.set_approval_eligibility(Arc::new(super::device_hub::HubApprovalEligibility(
+            Arc::downgrade(&hub),
+        )));
         let retained = Arc::clone(&self.retained);
         let source: crate::push::RetainedSource =
             Arc::new(move || retained.lock().unwrap().values().cloned().collect());
@@ -720,6 +726,15 @@ impl LocalDispatch {
 
     fn broker(&self) -> Option<ApprovalBroker> {
         self.session_mgr.lock().unwrap().approvals().cloned()
+    }
+
+    /// The asking agent of `tag` from the fixed set, and its project path (read
+    /// locally, never sent): see `SessionManager::decision_focus_facts`.
+    pub(super) fn decision_focus_facts(
+        &self,
+        tag: &str,
+    ) -> (crate::push::wire::AgentClass, Option<String>) {
+        self.session_mgr.lock().unwrap().decision_focus_facts(tag)
     }
 
     /// The daemon's focus registry: which tag belongs to which project.

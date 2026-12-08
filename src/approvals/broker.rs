@@ -2610,6 +2610,10 @@ impl Inner {
                 tag: pending.ident.tag.clone(),
                 count: held_after,
                 host: None,
+                devices_may_answer: false,
+                agent_class: None,
+                repo: None,
+                repo_owner: None,
             });
         }
         Ok(Some(Finished {
@@ -3519,6 +3523,10 @@ impl Inner {
             tag,
             count,
             host: None,
+            devices_may_answer: false,
+            agent_class: None,
+            repo: None,
+            repo_owner: None,
         });
         if self.grace_epoch.load(Ordering::SeqCst) != epoch_at_check {
             // The presenter set changed while this request was being prepared:

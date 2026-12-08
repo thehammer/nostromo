@@ -1,0 +1,66 @@
+{
+  "push_status": {
+    "host_classes": {
+      "sendai": "personal"
+    },
+    "prefs": {
+      "evening_summary": "17:30",
+      "kinds": {
+        "approval": false,
+        "decision": true,
+        "mother": true,
+        "review": true
+      },
+      "quiet": {
+        "enabled": true,
+        "end": "07:00",
+        "start": "22:00"
+      },
+      "tz": "UTC"
+    },
+    "type": "push_status",
+    "work_owners": [
+      "Carefeed"
+    ]
+  },
+  "push_waiting": {
+    "badge": 1,
+    "items": [
+      {
+        "host": "sendai",
+        "item_ref": "0123456789abcdef",
+        "kind": "approval"
+      }
+    ],
+    "type": "push_waiting"
+  },
+  "register_push": {
+    "apns_token": "abababababababababababababababababababababababababababababababab",
+    "capabilities": {
+      "approvals": true,
+      "nse": true,
+      "nse_withdraw": false
+    },
+    "environment": "production",
+    "type": "register_push",
+    "tz": "America/Chicago"
+  },
+  "set_push_prefs": {
+    "prefs": {
+      "evening_summary": "17:30",
+      "kinds": {
+        "approval": false,
+        "decision": true,
+        "mother": true,
+        "review": true
+      },
+      "quiet": {
+        "enabled": true,
+        "end": "07:00",
+        "start": "22:00"
+      },
+      "tz": "UTC"
+    },
+    "type": "set_push_prefs"
+  }
+}

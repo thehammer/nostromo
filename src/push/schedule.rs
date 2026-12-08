@@ -3,9 +3,11 @@
 //! run on a fabricated timeline.
 //!
 //! One notification per item over its lifetime; a grace delay for Mother and
-//! review items; a decision's own timing (S7a); burst coalescing with exact
-//! lookahead (S2); per-device quiet hours; the morning and evening summaries;
-//! per-kind switches; and withdrawal when an item leaves the waiting set.
+//! review items; a decision's own timing (S7a); an approval's own grace, its
+//! silence while the device is attached with cards and its quiet re-ask (device
+//! approvals slice 2); burst coalescing with exact lookahead (S2); per-device
+//! quiet hours; the morning and evening summaries; per-kind switches; and
+//! withdrawal when an item leaves the waiting set.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,6 +22,9 @@ use crate::push::wire::{Presence, PushOutcome, PushPrefs, QuietHours};
 pub const BURST_THRESHOLD: usize = 4;
 /// A daily summary later than this after its time is skipped (the daemon slept).
 const SUMMARY_LATE_LIMIT: Duration = Duration::minutes(10);
+/// A session that asks again this soon after its last audible approval alert to
+/// a device is told silently (passive), in place.
+pub const APPROVAL_REASK_QUIET: Duration = Duration::seconds(120);
 
 #[derive(Debug, Clone, Copy)]
 pub struct ScheduleCfg {
@@ -27,6 +32,9 @@ pub struct ScheduleCfg {
     pub grace: Duration,
     /// A decision waits this long when the Mac is in use.
     pub decision_grace: Duration,
+    /// A session's held approval requests wait this long (answered at the Mac
+    /// in that time, nothing is sent).
+    pub approval_grace: Duration,
 }
 
 impl Default for ScheduleCfg {
@@ -34,6 +42,7 @@ impl Default for ScheduleCfg {
         Self {
             grace: Duration::seconds(120),
             decision_grace: Duration::seconds(30),
+            approval_grace: Duration::seconds(30),
         }
     }
 }
@@ -50,6 +59,13 @@ pub enum SummaryReason {
 pub enum Effect {
     /// Send this item's own notification.
     Alert(Waiting),
+    /// Send this approval item's notification silently (passive): its session
+    /// had an audible one less than [`APPROVAL_REASK_QUIET`] ago.
+    PassiveAlert(Waiting),
+    /// This approval item came due while the device is attached to its session
+    /// with cards: nothing is sent; it counts in the badge, and its end corrects
+    /// only the badge.
+    Suppressed(Waiting),
     /// Send a Summary of everything waiting. For a burst, `covered` are the
     /// items it replaces (each is logged as coalesced); empty otherwise.
     Summary {
@@ -94,7 +110,8 @@ impl Tracked {
     }
 
     /// When the item is due: a decision at once if its Mac is away, else after
-    /// the decision grace; anything else after the grace delay.
+    /// the decision grace; an approval after the approval grace; anything else
+    /// after the grace delay.
     fn due_at(&self, cfg: &ScheduleCfg) -> DateTime<Utc> {
         match &self.item.detail {
             Detail::Decision { presence, .. } => {
@@ -104,12 +121,18 @@ impl Tracked {
                     self.start() + cfg.decision_grace
                 }
             }
+            Detail::Approval { .. } => self.start() + cfg.approval_grace,
             _ => self.start() + cfg.grace,
         }
     }
 
-    fn is_decision(&self) -> bool {
-        matches!(self.item.detail, Detail::Decision { .. })
+    /// A decision or an approval keeps its own timing: never coalesced into a
+    /// Summary and never counted toward a burst.
+    fn own_timing(&self) -> bool {
+        matches!(
+            self.item.detail,
+            Detail::Decision { .. } | Detail::Approval { .. }
+        )
     }
 }
 
@@ -119,6 +142,8 @@ pub struct DeviceSchedule {
     items: BTreeMap<ItemKey, Tracked>,
     last_morning: Option<NaiveDate>,
     last_evening: Option<NaiveDate>,
+    /// When each session last had an audible approval alert on this device.
+    last_audible: BTreeMap<ItemKey, DateTime<Utc>>,
 }
 
 impl DeviceSchedule {
@@ -139,7 +164,24 @@ impl DeviceSchedule {
         cfg: &ScheduleCfg,
         baseline: bool,
     ) -> Vec<Effect> {
+        self.step_with(now, waiting, prefs, cfg, baseline, &|_| false)
+    }
+
+    /// [`Self::step`], where `attached(item)` says whether the device is
+    /// attached to an approval item's session with cards when it comes due (it
+    /// is then [`Effect::Suppressed`]).
+    pub fn step_with(
+        &mut self,
+        now: DateTime<Utc>,
+        waiting: &[Waiting],
+        prefs: &PushPrefs,
+        cfg: &ScheduleCfg,
+        baseline: bool,
+        attached: &dyn Fn(&Waiting) -> bool,
+    ) -> Vec<Effect> {
         let mut fx = Vec::new();
+        self.last_audible
+            .retain(|_, at| now - *at < APPROVAL_REASK_QUIET);
         let live: Vec<&Waiting> = waiting.iter().filter(|w| !expired(w, now)).collect();
         let present: BTreeSet<&ItemKey> = live.iter().map(|w| &w.key).collect();
 
@@ -219,12 +261,13 @@ impl DeviceSchedule {
                 }
             }
         } else {
-            let (decisions, grace_due): (Vec<ItemKey>, Vec<ItemKey>) = due
+            let (own, grace_due): (Vec<ItemKey>, Vec<ItemKey>) = due
                 .into_iter()
-                .partition(|k| self.items.get(k).is_some_and(Tracked::is_decision));
-            // A decision is never coalesced and never counts toward a burst.
-            for key in decisions {
-                self.notify(&key, &mut fx);
+                .partition(|k| self.items.get(k).is_some_and(Tracked::own_timing));
+            // A decision or an approval is never coalesced and never counts
+            // toward a burst.
+            for key in own {
+                self.notify_own(&key, now, attached, &mut fx);
             }
             if !grace_due.is_empty() {
                 // Exact lookahead: the grace items still pending that come due
@@ -236,7 +279,7 @@ impl DeviceSchedule {
                         !grace_due.contains(k)
                             && t.status == Status::Pending
                             && enabled(t)
-                            && !t.is_decision()
+                            && !t.own_timing()
                             && t.due_at(cfg) > now
                             && t.due_at(cfg) < now + cfg.grace
                     })
@@ -297,6 +340,39 @@ impl DeviceSchedule {
     fn notify(&mut self, key: &ItemKey, fx: &mut Vec<Effect>) {
         if let Some(t) = self.items.get_mut(key) {
             t.status = Status::Notified;
+            fx.push(Effect::Alert(t.item.clone()));
+        }
+    }
+
+    /// A decision's or an approval's own notification. An approval sends
+    /// nothing to a device attached to its session with cards, and is silent
+    /// when its session had an audible alert less than
+    /// [`APPROVAL_REASK_QUIET`] ago (a silent one does not restart that).
+    fn notify_own(
+        &mut self,
+        key: &ItemKey,
+        now: DateTime<Utc>,
+        attached: &dyn Fn(&Waiting) -> bool,
+        fx: &mut Vec<Effect>,
+    ) {
+        let Some(t) = self.items.get_mut(key) else {
+            return;
+        };
+        if !matches!(t.item.detail, Detail::Approval { .. }) {
+            t.status = Status::Notified;
+            fx.push(Effect::Alert(t.item.clone()));
+            return;
+        }
+        if attached(&t.item) {
+            t.status = Status::Counted;
+            fx.push(Effect::Suppressed(t.item.clone()));
+            return;
+        }
+        t.status = Status::Notified;
+        if self.last_audible.contains_key(key) {
+            fx.push(Effect::PassiveAlert(t.item.clone()));
+        } else {
+            self.last_audible.insert(key.clone(), now);
             fx.push(Effect::Alert(t.item.clone()));
         }
     }

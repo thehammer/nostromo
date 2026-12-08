@@ -274,6 +274,10 @@ async fn sensitive_and_administrative_frames_never_reach_the_primary_and_ordinar
         tag: "fred".into(),
         count: 9,
         host: None,
+        devices_may_answer: false,
+        agent_class: None,
+        repo: None,
+        repo_owner: None,
     });
     sat.server.broadcast(ServerMsg::Hosts { hosts: vec![] });
     sat.server.broadcast(ServerMsg::DeviceAdminLevel {
@@ -284,6 +288,10 @@ async fn sensitive_and_administrative_frames_never_reach_the_primary_and_ordinar
         tag: "cody-x".into(),
         count: 2,
         host: None,
+        devices_may_answer: false,
+        agent_class: None,
+        repo: None,
+        repo_owner: None,
     });
     let m = watcher
         .next_matching("the ordinary count", |m| {
@@ -291,7 +299,9 @@ async fn sensitive_and_administrative_frames_never_reach_the_primary_and_ordinar
         })
         .await;
     match m {
-        ServerMsg::ApprovalPending { tag, count, host } => {
+        ServerMsg::ApprovalPending {
+            tag, count, host, ..
+        } => {
             assert_eq!(
                 (tag.as_str(), count, host.as_deref()),
                 ("cody-x", 2, Some("sat"))
@@ -1260,6 +1270,10 @@ async fn a_tag_the_daemons_live_sensitive_set_holds_never_leaves_through_the_rea
             tag: tag.into(),
             count,
             host: None,
+            devices_may_answer: false,
+            agent_class: None,
+            repo: None,
+            repo_owner: None,
         });
     }
     let m = watcher

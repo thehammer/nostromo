@@ -36,8 +36,7 @@ pub fn parse_github_url(url: &str) -> Option<Remote> {
     let mut parts = rest.split('/');
     let owner = parts.next()?;
     let repo = parts.next()?.trim_end_matches(".git");
-    let owner_ok = (1..=39).contains(&owner.len())
-        && owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    let owner_ok = valid_owner(owner);
     let repo_ok = (1..=100).contains(&repo.len())
         && repo
             .chars()
@@ -46,6 +45,11 @@ pub fn parse_github_url(url: &str) -> Option<Remote> {
         owner: owner.to_string(),
         repo: repo.to_string(),
     })
+}
+
+/// Does `owner` have the shape of a GitHub owner (1 to 39 letters, digits or `-`)?
+pub fn valid_owner(owner: &str) -> bool {
+    (1..=39).contains(&owner.len()) && owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 /// The `origin` remote of the repository at `path`, read locally with

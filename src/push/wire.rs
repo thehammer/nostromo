@@ -20,7 +20,7 @@ pub enum Presence {
 
 /// The asking agent mapped to a fixed set on the originating daemon, so a raw
 /// agent or session name never leaves it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentClass {
     Mother,
@@ -29,6 +29,7 @@ pub enum AgentClass {
     Teri,
     Claudia,
     /// Also what a class this build does not know decodes to.
+    #[default]
     #[serde(other)]
     Other,
 }
@@ -55,6 +56,9 @@ pub enum PushKind {
     Mother,
     Decision,
     Review,
+    /// A tool-permission request a paired device may answer (device approvals
+    /// slice 2). Only a device that registered `capabilities.approvals` gets one.
+    Approval,
 }
 
 impl PushKind {
@@ -64,6 +68,7 @@ impl PushKind {
             Self::Mother => "mother",
             Self::Decision => "decision",
             Self::Review => "review",
+            Self::Approval => "approval",
         }
     }
 }
@@ -98,6 +103,10 @@ pub struct PushCapabilities {
     /// withdrawn item's notification (needs Apple's filtering entitlement).
     #[serde(default)]
     pub nse_withdraw: bool,
+    /// Device approvals slice 2: the build decodes the `approval` kind. A device
+    /// without it is never sent, listed or counted an approval item.
+    #[serde(default)]
+    pub approvals: bool,
 }
 
 /// `HH:MM` quiet hours in the phone's local time.
@@ -130,6 +139,9 @@ pub struct PushKinds {
     pub decision: bool,
     #[serde(default = "default_true")]
     pub review: bool,
+    /// Approval requests a device may answer (device approvals slice 2).
+    #[serde(default = "default_true")]
+    pub approval: bool,
 }
 
 impl Default for PushKinds {
@@ -138,6 +150,7 @@ impl Default for PushKinds {
             mother: true,
             decision: true,
             review: true,
+            approval: true,
         }
     }
 }
@@ -148,6 +161,7 @@ impl PushKinds {
             PushKind::Mother => self.mother,
             PushKind::Decision => self.decision,
             PushKind::Review => self.review,
+            PushKind::Approval => self.approval,
         }
     }
 }
@@ -211,6 +225,8 @@ pub struct PushSentEntry {
 }
 
 /// One item waiting on the operator, as the reconcile-on-open answer lists it.
+/// An approval item is listed only to a device that registered
+/// `capabilities.approvals` (an older phone cannot decode the kind).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushWaitingItem {
     pub item_ref: String,
@@ -325,6 +341,7 @@ mod tests {
             mother: false,
             decision: true,
             review: true,
+            approval: true,
         };
         assert!(!off.enabled(PushKind::Mother));
         assert!(off.enabled(PushKind::Decision) && off.enabled(PushKind::Review));
@@ -332,8 +349,11 @@ mod tests {
             mother: false,
             decision: false,
             review: true,
+            approval: false,
         };
         assert!(only_review.enabled(PushKind::Review));
         assert!(!only_review.enabled(PushKind::Decision) && !only_review.enabled(PushKind::Mother));
+        assert!(!only_review.enabled(PushKind::Approval));
+        assert!(off.enabled(PushKind::Approval));
     }
 }

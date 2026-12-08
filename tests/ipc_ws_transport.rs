@@ -548,11 +548,19 @@ async fn a_paired_device_receives_mother_jobs_and_approval_counts_for_ordinary_f
         tag: "fred".into(),
         count: 9,
         host: None,
+        devices_may_answer: false,
+        agent_class: None,
+        repo: None,
+        repo_owner: None,
     });
     rig.server.broadcast(ServerMsg::ApprovalPending {
         tag: "cody-x".into(),
         count: 2,
         host: None,
+        devices_may_answer: false,
+        agent_class: None,
+        repo: None,
+        repo_owner: None,
     });
 
     ws.next_matching(

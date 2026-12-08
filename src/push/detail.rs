@@ -212,7 +212,9 @@ impl ItemText {
 /// The owner of the item's repository, as the item carries it.
 pub fn owner_of(item: &Waiting) -> Option<&str> {
     match &item.detail {
-        Detail::Mother { owner, .. } | Detail::Decision { owner, .. } => owner.as_deref(),
+        Detail::Mother { owner, .. }
+        | Detail::Decision { owner, .. }
+        | Detail::Approval { owner, .. } => owner.as_deref(),
         Detail::Review { owner, .. } => owner.as_deref(),
         Detail::Attention => None,
     }
@@ -226,6 +228,11 @@ pub fn text_for(
     cfg: &PushConfig,
     sensitive: &SensitiveTags,
 ) -> Option<String> {
+    // An approval request's text (a command, a path) never leaves its Mac by
+    // this path: no text is kept for one, and none is returned.
+    if matches!(item.detail, Detail::Approval { .. }) {
+        return None;
+    }
     let text = text?;
     if !text.shareable(&PhiScope::new(cfg.resolved_phi_repos()), sensitive) {
         return None;

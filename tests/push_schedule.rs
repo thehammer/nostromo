@@ -13,9 +13,10 @@
 //! `tests/push_engine.rs`.
 
 use chrono::{DateTime, Duration, NaiveTime, TimeZone, Utc};
-use nostromo::push::items::{Detail, ItemKey, MotherReason, Waiting};
+use nostromo::push::items::{approval_item, ApprovalFacts, Detail, ItemKey, MotherReason, Waiting};
 use nostromo::push::schedule::{
-    enabled_waiting, in_quiet, DeviceSchedule, Effect, ScheduleCfg, SummaryReason, BURST_THRESHOLD,
+    enabled_waiting, in_quiet, DeviceSchedule, Effect, ScheduleCfg, SummaryReason,
+    APPROVAL_REASK_QUIET, BURST_THRESHOLD,
 };
 use nostromo::push::wire::{Presence, PushKinds, PushOutcome, PushPrefs, QuietHours};
 
@@ -138,6 +139,7 @@ fn label(w: &Waiting) -> String {
         ItemKey::Decision { request_id, .. } => request_id.clone(),
         ItemKey::Review { number, .. } => format!("pr{number}"),
         ItemKey::Attention { job_id, reason, .. } => format!("{job_id}:{reason}"),
+        ItemKey::Approval { tag, .. } => format!("approval:{tag}"),
     }
 }
 
@@ -258,6 +260,7 @@ fn the_grace_delay_is_the_configured_one() {
     let short = ScheduleCfg {
         grace: Duration::seconds(5),
         decision_grace: Duration::seconds(1),
+        ..ScheduleCfg::default()
     };
     let mut s = DeviceSchedule::new();
     s.step(at(-1), &[], &p, &short, true);
@@ -352,6 +355,7 @@ fn the_decision_grace_is_its_own_setting() {
     let cfg = ScheduleCfg {
         grace: Duration::seconds(120),
         decision_grace: Duration::seconds(7),
+        ..ScheduleCfg::default()
     };
     let mut s = DeviceSchedule::new();
     s.step(at(-1), &[], &p, &cfg, true);
@@ -1185,6 +1189,7 @@ fn kinds(mother: bool, decision: bool, review: bool) -> PushKinds {
         mother,
         decision,
         review,
+        approval: true,
     }
 }
 
@@ -1298,4 +1303,466 @@ fn each_devices_schedule_is_its_own() {
     let w = [mother("j1", Some(at(0)))];
     assert_eq!(alerts(&step(&mut a, at(120), &w, &on)), vec!["j1"]);
     assert!(step(&mut b, at(120), &w, &off).is_empty());
+}
+
+// ── device approvals slice 2b: the Approval kind ─────────────────────────────
+//
+// One item per session `(host, tag)`. Due 30 s after it started (its own grace),
+// never coalesced, never part of a burst, held by quiet hours, counted in the
+// summaries. Two interruption-shaping rules live here too: an item that comes due
+// while the device is attached with cards sends nothing (`Effect::Suppressed`),
+// and a session that asks again within `APPROVAL_REASK_QUIET` of its last
+// AUDIBLE alert is delivered passively (`Effect::PassiveAlert`).
+
+fn approval(tag: &str, start: DateTime<Utc>) -> Waiting {
+    let mut w = approval_item(
+        "sendai",
+        &ApprovalFacts {
+            tag: tag.into(),
+            count: 1,
+            agent: Some(nostromo::push::wire::AgentClass::Claudia),
+            repo: None,
+            owner: None,
+        },
+        start,
+    );
+    w.start = Some(start);
+    w.item_ref = format!("ref-approval-{tag}");
+    w
+}
+
+fn passive_alerts(fx: &[Effect]) -> Vec<String> {
+    let mut v: Vec<String> = fx
+        .iter()
+        .filter_map(|e| match e {
+            Effect::PassiveAlert(w) => Some(label(w)),
+            _ => None,
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+fn suppressed(fx: &[Effect]) -> Vec<String> {
+    let mut v: Vec<String> = fx
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Suppressed(w) => Some(label(w)),
+            _ => None,
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+fn step_attached(
+    s: &mut DeviceSchedule,
+    now: DateTime<Utc>,
+    waiting: &[Waiting],
+    prefs: &PushPrefs,
+    attached: bool,
+) -> Vec<Effect> {
+    s.step_with(now, waiting, prefs, &cfg(), false, &|_| attached)
+}
+
+#[test]
+fn an_approval_is_sent_at_exactly_30_seconds_and_never_before() {
+    assert_eq!(ScheduleCfg::default().approval_grace, Duration::seconds(30));
+    let p = prefs();
+    let mut s = started(&p, at(-1));
+    let w = [approval("t1", at(0))];
+    assert!(is_empty(&step(&mut s, at(0), &w, &p)), "at the start");
+    assert!(is_empty(&step(&mut s, at(29), &w, &p)), "+29 s");
+    let fx = step(&mut s, at(30), &w, &p);
+    assert_eq!(alerts(&fx), vec!["approval:t1"], "+30 s");
+    assert_eq!(fx.len(), 1, "nothing else: {fx:?}");
+    // One notification per item over its lifetime.
+    for t in [31, 120, 600, 3600] {
+        assert!(is_empty(&step(&mut s, at(t), &w, &p)), "+{t} s");
+    }
+}
+
+#[test]
+fn the_approval_grace_is_its_own_setting() {
+    let p = prefs();
+    let cfg = ScheduleCfg {
+        grace: Duration::seconds(120),
+        decision_grace: Duration::seconds(30),
+        approval_grace: Duration::seconds(7),
+    };
+    let mut s = DeviceSchedule::new();
+    s.step(at(-1), &[], &p, &cfg, true);
+    let w = [approval("t1", at(0))];
+    assert!(s.step(at(6), &w, &p, &cfg, false).is_empty());
+    assert_eq!(
+        alerts(&s.step(at(7), &w, &p, &cfg, false)),
+        vec!["approval:t1"]
+    );
+}
+
+#[test]
+fn the_approval_grace_counts_from_the_sessions_own_start() {
+    let p = prefs();
+    let mut s = started(&p, at(-1));
+    let w = [approval("t1", at(-20))];
+    assert!(is_empty(&step(&mut s, at(0), &w, &p)));
+    assert!(is_empty(&step(&mut s, at(9), &w, &p)));
+    assert_eq!(alerts(&step(&mut s, at(10), &w, &p)), vec!["approval:t1"]);
+}
+
+#[test]
+fn an_approval_answered_inside_its_grace_is_never_sent_and_logs_skipped_resolved_in_grace() {
+    let p = prefs();
+    let mut s = started(&p, at(-1));
+    let w = [approval("t1", at(0))];
+    step(&mut s, at(0), &w, &p);
+    let fx = step(&mut s, at(29), &[], &p);
+    assert_eq!(
+        logged(&fx),
+        vec![(
+            "approval:t1".to_string(),
+            PushOutcome::SkippedResolvedInGrace
+        )]
+    );
+    assert!(
+        alerts(&fx).is_empty() && withdrawn(&fx).is_empty(),
+        "{fx:?}"
+    );
+}
+
+#[test]
+fn an_approval_that_ends_after_its_alert_replaces_it_in_place() {
+    let p = prefs();
+    let mut s = started(&p, at(-1));
+    let w = [approval("t1", at(0))];
+    step(&mut s, at(0), &w, &p);
+    assert_eq!(alerts(&step(&mut s, at(31), &w, &p)), vec!["approval:t1"]);
+    let fx = step(&mut s, at(60), &[], &p);
+    assert_eq!(withdrawn(&fx), vec![("approval:t1".to_string(), true)]);
+}
+
+#[test]
+fn an_approval_is_never_part_of_a_burst_summary_and_never_counts_toward_one() {
+    let p = prefs();
+    let mut s = started(&p, at(-1));
+    // Four Mother items come due at +120 s, and so does an approval (raised at +90 s).
+    let mut w: Vec<Waiting> = (1..=BURST_THRESHOLD)
+        .map(|n| mother(&format!("j{n}"), Some(at(0))))
+        .collect();
+    step(&mut s, at(0), &w, &p);
+    w.push(approval("t1", at(90)));
+    step(&mut s, at(90), &w, &p);
+    let fx = step(&mut s, at(120), &w, &p);
+    assert_eq!(
+        alerts(&fx),
+        vec!["approval:t1"],
+        "the approval alerts on its own: {fx:?}"
+    );
+    let sums = summaries(&fx);
+    assert_eq!(sums.len(), 1, "{fx:?}");
+    assert_eq!(sums[0].0, SummaryReason::Burst);
+    assert_eq!(
+        sums[0].1,
+        vec!["j1", "j2", "j3", "j4"],
+        "the Summary covers the Mother items only"
+    );
+}
+
+#[test]
+fn an_approval_does_not_tip_three_grace_items_into_a_burst() {
+    let p = prefs();
+    let mut s = started(&p, at(-1));
+    let mut w: Vec<Waiting> = (1..BURST_THRESHOLD)
+        .map(|n| mother(&format!("j{n}"), Some(at(0))))
+        .collect();
+    step(&mut s, at(0), &w, &p);
+    w.push(approval("t1", at(90)));
+    step(&mut s, at(90), &w, &p);
+    let fx = step(&mut s, at(120), &w, &p);
+    assert!(summaries(&fx).is_empty(), "{fx:?}");
+    assert_eq!(
+        alerts(&fx),
+        vec!["approval:t1", "j1", "j2", "j3"],
+        "three Mother items and the approval, each on its own"
+    );
+}
+
+#[test]
+fn an_approval_coming_due_soon_does_not_count_in_the_lookahead_for_a_burst() {
+    let p = prefs();
+    let mut s = started(&p, at(-1));
+    let mut w: Vec<Waiting> = (1..BURST_THRESHOLD)
+        .map(|n| mother(&format!("j{n}"), Some(at(0))))
+        .collect();
+    step(&mut s, at(0), &w, &p);
+    w.push(approval("t1", at(100)));
+    step(&mut s, at(100), &w, &p);
+    // The three come due at +120 s; the approval is due at +130 s, inside the next grace delay.
+    let fx = step(&mut s, at(120), &w, &p);
+    assert!(summaries(&fx).is_empty(), "{fx:?}");
+    assert_eq!(alerts(&fx), vec!["j1", "j2", "j3"]);
+    assert_eq!(alerts(&step(&mut s, at(130), &w, &p)), vec!["approval:t1"]);
+}
+
+#[test]
+fn an_approval_that_comes_due_while_the_device_is_attached_sends_nothing() {
+    let p = prefs();
+    let mut s = started(&p, at(-1));
+    let w = [approval("t1", at(0))];
+    step_attached(&mut s, at(0), &w, &p, true);
+    let fx = step_attached(&mut s, at(30), &w, &p, true);
+    assert!(
+        alerts(&fx).is_empty() && passive_alerts(&fx).is_empty(),
+        "{fx:?}"
+    );
+    assert_eq!(suppressed(&fx), vec!["approval:t1"]);
+    // Counted, not pushed: no later step alerts it, attached or not.
+    for t in [31, 90, 600] {
+        let fx = step_attached(&mut s, at(t), &w, &p, t % 2 == 0);
+        assert!(is_empty(&fx), "+{t} s: {fx:?}");
+    }
+    // Its end is a badge-only correction, not a replacement.
+    let fx = step_attached(&mut s, at(700), &[], &p, true);
+    assert_eq!(withdrawn(&fx), vec![("approval:t1".to_string(), false)]);
+}
+
+#[test]
+fn being_attached_matters_only_at_the_moment_the_approval_comes_due() {
+    let p = prefs();
+    // Attached early, away by the time it is due: alerted.
+    let mut s = started(&p, at(-1));
+    let w = [approval("t1", at(0))];
+    assert!(is_empty(&step_attached(&mut s, at(10), &w, &p, true)));
+    assert!(is_empty(&step_attached(&mut s, at(20), &w, &p, false)));
+    let fx = step_attached(&mut s, at(30), &w, &p, false);
+    assert_eq!(alerts(&fx), vec!["approval:t1"], "{fx:?}");
+
+    // Away early, attached when due: suppressed.
+    let mut s = started(&p, at(-1));
+    assert!(is_empty(&step_attached(&mut s, at(10), &w, &p, false)));
+    let fx = step_attached(&mut s, at(30), &w, &p, true);
+    assert_eq!(suppressed(&fx), vec!["approval:t1"], "{fx:?}");
+
+    // Attaching after the alert went out does not take it back; its end replaces it.
+    let mut s = started(&p, at(-1));
+    step_attached(&mut s, at(0), &w, &p, false);
+    assert_eq!(
+        alerts(&step_attached(&mut s, at(30), &w, &p, false)),
+        vec!["approval:t1"]
+    );
+    assert!(is_empty(&step_attached(&mut s, at(40), &w, &p, true)));
+    let fx = step_attached(&mut s, at(50), &[], &p, true);
+    assert_eq!(withdrawn(&fx), vec![("approval:t1".to_string(), true)]);
+}
+
+#[test]
+fn step_without_an_attachment_check_never_suppresses() {
+    let p = prefs();
+    let mut s = started(&p, at(-1));
+    let w = [approval("t1", at(0))];
+    step(&mut s, at(0), &w, &p);
+    let fx = step(&mut s, at(30), &w, &p);
+    assert_eq!(alerts(&fx), vec!["approval:t1"]);
+    assert!(suppressed(&fx).is_empty());
+}
+
+/// The session `t1` asked at +0 s (alerted at +30 s) and was answered at +60 s.
+fn alerted_then_answered(p: &PushPrefs) -> DeviceSchedule {
+    let mut s = started(p, at(-1));
+    let w = [approval("t1", at(0))];
+    step(&mut s, at(0), &w, p);
+    assert_eq!(alerts(&step(&mut s, at(30), &w, p)), vec!["approval:t1"]);
+    let fx = step(&mut s, at(60), &[], p);
+    assert_eq!(withdrawn(&fx), vec![("approval:t1".to_string(), true)]);
+    s
+}
+
+#[test]
+fn a_session_that_asks_again_within_120_seconds_of_its_last_alert_is_delivered_passively() {
+    assert_eq!(APPROVAL_REASK_QUIET, Duration::seconds(120));
+    let p = prefs();
+    let mut s = alerted_then_answered(&p);
+    // Asks again at +90 s; due at +120 s, 90 s after the audible alert.
+    let w = [approval("t1", at(90))];
+    step(&mut s, at(90), &w, &p);
+    assert!(is_empty(&step(&mut s, at(119), &w, &p)));
+    let fx = step(&mut s, at(120), &w, &p);
+    assert_eq!(passive_alerts(&fx), vec!["approval:t1"], "{fx:?}");
+    assert!(alerts(&fx).is_empty(), "never audible this time: {fx:?}");
+    // Still one notification per episode.
+    assert!(is_empty(&step(&mut s, at(400), &w, &p)));
+}
+
+#[test]
+fn a_session_that_asks_again_after_120_seconds_is_audible_again() {
+    let p = prefs();
+    let mut s = alerted_then_answered(&p);
+    let w = [approval("t1", at(150))];
+    step(&mut s, at(150), &w, &p);
+    let fx = step(&mut s, at(180), &w, &p);
+    assert_eq!(alerts(&fx), vec!["approval:t1"], "{fx:?}");
+    assert!(passive_alerts(&fx).is_empty());
+}
+
+#[test]
+fn the_120_second_window_is_measured_from_the_alert_to_the_next_alert_and_is_exclusive() {
+    let p = prefs();
+    // The first alert went out at +30 s. A re-ask alerting at +149 s is 119 s later: passive.
+    let mut s = alerted_then_answered(&p);
+    let w = [approval("t1", at(119))];
+    step(&mut s, at(119), &w, &p);
+    let fx = step(&mut s, at(149), &w, &p);
+    assert_eq!(passive_alerts(&fx), vec!["approval:t1"], "119 s: {fx:?}");
+
+    // Alerting at +150 s is exactly 120 s later: audible.
+    let mut s = alerted_then_answered(&p);
+    let w = [approval("t1", at(120))];
+    step(&mut s, at(120), &w, &p);
+    let fx = step(&mut s, at(150), &w, &p);
+    assert_eq!(alerts(&fx), vec!["approval:t1"], "120 s: {fx:?}");
+}
+
+#[test]
+fn a_passive_delivery_does_not_restart_the_120_second_window() {
+    let p = prefs();
+    let mut s = alerted_then_answered(&p); // audible at +30 s
+    let w = [approval("t1", at(90))];
+    step(&mut s, at(90), &w, &p);
+    assert_eq!(
+        passive_alerts(&step(&mut s, at(120), &w, &p)),
+        vec!["approval:t1"]
+    );
+    step(&mut s, at(125), &[], &p); // answered again
+                                    // Asks a third time at +135 s: due at +165 s, 135 s after the last AUDIBLE alert.
+    let w = [approval("t1", at(135))];
+    step(&mut s, at(135), &w, &p);
+    let fx = step(&mut s, at(165), &w, &p);
+    assert_eq!(alerts(&fx), vec!["approval:t1"], "{fx:?}");
+}
+
+#[test]
+fn the_quiet_window_is_per_session_not_per_host() {
+    let p = prefs();
+    let mut s = alerted_then_answered(&p); // t1 alerted audibly at +30 s
+    let w = [approval("t2", at(90))];
+    step(&mut s, at(90), &w, &p);
+    let fx = step(&mut s, at(120), &w, &p);
+    assert_eq!(
+        alerts(&fx),
+        vec!["approval:t2"],
+        "a different session on the same host is audible: {fx:?}"
+    );
+}
+
+#[test]
+fn an_alert_that_was_suppressed_does_not_make_the_next_ask_passive() {
+    let p = prefs();
+    let mut s = started(&p, at(-1));
+    let w = [approval("t1", at(0))];
+    step_attached(&mut s, at(0), &w, &p, true);
+    assert_eq!(
+        suppressed(&step_attached(&mut s, at(30), &w, &p, true)),
+        vec!["approval:t1"]
+    );
+    step_attached(&mut s, at(60), &[], &p, true);
+    // Asks again at +90 s, not attached any more: nothing audible came before.
+    let w = [approval("t1", at(90))];
+    step_attached(&mut s, at(90), &w, &p, false);
+    let fx = step_attached(&mut s, at(120), &w, &p, false);
+    assert_eq!(alerts(&fx), vec!["approval:t1"], "{fx:?}");
+}
+
+#[test]
+fn an_approval_that_comes_due_in_quiet_hours_is_held_and_counted_in_the_morning_summary() {
+    let p = prefs();
+    let evening = utc(2026, 11, 26, 22, 30, 0);
+    let mut s = started(&p, evening - Duration::minutes(90));
+    let mut a = approval("t1", evening);
+    a.start = Some(evening);
+    let w = [a];
+    step(&mut s, evening, &w, &p);
+    let fx = step(&mut s, evening + Duration::seconds(31), &w, &p);
+    assert_eq!(
+        logged(&fx),
+        vec![("approval:t1".to_string(), PushOutcome::HeldQuietHours)]
+    );
+    assert!(
+        alerts(&fx).is_empty() && passive_alerts(&fx).is_empty(),
+        "{fx:?}"
+    );
+    // Quiet hours never push it later.
+    let night = utc(2026, 11, 27, 3, 0, 0);
+    assert!(is_empty(&step(&mut s, night, &w, &p)));
+    // The morning summary at 07:00 counts it.
+    let fx = step(&mut s, utc(2026, 11, 27, 7, 0, 0), &w, &p);
+    assert_eq!(
+        summaries(&fx),
+        vec![(SummaryReason::Morning, vec![])],
+        "{fx:?}"
+    );
+    assert!(alerts(&fx).is_empty(), "{fx:?}");
+}
+
+#[test]
+fn an_approval_is_counted_in_the_evening_summary_like_every_kind() {
+    let p = prefs();
+    let mut s = started(&p, at(-1));
+    // Only an approval waits (it is past its alert); the 17:30 summary still has something to say.
+    let w = [approval("t1", at(0))];
+    step(&mut s, at(0), &w, &p);
+    assert_eq!(alerts(&step(&mut s, at(30), &w, &p)), vec!["approval:t1"]);
+    let fx = step(&mut s, utc(2026, 11, 26, 17, 30, 0), &w, &p);
+    assert_eq!(
+        summaries(&fx),
+        vec![(SummaryReason::Evening, vec![])],
+        "{fx:?}"
+    );
+}
+
+#[test]
+fn an_approval_whose_switch_is_off_is_never_sent_and_does_not_make_a_summary() {
+    let p = PushPrefs {
+        kinds: PushKinds {
+            approval: false,
+            ..PushKinds::default()
+        },
+        ..prefs()
+    };
+    let mut s = started(&p, at(-1));
+    let w = [approval("t1", at(0))];
+    step(&mut s, at(0), &w, &p);
+    assert!(is_empty(&step(&mut s, at(30), &w, &p)));
+    assert!(is_empty(&step(&mut s, at(120), &w, &p)));
+    // The evening summary has nothing to count.
+    let fx = step(&mut s, utc(2026, 11, 26, 17, 30, 0), &w, &p);
+    assert!(summaries(&fx).is_empty(), "{fx:?}");
+    // And its end says nothing.
+    assert!(is_empty(&step(
+        &mut s,
+        utc(2026, 11, 26, 17, 31, 0),
+        &[],
+        &p
+    )));
+}
+
+#[test]
+fn an_approval_already_waiting_when_the_device_or_engine_started_is_counted_not_pushed() {
+    let p = prefs();
+    // The device's baseline step.
+    let mut s = DeviceSchedule::new();
+    let w = [approval("t1", at(-100))];
+    assert!(is_empty(&s.step(at(0), &w, &p, &cfg(), true)));
+    assert!(is_empty(&step(&mut s, at(60), &w, &p)));
+    let fx = step(&mut s, at(90), &[], &p);
+    assert_eq!(withdrawn(&fx), vec![("approval:t1".to_string(), false)]);
+
+    // An item the engine marked preexisting (a primary restart).
+    let mut s = started(&p, at(-1));
+    let mut pre = approval("t2", at(0));
+    pre.preexisting = true;
+    let w = [pre];
+    step(&mut s, at(0), &w, &p);
+    assert!(is_empty(&step(&mut s, at(30), &w, &p)));
+    let fx = step(&mut s, at(90), &[], &p);
+    assert_eq!(withdrawn(&fx), vec![("approval:t2".to_string(), false)]);
 }
