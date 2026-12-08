@@ -7,7 +7,7 @@ Source scan only (the watchOS compile itself is `make kit-build-watchos`). Three
       around the whole file or directly around the import;
   (c) no watchOS conditional appears inside the logic the watch must share exactly (Act/, Approvals/,
       Store/MergedQueue.swift, Store/TabBadges.swift, NeedsYou/), except the one existing
-      DeviceActStore line.
+      DeviceActStore line and the one ActSession line that skips an API watchOS does not have.
 
 Each check is a function over text returning violations (empty == pass), with a "bites" test over a
 synthetic string. This suite must never report a skip; SuiteNeverSkipsTests guards it.
@@ -27,7 +27,9 @@ SOURCES = os.path.join(KIT, "Sources", "NostromoKit")
 
 CONDITION = "condition: .when(platforms: [.iOS, .macOS])"
 SHARED_LOGIC = ["Act/", "Approvals/", "Store/MergedQueue.swift", "Store/TabBadges.swift", "NeedsYou/"]
-ALLOWED_WATCHOS = {"Act/DeviceActStore.swift": 1}  # the one pre-existing `!os(watchOS)` line
+# Each is one `!os(watchOS)` around an API that does not exist on watchOS, never around logic:
+# DeviceActStore (pre-existing) and ActSession's `touchIDAuthenticationAllowableReuseDuration`.
+ALLOWED_WATCHOS = {"Act/DeviceActStore.swift": 1, "Act/ActSession.swift": 1}
 
 HUDSON_MODULES = {"HudsonSwiftUI"}
 A2UI_MODULES = {"A2UISwiftCore", "A2UISwiftUI", "BasicCatalog", "BasicCatalogSwiftUI", "A2UICore", "A2UIJSON"}

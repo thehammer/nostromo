@@ -141,7 +141,7 @@ L5.
 `Shared/NostromoKit` also builds for watchOS (`make kit-build-watchos`, a library build for the watchOS
 Simulator; derived data goes to scratch and is removed). The watch app reuses the Kit's models, digest,
 signing and stores, so the logic the watch shares with the phone (`Act/`, `Approvals/`, `Store/MergedQueue`,
-`Store/TabBadges`, `NeedsYou/`) carries no `os(watchOS)` conditional, and a policy test enforces that
+`Store/TabBadges`, `NeedsYou/`) carries no `os(watchOS)` conditional beyond two API-availability lines (`DeviceActStore`, and `ActSession` skipping `touchIDAuthenticationAllowableReuseDuration`, which watchOS lacks), and a policy test enforces that
 (`tests/ios_policy/test_kit_watchos_policy.py`). What does not build there is phone/Mac display code:
 HudsonSwiftUI and A2UI are linked on iOS and macOS only (`Package.swift` conditions), and the files that
 import them (`DescribedInterface/`) are guarded whole with `#if canImport(...)`. Hudson's core is
