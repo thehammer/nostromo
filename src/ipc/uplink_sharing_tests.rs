@@ -369,3 +369,256 @@ mod uplink_half {
         }
     }
 }
+
+/// What a paired device is sent of a session hosted on the primary itself is
+/// what a personal satellite sends of its own: the same redaction and caps, and
+/// a local peer is never trimmed.
+#[cfg(test)]
+mod primary_device_read_parity {
+    use crate::ipc::devices::Egress;
+    use crate::ipc::peer::{outbound, PeerTrust};
+    use crate::ipc::protocol::{PaneContentWire, ServerMsg};
+    use crate::ipc::sharing_hub::tests::{focus, on, H};
+    use crate::ipc::stream_json::{Turn, TurnBlock, TurnDelta};
+    use crate::ipc::uplink::Forwarder;
+    use serde_json::{json, Value};
+
+    const HOST: &str = "sat";
+    const AWS_MARKER: &str = "[redacted: aws-access-key]";
+
+    /// Secrets assembled at run time: no literal of either is in this file.
+    fn aws_key() -> String {
+        ["AKIA", "7Q2ZK9M4", "TXW8B3PD"].concat()
+    }
+
+    fn bearer() -> String {
+        ["a1B2c3D4e5", "F6g7H8i9J0", "k1L2m3N4o5", "P6q7R8s9T0"].concat()
+    }
+
+    fn big(prefix: &str) -> String {
+        let mut s = format!("{prefix} ");
+        while s.len() < 40 * 1024 {
+            s.push_str("a line of ordinary output\n");
+        }
+        s
+    }
+
+    fn secret_turn(id: &str) -> Turn {
+        Turn {
+            id: id.into(),
+            user_input: format!("use {} for {}", aws_key(), big("the user said")),
+            timestamp: None,
+            blocks: vec![
+                TurnBlock::text(format!(
+                    "key {} and Authorization: Bearer {} then {}",
+                    aws_key(),
+                    bearer(),
+                    big("prose")
+                )),
+                TurnBlock::ToolCall {
+                    tool_name: "Bash".into(),
+                    input_summary: format!("echo {}", aws_key()),
+                    input_full: format!("{{\"command\": \"echo {}\"}}", aws_key()),
+                    tool_use_id: Some("toolu_1".into()),
+                    target: None,
+                    ts: None,
+                    parent_tool_use_id: None,
+                },
+                TurnBlock::ToolResult {
+                    content: format!("{}\n{}", aws_key(), big("output")),
+                    is_error: false,
+                    tool_use_id: Some("toolu_1".into()),
+                    ts: None,
+                    parent_tool_use_id: None,
+                },
+            ],
+            is_complete: true,
+            origin: None,
+            user_parts: Vec::new(),
+            sent_from: None,
+        }
+    }
+
+    fn snapshot(host: Option<&str>) -> ServerMsg {
+        ServerMsg::SessionTurns {
+            tag: "cody-1".into(),
+            turns: vec![secret_turn("t1")],
+            host: host.map(str::to_string),
+        }
+    }
+
+    fn deltas(host: Option<&str>) -> Vec<ServerMsg> {
+        let delta = |delta| ServerMsg::SessionTurnDelta {
+            tag: "cody-1".into(),
+            delta,
+            host: host.map(str::to_string),
+        };
+        vec![
+            delta(TurnDelta::TurnStarted {
+                turn: secret_turn("t2"),
+            }),
+            delta(TurnDelta::BlockAppended {
+                turn_id: "t2".into(),
+                block: TurnBlock::text(format!(
+                    "key {} and Authorization: Bearer {} then {}",
+                    aws_key(),
+                    bearer(),
+                    big("prose")
+                )),
+            }),
+            delta(TurnDelta::BlockAppended {
+                turn_id: "t2".into(),
+                block: TurnBlock::ToolResult {
+                    content: format!("{}\n{}", aws_key(), big("output")),
+                    is_error: false,
+                    tool_use_id: Some("toolu_2".into()),
+                    ts: None,
+                    parent_tool_use_id: None,
+                },
+            }),
+        ]
+    }
+
+    fn without_host(msg: &ServerMsg) -> Value {
+        let mut v = serde_json::to_value(msg).unwrap();
+        v.as_object_mut().unwrap().remove("host");
+        v
+    }
+
+    fn forwarder(h: &H) -> Forwarder {
+        let mut f = Forwarder::new(
+            HOST.into(),
+            Egress::Personal,
+            [7u8; 32],
+            h.sensitive.for_devices(),
+            vec!["admin-portal".into()],
+            None,
+        )
+        .with_share_transcripts(true);
+        f.refresh_registry(&[focus("cody-1", "cody", Some("/code/blog"))]);
+        f
+    }
+
+    #[test]
+    fn a_paired_device_is_sent_a_snapshot_exactly_as_a_personal_satellite_would_send_it() {
+        let h = H::new(on());
+        let f = forwarder(&h);
+        let via_satellite = f.reply(snapshot(None)).expect("the satellite answers");
+        let via_primary = outbound(
+            PeerTrust::Paired,
+            snapshot(Some(HOST)),
+            &h.sensitive.for_devices(),
+        )
+        .expect("the primary sends a paired device the frame");
+
+        assert_eq!(without_host(&via_primary), without_host(&via_satellite));
+        let text = serde_json::to_string(&via_primary).unwrap();
+        assert!(
+            text.contains(AWS_MARKER),
+            "{}",
+            &text[..200.min(text.len())]
+        );
+        assert!(!text.contains(&aws_key()));
+        assert!(!text.contains(&bearer()));
+    }
+
+    #[test]
+    fn a_paired_device_is_sent_live_deltas_exactly_as_a_personal_satellite_would_send_them() {
+        let h = H::new(on());
+        let f = forwarder(&h);
+        let live = deltas(None);
+        let stamped = deltas(Some(HOST));
+        for (raw, stamped) in live.into_iter().zip(stamped) {
+            let via_satellite = f.reply(raw).expect("the satellite answers");
+            let via_primary = outbound(PeerTrust::Paired, stamped, &h.sensitive.for_devices())
+                .expect("the primary sends a paired device the frame");
+            assert_eq!(without_host(&via_primary), without_host(&via_satellite));
+            let text = serde_json::to_string(&via_primary).unwrap();
+            assert!(!text.contains(&aws_key()));
+            assert!(!text.contains(&bearer()));
+        }
+    }
+
+    #[test]
+    fn an_unstamped_frame_to_a_paired_device_is_trimmed_too() {
+        let h = H::new(on());
+        let out = outbound(
+            PeerTrust::Paired,
+            snapshot(None),
+            &h.sensitive.for_devices(),
+        )
+        .expect("sent");
+        let text = serde_json::to_string(&out).unwrap();
+        assert!(text.contains(AWS_MARKER));
+        assert!(!text.contains(&aws_key()));
+        assert!(!text.contains(&bearer()));
+    }
+
+    #[test]
+    fn a_paired_device_is_sent_at_most_twenty_turns_in_a_snapshot() {
+        let h = H::new(on());
+        let turns = (0..30)
+            .map(|i| Turn {
+                id: format!("t{i}"),
+                user_input: "hi".into(),
+                timestamp: None,
+                blocks: vec![TurnBlock::text("ok")],
+                is_complete: true,
+                origin: None,
+                user_parts: Vec::new(),
+                sent_from: None,
+            })
+            .collect();
+        let msg = ServerMsg::SessionTurns {
+            tag: "cody-1".into(),
+            turns,
+            host: None,
+        };
+        match outbound(PeerTrust::Paired, msg, &h.sensitive.for_devices()) {
+            Some(ServerMsg::SessionTurns { turns, .. }) => {
+                assert_eq!(turns.len(), crate::ipc::chat_safe::CHAT_MAX_TURNS);
+                assert_eq!(turns.last().unwrap().id, "t29", "the newest turns are kept");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_local_peer_is_sent_the_frame_unchanged_and_a_paired_device_is_not() {
+        let h = H::new(on());
+        let tags = h.sensitive.for_devices();
+        let frames = std::iter::once(snapshot(Some(HOST))).chain(deltas(Some(HOST)));
+        for msg in frames {
+            let before = serde_json::to_string(&msg).unwrap();
+            for trust in [PeerTrust::OperatorApp, PeerTrust::LocalOther] {
+                let out = outbound(trust, msg.clone(), &tags).expect("a local peer is sent it");
+                assert_eq!(serde_json::to_string(&out).unwrap(), before, "{trust:?}");
+                assert!(before.contains(&aws_key()), "control: the secret is in it");
+            }
+            let paired = outbound(PeerTrust::Paired, msg, &tags).expect("sent");
+            let paired = serde_json::to_string(&paired).unwrap();
+            assert_ne!(paired, before);
+            assert!(!paired.contains(&aws_key()));
+        }
+    }
+
+    #[test]
+    fn a_pane_frame_reaches_a_paired_device_byte_for_byte() {
+        let h = H::new(on());
+        let tags = h.sensitive.for_devices();
+        assert!(!tags.tag_is_sensitive("cody-1"), "control: an ordinary tag");
+        let msg = ServerMsg::PaneContent {
+            tag: "cody-1".into(),
+            pane_id: "notes".into(),
+            content: PaneContentWire::Text {
+                text: format!("pane text with {}", json!("anything")),
+            },
+            freshness: None,
+            address: None,
+            author: None,
+        };
+        let before = serde_json::to_string(&msg).unwrap();
+        let out = outbound(PeerTrust::Paired, msg, &tags).expect("a pane frame is sent");
+        assert_eq!(serde_json::to_string(&out).unwrap(), before);
+    }
+}

@@ -16,6 +16,12 @@
 //!
 //! The function is idempotent: every cap lands at or under its limit and every
 //! replacement text is a fixed string, so a second pass changes nothing.
+//!
+//! [`for_device`] is the one entry point for what a paired device is sent:
+//! the satellite's reply to a routed attach runs it, and so does the primary's
+//! network filter for a paired device (`peer::outbound(Paired)`) on every
+//! frame, its own sessions' and a satellite's alike. A frame a satellite
+//! already trimmed passes it unchanged.
 
 use crate::ipc::protocol::{QuestionState, ServerMsg};
 use crate::ipc::stream_json::{AskOption, SentFrom, Turn, TurnBlock, TurnDelta, TurnOrigin};
@@ -186,6 +192,37 @@ pub fn chat_safe(msg: ServerMsg, host: &str) -> ServerMsg {
         },
         other => other,
     }
+}
+
+/// This daemon's own host label: what the markers of a frame it never stamped
+/// (one of its own sessions') name. Set once at start; `local_host_label`'s
+/// answer until then.
+static LOCAL_HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Name this daemon's own host for [`for_device`]'s markers. The first call wins.
+pub fn set_local_host(name: String) {
+    let _ = LOCAL_HOST.set(name);
+}
+
+/// The host [`for_device`] names in the markers of an unstamped frame.
+pub fn local_host() -> &'static str {
+    LOCAL_HOST.get_or_init(|| crate::push::local_host_label(None))
+}
+
+/// `msg` as a paired device may be sent it: [`chat_safe`], with the markers
+/// naming the host the frame is stamped with, else this daemon (its own
+/// session). The identity for every frame that carries no conversation text.
+pub fn for_device(msg: ServerMsg) -> ServerMsg {
+    let stamped = match &msg {
+        ServerMsg::SessionTurns { host, .. }
+        | ServerMsg::SessionTurnDelta { host, .. }
+        | ServerMsg::SessionTurnOrigin { host, .. }
+        | ServerMsg::SessionApprovalStall { host, .. }
+        | ServerMsg::SessionQuestionState { host, .. } => host.clone(),
+        _ => return msg,
+    };
+    let host = stamped.unwrap_or_else(|| local_host().to_string());
+    chat_safe(msg, &host)
 }
 
 /// A short free-form field (a device's name, an option label) as a phone may
