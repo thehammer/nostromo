@@ -221,27 +221,23 @@ final class DaemonStoreActTests: XCTestCase {
 
 @MainActor
 final class DaemonStoreReadSafeTests: XCTestCase {
-    private func store(features: Set<String>) throws -> DaemonStore {
-        let suite = "DaemonStoreReadSafeTests-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
-        let transport = ActFakeTransport()
-        transport.features = features
-        return DaemonStore(client: transport, cache: nil, chatCache: nil, scopeDefaults: defaults)
+    func testPresentIsTrue() async throws {
+        let (store, _) = try await liveStore(features: ["ws", "device_read_safe_v1"])
+        XCTAssertTrue(store.pairedMachineReadsAreSafe)
     }
 
-    func testPresentIsTrue() throws {
-        XCTAssertTrue(try store(features: ["ws", "device_read_safe_v1"]).pairedMachineReadsAreSafe)
+    func testAbsentIsFalse() async throws {
+        let (a, _) = try await liveStore(features: ["ws", "act"])
+        XCTAssertFalse(a.pairedMachineReadsAreSafe)
+        let (b, _) = try await liveStore(features: [])
+        XCTAssertFalse(b.pairedMachineReadsAreSafe)
     }
 
-    func testAbsentIsFalse() throws {
-        XCTAssertFalse(try store(features: ["ws", "act"]).pairedMachineReadsAreSafe)
-        XCTAssertFalse(try store(features: []).pairedMachineReadsAreSafe)
-    }
-
-    func testUnknownExtraFeaturesAreIgnored() throws {
-        XCTAssertTrue(try store(features: ["device_read_safe_v1", "something_new_v9"]).pairedMachineReadsAreSafe)
-        XCTAssertFalse(try store(features: ["something_new_v9", "device_read_safe_v2"]).pairedMachineReadsAreSafe)
+    func testUnknownExtraFeaturesAreIgnored() async throws {
+        let (a, _) = try await liveStore(features: ["device_read_safe_v1", "something_new_v9"])
+        XCTAssertTrue(a.pairedMachineReadsAreSafe)
+        let (b, _) = try await liveStore(features: ["something_new_v9", "device_read_safe_v2"])
+        XCTAssertFalse(b.pairedMachineReadsAreSafe)
     }
 
     // MARK: Follows the connection
