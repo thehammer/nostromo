@@ -15,15 +15,15 @@
 //!    `phi_repos_exempt`) is refused with no reason, and a host with
 //!    `share_transcripts = false` with `host_not_sharing`. The primary applies
 //!    neither (operator decision, 2026-12-06: no protected repos on Tokyo).
-//! 3. A built-in focus, by its tag or by the agent its session really runs
-//!    (all seven tags; Mother and Perri too), is refused with no reason. Their
-//!    dedicated tabs' frames are not reads and still flow (`tab_data_flows`).
-//! 4. The sharing rule (`device_access` on the devices view): a held session
-//!    is refused with its reason. A host with no Share surface (the primary)
-//!    never calls a reason shareable.
+//! 3. The sharing rule, `device_access`, called with the agent the session
+//!    really runs: a built-in focus by its tag or its agent (all seven tags;
+//!    Mother and Perri too) is refused with no reason (rule 3), a held session
+//!    with its reason. A host with no Share surface (the primary) never calls a
+//!    reason shareable. A built-in's dedicated tabs' frames are not reads and
+//!    still flow (`tab_data_flows`).
 
 use crate::ipc::device_sharing::KeptWire;
-use crate::ipc::peer::{is_builtin_focus, SensitiveTags};
+use crate::ipc::peer::SensitiveTags;
 use crate::ipc::protocol::{AttachRefusal, ClientMsg, ServerMsg};
 use crate::ipc::uplink::PhiScope;
 
@@ -102,9 +102,6 @@ pub fn device_read_decision(
         }
     };
     let agent = agent_of(&tag).unwrap_or_default();
-    if is_builtin_focus(&tag, &agent) {
-        return refused(None);
-    }
     let access = devices.device_access(&tag, &agent);
     if access.withheld || by_id {
         let kept = access.kept_wire().map(|k| KeptWire {
