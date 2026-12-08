@@ -16,7 +16,7 @@ instead; see "Skipping jobs by path" below.
 | `Rust format` | ubuntu-24.04 | `cargo fmt --check` | same | ~15 s |
 | `Rust clippy` | ubuntu-24.04 | `cargo clippy --all-targets -- -D warnings`, then `systemd-analyze verify` on the rendered `dist/systemd/nostromd.service` (the Linux primary's unit) | same; the verify step needs a Linux host with systemd | ~2.5 min |
 | `Rust tests` | ubuntu-24.04 | `cargo nextest run --no-fail-fast` (compiles and links the lib, the bins and every test binary; cargo-nextest pinned, no retries), then `cargo test --doc` as its own step because nextest skips doc tests | same (see `docs/rwx-sandbox.md` for the install) | see "Where the time goes" |
-| `Rust macOS (platform code)` | macos-26 (ubuntu-24.04 when `rsmac` is `false`, where every step is skipped) | `cargo clippy --all-targets -- -D warnings` on macOS (every target, every macOS cfg), then `python3 scripts/ci_rust_macos.py run`: only the tests of the files that hold a `target_os` cfg (three `cargo test` commands, never the full suite). Feeds `Build & Lint`. | none: the operator does not run cargo on the Mac; `Rust tests` stays on Linux | see "Where the time goes" |
+| `Rust macOS (platform code)` | macos-26 (ubuntu-24.04 when `rsmac` is `false`, where every step is skipped) | `cargo clippy --all-targets -- -D warnings` on macOS (every target, every macOS cfg), then `python3 scripts/ci_rust_macos.py run`: only the tests of the files that hold a `target_os` cfg (four `cargo test` commands, never the full suite; the count of code-identity tests that could not be exercised is reported, see below). Feeds `Build & Lint`. | none: the operator does not run cargo on the Mac; `Rust tests` stays on Linux | see "Where the time goes" |
 | `Detect changed paths` | ubuntu-24.04 | `scripts/ci_changes.py` over the PR's changed paths; publishes `mac`, `kit`, `ios`, `code`, `pymac` and `rsmac` | n/a | ~10 s |
 | `Python tooling tests` | ubuntu-24.04 | **the aggregate of the two Python parts below**: succeeds only if both did. This is the required check name, unchanged. | n/a | seconds after the slower part |
 | `Python tooling tests (Linux)` | ubuntu-24.04 | `make python-test-linux`: every Python suite minus the registered macOS-only tests, then `scripts/ci_python_skips.py` (fails on any unallowed skip). Pinned shellcheck 0.11.0 (sha256-checked). | `make python-test-linux` | ~3-4 min |
@@ -255,6 +255,25 @@ figures from the next green `main` run. There is no cargo cache, for the Linux r
 took 250-295 s while compiling every dependency from scratch took about 45 s) and two more that are worse on macOS:
 a gated job runs rarely, so a cache would mostly miss or be evicted (7 days idle, 10 GB per repo), and a restore costs
 network time on the scarce runner. Revisit with the measured times.
+
+**`Rust macOS (platform code)`: the code-identity count.** `tests/peer_code_identity_macos.rs` checks the
+operator-app trust boundary against real signed processes. GitHub's hosted macOS runners do not enforce the
+hardened runtime, so there the verifier refuses every peer `RuntimeNotEnforced` early, by design, and 13 of the 19
+tests assert only that early refusal. Each of those writes one line to stderr:
+`NOT EXERCISED on this host (hardened runtime not enforced): <test name>`. The line goes past libtest's capture, so
+`scripts/ci_rust_macos.py` runs that binary on its own command (`-- --show-output`, `--no-fail-fast`), keeps its
+combined stdout and stderr, and counts the lines that match in full (any trailing text means no match). The job
+prints `code identity: N of 19 NOT EXERCISED on this host (hardened runtime not enforced)` (or `all 19 exercised
+(this host enforces the hardened runtime)` when N is 0; 19 is the `test result:` total) and, on a runner, writes the
+sentence, the N names and what it means to the job summary. The job fails if N is above
+`CODE_IDENTITY_NOT_EXERCISED_MAX` (13; which tests may print the line is owned by `PASSES_ON_BOTH` in
+`tests/ci_policy/test_code_identity_host_modes.py`), if any test of the binary fails, or if its `test result:` line
+is missing. These properties are asserted not to be bypassed on the runner but are not exercised there: the real
+verification is `make test-code-identity` on a Mac with System Integrity Protection on, which sets
+`NOSTROMO_REQUIRE_RUNTIME_ENFORCED=1` (demand mode: the tests fail on a host that does not enforce the runtime).
+This job never sets that variable and removes it from the environment of its commands; if its output ever says
+"this host does not enforce the hardened runtime", the job fails and names the leak. Do not move this job to
+nextest without `--success-output` for that binary: nextest captures at the descriptor level and the lines would vanish.
 
 ### Local quick set and parallel Python suites
 

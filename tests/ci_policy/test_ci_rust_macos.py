@@ -73,13 +73,27 @@ class MappingTests(unittest.TestCase):
 
 
 class TodaysConstantsTests(unittest.TestCase):
-    def test_the_plan_is_exactly_the_three_documented_commands(self):
+    def test_the_plan_is_exactly_the_four_documented_commands(self):
         self.assertEqual(runner.plan(), [
             ["cargo", "test", "--lib", "--no-fail-fast", "--", "data::google_client", "data::keep_awake",
              "ipc::orphans", "ipc::peer_verify", "ipc::task_output", "terminal::session"],
             ["cargo", "test", "--bin", "nostromd", "--no-fail-fast"],
-            ["cargo", "test", "--no-fail-fast", "--test", "peer_code_identity_macos", "--test", "run_orphan_sweep"],
+            ["cargo", "test", "--no-fail-fast", "--test", "peer_code_identity_macos", "--", "--show-output"],
+            ["cargo", "test", "--no-fail-fast", "--test", "run_orphan_sweep"],
         ])
+
+    def test_only_the_code_identity_command_shows_passing_output(self):
+        for cmd in runner.plan():
+            self.assertEqual("--show-output" in cmd, "peer_code_identity_macos" in cmd, cmd)
+            if "peer_code_identity_macos" in cmd:
+                self.assertEqual(cmd.count("--test"), 1, "it must be on its own command")
+                self.assertIn("--no-fail-fast", cmd)
+
+    def test_the_show_output_command_keeps_known_failure_skips(self):
+        cmds = plan({"tests/peer_code_identity_macos.rs", "tests/b.rs"}, known={"x::y": ("r", "o")})
+        self.assertEqual(cmds[0], ["cargo", "test", "--no-fail-fast", "--test", "peer_code_identity_macos",
+                                   "--", "--show-output", "--skip", "x::y"])
+        self.assertEqual(cmds[1], ["cargo", "test", "--no-fail-fast", "--test", "b", "--", "--skip", "x::y"])
 
     def test_the_runner_never_emits_a_bare_cargo_test(self):
         for cmd in runner.plan():
@@ -137,6 +151,151 @@ class KnownFailuresPolicyTests(unittest.TestCase):
         self.assertTrue(forbidden_in_known_failures("ipc::peer_verify::tests::anything", peers))
         self.assertFalse(forbidden_in_known_failures("ipc::orphans::tests::boot_id", peers))
         self.assertFalse(forbidden_in_known_failures("a_ledger_made_the_ordinary_way", peers))
+
+
+NAME_A = "a_test_that_is_not_exercised"
+
+
+def line(name):
+    return "NOT EXERCISED on this host (hardened runtime not enforced): " + name
+
+
+def binary_output(not_exercised=(), passed=19, failed=0, result=True, extra=""):
+    out = ["running %d tests" % (passed + failed)]
+    out += ["test %s ... ok" % n for n in not_exercised]
+    out += [line(n) for n in not_exercised]
+    out.append(extra)
+    if result:
+        out.append("test result: %s. %d passed; %d failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s"
+                   % ("FAILED" if failed else "ok", passed, failed))
+    return "\n".join(out) + "\n"
+
+
+def names(n):
+    return ["t_%d" % i for i in range(n)]
+
+
+class CodeIdentityReportTests(unittest.TestCase):
+    def test_the_bound_is_thirteen(self):
+        self.assertEqual(runner.CODE_IDENTITY_NOT_EXERCISED_MAX, 13)
+
+    def test_thirteen_not_exercised_is_ok_and_says_so(self):
+        ok, headline, found, problems = runner.code_identity_report(binary_output(names(13)))
+        self.assertTrue(ok, problems)
+        self.assertEqual(found, names(13))
+        self.assertEqual(headline, "code identity: 13 of 19 NOT EXERCISED on this host (hardened runtime not enforced)")
+
+    def test_fourteen_fails(self):
+        ok, _, found, problems = runner.code_identity_report(binary_output(names(14)))
+        self.assertFalse(ok)
+        self.assertEqual(len(found), 14)
+        self.assertTrue(any("bound" in p for p in problems))
+
+    def test_zero_is_ok_with_the_all_exercised_sentence(self):
+        ok, headline, found, _ = runner.code_identity_report(binary_output([], passed=19))
+        self.assertTrue(ok)
+        self.assertEqual(found, [])
+        self.assertEqual(headline, "code identity: all 19 exercised (this host enforces the hardened runtime)")
+
+    def test_the_total_comes_from_the_result_line(self):
+        _, headline, _, _ = runner.code_identity_report(binary_output(names(2), passed=22))
+        self.assertIn("2 of 22", headline)
+
+    def test_a_line_with_trailing_text_is_not_counted(self):
+        for tail in (" (skipped)", " extra", ".", "::x y"):
+            out = binary_output([]) + line(NAME_A) + tail + "\n"
+            self.assertEqual(runner.code_identity_report(out)[2], [], repr(tail))
+
+    def test_a_reworded_or_empty_name_line_is_not_counted(self):
+        for text in ("NOT EXERCISED on this host: " + NAME_A,
+                     "NOT EXERCISED on this host (hardened runtime not enforced): ",
+                     "NOT EXERCISED on this host (hardened runtime not enforced): bad name",
+                     "prefix " + line(NAME_A)):
+            self.assertEqual(runner.code_identity_report(binary_output([]) + text + "\n")[2], [], text)
+
+    def test_a_path_name_is_counted(self):
+        self.assertEqual(runner.code_identity_report(binary_output([]) + line("mod_a::t_1") + "\n")[2], ["mod_a::t_1"])
+
+    def test_a_failed_test_fails(self):
+        ok, _, _, problems = runner.code_identity_report(binary_output(names(3), passed=16, failed=3))
+        self.assertFalse(ok)
+        self.assertTrue(any("failed" in p for p in problems))
+
+    def test_a_missing_result_line_fails(self):
+        ok, _, _, problems = runner.code_identity_report(binary_output(names(3), result=False))
+        self.assertFalse(ok)
+        self.assertTrue(any("test result" in p for p in problems))
+
+    def test_demand_mode_text_is_named_as_a_leak(self):
+        out = binary_output([], passed=6, failed=13, extra="this host does not enforce the hardened runtime, but ...")
+        ok, _, _, problems = runner.code_identity_report(out)
+        self.assertFalse(ok)
+        self.assertTrue(any(runner.DEMAND_VAR in p for p in problems))
+
+    def test_the_summary_lists_the_names_and_what_it_means(self):
+        _, headline, found, _ = runner.code_identity_report(binary_output(names(2)))
+        text = runner.summary_markdown(headline, found)
+        self.assertIn(headline, text)
+        for n in found:
+            self.assertIn("`%s`" % n, text)
+        self.assertIn("asserted not to be bypassed here but are not exercised", text)
+        self.assertIn("make test-code-identity", text)
+        self.assertIn("System Integrity Protection", text)
+
+    def test_the_all_exercised_summary_has_no_gap_text(self):
+        _, headline, found, _ = runner.code_identity_report(binary_output([]))
+        text = runner.summary_markdown(headline, found)
+        self.assertIn("all 19 exercised", text)
+        self.assertNotIn("not exercised", text)
+
+
+class RunTests(unittest.TestCase):
+    """`run` with a fake `cargo`: a python one-liner that writes the canned output to stdout and stderr."""
+
+    def _run(self, text, env=None):
+        import io, sys, tempfile
+        script = "import sys; sys.stderr.write(%r); sys.stderr.flush(); sys.stdout.write('test result: ok. 0 passed; 0 failed; 0 ignored;\\n')" % text
+        command = [sys.executable, "-c", script, runner.CODE_IDENTITY_TEST]
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as d:
+            summary = os.path.join(d, "summary.md")
+            status = runner.run([command], stream=out, summary_path=summary)
+            with open(summary, encoding="utf-8") as f:
+                return status, out.getvalue(), f.read()
+
+    def test_stderr_lines_are_counted_and_written_to_the_summary(self):
+        status, out, summary = self._run(binary_output(names(3)))
+        self.assertEqual(status, 0, out)
+        self.assertIn("3 of 19 NOT EXERCISED", out)
+        self.assertIn("`t_2`", summary)
+
+    def test_too_many_lines_fail_the_run(self):
+        status, out, _ = self._run(binary_output(names(14)))
+        self.assertEqual(status, 1)
+        self.assertIn("::error::code identity", out)
+
+    def test_demand_mode_is_never_passed_to_the_commands(self):
+        saved = os.environ.get(runner.DEMAND_VAR)
+        os.environ[runner.DEMAND_VAR] = "1"
+        try:
+            self.assertNotIn(runner.DEMAND_VAR, runner.command_environment())
+        finally:
+            if saved is None:
+                del os.environ[runner.DEMAND_VAR]
+            else:
+                os.environ[runner.DEMAND_VAR] = saved
+
+    def test_the_runner_source_never_sets_the_demand_variable(self):
+        with open(os.path.join(REPO_ROOT, "scripts", "ci_rust_macos.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotIn(runner.DEMAND_VAR + '"] =', src)
+        self.assertNotRegex(src, runner.DEMAND_VAR + r"\s*=\s*[\"']?1")
+        with open(os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml"), encoding="utf-8") as f:
+            self.assertNotIn(runner.DEMAND_VAR, f.read())
+
+    def test_the_limit_is_owned_by_the_host_modes_policy_test(self):
+        with open(os.path.join(REPO_ROOT, "scripts", "ci_rust_macos.py"), encoding="utf-8") as f:
+            self.assertIn("tests/ci_policy/test_code_identity_host_modes.py", f.read())
 
 
 if __name__ == "__main__":
