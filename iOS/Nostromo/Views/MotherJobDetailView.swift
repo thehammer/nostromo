@@ -87,7 +87,7 @@ struct MotherJobDetailView: View {
                         .disabled(answerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     } else {
                         // B10: the phone answers nothing over the WebSocket transport.
-                        Text(ReasonPhrases.answerOn(host: host)).foregroundStyle(.secondary)
+                        Text(ReasonPhrases.answerOn(host: host, primaryAddress: ConnectionSettings.lastAddress)).foregroundStyle(.secondary)
                     }
                 }
             }

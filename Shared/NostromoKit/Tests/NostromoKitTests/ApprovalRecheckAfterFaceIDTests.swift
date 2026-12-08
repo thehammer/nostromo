@@ -295,22 +295,60 @@ final class ApprovalRecheckAfterFaceIDTests: XCTestCase {
         }
     }
 
-    func testWithNoSourceOfCurrentCardsAllowSignsNothing() async throws {
+    func testWithNoSourceOfCurrentCardsAllowIsRefusedAtTheTapAndNothingIsAsked() async throws {
         let setup = try await makeSetup(wireSource: false)
-        await tapAllowWithFaceIDUp(setup)
 
-        await passFaceID(setup)
+        XCTAssertEqual(setup.actions.answerApproval(card: setup.card, answer: .allowOnce), .unavailable)
+        await actSettle()
 
+        XCTAssertEqual(setup.rig.authenticator.pendingCount, 0, "no Face ID prompt for a card that is not answerable")
+        XCTAssertNil(setup.actions.approvalProgress[cardId])
         assertNothingTransmitted(setup)
-        XCTAssertEqual(setup.actions.approvalProgress[cardId], .refused(.notPending))
     }
 
-    // MARK: - Deny is unaffected
+    // MARK: - Only the current card is answerable
 
-    func testDenyIsNotRecheckedItIsSentEvenWhenTheStoreNoLongerHoldsTheCard() async throws {
+    /// card-0 is older than card-1, so card-0 is the current card and card-1 is "Next".
+    private func makeSetupWithAnOlderCardAhead() async throws -> Setup {
         let setup = try await makeSetup()
-        setup.source.cards = []
-        setup.source.gate = .switchedOff
+        setup.source.cards.insert(try ApprovalCardFixtures.wire(try cardObject(id: "card-0")), at: 0)
+        return setup
+    }
+
+    func testAllowOnACardThatIsNotTheCurrentOneIsRefusedBeforeFaceID() async throws {
+        let setup = try await makeSetupWithAnOlderCardAhead()
+
+        XCTAssertEqual(setup.actions.answerApproval(card: setup.card, answer: .allowOnce), .unavailable)
+        await actSettle()
+
+        XCTAssertEqual(setup.rig.authenticator.pendingCount, 0)
+        XCTAssertNil(setup.actions.approvalProgress[cardId], "nothing alarming is shown")
+        assertNothingTransmitted(setup)
+    }
+
+    func testDenyOnACardThatIsNotTheCurrentOneIsRefusedAndNothingIsSent() async throws {
+        let setup = try await makeSetupWithAnOlderCardAhead()
+
+        XCTAssertEqual(setup.actions.answerApproval(card: setup.card, answer: .deny), .unavailable)
+        await actSettle()
+
+        XCTAssertNil(setup.actions.approvalProgress[cardId])
+        assertNothingTransmitted(setup)
+    }
+
+    func testAnUnknownCardIdIsRefusedForBothAnswers() async throws {
+        let setup = try await makeSetup()
+        let stranger = try ApprovalCardFixtures.model(try cardObject(id: "card-9"))
+
+        XCTAssertEqual(setup.actions.answerApproval(card: stranger, answer: .allowOnce), .unavailable)
+        XCTAssertEqual(setup.actions.answerApproval(card: stranger, answer: .deny), .unavailable)
+        await actSettle()
+
+        assertNothingTransmitted(setup)
+    }
+
+    func testTheCurrentCardIsAnswerableByDeny() async throws {
+        let setup = try await makeSetup()
 
         XCTAssertEqual(setup.actions.answerApproval(card: setup.card, answer: .deny), .started)
         await actEventually("the deny is sent") { setup.actions.approvalProgress[self.cardId] == .sent(.deny) }
@@ -319,12 +357,30 @@ final class ApprovalRecheckAfterFaceIDTests: XCTestCase {
         XCTAssertEqual(approveFrames(setup).first?["answer"] as? String, "deny")
     }
 
-    func testDenyWithNoSourceWiredIsStillSent() async throws {
-        let setup = try await makeSetup(wireSource: false)
+    // The rule after Face ID: the tapped card was the current one at the tap. If an OLDER card arrives
+    // during Face ID it takes over as current, but the tapped card was read and is still a waiting,
+    // unchanged request, so signing it stays correct (PR #673).
+    func testAnOlderCardArrivingDuringFaceIDStillLetsTheTappedUnchangedCardBeSigned() async throws {
+        let setup = try await makeSetup()
+        await tapAllowWithFaceIDUp(setup)
+        setup.source.cards.insert(try ApprovalCardFixtures.wire(try cardObject(id: "card-0")), at: 0)
 
-        XCTAssertEqual(setup.actions.answerApproval(card: setup.card, answer: .deny), .started)
-        await actEventually("the deny is sent") { setup.actions.approvalProgress[self.cardId] == .sent(.deny) }
+        await passFaceID(setup)
 
+        XCTAssertEqual(setup.actions.approvalProgress[cardId], .sent(.allowOnce))
+        XCTAssertEqual(approveFrames(setup).first?["card_id"] as? String, cardId, "the TAPPED card is signed")
         XCTAssertEqual(approveFrames(setup).count, 1)
+    }
+
+    func testAnOlderCardArrivingDuringFaceIDDoesNotLetAChangedTappedCardBeSigned() async throws {
+        let setup = try await makeSetup()
+        await tapAllowWithFaceIDUp(setup)
+        setup.source.cards.insert(try ApprovalCardFixtures.wire(try cardObject(id: "card-0")), at: 0)
+        setup.source.show(try ApprovalCardFixtures.wire(try cardObject(edit: { $0["nonce"] = "another-nonce" })))
+
+        await passFaceID(setup)
+
+        assertNothingTransmitted(setup)
+        XCTAssertEqual(setup.actions.approvalProgress[cardId], .refused(.requestChanged))
     }
 }

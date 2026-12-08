@@ -22,8 +22,9 @@ public enum ApprovalSequence {
     }
 
     /// Each stall's place, by stall id. `waitingCards` are the held cards of stalls that still wait,
-    /// oldest first (`HostedChatStore.waitingApprovalCards`); their order is the answering order, so
-    /// a new card arriving never changes which one is current.
+    /// oldest first (`HostedChatStore.waitingApprovalCards`); their order is the answering order. A NEWER
+    /// card arriving never changes which one is current; an OLDER card arriving late takes over as
+    /// current (and gets the full appearance guard and a fresh read gate, like any card shown anew).
     public static func places(stalls: [ApprovalStall], waitingCards: [ApprovalCardWire],
                               gate: ApprovalsGate) -> [String: Place] {
         var places = Dictionary(stalls.map { ($0.stallId, Place.elsewhere) }, uniquingKeysWith: { first, _ in first })

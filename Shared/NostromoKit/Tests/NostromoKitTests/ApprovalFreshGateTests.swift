@@ -2,7 +2,7 @@
 //
 // "A tap aimed at the card that just went never lands on the card that just arrived." When one card is
 // answered and the next takes its place, the buttons sit in the same spot. With the appearance guard on
-// (`ApprovalCardControls(appearanceGuard: true)`, what the chat view always sets), a card's Allow AND
+// (`ApprovalCardControls`: the guard is the model's and cannot be turned off), a card's Allow AND
 // Deny are both off until the card has been on screen for a full second, even when its end was already
 // visible from the first moment. What these guard:
 //   * half a second after a card became current both buttons are off; after a second Deny is on, and
@@ -43,10 +43,10 @@ final class ApprovalFreshGateTests: XCTestCase {
     }
 
     private func controls(_ model: ApprovalCardModel, _ gate: ReadToEndGate, at now: ContinuousClock.Instant,
-                          guarded: Bool = true, state: ApprovalChoiceState? = nil,
+                          state: ApprovalChoiceState? = nil,
                           canAnswer: Bool = true) -> ApprovalCardControls {
         ApprovalCardControls(model: model, readGate: gate, state: state, mode: .scroll, nowMs: nowMs, now: now,
-                             canAnswer: canAnswer, readOnly: false, appearanceGuard: guarded)
+                             canAnswer: canAnswer, readOnly: false)
     }
 
     // MARK: - The first second
@@ -206,37 +206,29 @@ final class ApprovalFreshGateTests: XCTestCase {
         XCTAssertFalse(unknown.allowEnabled)
     }
 
-    // MARK: - The guard only adds a wait
+    // MARK: - The guard cannot be disabled
 
-    func testWithoutTheGuardDenyIsOnImmediatelyAsBefore() throws {
+    func testTheDefaultFormIsGuardedDenyIsOffInTheFirstSecond() throws {
         let model = try makeModel()
         var gate = ReadToEndGate()
         gate.cardAppeared(digest: model.localDigest, at: t0)
 
-        let defaulted = ApprovalCardControls(model: model, readGate: gate, state: nil, mode: .scroll,
-                                             nowMs: nowMs, now: t0)
-        let explicitlyOff = controls(model, gate, at: t0, guarded: false)
+        let plain = ApprovalCardControls(model: model, readGate: gate, state: nil, mode: .scroll,
+                                         nowMs: nowMs, now: t0)
 
-        XCTAssertTrue(defaulted.denyEnabled)
-        XCTAssertFalse(defaulted.allowEnabled, "Allow still waits for the end to be read")
-        XCTAssertEqual(explicitlyOff, defaulted)
+        XCTAssertFalse(plain.denyEnabled, "no initializer leaves the first second unguarded")
+        XCTAssertFalse(plain.allowEnabled)
+        XCTAssertEqual(plain, controls(model, gate, at: t0))
+        XCTAssertTrue(controls(model, gate, at: after(1.0)).denyEnabled)
     }
 
-    func testWithoutTheGuardAllowIsOnAsSoonAsTheEndWasRead() throws {
+    func testAllowIsOnAfterTheSecondOnlyOnceTheEndWasRead() throws {
         let model = try makeModel()
         let gate = gateWithEndAlreadyVisible(model)
 
-        XCTAssertFalse(controls(model, gate, at: after(0.5), guarded: false).allowEnabled)
-        XCTAssertTrue(controls(model, gate, at: after(1.0), guarded: false).allowEnabled)
-        XCTAssertTrue(controls(model, gate, at: after(0.5), guarded: false).denyEnabled)
-    }
-
-    func testAfterTheSecondTheGuardChangesNothingAtAll() throws {
-        let model = try makeModel()
-        let gate = gateWithEndAlreadyVisible(model)
-
-        XCTAssertEqual(controls(model, gate, at: after(1.5), guarded: true),
-                       controls(model, gate, at: after(1.5), guarded: false))
+        XCTAssertFalse(controls(model, gate, at: after(0.5)).allowEnabled)
+        XCTAssertTrue(controls(model, gate, at: after(1.0)).allowEnabled)
+        XCTAssertFalse(controls(model, gate, at: after(0.5)).denyEnabled)
     }
 
     func testTheGuardNeverTurnsOnAButtonWhileAnAnswerIsUnderWay() throws {

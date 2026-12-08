@@ -92,7 +92,7 @@ struct ApprovalCardView: View {
         let mode = model.readMode(gate: readGate, at: .now)
         let controls = ApprovalCardControls(model: model, readGate: readGate, state: state, mode: mode,
                                             nowMs: nowMs, now: .now, canAnswer: actions.canSend == .ok,
-                                            readOnly: readOnly, appearanceGuard: true)
+                                            readOnly: readOnly)
         _ = tick
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {

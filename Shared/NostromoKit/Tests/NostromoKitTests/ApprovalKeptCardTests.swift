@@ -42,6 +42,9 @@ final class ApprovalKeptCardTests: XCTestCase {
         store.keepsCard = { [weak actions] cardId in actions?.keepsCard(cardId: cardId) == true }
         actions.onApprovalProgress = { [weak store] in store?.pruneEndedCards() }
         actions.approvalSource = { [weak store] in (store?.approvalCards ?? [], store?.approvalsGate ?? .unknown) }
+        actions.approvalCurrentCardId = { [weak store] in
+            store.flatMap { ApprovalSequence.currentCardId(stalls: $0.stalls, waitingCards: $0.waitingApprovalCards, gate: $0.approvalsGate) }
+        }
         return Rig(store: store, chatTransport: chatTransport, act: act, actions: actions)
     }
 

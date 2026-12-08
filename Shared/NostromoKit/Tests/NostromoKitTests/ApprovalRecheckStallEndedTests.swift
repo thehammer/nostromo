@@ -46,6 +46,9 @@ final class ApprovalRecheckStallEndedTests: XCTestCase {
         store.keepsCard = { [weak actions] cardId in actions?.keepsCard(cardId: cardId) == true }
         actions.onApprovalProgress = { [weak store] in store?.pruneEndedCards() }
         actions.approvalSource = { [weak store] in (store?.waitingApprovalCards ?? [], store?.approvalsGate ?? .unknown) }
+        actions.approvalCurrentCardId = { [weak store] in
+            store.flatMap { ApprovalSequence.currentCardId(stalls: $0.stalls, waitingCards: $0.waitingApprovalCards, gate: $0.approvalsGate) }
+        }
         if wireStallEnd {
             actions.approvalStallEnd = { [weak store] in store?.stallEnd(forCard: $0) }
         }

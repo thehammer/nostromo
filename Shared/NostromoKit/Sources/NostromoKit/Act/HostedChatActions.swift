@@ -79,6 +79,10 @@ public final class HostedChatActions: ObservableObject {
     /// The store's current cards and gate, asked again after Face ID returns and before anything is
     /// signed. Wired by whoever owns both. With none the answer cannot be re-checked, and Allow signs nothing.
     public var approvalSource: (@MainActor () -> (cards: [ApprovalCardWire], gate: ApprovalsGate))?
+    /// The card id `ApprovalSequence` marks current for this chat right now, nil when none is. The ONE
+    /// card this phone may answer: asked at the tap, so a card that is not current (a "Next" card, a
+    /// stale one, any id) is refused whoever calls. With none wired nothing is answerable.
+    public var approvalCurrentCardId: (@MainActor () -> String?)?
     /// How the stall behind a card ended (`approved` or `denied`), nil while it still waits or when
     /// nothing is wired. Asked first by the re-check after Face ID: a card an answer keeps on screen
     /// is not current once its stall has ended.
@@ -374,6 +378,8 @@ public final class HostedChatActions: ObservableObject {
     @discardableResult
     public func answerApproval(card: ApprovalCardModel, answer: ApprovalChoice) -> ApprovalStart {
         let cardId = card.card.cardId
+        // Only the current card is answerable, Allow or Deny: refused with nothing signed, sent or shown.
+        guard approvalCurrentCardId?() == cardId else { return .unavailable }
         guard canSend == .ok, card.gate == .open else { return .unavailable }
         if answer == .allowOnce, !card.allowAvailable(atMs: clock.createdAtMs()) { return .unavailable }
         guard approvalProgress[cardId]?.isInFlight != true else { return .busy }
@@ -456,7 +462,11 @@ public final class HostedChatActions: ObservableObject {
         signAndSend(card: card, answer: .allowOnce, signer: signer)
     }
 
-    /// Why the card captured at the tap may no longer be signed, nil when it still may. First the
+    /// Why the card captured at the tap may no longer be signed, nil when it still may. The card was
+    /// the current one at the tap (`answerApproval` refuses any other). It may be signed if it is still
+    /// the current card, OR an OLDER card arrived during Face ID and took over as current: the tapped
+    /// card was read, and as long as it is still a waiting, unchanged request (same digest and nonce,
+    /// below) signing it stays correct (PR #673). First the
     /// STALL's live state (a card that a kept answer is holding on screen is not current once its
     /// stall ended): answered elsewhere, timed out or withdrawn. Then the store's current card: gone,
     /// another card (a different digest or nonce, or now Deny-only), the gate closed (each value with
