@@ -9,6 +9,17 @@
 import Foundation
 import Combine
 
+/// The primary keeps this focus's conversation from the device: why, when the daemon says.
+/// `kept` is nil for an older daemon's generic refusal or a reason a device is not told (a
+/// built-in). Never shareable: the primary has no Share.
+public struct TranscriptHeld: Equatable {
+    public let kept: AttachKept?
+
+    public init(kept: AttachKept?) {
+        self.kept = kept
+    }
+}
+
 @MainActor
 public final class TranscriptStore: ObservableObject {
 
@@ -16,6 +27,8 @@ public final class TranscriptStore: ObservableObject {
 
     @Published public private(set) var turns: [DaemonTurn] = []
     @Published public private(set) var state: SessionState = .idle
+    /// Set when the primary refused (or ended) the attach; cleared by the next snapshot.
+    @Published public private(set) var held: TranscriptHeld?
 
     // MARK: - Dependencies
 
@@ -30,6 +43,9 @@ public final class TranscriptStore: ObservableObject {
     /// one view hierarchy and builds another around the same session; see
     /// `attach`/`detach`.
     private var attachCount = 0
+    /// An attach was sent and no snapshot has answered it yet: an older daemon's untagged
+    /// `requires_secure_connection` error in this window is its refusal.
+    private var awaitingSnapshot = false
 
     /// Whether this transcript may send anything: the composer, answer buttons, Stop and New
     /// Session show only when it can. False over the WebSocket transport.
@@ -65,14 +81,21 @@ public final class TranscriptStore: ObservableObject {
 
         if self.tag == tag, cancellable != nil {
             attachCount += 1
+            // A held focus asks again when its view comes back: it may be shared now. The held
+            // view stays until a snapshot answers.
+            if held != nil {
+                awaitingSnapshot = true
+                client.send(ClientSessionAttach(tag: tag))
+            }
             return
         }
 
         self.tag = tag
         turns = []
+        held = nil
         attachCount = 1
+        awaitingSnapshot = true
         cancellable = client.framePublisher
-            .map(\.msg)
             .receive(on: RunLoop.main)
             .sink { [weak self] in self?.handle($0) }
         client.send(ClientSessionAttach(tag: tag))
@@ -102,6 +125,7 @@ public final class TranscriptStore: ObservableObject {
         cancellable = nil
         tag = nil
         attachCount = 0
+        awaitingSnapshot = false
     }
 
     // MARK: - Message handling
@@ -145,17 +169,33 @@ public final class TranscriptStore: ObservableObject {
 
     // MARK: - Message handling
 
-    private func handle(_ msg: ServerMsg) {
-        switch msg {
+    private func handle(_ frame: HostedServerMsg) {
+        switch frame.msg {
         case .sessionState(let t, let s) where t == tag:
             state = s
         case .sessionTurns(let t, let snapshot) where t == tag:
             turns = snapshot                         // replace full snapshot
-        case .sessionTurnDelta(let t, let delta) where t == tag:
+            held = nil
+            awaitingSnapshot = false
+        case .sessionTurnDelta(let t, let delta) where t == tag && held == nil:
             apply(delta)                             // append / mutate
+        case .sessionAttachRefused(let t, let reason, let kept) where t == tag && frame.host == nil:
+            switch reason {
+            case .staysOnHost, .unknown: hold(kept)
+            case .busy, .resync:         break       // a satellite's; the primary never sends them
+            }
+        case .error(let message) where awaitingSnapshot && message.hasPrefix("requires_secure_connection"):
+            hold(nil)                                // an older daemon's refusal: never a blank screen
         default:
             break
         }
+    }
+
+    /// The focus stays on the primary: nothing of it is kept here.
+    private func hold(_ kept: AttachKept?) {
+        turns = []
+        awaitingSnapshot = false
+        held = TranscriptHeld(kept: kept.map { AttachKept(reason: $0.reason, shareable: false) })
     }
 
     /// The turn that now answers what the user sent replaces its optimistic echo: one echo per

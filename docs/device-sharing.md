@@ -3,7 +3,8 @@
 A paired phone or iPad can attach to a session on a personal satellite (Kobe, Sendai) when the daemon says
 the session may be shared. This page is the rule, the config, the files and the limits. Code:
 `src/ipc/device_sharing.rs` (the pure rule), `src/ipc/peer/sharing.rs` (state), `src/ipc/sharing_hub.rs`
-(verbs and the state frame), `src/ipc/uplink.rs` (`Forwarder`).
+(verbs and the state frame), `src/ipc/uplink.rs` (`Forwarder`), `src/ipc/device_read.rs` (may a device read a
+conversation, on either host), `src/ipc/chat_safe.rs` (what it is sent of one).
 
 ## The rule
 
@@ -12,7 +13,8 @@ the session may be shared. This page is the rule, the config, the files and the 
 1. The sensitive-tag registry is unreadable: withheld (`sensitive_list_unreadable`).
 2. `session-sharing.json` is unreadable, or a `session-sharing.dirty` sentinel is present: withheld
    (`sharing_choices_unreadable`).
-3. Built-in focus (Teri, Fred, Huey, Mother, Perri, the picks session): withheld, and not listed to devices at all.
+3. Built-in focus (Teri, Fred, Huey, Mother, Perri, the picks session), by its tag or by the agent its session runs:
+   withheld, not listed to devices at all, and never read (attach, activity, model) on any host.
 4. Kept by the operator on this Mac: withheld (`kept_by_you`). Share undoes it.
 5. Not marked sensitive (not registered, not held, not sensitive by name): open.
 6. A remote shell is being followed now: withheld (`remote_shell_following`), unless
@@ -27,9 +29,20 @@ the session may be shared. This page is the rule, the config, the files and the 
 
 The principle: **absence of evidence never opens a session.** When in doubt it stays on the Mac.
 
-Protected repos (`phi_repos`), `share_transcripts = false` and `egress = "work"` are applied outside the rule, by
-the `Forwarder`, and cannot be overridden. A share or keep applies to one tag only; a conversation resumed into
+Protected repos (`phi_repos`), `share_transcripts = false` and `egress = "work"` are `[uplink]` settings of a
+satellite, applied outside the rule by its `Forwarder`, and cannot be overridden. The primary applies none of them to
+the sessions it hosts itself (see "On Tokyo"). A share or keep applies to one tag only; a conversation resumed into
 a new tag starts with its own reasons.
+
+*One read decision.* Whether a device may read a session's conversation (`session_attach`, `activity_snapshot_request`,
+`session_model_get`) is one function, `device_read_decision` (`src/ipc/device_read.rs`), called by a satellite's
+`Forwarder` (with its protected repos and `share_transcripts`) and by the primary for its own sessions (with neither):
+an opaque id is mapped back to its tag and never attached; a built-in is refused with no reason; then the rule above.
+*One trimming.* What a device is sent of a conversation (`session_turns`, `session_turn_delta`, `session_turn_origin`,
+`session_approval_stall`, `session_question_state`) is `chat_safe::for_device`: the newest 20 turns, secrets replaced
+by markers, text capped (16 KiB, 8 KiB, 2 KiB) with a marker naming the host. The satellite runs it on a routed
+reply, and the primary's filter for a paired device (`outbound(Paired)`) runs it on every frame, its own sessions' and
+a satellite's alike (a frame already trimmed passes unchanged). A local peer (the Mac app) gets the full conversation.
 
 *Remote-shell class:* a `remote_shell` reason, a `propagated` or `resumed_sensitive` reason with
 `from_remote_shell`, or a code this daemon does not know (a newer daemon wrote it: fail closed, and not even
@@ -127,8 +140,9 @@ A held session is published under an opaque id, and a device attaches with that 
 issued back to the tag to build the refusal: `session_attach_refused { tag: <the id sent>, kept: { reason, shareable } }`,
 the closed reason and the flag only. An id it never issued is an unknown tag and gets no `kept`.
 
-Built-in focuses are not listed or attachable, but the dedicated tabs' data (Perri's state, Teri, Fred, the Mother
-queue) flows exactly as before sharing: for a built-in tag the raw registry decides. The picks session (`teri-picks`)
+Built-in focuses are not listed or attachable on any host, but the dedicated tabs' data (Perri's state, Teri, Fred,
+the Mother queue, a built-in's `approval_pending`) flows exactly as before sharing: for those per-focus frames of a
+built-in tag the raw registry decides. No tab reads a built-in's conversation. The picks session (`teri-picks`)
 holds Teri's data and stays withheld.
 
 On a Keep or a re-hold the satellite republishes its focus list with the tag under an opaque id; the primary treats a
@@ -152,15 +166,33 @@ than through an uplink. It reads the same `[device_sharing]` table, with a hand 
 
 - **The key.** `share_sessions_with_devices = true` opens Tokyo-hosted sessions marked for an opened class (a work
   item, a propagated mark) to the owner's **paired** devices. The setting is logged at start.
+- **What a device reads.** The same as from a satellite: the conversation through `chat_safe::for_device` (the newest
+  20 turns, secrets replaced by `[redacted: ...]` markers, text capped at 16 KiB, user input at 8 KiB, origins at
+  2 KiB, each cut marked "the rest is on tokyo"). Attach, activity and model reads are judged by the same
+  `device_read_decision` a satellite uses.
+- **Protected repos and `share_transcripts` are not enforced on Tokyo.** They are `[uplink]` settings of a satellite.
+  By the operator's decision of 2026-12-06 ("No need to enforce protected repos on Tokyo. There are none anyway.") a
+  Tokyo-hosted session in a repo on a protected list is read by a device whenever the sharing rule opens it.
 - **Reading only.** A paired device can attach to such a session and read it (and the other read verbs a never-marked
   Tokyo session allows). Sending to a Tokyo-hosted session is not offered to a device at all, marked or not: the
-  primary refuses `session_send` to every network peer, and this key does not change that.
+  primary refuses `session_send` to every network peer, and this key does not change that. No approval cards or Act
+  either (`docs/device-approvals.md`); a session's stall frames go through the same trimming.
 - **No per-session keep.** There is no Keep or Share on Tokyo; the setting is all or nothing per class. The
-  `device_sharing_*` verbs answer `no_uplink` there.
+  `device_sharing_*` verbs answer `no_uplink` there, `kept_by_you` cannot occur, and a refusal's `shareable` is
+  always false.
+- **A refusal is typed.** An attach Tokyo refuses is answered `session_attach_refused { tag: <the tag or id sent>,
+  reason: stays_on_host, kept }` with no `host` (the primary's own), by the real tag or by the opaque id a device
+  saw; a refused activity or model read gets `requires_secure_connection`, as from a satellite. A session that
+  becomes held while a device is attached (the key turned off, a remote follow started, the registry unreadable)
+  ends within 2 s: the device is detached and sent the same refusal, and no conversation frame follows it.
 - **Remote-shell sessions** (and a session held while a remote follow runs) stay refused unless
   `also_share_remote_shell_sessions = true`. A follow started on an open session cuts a device off at the next frame.
-- **Built-ins never.** Teri, Fred and Huey sessions are refused whatever the key says; the tags with dedicated tabs
-  (Mother, Perri) are judged by the raw registry exactly as before.
+- **Built-ins never.** All seven built-in tags (Teri, Fred, Huey, `huey-run`, `teri-picks`, Mother, Perri), and a
+  session running a built-in agent under any tag, are refused for attach, activity and model reads whatever the key
+  says. Their tabs' frames (`perri_state`, `mother_jobs`, `mother_statusline`, `mother_peek`, `approval_pending`)
+  still reach a device, judged by the raw registry exactly as before.
+- **Panes are unchanged.** A Tokyo-hosted focus's pane frames reach a paired device as before this page's rules
+  (a routed read drops pane content; Tokyo's own does not). What a device gets of panes is being decided separately.
 - **Everyone else is unchanged.** An unauthenticated TCP peer, a routed read, a satellite uplink and the primary's
   own ingest of a satellite's frames keep the raw registry: they are refused what the key opens for a paired device.
   A paired device's replay after a reconnect is trimmed with the same view as its live frames.
@@ -197,16 +229,20 @@ The Mac app shows the daemon's `device_sharing_state` and changes it with a pers
 
 ## On the phone
 
-When a phone opens a focus a Mac keeps, the held view says why, from the `kept` object on `session_attach_refused`:
+When a phone opens a focus a Mac keeps (a satellite's in the hosted chat, the primary's own in the focus's transcript),
+the held view says why, from the `kept` object on `session_attach_refused`, and drops any turns it held:
 
 - Each of the eleven reasons has one sentence after "Kept on <host>: " (remote shell, propagated text, Teri work
   item, seeded context, resumed from a kept conversation, record recovery, no reason recorded, kept by you, host not
   sharing, sensitive list unreadable, sharing choices unreadable). When `shareable` is true a second line says "You can
   share it from this session on <host>."; the phone never offers a share or change action.
 - **Older daemon, or an unknown code:** no `kept` (or an unrecognised reason) gives the plain "This focus stays on
-  <host>." with no share line.
-- **Built-ins are not listed as sessions on any host.** Teri, Fred, Huey, Mother, Perri and their run/picks tags are
-  filtered from every Sessions list (the primary's and each satellite's), by the daemon's `is_builtin_focus` rule.
-  Their dedicated tabs (Perri, Mother queue) keep their data, and `DaemonStore.focuses` still has them for name lookups.
+  <host>." with no share line. An older primary refuses with `requires_secure_connection` instead: right after an
+  attach the phone reads that as the same plain held view, never a blank screen.
+- **The primary has no Share**, so its held view never has the share line.
+- **Built-ins are not listed as sessions on any host, nor read.** Teri, Fred, Huey, Mother, Perri and their run/picks
+  tags are filtered from every Sessions list (the primary's and each satellite's), by the daemon's `is_builtin_focus`
+  rule, and every host refuses a device's attach to one. Their dedicated tabs (Perri, Mother queue) keep their data,
+  and `DaemonStore.focuses` still has them for name lookups.
 - A built-in's pending approval still appears in Queue under its plain name ("Teri", "Perri", ...) on the primary or a
   personal host, with no tap target; its footnote says where to answer. A work host's row stays metadata-only.

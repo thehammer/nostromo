@@ -672,7 +672,7 @@ impl SessionManager {
     }
 
     /// The agent a focus runs: its session's, else the pushed registry's.
-    pub(super) fn agent_of(&self, tag: &str) -> Option<String> {
+    pub fn agent_of(&self, tag: &str) -> Option<String> {
         self.sessions
             .get(tag)
             .map(|s| s.agent_name.clone())

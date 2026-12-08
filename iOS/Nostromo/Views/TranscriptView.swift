@@ -107,6 +107,10 @@ struct TranscriptView<Accessory: View>: View {
                 proxy.scrollTo(store.turns[target].id, anchor: .top)
             }
         }
+        // The primary keeps this focus: say why, in the hosted chat's words, never a blank screen.
+        .overlay {
+            if let held = store.held { heldCard(held) }
+        }
         .safeAreaInset(edge: .bottom) {
             VStack(spacing: 0) {
                 bottomAccessory()
@@ -172,6 +176,23 @@ struct TranscriptView<Accessory: View>: View {
             if let topmost = visibleTurnIndices.min() { saveScrollKey(topmost) }
             store.detach()
         }
+    }
+
+    /// The held view: why the focus stays on the primary. No share line (the primary has no Share).
+    private func heldCard(_ held: TranscriptHeld) -> some View {
+        let lines = HostedChatCopy.heldLines(HostNames.primary, held.kept)
+        return VStack(spacing: 8) {
+            Text(lines.first).font(.headline)
+            if let second = lines.second {
+                Text(second).font(.subheadline).foregroundStyle(.secondary)
+            }
+        }
+        .multilineTextAlignment(.center)
+        .accessibilityElement(children: .combine)
+        .padding(24)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.secondary.opacity(0.1)))
+        .padding()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     /// The contiguous span of turn indices currently on screen. `nil` before
