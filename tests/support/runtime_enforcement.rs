@@ -18,7 +18,8 @@
 //!   check (`Pinned`, `WrongPath`), exactly the early refusal
 //!   `Unverified { reason: RuntimeNotEnforced }` (an early refusal is still a
 //!   refusal: never an acceptance), and one line on stderr saying the real
-//!   property was NOT EXERCISED. An expectation decided before the runtime
+//!   property was NOT EXERCISED (written past the harness's output capture,
+//!   so it shows for a passing test too). An expectation decided before the runtime
 //!   check is asserted unchanged: it is true on both kinds of host.
 //! * With `NOSTROMO_REQUIRE_RUNTIME_ENFORCED=1` (`make test-code-identity`, the
 //!   real verification on the operator's Mac), a host that does not enforce
@@ -76,6 +77,14 @@ pub fn demanded() -> bool {
 /// The line a test prints when it asserted the early refusal only.
 pub fn not_exercised_line(test: &str) -> String {
     format!("NOT EXERCISED on this host (hardened runtime not enforced): {test}: asserted the early refusal only")
+}
+
+/// Writes `line` to the process's stderr, past the test harness's output
+/// capture (which takes only the `print!` family), so a passing test's report
+/// still shows in a CI log. One write, so parallel tests' lines don't mix.
+pub fn say(line: &str) {
+    use std::io::Write;
+    let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
 }
 
 /// The message every test fails with in demand mode on a host that does not
@@ -163,7 +172,7 @@ impl CodeCheck {
     pub fn expected_here(&self, on_an_enforcing_host: CodeIdentity) -> CodeIdentity {
         let expected = expected_on(self.host, on_an_enforcing_host.clone());
         if expected != on_an_enforcing_host && !self.reported.swap(true, Ordering::SeqCst) {
-            eprintln!("{}", not_exercised_line(self.test));
+            say(&not_exercised_line(self.test));
         }
         expected
     }

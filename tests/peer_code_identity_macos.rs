@@ -537,7 +537,7 @@ fn host() -> Host {
                  cannot tell whether this host enforces the hardened runtime"
             ),
         };
-        eprintln!("code-identity tests: host = {host:?}");
+        runtime_enforcement::say(&format!("code-identity tests: host = {host:?}"));
         host
     })
 }
