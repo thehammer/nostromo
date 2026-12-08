@@ -505,6 +505,23 @@ final class CommandOfferCardView: NSView, WidthPresettable {
     /// When something last may have moved the run control, until it has been looked at.
     private var pendingChangeAt: Date?
     private var sampleScheduled = false
+    /// Why the guard's clock started over, each time it did (oldest first): a record for tests and diagnostics,
+    /// read by nothing in the app. A failing test says what restarted the guard instead of "refused".
+    private(set) var guardRestarts: [GuardRestart] = []
+    private var restartCause: GuardRestart.Cause?
+
+    struct GuardRestart: Equatable {
+        enum Cause: Equatable {
+            /// First time on screen (also: back from out of a window or out of sight).
+            case cameIntoView
+            /// The run icon's frame on screen changed.
+            case moved
+            /// The window became visible again (`didChangeOcclusionState`).
+            case windowBecameVisible
+        }
+        let cause: Cause
+        let at: Date
+    }
 
     private let headerField = NSTextField(wrappingLabelWithString: "")
     private let commandField = NSTextField(wrappingLabelWithString: "")
@@ -698,13 +715,17 @@ final class CommandOfferCardView: NSView, WidthPresettable {
         guard let window else { return }
         let frame = window.convertToScreen(runIcon.convert(runIcon.bounds, to: nil))
         if appearedAt == nil || guardFrame.map({ !Self.isSame($0, frame) }) ?? true {
+            guardRestarts.append(GuardRestart(
+                cause: restartCause ?? (appearedAt == nil ? .cameIntoView : .moved), at: changedAt))
             appearedAt = changedAt
             guardFrame = frame
         }
+        restartCause = nil
     }
 
     /// Start the guard's clock over, where the control is now (if it is on screen).
     private func restartGuard() {
+        restartCause = .windowBecameVisible
         appearedAt = nil
         guardFrame = nil
         pendingChangeAt = binding.now()

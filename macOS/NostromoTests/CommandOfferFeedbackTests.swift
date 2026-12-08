@@ -81,6 +81,7 @@ final class CommandOfferFeedbackTests: RunCommandTestCase {
         let rig = OfferCardRig(runs: runs, offers: store, tag: tag, call: call, window: window, card: card,
                                log: log, widthConstraint: widthConstraint)
         rig.relayout()
+        rig.takeFirstGuardSample()
         if settle { rig.advance(CommandOfferStore.renderGuardInterval) }
         return rig
     }
@@ -1315,6 +1316,9 @@ final class CommandOfferFeedbackTests: RunCommandTestCase {
         try hover(rig)
         try assertSameGeometry(rig, as: rest, "hovered")
         try unhover(rig)
+        // The guard's reason is a line of text: a restarted guard would add it to a pressed card, and then
+        // the card grows. Say what restarted it, if something did.
+        XCTAssertEqual(rig.guardRestartCauses, [.cameIntoView], "harness: nothing restarted the guard since the card appeared")
         rig.down([.command])
         try assertSameGeometry(rig, as: rest, "pressed")
         rig.up([.command])

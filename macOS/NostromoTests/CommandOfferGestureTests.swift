@@ -859,6 +859,7 @@ final class CommandOfferGestureTests: RunCommandTestCase {
     func testM2_8_aMoveNoNotificationReachedStillRefusesTheNextClickAndGestures() throws {
         let rig = makeOfferCard(voiceOver: true, scroll: OfferCardScroll(viewport: 400, documentHeight: 2000, cardTop: 100))
         let iconBefore = rig.iconFrameInWindow
+        XCTAssertEqual(rig.guardRestartCauses, [.cameIntoView], "harness: the guard has restarted only for the card's appearance")
 
         // Scroll the transcript with every notification the card listens to switched off, and without letting the
         // run loop turn (no layout, no deferred sample): nothing tells the card.
@@ -875,6 +876,7 @@ final class CommandOfferGestureTests: RunCommandTestCase {
 
         for op in operations(rig) { op.act() }
         rig.assertNothingHappened("for the first gesture after an unobserved move")
+        XCTAssertEqual(rig.guardRestartCauses, [.cameIntoView, .moved], "the gesture noticed the move and restarted the guard")
         rig.clock.date = moved.addingTimeInterval(0.99)
         for op in operations(rig) { op.act() }
         rig.assertNothingHappened("0.99 s after an unobserved move")
@@ -932,6 +934,8 @@ final class CommandOfferGestureTests: RunCommandTestCase {
         rig.card.refresh()
         rig.relayout()
 
+        XCTAssertEqual(rig.guardRestartCauses, [.cameIntoView],
+                       "a card that sat still never restarted its guard (a restart here names its cause)")
         assertAllWorkForAPerson(rig, "after layouts and a scroll that moved nothing", includeAccessibility: true)
     }
 
