@@ -277,6 +277,21 @@ public final class DaemonStore: ObservableObject {
     /// verbs besides. True only for the legacy TCP transport.
     public var canMutate: Bool { client.canMutate }
 
+    /// `Welcome.features` entry (`device_read_safe_v1`) of a primary whose reads for a paired device are
+    /// redacted and capped (`chat_safe`). Routed (satellite) behaviour must not key on it.
+    public static let deviceReadSafeFeature = "device_read_safe_v1"
+
+    /// True when the paired machine's daemon guarantees that every conversation frame it sends this
+    /// device for a session it hosts has been redacted and capped. False from an older daemon (or
+    /// before the first Welcome, and whenever the phone is not connected to that daemon: the transport keeps
+    /// the last Welcome's features after a drop, so the capability follows `connected` (like Send and
+    /// Allow do), including through the quiet-reconnect window. Observable: driven by the published
+    /// `connected` (the transport sets its features before it reports connected, so every change of
+    /// the answer is preceded by a `connected` change). Not used by any screen yet.
+    public var pairedMachineReadsAreSafe: Bool {
+        connected && client.connected && client.features.contains(Self.deviceReadSafeFeature)
+    }
+
     /// Whether anything last-known is on screen. While it is, the tabs keep showing it under a banner
     /// instead of replacing it with "Disconnected".
     public var hasLastKnownContent: Bool {
