@@ -107,6 +107,10 @@ pub struct WsLimits {
     /// is closed with 1001 (going away): a phone that left the network without
     /// a close would otherwise hold its slot, and its queue, for ever.
     pub pong_timeout: Duration,
+    /// How long a watch snapshot may take before it is abandoned (503).
+    pub watch_snapshot_limit: Duration,
+    /// The in-memory pipe a watch snapshot's session writes into, in bytes.
+    pub watch_snapshot_buffer: usize,
 }
 
 impl Default for WsLimits {
@@ -119,6 +123,8 @@ impl Default for WsLimits {
             uplink: UplinkLimits::default(),
             ping_every: Duration::from_secs(20),
             pong_timeout: Duration::from_secs(60),
+            watch_snapshot_limit: watch_http::SNAPSHOT_LIMIT,
+            watch_snapshot_buffer: watch_http::SNAPSHOT_BUFFER,
         }
     }
 }
@@ -227,6 +233,18 @@ impl UpgradeLimiter {
         }
     }
 
+    /// Is `ip` at the limit right now? Records nothing.
+    pub fn over_limit(&self, ip: IpAddr, now: Instant) -> bool {
+        let ip = ip_key(ip);
+        let hits = self.hits.lock().unwrap();
+        hits.get(&ip).is_some_and(|q| {
+            q.iter()
+                .filter(|t| now.duration_since(**t) < self.window)
+                .count()
+                >= self.limit
+        })
+    }
+
     /// Record an unauthenticated upgrade from `ip`; false once over the limit.
     pub fn allow(&self, ip: IpAddr, now: Instant) -> bool {
         let ip = ip_key(ip);
@@ -326,7 +344,7 @@ pub(super) async fn accept_loop_ws(
 ) -> Result<()> {
     let shared = Arc::new(shared);
     let limiter = Arc::new(UpgradeLimiter::default());
-    let watch = Arc::new(WatchHttp::default());
+    let watch = Arc::new(WatchHttp::new(&limits));
     let slots = UnauthSlots::new(&limits);
     let limits = Arc::new(limits);
     loop {

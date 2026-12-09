@@ -88,6 +88,11 @@ pub struct Taken {
 }
 
 impl Taken {
+    /// The phone that asked for this code, when it is a watch pairing one asked for.
+    pub fn watch_for(&self) -> Option<&str> {
+        self.pairing.watch_for.as_deref()
+    }
+
     /// Tell the issuer the device paired.
     pub fn notify_paired(&self, final_name: &str, replaced: bool) {
         self.pairing.finish(

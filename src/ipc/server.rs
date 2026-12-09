@@ -1852,6 +1852,49 @@ where
     // a targeted reply, then end: the stream closing is the "complete" signal.
     let snapshot_only = origin.is_snapshot();
     if snapshot_only {
+        // The primary's own jobs and held approvals are broadcast with no host
+        // and so are not retained: a phone hears them live. A snapshot reads
+        // their current state and writes each through the exact path a live
+        // frame takes (topic, trust gate, sharing rule, redaction).
+        let (own_jobs, held) = {
+            let mgr = session_mgr.lock().unwrap();
+            (
+                mgr.own_jobs(),
+                mgr.approvals().map(|b| b.held_counts()).unwrap_or_default(),
+            )
+        };
+        let own = own_jobs
+            .map(|jobs| ServerMsg::MotherJobs { jobs, host: None })
+            .into_iter()
+            .chain(
+                held.into_iter()
+                    .map(|(tag, count)| ServerMsg::ApprovalPending {
+                        tag,
+                        count,
+                        host: None,
+                        devices_may_answer: false,
+                        agent_class: None,
+                        repo: None,
+                        repo_owner: None,
+                    }),
+            );
+        for msg in own {
+            if let Some(bytes) = broadcast_bytes(
+                Stamped::unsequenced(msg),
+                &topics,
+                presents_approvals,
+                trust,
+                &sensitive,
+                origin.ws_device(),
+            ) {
+                if write_outbound(&mut writer, &bytes, &conn_key)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
         for request in [
             ClientMsg::FocusList { host: None },
             ClientMsg::SessionList { host: None },

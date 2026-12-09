@@ -4,10 +4,13 @@
 //! Real daemon front end (`tests/support/ws_rig.rs`); a raw satellite
 //! publishes what the primary keeps and replays (jobs, held-approval counts,
 //! focus lists, session states), the primary's own focuses are set directly,
-//! and a paired phone's own connect replay is the yardstick: **every frame of a
-//! snapshot is a frame that phone's connect replay carries**, so a watch is
-//! never shown what the phone would not be, and only the frame types the Kit
-//! store needs for "Needs you" are kept.
+//! and a paired phone is the yardstick: **the "needs you" frames of a snapshot
+//! are the frames a connected phone holds for the same state** (its connect
+//! replay together with what it was told live), so a watch is never shown what
+//! the phone would not be, nor less of it, and only the frame types the Kit
+//! store needs for "Needs you" are kept. The primary's own state (its Mother
+//! jobs and the approvals it holds) is broadcast live and not retained, so a
+//! snapshot reads it from the primary: see the `primary_` tests.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,6 +20,7 @@ use nostromo::ipc::device_sharing::{MarkCode, MarkReason};
 use nostromo::ipc::devices::Egress;
 use nostromo::ipc::protocol::ServerMsg;
 use nostromo::ipc::watch_http::WATCH_SNAPSHOT_FRAMES;
+use nostromo::ipc::ws::WsLimits;
 use serde_json::{json, Value};
 
 #[path = "support/ws_rig.rs"]
@@ -223,30 +227,190 @@ fn the_watch_list_is_exactly_what_the_store_needs_and_names_no_text_bearing_fram
 
 // ── disclosure by construction ────────────────────────────────────────────────
 
+/// The frames of the types a watch is given, in a form two sources can be
+/// compared in: the connected-host times and a live frame's topic number are
+/// dropped, and the order and repeats of arrival are not part of it.
+fn watch_kind(frames: &[Value]) -> std::collections::BTreeSet<String> {
+    frames
+        .iter()
+        .cloned()
+        .map(comparable)
+        .map(|mut f| {
+            if let Some(o) = f.as_object_mut() {
+                o.remove("seq");
+            }
+            f
+        })
+        .filter(|f| WATCH_SNAPSHOT_FRAMES.contains(&f["type"].as_str().unwrap_or("")))
+        .map(|f| f.to_string())
+        .collect()
+}
+
+fn of_primary<'a>(frames: &'a [Value], ty: &str) -> Vec<&'a Value> {
+    frames
+        .iter()
+        .filter(|f| f["type"] == ty && f["host"].is_null())
+        .collect()
+}
+
 #[tokio::test]
-async fn every_snapshot_frame_is_a_frame_the_phones_own_connect_replay_carries() {
+async fn the_needs_you_frames_of_a_snapshot_are_what_a_connected_phone_holds_for_the_same_state() {
     let label = marker("LBL");
     let w = world(vec![
         focus("own-1", Some(&label), Some("/code/own")),
         focus("own-2", None, None),
     ])
     .await;
-    let phone: Vec<Value> = phone_connect_replay(&w.rig, &w.phone.token)
-        .await
-        .into_iter()
-        .map(comparable)
-        .collect();
-    let snapshot = snapshot_frames(w.rig.ws_port, &w.watch.token).await;
-    assert!(
-        snapshot.len() >= 6,
-        "a snapshot with something in it: {snapshot:#?}"
+    // The phone is connected before the primary's own state exists, as a phone
+    // is: it hears that state as it changes, and holds the satellite's from its
+    // connect replay.
+    let primary = PrimaryState::wire(&w.rig);
+    let mut phone = live_phone(&w.rig, &w.phone.token).await;
+    primary.publish_jobs(
+        &w.rig,
+        vec![
+            awaiting_job("own-job-1", "an ordinary job"),
+            awaiting_job("own-job-2", "another ordinary job"),
+        ],
     );
-    for frame in snapshot.into_iter().map(comparable) {
-        assert!(
-            phone.contains(&frame),
-            "the watch was sent a frame the phone's replay does not carry: {frame}\nthe phone's: {phone:#?}"
-        );
-    }
+    primary.hold("own-1", "echo one").await;
+    primary.hold("mother", "echo two").await;
+    let held = read_until(&mut phone, "the primary's own frames", |frames| {
+        of_primary(frames, "mother_jobs").len() == 1
+            && ["own-1", "mother"].iter().all(|tag| {
+                of_primary(frames, "approval_pending")
+                    .iter()
+                    .any(|f| f["tag"] == *tag)
+            })
+    })
+    .await;
+    let snapshot = snapshot_frames(w.rig.ws_port, &w.watch.token).await;
+
+    // Control: the snapshot holds the satellite's frames and the primary's, so
+    // this is not a comparison of two thin sets.
+    assert_eq!(
+        of_primary(&snapshot, "mother_jobs").len(),
+        1,
+        "{snapshot:#?}"
+    );
+    assert_eq!(
+        of_primary(&snapshot, "approval_pending").len(),
+        2,
+        "{snapshot:#?}"
+    );
+    assert!(snapshot
+        .iter()
+        .any(|f| f["type"] == "approval_pending" && f["host"] == "kobe"));
+
+    let (watch_has, phone_has) = (watch_kind(&snapshot), watch_kind(&held));
+    let only_watch: Vec<_> = watch_has.difference(&phone_has).collect();
+    let only_phone: Vec<_> = phone_has.difference(&watch_has).collect();
+    assert!(
+        only_watch.is_empty() && only_phone.is_empty(),
+        "the watch and a connected phone disagree about what needs the operator.\n\
+         only the watch has: {only_watch:#?}\nonly the phone has: {only_phone:#?}"
+    );
+}
+
+// ── what the primary itself holds ─────────────────────────────────────────────
+
+#[tokio::test]
+async fn primary_a_snapshot_carries_the_primarys_own_current_job_list_with_no_satellite_connected()
+{
+    let rig = Rig::new().await;
+    let watch = mint_watch(&rig, "Watch");
+    let primary = PrimaryState::wire(&rig);
+
+    primary.publish_jobs(&rig, vec![awaiting_job("wait-1", "needs a human")]);
+    let snapshot = snapshot_frames(rig.ws_port, &watch.token).await;
+    let lists = of_primary(&snapshot, "mother_jobs");
+    assert_eq!(lists.len(), 1, "{snapshot:#?}");
+    let jobs = lists[0]["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 1, "{lists:#?}");
+    assert_eq!(jobs[0]["id"], "wait-1");
+    assert_eq!(jobs[0]["state"], "awaiting");
+    assert!(
+        snapshot
+            .iter()
+            .all(|f| f["host"].is_null() || f["type"] == "hosts"),
+        "control: no satellite is connected: {snapshot:#?}"
+    );
+
+    // It is the current list: a newer one replaces it.
+    primary.publish_jobs(&rig, vec![awaiting_job("wait-2", "needs a human too")]);
+    let snapshot = snapshot_frames(rig.ws_port, &watch.token).await;
+    let ids: Vec<_> = of_primary(&snapshot, "mother_jobs")
+        .iter()
+        .flat_map(|f| {
+            f["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|j| j["id"].clone())
+        })
+        .collect();
+    assert_eq!(ids, vec![json!("wait-2")], "{snapshot:#?}");
+
+    // And when nothing is left the list is empty, not missing: the watch clears.
+    primary.publish_jobs(&rig, vec![]);
+    let snapshot = snapshot_frames(rig.ws_port, &watch.token).await;
+    let lists = of_primary(&snapshot, "mother_jobs");
+    assert_eq!(lists.len(), 1, "{snapshot:#?}");
+    assert_eq!(lists[0]["jobs"], json!([]));
+}
+
+#[tokio::test]
+async fn primary_a_snapshot_carries_the_count_of_approvals_the_primary_holds_for_each_focus() {
+    let rig = Rig::new().await;
+    let watch = mint_watch(&rig, "Watch");
+    rig.session_mgr.lock().unwrap().set_focus_registry(vec![
+        focus("own-1", None, None),
+        focus("own-2", None, None),
+        focus("own-3", None, None),
+    ]);
+    let primary = PrimaryState::wire(&rig);
+    primary.hold("own-1", "echo a").await;
+    primary.hold("own-1", "echo b").await;
+    primary.hold("own-2", "echo c").await;
+    // A built-in focus is only ever a count, like any other.
+    primary.hold("mother", "echo d").await;
+
+    let snapshot = snapshot_frames(rig.ws_port, &watch.token).await;
+    let counts: std::collections::BTreeMap<String, u64> = of_primary(&snapshot, "approval_pending")
+        .iter()
+        .map(|f| {
+            (
+                f["tag"].as_str().unwrap().to_string(),
+                f["count"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    let want: std::collections::BTreeMap<String, u64> = [("own-1", 2), ("own-2", 1), ("mother", 1)]
+        .into_iter()
+        .map(|(t, n)| (t.to_string(), n))
+        .collect();
+    assert_eq!(
+        counts, want,
+        "a focus with none held has no count; one with some has how many: {snapshot:#?}"
+    );
+    assert!(
+        snapshot
+            .iter()
+            .all(|f| f["host"].is_null() || f["type"] == "hosts"),
+        "control: no satellite is connected: {snapshot:#?}"
+    );
+}
+
+#[tokio::test]
+async fn primary_a_snapshot_of_a_primary_holding_nothing_carries_no_approval_count() {
+    let rig = Rig::new().await;
+    let watch = mint_watch(&rig, "Watch");
+    let _primary = PrimaryState::wire(&rig);
+    let snapshot = snapshot_frames(rig.ws_port, &watch.token).await;
+    assert!(
+        of_primary(&snapshot, "approval_pending").is_empty(),
+        "{snapshot:#?}"
+    );
 }
 
 #[tokio::test]
@@ -357,13 +521,15 @@ async fn a_snapshot_marks_the_watch_seen_and_never_connected() {
     assert!(!connected, "a snapshot is not a live connection");
     assert!(!rig.hub.is_connected(&watch.device_id));
 
-    // A later one moves it on.
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    // A later one moves it on. (Taken after the first one answered: only the
+    // second snapshot's own touch can make it this late.)
+    let before_second = Utc::now();
     snapshot_frames(rig.ws_port, &watch.token).await;
     let (again, _) = seen(&rig);
+    let again = again.unwrap();
     assert!(
-        again.unwrap() > last_seen,
-        "a second snapshot did not update last_seen_at"
+        again >= before_second && again > last_seen,
+        "a second snapshot did not update last_seen_at ({again} vs {before_second})"
     );
 }
 
@@ -463,6 +629,83 @@ async fn a_slow_replay_still_completes_with_the_full_set_never_cut_by_a_timer() 
     );
 }
 
+/// A snapshot whose session cannot finish within the limit is answered 503, and
+/// the session task is ended rather than waited for: it would otherwise stay
+/// blocked writing into a pipe nobody reads any more, and the request with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_its_session_cannot_finish_in_time_is_503_snapshot_unavailable_and_never_hangs()
+{
+    const N: usize = 60;
+    // A pipe far smaller than the snapshot, and a limit short of how long the
+    // session is held up below.
+    let rig = Rig::with_limits(WsLimits {
+        watch_snapshot_limit: Duration::from_millis(500),
+        watch_snapshot_buffer: 1024,
+        ..Default::default()
+    })
+    .await;
+    let mut sat = RawSat::connect(&rig, "kobe", Egress::Personal).await;
+    for n in 0..N {
+        sat.publish(approval(&format!("cody-{n}"), "kobe", 1)).await;
+    }
+    let phone = rig.mint_device("iPhone");
+    let watch = mint_watch(&rig, "Watch");
+    let start = Instant::now();
+    loop {
+        let held = phone_connect_replay(&rig, &phone.token)
+            .await
+            .iter()
+            .filter(|f| f["type"] == "approval_pending")
+            .count();
+        if held == N {
+            break;
+        }
+        assert!(
+            start.elapsed() < READ_TIMEOUT,
+            "the primary held {held} of {N}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Control: with the time, the whole snapshot goes through a pipe that small.
+    let full = snapshot_frames(rig.ws_port, &watch.token).await;
+    assert_eq!(
+        full.iter()
+            .filter(|f| f["type"] == "approval_pending")
+            .count(),
+        N
+    );
+    assert!(
+        serde_json::to_string(&full).unwrap().len() > 4 * 1024,
+        "control: the snapshot is much bigger than its pipe"
+    );
+
+    // The session is held up for three times the limit.
+    let held = hold_session_manager(&rig, Duration::from_millis(1500));
+    let resp = tokio::time::timeout(
+        Duration::from_secs(10),
+        http_snapshot(rig.ws_port, &watch.token),
+    )
+    .await
+    .expect("the snapshot hung instead of being answered");
+    held.join().unwrap();
+    assert_eq!(resp.status, 503, "{}", resp.text());
+    assert_eq!(resp.json(), json!({"error": "snapshot_unavailable"}));
+    assert!(
+        resp.text()
+            .starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+        "{}",
+        resp.text()
+    );
+
+    // The daemon is as it was: the next snapshot is the whole one.
+    let again = snapshot_frames(rig.ws_port, &watch.token).await;
+    assert_eq!(
+        again.into_iter().map(comparable).collect::<Vec<_>>(),
+        full.into_iter().map(comparable).collect::<Vec<_>>()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_snapshots_each_complete_with_the_same_frames() {
     let w = world(vec![focus("own-1", None, None)]).await;
@@ -522,6 +765,62 @@ fn the_snapshot_function_decides_nothing_by_sleeping() {
             "the snapshot function uses `{banned}`: completion must be the replay's end, not a delay"
         );
     }
+}
+
+// ── a snapshot is not a live connection ───────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_does_not_register_itself_as_a_live_connection_of_the_device() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let rig = Rig::new().await;
+    // A watch may make 30 requests a minute: several watches share the run.
+    let watches: Vec<Minted> = (0..4).map(|n| mint_watch(&rig, &format!("W{n}"))).collect();
+    let phone = rig.mint_device("iPhone");
+    let secret = marker("LIVE");
+    let told = || ServerMsg::MotherJobs {
+        jobs: vec![awaiting_job(&format!("job-{secret}"), "a job")],
+        host: None,
+    };
+
+    // Control: what the hub sends to a device reaches a live connection of that
+    // device, so it would reach a snapshot that had registered itself as one.
+    let mut live = live_phone(&rig, &phone.token).await;
+    rig.hub.send_to_device(&phone.device_id, told());
+    let heard = read_until(&mut live, "what the hub sent the phone", |frames| {
+        frames.iter().any(|f| f.to_string().contains(&secret))
+    })
+    .await;
+    assert!(!heard.is_empty());
+
+    // Something is sent to the watch's device without pause while snapshots run.
+    // A snapshot that attached itself would be sent it between its attach and
+    // its end; nothing may reach it, and the live phone's attach is its own.
+    let stop = Arc::new(AtomicBool::new(false));
+    let sender = {
+        let ids: Vec<String> = watches.iter().map(|w| w.device_id.clone()).collect();
+        let (hub, stop) = (Arc::clone(&rig.hub), Arc::clone(&stop));
+        let msg = told();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                for id in &ids {
+                    hub.send_to_device(id, msg.clone());
+                }
+                std::thread::yield_now();
+            }
+        })
+    };
+    for n in 1..=40 {
+        let frames = snapshot_frames(rig.ws_port, &watches[n % watches.len()].token).await;
+        let text = serde_json::to_string(&frames).unwrap();
+        if text.contains(&secret) {
+            stop.store(true, Ordering::Relaxed);
+            sender.join().unwrap();
+            panic!("snapshot {n} was sent what the hub sends a live connection of the device: a snapshot registered itself as one");
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    sender.join().unwrap();
+    assert!(watches.iter().all(|w| !rig.hub.is_connected(&w.device_id)));
 }
 
 // ── nothing of a snapshot is logged ───────────────────────────────────────────

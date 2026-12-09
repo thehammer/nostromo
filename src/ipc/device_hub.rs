@@ -139,6 +139,9 @@ pub struct DeviceHub {
 struct PairWatchState {
     seen: HashMap<(String, String), Instant>,
     hits: HashMap<String, std::collections::VecDeque<Instant>>,
+    /// Refusals written to Device activity, per phone: bounded so a copied
+    /// token sending bad requests cannot push other lines out of the log.
+    logged_refusals: HashMap<String, std::collections::VecDeque<Instant>>,
 }
 
 /// Watch-pairing requests one phone may make a minute.
@@ -273,29 +276,30 @@ impl DeviceHub {
     /// Redeem a code over the HTTP watch path: the device is **always** a
     /// watch. The issuer (the phone's connection, or the Mac that started an
     /// unlocked code) is told `device_pair_outcome` with `kind: "watch"`.
-    pub fn pair_watch_http(
-        &self,
-        code: &str,
-        name: &str,
-    ) -> Result<WatchPaired, PairRefusedReason> {
+    pub fn pair_watch_http(&self, code: &str) -> Result<WatchPaired, PairRefusedReason> {
         let taken = self
             .pairing
             .lock()
             .unwrap()
             .take_watch(code, Instant::now())?;
-        let redeemed =
-            match self
-                .registry
-                .redeem_with_egress(name, DeviceKind::Watch, None, None, None)
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    warn!("could not save a new device: {e:#}");
-                    taken.notify_failed();
-                    return Err(PairRefusedReason::Invalid);
-                }
-            };
+        let redeemed = match self.registry.redeem_with_egress(
+            super::devices::WATCH_NAME,
+            DeviceKind::Watch,
+            None,
+            None,
+            None,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("could not save a new device: {e:#}");
+                taken.notify_failed();
+                return Err(PairRefusedReason::Invalid);
+            }
+        };
         taken.notify_paired(&redeemed.name, false);
+        if let Some(phone) = taken.watch_for() {
+            self.log_watch_activity(phone, "", super::act::ActivityKind::AddedWatch, None);
+        }
         info!(device = %redeemed.device_id, kind = ?DeviceKind::Watch, "device paired");
         self.broadcast_devices();
         Ok(WatchPaired {
@@ -1052,6 +1056,7 @@ impl DeviceHub {
         let now_ms = clock.wall_ms();
         let refuse = |reason: ActRefusal| {
             warn!(device = %device_id, reason = reason.as_str(), "a watch pairing request was refused");
+            self.log_refused_watch_request(device_id, &proof.action_id, reason);
             let _ = reply.send(ServerMsg::DeviceActResult {
                 action_id: super::act::loggable(&proof.action_id, super::act::LOG_ACTION_ID_MAX),
                 host: String::new(),
@@ -1098,27 +1103,35 @@ impl DeviceHub {
         if let Err(reason) = rules::check_fresh_pair_watch(proof.created_at_ms, now_ms) {
             return refuse(reason);
         }
-        {
+        let refused = {
             let now = clock.mono();
             let mut st = self.pair_watch.lock().unwrap();
             st.seen
                 .retain(|_, at| now.duration_since(*at) < PAIR_WATCH_SEEN_TTL);
             let key = (device_id.to_string(), proof.action_id.clone());
-            if st.seen.contains_key(&key) {
-                return refuse(ActRefusal::Malformed);
+            // Spent from here on, whatever the rate check says: a request
+            // refused for rate stays refused and cannot be replayed later.
+            if st.seen.insert(key, now).is_some() {
+                Some(ActRefusal::Malformed)
+            } else {
+                let hits = st.hits.entry(device_id.to_string()).or_default();
+                while hits
+                    .front()
+                    .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
+                {
+                    hits.pop_front();
+                }
+                if hits.len() >= PAIR_WATCH_PER_MINUTE {
+                    Some(ActRefusal::RateLimited)
+                } else {
+                    hits.push_back(now);
+                    None
+                }
             }
-            let hits = st.hits.entry(device_id.to_string()).or_default();
-            while hits
-                .front()
-                .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
-            {
-                hits.pop_front();
-            }
-            if hits.len() >= PAIR_WATCH_PER_MINUTE {
-                return refuse(ActRefusal::RateLimited);
-            }
-            hits.push_back(now);
-            st.seen.insert(key, now);
+        };
+        // Refused outside the lock: refusing writes to the log, which takes it.
+        if let Some(reason) = refused {
+            return refuse(reason);
         }
         let started = self.pairing.lock().unwrap().start_watch(
             conn_key,
@@ -1135,6 +1148,66 @@ impl DeviceHub {
             addresses: self.watch_addresses(),
             port: self.ws_port,
         });
+    }
+
+    /// One Device activity line about a phone adding a watch: which phone, what
+    /// (closed words) and when. This primary's log is where it goes: Device
+    /// activity is per Mac, and the primary is the Mac that mints the device.
+    fn log_watch_activity(
+        &self,
+        phone: &str,
+        action_id: &str,
+        kind: super::act::ActivityKind,
+        reason: Option<super::act::ActRefusal>,
+    ) {
+        use super::act::{ActState, ActivityEntry};
+        self.act.log().append(&ActivityEntry {
+            ts: self.act.clock().now_utc(),
+            device_id: super::act::loggable(phone, super::act::LOG_DEVICE_ID_MAX),
+            device_name: self.registry.name_of(phone).unwrap_or_default(),
+            host: String::new(),
+            tag: String::new(),
+            focus_label: None,
+            kind,
+            action_id: super::act::loggable(action_id, super::act::LOG_ACTION_ID_MAX),
+            result: reason.map(|_| ActState::Refused),
+            reason,
+            suppressed: 0,
+        });
+    }
+
+    /// A refused watch-pairing request, at most [`PAIR_WATCH_PER_MINUTE`] lines
+    /// a minute per phone.
+    fn log_refused_watch_request(
+        &self,
+        phone: &str,
+        action_id: &str,
+        reason: super::act::ActRefusal,
+    ) {
+        let now = self.act.clock().mono();
+        let allowed = {
+            let mut st = self.pair_watch.lock().unwrap();
+            let q = st.logged_refusals.entry(phone.to_string()).or_default();
+            while q
+                .front()
+                .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
+            {
+                q.pop_front();
+            }
+            let allowed = q.len() < PAIR_WATCH_PER_MINUTE;
+            if allowed {
+                q.push_back(now);
+            }
+            allowed
+        };
+        if allowed {
+            self.log_watch_activity(
+                phone,
+                action_id,
+                super::act::ActivityKind::RefusedAction,
+                Some(reason),
+            );
+        }
     }
 
     /// Tell every admin client something under no request id.

@@ -386,3 +386,220 @@ async fn the_pairing_token_the_markers_and_the_command_are_in_no_log_line() {
         );
     }
 }
+
+// ── what the primary itself holds ─────────────────────────────────────────────
+//
+// The primary's own jobs and held approvals are written into a snapshot through
+// the same filter a live frame to a phone takes. A second scenario with only a
+// primary: a session its sharing rule withholds holds an approval whose command
+// carries a marker and queued a job; a built-in holds an approval; a job was
+// queued from a work item; an ordinary session holds one too. A connected phone
+// is the yardstick for what may be said.
+
+struct OwnObserved {
+    command_marker: String,
+    held_tag: String,
+    held_label: String,
+    sens_job_title: String,
+    focus_job_name: String,
+    /// The watch's snapshot, and everything a phone connected beforehand was sent.
+    snapshot: Vec<Value>,
+    phone: Vec<Value>,
+    /// Control: the broker holds the withheld session's request for the Mac, and
+    /// the Mac would be shown the command.
+    held_for_the_withheld_session: bool,
+    app_saw_command: bool,
+}
+
+async fn own_state_scenario() -> OwnObserved {
+    install_log_capture();
+    let command_marker = marker("cmd");
+    let held_tag = format!("held-{}", marker("tag"));
+    let (held_label, own_label) = (marker("hlabel"), marker("olabel"));
+    let (sens_job_title, focus_job_name) = (marker("sjob"), marker("fname"));
+
+    let rig = Rig::new().await;
+    let phone = rig.mint_device("iPhone");
+    let watch = mint_watch(&rig, "Watch");
+    {
+        let mut mgr = rig.session_mgr.lock().unwrap();
+        mgr.set_focus_registry(vec![
+            focus("own-1", Some(&own_label), None),
+            focus(&held_tag, Some(&held_label), None),
+        ]);
+        mgr.sensitive_tags().mark_tag_for(
+            &held_tag,
+            MarkReason::new(MarkCode::WorkItem, chrono::Utc::now()),
+        );
+        mgr.sensitive_tags().mark_job("j-sens");
+    }
+    let state = watch::PrimaryState::wire(&rig);
+    let mut live = watch::live_phone(&rig, &phone.token).await;
+
+    // Jobs: an ordinary one; one registered as work-derived; one queued by the
+    // withheld session (its focus's name is what must not be read).
+    let focus_job: nostromo::mother::MotherJob = serde_json::from_value(json!({
+        "id": "j-focus", "state": "awaiting", "title": "an ordinary job",
+        "nostromo": { "origin": {
+            "kind": "focus", "focus_tag": held_tag,
+            "name_snapshot": focus_job_name, "focus_name": focus_job_name,
+        }},
+    }))
+    .unwrap();
+    state.publish_jobs(
+        &rig,
+        vec![
+            watch::awaiting_job("j-ok", "an ordinary job"),
+            watch::awaiting_job("j-sens", &sens_job_title),
+            focus_job,
+        ],
+    );
+    // Approvals: the withheld session's, an ordinary one's, a built-in's; each
+    // for a command that carries the marker.
+    let command = format!("echo {command_marker}");
+    state.hold(&held_tag, &command).await;
+    state.hold("own-1", &command).await;
+    state.hold("mother", &command).await;
+    let app_saw_command = serde_json::to_string(&state.broker.snapshot())
+        .unwrap()
+        .contains(&command_marker);
+    let held_for_the_withheld_session = state.held_on(&held_tag) == 1;
+
+    let phone_frames = watch::read_until(&mut live, "the live frames", |frames| {
+        frames
+            .iter()
+            .any(|f| f["type"] == "mother_jobs" && f["host"].is_null())
+            && ["own-1", "mother"].iter().all(|tag| {
+                frames
+                    .iter()
+                    .any(|f| f["type"] == "approval_pending" && f["tag"] == *tag)
+            })
+    })
+    .await;
+    let resp = http_snapshot(rig.ws_port, &watch.token).await;
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    let snapshot = resp.json()["frames"].as_array().unwrap().clone();
+    OwnObserved {
+        command_marker,
+        held_tag,
+        held_label,
+        sens_job_title,
+        focus_job_name,
+        snapshot,
+        phone: phone_frames,
+        held_for_the_withheld_session,
+        app_saw_command,
+    }
+}
+
+fn of_the_primary<'a>(frames: &'a [Value], ty: &str) -> Vec<&'a Value> {
+    frames
+        .iter()
+        .filter(|f| f["type"] == ty && f["host"].is_null())
+        .collect()
+}
+
+fn without_seq(frame: &Value) -> Value {
+    let mut f = frame.clone();
+    if let Some(o) = f.as_object_mut() {
+        o.remove("seq");
+    }
+    f
+}
+
+#[tokio::test]
+async fn primary_a_withheld_sessions_approval_and_job_name_are_nothing_readable_in_a_snapshot() {
+    let o = own_state_scenario().await;
+    // Controls: the request is really held for the withheld session and the
+    // Mac would be shown its command; the phone's own view holds the ordinary ones.
+    assert!(o.held_for_the_withheld_session, "control");
+    assert!(o.app_saw_command, "control: the Mac is shown the command");
+    assert!(
+        !of_the_primary(&o.phone, "mother_jobs").is_empty(),
+        "control: the phone heard the job list"
+    );
+    let watch_text = text(&o.snapshot);
+    let phone_text = text(&o.phone);
+    for (what, secret) in [
+        ("the held command", &o.command_marker),
+        ("the withheld session's real tag", &o.held_tag),
+        ("the withheld session's label", &o.held_label),
+        ("a work-derived job's title", &o.sens_job_title),
+        ("the withheld session's name on its job", &o.focus_job_name),
+    ] {
+        assert!(
+            !watch_text.contains(secret.as_str()),
+            "a snapshot carried {what}"
+        );
+        assert!(
+            !phone_text.contains(secret.as_str()),
+            "control: nor was the phone sent {what}"
+        );
+    }
+    // The work-derived job is not listed at all; the withheld session's job is
+    // listed with its name replaced, as the phone is told.
+    let jobs: Vec<String> = of_the_primary(&o.snapshot, "mother_jobs")
+        .iter()
+        .flat_map(|f| f["jobs"].as_array().unwrap().iter())
+        .map(|j| j["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(!jobs.iter().any(|id| id == "j-sens"), "{jobs:?}");
+    assert!(jobs.iter().any(|id| id == "j-ok"), "{jobs:?}");
+}
+
+#[tokio::test]
+async fn primary_a_builtins_pending_approval_is_only_the_count_the_phone_is_given() {
+    let o = own_state_scenario().await;
+    assert!(o.app_saw_command, "control: the Mac is shown the command");
+    let counts_of = |frames: &[Value]| -> Vec<Value> {
+        let mut v: Vec<Value> = of_the_primary(frames, "approval_pending")
+            .into_iter()
+            .map(without_seq)
+            .collect();
+        v.sort_by_key(|f| f["tag"].to_string());
+        v
+    };
+    let (watch_counts, phone_counts) = (counts_of(&o.snapshot), counts_of(&o.phone));
+    let mother = |counts: &[Value]| counts.iter().find(|f| f["tag"] == "mother").cloned();
+    let heard = mother(&phone_counts).expect("control: the phone is told a built-in's count");
+    assert_eq!(heard["count"], 1);
+    assert_eq!(
+        mother(&watch_counts).as_ref(),
+        Some(&heard),
+        "the watch is told what the phone is told for a built-in's approval"
+    );
+    assert_eq!(
+        watch_counts, phone_counts,
+        "every approval count of the primary is as the phone has it"
+    );
+    for c in &watch_counts {
+        for key in c.as_object().unwrap().keys() {
+            assert!(
+                ["type", "tag", "count", "host", "devices_may_answer"].contains(&key.as_str()),
+                "an approval_pending carries {key}: {c}"
+            );
+        }
+    }
+    // Nothing else of an approval: the command, a card, a request.
+    assert!(!text(&o.snapshot).contains(&o.command_marker));
+    for ty in types_of(&o.snapshot) {
+        assert!(
+            !ty.contains("approval_request") && !ty.contains("approval_card"),
+            "a snapshot carried a {ty}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn primary_the_primarys_job_list_in_a_snapshot_is_the_list_the_phone_was_sent() {
+    let o = own_state_scenario().await;
+    let lists_of = |frames: &[Value]| -> Vec<Value> {
+        of_the_primary(frames, "mother_jobs")
+            .into_iter()
+            .map(without_seq)
+            .collect()
+    };
+    let (watch_lists, phone_lists) = (lists_of(&o.snapshot), lists_of(&o.phone));
+    assert_eq!(phone_lists.len(), 1, "control: {phone_lists:#?}");
+    assert_eq!(watch_lists, phone_lists);
+}

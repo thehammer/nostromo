@@ -50,7 +50,9 @@ pub const REQUESTS_PER_MINUTE: usize = 30;
 const WINDOW: Duration = Duration::from_secs(60);
 /// How long a snapshot may take once its request is read: a safety net, never
 /// how a snapshot is known to be complete (the session ending is).
-const SNAPSHOT_LIMIT: Duration = Duration::from_secs(30);
+pub(super) const SNAPSHOT_LIMIT: Duration = Duration::from_secs(30);
+/// The in-memory pipe a snapshot's session writes into.
+pub(super) const SNAPSHOT_BUFFER: usize = 256 * 1024;
 
 const PATH_PREFIX: &str = "/v1/watch/";
 const PATH_PAIR: &str = "/v1/watch/pair";
@@ -184,12 +186,31 @@ pub(super) async fn route(stream: &TcpStream) -> std::io::Result<Route> {
 
 /// What the watch HTTP path keeps between requests: each watch's recent
 /// requests, for its rate limit.
-#[derive(Default)]
 pub struct WatchHttp {
     hits: Mutex<HashMap<String, VecDeque<Instant>>>,
+    snapshot_limit: Duration,
+    snapshot_buffer: usize,
+    /// How long a reply may take to write: a peer that never reads cannot hold
+    /// the connection open.
+    write_timeout: Duration,
+}
+
+impl Default for WatchHttp {
+    fn default() -> Self {
+        Self::new(&super::ws::WsLimits::default())
+    }
 }
 
 impl WatchHttp {
+    pub(super) fn new(limits: &super::ws::WsLimits) -> Self {
+        Self {
+            hits: Mutex::default(),
+            snapshot_limit: limits.watch_snapshot_limit,
+            snapshot_buffer: limits.watch_snapshot_buffer,
+            write_timeout: limits.handshake_timeout,
+        }
+    }
+
     /// Count a request of `device_id`; `Err(seconds)` is how long until it may
     /// make another once it is over [`REQUESTS_PER_MINUTE`].
     pub fn allow(&self, device_id: &str, now: Instant) -> Result<(), u64> {
@@ -342,6 +363,7 @@ impl Reply {
             413 => "Payload Too Large",
             415 => "Unsupported Media Type",
             429 => "Too Many Requests",
+            503 => "Service Unavailable",
             431 => "Request Header Fields Too Large",
             _ => "Error",
         };
@@ -364,10 +386,14 @@ impl Reply {
     }
 }
 
-async fn write_reply(stream: &mut TcpStream, reply: &Reply) {
-    let _ = stream.write_all(&reply.bytes()).await;
-    let _ = stream.flush().await;
-    let _ = stream.shutdown().await;
+/// Write `reply` and close, within `limit`: a peer that never reads is cut.
+async fn write_reply<W: AsyncWriteExt + Unpin>(stream: &mut W, reply: &Reply, limit: Duration) {
+    let _ = tokio::time::timeout(limit, async {
+        let _ = stream.write_all(&reply.bytes()).await;
+        let _ = stream.flush().await;
+        let _ = stream.shutdown().await;
+    })
+    .await;
 }
 
 // ── serving ───────────────────────────────────────────────────────────────────
@@ -417,7 +443,7 @@ pub(super) async fn serve_http(
         // Silent, slow or gone: cut, with no answer.
         Ok(None) => return Ok(()),
         Err(reply) => {
-            write_reply(&mut stream, &reply).await;
+            write_reply(&mut stream, &reply, watch.write_timeout).await;
             return Ok(());
         }
     };
@@ -435,7 +461,7 @@ pub(super) async fn serve_http(
     )
     .await;
     let Some(reply) = reply else { return Ok(()) };
-    write_reply(&mut stream, &reply).await;
+    write_reply(&mut stream, &reply, watch.write_timeout).await;
     Ok(())
 }
 
@@ -497,7 +523,12 @@ async fn handle(
         return Some(reply);
     }
 
-    // The snapshot: a watch's token.
+    // The snapshot: a watch's token. An address already over the unauthenticated
+    // limit is refused before the token is looked at, so a guesser at the limit
+    // cannot tell a right token from a wrong one.
+    if limiter.over_limit(ip, Instant::now()) {
+        return Some(Reply::too_many(60));
+    }
     let token = match bearer(&head) {
         Ok(t) => t,
         Err(reply) => return Some(reply),
@@ -531,7 +562,7 @@ async fn handle(
     if !serde_json::from_slice::<Value>(&body).is_ok_and(|v| v.is_object()) {
         return Some(Reply::error(400, "malformed"));
     }
-    Some(snapshot(hub, shared, &id).await)
+    Some(snapshot(hub, shared, watch, &id).await)
 }
 
 /// The body's length: required, exactly one, at most [`MAX_BODY_BYTES`], and no
@@ -582,6 +613,7 @@ fn pair(hub: &DeviceHub, body: &[u8]) -> Reply {
         Ok(v) => v,
         Err(_) => return Reply::error(400, "malformed"),
     };
+    // `name` is read for shape only: the daemon names every watch itself.
     let (Some(code), Some(name)) = (
         parsed.get("code").and_then(Value::as_str),
         parsed.get("name").and_then(Value::as_str),
@@ -591,7 +623,7 @@ fn pair(hub: &DeviceHub, body: &[u8]) -> Reply {
     if code.len() > 64 || name.len() > 256 {
         return Reply::error(400, "malformed");
     }
-    match hub.pair_watch_http(code, name) {
+    match hub.pair_watch_http(code) {
         Ok(paired) => Reply::ok(json!({
             "device_id": paired.device_id,
             "token": paired.token.0,
@@ -657,7 +689,12 @@ fn keep(frame: &Value) -> bool {
 /// The end is deterministic: the session writes its replay, answers the start-up
 /// list requests and returns, which closes the in-memory stream; reading to that
 /// close is "replay complete". No sleep decides it.
-async fn snapshot(hub: &Arc<DeviceHub>, shared: &Arc<WsShared>, device_id: &str) -> Reply {
+async fn snapshot(
+    hub: &Arc<DeviceHub>,
+    shared: &Arc<WsShared>,
+    watch: &WatchHttp,
+    device_id: &str,
+) -> Reply {
     let registry = hub.registry();
     // A revoke between the check and now: the same refusal as at the door.
     if !matches!(
@@ -669,7 +706,7 @@ async fn snapshot(hub: &Arc<DeviceHub>, shared: &Arc<WsShared>, device_id: &str)
     // The same as a connect: it was seen.
     registry.touch(device_id);
 
-    let (client_side, server_side) = tokio::io::duplex(256 * 1024);
+    let (client_side, server_side) = tokio::io::duplex(watch.snapshot_buffer);
     let handler = tokio::spawn(handle_client(
         server_side,
         PeerOrigin::Ws {
@@ -709,30 +746,33 @@ async fn snapshot(hub: &Arc<DeviceHub>, shared: &Arc<WsShared>, device_id: &str)
         resume: Default::default(),
         seq_epoch: None,
     };
-    for msg in [&hello, &subscribe] {
-        let Ok(bytes) = serde_json::to_vec(msg) else {
-            return Reply::error(400, "malformed");
-        };
-        if write_frame(&mut wr, &bytes).await.is_err() {
-            return Reply::error(400, "malformed");
+    // The start-up writes are inside the limit too: a session that cannot take
+    // them is as stalled as one that cannot finish.
+    let collected = tokio::time::timeout(watch.snapshot_limit, async {
+        for msg in [&hello, &subscribe] {
+            let bytes = serde_json::to_vec(msg).map_err(|_| ())?;
+            write_frame(&mut wr, &bytes).await.map_err(|_| ())?;
         }
-    }
-
-    let collected = tokio::time::timeout(SNAPSHOT_LIMIT, async {
         let mut frames: Vec<Value> = Vec::new();
         while let Ok(bytes) = read_frame(&mut rd).await {
             if let Ok(frame) = serde_json::from_slice::<Value>(&bytes) {
                 frames.push(frame);
             }
         }
-        frames
+        Ok::<_, ()>(frames)
     })
     .await;
     drop(wr);
-    let _ = handler.await;
     let Ok(all) = collected else {
+        // Never wait on a handler that may be blocked writing: end it.
+        handler.abort();
+        let _ = handler.await;
         warn!(device = %device_id, "a watch snapshot did not complete");
-        return Reply::error(400, "snapshot_failed");
+        return Reply::error(503, "snapshot_unavailable");
+    };
+    let _ = handler.await;
+    let Ok(all) = all else {
+        return Reply::error(400, "malformed");
     };
     // A device that was refused at `Hello` (an unknown role) gets nothing.
     if all
@@ -936,5 +976,41 @@ mod tests {
         assert!(keep(&hosted));
         assert!(!keep(&json!({"type": "session_turns"})));
         assert!(keep(&json!({"type": "mother_jobs", "jobs": []})));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_to_a_client_that_never_reads_is_given_up_within_its_limit() {
+        // Eight bytes of room, and nobody reading: the reply cannot be written.
+        let (mut server_side, _never_read) = tokio::io::duplex(8);
+        let reply = Reply::ok(json!({"padding": "a body much longer than eight bytes"}));
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            write_reply(&mut server_side, &reply, Duration::from_millis(50)),
+        )
+        .await
+        .expect("write_reply never returned: it has no deadline of its own");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "it took {:?} for a 50 ms limit",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_to_a_client_that_reads_is_written_whole_and_the_stream_is_closed() {
+        use tokio::io::AsyncReadExt;
+        let (mut server_side, mut client_side) = tokio::io::duplex(8);
+        let reply = Reply::too_many(7);
+        let want = reply.bytes();
+        let writer = write_reply(&mut server_side, &reply, Duration::from_secs(5));
+        let reader = async {
+            let mut got = Vec::new();
+            // Ends only when the writer closes its side.
+            client_side.read_to_end(&mut got).await.unwrap();
+            got
+        };
+        let ((), got) = tokio::join!(writer, reader);
+        assert_eq!(got, want);
     }
 }

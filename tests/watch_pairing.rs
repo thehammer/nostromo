@@ -13,7 +13,7 @@
 
 use std::time::Duration;
 
-use nostromo::ipc::act::ActRefusal;
+use nostromo::ipc::act::{ActRefusal, ActState, ActivityEntry, ActivityKind};
 use nostromo::ipc::devices::{
     DeviceKind, PairOutcomeKind, PairRefusedReason, RevokedBy, SatelliteAdmin,
 };
@@ -502,7 +502,7 @@ async fn the_code_redeems_over_http_as_a_watch_and_the_phone_is_told_so() {
     let (devices, _) = rig.registry.summaries(|_| false);
     let listed = devices.iter().find(|d| d.id == device_id).expect("listed");
     assert_eq!(listed.kind, DeviceKind::Watch);
-    assert_eq!(listed.name, "Rivera Watch");
+    assert_eq!(listed.name, "Apple Watch", "the daemon names every watch");
     assert_eq!(listed.tier, Some(nostromo::ipc::act::ActTier::Watch));
 
     // Single use: the same code again is not a code.
@@ -530,7 +530,11 @@ async fn the_phone_that_asked_is_told_paired_with_the_watch_kind_when_the_watch_
     let (outcome, kind, name) = next_outcome(&mut conn, "the pairing outcome").await;
     assert_eq!(outcome, PairOutcomeKind::Paired);
     assert_eq!(kind, Some(DeviceKind::Watch));
-    assert_eq!(name.as_deref(), Some("Rivera Watch"));
+    assert_eq!(
+        name.as_deref(),
+        Some("Apple Watch"),
+        "the phone is told the daemon's name for the watch"
+    );
     let wire: Vec<Value> = conn
         .raw
         .iter()
@@ -656,7 +660,7 @@ async fn a_code_a_mac_started_redeems_over_http_as_a_watch_and_the_mac_is_told()
         } => {
             assert_eq!(outcome, PairOutcomeKind::Paired);
             assert_eq!(kind, Some(DeviceKind::Watch));
-            assert_eq!(name.as_deref(), Some("Mac-typed Watch"));
+            assert_eq!(name.as_deref(), Some("Apple Watch"));
         }
         _ => unreachable!(),
     }
@@ -762,29 +766,35 @@ async fn four_wrong_codes_leave_the_right_one_working() {
     assert_eq!(right.status, 200, "{}", right.text());
 }
 
+// A code whose lifetime is nil is over the moment it is made: nothing here waits
+// for a clock to pass, and nothing depends on the time of day.
+
 #[tokio::test]
-async fn a_code_expires_after_its_lifetime_the_issuer_is_told_and_the_watch_hears_expired() {
-    let rig = Rig::with_ttl(Duration::from_millis(500)).await;
+async fn a_code_that_has_lived_its_lifetime_is_expired_the_issuer_is_told_and_the_watch_hears_expired(
+) {
+    let rig = Rig::with_ttl(Duration::ZERO).await;
     let phone = act_phone(&rig, "iPhone");
     let mut conn = rig.device(&phone.minted.token, &[], vec![]).await;
-    let before = now_ms();
     let code = get_code(&mut conn, &phone).await;
-    assert!(
-        code.expires_at_ms <= before + 3_000,
-        "the shown expiry follows the configured lifetime: {}",
-        code.expires_at_ms - before
-    );
 
-    tokio::time::sleep(Duration::from_millis(900)).await;
     let resp = http_pair(rig.ws_port, &code.code, "Watch").await;
     assert_eq!(resp.status, 410, "{}", resp.text());
     assert_eq!(resp.error(), "expired");
     assert!(registry_has_no_watch(&rig));
+    // Control: the same code, within its life, is good (the lifetime decides).
+    let live = Rig::new().await;
+    let phone = act_phone(&live, "iPhone");
+    let mut conn = live.device(&phone.minted.token, &[], vec![]).await;
+    let code = get_code(&mut conn, &phone).await;
+    assert_eq!(
+        http_pair(live.ws_port, &code.code, "Watch").await.status,
+        200
+    );
 }
 
 #[tokio::test]
 async fn the_issuer_is_told_when_its_code_expires() {
-    let rig = Rig::with_ttl(Duration::from_millis(500)).await;
+    let rig = Rig::with_ttl(Duration::ZERO).await;
     let phone = act_phone(&rig, "iPhone");
     let mut conn = rig.device(&phone.minted.token, &[], vec![]).await;
     get_code(&mut conn, &phone).await;
@@ -793,21 +803,50 @@ async fn the_issuer_is_told_when_its_code_expires() {
 }
 
 #[tokio::test]
-async fn a_name_is_cleaned_and_made_unique_like_any_devices() {
+async fn a_watch_is_named_apple_watch_by_the_daemon_whatever_the_client_sends() {
     let rig = Rig::new().await;
     let phone = act_phone(&rig, "iPhone");
     let mut conn = rig.device(&phone.minted.token, &[], vec![]).await;
+    let sent = [
+        "Hammer's Evil Watch",
+        "Rivera\u{202e}Watch\u{1b}",
+        "\u{200b}\u{1b}",
+        "",
+        "   ",
+        "Apple Watch 2",
+    ];
     let mut names = Vec::new();
-    for _ in 0..2 {
+    for claimed in sent {
         let code = get_code(&mut conn, &phone).await;
-        let resp = http_pair(rig.ws_port, &code.code, "Rivera\u{202e}Watch\u{1b}").await;
-        assert_eq!(resp.status, 200, "{}", resp.text());
+        let resp = http_pair(rig.ws_port, &code.code, claimed).await;
+        assert_eq!(resp.status, 200, "{claimed:?}: {}", resp.text());
         let id = resp.json()["device_id"].as_str().unwrap().to_string();
         let (devices, _) = rig.registry.summaries(|_| false);
         names.push(devices.iter().find(|d| d.id == id).unwrap().name.clone());
+        // The phone is told the same name.
+        let (_, _, told) = next_outcome(&mut conn, "the outcome").await;
+        assert_eq!(told.as_deref(), names.last().map(String::as_str));
     }
-    assert_eq!(names[0], "RiveraWatch");
-    assert_eq!(names[1], "RiveraWatch 2");
+    // The first is "Apple Watch"; each next is made unique, in order.
+    let want: Vec<String> = std::iter::once("Apple Watch".to_string())
+        .chain((2..=sent.len()).map(|n| format!("Apple Watch {n}")))
+        .collect();
+    assert_eq!(names, want);
+    assert!(
+        names
+            .iter()
+            .all(|n| !n.contains("Evil") && !n.contains("Rivera")),
+        "a client's words reached a name: {names:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_phones_name_is_still_the_name_it_was_paired_with() {
+    // Control for the watch naming rule: it is for watches only.
+    let rig = Rig::new().await;
+    let mut admin = rig.unix(vec![], false).await;
+    let phone = rig.pair_phone(&mut admin, "Rivera iPhone").await;
+    assert_eq!(phone.name, "Rivera iPhone");
 }
 
 // ── the token and the code are not logged, and a watch has no live session ───
@@ -868,6 +907,7 @@ async fn a_watch_cannot_be_raised_to_act_and_stays_on_the_view_tier() {
     use nostromo::ipc::act::{ActTier, ActTierChange};
     let rig = Rig::new().await;
     let watch = mint_watch(&rig, "Rivera Watch");
+    assert_eq!(watch.name, "Apple Watch");
     let mut admin = rig.unix(vec![], false).await;
     let rid = request_id();
     admin
@@ -904,7 +944,7 @@ async fn a_watch_cannot_be_raised_to_act_and_stays_on_the_view_tier() {
         .await;
 
     let (devices, _) = admin.device_list().await;
-    let listed = named(&devices, "Rivera Watch");
+    let listed = named(&devices, "Apple Watch");
     assert_eq!(listed.kind, DeviceKind::Watch);
     assert_eq!(
         listed.tier,
@@ -914,4 +954,293 @@ async fn a_watch_cannot_be_raised_to_act_and_stays_on_the_view_tier() {
     assert_eq!(listed.act_key_fingerprint, None);
     // No offer was made to anyone, nothing was granted.
     assert!(rig.registry.act_roster().is_empty());
+}
+
+// ── a request refused for rate stays refused ──────────────────────────────────
+
+#[tokio::test]
+async fn a_request_refused_for_rate_cannot_be_replayed_once_the_window_clears() {
+    let rig = Rig::new().await;
+    let phone = act_phone(&rig, "iPhone");
+    let mut conn = rig.device(&phone.minted.token, &[], vec![]).await;
+    for n in 1..=6 {
+        let (msg, id) = phone.request();
+        assert!(
+            matches!(ask(&mut conn, &msg, &id).await, Answer::Code(_)),
+            "request {n}"
+        );
+    }
+    // The seventh in the minute is refused for rate. Its proof is dated a few
+    // seconds ahead (within the allowed skew), so it is still fresh after the
+    // minute that clears the allowance: only its being spent can refuse it then.
+    let (id, nonce) = (fresh_action_id(), fresh_nonce());
+    let msg = phone.msg(&nonce, phone.proof(&nonce, &id, now_ms() + 8_000));
+    assert_eq!(
+        refusal_of(&mut conn, &msg, &id).await,
+        ActRefusal::RateLimited
+    );
+
+    // The minute passes on the Act clock (nothing sleeps).
+    rig.server.advance_act_clock(Duration::from_secs(61));
+
+    // Control: the allowance is back, so a new request is given a code.
+    let (fresh_id, fresh_nonce) = (fresh_action_id(), fresh_nonce());
+    let fresh = phone.msg(
+        &fresh_nonce,
+        phone.proof(&fresh_nonce, &fresh_id, now_ms() + 61_000),
+    );
+    assert!(
+        matches!(ask(&mut conn, &fresh, &fresh_id).await, Answer::Code(_)),
+        "control: the allowance should have cleared"
+    );
+    // The refused one, sent again, is still refused (a used proof), and makes no code.
+    assert_eq!(
+        refusal_of(&mut conn, &msg, &id).await,
+        ActRefusal::Malformed,
+        "a request refused for rate was replayed after the window and was not refused"
+    );
+    conn.sync().await;
+    assert!(
+        conn.take_all()
+            .iter()
+            .all(|m| !matches!(m, ServerMsg::DeviceWatchPairing { .. })),
+        "a code was issued for a replayed proof"
+    );
+}
+
+// ── Device activity ───────────────────────────────────────────────────────────
+
+fn activity_of(rig: &Rig) -> Vec<ActivityEntry> {
+    let path = rig
+        .registry_path
+        .parent()
+        .unwrap()
+        .join("device-activity.jsonl");
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("a bad log line ({e}): {l}")))
+        .collect()
+}
+
+fn raw_activity(rig: &Rig) -> Vec<Value> {
+    let path = rig
+        .registry_path
+        .parent()
+        .unwrap()
+        .join("device-activity.jsonl");
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn lines_of(rig: &Rig, kind: ActivityKind) -> Vec<ActivityEntry> {
+    activity_of(rig)
+        .into_iter()
+        .filter(|e| e.kind == kind)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_phone_adding_a_watch_writes_one_added_watch_line_when_the_watch_redeems_the_code() {
+    let rig = Rig::new().await;
+    let phone = act_phone(&rig, "Rivera iPhone");
+    let mut conn = rig.device(&phone.minted.token, &[], vec![]).await;
+    let before = chrono::Utc::now();
+    let code = get_code(&mut conn, &phone).await;
+    assert!(
+        lines_of(&rig, ActivityKind::AddedWatch).is_empty(),
+        "a watch was logged as added when only a code had been asked for"
+    );
+    assert_eq!(
+        http_pair(rig.ws_port, &code.code, "Watch").await.status,
+        200
+    );
+    let after = chrono::Utc::now();
+    let added = lines_of(&rig, ActivityKind::AddedWatch);
+    assert_eq!(added.len(), 1, "{:#?}", activity_of(&rig));
+    let line = &added[0];
+    assert_eq!(line.device_id, phone.minted.device_id, "which phone");
+    assert_eq!(line.device_name, "Rivera iPhone");
+    assert!(
+        line.ts >= before - chrono::Duration::seconds(1)
+            && line.ts <= after + chrono::Duration::seconds(1),
+        "{} not within {before}..{after}",
+        line.ts
+    );
+    assert_eq!((line.result, line.reason), (None, None), "no refusal on it");
+    // Closed facts only: which phone, what, when. No text, no code, no token.
+    let raw = raw_activity(&rig).into_iter().next().unwrap();
+    assert_eq!(raw["kind"], "added_watch");
+    for key in raw.as_object().unwrap().keys() {
+        assert!(
+            [
+                "ts",
+                "device_id",
+                "device_name",
+                "host",
+                "tag",
+                "kind",
+                "action_id"
+            ]
+            .contains(&key.as_str()),
+            "an unexpected field {key} in {raw}"
+        );
+    }
+    let text = raw.to_string();
+    assert!(!text.contains(&code.code), "the code is in the log");
+}
+
+#[tokio::test]
+async fn a_watch_that_fails_to_redeem_writes_no_added_watch_line() {
+    let rig = Rig::new().await;
+    let phone = act_phone(&rig, "iPhone");
+    let mut conn = rig.device(&phone.minted.token, &[], vec![]).await;
+    let code = get_code(&mut conn, &phone).await;
+    let resp = http_pair(rig.ws_port, &wrong_code(&code.code), "Watch").await;
+    assert_eq!(resp.status, 400);
+    assert!(lines_of(&rig, ActivityKind::AddedWatch).is_empty());
+}
+
+#[tokio::test]
+async fn a_watch_redeemed_with_a_code_a_mac_started_names_no_phone_in_the_log() {
+    let rig = Rig::new().await;
+    let mut admin = rig.unix(vec![], false).await;
+    let pairing = admin.pair_start(Some("Kitchen")).await;
+    assert_eq!(
+        http_pair(rig.ws_port, &pairing.code, "Watch").await.status,
+        200
+    );
+    assert!(
+        lines_of(&rig, ActivityKind::AddedWatch).is_empty(),
+        "no phone added this watch: {:#?}",
+        activity_of(&rig)
+    );
+}
+
+#[tokio::test]
+async fn a_refused_request_writes_a_refused_action_line_with_the_closed_reason() {
+    let rig = Rig::new().await;
+    // A phone on the View tier: not_act.
+    let view = ActPhone {
+        minted: rig.mint_device("View iPhone"),
+        key: DeviceKey::new(),
+    };
+    let mut view_conn = rig.device(&view.minted.token, &[], vec![]).await;
+    let (msg, id) = view.request();
+    assert_eq!(
+        refusal_of(&mut view_conn, &msg, &id).await,
+        ActRefusal::NotAct
+    );
+
+    // A phone on Act: a signature by another key (bad_proof), a replay
+    // (malformed), a stale proof (expired), a proof from the future (clock_skew).
+    let phone = act_phone(&rig, "Act iPhone");
+    let mut conn = rig.device(&phone.minted.token, &[], vec![]).await;
+    let (id, nonce) = (fresh_action_id(), fresh_nonce());
+    let forged = phone.msg(
+        &nonce,
+        phone.proof_signed_by(&DeviceKey::new(), &nonce, &id, now_ms()),
+    );
+    assert_eq!(
+        refusal_of(&mut conn, &forged, &id).await,
+        ActRefusal::BadProof
+    );
+    let (id, nonce) = (fresh_action_id(), fresh_nonce());
+    let good = phone.msg(&nonce, phone.proof(&nonce, &id, now_ms()));
+    assert!(matches!(ask(&mut conn, &good, &id).await, Answer::Code(_)));
+    assert_eq!(
+        refusal_of(&mut conn, &good, &id).await,
+        ActRefusal::Malformed
+    );
+    let (id, nonce) = (fresh_action_id(), fresh_nonce());
+    let stale = phone.msg(&nonce, phone.proof(&nonce, &id, now_ms() - 90_000));
+    assert_eq!(
+        refusal_of(&mut conn, &stale, &id).await,
+        ActRefusal::Expired
+    );
+    let (id, nonce) = (fresh_action_id(), fresh_nonce());
+    let future = phone.msg(&nonce, phone.proof(&nonce, &id, now_ms() + 60_000));
+    assert_eq!(
+        refusal_of(&mut conn, &future, &id).await,
+        ActRefusal::ClockSkew
+    );
+
+    let refused = lines_of(&rig, ActivityKind::RefusedAction);
+    let seen: Vec<(String, Option<ActRefusal>)> = refused
+        .iter()
+        .map(|e| (e.device_id.clone(), e.reason))
+        .collect();
+    let want = [
+        (view.minted.device_id.clone(), ActRefusal::NotAct),
+        (phone.minted.device_id.clone(), ActRefusal::BadProof),
+        (phone.minted.device_id.clone(), ActRefusal::Malformed),
+        (phone.minted.device_id.clone(), ActRefusal::Expired),
+        (phone.minted.device_id.clone(), ActRefusal::ClockSkew),
+    ];
+    assert_eq!(
+        seen,
+        want.iter()
+            .map(|(d, r)| (d.clone(), Some(*r)))
+            .collect::<Vec<_>>(),
+        "{refused:#?}"
+    );
+    assert!(refused.iter().all(|e| e.result == Some(ActState::Refused)));
+    // Nothing of the request but its closed facts: no nonce, no signature.
+    let text = std::fs::read_to_string(
+        rig.registry_path
+            .parent()
+            .unwrap()
+            .join("device-activity.jsonl"),
+    )
+    .unwrap();
+    assert!(!text.contains(&nonce) && !text.contains("sig"), "{text}");
+    // A refusal is not an addition.
+    assert!(lines_of(&rig, ActivityKind::AddedWatch).is_empty());
+}
+
+#[tokio::test]
+async fn at_most_six_refusals_a_minute_are_logged_per_phone_and_the_phone_is_told_every_one() {
+    let rig = Rig::new().await;
+    let phone = act_phone(&rig, "Noisy iPhone");
+    let other = act_phone(&rig, "Quiet iPhone");
+    let mut conn = rig.device(&phone.minted.token, &[], vec![]).await;
+    let mut other_conn = rig.device(&other.minted.token, &[], vec![]).await;
+    let bad = |who: &ActPhone| {
+        let (id, nonce) = (fresh_action_id(), fresh_nonce());
+        let msg = who.msg(
+            &nonce,
+            who.proof_signed_by(&DeviceKey::new(), &nonce, &id, now_ms()),
+        );
+        (msg, id)
+    };
+    let logged = |who: &ActPhone| {
+        lines_of(&rig, ActivityKind::RefusedAction)
+            .into_iter()
+            .filter(|e| e.device_id == who.minted.device_id)
+            .count()
+    };
+    for n in 1..=10 {
+        let (msg, id) = bad(&phone);
+        assert_eq!(
+            refusal_of(&mut conn, &msg, &id).await,
+            ActRefusal::BadProof,
+            "request {n}: the phone is told every refusal"
+        );
+    }
+    assert_eq!(logged(&phone), 6, "a flood must not fill the log");
+    // Another phone's refusals are logged on its own allowance.
+    let (msg, id) = bad(&other);
+    assert_eq!(
+        refusal_of(&mut other_conn, &msg, &id).await,
+        ActRefusal::BadProof
+    );
+    assert_eq!(logged(&other), 1);
+    // The minute passes (the Act clock): refusals are logged again.
+    rig.server.advance_act_clock(Duration::from_secs(61));
+    let (msg, id) = bad(&phone);
+    assert_eq!(refusal_of(&mut conn, &msg, &id).await, ActRefusal::BadProof);
+    assert_eq!(logged(&phone), 7, "the allowance did not come back");
 }

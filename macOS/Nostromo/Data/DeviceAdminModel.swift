@@ -120,6 +120,7 @@ enum DeviceAdminCopy {
         case "stopped_turn": return "Stopped a turn"
         case "refused_action": return "Refused an action"
         case "status": return "Checked status"
+        case "added_watch": return "Added an Apple Watch"
         default: return kind
         }
     }

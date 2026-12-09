@@ -474,7 +474,6 @@ async fn the_thirty_first_authenticated_request_in_a_minute_is_too_many_with_a_r
 #[tokio::test]
 async fn twenty_requests_with_bad_tokens_from_one_address_then_too_many() {
     let rig = Rig::new().await;
-    let watch = mint_watch(&rig, "Watch");
     for n in 1..=20 {
         let resp = http_snapshot(rig.ws_port, "a-bearer-nobody-issued-4417").await;
         assert_eq!(resp.status, 401, "request {n}: {}", resp.text());
@@ -482,8 +481,77 @@ async fn twenty_requests_with_bad_tokens_from_one_address_then_too_many() {
     let resp = http_snapshot(rig.ws_port, "a-bearer-nobody-issued-4417").await;
     assert_eq!(resp.status, 429, "{}", resp.text());
     assert!(resp.header("Retry-After").is_some());
-    // The cap is on guessing: a good token from the same address is still served.
+}
+
+#[tokio::test]
+async fn an_address_at_the_limit_is_told_the_same_for_a_right_token_and_a_wrong_one() {
+    let rig = Rig::new().await;
+    let watch = mint_watch(&rig, "Watch");
+    for n in 1..=20 {
+        let resp = http_snapshot(rig.ws_port, "a-bearer-nobody-issued-4417").await;
+        assert_eq!(resp.status, 401, "guess {n}: {}", resp.text());
+    }
+    let right = http_snapshot(rig.ws_port, &watch.token).await;
+    let wrong = http_snapshot(rig.ws_port, "another-bearer-nobody-issued-5528").await;
+    let none = exchange(
+        rig.ws_port,
+        &request_with(
+            "POST",
+            SNAPSHOT,
+            &[
+                "Host: x",
+                "Content-Type: application/json",
+                "Content-Length: 2",
+            ],
+            "{}",
+        ),
+    )
+    .await;
+    for (what, resp) in [("right", &right), ("wrong", &wrong), ("no", &none)] {
+        assert_eq!(
+            resp.status,
+            429,
+            "a {what} token at the limit must be told 429: {}",
+            resp.text()
+        );
+        assert_eq!(error_of(resp), "rate_limited", "{what}");
+        assert!(resp.header("Retry-After").is_some(), "{what}");
+    }
+    // Identical answers: nothing in the reply tells the right token from the wrong one.
+    assert_eq!(right.body, wrong.body);
+    assert_eq!(right.body, none.body);
+    assert_eq!(right.header("Retry-After"), wrong.header("Retry-After"));
+    // And the right one was not served a snapshot: no frames in what it got.
+    assert!(!right.text().contains("frames"), "{}", right.text());
+}
+
+#[tokio::test]
+async fn an_address_under_the_limit_is_still_told_200_for_a_right_token_and_401_for_a_wrong_one() {
+    let rig = Rig::new().await;
+    let watch = mint_watch(&rig, "Watch");
+    // Nineteen guesses: one short of the limit.
+    for n in 1..=19 {
+        let resp = http_snapshot(rig.ws_port, "a-bearer-nobody-issued-4417").await;
+        assert_eq!(resp.status, 401, "guess {n}");
+    }
+    assert_eq!(
+        http_snapshot(rig.ws_port, &watch.token).await.status,
+        200,
+        "a right token under the limit is served"
+    );
+    // A right token is not a guess: it did not use up the allowance.
     assert_eq!(http_snapshot(rig.ws_port, &watch.token).await.status, 200);
+    let wrong = http_snapshot(rig.ws_port, "another-bearer-nobody-issued-5528").await;
+    assert_eq!(wrong.status, 401, "{}", wrong.text());
+    assert_eq!(error_of(&wrong), "unknown");
+    // That was the twentieth guess: now both are held back.
+    assert_eq!(http_snapshot(rig.ws_port, &watch.token).await.status, 429);
+    assert_eq!(
+        http_snapshot(rig.ws_port, "yet-another-bearer-1234")
+            .await
+            .status,
+        429
+    );
 }
 
 #[tokio::test]

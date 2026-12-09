@@ -1406,6 +1406,6 @@ fn kind_of(kind: ActivityKind) -> Option<ActKind> {
         ActivityKind::StoppedTurn => Some(ActKind::Stop),
         ActivityKind::AnsweredQuestion => Some(ActKind::Answer),
         ActivityKind::ApprovedRequest | ActivityKind::DeniedRequest => Some(ActKind::Approve),
-        ActivityKind::RefusedAction | ActivityKind::Status => None,
+        ActivityKind::RefusedAction | ActivityKind::Status | ActivityKind::AddedWatch => None,
     }
 }

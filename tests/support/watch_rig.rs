@@ -543,3 +543,243 @@ pub fn focus(
     }))
     .unwrap()
 }
+
+// ── what the primary itself holds: its Mother jobs and its held approvals ─────
+
+/// A session's stdin that records nothing: a held approval is only ever held.
+struct PrimarySink;
+
+impl nostromo::approvals::broker::SessionSink for PrimarySink {
+    fn live(&self) -> bool {
+        true
+    }
+
+    fn respond(&self, _cli_request_id: &str, _response: &Value) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// tmux as the guard sees it: nothing.
+struct PrimaryNoTmux;
+
+impl nostromo::approvals::guard::PaneProbe for PrimaryNoTmux {
+    fn pane(
+        &self,
+        _socket: &nostromo::approvals::guard::TmuxSocket,
+        _target: &str,
+    ) -> Result<Option<nostromo::approvals::guard::PaneInfo>, nostromo::approvals::guard::ProbeError>
+    {
+        Ok(None)
+    }
+
+    fn all_panes(
+        &self,
+        _socket: &nostromo::approvals::guard::TmuxSocket,
+    ) -> Result<Vec<nostromo::approvals::guard::PaneInfo>, nostromo::approvals::guard::ProbeError>
+    {
+        Ok(Vec::new())
+    }
+
+    fn subtree_args(
+        &self,
+        _pid: u32,
+    ) -> Result<Vec<String>, nostromo::approvals::guard::ProbeError> {
+        Ok(Vec::new())
+    }
+
+    fn servers(
+        &self,
+        _extra_dirs: &[std::path::PathBuf],
+    ) -> Result<Vec<nostromo::approvals::guard::TmuxSocket>, nostromo::approvals::guard::ProbeError>
+    {
+        Ok(vec![nostromo::approvals::guard::TmuxSocket::Default])
+    }
+}
+
+struct PrimaryNoRules;
+
+impl nostromo::approvals::request::SettingsSource for PrimaryNoRules {
+    fn ask_rules(
+        &self,
+        _cwd: Option<&std::path::Path>,
+    ) -> Vec<nostromo::approvals::request::AskRule> {
+        Vec::new()
+    }
+}
+
+/// The primary's own job list (what the 2 s poller feeds) and its approval
+/// broker (with a Mac app that renders approvals "connected", so a request is
+/// held for a human), wired into a [`Rig`] the way `nostromd` wires them.
+pub struct PrimaryState {
+    pub feed: nostromo::mother::JobsFeed,
+    pub broker: nostromo::approvals::broker::ApprovalBroker,
+    generations: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    next_tool_use: std::sync::atomic::AtomicU64,
+    _dir: tempfile::TempDir,
+}
+
+impl PrimaryState {
+    pub fn wire(rig: &Rig) -> Self {
+        use nostromo::approvals::audit::AuditLog;
+        use nostromo::approvals::broker::{ApprovalBroker, BrokerParts};
+        let dir = tempfile::tempdir().expect("a tempdir");
+        let broker = ApprovalBroker::new(
+            AuditLog::open(&dir.path().join("approvals")).expect("an audit log"),
+            BrokerParts {
+                probe: std::sync::Arc::new(|| Box::new(PrimaryNoTmux)),
+                settings: std::sync::Arc::new(PrimaryNoRules),
+                ..BrokerParts::system()
+            },
+        );
+        broker.configure_broadcast(rig.server.tx.clone());
+        // A verified Mac app that renders approvals is connected.
+        broker.app_connected("the-mac-app");
+        broker.presenter_connected("the-mac-app");
+        let feed = nostromo::mother::JobsFeed::new();
+        {
+            let mut mgr = rig.session_mgr.lock().unwrap();
+            mgr.configure_approvals(broker.clone());
+            mgr.configure_jobs_feed(feed.clone());
+        }
+        PrimaryState {
+            feed,
+            broker,
+            generations: Default::default(),
+            next_tool_use: std::sync::atomic::AtomicU64::new(1),
+            _dir: dir,
+        }
+    }
+
+    /// The poller's step: register work-derived jobs, publish the list to the
+    /// feed, and broadcast what readers see (jobs annotated), to every client.
+    pub fn publish_jobs(&self, rig: &Rig, jobs: Vec<nostromo::mother::MotherJob>) {
+        rig.session_mgr
+            .lock()
+            .unwrap()
+            .sensitive_tags()
+            .note_jobs(&jobs);
+        let published = self.feed.publish_jobs(jobs);
+        let _ = rig.server.tx.send(ServerMsg::MotherJobs {
+            jobs: published,
+            host: None,
+        });
+    }
+
+    /// The session `tag` asks to run `command` and the request is held for a
+    /// human. Returns once the broker holds it.
+    pub async fn hold(&self, tag: &str, command: &str) {
+        use nostromo::approvals::broker::{Incoming, SessionInfo};
+        let generation = *self
+            .generations
+            .lock()
+            .unwrap()
+            .entry(tag.to_string())
+            .or_insert_with(|| {
+                self.broker.register_session(
+                    SessionInfo {
+                        tag: tag.to_string(),
+                        agent: "cody".to_string(),
+                        session_id: Some(format!("sid-{tag}")),
+                        cwd: Some(std::path::PathBuf::from("/work/proj")),
+                        guarded: true,
+                    },
+                    std::sync::Arc::new(PrimarySink),
+                )
+            });
+        let held_before = self.held_on(tag);
+        let n = self
+            .next_tool_use
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let accepted = self.broker.submit(Incoming::Request {
+            tag: tag.to_string(),
+            generation,
+            cli_request_id: format!("cli-{n}"),
+            value: json!({
+                "subtype": "can_use_tool",
+                "tool_name": "Bash",
+                "display_name": "Bash",
+                "input": { "command": command, "description": "d" },
+                "description": "d",
+                "decision_reason_type": "rule",
+                "tool_use_id": format!("toolu_{n}"),
+            }),
+        });
+        assert!(accepted.is_ok(), "the broker took the request");
+        let (broker, tag_owned) = (self.broker.clone(), tag.to_string());
+        Rig::wait_until("the request to be held for a human", move || {
+            broker
+                .held_counts()
+                .iter()
+                .find(|(t, _)| *t == tag_owned)
+                .is_some_and(|(_, n)| *n > held_before)
+        })
+        .await;
+    }
+
+    /// How many requests the broker holds for `tag` right now.
+    pub fn held_on(&self, tag: &str) -> u32 {
+        self.broker
+            .held_counts()
+            .into_iter()
+            .find(|(t, _)| t == tag)
+            .map(|(_, n)| n)
+            .unwrap_or(0)
+    }
+}
+
+/// A Mother job that waits for the operator.
+pub fn awaiting_job(id: &str, title: &str) -> nostromo::mother::MotherJob {
+    serde_json::from_value(json!({
+        "id": id, "state": "awaiting", "title": title, "activity": "gate_hold",
+    }))
+    .expect("a MotherJob")
+}
+
+/// A phone that is connected (the way the Kit store connects) and keeps
+/// everything it is sent, so what it holds after some live changes is its
+/// connect replay together with what it was told as it happened.
+pub async fn live_phone(rig: &Rig, token: &str) -> Conn {
+    let mut conn = Conn::ws(rig.ws_port, Some(token)).await;
+    conn.send(&Conn::hello(&[], false)).await;
+    conn.next_matching("the Welcome", |m| matches!(m, ServerMsg::Welcome { .. }))
+        .await;
+    let mut sub = Conn::subscribe(vec![]);
+    if let ClientMsg::Subscribe {
+        renders_decisions, ..
+    } = &mut sub
+    {
+        *renders_decisions = true;
+    }
+    conn.send(&sub).await;
+    conn.send(&ClientMsg::FocusList { host: None }).await;
+    conn.send(&ClientMsg::SessionList { host: None }).await;
+    conn.sync().await;
+    conn.sync().await;
+    conn
+}
+
+/// Read until `done(frames so far)` holds (everything a connection has been
+/// sent, as JSON): the live frames of a change have arrived.
+pub async fn read_until(
+    conn: &mut Conn,
+    what: &str,
+    done: impl Fn(&[Value]) -> bool,
+) -> Vec<Value> {
+    let start = std::time::Instant::now();
+    loop {
+        conn.sync().await;
+        let frames: Vec<Value> = conn
+            .raw
+            .iter()
+            .map(|r| serde_json::from_str(r).expect("a JSON frame"))
+            .collect();
+        if done(&frames) {
+            return frames;
+        }
+        assert!(
+            start.elapsed() < READ_TIMEOUT,
+            "timed out waiting for {what}; got {frames:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}

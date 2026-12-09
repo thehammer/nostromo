@@ -6,7 +6,8 @@
     "approved_request",
     "denied_request",
     "refused_action",
-    "status"
+    "status",
+    "added_watch"
   ],
   "reasons": [
     "not_act",

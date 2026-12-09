@@ -2490,6 +2490,7 @@ fn the_device_activity_vocabulary_matches_the_committed_file() {
         nostromo::ipc::act::ActivityKind::DeniedRequest,
         nostromo::ipc::act::ActivityKind::RefusedAction,
         nostromo::ipc::act::ActivityKind::Status,
+        nostromo::ipc::act::ActivityKind::AddedWatch,
     ]
     .iter()
     .map(|k| serde_json::to_value(k).unwrap())

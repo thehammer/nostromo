@@ -222,14 +222,39 @@ pub enum PairOutcomeKind {
     Failed,
 }
 
+/// What the daemon calls every watch (made unique like any name).
+pub const WATCH_NAME: &str = "Apple Watch";
+
 // ── records ───────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "RecordWire", into = "RecordWire")]
 struct DeviceRecord {
     id: String,
     name: String,
     kind: DeviceKind,
+    /// The kind as written in `devices.json` when this daemon does not know it
+    /// (a newer daemon's): written back as it was, never as `"unknown"`.
+    unknown_kind: Option<String>,
     /// base64url of SHA-256(token).
+    token_hash: String,
+    admin: Option<SatelliteAdmin>,
+    egress: Option<Egress>,
+    paired_at: DateTime<Utc>,
+    last_seen_at: Option<DateTime<Utc>>,
+    revoked_at: Option<DateTime<Utc>>,
+    revoked_by: Option<RevokedBy>,
+    /// Phones and iPads only: set when the device confirmed an Act grant.
+    act: Option<ActGrantRecord>,
+}
+
+/// A [`DeviceRecord`] as `devices.json` holds it. The kind is read as text so a
+/// kind this daemon does not know survives a read and a rewrite.
+#[derive(Serialize, Deserialize)]
+struct RecordWire {
+    id: String,
+    name: String,
+    kind: String,
     token_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     admin: Option<SatelliteAdmin>,
@@ -242,9 +267,54 @@ struct DeviceRecord {
     revoked_at: Option<DateTime<Utc>>,
     #[serde(default)]
     revoked_by: Option<RevokedBy>,
-    /// Phones and iPads only: set when the device confirmed an Act grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     act: Option<ActGrantRecord>,
+}
+
+impl From<RecordWire> for DeviceRecord {
+    fn from(w: RecordWire) -> Self {
+        let kind: DeviceKind = serde_json::from_value(serde_json::Value::String(w.kind.clone()))
+            .unwrap_or(DeviceKind::Unknown);
+        let unknown_kind = (kind == DeviceKind::Unknown && w.kind != "unknown").then_some(w.kind);
+        Self {
+            id: w.id,
+            name: w.name,
+            kind,
+            unknown_kind,
+            token_hash: w.token_hash,
+            admin: w.admin,
+            egress: w.egress,
+            paired_at: w.paired_at,
+            last_seen_at: w.last_seen_at,
+            revoked_at: w.revoked_at,
+            revoked_by: w.revoked_by,
+            act: w.act,
+        }
+    }
+}
+
+impl From<DeviceRecord> for RecordWire {
+    fn from(r: DeviceRecord) -> Self {
+        let kind = r.unknown_kind.unwrap_or_else(|| {
+            serde_json::to_value(r.kind)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "unknown".to_owned())
+        });
+        Self {
+            id: r.id,
+            name: r.name,
+            kind,
+            token_hash: r.token_hash,
+            admin: r.admin,
+            egress: r.egress,
+            paired_at: r.paired_at,
+            last_seen_at: r.last_seen_at,
+            revoked_at: r.revoked_at,
+            revoked_by: r.revoked_by,
+            act: r.act,
+        }
+    }
 }
 
 /// The device-held key a human confirmed for Act (never a satellite record).
@@ -588,6 +658,12 @@ impl DeviceRegistry {
     ) -> Result<Redeemed> {
         let token = random_token();
         let now = Utc::now();
+        // A watch's name is the daemon's, whatever the client sent.
+        let name = if kind == DeviceKind::Watch {
+            WATCH_NAME
+        } else {
+            name
+        };
         let (device_id, final_name, replaced) = {
             let mut state = self.state.lock().unwrap();
             let mut replaced = false;
@@ -610,6 +686,7 @@ impl DeviceRegistry {
                 id: device_id.clone(),
                 name: final_name.clone(),
                 kind,
+                unknown_kind: None,
                 token_hash: hash_token(&token),
                 admin: kind
                     .is_satellite()
@@ -2132,7 +2209,7 @@ mod tests {
             Err(ActGrantError::NotADevice)
         );
         assert_eq!(
-            reg.raise_act("Watch", now).map(|_| ()),
+            reg.raise_act("Apple Watch", now).map(|_| ()),
             Err(ActGrantError::NotADevice),
             "by name too"
         );
@@ -2289,5 +2366,121 @@ mod tests {
             .redeem("iPad", DeviceKind::Ipad, None, Some(&ipad.device_id))
             .unwrap();
         assert!(again.replaced);
+    }
+
+    #[test]
+    fn a_watch_is_named_apple_watch_by_the_registry_whatever_it_is_given() {
+        let (dir, reg) = registry();
+        let names: Vec<String> = ["Hammer's Evil Watch", "\u{1b}\u{202e}", "", "Apple Watch 2"]
+            .iter()
+            .map(|given| {
+                reg.redeem(given, DeviceKind::Watch, None, None)
+                    .unwrap()
+                    .name
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Apple Watch",
+                "Apple Watch 2",
+                "Apple Watch 3",
+                "Apple Watch 4"
+            ]
+        );
+        let other_door = reg
+            .redeem_with_egress("Another Evil Watch", DeviceKind::Watch, None, None, None)
+            .unwrap();
+        assert_eq!(other_door.name, "Apple Watch 5");
+        let file = std::fs::read_to_string(dir.path().join("devices.json")).unwrap();
+        assert!(!file.contains("Evil"), "a client's words are in the file");
+
+        // Control: only a watch is named so; a phone keeps the name it was given.
+        let phone = reg
+            .redeem("Rivera iPhone", DeviceKind::Iphone, None, None)
+            .unwrap();
+        assert_eq!(phone.name, "Rivera iPhone");
+    }
+
+    #[test]
+    fn a_record_of_a_kind_this_daemon_does_not_know_keeps_its_word_when_the_file_is_rewritten() {
+        let (dir, reg) = registry_from(&[
+            ("dev_new", "toaster", "t-new", false),
+            ("dev_phone", "iphone", "t-phone", false),
+            ("dev_lit", "unknown", "t-lit", false),
+        ]);
+        let reg = reg.with_touch_save_every(std::time::Duration::ZERO);
+        let path = dir.path().join("devices.json");
+        let kinds = || -> std::collections::BTreeMap<String, String> {
+            let file: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            file["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| {
+                    (
+                        d["id"].as_str().unwrap().to_string(),
+                        d["kind"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect()
+        };
+        let want = |new: &str| -> std::collections::BTreeMap<String, String> {
+            [
+                ("dev_new", new),
+                ("dev_phone", "iphone"),
+                ("dev_lit", "unknown"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+        };
+
+        // A touch of the phone rewrites the file.
+        let before = std::fs::read(&path).unwrap();
+        reg.touch("dev_phone");
+        assert_ne!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "control: it was rewritten"
+        );
+        assert_eq!(kinds(), want("toaster"));
+
+        // Revoking the phone, then the unknown record itself, rewrite it again.
+        reg.revoke("dev_phone", RevokedBy::Operator).unwrap();
+        assert_eq!(kinds(), want("toaster"));
+        reg.revoke("dev_new", RevokedBy::Operator).unwrap();
+        assert_eq!(kinds(), want("toaster"));
+
+        // A daemon started on the rewritten file reads it the same way.
+        let again = DeviceRegistry::load(&path).unwrap();
+        assert_eq!(again.kind_of("dev_new"), Some(DeviceKind::Unknown));
+        assert_eq!(again.kind_of("dev_lit"), Some(DeviceKind::Unknown));
+        again.touch("dev_lit");
+        assert_eq!(kinds(), want("toaster"));
+    }
+
+    #[test]
+    fn a_record_of_a_kind_this_daemon_does_not_know_is_treated_as_unknown_after_a_rewrite() {
+        let (_d, reg) = registry_from(&[
+            ("dev_new", "toaster", "t-new", true),
+            ("dev_phone", "iphone", "t-phone", true),
+        ]);
+        let reg = reg.with_touch_save_every(std::time::Duration::ZERO);
+        reg.touch("dev_phone");
+        let (devices, _) = reg.summaries(|_| false);
+        let listed = devices.iter().find(|d| d.id == "dev_new").expect("listed");
+        assert_eq!(listed.kind, DeviceKind::Unknown);
+        assert_eq!(listed.tier, None);
+        assert!(reg.admit("dev_new").is_none(), "never admitted as a phone");
+        assert!(matches!(reg.admit("dev_phone"), Some(None)), "control");
+        let roster: Vec<String> = reg.act_roster().into_iter().map(|e| e.device_id).collect();
+        assert_eq!(roster, vec!["dev_phone".to_string()], "no Act");
+        reg.revoke("dev_new", RevokedBy::Operator).unwrap();
+        assert!(matches!(
+            reg.standing("dev_new"),
+            Some(DeviceStanding::Revoked(_))
+        ));
     }
 }

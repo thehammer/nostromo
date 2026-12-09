@@ -347,6 +347,9 @@ pub enum ActivityKind {
     DeniedRequest,
     RefusedAction,
     Status,
+    /// A phone that holds Act added an Apple Watch (the watch redeemed the code
+    /// the phone asked for). Closed facts only: which phone, and when.
+    AddedWatch,
 }
 
 /// One line of a Mac's Device activity log (`device-activity.jsonl`). Never
