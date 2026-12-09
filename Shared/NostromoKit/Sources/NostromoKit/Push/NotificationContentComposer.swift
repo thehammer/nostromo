@@ -32,7 +32,7 @@ public enum NotificationContentComposer {
 
     public static func compose(contract: NotificationContent, payload: PushPayload,
                                detail: PushDetailWire?) -> NotificationContent {
-        guard !payload.resolved, payload.kind != .summary,
+        guard !payload.resolved, payload.kind != .summary, payload.kind != .approval,
               let detail, detail.waiting, detail.itemRef == payload.item,
               let line = flattened(detail.text)
         else { return contract }

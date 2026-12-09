@@ -116,6 +116,8 @@ struct ContentView: View {
 
     enum Tab: Hashable { case sessions, queue, perri, fred, teri }
     @State private var selection: Tab = .sessions
+    /// The Queue tab's stack: an approval route pushes the session's chat onto it.
+    @State private var queuePath = NavigationPath()
     /// The `requestId` of the decision actually on screen right now, captured
     /// at presentation time (see `.onAppear` below) — never re-derived from
     /// the live queue head. `pendingDecisions.first` can change out from
@@ -145,6 +147,19 @@ struct ContentView: View {
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: store.isReconnectingQuietly)
         // Grant step 2: an open offer asks the operator (Face ID) to allow this device to send.
         .modifier(ActGrantPresenter(actStore: store.deviceActStore, kindName: session.kindName))
+        // An Approval notification or link: the Queue tab, with the session's chat open when it is known.
+        .onChange(of: session.approvalChat) { _, target in
+            guard let target else { return }
+            selection = .queue
+            queuePath = NavigationPath([target])
+            session.approvalChat = nil
+        }
+        .onChange(of: session.approvalQueueRequested) { _, requested in
+            guard requested else { return }
+            selection = .queue
+            queuePath = NavigationPath()
+            session.approvalQueueRequested = false
+        }
     }
 
     private var tabs: some View {
@@ -153,7 +168,7 @@ struct ContentView: View {
                 .tag(Tab.sessions)
                 .tabItem { Label("Sessions", systemImage: "list.bullet.rectangle") }
 
-            QueueTab()
+            QueueTab(path: $queuePath)
                 .tag(Tab.queue)
                 .tabItem { Label("Queue", systemImage: "tray.full") }
                 .badge(TabBadges.queue(rows: store.mergedQueue(primaryName: HostNames.primary)))
@@ -294,10 +309,30 @@ private struct SessionsTab: View {
 // MARK: - QueueTab
 
 private struct QueueTab: View {
+    @EnvironmentObject var store: DaemonStore
+    @Binding var path: NavigationPath
+
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             MotherQueueView()
                 .navigationTitle("Queue")
+                .navigationDestination(for: ApprovalChatTarget.self) { target in
+                    chat(target)
+                }
+        }
+    }
+
+    /// The same chat the Queue's "Needs you" row opens, so it attaches with `approval_cards` and shows
+    /// the card (or the stall wording) exactly as when opened by hand.
+    @ViewBuilder private func chat(_ target: ApprovalChatTarget) -> some View {
+        let label = store.mergedQueue(primaryName: HostNames.primary)
+            .first { $0.kind == .approval && $0.tag == target.tag }?.text ?? target.tag
+        if target.onPrimary, let meta = store.focuses[target.tag] {
+            DynamicFocusView(tag: target.tag, displayName: label, agentName: meta.agentName,
+                             viewName: meta.displayName, client: store.client)
+                .environmentObject(store)
+        } else {
+            HostedChatView(host: target.host, tag: target.tag, label: label)
         }
     }
 }

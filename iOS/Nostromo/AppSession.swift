@@ -31,6 +31,12 @@ final class AppSession: ObservableObject, PairingSideEffects {
     @Published var pendingLink: PairLink?
     /// Set when a pairing link was malformed. Nothing was sent.
     @Published var linkError: String?
+    /// Where an Approval notification or `nostromo://approval` link asked to go, until the Queue tab
+    /// has opened it. Never carries request text: the chat's own card shows that.
+    @Published var approvalChat: ApprovalChatTarget?
+    /// An approval route that asks only for the Queue tab.
+    @Published var approvalQueueRequested = false
+    private var approvalWatch: AnyCancellable?
     /// "Paired as <name>" is up until the first Mother frame arrives, or 1.5 s, whichever is later.
     @Published private(set) var successName: String?
     /// Shown on the pairing start screen until the next pairing (PRD AC31), after an un-pair that could
@@ -104,9 +110,13 @@ final class AppSession: ObservableObject, PairingSideEffects {
         // from the App Group (never a token), and runs only for a device that says it has it.
         let shared = SharedPushState.app
         shared.address = SharedPushState.Address(host: address, port: port)
-        let push = PushModel(transport: client, capabilities: PushCapabilitiesWire(nse: true), shared: shared)
+        let push = PushModel(transport: client, capabilities: PushCapabilitiesWire(nse: true, approvals: true), shared: shared)
         self.push = push
         PushCoordinator.shared.model = push
+        approvalWatch = push.$approvalTapped.compactMap { $0 }.sink { [weak self, weak push] payload in
+            push?.approvalTapped = nil
+            Task { await self?.routeApproval(payload) }
+        }
         stateWatch = client.$state.sink { [weak self] state in
             if case .notPaired = state { self?.handleNotPaired() }
         }
@@ -220,6 +230,11 @@ final class AppSession: ObservableObject, PairingSideEffects {
     /// shows an error and sends nothing (PRD-AC6, W11-11).
     func handle(url: URL) {
         guard url.scheme?.lowercased() == "nostromo" else { return }
+        if url.host?.lowercased() == "approval" {
+            // A malformed approval link does nothing; a good one only names where to look.
+            if let link = ApprovalLink.parse(url) { open(ApprovalRoute.resolve(link: link, context: approvalContext(host: link.host))) }
+            return
+        }
         switch PairLink.parse(url) {
         case .success(let link):
             linkError = nil
@@ -228,6 +243,55 @@ final class AppSession: ObservableObject, PairingSideEffects {
             pendingLink = nil
             linkError = "That isn't a valid Nostromo pairing link."
         }
+    }
+
+    /// A tapped Approval notification: ask the primary where it waits (the app, never the extension),
+    /// then open that session's chat or the Queue tab, or say the machines are unreachable.
+    func routeApproval(_ payload: PushPayload) async {
+        var detail: PushDetailWire?
+        if !payload.resolved, let address = SharedPushState.app.address, let token = credentials.load()?.token {
+            let transport = WebSocketPushDetailTransport(host: address.host, port: address.port, token: token)
+            detail = await PushDetailFetcher(transport: transport).fetch(itemRef: payload.item)
+        }
+        let route = ApprovalRoute.resolve(payload: payload, detail: detail, context: approvalContext(host: payload.host))
+        if route == .unavailable {
+            push?.tapped = payload   // the item sheet's "Your machines are unreachable", kind and host only
+        } else {
+            open(route)
+        }
+    }
+
+    private func open(_ route: ApprovalRoute) {
+        switch route {
+        case .chat(let host, let tag):
+            approvalChat = ApprovalChatTarget(host: host, tag: tag, onPrimary: !satelliteHosts().contains(host))
+        case .queue:
+            approvalQueueRequested = true
+        case .unavailable:
+            linkError = "Your machines are unreachable."
+        }
+    }
+
+    /// The names of the Macs the phone reaches through the primary.
+    private func satelliteHosts() -> Set<String> {
+        guard let store else { return [] }
+        return Set(store.hostedFocuses.keys).union(store.mergedQueue(primaryName: HostNames.primary).compactMap(\.host))
+    }
+
+    /// What the store knows: the sessions with an approval waiting on `host`, and every session it lists.
+    /// The primary's own sessions carry no host name; they count as the payload's host unless it names a satellite.
+    private func approvalContext(host: String) -> ApprovalRoute.Context {
+        guard let store else { return ApprovalRoute.Context(waiting: [], connected: false) }
+        let rows = store.mergedQueue(primaryName: HostNames.primary)
+        let primaryName = satelliteHosts().contains(host) ? HostNames.primary : host
+        func name(_ rowHost: String?) -> String { rowHost ?? primaryName }
+        let waiting = rows.compactMap { row -> ApprovalRoute.Session? in
+            guard row.kind == .approval, let tag = row.tag else { return nil }
+            return ApprovalRoute.Session(host: name(row.host), tag: tag)
+        }
+        let focuses = store.hostedFocuses.flatMap { host, list in list.map { ApprovalRoute.Session(host: host, tag: $0.tag) } }
+            + store.focuses.keys.map { ApprovalRoute.Session(host: primaryName, tag: $0) }
+        return ApprovalRoute.Context(waiting: waiting, focuses: focuses, connected: store.connectionState == .connected)
     }
 
     func dismissSuccess() { successName = nil }
@@ -266,4 +330,12 @@ final class AppSession: ObservableObject, PairingSideEffects {
             self?.successName = nil
         }
     }
+}
+
+/// Where an approval route opens: a session's chat. `onPrimary` says the session lives on the Mac the
+/// phone is paired with (its chat is the primary's focus view, as the Queue's "Needs you" row opens it).
+struct ApprovalChatTarget: Hashable {
+    let host: String
+    let tag: String
+    let onPrimary: Bool
 }

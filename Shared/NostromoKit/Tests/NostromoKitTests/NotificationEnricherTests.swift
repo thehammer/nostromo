@@ -153,6 +153,13 @@ final class NotificationEnricherTests: XCTestCase {
         await assertRefused("replacement", userInfo: userInfo(resolved: true))
     }
 
+    func testAnApprovalIsNeverAskedAboutEvenOnAPersonalHostWithEverythingOn() async {
+        // Paired, with a token, personal host, details on (the defaults of `makeRig`), and a primary that
+        // would answer with the request's words: the lock screen still gets the contract, untouched.
+        await assertRefused("approval", userInfo: userInfo(kind: "approval"))
+        await assertRefused("approval withdrawal", userInfo: userInfo(kind: "approval", resolved: true))
+    }
+
     func testASummaryIsNeverAskedAbout() async {
         await assertRefused("summary", userInfo: userInfo(kind: "summary", host: "all"))
     }
