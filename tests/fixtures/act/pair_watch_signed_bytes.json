@@ -1,0 +1,12 @@
+{
+  "action_id": "3f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+  "body": "AAECAwQFBgcICQoLDA0ODw",
+  "body_sha256": "XSYR1aTdK0Cyd9_bXs9bSYGRUNfVxi9O75YMsMJNsgw",
+  "bytes_b64": "bm9zdHJvbW8tYWN0LzEKcGFpcl93YXRjaApkZXYtZ29sZGVuCgoKM2YxYzJhM2UtOGI0ZC00ZTVmLTlhNmItN2M4ZDllMGYxYTJiCjE3MzM0MDAwMDEwMDAKWFNZUjFhVGRLMEN5ZDlfYlhzOWJTWUdSVU5mVnhpOU83NVlNc01KTnNndw",
+  "created_at_ms": 1733400001000,
+  "device_id": "dev-golden",
+  "host": "",
+  "kind": "pair_watch",
+  "nonce": "AAECAwQFBgcICQoLDA0ODw",
+  "tag": ""
+}

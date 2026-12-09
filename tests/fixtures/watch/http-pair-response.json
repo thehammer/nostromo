@@ -1,0 +1,12 @@
+{
+  "device_id": "dev_0123456789ab",
+  "primary": {
+    "addresses": [
+      "tokyo.example",
+      "192.168.1.20"
+    ],
+    "name": "Tokyo",
+    "port": 47101
+  },
+  "token": "TOKEN-PLACEHOLDER-NOT-A-CREDENTIAL"
+}

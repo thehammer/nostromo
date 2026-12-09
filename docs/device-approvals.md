@@ -324,3 +324,5 @@ Slice 2 (daemon part): the primary's push engine (`src/push/`, see [prds/push-re
 Install the daemon on the primary (Tokyo) and on the satellites (Kobe, Sendai). With the switch **off** nothing
 changes. An older app never sets `approval_cards` and sees what it saw; an older primary does not pass the flag on,
 so a newer satellite sends it no card; an older satellite refuses the new verb.
+
+See also [Apple Watch devices](device-watch.md): a watch is a read-only device here; it cannot hold Act or answer an approval.

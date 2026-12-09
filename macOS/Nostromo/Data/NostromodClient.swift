@@ -685,6 +685,7 @@ struct DeviceSentFrom: Decodable, Equatable {
     var symbolName: String {
         switch deviceKind {
         case "ipad": return "ipad"
+        case "watch": return "applewatch"
         case "satellite": return "desktopcomputer"
         default: return "iphone"
         }

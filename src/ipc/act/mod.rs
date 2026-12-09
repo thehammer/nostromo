@@ -318,6 +318,12 @@ impl ActRefusal {
     }
 }
 
+/// The `kind` word in the canonical bytes of a phone's request for a watch
+/// pairing code (`DeviceActPairWatch`; body = its nonce, `host` and `tag` empty).
+/// Not an [`ActKind`]: it forwards nothing to a satellite and is never logged as
+/// a message action.
+pub const PAIR_WATCH_WORD: &str = "pair_watch";
+
 /// Which signed action a frame is: the `kind` in its canonical bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -352,6 +358,9 @@ pub enum ActivityKind {
     DeniedRequest,
     RefusedAction,
     Status,
+    /// A phone that holds Act added an Apple Watch (the watch redeemed the code
+    /// the phone asked for). Closed facts only: which phone, and when.
+    AddedWatch,
 }
 
 /// One line of a Mac's Device activity log (`device-activity.jsonl`). Never

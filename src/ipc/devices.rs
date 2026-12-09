@@ -37,13 +37,36 @@ pub const DEVICES_PATH_ENV: &str = "NOSTROMO_DEVICES_PATH";
 pub enum DeviceKind {
     Iphone,
     Ipad,
+    /// An Apple Watch, paired through the phone. Read-only: it never holds Act
+    /// in this version, and it speaks HTTP only (see `watch_http`).
+    Watch,
     /// A managed Mac that dials out to this daemon (W10).
     Satellite,
+    /// A kind a newer daemon adds. It may be listed and revoked and nothing
+    /// else: never a phone, never sent a card, never able to hold Act or to be
+    /// replaced by a pairing.
+    #[serde(other)]
+    Unknown,
 }
 
 impl DeviceKind {
     pub fn is_satellite(self) -> bool {
         self == DeviceKind::Satellite
+    }
+
+    /// A phone, an iPad or a watch: listed, revocable, last-seen, read through
+    /// the sharing rules. Never a satellite and never an unknown kind.
+    pub fn is_device(self) -> bool {
+        matches!(
+            self,
+            DeviceKind::Iphone | DeviceKind::Ipad | DeviceKind::Watch
+        )
+    }
+
+    /// May a device of this kind be raised to Act? A phone or an iPad only (a
+    /// watch is read-only until the watch Act slice).
+    pub fn can_hold_act(self) -> bool {
+        matches!(self, DeviceKind::Iphone | DeviceKind::Ipad)
     }
 }
 
@@ -199,14 +222,39 @@ pub enum PairOutcomeKind {
     Failed,
 }
 
+/// What the daemon calls every watch (made unique like any name).
+pub const WATCH_NAME: &str = "Apple Watch";
+
 // ── records ───────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "RecordWire", into = "RecordWire")]
 struct DeviceRecord {
     id: String,
     name: String,
     kind: DeviceKind,
+    /// The kind as written in `devices.json` when this daemon does not know it
+    /// (a newer daemon's): written back as it was, never as `"unknown"`.
+    unknown_kind: Option<String>,
     /// base64url of SHA-256(token).
+    token_hash: String,
+    admin: Option<SatelliteAdmin>,
+    egress: Option<Egress>,
+    paired_at: DateTime<Utc>,
+    last_seen_at: Option<DateTime<Utc>>,
+    revoked_at: Option<DateTime<Utc>>,
+    revoked_by: Option<RevokedBy>,
+    /// Phones and iPads only: set when the device confirmed an Act grant.
+    act: Option<ActGrantRecord>,
+}
+
+/// A [`DeviceRecord`] as `devices.json` holds it. The kind is read as text so a
+/// kind this daemon does not know survives a read and a rewrite.
+#[derive(Serialize, Deserialize)]
+struct RecordWire {
+    id: String,
+    name: String,
+    kind: String,
     token_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     admin: Option<SatelliteAdmin>,
@@ -219,9 +267,54 @@ struct DeviceRecord {
     revoked_at: Option<DateTime<Utc>>,
     #[serde(default)]
     revoked_by: Option<RevokedBy>,
-    /// Phones and iPads only: set when the device confirmed an Act grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     act: Option<ActGrantRecord>,
+}
+
+impl From<RecordWire> for DeviceRecord {
+    fn from(w: RecordWire) -> Self {
+        let kind: DeviceKind = serde_json::from_value(serde_json::Value::String(w.kind.clone()))
+            .unwrap_or(DeviceKind::Unknown);
+        let unknown_kind = (kind == DeviceKind::Unknown && w.kind != "unknown").then_some(w.kind);
+        Self {
+            id: w.id,
+            name: w.name,
+            kind,
+            unknown_kind,
+            token_hash: w.token_hash,
+            admin: w.admin,
+            egress: w.egress,
+            paired_at: w.paired_at,
+            last_seen_at: w.last_seen_at,
+            revoked_at: w.revoked_at,
+            revoked_by: w.revoked_by,
+            act: w.act,
+        }
+    }
+}
+
+impl From<DeviceRecord> for RecordWire {
+    fn from(r: DeviceRecord) -> Self {
+        let kind = r.unknown_kind.unwrap_or_else(|| {
+            serde_json::to_value(r.kind)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "unknown".to_owned())
+        });
+        Self {
+            id: r.id,
+            name: r.name,
+            kind,
+            token_hash: r.token_hash,
+            admin: r.admin,
+            egress: r.egress,
+            paired_at: r.paired_at,
+            last_seen_at: r.last_seen_at,
+            revoked_at: r.revoked_at,
+            revoked_by: r.revoked_by,
+            act: r.act,
+        }
+    }
 }
 
 /// The device-held key a human confirmed for Act (never a satellite record).
@@ -239,7 +332,7 @@ impl DeviceRecord {
     }
 
     fn summary(&self, connected: bool, pending: bool) -> DeviceSummary {
-        let phone = !self.kind.is_satellite();
+        let phone = self.kind.is_device();
         DeviceSummary {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -565,6 +658,12 @@ impl DeviceRegistry {
     ) -> Result<Redeemed> {
         let token = random_token();
         let now = Utc::now();
+        // A watch's name is the daemon's, whatever the client sent.
+        let name = if kind == DeviceKind::Watch {
+            WATCH_NAME
+        } else {
+            name
+        };
         let (device_id, final_name, replaced) = {
             let mut state = self.state.lock().unwrap();
             let mut replaced = false;
@@ -572,7 +671,7 @@ impl DeviceRegistry {
                 if let Some(rec) = state
                     .devices
                     .iter_mut()
-                    .find(|d| d.id == old && d.active() && !d.kind.is_satellite())
+                    .find(|d| d.id == old && d.active() && kind.is_device() && d.kind == kind)
                 {
                     rec.revoked_at = Some(now);
                     rec.revoked_by = Some(RevokedBy::Replaced);
@@ -587,6 +686,7 @@ impl DeviceRegistry {
                 id: device_id.clone(),
                 name: final_name.clone(),
                 kind,
+                unknown_kind: None,
                 token_hash: hash_token(&token),
                 admin: kind
                     .is_satellite()
@@ -623,6 +723,12 @@ impl DeviceRegistry {
             .devices
             .iter()
             .find(|d| d.id == device_id && d.active())?;
+        // Only a phone, an iPad or a satellite holds a WebSocket session. A
+        // watch speaks HTTP only (`watch_http`), and a kind this daemon does
+        // not know is never admitted as a phone.
+        if !d.kind.can_hold_act() && !d.kind.is_satellite() {
+            return None;
+        }
         Some(d.kind.is_satellite().then(|| SatelliteInfo {
             name: d.name.clone(),
             admin: d.admin.unwrap_or_default(),
@@ -813,7 +919,7 @@ impl DeviceRegistry {
         for rec in state
             .devices
             .iter()
-            .filter(|d| d.active() && !d.kind.is_satellite())
+            .filter(|d| d.active() && d.kind.is_device())
         {
             let Ok(key) = URL_SAFE_NO_PAD.decode(&rec.token_hash) else {
                 continue;
@@ -864,7 +970,7 @@ impl DeviceRegistry {
             _ => ActGrantError::Unknown,
         })?;
         let rec = &state.devices[idx];
-        if !rec.active() || rec.kind.is_satellite() {
+        if !rec.active() || !rec.kind.can_hold_act() {
             return Err(ActGrantError::NotADevice);
         }
         if rec.act.is_some() {
@@ -906,7 +1012,7 @@ impl DeviceRegistry {
         let idx = state
             .devices
             .iter()
-            .position(|d| d.id == device_id && d.active() && !d.kind.is_satellite())
+            .position(|d| d.id == device_id && d.active() && d.kind.can_hold_act())
             .ok_or(ActGrantError::NotADevice)?;
         let raise = match raises.get_mut(device_id) {
             Some(r) if r.grant_id == grant_id && r.open_at(now) => r,
@@ -972,7 +1078,7 @@ impl DeviceRegistry {
             RevokeError::Ambiguous => ActGrantError::Ambiguous,
             _ => ActGrantError::Unknown,
         })?;
-        if state.devices[idx].kind.is_satellite() {
+        if !state.devices[idx].kind.is_device() {
             return Err(ActGrantError::NotADevice);
         }
         let id = state.devices[idx].id.clone();
@@ -1016,7 +1122,7 @@ impl DeviceRegistry {
         let rec = state
             .devices
             .iter()
-            .find(|d| d.id == device_id && d.active() && !d.kind.is_satellite())?;
+            .find(|d| d.id == device_id && d.active() && d.kind.can_hold_act())?;
         raises.get(&rec.id).filter(|r| r.open_at(now)).cloned()
     }
 
@@ -1053,7 +1159,7 @@ impl DeviceRegistry {
         state
             .devices
             .iter()
-            .filter(|d| d.active() && !d.kind.is_satellite())
+            .filter(|d| d.active() && d.kind.can_hold_act())
             .filter_map(|d| {
                 let a = d.act.as_ref()?;
                 Some(ActRosterEntry {
@@ -1992,5 +2098,389 @@ mod tests {
         let tier: ActTier = serde_json::from_str("\"supervised\"").unwrap();
         assert_eq!(tier, ActTier::Unknown);
         assert_ne!(tier, ActTier::Act);
+    }
+
+    // ── the watch kind, and a kind this daemon does not know ──────────────────
+
+    /// A registry file written by hand, so it can hold a record of a kind (or an
+    /// Act grant on a kind) that no code path of this daemon makes. Each record
+    /// is `(id, kind word, token, grants Act)`.
+    fn registry_from(records: &[(&str, &str, &str, bool)]) -> (tempfile::TempDir, DeviceRegistry) {
+        let dir = tempfile::tempdir().unwrap();
+        let key = TestKey::new().public();
+        let devices: Vec<serde_json::Value> = records
+            .iter()
+            .map(|(id, kind, token, act)| {
+                let mut rec = serde_json::json!({
+                    "id": id,
+                    "name": format!("name of {id}"),
+                    "kind": kind,
+                    "token_hash": hash_token(token),
+                    "paired_at": "2026-01-01T00:00:00Z",
+                });
+                if *act {
+                    rec["act"] = serde_json::json!({
+                        "public_key": key.to_b64(),
+                        "key_id": proof::key_id(&key),
+                        "granted_at": "2026-01-01T00:00:00Z",
+                    });
+                }
+                rec
+            })
+            .collect();
+        std::fs::write(
+            dir.path().join("devices.json"),
+            serde_json::to_vec(&serde_json::json!({"server_id": "s", "devices": devices})).unwrap(),
+        )
+        .unwrap();
+        let reg = DeviceRegistry::load(dir.path().join("devices.json")).unwrap();
+        (dir, reg)
+    }
+
+    #[test]
+    fn the_watch_kind_is_the_word_watch_on_the_wire_and_a_newer_kind_reads_unknown() {
+        assert_eq!(
+            serde_json::to_string(&DeviceKind::Watch).unwrap(),
+            "\"watch\""
+        );
+        assert_eq!(
+            serde_json::from_str::<DeviceKind>("\"watch\"").unwrap(),
+            DeviceKind::Watch
+        );
+        for word in ["iphone", "ipad", "satellite"] {
+            let kind: DeviceKind = serde_json::from_str(&format!("\"{word}\"")).unwrap();
+            assert_ne!(kind, DeviceKind::Unknown, "{word}");
+            assert_eq!(serde_json::to_string(&kind).unwrap(), format!("\"{word}\""));
+        }
+        for future in ["vision_pro", "toaster", ""] {
+            assert_eq!(
+                serde_json::from_str::<DeviceKind>(&format!("\"{future}\"")).unwrap(),
+                DeviceKind::Unknown,
+                "{future:?}"
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&DeviceKind::Unknown).unwrap(),
+            "\"unknown\""
+        );
+        // It also reads back: the registry file and a device summary survive it.
+        assert_eq!(
+            serde_json::from_str::<DeviceKind>("\"unknown\"").unwrap(),
+            DeviceKind::Unknown
+        );
+    }
+
+    #[test]
+    fn only_a_phone_or_an_ipad_can_hold_act_and_only_those_and_a_watch_are_devices() {
+        use DeviceKind::*;
+        let table = [
+            (Iphone, true, true, false),
+            (Ipad, true, true, false),
+            (Watch, true, false, false),
+            (Satellite, false, false, true),
+            (Unknown, false, false, false),
+        ];
+        for (kind, device, act, satellite) in table {
+            assert_eq!(kind.is_device(), device, "is_device of {kind:?}");
+            assert_eq!(kind.can_hold_act(), act, "can_hold_act of {kind:?}");
+            assert_eq!(kind.is_satellite(), satellite, "is_satellite of {kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_watch_is_listed_with_the_view_tier_and_cannot_be_raised_to_act() {
+        let (_d, reg) = registry();
+        let watch = reg.redeem("Watch", DeviceKind::Watch, None, None).unwrap();
+        let (devices, hosts) = reg.summaries(|_| false);
+        assert!(hosts.is_empty());
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].kind, DeviceKind::Watch);
+        // "watch" the tier is the read-only View tier's wire word, unrelated to the kind.
+        assert_eq!(devices[0].tier, Some(ActTier::Watch));
+        let wire = serde_json::to_value(&devices[0]).unwrap();
+        assert_eq!(
+            (wire["kind"].as_str(), wire["tier"].as_str()),
+            (Some("watch"), Some("watch"))
+        );
+
+        let now = Instant::now();
+        assert_eq!(
+            reg.raise_act(&watch.device_id, now).map(|_| ()),
+            Err(ActGrantError::NotADevice)
+        );
+        assert_eq!(
+            reg.raise_act("Apple Watch", now).map(|_| ()),
+            Err(ActGrantError::NotADevice),
+            "by name too"
+        );
+        assert!(reg.open_offer(&watch.device_id, now).is_none());
+        assert_eq!(reg.act_tier(&watch.device_id, now).0, ActTier::Watch);
+        assert!(reg.act_roster().is_empty());
+        // A confirm for it is refused too, whatever was signed.
+        let key = TestKey::new();
+        let public = key.public();
+        let msg = proof::grant_bytes(&watch.device_id, "g", "c", &proof::key_id(&public)).unwrap();
+        assert_eq!(
+            reg.confirm_act(
+                &watch.device_id,
+                "g",
+                &public.to_b64(),
+                &key.sign(&msg),
+                now
+            ),
+            Err(ActGrantError::NotADevice)
+        );
+        // It is still a device: revocable, and its token is checked like any other.
+        assert_eq!(
+            reg.validate(&watch.token),
+            TokenCheck::Active {
+                id: watch.device_id.clone()
+            }
+        );
+        reg.revoke(&watch.device_id, RevokedBy::Operator).unwrap();
+        assert_eq!(reg.validate(&watch.token), TokenCheck::Revoked);
+    }
+
+    #[test]
+    fn a_watch_that_somehow_holds_an_act_grant_is_still_not_on_the_act_roster() {
+        let (_d, reg) = registry_from(&[
+            ("dev_phone", "iphone", "t-phone", true),
+            ("dev_watch", "watch", "t-watch", true),
+        ]);
+        let roster: Vec<String> = reg.act_roster().into_iter().map(|e| e.device_id).collect();
+        assert_eq!(roster, vec!["dev_phone".to_string()]);
+    }
+
+    #[test]
+    fn a_kind_this_daemon_does_not_know_is_listed_and_revoked_and_never_anything_else() {
+        let (_d, reg) = registry_from(&[
+            ("dev_new", "vision_pro", "t-new", true),
+            ("dev_phone", "iphone", "t-phone", true),
+        ]);
+        let now = Instant::now();
+        assert_eq!(reg.kind_of("dev_new"), Some(DeviceKind::Unknown));
+
+        // Listed, as a device record without a tier (it is not a phone).
+        let (devices, hosts) = reg.summaries(|_| false);
+        assert!(hosts.is_empty());
+        let listed = devices.iter().find(|d| d.id == "dev_new").expect("listed");
+        assert_eq!(listed.kind, DeviceKind::Unknown);
+        assert_eq!(listed.tier, None);
+
+        // Never admitted to a session (as a phone or a satellite), never raised,
+        // never confirmed, never on the roster, never able to prove a re-pair.
+        assert!(reg.admit("dev_new").is_none());
+        assert!(
+            matches!(reg.admit("dev_phone"), Some(None)),
+            "control: a phone is admitted"
+        );
+        assert_eq!(
+            reg.raise_act("dev_new", now).map(|_| ()),
+            Err(ActGrantError::NotADevice)
+        );
+        let key = TestKey::new();
+        let public = key.public();
+        let msg = proof::grant_bytes("dev_new", "g", "c", &proof::key_id(&public)).unwrap();
+        assert_eq!(
+            reg.confirm_act("dev_new", "g", &public.to_b64(), &key.sign(&msg), now),
+            Err(ActGrantError::NotADevice)
+        );
+        assert!(reg.open_offer("dev_new", now).is_none());
+        let roster: Vec<String> = reg.act_roster().into_iter().map(|e| e.device_id).collect();
+        assert_eq!(roster, vec!["dev_phone".to_string()]);
+        assert!(reg.satellite_info("dev_new").is_none());
+        let proof_for =
+            |token: &str| pairing_proof(&Sha256::digest(token.as_bytes()), "chal", "123456");
+        assert_eq!(reg.match_proof("chal", "123456", &proof_for("t-new")), None);
+        assert_eq!(
+            reg.match_proof("chal", "123456", &proof_for("t-phone")),
+            Some("dev_phone".to_string()),
+            "control: the phone's proof matches"
+        );
+        assert_eq!(
+            reg.withdraw_act("dev_new"),
+            Err(ActGrantError::NotADevice),
+            "it holds nothing to withdraw"
+        );
+
+        // A pairing never replaces it, whatever kind it says.
+        for kind in [
+            DeviceKind::Iphone,
+            DeviceKind::Ipad,
+            DeviceKind::Watch,
+            DeviceKind::Unknown,
+        ] {
+            let r = reg.redeem("Fresh", kind, None, Some("dev_new")).unwrap();
+            assert!(!r.replaced, "{kind:?} replaced an unknown record");
+            assert_eq!(reg.standing("dev_new"), Some(DeviceStanding::Active));
+        }
+
+        // Revoking is what it can do.
+        reg.revoke("dev_new", RevokedBy::Operator).unwrap();
+        assert!(matches!(
+            reg.standing("dev_new"),
+            Some(DeviceStanding::Revoked(_))
+        ));
+    }
+
+    #[test]
+    fn a_pairing_replaces_a_record_of_the_same_kind_only() {
+        let (_d, reg) = registry();
+        let phone = reg
+            .redeem("iPhone", DeviceKind::Iphone, None, None)
+            .unwrap();
+        let ipad = reg.redeem("iPad", DeviceKind::Ipad, None, None).unwrap();
+        let watch = reg.redeem("Watch", DeviceKind::Watch, None, None).unwrap();
+        let sat = reg
+            .redeem("kobe", DeviceKind::Satellite, None, None)
+            .unwrap();
+        let active = |id: &str| reg.standing(id) == Some(DeviceStanding::Active);
+
+        // Another kind never takes a record's place.
+        for (kind, old) in [
+            (DeviceKind::Ipad, &phone),
+            (DeviceKind::Watch, &phone),
+            (DeviceKind::Iphone, &ipad),
+            (DeviceKind::Iphone, &watch),
+            (DeviceKind::Ipad, &watch),
+            (DeviceKind::Iphone, &sat),
+            (DeviceKind::Watch, &sat),
+        ] {
+            let r = reg
+                .redeem("Other", kind, None, Some(&old.device_id))
+                .unwrap();
+            assert!(!r.replaced, "{kind:?} replaced {}", old.name);
+            assert!(active(&old.device_id), "{} was revoked", old.name);
+        }
+
+        // The same kind does.
+        let again = reg
+            .redeem("iPhone", DeviceKind::Iphone, None, Some(&phone.device_id))
+            .unwrap();
+        assert!(again.replaced);
+        assert_eq!(
+            reg.standing(&phone.device_id),
+            Some(DeviceStanding::Revoked(RevokedBy::Replaced))
+        );
+        let again = reg
+            .redeem("iPad", DeviceKind::Ipad, None, Some(&ipad.device_id))
+            .unwrap();
+        assert!(again.replaced);
+    }
+
+    #[test]
+    fn a_watch_is_named_apple_watch_by_the_registry_whatever_it_is_given() {
+        let (dir, reg) = registry();
+        let names: Vec<String> = ["Hammer's Evil Watch", "\u{1b}\u{202e}", "", "Apple Watch 2"]
+            .iter()
+            .map(|given| {
+                reg.redeem(given, DeviceKind::Watch, None, None)
+                    .unwrap()
+                    .name
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Apple Watch",
+                "Apple Watch 2",
+                "Apple Watch 3",
+                "Apple Watch 4"
+            ]
+        );
+        let other_door = reg
+            .redeem_with_egress("Another Evil Watch", DeviceKind::Watch, None, None, None)
+            .unwrap();
+        assert_eq!(other_door.name, "Apple Watch 5");
+        let file = std::fs::read_to_string(dir.path().join("devices.json")).unwrap();
+        assert!(!file.contains("Evil"), "a client's words are in the file");
+
+        // Control: only a watch is named so; a phone keeps the name it was given.
+        let phone = reg
+            .redeem("Rivera iPhone", DeviceKind::Iphone, None, None)
+            .unwrap();
+        assert_eq!(phone.name, "Rivera iPhone");
+    }
+
+    #[test]
+    fn a_record_of_a_kind_this_daemon_does_not_know_keeps_its_word_when_the_file_is_rewritten() {
+        let (dir, reg) = registry_from(&[
+            ("dev_new", "toaster", "t-new", false),
+            ("dev_phone", "iphone", "t-phone", false),
+            ("dev_lit", "unknown", "t-lit", false),
+        ]);
+        let reg = reg.with_touch_save_every(std::time::Duration::ZERO);
+        let path = dir.path().join("devices.json");
+        let kinds = || -> std::collections::BTreeMap<String, String> {
+            let file: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            file["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| {
+                    (
+                        d["id"].as_str().unwrap().to_string(),
+                        d["kind"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect()
+        };
+        let want = |new: &str| -> std::collections::BTreeMap<String, String> {
+            [
+                ("dev_new", new),
+                ("dev_phone", "iphone"),
+                ("dev_lit", "unknown"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+        };
+
+        // A touch of the phone rewrites the file.
+        let before = std::fs::read(&path).unwrap();
+        reg.touch("dev_phone");
+        assert_ne!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "control: it was rewritten"
+        );
+        assert_eq!(kinds(), want("toaster"));
+
+        // Revoking the phone, then the unknown record itself, rewrite it again.
+        reg.revoke("dev_phone", RevokedBy::Operator).unwrap();
+        assert_eq!(kinds(), want("toaster"));
+        reg.revoke("dev_new", RevokedBy::Operator).unwrap();
+        assert_eq!(kinds(), want("toaster"));
+
+        // A daemon started on the rewritten file reads it the same way.
+        let again = DeviceRegistry::load(&path).unwrap();
+        assert_eq!(again.kind_of("dev_new"), Some(DeviceKind::Unknown));
+        assert_eq!(again.kind_of("dev_lit"), Some(DeviceKind::Unknown));
+        again.touch("dev_lit");
+        assert_eq!(kinds(), want("toaster"));
+    }
+
+    #[test]
+    fn a_record_of_a_kind_this_daemon_does_not_know_is_treated_as_unknown_after_a_rewrite() {
+        let (_d, reg) = registry_from(&[
+            ("dev_new", "toaster", "t-new", true),
+            ("dev_phone", "iphone", "t-phone", true),
+        ]);
+        let reg = reg.with_touch_save_every(std::time::Duration::ZERO);
+        reg.touch("dev_phone");
+        let (devices, _) = reg.summaries(|_| false);
+        let listed = devices.iter().find(|d| d.id == "dev_new").expect("listed");
+        assert_eq!(listed.kind, DeviceKind::Unknown);
+        assert_eq!(listed.tier, None);
+        assert!(reg.admit("dev_new").is_none(), "never admitted as a phone");
+        assert!(matches!(reg.admit("dev_phone"), Some(None)), "control");
+        let roster: Vec<String> = reg.act_roster().into_iter().map(|e| e.device_id).collect();
+        assert_eq!(roster, vec!["dev_phone".to_string()], "no Act");
+        reg.revoke("dev_new", RevokedBy::Operator).unwrap();
+        assert!(matches!(
+            reg.standing("dev_new"),
+            Some(DeviceStanding::Revoked(_))
+        ));
     }
 }

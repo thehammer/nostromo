@@ -681,6 +681,9 @@ pub struct SessionManager {
     /// Who queued each Mother job, when the daemon wires one in. Fed the
     /// focus registry here so a focus's current name and `closed` follow it.
     origin_book: Option<OriginBook>,
+    /// The daemon's Mother job list, for a read that cannot wait for the next
+    /// broadcast (a watch's snapshot).
+    jobs_feed: Option<crate::mother::JobsFeed>,
     /// Every CLI this daemon has spawned, on disk beside the store, so the next
     /// start can reap what this one could not.
     ledger: Arc<ChildLedger>,
@@ -901,6 +904,7 @@ impl SessionManager {
                 crate::conversations::outside::path_beside(&store_path),
             ),
             origin_book: None,
+            jobs_feed: None,
             store_path,
             focus_registry: Vec::new(),
             bridges: None,
@@ -3159,6 +3163,16 @@ impl SessionManager {
         let tags = self.sensitive.clone();
         book.set_sensitivity(move |tag| tags.tag_is_sensitive(tag));
         self.origin_book = Some(book);
+    }
+
+    /// Hand over the daemon's Mother job list.
+    pub fn configure_jobs_feed(&mut self, feed: crate::mother::JobsFeed) {
+        self.jobs_feed = Some(feed);
+    }
+
+    /// The daemon's own jobs as the live broadcast last carried them.
+    pub fn own_jobs(&self) -> Option<Vec<crate::mother::MotherJob>> {
+        self.jobs_feed.as_ref()?.current_jobs()
     }
 
     /// The origin book, when the daemon wired one in.

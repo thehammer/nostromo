@@ -246,6 +246,7 @@ impl World {
             },
             PeerTrust::Paired,
             Some(id),
+            "conn",
             &reply,
         );
         assert_eq!(done, Dispatched::Handled);
@@ -956,6 +957,9 @@ async fn the_fixture_directory_holds_exactly_the_files_built_here() {
         .chain(f.future.iter().map(|(n, _)| n.to_string()))
         // Built by `the_device_activity_vocabulary_matches_the_committed_file`.
         .chain(["activity-vocabulary.json".to_string()])
+        // The bytes a phone signs to ask for a watch pairing code; built by
+        // `tests/watch_wire_golden.rs`.
+        .chain(["pair_watch_signed_bytes.json".to_string()])
         // Built by `tests/act_approvals_golden.rs`.
         .chain(APPROVAL_FIXTURES.iter().map(|s| s.to_string()))
         // Built by `images_golden`.
@@ -2504,6 +2508,7 @@ fn the_device_activity_vocabulary_matches_the_committed_file() {
         nostromo::ipc::act::ActivityKind::DeniedRequest,
         nostromo::ipc::act::ActivityKind::RefusedAction,
         nostromo::ipc::act::ActivityKind::Status,
+        nostromo::ipc::act::ActivityKind::AddedWatch,
     ]
     .iter()
     .map(|k| serde_json::to_value(k).unwrap())
