@@ -12,7 +12,7 @@ import Foundation
 
 public struct PushPayload: Equatable, Sendable {
     public enum Kind: String, Sendable {
-        case mother, decision, review, summary
+        case mother, decision, review, summary, approval
     }
 
     /// The item's opaque `item_ref` (the relay's collapse id).

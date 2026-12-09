@@ -6,6 +6,8 @@
 // never costs a connection. The classes are the operator's own, from `push_status` (the same ones
 // the settings screen shows), kept in the App Group for the extension.
 //
+//   - an Approval: never, whatever the host or switch. Its request text is shown only on the card in the
+//     session's chat, where the person must read it to the end; nothing may fetch it for a notification;
 //   - a replacement (`resolved`, W13's "no longer needs you") and a Summary: never;
 //   - a host that is not known to be `personal` (work, or not in the last `push_status`): never,
 //     an unknown host counts as work;
@@ -34,9 +36,10 @@ public enum EnrichmentPolicy {
     public static func shouldEnrich(payload: PushPayload,
                                     hostClasses: [String: HostClassWire],
                                     prefs: EnrichmentPrefs) -> Bool {
+        if payload.kind == .approval { return false }
         if payload.resolved { return false }
         switch payload.kind {
-        case .summary: return false
+        case .summary, .approval: return false
         case .mother, .decision, .review: break
         }
         guard hostClasses[payload.host] == .personal else { return false }

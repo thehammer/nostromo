@@ -152,6 +152,50 @@ final class PushModelTests: XCTestCase {
         XCTAssertFalse(model.prefs.kinds.mother, "the screen keeps what the operator chose")
     }
 
+    // MARK: - Approvals reconcile with what still waits
+
+    private func deliverWaiting(_ items: [PushWaitingItemWire], badge: Int, via transport: FakePushTransport) async {
+        transport.frames.send(HostedServerMsg(host: nil, msg: .pushWaiting(items: items, badge: badge)))
+        await letMainLoopTurn()
+    }
+
+    func testAnApprovalThatStopsWaitingIsRemovedAndTheBadgeFallsByOne() async {
+        let (model, transport) = await make()
+        await connect(transport)
+        let approval = PushWaitingItemWire(itemRef: "0123456789abcdef", kind: .approval, host: "sendai", ref: nil)
+        let delivered = [PushPayload(item: "0123456789abcdef", kind: .approval, host: "sendai"),
+                         PushPayload(item: "summary", kind: .summary, host: "all")]
+
+        await deliverWaiting([approval], badge: 1, via: transport)
+        XCTAssertEqual(model.badge, 1)
+        XCTAssertEqual(PushModel.staleItems(delivered: delivered, waiting: model.waiting), [],
+                       "the approval still waits: its notification stays; a summary never goes")
+
+        await deliverWaiting([], badge: 0, via: transport)    // answered on the Mac, or by this phone
+        XCTAssertEqual(model.badge, 0)
+        XCTAssertEqual(PushModel.staleItems(delivered: delivered, waiting: model.waiting), ["0123456789abcdef"],
+                       "the approval no longer waits: its delivered notification is removed, the summary stays")
+    }
+
+    func testTappingAnApprovalIsRoutedToItsChatAndNeverOpensTheItemSheet() async {
+        let (model, _) = await make()
+        let approval = PushPayload(item: "0123456789abcdef", kind: .approval, host: "sendai")
+        model.tap(approval)
+        XCTAssertEqual(model.approvalTapped, approval)
+        XCTAssertNil(model.tapped)
+    }
+
+    func testTappingAnythingElseStillOpensItsSheet() async {
+        let (model, _) = await make()
+        for kind in [PushPayload.Kind.mother, .decision, .review] {
+            let payload = PushPayload(item: "item-\(kind)", kind: kind, host: "sendai")
+            model.tap(payload)
+            XCTAssertEqual(model.tapped, payload, "\(kind)")
+            XCTAssertNil(model.approvalTapped, "\(kind)")
+            model.tapped = nil
+        }
+    }
+
     func testWithNothingPendingThePrimarysSettingsReplaceTheScreens() async {
         let (model, transport) = await make()
         var other = PushPrefsWire.default

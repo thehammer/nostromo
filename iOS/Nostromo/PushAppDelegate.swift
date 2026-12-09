@@ -8,9 +8,10 @@
 //   - on every foreground connect the model reconciles: delivered notifications whose item no longer
 //     waits are removed (the replace-in-place withdrawal of S1 covers the rest while the app is closed)
 //     and the badge is set to the waiting count;
-//   - tapping a notification records which one, and the root view opens a read-only screen for it.
+//   - tapping a notification records which one, and the root view opens a read-only screen for it; tapping an
+//     Approval opens the session's chat instead (`AppSession`).
 //
-// No code here answers anything: a decision notification's only action is Open (S7).
+// No code here answers anything: no notification has an action button (S7, and an approval is answered only on its card).
 
 import UIKit
 import UserNotifications
@@ -48,6 +49,18 @@ final class PushCoordinator {
         let simulator = false
         #endif
         return .signed(provisioning: profile, simulator: simulator)
+    }
+
+    /// The category ids the relay puts on every alert (`nostromo.<kind>`). Registered with NO actions:
+    /// nothing on a notification can answer anything (an approval is answered only on its card).
+    static let categoryIdentifiers = ["nostromo.mother", "nostromo.decision", "nostromo.review",
+                                      "nostromo.summary", "nostromo.approval"]
+
+    static func registerCategories() {
+        let categories = categoryIdentifiers.map {
+            UNNotificationCategory(identifier: $0, actions: [], intentIdentifiers: [], options: [])
+        }
+        UNUserNotificationCenter.current().setNotificationCategories(Set(categories))
     }
 
     func didRegister(deviceToken: Data) {
@@ -128,6 +141,7 @@ final class PushAppDelegate: NSObject, UIApplicationDelegate, UNUserNotification
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        PushCoordinator.registerCategories()
         Task { @MainActor in await PushCoordinator.shared.registerIfAuthorized() }
         return true
     }
@@ -149,6 +163,6 @@ final class PushAppDelegate: NSObject, UIApplicationDelegate, UNUserNotification
     /// A tap opens the screen for that item.
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         guard let payload = PushPayload.parse(userInfo: response.notification.request.content.userInfo) else { return }
-        await MainActor.run { PushCoordinator.shared.model?.tapped = payload }
+        await MainActor.run { PushCoordinator.shared.model?.tap(payload) }
     }
 }

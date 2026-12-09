@@ -50,6 +50,7 @@ struct PushItemView: View {
         case .decision: return "Decision"
         case .review: return "Review"
         case .summary: return "Waiting for you"
+        case .approval: return "Approval"
         }
     }
 
@@ -73,6 +74,12 @@ struct PushItemView: View {
             Section("Review") {
                 Text("A pull request is waiting for your review.")
             }
+        case .approval:
+            // An approval opens its session's chat, never this sheet. If it is reached anyway there
+            // is no request text here: it is shown only on the card, where it must be read to the end.
+            Section("Approval") {
+                Text("Open this session's chat from the Queue tab.")
+            }
         case .summary:
             Section("Waiting for you") {
                 ForEach(push.waiting) { item in
@@ -91,6 +98,7 @@ struct PushItemView: View {
         case .mother: return "Mother"
         case .decision: return "Decision"
         case .review: return "Review"
+        case .approval: return "Approval"
         }
     }
 

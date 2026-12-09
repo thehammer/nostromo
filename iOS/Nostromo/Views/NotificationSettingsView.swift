@@ -18,12 +18,16 @@ struct NotificationSettingsView: View {
         Form {
             authorizationSection
             prefsSaveSection
-            Section("Notify me about") {
+            Section {
                 ForEach(PushKindWire.allCases, id: \.self) { kind in
                     Toggle(title(kind), isOn: Binding(
                         get: { push.prefs.kinds.enabled(kind) },
                         set: { value in push.update { $0.kinds.set(kind, to: value) } }))
                 }
+            } header: {
+                Text("Notify me about")
+            } footer: {
+                Text("Approvals: only for Macs that let this phone answer approvals.")
             }
             Section("Quiet hours") {
                 Toggle("Quiet hours", isOn: Binding(
@@ -133,6 +137,7 @@ struct NotificationSettingsView: View {
         case .mother: return "Mother jobs"
         case .decision: return "Decisions"
         case .review: return "Reviews"
+        case .approval: return "Approvals"
         }
     }
 

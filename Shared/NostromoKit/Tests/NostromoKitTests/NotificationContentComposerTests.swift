@@ -77,6 +77,13 @@ final class NotificationContentComposerTests: XCTestCase {
         }
     }
 
+    func testAnApprovalKeepsTheContractEvenWithAUsableDetail() {
+        // An approval's words are shown only on its card in the chat, never on a lock screen: even if a
+        // primary answered with the text (it should not), the notification says only the contract.
+        XCTAssertEqual(compose(.approval, detail: detail("Allow Bash: rm -rf ~/Documents?")), contract)
+        XCTAssertEqual(compose(.approval, resolved: true, detail: detail("Allow Bash?")), contract)
+    }
+
     func testASummaryKeepsTheContractEvenWithAUsableDetail() {
         XCTAssertEqual(compose(.summary, detail: detail("A usable line")), contract)
     }
