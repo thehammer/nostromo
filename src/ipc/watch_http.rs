@@ -1034,7 +1034,7 @@ fn lease_for(
             reason: AttachRefusal::StaysOnHost,
             kept: None,
         };
-        return (finished(vec![refusal]), 0);
+        return (closed_view(vec![refusal]), 0);
     }
     let conn_key = format!("watch-attach:{}", uuid::Uuid::new_v4());
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMsg>();
@@ -1050,7 +1050,7 @@ fn lease_for(
     );
     // Only the router's copy keeps the attach's channel open.
     drop(tx);
-    let finished = match routed {
+    let closed = match routed {
         Routed::Sent => None,
         Routed::Unavailable(reason) => Some(vec![ServerMsg::HostUnavailable {
             host: host.to_string(),
@@ -1066,17 +1066,16 @@ fn lease_for(
             Some(frames)
         }
     };
-    if let Some(frames) = finished {
-        return (self::finished(frames), 0);
+    if let Some(frames) = closed {
+        return (closed_view(frames), 0);
     }
     // Room for it: the watch's least recently asked attach is closed first.
-    let mine: Vec<(LeaseKey, Instant)> = leases
-        .iter()
-        .filter(|(k, _)| k.0 == device_id)
-        .map(|(k, l)| (k.clone(), l.last_used))
-        .collect();
-    if mine.len() >= MAX_LEASES_PER_WATCH {
-        if let Some((oldest, _)) = mine.into_iter().min_by_key(|(_, used)| *used) {
+    let mine = || leases.iter().filter(|(k, _)| k.0 == device_id);
+    if mine().count() >= MAX_LEASES_PER_WATCH {
+        let oldest = mine()
+            .min_by_key(|(_, l)| l.last_used)
+            .map(|(k, _)| k.clone());
+        if let Some(oldest) = oldest {
             leases.remove(&oldest);
         }
     }
@@ -1111,7 +1110,7 @@ fn lease_for(
 }
 
 /// A view that is over before it began.
-fn finished(frames: Vec<ServerMsg>) -> tokio::sync::watch::Receiver<LeaseView> {
+fn closed_view(frames: Vec<ServerMsg>) -> tokio::sync::watch::Receiver<LeaseView> {
     tokio::sync::watch::channel(LeaseView::finished(frames)).1
 }
 
@@ -1220,6 +1219,13 @@ impl Awaiting {
         }
     }
 
+    /// Keep `frame` in `kept` if it is addressed to this action.
+    fn keep(&self, frame: ServerMsg, kept: &mut Vec<ServerMsg>) {
+        if self.addressed(&frame) {
+            kept.push(frame);
+        }
+    }
+
     /// Has everything it waits for arrived in `frames`?
     fn done(&self, frames: &[ServerMsg]) -> bool {
         let result = |id: &str, last: bool| {
@@ -1281,19 +1287,13 @@ async fn act(
     tokio::pin!(ceiling);
     let pending = loop {
         while let Ok(m) = rx.try_recv() {
-            if awaiting.addressed(&m) {
-                kept.push(m);
-            }
+            awaiting.keep(m, &mut kept);
         }
         if awaiting.done(&kept) {
             break false;
         }
         tokio::select! {
-            Some(m) = rx.recv() => {
-                if awaiting.addressed(&m) {
-                    kept.push(m);
-                }
-            }
+            Some(m) = rx.recv() => awaiting.keep(m, &mut kept),
             _ = &mut ceiling => break true,
         }
     };

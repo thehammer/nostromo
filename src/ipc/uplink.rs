@@ -3215,14 +3215,14 @@ fn handle_request_from(
     // Only an attach that was served says its replay is queued, and may be
     // asked to look again.
     let replay_end = replay_end && attach_tag.is_some() && !refused;
-    let looks = replay_end.then(|| {
+    let looks = if replay_end {
         let (tx, rx) = mpsc::unbounded_channel::<()>();
         routed.looks.insert(id.clone(), tx);
-        rx
-    });
-    if !replay_end {
+        Some(rx)
+    } else {
         routed.looks.remove(&id);
-    }
+        None
+    };
     let task = tokio::spawn(serve_routed(RoutedRead {
         rx,
         replay_end,
