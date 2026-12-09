@@ -227,6 +227,9 @@ struct State {
     /// Satellite sessions with approval requests a device may answer, by
     /// `(host, tag)`. Never any text of a request.
     approvals: BTreeMap<(String, String), ApprovalEntry>,
+    /// A session's request start while no device may answer it though it is
+    /// still held: `(raised, since)`. Its return is the same request.
+    withheld: BTreeMap<(String, String), (DateTime<Utc>, DateTime<Utc>)>,
     // What an item's notification may say on the phone (W16), by item: captured
     // with the frame, pruned with the item, and judged again on every request.
     texts: BTreeMap<ItemKey, ItemText>,
@@ -310,6 +313,7 @@ impl PushEngine {
                 reviews: BTreeMap::new(),
                 decisions: BTreeMap::new(),
                 approvals: BTreeMap::new(),
+                withheld: BTreeMap::new(),
                 texts: BTreeMap::new(),
                 first_seen: BTreeMap::new(),
                 refs: BTreeMap::new(),
@@ -815,9 +819,12 @@ impl PushEngine {
             st.reviews.remove(&host);
             st.decisions.retain(|(h, _), _| *h != host);
             st.approvals.retain(|(h, _), _| *h != host);
+            st.withheld.retain(|(h, _), _| *h != host);
             st.seeded_mother.remove(&host);
             st.seeded_reviews.remove(&host);
         }
+        st.withheld
+            .retain(|_, (_, since)| now - *since < schedule::APPROVAL_AWAY_LIMIT);
         // A decision past its deadline is no longer waiting (its asker gave up).
         st.decisions
             .retain(|_, d| d.facts.deadline.is_none_or(|deadline| deadline > now));
@@ -1150,9 +1157,25 @@ fn put_approval(st: &mut State, msg: ServerMsg, now: DateTime<Utc>) -> bool {
     let first_heard = *st.host_since.get(&host).unwrap_or(&now);
     heard_from(st, &host, now);
     let key = (host.clone(), tag.clone());
-    if count == 0 || !devices_may_answer {
+    if count == 0 {
+        st.withheld.remove(&key);
         return st.approvals.remove(&key).is_some();
     }
+    if !devices_may_answer {
+        // Still held, but no device may answer: the item leaves the waiting set,
+        // the request's start is kept (its identity) for APPROVAL_AWAY_LIMIT, so
+        // its return is the same request, never a second alert.
+        let removed = st.approvals.remove(&key);
+        if let Some(a) = removed.as_ref() {
+            st.withheld.insert(key, (a.raised, now));
+        }
+        return removed.is_some();
+    }
+    let kept = st
+        .withheld
+        .remove(&key)
+        .filter(|(_, since)| now - *since < schedule::APPROVAL_AWAY_LIMIT)
+        .map(|(raised, _)| raised);
     if !st.approvals.contains_key(&key) {
         let mut mine: Vec<_> = st
             .approvals
@@ -1175,7 +1198,12 @@ fn put_approval(st: &mut State, msg: ServerMsg, now: DateTime<Utc>) -> bool {
             });
         }
     }
-    let raised = st.approvals.get(&key).map_or(now, |a| a.raised);
+    let raised = st
+        .approvals
+        .get(&key)
+        .map(|a| a.raised)
+        .or(kept)
+        .unwrap_or(now);
     st.approvals.insert(
         key,
         ApprovalEntry {
