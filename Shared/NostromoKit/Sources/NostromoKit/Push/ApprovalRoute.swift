@@ -56,7 +56,7 @@ public enum ApprovalRoute: Equatable, Sendable {
     public static func resolve(link: ApprovalLink, context: Context) -> ApprovalRoute {
         if let tag = link.tag {
             let known = Session(host: link.host, tag: tag)
-            if context.waiting.contains(known) || context.focuses.contains(known) {
+            if !context.blocked.contains(known), !isBuiltInFocus(tag: tag, agentName: ""), context.waiting.contains(known) || context.focuses.contains(known) {
                 return .chat(host: link.host, tag: tag)
             }
         }

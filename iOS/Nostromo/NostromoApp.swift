@@ -7,6 +7,7 @@
 // A `nostromo://pair` link goes straight to the confirmation step, in any state.
 
 import SwiftUI
+import Combine
 import NostromoKit
 
 @main
@@ -136,6 +137,9 @@ struct ContentView: View {
         VStack(spacing: 0) {
             ConnectionBanner()
             if let push = session.push { PushDeliveryBanner(push: push) }
+            if session.approvalOpening {
+                Label("Opening…", systemImage: "hourglass").font(.footnote).foregroundStyle(.secondary).padding(.vertical, 4)
+            }
             // Act tier: the key-mismatch alarm, and "Sending unlocked" with Lock while a session is open.
             ActAlarmBanner(actStore: store.deviceActStore)
             SendingUnlockedBar(session: store.actSession)
@@ -148,18 +152,42 @@ struct ContentView: View {
         // Grant step 2: an open offer asks the operator (Face ID) to allow this device to send.
         .modifier(ActGrantPresenter(actStore: store.deviceActStore, kindName: session.kindName))
         // An Approval notification or link: the Queue tab, with the session's chat open when it is known.
-        .onChange(of: session.approvalChat) { _, target in
-            guard let target else { return }
-            selection = .queue
-            queuePath = NavigationPath([target])
-            session.approvalChat = nil
+        .onChange(of: session.approvalChat) { _, _ in deliverApprovalRoute() }
+        .onChange(of: session.approvalQueueRequested) { _, _ in deliverApprovalRoute() }
+        // A route held for a Face ID prompt or an Act grant opens when that ends.
+        .onReceive(store.actSession.$state.receive(on: DispatchQueue.main)) { _ in deliverApprovalRoute() }
+        .onReceive(store.deviceActStore.$pendingOffer.receive(on: DispatchQueue.main)) { _ in deliverApprovalRoute() }
+        .onChange(of: session.pendingLink) { _, _ in deliverApprovalRoute() }
+    }
+
+    /// Face ID in progress, an Act grant on offer, or a pairing confirmation: never dismissed by a route.
+    private var criticalPromptActive: Bool {
+        store.actSession.state == .unlocking || store.deviceActStore.actionableOffer != nil
+    }
+
+    private var decisionSheetUp: Bool {
+        store.pendingDecisions.contains { !locallyClosedDecisions.contains($0.requestId) }
+    }
+
+    /// Opens a waiting approval route: held while a critical prompt is up; otherwise the app's own
+    /// non-critical sheets (decision, item, settings) close first so the chat is not pushed out of sight.
+    private func deliverApprovalRoute() {
+        let chat = session.approvalChat
+        guard chat != nil || session.approvalQueueRequested else { return }
+        let sheetUp = decisionSheetUp || session.push?.tapped != nil
+        switch ApprovalRoute.Delivery.delivery(criticalPromptActive: criticalPromptActive || session.pendingLink != nil,
+                                               otherSheetUp: sheetUp) {
+        case .hold:
+            return
+        case .dismissSheetsFirst, .now:
+            locallyClosedDecisions.formUnion(store.pendingDecisions.map(\.requestId))
+            session.push?.tapped = nil
+            session.dismissSheetsTick += 1
         }
-        .onChange(of: session.approvalQueueRequested) { _, requested in
-            guard requested else { return }
-            selection = .queue
-            queuePath = NavigationPath()
-            session.approvalQueueRequested = false
-        }
+        selection = .queue
+        queuePath = chat.map { NavigationPath([$0]) } ?? NavigationPath()
+        session.approvalChat = nil
+        session.approvalQueueRequested = false
     }
 
     private var tabs: some View {
@@ -299,6 +327,7 @@ private struct SessionsTab: View {
                     }
                 }
         }
+        .onChange(of: session.dismissSheetsTick) { _, _ in showSettings = false }
         .sheet(isPresented: $showSettings) {
             DeviceSettingsView()
                 .environmentObject(session)
@@ -326,14 +355,8 @@ private struct QueueTab: View {
     /// the card (or the stall wording) exactly as when opened by hand.
     @ViewBuilder private func chat(_ target: ApprovalChatTarget) -> some View {
         let label = store.mergedQueue(primaryName: HostNames.primary)
-            .first { $0.kind == .approval && $0.tag == target.tag }?.text ?? target.tag
-        if target.onPrimary, let meta = store.focuses[target.tag] {
-            DynamicFocusView(tag: target.tag, displayName: label, agentName: meta.agentName,
-                             viewName: meta.displayName, client: store.client)
-                .environmentObject(store)
-        } else {
-            HostedChatView(host: target.host, tag: target.tag, label: label)
-        }
+            .first { $0.kind == .approval && $0.host == target.host && $0.tag == target.tag }?.text ?? target.tag
+        HostedChatView(host: target.host, tag: target.tag, label: label)
     }
 }
 

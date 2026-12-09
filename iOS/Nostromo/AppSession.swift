@@ -36,6 +36,10 @@ final class AppSession: ObservableObject, PairingSideEffects {
     @Published var approvalChat: ApprovalChatTarget?
     /// An approval route that asks only for the Queue tab.
     @Published var approvalQueueRequested = false
+    /// True while a tapped approval asks the primary where it waits (up to a few seconds).
+    @Published var approvalOpening = false
+    /// Bumped when a route is about to open: the app's own non-critical sheets close themselves.
+    @Published var dismissSheetsTick = 0
     private var approvalWatch: AnyCancellable?
     /// "Paired as <name>" is up until the first Mother frame arrives, or 1.5 s, whichever is later.
     @Published private(set) var successName: String?
@@ -232,7 +236,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
         guard url.scheme?.lowercased() == "nostromo" else { return }
         if url.host?.lowercased() == "approval" {
             // A malformed approval link does nothing; a good one only names where to look.
-            if let link = ApprovalLink.parse(url) { open(ApprovalRoute.resolve(link: link, context: approvalContext(host: link.host))) }
+            if let link = ApprovalLink.parse(url) { open(ApprovalRoute.resolve(link: link, context: approvalContext())) }
             return
         }
         switch PairLink.parse(url) {
@@ -246,14 +250,25 @@ final class AppSession: ObservableObject, PairingSideEffects {
     }
 
     /// A tapped Approval notification: ask the primary where it waits (the app, never the extension),
-    /// then open that session's chat or the Queue tab, or say the machines are unreachable.
+    /// then open that session's chat on that host or the Queue tab. A host the phone does not know (yet)
+    /// gets a few seconds to appear; after that the item sheet says the machines are unreachable. The
+    /// route NEVER falls back to the primary's own chat. `approvalOpening` is the "Opening…" state.
     func routeApproval(_ payload: PushPayload) async {
+        approvalOpening = true
+        defer { approvalOpening = false }
         var detail: PushDetailWire?
         if !payload.resolved, let address = SharedPushState.app.address, let token = credentials.load()?.token {
             let transport = WebSocketPushDetailTransport(host: address.host, port: address.port, token: token)
             detail = await PushDetailFetcher(transport: transport).fetch(itemRef: payload.item)
         }
-        let route = ApprovalRoute.resolve(payload: payload, detail: detail, context: approvalContext(host: payload.host))
+        var context = approvalContext()
+        var waits = 0
+        while !payload.resolved, store != nil, !(context.connected && context.hosts.contains(payload.host)), waits < 12 {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            context = approvalContext()
+            waits += 1
+        }
+        let route = ApprovalRoute.resolve(payload: payload, detail: detail, context: context)
         if route == .unavailable {
             push?.tapped = payload   // the item sheet's "Your machines are unreachable", kind and host only
         } else {
@@ -264,34 +279,24 @@ final class AppSession: ObservableObject, PairingSideEffects {
     private func open(_ route: ApprovalRoute) {
         switch route {
         case .chat(let host, let tag):
-            approvalChat = ApprovalChatTarget(host: host, tag: tag, onPrimary: !satelliteHosts().contains(host))
+            approvalChat = ApprovalChatTarget(host: host, tag: tag)
         case .queue:
             approvalQueueRequested = true
         case .unavailable:
-            linkError = "Your machines are unreachable."
+            linkError = store == nil ? "Pair this phone first." : "Your machines are unreachable."
         }
     }
 
-    /// The names of the Macs the phone reaches through the primary.
-    private func satelliteHosts() -> Set<String> {
-        guard let store else { return [] }
-        return Set(store.hostedFocuses.keys).union(store.mergedQueue(primaryName: HostNames.primary).compactMap(\.host))
-    }
-
-    /// What the store knows: the sessions with an approval waiting on `host`, and every session it lists.
-    /// The primary's own sessions carry no host name; they count as the payload's host unless it names a satellite.
-    private func approvalContext(host: String) -> ApprovalRoute.Context {
+    /// What the store knows, as `ApprovalRoute.Context.make` filters it to what a person could open by hand.
+    private func approvalContext() -> ApprovalRoute.Context {
         guard let store else { return ApprovalRoute.Context(waiting: [], connected: false) }
-        let rows = store.mergedQueue(primaryName: HostNames.primary)
-        let primaryName = satelliteHosts().contains(host) ? HostNames.primary : host
-        func name(_ rowHost: String?) -> String { rowHost ?? primaryName }
-        let waiting = rows.compactMap { row -> ApprovalRoute.Session? in
+        let rows = store.mergedQueue(primaryName: HostNames.primary).compactMap { row -> (host: String?, tag: String)? in
             guard row.kind == .approval, let tag = row.tag else { return nil }
-            return ApprovalRoute.Session(host: name(row.host), tag: tag)
+            return (row.host, tag)
         }
-        let focuses = store.hostedFocuses.flatMap { host, list in list.map { ApprovalRoute.Session(host: host, tag: $0.tag) } }
-            + store.focuses.keys.map { ApprovalRoute.Session(host: primaryName, tag: $0) }
-        return ApprovalRoute.Context(waiting: waiting, focuses: focuses, connected: store.connectionState == .connected)
+        return ApprovalRoute.Context.make(hosts: store.hostEntries(primaryName: HostNames.primary), approvalRows: rows,
+                                          hostedFocuses: store.hostedFocuses,
+                                          connected: store.connectionState == .connected)
     }
 
     func dismissSuccess() { successName = nil }
@@ -332,10 +337,9 @@ final class AppSession: ObservableObject, PairingSideEffects {
     }
 }
 
-/// Where an approval route opens: a session's chat. `onPrimary` says the session lives on the Mac the
-/// phone is paired with (its chat is the primary's focus view, as the Queue's "Needs you" row opens it).
+/// Where an approval route opens: a session's chat on a personal satellite, always as that host's
+/// hosted chat (never the primary's, whose tags can collide).
 struct ApprovalChatTarget: Hashable {
     let host: String
     let tag: String
-    let onPrimary: Bool
 }

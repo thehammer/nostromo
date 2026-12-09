@@ -29,9 +29,11 @@ final class ApprovalRouteTests: XCTestCase {
         PushDetailWire(itemRef: itemRef ?? item, waiting: waiting, text: text, host: host, tag: tag)
     }
 
-    private func context(waiting: [Session] = [], focuses: [Session] = [], connected: Bool = true)
-        -> ApprovalRoute.Context {
-        ApprovalRoute.Context(waiting: waiting, focuses: focuses, connected: connected)
+    private func context(waiting: [Session] = [], focuses: [Session] = [], connected: Bool = true,
+                         hosts: [String] = ["sendai"]) -> ApprovalRoute.Context {
+        var ctx = ApprovalRoute.Context(waiting: waiting, focuses: focuses, connected: connected)
+        ctx.hosts = Set(hosts)  // a host the store has never heard of is unavailable, never queue
+        return ctx
     }
 
     private func route(_ payload: PushPayload, _ detail: PushDetailWire?,
